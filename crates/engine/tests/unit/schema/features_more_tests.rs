@@ -95,17 +95,20 @@ fn schemas_and_the_key_check_agree() {
             "curves",
             "depth",
             "direction",
+            "draft",
             "extend",
             "flip",
             "name",
             "participants",
+            "pull",
             "sketch",
+            "symmetric",
             "thickness",
             "touching",
             "whole_curves",
         ],
     );
-    assert_keys(input_schema_for::<RemoveParams>(), &["bodies", "body_name", "body_names", "name", "participants"]);
+    assert_keys(input_schema_for::<RemoveParams>(), &["bodies", "body_features", "body_name", "body_names", "name", "participants"]);
     assert_keys(
         input_schema_for::<EmbossParams>(),
         &[
@@ -121,6 +124,7 @@ fn schemas_and_the_key_check_agree() {
             "participants",
             "profiles",
             "sketch",
+            "target_features",
             "targets",
         ],
     );
@@ -137,6 +141,7 @@ fn schemas_and_the_key_check_agree() {
             "participants",
             "planes",
             "remove_tools",
+            "tool_features",
             "tools",
             "touching",
         ],
@@ -155,6 +160,7 @@ fn schemas_and_the_key_check_agree() {
             "end_cut",
             "height",
             "height_measure",
+            "keep_removed",
             "name",
             "new_component",
             "operation",
@@ -168,6 +174,7 @@ fn schemas_and_the_key_check_agree() {
             "section_size",
             "sketch",
             "start_angle",
+            "target_features",
             "targets",
             "turns",
         ],
@@ -351,6 +358,8 @@ fn strict_keeps_todays_errors() {
             ("solid.rib", with(&rib(), "thickness", json!(null))),
             ("solid.rib", with(&rib(), "thickness", json!("nope"))),
             ("solid.rib", with(&rib(), "depth", json!("2 deg"))),
+            ("solid.rib", with(&rib(), "draft", json!("2 mm"))),
+            ("solid.web", with(&with(&rib(), "draft", json!("2 deg")), "pull", json!([0, 0, 0]))),
             ("solid.rib", with(&rib(), "direction", json!("sideways"))),
             ("solid.web", with(&rib(), "direction", json!("SIDEWAYS"))),
         ],
@@ -377,7 +386,6 @@ fn the_contracts_refuse_what_the_handlers_ignore() {
     let fill = json!({"tools": ["A", "B"], "cells": [[15, 10, 10]]});
     let cases: Vec<(fn(ParamCheck) -> Session, &str, Value, &str)> = vec![
         (bracket, "solid.rib", with(&rib(), "flip", json!("yes")), "flip"),
-        (bracket, "solid.rib", with(&rib(), "depth", json!(true)), "depth"),
         (bracket, "solid.web", with(&rib(), "direction", json!(5)), "direction"),
         (boxes, "solid.boundary_fill", with(&fill, "cells", json!([[15, 10, 10], "x"])), "cells"),
         (boxes, "solid.boundary_fill", with(&fill, "remove_tools", json!("yes")), "remove_tools"),
@@ -389,6 +397,12 @@ fn the_contracts_refuse_what_the_handlers_ignore() {
         assert!(warned["param_warnings"].to_string().contains(key), "{warned}");
         let error = fixture(ParamCheck::Strict).execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains(&format!("`{key}`")), "{id} {p}: {error}");
+    }
+    // A depth of the wrong kind is refused by the handler too, never read as left out.
+    let p = with(&rib(), "depth", json!(true));
+    for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+        let error = bracket(level).execute("solid.rib", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains("`depth`"), "{p}: {error}");
     }
 }
 
@@ -442,6 +456,7 @@ fn the_schemas_take_what_the_handlers_take() {
             with(&rib(), "curves", json!("l1")),
             with(&rib(), "thickness", json!("4 mm")),
             with(&rib(), "depth", json!(2)),
+            with(&with(&rib(), "draft", json!("2 deg")), "pull", json!("Z")),
             with(&with(&rib(), "flip", json!(false)), "direction", json!("in_plane")),
             with(&rib(), "curves", json!([])),
             with(&rib(), "thickness", json!("")),

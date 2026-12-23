@@ -14,6 +14,8 @@
 //! the result valid and facing out, refuses a result it cannot prove, and keeps the proof on
 //! the result for the next proved operation that takes it (#14830).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use solidcore::boolean::apart::{union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
@@ -22,19 +24,28 @@ use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
+use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
+use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
+use solidcore::query::self_intersection::{
+    face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
+};
 use solidcore::topology::api_files::rebuild_native;
-use solidcore::topology::brep::p3::brep_copy;
+use solidcore::topology::brep::p3::{
+    brep_copy, brep_copy_with_source_map, collapse_proved_coincident_two_edge_faces,
+};
 use solidcore::topology::brep::p4::shrink_folded_faces;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
+use solidcore::topology::brep::validity_failure;
+use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::Result as KernelResult;
-use solidcore::{Brep, SolidError};
+use solidcore::{Brep, EntityRef, SolidError};
 
-use crate::body::{finish_under, Body, Contract, Expect, Outward, Proof};
-use crate::measure::{locate_points, Located};
+use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
+use crate::measure::{locate_points_with_tolerances, Located};
 use crate::session::{read_locked, run_on, run_taking};
-use crate::{Error, Result};
+use crate::{Error, Order, Result};
 
 /// Which boolean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -89,7 +100,9 @@ fn finished(k: &mut Kernel, r: Brep, expect: Expect, contract: Contract) -> Kern
 /// then comes back in place of the [`Error::NotSolidBecause`] the check would have given.
 fn after_boolean(k: &mut Kernel, r: &mut Brep) -> KernelResult<()> {
     shrink_folded_faces(k, r)?;
-    update_tolerances_after_boolean(k, r).map(|_| ())
+    update_tolerances_after_boolean(k, r)?;
+    collapse_proved_coincident_two_edge_faces(k, r)?;
+    Ok(())
 }
 
 /// What the operands make a boolean's result: a solid when every operand is one under
@@ -184,6 +197,10 @@ pub fn boolean(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
 pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result<Option<Body>> {
     let both = [a, b];
     usable("SmApiBoolean", &both)?;
+    // (#33616) the operation whose solids met but none of whose intersection could be
+    // imprinted: refused here by that reason. Only here: inside a fillet or an offset the same
+    // kernel failure stays the generic one their fallbacks act on.
+    let not_imprinted = std::cell::Cell::new(None);
     let d = run_taking("SmApiBoolean", &operands(&both), |k| {
         let [a, b] = &both;
         let mut operands = [take(a), take(b)];
@@ -191,18 +208,37 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
         let [(mut ca, _), (mut cb, _)] = operands;
         sized_tolerances(k, &mut ca, &mut cb)?;
         matched_tolerances(k, &mut ca, &mut cb)?;
+        let primary_orig_slots = ca
+            .faces()
+            .ids()
+            .next_back()
+            .map_or(0, |f| f.index().saturating_add(1));
         let witnesses = Witnesses::of(k, &ca, &cb, op, expect)?;
-        let mut r = if op == BooleanOp::Union {
-            sm::boolean_union_constrained(k, ca, cb)?
+        let res = if op == BooleanOp::Union {
+            sm::boolean_union_constrained(k, ca, cb).map(|body| (body, None))
         } else {
-            sm::boolean(k, ca, cb, operation(op))?.result
+            sm::boolean_with_empty_crossing_diagnostic(k, ca, cb, operation(op))
         };
-        after_boolean(k, &mut r)?;
-        Ok(match finished(k, r, expect, contract)? {
-            Done::Empty => witnesses.refute(k),
-            d => d,
-        })
-    })?;
+        let done = finish_or_refute_empty(k, res, witnesses, expect, contract, primary_orig_slots);
+        if let Err(e) = &done {
+            if matches!(
+                e.boolean_failure(),
+                Some(BooleanFailure::IntersectionNotImprinted)
+            ) {
+                not_imprinted.set(Some(e.operation()));
+            }
+        }
+        done
+    });
+    let d = match (d, not_imprinted.get()) {
+        (Err(_), Some(operation)) => {
+            return Err(Error::Refused {
+                operation,
+                reason: BooleanFailure::INTERSECTION_NOT_IMPRINTED,
+            })
+        }
+        (d, _) => d?,
+    };
     result(d, Ok(None))
 }
 
@@ -217,16 +253,17 @@ pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
         ));
     }
     let d = run_on("SmApiBoolean", &inputs, |k| {
-        let ca = read_locked(a, |a| brep_copy(k, a))?;
-        let cb = read_locked(b, |b| brep_copy(k, b))?;
+        let (ca, source_a) = read_locked(a, |a| brep_copy_with_source_map(k, a))?;
+        let (cb, source_b) = read_locked(b, |b| brep_copy_with_source_map(k, b))?;
         let mut operands = [(ca, Proof::default()), (cb, Proof::default())];
         let expect = expect_of(k, &mut operands, Contract::Closed)?;
         let [(ca, _), (cb, _)] = operands;
         let first = union_pair(k, ca, cb, expect, Contract::Closed);
         let Err(original) = first else { return first };
         if !expect.solid() || !radial_sector_failure(&original) {
-            return Err(original);
+            return Err(crossing_in_source_faces(original, &source_a, &source_b));
         }
+        drop((source_a, source_b));
 
         // The merge copies faces into its first operand. Its radial search can succeed in
         // the other direction at the same shared edge.
@@ -279,7 +316,7 @@ pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
             done @ (Ok(Done::Body(..))
             | Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => done,
             Err(e) if e.root_cause().is_not_certified() => Err(e),
-            _ => Err(original),
+            _ => Err(diagnose_exhausted_retry(k, a, b, original)),
         }
     })?;
     result(d, Ok(None))
@@ -299,6 +336,73 @@ fn radial_sector_failure(error: &SolidError) -> bool {
                 )
             })
     })
+}
+
+/// A refusal from the first copy attempt names the input faces, as a refusal after retries does.
+fn crossing_in_source_faces(
+    error: SolidError,
+    source_a: &CopyBrepMap<EntityRef>,
+    source_b: &CopyBrepMap<EntityRef>,
+) -> SolidError {
+    let Some(&BooleanFailure::OperandSelfIntersects {
+        face_a,
+        face_b,
+        in_other,
+        at,
+    }) = error.boolean_failure()
+    else {
+        return error;
+    };
+    let source = if in_other { source_b } else { source_a };
+    let [Ok(Some(EntityRef::Face(face_a))), Ok(Some(EntityRef::Face(face_b)))] = [
+        source.get_at(Some(EntityRef::Face(face_a))),
+        source.get_at(Some(EntityRef::Face(face_b))),
+    ] else {
+        return SolidError::port_invariant(error.operation(), "crossing face has no original face");
+    };
+    let mut faces = [face_a, face_b];
+    faces.sort_unstable();
+    let [face_a, face_b] = faces;
+    SolidError::boolean(
+        error.operation(),
+        BooleanFailure::OperandSelfIntersects {
+            face_a,
+            face_b,
+            in_other,
+            at,
+        },
+    )
+}
+
+/// A radial failure is a refusal only after the existing retries are exhausted. Read the
+/// original bodies so a hit uses their operand order and face IDs, even after a reverse retry.
+fn diagnose_exhausted_retry(k: &Kernel, a: &Body, b: &Body, original: SolidError) -> SolidError {
+    const MAX_FOCUS_BOXES: usize = 64;
+    for (body, peer, in_other) in [(a, b, false), (b, a, true)] {
+        let hit = k.with_diagnostic_query(|query| {
+            let mut operand = read_locked(body, |b| b.clone_for_trial_keeping_definitions())?;
+            let focus = read_locked(peer, |b| face_boxes(query, b, None, MAX_FOCUS_BOXES))?;
+            let options = SelfIntersectionProbeOptions::default().with_focus_boxes(focus);
+            find_non_adjacent_crossing(query, &mut operand, &options)
+        });
+        match hit {
+            Ok(Some(hit)) => {
+                let [face_a, face_b] = hit.faces();
+                return SolidError::boolean(
+                    "boolean::api_brep::boolean",
+                    BooleanFailure::OperandSelfIntersects {
+                        face_a,
+                        face_b,
+                        in_other,
+                        at: hit.point(),
+                    },
+                );
+            }
+            Err(error) if error.is_cancelled() => return error,
+            Ok(None) | Err(_) => {}
+        }
+    }
+    original
 }
 
 fn union_pair(
@@ -340,16 +444,17 @@ pub fn intersect_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
         ));
     }
     let d = run_on("SmApiBoolean", &inputs, |k| {
-        let ca = read_locked(a, |a| brep_copy(k, a))?;
-        let cb = read_locked(b, |b| brep_copy(k, b))?;
+        let (ca, source_a) = read_locked(a, |a| brep_copy_with_source_map(k, a))?;
+        let (cb, source_b) = read_locked(b, |b| brep_copy_with_source_map(k, b))?;
         let mut operands = [(ca, Proof::default()), (cb, Proof::default())];
         let expect = expect_of(k, &mut operands, Contract::Closed)?;
         let [(ca, _), (cb, _)] = operands;
         let first = intersect_pair(k, ca, cb, expect, Contract::Closed);
         let Err(original) = first else { return first };
         if !expect.solid() || !radial_sector_failure(&original) {
-            return Err(original);
+            return Err(crossing_in_source_faces(original, &source_a, &source_b));
         }
+        drop((source_a, source_b));
 
         // The merge copies faces into its first operand. Its radial search can succeed in
         // the other direction at the same shared edge, or after rebuilding native radial links.
@@ -375,7 +480,7 @@ pub fn intersect_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
         if is_settled_intersect(&rebuilt_ba) {
             return rebuilt_ba;
         }
-        Err(original)
+        Err(diagnose_exhausted_retry(k, a, b, original))
     })?;
     result(d, Ok(None))
 }
@@ -399,21 +504,140 @@ fn intersect_pair(
 ) -> KernelResult<Done> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
+    let primary_orig_slots = a
+        .faces()
+        .ids()
+        .next_back()
+        .map_or(0, |f| f.index().saturating_add(1));
     let witnesses = Witnesses::of(k, &a, &b, BooleanOp::Intersect, expect)?;
-    let mut r = sm::boolean_intersection(k, a, b)?;
-    after_boolean(k, &mut r)?;
-    Ok(match finished(k, r, expect, contract)? {
-        Done::Empty => witnesses.refute(k),
-        d => d,
-    })
+    let res = sm::boolean_with_empty_crossing_diagnostic(k, a, b, operation(BooleanOp::Intersect));
+    finish_or_refute_empty(k, res, witnesses, expect, contract, primary_orig_slots)
 }
 
-/// Each operand's vertices with a copy of the other operand, which the boolean consumes, and
-/// the side of it (material or void) on which a vertex proves the result is not empty.
-struct Witnesses(Vec<(Vec<[f64; 3]>, Brep, bool)>);
+/// Finishes a Boolean result, letting operand-vertex refutation (`EmptyRefuted`) keep priority
+/// both on an empty B-rep and when the kernel refused an empty result via `LoopLeftOpenAcrossCut`.
+/// When the result fails the solid contract (`NotSolid` / `NotSolidBecause`), runs the bounded
+/// non-adjacent self-intersection probe on the surviving original operand faces so a
+/// self-intersecting operand is reported as [`Error::OperandSelfIntersects`].
+fn finish_or_refute_empty(
+    k: &mut Kernel,
+    res: KernelResult<(Brep, Option<BooleanFailure>)>,
+    mut witnesses: Witnesses,
+    expect: Expect,
+    contract: Contract,
+    primary_orig_slots: u32,
+) -> KernelResult<Done> {
+    let (mut r, empty_crossing) = match res {
+        Ok(r) => r,
+        Err(e)
+            if matches!(
+                e.boolean_failure(),
+                Some(BooleanFailure::LoopLeftOpenAcrossCut {
+                    result_empty: true,
+                    ..
+                })
+            ) =>
+        {
+            if let d @ Done::Refused(_) = witnesses.refute(k) {
+                return Ok(d);
+            }
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
+    after_boolean(k, &mut r)?;
+    match finish_under_or_keep(k, r, expect.touching(), contract)? {
+        Ok((b, outward)) => Ok(Done::Body(Box::new(b), outward)),
+        Err((Error::Empty, _)) => {
+            let done = witnesses.refute(k);
+            if let (Done::Refused(Error::EmptyRefuted { .. }), Some(crossing)) =
+                (&done, empty_crossing)
+            {
+                return Err(SolidError::boolean("boolean::api_brep::boolean", crossing));
+            }
+            Ok(done)
+        }
+        Err((err @ (Error::NotSolid | Error::NotSolidBecause(..)), mut refused)) => {
+            let found = k.with_diagnostic_query(|query| {
+                probe_not_solid_operands(query, &mut refused, primary_orig_slots, &mut witnesses)
+            });
+            match found {
+                Ok(Some(failure)) => {
+                    Err(SolidError::boolean("boolean::api_brep::boolean", failure))
+                }
+                Err(stop) if stop.is_cancelled() => Err(stop),
+                Ok(None) | Err(_) => Ok(Done::Refused(err)),
+            }
+        }
+        Err((err, _)) => Ok(Done::Refused(err)),
+    }
+}
+
+/// Runs the bounded self-intersection probe on the surviving original faces of the primary
+/// operand (and on any saved copy of the second operand held in `witnesses`) after a Boolean
+/// result failed the solid contract.
+fn probe_not_solid_operands(
+    k: &Kernel,
+    result: &mut Brep,
+    primary_orig_slots: u32,
+    witnesses: &mut Witnesses,
+) -> KernelResult<Option<BooleanFailure>> {
+    const MAX_FOCUS_BOXES: usize = 64;
+    let focus_primary = match witnesses
+        .0
+        .first()
+        .map(|w| face_boxes(k, &w.against, None, MAX_FOCUS_BOXES))
+    {
+        Some(Ok(boxes)) => boxes,
+        Some(Err(cancel)) if cancel.is_cancelled() => return Err(cancel),
+        None | Some(Err(_)) => Vec::new(),
+    };
+    let opts = SelfIntersectionProbeOptions::default()
+        .with_max_pair_tests(DEFAULT_MAX_PAIR_TESTS)
+        .with_max_face_slot(Some(primary_orig_slots))
+        .with_focus_boxes(focus_primary);
+    if let Some(hit) = find_non_adjacent_crossing(k, result, &opts)? {
+        let [face_a, face_b] = hit.faces();
+        return Ok(Some(BooleanFailure::OperandSelfIntersects {
+            face_a,
+            face_b,
+            in_other: false,
+            at: hit.point(),
+        }));
+    }
+    // Check any saved copy of the second operand (`Subtract` holds `b` at index 0; `Intersect`
+    // holds `b` at index 0 and `a` at index 1).
+    for (idx, check) in witnesses.0.iter_mut().enumerate() {
+        let in_other = idx == 0;
+        let opts =
+            SelfIntersectionProbeOptions::default().with_max_pair_tests(DEFAULT_MAX_PAIR_TESTS);
+        if let Some(hit) = find_non_adjacent_crossing(k, &mut check.against, &opts)? {
+            let [face_a, face_b] = hit.faces();
+            return Ok(Some(BooleanFailure::OperandSelfIntersects {
+                face_a,
+                face_b,
+                in_other,
+                at: hit.point(),
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// One operand's vertices (point and 3D zone tolerance) paired with a copy of the other
+/// operand, which the boolean consumes, and the side of it (material or void) on which a
+/// vertex proves the result is not empty.
+struct WitnessCheck {
+    points: Vec<([f64; 3], f64)>,
+    against: Brep,
+    material: bool,
+}
+
+/// The witness checks held across a boolean so an empty answer can be verified.
+struct Witnesses(Vec<WitnessCheck>);
 
 impl Witnesses {
-    fn of(k: &mut Kernel, a: &Brep, b: &Brep, op: BooleanOp, expect: Expect) -> KernelResult<Self> {
+    fn of(k: &Kernel, a: &Brep, b: &Brep, op: BooleanOp, expect: Expect) -> KernelResult<Self> {
         if !expect.solid() {
             return Ok(Self(Vec::new()));
         }
@@ -424,16 +648,25 @@ impl Witnesses {
         };
         let mut held = Vec::new();
         for &(from, against, material) in pairs {
-            held.push((vertices(from)?, brep_copy(k, against)?, material));
+            held.push(WitnessCheck {
+                points: vertices(k, from)?,
+                against: against.clone_for_trial_keeping_definitions()?,
+                material,
+            });
         }
         Ok(Self(held))
     }
 
     fn refute(self, k: &Kernel) -> Done {
-        for (points, against, material) in &self.0 {
-            let located = locate_points(k, against, points);
-            let on_its_side = |l: &std::result::Result<Located, _>| matches!(l, Ok(Located::InRegion { material: Some(m), .. }) if m == material);
-            if let Some((&at, _)) = points.iter().zip(located).find(|(_, l)| on_its_side(l)) {
+        for check in &self.0 {
+            let located = locate_points_with_tolerances(k, &check.against, &check.points);
+            let on_its_side = |l: &std::result::Result<Located, _>| matches!(l, Ok(Located::InRegion { material: Some(m), .. }) if *m == check.material);
+            if let Some((&(at, _), _)) = check
+                .points
+                .iter()
+                .zip(located)
+                .find(|(_, l)| on_its_side(l))
+            {
                 return Done::Refused(Error::EmptyRefuted { at });
             }
         }
@@ -441,10 +674,20 @@ impl Witnesses {
     }
 }
 
-fn vertices(b: &Brep) -> KernelResult<Vec<[f64; 3]>> {
+fn vertices(k: &Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {
+    let body_tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
     b.vertex_list()
         .iter()
-        .map(|&v| b.vertex(v).map(|v| [v.point.x, v.point.y, v.point.z]))
+        .map(|&v| {
+            b.vertex(v).map(|v| {
+                let tol = if v.tolerance.is_finite() && v.tolerance > 0.0 {
+                    zone_tol3d(k, v.tolerance)
+                } else {
+                    body_tol
+                };
+                ([v.point.x, v.point.y, v.point.z], tol.max(body_tol))
+            })
+        })
         .collect()
 }
 
@@ -455,14 +698,34 @@ fn vertices(b: &Brep) -> KernelResult<Vec<[f64; 3]>> {
 /// 25 pegs that each stand in it but meet no other peg batch all 25 pegs side by side first and
 /// take a single boolean against the plate instead of 5 (#21438). Each union result gets
 /// [`after_boolean`]'s tolerance update, as [`boolean`] does, so a later level unions a
-/// repaired operand and the result passes the same check a chain of single unions does. A
-/// single body makes no union and is untouched.
+/// repaired operand and the result passes the same check a chain of single unions does. Where
+/// a pair took a boolean, the solid result also takes the validity check (pointers and
+/// `AssertValid`, no volume), beyond the topology tests of [`Contract::Closed`]: a boolean can
+/// build a curve the check refuses (#26689), and the list refuses that result rather than
+/// return it. A single body makes no union and is untouched.
 ///
 /// # Errors
 /// [`Error::Argument`] for no body; [`Error::Empty`] for an empty result; [`Error::NotSolid`];
+/// [`Error::NotSolidBecause`] for a result of a pairwise boolean the validity check refuses;
 /// the kernel's error.
 pub fn union_all(bodies: Vec<Body>) -> Result<Body> {
     union_all_with(bodies, Contract::Closed)
+}
+
+/// Whether the kernel's certified cusp heal ([`kernel_heal_curve_cusps`]) changed `b`: it trims,
+/// splits or refits B-spline edge curves and UV trims that fail `SmBSplineCurve` tests 13 and
+/// 14, within the tolerances `b` already has and raising none.
+///
+/// # Errors
+/// Cancellation; a failed heal is no change.
+fn cusps_healed(k: &mut Kernel, b: &mut Brep) -> KernelResult<bool> {
+    match solidcore::topology::brep::p3::edit_brep(k, b, |k, b, scope| {
+        kernel_heal_curve_cusps(k, b, scope.env)
+    }) {
+        Ok(h) => Ok(h.any_changed()),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(false),
+    }
 }
 
 /// [`union_all`] under `contract`. Each pairwise result gets [`after_boolean`]'s update as
@@ -482,10 +745,31 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         let mut held: Vec<(Brep, Proof)> = bodies.iter().map(take).collect();
         let expect = expect_of(k, &mut held, contract)?;
         let breps: Vec<Brep> = held.into_iter().map(|(b, _)| b).collect();
+        let booleans = AtomicBool::new(false);
         match sm::union_all_breps_with(k, breps, |kernel, pairs| {
-            crate::session::run_parallel(kernel, pairs, |wk, (a, b)| union_step(wk, a, b))
+            crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
+                union_step(wk, a, b, &booleans)
+            })
         })? {
-            Some(r) => finished(k, r, expect, contract),
+            Some(mut r) => {
+                // a pairwise boolean can build geometry the check refuses (#26689), which the
+                // topology tests of `Contract::Closed` let through
+                if contract == Contract::Closed
+                    && expect.solid()
+                    && booleans.load(Ordering::Relaxed)
+                {
+                    if let Some(test) = validity_failure(k, &mut r)? {
+                        // a pairwise union's intersection curve can leave a tangent contact
+                        // with a hook inside its tolerance (`SmBSplineCurve` test 14, #34109):
+                        // the certified cusp heal refits such a curve within half its edge's
+                        // tolerance, raising none, and the result is kept only if it then passes
+                        if !cusps_healed(k, &mut r)? || validity_failure(k, &mut r)?.is_some() {
+                            return Ok(Done::Refused(Error::NotSolidBecause(test)));
+                        }
+                    }
+                }
+                finished(k, r, expect, contract)
+            }
             None => Ok(Done::Empty),
         }
     })?;
@@ -493,14 +777,24 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
 }
 
 /// One pairwise union step for [`union_all_with`]: bodies proved apart unite side by side, while
-/// any other pair is `SmApiBoolean`'s union. Either result gets [`after_boolean`]'s update, so
+/// any other pair is the union [`boolean`] takes (`boolean_union_constrained`: a face copied from
+/// `b` prefers a region of `a` that all its mated edges border), so a list unites a pair as
+/// [`boolean`] does, and `booleans` is set. Either result gets [`after_boolean`]'s update, so
 /// both routes leave the same tolerances for the next level.
-fn union_step(k: &mut Kernel, mut a: Brep, mut b: Brep) -> KernelResult<Brep> {
+fn union_step(
+    k: &mut Kernel,
+    mut a: Brep,
+    mut b: Brep,
+    booleans: &AtomicBool,
+) -> KernelResult<Brep> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let mut r = match union_if_apart(k, a, b)? {
         Apart::United(r) => *r,
-        Apart::NotProved(a, b) => sm::boolean(k, *a, *b, BooleanOperation::Union)?.result,
+        Apart::NotProved(a, b) => {
+            booleans.store(true, Ordering::Relaxed);
+            sm::boolean_union_constrained(k, *a, *b)?
+        }
     };
     after_boolean(k, &mut r)?;
     Ok(r)
@@ -509,9 +803,145 @@ fn union_step(k: &mut Kernel, mut a: Brep, mut b: Brep) -> KernelResult<Brep> {
 /// `a` op `b` for sheets of planar faces on one plane (`SmApiBoolean2d`): `None` when either has
 /// no face (where the kernel succeeds without a result) or the result is empty.
 ///
+/// Not upstream (#27249): an operand whose faces touch with their boundaries apart
+/// ([`sm::faces_that_meet`]) has each group of such faces united first ([`united_faces`]). The
+/// kernel's 2D boolean relates the entities of the two operands, never those of one operand to
+/// each other. A sheet of one planar face per closed outline (the copper of `PCBCraft`, made
+/// with `make_face_with_curves`) gives each face its own boundary, so where two faces touch
+/// at a point each keeps its own vertex there, or the touch lies inside an edge of each. A cut
+/// by such a sheet related the vertex the boolean made at the touch to one face's entity and
+/// was then asked for the other's ("another entity is already related to the other one",
+/// refused), or classified the pieces around the touch wrongly: the cut came out empty, and
+/// an intersection came out as the whole of the other operand. United, the faces share one
+/// vertex at each touch, as faces that met in an earlier boolean do. As a set, an operand is
+/// the union of its faces whatever its topology, so the union answers the same question; the
+/// operand's faces can be fewer where touching faces were merged. An operand with no such
+/// touch is used as given, with no extra work but the test ([`sm::faces_that_meet`], which
+/// compares every two faces' boxes). An operand whose touching faces cannot be united is
+/// refused, not used as given, as the boolean would then give the wrong result this union is
+/// for.
+///
+/// # Errors
+/// The kernel's error; those of the face test; [`Error::Refused`] (`boolean2d`, naming the
+/// union of touching faces) when such a union is refused or comes out empty, the kernel's
+/// words in the thread's failure detail. A cancellation, work out of fuel or a panic is
+/// returned as it is.
+pub fn boolean2d(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
+    let a = as_one_where_touching(a)?;
+    let b = as_one_where_touching(b)?;
+    boolean2d_as_given(a, b, op)
+}
+
+/// `x` with its touching faces united ([`united_faces`]), or `x` as given when none touch.
+///
+/// # Errors
+/// [`boolean2d`]'s.
+fn as_one_where_touching(x: Body) -> Result<Body> {
+    let several = x.counts().is_ok_and(|c| c[0] > 1);
+    if !several {
+        return Ok(x);
+    }
+    Ok(united_faces(&x)?.unwrap_or(x))
+}
+
+/// Not upstream (#27249): `b` with each group of its faces that touch with their boundaries
+/// apart ([`sm::faces_that_meet`]; faces that touch through others are one group) replaced by
+/// their union (`SmApiBoolean2d`'s union of each face's own sheet in turn), the faces in no
+/// group of two or more kept as they are; `None` when no two faces of `b` touch so. `b` is
+/// unchanged. Each united face is a copy of `b` with every other face taken out, and each
+/// group is folded one face at a time, then into the faces that touch nothing: the work grows
+/// with the faces of `b` times those that touch, and with the number of groups times the
+/// size of `b`.
+///
+/// # Errors
+/// Those of the face test; [`Error::Refused`] when a copy or a union is refused or a union
+/// comes out empty (a cancellation, work out of fuel or a panic as it is).
+fn united_faces(b: &Body) -> Result<Option<Body>> {
+    let order = b.own_order();
+    let n = order.faces.len();
+    if n < 2 {
+        return Ok(None);
+    }
+    let groups = run_on("boolean2d_meeting_faces", &[("brep", b)], |k| {
+        let g = b.lock();
+        // `Some` only to make the answer one a session call can return
+        sm::faces_that_meet(k, &g, &order.faces).map(Some)
+    })?
+    .ok_or(Error::Empty)?;
+    if groups.iter().all(|group| group.len() < 2) {
+        return Ok(None);
+    }
+    united_groups(b, &order, &groups)
+        .map(Some)
+        .map_err(|e| match e {
+            Error::Cancelled | Error::OutOfFuel { .. } | Error::Internal(_) => e,
+            _ => Error::Refused {
+                operation: "boolean2d",
+                reason: "an operand's faces that touch with their boundaries apart could not be \
+                         united first",
+            },
+        })
+}
+
+/// [`united_faces`]'s union: the faces of `b` in no group of two or more as they are, then
+/// each such group's faces united one by one, each from a copy of `b` with every other face
+/// taken out ([`crate::trim::remove_faces`]).
+///
+/// # Errors
+/// Those of the copies and of the unions; [`Error::Empty`] for a union that came out empty.
+fn united_groups(b: &Body, order: &Order, groups: &[Vec<usize>]) -> Result<Body> {
+    let n = order.faces.len();
+    // `b` with only the record faces `keep`
+    let only = |keep: &[usize]| -> Result<Body> {
+        let mut kept = vec![false; n];
+        for &i in keep {
+            if let Some(slot) = kept.get_mut(i) {
+                *slot = true;
+            }
+        }
+        let others: Vec<usize> = (0..n)
+            .filter(|&i| !kept.get(i).copied().unwrap_or(false))
+            .collect();
+        crate::trim::remove_faces(b, order, &others)
+    };
+    let union = |x: Body, y: Body| -> Result<Body> {
+        boolean2d_as_given(x, y, BooleanOp::Union)?.ok_or(Error::Empty)
+    };
+    let alone: Vec<usize> = groups
+        .iter()
+        .filter(|group| group.len() < 2)
+        .flatten()
+        .copied()
+        .collect();
+    let mut acc = if alone.is_empty() {
+        None
+    } else {
+        Some(only(&alone)?)
+    };
+    for group in groups.iter().filter(|group| group.len() > 1) {
+        let mut united: Option<Body> = None;
+        for &i in group {
+            let face = only(&[i])?;
+            united = Some(match united {
+                None => face,
+                Some(prev) => union(prev, face)?,
+            });
+        }
+        if let Some(united) = united {
+            acc = Some(match acc {
+                None => united,
+                Some(prev) => union(prev, united)?,
+            });
+        }
+    }
+    acc.ok_or(Error::Empty)
+}
+
+/// [`boolean2d`] of `b` as given, its faces not united first.
+///
 /// # Errors
 /// The kernel's error.
-pub fn boolean2d(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
+fn boolean2d_as_given(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
     let both = [a, b];
     usable("SmApiBoolean2d", &both)?;
     let d = run_taking("SmApiBoolean2d", &operands(&both), |k| {
@@ -625,6 +1055,38 @@ mod tests {
 
     fn all_fixes() {
         session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    }
+
+    #[test]
+    fn crossing_reports_the_second_operands_original_face_slots() {
+        use solidcore::math::Point3;
+        use solidcore::topology::FaceId;
+
+        let [first_copy, second_copy, first_source, second_source] =
+            [0, 1, 727, 350].map(FaceId::from_index);
+        let at = Point3::new(1.0, 2.0, 3.0);
+        let mut source = CopyBrepMap::new();
+        source.set_at(EntityRef::Face(first_copy), EntityRef::Face(first_source));
+        source.set_at(EntityRef::Face(second_copy), EntityRef::Face(second_source));
+        let refusal = SolidError::boolean(
+            "boolean::api_brep::boolean",
+            BooleanFailure::OperandSelfIntersects {
+                face_a: first_copy,
+                face_b: second_copy,
+                in_other: true,
+                at,
+            },
+        );
+        let mapped = crossing_in_source_faces(refusal, &CopyBrepMap::new(), &source);
+        assert_eq!(
+            mapped.boolean_failure(),
+            Some(&BooleanFailure::OperandSelfIntersects {
+                face_a: second_source,
+                face_b: first_source,
+                in_other: true,
+                at,
+            })
+        );
     }
 
     #[test]
@@ -1193,5 +1655,110 @@ mod tests {
         assert!((a.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
         assert!((overlap.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
         assert!((flush.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    /// solidcraft#28340: an empty-result witness vertex carries its own 3D zone tolerance.
+    /// A vertex whose position lies inside the other operand only within its vertex tolerance
+    /// (e.g. a coarse imported corner against a fine analytic cylinder) sits on the boundary
+    /// and does not refute `Done::Empty`; a vertex past its vertex tolerance still refutes.
+    #[test]
+    fn empty_witness_respects_vertex_tolerance_and_refutes_past_it() {
+        all_fixes();
+        let make_shifted_box = |x_shift: f64, vertex_tol: f64| {
+            let b = make_box([1.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+            {
+                let mut g = b.lock();
+                let mut shifted = 0usize;
+                let ids: Vec<_> = g.vertex_list().to_vec();
+                for vid in ids {
+                    let v = g.vertex_mut(vid).unwrap();
+                    if (v.point.x - 1.0).abs() < 1e-9 {
+                        v.point.x -= x_shift;
+                        v.tolerance = vertex_tol;
+                        shifted += 1;
+                    }
+                }
+                assert_eq!(shifted, 4);
+            }
+            b
+        };
+        let tool = make_box([0.0, -0.5, -0.5], [1.0, 2.0, 2.0]).unwrap();
+
+        // Within vertex tolerance (0.001 mm <= 0.002 mm): on boundary, so empty is not refuted.
+        let within = make_shifted_box(0.001, 0.002);
+        let outcome = session::run("witness_within", |k| {
+            let a = within.lock();
+            let b = tool.lock();
+            let w = Witnesses::of(k, &a, &b, BooleanOp::Intersect, Expect::SOLID)?;
+            Ok(Some(matches!(w.refute(k), Done::Empty)))
+        })
+        .unwrap()
+        .unwrap();
+        assert!(outcome, "vertex within its tolerance must not refute empty");
+
+        // Past vertex tolerance (0.005 mm > 0.002 mm): strictly inside, so empty IS refuted.
+        let past = make_shifted_box(0.005, 0.002);
+        let refuted = session::run("witness_past", |k| {
+            let a = past.lock();
+            let b = tool.lock();
+            let w = Witnesses::of(k, &a, &b, BooleanOp::Intersect, Expect::SOLID)?;
+            Ok(Some(matches!(
+                w.refute(k),
+                Done::Refused(Error::EmptyRefuted { .. })
+            )))
+        })
+        .unwrap()
+        .unwrap();
+        assert!(refuted, "vertex past its tolerance must still refute empty");
+
+        // Same rule for Subtract (void side of the tool): a coarse vertex sticking out of
+        // the tool within its own vertex tolerance does not refute empty, while one past
+        // its vertex tolerance still refutes.
+        let make_outer_shifted = |x_shift: f64, vertex_tol: f64| {
+            let b = make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+            {
+                let mut g = b.lock();
+                let ids: Vec<_> = g.vertex_list().to_vec();
+                for vid in ids {
+                    let v = g.vertex_mut(vid).unwrap();
+                    if (v.point.x - 1.0).abs() < 1e-9 {
+                        v.point.x += x_shift;
+                        v.tolerance = vertex_tol;
+                    }
+                }
+            }
+            b
+        };
+        let sub_within = make_outer_shifted(0.001, 0.002);
+        let sub_ok = session::run("witness_sub_within", |k| {
+            let a = sub_within.lock();
+            let b = tool.lock();
+            let w = Witnesses::of(k, &a, &b, BooleanOp::Subtract, Expect::SOLID)?;
+            Ok(Some(matches!(w.refute(k), Done::Empty)))
+        })
+        .unwrap()
+        .unwrap();
+        assert!(
+            sub_ok,
+            "subtract witness within vertex tolerance must not refute empty"
+        );
+        let sub_past = make_outer_shifted(0.005, 0.002);
+        let sub_refuted_at = session::run("witness_sub_past", |k| {
+            let a = sub_past.lock();
+            let b = tool.lock();
+            let w = Witnesses::of(k, &a, &b, BooleanOp::Subtract, Expect::SOLID)?;
+            Ok(Some(match w.refute(k) {
+                Done::Refused(Error::EmptyRefuted { at }) => Some(at),
+                _ => None,
+            }))
+        })
+        .unwrap()
+        .unwrap();
+        let at = sub_refuted_at.expect("subtract witness past vertex tolerance must refute empty");
+        assert_eq!(
+            sub_past.classify_point(at).unwrap(),
+            crate::PointClass::OnBoundary
+        );
+        assert_eq!(tool.classify_point(at).unwrap(), crate::PointClass::Outside);
     }
 }

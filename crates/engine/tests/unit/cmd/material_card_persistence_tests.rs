@@ -13,7 +13,7 @@ fn card() -> Value {
 }
 
 fn fixture() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"body_name":"Specimen","length":10,"width":20,"height":5})).unwrap();
     s.execute(
         "material.create",
@@ -47,7 +47,7 @@ fn card_edits_preserve_mass_optics_and_geometry_and_survive_undo_reopen() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(s.doc.user_materials[0].physical_card.is_none());
     s.execute("edit.redo", &json!({})).unwrap();
-    let mut reopened = Session::new(Document::from_json(&saved).unwrap());
+    let mut reopened = crate::session_new(Document::from_json(&saved).unwrap());
     assert_eq!(reopened.execute("component.properties", &json!({})).unwrap(), mass);
     assert_eq!(reopened.doc.user_materials, s.doc.user_materials);
     let modulus = reopened.doc.user_materials[0].physical_card.as_ref().unwrap().card().directional_modulus([1., 2., 3.]).unwrap();
@@ -120,7 +120,7 @@ fn hostile_cards_refuse_atomically_and_saved_card_admission_is_not_bypassed() {
 
 #[test]
 fn configurations_rename_and_paste_new_keep_design_owned_material_semantics() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let part = s.execute("component.create", &json!({"name":"Part"})).unwrap()["component"].as_u64().unwrap();
     s.execute("solid.box", &json!({"body_name":"Specimen","length":10,"width":10,"height":10})).unwrap();
     s.execute("material.create", &json!({"name":"Synthetic","density_g_cm3":0.8,"physical_card":card()})).unwrap();
@@ -167,7 +167,7 @@ fn scalar_catalog_refuses_card_export_without_creating_or_replacing_files_or_his
     }
     let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let file = ProbeFile(std::env::temp_dir().join(format!("solidcraft-card-refusal-{}-{unique}.json", std::process::id())));
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("material.create", &json!({"name":"Card only","density_g_cm3":0.8,"physical_card":card()})).unwrap();
     s.mark_saved();
     let doc = s.doc.clone();
@@ -206,7 +206,7 @@ fn native_container_keeps_large_si_card_values_sources_conditions_and_density_se
     let loaded = solidcraft_io::read_design(&native).unwrap();
     assert_eq!(loaded.format, solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT));
     assert_eq!(loaded.user_materials, s.doc.user_materials);
-    let mut reopened = Session::new(loaded);
+    let mut reopened = crate::session_new(loaded);
     assert_eq!(reopened.execute("component.properties", &json!({})).unwrap(), before);
     assert_eq!(product_scene::extract(&reopened).unwrap().meshes[0].surface, scene.meshes[0].surface);
     let list = reopened.execute("material.list", &json!({})).unwrap();
@@ -238,4 +238,49 @@ fn card_number_admission_preserves_metadata_without_exempting_other_material_fie
     }
     saved["user_materials"][0]["density"] = json!(12.25e9);
     assert!(Document::from_json(&saved.to_string()).unwrap_err().to_string().contains("number"));
+}
+
+/// A schema 2 card: a description, other designations, two tensile values by direction, a hardness
+/// and a heat deflection temperature at its load. Invented values.
+fn card_v2() -> Value {
+    json!({"schema_version":2,"designation":"Original synthetic printed card","family":"polymer",
+        "description":"Invented values for tests.\nNot a real filament.",
+        "designations":["Synthetic PLA"],"similar_to":["Generic PLA"],
+        "sources":[{"id":"fixture","title":"Original invented constants","kind":"illustrative"}],
+        "properties":[
+            {"source_id":"fixture","basis":"typical","conditions":{"direction":"xy","method":"Synthetic method A"},
+                "data":{"kind":"tensile_strength","pa":5e7}},
+            {"source_id":"fixture","conditions":{"direction":"z"},"data":{"kind":"tensile_strength","pa":3.5e7}},
+            {"source_id":"fixture","basis":"typical","data":{"kind":"hardness","scale":"shore_d","value":80.0}},
+            {"source_id":"fixture","data":{"kind":"heat_deflection","k":328.15,"load_pa":4.5e5}}]})
+}
+
+fn typed(card: &Value) -> crate::doc::physical_material::MaterialCard {
+    solidcraft_doc::physical_material::admit_card(card).unwrap()
+}
+
+#[test]
+fn a_version_2_card_survives_create_edit_undo_save_and_reopen() {
+    let mut s = fixture();
+    let created = s.execute("material.create", &json!({"name":"Printed","density_g_cm3":1.24,"physical_card":card_v2()})).unwrap();
+    let saved = |s: &Session| s.doc.user_material("Printed").unwrap().physical_card.as_ref().unwrap().card().clone();
+    assert_eq!(saved(&s), typed(&card_v2()), "every field is kept as it was given");
+    assert_eq!(created["physical_validation"]["schema_version"], 2);
+    assert_eq!(created["physical_validation"]["unspecified_basis"], json!(["tensile_strength:z", "heat_deflection:450000_pa"]));
+    let mut edited = card_v2();
+    edited["properties"][1]["basis"] = json!("minimum");
+    s.execute("material.edit", &json!({"material":"Printed","physical_card":edited})).unwrap();
+    assert_eq!(saved(&s), typed(&edited));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(saved(&s), typed(&card_v2()));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(saved(&s), typed(&edited));
+    let reopened = Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(reopened.user_materials, s.doc.user_materials);
+    let native = solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
+    assert_eq!(native.user_materials, s.doc.user_materials);
+    let inspected = Session::new(native).execute("material.inspect", &json!({"material":"Printed"})).unwrap();
+    assert_eq!(serde_json::from_value::<crate::doc::physical_material::MaterialCard>(inspected["physical_card"].clone()).unwrap(), typed(&edited));
+    let missing = &inspected["physical_validation"]["missing_condition_fields"];
+    assert_eq!(missing["tensile_strength:z:minimum"], json!(["temperature_k", "state", "strain_rate_per_s"]), "{missing}");
 }

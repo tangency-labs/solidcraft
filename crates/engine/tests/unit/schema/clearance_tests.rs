@@ -78,7 +78,9 @@ fn unchecked_distance_and_exact_conform_to_output_schema() {
     let reply = Clearance {
         overlaps: Vec::new(),
         near: Vec::new(),
+        intended: Vec::new(),
         thread_engagements: Vec::new(),
+        thread_hand_mismatches: Vec::new(),
         nearest: Default::default(),
         unchecked: vec![
             Unchecked { a: "A".into(), b: Some("B".into()), reason: "relate".into(), distance_mm: Some(0.0), exact: None },
@@ -104,7 +106,7 @@ fn unchecked_distance_and_exact_conform_to_output_schema() {
 /// #26389: one body and no `against` makes no pair; the reply says so rather than looking clear.
 #[test]
 fn one_body_alone_says_nothing_was_checked() {
-    let mut s = crate::Session::default();
+    let mut s = crate::session();
     for (name, corner) in [("A", [0, 0, 0]), ("B", [15, 0, 0])] {
         let p = serde_json::json!({"length":10,"width":10,"height":10,"corner":corner,"operation":"new_body","body_name":name});
         s.execute("solid.box", &p).unwrap();
@@ -121,4 +123,27 @@ fn one_body_alone_says_nothing_was_checked() {
         let r = check(paired);
         assert!(r.get("note").is_none(), "{r}");
     }
+}
+
+/// A call that leaves no pair to check, for a reason other than one body in `bodies`, says so as
+/// well: an empty `bodies` list, or a design of one body, must not read as "clear" either.
+#[test]
+fn a_call_with_no_pair_says_nothing_was_checked() {
+    let mut s = crate::session();
+    let p = serde_json::json!({"length":10,"width":10,"height":10,"corner":[0, 0, 0],"operation":"new_body","body_name":"A"});
+    s.execute("solid.box", &p).unwrap();
+    let mut check = |p: serde_json::Value| s.execute("inspect.clearance", &p).unwrap();
+    for none in [serde_json::json!({}), serde_json::json!({"bodies": []}), serde_json::json!({"against": []})] {
+        let r = check(none);
+        assert_eq!(r["pairs_checked"], 0, "{r}");
+        assert!(r["note"].as_str().is_some_and(|n| n.contains("nothing was checked")), "{r}");
+    }
+    let p = serde_json::json!({"length":10,"width":10,"height":10,"corner":[15, 0, 0],"operation":"new_body","body_name":"B"});
+    s.execute("solid.box", &p).unwrap();
+    let mut check = |p: serde_json::Value| s.execute("inspect.clearance", &p).unwrap();
+    // `bodies: []` still makes no pair beside two bodies; a full call does.
+    let r = check(serde_json::json!({"bodies": []}));
+    assert!(r["note"].as_str().is_some_and(|n| n.contains("nothing was checked")), "{r}");
+    let r = check(serde_json::json!({}));
+    assert!(r.get("note").is_none(), "{r}");
 }

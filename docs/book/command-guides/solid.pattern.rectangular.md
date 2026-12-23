@@ -3,7 +3,8 @@ Repeat a hole, a pocket or a whole body in a row or a grid: a row of tapped hole
 #### Before you start
 
 - Make one of the thing you want to repeat first, such as one hole in the corner of the grid.
-- Choose what to copy with Object Type. Bodies copies whole solid bodies. Features repeats a step from the History, such as a Hole or a cut Extrude, on the same body. Components places a whole component again, such as a part in an assembly.
+- Choose what to copy with Object Type. Bodies copies whole solid bodies. Features repeats a step from the History, such as a Hole or a cut Extrude, on the same body. Components places a whole component again, such as a part in an assembly. Faces repeats a pocket, hole or boss from its faces, when it is not a step of its own.
+- Copies of a feature that made a new body are named after that body: a feature that made `mount` gives `mount (2)`, `mount (3)`, and so on.
 - A sketch is neither. To repeat sketch curves, use the sketch's own Rectangular Pattern, or extrude the sketch first.
 - You need a direction for each row: an origin axis, a sketch line or a straight edge of the part.
 
@@ -12,7 +13,7 @@ Repeat a hole, a pocket or a whole body in a row or a grid: a row of tapped hole
 | Choice in the dialog | Meaning | Example or reason to choose it |
 | --- | --- | --- |
 | Type | Rectangular, Circular or Path. The same dialog makes all three patterns. | Rectangular for rows and grids. |
-| Object Type | Bodies copies whole bodies. Features repeats History steps. Components places whole components again. If the bodies you pick make up a whole component, the dialog says so and offers a Pattern Components button that switches to Components for you. | Features for holes in one plate. Components for parts in an assembly, such as a row of clamps on a fixture plate. |
+| Object Type | Bodies copies whole bodies. Features repeats History steps. Components places whole components again. Faces copies what the picked faces close in, a pocket, hole or boss: pick all its faces (where they don't close, the rest is taken too and you are told). Each copy is cut from or joined to the same body, keeps the picked shape, and can't be patterned or mirrored again. Instances to skip and To Object do not apply to Faces. If the bodies you pick make up a whole component, the dialog says so and offers a Pattern Components button that switches to Components for you. | Features for holes in one plate. Components for parts in an assembly, such as a row of clamps on a fixture plate. |
 | Objects or Features | What to repeat. With Features, pick the step in the History. | The Hole feature for the first hole. |
 | Direction | The way the first row runs. | The X axis, or the long edge of the plate. |
 | Distance Type | Which values set the first direction: Quantity and Spacing, Quantity and Extent, Spacing and Extent (the third is worked out), or Quantity and List. | Quantity and Extent to spread 5 holes over a known length. |

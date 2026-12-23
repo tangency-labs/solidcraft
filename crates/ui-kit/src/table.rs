@@ -192,6 +192,8 @@ pub struct Table<'a> {
     empty: String,
     empty_shown: bool,
     reveal: Option<egui::Rect>,
+    /// Room left above a revealed row, for whatever covers the top of the scroller.
+    reveal_inset: f32,
     /// How far the table is scrolled sideways: frozen columns move right by this much.
     scroll_x: f32,
     /// How wide the table's visible part is.
@@ -264,6 +266,7 @@ fn table_sized<'a, R>(
                         empty: empty.to_owned(),
                         empty_shown: false,
                         reveal: None,
+                        reveal_inset: 0.0,
                         scroll_x: viewport.left().max(0.0),
                         view_width: viewport.width(),
                         selection: None,
@@ -615,8 +618,14 @@ impl<'a> Table<'a> {
         }
     }
 
+    /// Keep every revealed row at least `inset` below the top of the scroller.
+    pub fn reveal_below(&mut self, inset: f32) {
+        self.reveal_inset = inset;
+    }
+
     /// Reveal a newly inserted row through the enclosing card's vertical scroller.
-    pub fn reveal_row(&mut self, rect: egui::Rect) {
+    pub fn reveal_row(&mut self, mut rect: egui::Rect) {
+        rect.min.y -= self.reveal_inset;
         self.reveal = Some(rect);
     }
 
@@ -806,6 +815,12 @@ impl<'a> Table<'a> {
             let bar = egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + t.space_3, rect.bottom()));
             selection.painter.with_clip_rect(bar).set(selection.bar_slot, egui::Shape::rect_filled(rect, t.radius_md, t.form_primary));
         }
+    }
+
+    /// How much wider the columns are than the table's visible part: 0 when they all fit. A host
+    /// that can grow (a resizable panel) can grow by this much to show every column.
+    pub fn overflow(&self) -> f32 {
+        (self.width() - self.view_width).max(0.0)
     }
 
     /// A selectable row with independently interactive cells and actions.
@@ -1065,8 +1080,9 @@ pub fn label_actions(ui: &mut Ui, text: &str, add: impl FnOnce(&mut Ui)) {
     add(ui);
 }
 
-/// Table heading text. Tokens: font_small, form_dim.
-fn header_label(ui: &mut Ui, label: &str) {
+/// Table heading text, for a custom heading that keeps the column's label beside its own
+/// controls. Tokens: font_small, form_dim.
+pub fn header_label(ui: &mut Ui, label: &str) {
     let t = Tokens::get();
     ui.add(
         egui::Label::new(egui::RichText::new(solidcraft_ui_text::tr_label(label)).font(crate::type_face::semibold(t.font_small)).color(t.form_dim))

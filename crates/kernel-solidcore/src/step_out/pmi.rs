@@ -21,12 +21,19 @@
 //! - an angle between two features is an `ANGULAR_LOCATION` with its value and limits as
 //!   plane angles in the export's angle unit, `.SMALL.` for an angle under 180°, `.LARGE.` for a
 //!   reflex one and `.EQUAL.` for a straight one;
+//! - a size of several like features (`4X Ø6`) is a `DIMENSIONAL_SIZE` on a
+//!   `COMPOSITE_GROUP_SHAPE_ASPECT` described as `pattern of features`, related by a
+//!   `SHAPE_ASPECT_RELATIONSHIP` to one shape aspect per feature (RP 4.1, §6.4.1);
+//! - a distance from a hole's or boss's centre ends on a `CENTRE_OF_SYMMETRY` derived by a
+//!   `SHAPE_ASPECT_DERIVING_RELATIONSHIP` from a shape aspect of its cylinder face, identified with
+//!   the cylinder's axis, an `AXIS1_PLACEMENT` in a `CONSTRUCTIVE_GEOMETRY_REPRESENTATION` of
+//!   supplemental geometry related to the face's representation (RP 4.1, §5.1.4);
 //! - a size whose feature is also a datum feature is one `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE`,
 //!   with its `DATUM` as a datum feature has;
 //! - a basic (theoretical) or reference (auxiliary) dimension has a `DESCRIPTIVE_REPRESENTATION_ITEM`
 //!   named `dimensional note` with that word in its value's representation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use solidcore_record::brep::Brep;
@@ -35,43 +42,17 @@ use solidcore_step::write::{real, string};
 
 use crate::{KernelError, Result};
 
-/// A face the export wrote: input body index and the body's record face index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct PmiFace {
-    pub body: usize,
-    pub face: usize,
+pub use solidcraft_kernel_api::step_export::{
+    PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize, PmiTolerance,
+    PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
+};
+
+/// What the STEP writer reads of a [`PmiMaterial`].
+trait PmiMaterialStep {
+    fn word(self) -> &'static str;
 }
 
-/// An edge the export wrote: input body index and the body's record edge index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct PmiEdge {
-    pub body: usize,
-    pub edge: usize,
-}
-
-/// A vertex the export wrote: input body index and the body's record vertex index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct PmiVertex {
-    pub body: usize,
-    pub vertex: usize,
-}
-
-/// A face, an edge or a vertex of a datum feature, a toleranced feature or a dimensioned feature.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum PmiItem {
-    Face(PmiFace),
-    Edge(PmiEdge),
-    Vertex(PmiVertex),
-}
-
-/// A material modifier, on a tolerance zone or a datum reference.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PmiMaterial {
-    Maximum,
-    Least,
-}
-
-impl PmiMaterial {
+impl PmiMaterialStep for PmiMaterial {
     fn word(self) -> &'static str {
         match self {
             PmiMaterial::Maximum => "MAXIMUM_MATERIAL_REQUIREMENT",
@@ -80,44 +61,15 @@ impl PmiMaterial {
     }
 }
 
-/// A datum feature and the datum it establishes.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PmiDatum {
-    /// The datum's letters (`A`, `AB`).
-    pub label: String,
-    /// The faces or edges of its datum feature, at least one.
-    pub items: Vec<PmiItem>,
+/// What the STEP writer reads of a [`PmiToleranceKind`].
+trait PmiToleranceKindStep {
+    fn entity(self) -> &'static str;
+    fn needs_datums(self) -> bool;
+    fn takes_no_datums(self) -> bool;
+    fn own_params(self) -> &'static str;
 }
 
-/// One compartment of a datum system, primary first.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PmiDatumRef {
-    /// The letters of a [`PmiDatum`] written with the same export.
-    pub label: String,
-    pub material: Option<PmiMaterial>,
-}
-
-/// The geometric tolerance entity a tolerance is written as.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PmiToleranceKind {
-    Straightness,
-    Flatness,
-    Roundness,
-    Cylindricity,
-    LineProfile,
-    SurfaceProfile,
-    Parallelism,
-    Perpendicularity,
-    Angularity,
-    Position,
-    Coaxiality,
-    Concentricity,
-    Symmetry,
-    CircularRunout,
-    TotalRunout,
-}
-
-impl PmiToleranceKind {
+impl PmiToleranceKindStep for PmiToleranceKind {
     fn entity(self) -> &'static str {
         match self {
             Self::Straightness => "STRAIGHTNESS_TOLERANCE",
@@ -166,41 +118,12 @@ impl PmiToleranceKind {
     }
 }
 
-/// The shape of a tolerance zone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PmiZone {
-    /// Between two parallel lines or planes: no zone form is written.
-    Width,
-    /// Ø: a cylindrical or circular zone.
-    Diameter,
-    /// SØ: a spherical zone.
-    SphericalDiameter,
+/// What the STEP writer reads of a [`PmiSize`].
+trait PmiSizeStep {
+    fn name(self) -> &'static str;
 }
 
-/// A geometric tolerance on faces or edges.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PmiTolerance {
-    pub kind: PmiToleranceKind,
-    /// The tolerance's name in the file (the frame's id, say); may be empty.
-    pub name: String,
-    /// The zone's size, mm.
-    pub value_mm: f64,
-    pub zone: PmiZone,
-    pub material: Option<PmiMaterial>,
-    /// Primary, secondary and tertiary, as many as it has (at most three).
-    pub datums: Vec<PmiDatumRef>,
-    /// The toleranced faces or edges, at least one.
-    pub items: Vec<PmiItem>,
-}
-
-/// The size a `DIMENSIONAL_SIZE` gives, written as its name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PmiSize {
-    Diameter,
-    Radius,
-}
-
-impl PmiSize {
+impl PmiSizeStep for PmiSize {
     fn name(self) -> &'static str {
         match self {
             PmiSize::Diameter => "diameter",
@@ -209,74 +132,17 @@ impl PmiSize {
     }
 }
 
-/// What a dimension measures.
-#[derive(Clone, Debug, PartialEq)]
-pub enum PmiMeasured {
-    /// A size of one feature (`DIMENSIONAL_SIZE`), on its faces or edges.
-    Size { size: PmiSize, items: Vec<PmiItem> },
-    /// A linear distance between two features (`DIMENSIONAL_LOCATION`, `linear distance`).
-    Distance { from: Vec<PmiItem>, to: Vec<PmiItem> },
-    /// An angle between two features (`ANGULAR_LOCATION`): the dimension's value and deviations
-    /// are radians.
-    Angle { from: Vec<PmiItem>, to: Vec<PmiItem> },
+/// What the STEP writer reads of a [`PmiQualifier`].
+trait PmiQualifierStep {
+    fn word(self) -> &'static str;
 }
 
-/// What kind of dimension it is, beside its plain toleranced value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PmiQualifier {
-    /// Basic (ASME) or theoretically exact (ISO): no tolerance of its own.
-    Theoretical,
-    /// Reference (ASME) or auxiliary (ISO): for information only.
-    Auxiliary,
-}
-
-impl PmiQualifier {
+impl PmiQualifierStep for PmiQualifier {
     fn word(self) -> &'static str {
         match self {
             PmiQualifier::Theoretical => "theoretical",
             PmiQualifier::Auxiliary => "auxiliary",
         }
-    }
-}
-
-/// An ISO 286 tolerance class, `H7` as deviation `H` and grade `7`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PmiFit {
-    /// The fundamental deviation's letters: upper case for a hole, lower case for a shaft.
-    pub deviation: String,
-    /// The tolerance grade (`01`, `0`, `1` to `18`).
-    pub grade: String,
-}
-
-/// A dimension and its tolerance.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PmiDimension {
-    pub measured: PmiMeasured,
-    /// The nominal value: mm, or radians for an angle (more than π for a reflex angle).
-    pub value: f64,
-    /// The deviations from the nominal, in the value's unit, upper first (`+0.1 / -0.05` is `[0.1, -0.05]`);
-    /// none for a dimension the general tolerance covers.
-    pub deviations: Option<[f64; 2]>,
-    /// Basic or reference; none for a plain dimension.
-    pub qualifier: Option<PmiQualifier>,
-    /// Its ISO 286 class, for a dimension toleranced by one in place of deviations.
-    pub fit: Option<PmiFit>,
-    /// The letters of the datum a size's feature also establishes: the size is then written as
-    /// one `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` with its `DATUM`, and frames may name the letters.
-    pub datum: Option<String>,
-}
-
-/// The semantic PMI to write with an export.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct StepPmi {
-    pub datums: Vec<PmiDatum>,
-    pub tolerances: Vec<PmiTolerance>,
-    pub dimensions: Vec<PmiDimension>,
-}
-
-impl StepPmi {
-    pub fn is_empty(&self) -> bool {
-        self.datums.is_empty() && self.tolerances.is_empty() && self.dimensions.is_empty()
     }
 }
 
@@ -386,6 +252,34 @@ fn collect_refs(params: &[Param], out: &mut Vec<u64>) {
     }
 }
 
+/// The edges `pmi` is on, by body and record edge: those it names, and those ending at a vertex it
+/// names. The export writes each of them even where it is a whole sphere's seam, which it
+/// otherwise leaves out, so the PMI has its EDGE_CURVE or VERTEX_POINT to refer to.
+pub(super) fn edges_named(records: &[&Brep], pmi: &StepPmi) -> BTreeSet<(usize, usize)> {
+    let measured = pmi.dimensions.iter().flat_map(|d| -> Vec<&PmiItem> {
+        match &d.measured {
+            PmiMeasured::Size { items, .. } => items.iter().collect(),
+            PmiMeasured::PatternSize { features, .. } => features.iter().flatten().collect(),
+            PmiMeasured::Distance { from, to } | PmiMeasured::Angle { from, to } => from.iter().chain(to).collect(),
+        }
+    });
+    let items = pmi.datums.iter().flat_map(|d| &d.items).chain(pmi.tolerances.iter().flat_map(|t| &t.items)).chain(measured);
+    let mut out = BTreeSet::new();
+    for item in items {
+        match item {
+            PmiItem::Edge(e) => {
+                out.insert((e.body, e.edge));
+            }
+            PmiItem::Vertex(v) => {
+                let edges = records.get(v.body).map_or(&[][..], |b| &b.edges);
+                out.extend(edges.iter().enumerate().filter(|(_, e)| e.vertices.iter().any(|x| *x as usize == v.vertex)).map(|(i, _)| (v.body, i)));
+            }
+            PmiItem::Face(_) | PmiItem::Centre(_) => {}
+        }
+    }
+    out
+}
+
 /// The STEP text of a single-part export of `records` with `pmi` written into its DATA section
 /// (the text as it is when `pmi` is empty). `face_ids`, `edge_ids` and `vertex_ids` are the
 /// export's own (`StepExport::face_ids`, `StepExport::edge_ids`, `StepExport::vertex_ids`). Refused, with nothing written, when a record names a face or edge the
@@ -450,6 +344,7 @@ pub fn write_pmi(
         PmiItem::Face(f) => face_of(f),
         PmiItem::Edge(e) => edge_of(e),
         PmiItem::Vertex(v) => vertex_of(v),
+        PmiItem::Centre(_) => Err(invalid("a centre is only a dimension's end on its own")),
     };
     // One usage per face, edge or vertex; the representation of the last one.
     let usages = |out: &mut Lines, aspect: u64, items: &[PmiItem]| -> Result<u64> {
@@ -496,9 +391,34 @@ pub fn write_pmi(
         datums.insert(&d.label, datum);
     }
 
+    // A cylinder face's centre of symmetry: a `CENTRE_OF_SYMMETRY` derived from a shape aspect of
+    // the face, identified with the face's axis as supplemental geometry (RP 4.1, §5.1.4).
+    let centre = |out: &mut Lines, f: &PmiFace| -> Result<(u64, u64)> {
+        let record = records.get(f.body).ok_or_else(|| invalid(format!("body {} was not written", f.body)))?;
+        let Some(crate::FaceSurface::Cylinder { origin, axis, .. }) = crate::surface_kind::surface_of(record, f.face) else {
+            return Err(invalid(format!("face {} of body {} is not a cylinder, so it has no axis to measure from", f.face, f.body)));
+        };
+        let source = out.add(&format!("SHAPE_ASPECT('','',{},.T.)", r(pds)));
+        let rep = usages(out, source, &[PmiItem::Face(*f)])?;
+        let context = at.context_of_rep.get(&rep).copied().ok_or_else(|| invalid("the representation of a dimensioned feature has no context"))?;
+        let derived = out.add(&format!("CENTRE_OF_SYMMETRY('','',{},.T.)", r(pds)));
+        out.add(&format!("SHAPE_ASPECT_DERIVING_RELATIONSHIP('','',{},{})", r(derived), r(source)));
+        let d = axis.vec();
+        let point = out.add(&format!("CARTESIAN_POINT('',({},{},{}))", real(origin.x), real(origin.y), real(origin.z)));
+        let direction = out.add(&format!("DIRECTION('',({},{},{}))", real(d.x), real(d.y), real(d.z)));
+        let line = out.add(&format!("AXIS1_PLACEMENT('axis',{},{})", r(point), r(direction)));
+        let supplemental = out.add(&format!("CONSTRUCTIVE_GEOMETRY_REPRESENTATION('supplemental geometry',{},{})", refs(&[line]), r(context)));
+        out.add(&format!("CONSTRUCTIVE_GEOMETRY_REPRESENTATION_RELATIONSHIP('supplemental geometry','',{},{})", r(rep), r(supplemental)));
+        out.add(&format!("GEOMETRIC_ITEM_SPECIFIC_USAGE('','',{},{},{})", r(derived), r(supplemental), r(line)));
+        Ok((derived, rep))
+    };
+
     // Dimensions before tolerances: a sized feature may establish a datum a frame names.
     for d in &pmi.dimensions {
         let aspect = |out: &mut Lines, items: &[PmiItem]| -> Result<(u64, u64)> {
+            if let [PmiItem::Centre(f)] = items {
+                return centre(out, f);
+            }
             let aspect = out.add(&format!("SHAPE_ASPECT('','',{},.T.)", r(pds)));
             Ok((aspect, usages(out, aspect, items)?))
         };
@@ -523,6 +443,22 @@ pub fn write_pmi(
                     (feature, rep)
                 }
             },
+            PmiMeasured::PatternSize { size, features } => {
+                if d.datum.is_some() {
+                    return Err(invalid("a pattern of features establishing a datum is not written"));
+                }
+                if features.len() < 2 {
+                    return Err(invalid("a pattern of features needs two features or more"));
+                }
+                let group = out.add(&format!("COMPOSITE_GROUP_SHAPE_ASPECT('','pattern of features',{},.T.)", r(pds)));
+                let mut rep = 0;
+                for items in features {
+                    let (member, member_rep) = aspect(&mut out, items)?;
+                    out.add(&format!("SHAPE_ASPECT_RELATIONSHIP('','',{},{})", r(group), r(member)));
+                    rep = member_rep;
+                }
+                (out.add(&format!("DIMENSIONAL_SIZE({},{})", r(group), string(size.name()))), rep)
+            }
             PmiMeasured::Distance { .. } | PmiMeasured::Angle { .. } if d.datum.is_some() => {
                 return Err(invalid("only a size's feature can establish a datum"));
             }

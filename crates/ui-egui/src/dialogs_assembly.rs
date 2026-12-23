@@ -6,6 +6,7 @@
 //! component shows where it goes, and with Animate the joint plays its motion.
 
 use crate::ui_kit::type_face::RichTextExt as _;
+use cad_geom::det::DetMath;
 use std::collections::{HashMap, HashSet};
 
 use crate::dialogs::tool_body::ToolBody;
@@ -105,7 +106,7 @@ fn kind_icons(host: &mut impl ToolBody, selected: &mut usize) {
         .filter_map(|(name, label)| {
             let symbol = crate::joint_symbols::symbol(JointKind::parse(name)?);
             let label = solidcraft_ui_text::tr_label(label);
-            Some(solidcraft_panel_layout::form::SymbolOption {
+            Some(solidcraft_ui_intent::form::SymbolOption {
                 key: format!("joint-kind:{name}"),
                 label: label.to_owned(),
                 help: format!("{label}\n{}", kind_body(name)),
@@ -198,6 +199,12 @@ pub enum Asm {
         clearance: String,
         /// Compute's check under way (its reply lands here).
         check: Option<Check>,
+        /// The listed pair chosen to mark intended or unmark (#32248), and why, as typed.
+        pick: usize,
+        reason: String,
+        /// The design the result is for: a result for a design since changed (undo, a script)
+        /// is dropped, so its Mark intended and Unmark never act on pairs it no longer lists.
+        design: std::sync::Weak<solidcraft_engine::doc::Document>,
     },
     /// Socket Reach (#21884): a socket's space about a picked circular edge, and the parts in it.
     SocketReach {
@@ -211,6 +218,8 @@ pub enum Asm {
         shown: Vec<Mesh>,
         /// The picks the result is for.
         of: Vec<Sel>,
+        /// The design the result is for.
+        design: std::sync::Weak<solidcraft_engine::doc::Document>,
         /// The diameter, length and flip the result, or the check under way, is for.
         asked: (String, String, bool),
         check: Option<Check>,
@@ -265,6 +274,9 @@ pub struct WholeComponent {
     pub path: Vec<u64>,
     /// Its bodies, those of its sub-components included.
     pub bodies: Vec<String>,
+    /// The bodies the pick put into Components (not those already there): a second click on its
+    /// row takes out only these (#30313).
+    pub added: Vec<String>,
 }
 
 /// The Joint and As-built Joint dialogs.
@@ -321,6 +333,8 @@ pub struct JointForm {
     pub hover: Hover,
     /// Temporary hover mode in this dialog's Options section.
     preview_alignment_on_hover: bool,
+    /// A new joint that moves a part captures the move at once (#26617): `joint.create`'s `capture`.
+    pub capture_position: bool,
     /// Saved secondary references while editing; picked replacements live in the inputs.
     pub alignment: [Option<Value>; 2],
     pub reverse_alignment: [bool; 2],
@@ -333,12 +347,32 @@ pub struct JointForm {
     /// Primary-origin resolution is reused until the authored picks or source revision change.
     alignment_primary_key: Option<u64>,
     alignment_primary_cache: [Option<JointOrigin>; 2],
+    /// Edit Joint, per side: why the joint's own origin can't be found, and what to pick again
+    /// for it (#32614). Worked out again when the picks, the alignments or the design change.
+    lost_sides: [LostSide; 2],
+    lost_sides_key: Option<u64>,
     /// Backend A/B -> primary UI row, captured when this creation dialog opens.
     pub primary_order: [usize; 2],
     /// As-built: each component picked whole (its Browser row, or the component selected when
     /// the dialog opened). Its bodies are one side, not parts to separate; a record goes once any
     /// of its bodies leaves Components.
     pub whole_components: Vec<WholeComponent>,
+}
+
+/// See [`JointForm::lost_sides`]. Both `None` for a side that is found.
+#[derive(Clone, Debug, Default)]
+struct LostSide {
+    saved: Option<String>,
+    now: Option<(LostPick, String)>,
+}
+
+/// What of a lost side is to be picked again.
+#[derive(Clone, Copy, Debug)]
+enum LostPick {
+    /// The side's own reference, the Component row.
+    Component,
+    /// The side's alignment, in this of the two Alignment rows.
+    Alignment(usize),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -376,6 +410,7 @@ impl JointForm {
             phase: 0.0,
             hover: None,
             preview_alignment_on_hover: true,
+            capture_position: true,
             alignment: [None, None],
             reverse_alignment: [false; 2],
             alignment_order: [0, 1],
@@ -385,23 +420,39 @@ impl JointForm {
             alignment_revision: 0,
             alignment_primary_key: None,
             alignment_primary_cache: [None, None],
+            lost_sides: Default::default(),
+            lost_sides_key: None,
             primary_order: [0, 1],
             whole_components: Vec::new(),
         }
     }
 
-    fn select_kind(&mut self, kind: usize) {
+    fn select_kind(&mut self, kind: usize, doc: &solidcraft_engine::doc::Document) {
         if self.kind == kind {
             return;
         }
         (self.search, self.found_note, self.searched) = (None, None, None);
         self.found.clear();
+        let (old, old_index) = (self.joint_kind(), self.kind);
         let draft = JointValueDraft { limits: std::mem::take(&mut self.limits), dynamics: std::mem::take(&mut self.dynamics) };
-        self.value_drafts.insert(self.kind, draft);
         let saved = self.value_drafts.remove(&kind).unwrap_or_default();
         self.limits = saved.limits;
         self.dynamics = saved.dynamics;
         self.kind = kind;
+        self.fit_limits(doc);
+        // A value both types have under the same name (a Revolute's and a Cylindrical's angle, a
+        // Slider's and a Cylindrical's distance) means the same thing in both: the limits and
+        // dynamics typed for it stay (owner, 2026-12-17). An angle never becomes a length.
+        for (i, name) in self.joint_kind().dofs().iter().enumerate() {
+            let Some(from) = old.dofs().iter().position(|n| n == name) else { continue };
+            if let Some(row) = draft.limits.get(from).filter(|row| row.0) {
+                self.limits[i] = row.clone();
+            }
+            if let Some(row) = draft.dynamics.get(from).filter(|row| row.iter().any(|v| !v.trim().is_empty())) {
+                self.dynamics[i] = row.clone();
+            }
+        }
+        self.value_drafts.insert(old_index, draft);
     }
 
     pub(crate) fn length_fields(&mut self) -> Vec<&mut String> {
@@ -434,6 +485,23 @@ impl JointForm {
         self.side_len(0) + self.side_len(1)
     }
 
+    /// Whether a required primary pick (Component 1 / Component 2, or both faces in Between Two
+    /// Faces mode) is still missing. While a required side is missing, no value field (such as
+    /// Angle) takes keyboard focus (#35034).
+    pub(crate) fn awaits_required_pick(&self, inputs: &[SelInput]) -> bool {
+        if self.as_built {
+            return false;
+        }
+        (0..2).any(|row| {
+            let start = self.side_start(row);
+            if self.between_faces[row] {
+                sel_items(inputs, start).is_empty() || sel_items(inputs, start + 1).is_empty()
+            } else {
+                sel_items(inputs, start).is_empty()
+            }
+        })
+    }
+
     /// Assembly constraints keep their reference geometry until converted to a plain joint.
     fn lateral_offsets(&self, doc: &solidcraft_engine::doc::Document) -> bool {
         self.editing
@@ -450,7 +518,7 @@ impl JointForm {
             self.limits.push(if k.is_angle(i) {
                 (false, "-90 deg".into(), "90 deg".into())
             } else {
-                (false, crate::length_input::default(doc, "0"), crate::length_input::default(doc, "20"))
+                (false, crate::length_input::in_design_unit(doc, "0"), crate::length_input::in_design_unit(doc, "20"))
             });
         }
         self.limits.truncate(n);
@@ -533,7 +601,16 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "joint.cam" => crate::dialogs_coupling::cam::start(app),
         "assembly.constraint.create" => crate::dialogs_constrain::start(app)?,
         "inspect.interference" => (
-            Asm::Interference { result: None, overlaps: Vec::new(), of: Vec::new(), clearance: "0".into(), check: None },
+            Asm::Interference {
+                result: None,
+                overlaps: Vec::new(),
+                of: Vec::new(),
+                clearance: "0".into(),
+                check: None,
+                pick: 0,
+                reason: String::new(),
+                design: std::sync::Weak::new(),
+            },
             vec![SelInput::new("Bodies (all if none)", BODIES, true)],
         ),
         "inspect.socket_reach" => (
@@ -544,6 +621,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 result: None,
                 shown: Vec::new(),
                 of: Vec::new(),
+                design: std::sync::Weak::new(),
                 asked: Default::default(),
                 check: None,
             },
@@ -717,6 +795,10 @@ fn between_faces_param(app: &SolveApp, inputs: &[SelInput], start: usize) -> Res
 fn between_faces_snap_pt(app: &SolveApp, param: &Value) -> Option<SnapPt> {
     let origin = app.session.joint_origin_for_alignment(param).ok()?;
     let m = app.session.doc.origin_world(&app.session.model.state(), &origin).ok()?;
+    let m = match origin_placement(&app.session, &origin).and_then(|path| shown_to_design(&app.session, &path)) {
+        Some(to_design) => solidcraft_kernel::affine::then(&m, &solidcraft_kernel::affine::inverse(&to_design).ok()?).ok()?,
+        None => m,
+    };
     Some(SnapPt {
         at: Vec3::new(m[3][0], m[3][1], m[3][2]),
         z: Vec3::new(m[2][0], m[2][1], m[2][2]),
@@ -841,7 +923,7 @@ pub(crate) fn side_pick(app: &SolveApp, o: &JointOrigin) -> Option<Sel> {
                 _ => None,
             }?;
             if matches!(plane.as_ref(), solidcraft_engine::doc::PlaneRef::Datum { .. }) {
-                return Some(Sel::Plane { name });
+                return Some(Sel::Plane { name, feature: None });
             }
             let name = if o.occurrence == 0 {
                 name
@@ -849,20 +931,20 @@ pub(crate) fn side_pick(app: &SolveApp, o: &JointOrigin) -> Option<Sel> {
                 let occ_name = s.doc.occurrences.iter().find(|occ| occ.id == o.occurrence).map(|occ| occ.name.as_str()).unwrap_or("");
                 if occ_name.is_empty() { name } else { format!("{occ_name}/{name}") }
             };
-            return Some(Sel::Plane { name });
+            return Some(Sel::Plane { name, feature: None });
         }
         Snap::Axis { axis, .. } => {
             let name = match axis.as_ref() {
                 solidcraft_engine::doc::joints::AxisRef::Name(name) => Some(name.clone()),
                 solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Origin { axis }) => Some(axis.clone()),
-                solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Construction { name }) => {
-                    Some(name.clone())
+                solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Construction { feature }) => {
+                    s.doc.feature(feature.0).map(|f| f.name.clone())
                 }
                 solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Datum { datum }) => Some(datum.key()),
                 _ => None,
             }?;
             if matches!(axis.as_ref(), solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Datum { .. })) {
-                return Some(Sel::Axis { name });
+                return Some(Sel::Axis { name, feature: None });
             }
             let name = if o.occurrence == 0 {
                 name
@@ -870,7 +952,7 @@ pub(crate) fn side_pick(app: &SolveApp, o: &JointOrigin) -> Option<Sel> {
                 let occ_name = s.doc.occurrences.iter().find(|occ| occ.id == o.occurrence).map(|occ| occ.name.as_str()).unwrap_or("");
                 if occ_name.is_empty() { name } else { format!("{occ_name}/{name}") }
             };
-            return Some(Sel::Axis { name });
+            return Some(Sel::Axis { name, feature: None });
         }
         Snap::SketchPoint { sketch, point, .. } => {
             let path = origin_placement(s, o)?;
@@ -901,9 +983,9 @@ fn between_snap_pick(app: &SolveApp, o: &JointOrigin) -> Option<Sel> {
 }
 
 fn placed_geometry_pick(s: &Session, o: &JointOrigin, pick: Vec3, face: Option<&str>, edge: Option<&str>) -> Option<Sel> {
-    // The pick is in its part's coordinates; the placed bodies are in the world.
+    // The pick is in its part's coordinates; the placed bodies are in the world, where they show.
     let path = origin_placement(s, o)?;
-    let (_, at) = s.doc.path_placement(&path)?;
+    let at = if moves_shown(s) && !path.is_empty() { s.occurrence_placement(&path).ok()?.world } else { s.doc.path_placement(&path)?.1 };
     let p = solidcraft_engine::doc::apply_point(&at, pick);
     let st = crate::open_meshing::session_world(s);
     let own = bodies_placed_at(s, &st, &path);
@@ -1139,7 +1221,12 @@ pub fn edit_link(app: &SolveApp, index: usize) -> Option<Dialog> {
         let scale = unit(is_angle(l.b, l.ib)) / unit(is_angle(l.a, l.ia));
         let pos = |id: u64| s.doc.assembly.joints.iter().position(|j| j.id == id);
         let (Some(a), Some(b)) = (pos(l.a), pos(l.b)) else { return None };
-        let offset = if is_angle(l.b, l.ib) { num(l.offset.to_degrees(), "deg") } else { crate::length_input::model(&s.doc, l.offset) };
+        // An offset typed as an expression comes back as typed, so applying keeps it following.
+        let offset = match &l.offset_expr {
+            Some(e) => e.clone(),
+            None if is_angle(l.b, l.ib) => num(l.offset.to_degrees(), "deg"),
+            None => crate::length_input::model(&s.doc, l.offset),
+        };
         let ratio = crate::dialogs_coupling::trim(l.ratio / scale);
         return Some(Dialog::new(
             Kind::Assembly(Asm::MotionLink { drafts: Default::default(), a, b, ia: l.ia, ib: l.ib, ratio, offset, editing: Some(index) }),
@@ -1257,7 +1344,7 @@ pub fn occurrence_bounds(s: &Session, occs: &[u64]) -> Aabb3 {
     for (name, _, path, _) in s.doc.body_frames(&model) {
         let on = occs.iter().any(|o| if *o == 0 { path.is_empty() } else { path.contains(o) });
         if on && let Some(b) = world.body(&name) {
-            bb = bb.union(&b.mesh().bounds());
+            bb = bb.union(&b.mesh_bounds());
         }
     }
     bb
@@ -1392,6 +1479,23 @@ fn origin_placement(s: &Session, o: &JointOrigin) -> Option<Vec<u64>> {
     Some(path)
 }
 
+/// Whether parts may show away from where the design has them: an exploded view, a move not
+/// captured yet or a previewed motion.
+fn moves_shown(s: &Session) -> bool {
+    !s.pending_moves.is_empty() || s.pending_poses.is_some()
+}
+
+/// Takes a world point of the placement `path` from where the part shows to where the design has
+/// it, which is where commands read a pick (#32223). `None` where the two are the same.
+fn shown_to_design(s: &Session, path: &[u64]) -> Option<solidcraft_engine::doc::Mat> {
+    if path.is_empty() || !moves_shown(s) {
+        return None;
+    }
+    let shown = s.occurrence_placement(path).ok()?.world;
+    let (_, placed) = s.doc.path_placement(path)?;
+    solidcraft_kernel::affine::then(&solidcraft_kernel::affine::inverse(&shown).ok()?, &placed).ok()
+}
+
 /// Centre and unit normal of the circle through a polyline's points, if it lies on one.
 pub fn circle_of(pts: &[Vec3]) -> Option<(Vec3, Vec3)> {
     let n = pts.len();
@@ -1450,12 +1554,13 @@ pub(crate) fn snap_tag(s: &SnapPt) -> &'static str {
     }
 }
 
-/// The snap a picked item stands for (world coordinates, as the viewport shows them).
+/// The snap a picked item stands for: `at` and `z` in world coordinates as the viewport shows
+/// them, `param` where the design has the part.
 pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
     let model_st = s.model.state();
     let st = crate::open_meshing::session_world(s);
     let (body, mut snap) = match sel {
-        Sel::Plane { name } => {
+        Sel::Plane { name, .. } => {
             // A datum side round-trips through its key: the pick stands for that placement's datum.
             if let Some(datum) = solidcraft_engine::doc::construct::DatumRef::parse_key(name) {
                 let occ = datum.path.last().copied().unwrap_or(0);
@@ -1512,7 +1617,7 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
             let z = solidcraft_engine::doc::apply_vector(&t, local_normal).normalized().unwrap_or(Vec3::Z);
             ("", SnapPt { at, z, kind: SnapKind::FaceCenter, param: json!({"occurrence": occ, "plane": plane_name}) })
         }
-        Sel::Axis { name } => {
+        Sel::Axis { name, .. } => {
             if let Some(datum) = solidcraft_engine::doc::construct::DatumRef::parse_key(name) {
                 let occ = datum.path.last().copied().unwrap_or(0);
                 let t = if occ == 0 { solidcraft_engine::doc::IDENTITY } else { solidcraft_engine::doc::joints::occurrence_world(&s.doc, occ) };
@@ -1567,7 +1672,7 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
             let z = solidcraft_engine::doc::apply_vector(&t, local_dir).normalized().unwrap_or(Vec3::Z);
             ("", SnapPt { at, z, kind: SnapKind::EdgeMid, param: json!({"occurrence": occ, "axis": axis_name}) })
         }
-        Sel::ConstructionPoint { name } => {
+        Sel::ConstructionPoint { name, .. } => {
             let c = model_st.construct.iter().find(|c| c.name == *name)?;
             let p = match &c.geom {
                 solidcraft_engine::doc::construct::ConstructGeom::Point(p) => *p,
@@ -1587,18 +1692,14 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
             match f.plane_normal {
                 Some(n) => (body.as_str(), SnapPt { at: f.centroid, z: n, kind: SnapKind::FaceCenter, param: json!({"face": pt(*point)}) }),
                 None => {
-                    let c = solidcraft_engine::kernel::cylinder_face_at(&b.body, *point)?;
-                    let sv = (*point - c.axis_point).dot(c.axis);
-                    let (at, dir) = if (sv - c.start).abs() <= (c.end - sv).abs() { (c.start, -1.0) } else { (c.end, 1.0) };
-                    (
-                        body.as_str(),
-                        SnapPt {
-                            at: c.axis_point + c.axis * at,
-                            z: c.axis * dir,
-                            kind: SnapKind::CircleCenter,
-                            param: json!({"circle": pt(*point)}),
-                        },
-                    )
+                    let (at, z) = solidcraft_engine::doc::joints::round_face_end_near(&b.body, *index, *point).or_else(|| {
+                        let c = solidcraft_engine::kernel::cylinder_face(&b.body, *index)
+                            .or_else(|| solidcraft_engine::kernel::cylinder_face_at(&b.body, *point))?;
+                        let sv = (*point - c.axis_point).dot(c.axis);
+                        let (at, dir) = if (sv - c.start).abs() <= (c.end - sv).abs() { (c.start, -1.0) } else { (c.end, 1.0) };
+                        Some((c.axis_point + c.axis * at, c.axis * dir))
+                    })?;
+                    (body.as_str(), SnapPt { at, z, kind: SnapKind::CircleCenter, param: json!({"circle": pt(*point)}) })
                 }
             }
         }
@@ -1606,7 +1707,8 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
             let b = st.body(body)?;
             let m = b.mesh();
             let e = m.edges.get(*index)?;
-            match circle_of(e) {
+            let circle = solidcraft_engine::kernel::edge_circle(&b.body, *index).map(|ec| (ec.center, ec.axis.vec())).or_else(|| circle_of(e));
+            match circle {
                 Some((c, n)) => {
                     // The axis points out of the material: away from the faces' side.
                     let faces = m.edge_faces.get(*index).cloned().unwrap_or_default();
@@ -1680,9 +1782,29 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
     // The placement picked on, so a part in a sub-assembly placed more than once is found on the
     // copy it was picked on (#11426).
     if let Some(path) = placement_of_body(s, body) {
+        // A vertex's z is its part's own +Z, read from the design already.
+        let directions: &[&str] = if matches!(sel, Sel::Vertex { .. }) { &[] } else { &["z"] };
+        param_to_design(s, &mut snap.param, &path, directions);
         placed_on(&mut snap, &path);
     }
     Some(snap)
+}
+
+/// The points of a snap's `param`, and its `directions`, taken from where the placement `path`
+/// shows to where the design has it ([`shown_to_design`]).
+fn param_to_design(s: &Session, param: &mut Value, path: &[u64], directions: &[&str]) {
+    let Some(to_design) = shown_to_design(s, path) else { return };
+    let vec3 = solidcraft_engine::params::vec3;
+    for key in ["face", "circle", "edge", "corner", "point", "on"] {
+        if let Some(at) = param.get(key).and_then(vec3) {
+            param[key] = pt(solidcraft_engine::doc::apply_point(&to_design, at));
+        }
+    }
+    for key in directions {
+        if let Some(d) = param.get(*key).and_then(vec3) {
+            param[*key] = pt(solidcraft_engine::doc::apply_vector(&to_design, d));
+        }
+    }
 }
 
 /// `snap` held by the placement `path` (occurrence ids from the root), not the one found nearest
@@ -1747,7 +1869,9 @@ fn centre_source(st: &solidcraft_engine::doc::ModelState, body: &str, at: Vec3) 
     let b = st.body(body)?;
     let near = |p: Vec3| p.dist(at) <= 1e-6 * (1.0 + at.len());
     let m = b.mesh();
-    if let Some((i, e)) = m.edges.iter().enumerate().find(|(_, e)| circle_of(e).is_some_and(|(c, _)| near(c))) {
+    if let Some((i, e)) = m.edges.iter().enumerate().find(|(i, e)| {
+        solidcraft_engine::kernel::edge_circle(&b.body, *i).map(|ec| ec.center).or_else(|| circle_of(e).map(|(c, _)| c)).is_some_and(near)
+    }) {
         return Some(Sel::Edge { body: body.into(), index: i, point: *e.first()? });
     }
     let tol = (b.body.size() * 2e-3).max(1e-3);
@@ -1822,16 +1946,18 @@ fn face_tied(s: &Session, sel: &Sel, kind: solidcraft_engine::snap::SnapKind, fr
     use solidcraft_engine::snap::SnapKind as Kind;
     let Sel::Vertex { body, point } = sel else { return None };
     let (face, normal) = (from.face?, from.normal?);
-    let (kind, mut param) = match kind {
+    let (kind, param) = match kind {
         Kind::End => (SnapKind::Vertex, json!({"edge": pt(from.edge?), "corner": pt(*point), "on": pt(face)})),
         Kind::Middle => (SnapKind::EdgeMid, json!({"edge": pt(from.edge?), "on": pt(face)})),
         Kind::Centre => (SnapKind::CircleCenter, json!({"circle": pt(*point), "z": pt(normal)})),
         _ => return None,
     };
-    if let (Some(occ), Value::Object(m)) = (occurrence_of_body(s, body), &mut param) {
-        m.insert("occurrence".into(), json!(occ));
+    let mut snap = SnapPt { at: *point, z: normal, kind, param };
+    if let Some(path) = placement_of_body(s, body) {
+        param_to_design(s, &mut snap.param, &path, &["z"]);
+        placed_on(&mut snap, &path);
     }
-    Some(SnapPt { at: *point, z: normal, kind, param })
+    Some(snap)
 }
 
 /// The snap an input's pick stands for: tied to the face it came from when a hovered face
@@ -2047,7 +2173,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
         }
         Asm::Joint(f) => {
             let picked = sel_items(inputs, 0);
-            f.whole_components.retain(|w| w.bodies.iter().all(|b| picked.contains(&Sel::Body { name: b.clone() })));
+            keep_held_whole_picks(&mut f.whole_components, picked);
             // As-built: exactly two components picked, the position comes next. Counted as OK
             // counts them: a component with two bodies, or with a sub-component, is one. With more,
             // Components stays active so one can be taken out there (#23704).
@@ -2075,10 +2201,15 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     let _ = app.run("occurrence.ground", json!({ "occurrence":held.occurrence,"grounded":false }));
                 }
             }
+            refresh_lost_sides(&app.session, f, inputs);
+            for (i, line) in joint_error_lines(app, f).iter().enumerate() {
+                let target = format!("dialog:joint_error_{i}");
+                host.show([Field::error_status(&format!("joint_error_{i}"), line).target(&target)]);
+            }
             let mut selected = f.kind;
             host.show([Field::choice("jt_type", "Type", &mut selected, &TYPE_LABELS)]);
             kind_icons(host, &mut selected);
-            f.select_kind(selected);
+            f.select_kind(selected, &app.session.doc);
             let hint = default_joint_name(&app.session.doc, f.joint_kind());
             enter |= host.show([Field::text("name", "Name", &mut f.name, &hint)]);
             f.fit_limits(&app.session.doc);
@@ -2122,6 +2253,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 let mut options = vec![Field::toggle("flip", "Flip", &mut f.flip)];
                 if f.editing.is_some() {
                     options.push(Field::toggle("keep_in_place", "joint.keep_in_place", &mut f.keep_in_place));
+                } else {
+                    options.push(Field::toggle("capture_position", "joint.capture_position", &mut f.capture_position));
                 }
                 options.extend([
                     Field::toggle("hover", "dialog.preview_alignment_on_hover", &mut f.preview_alignment_on_hover),
@@ -2224,8 +2357,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             ]);
         }
         Asm::RigidGroup { whole_components } => {
-            let picked = sel_items(inputs, 0);
-            whole_components.retain(|w| w.bodies.iter().all(|b| picked.contains(&Sel::Body { name: b.clone() })));
+            keep_held_whole_picks(whole_components, sel_items(inputs, 0));
         }
         Asm::Drive { joint, values, drafts, focus } => {
             let s = &app.session;
@@ -2373,7 +2505,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
         Asm::Coupling(f) => enter |= crate::dialogs_coupling::rows(app, host, f, inputs),
         Asm::Cam(f) => enter |= crate::dialogs_coupling::cam::rows(app, host, f, inputs),
         Asm::Constrain(f) => enter |= crate::dialogs_constrain::rows(app, host, f, inputs, active),
-        Asm::Interference { result, overlaps, of, clearance, check } => {
+        Asm::Interference { result, overlaps, of, clearance, check, pick, reason, design } => {
             let picked: Vec<Sel> = inputs.first().map(|i| i.items.clone()).unwrap_or_default();
             if let Some(c) = check.take() {
                 match c.reply.lock().map(|mut r| r.take()).map_err(|_| ()) {
@@ -2385,12 +2517,17 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     // channel, undo). A poisoned lock (its thread panicked) leaves nothing.
                     Ok(Some((r, o))) => {
                         if c.design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
-                            (*result, *overlaps, *of) = (Some(r), o, c.of);
+                            (*result, *overlaps, *of, *design) = (Some(r), o, c.of, c.design);
                         }
                         host.request_frame_after(std::time::Duration::ZERO);
                     }
                     Err(()) => {}
                 }
+            }
+            // A result for a design since changed (undo, a script, an agent) is dropped with its
+            // shapes, as Socket Reach's: Compute runs it again.
+            if result.is_some() && !design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
+                (*result, *overlaps) = (None, Vec::new());
             }
             enter |= host.show([Field::expr("clearance", "Clearance", clearance, "")]);
             let mut action = false;
@@ -2425,9 +2562,15 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                         app.set_status(tr!("dialog.interference_csv_copied"), false);
                     }
                 }
+                // Mark a listed pair intended, or unmark one (#32248); the check runs again.
+                if intended_controls(app, host, r, pick, reason) {
+                    (*result, *overlaps) = (None, Vec::new());
+                    *check = Some(interference(app, &picked, clearance));
+                    host.request_frame_after(std::time::Duration::ZERO);
+                }
             }
         }
-        Asm::SocketReach { diameter, length, flip, result, shown, of, asked, check } => {
+        Asm::SocketReach { diameter, length, flip, result, shown, of, design, asked, check } => {
             let picked: Vec<Sel> = inputs.iter().flat_map(|i| i.items.clone()).collect();
             if let Some(c) = check.take() {
                 match c.reply.lock().map(|mut r| r.take()).map_err(|_| ()) {
@@ -2438,7 +2581,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     // Shown unless the design changed meanwhile, as Interference's.
                     Ok(Some((r, m))) => {
                         if c.design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
-                            (*result, *shown, *of) = (Some(r), m, c.of);
+                            (*result, *shown, *of, *design) = (Some(r), m, c.of, c.design);
                         }
                         host.request_frame_after(std::time::Duration::ZERO);
                     }
@@ -2447,9 +2590,11 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             }
             enter |= host.show([Field::expr("diameter", "Diameter", diameter, ""), Field::expr("length", "Length", length, "")]);
             enter |= host.show([Field::toggle("flip", "Flip", flip)]);
-            // A result for other picks, another diameter, length or side is not this socket's:
-            // dropped with its shapes, so the dialog never shows it beside inputs it wasn't for.
-            let stale = result.is_some() && (*of != picked || *asked != (diameter.clone(), length.clone(), *flip));
+            // A result for other picks, another diameter, length or side, or a design since changed
+            // (undo, a script, an agent) is not this socket's: dropped with its shapes, so the
+            // dialog never shows it beside inputs it wasn't for.
+            let changed = !design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc));
+            let stale = result.is_some() && (changed || *of != picked || *asked != (diameter.clone(), length.clone(), *flip));
             if stale {
                 (*result, *shown) = (None, Vec::new());
             }
@@ -2833,7 +2978,9 @@ fn interference_csv(r: &Value) -> Option<String> {
     let number = |v: &Value| v.as_f64().map(|n| n.to_string()).unwrap_or_default();
     let mut out = String::from("result,body_a,body_b,volume_mm3,distance_mm,x_mm,y_mm,z_mm,reason\n");
     let mut rows = 0;
-    for (key, result, at) in [("overlaps", "interferes", "center"), ("near", "too close", "from"), ("unchecked", "not checked", "")] {
+    for (key, result, at) in
+        [("overlaps", "interferes", "center"), ("near", "too close", "from"), ("intended", "intended", ""), ("unchecked", "not checked", "")]
+    {
         for hit in r[key].as_array().into_iter().flatten() {
             let text = |k: &str| hit[k].as_str().unwrap_or_default().to_string();
             let fields = [
@@ -2855,19 +3002,131 @@ fn interference_csv(r: &Value) -> Option<String> {
     (rows > 0).then_some(out)
 }
 
+/// The most pairs the Pair choice offers: a check of many close bodies can list a great many,
+/// and the choice is read every frame.
+const MAX_PAIR_CHOICES: usize = 200;
+
+/// What a listed pair is to the Pair choice.
+enum Listed {
+    /// A clash or a near miss: it can be marked intended.
+    Clash,
+    /// Intended, with why, the saved contact's sides to unmark it by (`None`: declared for this
+    /// session only, which is not saved and has nothing to unmark), and whether the session
+    /// declares it too (it then stays intended after Unmark until the session ends).
+    Intended { reason: String, saved: Option<(Value, Value)>, session: bool },
+}
+
+/// The pairs an `inspect.clearance` reply lists that can be marked intended (`overlaps` and
+/// `near`) or unmarked (`intended`), each once, in the reply's order: at most
+/// [`MAX_PAIR_CHOICES`] clashes and as many intended pairs, so a check with a great many
+/// clashes still offers every intended pair it can to unmark.
+fn listed_pairs(r: &Value) -> Vec<(String, String, Listed)> {
+    let text = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
+    // A saved side as `assembly.intended_contact.remove` takes it: the body's name or the occurrence's id.
+    let side = |v: &Value| v.get("body").or_else(|| v.get("occurrence")).or_else(|| v.get("gone_body")).cloned();
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut pairs = Vec::new();
+    for keys in [&["overlaps", "near"][..], &["intended"][..]] {
+        let mut taken = 0;
+        for hit in keys.iter().flat_map(|key| r[*key].as_array().into_iter().flatten().map(move |hit| (*key, hit))) {
+            if taken >= MAX_PAIR_CHOICES {
+                break;
+            }
+            let (key, hit) = hit;
+            let (a, b) = (text(hit, "a"), text(hit, "b"));
+            if !seen.insert((a.clone(), b.clone())) {
+                continue;
+            }
+            let listed = if key == "intended" {
+                let saved = hit.get("saved").and_then(|s| Some((side(&s["a"])?, side(&s["b"])?)));
+                Listed::Intended { reason: text(hit, "reason"), saved, session: hit["session"].as_bool().unwrap_or(false) }
+            } else {
+                Listed::Clash
+            };
+            pairs.push((a, b, listed));
+            taken += 1;
+        }
+    }
+    pairs
+}
+
+/// The controls that mark a listed pair intended, with why, or unmark a saved one, through
+/// `assembly.intended_contact.add` and `.remove` (one undo step each). True when one ran.
+fn intended_controls(app: &mut SolveApp, host: &mut impl ToolBody, r: &Value, pick: &mut usize, reason: &mut String) -> bool {
+    let pairs = listed_pairs(r);
+    let Some(last) = pairs.len().checked_sub(1) else { return false };
+    let labels: Vec<String> = pairs.iter().map(|(a, b, _)| format!("{a} · {b}")).collect();
+    let options: Vec<&str> = labels.iter().map(String::as_str).collect();
+    *pick = (*pick).min(last);
+    let label = tr!("dialog.intended_pair");
+    host.show([Field::choice("intended_pair", label, pick, &options)]);
+    let Some((a, b, listed)) = pairs.get(*pick) else { return false };
+    let mut clicked = false;
+    let (command, params) = match listed {
+        Listed::Intended { reason: why, saved, session } => {
+            host.show([Field::value("intended_saved_reason", tr!("dialog.intended_reason"), why)]);
+            let Some((sa, sb)) = saved else {
+                // Declared for this session by `inspect.interference`: nothing saved to unmark.
+                host.show([Field::hint("intended_session", tr!("dialog.intended_session"))]);
+                return false;
+            };
+            if *session {
+                // Saved, and declared for this session too: Unmark removes the saved contact only.
+                host.show([Field::hint("intended_session_too", tr!("dialog.intended_session_too"))]);
+            }
+            // A saved side that is an occurrence means every body under it: Unmark removes the
+            // whole contact, so say which, before it is pressed.
+            if sa.is_u64() || sb.is_u64() {
+                let name = |v: &Value| match v.as_u64() {
+                    Some(id) => app.session.doc.occurrences.iter().find(|o| o.id == id).map_or_else(|| id.to_string(), |o| o.name.clone()),
+                    None => v.as_str().unwrap_or_default().to_string(),
+                };
+                let contact = format!("{} · {}", name(sa), name(sb));
+                host.show([Field::hint("intended_unmark_scope", &tr!("dialog.intended_unmark_scope", contact = &contact))]);
+            }
+            host.show([Field::action("intended_unmark", tr!("dialog.intended_unmark"), true, &mut clicked)]);
+            ("assembly.intended_contact.remove", json!({ "a": sa, "b": sb }))
+        }
+        Listed::Clash => {
+            let (field, hint) = (tr!("dialog.intended_reason"), tr!("dialog.intended_reason_hint"));
+            host.show([Field::text("intended_reason", field, reason, hint)]);
+            let ready = !reason.trim().is_empty();
+            host.show([Field::action("intended_mark", tr!("dialog.intended_mark"), ready, &mut clicked)]);
+            ("assembly.intended_contact.add", json!({ "a": a, "b": b, "reason": reason.trim() }))
+        }
+    };
+    if !clicked {
+        return false;
+    }
+    match app.run(command, params) {
+        Ok(_) => {
+            if matches!(listed, Listed::Clash) {
+                app.set_status(tr!("dialog.intended_marked", pair = &format!("{a} · {b}")), false);
+                reason.clear();
+            }
+            true
+        }
+        Err(e) => {
+            app.set_status(e.to_string(), true);
+            false
+        }
+    }
+}
+
 fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
-    use solidcraft_panel_layout::form::{ResultGroup, ResultRow, ResultSeverity};
+    use solidcraft_ui_intent::form::{ResultGroup, ResultRow, ResultSeverity};
     if let Some(e) = r.get("error").and_then(Value::as_str) {
         host.show([Field::error_status("interference_error", e)]);
         return;
     }
     host.show([Field::value("checked", "Checked", &tr!("dialog.bodies_count", count = &r["bodies"].as_u64().unwrap_or(0).to_string()))]);
     let list = |key: &str| r[key].as_array().map_or(&[][..], Vec::as_slice);
-    let (hits, unchecked, near) = (list("overlaps"), list("unchecked"), list("near"));
+    let (hits, unchecked, near, intended) = (list("overlaps"), list("unchecked"), list("near"), list("intended"));
     if hits.is_empty() && unchecked.is_empty() {
         host.show([Field::hint("no_interference", solidcraft_ui_text::tr_label("no interference"))]);
     }
-    if hits.is_empty() && unchecked.is_empty() && near.is_empty() && r["nearest"].as_object().is_none_or(|map| map.is_empty()) {
+    if hits.is_empty() && unchecked.is_empty() && near.is_empty() && intended.is_empty() && r["nearest"].as_object().is_none_or(|map| map.is_empty())
+    {
         return;
     }
     let mut groups = Vec::new();
@@ -2911,6 +3170,26 @@ fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
             })
             .collect();
         groups.push(ResultGroup { key: key.to_owned(), label: heading, severity, rows });
+    }
+    // Declared intended: listed with why, apart from the clashes (#32248).
+    if !intended.is_empty() {
+        let rows = intended
+            .iter()
+            .map(|h| {
+                let reason = h["reason"].as_str().unwrap_or_default().to_owned();
+                ResultRow {
+                    label: format!("{} · {}", h["a"].as_str().unwrap_or(""), h["b"].as_str().unwrap_or("")),
+                    value: reason.clone(),
+                    help: reason,
+                }
+            })
+            .collect();
+        groups.push(ResultGroup {
+            key: "intended".to_owned(),
+            label: tr!("dialog.intended_heading").to_owned(),
+            severity: ResultSeverity::Normal,
+            rows,
+        });
     }
     host.show([Field::control(
         "interference_results",
@@ -3018,6 +3297,103 @@ fn resolve_primary_alignment_origin(s: &Session, f: &JointForm, inputs: &[SelInp
     let snap =
         input.from_face.iter().find(|(x, ..)| x == pick).and_then(|(_, kind, from)| face_tied(s, pick, *kind, from)).or_else(|| snap_of(s, pick))?;
     s.joint_origin_for_alignment(&snap.param).ok()
+}
+
+/// A joint origin's alignment, for the origins that can have one.
+fn origin_alignment(o: &mut JointOrigin) -> Option<&mut Option<XRef>> {
+    match &mut o.snap {
+        Snap::FaceCenter { x, .. } | Snap::CircleCenter { x, .. } | Snap::Plane { x, .. } | Snap::Axis { x, .. } | Snap::SketchPoint { x, .. } => {
+            Some(x)
+        }
+        _ => None,
+    }
+}
+
+/// Which sides of the joint being edited can't be found, as the joint has them and as OK would
+/// leave them. A side that was lost stays so until what is picked in its place is found: the
+/// side's own reference first, then the alignment it keeps.
+fn lost_sides(s: &Session, f: &JointForm, inputs: &[SelInput]) -> [LostSide; 2] {
+    let Some(j) = f.editing.and_then(|id| s.doc.assembly.joints.iter().find(|j| j.id == id)) else { return Default::default() };
+    let st = s.model.state();
+    let why = |o: &JointOrigin| solidcraft_engine::doc::joints::resolve_origin(&s.doc, &st, o).err().map(|e| e.to_string());
+    std::array::from_fn(|side| {
+        let mut saved = if side == 0 { j.a.clone() } else { j.b.clone() };
+        let Some(lost) = why(&saved) else { return LostSide::default() };
+        let Some(mut origin) = alignment_primary_origin(s, f, inputs, side) else {
+            return LostSide { saved: Some(lost.clone()), now: Some((LostPick::Component, lost)) };
+        };
+        // The alignment the joint follows, and whether OK keeps it: it was neither cleared nor
+        // picked again.
+        let alignment = origin_alignment(&mut saved).and_then(Option::take).filter(|x| matches!(x, XRef::Planar { .. } | XRef::Reference { .. }));
+        let row = f.alignment_order.iter().position(|at| *at == side).unwrap_or(side);
+        let kept = f.alignment[side].is_some() && sel_items(inputs, f.alignment_base() + row).is_empty();
+        if alignment.is_some()
+            && let Some(x) = origin_alignment(&mut origin)
+        {
+            *x = None;
+        }
+        let mut now = why(&origin).map(|reason| (LostPick::Component, reason));
+        if now.is_none()
+            && kept
+            && alignment.is_some()
+            && let Some(x) = origin_alignment(&mut origin)
+        {
+            *x = alignment;
+            now = why(&origin).map(|reason| (LostPick::Alignment(row), reason));
+        }
+        LostSide { saved: Some(lost), now }
+    })
+}
+
+/// Bring `f.lost_sides` up to date for a joint in error. Apart from the preview, which waits while
+/// an offset is half typed.
+fn refresh_lost_sides(s: &Session, f: &mut JointForm, inputs: &[SelInput]) {
+    use std::hash::{Hash, Hasher};
+    if !f.editing.is_some_and(|id| s.joint_issues().errors.contains_key(&id)) {
+        return;
+    }
+    let mut key = std::collections::hash_map::DefaultHasher::new();
+    (alignment_primary_key(s, f, inputs), f.alignment_order, f.alignment.each_ref().map(Option::is_some)).hash(&mut key);
+    for input in inputs.iter().skip(f.alignment_base()) {
+        input.items.is_empty().hash(&mut key);
+    }
+    let key = Some(key.finish());
+    if f.lost_sides_key != key {
+        f.lost_sides = lost_sides(s, f, inputs);
+        f.lost_sides_key = key;
+    }
+}
+
+/// What Edit Joint says of a joint the last solve left out (#32614): each side still to be picked
+/// again, with why it is lost, or the solver's reason when that is not a lost side.
+fn joint_error_lines(app: &SolveApp, f: &JointForm) -> Vec<String> {
+    let s = &app.session;
+    let Some(id) = f.editing else { return Vec::new() };
+    let Some(error) = s.joint_issues().errors.get(&id) else { return Vec::new() };
+    let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == id && !j.suppressed) else { return Vec::new() };
+    if !f.lost_sides.iter().any(|side| side.saved.as_ref() == Some(error)) {
+        return vec![tr!("joint.does_not_hold", joint = &crate::i18n::tr_name(&j.name), reason = &crate::i18n::tr_diagnostic(error))];
+    }
+    ["Component 1", "Component 2"]
+        .into_iter()
+        .zip(&f.lost_sides)
+        .filter_map(|(side, lost)| {
+            let (pick, reason) = lost.now.as_ref()?;
+            let pick = match pick {
+                LostPick::Component => solidcraft_ui_text::tr_label(side),
+                LostPick::Alignment(0) => solidcraft_ui_text::tr_by_id("dialog.alignment_1_optional"),
+                LostPick::Alignment(_) => solidcraft_ui_text::tr_by_id("dialog.alignment_2_optional"),
+            };
+            let reason = crate::i18n::tr_diagnostic(reason);
+            Some(tr!("joint.pick_side_again", joint = &crate::i18n::tr_name(&j.name), side = pick, reason = &reason))
+        })
+        .collect()
+}
+
+/// Whether Edit Joint already says, beside its picks, what to pick again for the refusal `error`.
+pub(crate) fn names_lost_pick(d: &Dialog, error: &str) -> bool {
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return false };
+    f.editing.is_some() && f.lost_sides.iter().filter_map(|side| side.now.as_ref()).any(|(_, reason)| error.contains(reason.as_str()))
 }
 
 fn alignment_occurrences(s: &Session, f: &JointForm, inputs: &[SelInput]) -> Option<[u64; 2]> {
@@ -3133,10 +3509,13 @@ pub(crate) fn update_alignment_order(app: &mut SolveApp) {
 }
 
 pub(crate) fn alignment_input_available(d: &Dialog, index: usize) -> bool {
-    if alignment_side(&d.kind, index).is_none() {
+    let Some(side) = alignment_side(&d.kind, index) else { return true };
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return false };
+    // One the joint already has can be picked again whatever the other row holds: when it is
+    // lost, Edit Joint asks for that (#32614).
+    if f.alignment[side].is_some() && f.alignment_origin_problem.is_none() {
         return true;
     }
-    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return false };
     if !f.alignment_order_ready {
         return false;
     }
@@ -3261,7 +3640,7 @@ fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Value, String>
                     .ok_or_else(|| "alignment face has no exact persistent name".into())
             };
             let mut value = if matches!(sel, Sel::Edge { .. }) {
-                let record = b.body.record();
+                let record = b.body.try_record().map_err(|e| e.to_string())?;
                 let edge = record.edges.get(*index).ok_or("alignment edge no longer exists")?;
                 let faces: std::collections::BTreeSet<usize> = edge.uses.iter().map(|u| u.face as usize).collect();
                 let edge_name = || -> Result<String, String> {
@@ -3311,8 +3690,15 @@ fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Value, String>
             Ok(value)
         }
         Sel::ExternalSketchCurve { sketch, id } => feature_ref(*sketch, json!({"type":"sketch_line","sketch":sketch,"curve":id})),
-        Sel::Axis { name } | Sel::Plane { name } => {
+        Sel::Axis { name, feature } | Sel::Plane { name, feature } => {
             let axis = matches!(sel, Sel::Axis { .. });
+            let construction_ref = |id: u64| feature_ref(id, json!({"type":if axis { "construction" } else { "construction_plane" },"feature":id}));
+            // A pick with an id is the construction it names (#28984), whatever its name: an older
+            // design may hold a construction plane called `XY`.
+            if let Some(id) = feature {
+                let construction = model.construct.iter().find(|c| c.feature == *id).ok_or("alignment construction no longer exists")?;
+                return construction_ref(construction.feature);
+            }
             if let Some(datum) = solidcraft_engine::doc::construct::DatumRef::parse_key(name) {
                 let [occurrence] = datum.path.as_slice() else {
                     return Err("secondary alignment on nested occurrence paths is not supported yet".into());
@@ -3334,12 +3720,13 @@ fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Value, String>
                 let reference = if axis { json!({"type":"origin_axis","axis":name}) } else { json!({"type":"origin_plane","plane":name}) };
                 return Ok(json!({"reference":reference,"occurrence":0}));
             }
+            // A pick without an id: the construction of that name, when it is the only one.
             let mut found = model.construct.iter().filter(|c| c.name == *name);
             let construction = found.next().ok_or("alignment construction no longer exists")?;
             if found.next().is_some() {
                 return Err("alignment construction name is ambiguous".into());
             }
-            feature_ref(construction.feature, json!({"type":if axis { "construction" } else { "construction_plane" },"feature":construction.feature}))
+            construction_ref(construction.feature)
         }
         _ => Err("select a planar face, cylindrical axis, exact edge, sketch line, axis or plane".into()),
     }
@@ -3498,27 +3885,105 @@ fn whole_picks(k: &Asm) -> Option<&Vec<WholeComponent>> {
     }
 }
 
-/// As-built, Rigid Group: the component placed at `path` was picked whole, as these bodies. Kept
-/// while Components holds them all.
-pub(crate) fn picked_whole_component(d: &mut Dialog, path: &[u64], bodies: &[String]) {
-    let held = d.inputs.first().is_some_and(|i| bodies.iter().all(|b| i.items.contains(&Sel::Body { name: b.clone() })));
-    let whole_components = match &mut d.kind {
-        Kind::Assembly(Asm::Joint(f)) if f.as_built => &mut f.whole_components,
-        Kind::Assembly(Asm::RigidGroup { whole_components }) => whole_components,
-        _ => return,
-    };
-    let whole = WholeComponent { path: path.to_vec(), bodies: bodies.to_vec() };
-    if held && !bodies.is_empty() && !whole_components.contains(&whole) {
-        whole_components.push(whole);
+/// As-built and Rigid Group's components picked whole, to change.
+fn whole_picks_mut(k: &mut Kind) -> Option<&mut Vec<WholeComponent>> {
+    match k {
+        Kind::Assembly(Asm::Joint(f)) if f.as_built => Some(&mut f.whole_components),
+        Kind::Assembly(Asm::RigidGroup { whole_components }) => Some(whole_components),
+        _ => None,
     }
 }
 
-/// As-built, Rigid Group: the row of a component inside one picked whole, or around one, adds that
-/// component as one of its own, where a second click on a row otherwise takes its bodies out again.
-pub(crate) fn row_adds_nested_whole(d: &Dialog, path: &[u64]) -> bool {
-    let Kind::Assembly(k) = &d.kind else { return false };
-    whole_picks(k)
-        .is_some_and(|whole| whole.iter().any(|w| path.starts_with(&w.path) || w.path.starts_with(path)) && !whole.iter().any(|w| w.path == path))
+/// Whether two states of a window hold the same components picked whole: a row click that changes
+/// only them goes back with Undo as a pick does.
+pub(crate) fn same_whole_picks(a: &Kind, b: &Kind) -> bool {
+    let of = |k: &Kind| match k {
+        Kind::Assembly(k) => whole_picks(k).cloned(),
+        _ => None,
+    };
+    of(a) == of(b)
+}
+
+/// Drops the components picked whole that Components no longer holds all of. A body one of them
+/// added and Components still holds passes to another that holds it, so that one's second row
+/// click takes it out (#30313), as after a row's own second click ([`row_picks_bodies`]).
+fn keep_held_whole_picks(whole: &mut Vec<WholeComponent>, picked: &[Sel]) {
+    let held = |b: &String| picked.contains(&Sel::Body { name: b.clone() });
+    let (kept, dropped): (Vec<WholeComponent>, Vec<WholeComponent>) = whole.drain(..).partition(|w| w.bodies.iter().all(held));
+    *whole = kept;
+    for b in dropped.iter().flat_map(|w| &w.added).filter(|b| held(b)) {
+        for w in whole.iter_mut().filter(|w| w.bodies.contains(b) && !w.added.contains(b)) {
+            w.added.push(b.clone());
+        }
+    }
+}
+
+/// As-built, Rigid Group: the component placed at `path` was picked whole, as these bodies, of
+/// which it put `added` into Components. Kept while Components holds them all.
+pub(crate) fn picked_whole_component(d: &mut Dialog, path: &[u64], bodies: &[String], added: &[String]) {
+    let held = d.inputs.first().is_some_and(|i| bodies.iter().all(|b| i.items.contains(&Sel::Body { name: b.clone() })));
+    let Some(whole_components) = whole_picks_mut(&mut d.kind) else { return };
+    if held && !bodies.is_empty() && !whole_components.iter().any(|w| w.path == path) {
+        whole_components.push(WholeComponent { path: path.to_vec(), bodies: bodies.to_vec(), added: added.to_vec() });
+    }
+}
+
+/// A component's Browser row clicked while a window takes bodies: `offer` puts `bodies` in (`true`:
+/// only adds) or toggles them (`false`), and says whether the window took them. As-Built and Rigid
+/// Group count a component picked by its row whole (#30313): a second click on that row takes out
+/// only the bodies it added and no other whole pick holds, and hands those another one holds to
+/// it, so its own second click takes them out; a row with bodies not yet picked adds them; a row
+/// whose bodies are all picked adds it as a component of its own when it is nested with one picked
+/// whole, and otherwise takes them out. Other windows toggle the bodies.
+pub(crate) fn row_picks_bodies(
+    app: &mut SolveApp,
+    path: &[u64],
+    bodies: &[String],
+    offer: impl FnOnce(&mut SolveApp, &[String], bool) -> bool,
+) -> bool {
+    let state = app.dialog.as_ref().and_then(|d| match &d.kind {
+        Kind::Assembly(k) => whole_picks(k).map(|whole| (whole.clone(), d.inputs.first().map(|i| i.items.clone()).unwrap_or_default())),
+        _ => None,
+    });
+    let Some((whole, items)) = state else { return offer(app, bodies, false) };
+    let picked = |b: &String| items.contains(&Sel::Body { name: b.clone() });
+    let before = whole.len();
+    if let Some(own) = whole.iter().find(|w| w.path == path) {
+        let held_elsewhere = |b: &String| whole.iter().any(|w| w.path != path && w.bodies.contains(b));
+        let (kept, out): (Vec<String>, Vec<String>) = own.added.iter().filter(|b| picked(b)).cloned().partition(|b| held_elsewhere(b));
+        // Nothing of its own to take out: adding what is all there already changes nothing, and
+        // still asks the window whether it takes bodies now.
+        let took = if out.is_empty() { offer(app, bodies, true) } else { offer(app, &out, false) };
+        if took && let Some(d) = app.dialog.as_mut() {
+            if let Some(list) = whole_picks_mut(&mut d.kind) {
+                list.retain(|w| w.path != path);
+                for w in list.iter_mut() {
+                    for b in kept.iter().filter(|b| w.bodies.contains(b)) {
+                        if !w.added.contains(b) {
+                            w.added.push(b.clone());
+                        }
+                    }
+                }
+            }
+            d.drag_undo.picked();
+        }
+        return took;
+    }
+    let added: Vec<String> = bodies.iter().filter(|b| !picked(b)).cloned().collect();
+    let nested = whole.iter().any(|w| path.starts_with(&w.path) || w.path.starts_with(path));
+    if added.is_empty() && !nested {
+        return offer(app, bodies, false);
+    }
+    let took = offer(app, bodies, true);
+    if took && let Some(d) = app.dialog.as_mut() {
+        picked_whole_component(d, path, bodies, &added);
+        // A row that only counts its component whole picks nothing into Components: it still goes
+        // back with Undo.
+        if whole_picks_mut(&mut d.kind).is_some_and(|list| list.len() != before) {
+            d.drag_undo.picked();
+        }
+    }
+    took
 }
 
 /// As-built without exactly two components in Components: they are still being picked, or one
@@ -3767,6 +4232,7 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
             if !custom_name.is_empty() {
                 p["name"] = json!(custom_name);
             }
+            p["capture"] = json!(f.capture_position);
             for (i, key) in ["a_alignment", "b_alignment"].into_iter().enumerate() {
                 if let Some(value) = &alignment[i] {
                     p[key] = value.clone();
@@ -3854,7 +4320,7 @@ pub fn animate(app: &SolveApp, k: &Asm, cmds: &mut Vec<(String, Value)>) {
     }
     let kind = f.joint_kind();
     let tau = std::f64::consts::TAU;
-    let wave = (f.phase * tau).sin();
+    let wave = (f.phase * tau).det_sin();
     let values: Vec<String> = (0..kind.dofs().len())
         .map(|i| {
             let limited = f.limits.get(i).filter(|l| l.0);
@@ -3865,7 +4331,7 @@ pub fn animate(app: &SolveApp, k: &Asm, cmds: &mut Vec<(String, Value)>) {
             }) {
                 // Back and forth between the limits.
                 Some((lo, hi)) => {
-                    let v = lo + (hi - lo) * (0.5 - 0.5 * (f.phase * tau).cos());
+                    let v = lo + (hi - lo) * (0.5 - 0.5 * (f.phase * tau).det_cos());
                     if angle { format!("{} deg", v.to_degrees()) } else { format!("{v} mm") }
                 }
                 None if angle && i == 0 => format!("{} deg", f.phase * 360.0),
@@ -3896,7 +4362,10 @@ pub fn animate(app: &SolveApp, k: &Asm, cmds: &mut Vec<(String, Value)>) {
 pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Option<Result<Built, String>> {
     // Any feature, when components are placed away from their frames: the preview must show
     // the world the viewport shows.
-    let moves = cmds.iter().all(|(c, _)| MOVES.contains(&c.as_str()));
+    // An edited Capture Position too, renamed or not: it only places occurrences (#28548).
+    let capture = |c: &str, p: &Value| c == "timeline.redefine" && p.get("command").and_then(Value::as_str) == Some("component.capture_position");
+    let edits_capture = cmds.iter().any(|(c, p)| capture(c, p));
+    let moves = cmds.iter().all(|(c, p)| MOVES.contains(&c.as_str()) || capture(c, p) || (edits_capture && c == "timeline.rename"));
     let was_placed = moves || solidcraft_engine::frames::placed(s);
     // A plugin's run can make a component and move it, in a design that has none placed yet:
     // only its result says so, and that is where the component has to show.
@@ -3912,7 +4381,11 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
         .iter()
         .zip(&preview.replies)
         .find(|((c, _), r)| {
-            c == "joint.drive" && (r["stopped_by_loop"].is_object() || r["stopped_by_contact"].is_object() || r["unconnected"].is_string())
+            c == "joint.drive"
+                && (r["stopped_by_loop"].is_object()
+                    || r["stopped_by_contact"].is_object()
+                    || r["unconnected"].is_string()
+                    || nothing_moved_why(r).is_some())
         })
         .map(|(_, r)| r.clone());
     // Keep the placement report for Constrain's freedom line. Its round-part Center mode
@@ -3933,13 +4406,21 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
     } else {
         colors
     };
-    let joint_motion = cmds.iter().all(|(id, _)| id.starts_with("joint."));
-    Some(build_world_scene(&mut preview, colors, joint_motion).map(|mut built| {
+    let scene = if cmds.iter().all(|(id, _)| id.starts_with("joint.")) {
+        WorldScene::JointMotion
+    } else if cmds.iter().all(|(id, _)| id == "plugin.run") {
+        // A plugin run's new bodies as Run leaves them: in their colours (#19707), and
+        // see-through where they are, so a part shows through the stock around it (#33150).
+        WorldScene::PluginRun
+    } else {
+        WorldScene::Feature
+    };
+    Some(build_world_scene(&mut preview, colors, scene).map(|mut built| {
         if cmds.iter().any(|(id, _)| matches!(id.as_str(), "joint.create" | "joint.edit")) {
             let raw = s.model.state();
-            let before_frames = s.doc.body_frames_with_source(&raw);
+            let before_frames = s.placed_document().body_frames_with_source(&raw);
             let mut to_document = std::collections::HashMap::new();
-            for (name, _, _, _, frame) in preview.doc.body_frames_with_source(&raw) {
+            for (name, _, _, _, frame) in preview.shown_doc.body_frames_with_source(&raw) {
                 if let Some((_, _, _, _, before)) = before_frames.iter().find(|(old, ..)| old == &name)
                     && let Ok(inverse) = solidcraft_kernel::affine::inverse(&frame)
                     && let Ok(mapping) = solidcraft_kernel::affine::then(&inverse, before)
@@ -3972,7 +4453,7 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
         }
         // Deleting the last body still draws its removed-material ghost.
         if plugin && built.bounds.is_empty() && !built.replaced.is_empty() {
-            built.bounds = before.bodies.iter().fold(Aabb3::EMPTY, |b, body| b.union(&body.mesh().bounds()));
+            built.bounds = crate::preview::state_bounds(&before);
         }
         built.centrelines = centrelines;
         built
@@ -3981,20 +4462,33 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
 
 /// Draw a placed model before and after an assembly edit using the common preview scene.
 pub(crate) fn build_world_preview(mut preview: solidcraft_engine::Preview, colors: Colors) -> Result<Built, String> {
-    build_world_scene(&mut preview, colors, false)
+    build_world_scene(&mut preview, colors, WorldScene::Feature)
 }
 
-fn build_world_scene(preview: &mut solidcraft_engine::Preview, colors: Colors, joint_motion: bool) -> Result<Built, String> {
+/// What [`build_world_scene`] draws the placed model's change as.
+#[derive(Clone, Copy)]
+enum WorldScene {
+    /// A feature: its new and changed bodies, in the preview's colours.
+    Feature,
+    /// Joints posed: the parts where they go, with nothing tinted as new or cut.
+    JointMotion,
+    /// A plugin's run: as [`WorldScene::Feature`], with its new bodies as Run leaves them.
+    PluginRun,
+}
+
+fn build_world_scene(preview: &mut solidcraft_engine::Preview, colors: Colors, scene: WorldScene) -> Result<Built, String> {
     let (before, after) = (&preview.before, &preview.after);
-    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if joint_motion { crate::preview::build_motion(before, after, colors) } else { crate::preview::build(before, after, colors) }
+    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match scene {
+        WorldScene::Feature => crate::preview::build(before, after, colors),
+        WorldScene::JointMotion => crate::preview::build_motion(before, after, colors),
+        WorldScene::PluginRun => crate::preview::build_plugin_run(preview, colors),
     }));
     match built {
         Ok(mut b) => {
             if !colors.ghost {
                 b.scene.ghost.clear();
             }
-            b.bounds = after.bodies.iter().fold(Aabb3::EMPTY, |acc, x| acc.union(&x.mesh().bounds()));
+            b.bounds = crate::preview::state_bounds(after);
             // The joints the preview posed: what a reader of the pose sees the preview show.
             b.joints = preview.joints.clone();
             b.routes = preview.routes.take();
@@ -4025,8 +4519,19 @@ pub fn drive_stop(reply: &Value) -> Option<String> {
     if let Some(l) = reply.get("stopped_by_loop").filter(|v| v.is_object()) {
         return Some(tr!("drive.stopped_by_loop", value = &at, joint = &name(&l["joint"])));
     }
-    let c = reply.get("stopped_by_contact").filter(|v| v.is_object())?;
+    let Some(c) = reply.get("stopped_by_contact").filter(|v| v.is_object()) else {
+        return nothing_moved_why(reply).map(str::to_string);
+    };
     Some(tr!("drive.stopped_by_contact", value = &at, a = &name(&c["a"]), b = &name(&c["b"])))
+}
+
+/// Why a drive moved nothing, as `joint.drive` words it: a joint in error says what is wrong
+/// with it, which the Drive Joints dialog used to leave out (#32602).
+fn nothing_moved_why(reply: &Value) -> Option<&str> {
+    if reply.get("moved").and_then(Value::as_bool) != Some(false) {
+        return None;
+    }
+    reply.get("reason").and_then(Value::as_str)
 }
 
 // ---- overlay ----
@@ -4284,7 +4789,7 @@ fn plane_disc(painter: &egui::Painter, proj: &Proj, at: Vec3, z: Vec3, r: f64, c
     let rim: Vec<Pos2> = (0..SIDES)
         .filter_map(|i| {
             let a = std::f64::consts::TAU * i as f64 / SIDES as f64;
-            proj.to_screen(at + (ax * a.cos() + ay * a.sin()) * r)
+            proj.to_screen(at + (ax * a.det_cos() + ay * a.det_sin()) * r)
         })
         .collect();
     if rim.len() < SIDES {
@@ -4467,7 +4972,7 @@ pub(crate) const FOLDER_JOINTS_KEY: &str = "timeline_joints:";
 #[derive(Clone, Copy)]
 pub(crate) enum JointRun<'a> {
     Loose,
-    Folder { id: u64, name: &'a str },
+    Folder { id: solidcraft_engine::doc::ids::ObjectId, name: &'a str },
 }
 
 impl JointRun<'_> {
@@ -4799,20 +5304,42 @@ pub(crate) fn timeline_joint_rows(app: &mut SolveApp, ui: &mut egui::Ui, ids: Op
     }
 }
 
-/// The Joints folder at the end of the Browser: a row per joint (double-click edits, the menu
+/// The eye belongs to the joint even in a placement's folder. Only the root
+/// folder can hide every glyph without switching the individual eyes off.
+fn joint_eye_note(folder_shown: bool) -> Option<String> {
+    (!folder_shown).then(|| tr!("browser.hidden_by_folder", folder = tr!("ui.joints")))
+}
+
+/// The Joints folder at the top of the Browser: a row per joint (double-click edits, the menu
 /// edits, drives, suppresses or deletes). Returns the joint whose row is under the pointer.
 pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, depth: usize) -> Option<u64> {
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
     let mut joints: Vec<(u64, String, JointKind, bool, Option<Constraint>)> =
         app.session.doc.assembly.joints.iter().map(|j| (j.id, j.name.clone(), j.kind, j.suppressed, j.constraint)).collect();
+    let mut origins: Vec<String> = app.session.doc.assembly.origins.iter().map(|o| o.name.clone()).collect();
     app.tree.picked_joints.retain(|p| joints.iter().any(|j| j.0 == *p));
-    // A search keeps the joints that match (the folder's eye stays the folder's own).
+    // A search keeps the joints that match (the folder's eye stays the folder's own), from every
+    // level: the subassemblies' Joints rows aren't drawn while searching.
     let searching = app.tree.search.on();
     if let Some(hits) = app.tree.search.hits() {
         joints.retain(|j| hits.joint(j.0));
+        origins.retain(|name| hits.joint_origin(name));
     }
-    if joints.is_empty() {
+    if joints.is_empty() && origins.is_empty() {
         return None;
+    }
+    // Otherwise it lists the joints of the assembly being edited: the design's own, or while a
+    // subassembly is edited in place, that subassembly's. Each subassembly lists its own joints
+    // in its own row. The row stays while any joint has a glyph, for its eye, which hides them all.
+    if !searching {
+        let doc = app.session.doc.clone();
+        match edited_assembly(&app.session) {
+            Some((path, component)) => {
+                let owned: HashSet<u64> = owned_joints(&doc, &path, component).into_iter().map(|j| j.id).collect();
+                joints.retain(|j| owned.contains(&j.0));
+            }
+            None => joints.retain(|j| design_owns_joint(&doc, j.0)),
+        }
     }
     // Drawn like every other browser node (its fold, eye and rows publish `fold:Joints`,
     // `eye:Joints`, `row:<name>`). The folder's eye is its own: hiding it hides every joint's
@@ -4830,7 +5357,9 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
             depth,
             fold: Some(open),
             eye: Some(folder_shown),
-            icon: "folder",
+            // The design's own joints show the joint icon alone; a placement's folders of the
+            // joints that attach it keep the folder (`component_joints`).
+            icon: "joint",
             label: "Joints",
             dim: !folder_shown || searching,
             status,
@@ -4848,6 +5377,9 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
     }
     let mut dialog: Option<Dialog> = None;
     let mut hovered = None;
+    let hidden = joint_eye_note(folder_shown);
+    // A match on an origin alone does not bring unrelated motion links into the search.
+    let links = if searching && joints.is_empty() { Vec::new() } else { link_rows(&app.session) };
     for (id, name, kind, suppressed, constraint) in joints {
         let visible = app.session.joint_visible(id);
         let selected = app.tree.picked_joints.contains(&id);
@@ -4855,18 +5387,23 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         let emphasis = app.tree.search.hits().and_then(|h| h.span(&name));
         let (icon, tip) = joint_look(kind, constraint);
         let status_tip = joint_status_tip(app, id, &name, &tip, "");
+        // The two placements it joins, as the placements' own folders name them.
+        let joined = joined_names(&app.session.doc, id);
         let r = node_row(
             rows,
-            Spec { key: &joint_key, ..Default::default() },
+            Spec { key: &joint_key, item: true, class: crate::browser::class::JOINT, ..Default::default() },
             Row {
                 depth: depth + 1,
                 eye: Some(visible),
                 icon,
                 label: &name,
+                secondary: &joined,
                 name: true,
                 rename: true,
                 selected,
                 dim: suppressed || !visible || !folder_shown,
+                eye_note: hidden.as_deref().filter(|_| visible),
+                count: if suppressed { solidcraft_ui_text::tr_label("Suppressed") } else { "" },
                 emphasis,
                 status: joint_status(app, id, suppressed),
                 status_tip: status_tip.as_ref(),
@@ -4884,7 +5421,11 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
             let _ = app.run("browser.visibility", json!({ "joints": [id], "visible": !visible }));
         // The slower second click on the only selected joint renames it and keeps it selected.
         } else if r.clicked && !(r.slow_rename && app.tree.picked_joints == [id]) {
-            pick_joint(app, id, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
+            if r.keyed {
+                pick_joint_by_key(app, id);
+            } else {
+                pick_joint(app, id, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
+            }
         }
         if r.slow_rename {
             crate::browser::start_inline_rename(app, crate::context_menu::RenameWhat::Joint(id), r.name_at());
@@ -4900,9 +5441,9 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
             crate::context_menu::open_for(app, at, crate::context_menu::Target::Joint { id });
         }
     }
+    crate::browser::joint_origin_rows(app, rows, depth + 1, origins, hidden.as_deref());
     // Then a row per motion link (Motion Link, Gear, Rack and Pinion, Screw and Cam): the links
     // were only ever in `joint.list`, so they could not be seen, changed or deleted here (#6825).
-    let links = link_rows(&app.session);
     let n = app.session.doc.assembly.links.len();
     app.tree.picked_links.retain(|i| *i < n);
     for (index, label, icon, tip) in links {
@@ -4910,14 +5451,15 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         let link_key = format!("link:{index}");
         let r = node_row(
             rows,
-            Spec { key: &link_key, ..Default::default() },
+            Spec { key: &link_key, item: true, class: crate::browser::class::LINK, ..Default::default() },
             Row { depth: depth + 1, icon, label: &label, name: true, selected, dim: !folder_shown, ..Default::default() },
         );
         if let (Some(resp), Some(tip)) = (&r.resp, &tip) {
             resp.clone().backing_on_hover_text(tip.as_str());
         }
         if r.clicked {
-            pick_link(app, index, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
+            // A key picks the link alone, Cmd/Ctrl held or not.
+            pick_link(app, index, !r.keyed && rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
         }
         if r.double {
             dialog = edit_link(app, index);
@@ -5050,39 +5592,114 @@ pub fn pick_joint(app: &mut SolveApp, id: u64, add: bool) {
     }
 }
 
-/// A placement's Joints folder (#9130): the design's joints that attach this placement (it is
-/// one of the two they join), each beside the placement it joins this one to. The rows are the
-/// same joints as the root Joints folder's and act the same: a click picks the joint, a
-/// double-click edits it, the eye shows or hides its glyph and the menu is the joint's menu.
-/// The folder starts closed and has no eye of its own (the root folder's eye hides every joint
-/// glyph); it isn't drawn for a placement no joint attaches. `key` is the placement's row key.
-/// Returns the joint whose row is under the pointer.
+/// An arrow key moving onto a joint's Browser row: the joint becomes the pick, alone (a motion link
+/// picked before is let go too). Unlike a plain click, it never unpicks the joint already picked
+/// alone.
+pub fn pick_joint_by_key(app: &mut SolveApp, id: u64) {
+    app.tree.picked_joints.clear();
+    app.tree.picked_links.clear();
+    pick_joint(app, id, false);
+}
+
+/// A placement's Joints folders (#9130), above its Origin: the joints that attach this placement
+/// (it is one of the two they join), each beside the placement it joins this one to, in a folder
+/// per assembly they belong to, named after it: "Joints in <the open design>" for the design's
+/// own, "Joints in <subassembly>" for a subassembly's. The rows are the same joints as the root
+/// Joints row's and act the same: a click picks the joint, a double-click edits it, the eye
+/// shows or hides its glyph and the menu is the joint's menu. A folder starts closed and has no
+/// eye of its own (the root row's eye hides every joint glyph); none is drawn for a placement no
+/// joint attaches. `key` is the placement's row key. Returns the joint whose row is under the
+/// pointer.
 pub fn component_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, path: &[u64], key: &str, depth: usize) -> Option<u64> {
-    use crate::browser::{Row, Spec, is_open, node_row, toggle};
     // A search lists the joints it finds in the root folder.
     if app.tree.search.on() {
         return None;
     }
     let joints = placement_joints(&app.session.doc, path);
+    let mut owners: Vec<u64> = Vec::new();
+    for j in joints.iter() {
+        if !owners.contains(&j.owner) {
+            owners.push(j.owner);
+        }
+    }
+    let mut hovered = None;
+    for owner in owners {
+        let list: Vec<PlacementJoint> = joints.iter().filter(|j| j.owner == owner).cloned().collect();
+        // A subassembly's name comes from the index, made once per design version.
+        let assembly = if owner == 0 { crate::documents::tab_name(app, &app.session) } else { owner_name(&app.session.doc, owner) };
+        let label = tr!("browser.joints_in", assembly = &assembly).to_string();
+        // The design's folder keeps the key it always had, so whether it is open carries over.
+        let group_key = if owner == 0 { format!("{key}/joints") } else { format!("{key}/joints-in:{owner}") };
+        if let Some(joint) = joint_group(app, rows, &list, &group_key, "joint_folder", &label, depth) {
+            hovered = Some(joint);
+        }
+    }
+    hovered
+}
+
+/// A subassembly's own Joints row, below the folders of the joints that attach it and above its
+/// Origin: the joints between the parts inside it, which no part outside it takes part in. A
+/// flexible occurrence of a linked subassembly lists the linked design's joints it has for
+/// itself; a subassembly made in this design lists its joints at each of its placements. It
+/// shows the joint icon alone, as the design's own Joints row does, and starts closed.
+/// `component` is what the placement places. Returns the joint whose row is under the pointer.
+pub fn assembly_joints(
+    app: &mut SolveApp,
+    rows: &mut crate::ui_kit::browser::Rows<'_>,
+    path: &[u64],
+    component: u64,
+    key: &str,
+    depth: usize,
+) -> Option<u64> {
+    if app.tree.search.on() {
+        return None;
+    }
+    let joints = owned_joints(&app.session.doc, path, component);
+    joint_group(app, rows, &joints, &format!("{key}/own-joints"), "joint", "Joints", depth)
+}
+
+/// A closed-at-first group row of `joints` under `key` with `icon` and `label`, and a row per
+/// joint when it is open. Nothing is drawn for no joints. Returns the joint whose row is under
+/// the pointer.
+fn joint_group(
+    app: &mut SolveApp,
+    rows: &mut crate::ui_kit::browser::Rows<'_>,
+    joints: &[PlacementJoint],
+    key: &str,
+    icon: &str,
+    label: &str,
+    depth: usize,
+) -> Option<u64> {
+    use crate::browser::{Row, Spec, is_open, node_row, toggle};
     if joints.is_empty() {
         return None;
     }
-    let key = format!("{key}/joints");
-    let open = is_open(app, &key, false);
+    let open = is_open(app, key, false);
+    let folder_shown = !app.session.folder_hidden("c0/joints");
+    let hidden = joint_eye_note(folder_shown);
+    // A closed group shows the worst state of the joints in it (#27039).
     let (status, status_tip) = if open { (None, None) } else { worst_joint_status(app, &joints.iter().map(|j| j.id).collect::<Vec<_>>()) };
     let r = node_row(
         rows,
-        Spec { key: &key, ..Default::default() },
-        Row { depth, fold: Some(open), icon: "folder", label: "Joints", status, status_tip: status_tip.as_ref(), ..Default::default() },
+        Spec { key, ..Default::default() },
+        Row {
+            depth,
+            fold: Some(open),
+            icon,
+            label,
+            dim: !folder_shown,
+            tip: hidden.as_deref(),
+            status,
+            status_tip: status_tip.as_ref(),
+            ..Default::default()
+        },
     );
     if r.fold || r.clicked {
-        toggle(app, &key, false);
+        toggle(app, key, false);
     }
     if !open {
         return None;
     }
-    // Hiding the root folder hides every glyph: these rows fade with it, as its own rows do.
-    let folder_shown = !app.session.folder_hidden("c0/joints");
     let mut dialog: Option<Dialog> = None;
     let mut hovered = None;
     for j in joints.iter().cloned() {
@@ -5094,7 +5711,7 @@ pub fn component_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::R
         let status_tip = joint_status_tip(app, id, &j.name, &tip, "");
         let r = node_row(
             rows,
-            Spec { key: &joint_key, ..Default::default() },
+            Spec { key: &joint_key, item: true, class: crate::browser::class::JOINT, ..Default::default() },
             Row {
                 depth: depth + 1,
                 eye: Some(visible),
@@ -5105,6 +5722,8 @@ pub fn component_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::R
                 rename: true,
                 selected,
                 dim: j.suppressed || !visible || !folder_shown,
+                eye_note: hidden.as_deref().filter(|_| visible),
+                count: if j.suppressed { solidcraft_ui_text::tr_label("Suppressed") } else { "" },
                 status: joint_status(app, id, j.suppressed),
                 status_tip: status_tip.as_ref(),
                 ..Default::default()
@@ -5120,7 +5739,11 @@ pub fn component_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::R
             let _ = app.run("browser.visibility", json!({ "joints": [id], "visible": !visible }));
         // The slower second click on the only selected joint renames it and keeps it selected.
         } else if r.clicked && !(r.slow_rename && app.tree.picked_joints == [id]) {
-            pick_joint(app, id, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
+            if r.keyed {
+                pick_joint_by_key(app, id);
+            } else {
+                pick_joint(app, id, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
+            }
         }
         if r.slow_rename {
             crate::browser::start_inline_rename(app, crate::context_menu::RenameWhat::Joint(id), r.name_at());
@@ -5153,51 +5776,159 @@ pub(crate) struct PlacementJoint {
     pub suppressed: bool,
     /// The name of the placement the joint joins this one to (empty when there is none).
     pub other: String,
+    /// The placement of the subassembly the joint belongs to, 0 for the design's own.
+    pub owner: u64,
 }
 
 /// The joints that attach the placement at `path` (its last occurrence is one of the two a
-/// joint joins), in the design's joint order.
-/// Made once per design version for every placement (see [`placement_joints`]): the Browser asks
+/// joint joins) and that it doesn't own itself, in the design's joint order.
+/// Made once per design version for every placement (see [`with_joint_index`]): the Browser asks
 /// for each expanded placement's joints at every frame, and each ask went through every joint of
 /// the design, naming the other placement by a search of every occurrence.
 pub(crate) fn placement_joints(doc: &std::sync::Arc<solidcraft_engine::doc::Document>, path: &[u64]) -> std::sync::Arc<[PlacementJoint]> {
     let Some(&occ) = path.last() else { return std::sync::Arc::from([]) };
+    with_joint_index(doc, |index| index.attach.get(&occ).cloned()).unwrap_or_else(|| std::sync::Arc::from([]))
+}
+
+/// The joints a subassembly placed at `path` (placing `component`) owns: those whose two sides
+/// are both inside it and not both inside one placement within it, in the design's joint order.
+pub(crate) fn owned_joints(doc: &std::sync::Arc<solidcraft_engine::doc::Document>, path: &[u64], component: u64) -> Vec<PlacementJoint> {
+    let Some(&occ) = path.last() else { return Vec::new() };
+    with_joint_index(doc, |index| {
+        let mut list: Vec<(usize, PlacementJoint)> = Vec::new();
+        list.extend(index.owned_by_occurrence.get(&occ).into_iter().flatten().cloned());
+        list.extend(index.owned_by_component.get(&component).into_iter().flatten().cloned());
+        list.sort_by_key(|(order, _)| *order);
+        list.dedup_by_key(|(_, j)| j.id);
+        Some(list.into_iter().map(|(_, j)| j).collect())
+    })
+    .unwrap_or_default()
+}
+
+/// The subassembly being edited in place, as its placement path and component: the active
+/// component when it places parts of its own, else the nearest assembly above it (a part edited
+/// in place inside a subassembly is in that subassembly). `None` when that is the design itself.
+pub(crate) fn edited_assembly(s: &Session) -> Option<(Vec<u64>, u64)> {
+    let doc = &s.doc;
+    if s.active_component == 0 {
+        return None;
+    }
+    let path = s.active_occurrence_path.clone().unwrap_or_else(|| doc.first_path(s.active_component));
+    (1..=path.len()).rev().find_map(|depth| {
+        let component = doc.occurrences.iter().find(|o| o.id == path[depth - 1])?.component;
+        doc.occurrences.iter().any(|o| o.parent == component).then(|| (path[..depth].to_vec(), component))
+    })
+}
+
+/// Whether joint `id` belongs to the design itself rather than to a subassembly inside it
+/// (one of its sides is a placement of the design's own, or a part reached through one).
+pub(crate) fn design_owns_joint(doc: &std::sync::Arc<solidcraft_engine::doc::Document>, id: u64) -> bool {
+    with_joint_index(doc, |index| Some(index.design.contains(&id))).unwrap_or(true)
+}
+
+/// `f` with the joint index of `doc`, made once per design version.
+fn with_joint_index<T>(doc: &std::sync::Arc<solidcraft_engine::doc::Document>, f: impl FnOnce(&JointIndex) -> Option<T>) -> Option<T> {
     PLACEMENT_JOINTS.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if !cache.as_ref().is_some_and(|(held, _)| std::sync::Arc::ptr_eq(held, doc)) {
-            *cache = Some((doc.clone(), placement_joint_index(doc)));
+        if !cache.as_ref().is_some_and(|(held, _)| std::ptr::eq(held.as_ptr(), std::sync::Arc::as_ptr(doc))) {
+            *cache = Some((std::sync::Arc::downgrade(doc), placement_joint_index(doc)));
         }
-        cache.as_ref().and_then(|(_, by)| by.get(&occ).cloned()).unwrap_or_else(|| std::sync::Arc::from([]))
+        cache.as_ref().and_then(|(_, index)| f(index))
     })
 }
 
 thread_local! {
-    /// [`placement_joint_index`] of the document it holds.
-    #[allow(clippy::type_complexity)]
-    static PLACEMENT_JOINTS: std::cell::RefCell<Option<(std::sync::Arc<solidcraft_engine::doc::Document>, std::collections::HashMap<u64, std::sync::Arc<[PlacementJoint]>>)>> =
+    /// [`placement_joint_index`] of the document it holds, weakly: a closed design's is freed.
+    static PLACEMENT_JOINTS: std::cell::RefCell<Option<(std::sync::Weak<solidcraft_engine::doc::Document>, JointIndex)>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Each occurrence's joints, in the design's joint order, in one pass over the joints.
-fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> std::collections::HashMap<u64, std::sync::Arc<[PlacementJoint]>> {
-    let names: std::collections::HashMap<u64, &str> = doc.occurrences.iter().rev().map(|o| (o.id, o.name.as_str())).collect();
+/// Where the Browser lists each joint.
+#[derive(Default)]
+struct JointIndex {
+    /// Per occurrence: the joints that attach it and that it doesn't own itself.
+    attach: std::collections::HashMap<u64, std::sync::Arc<[PlacementJoint]>>,
+    /// Per flexible occurrence of a linked subassembly: the linked design's joints it has for
+    /// itself, with their place in the design's joint order.
+    owned_by_occurrence: std::collections::HashMap<u64, Vec<(usize, PlacementJoint)>>,
+    /// Per subassembly made in this design: the joints between the parts inside it, listed at
+    /// every placement of it.
+    owned_by_component: std::collections::HashMap<u64, Vec<(usize, PlacementJoint)>>,
+    /// The joints the design owns itself.
+    design: std::collections::HashSet<u64>,
+    /// The name of each subassembly placement that owns a joint, for its "Joints in …" folders.
+    owner_names: std::collections::HashMap<u64, String>,
+    /// Per joint: the two placements it joins, one level below its owner ("Base:1 – Arm:1"),
+    /// shown beside it in its owner's Joints row.
+    joined: std::collections::HashMap<u64, String>,
+}
+
+/// The two placements joint `id` joins in the assembly that owns it ("Base:1 – Arm:1").
+pub(crate) fn joined_names(doc: &std::sync::Arc<solidcraft_engine::doc::Document>, id: u64) -> String {
+    with_joint_index(doc, |index| index.joined.get(&id).cloned()).unwrap_or_default()
+}
+
+/// The name of the subassembly placed at `owner`, which owns some of the design's joints.
+pub(crate) fn owner_name(doc: &std::sync::Arc<solidcraft_engine::doc::Document>, owner: u64) -> String {
+    with_joint_index(doc, |index| index.owner_names.get(&owner).cloned()).unwrap_or_default()
+}
+
+/// Where each joint is listed, in the design's joint order, in one pass over the joints. Which
+/// placement owns a joint is the design's to say ([`solidcraft_engine::doc::joints::Joint::owner`]);
+/// this only groups the joints for the Browser.
+fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> JointIndex {
+    use std::collections::{HashMap, HashSet};
+    let names: HashMap<u64, &str> = doc.occurrences.iter().rev().map(|o| (o.id, o.name.as_str())).collect();
     let name_of = |o: u64| names.get(&o).map(|n| (*n).to_string()).unwrap_or_default();
-    let mut by: std::collections::HashMap<u64, Vec<PlacementJoint>> = std::collections::HashMap::new();
-    for j in &doc.assembly.joints {
-        let joint = |other: u64| PlacementJoint {
+    let component_of: HashMap<u64, u64> = doc.occurrences.iter().map(|o| (o.id, o.component)).collect();
+    let component_names: HashMap<u64, &str> = doc.components.iter().map(|c| (c.id, c.name.as_str())).collect();
+    // The flexible occurrences' own joints (`LinkTree::flexible`): owned by that occurrence,
+    // not by every placement of the linked component.
+    let linked: HashSet<u64> =
+        doc.links.values().filter_map(|l| l.tree.as_ref()).flat_map(|t| t.flexible.values().flat_map(|joints| joints.values().copied())).collect();
+    let mut index = JointIndex::default();
+    let mut attach: HashMap<u64, Vec<PlacementJoint>> = HashMap::new();
+    for (order, j) in doc.assembly.joints.iter().enumerate() {
+        // A joint attaches, on each side, the placement one level below the assembly that owns
+        // it: a part or subassembly placed in that assembly. A part deeper down lists only the
+        // joints of the assembly it is placed in, never those of an assembly further up. A side
+        // on the owner's own bodies attaches nothing, and is named after the owner's placement.
+        let (owned_at, at_a, at_b) = j.attaches(doc);
+        let owner = owned_at.last().copied().unwrap_or(0);
+        if owner != 0 && !index.owner_names.contains_key(&owner) {
+            let name = component_of.get(&owner).and_then(|c| component_names.get(c)).map(|n| (*n).to_string()).unwrap_or_default();
+            index.owner_names.insert(owner, name);
+        }
+        let joint = |other: &str| PlacementJoint {
             id: j.id,
             name: j.name.clone(),
             kind: j.kind,
             constraint: j.constraint,
             suppressed: j.suppressed,
-            other: name_of(other),
+            other: other.to_string(),
+            owner,
         };
-        by.entry(j.a.occurrence).or_default().push(joint(j.b.occurrence));
-        if j.b.occurrence != j.a.occurrence {
-            by.entry(j.b.occurrence).or_default().push(joint(j.a.occurrence));
+        let (name_a, name_b) = (name_of(at_a.unwrap_or(j.a.occurrence)), name_of(at_b.unwrap_or(j.b.occurrence)));
+        // The assembly's own rows name both placements the joint joins, as a placement's folder
+        // names the one it joins that placement to.
+        let joined = [name_a.as_str(), name_b.as_str()].into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join(" – ");
+        if owner == 0 {
+            index.design.insert(j.id);
+        } else if linked.contains(&j.id) {
+            index.owned_by_occurrence.entry(owner).or_default().push((order, joint(&joined)));
+        } else if let Some(component) = component_of.get(&owner) {
+            index.owned_by_component.entry(*component).or_default().push((order, joint(&joined)));
+        }
+        index.joined.insert(j.id, joined);
+        if let Some(at) = at_a {
+            attach.entry(at).or_default().push(joint(&name_b));
+        }
+        if let Some(at) = at_b.filter(|b| Some(*b) != at_a) {
+            attach.entry(at).or_default().push(joint(&name_a));
         }
     }
-    by.into_iter().map(|(o, list)| (o, list.into())).collect()
+    index.attach = attach.into_iter().map(|(o, list)| (o, list.into())).collect();
+    index
 }
 
 #[cfg(test)]
@@ -5211,18 +5942,7 @@ mod pick_tests;
 /// Is a named joint origin's triad drawn: its occurrence shown (with its parents), and the
 /// Joints folder shown in the design and on that placement. Hidden hardware keeps no triad.
 pub fn origin_drawn(s: &Session, name: &str) -> bool {
-    let Some(o) = s.doc.assembly.origins.iter().find(|o| o.name == name) else { return false };
-    if s.folder_hidden("c0/joints") {
-        return false;
-    }
-    if o.origin.occurrence == 0 {
-        return true;
-    }
-    let Some(occ) = s.doc.occurrences.iter().find(|x| x.id == o.origin.occurrence) else { return false };
-    // The origin's own placement, not its component's first one (copies hide separately).
-    let mut path = s.doc.first_path(occ.parent);
-    path.push(occ.id);
-    s.occurrence_visible(&path) && !s.folder_hidden(&format!("{}/joints", Session::folder_scope(&path)))
+    s.joint_origin_drawn(name)
 }
 
 /// Named joint origins in the viewport: a small triad where each sits.
@@ -5240,7 +5960,9 @@ pub fn origins(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
                 painter.line_segment([c, tip], Stroke::new(2.0, col));
             }
         }
-        painter.circle(c, 4.5, t.panel, Stroke::new(1.5, t.text));
+        let picked = app.session.selection.iter().any(|s| matches!(s, Sel::JointOrigin { name: n } if *n == name));
+        let rim = if picked { Stroke::new(2.5, t.sel_edge) } else { Stroke::new(1.5, t.text) };
+        painter.circle(c, 4.5, t.panel, rim);
     }
 }
 
@@ -5265,9 +5987,25 @@ pub fn drawn_joints(app: &SolveApp) -> Vec<(u64, bool)> {
         .collect()
 }
 
+struct ProvisionalOccurrenceSizes {
+    rev: u64,
+    world: std::sync::Weak<solidcraft_engine::doc::ModelState>,
+    cold_indices: Vec<usize>,
+    sizes: std::collections::HashMap<u64, f64>,
+}
+
 thread_local! {
     /// The size (box diagonal) of each occurrence's bodies, for the design revision it was found in.
     static OCCURRENCE_SIZES: std::cell::RefCell<Option<(u64, std::collections::HashMap<u64, f64>)>> = const { std::cell::RefCell::new(None) };
+    /// Provisional outline-backed occurrence sizes for a revision that still has cold bodies,
+    /// reused across frames at the same revision as long as none of those cold bodies became meshed.
+    static PROVISIONAL_OCCURRENCE_SIZES: std::cell::RefCell<Option<ProvisionalOccurrenceSizes>> = const { std::cell::RefCell::new(None) };
+    #[cfg(test)]
+    static OCCURRENCE_SIZES_COMPUTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn body_is_meshed(b: &solidcraft_engine::doc::ModelBody) -> bool {
+    b.mesh_bounds_made() || b.mesh_in_place_made() || b.cached_mesh().is_some()
 }
 
 /// The size (box diagonal, mm) of each occurrence's bodies, including those of the occurrences
@@ -5278,20 +6016,55 @@ fn occurrence_sizes(s: &Session) -> std::collections::HashMap<u64, f64> {
     if let Some(v) = OCCURRENCE_SIZES.with(|o| o.borrow().as_ref().filter(|(k, _)| *k == rev).map(|(_, v)| v.clone())) {
         return v;
     }
-    let model = s.model.state();
     let Ok(world) = s.world_state() else { return std::collections::HashMap::new() };
+    if let Some(v) = PROVISIONAL_OCCURRENCE_SIZES.with(|p| {
+        let borrow = p.borrow();
+        let cached = borrow.as_ref()?;
+        let same_world = cached.world.upgrade().is_some_and(|w| std::sync::Arc::ptr_eq(&w, &world));
+        if cached.rev == rev && same_world && cached.cold_indices.iter().all(|&idx| world.bodies.get(idx).is_some_and(|b| !body_is_meshed(b))) {
+            Some(cached.sizes.clone())
+        } else {
+            None
+        }
+    }) {
+        return v;
+    }
+    #[cfg(test)]
+    OCCURRENCE_SIZES_COMPUTES.with(|c| c.set(c.get() + 1));
+    let model = s.model.state();
+    let bodies: std::collections::HashMap<&str, (usize, &solidcraft_engine::doc::ModelBody)> =
+        world.bodies.iter().enumerate().rev().map(|(i, b)| (b.name.as_str(), (i, b))).collect();
     let mut boxes: std::collections::HashMap<u64, Aabb3> = std::collections::HashMap::new();
+    let mut cold_indices: Vec<usize> = Vec::new();
     for (name, _, path, _) in s.doc.body_frames(&model) {
-        let Some(b) = world.body(&name) else { continue };
-        let bb = b.mesh().bounds();
+        let Some(&(idx, b)) = bodies.get(name.as_str()) else { continue };
+        // The box the body keeps: a placed copy's mesh is its part's every triangle moved, and
+        // this runs while a frame is drawn, after each click. Never trigger cold tessellation on
+        // the window thread: fall back to outline bounds until the body is meshed, and keep a
+        // provisional cache keyed by revision + cold body indices until any of them meshes.
+        let bb = if body_is_meshed(b) {
+            b.mesh_bounds()
+        } else {
+            cold_indices.push(idx);
+            b.outline_bounds()
+        };
         let owners: Vec<u64> = if path.is_empty() { vec![0] } else { path.clone() };
         for o in owners {
             let e = boxes.entry(o).or_default();
             *e = e.union(&bb);
         }
     }
+    cold_indices.sort_unstable();
+    cold_indices.dedup();
     let v: std::collections::HashMap<u64, f64> = boxes.into_iter().filter(|(_, b)| !b.is_empty()).map(|(o, b)| (o, b.diagonal())).collect();
-    OCCURRENCE_SIZES.with(|o| *o.borrow_mut() = Some((rev, v.clone())));
+    if cold_indices.is_empty() {
+        OCCURRENCE_SIZES.with(|o| *o.borrow_mut() = Some((rev, v.clone())));
+        PROVISIONAL_OCCURRENCE_SIZES.with(|p| *p.borrow_mut() = None);
+    } else {
+        PROVISIONAL_OCCURRENCE_SIZES.with(|p| {
+            *p.borrow_mut() = Some(ProvisionalOccurrenceSizes { rev, world: std::sync::Arc::downgrade(&world), cold_indices, sizes: v.clone() });
+        });
+    }
     v
 }
 
@@ -5321,20 +6094,92 @@ pub(crate) struct JointGlyph {
 /// ones. Each is sized to the view and to the parts it joins; one whose centre falls inside a
 /// glyph planned before it is faded, unless it is picked. A badge style
 /// (`joint_symbols`) reaches as far as its badge, the same wherever the joint sits.
+///
+/// The pick, the paint and the quiet-motion check each ask for the plan in one frame, with the
+/// same projection and joints (#31636): the last plan is kept with what it was made from, and
+/// handed out again while all of that is unchanged.
 pub(crate) fn joint_glyph_plan(app: &SolveApp, proj: &Proj) -> Vec<JointGlyph> {
+    // Sizing joint markers needs the bounds of every occurrence. Wait until
+    // the editable design lands and background open meshing finishes so this
+    // draw never tessellates pending parts on the window thread.
+    if crate::file_load::browser_preview(app) || crate::open_meshing::framing(app) {
+        return Vec::new();
+    }
     let drawn = drawn_joints(app);
     if drawn.is_empty() {
         return Vec::new();
     }
+    let s = &app.session;
+    let key = GlyphPlanKey {
+        revision: s.revision,
+        design: std::sync::Arc::as_ptr(&s.doc),
+        model: std::sync::Arc::as_ptr(&s.model.state()),
+        pending: s.pending_moves.clone(),
+        drag: s.drag_moves().clone(),
+        vp: proj.vp,
+        rect: proj.rect,
+        half_height: app.cam.half_height(),
+        badge: crate::joint_symbols::badge_reach(app.preferences.joint_symbols),
+        drawn,
+    };
+    if let Some(plan) = GLYPH_PLAN.with_borrow(|kept| kept.as_ref().filter(|(k, _)| *k == key).map(|(_, plan)| plan.clone())) {
+        return plan;
+    }
+    #[cfg(test)]
+    GLYPH_PLANS_MADE.with(|n| n.set(n.get() + 1));
+    let plan = plan_joint_glyphs(app, proj, key.drawn.clone());
+    GLYPH_PLAN.set(Some((key, plan.clone())));
+    plan
+}
+
+/// What a joint glyph plan is made from ([`joint_glyph_plan`]): the design and its revision, the
+/// moves shown, the projection, the view's height, the mark style and the joints drawn.
+#[derive(PartialEq)]
+struct GlyphPlanKey {
+    revision: u64,
+    design: *const solidcraft_engine::doc::Document,
+    model: *const solidcraft_engine::doc::ModelState,
+    pending: std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat>,
+    drag: std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat>,
+    vp: solidcraft_viewport::Mat4,
+    rect: egui::Rect,
+    half_height: f64,
+    badge: Option<f32>,
+    drawn: Vec<(u64, bool)>,
+}
+
+thread_local! {
+    /// The last joint glyph plan, with what it was made from.
+    static GLYPH_PLAN: std::cell::RefCell<Option<(GlyphPlanKey, Vec<JointGlyph>)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many joint glyph plans were made, not handed out again.
+    pub(crate) static GLYPH_PLANS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`joint_glyph_plan`] made afresh, for the joints `drawn`.
+fn plan_joint_glyphs(app: &SolveApp, proj: &Proj, drawn: Vec<(u64, bool)>) -> Vec<JointGlyph> {
     let frames = joint_frames_world(&app.session);
     let sizes = occurrence_sizes(&app.session);
     let view_len = app.cam.half_height() * 2.0 * GLYPH_VIEW_SHARE;
     let badge = crate::joint_symbols::badge_reach(app.preferences.joint_symbols);
     let at = |m: &solidcraft_engine::doc::Mat, x: f64, y: f64, z: f64| solidcraft_engine::doc::apply_point(m, Vec3::new(x, y, z));
+    // Each joint and its frame by id, looked up once: a search of both lists for every drawn joint
+    // made the plan quadratic in the joint count (#31636). The first of an id wins, as a search does.
+    let mut joints = std::collections::HashMap::with_capacity(app.session.doc.assembly.joints.len());
+    for j in &app.session.doc.assembly.joints {
+        joints.entry(j.id).or_insert(j);
+    }
+    let mut frame_of = std::collections::HashMap::with_capacity(frames.len());
+    for (f, m) in &frames {
+        frame_of.entry(*f).or_insert(m);
+    }
     let mut plan = Vec::new();
     for (id, picked) in drawn {
-        let Some(j) = app.session.doc.assembly.joints.iter().find(|j| j.id == id) else { continue };
-        let Some((_, m)) = frames.iter().find(|(f, _)| *f == id) else { continue };
+        let Some(j) = joints.get(&id).copied() else { continue };
+        let Some(m) = frame_of.get(&id).copied() else { continue };
         let Some(centre) = proj.to_screen(at(m, 0.0, 0.0, 0.0)) else { continue };
         let part = [j.a.occurrence, j.b.occurrence]
             .iter()
@@ -5360,15 +6205,47 @@ pub(crate) fn joint_glyph_plan(app: &SolveApp, proj: &Proj) -> Vec<JointGlyph> {
             .map(|q| q.distance(g.centre))
             .fold(RIGID_MARK, f32::max)
     };
-    let mut placed: Vec<(Pos2, f32)> = Vec::new();
-    for (g, m) in &mut plan {
-        let r = reach(g, m);
-        g.faded = !g.picked && placed.iter().any(|(c, rc)| c.distance(g.centre) < rc.max(r));
-        if !g.faded {
-            placed.push((g.centre, r));
-        }
+    let marks: Vec<(Pos2, f32, bool)> = plan.iter().map(|(g, m)| (g.centre, reach(g, m), g.picked)).collect();
+    // One mark fades another when its centre is nearer than the larger of their two reaches.
+    let fades = |c: Pos2, rc: f32, centre: Pos2, r: f32| c.distance(centre) < rc.max(r);
+    for ((g, _), faded) in plan.iter_mut().zip(faded_marks(&marks, fades)) {
+        g.faded = faded;
     }
     plan.into_iter().map(|(g, _)| g).collect()
+}
+
+/// Which glyphs are faded, for each (centre, reach, picked) in drawing order: one that a glyph
+/// placed before it `fades` (asked with the placed glyph's centre and reach, then its own), unless
+/// it is picked. A faded glyph is not placed, so it fades none after it. `fades` must hold only for
+/// centres nearer than the larger of the two reaches.
+///
+/// The placed glyphs are kept in a grid of cells as wide as the largest reach, so each glyph is
+/// tested against those in its cell and the eight around it: any glyph near enough to fade it is
+/// there. Testing each against every one placed before it was quadratic when few overlap (#31636).
+/// With a reach or a centre that is not a finite number, or no reach above zero, every glyph is
+/// tested against every one placed.
+fn faded_marks(marks: &[(Pos2, f32, bool)], fades: impl Fn(Pos2, f32, Pos2, f32) -> bool) -> Vec<bool> {
+    let cell = marks.iter().map(|(_, r, _)| *r).fold(0.0, f32::max);
+    let finite = marks.iter().all(|(c, r, _)| c.x.is_finite() && c.y.is_finite() && r.is_finite());
+    let gridded = cell > 0.0 && finite;
+    // Saturating casts: a centre far off the screen shares the outermost cell, which is still tested whole.
+    let key = |c: Pos2| if gridded { ((c.x / cell).floor() as i32, (c.y / cell).floor() as i32) } else { (0, 0) };
+    let mut placed: std::collections::HashMap<(i32, i32), Vec<(Pos2, f32)>> = std::collections::HashMap::new();
+    let mut faded = Vec::with_capacity(marks.len());
+    for &(centre, r, picked) in marks {
+        let (i, j) = key(centre);
+        let near = || {
+            (-1..=1).flat_map(|di| (-1..=1).map(move |dj| (di, dj))).any(|(di, dj)| {
+                placed.get(&(i.saturating_add(di), j.saturating_add(dj))).is_some_and(|cell| cell.iter().any(|(c, rc)| fades(*c, *rc, centre, r)))
+            })
+        };
+        let fade = !picked && near();
+        if !fade {
+            placed.entry((i, j)).or_default().push((centre, r));
+        }
+        faded.push(fade);
+    }
+    faded
 }
 
 /// How near (screen points) the pointer must come to a glyph's centre for its tooltip.
@@ -5537,7 +6414,7 @@ pub(crate) fn ring_shapes(
                 continue;
             }
             let (p, q) = match name {
-                "angle" => ((v.cos() * r * 0.7, v.sin() * r * 0.7, 0.0), (v.cos() * r * 1.3, v.sin() * r * 1.3, 0.0)),
+                "angle" => ((v.det_cos() * r * 0.7, v.det_sin() * r * 0.7, 0.0), (v.det_cos() * r * 1.3, v.det_sin() * r * 1.3, 0.0)),
                 "distance" if v.abs() < 1e6 => ((-r * 0.3, 0.0, v), (r * 0.3, 0.0, v)),
                 "slide" if v.abs() < 1e6 => ((v, -r * 0.3, 0.0), (v, r * 0.3, 0.0)),
                 _ => continue,
@@ -5559,7 +6436,7 @@ fn motion_ring(screen: &impl Fn(f64, f64, f64) -> Option<Pos2>, r: f64, stroke: 
     let ring: Vec<Pos2> = (0..=32)
         .filter_map(|k| {
             let a = k as f64 / 32.0 * std::f64::consts::TAU;
-            screen(r * a.cos(), r * a.sin(), 0.0)
+            screen(r * a.det_cos(), r * a.det_sin(), 0.0)
         })
         .collect();
     (ring.len() > 1).then(|| egui::Shape::line(ring, stroke))
@@ -5572,3 +6449,46 @@ mod joint_glyph_tests;
 #[cfg(test)]
 #[path = "joint_browser_tests.rs"]
 mod joint_browser_tests;
+
+#[cfg(test)]
+mod provisional_occurrence_tests {
+    use super::*;
+
+    #[test]
+    fn provisional_occurrence_sizes_cached_without_recompute_until_cold_body_meshes() {
+        OCCURRENCE_SIZES.with(|o| *o.borrow_mut() = None);
+        PROVISIONAL_OCCURRENCE_SIZES.with(|p| *p.borrow_mut() = None);
+        let mut s = solidcraft_engine_app::session();
+        s.execute("component.create", &serde_json::json!({"name": "Masked", "grounded": true})).unwrap();
+        s.execute("solid.box", &serde_json::json!({"length": 12.0, "width": 8.0, "height": 6.0})).unwrap();
+        s.execute("component.activate", &serde_json::json!({"component": "root"})).unwrap();
+        s.execute("component.create", &serde_json::json!({"name": "Visible"})).unwrap();
+        s.execute("solid.cylinder", &serde_json::json!({"base": [40.0, 0.0, 0.0], "radius": 5.0, "height": 10.0})).unwrap();
+        s.execute("component.activate", &serde_json::json!({"component": "root"})).unwrap();
+        let doc = (*s.doc).clone();
+        let saved = s.model.saved(&s.doc).unwrap();
+        let cold = Session::opened(doc, Some(&saved));
+        let world = cold.world_state().unwrap();
+        assert_eq!(world.bodies.len(), 2);
+        let _ = world.bodies[1].mesh_bounds();
+        assert!(!body_is_meshed(&world.bodies[0]), "masked body must remain cold");
+
+        OCCURRENCE_SIZES_COMPUTES.with(|c| c.set(0));
+        let first = occurrence_sizes(&cold);
+        for _ in 0..9 {
+            let next = occurrence_sizes(&cold);
+            assert_eq!(next, first);
+        }
+        assert_eq!(OCCURRENCE_SIZES_COMPUTES.with(|c| c.get()), 1, "provisional cache must avoid recomputes while cold body stays unmeshed");
+        assert!(!body_is_meshed(&world.bodies[0]), "occurrence_sizes must never mesh cold bodies");
+
+        // Warming the lone cold body invalidates the provisional entry and promotes to exact OCCURRENCE_SIZES.
+        let _ = world.bodies[0].mesh_bounds();
+        let exact = occurrence_sizes(&cold);
+        assert_eq!(OCCURRENCE_SIZES_COMPUTES.with(|c| c.get()), 2);
+        assert!(OCCURRENCE_SIZES.with(|o| o.borrow().as_ref().is_some_and(|(r, _)| *r == cold.revision)));
+        let exact_cached = occurrence_sizes(&cold);
+        assert_eq!(exact, exact_cached);
+        assert_eq!(OCCURRENCE_SIZES_COMPUTES.with(|c| c.get()), 2);
+    }
+}

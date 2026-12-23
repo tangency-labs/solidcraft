@@ -13,6 +13,7 @@
 //!
 //! The dot lattices (circles and regular polygons on a hexagonal or square grid of centres)
 //! don't tile, have no lattice lines and never snap.
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, FRAC_PI_6, PI, SQRT_2};
 
 use cad_values::Vec2;
@@ -35,12 +36,12 @@ pub const MAX_CELLS: usize = 100_000;
 /// axis-aligned).
 pub(crate) fn regular_polygon(r_in: f64, n: usize) -> Vec<Vec2> {
     let nf = n as f64;
-    let rc = r_in / (PI / nf).cos();
+    let rc = r_in / (PI / nf).det_cos();
     let a0 = -PI / 2.0 + PI / nf;
     (0..n)
         .map(|k| {
             let a = a0 + 2.0 * PI * k as f64 / nf;
-            Vec2::new(rc * a.cos(), rc * a.sin())
+            Vec2::new(rc * a.det_cos(), rc * a.det_sin())
         })
         .collect()
 }
@@ -54,7 +55,7 @@ pub(crate) fn regular_polygon(r_in: f64, n: usize) -> Vec<Vec2> {
 /// larger than inscribed diameter plus web.
 fn polygon_pitch(poly: &[Vec2], grid: DotGrid, web: f64) -> f64 {
     let width = |angle: f64| {
-        let u = Vec2::new(angle.cos(), angle.sin());
+        let u = Vec2::new(angle.det_cos(), angle.det_sin());
         let (lo, hi) = poly.iter().fold((f64::MAX, f64::MIN), |(lo, hi), q| {
             let t = q.dot(u);
             (lo.min(t), hi.max(t))
@@ -149,7 +150,7 @@ impl Lattice {
             // A voronoi grid's centres are the hexagonal grid's.
             CellShape::Hexagon | CellShape::Voronoi => {
                 let r = s / SQRT3;
-                let hex = (0..6).map(|k| Vec2::new(r * (f64::from(k) * FRAC_PI_3).cos(), r * (f64::from(k) * FRAC_PI_3).sin())).collect();
+                let hex = (0..6).map(|k| Vec2::new(r * (f64::from(k) * FRAC_PI_3).det_cos(), r * (f64::from(k) * FRAC_PI_3).det_sin())).collect();
                 (Kind::Hex { h: p * SQRT3 / 2.0, r }, FRAC_PI_6, 6, SQRT3 / 2.0 * s * s, false, vec![hex])
             }
             CellShape::Square => {
@@ -397,7 +398,7 @@ impl Lattice {
     /// The left normal of direction `k * step`.
     pub fn normal(&self, k: usize) -> Vec2 {
         let a = k as f64 * self.step;
-        Vec2::new(-a.sin(), a.cos())
+        Vec2::new(-a.det_sin(), a.det_cos())
     }
 
     fn base_family(&self, k: usize) -> Family {

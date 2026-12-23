@@ -481,15 +481,18 @@ impl FilletSurfaceGenerator {
                 )?;
                 return Ok((Surface::from(s), kept));
             }
-            // A collapsed contact between fitted B-spline supports needs a
-            // certified skin for the extensions used to trim those supports.
-            if solver_type == FilletSolverType::ConstRadius
-                && surfaces.iter().all(|s| {
+            // Refine a collapsed contact for a radius bound on the extension
+            // used to trim a fitted support. At a cusp the first round can be
+            // the only fitted support, opposite an analytic wall (#3750).
+            if solver_type == FilletSolverType::ConstRadius && !ball.square_to_edge() {
+                let has_fitted_support = surfaces.iter().any(|s| {
                     matches!(s.kind(), SurfaceKind::OffsetSurface(offset)
                         if matches!(offset.base_surface().kind(), SurfaceKind::BSpline(_)))
-                })
-            {
-                if let Some([r, _]) = ball.radii.filter(|[a, b]| a == b && *a > approx_tol_3d) {
+                });
+                if let Some([r, _]) = ball
+                    .radii
+                    .filter(|[a, b]| has_fitted_support && a == b && *a > approx_tol_3d)
+                {
                     return g
                         .create_radius_checked_skin(k, approx_tol_3d, r, center, [rail1, rail2])
                         .map(|skin| (Surface::from(skin), None));
@@ -513,7 +516,7 @@ impl FilletSurfaceGenerator {
             if ball
                 .chamfer
                 .and_then(
-                    crate::surface::procedural_blend::chamfer::ChamferDefinition::constant_setback,
+                    crate::surface::procedural_blend::chamfer::ChamferDefinition::station_setbacks,
                 )
                 .is_some()
             {
@@ -521,6 +524,17 @@ impl FilletSurfaceGenerator {
                     OP,
                     crate::error::surface::SurfaceFailure::NetNotCertified,
                 ));
+            }
+        }
+        // (a round square to its edge: the circles in its stations' planes, about the
+        // centre line through both rails)
+        if let (Self::Circular(g), Some(ball), Some(center)) =
+            (&*self, ball, center_line.as_deref_mut())
+        {
+            if ball.square_to_edge() {
+                return g
+                    .create_surface_of_sections(k, approx_tol_3d, false, center, rail1, rail2)
+                    .map(|s| (Surface::from(s), None));
             }
         }
         let uv = [uv1, uv2];
@@ -635,6 +649,7 @@ pub struct RolledEdge {
 
 /// The fillet solver base (`SmFilletSolver`).
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // upstream's independent SmBoolean members
 pub struct FilletSolver {
     /// `m_pEdgeuses`: the two radial edge uses of the sector being filleted.
     pub edgeuses: [Option<EdgeuseId>; 2],
@@ -678,6 +693,13 @@ pub struct FilletSolver {
     pub saved_offsets: [f64; 2],
     /// `m_dSurfaceExtensionFactor` (`0.5`).
     pub surface_extension_factor: f64,
+    /// Not upstream (#32020): the blend runs on past an end of its edge to where the blend of
+    /// the edge's chain from the other side meets it ([`FilletVertex::facing_end`]): a blend
+    /// revolved about an arc's axis then takes up to half of the turn its edge leaves open past
+    /// an end, not a quarter.
+    ///
+    /// [`FilletVertex::facing_end`]: crate::blend::fillet_geom::p1::FilletVertex::facing_end
+    pub extend_to_facing_end: bool,
     /// Fork `m_dTraceReach` (WR-609, `fixes.fillet_trace_reaches_rails`): how far (3D)
     /// the trace's base surface domains reach past their own at least, across the edge
     /// (`0` = by the extension factor alone; [`FilletSolver::domain_extension`]).
@@ -690,6 +712,9 @@ pub struct FilletSolver {
     /// [`FilletSolver::domain_extension`]), when a side edge leaves a corner vertex
     /// obliquely backward past the filleted edge's end.
     pub trace_reach_along: f64,
+    /// Contact curves of continued end faces, in the corresponding rail face's UV.
+    /// The two ends can have different seams. The target's trims keep their original bounds.
+    pub(crate) foot_trims: std::collections::BTreeMap<EdgeuseId, Curve>,
     /// `[surface][u, v]`, whether that parameter direction runs along the filleted edge
     /// (gets [`FilletSolver::trace_reach_along`]).
     pub trace_along: [[bool; 2]; 2],
@@ -712,6 +737,16 @@ pub struct FilletSolver {
     /// ([`crate::blend::fillet_executive::session::FilletSession::prepare_chamfers`]),
     /// which its surface by its definition keeps (solidcore's, #2486).
     pub chamfer: Option<crate::surface::procedural_blend::chamfer::ChamferDefinition>,
+    /// Not upstream: whether [`FilletSolver::chamfer`]'s offsets are the ones whose feet are its
+    /// sizes along the faces' curves on an exact section
+    /// ([`crate::blend::chamfer_section::offsets`]), not the straight section's. A two-distance
+    /// round's exact conic between faces that bend in the section is built only from those.
+    pub chamfer_on_curves: bool,
+    /// Not upstream (T-7073): where the chamfer holds two different setbacks at every station
+    /// ([`FilletSolver::station_setbacks`]), rail 1's offset over rail 0's at the station last
+    /// solved or read; the solver's radius is rail 0's offset and [`FilletSolver::set_offsets`]
+    /// puts rail 1's at the radius times this. `1` otherwise.
+    pub station_ratio: f64,
     /// The fork's `m_vLawCornerPieces` (7babe17; `AddLawCornerPieces`): the rounds this
     /// solver skinned piece by piece between their radius law's corners, as their exact
     /// pieces ([`crate::blend::law_corners::LawCornerPieces`]).
@@ -730,6 +765,12 @@ pub struct FilletSolver {
     /// The sharp edge each rail rolled onto, where its roll is onto an edge (`rolled_faces`
     /// then names the face beyond it).
     pub rolled_edges: [Option<RolledEdge>; 2],
+    /// Not upstream (solidcore-native): whether the solver's edge is a piece of an edge split
+    /// where its ball's contact crosses a tangent seam ([`crate::blend::contact_crossings`]),
+    /// in the session that builds those pieces (`FilletSession::set_seam_split`). Only there
+    /// do the roll-over and the corners take a piece's end on that seam
+    /// (`session/tangent_rollover.rs`, `fillet_corner::p3`, `fillet_corner::topology::join`).
+    pub seam_split: bool,
     /// Not upstream (solidcore-native, #18411): whether `rolled_faces` is proved after the
     /// trace or was decided in closed form ([`RolloverProof`]).
     pub rollover_proof: RolloverProof,
@@ -741,6 +782,10 @@ pub struct FilletSolver {
     /// Not upstream (tangency-labs/solidcraft#21940): how the rail ends' feet on a closed base
     /// are named before the trace ([`RailEndNames`]).
     pub rail_end_names: RailEndNames,
+    /// Not upstream: the support plan of each end (0: the edge's start, 1: its end) where one
+    /// is kept (`FilletSession::plan_end_supports`).
+    pub(crate) end_plans:
+        [Option<crate::blend::fillet_executive::session::support_plan::EndPlan>; 2],
 }
 
 /// Not upstream (tangency-labs/solidcraft#21940): how [`FilletSolver`]'s rail ends' feet on a
@@ -772,9 +817,80 @@ impl FilletSolver {
         )
     }
 
+    /// The setbacks (along rails 0 and 1) when a constant-distance solver traces a chamfer
+    /// that holds them at every station, equal or not. Its offsets depend on the normals at
+    /// the feet ([`crate::surface::procedural_blend::chamfer::ChamferDefinition::station_offsets`]).
+    pub(crate) fn station_setbacks(&self) -> Option<[f64; 2]> {
+        self.chamfer.and_then(
+            crate::surface::procedural_blend::chamfer::ChamferDefinition::station_setbacks,
+        )
+    }
+
+    /// Not upstream (T-7073): where the chamfer holds two different setbacks at every station,
+    /// the station's offset ratio at the point `tsect` (rail 1's offset over rail 0's, from the
+    /// dot of the rails' surfaces' inward normals at its two (u, v)), kept in its second user
+    /// double after the radius and made the solver's [`FilletSolver::station_ratio`]. It is read
+    /// from the point itself, not from the solve's last evaluation: a solve can evaluate a trial
+    /// it then rejects for another candidate (`LocalSolveNd`'s clamped step), and setting the
+    /// offsets up from the point later must put rail 1's where the point's own normals do.
+    ///
+    /// # Errors
+    ///
+    /// Those of the normals' evaluations.
+    pub(crate) fn stamp_station_ratio(&mut self, k: &Kernel, tsect: &mut TsectPnt) -> Result<()> {
+        use crate::intersect::surface_intersector::p1::SrfIndex;
+        let Some(setbacks @ [a, b]) = self.station_setbacks() else {
+            return Ok(());
+        };
+        if a == b {
+            return Ok(());
+        }
+        let mut inward = [Vec3::ZERO; 2];
+        for (rail, (normal, at)) in inward
+            .iter_mut()
+            .zip([
+                tsect.uv_pos(SrfIndex::First),
+                tsect.uv_pos(SrfIndex::Second),
+            ])
+            .enumerate()
+        {
+            let orientation = self.orientation(rail)?;
+            let surface = &mut self
+                .surface_mut(rail)?
+                .ok_or_else(|| invalid("no offset surface"))?
+                .surface
+                .surface;
+            *normal =
+                orientation * surface.evaluate_normal_extending(k, at, Side::Left, Side::Left)?;
+        }
+        let p = inward[0].dot(inward[1]);
+        let ([r1, r2], _) =
+            crate::surface::procedural_blend::chamfer::ChamferDefinition::station_offsets(
+                setbacks, p,
+            )?;
+        self.station_ratio = r2 / r1;
+        if let Some(slot) = tsect.user_doubles.get_mut(1) {
+            *slot = self.station_ratio;
+        }
+        Ok(())
+    }
+
+    /// The station's offset ratio a point found by the solve carries
+    /// ([`FilletSolver::stamp_station_ratio`]), where two different station setbacks are held.
+    pub(crate) fn station_ratio_of(&self, tsect: &TsectPnt) -> Option<f64> {
+        if !self.station_setbacks().is_some_and(|[a, b]| a != b) {
+            return None;
+        }
+        tsect
+            .user_doubles
+            .get(1)
+            .copied()
+            .filter(|r| r.is_finite() && *r > 0.0)
+    }
+
     /// Reject a Newton trial outside the equal-setback radius domain.
     pub(crate) fn check_station_radius(&self, radius: f64, op: &'static str) -> Result<()> {
-        if self.station_setback().is_some() && !(radius.is_finite() && radius >= 0.0) {
+        if self.station_setbacks().is_some() && !(radius.is_finite() && radius >= 0.0) {
             return Err(SolidError::invalid_input(
                 op,
                 "the equal-setback radius must be finite and nonnegative",
@@ -796,6 +912,7 @@ impl FilletSolver {
     pub fn new(approx_tol_3d: f64, ang_tol_rad: f64, tangency_tolerance: f64) -> Self {
         Self {
             rolled_edges: [None, None],
+            seam_split: false,
             edgeuses: [None, None],
             executive: None,
             executive_self_intersection_handler: None,
@@ -812,9 +929,11 @@ impl FilletSolver {
             lent_rollover: None,
             saved_offsets: [0.0, 0.0],
             surface_extension_factor: 0.5,
+            extend_to_facing_end: false,
             trace_reach: 0.0,
             trace_across: [[true, true], [true, true]],
             trace_reach_along: 0.0,
+            foot_trims: std::collections::BTreeMap::new(),
             trace_along: [[false, false]; 2],
             conversion_tol: EFF_ZERO / 10.0,
             reverse_trim: false,
@@ -829,7 +948,10 @@ impl FilletSolver {
             rollover_proof: RolloverProof::AfterTrace,
             seam_domain: SeamDomain::Extended,
             rail_end_names: RailEndNames::TrimCurveSide,
+            end_plans: [None, None],
             chamfer: None,
+            chamfer_on_curves: false,
+            station_ratio: 1.0,
             law_corner_pieces: Vec::new(),
         }
     }
@@ -2588,6 +2710,13 @@ pub trait FilletSolverOps: AsFilletSolverOps {
         None
     }
 
+    /// Not upstream: the round a variable-radius solver's law builds
+    /// ([`crate::blend::fillet_law::RoundSection`]); the rolling ball for every other
+    /// solver.
+    fn round_section(&self) -> crate::blend::fillet_law::RoundSection {
+        crate::blend::fillet_law::RoundSection::RollingBall
+    }
+
     /// `GetRadiusCornerParameters` (virtual, the fork's 6eecf04): the parameters on the
     /// filleted edge where the radius has a corner. None for the base; the variable radius
     /// solver's [`VariableRadiusFs::radius_corner_parameters`].
@@ -2978,6 +3107,8 @@ pub struct RailUvCurveIntersectEnfo<'a> {
     pub uv_curve: &'a Curve,
     /// `m_vInterval`.
     pub interval: Extent1d,
+    /// The end face's continued seam in the rail's UV chart beyond `interval`.
+    pub(crate) seam: Option<&'a Curve>,
     /// `m_lRailIndex`.
     pub rail_index: usize,
     solver: &'a mut dyn FilletSolverOps,
@@ -2995,6 +3126,7 @@ impl<'a> RailUvCurveIntersectEnfo<'a> {
         Self {
             uv_curve,
             interval,
+            seam: None,
             rail_index,
             solver,
         }
@@ -3017,7 +3149,12 @@ impl<'a> RailUvCurveIntersectEnfo<'a> {
         mut jacobian: Option<&mut Matrix>,
     ) -> Result<bool> {
         const OP_E: &str = "blend::fillet_solver::p1::RailUvCurveIntersectEnfo::evaluate";
-        let pv = self.uv_curve.evaluate(k, x_at(x, 0)?, 1, true, false)?;
+        let t = x_at(x, 0)?;
+        let curve = match self.seam {
+            Some(seam) if !self.interval.contains_value(t, 0.0) => seam,
+            _ => self.uv_curve,
+        };
+        let pv = curve.evaluate(k, t, 1, true, false)?;
         let p0 = pv
             .first()
             .copied()
@@ -3277,8 +3414,15 @@ impl<'a> FindClippedRadiusEfo<'a> {
     fn set_offsets(&mut self, radius: f64) -> Result<()> {
         self.solver.check_station_radius(radius, OP)?;
         let (i, o) = (self.surf_index, 1 - self.surf_index);
-        let d = radius * self.orientation;
-        let od = radius * self.other_orientation;
+        // the solver's radius is rail 0's offset; rail 1's is it times the station's ratio
+        let ratio = self.solver.station_ratio;
+        let [ri, ro] = if i == 0 {
+            [radius, radius * ratio]
+        } else {
+            [radius * ratio, radius]
+        };
+        let d = ri * self.orientation;
+        let od = ro * self.other_orientation;
         self.solver
             .surface_mut(i)?
             .ok_or_else(|| invalid("no offset surface"))?
@@ -3355,7 +3499,7 @@ impl<'a> FindClippedRadiusEfo<'a> {
     }
 
     fn constraint(&mut self, k: &Kernel, radius: f64, uv: Point2, other_uv: Point2) -> Result<f64> {
-        if let Some(setback) = self.solver.station_setback() {
+        if let Some(setbacks) = self.solver.station_setbacks() {
             let mut inward = [Vec3::ZERO; 2];
             for ((normal, rail), (uv, orientation)) in inward
                 .iter_mut()
@@ -3371,9 +3515,21 @@ impl<'a> FindClippedRadiusEfo<'a> {
                 *normal = orientation
                     * offset.evaluate_normal_extending(k, uv, Side::Left, Side::Left)?;
             }
-            let (target, _) =
-                crate::blend::fillet_standard_solver::p1::equal_setback_radius(setback, inward)?;
-            Ok(radius - target)
+            // the radius is rail 0's offset (T-7073): its target at these normals, and rail 1's
+            // ratio to it for the next offsets
+            let p = inward[0].dot(inward[1]);
+            let ([r1, r2], _) =
+                crate::surface::procedural_blend::chamfer::ChamferDefinition::station_offsets(
+                    setbacks, p,
+                )
+                .map_err(|_| {
+                    SolidError::blend_trace(
+                        "blend::fillet_solver::p1::FindClippedRadiusEfo::constraint",
+                        crate::error::blend::TraceFailure::EdgeFacesTangent { dot: Some(p) },
+                    )
+                })?;
+            self.solver.station_ratio = r2 / r1;
+            Ok(radius - r1)
         } else {
             Ok(self.base_points(k, uv, other_uv)? - self.target_distance)
         }
@@ -3553,16 +3709,43 @@ pub fn compute_uv_vectors(tsect: &mut TsectPnt) -> Result<()> {
             .ok_or_else(|| invalid("surface index out of range"))?;
         let du = pv[1][0];
         let dv = pv[0][1];
-        let dropped = drop_vectors(du, dv, &[tsect.curve_pv[1]])?;
-        let v = dropped
-            .first()
-            .copied()
-            .ok_or_else(|| invalid("short drop result"))?;
+        let v = match along_the_only_partial(du, dv, tsect.curve_pv[1]) {
+            Some(v) => v,
+            None => drop_vectors(du, dv, &[tsect.curve_pv[1]])?
+                .first()
+                .copied()
+                .ok_or_else(|| invalid("short drop result"))?,
+        };
         if let Some(uvp) = tsect.uv_curve_pv.get_mut(j) {
             uvp[1] = v;
         }
     }
     Ok(())
+}
+
+/// Not upstream (T-7758): the UV tangent of `t` at a point where one of the surface's
+/// partials vanishes and the other does not, as on a boundary that collapses to a point (the
+/// end of a chamfer that pinches out where its faces meet tangentially, a degenerate corner):
+/// there every UV along the collapsed partial is the same 3D point, and `t` moves along the
+/// other partial alone. `smsurf_DropVectors` gives the zero vector there (its tangents must
+/// both be nonzero), so the trace's finite differences from such a corner step nowhere on
+/// that surface, the stepped-off normals stay parallel and the round is not traced. `None`
+/// where both partials or neither vanish (`smsurf_DropVectors`'s own cases).
+///
+/// A partial counts as vanished where it is zero or below `COLLAPSED` of the other: a boundary
+/// collapsed only to within its spline's fit (|Sv| ~ 1e-10 against |Su| ~ 1 at the pinched end
+/// of a chamfer) reads a rate along it of ~1e10 per unit step, which throws the step off the
+/// domain.
+fn along_the_only_partial(du: Vec3, dv: Vec3, t: Vec3) -> Option<Vec2> {
+    /// The ratio of the partials' lengths below which the shorter one has collapsed.
+    const COLLAPSED: f64 = 1.0e-8;
+    let (lu, lv) = (du.length_squared(), dv.length_squared());
+    let gone = |l: f64, other: f64| l < EFF_ZERO_SQ || l < COLLAPSED * COLLAPSED * other;
+    match (gone(lu, lv), gone(lv, lu)) {
+        (false, true) => Some(Vec2::new(t.dot(du) / lu, 0.0)),
+        (true, false) => Some(Vec2::new(0.0, t.dot(dv) / lv)),
+        _ => None,
+    }
 }
 
 /// `SmTol::GetAngTolRad(const SmFilletSolver*)`: the solver's angle tolerance, the
@@ -3778,6 +3961,7 @@ pub fn test_manifold_tangent_rollover(
     e: EdgeId,
     tangency_tol_rad: f64,
 ) -> Result<(bool, bool)> {
+    k.work_counters.add_tangent_rollover_test();
     let test_param = edge::interval(b, e)?.evaluate(0.34);
     test_manifold_tangent_rollover_at(k, b, e, test_param, tangency_tol_rad)
 }

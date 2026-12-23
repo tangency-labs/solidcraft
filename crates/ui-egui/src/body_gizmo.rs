@@ -14,6 +14,7 @@
 use super::*;
 use crate::prefs::NavigatorTexture;
 use crate::view_gizmo::Shape;
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::Mesh;
 use std::sync::{Arc, Mutex};
 
@@ -174,7 +175,7 @@ fn visible_edges(mesh: &Mesh, view: &View, r: &Raster) -> Vec<(usize, [f64; 2], 
             };
             let mut run: Option<[f64; 2]> = None;
             let piece = |stretch: &mut (Vec<(usize, [f64; 2], [f64; 2])>, f64), start: [f64; 2], end: [f64; 2]| {
-                stretch.1 += (end[0] - start[0]).hypot(end[1] - start[1]);
+                stretch.1 += (end[0] - start[0]).det_hypot(end[1] - start[1]);
                 stretch.0.push((e, start, end));
             };
             for s in 0..steps {
@@ -299,7 +300,7 @@ fn face_samples(r: &Raster, mesh: &Mesh) -> Vec<(u32, usize)> {
         let Some(f) = face(t) else { continue };
         let Some((sx, sy, n)) = sums.get(&f) else { continue };
         let (x, y) = xy(i);
-        let d = (x - sx / n).powi(2) + (y - sy / n).powi(2);
+        let d = (x - sx / n).det_powi(2) + (y - sy / n).det_powi(2);
         let e = best.entry(f).or_insert((f64::INFINITY, i));
         if d < e.0 {
             *e = (d, i);
@@ -501,6 +502,22 @@ mod tests {
     fn hovering_a_face_highlights_it_and_a_click_looks_straight_at_it() {
         let mut h = boxed();
         custom(&mut h);
+        check_face_clicks(&mut h);
+    }
+
+    #[test]
+    fn forms_viewport_navigator_looks_straight_at_box_faces() {
+        let mut h = boxed();
+        h.app.home.open = false;
+        h.app.ui.layout = crate::ui_kit::LayoutMode::Floating;
+        custom(&mut h);
+        assert!(!h.app.shell.cards.is_empty());
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[12,12,1],"segments":[2,2,1],"levels":0})).unwrap();
+        h.frames(3);
+        check_face_clicks(&mut h);
+    }
+
+    fn check_face_clicks(h: &mut crate::scenario::Harness) {
         let design = h.app.session.doc.to_json();
         let mut seen = 0;
         for face in 0..6_u32 {
@@ -511,7 +528,7 @@ mod tests {
             assert_eq!(crate::scenario::count_of("axis_view_highlights"), Some(1.0));
             assert_eq!(crate::scenario::count_of("body_gizmo:hovered"), Some(f64::from(face)));
             h.call("ui.click", json!({"x": p.x, "y": p.y}));
-            let (_, n) = crate::dialogs::planar_face(&h.app.session, &body_name(&h), face as usize).expect("box faces are planar");
+            let (_, n) = crate::dialogs::planar_face(&h.app.session, &body_name(h), face as usize).expect("box faces are planar");
             let back = h.app.cam.back();
             assert!(back.dist(n) < 1e-6, "face {face}: the view looks along its normal {n:?}, not {back:?}");
         }
@@ -606,13 +623,13 @@ mod tests {
         let (face, sample) = face_samples(&r, &shape.mesh)[0];
         let at = (sample / r.side / SS) * (r.side / SS) + sample % r.side / SS;
         let modeled = look(NavigatorTexture::Modeled);
-        let (plain, lit) = (compose(&r, &shape, &modeled).pixels[at], compose(&r, &shape, &Look { hovered: Some(face), ..modeled }).pixels[at]);
+        let (plain, lit) = (compose(&r, &shape, &modeled).pixels()[at], compose(&r, &shape, &Look { hovered: Some(face), ..modeled }).pixels()[at]);
         assert!(
             lit.r() > plain.r() && lit.g() > plain.g() && lit.b() > plain.b(),
             "the hovered face is lifted as the view lifts it: {plain:?} → {lit:?}"
         );
         assert_ne!(lit, t.sel_face, "not the selection colour");
-        let middle = |img: &egui::ColorImage| img.pixels[img.size[1] / 2 * img.size[0] + img.size[0] / 2];
+        let middle = |img: &egui::ColorImage| img.pixels()[img.resolution()[1] / 2 * img.resolution()[0] + img.resolution()[0] / 2];
         let red = middle(&compose(&r, &shape, &look(NavigatorTexture::Modeled)));
         assert!(red.r() > red.g() * 3 && red.r() > red.b() * 3, "the body's red: {red:?}");
         let themed = middle(&compose(&r, &shape, &look(NavigatorTexture::Themed)));

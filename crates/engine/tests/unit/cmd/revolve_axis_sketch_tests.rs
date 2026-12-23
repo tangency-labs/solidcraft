@@ -3,6 +3,7 @@
 //! `{sketch, curve}` names the owning sketch; the axis is resolved there and follows it when that
 //! sketch is edited. A bare id keeps resolving in the profile sketch, as saved designs replay.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::Value;
@@ -30,7 +31,7 @@ fn rel(a: f64, b: f64) -> f64 {
 /// 0 mm); `ProfileSketch` on XY with its own construction line `l1` at x = 15 and a 10 × 10
 /// rectangle at x 10…20, y −5…5. Both sketches hold a curve called `l1`.
 fn colliding_sketches() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "ax", "expression": "0 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "AxisSketch"}));
     run(&mut s, "sketch.line", json!({"points": [["ax", -20.0], ["ax", 20.0]], "construction": true}));
@@ -46,7 +47,7 @@ fn colliding_sketches() -> Session {
 const RING: f64 = PI * (400.0 - 100.0) * 10.0;
 
 fn rectangular_profile(plane: &str) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": plane, "name": "ProfileSketch"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10.0, 5.0], "p1": [20.0, 15.0]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -93,7 +94,7 @@ fn revolve_world_axis_hint_is_omitted_for_crossing_profiles() {
         // of its local axes, so neither is a viable replacement for an off-plane world axis.
         (json!({"origin": [0, 0, 0], "x_dir": [1, 1, 0], "y_dir": [0, 0, 1]}), [-5, -5], [5, 5], "X", "x"),
     ] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": plane, "name": "ProfileSketch"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
         run(&mut s, "sketch.finish", json!({}));
@@ -105,9 +106,53 @@ fn revolve_world_axis_hint_is_omitted_for_crossing_profiles() {
     }
 }
 
+/// What Revolve says of a 20 mm high rectangle on XZ from x = `left` to 10 mm, turned about Z in a
+/// design of `units`: a whole turn, or a turn `to` a plane. The design's unit is set after the
+/// sketch is drawn in millimetres.
+fn turned_about_z(left: f64, units: &str, to: Option<Value>) -> Result<Session, String> {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "ProfileSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [left, 0.0], "p1": [10.0, 20.0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    std::sync::Arc::make_mut(&mut s.doc).units = units.into();
+    let mut params = json!({"sketch": "ProfileSketch", "axis": "Z"});
+    if let Some(to) = to {
+        params["to"] = to;
+    }
+    match s.execute("solid.revolve", &params) {
+        Ok(_) => Ok(s),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// A profile past the revolve axis is refused with how far past it reaches and near which point of
+/// the sketch, in the design's unit (#36199). Every point of the rectangle's left edge is as far
+/// past, so either corner may be named.
+#[test]
+fn a_profile_past_the_axis_is_refused_with_how_far_and_where_in_the_designs_unit() {
+    // A plane the turn ends at, which does not hold the axis.
+    let plane = || Some(json!({"plane": {"origin": [0, 2, 0], "normal": [0, 1, 0]}}));
+    let mm = ["(-3, 0)", "(-3, 20)"];
+    // 3 / 25.4 = 0.118110236..., 20 / 25.4 = 0.787401574...
+    let inch = ["(-0.11811024, 0)", "(-0.11811024, 0.78740157)"];
+    for (left, units, to, reach, corners) in [
+        (-3.0, "mm", None, "3 mm", mm),
+        (-3.0, "mm", plane(), "3 mm", mm),
+        (-0.0002, "mm", None, "0.0002 mm", ["(-0.0002, 0)", "(-0.0002, 20)"]),
+        (-3.0, "in", None, "0.11811024 in", inch),
+        (-3.0, "in", plane(), "0.11811024 in", inch),
+    ] {
+        let said = turned_about_z(left, units, to).err().unwrap_or_default();
+        let wanted = corners.map(|at| format!("the profile crosses the revolve axis: it reaches {reach} past it, near {at}"));
+        assert!(wanted.iter().any(|w| said.ends_with(w.as_str())), "{left} mm in {units}: {said:?}");
+    }
+    let mut s = turned_about_z(-0.00005, "mm", None).expect("within the snap reach of the axis");
+    assert!(rel(volume(&mut s), PI * 100.0 * 20.0) < 1e-6, "{}", volume(&mut s));
+}
+
 #[test]
 fn surface_revolve_world_axis_hint_requires_a_usable_curve_selection() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "ProfileSketch"}));
     for (id, points) in
         [("crossing", [[-3, 0], [3, 4]]), ("on_axis", [[0, 10], [0, 14]]), ("off_axis", [[3, 20], [3, 24]]), ("to_axis", [[0, 30], [3, 34]])]
@@ -157,7 +202,7 @@ fn saved_lowercase_world_z_uses_the_uppercase_axis_name_in_its_error() {
     let solidcraft_doc::FeatureKind::Sketch { plane, .. } = &mut sketch.kind else { panic!("expected the profile sketch") };
     *plane = solidcraft_doc::PlaneRef::Origin { name: "XY".into() };
 
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     let err = reopened.model.results.last().unwrap().error.as_deref().expect("world Z is perpendicular to XY");
     assert!(err.ends_with("the Z axis does not lie in the sketch plane"), "{err}");
 }
@@ -177,7 +222,7 @@ fn revolve_axis_named_by_its_owning_sketch_uses_that_sketch() {
     assert!(matches!(axis, solidcraft_doc::AxisRef::SketchLine { curve, sketch: Some(_) } if curve == "l1"), "kept qualified: {axis:?}");
     // Saved and reopened it still turns about the other sketch's line.
     let saved = s.doc.to_json();
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
     assert!(rel(volume(&mut reopened), RING) < 1e-4, "reopened: {}", volume(&mut reopened));
 }
 
@@ -189,7 +234,7 @@ fn revolve_axis_follows_the_owning_sketch_when_it_is_edited() {
     // Move AxisSketch's line to x = 5: the profile spans x 10…20, so the ring becomes
     // π · (15² − 5²) · 10 about the moved axis.
     run(&mut s, "parameters.change", json!({"name": "ax", "expression": "5 mm"}));
-    let expected = PI * (15.0f64.powi(2) - 5.0f64.powi(2)) * 10.0;
+    let expected = PI * (15.0f64.det_powi(2) - 5.0f64.det_powi(2)) * 10.0;
     assert!(rel(volume(&mut s), expected) < 1e-4, "followed the moved axis: {} want {expected}", volume(&mut s));
 }
 

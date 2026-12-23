@@ -16,13 +16,16 @@
 //!
 //! Where everything stands is worked out when the design or the model changes, not every frame.
 
+use cad_geom::det::DetMath;
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use cad_values::{Vec2, Vec3};
 use egui::{Pos2, Rect, Stroke, pos2, vec2};
-use solidcraft_engine::doc::annotations::{AnnotationPlane, ModelControls};
+use solidcraft_engine::doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
 use solidcraft_engine::doc::drawing::dimension::Status;
+use solidcraft_engine::doc::ids::ObjectId;
+use solidcraft_engine::doc::{Document, ModelState};
 use solidcraft_engine::drawing_scene;
 use solidcraft_engine::geom::gdt::{self, Style};
 use solidcraft_engine::geom::prelude::*;
@@ -31,9 +34,33 @@ use solidcraft_theme::Tokens;
 use crate::SolveApp;
 use crate::viewport::Proj;
 
-/// Screen points per millimetre of an annotation's paper drawing: a 3.5 mm text height reads at
-/// about the size of the view's small text.
-const PIXELS_PER_MM: f32 = 3.4;
+/// The smallest height of an annotation's text on screen, points: a little over the UI's body text,
+/// so a frame reads at a glance in a small window. Points follow the UI scale.
+const TEXT_MIN_PT: f32 = 16.0;
+/// The height of an annotation's text as a share of the view's height (at UI scale 1): in a big
+/// window or on a big screen the frames grow with the view, so they read as well as in a small one
+/// instead of shrinking to a speck beside the model.
+const TEXT_VIEW_SHARE: f32 = 0.025;
+/// The text height the paper layout is made at ([`drawing_scene::gdt::TEXT_HEIGHT_MM`]), as f32.
+const LAYOUT_TEXT_MM: f32 = drawing_scene::gdt::TEXT_HEIGHT_MM as f32;
+/// Screen points per paper mm at the smallest size: leaders, arrowheads and marks are drawn at
+/// their sizes in points times `scale / BASE_PIXELS_PER_MM`.
+const BASE_PIXELS_PER_MM: f32 = TEXT_MIN_PT / LAYOUT_TEXT_MM;
+
+/// Screen points per millimetre of an annotation's paper drawing in a view tile of `view` (points)
+/// at UI scale `ui_scale`: the size is on screen, never in model space, so a frame reads the same
+/// on a 10 mm part and a 2 m one, at any zoom. The text is [`TEXT_MIN_PT`] high, or
+/// [`TEXT_VIEW_SHARE`] of the view's height times the UI scale when that is more.
+pub(crate) fn pixels_per_mm(view: Rect, ui_scale: f32) -> f32 {
+    let ui_scale = if ui_scale.is_finite() { ui_scale.clamp(0.25, 8.0) } else { 1.0 };
+    let height = if view.height().is_finite() { view.height().max(0.0) } else { 0.0 };
+    (height * TEXT_VIEW_SHARE * ui_scale).clamp(TEXT_MIN_PT, TEXT_MIN_PT * 16.0) / LAYOUT_TEXT_MM
+}
+
+/// [`pixels_per_mm`] for the view `proj` draws in, at the app's UI scale.
+pub(crate) fn view_pixels_per_mm(app: &SolveApp, proj: &Proj) -> f32 {
+    pixels_per_mm(proj.rect, app.preferences.ui_scale)
+}
 
 /// What an annotation is, for its leader's end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,8 +113,8 @@ struct Worked {
 
 thread_local! {
     /// The annotations as last worked out, for the design and model state they were worked out
-    /// from (by identity).
-    static WORKED: RefCell<Option<(usize, usize, Arc<Worked>)>> = const { RefCell::new(None) };
+    /// from (by identity, held weakly so that no other takes their place in memory).
+    static WORKED: RefCell<Option<(Weak<Document>, Weak<ModelState>, Arc<Worked>)>> = const { RefCell::new(None) };
     /// Where each frame and datum box was drawn last, per view tile (tile, id, box), for the
     /// right-click menu, which has a screen point but no projection.
     static DRAWN: RefCell<Vec<(Rect, u64, Rect)>> = const { RefCell::new(Vec::new()) };
@@ -103,15 +130,20 @@ thread_local! {
 fn worked(app: &SolveApp) -> Arc<Worked> {
     let doc = &app.session.doc;
     let state = app.session.model.state();
-    let key = (Arc::as_ptr(doc) as usize, Arc::as_ptr(&state) as usize);
-    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| (*d, *s) == key).map(|(_, _, w)| w.clone())) {
+    let key = (Arc::downgrade(doc), Arc::downgrade(&state));
+    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1)).map(|(_, _, w)| w.clone())) {
         return hit;
     }
-    let vals = if doc.annotations.planes.is_empty() { Default::default() } else { doc.param_values().0 };
+    let vals = if doc.annotations.planes.is_empty() { Default::default() } else { doc.evaluation_values() };
     let mut all = Vec::new();
     let mut planes = Vec::new();
     for plane in &doc.annotations.planes {
-        let found = doc.annotation_plane_frame(&vals, &state, plane).ok();
+        // A face's plane is kept as found on the model; a plane on a construction plane or a view
+        // is in its component's frame.
+        let found = doc.annotation_plane_frame(&vals, &state, plane).ok().map(|f| match plane.on {
+            PlaneSource::Face { .. } => f,
+            PlaneSource::Plane { .. } => placed_frame(app, plane.component, f),
+        });
         if let Some(frame) = &found {
             LAST_PLANE.with(|c| c.borrow_mut().insert((app.session.uid, plane.id), *frame));
         }
@@ -160,6 +192,17 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
     worked
 }
 
+/// Plane `f` of an annotation plane of `component` on a construction plane or a view, which is in
+/// that component's own frame (its dimensions are projected there, as a sketch of the component's
+/// is), placed where the component stands in the design (#33815): the frame the projection reads
+/// ([`crate::dialogs::feature_frame`]), as [`crate::canvas::profile_plane`] places a sketch.
+pub(crate) fn placed_frame(app: &SolveApp, component: u64, f: cad_values::Plane) -> cad_values::Plane {
+    if component == 0 {
+        return f;
+    }
+    solidcraft_engine::doc::map_plane(&crate::dialogs::feature_frame(&app.session, component), &f).unwrap_or(f)
+}
+
 /// Every shown annotation, worked out again only when the design or the model changed.
 pub(crate) fn placed(app: &SolveApp) -> Arc<Vec<Placed>> {
     if app.session.doc.annotations.planes.is_empty() {
@@ -178,8 +221,8 @@ fn leader_end(_plane: &AnnotationPlane, controls: &ModelControls, found: Option<
 }
 
 /// Where `p`'s box stands on screen, when its place is in front of the camera.
-pub(crate) fn screen_rect(p: &Placed, proj: &Proj) -> Option<Rect> {
-    Some(box_rect(p.kind, proj.to_screen(p.at)?, p.layout.size_mm))
+pub(crate) fn screen_rect(app: &SolveApp, p: &Placed, proj: &Proj) -> Option<Rect> {
+    Some(box_rect(p.kind, proj.to_screen(p.at)?, p.layout.size_mm, view_pixels_per_mm(app, proj)))
 }
 
 /// Draws the shown annotations over the model.
@@ -193,21 +236,23 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     DRAWN.with(|d| d.borrow_mut().retain(|(other, ..)| !other.intersects(tile)));
     // The one the GD&T tool edits gives way to the tool's own preview.
     let editing = crate::model_gdt::editing(app);
+    let scale = view_pixels_per_mm(app, proj);
+    let grow = scale / BASE_PIXELS_PER_MM;
     for p in placed(app).iter().filter(|p| shown_kind(app, p) && Some(p.id) != editing) {
         let fade = edge_on_fade(proj, &p.plane);
         if fade <= 0.0 {
             continue;
         }
-        let Some(rect) = screen_rect(p, proj) else { continue };
+        let Some(rect) = screen_rect(app, p, proj) else { continue };
         let ink = if p.lost { t.warning } else { t.text }.gamma_multiply(fade);
-        DRAWN.with(|d| d.borrow_mut().push((tile, p.id, rect.expand(3.0).intersect(tile))));
+        DRAWN.with(|d| d.borrow_mut().push((tile, p.id, rect.expand(pad(scale)).intersect(tile))));
         crate::scenario::publish_target(&format!("annotation:{}", p.id), rect);
-        paint_box(painter, rect, p.end.and_then(|e| proj.to_screen(e)), p.kind, &p.layout, ink, fade);
+        paint_box(painter, rect, p.end.and_then(|e| proj.to_screen(e)), p.kind, &p.layout, ink, fade, scale);
         if p.lost {
             // ✕ by the box's top-right corner: a lost reference, kept where it was last found.
-            let c = rect.right_top() + vec2(8.0, -2.0);
-            let r = 4.0;
-            let stroke = Stroke::new(1.8, ink);
+            let c = rect.right_top() + vec2(8.0, -2.0) * grow;
+            let r = 4.0 * grow;
+            let stroke = Stroke::new(1.8 * grow.sqrt(), ink);
             painter.line_segment([c + vec2(-r, -r), c + vec2(r, r)], stroke);
             painter.line_segment([c + vec2(-r, r), c + vec2(r, -r)], stroke);
         }
@@ -215,19 +260,36 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
 }
 
 /// One frame or datum box at `rect` on screen, with its leader to `end`, in `ink` on the panel
-/// colour faded by `fade`: as the view draws a placed one, and the GD&T tool its preview.
-pub(crate) fn paint_box(painter: &egui::Painter, rect: Rect, end: Option<Pos2>, kind: Kind, layout: &gdt::Layout, ink: egui::Color32, fade: f32) {
+/// colour faded by `fade`, at `scale` points per paper mm: as the view draws a placed one, and the
+/// GD&T tool its preview.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_box(
+    painter: &egui::Painter,
+    rect: Rect,
+    end: Option<Pos2>,
+    kind: Kind,
+    layout: &gdt::Layout,
+    ink: egui::Color32,
+    fade: f32,
+    scale: f32,
+) {
     if let Some(end) = end {
-        leader(painter, rect, end, kind, ink);
+        leader(painter, rect, end, kind, ink, scale / BASE_PIXELS_PER_MM);
     }
-    painter.rect_filled(rect.expand(3.0), 2.0, Tokens::get().panel.gamma_multiply(fade));
+    painter.rect_filled(rect.expand(pad(scale)), 2.0, Tokens::get().panel.gamma_multiply(fade));
     crate::drawing_workspace::gdt::paint_layout(painter, rect, layout, ink);
 }
 
-/// Where a box of `size_mm` (paper) stands on screen with its place at `at` (screen): a frame's
-/// lower-left corner, a datum box's lower middle.
-pub(crate) fn box_rect(kind: Kind, at: Pos2, size_mm: Vec2) -> Rect {
-    let size = vec2(size_mm.x as f32, size_mm.y as f32) * PIXELS_PER_MM;
+/// The panel margin around a box at `scale` points per paper mm, which also counts as the box
+/// for picking: 3 points at the smallest size.
+fn pad(scale: f32) -> f32 {
+    3.0 * scale / BASE_PIXELS_PER_MM
+}
+
+/// Where a box of `size_mm` (paper) stands on screen with its place at `at` (screen), at `scale`
+/// points per paper mm ([`pixels_per_mm`]): a frame's lower-left corner, a datum box's lower middle.
+pub(crate) fn box_rect(kind: Kind, at: Pos2, size_mm: Vec2, scale: f32) -> Rect {
+    let size = vec2(size_mm.x as f32, size_mm.y as f32) * scale;
     let min = match kind {
         Kind::Frame => pos2(at.x, at.y - size.y),
         Kind::Datum => pos2(at.x - size.x / 2.0, at.y - size.y),
@@ -273,11 +335,12 @@ pub(crate) fn hit(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<(u64, Kind)> 
     if app.session.doc.annotations.planes.is_empty() || crate::sketch_view::active_sketch(app).is_some() {
         return None;
     }
+    let margin = pad(view_pixels_per_mm(app, proj));
     placed(app)
         .iter()
         .rev()
         .filter(|p| shown_kind(app, p) && edge_on_fade(proj, &p.plane) > 0.0)
-        .find(|p| screen_rect(p, proj).is_some_and(|r| r.expand(3.0).contains(at)))
+        .find(|p| screen_rect(app, p, proj).is_some_and(|r| r.expand(margin).contains(at)))
         .map(|p| (p.id, p.kind))
 }
 
@@ -286,7 +349,7 @@ pub(crate) fn hit(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<(u64, Kind)> 
 /// be read. A plane seen square on, from either side, shows fully.
 pub(crate) fn edge_on_fade(proj: &Proj, plane: &cad_values::Plane) -> f32 {
     let Some(cos) = solidcraft_kernel::direction_cosine(proj.cam.back().into(), plane.normal().into()) else { return 1.0 };
-    let off_edge_on = cos.abs().min(1.0).asin().to_degrees();
+    let off_edge_on = cos.abs().min(1.0).det_asin().to_degrees();
     ((off_edge_on - FADE_GONE_DEG) / (FADE_FULL_DEG - FADE_GONE_DEG)).clamp(0.0, 1.0) as f32
 }
 
@@ -296,9 +359,9 @@ const FADE_GONE_DEG: f64 = 10.0;
 const FADE_FULL_DEG: f64 = 25.0;
 
 /// A leader from the box's nearest side to `end`, finished as the standards finish one: a frame's
-/// arrowhead, a datum's filled triangle.
-fn leader(painter: &egui::Painter, rect: Rect, end: Pos2, kind: Kind, ink: egui::Color32) {
-    if rect.expand(4.0).contains(end) {
+/// arrowhead, a datum's filled triangle. `grow`: how many times its smallest size the box is drawn.
+fn leader(painter: &egui::Painter, rect: Rect, end: Pos2, kind: Kind, ink: egui::Color32, grow: f32) {
+    if rect.expand(4.0 * grow).contains(end) {
         return;
     }
     let start = pos2(
@@ -313,7 +376,7 @@ fn leader(painter: &egui::Painter, rect: Rect, end: Pos2, kind: Kind, ink: egui:
     );
     let start = if end.x > rect.right() && end.y >= rect.top() && end.y <= rect.bottom() { pos2(rect.right(), rect.center().y) } else { start };
     let start = if end.x < rect.left() && end.y >= rect.top() && end.y <= rect.bottom() { pos2(rect.left(), rect.center().y) } else { start };
-    painter.line_segment([start, end], Stroke::new(1.2, ink));
+    painter.line_segment([start, end], Stroke::new(1.2 * grow.sqrt(), ink));
     let along = end - start;
     let len = along.length();
     if len < 1.0 {
@@ -322,8 +385,8 @@ fn leader(painter: &egui::Painter, rect: Rect, end: Pos2, kind: Kind, ink: egui:
     let dir = along / len;
     let side = vec2(-dir.y, dir.x);
     let (length, half) = match kind {
-        Kind::Frame => (10.0, 3.0),
-        Kind::Datum => (7.0, 6.0),
+        Kind::Frame => (10.0 * grow, 3.0 * grow),
+        Kind::Datum => (7.0 * grow, 6.0 * grow),
     };
     let base = end - dir * length;
     painter.add(egui::Shape::convex_polygon(vec![end, base + side * half, base - side * half], ink, Stroke::NONE));
@@ -351,7 +414,7 @@ pub(crate) fn note_shown(app: &SolveApp, note: &solidcraft_engine::doc::Note) ->
 
 /// The notes of component `component` on plane `plane` (None: on no plane of the component's,
 /// which a note whose plane is gone is), as the Browser lists them: id, label, hidden.
-fn notes_on(app: &SolveApp, component: u64, plane: Option<u64>) -> Vec<(u64, String, bool)> {
+fn notes_on(app: &SolveApp, component: u64, plane: Option<u64>) -> Vec<(ObjectId, String, bool)> {
     let annotations = &app.session.doc.annotations;
     let on = |n: &solidcraft_engine::doc::Note| n.plane.filter(|id| annotations.plane(*id).is_some_and(|p| p.component == component));
     app.session.doc.notes.iter().filter(|n| n.component == component && on(n) == plane).map(|n| (n.id, note_label(&n.text), n.hidden)).collect()
@@ -399,20 +462,21 @@ pub(crate) fn folder_items(app: &SolveApp, component: u64) -> Vec<crate::ui_kit:
 /// §5.2): shown only when the component has an annotation plane. Each plane is a row with its eye;
 /// under it, its datum features and feature control frames, each marked when what it references is
 /// lost. The folder's eye hides them all.
-/// A right-click on the folder's row asks for its menu (the type filter): where, and for what.
+/// A right-click on the folder's row asks for its menu (the type filter), and one on a plane,
+/// frame, datum or note row for that one's menu (#29110): where, and for what.
 pub(crate) fn browser_rows(
     app: &mut SolveApp,
     rows: &mut crate::ui_kit::browser::Rows<'_>,
     component: u64,
     depth: usize,
+    acts: &mut crate::browser::Actions,
 ) -> Option<(Pos2, crate::context_menu::Target)> {
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
     let planes: Vec<AnnotationPlane> = app.session.doc.annotations.planes.iter().filter(|p| p.component == component).cloned().collect();
     // Each note sits in its component's folder: under the plane it lies on, else in Notes.
     let notes = notes_on(app, component, None);
     // Weld symbols are the root's: welds belong to the design.
-    let welds: Vec<(u64, String)> =
-        if component == 0 { crate::model_weld_symbols::worked(app).iter().map(|w| (w.id, w.name.clone())).collect() } else { Vec::new() };
+    let welds = if component == 0 { crate::model_weld_symbols::worked(app) } else { std::sync::Arc::default() };
     if (planes.is_empty() && notes.is_empty() && welds.is_empty()) || app.tree.search.on() {
         return None;
     }
@@ -425,7 +489,7 @@ pub(crate) fn browser_rows(
         Spec { key: &key, ..Default::default() },
         Row { depth, fold: Some(open), eye: Some(folder_shown), icon: "folder", label: "Annotations", dim: !folder_shown, ..Default::default() },
     );
-    let menu =
+    let mut menu =
         r.secondary.map(|p| (p, crate::context_menu::Target::Folder { component, folder: "annotations".into(), scope: format!("c{component}") }));
     if r.eye {
         crate::browser::toggle_folder(app, &key);
@@ -462,6 +526,10 @@ pub(crate) fn browser_rows(
                 ..Default::default()
             },
         );
+        // A right-click on a plane, a frame, a datum or a note opens its own menu, which deletes it (#29110).
+        if let Some(at) = r.secondary {
+            menu = Some((at, crate::context_menu::Target::AnnotationPlane { id: plane.id }));
+        }
         if r.eye {
             let _ = app.run("annotation.plane.edit", serde_json::json!({"plane": plane.id, "set": {"hidden": !plane.hidden}}));
         } else if r.double {
@@ -500,6 +568,9 @@ pub(crate) fn browser_rows(
                     ..Default::default()
                 },
             );
+            if let Some(at) = r.secondary {
+                menu = Some((at, crate::context_menu::Target::Annotation { id }));
+            }
             // A double-click opens it in its tool, in Annotate mode.
             if r.double {
                 crate::model_gdt::edit(app, id);
@@ -507,19 +578,28 @@ pub(crate) fn browser_rows(
         }
         // The notes on the plane, after its frames, read faded when the Notes eye hides them.
         let notes_hidden = app.session.folder_hidden(&kind_key(component, NOTES));
-        note_rows(app, rows, &plane_notes, depth + 2, plane.hidden || !folder_shown || notes_hidden);
+        menu = note_rows(app, rows, &plane_notes, depth + 2, plane.hidden || !folder_shown || notes_hidden).or(menu);
     }
-    notes_rows(app, rows, component, &notes, depth + 1, folder_shown);
-    weld_rows(app, rows, &welds, depth + 1, folder_shown);
-    menu
+    menu = notes_rows(app, rows, component, &notes, depth + 1, folder_shown).or(menu);
+    weld_rows(app, rows, &welds, depth + 1, folder_shown, acts).or(menu)
 }
 
 /// The Weld Symbols group after Notes (RFC 0025, §5.2): a row per weld with a symbol; the group's
-/// eye shows or hides them all, as the folder menu's Weld Symbols item does.
-fn weld_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, welds: &[(u64, String)], depth: usize, folder_shown: bool) {
+/// eye shows or hides them all, as the folder menu's Weld Symbols item does. Each row (W87) says
+/// the symbol's sizes, has its own eye, is picked with its weld (Ctrl and Shift clicks pick
+/// several) and asks for the symbol's menu; a suppressed weld's reads faded. The user's groups of
+/// folder `weld_symbols`, or a listing by type and size, sort them (W41, [`crate::browser::weld_tree`]).
+fn weld_rows(
+    app: &mut SolveApp,
+    rows: &mut crate::ui_kit::browser::Rows<'_>,
+    welds: &[crate::model_weld_symbols::Shown],
+    depth: usize,
+    folder_shown: bool,
+    acts: &mut crate::browser::Actions,
+) -> Option<(Pos2, crate::context_menu::Target)> {
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
     if welds.is_empty() {
-        return;
+        return None;
     }
     let key = kind_key(0, crate::model_weld_symbols::WELDS);
     let open = is_open(app, &key, true);
@@ -542,17 +622,75 @@ fn weld_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, we
     } else if r.fold || r.clicked {
         toggle(app, &key, true);
     }
+    let folder = |at| (at, crate::context_menu::Target::Folder { component: 0, folder: "weld_symbols".into(), scope: "c0".into() });
+    let mut menu = r.secondary.map(folder);
     if !open {
-        return;
+        return menu;
     }
-    for (id, label) in welds {
-        let row_key = format!("weld_symbol:{id}");
-        node_row(
+    let picked = crate::browser::selected_welds(app);
+    let font = egui::FontId::proportional(Tokens::get().font_body);
+    let ctx = rows.ui().ctx().clone();
+    let ids: Vec<u64> = welds.iter().map(|w| w.id).collect();
+    let faded = !shown || !folder_shown;
+    crate::browser::weld_tree(app, rows, "weld_symbols", &ids, depth + 1, faded, acts, &mut |app, rows, acts, id, place| {
+        let Some(w) = welds.iter().find(|w| w.id == id) else { return };
+        let row_key = symbol_row_key(id);
+        let hide = crate::model_weld_symbols::hide_key(id);
+        // hidden from its row's eye (`weld.symbol.visibility`, W18) or from the tree's menu (W87)
+        let listed = app.session.visibility.hidden_weld_symbols.contains(&id);
+        let tree_hidden = app.session.folder_hidden(&hide);
+        let visible = !listed && !tree_hidden;
+        let label = crate::model_weld_symbols::caption(w, |s| ctx.fonts_mut(|f| f.has_glyphs(&font, s)));
+        let r = crate::browser::weld_item_row(
+            app,
             rows,
-            Spec { key: &row_key, ..Default::default() },
-            Row { depth: depth + 1, icon: "weld", label, name: true, dim: !shown || !folder_shown, ..Default::default() },
+            acts,
+            id,
+            place,
+            &row_key,
+            Row {
+                depth: place.depth,
+                eye: Some(visible),
+                icon: "weld",
+                label: &label,
+                // automation finds it by its weld's name, whatever its sizes say
+                handle: Some(&w.name),
+                name: true,
+                selected: picked.contains(&id),
+                dim: !visible || place.faded || w.suppressed,
+                ..Default::default()
+            },
         );
-    }
+        if r.hovered {
+            crate::browser::hover_weld(app, id);
+        }
+        if r.eye {
+            if visible {
+                let _ = app.run("weld.symbol.visibility", serde_json::json!({"ids": [id], "visible": false}));
+            } else {
+                if listed {
+                    let _ = app.run("weld.symbol.visibility", serde_json::json!({"ids": [id], "visible": true}));
+                }
+                if tree_hidden {
+                    let _ = app.run("browser.visibility", serde_json::json!({"tree_folders": [hide], "visible": true}));
+                }
+            }
+        } else if r.clicked {
+            crate::browser::pick_weld_row(app, id, r.how.as_ref(), symbol_row_key);
+        }
+        if let Some(at) = r.secondary {
+            if !picked.contains(&id) {
+                crate::browser::select_weld(app, id);
+            }
+            menu = Some((at, crate::context_menu::Target::WeldSymbol { id }));
+        }
+    });
+    menu
+}
+
+/// The Weld Symbols group's row key of weld `id`'s symbol.
+fn symbol_row_key(id: u64) -> String {
+    format!("weld_symbol:{id}")
 }
 
 /// The Notes group after the planes (RFC 0025, §5.2): each note a row with its eye, so a hidden
@@ -562,13 +700,13 @@ fn notes_rows(
     app: &mut SolveApp,
     rows: &mut crate::ui_kit::browser::Rows<'_>,
     component: u64,
-    notes: &[(u64, String, bool)],
+    notes: &[(ObjectId, String, bool)],
     depth: usize,
     folder_shown: bool,
-) {
+) -> Option<(Pos2, crate::context_menu::Target)> {
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
     if notes.is_empty() {
-        return;
+        return None;
     }
     let key = kind_key(component, NOTES);
     let open = is_open(app, &key, true);
@@ -592,20 +730,28 @@ fn notes_rows(
         toggle(app, &key, true);
     }
     if !open {
-        return;
+        return None;
     }
-    note_rows(app, rows, notes, depth + 1, !shown || !folder_shown);
+    note_rows(app, rows, notes, depth + 1, !shown || !folder_shown)
 }
 
-/// One row per note, with its eye; a click selects it, as a click on its callout does. `faded`:
-/// what holds them (the folder, a plane, the Notes eye) is hidden.
-fn note_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, notes: &[(u64, String, bool)], depth: usize, faded: bool) {
+/// One row per note, with its eye; a click selects it, as a click on its callout does, and a
+/// right-click asks for the note's menu, as on its callout. `faded`: what holds them (the folder,
+/// a plane, the Notes eye) is hidden.
+fn note_rows(
+    app: &mut SolveApp,
+    rows: &mut crate::ui_kit::browser::Rows<'_>,
+    notes: &[(ObjectId, String, bool)],
+    depth: usize,
+    faded: bool,
+) -> Option<(Pos2, crate::context_menu::Target)> {
     use crate::browser::{Row, Spec, node_row};
+    let mut menu = None;
     for (id, label, hidden) in notes {
         let row_key = format!("note:{id}");
         let r = node_row(
             rows,
-            Spec { key: &row_key, ..Default::default() },
+            Spec { key: &row_key, item: true, class: crate::browser::class::NOTE, ..Default::default() },
             Row {
                 depth,
                 eye: Some(!hidden),
@@ -617,12 +763,17 @@ fn note_rows(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, no
                 ..Default::default()
             },
         );
+        if let Some(at) = r.secondary {
+            crate::model_notes::select(app, Some(*id));
+            menu = Some((at, crate::context_menu::Target::Note { id: *id }));
+        }
         if r.eye {
             let _ = app.run("note.update", serde_json::json!({"note": id, "hidden": !hidden}));
         } else if r.clicked {
             crate::model_notes::select(app, Some(*id));
         }
     }
+    menu
 }
 
 /// A note's row: its first line, cut short.

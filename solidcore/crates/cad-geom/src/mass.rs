@@ -4,8 +4,53 @@
 //! application that measures a mesh without a kernel run one implementation. The arithmetic is
 //! the kernel's, operation for operation; solidcore's mesh tests still cover it.
 
+use crate::vec_geom::Vec3Geom as _;
 use crate::vector::{add, cross, dot, scaled, sub};
-use std::collections::HashSet;
+use cad_values::Vec3;
+use std::collections::{HashMap, HashSet};
+
+/// Area, area centroid and a shared facet direction for a mesh body measured as one face.
+/// The direction uses the legacy angular test on facet normals. Returns `None` if stopped,
+/// a triangle names a missing corner, or the area or centroid is not finite.
+pub fn faceted_area_properties(
+    points: &[Vec3],
+    triangles: &[[u32; 3]],
+    stopped: impl Fn() -> bool,
+) -> Option<(f64, Vec3, Option<Vec3>)> {
+    let mut area = 0.0;
+    let mut first_moment = Vec3::ZERO;
+    let mut normal = Vec3::ZERO;
+    let mut one_direction = true;
+    for &triangle in triangles {
+        if stopped() {
+            return None;
+        }
+        let [Some(a), Some(b), Some(c)] = triangle.map(|i| points.get(i as usize).copied()) else {
+            return None;
+        };
+        let cross = (b - a).cross(c - a);
+        let triangle_area = cross.len() * 0.5;
+        area += triangle_area;
+        first_moment += (a + b + c) * (triangle_area / 3.0);
+        if let Some(n) = cross.normalized() {
+            if normal == Vec3::ZERO {
+                normal = n;
+            } else if normal.dot(n) < 1.0 - 1e-6 {
+                one_direction = false;
+            }
+        }
+    }
+    let centroid = if area > 0.0 {
+        first_moment / area
+    } else {
+        Vec3::ZERO
+    };
+    (area.is_finite() && centroid.is_finite()).then_some((
+        area,
+        centroid,
+        (one_direction && normal != Vec3::ZERO).then_some(normal),
+    ))
+}
 
 /// Volume and centroidal inertia of a uniformly filled triangle mesh at unit density.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -88,9 +133,49 @@ pub fn closed_mesh_mass_properties<P: Copy + Into<[f64; 3]>>(
         })
 }
 
+/// Signed volume and volume centroid of a surface that is closed once its corners are matched
+/// by position (so a mesh welded or not): every edge is met as often the other way round. Such a
+/// surface bounds the same volume measured from any point, so it is measured from a corner of
+/// one of its triangles, on the scale of the part. The volume is negative when the surface faces
+/// inwards. The centroid is `None` where the volume is too small to place one. A triangle with a
+/// missing vertex is left out. `None` for an open surface, one with no triangles, or a
+/// non-finite result.
+pub fn closed_surface_volume<P: Copy + Into<[f64; 3]>>(
+    points: &[P],
+    triangles: &[[u32; 3]],
+) -> Option<(f64, Option<[f64; 3]>)> {
+    let corners = || {
+        triangles.iter().filter_map(|t| {
+            let [a, b, c] = t.map(|i| points.get(i as usize).map(|&p| -> [f64; 3] { p.into() }));
+            Some([a?, b?, c?])
+        })
+    };
+    let origin = corners().next()?[0];
+    let key = |p: [f64; 3]| p.map(f64::to_bits);
+    let mut edges: HashMap<([u64; 3], [u64; 3]), i64> = HashMap::new();
+    let mut six = 0.0;
+    let mut first = [0.0; 3];
+    for [a, b, c] in corners() {
+        for (p, q) in [(a, b), (b, c), (c, a)] {
+            *edges.entry((key(p), key(q))).or_default() += 1;
+            *edges.entry((key(q), key(p))).or_default() -= 1;
+        }
+        let [a, b, c] = [a, b, c].map(|p| sub(p, origin));
+        let det = dot(a, cross(b, c));
+        six += det;
+        first = add(first, scaled(add(add(a, b), c), det));
+    }
+    let volume = six / 6.0;
+    if !volume.is_finite() || edges.values().any(|&n| n != 0) {
+        return None;
+    }
+    let centroid = (six.abs() > 1e-12).then(|| add(origin, first.map(|f| f / (4.0 * six))));
+    Some((volume, centroid))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::closed_mesh_mass_properties;
+    use super::{closed_mesh_mass_properties, closed_surface_volume};
 
     /// The unit cube from (1, 2, 3), as twelve outward triangles.
     fn cube() -> ([[f64; 3]; 8], [[u32; 3]; 12]) {
@@ -132,6 +217,29 @@ mod tests {
                 assert!((v - want).abs() < 1e-12, "inertia[{i}][{j}] = {v}");
             }
         }
+    }
+
+    /// The unit cube a million millimetres out, each triangle with corners of its own: closed by
+    /// position, so volume 1 and the cube's centre. Turned inside out, volume -1.
+    #[test]
+    fn a_far_unwelded_cube_has_its_signed_volume_and_centre() {
+        let (points, triangles) = cube();
+        let points: Vec<[f64; 3]> = triangles
+            .iter()
+            .flatten()
+            .map(|&i| points[i as usize].map(|v| v + 1e6))
+            .collect();
+        let corners: Vec<[u32; 3]> = (0..12).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect();
+        let (volume, centroid) = closed_surface_volume(&points, &corners).unwrap();
+        assert!((volume - 1.0).abs() < 1e-9, "{volume}");
+        for (c, want) in centroid.unwrap().iter().zip([1.5, 2.5, 3.5]) {
+            assert!((c - 1e6 - want).abs() < 1e-6, "{c}");
+        }
+        let inward: Vec<[u32; 3]> = corners.iter().map(|&[a, b, c]| [a, c, b]).collect();
+        let (volume, _) = closed_surface_volume(&points, &inward).unwrap();
+        assert!((volume + 1.0).abs() < 1e-9, "{volume}");
+        assert_eq!(closed_surface_volume(&points, &corners[1..]), None);
+        assert_eq!(closed_surface_volume(&points, &[]), None);
     }
 
     #[test]

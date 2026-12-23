@@ -112,8 +112,8 @@ fn swatches_keep_pixels_and_cached_textures_until_the_package_is_reloaded() {
     save([137, 61, 23, 128]);
     let images = read_swatches(&dir, &entries);
     let swatch = &images.swatches["oak.png"];
-    assert_eq!(swatch.image.size, [128, 64]);
-    assert_eq!(swatch.image.pixels[0], egui::Color32::from_rgba_unmultiplied(137, 61, 23, 128));
+    assert_eq!(swatch.image.resolution(), [128, 64]);
+    assert_eq!(swatch.image.pixels()[0], egui::Color32::from_rgba_unmultiplied(137, 61, 23, 128));
     let ctx = crate::fonts::test_context();
     let texture = swatch.texture(&ctx);
     assert_eq!(swatch.texture(&ctx).id, texture.id);
@@ -308,4 +308,120 @@ fn importer_icons_reach_ribbon_buttons_menus_and_dialogs_with_the_command_fallba
         assert_eq!(h.app.plugin_menu.dialogs.pop().unwrap().icon, *icon);
     }
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn panel_button_package_icons_load_and_missing_or_refused_images_show_label_alone() {
+    use solidcraft_engine::plugin::{PanelSnapshot, ui as model};
+
+    let root = package("panel-icons", &[("cam/icons/up.svg", SEAT), ("cam/icons/bad.svg", "<svg><text>bad</text></svg>")]);
+    let dir = root.join("cam");
+    let manifest = json!({
+        "id": "cam", "name": "CAM", "version": "1", "capabilities": ["commands@0.2", "ui@0.1"],
+        "runtime": {
+            "module": "plugin.wasm",
+            "commands": [],
+            "entries": ["move-up", "move-down", "bad-icon", "outside-icon", "stock", "plain", "run"],
+            "ui": {
+                "ui_version": 1,
+                "panels": [{
+                    "id": "ops",
+                    "title": "Operations",
+                    "zones": ["right"],
+                    "layout": {
+                        "root": 0,
+                        "nodes": [
+                            {"widget": {"group": [1, 2]}},
+                            {"widget": {"toolbar": [
+                                {"label": "Same", "icon": "icons/up.svg", "entry": "move-up"},
+                                {"label": "Same", "icon": "icons/missing.svg", "entry": "move-down"},
+                                {"label": "Same", "icon": "icons/bad.svg", "entry": "bad-icon"},
+                                {"label": "Same", "icon": "../up.svg", "entry": "outside-icon"},
+                                {"label": "Same", "icon": "box", "entry": "stock"},
+                                {"label": "Same", "icon": null, "entry": "plain"}
+                            ]}},
+                            {"widget": {"button": {"label": "Same", "icon": "icons/up.svg", "entry": "run"}}}
+                        ]
+                    }
+                }]
+            }
+        }
+    });
+    std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
+    std::fs::write(dir.join("plugin.wasm"), []).unwrap();
+
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    app.session.plugin_state.packages.insert("cam".into(), dir.to_string_lossy().into_owned());
+    app.plugin_menu.listed = crate::plugin_menu::list(&app, None);
+    assert_eq!(app.plugin_menu.listed.len(), 1);
+    let listed = &app.plugin_menu.listed[0];
+    assert_eq!(listed.images.keys().collect::<Vec<_>>(), ["icons/up.svg"], "only valid package SVGs are loaded");
+    let registered = listed.images["icons/up.svg"].as_str();
+    assert!(registered.starts_with("plugin:cam:icons/up.svg:"), "{registered}");
+    assert!(!solidcraft_ui_kit::icons::resolve(registered).placeholder);
+
+    assert_eq!(crate::panel_runtime::resolve_plugin_panel_icon(Some("icons/up.svg"), Some(&listed.images)), Some(registered));
+    assert_eq!(crate::panel_runtime::resolve_plugin_panel_icon(Some("icons/missing.svg"), Some(&listed.images)), None);
+    assert_eq!(crate::panel_runtime::resolve_plugin_panel_icon(Some("icons/bad.svg"), Some(&listed.images)), None);
+    assert_eq!(crate::panel_runtime::resolve_plugin_panel_icon(Some("../up.svg"), Some(&listed.images)), None);
+    assert_eq!(crate::panel_runtime::resolve_plugin_panel_icon(Some("box"), Some(&listed.images)), Some("box"));
+    assert_eq!(crate::panel_runtime::resolve_plugin_panel_icon(None, Some(&listed.images)), None);
+
+    let panel = PanelSnapshot {
+        plugin: "cam".into(),
+        units: "mm".into(),
+        plugin_name: "CAM".into(),
+        approval: listed.approval.clone(),
+        ui_version: listed.declarations.ui_version,
+        panel: listed.declarations.panels[0].clone(),
+        data: model::PanelData::default(),
+        visible: true,
+        visibility_revision: 0,
+    };
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    crate::test_support::frame(
+        &ctx,
+        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 300.0))), ..Default::default() },
+        |ui| {
+            crate::panel_runtime::draw_plugin_panel_with_images(ui, &panel, Some(&listed.images), 0, &mut actions, "mm", 0);
+        },
+    );
+    let width = |entry: &str| crate::scenario::rect_of(&format!("plugin-panel:cam:ops:button:{entry}")).unwrap().width();
+    let plain_w = width("plain");
+    assert!(width("move-up") > plain_w, "valid package SVG icon is drawn next to the toolbar button label");
+    assert!(width("run") > plain_w, "valid package SVG icon is drawn next to the standalone button label");
+    assert!(width("stock") > plain_w, "host registry icon keeps drawing next to the label");
+    assert_eq!(width("move-down"), plain_w, "missing package SVG falls back to label alone");
+    assert_eq!(width("bad-icon"), plain_w, "refused package SVG falls back to label alone");
+    assert_eq!(width("outside-icon"), plain_w, "outside package SVG falls back to label alone");
+
+    // Panel icons share the 64-image cap with entry icons.
+    let cap_dir = package("panel-cap", &[("z-panel.svg", SEAT)]);
+    let mut options = Vec::new();
+    for index in 0..MAX_IMAGES {
+        let name = format!("a-{index:02}.svg");
+        std::fs::write(cap_dir.join(&name), SEAT).unwrap();
+        options.push(json!({"const": index.to_string(), "x-solidcraft-icon": name}));
+    }
+    let cap_entry = entry(json!({"type":"object","properties":{"choice":{"type":"string","oneOf":options}}}));
+    let over_button = model::ButtonSpec { label: "Over".into(), icon: Some("z-panel.svg".into()), entry: "seat".into(), enabled: None };
+    let cap_ui = model::Declarations {
+        ui_version: 1,
+        panels: vec![model::PanelSpec {
+            id: "ops".into(),
+            title: "Operations".into(),
+            zones: vec![model::DockZone::Right],
+            initially_visible: true,
+            default_height: None,
+            layout: model::Layout { root: 0, nodes: vec![model::Node { widget: model::Widget::Button(over_button) }] },
+        }],
+        workspaces: Vec::new(),
+    };
+    let capped = load_all(&cap_dir, "cap", &[cap_entry], &[], Some(&cap_ui));
+    assert_eq!(capped.len(), MAX_IMAGES);
+    assert!(!capped.contains_key("z-panel.svg"), "65th image across entries and panel buttons is omitted");
+
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(cap_dir);
 }

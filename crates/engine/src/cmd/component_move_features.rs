@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcraft_doc::{Feature, FeatureKind, is_identity, mat_inverse, mat_mul};
+use solidcraft_sketch::LinkSource;
 
 use super::super::clipboard::explicit_planes;
 use super::*;
@@ -37,17 +38,25 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "already in that component"));
     }
     let moved: Vec<Feature> = s.doc.features.iter().filter(|f| moving.contains(&f.id)).cloned().collect();
-    // One placement each: a component placed twice has no single frame to keep the geometry in.
-    let placements = |c: u64| s.doc.occurrences.iter().filter(|o| o.component == c).count();
+    // One frame: inside the lowest component that holds both, the source and the target are each
+    // placed once, so every placement of that component shows them together. Two parts of a
+    // subassembly placed twice move between each other; a component shown twice where the
+    // other is shown once (its own occurrences or an ancestor's) has no single frame to keep the
+    // geometry in.
     let sources: BTreeSet<u64> = moved.iter().map(|f| f.component).collect();
-    if sources.iter().chain([&dest]).any(|c| *c != 0 && placements(*c) > 1) {
+    let one_frame = |source: u64| {
+        let shared = s.doc.common_ancestor(source, dest);
+        [source, dest].into_iter().all(|c| placements_inside(&s.doc, c, shared).is_some_and(|n| n <= 1))
+    };
+    if !sources.iter().all(|c| one_frame(*c)) {
         return Err(bad(cmd, "a component placed more than once can't take part in this move"));
     }
     if moved.iter().any(|f| matches!(f.kind, FeatureKind::BodyTransfer { .. })) {
         return Err(bad(cmd, "a recorded body transfer can't be moved"));
     }
     // The bodies that move with the features: those they are the origin of.
-    let moved_bodies: BTreeSet<String> = s.body_origins().into_iter().filter(|(_, f)| moving.contains(f)).map(|(body, _)| body).collect();
+    let origins = s.body_origins();
+    let moved_bodies: BTreeSet<String> = origins.iter().filter(|(_, f)| moving.contains(f)).map(|(body, _)| body.clone()).collect();
     if moved_bodies.iter().any(|b| s.doc.body_components.contains_key(b) || s.doc.body_offsets.contains_key(b)) {
         return Err(bad(cmd, "a body that was transferred between components can't be moved with its features"));
     }
@@ -65,6 +74,16 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     let dest_path = s.doc.first_path(dest);
     let before_errors: BTreeMap<u64, bool> = s.doc.features.iter().map(|f| (f.id, s.model.result(f.id).is_some_and(|r| r.error.is_some()))).collect();
 
+    // Points kept on a body (an extension's, #32918) move with that body, whichever feature
+    // moves: re-expressed in the new component where the body moves (its origin moves), left as
+    // they are where it stays.
+    let body_delta = |name: &str| -> Option<solidcraft_doc::Mat> {
+        let origin = origins.get(name).filter(|id| moving.contains(*id))?;
+        let from = s.doc.feature(*origin)?.component;
+        Some(mat_mul(&to_dest, &s.doc.component_transform(from)))
+    };
+    let picks_on_bodies = |k: &FeatureKind| matches!(k, FeatureKind::SurfaceExtend { picks_on_bodies: true, .. });
+
     let mut scratch = s.scratch();
     let doc = scratch.doc_mut();
     for old in &moved {
@@ -72,10 +91,19 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(f) = doc.feature_mut(old.id) else { continue };
         f.component = dest;
         if !is_identity(&delta) {
-            if let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut f.kind {
-                explicit_planes(plane);
+            match &mut f.kind {
+                FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::Mirror { plane, .. } => {
+                    explicit_planes(plane)
+                }
+                _ => {}
             }
-            f.kind.transform_geometry(&delta);
+            f.kind.transform_geometry_with_bodies(&delta, &body_delta);
+        } else if picks_on_bodies(&f.kind) {
+            f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_delta);
+        }
+        // A Boundary Fill's cells are in its first tool's frame: they move with the tool, below.
+        if let (FeatureKind::BoundaryFill { cells, .. }, FeatureKind::BoundaryFill { cells: kept, .. }) = (&mut f.kind, &old.kind) {
+            cells.clone_from(kept);
         }
         if let Some(m) = f.profile_frame
             && let Some(sketch_id) = f.kind.constructor_profile_sketch()
@@ -97,10 +125,14 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             f.profile_frame = if new_o == dest && is_identity(&updated) { None } else { Some(updated) };
         }
     }
-    // Features outside `moved` whose captured profile sketch moved also need their frame rebased.
+    // Features outside `moved` whose captured profile sketch moved also need their frame rebased,
+    // and points they keep on a body that moved are re-expressed with it.
     for f in &mut doc.features {
         if moving.contains(&f.id) {
             continue;
+        }
+        if picks_on_bodies(&f.kind) {
+            f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_delta);
         }
         if let Some(m) = f.profile_frame
             && let Some(sketch_id) = f.kind.constructor_profile_sketch()
@@ -119,8 +151,53 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             f.profile_frame = if dest == f.component && is_identity(&updated) { None } else { Some(updated) };
         }
     }
+    // A Boundary Fill made of another component's tools or planes keeps its place by the components
+    // its inputs end up in.
+    let mut fill_frames = Vec::new();
+    for old in s.doc.features.iter().filter(|f| f.profile_frame.is_some() && matches!(f.kind, FeatureKind::BoundaryFill { .. })) {
+        let Some(new) = doc.feature(old.id) else { continue };
+        let frame = solidcraft_doc::fill_frame_after_move(&s.doc, &s.model.state_before(old.id), old, doc, new).ok_or_else(|| {
+            bad(cmd, format!("{} has moved away from its tools and planes, and they would be split between components: move them all", old.name))
+        })?;
+        fill_frames.push((old.id, frame));
+    }
+    for (id, frame) in fill_frames {
+        if let Some(f) = doc.feature_mut(id) {
+            f.profile_frame = frame;
+        }
+    }
+    // A Boundary Fill's cells, in its first tool's frame, go where that tool's feature goes.
+    for f in &mut doc.features {
+        let st = s.model.state_before(f.id);
+        let first = solidcraft_doc::fill_tools(&st, &f.kind).first().and_then(|t| st.body(t)).map(|b| b.feature);
+        if let FeatureKind::BoundaryFill { cells, .. } = &mut f.kind
+            && let Some(tool) = first
+            && let Some(made) = moved.iter().find(|m| m.id == tool)
+        {
+            let delta = mat_mul(&to_dest, &s.doc.component_transform(made.component));
+            for cell in cells {
+                cell.0 = solidcraft_doc::apply_point(&delta, cell.0);
+            }
+        }
+    }
     // Attached sketches and embossed faces carry the placement of the body they sit on and of
     // the component they were authored in: those that moved are rewritten, nothing else changes.
+    // A copied body picked at a placement of the component it leaves is picked at the target's
+    // placement in the same frame now: the part of the path down to the component that holds
+    // both stays (which copy of a subassembly placed twice), the part below it is the target's.
+    // Gives the (body, old placement, new placement) triples it changed.
+    let carry_picked_placements = |bodies: &[solidcraft_doc::BodyName], placements: &mut [Vec<u64>]| {
+        let mut carried = Vec::new();
+        for (body, path) in bodies.iter().zip(placements.iter_mut()) {
+            let Some(from) = origins.get(body.as_ref()).filter(|origin| moving.contains(*origin)).and_then(|origin| s.doc.feature(*origin)) else {
+                continue;
+            };
+            if let Some(new_path) = carried_path(&s.doc, path, from.component, dest) {
+                carried.push((body.as_ref().to_string(), std::mem::replace(path, new_path.clone()), new_path));
+            }
+        }
+        carried
+    };
     for f in &mut doc.features {
         let authored_here = moving.contains(&f.id);
         let rewrite = |body: &str, path: &mut Vec<u64>, author_path: &mut Vec<u64>| {
@@ -141,7 +218,19 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                         .unwrap_or(solidcraft_doc::IDENTITY)
                 };
                 let author_delta = delta(f.id);
-                solidcraft_doc::project::reframe_link_sketch_placements(sketch, &author_delta, delta)?;
+                if authored_here && dest == 0 {
+                    // In the root the links read their sources live, so they follow the joints.
+                    solidcraft_doc::project::release_link_sketch_placements(sketch, &author_delta, |link| match &link.source {
+                        LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchPoint { sketch, .. } => moving.contains(sketch),
+                        LinkSource::Body { body }
+                        | LinkSource::Face { body, .. }
+                        | LinkSource::Edge { body, .. }
+                        | LinkSource::Vertex { body, .. } => moved_bodies.contains(body),
+                        _ => false,
+                    });
+                } else {
+                    solidcraft_doc::project::reframe_link_sketch_placements(sketch, &author_delta, delta)?;
+                }
                 solidcraft_doc::reframe_plane_placements(plane, &author_delta, delta)?;
                 if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(plane) {
                     let moved_body = moved_bodies.contains(&anchor.target.body);
@@ -160,9 +249,51 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
             }
+            // A body pattern or mirror copies each body where the placement it was picked at
+            // shows it. A moved body is shown by the target component's placement now (the move
+            // keeps it in place in the world), so the copies stay the same (#33878). A body picked
+            // through the second placement of a subassembly that holds both components follows
+            // to the target in that same placement. A path that does not lead to the component
+            // the body leaves is left as it was, and evaluation refuses the move if it no longer
+            // shows the body. A pattern's excluded copies name their body by the same placement,
+            // so they follow it.
+            FeatureKind::Pattern { bodies, placements, pattern, .. } => {
+                let carried = carry_picked_placements(bodies, placements);
+                let (solidcraft_doc::PatternKind::Rectangular { skip_members, .. }
+                | solidcraft_doc::PatternKind::Circular { skip_members, .. }
+                | solidcraft_doc::PatternKind::Path { skip_members, .. }) = pattern;
+                for member in skip_members {
+                    if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { body, path }) = &mut member.2
+                        && let Some((_, _, new_path)) = carried.iter().find(|(b, old, _)| b == body.as_ref() && old == path)
+                    {
+                        *path = new_path.clone();
+                    }
+                }
+            }
+            FeatureKind::Mirror { bodies, placements, .. } => {
+                carry_picked_placements(bodies, placements);
+            }
             FeatureKind::Emboss { face: Some(face), .. } => {
                 let body = face.body.as_ref().to_string();
                 rewrite(&body, &mut face.path, &mut face.author_path);
+            }
+            FeatureKind::Split { body, keep_name_at, plane_trim, .. } if authored_here || moved_bodies.contains(body.as_ref()) => {
+                // Both points are in the target body's frame, even when the split lives elsewhere.
+                if let Some(FeatureKind::Split { keep_name_at: saved_name, plane_trim: saved_trim, .. }) = s.doc.feature(f.id).map(|old| &old.kind) {
+                    let trim_point = plane_trim.as_mut().and_then(|trim| trim.keep_piece.as_mut()).and_then(|piece| piece.at.as_mut());
+                    let saved_trim_point = saved_trim.as_ref().and_then(|trim| trim.keep_piece.as_ref()).and_then(|piece| piece.at.as_ref());
+                    let delta = if moved_bodies.contains(body.as_ref()) {
+                        s.model.state_before(f.id).body(body.as_ref()).map(|target| {
+                            let owner = s.doc.model_body_component(target);
+                            mat_mul(&to_dest, &s.doc.component_transform(owner))
+                        })
+                    } else {
+                        None
+                    };
+                    for (point, saved) in [keep_name_at.as_mut().zip(saved_name.as_ref()), trim_point.zip(saved_trim_point)].into_iter().flatten() {
+                        point.0 = delta.as_ref().map_or(saved.0, |delta| solidcraft_doc::apply_point(delta, saved.0));
+                    }
+                }
             }
             _ => {}
         }
@@ -185,6 +316,48 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     s.accept_computed(scratch)?;
     let names: Vec<&str> = moved.iter().map(|f| f.name.as_str()).collect();
     Ok(json!({"moved": names, "component": dest, "bodies": moved_bodies}))
+}
+
+/// How many placements show `component` inside `ancestor` (`1` for the ancestor itself). `None`
+/// when one of them does not go through `ancestor` (the world shows the component elsewhere too)
+/// or the assembly is too deep or too large to walk.
+fn placements_inside(doc: &solidcraft_doc::Document, component: u64, ancestor: u64) -> Option<usize> {
+    let (mut count, mut visited) = (0, 0);
+    let mut pending = vec![(component, 0)];
+    while let Some((c, depth)) = pending.pop() {
+        if c == ancestor {
+            count += 1;
+            continue;
+        }
+        if c == 0 || depth > solidcraft_doc::MAX_PLACEMENT_DEPTH {
+            return None;
+        }
+        for o in doc.occurrences.iter().filter(|o| o.component == c) {
+            visited += 1;
+            if visited > solidcraft_doc::MAX_PLACEMENTS {
+                return None;
+            }
+            pending.push((o.parent, depth + 1));
+        }
+    }
+    Some(count)
+}
+
+/// A placement `path` (from the root) of `from`, moved to `dest`: the part of it down to the
+/// component that holds both is kept, the part below it becomes `dest`'s. `None` when `path`
+/// does not place `from` that way. Both are placed once inside that component (the move checks
+/// it first), so each has one path below it.
+fn carried_path(doc: &solidcraft_doc::Document, path: &[u64], from: u64, dest: u64) -> Option<Vec<u64>> {
+    let shared = doc.common_ancestor(from, dest);
+    let base = doc.first_path(shared);
+    let (from_path, dest_path) = (doc.first_path(from), doc.first_path(dest));
+    let from_below = from_path.strip_prefix(base.as_slice())?;
+    let dest_below = dest_path.strip_prefix(base.as_slice())?;
+    let above = path.strip_suffix(from_below)?;
+    if doc.stored_path_placement(above)?.0 != shared || doc.stored_path_placement(path)?.0 != from {
+        return None;
+    }
+    Some([above, dest_below].concat())
 }
 
 impl Session {

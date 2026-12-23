@@ -114,6 +114,10 @@ enum Cancel {
     Verify,
     /// A Thickness analysis measuring beside the window.
     Thickness,
+    /// A Motion Study step solving beside the window.
+    MotionStudy,
+    /// Check Drawing checking beside the window.
+    DrawingCheck,
     /// Opening a feature's editor.
     FeatureEdit,
     /// An agent's command.
@@ -207,7 +211,10 @@ fn command_name(id: &str) -> String {
 pub fn current(app: &SolveApp) -> Vec<Row> {
     let mut rows = Vec::new();
     // The bodies of a design just opened, meshed for the view.
-    if let Some((done, total)) = crate::open_meshing::progress(app) {
+    // The live staged preview already has a cancellable file row.
+    if !crate::file_load::browser_preview(app)
+        && let Some((done, total)) = crate::open_meshing::progress(app)
+    {
         rows.push(Row { steps: Some((done, total)), ..Row::new("meshing".into(), tr!("operations.meshing").to_string()) });
     }
     // A drawing being read for the Insert SVG/DXF window before its placement window opens.
@@ -245,6 +252,23 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
             ..Row::new(crate::thickness_job::key(m), command_name("inspect.thickness"))
         });
     }
+    // A Motion Study step solving: the step of how many, once it has taken long enough to show.
+    if let Some(solve) = crate::motion_study_job::solving(app).filter(|s| s.long()) {
+        rows.push(Row {
+            steps: Some((solve.step as usize, solve.total as usize)),
+            completed: true,
+            cancelling: solve.cancelling(),
+            cancel: Some(Cancel::MotionStudy),
+            ..Row::new(crate::motion_study_job::KEY.to_string(), command_name("motion.study"))
+        });
+    }
+    if let Some(check) = &app.drawing_check {
+        rows.push(Row {
+            queued: check.queued(),
+            cancel: Some(Cancel::DrawingCheck),
+            ..Row::new(crate::drawing_check_job::key(check), command_name("drawing.check"))
+        });
+    }
     if let Some(saving) = &app.saving {
         let command = saving.command();
         let (steps, percent) = work_steps(&saving.progress).map_or((None, false), |(steps, percent)| (Some(steps), percent));
@@ -252,7 +276,7 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
             steps,
             percent,
             cancelling: saving.progress.is_cancelled(),
-            cancel: Some(Cancel::Save),
+            cancel: (!saving.progress.is_committing()).then_some(Cancel::Save),
             ..Row::new(format!("save:{command}"), command_name(command))
         });
     }
@@ -262,7 +286,7 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
         let key = format!("file:{}", file.serial);
         let label = if file.name.is_empty() { command_name(file.command) } else { format!("{} {}", command_name(file.command), file.name) };
         let label = match file.importer_status {
-            Some(stage) => format!("{label}: {stage}"),
+            Some(stage) => format!("{label}: {}", stage.text),
             None => label,
         };
         let cancel = if file.waiting {
@@ -473,12 +497,15 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         // Dropping the job stops its worker; the dialog stays open with its inputs.
         Cancel::Apply => app.applying = None,
         Cancel::History => {
-            app.deferred = None;
+            if let Some(job) = app.deferred.take() {
+                app.redefine_after_finish.take_if(|(serial, _, _)| *serial == job.serial);
+            }
             app.start_after_roll = None;
         }
         Cancel::HistoryQueued(n) => {
             if n < app.deferred_queue.len() {
-                app.deferred_queue.remove(n);
+                let (_, _, removed) = app.deferred_queue.remove(n);
+                app.redefine_after_finish.take_if(|(serial, _, _)| *serial == removed);
             }
         }
         Cancel::DeleteCheck => {
@@ -511,6 +538,17 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
                 return Err(format!("no operation `{}` is under way", row.key));
             }
         }
+        // It stops at its next check: the pose that landed last stays shown.
+        Cancel::MotionStudy => {
+            if !crate::motion_study_job::cancel(app) {
+                return Err(format!("no operation `{}` is under way", row.key));
+            }
+        }
+        Cancel::DrawingCheck => {
+            if !crate::drawing_check_job::cancel(app) {
+                return Err(format!("no operation `{}` is under way", row.key));
+            }
+        }
         Cancel::FeatureEdit => {
             if let Some(edit) = app.pending_feature_edit.as_mut() {
                 edit.cancel();
@@ -529,6 +567,9 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         Cancel::Save => {
             if let Some(saving) = &app.saving {
                 saving.progress.cancel();
+                if !saving.progress.is_cancelled() {
+                    return Err(tr!("operations.cannot_cancel", name = &row.label));
+                }
             }
             return Ok(());
         }
@@ -760,10 +801,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: Rect) {
     let height = 2.0 * pad + n * ROW + (n - 1.0).max(0.0) * gap;
     let bottom = app.frame_rate.top.filter(|top| top.is_finite() && *top > view.top()).map_or(view.bottom() - MARGIN, |top| top - 6.0);
     let at = Rect::from_min_max(pos2(view.right() - MARGIN - WIDTH, bottom - height), pos2(view.right() - MARGIN, bottom));
-    let mut column = crate::frame_rate::beside_panes(at, view, &crate::shell::covered_rects(app));
-    if let Some(nav) = app.viewport.layout.as_ref().map(|l| l.navigation).filter(|n| n.is_positive() && n.intersects(column.expand(4.0))) {
-        column = column.translate(vec2(0.0, nav.top() - 6.0 - column.bottom()));
-    }
+    let column = crate::frame_rate::clear_corner_controls(app, &ctx, at, view);
     let bottom = column.bottom();
     // Each row slides to its place: the rows above one that went move down into its place.
     let mut target = bottom - pad;
@@ -869,9 +907,44 @@ fn paint_row(ui: &egui::Ui, painter: &egui::Painter, t: &Tokens, row: &Row, alph
         None => {}
     }
     if let Some(status) = row.status() {
-        crate::ui_kit::paint_anchored(painter, bar.center(), Align2::CENTER_CENTER, status, FontId::monospace(t.font_small), fade(t.text));
+        // The text keeps to the bar (#29122): one wider than it would run over the name and the X.
+        let font = FontId::monospace(t.font_small);
+        let room = (bar.width() - 8.0).max(0.0);
+        let fits = |text: &str| painter.layout_no_wrap(text.to_string(), font.clone(), Color32::PLACEHOLDER).size().x <= room;
+        let (shown, cut) = status_over_bar(&status, fits);
+        let job = egui::text::LayoutJob {
+            wrap: egui::text::TextWrapping::truncate_at_width(room),
+            ..egui::text::LayoutJob::simple_singleline(shown, font, fade(t.text))
+        };
+        let galley = painter.layout_job(job);
+        let cut = cut || galley.elided;
+        let rise = egui::galley_cap_ink_rise(painter, &galley);
+        let at = Align2::CENTER_CENTER.anchor_size(bar.center(), galley.size()).translate(vec2(0.0, -rise));
+        painter.galley(at.min, galley, fade(t.text));
+        if cut {
+            let _ = ui.interact(bar, egui::Id::unique(("sc_operation_status", &row.key)), Sense::hover()).backing_on_hover_text(status);
+        }
     }
     row.cancellable() && response.clicked()
+}
+
+/// What a row shows over its bar of `status`, and whether that is less than all of it: all of it
+/// when `fits` says so. Otherwise its parts (`Feature 1 of 1 · Part 1019 of 2025`) go from the
+/// front, behind a "…", until the rest fits: the last part is the one that counts up. A last part
+/// that does not fit either is returned as it is, for the painter to cut at the bar's width.
+fn status_over_bar(status: &str, fits: impl Fn(&str) -> bool) -> (String, bool) {
+    if fits(status) {
+        return (status.to_string(), false);
+    }
+    let mut rest = status;
+    while let Some((_, tail)) = rest.split_once(" · ") {
+        let shown = format!("… {tail}");
+        if fits(&shown) {
+            return (shown, true);
+        }
+        rest = tail;
+    }
+    (rest.to_string(), true)
 }
 
 /// `ui.operations`: list the operations under way (`{}`), or cancel one (`{"cancel": key}`).
@@ -952,6 +1025,22 @@ mod tests {
         assert!(seen[1] > seen[0] && seen[4] < 0.4 && (seen[8] - 1.0).abs() < 1e-9, "{seen:?}");
         assert_eq!(overall_steps((0, 0), None), None);
         assert_eq!(overall_steps((0, 0), Some(("reading", 1, 2))), Some((250, 1000)));
+    }
+
+    /// A text wider than its bar keeps the part that counts up (#29122): the parts before it go,
+    /// behind a "…". One that fits is shown whole, and a single part too wide is left to the
+    /// painter, which cuts it at the bar's width.
+    #[test]
+    fn a_status_wider_than_its_bar_keeps_its_last_part() {
+        let within = |room: usize| move |text: &str| text.chars().count() <= room;
+        let open = "Feature 1 of 1 · Part 1019 of 2025";
+        assert_eq!(status_over_bar(open, within(40)), (open.to_string(), false));
+        assert_eq!(status_over_bar(open, within(20)), ("… Part 1019 of 2025".to_string(), true));
+        assert_eq!(status_over_bar("a · b · Part 3 of 4", within(15)), ("… Part 3 of 4".to_string(), true));
+        assert_eq!(status_over_bar("a · b · Part 3 of 4", within(17)), ("… b · Part 3 of 4".to_string(), true));
+        assert_eq!(status_over_bar(open, within(5)), ("Part 1019 of 2025".to_string(), true));
+        assert_eq!(status_over_bar("3 / 12", within(6)), ("3 / 12".to_string(), false));
+        assert_eq!(status_over_bar("", within(0)), (String::new(), false));
     }
 
     /// An open's count says the feature it is on and how far the file it reads is.
@@ -1187,7 +1276,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-import-check-operation-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("block.step");
-        std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap();
+        std::fs::copy(solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH, &path).unwrap();
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
         app.insert_path_with(&path.to_string_lossy(), &Default::default(), false).unwrap();
         let id =
@@ -1245,5 +1334,110 @@ mod tests {
         assert_eq!((healing.key.as_str(), healing.label.as_str()), ("import-heal:7:3", tr!("operations.import_heal")));
         assert_eq!(healing.steps, None, "one item: the stripe says it runs");
         assert!(healing.cancelling && !healing.cancellable());
+    }
+
+    /// A window with the stand-up note over the rows of two operations that just ended (as after opening a file, one
+    /// row alone fits beside the navigation bar), and where the note's "Don't ask again" is. The rows go [`FADE_MS`] later.
+    fn note_over_rows() -> (crate::scenario::Harness, egui::Pos2) {
+        let mut h = crate::scenario::Harness::new();
+        h.frames(3);
+        h.app.stand_up = Some(vec!["Part".into()]);
+        h.app.stand_up_note = true;
+        h.frames(3);
+        let low = crate::scenario::handle_at("stand_up:never").expect("the note");
+        let now = frame_ms(&h.ctx);
+        h.app.operations.update(vec![row("open", None), row("mesh", None)], now);
+        h.frames(2);
+        let at = crate::scenario::handle_at("stand_up:never").expect("the note");
+        assert!(at.y < low.y - ROW / 2.0, "the rows lift the note: {low:?}, {at:?}");
+        (h, at)
+    }
+
+    fn until_the_rows_went(h: &mut crate::scenario::Harness) {
+        for _ in 0..60 {
+            if h.app.operations.is_empty() {
+                break;
+            }
+            h.frame();
+        }
+        h.frames(2);
+        assert!(h.app.operations.rect.is_none(), "the rows went");
+    }
+
+    /// The rows below a note go while the pointer is on the note's button (#36935): the button stays under the
+    /// pointer, so the click is its. It used to drop into their place, and the click missed it.
+    #[test]
+    fn a_note_the_pointer_is_on_stays_when_the_rows_below_it_go() {
+        let (mut h, at) = note_over_rows();
+        h.call("ui.move", json!({"x": at.x, "y": at.y}));
+        until_the_rows_went(&mut h);
+        assert_eq!(crate::scenario::handle_at("stand_up:never"), Some(at));
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.frames(3);
+        assert!(h.app.stand_up.is_none(), "clicked");
+        assert!(!h.app.preferences.offer_stand_up);
+    }
+
+    /// A note the pointer is on gives up its place where a new message would have no room above it: in a corner just
+    /// high enough for both, both are drawn. With more room the note stays.
+    #[test]
+    fn a_note_the_pointer_is_on_leaves_room_for_a_new_message() {
+        use crate::ui_kit::{present::notices, toast::Place};
+        let mut h = crate::scenario::Harness::new();
+        h.frames(3);
+        h.app.stand_up = Some(vec!["Part".into()]);
+        h.app.stand_up_note = true;
+        h.frames(3);
+        let described = |h: &crate::scenario::Harness| h.app.ui_runtime.placement(&h.app, "notices", None).expect("the notices");
+        let note = described(&h);
+        h.app.status = Some(("The file could not be saved".into(), h.app.status_now_ms(), true));
+        h.frames(1);
+        let both = described(&h);
+        let sink = h.app.ui_runtime.post();
+        let ctx = h.ctx.clone();
+        let draw = |module: &_, free: egui::Rect, pointer: egui::Pos2| {
+            let mut rects = Vec::new();
+            let raw = egui::RawInput { events: vec![egui::Event::PointerMoved(pointer)], ..Default::default() };
+            let mut output = ctx.run_ui(raw, |ui| {
+                let (shown, _) = notices::stack(ui, free, None, Place::Corner, module, &sink, None, |_| None);
+                rects = shown.iter().map(|p| p.toast.rect).collect();
+            });
+            output.textures_delta.clear();
+            rects
+        };
+        let away = egui::pos2(5.0, 5.0);
+        let corner = |height: f32| egui::Rect::from_min_max(egui::pos2(100.0, 700.0 - height), egui::pos2(500.0, 700.0));
+        let packed = draw(&both, corner(600.0), away);
+        assert_eq!(packed.len(), 2);
+        for (height, stays) in [(700.0 - packed[1].top() + 1.0, false), (700.0 - packed[1].top() + 1.0 + ROW, true)] {
+            let free = corner(height);
+            draw(&note, free, away);
+            // Over a row, then the row is gone while a message comes.
+            let over = egui::Rect::from_min_max(free.min, free.max - egui::vec2(0.0, ROW));
+            let held = draw(&note, over, away)[0];
+            draw(&note, over, held.center());
+            let now = draw(&both, free, held.center());
+            assert_eq!(now.len(), 2, "both are drawn in {height}: {now:?}");
+            assert!(now[1].bottom() <= now[0].top() && now[1].top() >= free.top(), "{now:?} in {free:?}");
+            assert_eq!(now[0] == held, stays, "{height}: {held:?}, {now:?}");
+        }
+    }
+
+    /// The note takes the rows' place once the pointer leaves it, and rows that come up under the pointer lift it: they
+    /// never overlap.
+    #[test]
+    fn a_note_takes_the_rows_place_and_makes_room_for_new_ones() {
+        let (mut h, at) = note_over_rows();
+        h.call("ui.move", json!({"x": at.x, "y": at.y}));
+        until_the_rows_went(&mut h);
+        h.call("ui.move", json!({"x": 700.0, "y": 300.0}));
+        let low = crate::scenario::handle_at("stand_up:never").unwrap();
+        assert!(low.y > at.y + ROW / 2.0, "down in the rows' place: {at:?}, {low:?}");
+        h.call("ui.move", json!({"x": low.x, "y": low.y}));
+        let now = frame_ms(&h.ctx);
+        h.app.operations.update(vec![row("save", None), row("check", None)], now);
+        h.frames(2);
+        let (panel, note) = (h.app.operations.rect.unwrap(), crate::scenario::rect_of("toast:stand_up").unwrap());
+        assert!(note.bottom() <= panel.top(), "{note:?} over {panel:?}");
     }
 }

@@ -30,6 +30,7 @@ fn held_checked<T>(
     check: impl FnOnce() -> Result<()>,
     ask: impl FnOnce(&dyn HeldKernel, &dyn HeldBody) -> Option<std::result::Result<(Arc<dyn HeldBody>, T), BackendError>>,
 ) -> Option<Result<(Body, T)>> {
+    crate::result_versions::mark(op);
     let held = match crate::held_kernel::holds(body, op.name())? {
         Ok(held) => held,
         Err(e) => return Some(Err(e)),
@@ -61,7 +62,7 @@ pub fn fillet_g2(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
         return made;
     }
     match which(op) {
-        Which::Solidcore => adapter::fillet_g2(body, edges, radius),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_g2(body, edges, radius)),
     }
 }
 
@@ -91,8 +92,8 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
         return made;
     }
     match (which(op), curvature) {
-        (Which::Solidcore, false) => adapter::fillet_g2_corners(body, edges, radius, setbacks),
-        (Which::Solidcore, true) => adapter::fillet_g2_with_g2_corners(body, edges, radius, setbacks),
+        (Which::Solidcore, false) => crate::held_kernel::reran(op.name(), || adapter::fillet_g2_corners(body, edges, radius, setbacks)),
+        (Which::Solidcore, true) => crate::held_kernel::reran(op.name(), || adapter::fillet_g2_with_g2_corners(body, edges, radius, setbacks)),
     }
 }
 
@@ -107,7 +108,7 @@ pub fn fillet_two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], fl
         return made;
     }
     match which(op) {
-        Which::Solidcore => adapter::fillet_two_distances(body, edges, distances, flip),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_two_distances(body, edges, distances, flip)),
     }
 }
 
@@ -122,7 +123,7 @@ pub fn fillet_chord(body: &Body, edges: &[Vec3], chord: f64) -> Result<Body> {
         return made;
     }
     match which(op) {
-        Which::Solidcore => adapter::fillet_chord(body, edges, chord),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_chord(body, edges, chord)),
     }
 }
 
@@ -150,12 +151,12 @@ pub fn fillet_variable_points(body: &Body, edge_at: Vec3, start: Vec3, points: &
 /// The kernel's refusal (a law that is not clamped or dips to zero, a round too large).
 pub fn fillet_variable_spline(body: &Body, edge_at: Vec3, start: Vec3, spline: &RadiusSpline) -> Result<Body> {
     let op = OpKind::Fillet;
-    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.fillet_variable(h, edge_at, start, &spline.into());
+    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.fillet_variable(h, edge_at, start, spline);
     if let Some(made) = held_body(body, op, || checks::fillet_variable(edge_at, start, spline), ask) {
         return made;
     }
     match which(op) {
-        Which::Solidcore => adapter::fillet_variable_spline(body, edge_at, start, spline),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_variable_spline(body, edge_at, start, spline)),
     }
 }
 
@@ -166,12 +167,12 @@ pub fn fillet_variable_spline(body: &Body, edge_at: Vec3, start: Vec3, spline: &
 /// As [`fillet_variable_spline`], and a chain that is closed or does not join end to end.
 pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
     let op = OpKind::Fillet;
-    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.fillet_variable_chain(h, edges, start, &spline.into());
+    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.fillet_variable_chain(h, edges, start, spline);
     if let Some(made) = held_body(body, op, || checks::fillet_variable_chain(edges, start, spline), ask) {
         return made;
     }
     match which(op) {
-        Which::Solidcore => adapter::fillet_variable_spline_chain(body, edges, start, spline),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_variable_spline_chain(body, edges, start, spline)),
     }
 }
 
@@ -183,10 +184,10 @@ pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
 pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body, Vec<Option<Taper>>)> {
     let op = OpKind::Fillet;
     if let Some(made) = held_checked(body, op, || Ok(()), |k, h| k.fillet_tapered(h, edges, radius)) {
-        return made.map(|(b, tapers)| (b, tapers.into_iter().map(|t| t.map(|t| Taper { start: t.start, spline: t.law.into() })).collect()));
+        return made;
     }
     match which(op) {
-        Which::Solidcore => adapter::fillet_tapered(body, edges, radius),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_tapered(body, edges, radius)),
     }
 }
 
@@ -200,7 +201,7 @@ pub fn fillet_radii(body: &Body, edges: &[(Vec3, f64)]) -> Result<Body> {
         return made;
     }
     match which(op) {
-        Which::Solidcore => adapter::fillet_radii(body, edges),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_radii(body, edges)),
     }
 }
 
@@ -217,7 +218,7 @@ pub fn chamfer_vertices(body: &Body, vertices: &[Vec3], distances: [f64; 3]) -> 
         return made;
     }
     match which(op) {
-        Which::Solidcore => adapter::chamfer_vertices(body, vertices, distances),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::chamfer_vertices(body, vertices, distances)),
     }
 }
 
