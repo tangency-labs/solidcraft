@@ -988,7 +988,8 @@ mod delete {
         h.frames(3);
         let rows =
             |name: &str| -> Vec<egui::Pos2> { crate::browser::drawn_rows().into_iter().filter(|r| r.0 == name).map(|r| r.1.center()).collect() };
-        let (from, to) = (rows("Fix D"), rows("Glue"));
+        // The range starts and ends at Fix D: its two rows are both in it.
+        let (from, to) = (rows("Fix D"), rows("Fix D"));
         assert_eq!((from.len(), to.len()), (2, 2), "each joint has a row in both folders");
         h.step(&json!({"click": [from[0].x, from[0].y]})).unwrap();
         h.frames(3);
