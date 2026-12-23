@@ -6,6 +6,7 @@
 //! breadth-first walk over the joints, each joint followed once, and every subdivision
 //! ([`roots`], [`span_crossings`]) runs on an explicit stack with a budget.
 use cad_geom::det::DetMath;
+use cad_geom::plate_layout::{clip_half_plane, outside_convex};
 use std::collections::VecDeque;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -272,10 +273,14 @@ pub fn develop(sheet: &Sheet, anchors: &[(usize, Rigid2)]) -> Result<Development
             *flat = cut_by_rips(flat, sides)?;
         }
     }
+    let taken: Vec<TakenBand> = bends
+        .iter()
+        .filter_map(|(j, frame, ..)| Some((*j, sheet.joints.get(*j)?, frame)))
+        .flat_map(|(j, joint, frame)| taken_bands(sheet, j, joint, frame))
+        .collect();
     for (j, frame, a, b) in bends {
         let Some(joint) = sheet.joints.get(j) else { continue };
-        let JointKind::Bend(bend) = &joint.kind else { continue };
-        add_zone(&mut out, sheet, j, joint, bend, &frame, (&a, &b))?;
+        add_zone(&mut out, sheet, j, joint, &taken, &frame, (&a, &b))?;
     }
     out.cuts = sheet.corners.iter().filter_map(|c| corner_cut(&out, c)).collect();
     for cut in &sheet.cuts {
@@ -1351,16 +1356,65 @@ pub fn curve_through(points: &[Vec2]) -> Vec<Seg2> {
         .collect()
 }
 
-/// The bend's zone, and what each panel loses to it.
+/// The band a bend takes from one of its panels, in the flat: the metal between the bend's two
+/// ends, from the panel's tangent line to a thickness past its anchor.
+struct TakenBand {
+    joint: usize,
+    panel: usize,
+    /// Counter-clockwise.
+    corners: [Vec2; 4],
+}
+
+/// How far a panel's band runs across the joint from its tangent line: across its anchor, and a
+/// thickness past it so that an edge lying on the anchor leaves no sliver.
+fn band_depth(sheet: &Sheet, bend: &Bend) -> f64 {
+    bend.setback(sheet.thickness) + sheet.thickness.max(REACH_TOL)
+}
+
+/// The bands the bend `joint` takes from its two panels, each end square across the joint where
+/// the zone ends on that panel's tangent line. None for a joint that is no bend.
+fn taken_bands(sheet: &Sheet, j: usize, joint: &Joint, frame: &JointFrame) -> Vec<TakenBand> {
+    let JointKind::Bend(bend) = &joint.kind else { return Vec::new() };
+    let (width, setback, depth) = (bend.allowance(sheet.thickness, sheet.k_factor), bend.setback(sheet.thickness), band_depth(sheet, bend));
+    let far_line = width - setback;
+    // `toward_b` lies to the right of `along`, so each loop starts on its line further that way.
+    let band = |panel, (u0, u1): (f64, f64), hi: f64| TakenBand {
+        joint: j,
+        panel,
+        corners: [frame.at(u0, hi), frame.at(u1, hi), frame.at(u1, hi - depth), frame.at(u0, hi - depth)],
+    };
+    vec![band(joint.a.panel, bend.ends.near, depth - setback), band(joint.b.panel, bend.ends.far, far_line)]
+}
+
+/// Whether all that the panel `region` has past a bend's end, in the bend's band there, lies in
+/// the bands other bends take from it (`others`): the strip a flange's edge moved out by, beside
+/// this bend at a wide corner. Those bends take that metal, so the panel does not run on past the
+/// end. The band past the end is where `(p - point)·way >= 0` for each of `within`. An outline with
+/// a curve other than an arc is not told (`false`).
+fn past_is_taken(region: &Region2, within: [(Vec2, Vec2); 3], others: &[&TakenBand]) -> bool {
+    if others.is_empty() || region.outer.segs.iter().any(|s| !matches!(s, Seg2::Line { .. } | Seg2::Arc { .. })) {
+        return false;
+    }
+    let past = within.iter().fold(region.outer.clone(), |l, &(p, way)| clip_half_plane(&l, p, -way));
+    let mut left = vec![past];
+    for band in others {
+        left = left.iter().flat_map(|l| outside_convex(l, &band.corners, 2.0 * EDGE_TOL)).collect();
+    }
+    left.iter().all(|l| l.segs.is_empty())
+}
+
+/// The bend's zone, and what each panel loses to it. `taken` has the bands every bend of the sheet
+/// takes from its panels.
 fn add_zone(
     out: &mut Development,
     sheet: &Sheet,
     j: usize,
     joint: &Joint,
-    bend: &Bend,
+    taken: &[TakenBand],
     frame: &JointFrame,
     placed: (&Rigid2, &Rigid2),
 ) -> Result<(), Refusal> {
+    let JointKind::Bend(bend) = &joint.kind else { return Ok(()) };
     let width = bend.allowance(sheet.thickness, sheet.k_factor);
     let setback = bend.setback(sheet.thickness);
     // Across the joint, from the `a` anchor: the `a` panel's tangent line, then the zone, then
@@ -1408,9 +1462,7 @@ fn add_zone(
             cuts,
         });
     }
-    // A panel's band runs from its tangent line across its anchor, and a thickness past it so
-    // that an edge lying on the anchor leaves no sliver.
-    let depth = setback + sheet.thickness.max(REACH_TOL);
+    let depth = band_depth(sheet, bend);
     let bands = [(joint.a.panel, placed.0, near, near_line, depth, bend.tails.0), (joint.b.panel, placed.1, far, far_line, -depth, bend.tails.1)];
     // Where each end of the zone lies across the joint: on the line from its end on the `a`
     // panel's tangent line to its end on the `b` panel's, carried on across both bands (an end
@@ -1445,6 +1497,7 @@ fn add_zone(
         // width and depth); otherwise keeping it and cutting the slot severs a loose triangular
         // corner (#34871). What a later cut left there is not the bend's to trim (#37295).
         let far_outside = band_extent(region, region_place, frame, line + depth + sign * 2.0 * EDGE_TOL, 0.0);
+        let kept_end = |out_dir: f64| if out_dir < 0.0 { keeps[0] } else { keeps[1] };
         let supported = |r: &Relief, u: f64, out_dir: f64| {
             let (w, slot_depth) = match *r {
                 Relief::Slot { width, depth: d } | Relief::Obround { width, depth: d } if width > 0.0 => (width, d.max(0.0)),
@@ -1456,8 +1509,7 @@ fn add_zone(
                 (Some(x), None) | (None, Some(x)) => Some(x),
                 (None, None) => None,
             };
-            (if out_dir < 0.0 { keeps[0] } else { keeps[1] })
-                || outside.is_some_and(|(klo, khi)| if out_dir < 0.0 { klo < u - w - EDGE_TOL } else { khi > u + w + EDGE_TOL })
+            kept_end(out_dir) || outside.is_some_and(|(klo, khi)| if out_dir < 0.0 { klo < u - w - EDGE_TOL } else { khi > u + w + EDGE_TOL })
         };
         // At an end that follows the panels' outlines, the panel's side there bounds what the
         // zone takes: the band runs just past that side, square across, and no further, so that
@@ -1549,6 +1601,20 @@ fn add_zone(
             };
             let runs_on = supported(&relief, u, out_dir) && if out_dir < 0.0 { lo < u - w - EDGE_TOL } else { hi > u + w + EDGE_TOL };
             if !runs_on {
+                continue;
+            }
+            // Nor does the strip another flange's edge moved out by, beside this bend at a wide
+            // corner: that flange's bend takes it. A relief cut there would run into that bend's
+            // zone (#34074).
+            let others: Vec<&TakenBand> = taken.iter().filter(|x| x.joint != j && x.panel == panel).collect();
+            let way = frame.along * out_dir;
+            let (from, to) = (line + sign * 2.0 * EDGE_TOL, line + depth - sign * 2.0 * EDGE_TOL);
+            let within = [
+                (frame.at(u + out_dir * EDGE_TOL, line), way),
+                (frame.at(u, from), frame.toward_b * sign),
+                (frame.at(u, to), frame.toward_b * -sign),
+            ];
+            if !kept_end(out_dir) && past_is_taken(&region_place.region(region), within, &others) {
                 continue;
             }
             if !(w > 0.0) {

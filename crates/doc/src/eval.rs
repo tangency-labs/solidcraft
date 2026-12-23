@@ -5242,6 +5242,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // So do the features after them saved by 0.70.0, where a cut beside a bend's end lost the
         // strip it left there (#37295).
         "sheet-cut-beside-bend-end-37295".hash(&mut h);
+        // Saved flanges predating one beside a flange set back at the corner ending square there,
+        // and no bend relief being cut into that flange's bend (#34074), rebuild once, so a design
+        // that comes out differently says so.
+        "sheet-beside-set-back-flange-34074".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::TabSlot { .. } | FeatureKind::FrameEndPlate { mating: Some(_), .. }) {
         // Saved tabs and slots, and end plates with a Mating Surface, predating a face that stands

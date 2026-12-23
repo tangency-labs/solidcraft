@@ -9452,6 +9452,90 @@ fn a_set_back_shorter_than_a_rips_lap_starts_the_wall_on_the_lap() {
     }
 }
 
+/// A 1 mm plate (R 1) of the outline `pts` with a flange 20 high laid outside each of its sides
+/// `on`, one feature a side, with the rule's relief width `relief` where it is given: the design
+/// and its volume. Each flange is given by its side and its set-backs, at the side's start and
+/// its end.
+fn flanges_one_by_one(pts: &[[f64; 2]], relief: Option<&str>, on: &[(usize, [Option<&str>; 2])]) -> (Session, f64) {
+    let mut s = Session::default();
+    let mut rule = json!({"name": "S1", "thickness": "1 mm", "bend_radius": "1 mm", "active": true});
+    if let Some(width) = relief {
+        rule["relief_width"] = json!(width);
+    }
+    run(&mut s, "sheet.manage_rules", rule);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.line", json!({"points": pts, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    for &(side, set_backs) in on {
+        let (a, b) = (pts[side], pts[(side + 1) % pts.len()]);
+        let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, 0.0];
+        let mut params = json!({"type": "edge", "edges": [mid], "height": "20 mm", "position": "outside"});
+        for (key, by) in ["start_setback", "end_setback"].iter().zip(set_backs) {
+            if let Some(by) = by {
+                params[*key] = json!(by);
+            }
+        }
+        run(&mut s, "sheet.flange", params);
+    }
+    let v = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+    (s, v)
+}
+
+/// The metal a flange of [`flanges_one_by_one`] adds for each mm along its side, by hand: its
+/// bend, a quarter ring, and its leg.
+const FLANGE_PER_MM: f64 = FRAC_PI_2 * 1.5 + 18.0;
+
+/// #34074: a flange beside one set back by next to nothing at a wide corner builds, and ends
+/// square at the corner. Its side there used to carry on the end of the other flange's strip, a
+/// line square to the other side, and ran out past the corner over the other flange: refused
+/// between 96° and 135° ("sew: ambiguous edge contact"), and built through the other flange at
+/// 150°.
+///
+/// By hand, the plate's own corner at the other end, 270° − θ wide for a corner of θ, leans the
+/// flange's side in by k = tan(180° − θ) for each mm out from the plate's edge, sharp (2 out) to sharp: by 2k at the bend's start, 4k
+/// at the leg's and 22k at its far edge. The bend loses the mean of 0 and 4k, the leg that of 4k
+/// and 22k.
+#[test]
+fn a_flange_beside_a_set_back_flange_at_a_wide_corner_ends_square() {
+    for deg in [120.0_f64, 135.0, 150.0] {
+        let turn = (180.0 - deg).to_radians();
+        // 45 long, longer than the 22k the other end leans in.
+        let (x, y) = (60.0 - 45.0 * turn.sin(), 40.0 + 45.0 * turn.cos());
+        let pts = [[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [x, y], [0.0, y]];
+        let plate = 60.0 * 40.0 + (60.0 + x) / 2.0 * (y - 40.0);
+        let lean = turn.tan();
+        let lost = 2.0 * lean * FRAC_PI_2 * 1.5 + 13.0 * lean * 18.0;
+        let want = plate + (40.0 + 45.0) * FLANGE_PER_MM - lost;
+        let (_, v) = flanges_one_by_one(&pts, Some("0 mm"), &[(1, [None, Some("1e-7 mm")]), (2, [None, None])]);
+        assert!(rel(v, want) < 1e-4, "{deg}: {v} vs {want}");
+    }
+}
+
+/// #34074: with the rule's own bend relief, flanges over the whole of every side of a plate build
+/// one at a time. Each bend's relief at a wide corner used to be cut into the strip the next
+/// side's flange stands on, and so into that flange's bend ("sew: unsupported edge contact"): the
+/// plate does not run on past either bend there. By hand, all of the plate and
+/// [`FLANGE_PER_MM`] along its sides: no relief is cut.
+#[test]
+fn full_length_flanges_round_a_wide_cornered_plate_cut_no_relief_into_each_other() {
+    let whole = [Some("1e-7 mm"); 2];
+    let pentagon = [[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [40.0, 60.0], [0.0, 60.0]];
+    let want = 3400.0 + (40.0 + 800.0_f64.sqrt()) * FLANGE_PER_MM;
+    for on in [[1, 2], [2, 1]] {
+        let (_, v) = flanges_one_by_one(&pentagon, None, &on.map(|side| (side, whole)));
+        assert!(rel(v, want) < 1e-4, "{on:?}: {v} vs {want}");
+    }
+    let (side, eighth) = (41.0, FRAC_PI_2 / 2.0);
+    let round = side / 2.0 / (eighth / 2.0).sin();
+    let octagon: Vec<[f64; 2]> = (0..8).map(|i| (i as f64 + 0.5) * eighth).map(|a| [round * a.cos(), round * a.sin()]).collect();
+    let (mut s, v) = flanges_one_by_one(&octagon, None, &std::array::from_fn::<_, 8, _>(|i| (i, whole)));
+    let want = 2.0 * side * side * (1.0 + 2.0_f64.sqrt()) + 8.0 * side * FLANGE_PER_MM;
+    assert!(rel(v, want) < 1e-4, "{v} vs {want}");
+    let bends = bend_lengths(&mut s);
+    assert!(bends.len() == 8 && bends.iter().all(|l| (l - side).abs() < 1e-5), "{bends:?}");
+}
+
 /// The bends' lengths in the flat pattern, in the order the bends were made.
 fn bend_lengths(s: &mut Session) -> Vec<f64> {
     flat(s)["bends"].as_array().cloned().unwrap_or_default().iter().map(|b| b["length"].as_f64().unwrap_or(f64::NAN)).collect()

@@ -410,6 +410,32 @@ pub fn clip_half_plane(boundary: &Loop2, origin: Vec2, normal: Vec2) -> Loop2 {
     clipped
 }
 
+/// The parts of `boundary` (lines and arcs) more than `margin` outside the convex polygon
+/// `corners` (counter-clockwise): one for each side of the polygon that leaves any, in the sides'
+/// order, none twice. Each part is what [`clip_half_plane`] makes of it, two lobes joined along a
+/// side where the boundary is concave there. A side of no length parts nothing, and a polygon of
+/// fewer than three corners holds nothing: the whole boundary is outside it.
+#[must_use]
+pub fn outside_convex(boundary: &Loop2, corners: &[Vec2], margin: f64) -> Vec<Loop2> {
+    if corners.len() < 3 {
+        return vec![boundary.clone()];
+    }
+    let mut inside = boundary.clone();
+    let mut parts = Vec::new();
+    for (a, b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+        let out = -(*b - *a).perp();
+        let length = out.length();
+        if !(length > EPS) {
+            continue;
+        }
+        let at = *a + out * (margin / length);
+        parts.push(clip_half_plane(&inside, at, -out));
+        inside = clip_half_plane(&inside, at, out);
+    }
+    parts.retain(|p| !p.segs.is_empty());
+    parts
+}
+
 /// `boundary` (lines and arcs, counter-clockwise) with its corners cut back, and whether a cut was
 /// limited.
 ///

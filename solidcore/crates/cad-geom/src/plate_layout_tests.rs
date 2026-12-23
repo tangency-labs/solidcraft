@@ -718,3 +718,27 @@ fn circle_loops_are_one_clockwise_arc_each() {
         assert!(circle_loops(&[v(0.0, 0.0)], r).is_empty(), "{r}");
     }
 }
+
+#[test]
+fn outside_convex_leaves_what_the_polygon_does_not_hold() {
+    let area = |parts: &[Loop2]| parts.iter().map(Loop2::signed_area).sum::<f64>();
+    let corners = |lo: f64, hi: f64| [v(lo, lo), v(hi, lo), v(hi, hi), v(lo, hi)];
+    let ten = square(0.0, 10.0);
+    // A square hole in the middle: 100 - 16, in four parts.
+    let round = outside_convex(&ten, &corners(3.0, 7.0), 0.0);
+    assert_eq!(round.len(), 4);
+    assert!((area(&round) - 84.0).abs() < 1e-9);
+    // Half a millimetre wider each way: 100 - 25.
+    let wider = outside_convex(&ten, &corners(3.0, 7.0), 0.5);
+    assert!((area(&wider) - 75.0).abs() < 1e-9);
+    // Over one corner of the square, and clear of it.
+    let corner = outside_convex(&ten, &corners(6.0, 14.0), 0.0);
+    assert!((area(&corner) - 84.0).abs() < 1e-9);
+    let clear = outside_convex(&ten, &corners(20.0, 24.0), 0.0);
+    assert!((area(&clear) - 100.0).abs() < 1e-9);
+    // Held by the polygon, edges on edges: nothing is left.
+    assert!(outside_convex(&ten, &corners(0.0, 10.0), 0.0).is_empty());
+    assert!(outside_convex(&ten, &corners(-1.0, 11.0), 0.0).is_empty());
+    // No polygon holds nothing.
+    assert!((area(&outside_convex(&ten, &corners(3.0, 7.0)[..2], 0.0)) - 100.0).abs() < 1e-9);
+}
