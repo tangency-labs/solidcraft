@@ -2015,17 +2015,18 @@ fn near2(a: [f64; 2], b: [f64; 2]) -> bool {
 /// Make a mesh body for the board: its largest (or several) closed outlines, with board cutouts
 /// and drilled holes removed. `thickness` is in millimetres.
 pub fn kicad_board_mesh(board: &KicadBoard, thickness: f64) -> Result<crate::MeshObject> {
-    kicad_board_mesh_noted(board, thickness, &mut Vec::new())
+    kicad_board_mesh_noted(board, thickness, &mut Vec::new()).map(|(mesh, _)| mesh)
 }
 
 /// [`kicad_board_mesh`], also saying in `notes` which drills could not be cut as a notch (kept as
-/// holes) and whether the drilled holes were lost altogether.
-fn kicad_board_mesh_noted(board: &KicadBoard, thickness: f64, notes: &mut Vec<String>) -> Result<crate::MeshObject> {
+/// holes); returned with whether the drilled holes were lost altogether, which `notes` says too.
+fn kicad_board_mesh_noted(board: &KicadBoard, thickness: f64, notes: &mut Vec<String>) -> Result<(crate::MeshObject, bool)> {
     if !thickness.is_finite() || thickness <= 0.0 || thickness > 1000.0 {
         return Err(IoError::Invalid("KiCad board thickness must be finite and between 0 and 1000 mm".into()));
     }
     let loops = outline_loops(board)?;
     let mut cut_notes = Vec::new();
+    let mut holes_lost = false;
     let regions = regions_from_loops_noted(loops.clone(), Some(&board.drills), &mut cut_notes);
     let parts = match extrude_regions(&regions, 0.0, thickness) {
         Ok(parts) => {
@@ -2034,7 +2035,8 @@ fn kicad_board_mesh_noted(board: &KicadBoard, thickness: f64, notes: &mut Vec<St
         }
         Err(_) => {
             // A drill that touches a cutout can defeat the profile: keep the board and lose the holes.
-            if !board.drills.is_empty() {
+            holes_lost = !board.drills.is_empty();
+            if holes_lost {
                 notes.push("the board's drilled holes could not be cut: the board is built without them".into());
             }
             extrude_regions(&regions_from_loops(loops, None), 0.0, thickness)?
@@ -2045,13 +2047,14 @@ fn kicad_board_mesh_noted(board: &KicadBoard, thickness: f64, notes: &mut Vec<St
     for part in &parts {
         mesh.append(part, 0);
     }
-    Ok(crate::MeshObject {
+    let mesh = crate::MeshObject {
         name: board.name.clone(),
         positions: mesh.positions,
         triangles: mesh.triangles,
         color: Some(board.color),
         ..Default::default()
-    })
+    };
+    Ok((mesh, holes_lost))
 }
 
 /// The board substrate as exact solids, its outline with cutouts and drilled holes extruded to
@@ -2157,13 +2160,16 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
     let mut meshes = Vec::new();
     let mut plan = crate::MeshPlan::default();
     let mut board_step = None;
+    // Was the board built without its drilled holes? No barrel lines a hole that is not there.
+    let holes_lost;
     let mut component_steps = BTreeMap::new();
     let mut solid_files = HashMap::new();
     let mut fallback_warned = HashSet::new();
     if options.representation == KicadRepresentation::Brep {
         match board_solid(&board, thickness, options.copper != KicadCopper::None) {
-            Ok((step, holes_lost, notes)) => {
+            Ok((step, lost, notes)) => {
                 warnings.extend(notes);
+                holes_lost = lost;
                 if holes_lost {
                     warnings.push("the board's drilled holes could not be cut: the board is built without them".into());
                 }
@@ -2173,13 +2179,15 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
                 // A profile the kernel cannot build (or a drill touching a cutout) must not lose
                 // the board: it comes in as the mesh it used to be.
                 warnings.push(format!("the board is a mesh: {error}"));
-                let board_mesh = kicad_board_mesh_noted(&board, thickness, &mut warnings)?;
+                let (board_mesh, lost) = kicad_board_mesh_noted(&board, thickness, &mut warnings)?;
+                holes_lost = lost;
                 meshes.push(mesh_data(board_mesh.name, board_mesh.positions, board_mesh.triangles, board_mesh.color));
                 plan.bodies.push(None);
             }
         }
     } else {
-        let board_mesh = kicad_board_mesh_noted(&board, thickness, &mut warnings)?;
+        let (board_mesh, lost) = kicad_board_mesh_noted(&board, thickness, &mut warnings)?;
+        holes_lost = lost;
         meshes.push(mesh_data(board_mesh.name, board_mesh.positions, board_mesh.triangles, board_mesh.color));
         plan.bodies.push(None);
     }
@@ -2354,7 +2362,7 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
     }
     report_import(3);
     if options.copper != KicadCopper::None {
-        for (plate, name, color) in copper_meshes(&board, thickness, options.copper, &mut warnings) {
+        for (plate, name, color) in copper_meshes(&board, thickness, options.copper, !holes_lost, MAX_COPPER_ITEMS, &mut warnings) {
             for (index, (positions, triangles)) in plate.into_meshes().into_iter().enumerate() {
                 // A layer whose copper touches itself only at points is several pieces; the first
                 // keeps the layer's name.
@@ -4332,7 +4340,18 @@ fn trim_around_drills(points: &[[f64; 2]], width: f64, bare: &[Vec<[f64; 2]>], c
 /// Copper plates: the front and back (tracks, vias, pads and zones), modelled with their thickness
 /// or as a thin film overlaid on the board's surfaces, and, when modelled, one plate for each
 /// inner layer at its own depth inside the board.
-fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings: &mut Vec<String>) -> Vec<(Plate, String, [f32; 3])> {
+///
+/// `drilled` is whether the board has its drilled holes: one that had to be built without them is
+/// solid there, so no barrel is made. At most `limit` items are built; the pads' barrels come
+/// last, so they never take the place of the copper on the board's layers.
+fn copper_meshes(
+    board: &KicadBoard,
+    thickness: f64,
+    mode: KicadCopper,
+    drilled: bool,
+    limit: usize,
+    warnings: &mut Vec<String>,
+) -> Vec<(Plate, String, [f32; 3])> {
     let surface = mode == KicadCopper::Overlay;
     let mut front = Plate { surface: surface.then_some(true), ..Default::default() };
     let mut back = Plate { surface: surface.then_some(false), ..Default::default() };
@@ -4400,7 +4419,7 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
     let mut items = 0usize;
     let mut too_many = false;
     let mut add = |plate: &mut Plate, f: &dyn Fn(&mut Plate)| {
-        if items >= MAX_COPPER_ITEMS {
+        if items >= limit {
             too_many = true;
             return;
         }
@@ -4457,7 +4476,7 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
         let hole = if via_drill(via).is_some() { via.drill * 0.5 } else { 0.0 };
         let [on_front, on_back] = via.faces();
         // Modelled copper through a hole also lines it, from one face of the board to the other.
-        if mode == KicadCopper::Mesh && hole > 0.0 {
+        if mode == KicadCopper::Mesh && drilled && hole > 0.0 {
             add(&mut barrels, &|p| p.add_ring(center, hole, hole - PLATING_THICKNESS, 0.0, thickness));
         }
         if on_front {
@@ -4467,36 +4486,6 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
         if on_back {
             let (plate, z0) = if via.tented[1] { (&mut back, under) } else { (&mut back_pads, under - PAD_PROUD) };
             add(plate, &|p| p.add_ring(center, radius, hole, z0, under_top));
-        }
-    }
-    // Modelled copper also lines every plated pad hole that is drilled, as it does a via's: a hole
-    // the import leaves out has no drill by now (see `keep_holes`), and an unplated one has no
-    // copper on its wall. A hole that reaches the board's edge or a cutout (a castellated pad) is
-    // open on one side: its barrel is the part of the tube on the board, the half-barrel that
-    // lines the notch.
-    if mode == KicadCopper::Mesh {
-        let mut outlines: Option<Vec<Loop2>> = None;
-        for footprint in &board.footprints {
-            let transform = footprint_world(footprint);
-            for drill in footprint.pads.iter().filter_map(|pad| pad_drill(&transform, pad)).filter(|drill| drill.plated) {
-                if !reaches_an_outline(&board.outlines, &drill) {
-                    let Some(region) = barrel_region(&drill) else { continue };
-                    add(&mut pad_barrels, &|p| p.add_region(&region, 0.0, thickness));
-                    continue;
-                }
-                let loops = outlines.get_or_insert_with(|| outline_loops(board).unwrap_or_default());
-                match edge_barrel_regions(loops, &drill) {
-                    Some(regions) => {
-                        for region in &regions {
-                            add(&mut pad_barrels, &|p| p.add_region(region, 0.0, thickness));
-                        }
-                    }
-                    None => warnings.push(format!(
-                        "the barrel of the plated hole at ({:.3}, {:.3}) mm, on the board's edge, could not be cut along it: it is left out",
-                        drill.center[0], -drill.center[1]
-                    )),
-                }
-            }
         }
     }
     for zone in &board.zones {
@@ -4633,6 +4622,36 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
             for text in &footprint.texts {
                 let origin = apply2(&frame, text.at[0], text.at[1]);
                 one(text, Vec2::new(origin[0], origin[1]), footprint_text_angle(text).to_radians());
+            }
+        }
+    }
+    // Modelled copper also lines every plated pad hole that is drilled, as it does a via's: a hole
+    // the import leaves out has no drill by now (see `keep_holes`), and an unplated one has no
+    // copper on its wall. A hole that reaches the board's edge or a cutout (a castellated pad) is
+    // open on one side: its barrel is the part of the tube on the board, the half-barrel that
+    // lines the notch.
+    if mode == KicadCopper::Mesh && drilled {
+        let mut undrilled: Option<Vec<Region2>> = None;
+        for footprint in &board.footprints {
+            let transform = footprint_world(footprint);
+            for drill in footprint.pads.iter().filter_map(|pad| pad_drill(&transform, pad)).filter(|drill| drill.plated) {
+                if !reaches_an_outline(&board.outlines, &drill) {
+                    let Some(region) = barrel_region(&drill) else { continue };
+                    add(&mut pad_barrels, &|p| p.add_region(&region, 0.0, thickness));
+                    continue;
+                }
+                let regions = undrilled.get_or_insert_with(|| outline_loops(board).map(|loops| regions_from_loops(loops, None)).unwrap_or_default());
+                match edge_barrel_regions(regions, &drill) {
+                    Some(pieces) => {
+                        for piece in &pieces {
+                            add(&mut pad_barrels, &|p| p.add_region(piece, 0.0, thickness));
+                        }
+                    }
+                    None => warnings.push(format!(
+                        "the barrel of the plated hole at ({:.3}, {:.3}) mm, on the board's edge, could not be cut along it: it is left out",
+                        drill.center[0], -drill.center[1]
+                    )),
+                }
             }
         }
     }
@@ -5080,29 +5099,36 @@ fn barrel_loops(drill: &KicadDrill, turn: f64) -> Option<(Loop2, Loop2)> {
     Some((outline(size), outline([size[0] - walls, size[1] - walls])))
 }
 
-/// The part of a pad on the board: its outline kept inside each region's outer edge (notched with
-/// the board's half-holes) and outside the region's holes (its drills and cutouts). None when the
-/// cut fails, so the caller keeps the whole pad, as before.
-fn clip_to_board(points: &[[f64; 2]], regions: &[Region2]) -> Option<Vec<Region2>> {
-    use cavalier_contours::polyline::{BooleanOp, BooleanResultInfo, PlineSource, PlineSourceMut, Polyline};
-    let oriented = |loop_: &Loop2| {
-        let mut pl = loop_to_pline(loop_)?;
-        if pl.area() < 0.0 {
-            pl.invert_direction_mut();
-        }
-        Some(pl)
-    };
-    let pad = oriented(&clean_loop(points)?)?;
+/// The loop as an anticlockwise polyline, its curves drawn within `tolerance`.
+fn ccw_pline(loop_: &Loop2, tolerance: f64) -> Option<cavalier_contours::polyline::Polyline<f64>> {
+    use cavalier_contours::polyline::{PlineSource, PlineSourceMut};
+    let mut pl = loop_to_pline_within(loop_, tolerance)?;
+    if pl.area() < 0.0 {
+        pl.invert_direction_mut();
+    }
+    Some(pl)
+}
+
+/// A piece of a shape cut to the board, with the region's holes that fall wholly inside it.
+type CutPiece = (cavalier_contours::polyline::Polyline<f64>, Vec<cavalier_contours::polyline::Polyline<f64>>);
+
+/// The parts of `shape` (anticlockwise) on the board: inside a region's outer edge and outside its
+/// holes, the regions' curves drawn within `tolerance`. Empty when none of it is on the board, None
+/// when a cut fails.
+fn cut_to_regions(shape: &cavalier_contours::polyline::Polyline<f64>, regions: &[Region2], tolerance: f64) -> Option<Vec<CutPiece>> {
+    use cavalier_contours::polyline::{BooleanOp, BooleanResultInfo, PlineSource};
     let mut out = Vec::new();
     for region in regions {
-        let result = pad.boolean(&oriented(&region.outer)?, BooleanOp::And);
+        let result = shape.boolean(&ccw_pline(&region.outer, tolerance)?, BooleanOp::And);
         if matches!(result.result_info, BooleanResultInfo::InvalidInput) || !result.neg_plines.is_empty() {
             return None;
         }
-        // Each piece, with the holes that fall wholly inside it.
-        let mut pieces: Vec<(Polyline<f64>, Vec<Polyline<f64>>)> = result.pos_plines.into_iter().map(|r| (r.pline, Vec::new())).collect();
+        let mut pieces: Vec<CutPiece> = result.pos_plines.into_iter().map(|r| (r.pline, Vec::new())).collect();
         for hole in &region.holes {
-            let hole = oriented(hole)?;
+            if pieces.is_empty() {
+                break;
+            }
+            let hole = ccw_pline(hole, tolerance)?;
             let mut next = Vec::new();
             for (piece, inside) in pieces {
                 let result = piece.boolean(&hole, BooleanOp::Not);
@@ -5116,73 +5142,55 @@ fn clip_to_board(points: &[[f64; 2]], regions: &[Region2]) -> Option<Vec<Region2
             }
             pieces = next;
         }
-        for (piece, inside) in pieces {
-            let holes = inside.iter().map(|h| pline_to_loop(h).map(|h| h.reversed())).collect::<Option<Vec<_>>>()?;
-            out.push(Region2 { outer: pline_to_loop(&piece)?, holes });
-        }
+        out.extend(pieces);
     }
     Some(out)
 }
 
+/// The part of a pad on the board: its outline kept inside each region's outer edge (notched with
+/// the board's half-holes) and outside the region's holes (its drills and cutouts). None when the
+/// cut fails, so the caller keeps the whole pad, as before.
+fn clip_to_board(points: &[[f64; 2]], regions: &[Region2]) -> Option<Vec<Region2>> {
+    let pad = ccw_pline(&clean_loop(points)?, CURVE_TOLERANCE)?;
+    cut_to_regions(&pad, regions, CURVE_TOLERANCE)?
+        .iter()
+        .map(|(piece, inside)| {
+            let holes = inside.iter().map(|h| pline_to_loop(h).map(|h| h.reversed())).collect::<Option<Vec<_>>>()?;
+            Some(Region2 { outer: pline_to_loop(piece)?, holes })
+        })
+        .collect()
+}
+
 /// The barrel of a plated hole that reaches the board's edge or a cutout (a castellated pad): the
-/// part of the tube on the board, which lines the notch the hole leaves in the edge. Each outline
-/// the drill crosses keeps its board side (inside an outer edge, outside a cutout), and the
+/// part of the tube on the board, which lines the notch the hole leaves in the edge. `regions` is
+/// the board with its cutouts and without its drills. The drill's outline is cut to them, and the
 /// plating's opening is taken out of what is left. Empty when none of the tube is on the board;
 /// None when the cut fails, after the turns [`notch_loop`] tries for a vertex lying exactly on an
 /// edge, or when it leaves a shape a region cannot hold.
-fn edge_barrel_regions(loops: &[Loop2], drill: &KicadDrill) -> Option<Vec<Region2>> {
-    use cavalier_contours::polyline::{BooleanOp, BooleanResultInfo, PlineSource, PlineSourceMut, Polyline};
+fn edge_barrel_regions(regions: &[Region2], drill: &KicadDrill) -> Option<Vec<Region2>> {
+    use cavalier_contours::polyline::{BooleanOp, BooleanResultInfo, PlineSource};
     // The tube's sides are drawn well within its wall, which the board's usual curve tolerance
     // (0.02 mm) would nearly close up.
-    let oriented = |loop_: &Loop2| {
-        let mut pl = loop_to_pline_within(loop_, PLATING_THICKNESS * 0.1)?;
-        if pl.area() < 0.0 {
-            pl.invert_direction_mut();
-        }
-        Some(pl)
-    };
-    // An outline is an outer edge at an even depth (inside no other outline, or inside a cutout's
-    // own island) and a cutout at an odd one, as `regions_from_loops` reads them.
-    let depth = |i: usize| -> usize {
-        let Some(point) = loops.get(i).and_then(|l| l.polyline(CURVE_TOLERANCE).first().copied()) else { return 0 };
-        loops.iter().enumerate().filter(|(j, other)| *j != i && other.contains(point)).count()
-    };
+    let tolerance = PLATING_THICKNESS * 0.1;
     'turns: for turn in [0.0_f64, 0.001, -0.0023, 0.0057] {
         let (outer, opening) = barrel_loops(drill, turn)?;
-        let points = outer.polyline(CURVE_TOLERANCE);
-        let mut pieces: Vec<Polyline<f64>> = vec![oriented(&outer)?];
-        for (i, edge) in loops.iter().enumerate() {
-            // Only an outline the drill crosses, with its outline on both sides of it.
-            if !(points.iter().any(|p| edge.contains(*p)) && points.iter().any(|p| !edge.contains(*p))) {
-                continue;
-            }
-            let cut = oriented(edge)?;
-            let op = if depth(i) % 2 == 0 { BooleanOp::And } else { BooleanOp::Not };
-            let mut kept = Vec::new();
-            for piece in &pieces {
-                let result = piece.boolean(&cut, op);
-                if matches!(result.result_info, BooleanResultInfo::InvalidInput) || !result.neg_plines.is_empty() {
-                    continue 'turns;
-                }
-                kept.extend(result.pos_plines.into_iter().map(|r| r.pline));
-            }
-            pieces = kept;
-        }
-        let opening = oriented(&opening)?;
-        let mut regions = Vec::new();
-        for piece in &pieces {
+        let Some(pieces) = cut_to_regions(&ccw_pline(&outer, tolerance)?, regions, tolerance) else { continue };
+        let opening = ccw_pline(&opening, tolerance)?;
+        let mut barrel = Vec::new();
+        // A cutout wholly inside the drill is in its opening: there is no copper there to cut.
+        for (piece, _) in &pieces {
             let result = piece.boolean(&opening, BooleanOp::Not);
             if matches!(result.result_info, BooleanResultInfo::InvalidInput) {
                 continue 'turns;
             }
             let holes: Vec<Loop2> = result.neg_plines.iter().filter_map(|r| pline_to_loop(&r.pline)).map(|h| h.reversed()).collect();
             match (result.pos_plines.as_slice(), holes.is_empty()) {
-                ([only], false) => regions.push(Region2 { outer: pline_to_loop(&only.pline)?, holes }),
-                (all, true) => regions.extend(all.iter().filter_map(|r| pline_to_loop(&r.pline)).map(|outer| Region2 { outer, holes: Vec::new() })),
+                ([only], false) => barrel.push(Region2 { outer: pline_to_loop(&only.pline)?, holes }),
+                (all, true) => barrel.extend(all.iter().filter_map(|r| pline_to_loop(&r.pline)).map(|outer| Region2 { outer, holes: Vec::new() })),
                 _ => return None,
             }
         }
-        return Some(regions);
+        return Some(barrel);
     }
     None
 }

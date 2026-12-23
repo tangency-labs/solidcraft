@@ -1996,18 +1996,15 @@ fn a_castellated_pads_copper_stops_at_the_boards_edge() {
 
 /// A castellated pad's hole, cut in half by the board's edge, has the half of its barrel on the
 /// board: the tube lining the notch, from the front face to the back one, and nothing past the
-/// edge. A hole across the edge of a cutout keeps the side outside the cutout.
+/// edge.
 #[test]
 fn a_castellated_hole_has_the_boards_half_of_its_barrel() {
     let source = r#"(kicad_pcb (general (thickness 1.6))
       (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
-      (gr_rect (start 12 3) (end 18 7) (layer "Edge.Cuts"))
       (footprint "Connector:Castellated" (layer "F.Cu") (at 5 10)
         (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 1) (layers "*.Cu" "*.Mask")))
       (footprint "Connector:Slot" (layer "F.Cu") (at 25 0)
-        (pad "1" thru_hole oval (at 0 0) (size 1.6 3) (drill oval 1 2.4) (layers "*.Cu" "*.Mask")))
-      (footprint "Connector:Cutout" (layer "F.Cu") (at 12 5)
-        (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 1) (layers "*.Cu" "*.Mask"))))"#;
+        (pad "1" thru_hole oval (at 0 0) (size 1.6 3) (drill oval 1 2.4) (layers "*.Cu" "*.Mask"))))"#;
     let imported = import_copper(source, KicadHoles::All, KicadCopper::Mesh);
     let points = pad_barrel_points(&imported);
     let near = |x: f64, y: f64| -> Vec<[f64; 3]> { points.iter().copied().filter(|p| (p[0] - x).abs() < 1.5 && (p[1] - y).abs() < 1.5).collect() };
@@ -2021,10 +2018,6 @@ fn a_castellated_hole_has_the_boards_half_of_its_barrel() {
     let slot = near(25.0, 0.0);
     let (y0, y1) = span(&slot, 1);
     assert!((y0 + 1.2).abs() < 5e-3 && y1.abs() < 1e-6, "slot Y {y0} to {y1}");
-    // The pin at (12, 5) on the cutout's left edge keeps the board's side, x < 12.
-    let cutout = near(12.0, -5.0);
-    let (x0, x1) = span(&cutout, 0);
-    assert!((x0 - 11.5).abs() < 5e-3 && (x1 - 12.0).abs() < 1e-6, "cutout X {x0} to {x1}");
     // Half a ring each, 1.6 mm tall.
     let ring = |r: f64| std::f64::consts::PI * (r * r - (r - 0.025) * (r - 0.025)) * 1.6;
     let slot_ring = |w: f64, h: f64| {
@@ -2032,9 +2025,97 @@ fn a_castellated_hole_has_the_boards_half_of_its_barrel() {
         let stadium = |w: f64, h: f64| std::f64::consts::PI * w * w / 4.0 + w * (h - w);
         (stadium(w, h) - stadium(w - 2.0 * t, h - 2.0 * t)) * 1.6
     };
-    let (volume, want) = (layer_area(&imported, "Copper pad barrels", 1.0), ring(0.5) / 2.0 + ring(0.5) / 2.0 + slot_ring(1.0, 2.4) / 2.0);
+    let (volume, want) = (layer_area(&imported, "Copper pad barrels", 1.0), ring(0.5) / 2.0 + slot_ring(1.0, 2.4) / 2.0);
     assert!((volume - want).abs() < want * 0.01, "{volume} vs {want}");
     assert!(!imported.feature.warnings.iter().any(|w| w.contains("barrel")), "{:?}", imported.feature.warnings);
+}
+
+/// A hole across the edge of a cutout keeps the part of its barrel outside the cutout.
+#[test]
+fn a_barrel_across_a_cutouts_edge_keeps_the_boards_side() {
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]);
+    let board = regions_from_loops(vec![rect(0.0, -10.0, 30.0, 0.0), rect(12.0, -7.0, 18.0, -3.0)], None);
+    let drill = KicadDrill { center: [12.0, -5.0], size: [1.0, 1.0], angle: 0.0, plated: true };
+    let regions = edge_barrel_regions(&board, &drill).unwrap();
+    let xs: Vec<f64> = regions.iter().flat_map(|region| region.outer.polyline(1e-3).iter().map(|p| p.x).collect::<Vec<_>>()).collect();
+    let (x0, x1) = xs.iter().fold((f64::MAX, f64::MIN), |(low, high), x| (low.min(*x), high.max(*x)));
+    assert!((x0 - 11.5).abs() < 5e-3 && (x1 - 12.0).abs() < 1e-6, "X {x0} to {x1}");
+    // Half the ring's area.
+    let area: f64 = regions.iter().map(|region| region.outer.signed_area().abs()).sum();
+    let want = std::f64::consts::PI * (0.5 * 0.5 - 0.475 * 0.475) / 2.0;
+    assert!((area - want).abs() < want * 0.01, "{area} vs {want}");
+}
+
+/// The pads' barrels are built after all the other copper, so a board that reaches the limit on
+/// copper items loses barrels, with the warning, and none of the copper on its layers.
+#[test]
+fn pad_barrels_never_take_the_place_of_layer_copper() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+      (footprint "Connector:Pins" (layer "F.Cu") (at 5 5)
+        (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask"))
+        (pad "2" thru_hole circle (at 10 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask"))))"#;
+    let board = parse_kicad_board_with(source.as_bytes(), "limit.kicad_pcb", KicadOptions { holes: KicadHoles::All, ..Default::default() }).unwrap();
+    let build = |limit: usize| {
+        let mut warnings = Vec::new();
+        let plates = copper_meshes(&board, 1.6, KicadCopper::Mesh, true, limit, &mut warnings);
+        let points = |name: &str| -> usize {
+            plates.iter().filter(|(_, n, _)| n == name).flat_map(|(plate, _, _)| &plate.pieces).map(|piece| piece.regions.len()).sum()
+        };
+        let skipped = warnings.iter().any(|w| w == "additional copper items were skipped");
+        ([points("Copper F.Cu pads"), points("Copper B.Cu pads"), points("Copper pad barrels")], skipped)
+    };
+    // Two pads on two faces are four items; their two barrels are the last two.
+    assert_eq!(build(6), ([2, 2, 2], false));
+    assert_eq!(build(5), ([2, 2, 1], true));
+    assert_eq!(build(4), ([2, 2, 0], true));
+}
+
+/// A hole just inside the tip of a wedge crosses both of its edges between the corners of a coarse
+/// drawing of it, all of which are on the board: its barrel is cut along the edges all the same.
+#[test]
+fn a_barrel_stays_on_the_board_where_only_its_arc_crosses_the_edge() {
+    let wedge = [Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, -20.0), Vec2::new(20.0, 20.0)])];
+    // The edges are y = ±x: 0.7/√2 = 0.495 from the centre, inside the drill's radius of 0.5.
+    let drill = KicadDrill { center: [0.7, 0.0], size: [1.0, 1.0], angle: 0.0, plated: true };
+    let regions = edge_barrel_regions(&regions_from_loops(wedge.to_vec(), None), &drill).unwrap();
+    let points: Vec<Vec2> = regions.iter().flat_map(|region| region.outer.polyline(1e-3).iter().copied().collect::<Vec<_>>()).collect();
+    assert!(!points.is_empty(), "the hole has a barrel");
+    for p in &points {
+        assert!(p.y.abs() <= p.x + 1e-6, "({}, {}) is off the board", p.x, p.y);
+    }
+    // It is still the tube round the opening, which the edges do not reach.
+    assert!(matches!(regions.as_slice(), [region] if region.holes.len() == 1), "{} regions", regions.len());
+}
+
+/// A board that had to be built without its drilled holes is solid where they were: no barrel,
+/// a pad's or a via's, stands in it. Where the holes were cut the barrels line them.
+#[test]
+fn a_board_that_lost_its_holes_has_no_barrels() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+      (gr_rect (start 12 3) (end 18 7) (layer "Edge.Cuts"))
+      (via (at 25 5) (size 1) (drill 0.5) (layers "F.Cu" "B.Cu"))
+      (footprint "Connector:Pin" (layer "F.Cu") (at 5 5)
+        (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask")))
+      (footprint "Connector:Cutout" (layer "F.Cu") (at 18 5)
+        (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 1) (layers "*.Cu" "*.Mask"))))"#;
+    for representation in [KicadRepresentation::Brep, KicadRepresentation::Mesh] {
+        let options = KicadOptions {
+            holes: KicadHoles::All,
+            copper: KicadCopper::Mesh,
+            components: false,
+            silkscreen: false,
+            representation,
+            ..Default::default()
+        };
+        let imported = read_kicad(source.as_bytes(), "lost.kicad_pcb", &options, &mut |_: &str| Err("not used".to_string())).unwrap();
+        let lost = imported.feature.warnings.iter().any(|w| w.contains("drilled holes could not be cut"));
+        // The kernel refuses the solid board whose drill runs across the cutout's edge; the mesh takes it.
+        assert_eq!(lost, representation == KicadRepresentation::Brep, "{:?}", imported.feature.warnings);
+        assert_eq!(pad_barrel_points(&imported).is_empty(), lost, "{representation:?} pads: {:?}", imported.feature.warnings);
+        assert_eq!(layer_area(&imported, "Copper vias", 1.0) == 0.0, lost, "{representation:?} vias");
+    }
 }
 
 #[test]
