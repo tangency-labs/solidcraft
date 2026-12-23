@@ -259,10 +259,32 @@ fn arm(fields: &Fields, which: Which, mutable: bool) -> syn::Result<(Tokens, Tok
     Ok((pattern, body))
 }
 
+/// The type a walk hands out: `ExprItem`, or `ExprItemMut` for the `&mut` walk.
+fn format_item(item: &str, mutable: bool) -> Ident {
+    if mutable { format_ident!("{}Mut", item) } else { format_ident!("{}", item) }
+}
+
+/// `body`, the walk over one variant's bound `fields`, as a function of its own and the call to it.
+fn own_function(fields: &Fields, body: &Tokens, mutable: bool, item: &Ident) -> Tokens {
+    if body.is_empty() {
+        return quote!();
+    }
+    let names: Vec<Ident> = fields.iter().enumerate().map(|(i, field)| field.ident.clone().unwrap_or_else(|| format_ident!("_{}", i))).collect();
+    let types = fields.iter().map(|field| &field.ty);
+    let r = if mutable { quote!(&'a mut) } else { quote!(&'a) };
+    quote! {
+        #[allow(unused_variables, unused_mut, clippy::needless_borrow, clippy::too_many_arguments, clippy::ptr_arg, clippy::borrowed_box)]
+        fn __walk_variant<'a>(#(#names: #r #types,)* f: &mut dyn FnMut(crate::walk::#item<'a>)) { #body }
+        __walk_variant(#(#names,)* f);
+    }
+}
+
 fn expand(input: &DeriveInput) -> syn::Result<Tokens> {
     let name = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let w = quote!(crate::walk);
+    // A function inside a method can't name the type's own parameters.
+    let generic = !input.generics.params.is_empty();
     let mut methods = Tokens::new();
     for (which, method, item) in
         [(Which::Exprs, "walk_exprs", "ExprItem"), (Which::Refs, "walk_refs", "RefItem"), (Which::Geometry, "walk_geometry", "GeoItem")]
@@ -278,17 +300,18 @@ fn expand(input: &DeriveInput) -> syn::Result<Tokens> {
                     for v in &e.variants {
                         let ident = &v.ident;
                         let (pattern, body) = arm(&v.fields, which, mutable)?;
+                        // Each variant's walk is a function of its own: in one function for all of
+                        // `FeatureKind`'s variants, the compiler works through every field's borrow
+                        // together with every other variant's code.
+                        let body = if generic { body } else { own_function(&v.fields, &body, mutable, &format_item(item, mutable)) };
                         arms.extend(quote! { Self::#ident #pattern => { #body } });
                     }
                     quote! { match self { #arms } }
                 }
                 Data::Union(u) => return Err(syn::Error::new_spanned(u.union_token, "unions are not walked")),
             };
-            let (method, item, r) = if mutable {
-                (format_ident!("{}_mut", method), format_ident!("{}Mut", item), quote!(&'a mut))
-            } else {
-                (format_ident!("{}", method), format_ident!("{}", item), quote!(&'a))
-            };
+            let item = format_item(item, mutable);
+            let (method, r) = if mutable { (format_ident!("{}_mut", method), quote!(&'a mut)) } else { (format_ident!("{}", method), quote!(&'a)) };
             methods.extend(quote! {
                 #[allow(unused_variables, unused_mut, clippy::needless_borrow)]
                 fn #method<'a>(#r self, f: &mut dyn FnMut(#w::#item<'a>)) { #body }

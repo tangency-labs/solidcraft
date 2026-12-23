@@ -1794,6 +1794,346 @@ fn chamfers_of_a_notch_through_a_rounded_straight_rim_take_the_closed_form() {
     }
 }
 
+/// The middles of the octahedron's edges, in the order they are chamfered.
+const OCTAHEDRON_EDGES: [[f64; 3]; 12] = [
+    [5.0, 5.0, 0.0],
+    [-5.0, 5.0, 0.0],
+    [-5.0, -5.0, 0.0],
+    [5.0, -5.0, 0.0],
+    [5.0, 0.0, 5.0],
+    [0.0, 5.0, 5.0],
+    [-5.0, 0.0, 5.0],
+    [0.0, -5.0, 5.0],
+    [5.0, 0.0, -5.0],
+    [0.0, 5.0, -5.0],
+    [-5.0, 0.0, -5.0],
+    [0.0, -5.0, -5.0],
+];
+
+/// The octahedron |x| + |y| + |z| <= 10.
+fn octahedron() -> Body {
+    let a = 10.0_f64;
+    let waist = [[a, 0.0, 0.0], [0.0, a, 0.0], [-a, 0.0, 0.0], [0.0, -a, 0.0]];
+    let section: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: waist[i],
+            end: waist[(i + 1) % 4],
+        })
+        .collect();
+    let upper = loft_to_point(&section, [0.0, 0.0, a]).unwrap();
+    let lower = loft_to_point(&section, [0.0, 0.0, -a]).unwrap();
+    solidcore_ops::boolean::boolean(upper, lower, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// brep-bench `chamfer/octahedron-all-edges-mitered`: the octahedron |x| + |y| + |z| <= 10, its 12
+/// edges chamfered one at a time, sqrt 6 back along both faces. Each chamfer between two of the
+/// octahedron's planes (normals (1, 1, 1) / sqrt 3 and its kin) takes the half-space beyond the
+/// plane its contact lines span: for the edge from (10, 0, 0) to (0, 10, 0) the plane x + y = 8
+/// (the contact lines lie sqrt 6 in along each face, at a depth of 2 / sqrt 2 = sqrt 2 along the
+/// normal (1, 1, 0) / sqrt 2 from the edge at x + y = 10). Where an edge's ends already lie on
+/// earlier chamfers, its plane runs on into them, trimming them: the executives refused that
+/// (the rail leaves its face and the blend ends on more than one face), and it is cut as the
+/// half-space ([`solidcore_ops::chamfer_sides`]'s run-out cut). After all twelve the solid is the
+/// octahedron cut by |x| + |y| <= 8, |y| + |z| <= 8 and |z| + |x| <= 8. At height z its section
+/// is the diamond |x| + |y| <= m, m = min(10 - |z|, 8), within the square |x|, |y| <= k = 8 - |z|:
+/// `128 - 4 z^2` for |z| <= 2 (the diamond's four tips, (m - k)^2 each, cut off),
+/// `2 (10 - |z|)^2 - 16` for 2 <= |z| <= 6, and the square `4 k^2` for 6 <= |z| <= 8.
+/// Integrated: `2 (256 - 32/3 + 704/3 + 32/3) = 2944 / 3`. Its faces are the octahedron's 8,
+/// trimmed to triangles (64 sqrt 3 in all), and the 12 cuts' rectangles (288 sqrt 2): 20.
+#[test]
+fn an_octahedron_s_edges_chamfered_one_at_a_time_cut_their_half_spaces() {
+    all_fixes();
+    let mut body = octahedron();
+    let d = 6.0_f64.sqrt();
+    for (i, p) in OCTAHEDRON_EDGES.iter().enumerate() {
+        let (record, _) = body.to_record().unwrap();
+        let (b, _) = Body::from_record(&record, true).unwrap();
+        let e = edge_at(&b, *p);
+        let [(face, _), _] = solidcore_ops::edge_faces_along(&b, e, [0.0, 0.0, 1.0]).unwrap();
+        solidcore_ops::chamfer_sides(&b, &[e], &[face], d, ChamferSecond::Distance(d))
+            .unwrap_or_else(|e| panic!("step {i} at {p:?}: {e:?}"));
+        body = b;
+    }
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    assert_eq!(body.counts().unwrap()[0], 20);
+    let v = body.volume(1e-12).unwrap();
+    let want = 2944.0 / 3.0;
+    assert!((v - want).abs() < 1e-9 * want, "volume {v} vs {want}");
+    let area = body.area(1e-12).unwrap();
+    let want_area = 64.0 * det::sqrt(3.0) + 288.0 * det::sqrt(2.0);
+    assert!(
+        (area - want_area).abs() < 1e-9 * want_area,
+        "area {area} vs {want_area}"
+    );
+}
+
+/// The octahedron's sixth chamfer, the first that only the half-space cut builds, on the
+/// octahedron with something joined to it that the chamfer does not reach: it takes what it takes
+/// of the octahedron alone, and nothing of what was joined. The parts are not convex: a post on the
+/// lower tip, one on the tip at y = -10, and an arm past a gap that stands on the chamfered edge's
+/// line, held by a bridge below it. A post on the chamfer's own band is refused, the body as it
+/// was.
+#[test]
+fn a_chamfer_cut_as_its_half_space_leaves_what_it_does_not_reach() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let d = det::sqrt(6.0);
+    let chamfer = |b: &Body, p: [f64; 3]| {
+        let e = edge_at(b, p);
+        let [(face, _), _] = solidcore_ops::edge_faces_along(b, e, [0.0, 0.0, 1.0]).unwrap();
+        solidcore_ops::chamfer_sides(b, &[e], &[face], d, ChamferSecond::Distance(d))
+    };
+    let mut body = octahedron();
+    for p in &OCTAHEDRON_EDGES[..5] {
+        let (record, _) = body.to_record().unwrap();
+        body = Body::from_record(&record, true).unwrap().0;
+        chamfer(&body, *p).unwrap();
+    }
+    let joined = |parts: &[([f64; 3], [f64; 3])]| {
+        let mut b = body.copy().unwrap();
+        for (corner, size) in parts {
+            let part = make_box(*corner, *size).unwrap();
+            b = boolean(b, part, BooleanOp::Union).unwrap().unwrap();
+        }
+        b
+    };
+    let taken = |what: &str, b: &Body| {
+        let before = b.volume(1e-12).unwrap();
+        chamfer(b, OCTAHEDRON_EDGES[5]).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        assert_eq!(b.to_record().unwrap().0.shells.len(), 1, "{what}");
+        before - b.volume(1e-12).unwrap()
+    };
+    let want = taken("alone", &joined(&[]));
+    for (what, parts) in [
+        ("lower post", &[([-0.3, -0.3, -14.0], [0.6, 0.6, 8.0])][..]),
+        ("side post", &[([-0.3, -14.0, -0.3], [0.6, 8.0, 0.6])][..]),
+        (
+            "arm",
+            &[
+                ([-1.0, -1.0, -9.0], [2.0, 16.0, 2.0]),
+                ([-1.0, 13.0, -9.0], [2.0, 2.0, 6.0]),
+            ][..],
+        ),
+    ] {
+        let got = taken(what, &joined(parts));
+        assert!(
+            (got - want).abs() < 1e-9 * 1000.0,
+            "{what}: {got} vs {want}"
+        );
+    }
+    let b = joined(&[([-0.15, 4.7, 4.7], [0.3, 0.3, 6.0])]);
+    let (before, _) = b.to_record().unwrap();
+    let r = chamfer(&b, OCTAHEDRON_EDGES[5]);
+    assert!(r.is_err(), "a post on the band: {r:?}");
+    assert!(
+        b.to_record().unwrap().0 == before,
+        "a post on the band: changed"
+    );
+}
+
+/// The first face of `body` that is not one of edge `e`'s two.
+fn face_off_edge(body: &Body, e: usize) -> usize {
+    let [(f, _), (g, _)] = solidcore_ops::edge_faces_along(body, e, [0.0, 0.0, 1.0]).unwrap();
+    (0..body.counts().unwrap()[0])
+        .find(|&x| x != f && x != g)
+        .unwrap()
+}
+
+/// `chamfer_sides` of edge `e` by `d` both ways, along a face that is not the edge's, is refused
+/// as invalid input and leaves the body as it was.
+fn refused_off_its_faces(body: &Body, e: usize, d: f64, what: &str) {
+    let face = face_off_edge(body, e);
+    let (before, _) = body.to_record().unwrap();
+    let r = solidcore_ops::chamfer_sides(body, &[e], &[face], d, ChamferSecond::Distance(d));
+    assert!(
+        matches!(
+            r,
+            Err(Error::BlendFailed {
+                class: solidcore::error::ErrorKind::InvalidInput,
+                ..
+            })
+        ),
+        "{what}: {r:?}"
+    );
+    let (after, _) = body.to_record().unwrap();
+    assert!(before == after, "{what}: the body changed");
+}
+
+/// A chamfer of equal distances along a face that is not one of its edge's is the caller's
+/// mistake, not a chamfer without room: it is not retried as the half-space cut, which is not told
+/// the face. On a 10 mm box's edge the executives build the chamfer along either of the edge's own
+/// faces (1 mm: the box less a prism of 1 * 1 / 2 * 10 = 5).
+#[test]
+fn an_equal_chamfer_along_a_face_not_its_edge_s_is_refused() {
+    all_fixes();
+    let cube = || make_box([0.0; 3], [10.0; 3]).unwrap();
+    let at = [5.0, 0.0, 10.0];
+    let b = cube();
+    refused_off_its_faces(&b, edge_at(&b, at), 1.0, "the box");
+    for side in 0..2 {
+        let b = cube();
+        let e = edge_at(&b, at);
+        let (face, _) = solidcore_ops::edge_faces_along(&b, e, [0.0, 0.0, 1.0]).unwrap()[side];
+        solidcore_ops::chamfer_sides(&b, &[e], &[face], 1.0, ChamferSecond::Distance(1.0)).unwrap();
+        let v = b.volume(1e-12).unwrap();
+        assert!((v - 995.0).abs() < 1e-9 * 995.0, "side {side}: volume {v}");
+    }
+}
+
+/// The same at every step of the octahedron's chamfers one at a time: also where only the cut
+/// builds the chamfer, the face is asked first; along the edge's own face each step builds.
+#[test]
+fn an_octahedron_s_chamfers_along_a_face_not_their_edge_s_are_refused() {
+    all_fixes();
+    let mut body = octahedron();
+    let d = det::sqrt(6.0);
+    for (i, p) in OCTAHEDRON_EDGES.iter().enumerate() {
+        let (record, _) = body.to_record().unwrap();
+        let (b, _) = Body::from_record(&record, true).unwrap();
+        let e = edge_at(&b, *p);
+        refused_off_its_faces(&b, e, d, &format!("step {i}"));
+        let [(face, _), _] = solidcore_ops::edge_faces_along(&b, e, [0.0, 0.0, 1.0]).unwrap();
+        solidcore_ops::chamfer_sides(&b, &[e], &[face], d, ChamferSecond::Distance(d))
+            .unwrap_or_else(|e| panic!("step {i} at {p:?}: {e:?}"));
+        body = b;
+    }
+}
+
+/// A box of length `l`, 10 wide and 10 high at the origin, `other` joined to or cut from it, its
+/// upright edge at the origin and its top edge along x = 0 chamfered 0.8, one after the other. Both
+/// run into the end of its long top edge along y = 0, chamfered next.
+fn block_with(l: f64, other: Option<(Body, solidcore_ops::BooleanOp)>) -> Body {
+    let mut b = make_box([0.0; 3], [l, 10.0, 10.0]).unwrap();
+    if let Some((other, op)) = other {
+        b = solidcore_ops::boolean::boolean(b, other, op)
+            .unwrap()
+            .unwrap();
+    }
+    for p in [[0.0, 0.0, 5.0], [0.0, 5.0, 10.0]] {
+        let e = edge_at(&b, p);
+        let (d, up) = (0.8, [0.0, 0.0, 1.0]);
+        chamfer_sides_facing(&b, &[e], d, ChamferSecond::Distance(d), up).unwrap();
+    }
+    b
+}
+
+/// The long edge of [`block_with`] chamfered 2, by `chamfer_sides` and by `blend`, each on its own
+/// copy.
+fn long_edge_chamfered(b: &Body) -> [(Body, Result<(), Error>); 2] {
+    let at = [5.0, 0.0, 10.0];
+    let one = b.copy().unwrap();
+    let e = edge_at(&one, at);
+    let up = [0.0, 0.0, 1.0];
+    let r = chamfer_sides_facing(&one, &[e], 2.0, ChamferSecond::Distance(2.0), up);
+    let two = b.copy().unwrap();
+    let e = edge_at(&two, at);
+    let s = blend(&two, Blend::Chamfer, &[e], &[2.0], &[], Corners::Filled).map(|_| ());
+    [(one, r), (two, s)]
+}
+
+/// The long edge's chamfer, which the executives build: with y and u = 10 - z it takes
+/// y + u <= 2 along the block, 2 x 20 = 40, less what the two earlier chamfers had taken of that,
+/// x <= 0.8 - min(y, u): `4 (the integral over m from 0 to 0.8 of (1 - m)(0.8 - m))`, 0.938667.
+///
+/// It takes the same of a part that is not convex where the chamfer does not reach: a U, whose
+/// other arm has an edge on the same line past a gap 5 deep, which stays as it is, a block with a
+/// wall standing on it 5 back from the edge, and one with a round post touching the chamfer's far
+/// line from outside. Where the executives refuse the chamfer, the half-space cut takes the same
+/// ([`a_chamfer_cut_as_its_half_space_leaves_what_it_does_not_reach`]).
+#[test]
+fn a_chamfer_running_into_two_earlier_ones_takes_what_lies_beyond_it() {
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let gap = make_box([20.0, -1.0, 5.0], [3.0, 12.0, 6.0]).unwrap();
+    let wall = make_box([5.0, 5.0, 10.0], [15.0, 5.0, 10.0]).unwrap();
+    let post = solidcore_ops::make_cylinder([10.0, 2.2, 9.0], 0.2, 6.0).unwrap();
+    let want = 40.0 - 4.0 * (0.64 - 0.576 + 0.512 / 3.0);
+    for (what, b) in [
+        ("block", block_with(20.0, None)),
+        ("U", block_with(30.0, Some((gap, BooleanOp::Subtract)))),
+        ("wall", block_with(20.0, Some((wall, BooleanOp::Union)))),
+        ("post", block_with(20.0, Some((post, BooleanOp::Union)))),
+    ] {
+        let before = b.volume(1e-12).unwrap();
+        let shells = b.to_record().unwrap().0.shells.len();
+        for (i, (made, r)) in long_edge_chamfered(&b).into_iter().enumerate() {
+            r.unwrap_or_else(|e| panic!("{what} {i}: {e:?}"));
+            assert!(
+                made.check(CheckLevel::All).unwrap().is_valid(),
+                "{what} {i}"
+            );
+            let took = before - made.volume(1e-12).unwrap();
+            assert!(
+                (took - want).abs() < 1e-9 * before,
+                "{what} {i}: {took} vs {want}"
+            );
+            assert_eq!(
+                made.to_record().unwrap().0.shells.len(),
+                shells,
+                "{what} {i}"
+            );
+        }
+    }
+}
+
+/// The half-space cut takes only what the picked edge's chamfer takes, so it is not made where the
+/// part is not convex all along the edge's line, and the executives' refusal stands, the body as it
+/// was: under a post on the chamfer's band, square or round, which the cut left floating as a piece
+/// of its own, a round one also half on the band, which the cut left overhanging; across a groove past the edge's end, shallower than the chamfer, where the cut
+/// ran on under the groove and took the edge beyond it, which nobody picked; and past a step down at
+/// the edge's end, lower than the chamfer reaches, where it took the lower block's edge.
+#[test]
+fn a_chamfer_is_not_cut_as_its_half_space_under_a_post_or_past_a_groove_or_a_step() {
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let square = make_box([10.0, 0.4, 9.0], [0.3, 0.3, 6.0]).unwrap();
+    let pin = |y: f64| solidcore_ops::make_cylinder([10.0, y, 9.0], 0.2, 6.0).unwrap();
+    let groove = |depth: f64| make_box([20.0, -1.0, 10.0 - depth], [3.0, 12.0, 2.0]).unwrap();
+    let step = make_box([20.0, -1.0, 9.5], [11.0, 12.0, 2.0]).unwrap();
+    for (what, b) in [
+        ("step", block_with(30.0, Some((step, BooleanOp::Subtract)))),
+        (
+            "square post",
+            block_with(20.0, Some((square, BooleanOp::Union))),
+        ),
+        (
+            "round post",
+            block_with(20.0, Some((pin(0.5), BooleanOp::Union))),
+        ),
+        (
+            "round post across the chamfer's far line",
+            block_with(20.0, Some((pin(2.0), BooleanOp::Union))),
+        ),
+        (
+            "groove 0.5",
+            block_with(30.0, Some((groove(0.5), BooleanOp::Subtract))),
+        ),
+        (
+            "groove 1.5",
+            block_with(30.0, Some((groove(1.5), BooleanOp::Subtract))),
+        ),
+    ] {
+        let (before, _) = b.copy().unwrap().to_record().unwrap();
+        for (i, (made, r)) in long_edge_chamfered(&b).into_iter().enumerate() {
+            assert!(
+                matches!(
+                    r,
+                    Err(Error::NoRoom | Error::TooLarge { .. } | Error::BlendFailed { .. })
+                ),
+                "{what} {i}: {r:?}, {} shells, {} mm3",
+                made.to_record().unwrap().0.shells.len(),
+                made.volume(1e-12).unwrap()
+            );
+            assert!(made.to_record().unwrap().0 == before, "{what} {i}: changed");
+        }
+    }
+}
+
 /// #33634: chamfering the three bottom edges of a slot-ended tab whose 45-degree bevel step
 /// (`w = 3`) is narrower than the chamfer size (`d = 8`) must stop at the bevel's far edge
 /// (`x = -63`) rather than extending the bevel plane past it into `x < -63` (which took an
