@@ -2989,13 +2989,16 @@ impl Sphere {
         // (1.35e-4 at radius 1e4) the height rounds to the radius, so `asin` gave the pole
         // itself; off the poles the two agree to a few ulps.
         // Not upstream (solidcraft#37283): a point no farther from the axis than the reach
-        // within which a vertex is taken to be on a pole (`vertex::poles_at`) is at the pole.
+        // within which a vertex is taken to be on a pole (`vertex::poles_at`) is at the pole,
+        // where that moves it by no more than the caller's tolerance.
         // A pole point carries rounding off the axis, so `atan2` puts it a few ulps short of
         // 90 degrees, which a pole test tighter than that rounding does not take for the pole.
         // Get Spherical Coordinates (degrees)
         let d_u = det::atan2(d_y, d_x) * 180.0 / PI; //  dU range:[-180 to 180]
         let off_axis = det::hypot(d_x, d_y);
-        let at_pole = (1000.0 * EFF_ZERO).max(EFF_ZERO * (1.0 + point_on_surf.max_dimension()));
+        let at_pole = (1000.0 * EFF_ZERO)
+            .max(EFF_ZERO * (1.0 + point_on_surf.max_dimension()))
+            .min(d3_tolerance);
         let d_v = if off_axis <= at_pole {
             90.0_f64.copysign(d_z)
         } else {
@@ -3963,6 +3966,12 @@ mod tests {
                 assert_eq!(inv.location, LocationType::Pole, "g {g}: {inv:?}");
                 assert_eq!(inv.uv.y, side * 90.0, "g {g}: {inv:?}");
             }
+            // never by more than the caller's tolerance: at 1e-12 the point keeps its latitude
+            let p = o + Vec3::new(6e-11, 8e-11, side * r);
+            let inv = s.step_inversion(&s.base.anal_uv_domain, p, 1e-12, None);
+            let want = side * (90.0 - 1e-10 / r * 180.0 / PI);
+            assert!(inv.uv.y != side * 90.0, "{inv:?}");
+            assert!((inv.uv.y - want).abs() < 1e-10, "{inv:?}, want {want}");
             let p = o + Vec3::new(6e-8, 8e-8, side * r);
             let inv = s.step_inversion(&s.base.anal_uv_domain, p, 1e-12, None);
             let want = side * (90.0 - 1e-7 / r * 180.0 / PI);
