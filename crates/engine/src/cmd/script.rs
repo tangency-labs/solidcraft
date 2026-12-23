@@ -1464,6 +1464,7 @@ fn config_steps(
             Column::ComponentAppearance(_) | Column::FaceAppearance(_) => return Err("component or face appearance columns".into()),
             Column::SuppressOccurrence(_) => return Err("occurrence suppression columns".into()),
             Column::SuppressFolder(_) => return Err("timeline folder suppression columns".into()),
+            Column::SuppressWeld(_) => return Err("weld suppression columns".into()),
         };
         out.push(step("config.column", params));
     }
