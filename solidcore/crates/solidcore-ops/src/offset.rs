@@ -29,6 +29,7 @@
 use solidcore::error::offset::OffsetFailure;
 use solidcore::error::{ErrorKind, Reason};
 use solidcore::geom::attribute::{ids, Attribute, Behavior};
+use solidcore::mass::integrator::properties::brep_volume_default;
 use solidcore::offset::construction::extract::ConstructionOptions;
 use solidcore::offset::construction::extract_sheet::construct_offset_sheet;
 use solidcore::offset::construction::mitres::sheet_meets_sharply;
@@ -1625,7 +1626,7 @@ fn sheet_status(e: SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>
 /// [`thicken`]'s are).
 ///
 /// A solid grown outward contains the one it came from, so a result that leaves a vertex of
-/// `body` outside is refused, not returned.
+/// `body` outside and is smaller than `body` is refused, not returned.
 ///
 /// # Errors
 /// [`Error::Argument`] for a distance not finite, zero or past 1e6, or a body that is not a
@@ -1675,11 +1676,19 @@ pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
             made => made,
         };
         match made {
-            Ok(made) if leaves_outside(k, &made, &corners) => Ok(Err(Error::Refused {
-                operation: "offset",
-                reason: "the grown body does not contain the body it was grown from",
-            })),
-            Ok(made) => replace_closed(k, b, made, Expect::SOLID),
+            Ok(mut made) => {
+                // Very near the new surface a corner can be placed on its wrong side, so the
+                // volumes have to say it too: a grown body is never the smaller one.
+                if leaves_outside(k, &made, &corners)
+                    && brep_volume_default(k, &mut made, 1e-6)? < brep_volume_default(k, b, 1e-6)?
+                {
+                    return Ok(Err(Error::Refused {
+                        operation: "offset",
+                        reason: "the grown body does not contain the body it was grown from",
+                    }));
+                }
+                replace_closed(k, b, made, Expect::SOLID)
+            }
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
     })?
