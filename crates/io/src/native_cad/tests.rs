@@ -708,6 +708,20 @@ fn a_base_feature_that_cannot_start_a_body_is_refused_with_why() {
     history.bodies.insert("fcstd:design:feature#Later".to_string(), ("Bracket".to_string(), "Body".to_string()));
     let e = design::rebuild(&history, "based.FCStd").err().unwrap();
     assert_eq!(e, "Later: a copied shape after its body's first solid is not rebuilt yet");
+    // The hidden object a body copies is left out whatever its type; a shown one of a type that
+    // is not rebuilt stops the rebuild, named.
+    let retyped = |object: &str| {
+        let mut history = based.clone();
+        let id = format!("fcstd:design:feature#{object}");
+        for f in history.features.iter_mut().filter(|f| f["id"] == id.as_str()) {
+            f["definition"]["operation"] = serde_json::json!({"kind": "stored", "value": {}});
+        }
+        history
+    };
+    let d = design::rebuild(&retyped("Blank"), "based.FCStd").unwrap();
+    assert_eq!(d.warnings, ["Blank: hidden in FreeCAD, where a body starts from a copy of it; left out"]);
+    let e = design::rebuild(&retyped("Bar"), "based.FCStd").err().unwrap();
+    assert_eq!(e, "Bar: FreeCAD feature (stored) is not rebuilt yet");
     // A copy that starts another body, for which the file stores no shape.
     let mut history = based;
     history.features.push(copy("Lone"));

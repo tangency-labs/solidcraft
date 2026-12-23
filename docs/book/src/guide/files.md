@@ -125,10 +125,11 @@ when one cannot be, its bodies come in as a base feature with its sketches besid
 warning says why, naming every feature type that is not rebuilt (Preferences ›
 General › FreeCAD files turns the rebuild off). A FreeCAD body that starts from a copy of another
 object's shape (its BaseFeature) keeps that shape as a base feature when the file stores it as one
-solid, and the features after it are rebuilt on it. The copied object is left out, with a warning,
-when FreeCAD hides it, whatever its type. A copied object that FreeCAD shows comes in as its own
-feature when its type is rebuilt (a Part box, for one); when its type is not rebuilt (a solid read
-from a STEP file, for one), the file's bodies come in as a base feature as before. Preferences › General › Import with cadmpeg (off
+solid, and the features after it are rebuilt on it. A copied object outside a PartDesign body is
+left out, with a warning, when FreeCAD hides it, whatever its type. A copied object that FreeCAD
+shows comes in as its own feature when its type is rebuilt (a Part box, for one); when its type is
+not rebuilt (a solid read from a STEP file, for one), the file's bodies come in as a base feature
+as before. Preferences › General › Import with cadmpeg (off
 by default) reads STEP, IGES, FreeCAD and Rhino files with cadmpeg straight into B-rep instead of
 through SolidCraft's own STEP and IGES readers, to compare the two. Mesh bodies render,
 measure, move and export, but solid features need B-rep bodies.

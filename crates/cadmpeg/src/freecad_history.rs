@@ -77,9 +77,15 @@ impl Decoded {
     /// its own). `None` when the file keeps no state there.
     pub(crate) fn state_after(&self, id: &str) -> Option<solidcraft_kernel::ImportRecords> {
         let ir = &self.0;
-        let stored = ir.design.evaluations.iter().find(|e| matches!(&e.of, Evaluated::State(at) if after(at, id)));
+        let limits = cadmpeg_core::decode::ResourceLimits::default();
+        let stored = ir
+            .design
+            .evaluations
+            .iter()
+            .filter(|e| matches!(&e.of, Evaluated::State(at) if after(at, id)))
+            .find_map(|e| ir.resolved_evaluation_state(&e.id, &limits).ok());
         let state = match stored {
-            Some(evaluation) => ir.resolved_evaluation_state(&evaluation.id, &cadmpeg_core::decode::ResourceLimits::default()).ok()?,
+            Some(state) => state,
             None => {
                 let (scope, current) = ir.design.scopes.iter().find_map(|s| s.current.iter().find(|c| after(&c.at, id)).map(|c| (s, c)))?;
                 ir.resolved_current_state(&scope.definition, &current.at).ok()?
