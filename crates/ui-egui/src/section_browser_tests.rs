@@ -1241,6 +1241,35 @@ fn the_angles_turn_the_plane_about_its_own_axes() {
     assert!((normal.dot(origin) + 5.0).abs() < 1e-9, "5 mm against the turned normal: {origin:?}");
 }
 
+#[test]
+fn typing_an_angle_on_a_single_support_preserves_the_distance_expression() {
+    use crate::dialogs;
+    use cad_values::Vec3;
+    for face in [false, true] {
+        let mut h = box_in_view();
+        h.app.run("parameters.add", json!({"name":"depth","expression":"5 mm"})).unwrap();
+        let support = if face {
+            dialogs::face_sel(&h.app.session, Vec3::new(12., 6., 20.)).unwrap()
+        } else {
+            solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }
+        };
+        h.app.session.selection = vec![support];
+        h.app.start("inspect.section");
+        set_offset(&mut h, "depth");
+        h.frames(4);
+        let base = dialogs::section_cut(&h.app.session, h.app.dialog.as_ref().unwrap()).unwrap().0;
+        h.step(&json!({"click":{"handle":"dialog:X Angle"}})).unwrap();
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        h.step(&json!({"text":"30 deg"})).unwrap();
+        h.frames(3);
+        assert_eq!(section_dialog(&h).0, "depth");
+        ok(&mut h);
+        let (origin, normal) = only_cut(&h);
+        assert!((normal.dot(base.normal()) - 0.75_f64.sqrt()).abs() < 1e-9);
+        assert!((normal.dot(origin - base.origin) + 5.).abs() < 1e-9);
+    }
+}
+
 /// Edit brings the angles back with the plane.
 #[test]
 fn edit_brings_the_angles_back() {
