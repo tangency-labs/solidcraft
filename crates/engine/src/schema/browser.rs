@@ -1927,8 +1927,8 @@ pub struct ViewListResult {
     pub param_warnings: Vec<String>,
 }
 
-/// The camera `view.apply` turns to, as the handler reads it: `up` is refused, `roll` is finite,
-/// the pitch within ±π/2 and the rest finite with a positive distance.
+/// The camera `view.apply` turns to, as the handler reads it: by its angles (`up` refused, `roll`
+/// finite, the pitch within ±π/2) or by its `eye`, and finite with a positive distance.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ApplyCamera(pub solidcraft_viewport::Camera);
 
@@ -1943,22 +1943,35 @@ impl JsonSchema for ApplyCamera {
         "ApplyCamera".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({
-            "description": "An orbit camera. Angles are in radians, about the frame the camera is in: the design's own FRONT and TOP when it has them, else the up axis from the design settings.",
-            "type": "object",
-            "properties": {
-                "target": target_schema(),
-                "yaw": {"description": "Turn about the up axis; 0 looks along +Y (Front), π/2 along +X (Left), π (Back), -π/2 (Right).", "type": "number"},
-                "pitch": {"description": "Elevation of the eye above the ground plane, within ±π/2; π/2 is Top.", "type": "number", "minimum": -std::f64::consts::FRAC_PI_2, "maximum": std::f64::consts::FRAC_PI_2},
-                "distance": {"description": "From the target to the eye, in mm.", "type": "number", "exclusiveMinimum": 0},
-                "fov": {"description": "Vertical field of view; 0 is orthographic. Default: 0.", "type": "number", "minimum": 0, "default": 0.0},
-                "roll": {"description": "Turn about the viewing direction, clockwise; a finite number, clamped to ±π. Default: 0.", "type": "number", "default": 0.0},
-                "frame": {"description": "The design frame the angles are in, as `ui.camera` and the view commands always give it: {front, top}, two principal world axes at right angles, or null for none (the up axis); a camera given back is turned into the design's current frame and shows the view it was captured at. Omitted: the angles are in the design's current frame. Anything else is refused.", "type": ["object", "null"]}
-            },
-            "required": ["target", "yaw", "pitch", "distance"],
-            "not": {"required": ["up"]}
-        })
+        Schema::try_from(apply_camera_schema()).unwrap_or_else(|_| Schema::from(true))
     }
+}
+
+/// The camera `view.apply` takes, as JSON Schema, as `ApplyCamera` publishes it. The MCP
+/// `screenshot` tool lists its keys in short and is tested against it.
+pub fn apply_camera_schema() -> Value {
+    let point = |description: &str| json!({"description": description, "type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3});
+    let eye_description = "The point the camera looks from, in world mm: [x, y, z]. Give it with `target` when using the point form.";
+    json!({
+        "description": "An orbit camera, in one of two forms. Angles: `target`, `yaw`, `pitch` and `distance`, in radians about the frame the camera is in (the design's own FRONT and TOP when it has them, else the up axis from the design settings). Or a point to look from: `eye` and `target` in world mm, with `up` or `roll`. Both take `fov`. Example: {\"eye\": [200, -200, 150], \"target\": [0, 0, 0], \"up\": [0, 0, 1]}; the same view as angles is {\"target\": [0, 0, 0], \"yaw\": -0.785, \"pitch\": 0.488, \"distance\": 320.2}.",
+        "type": "object",
+        "properties": {
+            "target": target_schema(),
+            "yaw": {"description": "Turn about the up axis, in radians; 0 looks along +Y (Front), π/2 along +X (Left), π (Back), -π/2 (Right). Not with `eye`.", "type": "number"},
+            "pitch": {"description": "Elevation of the eye above the ground plane, in radians within ±π/2 (not degrees); π/2 is Top. Not with `eye`.", "type": "number", "minimum": -std::f64::consts::FRAC_PI_2, "maximum": std::f64::consts::FRAC_PI_2},
+            "distance": {"description": "From the target to the eye, in mm. Not with `eye`.", "type": "number", "exclusiveMinimum": 0},
+            "eye": {"description": eye_description},
+            "up": point("With `eye` only: a world direction the screen's up leans to, [x, y, z] (default [0, 0, 1], the same as `roll` 0). Not along the line of sight, and not with `roll`."),
+            "fov": {"description": "Vertical field of view in radians; 0 is orthographic. Default: 0.", "type": "number", "minimum": 0, "default": 0.0},
+            "roll": {"description": "Turn about the viewing direction, clockwise, in radians; a finite number, clamped to ±π. Default: 0.", "type": "number", "default": 0.0},
+            "frame": {"description": "The design frame the angles are in, as `ui.camera` and the view commands always give it: {front, top}, two principal world axes at right angles, or null for none (the up axis); a camera given back is turned into the design's current frame and shows the view it was captured at. Omitted: the angles are in the design's current frame. Anything else is refused. Not with `eye`.", "type": ["object", "null"]}
+        },
+        "required": ["target"],
+        "anyOf": [
+            {"required": ["yaw", "pitch", "distance"], "not": {"required": ["up"]}},
+            {"required": ["eye"], "properties": {"eye": point(eye_description)}, "not": {"anyOf": [{"required": ["yaw"]}, {"required": ["pitch"]}, {"required": ["distance"]}, {"required": ["frame"]}, {"required": ["up", "roll"]}]}}
+        ]
+    })
 }
 
 /// Move the viewport (and the MCP screenshot) to a standard view, a named view or a camera. View

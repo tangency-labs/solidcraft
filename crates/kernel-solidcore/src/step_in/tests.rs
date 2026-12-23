@@ -4306,6 +4306,73 @@ fn assembly_cycles_are_bounded() {
     assert_eq!(imp.bodies.len(), 1);
 }
 
+/// Three products and the usages given: a file whose products no top-level product may reach.
+fn unreached_file(usages: &str) -> StepImport {
+    let mut t = String::from(HEAD);
+    t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
+    t += &cube_entities();
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += &product(50, "A");
+    t += &product(70, "B");
+    t += &product(90, "Top");
+    t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+    t += usages;
+    t += TAIL;
+    step_import(&t).unwrap()
+}
+
+fn unreached_warning(imp: &StepImport) -> String {
+    imp.warnings.iter().find(|w| w.contains("not reachable from any top-level product")).cloned().unwrap_or_default()
+}
+
+/// Products that are components of one another, with nothing above them, have no structure to read: the solid
+/// comes in, and the warning says the structure was left out and that they contain one another.
+#[test]
+fn an_assembly_cycle_with_no_top_level_product_is_said() {
+    let imp =
+        unreached_file("#190=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#50,#70,$);\n#191=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#70,#50,$);\n");
+    assert_eq!(imp.bodies.len(), 1);
+    let w = unreached_warning(&imp);
+    assert!(
+        w.starts_with("2 product definition(s) are not reachable from any top-level product, and some of them are components of one another"),
+        "{w}"
+    );
+    assert!(w.contains("(first #50, \"A\")"), "{w}");
+}
+
+/// A product that hangs off such a loop is cut off too, and the loop is still named.
+#[test]
+fn a_product_under_a_rootless_cycle_is_counted_and_the_cycle_named() {
+    let imp = unreached_file(
+        "#190=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#50,#70,$);\n#191=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#70,#50,$);\n#192=NEXT_ASSEMBLY_USAGE_OCCURRENCE('3','','',#70,#90,$);\n",
+    );
+    let w = unreached_warning(&imp);
+    assert!(
+        w.starts_with("3 product definition(s) are not reachable from any top-level product, and some of them are components of one another"),
+        "{w}"
+    );
+}
+
+/// A chain under a product the file does not define is cut off without any loop: the warning must not say one.
+#[test]
+fn an_orphan_chain_is_not_called_a_cycle() {
+    let imp =
+        unreached_file("#190=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#999,#50,$);\n#191=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#50,#70,$);\n");
+    assert_eq!(imp.bodies.len(), 1);
+    let w = unreached_warning(&imp);
+    assert!(w.starts_with("2 product definition(s) are not reachable from any top-level product (first #50, \"A\")"), "{w}");
+    assert!(!w.contains("one another"), "{w}");
+}
+
+/// The same loop under a top-level product is walked and has its own warning: nothing is cut off.
+#[test]
+fn a_cycle_under_a_top_level_product_is_not_called_unreachable() {
+    let imp = unreached_file(
+        "#190=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#50,#70,$);\n#191=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#70,#50,$);\n#192=NEXT_ASSEMBLY_USAGE_OCCURRENCE('3','','',#90,#50,$);\n",
+    );
+    assert_eq!(unreached_warning(&imp), "");
+}
+
 #[test]
 fn exponential_assemblies_are_bounded() {
     // P0 uses P1 twice, P1 uses P2 twice, … 30 levels: 2^30 occurrences if followed blindly.
@@ -7133,7 +7200,9 @@ fn a_refused_solid_with_a_cavity_comes_in_as_surfaces() {
     assert!(!can.face_origin.contains(&45));
     assert!(imp.warnings.iter().any(|w| w.contains("'Can': imported as surfaces: ")), "{:?}", imp.warnings);
     assert!(imp.warnings.iter().any(|w| w.contains("'Can': left out: ") && w.contains("face #45")), "{:?}", imp.warnings);
-    assert!(!imp.warnings.iter().any(|w| w.contains("not imported")), "{:?}", imp.warnings);
+    // Only the lid is not imported: the recovery read left it out, so it is named; the solid is not lost.
+    let lost: Vec<&str> = imp.warnings.iter().map(String::as_str).filter(|w| w.contains("not imported")).collect();
+    assert_eq!(lost, ["solid 'Can': face #45 not imported: excluded while recovering the remaining faces"], "{:?}", imp.warnings);
     // The bottom, the wall and the cavity's ball.
     let mut kept = can.face_origin.clone();
     kept.sort_unstable();
@@ -7389,7 +7458,7 @@ fn a_balls_halves_with_seams_off_each_others_quarter_lines_each_form_within_one_
         // Measured on the sphere to 1e-5.
         assert!(rel(m.volume, volume) < 1e-4, "{lower_first}: volume {} vs {volume}", m.volume);
         assert!(rel(m.area, area) < 1e-4, "{lower_first}: area {} vs {area}", m.area);
-        let meshed = b.body.faces(0.005).unwrap();
+        let mesh = b.body.mesh(&crate::MeshTolerance::chord(0.005)).unwrap();
         for half in [56, 66] {
             let fi = b.face_origin.iter().position(|f| *f == half).unwrap();
             let Some(solidcore_record::brep::Surface::RationalSpline { u_knots, .. }) = &b.body.record().faces[fi].nurbs else {
@@ -7398,7 +7467,15 @@ fn a_balls_halves_with_seams_off_each_others_quarter_lines_each_form_within_one_
             assert!(u_knots[u_knots.len() - 1] - u_knots[0] <= 4.0, "{lower_first}: face #{half}'s form spans {u_knots:?}");
             // Each half is a zone of the sphere 2c high, halved: pi r 2c.
             let want = pi * r * 2.0 * c;
-            assert!(rel(meshed[fi].area, want) < 1e-2, "{lower_first}: face #{half}'s mesh has area {} of {want}", meshed[fi].area);
+            let area: f64 = mesh
+                .triangles
+                .iter()
+                .zip(&mesh.tri_face)
+                .filter(|(_, face)| **face as usize == fi)
+                .filter_map(|(t, _)| mesh.tri(t))
+                .map(|[a, b, c]| (b - a).cross(c - a).len() * 0.5)
+                .sum();
+            assert!(rel(area, want) < 1e-2, "{lower_first}: face #{half}'s mesh has area {area} of {want}");
         }
     }
 }
@@ -8370,6 +8447,112 @@ fn a_round_whose_edges_the_stated_tolerance_cannot_tell_apart_joins_after_import
     let want = 1.6 * 2.4 * 0.65 + 0.4 * 0.15 - (1.0 - std::f64::consts::PI / 4.0) * r * r * 0.4;
     let m = measure(&joined).unwrap();
     assert!(rel(m.volume, want) < 1e-9, "volume {} want {want}", m.volume);
+}
+
+/// An imported prism whose top edge from a corner on the plane y = 0 to a corner V2 runs
+/// 0.0094 mm off that plane at V2, V2's point sitting 0.0047 mm off it with a tolerance of
+/// 0.0097 mm (its edges end 0.0047 mm from its point), as a part read at a coarse stated
+/// tolerance comes. The plane through the first corner takes V2 for a point on it (V2's ball
+/// reaches it), and also crosses V2's other top edge 0.0094 mm from V2's point, inside that
+/// ball. The split refused: V2, grown to cover its edges' ends on the plane, reached the crossing
+/// as a vertex it does not bound ("a merged vertex needs tolerance 0.0189 ... reaches a vertex
+/// it does not bound"). The crossing is V2, and the prism splits in two.
+#[test]
+fn a_plane_along_an_edge_tilted_inside_its_corner_tolerance_splits_the_part() {
+    let poly = [(-3.0, -5.0), (6.0, -5.0), (6.0, 3.0), (3.584, 0.336), (3.287, -0.0094), (0.0, 0.0), (-3.0, 3.0)];
+    let n = poly.len();
+    let mut corners: Vec<[f64; 3]> = poly.iter().map(|&(x, y)| [x, y, 0.0]).collect();
+    corners.extend(poly.iter().map(|&(x, y)| [x, y, -1.0]));
+    let top: Vec<usize> = (0..n).collect();
+    let bottom: Vec<usize> = (0..n).rev().map(|i| i + n).collect();
+    let sides: Vec<[usize; 4]> = (0..n).map(|a| [a + n, (a + 1) % n + n, (a + 1) % n, a]).collect();
+    let mut cycles: Vec<&[usize]> = vec![&top, &bottom];
+    cycles.extend(sides.iter().map(|s| &s[..]));
+    let mut rec = polyhedron_record(&corners, &cycles, 0.005);
+    let v2 = rec.vertices.iter_mut().find(|v| v.point == [3.287, -0.0094, 0.0]).unwrap();
+    v2.point = [3.287, -0.0047, 0.0];
+    v2.tolerance = 0.0097;
+    let prism = Body::from_record(rec).unwrap();
+    let area: f64 = (0..n).map(|i| poly[i].0 * poly[(i + 1) % n].1 - poly[(i + 1) % n].0 * poly[i].1).sum::<f64>() / 2.0;
+    let parts = crate::ops::split_by_plane(&prism, &Plane::from_normal(Vec3::ZERO, Vec3::Y).unwrap()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(parts.len(), 2);
+    let volume: f64 = parts.iter().map(|p| measure(p).unwrap().volume).sum();
+    assert!(rel(volume, area) < 1e-4, "volume {volume} want {area}");
+}
+
+/// The prism of `a_plane_along_an_edge_tilted_inside_its_corner_tolerance_splits_the_part`
+/// with the edges' ends at (3.287, -0.0094) as there, and the points of the top and the bottom
+/// corner `offset` from them, at a tolerance of 0.0097 mm; with the profile and V2's point.
+fn loose_corner_prism(offset: (f64, f64)) -> (Body, Vec<(f64, f64)>, [f64; 3]) {
+    let end = (3.287, -0.0094);
+    let point = [end.0 + offset.0, end.1 + offset.1, 0.0];
+    let poly = vec![(-3.0, -5.0), (6.0, -5.0), (6.0, 3.0), (3.584, 0.336), end, (0.0, 0.0), (-3.0, 3.0)];
+    let n = poly.len();
+    let mut corners: Vec<[f64; 3]> = poly.iter().map(|&(x, y)| [x, y, 0.0]).collect();
+    corners.extend(poly.iter().map(|&(x, y)| [x, y, -1.0]));
+    let top: Vec<usize> = (0..n).collect();
+    let bottom: Vec<usize> = (0..n).rev().map(|i| i + n).collect();
+    let sides: Vec<[usize; 4]> = (0..n).map(|a| [a + n, (a + 1) % n + n, (a + 1) % n, a]).collect();
+    let mut cycles: Vec<&[usize]> = vec![&top, &bottom];
+    cycles.extend(sides.iter().map(|s| &s[..]));
+    let mut rec = polyhedron_record(&corners, &cycles, 0.005);
+    for v in rec.vertices.iter_mut().filter(|v| v.point[0] == end.0 && v.point[1] == end.1) {
+        v.point = [point[0], point[1], v.point[2]];
+        v.tolerance = 0.0097;
+    }
+    (Body::from_record(rec).unwrap(), poly, point)
+}
+
+/// A box whose corner sits on the loose corner V2's own point (where a snap puts it), cut from,
+/// intersected with and joined to the prism, keeps the results it had before a split along
+/// that corner's edge stopped being refused (#24694): the second try that split takes runs only
+/// after a refusal, so these, which build at once, are as before. Each result is valid and holds
+/// the volume of the prism's profile clipped to the box's footprint, within the corner's
+/// tolerance.
+#[test]
+fn a_box_on_a_loose_corner_cuts_intersects_and_joins_as_before() {
+    let area = |p: &[(f64, f64)]| (0..p.len()).map(|i| p[i].0 * p[(i + 1) % p.len()].1 - p[(i + 1) % p.len()].0 * p[i].1).sum::<f64>() / 2.0;
+    // the profile clipped to the half planes x >= x0 and y >= y0 (the box reaches past the rest)
+    let clip = |p: Vec<(f64, f64)>, inside: &dyn Fn((f64, f64)) -> f64| -> Vec<(f64, f64)> {
+        let mut out = Vec::new();
+        for i in 0..p.len() {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            let (da, db) = (inside(a), inside(b));
+            if da >= 0.0 {
+                out.push(a);
+            }
+            if (da >= 0.0) != (db >= 0.0) {
+                let t = da / (da - db);
+                out.push((a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1)));
+            }
+        }
+        out
+    };
+    let cases = [
+        ((0.0, -0.0047), BoolOp::Cut),
+        ((0.0, -0.0047), BoolOp::Intersect),
+        ((0.0, -0.0047), BoolOp::Union),
+        ((0.0047, 0.0), BoolOp::Cut),
+        ((0.0047, 0.0), BoolOp::Union),
+        ((0.0, 0.003), BoolOp::Union),
+    ];
+    for (offset, op) in cases {
+        let (prism, poly, p) = loose_corner_prism(offset);
+        let prism_volume = area(&poly);
+        let block = box_solid(Vec3::new(p[0], p[1], -2.0), Vec3::new(9.0, 7.0, 1.0)).unwrap();
+        let (x0, y0) = (p[0], p[1]);
+        let common = area(&clip(clip(poly, &|q| q.0 - x0), &|q| q.1 - y0));
+        let want = match op {
+            BoolOp::Cut => prism_volume - common,
+            BoolOp::Intersect => common,
+            _ => prism_volume + (9.0 - x0) * (7.0 - y0) * 3.0 - common,
+        };
+        let out = boolean(&prism, &block, op).unwrap_or_else(|e| panic!("{offset:?} {op:?}: {e}")).unwrap();
+        let check = out.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{offset:?} {op:?}: {check}");
+        let volume = measure(&out).unwrap().volume;
+        assert!((volume - want).abs() < 0.01, "{offset:?} {op:?}: volume {volume} want {want}");
+    }
 }
 
 /// A closed polyhedron record from its corners and its faces (cycles of corner indices,
@@ -13001,6 +13184,40 @@ mod kept_decode_on_threads {
             assert!(crate::step_in::store::DECODED_ON_HELPERS.load(Ordering::Relaxed) > helpers_before, "no B-rep was decoded on a helper thread");
         }
     }
+}
+
+/// A spline profile keeps its knot parameter even when the boundary window is
+/// unwrapped to another period. A complete ring torus has V=2π²Rr², A=4π²Rr.
+#[test]
+fn spline_revolution_trim_box_uses_the_retained_profile_domain() {
+    use std::f64::consts::PI;
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let points = [(9., 0.), (9., 2.), (7., 2.), (5., 2.), (5., 0.), (5., -2.), (7., -2.), (9., -2.), (9., 0.)];
+    let mut text = String::from(HEAD);
+    text += "#1=CARTESIAN_POINT('',(0.,0.,0.));\n#2=DIRECTION('',(0.,0.,1.));\n#3=DIRECTION('',(1.,0.,0.));\n#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n";
+    for (i, (x, z)) in points.iter().enumerate() {
+        text += &format!("#{}=CARTESIAN_POINT('',({x},0.,{z}));\n", 101 + i);
+    }
+    text += "#100=(BOUNDED_CURVE()B_SPLINE_CURVE(2,(#101,#102,#103,#104,#105,#106,#107,#108,#109),.UNSPECIFIED.,.T.,.F.)B_SPLINE_CURVE_WITH_KNOTS((3,2,2,2,3),(10.,11.,12.,13.,14.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()";
+    text += &format!("RATIONAL_B_SPLINE_CURVE((1.,{w:.16},1.,{w:.16},1.,{w:.16},1.,{w:.16},1.))REPRESENTATION_ITEM(''));\n");
+    text += "#5=AXIS1_PLACEMENT('',#1,#2);\n#6=SURFACE_OF_REVOLUTION('',#100,#5);\n#7=VERTEX_POINT('',#101);\n#8=CIRCLE('',#4,9.);\n#9=EDGE_CURVE('',#7,#7,#100,.T.);\n#10=EDGE_CURVE('',#7,#7,#8,.T.);\n";
+    text += "#11=ORIENTED_EDGE('',*,*,#10,.T.);\n#12=ORIENTED_EDGE('',*,*,#9,.T.);\n#13=ORIENTED_EDGE('',*,*,#10,.F.);\n#14=ORIENTED_EDGE('',*,*,#9,.F.);\n#15=EDGE_LOOP('',(#11,#12,#13,#14));\n#16=FACE_OUTER_BOUND('',#15,.T.);\n#17=ADVANCED_FACE('',(#16),#6,.T.);\n#18=CLOSED_SHELL('',(#17));\n#19=MANIFOLD_SOLID_BREP('Ring',#18);\n#20=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#19),#80);\n";
+    text += &context(80, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    text += TAIL;
+    assert_closed_measures(&text, 2. * PI * PI * 7. * 4., 4. * PI * PI * 7. * 2., &[], false);
+}
+
+/// Recovery must identify an unreadable face even when the rest of the solid imports.
+#[test]
+fn an_unbuildable_step_face_is_named_in_recovery_warnings() {
+    let text = WASHER.replace("#50=CARTESIAN_POINT('',(0.0,0.0,0.0));", "#50=CARTESIAN_POINT('',(0.0,0.0,-5.0));");
+    let imported = step_import(&text).unwrap();
+    assert!(imported.bodies.iter().any(|b| !b.closed));
+    assert!(
+        imported.warnings.iter().any(|w| w.contains("face #") && (w.contains("not imported") || w.contains("left out"))),
+        "{:?}",
+        imported.warnings,
+    );
 }
 
 /// Exact circular rims on a rational periodic wall exercise seam splitting with

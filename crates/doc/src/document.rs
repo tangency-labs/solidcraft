@@ -1554,6 +1554,12 @@ pub enum FeatureKind {
         /// ([`FilletOverflow::MISSING`], `format/v89/fillet-overflow.rs`).
         #[serde(default = "FilletOverflow::missing")]
         overflow: FilletOverflow,
+        /// The radii a fillet with `fit: reduce` was saved with by another version, each with what
+        /// it rounded; it keeps them where it rounds the same ([`crate::SavedRadii`],
+        /// `format/pending/fillet-saved-radii.rs`). Empty for a new fillet and one whose radius,
+        /// fit or number of picks an edit changed: those get the largest radius that fits now.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        saved_radii: Vec<crate::SavedRadii>,
     },
     Chamfer {
         edges: Vec<Position>,
@@ -2186,6 +2192,13 @@ pub enum FeatureKind {
         /// connectors): the loft then meets every section and follows every rail.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         rails_leaning: bool,
+        /// The sections are spaced by points on them (#33625), as every loft made since is, so where
+        /// the loft lies does not change its shape. Off in a loft saved before: through arcs,
+        /// ellipses or conics it is spaced as it was then, so its shape stays as it was
+        /// (`format/pending/loft-measured-spacing.rs`), whatever an edit changes: only a loft made
+        /// anew has it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        measured_spacing: bool,
     },
     /// Sweep profiles along a chain of sketch curves, or along a chain of a body's edges.
     Sweep {
@@ -2838,6 +2851,13 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Depth")]
         depth: Option<Expr>,
+        /// Draft both wall faces. A positive angle narrows the wall along the pull.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(angle = "Draft angle")]
+        draft: Option<Expr>,
+        /// The draft pull direction. By default the pull points back from the part toward the sketch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pull: Option<Dir>,
         /// Fill toward the other side of the curves.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
@@ -4173,6 +4193,13 @@ pub enum FeatureKind {
         /// connectors): the loft then meets every section and follows every rail.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         rails_leaning: bool,
+        /// The sections are spaced by points on them (#33625), as every loft made since is, so where
+        /// the loft lies does not change its shape. Off in a loft saved before: through arcs,
+        /// ellipses or conics it is spaced as it was then, so its shape stays as it was
+        /// (`format/pending/loft-measured-spacing.rs`), whatever an edit changes: only a loft made
+        /// anew has it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        measured_spacing: bool,
     },
     /// The faces at `faces` copied out at a signed `distance` along their normals as a new
     /// surface body (0 copies them); `chain` takes each pick's whole smooth chain of faces;
@@ -6229,6 +6256,19 @@ impl FeatureKind {
         }
     }
 
+    /// Whether `other` reads the same geometry that `Feature::profile_frame` is captured against:
+    /// the same profile sketch, or the same tools and planes of a Boundary Fill.
+    pub fn same_frame_inputs(&self, other: &FeatureKind) -> bool {
+        match (self, other) {
+            (
+                FeatureKind::BoundaryFill { tools: a, tool_features: af, planes: p, .. },
+                FeatureKind::BoundaryFill { tools: b, tool_features: bf, planes: q, .. },
+            ) => a == b && af == bf && p == q,
+            (FeatureKind::BoundaryFill { .. }, _) | (_, FeatureKind::BoundaryFill { .. }) => false,
+            _ => self.constructor_profile_sketch() == other.constructor_profile_sketch(),
+        }
+    }
+
     /// Short type name (timeline tooltip, `inspect`).
     pub fn type_name(&self) -> &'static str {
         match self {
@@ -7037,6 +7077,11 @@ pub struct Feature {
     /// the build that saved it resolved it. Names saved after name the piece itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plain_face_names: bool,
+    /// Offset Faces saved before a pick of every piece of a split face saved that face's own name
+    /// (`format/pending/offset-faces-whole-split-face.rs`): a stored name that is a split face's
+    /// own name means the one piece it found before, not every piece the face has now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub piece_face_names: bool,
     /// Bodies a join/cut/intersect may change (any component); empty = the feature's own
     /// component's bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -7086,6 +7131,12 @@ pub struct Feature {
     /// (saved before then) names its changed plates' faces from geometry, as older builds did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plate_face_history: bool,
+    /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities in an `Import` feature as closed
+    /// surface bodies rather than solids (`format/pending/import-closed-surface-models.rs`,
+    /// #35269). Set on new STEP imports; absent (`false`) in designs saved before it, which keep
+    /// `0.69.0`'s solid reading so downstream cuts and fillets rebuild unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed_surface_models: bool,
     /// This body Pattern reads its stored `body_names` in the order it makes its copies, as builds
     /// before #12114 read them, instead of by source and copy number. Set on the Patterns of
     /// several bodies in designs saved before then, whose stored names mean that order. The
@@ -7145,6 +7196,8 @@ pub struct Feature {
     /// this feature's component relative to the lowest common ancestor of both components at
     /// feature creation time. Later moves or joints on this component then carry the built body
     /// rigidly with it, while moves of the sketch's own component still propagate.
+    /// A `BoundaryFill` of another component's tools or planes records it too, against the owner
+    /// of the first of them (`frame_source`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_frame: Option<crate::Mat>,
     #[serde(flatten)]
@@ -7735,6 +7788,11 @@ pub struct Document {
     /// Repairs made while opening this design, reported by `doc.open`; never saved.
     #[serde(skip)]
     pub load_warnings: Vec<String>,
+    /// Opening this design gave faces that a joint, a colour or the like is on their numbers of today. The model an
+    /// older build saved with it has them by their old numbers, so it can't stand in for the rebuild. Never saved;
+    /// ignored by equality.
+    #[serde(skip)]
+    pub faces_renumbered: bool,
     /// Process-local log of simultaneous body renames leading to this design; ignored by equality.
     #[serde(skip)]
     pub body_name_log: BodyNameLog,
@@ -8501,6 +8559,7 @@ impl Document {
     pub fn new(name: &str) -> Self {
         Document {
             load_warnings: Vec::new(),
+            faces_renumbered: false,
             body_name_log: BodyNameLog::default(),
             newer_file: None,
             container_generator: None,
@@ -8984,6 +9043,7 @@ impl Document {
         }
         let Document {
             load_warnings,
+            faces_renumbered: _,
             // which parts the built beads touch: read from the beads, never an edit
             weld_touches: _,
             body_name_log: _,
@@ -10129,6 +10189,7 @@ impl Document {
             return Err(DocError::Invalid(format!("another feature is called `{name}`")));
         }
         let id = self.allocate_model_id()?;
+        let closed_surface_models = matches!(&kind, FeatureKind::Import { records: None, .. });
         let f = Feature {
             id,
             name,
@@ -10142,6 +10203,7 @@ impl Document {
             edge_names: Vec::new(),
             face_names: Vec::new(),
             plain_face_names: false,
+            piece_face_names: false,
             participants: Vec::new(),
             shell_piece_order: false,
             kernel_piece_order: false,
@@ -10149,6 +10211,7 @@ impl Document {
             name_kept_by: None,
             section_face_order: false,
             plate_face_history: false,
+            closed_surface_models,
             pattern_names_in_order: false,
             made_component: None,
             link_faces: Vec::new(),
