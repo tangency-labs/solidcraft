@@ -5795,6 +5795,21 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
         crate::offset_backend::refused("offset faces", None, refusal(OffsetRefusal::DistanceUnresolved { distance: 1e-10, resolution: 1e-6 }));
     assert!(!unresolved.to_string().contains("smaller distance"), "{unresolved}");
     assert!(unresolved.to_string().contains("below the body's resolution"), "{unresolved}");
+    let too_far = [
+        OffsetRefusal::LoopGapUncertified,
+        OffsetRefusal::ReachUncertified,
+        OffsetRefusal::Unsound { what: solidcore_ops::Unsoundness::NotManifoldSolid },
+    ];
+    for why in too_far {
+        for op in ["offset faces", "transform face"] {
+            for e in [refusal(why.clone()), diagnostic(why.clone())] {
+                let error = crate::offset_backend::refused(op, None, e).to_string();
+                assert!(error.contains("can't be moved by this amount; another distance may work, or one move in place of several"), "{error}");
+            }
+        }
+        let shell = crate::offset_backend::refused("shell", Some(2.0), refusal(why)).to_string();
+        assert!(!shell.contains("by this amount"), "{shell}");
+    }
     // Only local face moves receive the new guidance; shell and draft retain their wording.
     let shell = crate::offset_backend::refused("shell", Some(2.0), refusal(OffsetRefusal::FacesApart));
     assert!(!shell.to_string().contains("a smaller distance may work"), "{shell}");

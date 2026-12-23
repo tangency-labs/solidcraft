@@ -4097,6 +4097,14 @@ impl<'target> FilletSession<'target> {
         self.executive.split_ends_at_notches = split;
     }
 
+    /// Not upstream (tangency-labs/solidcraft#36577): the tolerance the blends are approximated to
+    /// is `factor` times the one worked out from their edges (1, the default). A caller sets
+    /// more to build again a blend whose pieces missed each other at a corner by little more
+    /// than the tolerance. Set it before preparing the blends.
+    pub fn set_tolerance_factor(&mut self, factor: f64) {
+        self.executive.tolerance_factor = factor;
+    }
+
     /// Whether chamfers are made as designs saved before their sizes were measured exactly were
     /// built (`on`): a knife edge's chamfer is the chord between the contacts of the ball of
     /// radius its distance, equal distances only. Off (the default), the sizes asked: a knife
