@@ -2981,8 +2981,8 @@ fn a_copied_import_that_needs_repair_is_the_same_body() {
     let copied = copy(&mut s, component)["component"].as_u64().unwrap();
     check(&mut s, copied);
 
-    let mut target = Session::default();
-    target.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap()));
+    let foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap()));
+    let mut target = Session { foreign_copy, ..Session::default() };
     run(&mut target, "component.paste_from_design", json!({}));
     let pasted = target.model.state().bodies[0].clone();
     let component = target.doc.model_body_component(&pasted);
