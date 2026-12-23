@@ -5765,6 +5765,40 @@ fn a_recovered_design_keeps_its_drawing_in_the_drawing_file() {
     );
 }
 
+/// A drawing file marked read-only on disk (a PDM marks checked-in files so) is replaced neither by
+/// the design's save nor by `drawing.save_file`; the drawing saved to another file, the design saves.
+#[test]
+fn a_drawing_file_read_only_on_disk_is_not_replaced() {
+    let folder = Folder::new("drawing-file-read-only");
+    let (part, file, other) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("sheet.scdwg"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    run(&mut s, "file.save", json!({}));
+    let lock = |read_only: bool| {
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(read_only);
+        std::fs::set_permissions(&file, permissions).unwrap();
+    };
+    let (before, part_before) = (std::fs::read(&file).unwrap(), std::fs::read(&part).unwrap());
+    lock(true);
+    run(&mut s, "drawing.set", json!({"name": "Renamed"}));
+    for (command, params) in [("file.save", json!({})), ("drawing.save_file", json!({"path": file}))] {
+        let why = refused(&mut s, command, params);
+        assert!(why.contains("read-only on disk") && why.contains("drawing.save_file"), "{command}: {why}");
+        assert_eq!(std::fs::read(&file).unwrap(), before, "{command}: the drawing file is as it was");
+    }
+    assert_eq!(std::fs::read(&part).unwrap(), part_before, "nothing of the design was written either");
+    assert!(s.is_dirty());
+    run(&mut s, "drawing.save_file", json!({"path": other}));
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(solidcraft_io::read_drawing_file(&other).unwrap().name, "Renamed");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    // So the folder can be removed on Windows.
+    lock(false);
+}
+
 /// A drawing file opens only on the design it draws, and only a saved design keeps one.
 #[test]
 fn a_drawing_file_opens_only_on_the_design_it_draws() {

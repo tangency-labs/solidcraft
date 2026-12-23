@@ -153,6 +153,7 @@ fn save_file(s: &mut Session, p: &Value) -> Result<Value> {
     let request: SaveFileParams = crate::schema::read(cmd, p)?;
     let file = drawing_path(cmd, &request.path)?;
     solidcraft_io::vfs::check(file).map_err(|e| EngineError::Other(e.to_string()))?;
+    check_not_read_only(file)?;
     let id = match request.drawing.as_deref() {
         Some(given) => super::drawing::named(cmd, s, &serde_json::json!({ "drawing": given }))?,
         None => s.open_drawing.ok_or_else(|| bad(cmd, "open a drawing first (drawing.open), or name one with `drawing`"))?,
@@ -174,6 +175,29 @@ fn save_file(s: &mut Session, p: &Value) -> Result<Value> {
     let in_design_file = s.drawing_kept_in_its_file(id);
     let moved_out = !was_kept && in_design_file;
     to_reply(cmd, SaveFileResult { path: whole_file, bytes: bytes.len(), drawing: ids::encode(id), design, moved_out, param_warnings: Vec::new() })
+}
+
+/// A drawing file marked read-only on disk is never replaced, as a design's file is not: Unix
+/// would let the rename through.
+fn check_not_read_only(file: &str) -> Result<()> {
+    if solidcraft_io::safe_write::is_read_only_on_disk(Path::new(file)) {
+        return Err(EngineError::Other(format!(
+            "{file}: the drawing file is read-only on disk; save the drawing to another file with drawing.save_file"
+        )));
+    }
+    Ok(())
+}
+
+/// [`check_not_read_only`] for every drawing file a save of the design writes: asked before the
+/// save writes anything.
+pub(crate) fn check_writable(s: &Session) -> Result<()> {
+    for (&id, file) in &s.drawing_files {
+        if s.doc.drawing(id).is_some() {
+            solidcraft_io::vfs::check(file).map_err(|e| EngineError::Other(e.to_string()))?;
+            check_not_read_only(file)?;
+        }
+    }
+    Ok(())
 }
 
 /// The bytes of the drawing file at `file` for the design's drawing `id`, with the design saved at

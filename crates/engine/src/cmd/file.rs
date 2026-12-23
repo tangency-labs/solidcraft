@@ -3447,6 +3447,10 @@ fn write(
     if !host_saving(s) && solidcraft_io::safe_write::is_read_only_on_disk(std::path::Path::new(path)) {
         return Err(EngineError::Other(format!("{path}: the file is read-only on disk; save it to another file with file.save_as")));
     }
+    // Nor is a drawing file kept beside the design, which the save writes too.
+    if !host_saving(s) {
+        super::drawing_file::check_writable(s)?;
+    }
     // A check that stops at a link graph limit does not refuse the save; the reply says so, as
     // opening the saved file will.
     let mut link_warning = None;
