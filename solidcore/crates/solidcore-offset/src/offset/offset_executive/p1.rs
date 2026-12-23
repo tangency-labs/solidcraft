@@ -151,6 +151,7 @@ use crate::topology::{loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseI
 
 use super::edgeuse::{CapNotifications, MarkSource, ThreadCylinderSectionCache};
 use super::p2::OffsetNotifications;
+use super::reach::Held;
 
 const OP: &str = "offset::offset_executive::p1";
 
@@ -275,6 +276,12 @@ pub struct OffsetExecutive {
     extension_reaches: BTreeMap<FaceId, f64>,
     thread_reach: Option<crate::offset::screw_reach::ThreadReach>,
     rounded_thread_seam_joined: bool,
+    /// Not upstream (tangency-labs/solidcraft#36673): whether a local operation ends a moved
+    /// edge on the kept edge of two faces that meet nearly tangentially
+    /// ([`Self::set_exact_blunt_ends`]).
+    exact_blunt_ends: bool,
+    /// Whether an edge was ended so.
+    blunt_end_made: bool,
     faceuse_extension_reaches: BTreeMap<FaceuseId, f64>,
     /// Not upstream: the edge bounds the local operation's reaches have found, each edge's
     /// taken again from here for its other face ([`super::reach::EdgeBounds`]); forgotten
@@ -317,6 +324,10 @@ pub struct OffsetExecutive {
     /// strips whose inset is empty between their two rails (`eliminated_strip`), with the
     /// rails: the edges their neighbours' offsets are mated across.
     pub(super) eliminated_strips: BTreeMap<FaceId, [EdgeId; 2]>,
+    /// Extra rail edges from seam-split rails on eliminated spherical strips (`#34026`),
+    /// stored as `(kept_rail, extra_rail)` pairs in consecutive squeeze order so each
+    /// redundant two-valent seam vertex on the unmated offset sheet is collapsed before mating.
+    pub(super) eliminated_strip_extras: Vec<(EdgeId, EdgeId)>,
     /// Not upstream (solidcraft#19904): in a local operation, the bands the move closes
     /// (`set_eliminated_bands`), each with its two neighbours, also among
     /// [`Self::collapsed_faces`].
@@ -442,6 +453,8 @@ impl OffsetExecutive {
             extension_reaches: BTreeMap::new(),
             thread_reach: None,
             rounded_thread_seam_joined: false,
+            exact_blunt_ends: false,
+            blunt_end_made: false,
             faceuse_extension_reaches: BTreeMap::new(),
             edge_bounds: super::reach::EdgeBounds::default(),
             covered_recesses: Vec::new(),
@@ -454,6 +467,7 @@ impl OffsetExecutive {
             collapsed_displacements: Vec::new(),
             open_collapsed_faces: Vec::new(),
             eliminated_strips: BTreeMap::new(),
+            eliminated_strip_extras: Vec::new(),
             eliminated_bands: Vec::new(),
             band_opposites: BTreeMap::new(),
             inverted_faces: BTreeSet::new(),
@@ -1118,6 +1132,26 @@ impl OffsetExecutive {
         self.rounded_thread_seam_joined = rounded_seam_joined;
     }
 
+    /// Not upstream (tangency-labs/solidcraft#36673): a local operation's moved edges end on the
+    /// kept edge of two faces that meet nearly tangentially there, as they do where the two are
+    /// tangent (`OffsetGeometryCreation::end_on_kept_tangent_edge`).
+    pub(crate) fn set_exact_blunt_ends(&mut self) {
+        self.exact_blunt_ends = true;
+    }
+
+    pub(super) fn exact_blunt_ends(&self) -> bool {
+        self.exact_blunt_ends
+    }
+
+    pub(super) fn note_blunt_end(&mut self) {
+        self.blunt_end_made = true;
+    }
+
+    /// Whether [`Self::set_exact_blunt_ends`] gave an edge an end.
+    pub(crate) fn blunt_end_made(&self) -> bool {
+        self.blunt_end_made
+    }
+
     pub(super) fn refined_rounded_thread_corners(&self) -> bool {
         self.rounded_thread_seam_joined
     }
@@ -1136,7 +1170,8 @@ impl OffsetExecutive {
     /// from the edge to its offset. The wall's margin is raised to the crossing's distance
     /// from the edge and one offset, so that its extension holds the crossing. The rule:
     /// bridge unless the crossing is certified and the open face's other boundary edges
-    /// are clear of it; an edge not decided keeps the bridge. The case is decided here,
+    /// are clear of it, or the walls beyond the edge's ends cut it off there on every such edge
+    /// of the open face; an edge not decided keeps the bridge. The case is decided here,
     /// from the input's geometry, before any edge is built.
     ///
     /// Run once every face has its offset (the walls' offset surfaces are read from the
@@ -1160,62 +1195,59 @@ impl OffsetExecutive {
             return Ok(());
         }
         let tangency = self.tangency_tol_degrees();
-        let mut seen: BTreeSet<EdgeId> = BTreeSet::new();
+        // a wall's offset surface: its one offset face's
+        let inset = |original: &Brep, wall: FaceId| -> Result<Option<Surface>> {
+            if self.shell_faces.contains(&wall) {
+                return Ok(None);
+            }
+            let (wall_use, wall_mate) = face::faceuses(original, wall)?;
+            let offsets: Vec<FaceId> = [wall_use, wall_mate]
+                .into_iter()
+                .flatten()
+                .flat_map(|fu| self.offset_faces(fu))
+                .collect();
+            let (Some(offset_brep), [offset]) = (self.offset_brep.as_ref(), offsets.as_slice())
+            else {
+                return Ok(None);
+            };
+            Ok(face::surface(offset_brep, *offset)?.cloned())
+        };
         let mut found: Vec<(EdgeId, FaceId, f64)> = Vec::new();
-        for &open in &self.shell_faces {
-            let (primary, mate) = face::faceuses(original, open)?;
-            for faceuse in [primary, mate].into_iter().flatten() {
-                for lu in eu::faceuse_loopuses(original, faceuse, false, None)? {
-                    for open_use in loopuse::edgeuses(original, lu, None, None)? {
-                        let Some(e) = eu::edge(original, open_use)? else {
-                            continue;
-                        };
-                        let wall = match eu::radial(original, open_use)? {
-                            Some(r) if r != open_use => eu::face(original, r)?,
-                            _ => None,
-                        };
-                        let Some(wall) = wall else {
-                            continue;
-                        };
-                        if wall == open || self.shell_faces.contains(&wall) || !seen.insert(e) {
-                            continue;
-                        }
-                        if !eu2::is_tangent_sector(
-                            kernel, original, open_use, tangency, false, true,
-                        )? {
-                            continue;
-                        }
-                        // the wall's offset surface: its one offset face's
-                        let (wall_use, wall_mate) = face::faceuses(original, wall)?;
-                        let offsets: Vec<FaceId> = [wall_use, wall_mate]
-                            .into_iter()
-                            .flatten()
-                            .flat_map(|fu| self.offset_faces(fu))
-                            .collect();
-                        let (Some(offset_brep), [offset]) =
-                            (self.offset_brep.as_ref(), offsets.as_slice())
-                        else {
-                            continue;
-                        };
-                        let Some(moved) = face::surface(offset_brep, *offset)? else {
-                            continue;
-                        };
-                        // an edge whose decision fails is not decided: it keeps the
-                        // bridge, and the shell is refused for nothing the bridge needs
-                        let reach =
-                            match super::reach::opening_crossing(kernel, original, open_use, moved)
-                            {
-                                Ok(reach) => reach,
-                                Err(e) if e.is_cancelled() || e.is_unported() => return Err(e),
-                                Err(_) => None,
-                            };
-                        if let Some(reach) = reach {
-                            found.push((e, wall, reach));
-                        }
-                    }
+        // the crossings held only by the walls beyond the edge's ends, and the open faces with
+        // a crossing not held: such a face's edges are all mated, or all bridged
+        let mut cut_off: Vec<(FaceId, (EdgeId, FaceId, f64))> = Vec::new();
+        let mut unheld: BTreeSet<FaceId> = BTreeSet::new();
+        for at in super::reach::smooth_openings(kernel, original, &self.shell_faces, tangency)? {
+            let Some(moved) = inset(original, at.wall)? else {
+                continue;
+            };
+            // an edge whose decision fails is not decided: it keeps the
+            // bridge, and the shell is refused for nothing the bridge needs
+            let met =
+                match super::reach::opening_crossing(kernel, original, at.open_use, &moved, &inset)
+                {
+                    Ok(met) => met,
+                    Err(e) if e.is_cancelled() || e.is_unported() => return Err(e),
+                    Err(_) => None,
+                };
+            let Some(met) = met else {
+                continue;
+            };
+            let found_at = (at.edge, at.wall, met.reach);
+            match met.held {
+                Held::Clear => found.push(found_at),
+                Held::CutOff => cut_off.push((at.open, found_at)),
+                Held::No => {
+                    unheld.insert(at.open);
                 }
             }
         }
+        found.extend(
+            cut_off
+                .into_iter()
+                .filter(|(open, _)| !unheld.contains(open))
+                .map(|(_, met)| met),
+        );
         if !found.is_empty() {
             // An open face has no reach of its own: it is extended by the largest recorded
             // (`original_extension_margin`). The crossings lie inside the open faces, so they
@@ -1508,7 +1540,7 @@ impl OffsetExecutive {
                 offset.offset_distance(),
                 brep.tolerance(),
             );
-            let (approximation, bound) = offset_sheet_surface(
+            let (approximation, bound, _) = offset_sheet_surface(
                 kernel,
                 offset,
                 approximation_tol_3d,
@@ -4648,6 +4680,28 @@ pub fn certified_offset_surface(
     // sheets are ([`offset_sheet_surface`]): an export of an imported degree-12 loft's offset spent
     // over a minute proving a net no one asked to be proved
     offset_sheet_surface(kernel, offset, tolerance, tolerance, kernel.uncertified())
+        .map(|(net, bound, _)| (net, bound))
+}
+
+/// [`certified_offset_surface`], and whether the net is its base's circles turned (#28775,
+/// `CertifiedOffset::circle_joints`): its every joint of full multiplicity, where the net is only
+/// `C0` in its parameter, is one of two kinds, and its normal turns across each exactly as the
+/// base's does. It is one of the base's circles, or a knot of the profile: a simple interior knot
+/// of a cubic profile becomes a full-multiplicity knot of the net along the profile, not an
+/// angular joint, and there the net holds the offset's one-sided derivatives (tangent continuous
+/// where the profile is, a crease only where the base's is). A general net's normal can turn at
+/// such a joint within its bound.
+///
+/// # Errors
+///
+/// Those of [`certified_offset_surface`].
+pub fn certified_offset_surface_with_joints(
+    kernel: &Kernel,
+    offset: &OffsetSurface,
+    tolerance: f64,
+) -> Result<(Surface, f64, bool)> {
+    // as [`certified_offset_surface`]: sampled with "Certify geometry" off
+    offset_sheet_surface(kernel, offset, tolerance, tolerance, kernel.uncertified())
 }
 
 /// [`certified_offset_surface`], or with `sampled` (a shell or a thicken with "Certify geometry"
@@ -4665,7 +4719,7 @@ fn offset_sheet_surface(
     tolerance: f64,
     coarsest: f64,
     sampled: bool,
-) -> Result<(Surface, f64)> {
+) -> Result<(Surface, f64, bool)> {
     // get SmOffsetSurface base (use extended surface if there is one)
     let base = offset
         .extended_base_surface()
@@ -4707,6 +4761,7 @@ fn offset_sheet_surface(
     let net =
         crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(made.surface.clone(), false);
     let distance = offset.offset_distance();
+    let circle_joints = made.circle_joints;
     if unproved {
         // the bound sampled, stated as it is: nothing proved to remember
         let sheet = crate::surface::offset_definition::sampled_sheet_surface(
@@ -4715,7 +4770,7 @@ fn offset_sheet_surface(
             distance,
             made.bound,
         )?;
-        return Ok((sheet, made.bound));
+        return Ok((sheet, made.bound, made.circle_joints));
     }
     // "Certify geometry" off (`Kernel::uncertified`): the bound the construction proved itself,
     // not proved again on the sheet. On: the bound the sheet's record states and its reader
@@ -4748,7 +4803,7 @@ fn offset_sheet_surface(
         distance,
         bound,
     )?;
-    Ok((sheet, bound))
+    Ok((sheet, bound, circle_joints))
 }
 
 /// The failure of p1 for `cause`, with the cause's status (that of the site it replaced).
@@ -8860,7 +8915,9 @@ mod tests {
             .unwrap()
             .first_deriv
             .unwrap();
-        assert_eq!(stalled.length(), 0.0);
+        // no speed there: what is left is the direction the use leaves the point in, at the
+        // length a zero tangent is given (#33566)
+        assert!(stalled.length() < 1e-10, "{stalled:?}");
         keep_source_tolerances(&k, &original, u, e, &mut result, u, e, 1e-6).unwrap();
         assert_eq!(edge::tolerance(&result, e).unwrap(), 5e-4);
         assert_eq!(vertex::tolerance(&result, start).unwrap(), 1e-3);
