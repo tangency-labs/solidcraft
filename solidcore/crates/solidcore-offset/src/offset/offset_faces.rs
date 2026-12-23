@@ -3872,13 +3872,44 @@ impl OffsetFacesExecutive {
     /// [`OffsetFacesRefusal::NotPutBack`] when the blends put back leave a solid open; the
     /// executive's and the stitch's own errors.
     pub fn reblend(&mut self, k: &mut Kernel, b: &mut Brep, blends: &[Followed]) -> Result<()> {
+        self.reblend_in_turn(k, b, blends, &[])
+    }
+
+    /// [`Self::reblend`] with the blends at the indices `after` put back in a call of their own,
+    /// once the others are: a round on a bend's outside, which would cut through the corner that
+    /// is sharp until the inside round fills it ([`Self::rounds_behind`]).
+    fn reblend_in_turn(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        blends: &[Followed],
+        after: &[usize],
+    ) -> Result<()> {
+        for f in crate::topology::brep::p1::faces(b, None)? {
+            FollowedBlendMark::add(b, Some(EntityRef::Face(f)), MARK_BEFORE)?;
+        }
+        self.reblend_these(k, b, blends, |i| !after.contains(&i))?;
+        if after.is_empty() {
+            return Ok(());
+        }
+        self.reblend_these(k, b, blends, |i| after.contains(&i))
+    }
+
+    /// The blends of `blends` whose index `these` takes, put back in one call.
+    fn reblend_these(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        blends: &[Followed],
+        these: impl Fn(usize) -> bool,
+    ) -> Result<()> {
         let closed = crate::topology::brep::p2::is_closed_manifold(b)?;
         let mut edges = Vec::new();
         let mut sections = Vec::new();
         let mut solvers = Vec::new();
         let mut sizes = Vec::new();
         let all = crate::topology::brep::p1::edges(b, None)?;
-        for (ii, rb) in blends.iter().enumerate() {
+        for (ii, rb) in blends.iter().enumerate().filter(|(i, _)| these(*i)) {
             let base = code_term(ii) * MARK_STRIDE;
             let mut found = 0usize;
             for &e in &all {
@@ -3929,9 +3960,6 @@ impl OffsetFacesExecutive {
                     None,
                 ));
             }
-        }
-        for f in crate::topology::brep::p1::faces(b, None)? {
-            FollowedBlendMark::add(b, Some(EntityRef::Face(f)), MARK_BEFORE)?;
         }
         let (status, code, comment) = {
             let mut session = FilletSession::new(k, b)?;
@@ -5170,17 +5198,19 @@ impl OffsetFacesExecutive {
         self.join_splits = false;
         self.joined_plainly = false;
         let again = blends.clone();
-        let first = match b.with_rollback(|b| self.follow_once(k, b, blends, how), Result::is_ok) {
-            Err(e) if !e.is_unported_or_cancelled() => e,
-            r => return r,
-        };
+        let first =
+            match b.with_rollback(|b| self.follow_once(k, b, blends, how, &[]), Result::is_ok) {
+                Err(e) if !e.is_unported_or_cancelled() => e,
+                r => return r,
+            };
         let (refusal, reason) = (self.refusal, self.reason.clone());
         if self.joined_plainly {
             self.refusal = OffsetFacesRefusal::None;
             self.reason.clear();
             self.join_splits = true;
             let wider = again.clone();
-            let second = b.with_rollback(|b| self.follow_once(k, b, wider, how), Result::is_ok);
+            let second =
+                b.with_rollback(|b| self.follow_once(k, b, wider, how, &[]), Result::is_ok);
             self.join_splits = false;
             match second {
                 Err(e) if !e.is_unported_or_cancelled() => {}
@@ -5194,10 +5224,13 @@ impl OffsetFacesExecutive {
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
                 Err(_) => None,
             };
-            if let Some(blends) = with_behind {
+            if let Some((blends, outside)) = with_behind {
                 self.refusal = OffsetFacesRefusal::None;
                 self.reason.clear();
-                match b.with_rollback(|b| self.follow_once(k, b, blends, how), Result::is_ok) {
+                match b.with_rollback(
+                    |b| self.follow_once(k, b, blends, how, &outside),
+                    Result::is_ok,
+                ) {
                     Err(e) if !e.is_unported_or_cancelled() => {}
                     r => return r,
                 }
@@ -5208,7 +5241,8 @@ impl OffsetFacesExecutive {
         Err(first)
     }
 
-    /// Not in the fork: `blends` with the rounds behind them, or `None` where there are none. In
+    /// Not in the fork: `blends` with the rounds behind them, and the indices of those on convex
+    /// edges, to go back last; or `None` where there are no rounds behind them. In
     /// a bent sheet the bend's inside round follows the moved face and its outside round does not.
     /// With the inside one off, its two faces meet at a sharp corner, which the move can carry
     /// out through the outside round, though the inside round put back stays clear of it. With
@@ -5228,7 +5262,7 @@ impl OffsetFacesExecutive {
         k: &Kernel,
         b: &mut Brep,
         mut blends: Vec<Followed>,
-    ) -> Result<Option<Vec<Followed>>> {
+    ) -> Result<Option<(Vec<Followed>, Vec<usize>)>> {
         let tol = b.tolerance();
         let moved = marked_moved(b)?;
         let followed = blends.len();
@@ -5266,7 +5300,16 @@ impl OffsetFacesExecutive {
             return Ok(None);
         }
         self.with_rounds_at_their_ends(k, b, &mut blends, followed, &moved, tol)?;
-        Ok(Some(blends))
+        let mut outside = Vec::new();
+        for (i, round) in blends.iter().enumerate() {
+            let Some(face) = round.blend else {
+                continue;
+            };
+            if Self::read_round(k, b, face, tol)?.is_some_and(|(_, convex)| convex) {
+                outside.push(i);
+            }
+        }
+        Ok(Some((blends, outside)))
     }
 
     /// The face `f` as a round that can be taken off and put back, and whether it is on a convex
@@ -5311,13 +5354,15 @@ impl OffsetFacesExecutive {
         Ok(Some((round, (bulge > 0.0) == with_surface)))
     }
 
-    /// One pass of [`Self::follow`].
+    /// One pass of [`Self::follow`], the blends at the indices `after` put back last
+    /// ([`Self::reblend_in_turn`]).
     fn follow_once(
         &mut self,
         k: &mut Kernel,
         b: &mut Brep,
         mut blends: Vec<Followed>,
         how: Move<'_>,
+        after: &[usize],
     ) -> Result<()> {
         // 2. What each stands for, kept, and marks on the faces around it.
         self.keep_and_mark(b, &mut blends)?;
@@ -5332,8 +5377,8 @@ impl OffsetFacesExecutive {
         if blends.is_empty() {
             return FollowedBlendMark::remove_from_topology(b);
         }
-        // 5. The sharp edges blended again, all in one call.
-        self.reblend(k, b, &blends)?;
+        // 5. The sharp edges blended again, all in one call (but those of `after`).
+        self.reblend_in_turn(k, b, &blends, after)?;
         // 6. The new blend faces stand for the blends they replace.
         Self::restore(b, &blends)?;
         FollowedBlendMark::remove_from_topology(b)
