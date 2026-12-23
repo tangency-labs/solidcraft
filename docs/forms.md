@@ -332,6 +332,54 @@ points. The rim points beside the corner therefore step toward even spacing on
 show, and with more iterations their neighbours follow: a flat, even sheet
 stays exactly as it is only unrefined and with control points.
 
+**Slide edge** in the topology section moves selected cage edges across the
+faces beside them without changing the cage: no face or point is added or
+removed, point numbers stay, and a crease stays on its edge. Select one edge,
+one connected path of edges or one closed loop (a double click on an edge
+selects its loop). Each point of the selection slides along the one cage edge
+that leaves it on the chosen side; an end of a path slides along the edge of
+the face beside its last selected edge. **Amount** is a share such as `25 %`
+or a length such as `3 mm`. A share moves every point by that part of its own
+edge, so the slid edge keeps its proportions between its neighbours where the
+edges differ in length. A length moves every point that far in a straight
+line and must be shorter than the shortest of those edges. A negative amount
+slides to the other side. The view marks the edges the points can slide
+along; drag along one of them to set the share, from 0.1 % to 99 %. The
+preview follows, and Apply is one Undo step.
+
+With **Follow the curve of the cage** on, a point that has one cage edge on
+the other side as well does not take the straight edge: it follows the curve
+through the point behind it, itself and the point ahead, so an edge that
+slides over a rounded cage keeps the cage's bulge instead of cutting the
+corner. Three points on a line give that line. The surface still changes a
+little, because a cage cannot keep its surface exactly when its points move.
+A point slides straight where that curve would turn by more than 75 degrees,
+at a sharp point, along a selected edge with a crease, and where nothing lies
+behind it, as on an open rim.
+
+With **Move control points** off, the points on the surface slide and
+SolidCraft solves for the control points that put them there, 256 at once at
+most, and fewer at a high display level. With it on, the control points slide
+exactly; on an even cage the edge on the surface then moves about two thirds
+as far, because its neighbours stay.
+
+Slide edge is refused, and says which point or edge is in the way, when a
+point has no single edge on that side: where the selection turns the corner
+of one face, where several edges leave a point on that side (the outer side
+of a selection that turns at a point, or a point where five or more edges
+meet), and at an open rim toward the outside. The same selection may slide to
+the other side: the loop around the end of a box slides onto its sides, not
+onto the end face. It takes one path or loop at a time and no branches.
+Frozen points and the rim of a Form Surface stay while the other points
+slide; a selection of frozen points only is refused. With
+symmetry on the mirror image slides alike; edges that lie in the mirror plane
+cannot leave it, and that slide is refused. A Form with local refinement or
+dissolved seams is refused; slide before refining. Scripts use
+`form.prototype.slide_edge` with `edges`, `fraction` or `distance`, `path`
+(`curved` or `straight`) and `points` (`surface` or `control`); a positive
+amount slides toward the face that has the first edge in the direction it is
+given.
+
 Crease edits on refined forms follow the selected logical edge or point into
 the active refinement. The operation is available on forms without Match or a
 derived trim wall.
@@ -604,6 +652,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.validate` | Check the active Form without changing it |
 | `form.prototype.refine` | Add local hierarchical leaves |
 | `form.prototype.insert_edge`, `form.prototype.insert_points`, `form.prototype.insert_loop` | Insert topology |
+| `form.prototype.slide_edge` | Slide cage edges along the edges beside them |
 | `form.prototype.match` | Associate an opening with CAD support |
 | `form.prototype.symmetry`, `form.prototype.make_symmetric` | Mirror about the Form's planes, or make a cage symmetric about any plane |
 | `form.prototype.make_circular` | Repeat a cage around an axis and keep circular symmetry |
@@ -654,6 +703,11 @@ an active Form for export does not finish or mutate the live editor.
   Erase and Fill add four-sided caps one opening at a time. The separate Weld
   command joins two saved refined Forms at coincident rims. Interior Collapse
   and the in-editor Weld and Thicken tools still require a base cage.
+- Slide edge works on a Form without local refinement or dissolved seams and
+  slides one path or loop at a time. It does not pass a point where several
+  edges leave on the side it slides to, and it never slides past the next
+  edge. The slid edge follows the cage, not the surface as it was: the
+  surface changes between the old and the new place of the edge.
 - Region selection requires complete exact face and guide mappings. Unsupported
   analytic routes, periodic seam ambiguities, near-plane intersections and
   exhausted work budgets return an error rather than a partial selection.

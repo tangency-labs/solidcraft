@@ -10,6 +10,7 @@ use std::f64::consts::{PI, TAU};
 pub mod extrusion;
 pub mod projection;
 pub mod pull;
+pub mod slide;
 pub mod smooth;
 
 /// Maximum number of authored path points accepted by a primitive cage.

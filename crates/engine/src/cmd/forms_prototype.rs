@@ -15,6 +15,8 @@ mod freeze_tests;
 mod pipe;
 mod pull;
 mod refined_weld;
+#[cfg(test)]
+mod slide_tests;
 mod weld_references;
 
 const CREATE: TypedContract<params::Create> = TypedContract::new();
@@ -22,6 +24,7 @@ const PARAMETERS: TypedContract<params::Parameters> = TypedContract::new();
 const PROJECT: TypedContract<params::Project> = TypedContract::new();
 const PULL: TypedContract<params::Pull> = TypedContract::new();
 const SMOOTH: TypedContract<params::Smooth> = TypedContract::new();
+const SLIDE_EDGE: TypedContract<params::SlideEdge> = TypedContract::new();
 const SET: TypedContract<params::SetVertices> = TypedContract::new();
 const QUALITY: TypedContract<params::Quality> = TypedContract::new();
 const ISOLATE: TypedContract<params::Isolate> = TypedContract::new();
@@ -102,7 +105,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("Start an isolated tool preview. Apply keeps one action; Cancel restores source, undo and redo exactly."),
     CommandSpec::new("form.prototype.tool.preview","Update Form Tool Preview",crate::checked!("form.prototype.tool.preview",tool_preview)).icon("edit")
         .noundo().doc_only().contract(&TOOL_PREVIEW).output(output_schema_for::<params::Reply>)
-        .params("Exactly one of topology, project, pull or smooth: typed parameters of that Form command. Every update starts from the original tool source."),
+        .params("Exactly one of topology, project, pull, smooth or slide_edge: typed parameters of that Form command. Every update starts from the original tool source."),
     CommandSpec::new("form.prototype.tool.apply","Apply Form Tool",crate::checked!("form.prototype.tool.apply",tool_apply)).icon("finish")
         .noundo().doc_only().contract(&EMPTY).output(output_schema_for::<params::Reply>)
         .params(concat!(
@@ -141,6 +144,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("form.prototype.smooth", "Smooth Form", crate::checked!("form.prototype.smooth", smooth)).icon("edit")
         .noundo().doc_only().contract(&SMOOTH).output(output_schema_for::<params::Reply>)
         .params("vertices?: distinct indices, all points when empty; weights?: one 0..1 per vertex, scales strength; mode?: smooth|even_out (even_out takes only the part of each step along the cage); strength?: above 0, at most 1 (0.5); iterations?: 1..100 (1); points?: control|surface. Rim and crease points slide along the rim or crease as it is; their corners and sharp points stay. One undoable edit; refused when nothing moves."),
+    CommandSpec::new("form.prototype.slide_edge", "Slide Form Edge", crate::checked!("form.prototype.slide_edge", slide_edge)).icon("edit")
+        .noundo().doc_only().contract(&SLIDE_EDGE).output(output_schema_for::<params::Reply>)
+        .params("edges: [[a,b]], one path or one closed loop of cage edges of a Form without local refinement; fraction?: share of each point's way to the next point, above -1 and below 1, or distance?: mm each point moves in a straight line, shorter than every edge the points slide along (exactly one of the two, not 0); path?: curved|straight (curved: along the curve through the point, the next point and the point on the other side; straight where that way turns by more than 75 degrees, at a sharp point and along a selected crease); points?: surface|control. Positive slides toward the face that has edges[0] in the direction it is given, negative toward the other face. Each point slides along the one cage edge on that side; the faces, point numbers and creases stay. Frozen points and the rim of a Form Surface stay, mirror partners follow. One undoable edit; refused when a point has no single edge on that side or nothing moves."),
     CommandSpec::new("form.prototype.symmetry", "Form Symmetry", crate::checked!("form.prototype.symmetry", symmetry)).icon("mirror")
         .noundo().doc_only().contract(&SYMMETRY).output(output_schema_for::<params::Reply>)
         .params("axis?: 0 (YZ), 1 (XZ), 2 (XY), or null to disable. Stable mirrored point partners are saved with the Form."),
@@ -279,7 +285,7 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     let mut scratch = s.scratch();
     scratch.forms_prototype = Some(Box::new(source.as_ref().clone()));
     type Preview = (&'static str, bool, fn(&mut Session, &Value) -> Result<Value>);
-    let operations: [Preview; 12] = [
+    let operations: [Preview; 13] = [
         ("extrude", args.extrude.is_some(), extrude::create),
         ("pipe", args.pipe.is_some(), pipe::create),
         ("surface", args.surface.is_some(), if repairing_surface { surface_repair } else { surface }),
@@ -288,6 +294,7 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
         ("project", args.project.is_some(), project),
         ("pull", args.pull.is_some(), pull::pull),
         ("smooth", args.smooth.is_some(), smooth),
+        ("slide_edge", args.slide_edge.is_some(), slide_edge),
         ("make_symmetric", args.make_symmetric.is_some(), make_symmetric),
         ("make_circular", args.make_circular.is_some(), make_circular),
         ("unweld", args.unweld.is_some(), unweld),
@@ -800,6 +807,48 @@ fn smooth(s: &mut Session, p: &Value) -> Result<Value> {
     let solved = surface || form.hierarchy.is_some();
     edit_with_derived_fit(form, tolerance, |form| if surface { form.set_surface(&ids, &positions, true) } else { form.set(&ids, &positions, true) })
         .map_err(|e| if solved { EngineError::Other(format!("{e}; {} points would move", ids.len())) } else { e })?;
+    Ok(form.inspect())
+}
+/// The refusal of a slide that leaves every point where it is.
+const SLIDE_NOTHING: &str = "nothing moves: the points are held on the mirror plane or on the fixed rim of a Form Surface";
+fn slide_edge(s: &mut Session, p: &Value) -> Result<Value> {
+    use solidcraft_feature_forms::slide::{SlideAmount, slide_points};
+    let args: params::SlideEdge = parse(p)?;
+    let tolerance = crate::forms_prototype::derived_edit_tolerance(s)?;
+    let form = form(s)?;
+    if form.hierarchy.is_some() {
+        return Err(EngineError::Other("Slide Edge requires a base cage without local refinement or dissolved seams".into()));
+    }
+    // The sign is the side; the kernel takes the size.
+    let (amount, back) = match (args.fraction, args.distance) {
+        (Some(fraction), None) if fraction.is_finite() && fraction != 0.0 && fraction.abs() < 1.0 => {
+            (SlideAmount::Fraction(fraction.abs()), fraction < 0.0)
+        }
+        (Some(_), None) => return Err(EngineError::Other("the fraction must be above -1 and below 1, and not 0".into())),
+        (None, Some(distance)) if distance.is_finite() && distance != 0.0 => (SlideAmount::Distance(distance.abs()), distance < 0.0),
+        (None, Some(_)) => return Err(EngineError::Other("the distance must be a length other than 0".into())),
+        _ => return Err(EngineError::Other("give either a fraction or a distance to slide by".into())),
+    };
+    let surface = matches!(args.points, params::ProjectionPoints::Surface);
+    // The Form's own points come first in both.
+    let points = if surface { form.surface.vertices.clone() } else { form.control_positions() };
+    let refused = |e: solidcraft_feature_forms::SubdivisionError| EngineError::Other(e.to_string());
+    let rails = form.cage.slide_rails(&args.edges, back, args.path == params::SlidePath::Curved).map_err(refused)?;
+    let moved = slide_points(&points, &rails, amount).map_err(refused)?.map_err(|far| {
+        EngineError::Other(format!("the distance must be shorter than every edge the points slide along; the shortest is {:.3} mm", far.shortest))
+    })?;
+    let (ids, positions): (Vec<_>, Vec<_>) = moved.into_iter().map(|(id, p)| (id, [p.x, p.y, p.z])).unzip();
+    if surface {
+        // The edit's own refusal of frozen points only, before a solved edit adds its count to it.
+        form.without_frozen(&ids, &positions)?;
+    }
+    let before = form.revision;
+    // Surface points are solved for, and that edit limits how many points it takes.
+    edit_with_derived_fit(form, tolerance, |form| if surface { form.set_surface(&ids, &positions, true) } else { form.set(&ids, &positions, true) })
+        .map_err(|e| if surface { EngineError::Other(format!("{e}; {} points would move", ids.len())) } else { e })?;
+    if form.revision == before {
+        return Err(EngineError::Other(SLIDE_NOTHING.into()));
+    }
     Ok(form.inspect())
 }
 fn validate(s: &mut Session, p: &Value) -> Result<Value> {

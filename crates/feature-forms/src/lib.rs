@@ -15,6 +15,7 @@ pub mod primitives;
 pub mod profile_extrusion;
 pub mod projection;
 pub mod pull;
+pub mod slide;
 pub mod smooth;
 pub mod stable_extrusion;
 pub mod symmetry;

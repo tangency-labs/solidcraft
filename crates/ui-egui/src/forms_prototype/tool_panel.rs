@@ -5,6 +5,7 @@ mod circular_panel;
 mod mirror_panel;
 mod pipe_panel;
 mod pull_panel;
+mod slide_panel;
 mod smooth_panel;
 
 /// What Match builds, Position (G0) to Curvature (G2), and Surface, Position (G0) or Tangent (G1),
@@ -25,6 +26,7 @@ pub(super) enum Mode {
     Match,
     Pipe,
     Pull,
+    SlideEdge,
     Smooth,
     Straighten,
     Surface,
@@ -46,6 +48,7 @@ impl Mode {
             Self::Match => "forms.prototype.match",
             Self::Pipe => "cmd.form.pipe",
             Self::Pull => "forms.pull.pull",
+            Self::SlideEdge => "forms.slide.slide_edge",
             Self::Smooth => "forms.smooth.smooth",
             Self::Straighten => "forms.prototype.straighten",
             Self::Surface => "forms.prototype.surface",
@@ -93,6 +96,7 @@ pub(super) struct State {
     mirror: Option<mirror_panel::Inputs>,
     circular: Option<circular_panel::Inputs>,
     pull: Option<pull_panel::Inputs>,
+    slide: Option<slide_panel::Inputs>,
     smooth: Option<smooth_panel::Inputs>,
     surface_partition: bool,
     surface_segments: [String; 2],
@@ -168,6 +172,7 @@ pub(super) fn topology_mode(tool: &str) -> Option<Mode> {
         "unweld" => Some(Mode::Unweld),
         "collapse" => Some(Mode::Collapse),
         "erase_and_fill" => Some(Mode::EraseFill),
+        "slide_edge" => Some(Mode::SlideEdge),
         _ => None,
     }
 }
@@ -176,7 +181,8 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
     if form.repair.is_some() && !reattachment {
         return Some("forms.prototype.reattach_before_tool");
     }
-    if form.profile.is_some() && !matches!(mode, Some(Mode::Surface | Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull)) {
+    if form.profile.is_some() && !matches!(mode, Some(Mode::Surface | Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull | Mode::SlideEdge))
+    {
         return Some("forms.prototype.surface_fixed_grid");
     }
     if form.hierarchy.as_ref().is_some_and(|h| h.has_quad_cap()) && matches!(mode, Some(Mode::Bridge | Mode::Match)) {
@@ -206,7 +212,7 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
             return Some("forms.collapse.source_unavailable");
         }
     }
-    if form.hierarchy.is_some() && matches!(mode, Some(Mode::Thicken | Mode::Weld)) {
+    if form.hierarchy.is_some() && matches!(mode, Some(Mode::Thicken | Mode::Weld | Mode::SlideEdge)) {
         return Some("forms.prototype.base_tool_required");
     }
     if mode == Some(Mode::Unweld)
@@ -288,6 +294,9 @@ pub(super) fn unavailable(app: &SolveApp, mode: Mode) -> Option<&'static str> {
         if form.hierarchy.is_some() && app.forms_prototype.elements.iter().any(|element| !matches!(element, Element::Face(_))) {
             return Some("forms.fill.erase_faces_only");
         }
+    }
+    if mode == Mode::SlideEdge && !app.forms_prototype.elements.iter().any(|element| matches!(element, Element::Edge(_))) {
+        return Some("forms.prototype.select_edges_for_tool");
     }
     if mode == Mode::Unweld && (controls::source_closed(app) == Some(false) || tool_selection(app, mode).0.is_empty()) {
         return Some("forms.prototype.unweld_seam_required");
@@ -380,6 +389,13 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
     };
     let (direction, controls) = controls::projection_settings(app);
     let (edges, faces) = tool_selection(app, mode);
+    let slide = match (mode == Mode::SlideEdge).then(|| slide_panel::Inputs::new(app, &edges)).transpose() {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            app.set_status(error, true);
+            return;
+        }
+    };
     let first_openings = if mode == Mode::Match {
         solidcraft_engine::doc::forms::match_openings(&form.cage, form.hierarchy.as_ref()).unwrap_or_default()
     } else {
@@ -483,6 +499,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         mirror: (mode == Mode::MakeSymmetric).then(|| mirror_panel::Inputs::new(app)),
         circular: (mode == Mode::MakeCircular).then(|| circular_panel::Inputs::new(app)),
         pull: (mode == Mode::Pull).then(pull_panel::Inputs::new),
+        slide,
         smooth,
         surface_partition: form.profile.as_ref().map_or(app.preferences.forms_surface_partition, |p| p.partition),
         surface_segments: form.profile.as_ref().map_or(["2".into(), "2".into()], |p| p.segments.map(|v| v.to_string())),
@@ -568,6 +585,9 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     }
     if state.mode == Mode::Pull {
         return pull_panel::params(app, state);
+    }
+    if state.mode == Mode::SlideEdge {
+        return slide_panel::params(app, state);
     }
     if state.mode == Mode::Smooth {
         return smooth_panel::params(app, state);
@@ -752,6 +772,9 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     }
     if state.mode == Mode::Smooth {
         smooth_panel::show(app, ui, state);
+    }
+    if state.mode == Mode::SlideEdge {
+        slide_panel::show(app, ui, state);
     }
     if state.mode == Mode::Pull {
         pull_panel::show(app, ui, state);
@@ -1045,6 +1068,11 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
     }
     if state.mode == Mode::Pull {
         pull_panel::pointer(app, ui, proj, input, &mut state);
+        app.forms_prototype.tool_panel = Some(state);
+        return;
+    }
+    if state.mode == Mode::SlideEdge {
+        slide_panel::pointer(ui, proj, input, &mut state);
         app.forms_prototype.tool_panel = Some(state);
         return;
     }
