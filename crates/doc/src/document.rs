@@ -2711,7 +2711,7 @@ pub enum FeatureKind {
         locate: Option<[f64; 2]>,
         /// How far the profile is moved from its `anchor`, [a, b] along its own axes as drawn
         /// (mirrored when the member is). Measured from the anchor at every rebuild, so the member
-        /// keeps its place when the profile's size changes. Not together with `locate`.
+        /// keeps its place when the profile's size changes. `locate` goes before it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         offset: Option<[f64; 2]>,
         /// How two members ending at one point are cut (default none: ends square to their lines).

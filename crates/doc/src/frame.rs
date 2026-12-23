@@ -1159,8 +1159,8 @@ pub struct MemberGroup {
     /// ([`Profile::origin`]). Some: takes precedence over `anchor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locate: Option<[f64; 2]>,
-    /// How far the profile is moved from its `anchor`, [a, b] along its own axes as drawn. Not
-    /// together with `locate`.
+    /// How far the profile is moved from its `anchor`, [a, b] along its own axes as drawn.
+    /// `locate` goes before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<[f64; 2]>,
     /// How far the profile turns about each line (see [`member_axes`]).

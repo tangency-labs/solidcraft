@@ -557,6 +557,16 @@ fn the_section_view_sits_at_the_active_occurrence_with_its_pending_move() {
     assert!(near3([v.end.x, v.end.y, v.end.z], [1025.0, 30.0, 40.0]), "{v:?}");
 }
 
+/// The first group in a saved design, or part of one, that has an `offset`.
+fn placed_by_offset(v: &mut Value) -> Option<&mut serde_json::Map<String, Value>> {
+    match v {
+        Value::Object(o) if o.contains_key("offset") => Some(o),
+        Value::Object(o) => o.values_mut().find_map(placed_by_offset),
+        Value::Array(a) => a.iter_mut().find_map(placed_by_offset),
+        _ => None,
+    }
+}
+
 /// A member moved from its anchor by `offset` keeps that distance when a parameter changes its
 /// section (#36638), mirrored and in a group too.
 #[test]
@@ -589,6 +599,14 @@ fn an_offset_member_keeps_its_distance_from_the_anchor_when_a_parameter_changes_
     // Saved and reopened, it still does.
     let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     check(&mut s, 60.0, 200.0);
+
+    // The last release can save a `locate` beside the offset it doesn't know: the `locate` counts.
+    let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let first = placed_by_offset(&mut file).unwrap();
+    first.insert("locate".into(), json!([0, 0]));
+    let mut both = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+    let b = bodies(&mut both);
+    assert!(near3(b[0].2, [0.0, 0.0, 0.0]) && near3(b[0].3, [1000.0, 60.0, 200.0]), "its lower left corner is on the line: {b:?}");
 
     // Bad offsets, and an offset beside a located point, are refused with the reason.
     for (bad, says) in [

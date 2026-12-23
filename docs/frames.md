@@ -151,9 +151,9 @@ members and point pairs retain Auto, corner, fitting and gap behavior described 
   there). They are saved as the member's `offset`, measured from the anchor, so the member also
   keeps them when a parameter changes the size of its section later. **Edit Feature** shows a member
   made with `locate` as the offsets from its anchor too; it keeps its `locate` until you type an
-  offset or change the size of its profile. A member placed by its anchor alone has both offsets
+  offset or change its **Anchor** or the size of its profile. A member placed by its anchor alone has both offsets
   empty. Offsets that
-  cannot be applied (the point on the line would be past the largest profile, 10000 mm, or the
+  cannot be applied (more than 20000 mm, or the
   section cannot be laid out) are refused at **OK**, naming Offset A and Offset B; a value that
   is not a length yet leaves the section where it was until it is one.
 - **Hot points**: while the dialog is open, the view draws the section at the start of the first

@@ -297,7 +297,7 @@ fn a_parameter_change_while_open_works_locate_out_again() {
 }
 
 /// A `locate` the engine takes can be farther from the anchor than any one coordinate may be: an
-/// unchanged edit keeps it, and only a `locate` past the largest profile is refused.
+/// unchanged edit keeps it. A saved `offset` as far goes through an edit too; a larger one is refused.
 #[test]
 fn an_edit_keeps_a_located_point_far_from_its_anchor() {
     let mut app = frame_app();
@@ -308,8 +308,15 @@ fn an_edit_keeps_a_located_point_far_from_its_anchor() {
     assert_eq!(member(&mut e).offset, ["0 mm".to_string(), "-10020 mm".to_string()]);
     let c = apply_commands(&app, &e).unwrap();
     assert_eq!(c[0].1["params"]["locate"], json!([0.0, 10000.0]), "{}", c[0].1);
-    member(&mut e).offset[1] = "-20000 mm".into();
+    member(&mut e).offset[1] = "-20001 mm".into();
     assert!(apply_commands(&app, &e).is_err());
+
+    app.run("frame.member", json!({"sketch": "Frame", "profile": tube, "anchor": "bottom", "offset": [15000, 0]})).unwrap();
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    member(&mut e).name = "Rail".into();
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["offset"], json!([15000.0, 0.0]), "{}", c[0].1);
 }
 
 /// Without lines there is nothing to place; lines and the section in one sketch are refused.

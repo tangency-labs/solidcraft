@@ -1565,7 +1565,7 @@ fn sync_offset(app: &SolveApp, m: &mut Member, inputs: &[SelInput], extra: &Map<
     };
     let at = match off {
         None => None,
-        // No section yet (no line, an unfinished value), or past the largest profile: tried
+        // No section yet (no line, an unfinished value), or an offset too large: tried
         // again as values change, rather than taken as applied and later wiped; OK refuses.
         Some(off) => match base_view(app, m, inputs, extra).and_then(|v| locate_for(&v, m.anchor, off)) {
             Some(at) => Some(at),
@@ -1611,8 +1611,7 @@ fn offset_mm(app: &SolveApp, m: &Member) -> Result<Option<[f64; 2]>, String> {
         }
         crate::length_input::eval(&app.session.doc, t, ValueKind::Length)
             .ok()
-            // The limit is on the `locate` they give (`locate_for`), not on each offset: a stored
-            // `locate` the engine takes can be farther than that from its anchor.
+            // Their limit is checked where they are applied (`locate_for`).
             .filter(|v| v.is_finite())
             .ok_or_else(|| "Offset A and Offset B must be lengths".to_string())
     };
@@ -1644,11 +1643,10 @@ fn base_view(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<String
 }
 
 /// The `locate` that moves the section by Offset A and B (`a`, `b`) from anchor `anchor`: the
-/// anchor's point minus the offset is the point on the line. None past the largest profile.
+/// anchor's point minus the offset is the point on the line. None for an offset the engine refuses.
 pub(crate) fn locate_for(v: &SectionView, anchor: usize, [a, b]: [f64; 2]) -> Option<[f64; 2]> {
     let p = frame::anchor_point(&v.regions, anchor_at(anchor)?);
-    let at = v.locate_of(Vec2::new(p.x - a, p.y - b));
-    at.iter().all(|c| frame::within_profile_size(*c)).then_some(at)
+    (frame::within_offset(a) && frame::within_offset(b)).then(|| v.locate_of(Vec2::new(p.x - a, p.y - b)))
 }
 
 /// How far `locate` moves the section from anchor `anchor` (the inverse of `locate_for`).
@@ -1664,9 +1662,7 @@ fn offset_of(v: &SectionView, anchor: usize, at: [f64; 2]) -> Option<[f64; 2]> {
 fn applied_locate(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<String, Value>, off: [f64; 2]) -> Result<[f64; 2], String> {
     let view = crate::place_gizmo::frame_anchor::section_view(app, &base_params(app, m, inputs, extra)?)
         .map_err(|e| format!("Offset A and Offset B cannot be applied: {e}"))?;
-    locate_for(&view, m.anchor, off).ok_or_else(|| {
-        format!("Offset A and Offset B move the section's point on the line past the largest profile ({} mm)", frame::MAX_PROFILE_SIZE)
-    })
+    locate_for(&view, m.anchor, off).ok_or_else(|| format!("Offset A and Offset B must be within {} mm", 2.0 * frame::MAX_PROFILE_SIZE))
 }
 
 /// The command the dialog's OK runs (`extra`: parameters kept from the feature being edited).

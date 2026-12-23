@@ -411,28 +411,29 @@ fn a_typed_offset_is_kept_when_the_size_anchor_mirror_or_angle_changes() {
     assert_eq!(c[0].1["offset"], json!([10.0, 50.0]), "{}", c[0].1);
 }
 
-/// Typed offsets that cannot be applied (the point on the line beyond the largest profile) are
+/// Typed offsets as large as the command takes run, whatever the section's size; larger ones are
 /// refused at OK, naming the fields, never run with the `locate` they had before.
 #[test]
 fn ok_is_refused_when_the_typed_offsets_cannot_be_applied() {
     let mut h = post();
     member(&mut h).anchor = index("left");
-    member(&mut h).offset = ["9975 mm".into(), String::new()];
+    let most = 2.0 * solidcraft_engine::doc::frame::MAX_PROFILE_SIZE;
+    member(&mut h).offset = [format!("{most} mm"), String::new()];
     h.settle();
     let c = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-    assert_eq!(c[0].1["offset"], json!([9975.0, 0.0]), "{}", c[0].1);
-    // Wider, the left side is 10 mm further out: 10005 mm, past the largest profile.
+    assert_eq!(c[0].1["offset"], json!([most, 0.0]), "{}", c[0].1);
+    // Wider, the left side is 10 mm further out: the offset is measured from it all the same.
     let m = member(&mut h);
     m.dims[m.kind][0] = "60 mm".into();
     h.settle();
-    assert_eq!(offset(&mut h)[0], "9975 mm", "the offset stays as typed");
-    let err = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
-    assert!(err.contains("Offset A") && err.contains("Offset B"), "{err}");
+    assert_eq!(offset(&mut h)[0], format!("{most} mm"), "the offset stays as typed");
+    let c = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(c[0].1["offset"], json!([most, 0.0]), "{}", c[0].1);
     assert!(h.at(&json!({"handle": "frame_anchor:position"})).is_ok(), "the section stays in view");
-    // Typed straight past the limit, refused too.
+    // Typed past the limit, refused.
     let m = member(&mut h);
     m.dims[m.kind][0] = "40 mm".into();
-    m.offset = [format!("{} mm", solidcraft_engine::doc::frame::MAX_PROFILE_SIZE), String::new()];
+    m.offset = [format!("{} mm", most + 1.0), String::new()];
     h.settle();
     let err = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
     assert!(err.contains("Offset A"), "{err}");
@@ -654,13 +655,13 @@ fn the_owned_area_goes_with_the_section() {
     release(&mut h, to);
 }
 
-/// An offset whose point on the line would be past the largest profile is refused by OK, naming
-/// the fields, rather than run without it.
+/// An offset larger than the command takes is refused by OK, naming the fields, rather than run
+/// without it.
 #[test]
-fn an_offset_past_the_largest_profile_is_refused() {
+fn an_offset_too_large_is_refused() {
     let mut h = post();
     member(&mut h).anchor = index("bottom");
-    member(&mut h).offset = [String::new(), format!("{} mm", solidcraft_engine::doc::frame::MAX_PROFILE_SIZE)];
+    member(&mut h).offset = [String::new(), format!("{} mm", 2.0 * solidcraft_engine::doc::frame::MAX_PROFILE_SIZE + 1.0)];
     h.settle();
     let err = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
     assert!(err.contains("Offset A") && err.contains("Offset B"), "{err}");
