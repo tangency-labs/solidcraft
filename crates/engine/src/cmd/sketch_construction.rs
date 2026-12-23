@@ -384,7 +384,8 @@ fn run(s: &mut Session, p: &Value, default_mode: &str) -> Result<Value> {
         let angle_expression = if mode == "angle" {
             let e = expr(&p, "angle").ok_or_else(|| bad(CMD, "`angle` must be an angle or expression"))?;
             let e = doc.with_design_unit(e.as_str(), solidcraft_doc::expr::Kind::Angle);
-            let radians = doc.eval(&e, solidcraft_doc::expr::Kind::Angle).map_err(|e| bad(CMD, format!("angle: {e}")))?;
+            let radians =
+                crate::cmd::features::typed_value(doc, &e, solidcraft_doc::expr::Kind::Angle).map_err(|e| bad(CMD, format!("angle: {e}")))?;
             if !radians.is_finite() || radians.abs() > 1e9 {
                 return Err(bad(CMD, "angle is outside the supported range"));
             }
