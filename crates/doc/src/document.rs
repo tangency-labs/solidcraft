@@ -191,6 +191,9 @@ pub enum PlaneRef {
     /// Tangent to a face (cylinder, cone, sphere, torus) where the point `at` lies over it. With
     /// a `reference` (a plane or planar face), it touches where the face turns towards the
     /// reference instead, turned by `angle` about the face's axis, on the side of `at` (#8822).
+    /// With a `point` (a construction point, sketch point or vertex, found again on each
+    /// evaluation), it touches where that point is, on the face or a face joined smoothly to it,
+    /// so it follows the point round a smooth side (#26900).
     Tangent {
         face: Box<GeoRef>,
         at: Vec3,
@@ -198,6 +201,8 @@ pub enum PlaneRef {
         reference: Option<Box<GeoRef>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         angle: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        point: Option<Box<GeoRef>>,
     },
     /// Square to an edge or sketch curve, a fraction `t` (expression, 0…1) of the way along it.
     /// With `chain`, an edge brings the edges that continue it tangentially and `t` runs along
@@ -1551,6 +1556,12 @@ pub enum FeatureKind {
         /// `format/pending/fillet-low-wall-edge-contact.rs`).
         #[serde(default = "FilletOverflow::missing")]
         overflow: FilletOverflow,
+        /// The radii a fillet with `fit: reduce` was saved with by another version, each with what
+        /// it rounded; it keeps them where it rounds the same ([`crate::SavedRadii`],
+        /// `format/pending/fillet-saved-radii.rs`). Empty for a new fillet and one whose radius,
+        /// fit or number of picks an edit changed: those get the largest radius that fits now.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        saved_radii: Vec<crate::SavedRadii>,
     },
     Chamfer {
         edges: Vec<Position>,
@@ -1580,6 +1591,13 @@ pub enum FeatureKind {
         /// `format/pending/chamfer-measure.rs`), so it rebuilds as it was.
         #[serde(default = "ChamferMeasure::missing")]
         measure: ChamferMeasure,
+        /// How the chamfers close a corner where every edge meeting it is chamfered (#14244):
+        /// `mitre`, the chamfer faces running on until they meet in a point, or `chamfer`, the
+        /// corner cut off by a flat face through the points where the chamfers' edges cross. A
+        /// chamfer saved without it, as every chamfer before the option, is mitred
+        /// (`format/pending/chamfer-corner.rs`). Equal-distance chamfers only.
+        #[serde(default, skip_serializing_if = "ChamferCorner::is_mitre")]
+        corner: ChamferCorner,
     },
     /// Chamfered vertices (#24590): each picked corner where three straight edges meet is cut
     /// off by the plane through the points `distance` along its edges from the vertex, leaving
@@ -2169,6 +2187,20 @@ pub enum FeatureKind {
         /// change of curvature.
         #[serde(default = "loft_plain_continuity", skip_serializing_if = "loft_continuity_is_plain")]
         continuity: [Continuity; 2],
+        /// Along three or more guide rails the walls lean beside a section that is not square to
+        /// the loft, as designs saved before that was mended built them, so their result stays as
+        /// it was (`format/pending/loft-rails-leaning.rs`). Off for a new loft, and after
+        /// a redefine that changes what its shape is made from (its sections, rails, ends or
+        /// connectors): the loft then meets every section and follows every rail.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rails_leaning: bool,
+        /// The sections are spaced by points on them (#33625), as every loft made since is, so where
+        /// the loft lies does not change its shape. Off in a loft saved before: through arcs,
+        /// ellipses or conics it is spaced as it was then, so its shape stays as it was
+        /// (`format/pending/loft-measured-spacing.rs`), whatever an edit changes: only a loft made
+        /// anew has it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        measured_spacing: bool,
     },
     /// Sweep profiles along a chain of sketch curves, or along a chain of a body's edges.
     Sweep {
@@ -2821,6 +2853,13 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Depth")]
         depth: Option<Expr>,
+        /// Draft both wall faces. A positive angle narrows the wall along the pull.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(angle = "Draft angle")]
+        draft: Option<Expr>,
+        /// The draft pull direction. By default the pull points back from the part toward the sketch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pull: Option<Dir>,
         /// Fill toward the other side of the curves.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
@@ -4149,6 +4188,20 @@ pub enum FeatureKind {
         /// lofted exactly whatever it says (#32025).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sampled_sections: bool,
+        /// Along three or more guide rails the walls lean beside a section that is not square to
+        /// the loft, as designs saved before that was mended built them, so their result stays as
+        /// it was (`format/pending/loft-rails-leaning.rs`). Off for a new loft, and after
+        /// a redefine that changes what its shape is made from (its sections, rails, ends or
+        /// connectors): the loft then meets every section and follows every rail.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rails_leaning: bool,
+        /// The sections are spaced by points on them (#33625), as every loft made since is, so where
+        /// the loft lies does not change its shape. Off in a loft saved before: through arcs,
+        /// ellipses or conics it is spaced as it was then, so its shape stays as it was
+        /// (`format/pending/loft-measured-spacing.rs`), whatever an edit changes: only a loft made
+        /// anew has it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        measured_spacing: bool,
     },
     /// The faces at `faces` copied out at a signed `distance` along their normals as a new
     /// surface body (0 copies them); `chain` takes each pick's whole smooth chain of faces;
@@ -4406,6 +4459,15 @@ pub enum FeatureKind {
         tolerance: Expr,
         #[serde(default, skip_serializing_if = "NetContinuity::is_keep")]
         continuity: NetContinuity,
+    },
+    /// A sheet body of one face on the B-spline surface `net` gives, over the surface's whole
+    /// natural box (`surface.from_net`): the net as it was given, in the feature's component's
+    /// frame. A polynomial net's knots and points are the face's exactly; a rational one's are
+    /// the products `x·w` (one rounding each); unclamped knots are clamped first by knot insertion
+    /// (no refit). The net is data, not
+    /// expressions: it does not follow the design's parameters.
+    SurfaceFromNet {
+        net: SharedNet,
     },
     /// The B-spline face at `face` of `body` edited in place (Edit Face, `surface.edit_face`): its
     /// surface displaced by `field`, an offset field over the face's normalised parameter box,
@@ -4835,6 +4897,46 @@ impl ChamferMeasure {
     }
 }
 
+/// Why a chamfered corner is refused with `distance2` or `angle`, and what a design that asks for
+/// one there builds instead.
+pub const CHAMFER_CORNER_EQUAL_ONLY: &str = "a chamfered corner (`corner: chamfer`) is built for equal-distance chamfers only: a chamfer of two distances or an angle meets at its corners in a mitre";
+
+/// How a Chamfer's chamfers close a corner where every edge meeting it is chamfered (#14244).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChamferCorner {
+    /// The chamfer faces run on until they meet in a point. What a chamfer saved without the
+    /// field reads as, and what a new chamfer gets until a maintainer decides the default.
+    #[default]
+    Mitre,
+    /// The corner itself is chamfered: cut off by a flat face through the points where the
+    /// chamfers' edges cross (a triangle where three chamfers meet).
+    Chamfer,
+}
+
+impl ChamferCorner {
+    /// Whether it is the mitre (not saved: what a chamfer without the field reads as).
+    pub fn is_mitre(&self) -> bool {
+        *self == ChamferCorner::Mitre
+    }
+
+    /// The word `solid.chamfer`'s `corner` takes and a design saves.
+    pub fn word(self) -> &'static str {
+        match self {
+            ChamferCorner::Mitre => "mitre",
+            ChamferCorner::Chamfer => "chamfer",
+        }
+    }
+
+    /// The kernel's corner type ([`solidcraft_kernel::chamfer_corner_scope`]).
+    pub fn kernel(self) -> solidcraft_kernel::ChamferCorner {
+        match self {
+            ChamferCorner::Mitre => solidcraft_kernel::ChamferCorner::Mitre,
+            ChamferCorner::Chamfer => solidcraft_kernel::ChamferCorner::Facet,
+        }
+    }
+}
+
 /// Why per-edge radii are refused with a fillet's other options: the kernel rounds each picked
 /// edge at its own constant radius, exactly, rolling and mitred at the corners, and the radii
 /// follow the picks one for one.
@@ -4869,6 +4971,28 @@ pub struct NetCounts {
     pub v: u32,
 }
 
+/// A B-spline surface given as data, as Surface from Net saves it: `control_points[i][j]` the
+/// point (mm) of u index `i` and v index `j`, the degrees along u and v, the full knot vectors
+/// (`None`: clamped uniform, made by the kernel at each evaluation) and each point's weight for a
+/// rational surface. Saved as given, so the evaluation is a function of exactly what the user
+/// gave.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetData {
+    pub degree: NetCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub knots: Option<NetKnots>,
+    pub control_points: Vec<Vec<Vec3>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weights: Option<Vec<Vec<f64>>>,
+}
+
+/// A net's full knot vectors along u and v.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetKnots {
+    pub u: Vec<f64>,
+    pub v: Vec<f64>,
+}
+
 /// An Edit Face's offset field ([`FeatureKind::EditFace`]): a B-spline displacement over the
 /// face's normalised `[0, 1] x [0, 1]` parameter box, `degree` and `count` along u and v, the u
 /// and v `knots` on `[0, 1]`, and `count.u * count.v` displacement `vectors` (in mm, the body's
@@ -4887,6 +5011,10 @@ pub struct EditKnots {
     pub u: Vec<f64>,
     pub v: Vec<f64>,
 }
+
+/// A net shared by every copy of the design (undo states, previews): a net of 65 536 points is
+/// held once, as an Import's STEP text is.
+pub type SharedNet = std::sync::Arc<NetData>;
 
 /// The face an Edit Face was made on: its net's degrees and point counts along u and v, and
 /// whether the face ran with its surface's normal (`None` where it was not read).
@@ -6152,6 +6280,19 @@ impl FeatureKind {
         }
     }
 
+    /// Whether `other` reads the same geometry that `Feature::profile_frame` is captured against:
+    /// the same profile sketch, or the same tools and planes of a Boundary Fill.
+    pub fn same_frame_inputs(&self, other: &FeatureKind) -> bool {
+        match (self, other) {
+            (
+                FeatureKind::BoundaryFill { tools: a, tool_features: af, planes: p, .. },
+                FeatureKind::BoundaryFill { tools: b, tool_features: bf, planes: q, .. },
+            ) => a == b && af == bf && p == q,
+            (FeatureKind::BoundaryFill { .. }, _) | (_, FeatureKind::BoundaryFill { .. }) => false,
+            _ => self.constructor_profile_sketch() == other.constructor_profile_sketch(),
+        }
+    }
+
     /// Short type name (timeline tooltip, `inspect`).
     pub fn type_name(&self) -> &'static str {
         match self {
@@ -6254,6 +6395,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => "MatchFeature",
             FeatureKind::SurfaceFair { .. } => "FairFeature",
             FeatureKind::SurfaceRebuild { .. } => "RebuildFeature",
+            FeatureKind::SurfaceFromNet { .. } => "NetSurfaceFeature",
             FeatureKind::EditFace { .. } => "EditFaceFeature",
             FeatureKind::SurfaceMorph { .. } => "MorphFeature",
             FeatureKind::Stitch { .. } => "StitchFeature",
@@ -6379,6 +6521,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => "surface_match",
             FeatureKind::SurfaceFair { .. } => "surface_fair",
             FeatureKind::SurfaceRebuild { .. } => "surface_rebuild",
+            FeatureKind::SurfaceFromNet { .. } => "surface_from_net",
             FeatureKind::EditFace { .. } => "edit_face",
             FeatureKind::SurfaceMorph { .. } => "surface_morph",
             FeatureKind::SurfaceTrim { .. } => "surface_trim",
@@ -6491,6 +6634,7 @@ impl FeatureKind {
             "MatchFeature" => "surface_match",
             "FairFeature" => "surface_fair",
             "RebuildFeature" => "surface_rebuild",
+            "NetSurfaceFeature" => "surface_from_net",
             "EditFaceFeature" => "edit_face",
             "MorphFeature" => "surface_morph",
             "StitchFeature" => "stitch",
@@ -6623,6 +6767,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => DefaultFeatureKind::Match,
             FeatureKind::SurfaceFair { .. } => DefaultFeatureKind::Fair,
             FeatureKind::SurfaceRebuild { .. } => DefaultFeatureKind::Rebuild,
+            FeatureKind::SurfaceFromNet { .. } => DefaultFeatureKind::NetSurface,
             FeatureKind::EditFace { .. } => DefaultFeatureKind::EditFace,
             FeatureKind::SurfaceMorph { .. } => DefaultFeatureKind::Morph,
             FeatureKind::Stitch { .. } => DefaultFeatureKind::Stitch,
@@ -6882,6 +7027,7 @@ define_default_feature_kinds!(
     Match => ("Match", "feature_name.Match", Some("cmd.surface_match")),
     Fair => ("Fair", "feature_name.Fair", Some("cmd.surface_fair")),
     Rebuild => ("Rebuild", "feature_name.Rebuild", Some("cmd.surface_rebuild")),
+    NetSurface => ("NetSurface", "feature_name.NetSurface", Some("cmd.surface_from_net")),
     EditFace => ("EditFace", "feature_name.EditFace", Some("cmd.surface_edit_face")),
     Morph => ("Morph", "feature_name.Morph", Some("cmd.surface.morph")),
     Stitch => ("Stitch", "feature_name.Stitch", Some("cmd.surface_stitch")),
@@ -6955,6 +7101,11 @@ pub struct Feature {
     /// the build that saved it resolved it. Names saved after name the piece itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plain_face_names: bool,
+    /// Offset Faces saved before a pick of every piece of a split face saved that face's own name
+    /// (`format/pending/offset-faces-whole-split-face.rs`): a stored name that is a split face's
+    /// own name means the one piece it found before, not every piece the face has now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub piece_face_names: bool,
     /// Bodies a join/cut/intersect may change (any component); empty = the feature's own
     /// component's bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -7004,6 +7155,12 @@ pub struct Feature {
     /// (saved before then) names its changed plates' faces from geometry, as older builds did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plate_face_history: bool,
+    /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities in an `Import` feature as closed
+    /// surface bodies rather than solids (`format/pending/import-closed-surface-models.rs`,
+    /// #35269). Set on new STEP imports; absent (`false`) in designs saved before it, which keep
+    /// `0.69.0`'s solid reading so downstream cuts and fillets rebuild unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed_surface_models: bool,
     /// This body Pattern reads its stored `body_names` in the order it makes its copies, as builds
     /// before #12114 read them, instead of by source and copy number. Set on the Patterns of
     /// several bodies in designs saved before then, whose stored names mean that order. The
@@ -7063,6 +7220,8 @@ pub struct Feature {
     /// this feature's component relative to the lowest common ancestor of both components at
     /// feature creation time. Later moves or joints on this component then carry the built body
     /// rigidly with it, while moves of the sketch's own component still propagate.
+    /// A `BoundaryFill` of another component's tools or planes records it too, against the owner
+    /// of the first of them (`frame_source`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_frame: Option<crate::Mat>,
     #[serde(flatten)]
@@ -7653,6 +7812,11 @@ pub struct Document {
     /// Repairs made while opening this design, reported by `doc.open`; never saved.
     #[serde(skip)]
     pub load_warnings: Vec<String>,
+    /// Opening this design gave faces that a joint, a colour or the like is on their numbers of today. The model an
+    /// older build saved with it has them by their old numbers, so it can't stand in for the rebuild. Never saved;
+    /// ignored by equality.
+    #[serde(skip)]
+    pub faces_renumbered: bool,
     /// Process-local log of simultaneous body renames leading to this design; ignored by equality.
     #[serde(skip)]
     pub body_name_log: BodyNameLog,
@@ -8404,9 +8568,22 @@ impl Document {
         Ok(id)
     }
 
+    /// Reserve `count` consecutive identities in the saved counter and return the first.
+    /// Equivalent to calling [`Self::allocate_id`] `count` times without rescanning existing items.
+    pub fn allocate_ids(&mut self, count: usize) -> Result<u64> {
+        let first = self.next_item_id()?;
+        if count == 0 {
+            return Ok(first);
+        }
+        let n = u64::try_from(count).map_err(|_| DocError::Invalid("too many items in the design".into()))?;
+        self.next_id = first.checked_add(n).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        Ok(first)
+    }
+
     pub fn new(name: &str) -> Self {
         Document {
             load_warnings: Vec::new(),
+            faces_renumbered: false,
             body_name_log: BodyNameLog::default(),
             newer_file: None,
             container_generator: None,
@@ -8820,6 +8997,8 @@ impl Document {
             }
         }
         expected.rename_body_keys(&old, &new);
+        // The first edit after an undo raises the id counter past every id given out: not a change to a body.
+        expected.next_id = self.next_id;
         // The canvases the rename pointed at the new name ([`Document::rename_canvas_body`]).
         for (c, now) in expected.canvases.iter_mut().zip(&self.canvases) {
             if c.plane != now.plane && crate::clipboard::renamed_face_plane(&c.plane, &old, &new).as_ref() == Some(&now.plane) {
@@ -8888,6 +9067,7 @@ impl Document {
         }
         let Document {
             load_warnings,
+            faces_renumbered: _,
             // which parts the built beads touch: read from the beads, never an edit
             weld_touches: _,
             body_name_log: _,
@@ -10033,6 +10213,7 @@ impl Document {
             return Err(DocError::Invalid(format!("another feature is called `{name}`")));
         }
         let id = self.allocate_model_id()?;
+        let closed_surface_models = matches!(&kind, FeatureKind::Import { records: None, .. });
         let f = Feature {
             id,
             name,
@@ -10046,6 +10227,7 @@ impl Document {
             edge_names: Vec::new(),
             face_names: Vec::new(),
             plain_face_names: false,
+            piece_face_names: false,
             participants: Vec::new(),
             shell_piece_order: false,
             kernel_piece_order: false,
@@ -10053,6 +10235,7 @@ impl Document {
             name_kept_by: None,
             section_face_order: false,
             plate_face_history: false,
+            closed_surface_models,
             pattern_names_in_order: false,
             made_component: None,
             link_faces: Vec::new(),
