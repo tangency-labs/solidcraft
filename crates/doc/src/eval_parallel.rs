@@ -667,6 +667,7 @@ fn eval_component_chain(
             import_report,
             repair,
             lost_projections: None,
+            refused_faces: None,
             ms,
             state: change,
             unchecked: None,
@@ -901,6 +902,7 @@ mod tests {
                         tangent_chain: false,
                         measure: crate::ChamferMeasure::NEW,
                         corner: crate::ChamferCorner::Mitre,
+                        overflow: crate::FilletOverflow::NEW_CHAMFER,
                     },
                     Some(&format!("Chamfer{k}")),
                 )

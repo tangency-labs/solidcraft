@@ -176,6 +176,10 @@ pub enum EngineError {
     /// words it, and the call's stable code ([`solidcraft_kernel::failure`]).
     #[error("{}", .0.error)]
     Feature(Box<FeatureFailure>),
+    /// A feature that refused some faces of its body: its error, as the result words it, and
+    /// the faces, grouped by why ([`solidcraft_doc::DocError::RefusedFaces`]).
+    #[error("{}", .0.error)]
+    RefusedFaces(Box<RefusedFailure>),
     #[error("plugin: {0}")]
     Plugin(#[from] craft_plugin::HostError),
     /// A plugin failed while it ran or was refused before it ran: named, with its file.
@@ -236,6 +240,17 @@ impl EngineError {
             return EngineError::Internal(String::new(), error);
         }
         match &r.error_code {
+            _ if let Some(faces) = &r.refused_faces => {
+                if let Some(code) = &r.error_code {
+                    failure_codes::note(&error, code);
+                }
+                EngineError::RefusedFaces(Box::new(RefusedFailure {
+                    error,
+                    faces: faces.clone(),
+                    code: r.error_code.clone(),
+                    unretried: r.unretried,
+                }))
+            }
             Some(code) => {
                 failure_codes::note(&error, code);
                 EngineError::Feature(Box::new(FeatureFailure { error, code: Some(code.clone()), unretried: r.unretried }))
@@ -244,17 +259,29 @@ impl EngineError {
             None => EngineError::Other(error),
         }
     }
+    /// The faces a failed feature refused, grouped by why ([`EngineError::RefusedFaces`]).
+    pub fn refused_faces(&self) -> Option<&std::sync::Arc<solidcraft_doc::RefusedFaces>> {
+        match self {
+            EngineError::RefusedFaces(f) => Some(&f.faces),
+            _ => None,
+        }
+    }
     /// The stable code of the kernel call this error was made from, when it was made from one: a
     /// failed feature's ([`EngineError::Feature`]).
     pub fn error_code(&self) -> Option<&solidcraft_kernel::ErrorCode> {
         match self {
             EngineError::Feature(f) => f.code.as_ref(),
+            EngineError::RefusedFaces(f) => f.code.as_ref(),
             _ => None,
         }
     }
     /// Whether this failure came from a live preview's fast pass that was not retried certified (#29568).
     pub fn is_unretried(&self) -> bool {
-        matches!(self, EngineError::Feature(f) if f.unretried)
+        match self {
+            EngineError::Feature(f) => f.unretried,
+            EngineError::RefusedFaces(f) => f.unretried,
+            _ => false,
+        }
     }
     /// The largest fitting size reported by the kernel when a blend is refused as too large, if
     /// the backend reported one (#10849).
@@ -266,6 +293,18 @@ impl EngineError {
         };
         solidcraft_kernel::named_blend_fit(text)
     }
+}
+
+/// A feature that refused some faces of its body ([`EngineError::RefusedFaces`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefusedFailure {
+    /// The feature's error, as its result words it.
+    pub error: String,
+    pub faces: std::sync::Arc<solidcraft_doc::RefusedFaces>,
+    /// The code of the kernel call that refused them, where one did.
+    pub code: Option<solidcraft_kernel::ErrorCode>,
+    /// Whether this refusal came from a fast preview run that was not retried certified (#29568).
+    pub unretried: bool,
 }
 
 /// A feature that failed with a kernel call's error or an unretried fast preview refusal ([`EngineError::Feature`]).
@@ -1049,6 +1088,8 @@ pub struct Snapshot {
     pub pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     /// Which of `pending_moves` an exploded view put there ([`Session::exploded`]).
     pub(crate) exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    /// The view shown last ([`Session::exploded_view`]), so Undo and Redo name the view they bring back.
+    pub(crate) exploded_view: Option<u64>,
     pub(crate) pending_move_records: Vec<PendingMoveRecord>,
     pub(crate) pending_joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
     pub(crate) last_capture_state:
@@ -1088,6 +1129,7 @@ impl Snapshot {
             active_sheet_sketch: s.active_sheet_sketch.clone(),
             pending_moves: s.pending_moves.clone(),
             exploded: s.exploded.clone(),
+            exploded_view: s.exploded_view,
             pending_move_records: s.pending_move_records.clone(),
             pending_joint_bases: s.pending_joint_bases.clone(),
             last_capture_state: s.last_capture_state.clone(),
@@ -1112,6 +1154,7 @@ impl Snapshot {
             active_sheet_sketch: None,
             pending_moves: Default::default(),
             exploded: Default::default(),
+            exploded_view: None,
             pending_move_records: Vec::new(),
             pending_joint_bases: Default::default(),
             last_capture_state: None,
@@ -1137,6 +1180,7 @@ impl Snapshot {
             active_sheet_sketch: self.active_sheet_sketch.clone(),
             pending_moves: self.pending_moves.clone(),
             exploded: self.exploded.clone(),
+            exploded_view: self.exploded_view,
             pending_move_records: self.pending_move_records.clone(),
             pending_joint_bases: self.pending_joint_bases.clone(),
             last_capture_state: self.last_capture_state.clone(),
@@ -1211,6 +1255,8 @@ pub(crate) struct SketchEntry {
     pub(crate) restore_marker: Option<Option<usize>>,
     pub(crate) pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pub(crate) exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    /// The view shown then ([`Session::exploded_view`]), so the step folded at Finish names it.
+    pub(crate) exploded_view: Option<u64>,
     pub(crate) pending_move_records: Vec<PendingMoveRecord>,
     pub(crate) pending_joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
     pub(crate) last_capture_state:
@@ -2248,7 +2294,22 @@ const SETS_A_VALUE: &[&str] = &[
     "body.print_face",
     "contact.enable_sets",
     "component.rename",
+    "component.set_color",
+    "joint.drive",
+    "joint.edit",
+    "joint.limits",
+    "parameters.comment",
+    "parameters.rename",
+    "timeline.edit",
 ];
+
+/// Whether `a` is `b` but for the counter ids are given from: the raise an edit makes past the ids
+/// already given out (#28014) is not a change of what the design holds.
+fn same_but_for_the_id_counter(a: &Document, b: &Document) -> bool {
+    let mut a = a.clone();
+    a.next_id = b.next_id;
+    a == *b
+}
 
 impl Session {
     /// The Section Analysis as an undo step keeps it.
@@ -2369,10 +2430,14 @@ impl ThicknessMap {
             return Some(format!("{} rolling-ball points did not settle within the iteration cap", self.unsettled));
         }
         (self.over_budget > 0).then(|| {
-            format!(
-                "{} points were not measured, to keep the analysis to about a second: the points measured are spread over every face, and each face is coloured from its own",
-                self.over_budget
-            )
+            if self.thickness.iter().any(|t| t.is_finite()) {
+                format!(
+                    "{} points were not measured, to keep the analysis to about a second: the points measured are spread over every face, and each face is coloured from its own",
+                    self.over_budget
+                )
+            } else {
+                format!("{} points were not measured, to keep the analysis to about a second: no points were measured", self.over_budget)
+            }
         })
     }
 }
@@ -2693,13 +2758,13 @@ impl Session {
     /// to edit ([`solidcraft_doc::Model::adopt_from_another_build`]): nothing is evaluated. The
     /// window rebuilds it beside itself later ([`Session::settle_recheck`]). Gives `doc` back
     /// when the model cannot be taken (other features, another check mode or heal preference,
-    /// or `SOLIDCRAFT_NO_MODEL_CACHE`).
+    /// faces it has by other numbers, or `SOLIDCRAFT_NO_MODEL_CACHE`).
     pub(crate) fn opened_from_another_build(
         mut doc: Document,
         saved: &solidcraft_doc::SavedModel,
         validation: solidcraft_kernel::Validation,
     ) -> std::result::Result<Self, Box<Document>> {
-        if solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some() {
+        if solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some() || doc.faces_renumbered {
             return Err(Box::new(doc));
         }
         solidcraft_io::vfs::install_checks();
@@ -3566,6 +3631,8 @@ impl Session {
         if d.id != open.id {
             return Err(params::bad(cmd, "a drawing keeps its id"));
         }
+        // Whatever changed its first sheet's paper: its size, the order or a template.
+        d.keep_standard(open);
         // Preserve the last valid filled region immediately before a geometry
         // edit loses its identity. Only changed, filled sketches are solved;
         // changing names, sheets, patterns or other paper data does no such work.
@@ -6143,16 +6210,23 @@ impl Session {
             && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
             && self.doc.next_id < self.issued_ids
         {
+            // The raise is no change of the design: the copy shares the design's revision, given
+            // here if it had none yet, and the design keeps it when it is put back (#35773).
+            self.design_revision();
             self.doc_mut().next_id = self.issued_ids;
+            self.share_design_revision(Arc::as_ptr(&before.doc));
             Some(Arc::downgrade(&self.doc))
         } else {
             None
         };
+        let was_raised = raised.is_some();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match live {
             Some(run) => run(self, params),
             None => (spec.run)(self, params).map(|v| (v, None)),
         }));
         drop(scope);
+        // Keep the candidate local across post-command checks. Even an early error drops it.
+        let staged_section = self.drawing_scenes.staged_section.take();
         let r = match r {
             Ok(r) => r,
             Err(p) => {
@@ -6224,7 +6298,7 @@ impl Session {
             && SETS_A_VALUE.contains(&spec.id)
             && r.is_ok()
             && !Arc::ptr_eq(&self.doc, &before.doc)
-            && *self.doc == *before.doc
+            && (*self.doc == *before.doc || was_raised && same_but_for_the_id_counter(&self.doc, &before.doc))
         {
             self.doc = before.doc.clone();
         }
@@ -6524,6 +6598,9 @@ impl Session {
         // A finished command gave out the ids below the counter it left; a failed one gave out
         // none, and its design went back with the counter it had.
         if outermost && result.is_ok() {
+            if let Some(section) = staged_section {
+                drawing_scene::finish_new_section(self, *section);
+            }
             self.issued_ids = self.issued_ids.max(self.doc.next_id);
         }
         // What undo or redo offered from its step was for the evaluation just made.
@@ -8209,13 +8286,25 @@ impl Session {
     /// section ([`doc::LoftHandles`]), in the space the viewport draws: through the placement the
     /// loft's component is shown at. Read only: the work is done on a scratch copy.
     pub fn loft_handles(&self, command: &str, params: &serde_json::Value) -> Result<doc::LoftHandles> {
-        cmd::loft_handles(self, command, params, None)
+        cmd::loft_handles(self, command, params, None, None)
     }
 
     /// [`Session::loft_handles`] that also proposes a new connector through `at`, a point of one
     /// section ([`doc::LoftHandles::proposed`]).
     pub fn loft_handles_at(&self, command: &str, params: &serde_json::Value, at: Option<&doc::LoftHandleAt>) -> Result<doc::LoftHandles> {
-        cmd::loft_handles(self, command, params, at)
+        cmd::loft_handles(self, command, params, None, at)
+    }
+
+    /// [`Session::loft_handles_at`] of the existing loft `edited` as `params` would redefine it: a
+    /// loft an older version made keeps how its sections are spaced.
+    pub fn loft_handles_editing(
+        &self,
+        edited: Option<&str>,
+        command: &str,
+        params: &serde_json::Value,
+        at: Option<&doc::LoftHandleAt>,
+    ) -> Result<doc::LoftHandles> {
+        cmd::loft_handles(self, command, params, edited, at)
     }
 
     /// [`Session::loft_handles`] of the existing loft or surface loft named `feature`, as it is
@@ -8434,7 +8523,7 @@ impl Session {
                 failure = Some(StepFailure { index: i, command: None, error: EngineError::Other("missing `command`".into()) });
                 break;
             };
-            let mut run = || step_params(c).and_then(|p| self.execute(id, &p));
+            let mut run = || script_step_params(script, c).and_then(|p| self.execute(id, &p));
             let r = match profile {
                 Some(profile) => {
                     let (r, step) = timing::time(profile, run);
@@ -8509,6 +8598,19 @@ pub fn step_params(step: &Value) -> Result<Value> {
         Some(p @ Value::Object(_)) => Ok(p.clone()),
         Some(_) => Err(EngineError::Other("`params` must be an object".into())),
     }
+}
+
+/// Step `step` of `script`'s `params`, as [`step_params`] reads them, with what the script's
+/// `about` says about its steps: a `timeline.add` step that names no `format` gets the script's
+/// `about.format` (and `about.format_pending`), so its feature gets the format steps a design of
+/// that format gets as it opens (#34235). The engine's and the app's `engine.script` read their
+/// steps' parameters here; a batch has no `about`, so it reads them as [`step_params`] does.
+pub fn script_step_params(script: &Value, step: &Value) -> Result<Value> {
+    let mut params = step_params(step)?;
+    if let Some(id) = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str) {
+        cmd::recorded_step_params(script, id, &mut params);
+    }
+    Ok(params)
 }
 
 /// A script's steps: the JSON array itself, or the `commands` array of an object; at most 100 000.
@@ -8876,6 +8978,7 @@ fn joint_solve_moved(before: &[solidcraft_doc::Occurrence], after: &[solidcraft_
 fn same_but_features(a: &Document, b: &Document) -> bool {
     let Document {
         load_warnings: _,
+        faces_renumbered: _,
         weld_touches: _,
         body_name_log: _,
         newer_file: _,

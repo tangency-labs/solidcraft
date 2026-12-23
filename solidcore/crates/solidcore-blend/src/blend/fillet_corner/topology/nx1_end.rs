@@ -866,7 +866,8 @@ impl SegmentFrame {
 ///   line toward R (its far end within the tolerance of the line, ahead of W) lies on the
 ///   segment and is not clear.
 ///
-/// A curve of another kind, a 2D or non-finite net, or a weight not proved positive is not
+/// A circle or another conic is checked on its exact spline form, over the same parameters. A
+/// curve of another kind, a 2D or non-finite net, or a weight not proved positive is not
 /// proved.
 ///
 /// # Errors
@@ -894,10 +895,8 @@ fn edge_clear_of_segment(
             curve.evaluate_point(k, ivl.max())?,
         ]
     } else {
-        let CurveKind::BSpline(base) = curve.kind() else {
-            return Ok(false);
-        };
-        let Some(nurb) = base.nurb.as_ref() else {
+        // a circle or another conic is checked on its exact spline form, over the same parameters
+        let Some(nurb) = curve.b_spline_base().and_then(|base| base.nurb.as_ref()) else {
             return Ok(false);
         };
         let (Some(&first), Some(&last)) = (nurb.knots().first(), nurb.knots().last()) else {

@@ -1946,6 +1946,29 @@ mod tests {
         }
     }
 
+    /// A catalog is JSON, so a line break in a message is written `\n`. Written `\\n` it is the two
+    /// characters backslash and n, and the tooltip shows them in the middle of its text. Two
+    /// Brazilian Portuguese tooltips did that. English writes no such sequence, so no translation
+    /// may either.
+    #[test]
+    fn no_translation_shows_an_escape_sequence_as_text() {
+        install();
+        let english: Messages = serde_json::from_str(ENGLISH.source).unwrap();
+        let mut wrong = Vec::new();
+        for catalog in LOCALES {
+            let messages: Messages = serde_json::from_str(catalog.source).unwrap();
+            for (id, text) in messages {
+                let original = english.get(&id).map(String::as_str).unwrap_or_default();
+                for escape in ["\\n", "\\r", "\\t", "\\\""] {
+                    if text.contains(escape) && !original.contains(escape) {
+                        wrong.push(format!("{} {id}: shows {escape} as text", catalog.id));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "translations that show an escape sequence as text:\n{}", wrong.join("\n"));
+    }
+
     /// `label()` resolves a literal by its English text (or, failing that, an id); `text()` only
     /// by id. A literal neither reaches is shown verbatim in every locale and nothing fails, so
     /// every label and id literal the UI passes is read from the source and checked against the
