@@ -934,14 +934,15 @@ fn drafted_through_bands(
         return Ok(None);
     }
     // what touches a drafted face: its edges' and vertices' other faces are trimmed or extended
-    let mut near_edges = Vec::new();
-    let mut near_vertices = Vec::new();
+    let face_set: std::collections::BTreeSet<FaceId> = faces.iter().copied().collect();
+    let mut near_edges = std::collections::BTreeSet::new();
+    let mut near_vertices = std::collections::BTreeSet::new();
     for &f in faces {
         near_edges.extend(edges(b, f, None, false, None)?);
         near_vertices.extend(vertices(b, f, None, false, None)?);
     }
     for g in crate::topology::brep::p1::faces(b, None)? {
-        if faces.contains(&g) {
+        if face_set.contains(&g) {
             continue;
         }
         let g_edges = edges(b, g, None, false, None)?;

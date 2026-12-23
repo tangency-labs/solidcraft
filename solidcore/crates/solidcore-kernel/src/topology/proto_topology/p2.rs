@@ -122,6 +122,10 @@
 //!   crossing (a crossing 4.8e-5 from a vertex definition with 1e-5 tolerances, the
 //!   flange-corner case; a line 7.5e-5 from another, `wr_614`). Definitions an inexact
 //!   solve placed keep upstream's factor.
+//!   A crossing of two edges at a corner both operands have, one of them coincident with the
+//!   other's neighbour, is that corner at any distance along the edges, unless faces of the
+//!   two edges are flush (#31189,
+//!   `ProtoTopologyManager::crossing_at_shared_corner`).
 //! - **Not upstream: ends fitted to proto vertices (WR-452, WR-453, #435, #410).**
 //!   [`ProtoTopologyManager::imprint_edge_definition`] first fits each end of the definition's
 //!   interval to its proto vertex where `imprint_ends`'s checks pass (the SMLib fork's
@@ -1055,6 +1059,14 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// updated for an edge that was split. The classification's object is restored
     /// afterwards (for B-rep 2 only when the update succeeded, as upstream).
     ///
+    /// Not upstream: a definition whose resolution put its position on a seam edge of one
+    /// B-rep (`resolve_vertex_definition`) keeps the vertex an edge split makes in the other
+    /// B-rep at that position too, when that B-rep is on no seam of its own there
+    /// (`VertexDefinition::kept_on_seam_in`, `PointClassification::set_src_on_seam`). The
+    /// merge there would put the vertex between the position and the split point, beside
+    /// the seam, and the two B-reps' vertices become one vertex of the result. A definition
+    /// that was not resolved, or with a seam on both sides, is imprinted as upstream.
+    ///
     /// # Errors
     ///
     /// Those of [`ProtoBrep::merge_point_class_into_brep`]; `SM_ERR` when a merge
@@ -1067,6 +1079,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         brep: &mut impl ProtoBrep<O>,
         vd: VertexDefId,
     ) -> Result<()> {
+        // Not upstream: the B-rep whose merge keeps its vertex at the position, which the
+        // definition's resolution put on a seam edge of the other B-rep
+        // (`VertexDefinition::kept_on_seam_in`, `PointClassification::set_src_on_seam`).
+        let kept_in = self.vd_ref(vd)?.kept_on_seam_in();
         for which in [1, 2] {
             // If we're on an Edge, save that Edge for checking splits, after merge.
             let v = self.vd_ref(vd)?;
@@ -1079,11 +1095,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             let position = v.position();
 
             let v = self.vd_mut(vd)?;
-            let outputs = match brep.merge_point_class_into_brep(
-                k,
-                v.brep_point_classif_mut(which),
-                position,
-            ) {
+            let held = kept_in == Some(which);
+            v.brep_point_classif_mut(which).set_src_on_seam(held);
+            let merged =
+                brep.merge_point_class_into_brep(k, v.brep_point_classif_mut(which), position);
+            v.brep_point_classif_mut(which).set_src_on_seam(false);
+            let outputs = match merged {
                 Ok(outputs) => outputs,
                 Err(err) => {
                     self.mark_vd_index_dirty();
@@ -2147,7 +2164,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                             (d2.position(), d2.tolerance(k))
                         };
                         let dist = p1.distance(p2);
-                        if dist > factor * (t1 + t2) {
+                        // (a shared corner is a vertex of each B-rep: its points are fixed,
+                        // there is nothing to centre)
+                        if dist > factor * (t1 + t2)
+                            && !self.crossing_at_shared_corner(k, brep, vd1, vd2)?
+                        {
                             let (keep, drop) = if which == 1 { (vd2, vd1) } else { (vd1, vd2) };
                             let (old_pts, _) = self.absorbed_points_of(k, brep, keep);
                             let old_tol = self.vd_ref(keep).map_or(f64::NAN, |d| d.tolerance(k));
@@ -2824,16 +2845,24 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // Otherwise a distinct grazing crossing captured into this proto vertex via
         // overlapping uncertainty regions gets its own definition so `resolve_proto_vertex`
         // can recenter/merge them cleanly (#27975) or leave both vertices separate (#33617).
+        // A point with no position (neither classification has its parameters, or the object
+        // cannot be evaluated there) measures no distance to tell two crossings apart by: the
+        // first matching definition stands for it, as before #33617.
         let matching = self.matching_vertex_definitions(pv, Some(topo1), Some(topo2))?;
         if !matching.is_empty() {
             let is_vertex = |t: O| t.class_kind() == ClassObjectKind::Vertex;
-            let reuse = if is_vertex(topo1) || is_vertex(topo2) {
-                matching.first().copied()
+            let new_pos = if is_vertex(topo1) || is_vertex(topo2) {
+                None
             } else {
                 let mut pc1_probe = *pc1;
                 let mut pc2_probe = *pc2;
-                let found = find_position_from_pcs(k, brep, &mut pc1_probe, &mut pc2_probe)?;
-                let new_pos = found.position;
+                match find_position_from_pcs(k, brep, &mut pc1_probe, &mut pc2_probe) {
+                    Ok(found) => Some(found.position),
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => None,
+                }
+            };
+            let reuse = if let Some(new_pos) = new_pos {
                 let new_tol = max3(pc1.tolerance(), pc2.tolerance(), self.raw_tolerance());
                 let factor =
                     if exactly_placed(brep, Some(topo1)) && exactly_placed(brep, Some(topo2)) {
@@ -2860,6 +2889,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 } else {
                     closest.map(|(_, vd)| vd)
                 }
+            } else {
+                matching.first().copied()
             };
             if let Some(vd) = reuse {
                 // Not upstream: the point may be the existing definition's across a seam
@@ -4688,6 +4719,86 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         Ok(if new_only && !old_only { 2 } else { 0 })
     }
 
+    /// Not upstream (#31189): whether one of two exactly placed definitions of one proto
+    /// vertex is a corner both operands have (a vertex `v1` of B-rep 1 on a vertex `v2` of
+    /// B-rep 2) and the other the crossing of two line edges `e1`, `e2` that end there,
+    /// which can only be that corner.
+    ///
+    /// The proof is on B-rep 2's own lines. Let `e1` be coincident with another edge `e3` of
+    /// B-rep 2 that also ends at `v2` ([`ProtoTopologyManager::set_coincident_edges`]: end
+    /// for end within their intersection tolerance, so everywhere). `e2` and `e3` are two
+    /// lines through `v2`, and two lines meet once. The result has one edge for `e1` and
+    /// `e3`, so `e2` meets that edge at `v2` and nowhere else. The computed crossing of `e2`
+    /// with `e1` lies off the corner only because `e1` lies a gap `g` within the tolerance
+    /// off `e3`: at `g / sin θ` along it, for edges at the angle `θ`, which passes the summed
+    /// tolerances for a shallow `θ` (2.2e-5 for 3.5e-6 at 9 degrees). Kept as a second place
+    /// it splits `e1` and `e2` beside the corner and not `e3`, which leaves `e3` two mates.
+    /// The same holds with the B-reps' roles swapped.
+    ///
+    /// Without such an `e3` the crossing is kept: two edges that leave a corner at a shallow
+    /// angle and cross beyond it are one edge up to the crossing and two past it. So is a
+    /// crossing too far off for a vertex to cover within the check's limit.
+    ///
+    /// It is kept too where a face of `e1` and a face of `e2` are flush ([`flush_faces`]:
+    /// one plane, facing one way), as the caps of two bodies of one height are: there the
+    /// merge can refuse, with the crossing gone, what it builds with the crossing kept.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`are_connected`] and [`flush_faces`]; [`SolidError::InvalidInput`] for
+    /// deleted definitions.
+    fn crossing_at_shared_corner(
+        &self,
+        k: &Kernel,
+        topology: &impl ProtoTopology<O>,
+        vd1: VertexDefId,
+        vd2: VertexDefId,
+    ) -> Result<bool> {
+        let (d1, d2) = (self.vd_ref(vd1)?, self.vd_ref(vd2)?);
+        if d1.proto_vertex().is_none() || d1.proto_vertex() != d2.proto_vertex() {
+            return Ok(false);
+        }
+        let on = |d: &VertexDefinition<O>, kind: ClassObjectKind| {
+            let (a, b) = (d.src_topo(1)?, d.src_topo(2)?);
+            (a.class_kind() == kind && b.class_kind() == kind).then_some((a, b))
+        };
+        let corner_and_crossing = |c: &VertexDefinition<O>, x: &VertexDefinition<O>| {
+            Some((
+                on(c, ClassObjectKind::Vertex)?,
+                on(x, ClassObjectKind::Edge)?,
+            ))
+        };
+        let Some((corner, ((v1, v2), (e1, e2)))) = corner_and_crossing(d1, d2)
+            .map(|found| (d1, found))
+            .or_else(|| corner_and_crossing(d2, d1).map(|found| (d2, found)))
+        else {
+            return Ok(false);
+        };
+        let gap = d1.position().distance(d2.position());
+        // the corner stays, so the cover is measured there, whichever definition came first
+        let cover = crate::geom::tol::vertex_tol_covering_gap(gap, corner.position());
+        let coverable = cover < self.wide_vertex_limit();
+        if !coverable
+            || !are_connected(topology, Some(v1), Some(e1))?
+            || !are_connected(topology, Some(v2), Some(e2))?
+        {
+            return Ok(false);
+        }
+        // one place: within the two definitions' tolerances, as for two points
+        let reach = d1.tolerance(k) + d2.tolerance(k);
+        if flush_faces(k, topology, e1, e2, reach)? {
+            return Ok(false);
+        }
+        for &(a, b) in self.coincident_edge_pairs() {
+            if (a == e1 && b != e2 && are_connected(topology, Some(v2), Some(b))?)
+                || (b == e2 && a != e1 && are_connected(topology, Some(v1), Some(a))?)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether two vertex definitions can be combined, and which to delete
     /// (`CanCombineVertexDefinitions`; 0 neither, 1 the first, 2 the second): for
     /// connected source pairs within five times their tolerances of each other, the
@@ -4766,10 +4877,16 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // already connect distinct crossings along the edge; on a face without a self-loop,
         // leaving both definitions uncombined imprints two isolated vertices in the face
         // interior so attached edges dangle as unsplit spurs.
+        // Not upstream (#31189): nor can two definitions be two places when one is a corner
+        // both operands have and the other a crossing of two edges that end there, one of
+        // them coincident with the other's neighbour (`crossing_at_shared_corner`).
         let dist = v1.position().distance(v2.position());
         let mut tol = v1.tolerance(k) + v2.tolerance(k);
         tol *= factor;
-        if dist > tol {
+        if dist > tol
+            && !(factor <= EXACT_TOL_FACTOR
+                && self.crossing_at_shared_corner(k, topology, vd1, vd2)?)
+        {
             let on_face = t11.class_kind() == ClassObjectKind::Face
                 || t12.class_kind() == ClassObjectKind::Face;
             let same_contact = if on_face && t11 == t21 && t12 == t22 {
@@ -4865,6 +4982,38 @@ fn ends_are_a_stretch(gap: f64, edge_tol: f64, vertex_tols: [f64; 2]) -> Result<
     }
     let vertex_tol = vertex_tols[0].max(vertex_tols[1]);
     Ok(gap > 2.0 * (edge_tol + vertex_tol))
+}
+
+/// Whether a face of `e1` and a face of `e2` are flush: planar, facing the same way, and no
+/// farther apart than `reach`.
+///
+/// # Errors
+///
+/// Those of the `topology` queries.
+fn flush_faces<O: Copy>(
+    k: &Kernel,
+    topology: &impl ProtoTopology<O>,
+    e1: O,
+    e2: O,
+    reach: f64,
+) -> Result<bool> {
+    for f1 in topology.edge_faces(e1)? {
+        let Some((p1, n1)) = topology.face_outward_plane(k, f1)? else {
+            continue;
+        };
+        for f2 in topology.edge_faces(e2)? {
+            let Some((p2, n2)) = topology.face_outward_plane(k, f2)? else {
+                continue;
+            };
+            if n1.dot(n2) > 0.0
+                && n1.cross(n2).length() <= EFF_ZERO
+                && (p2 - p1).dot(n1).abs() <= reach
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -4997,6 +5146,10 @@ mod tests {
         merge_plan: Vec<(Option<H>, Result<MergeOutputs<H>>)>,
         /// optional real B-rep entity map for `topology_entity`
         brep_edge: Option<(Brep, crate::topology::EdgeId)>,
+
+        /// `(edge, normal_z)`: a face of the edge in the plane z = 0, facing `normal_z`
+        /// (its handle is its place in this list)
+        cap_faces: Vec<(usize, f64)>,
     }
 
     impl ClassGeometry<H> for Geo {
@@ -5109,8 +5262,20 @@ mod tests {
         fn edge_brep(&self, _edge: H) -> Result<Option<crate::geom::attribute::ObjectKey>> {
             Ok(None)
         }
-        fn edge_faces(&self, _edge: H) -> Result<Vec<H>> {
-            Ok(Vec::new())
+        fn edge_faces(&self, edge: H) -> Result<Vec<H>> {
+            Ok(self
+                .cap_faces
+                .iter()
+                .enumerate()
+                .filter(|(_, &(e, _))| e == edge.0)
+                .map(|(f, _)| H(f, ClassObjectKind::Face))
+                .collect())
+        }
+        fn face_outward_plane(&self, _k: &Kernel, face: H) -> Result<Option<(Point3, Vec3)>> {
+            Ok(self
+                .cap_faces
+                .get(face.0)
+                .map(|&(_, z)| (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, z))))
         }
     }
 
@@ -5655,6 +5820,88 @@ mod tests {
             m2.can_combine_vertex_definitions(&k, &geo, a2, b2).unwrap(),
             2
         );
+    }
+
+    /// solidcraft#31189: at a corner both operands have (vertices 0 and 1), B-rep 1's edge
+    /// `e1` crosses B-rep 2's `e2` 4e-5 along it, past the two tolerances' sum. `e1` is
+    /// coincident with `e3`, B-rep 2's other edge at the corner, and `e2` and `e3` are two
+    /// lines through it, so the crossing is the corner and goes. With no coincident pair, or
+    /// with one whose edge ends elsewhere, it is a crossing of its own and stays; so it does
+    /// where faces of `e1` and `e2` are flush, and not where they lie back to back.
+    #[test]
+    fn a_crossing_beside_a_shared_corner_is_the_corner_only_with_a_coincident_neighbour() {
+        let k = Kernel::default();
+        let edge = |i| H(i, ClassObjectKind::Edge);
+        let (e1, e2, e3, e4, elsewhere) = (edge(30), edge(31), edge(32), edge(33), edge(34));
+        let unit = Extent1d::from_min_max(0.0, 1.0);
+        let geo = Geo {
+            curves: vec![line([0.0, 0.0, 0.0], [-4.0, 0.0, 0.0])],
+            edge_ivl: vec![(30, unit, 1e-5, 0), (31, unit, 1e-5, 0)],
+            points: vec![
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(0.0, -3.5e-6, 0.0),
+                Point3::new(-4.0, -0.6, 0.0),
+                Point3::new(-4.0, -3.5e-6, 0.0),
+            ],
+            edge_verts: vec![(30, 0, 2), (31, 1, 3), (32, 2, 1), (33, 0, 3), (34, 2, 3)],
+            ..Geo::default()
+        };
+        let on = |class: PointClassType, o: H| {
+            let mut pc = PointClassification::new(1e-5);
+            pc.set_class_object(class, Some(o));
+            pc.set_t_param(0.5, false);
+            pc
+        };
+        let decide_on = |geo: &Geo, pairs: Vec<(H, H)>, swapped: bool| {
+            let mut m = manager();
+            m.set_coincident_edges(pairs);
+            let vertex = |i| on(PointClassType::Vertex, H(i, ClassObjectKind::Vertex));
+            let mut define = |pc1: PointClassification<H>, pc2: PointClassification<H>, x: f64| {
+                let at = Point3::new(x, -1.75e-6, 0.0);
+                let d = VertexDefinition::new(&k, geo, &pc1, &pc2, at, 1e-5, 1e-6, None).unwrap();
+                m.insert_vertex_definition(d).unwrap()
+            };
+            let corner = define(vertex(0), vertex(1), 0.0);
+            let crossing = define(
+                on(PointClassType::Edge, e1),
+                on(PointClassType::Edge, e2),
+                -4e-5,
+            );
+            let pv = m
+                .new_proto_vertex(Point3::new(0.0, 0.0, 0.0), 1e-5)
+                .unwrap();
+            m.add_proto_vertex(pv);
+            m.add_vertex_definition(pv, corner).unwrap();
+            m.add_vertex_definition(pv, crossing).unwrap();
+            let (a, b) = if swapped {
+                (crossing, corner)
+            } else {
+                (corner, crossing)
+            };
+            m.can_combine_vertex_definitions_within(&k, geo, a, b, EXACT_TOL_FACTOR)
+                .unwrap()
+        };
+        let decide = |pairs, swapped| decide_on(&geo, pairs, swapped);
+        // the crossing goes, whichever comes first
+        assert_eq!(decide(vec![(e1, e3)], false), 2);
+        assert_eq!(decide(vec![(e1, e3)], true), 1);
+        // the same with the B-reps' roles swapped: `e2` coincident with B-rep 1's `e4`
+        assert_eq!(decide(vec![(e4, e2)], false), 2);
+        // two edges that only cross, and a coincident edge that ends elsewhere
+        assert_eq!(decide(Vec::new(), false), 0);
+        assert_eq!(decide(vec![(e1, elsewhere)], false), 0);
+        // caps in z = 0: facing one way (flush) the crossing stays, back to back it goes
+        for (e2_faces, kept) in [(1.0, 0), (-1.0, 2)] {
+            let capped = Geo {
+                curves: geo.curves.clone(),
+                edge_ivl: geo.edge_ivl.clone(),
+                points: geo.points.clone(),
+                edge_verts: geo.edge_verts.clone(),
+                cap_faces: vec![(30, 1.0), (31, e2_faces)],
+                ..Geo::default()
+            };
+            assert_eq!(decide_on(&capped, vec![(e1, e3)], false), kept);
+        }
     }
 
     /// solidcraft#29332: a self-loop proto edge at a proto vertex whose single vertex
@@ -8656,6 +8903,18 @@ mod tests {
             .unwrap();
         assert!(!created_d2);
         assert_eq!(reused_d2, d2);
+
+        // A point with no parameters has no position to measure: it reuses the first match.
+        let unplaced = |e: H| {
+            let mut pc = PointClassification::new(1e-5);
+            pc.set_class_object(PointClassType::Edge, Some(e));
+            pc
+        };
+        let (reused_unplaced, created_unplaced) = m
+            .add_vertex_definition_from_pcs(&k, &geo, pv, &mut unplaced(e0), &mut unplaced(e1))
+            .unwrap();
+        assert!(!created_unplaced);
+        assert_eq!(reused_unplaced, d1);
 
         // add_crossing arriving near d2 updates only d2 (first records the grazing sine,
         // then a steeper crossing moves d2 while leaving d1's position untouched).
