@@ -8,7 +8,7 @@
 //!   sets it. A note's text reads its fields by the same [`read`].
 //! - [`lay`] measures each label as one line at its place (a built-in one in the drawing's
 //!   language, [`crate::paper_words`]), and each value's lines in its value box,
-//!   broken between words to the box's width when its fit wraps. A label or a line too wide is set
+//!   broken between words, or between Chinese or Japanese characters, to the box's width when its fit wraps. A label or a line too wide is set
 //!   smaller, on one row or two, and never cut ([`fitted`]), so no text prints over the cell below it or
 //!   reads as whole when it isn't; and a value whose letters reach its label or the line under it (Devanagari's
 //!   and Arabic's marks) is moved, then set smaller, to clear both ([`clear_of_edges`]); what else doesn't
@@ -485,8 +485,9 @@ pub(crate) fn value_lines(
 }
 
 /// `value` whole in `value_box` (#22084), as any text of a title block that is too large for its cell: in the
-/// largest letters that fit, at most `cap_mm` high, on one row, or broken between words on as many as the box
-/// is high for, which in a row of the built-in block is two. `wrap`: its rows run down from the box's top
+/// largest letters that fit, at most `cap_mm` high, on one row, or broken between words, and between Chinese or
+/// Japanese characters ([`PaperFonts::rows`]), on as many as the box is high for, which in a row of the built-in
+/// block is two. `wrap`: its rows run down from the box's top
 /// however few they are; else a single one stands in the middle. Smaller than `cap_mm`, `notes` says so
 /// ([`Warning::Width`]). Where it doesn't fit at [`LEAST_CAP_MM`] either, the letters get smaller until it
 /// does, as a text cut short could be read as all there is, and `notes` says that it is too long
@@ -513,7 +514,7 @@ fn fitted(
         Ok((widest(&lines) <= width + EPS && height.is_none()).then_some((lines, at)))
     };
     let broken = |cap: f64| -> Result<Option<(PaperLines, Vec2)>, SketchError> {
-        let lines = fonts.lines(value, cap, Some(width), style)?;
+        let lines = fonts.rows(value, cap, width, style)?;
         let (at, height) = place(&lines, cap, wrap || lines.lines.len() > 1)?;
         Ok((widest(&lines) <= width + EPS && height.is_none()).then_some((lines, at)))
     };
@@ -548,13 +549,24 @@ fn fitted(
         (None, None) => {}
     }
     notes.push(Note::Fit(Warning::TooLong));
-    let rows = largest(FLOOR_CAP_MM, least)?;
+    // Letters this size would fill the box, rows and all, and a quarter more: none larger fit, and the largest
+    // that do are seldom under half of it, however long the text is.
+    let (long, pitch) = (own.lines.iter().map(|(_, wide)| wide).sum::<f64>().max(EPS) / cap_mm, own.pitch / cap_mm);
+    let filled = (width * pitch + ((width * pitch).powi(2) + 4.0 * pitch * long * width * value_box.size().y).sqrt()) / (2.0 * pitch * long);
+    let mut high = (filled * 1.25).min(least);
+    let rows = loop {
+        let low = (high / 2.0).max(FLOOR_CAP_MM.min(high));
+        match largest(low, high)? {
+            None if low > FLOOR_CAP_MM => high = low,
+            rows => break rows,
+        }
+    };
     match (on_its_rows(one.min(least))?, rows) {
         (Some(set), Some((cap, _))) if one >= cap => Ok(set),
         (_, Some((_, set))) | (Some(set), None) => Ok(set),
         // Nothing sets it that small: it stands as it is, and is too long.
         (None, None) => {
-            let lines = fonts.lines(value, FLOOR_CAP_MM, Some(width), style)?;
+            let lines = fonts.rows(value, FLOOR_CAP_MM, width, style)?;
             let (at, _) = place(&lines, FLOOR_CAP_MM, true)?;
             Ok((lines, at))
         }

@@ -1443,6 +1443,39 @@ fn the_narrowest_box_and_the_longest_text_are_whole_and_noted() {
     assert!(widest(&lines) <= 3.0 + 1e-6 && at.y - lines.pitch * (lines.lines.len() - 1) as f64 >= -1e-6, "{} rows", lines.lines.len());
 }
 
+/// A Japanese or Chinese text has no spaces to break at, and still takes the second row of a box as wide as the
+/// general tolerances' and two rows high, broken between characters: it isn't too long while a row stands
+/// empty (#22084). A drawing that prints as it was saved breaks at spaces alone, as before. The
+/// longest text there is stays whole in that wide box, and is too long.
+#[test]
+fn japanese_and_chinese_text_takes_the_second_row_of_its_cell() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dirs = vec![root.join("../../assets/fonts"), root.join("../sketch/assets/fonts")];
+    let block = solidcraft_geom::title_block::default_block();
+    let cell = block.cells.iter().find(|c| c.name == "general_tolerances").unwrap();
+    let CellKind::Text(text) = &cell.kind else { panic!("the tolerances are a text cell") };
+    let value_box = Aabb2 { min: Vec2::ZERO, max: Vec2::new(65.5, 5.4) };
+    for (language, value) in [
+        ("ja", "指示なき寸法の普通公差は中級による。面の肌は指示なき限り算術平均粗さ六・三とする。"),
+        ("zh", "未注尺寸公差按国家标准中等级执行，锐边倒钝，去除全部毛刺，表面不得有划痕、锈迹。"),
+    ] {
+        let fonts = solidcraft_sketch::PaperFonts::in_dirs(dirs.clone(), "", language, true);
+        let mut notes = Vec::new();
+        let (lines, at) = value_lines(text, value_box, &fonts, value, false, false, &mut notes).unwrap();
+        let rows: Vec<&str> = lines.lines.iter().map(|(row, _)| row.as_str()).collect();
+        assert_eq!((rows.len(), rows.concat().as_str()), (2, value), "{rows:?}");
+        assert!(widest(&lines) <= 65.5 + 1e-6 && at.y - lines.pitch >= -1e-6, "{rows:?} from {at:?}");
+        assert_eq!(notes, [Note::Fit(Warning::Width)], "{language}: smaller, and not too long");
+        let (saved, _) = value_lines(text, value_box, &fonts, value, false, true, &mut Vec::new()).unwrap();
+        assert_eq!(saved.lines.len(), 1, "{language}: {:?}", saved.lines);
+
+        let (longest, mut notes) = (value.repeat(MAX_TEXT_BYTES / value.len()), Vec::new());
+        let (lines, _) = value_lines(text, value_box, &fonts, &longest, false, false, &mut notes).unwrap();
+        assert_eq!(lines.lines.iter().map(|(row, _)| row.as_str()).collect::<String>(), longest);
+        assert!(notes.contains(&Note::Fit(Warning::TooLong)) && widest(&lines) <= 65.5 + 1e-6, "{notes:?}");
+    }
+}
+
 /// The cap heights of the runs set in cell `name`'s value box, by their scale against the
 /// `Title` label's, set in the same font.
 fn value_caps(s: &Session, sheet: u64, name: &str) -> Vec<(TextRun, f64)> {

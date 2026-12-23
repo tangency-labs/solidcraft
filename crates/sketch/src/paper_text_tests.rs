@@ -1235,6 +1235,80 @@ fn a_wrapped_line_measures_its_fallback_words_in_their_font() {
     assert_eq!(measured, mixed(paper_text_in(&repo_fonts(), &joined, None, "ja", AT, 5.0, 0.0, &plain).unwrap().unwrap()));
 }
 
+/// The next number below `n` of a repeatable random order.
+fn next_of(seed: &mut u64, n: usize) -> usize {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    (*seed % n as u64) as usize
+}
+
+/// A title block's rows break Japanese and Chinese between any two characters (#22084), so a text with no
+/// spaces fills the rows its cell has; none starts with a mark that closes or belongs to what it follows, nor
+/// ends with one that opens. Notes and tables break between words only, as before.
+#[test]
+fn rows_break_between_chinese_and_japanese_characters_as_their_marks_allow() {
+    let plain = TextStyle::default();
+    let fonts = PaperFonts::in_dirs(repo_fonts(), "", "ja", true);
+    for text in
+        ["指示なき寸法の普通公差は、JIS B 0405-mによる。ショットの面は「Ra 6.3」とする。", "未注公差按GB/T 1804-m级；锐边去毛刺（0.2～0.5）。"]
+    {
+        let words = fonts.lines(text, 2.5, Some(30.0), &plain).unwrap();
+        assert_eq!(
+            texts(&words),
+            paper_lines_in(&repo_fonts(), text, None, "ja", 2.5, Some(30.0), &plain)
+                .unwrap()
+                .lines
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert!(words.lines.iter().any(|(_, wide)| *wide > 30.0), "between words only, a row is too wide: {words:?}");
+        for width in [15.0, 20.0, 30.0, 45.0, 60.0] {
+            let rows = fonts.rows(text, 2.5, width, &plain).unwrap();
+            let letters = |t: &str| t.replace(' ', "");
+            assert_eq!(letters(&texts(&rows).concat()), letters(text), "{width}");
+            for (row, wide) in &rows.lines {
+                assert!(*wide <= width, "{width}: `{row}` is {wide} wide");
+                assert!(!row.starts_with(['、', '。', '；', '）', '」', 'ョ', 'ッ', '～']), "{width}: {row}");
+                assert!(!row.ends_with(['「', '（']), "{width}: {row}");
+            }
+            // As full as they go: a row's rest and the next one's first word or character are too wide for it.
+            for pair in rows.lines.windows(2) {
+                let first = pair[1].0.chars().take_while(|c| *c != ' ').take(12).collect::<String>();
+                assert!(fonts.lines(&format!("{}{first}", pair[0].0), 2.5, None, &plain).unwrap().lines[0].1 > width, "{width}: {pair:?}");
+            }
+            rows.set_with_flow(AT, 0.0).unwrap();
+        }
+    }
+}
+
+/// Where a language has spaces, a title block's rows are the ones notes and saved drawings have, however many
+/// words a row takes (#22084). Lao has none and needs a dictionary: it isn't broken inside a word.
+#[test]
+fn rows_of_words_are_those_that_notes_have() {
+    let plain = TextStyle::default();
+    let words = ["A", "of", "bracket", "left-hand", "0.05", "\u{5e9}\u{5dc}\u{5d5}\u{5dd}", "\u{ac00}\u{ac01}", "Wm", "i"];
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let fonts = PaperFonts::in_dirs(repo_fonts(), "", "", true);
+    for _ in 0..150 {
+        let text: String = (0..next_of(&mut seed, 60))
+            .map(|_| format!("{}{}", words[next_of(&mut seed, words.len())], [" ", "  ", "\n"][next_of(&mut seed, 9) / 4]))
+            .collect();
+        let width = [0.0, 6.0, 15.0, 40.0, 200.0][next_of(&mut seed, 5)];
+        let (rows, lines) = (fonts.rows(&text, 2.5, width, &plain).unwrap(), fonts.lines(&text, 2.5, Some(width), &plain).unwrap());
+        assert_eq!((rows.lines, rows.source_spans), (lines.lines, lines.source_spans), "{text:?} {width}");
+    }
+    assert!(!super::breaks_between('\u{e81}', '\u{e9a}') && !super::breaks_between('\u{ac00}', '\u{ac01}') && !super::breaks_between('a', 'b'));
+    assert!(
+        super::breaks_between('面', '粗')
+            && super::breaks_between('。', 'A')
+            && super::breaks_between('m', '级')
+            && !super::breaks_between('a', '。')
+            && !super::breaks_between('「', 'A')
+    );
+}
+
 /// Measuring refuses what setting would, and a width that isn't a number (#4890 B3b).
 #[test]
 fn measuring_refuses_what_setting_would() {

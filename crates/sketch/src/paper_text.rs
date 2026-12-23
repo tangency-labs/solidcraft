@@ -529,7 +529,7 @@ pub fn paper_lines_in(
     wrap: Option<f64>,
     style: &TextStyle,
 ) -> Result<PaperLines> {
-    measure(dirs, text, family, language, height, wrap, style, true)
+    measure(dirs, text, family, language, height, wrap.map(Wrap::Words), style, true)
 }
 
 /// [`paper_lines_in`] for the window's thread, as [`paper_text_now`] is [`paper_text_in`]'s: it refuses
@@ -543,7 +543,7 @@ pub fn paper_lines_now(
     wrap: Option<f64>,
     style: &TextStyle,
 ) -> Result<PaperLines> {
-    measure(dirs, text, family, language, height, wrap, style, false)
+    measure(dirs, text, family, language, height, wrap.map(Wrap::Words), style, false)
 }
 
 /// A drawing's lettering for its sheet's texts: the font `family` (empty: the built-in font) and
@@ -569,7 +569,15 @@ impl PaperFonts {
 
     /// `text` measured as [`paper_lines`] measures it.
     pub fn lines(&self, text: &str, height: f64, wrap: Option<f64>, style: &TextStyle) -> Result<PaperLines> {
-        measure(&self.dirs, text, Some(&self.family), &self.language, height, wrap, style, self.wait)
+        measure(&self.dirs, text, Some(&self.family), &self.language, height, wrap.map(Wrap::Words), style, self.wait)
+    }
+
+    /// `text` on rows at most `width` wide, as [`Self::lines`] breaks it and also between two characters of
+    /// Chinese or Japanese, which have no spaces ([`breaks_between`]). A title block's rule (#22084): notes and
+    /// tables break between words only, as the releases before did. Its time follows the text's length, where
+    /// [`Self::lines`]' follows the square of a row's.
+    pub fn rows(&self, text: &str, height: f64, width: f64, style: &TextStyle) -> Result<PaperLines> {
+        measure(&self.dirs, text, Some(&self.family), &self.language, height, Some(Wrap::Characters(width)), style, self.wait)
     }
 
     /// Unwrapped text with its original source, using this sheet's font-waiting rule.
@@ -618,6 +626,61 @@ impl<T> From<Result<T>> for Outcome<T> {
     }
 }
 
+/// Where [`measure`] breaks a paragraph wider than a width, in millimetres.
+#[derive(Clone, Copy)]
+enum Wrap {
+    /// Between words ([`paper_lines`]).
+    Words(f64),
+    /// Between words, and between characters of Chinese and Japanese ([`PaperFonts::rows`]).
+    Characters(f64),
+}
+
+/// Whether a row may end after `before` and the next start with `after`, with no space between them: where
+/// one of the two is Chinese or Japanese, but never before a closing mark, a small kana or a sign that belongs
+/// to what it follows, nor after an opening mark. The same marks as the window's own text has (egui's
+/// `is_cjk_break_allowed`). Korean has spaces. Lao has none and would need a dictionary: it breaks at the
+/// spaces it has.
+fn breaks_between(before: char, after: char) -> bool {
+    let wide = |c: char| {
+        matches!(c, '\u{3000}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}' | '\u{FF01}'..='\u{FF9F}' | '\u{20000}'..='\u{3FFFF}')
+    };
+    const NEVER_FIRST: &str = concat!(
+        ")]}｝〕〉》」』】〙〗〟'\"｠»›’”、。，．・：；？！･､｡｣:;,.?!‼⁇⁈⁉…‥—–‐゠〜～-/／％%‰℃°′″ー々〻ヽヾゝゞ",
+        "ァィゥェォッャュョヮヵヶぁぃぅぇぉっゃゅょゎゕゖㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿｧｨｩｪｫｬｭｮｯｰﾞﾟ",
+        "）］\u{3000}\u{3099}\u{309A}\u{A0}\u{202F}\u{2060}\u{200D}"
+    );
+    const NEVER_LAST: &str = "([{｛〔〈《「『【〘〖〝｟«‹‘“（［｢¥￥$＄£￡€№\u{A0}\u{202F}\u{2060}\u{200D}";
+    // A mark on the letter before it stays there: combining marks, and what chooses a letter's form.
+    let joins = matches!(after, '\u{300}'..='\u{36F}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}');
+    (wide(before) || wide(after)) && !joins && !NEVER_FIRST.contains(after) && !NEVER_LAST.contains(before)
+}
+
+/// `paragraph`'s pieces that stay whole on a row, by `wrap`: each one's bytes in it, and whether a space
+/// comes before it.
+fn pieces(paragraph: &str, wrap: Wrap) -> Vec<(Range<usize>, bool)> {
+    let mut pieces = Vec::new();
+    let mut offset = 0usize;
+    for word in paragraph.split(' ') {
+        let (mut start, mut spaced) = (offset, true);
+        offset += word.len() + 1;
+        if matches!(wrap, Wrap::Characters(_)) {
+            let mut last = None;
+            for (at, c) in word.char_indices() {
+                if last.is_some_and(|last| breaks_between(last, c)) {
+                    pieces.push((start..offset - word.len() - 1 + at, spaced));
+                    (start, spaced) = (offset - word.len() - 1 + at, false);
+                }
+                last = Some(c);
+            }
+        }
+        if !word.is_empty() {
+            pieces.push((start..offset - 1, spaced));
+        }
+    }
+    pieces
+}
+
 #[allow(clippy::too_many_arguments)]
 fn measure(
     dirs: &[PathBuf],
@@ -625,7 +688,7 @@ fn measure(
     family: Option<&str>,
     language: &str,
     height: f64,
-    wrap: Option<f64>,
+    wrap: Option<Wrap>,
     style: &TextStyle,
     wait: bool,
 ) -> Result<PaperLines> {
@@ -637,7 +700,7 @@ fn measure(
     if style.path.is_some() {
         return Err(SketchError::Invalid("text on paper follows no path".into()));
     }
-    if wrap.is_some_and(|w| !w.is_finite()) {
+    if wrap.is_some_and(|(Wrap::Words(w) | Wrap::Characters(w))| !w.is_finite()) {
         return Err(SketchError::Invalid("a width to wrap text to must be finite".into()));
     }
     let (data, font, family) = paper_face(dirs, family, style.bold, style.italic)?;
@@ -672,32 +735,36 @@ fn measure(
             laid.push((paragraph.to_string(), lay(paragraph)?, (base..base + paragraph.len()).collect()));
             continue;
         };
-        let mut offset = base;
-        let mut words = paragraph.split(' ').filter_map(|word| {
-            let start = offset;
-            offset += word.len() + 1;
-            (!word.is_empty()).then_some((word, start))
-        });
-        let Some((first, start)) = words.next() else {
+        let pieces = pieces(paragraph, wrap);
+        if pieces.is_empty() {
             laid.push((String::new(), lay("")?, Vec::new()));
             continue;
-        };
-        let mut line = (first.to_string(), lay(first)?, (start..start + first.len()).collect::<Vec<_>>());
-        for (word, start) in words {
-            let longer = format!("{} {word}", line.0);
-            let wider = lay(&longer)?;
-            if wider.width <= wrap {
-                let space = line.2.last().and_then(|index| index.checked_add(1)).ok_or_else(|| flow_invalid("missing wrapped word"))?;
-                line.2.push(space);
-                line.2.extend(start..start + word.len());
-                line.0 = longer;
-                line.1 = wider;
-            } else {
-                let next = (word.to_string(), lay(word)?, (start..start + word.len()).collect());
-                laid.push(std::mem::replace(&mut line, next));
-            }
         }
-        laid.push(line);
+        // A row of these pieces: its text, one space for each run of them, and its original bytes.
+        let row = |row: &[(Range<usize>, bool)]| -> Result<(String, LaidLine, Vec<usize>)> {
+            let (mut line, mut bytes) = (String::new(), Vec::<usize>::new());
+            for (piece, spaced) in row {
+                if let (true, Some(last)) = (*spaced, bytes.last().copied()) {
+                    line.push(' ');
+                    bytes.push(last + 1);
+                }
+                line.push_str(paragraph.get(piece.clone()).ok_or_else(|| flow_invalid("missing wrapped word"))?);
+                bytes.extend(base + piece.start..base + piece.end);
+            }
+            let set = lay(&line)?;
+            Ok((line, set, bytes))
+        };
+        let mut rest = pieces.as_slice();
+        // How many pieces the row before took: the next one's likely number.
+        let mut likely = 1usize;
+        while !rest.is_empty() {
+            let (count, set) = match wrap {
+                Wrap::Words(width) => longest_by_one(rest.len(), |count| row(&rest[..count]), |set| set.1.width <= width)?,
+                Wrap::Characters(width) => longest_by_halves(rest.len(), likely, |count| row(&rest[..count]), |set| set.1.width <= width)?,
+            };
+            laid.push(set);
+            (rest, likely) = (&rest[count..], count);
+        }
     }
     let lean = SLANT_DEG.to_radians().det_tan();
     let mut placed: Vec<(usize, (f64, f64), TextRun)> = Vec::new();
@@ -735,6 +802,44 @@ fn measure(
     let lines = laid.iter().map(|(line, laid, _)| (line.clone(), laid.width)).collect();
     let runs = placed.into_iter().map(|(_, start, run)| (start, run)).collect();
     Ok(PaperLines { lines, pitch, runs, fonts: fonts.into_values().collect(), source: text.to_string(), source_spans, wrapped: wrap.is_some() })
+}
+
+/// The first of 1, 2, 3… up to `most` pieces, at least 1, whose next one doesn't `fit`, with what `set` makes
+/// of it: the rule rows had before there was another, one word more at a time.
+fn longest_by_one<T>(most: usize, set: impl Fn(usize) -> Result<T>, fits: impl Fn(&T) -> bool) -> Result<(usize, T)> {
+    let mut best = (1, set(1)?);
+    while best.0 < most {
+        let next = set(best.0 + 1)?;
+        if !fits(&next) {
+            break;
+        }
+        best = (best.0 + 1, next);
+    }
+    Ok(best)
+}
+
+/// As many pieces up to `most`, at least 1, as `fit`, with what `set` makes of them: from the `likely` number up
+/// in steps that double, then by halves. As more pieces are wider, that is the most that fit.
+fn longest_by_halves<T>(most: usize, likely: usize, set: impl Fn(usize) -> Result<T>, fits: impl Fn(&T) -> bool) -> Result<(usize, T)> {
+    let mut best = (1, set(1)?);
+    if best.0 == most || !fits(&best.1) {
+        return Ok(best);
+    }
+    // The fewest that are known not to fit.
+    let mut over = most + 1;
+    let mut next = likely.clamp(2, most);
+    let mut step = 1;
+    while best.0 + 1 < over {
+        let tried = set(next)?;
+        if fits(&tried) {
+            best = (next, tried);
+        } else {
+            over = next;
+        }
+        next = if over > most { (best.0 + step).min(most) } else { best.0 + (over - best.0) / 2 };
+        step *= 2;
+    }
+    Ok(best)
 }
 
 /// The fonts `lacking` falls back to, each with its record, and the font (by its place among
