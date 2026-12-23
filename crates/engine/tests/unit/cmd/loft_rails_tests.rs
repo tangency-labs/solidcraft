@@ -288,7 +288,7 @@ fn a_loft_to_a_point_follows_its_rail() {
     apex_sketches(&mut s);
     let to_point = |rails: Value, body: &str| json!({"sections": [{"sketch": "Base"}, {"sketch": "Tip", "point": "apex"}], "operation": "new", "body_name": body, "rails": rails});
     run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Base"}, {"sketch": "Tip", "point": "apex"}], "operation": "new", "body_name": "Cone"}));
-    run(&mut s, "solid.loft", to_point(json!([{"sketch": "Spine", "curves": ["s1"]}]), "Railed"));
+    run(&mut s, "solid.loft", to_point(json!([{"sketch": "Spine", "curves": ["side"]}]), "Railed"));
     let cone = PI * 100.0 * 40.0 / 3.0;
     let m = measure(&s, "Railed");
     assert!((m.volume - cone).abs() < 1e-4 * cone, "volume {} vs {cone}", m.volume);
@@ -309,7 +309,7 @@ fn a_loft_to_a_point_follows_its_rail() {
 #[test]
 fn a_railed_loft_to_a_point_cuts_joins_and_takes_its_sections_either_way_round() {
     let cone = PI * 100.0 * 40.0 / 3.0;
-    let rails = json!([{"sketch": "Spine", "curves": ["s1"]}]);
+    let rails = json!([{"sketch": "Spine", "curves": ["side"]}]);
     let apex_first = json!([{"sketch": "Tip", "point": "apex"}, {"sketch": "Base"}]);
     let mut s = setup();
     apex_sketches(&mut s);
