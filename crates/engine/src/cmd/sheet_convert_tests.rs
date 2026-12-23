@@ -2865,6 +2865,39 @@ fn a_converted_sheets_panel_keeps_its_key_when_the_body_before_changes_its_faces
     assert_eq!(keys(&s), ["F3/F1:+z"]);
 }
 
+/// `sheet-converted-rips-0.69.1.sc`, saved by 0.69.1: a box 60 x 40 x 20 converted from its bottom
+/// face with a bend along each of its four edges, and a flange on the front wall's top edge.
+/// 0.69.1 kept the edge of the box that each corner's rip parts in a list beside the joints.
+/// Opened, as saved and with its results at this build's numbers (where only the salt rebuilds
+/// it), each of the four rips keeps its own edge of the box, no two the same, the body stays
+/// 8965.003 mm³, and nothing is said.
+#[test]
+fn a_converted_tray_saved_by_0_69_1_keeps_each_edge_on_the_rip_that_parts_it() {
+    use solidcraft_feature_sheet_metal::JointKind;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-converted-rips-0.69.1.sc");
+    let dir = tempfile::tempdir().unwrap();
+    for file in [path.clone(), crate::tests::retagged(&path, dir.path())] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently") && !said.contains("attach"), "{file:?}: {said:?}");
+        let rips: Vec<Option<usize>> = s
+            .model
+            .state()
+            .surface_sheets
+            .iter()
+            .flat_map(|sk| sk.sheet.joints.iter())
+            .filter_map(|j| match &j.kind {
+                JointKind::Rip(rip) => Some(rip.source.map(|e| e.edge)),
+                _ => None,
+            })
+            .collect();
+        let own: std::collections::BTreeSet<usize> = rips.iter().flatten().copied().collect();
+        assert_eq!((rips.len(), own.len()), (4, 4), "{file:?}: {rips:?}");
+        assert!((volume(&mut s) - 8965.003).abs() < 0.01, "{file:?}: {}", volume(&mut s));
+    }
+}
+
 /// `sheet-converted-keys-0.66.0.sc`, saved by 0.66.0: the box `F1` converted by `F2` from its top
 /// face, the flange `F3` on its front edge, and a hole cut from a sketch on the sheet's top face.
 /// 0.66.0 keyed the converted panel by the face's place in the box (`F2/face0`). Opened, as saved

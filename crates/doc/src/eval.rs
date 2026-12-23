@@ -5065,6 +5065,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved converted sheets predating panels keyed by the names of the faces they were, not
         // the faces' places in the body (#7990), rebuild once with the features after them.
         "sheet-converted-keys-by-name".hash(&mut h);
+        // Saved converted sheets predating each rip keeping the edge of the body it parts (#34192)
+        // rebuild once, with the features after them: their cached sheets keep those edges in a
+        // list beside the joints, which this build does not read.
+        "sheet-rips-keep-their-edge-34192".hash(&mut h);
     }
     if matches!(
         f.kind,
