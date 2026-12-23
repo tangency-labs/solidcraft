@@ -387,8 +387,7 @@ fn a_closed_sheet_with_nothing_inside_trims_and_is_trimmed() {
 /// box it is refused, as the body and as the cutter.
 #[test]
 fn an_open_and_a_closed_sheet_in_one_body_trim_and_are_trimmed() {
-    let boxes = [0.0, 20.0]
-        .map(|x| solidcore_ops::make_box([x, 0.0, 0.0], [x + 10.0, 10.0, 10.0]).unwrap());
+    let boxes = [0.0, 20.0].map(|x| solidcore_ops::make_box([x, 0.0, 0.0], [10.0; 3]).unwrap());
     let both = solidcore_ops::stitch::gather(&[&boxes[0], &boxes[1]]).unwrap();
     let void = |b: &Body, void: bool| {
         let (mut record, _) = b.to_record().unwrap();
