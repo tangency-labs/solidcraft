@@ -1399,7 +1399,16 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
             }
         }
         match shell_brep_full(k, b, thickness, &[]) {
-            Ok(made) => replace_closed(k, b, made, expect),
+            Ok(made) => match replace_closed(k, b, made, expect)? {
+                Err(refused) if !symmetric => {
+                    if thicken_back_from_moved(k, b, thickness, expect)? {
+                        Ok(Ok(()))
+                    } else {
+                        Ok(Err(refused))
+                    }
+                }
+                other => Ok(other),
+            },
             Err(e) if !symmetric && thickness > 0.0 && extended_face_collapses(&e) => {
                 // (solidcraft#13704) a face whose offset collapses (a bend thickened to its axis
                 // or past it, a half sphere to its centre) is mated across only by an inward
@@ -1423,6 +1432,90 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
     })?
+}
+
+/// A sheet whose one-sided thicken leaves no closed solid, built from the other side: its faces
+/// moved as one sheet by `thickness` ([`construct_offset_sheet`]) and that sheet thickened back
+/// by as much (tangency-labs/solidcraft#37149: where a sharp seam is not square to the sheet's
+/// side edges, the moved sheet has the short edge at the seam's end that the direct thicken has
+/// no wall on). Only for a sheet that turns sharply. `true` where `b` is now the closed solid;
+/// `false` where this way gives none either, for the caller's own refusal.
+///
+/// # Errors
+/// Cancellation, and those of the sharpness test's topology and of closing the result.
+fn thicken_back_from_moved(
+    k: &mut Kernel,
+    b: &mut Brep,
+    thickness: f64,
+    expect: Expect,
+) -> solidcore::Result<bool> {
+    let options = solidcore::offset::construction::mitres::MitreOptions::default();
+    match sheet_meets_sharply(k, b, thickness, &options) {
+        Ok(true) => {}
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(false) | Err(_) => return Ok(false),
+    }
+    let moved = match construct_offset_sheet(k, b, thickness, &ConstructionOptions::default()) {
+        Ok(moved) => moved,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(false),
+    };
+    #[allow(
+        clippy::float_arithmetic,
+        reason = "the same thickness back from the moved sheet: a sign"
+    )]
+    let back = -thickness;
+    match shell_brep_full(k, &moved, back, &[]) {
+        Ok(mut made) => {
+            // (the moved sheet's edges are new and carry nothing of `b`'s, so without this
+            // the walls would not be known by the edges they stand on)
+            carry_edge_attributes(k, b, &mut made)?;
+            Ok(replace_closed(k, b, made, expect)?.is_ok())
+        }
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Gives each edge of `made` that lies on an edge of `source` (its two ends and its middle within
+/// the bodies' tolerance) that edge's lasting attributes, as a kernel edit hands an entity's
+/// attributes to what it keeps of it.
+fn carry_edge_attributes(k: &Kernel, source: &Brep, made: &mut Brep) -> solidcore::Result<()> {
+    use solidcore::query::api_queries::edge_closest_point;
+    use solidcore::topology::{edge, vertex};
+    let tolerance = source.tolerance().max(made.tolerance());
+    let edges = made.edge_list().to_vec();
+    for e in edges {
+        let (Some(curve), Some(start), Some(end)) = (
+            edge::curve(made, e)?,
+            edge::start_vertex(made, e)?,
+            edge::end_vertex(made, e)?,
+        ) else {
+            continue;
+        };
+        let points = [
+            vertex::point(made, start)?,
+            curve.evaluate_point(k, edge::interval(made, e)?.mid())?,
+            vertex::point(made, end)?,
+        ];
+        let Some(&on) = source.edge_list().iter().find(|&&s| {
+            points.iter().all(|&p| {
+                edge_closest_point(k, source, s, p).is_ok_and(|c| c.closest.distance <= tolerance)
+            })
+        }) else {
+            continue;
+        };
+        for (_, a) in source.entity_attributes(EntityRef::Edge(on)) {
+            let has = made
+                .entity_attributes(EntityRef::Edge(e))
+                .iter()
+                .any(|(_, held)| held.attribute_id() == a.attribute_id());
+            if !has && !matches!(a.behavior(), Behavior::Temp) {
+                made.add_attribute(EntityRef::Edge(e), a.make_copy())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether `e` is the extended offset's refusal of a face whose offset collapses to no surface
