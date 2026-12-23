@@ -197,11 +197,11 @@ the plane. Where the parabola tops out under three times the tolerance, the step
 the tolerance and its top, before the middle. Where the top is the tolerance itself the step ends at
 the middle, where the two run parallel and their directions show no side. So the side of two faces
 that leave the edge under 10° apart is read from how their steps have parted, each measured from its
-own edge, once that is more than the coincidence tolerance (§5), not from their directions
-(`side_by_points`). The two edges may lie up to the tolerance apart, and that offset is no side. A
-ball of radius 40 dipped 2e-5 into a cone's base was put on the wrong side of it at some positions,
-by rounding, and the cut refused. The sector's region gives the class: `region_keep` reads its void
-flag.
+own edge and the one square to the other, once that is more than the coincidence tolerance (§5), not
+from their directions (`side_by_points`). The two edges may lie up to the tolerance apart, and that
+offset is no side. A ball of radius 40 dipped 2e-5 into a cone's base was put on the wrong side of
+it at some positions, by rounding, and the cut refused. The sector's region gives the class:
+`region_keep` reads its void flag.
 
 A sector whose faces coincide is the coincident case of §5.
 

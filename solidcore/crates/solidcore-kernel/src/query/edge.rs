@@ -1067,6 +1067,13 @@ fn side_by_points(angle: f64, gap: f64, reach: f64) -> bool {
 /// sector face's, its radial partner's and the classified face's, square to the edge, and
 /// `normal` is the sector face's. A step within `reach` has no direction to read a side from: a
 /// zero one as a bound of the sector would put every face on one side.
+///
+/// The parting is the classified step's distance from the line of the step beside it, the
+/// quantity whose sign is the side. The distance between the two steps' ends also counts how far
+/// one step ran past the other: two spline faces that cross again 0.036 from the edge, never more
+/// than 4.5e-6 apart before it, end there 7e-5 apart along the face and on neither side of each
+/// other, and the side they part to beyond is their directions' (the kernel case
+/// `booleans/25632-synthetic-spline-flare`).
 fn inside_by_steps(
     steps: [Vec3; 3],
     binormals: [Vec3; 3],
@@ -1077,12 +1084,12 @@ fn inside_by_steps(
         return None;
     }
     let ([to1, to2, to3], [bin1, bin2, bin3]) = (steps, binormals);
-    let (gap2, gap3) = ((to3 - to1).length(), (to3 - to2).length());
-    let (beside, gap) = if gap2 <= gap3 {
-        (bin1, gap2)
+    let (beside, along) = if (to3 - to1).length() <= (to3 - to2).length() {
+        (bin1, to1)
     } else {
-        (bin2, gap3)
+        (bin2, to2)
     };
+    let gap = along.cross(to3).length() / along.length();
     let angle = beside.angle_between(bin3).ok()?;
     side_by_points(angle, gap, reach).then(|| to3.is_inside_sector(to1, normal, to2))
 }
@@ -2097,6 +2104,23 @@ mod tests {
             assert_eq!(read(step * x, Vec3::ZERO, step * face), None);
             assert_eq!(read(step * x, step * back, Vec3::ZERO), None);
         }
+    }
+
+    /// Two faces that cross again where the steps end, one step 7e-5 longer than the other: the
+    /// ends are farther apart than the reach, but along the faces, which shows no side. As far
+    /// apart square to the face, they show one.
+    #[test]
+    fn a_longer_step_along_the_face_shows_no_side() {
+        let (x, back) = (Vec3::X, Vec3::new(-1.0, 0.0, 0.0));
+        let read = |across: f64| {
+            let face = Vec3::new(3.554e-2, across, 0.0);
+            let steps = [3.561e-2 * x, 3.561e-2 * back, face];
+            inside_by_steps(steps, [x, back, face], Vec3::Y, 1e-5)
+        };
+        for across in [1e-8, -1e-8, 5e-6, -5e-6] {
+            assert_eq!(read(across), None, "{across}");
+        }
+        assert_eq!((read(7e-5), read(-7e-5)), (Some(true), Some(false)));
     }
 
     #[test]
