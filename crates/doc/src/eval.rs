@@ -29786,8 +29786,10 @@ fn own_copies_noting(
 /// A pattern's copies, and for one along a closed path whose copies come back onto the original,
 /// the pattern with those copies left out (as excluded ones are, so the others keep their
 /// places in the count) and the warning that says so. Joining or cutting the same shape again
-/// changes nothing, and the boolean can refuse two shapes that nearly coincide (#36547). Copies
-/// that stay bodies of their own, and sources other than joins and cuts, are all kept.
+/// adds nothing to the original, and the boolean can refuse two shapes that nearly coincide
+/// (#36547). Where a feature between the original and the pattern changed the bodies there (a
+/// hole filled again, a boss cut through), a copy would undo that change; it is left out too.
+/// Copies that stay bodies of their own, and sources other than joins and cuts, are all kept.
 fn looped_copies(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<(Vec<Mat>, Option<(PatternKind, String)>)> {
     let closed_path = std::cell::Cell::new(None);
     let mats = own_copies_noting(doc, vals, st, f, Some(&closed_path))?;
