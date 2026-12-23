@@ -2608,8 +2608,8 @@ mod tests {
     fn gaps_in_period_preserves_main_order_for_equal_gaps() {
         let spans = [
             [0.0, 0.5235987755982988],
-            [1.5707963267948966, 2.0943951023931953],
-            [3.141592653589793, 3.6651914291880923],
+            [std::f64::consts::FRAC_PI_2, 2.0943951023931953],
+            [PI, 3.6651914291880923],
             [4.71238898038469, 5.235987755982988],
         ];
         let gaps = gaps_in_period(&spans, -PI, PI);
