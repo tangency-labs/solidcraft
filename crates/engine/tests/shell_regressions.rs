@@ -484,6 +484,34 @@ fn a_wall_with_close_breaks_before_its_end_imports() {
     assert!((solid - 8800.0).abs() < 1e-6, "block: {solid}");
 }
 
+/// `shell-close-knot-quadratic-wall-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI:
+/// the block of `shell-close-knot-quadratic-wall.step`, imported. 0.69.0 refused a shell of it.
+/// Opened now it is the same 8800 mm³, and it shells 1.5 mm with the top open.
+///
+/// By hand: the wall is the parabola (x, y) = (40 − 36u − 4u², 20 + 12u(1 − u)) for u from 0 to 1.
+/// The cavity is 10 − 1.5 = 8.5 mm deep, and its section lies between y = 1.5, x = 1.5,
+/// x = 38.5 and the parabola moved 1.5 mm along its inward normal,
+/// (x, y) + 1.5 (−y′, x′) / √(x′² + y′²), with x′ = −36 − 8u and y′ = 12 − 24u. That curve
+/// reaches x = 38.5 at u = 0.029167 and x = 1.5 at u = 0.974428, and the integral of y − 1.5
+/// over x between them, taken numerically, is 707.614943 mm². So the shell is
+/// 8800 − 8.5 × 707.614943 = 2785.272986 mm³.
+#[test]
+fn a_wall_with_close_breaks_saved_by_0_69_0_opens_and_shells() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-close-knot-quadratic-wall-0.69.0.sc");
+    let mut s = crate::session();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "{said:?}");
+    sound(&s);
+    let solid = volume(&s);
+    assert!((solid - 8800.0).abs() < 1e-6, "block: {solid}");
+    run(&mut s, "solid.shell", json!({"faces": [[20, 5, 10]], "thickness": 1.5}));
+    sound(&s);
+    let got = volume(&s);
+    assert!((got - 2_785.272_986).abs() < 1e-4, "shell volume {got}");
+}
+
 /// A cylinder cut through the wall of a closed shell into its void (#20766).
 /// SMLib boolean difference creates cellular decomposition in void space outside
 /// the solid; the export must omit void-void partition faces rather than failing.
