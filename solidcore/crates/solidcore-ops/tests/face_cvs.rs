@@ -2521,4 +2521,3 @@ fn an_edit_face_on_a_changed_net_that_moves_a_shared_edge_is_refused() {
         "{refused:?}"
     );
 }
-
