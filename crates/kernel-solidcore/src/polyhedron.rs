@@ -308,8 +308,11 @@ pub fn draft_faces(b: &Body, faces: &[usize], neutral: &solidcore_record::Plane,
 pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "offset_faces");
     b.require_brep("offset faces")?;
-    if !distance.is_finite() || distance.abs() > 1e6 {
-        return Err(KernelError::Invalid("offset distance".into()));
+    if !distance.is_finite() {
+        return Err(KernelError::Invalid("the offset distance must be finite".into()));
+    }
+    if distance.abs() > 1e6 {
+        return Err(KernelError::Invalid("the offset distance must be at most 1000000 mm either way".into()));
     }
     let healed = crate::boolean_record::healed(b)?.with_split_lines(b.splits.clone());
     let (moved, _) = crate::offset_backend::offset_faces(&healed, at, distance)?;
