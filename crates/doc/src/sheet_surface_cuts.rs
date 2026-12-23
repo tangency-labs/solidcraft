@@ -55,6 +55,7 @@ use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface, planar_regions_
 
 use crate::sheet::FlatWork;
 use crate::sheet_surface::{Piece, holds_clear};
+use crate::sheet_surface_fold::face_to_face;
 use crate::sheet_surface_shadow::{Carrier, Fibers, Folded, Slab, around, components, reached, same_surface, shadow, walls as made, within};
 use crate::{DocError, Feature, FeatureKind, ModelState, Result, SurfaceSheet};
 
@@ -2255,6 +2256,8 @@ fn onto_panels(
     // Folded, the pieces of the flat (by their places in its list) that some wall of the cut
     // reaches.
     let mut touched: BTreeSet<usize> = BTreeSet::new();
+    // Panels lying face to face that a cut took through both of at once.
+    let mut through_laps: BTreeSet<usize> = BTreeSet::new();
     if let Some(walls) = walls.filter(|w| !w.is_empty()) {
         let fold =
             if sk.unfolded { None } else { Some(crate::sheet_surface_convert::fold_onto(&sk.sheet, &dev, &sk.places).map_err(|e| e.to_string())?) };
@@ -2276,6 +2279,10 @@ fn onto_panels(
             taken.claimed.extend(crossing.iter().copied());
         }
         let folded = Folded::new(carriers(sk, &dev, fold.as_ref(), &pieces)?, fold.as_ref(), t);
+        let laps = match &fold {
+            Some(fold) => face_to_face(&sk.sheet, fold, &dev, &pieces, t, &mut FlatWork::new()).map_err(|e| e.to_string())?,
+            None => Vec::new(),
+        };
         for group in components(&qb, walls).map_err(|e| e.to_string())?.into_iter().filter(|_| flat.is_none()) {
             let reach = reached(&qb, &folded, &group, sag).map_err(|e| e.to_string())?;
             let piece = |k: &usize| pieces.get(*k).map(|p| p.0);
@@ -2308,6 +2315,43 @@ fn onto_panels(
                 continue;
             }
             touched.extend(reach.iter().copied());
+            // Where two panels lie face to face their bodies are one, and one wall runs through
+            // both: it goes through neither panel's slab but through the two together.
+            let reached_panels: Option<BTreeSet<usize>> = reach
+                .iter()
+                .map(|k| match piece(k) {
+                    Some(Piece::Panel(i)) => Some(i),
+                    _ => None,
+                })
+                .collect();
+            let lap = laps.iter().find(|(i, j, _)| reached_panels.as_ref().is_some_and(|r| *r == BTreeSet::from([*i, *j])));
+            if let (Some(&(i, j, [s0, s1])), Some(fold)) = (lap, &fold)
+                && let (Some(Some(first)), Some(Some(second))) = (fold.places.get(i), fold.places.get(j))
+            {
+                let (lo, hi) = (s0.min(s1).min(0.0), s0.max(s1).max(t));
+                let both = Rigid3 { shift: first.shift + first.z * lo, ..*first };
+                let slab = Slab::new(&FLAT, both, hi - lo);
+                // A cut that doesn't run through both is read as any other.
+                if let Ok(through) = shadow(now, &qb, &slab, &group, &names(sk, &pieces, &reach), 0.0, tol, sag) {
+                    let onto = second.inverse();
+                    for r in through {
+                        let other = crate::sheet_surface_convert::rigid_region(&r, |q| {
+                            let w = onto.point(both.point(Vec3::new(q.x, q.y, 0.0)));
+                            Vec2::new(w.x, w.y)
+                        });
+                        for (panel, region) in [(i, r), (j, other)] {
+                            let at = dev.placements.get(panel).copied().flatten().ok_or("a panel of the sheet has no place in the flat")?;
+                            across.push(at.region(&region));
+                            out.sheet.cuts.push(Cut { panel, region });
+                        }
+                    }
+                    through_laps.extend([i, j]);
+                    crossing.extend(group.iter().copied());
+                    taken.claimed.extend(group);
+                    taken.shadowed = true;
+                    continue;
+                }
+            }
             let through = shadow(now, &qb, &folded, &group, &names(sk, &pieces, &reach), 0.0, tol, sag)?;
             // Each region is kept in the chart of the panel where it lies (see `holder`).
             for r in &through {
@@ -2354,6 +2398,11 @@ fn onto_panels(
             _ => (panel.region.clone(), sk.panel_origins(p), here),
         };
         taken.claimed.extend(here.iter().copied());
+        // What went through a lap is read above. A face of it that lies on the other panel is no
+        // face of the body, so with no wall of its own here there is nothing more to read.
+        if strict && here.is_empty() && through_laps.contains(&p) {
+            continue;
+        }
         if !plane {
             // A roll: what went through it is its walls' shadow.
             if here.is_empty() {

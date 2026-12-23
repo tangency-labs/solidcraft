@@ -249,14 +249,16 @@ pub(crate) fn solid(
     solid_of(&Folded { dev, fold: Some(fold), flat: None, t }, pieces, forms, perforations, work, name)
 }
 
-/// How the panels of `sheet` part into pieces to sew, each on its own, so that no sewn body has
-/// one of its flat panels' faces on another's: the group of each panel and of each of the fold's
-/// zones, or `None` where no two panels lie face to face (the sheet is sewn as one).
-///
-/// Of two such panels the later one is parted from the earlier, with all that hangs from it, at
-/// the first bend or seam on the way from it to the earlier one.
-fn lying_apart(sheet: &Sheet, f: &Folded<'_>, pieces: &[(Piece, Region2)], work: &mut FlatWork) -> Result<Option<(Vec<usize>, Vec<usize>)>> {
-    let Some(fold) = f.fold else { return Ok(None) };
+/// The pairs of `sheet`'s flat panels that lie face to face where `fold` puts them, as a lap's tab
+/// on its wall: the two panels, and how deep the second's two faces lie from the first's surface.
+pub(crate) fn face_to_face(
+    sheet: &Sheet,
+    fold: &Fold,
+    dev: &Development,
+    pieces: &[(Piece, Region2)],
+    t: f64,
+    work: &mut FlatWork,
+) -> Result<Vec<(usize, usize, [f64; 2])>> {
     // Each flat panel's material, in its own chart, and where the fold puts that chart.
     let mut flat: Vec<(usize, Rigid3, Region2)> = Vec::new();
     for (piece, region) in pieces {
@@ -264,7 +266,7 @@ fn lying_apart(sheet: &Sheet, f: &Folded<'_>, pieces: &[(Piece, Region2)], work:
         if !sheet.panels.get(i).is_some_and(|p| matches!(p.surface, Surface::Plane)) {
             continue;
         }
-        let (Some(Some(place)), Some(Some(at))) = (fold.places.get(i), f.dev.placements.get(i)) else { continue };
+        let (Some(Some(place)), Some(Some(at))) = (fold.places.get(i), dev.placements.get(i)) else { continue };
         flat.push((i, *place, at.inverse().region(region)));
     }
     work.charge(flat.len().saturating_mul(flat.len()))?;
@@ -275,8 +277,8 @@ fn lying_apart(sheet: &Sheet, f: &Folded<'_>, pieces: &[(Piece, Region2)], work:
                 continue;
             }
             // The other panel's two faces, as depths from this one's surface.
-            let Some([s0, s1]) = cad_geom::plane_geom::slab_depths((a.shift, a.z), (b.shift, b.z), f.t) else { continue };
-            if (s0.min(s1) - f.t).abs() > ONE_FACE && s0.max(s1).abs() > ONE_FACE {
+            let Some([s0, s1]) = cad_geom::plane_geom::slab_depths((a.shift, a.z), (b.shift, b.z), t) else { continue };
+            if (s0.min(s1) - t).abs() > ONE_FACE && s0.max(s1).abs() > ONE_FACE {
                 continue;
             }
             let inverse = a.inverse();
@@ -286,17 +288,31 @@ fn lying_apart(sheet: &Sheet, f: &Folded<'_>, pieces: &[(Piece, Region2)], work:
             });
             let shared = kernel::planar_regions_boolean(std::slice::from_ref(own), std::slice::from_ref(&onto), kernel::BoolOp::Intersect, 1e-7);
             if shared.is_ok_and(|r| r.iter().map(Region2::area).sum::<f64>() > 1e-6) {
-                lying.push(((*i).min(*j), (*i).max(*j)));
+                // The depths are from the surface of the pair's first panel here, `i`.
+                lying.push((*i, *j, [s0, s1]));
             }
         }
     }
+    Ok(lying)
+}
+
+/// How the panels of `sheet` part into pieces to sew, each on its own, so that no sewn body has
+/// one of its flat panels' faces on another's: the group of each panel and of each of the fold's
+/// zones, or `None` where no two panels lie face to face (the sheet is sewn as one).
+///
+/// Of two such panels the later one is parted from the earlier, with all that hangs from it, at
+/// the first bend or seam on the way from it to the earlier one.
+fn lying_apart(sheet: &Sheet, f: &Folded<'_>, pieces: &[(Piece, Region2)], work: &mut FlatWork) -> Result<Option<(Vec<usize>, Vec<usize>)>> {
+    let Some(fold) = f.fold else { return Ok(None) };
+    let lying = face_to_face(sheet, fold, f.dev, pieces, f.t, work)?;
     if lying.is_empty() {
         return Ok(None);
     }
     let mut group = vec![0usize; sheet.panels.len()];
     let mut cut = vec![false; sheet.joints.len()];
     let mut groups = 0usize;
-    for (earlier, later) in lying {
+    for (i, j, _) in lying {
+        let (earlier, later) = (i.min(j), i.max(j));
         // Each round cuts one more joint, so a ring of them ends too.
         while group.get(earlier) == group.get(later) {
             work.charge(sheet.joints.len().saturating_mul(sheet.panels.len()))?;
