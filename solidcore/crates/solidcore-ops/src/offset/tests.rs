@@ -6500,6 +6500,85 @@ fn transform_face_refuses_an_inverted_box_and_restores_its_input() {
     assert!(rel(volume(&b), ABC) <= 1e-9);
 }
 
+/// solidcraft#36753: a block of 60 x 50 x 20 with a pocket, a bore through the pocket's floor and a
+/// closed hollow (a ball) under it. The bore keeps the turned floor from closing, so the move
+/// is refused as it is without the hollow; the block's open skin was dropped and the hollow,
+/// filled, came back as the part. A separate piece (a cube beside the block, or one inside a box
+/// hollow) was left the same way, and the move is refused with it too. With no bore and a move that stops short of the ball, the floor
+/// goes down 1 at its middle line and the move builds: the block less the pocket, now
+/// 15.64 + 1 deep on average, and the ball.
+#[test]
+fn transform_face_does_not_keep_a_hollow_as_the_part() {
+    all_fixes();
+    let cut = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let pocketed = || {
+        let pocket = make_box([16.44, 10.52, 4.36], [13.86, 11.39, 20.0]).unwrap();
+        cut(make_box([0.0; 3], [60.0, 50.0, 20.0]).unwrap(), pocket)
+    };
+    let hollowed = |b: Body| cut(b, make_sphere([24.49, 16.685, 2.18], 0.45).unwrap());
+    let bored = |b: Body| {
+        let bore = make_cylinder([0.0; 3], 0.91, 52.0).unwrap();
+        let along_y = crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], -PI / 2.0).unwrap();
+        bore.transform(&along_y).unwrap();
+        let to = crate::affine::translation([29.79, -1.0, 4.03]).unwrap();
+        bore.transform(&to).unwrap();
+        cut(b, bore)
+    };
+    let middle = [23.37, 16.215, 4.36];
+    let turn = |b: &Body, by: f64, degrees: f64| {
+        let o = order(b);
+        let floor = through(b, &o, middle);
+        transform_face(
+            b,
+            &o,
+            floor,
+            [0.0, 0.0, by],
+            middle,
+            [0.0, 1.0, 0.0],
+            degrees * PI / 180.0,
+        )
+    };
+    let joined = |b: Body, corner: [f64; 3]| {
+        let cube = make_box(corner, [5.0; 3]).unwrap();
+        crate::boolean::boolean(b, cube, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    let beside = |b: Body| joined(b, [80.0, 0.0, 0.0]);
+    let boxed = |b: Body| {
+        let hollow = make_box([40.0, 34.0, 4.0], [12.0; 3]).unwrap();
+        joined(cut(b, hollow), [43.0, 37.0, 7.0])
+    };
+    for b in [
+        bored(pocketed()),
+        hollowed(bored(pocketed())),
+        beside(bored(pocketed())),
+        beside(hollowed(bored(pocketed()))),
+        boxed(bored(pocketed())),
+    ] {
+        let (whole, counts) = (volume(&b), b.counts().unwrap());
+        let moved = turn(&b, -5.95, 8.64);
+        assert!(moved.is_err(), "{moved:?}: {}", volume(&b));
+        assert_eq!(b.counts().unwrap(), counts);
+        assert!(rel(volume(&b), whole) <= 1e-12);
+        b.check_solid().unwrap();
+    }
+    let ball = 4.0 / 3.0 * PI * 0.45 * 0.45 * 0.45;
+    let block = 60_000.0 - 13.86 * 11.39 * 16.64;
+    for (b, want) in [
+        (hollowed(pocketed()), block - ball),
+        (beside(hollowed(pocketed())), block - ball + 125.0),
+        (boxed(pocketed()), block - 1728.0 + 125.0),
+    ] {
+        assert!(turn(&b, -1.0, 3.0).unwrap());
+        assert!(rel(volume(&b), want) <= 1e-9, "{} not {want}", volume(&b));
+    }
+}
+
 #[test]
 fn transform_face_checks_inputs_before_accepting_identity() {
     all_fixes();
@@ -10465,7 +10544,7 @@ mod drafts {
     /// sides are all within the tolerance, to rounding (32 roundings of the largest coordinate,
     /// about 7e-14 at 20), is dropped before the stitch and the block ends in a point: read
     /// sharply, the sides of a top of 0.00001 fell on either side of it. A strip 10 long and
-    /// 0.00001 wide stays, as before. The rows of [`DRAFTED_TOPS_STILL_REFUSED`] are left out.
+    /// 0.00001 wide ends in a ridge the same way (#33059).
     /// (The block, then per top its width, the angle atan((b - width) / 2c), and its faces.)
     #[test]
     fn four_sides_drafted_until_the_top_is_a_square_of_about_a_tolerance() {
@@ -10528,7 +10607,7 @@ mod drafts {
                 [30.0, 20.0, 20.0],
                 vec![
                     (9.9e-6, 0.463_647_411_000_786_55, 5),
-                    (10.0e-6, 0.463_647_409_000_786_16, 6),
+                    (10.0e-6, 0.463_647_409_000_786_16, 5),
                     (10.1e-6, 0.463_647_407_000_785_7, 6),
                     (12.0e-6, 0.463_647_369_000_777_24, 6),
                 ],
@@ -10552,12 +10631,6 @@ mod drafts {
             let s = (w - top) / (2.0 * h);
             let want = a * w * h - s * h * h * (a + w) + 4.0 / 3.0 * s * s * h * h * h;
             for c in [[0.0; 3], [1000.0, -2000.0, 500.0]] {
-                let refused = DRAFTED_TOPS_STILL_REFUSED
-                    .iter()
-                    .any(|&(size, t, place, _)| size == [a, w, h] && t == top && place == c);
-                if refused {
-                    continue;
-                }
                 let at = format!("{a} x {w} x {h}, top {top} at {c:?}");
                 let b = match draft_to_a_top([a, w, h], c, angle) {
                     Ok(b) => b,
@@ -10591,68 +10664,119 @@ mod drafts {
         draft(&b, &o, &sides, c, Z, Z, angle).map(|()| b)
     }
 
-    /// The rows of [`four_sides_drafted_until_the_top_is_a_square_of_about_a_tolerance`] that are
-    /// refused, as on main, by causes not found yet: the strip exactly a tolerance wide at the
-    /// far place, and a top 5e-6 longer than wide at three widths. (The block, the top's width,
-    /// the place, the angle.)
-    const DRAFTED_TOPS_STILL_REFUSED: [([f64; 3], f64, [f64; 3], f64); 7] = [
-        (
-            [30.0, 20.0, 20.0],
-            10.0e-6,
-            [1000.0, -2000.0, 500.0],
-            0.463_647_409_000_786_16,
-        ),
-        (
-            [30.000_005, 30.0, 20.0],
-            7.0e-6,
-            [0.0; 3],
-            0.643_500_996_793_275,
-        ),
-        (
-            [30.000_005, 30.0, 20.0],
-            7.0e-6,
-            [1000.0, -2000.0, 500.0],
-            0.643_500_996_793_275,
-        ),
-        (
-            [30.000_005, 30.0, 20.0],
-            9.9e-6,
-            [0.0; 3],
-            0.643_500_950_393_265_6,
-        ),
-        (
-            [30.000_005, 30.0, 20.0],
-            9.9e-6,
-            [1000.0, -2000.0, 500.0],
-            0.643_500_950_393_265_6,
-        ),
-        (
-            [30.000_005, 30.0, 20.0],
-            10.0e-6,
-            [0.0; 3],
-            0.643_500_948_793_265_1,
-        ),
-        (
-            [30.000_005, 30.0, 20.0],
-            10.0e-6,
-            [1000.0, -2000.0, 500.0],
-            0.643_500_948_793_265_1,
-        ),
-    ];
-
-    /// The rows of [`DRAFTED_TOPS_STILL_REFUSED`], which should build: refused as on main by the
-    /// body's check (16002 test 34, 16011), cause not found.
+    /// #33059: a top at most a tolerance wide and longer than that closes to a ridge along its
+    /// middle line, wherever the block stands and however it is turned. Each end wall used to keep
+    /// the corner of one side or the other, by the order its short edge closed: on a top with
+    /// a diagonal under 0.00002 the two corners across it were glued, and the ridge, on one side,
+    /// was off the other wall by more than its own length allows. A strip exactly a tolerance wide
+    /// was kept or closed by the last digits of its coordinates, and refused at 22 of 54 places.
+    /// (The block, then per top its width, the angle atan((b - width) / 2c), and its faces.)
     #[test]
-    #[ignore = "refused as on main (#32548): the strip at the far place and the oblong top, cause not found"]
-    fn drafted_tops_still_refused_as_on_main_build() {
+    fn four_sides_drafted_until_the_top_is_a_strip_within_a_tolerance_wide_end_in_a_ridge() {
         all_fixes();
+        let blocks = [
+            (
+                [30.000_005, 30.0, 20.0],
+                vec![
+                    (6.0e-6, 0.643_501_012_793_277_5, 5),
+                    (7.0e-6, 0.643_500_996_793_275, 5),
+                    (9.9e-6, 0.643_500_950_393_265_6, 5),
+                    (10.0e-6, 0.643_500_948_793_265_1, 5),
+                    (10.01e-6, 0.643_500_948_633_265_1, 6),
+                ],
+            ),
+            (
+                [30.000_002, 30.0, 20.0],
+                vec![
+                    (9.9e-6, 0.643_500_950_393_265_6, 5),
+                    (10.0e-6, 0.643_500_948_793_265_1, 5),
+                ],
+            ),
+            (
+                [0.300_005, 0.3, 0.2],
+                vec![
+                    (9.9e-6, 0.643_485_268_605_104_2, 5),
+                    (10.0e-6, 0.643_485_108_601_283_4, 5),
+                ],
+            ),
+            (
+                [30_000.000_005, 30_000.0, 20_000.0],
+                vec![
+                    (9.9e-6, 0.643_501_108_634_884_3, 5),
+                    (10.0e-6, 0.643_501_108_633_284_4, 5),
+                ],
+            ),
+            (
+                [30.0, 20.0, 20.0],
+                vec![
+                    (10.0e-6, 0.463_647_409_000_786_16, 5),
+                    (10.01e-6, 0.463_647_408_800_786_1, 6),
+                ],
+            ),
+        ];
+        let places = [
+            [0.0; 3],
+            [1000.0, -2000.0, 500.0],
+            [0.14, 0.6, -0.87],
+            [-97.09, 51.12, -50.09],
+            [40.53, -0.7, -77.16],
+        ];
         let mut failed = Vec::new();
-        for ([a, w, h], top, c, angle) in DRAFTED_TOPS_STILL_REFUSED {
-            if let Err(e) = draft_to_a_top([a, w, h], c, angle) {
-                failed.push(format!("{a} x {w} x {h}, top {top} at {c:?}: {e:?}"));
+        for (size, tops) in &blocks {
+            let [a, w, h] = *size;
+            for &(top, angle, faces) in tops {
+                let s = (w - top) / (2.0 * h);
+                let want = a * w * h - s * h * h * (a + w) + 4.0 / 3.0 * s * s * h * h * h;
+                for (c, turned) in places.iter().flat_map(|&c| [(c, false), (c, true)]) {
+                    let at = format!("{a} x {w} x {h}, top {top} at {c:?}, turned {turned}");
+                    let b = match draft_to_a_turned_top(*size, c, angle, turned) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            failed.push(format!("{at}: {e:?}"));
+                            continue;
+                        }
+                    };
+                    let report = b.check(crate::CheckLevel::All).unwrap();
+                    let (got, v) = (b.counts().unwrap()[0], volume(&b));
+                    if !(report.is_valid() && got == faces && rel(v, want) < 1e-9) {
+                        failed.push(format!("{at}: {got} faces, {v} for {want} {}", report.text));
+                    }
+                }
             }
         }
         assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// [`draft_to_a_top`], the block first turned (`turned`) about its corner `c` by the turn that
+    /// takes z to (2, 1, 2) / 3, x to (1, 2, -2) / 3 and y to (-2, 2, 1) / 3.
+    fn draft_to_a_turned_top(
+        size: [f64; 3],
+        c: [f64; 3],
+        angle: f64,
+        turned: bool,
+    ) -> Result<crate::Body, Error> {
+        if !turned {
+            return draft_to_a_top(size, c, angle);
+        }
+        let [a, w, h] = size;
+        let b = make_box([0.0; 3], [a, w, h]).unwrap();
+        let o = order(&b);
+        let sides = [
+            side(&b, &o, 0, 0.0),
+            side(&b, &o, 0, a),
+            side(&b, &o, 1, 0.0),
+            side(&b, &o, 1, w),
+        ];
+        let (one, two) = (1.0 / 3.0, 2.0 / 3.0);
+        b.transform(&[
+            [one, two, -two, 0.0],
+            [-two, two, one, 0.0],
+            [two, one, two, 0.0],
+            [c[0], c[1], c[2], 1.0],
+        ])
+        .unwrap();
+        let up = [two, one, two];
+        draft(&b, &o, &sides, c, up, up, angle).map(|()| b)
     }
 
     /// A block's four sides drafted about its base until the top face is 0.00002 wide: twice the
