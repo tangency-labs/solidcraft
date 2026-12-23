@@ -877,3 +877,53 @@ fn cylinder_axial_extent_and_angle_in_v_read_a_tube_face() {
         "{ext:?}"
     );
 }
+
+/// `sharp_edge_side` distinguishes outward, inward, and unreadable/unclassifiable edges instead of
+/// collapsing failures and smooth edges into inward.
+#[test]
+fn sharp_edge_side_classifies_outward_inward_and_unreadable() {
+    let b = tetra();
+    let q = Query::new(&b);
+    for e in 0..b.edges.len() {
+        assert_eq!(q.sharp_edge_side(e, 0.05, 1e-6), Some(true), "edge {e}");
+    }
+    assert_eq!(q.sharp_edge_side(b.edges.len(), 0.05, 1e-6), None);
+    for angle in [0.0, f64::NAN, std::f64::consts::PI, 2.5] {
+        assert_eq!(q.sharp_edge_side(0, angle, 1e-6), None, "angle {angle}");
+    }
+
+    let mut inverted = tetra();
+    for shell in &mut inverted.shells {
+        if let Shell::Faces { faces, .. } = shell {
+            for f in faces {
+                f.forward = !f.forward;
+            }
+        }
+    }
+    let qi = Query::new(&inverted);
+    for e in 0..inverted.edges.len() {
+        assert_eq!(qi.sharp_edge_side(e, 0.05, 1e-6), Some(false), "edge {e}");
+    }
+
+    let mut bad_interval = tetra();
+    bad_interval.edges[0].interval = [f64::NAN, 1.0];
+    assert_eq!(
+        Query::new(&bad_interval).sharp_edge_side(0, 0.05, 1e-6),
+        None
+    );
+
+    let mut moved_face = tetra();
+    let f = moved_face.edges[0].uses[0].face as usize;
+    moved_face.faces[f].surface = Surface::Plane {
+        origin: [0., 0., 100.],
+        u_axis: [1., 0., 0.],
+        v_axis: [0., 1., 0.],
+    };
+    assert_eq!(Query::new(&moved_face).sharp_edge_side(0, 0.05, 1e-6), None);
+
+    let t = tube();
+    let qt = Query::new(&t);
+    for e in 0..t.edges.len() {
+        assert_eq!(qt.sharp_edge_side(e, 0.05, 1e-6), None, "tube edge {e}");
+    }
+}
