@@ -727,6 +727,12 @@ impl Sketch {
                         flags: OffsetRoleFlags::of(curve),
                     });
                 }
+                // The exact offset keeps its corners to itself. One that another curve was drawn
+                // from stays an ordinary offset.
+                let corners: BTreeSet<_> = roles.iter().flat_map(|r| [&r.start, &r.end]).filter_map(|id| self.point_index(id)).collect();
+                if self.curves.iter().any(|c| !record.outputs.contains(&c.id) && corners.iter().any(|&p| c.kind.uses(p))) {
+                    return Ok(false);
+                }
                 OffsetTopology { version: 1, id: self.fresh("o")?, roles }
             }
         };
