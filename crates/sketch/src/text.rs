@@ -25,6 +25,7 @@ use crate::fonts::fallback::{self, Han, Query};
 use crate::fonts::{DEFAULT_FONT_FAMILY, FontData, SavedFontNote, face_at, face_family, font_data_saved, font_data_styled, font_dirs, variable_bold};
 use crate::link::{LinkGeom, LinkKind, LinkSource, MAX_LINK_ENTITIES};
 use crate::model::{Result, Sketch, SketchError};
+use crate::text_corners;
 
 /// Most characters in one text.
 pub const MAX_TEXT_CHARS: usize = 1000;
@@ -100,25 +101,24 @@ impl Outline {
             let s = self.start;
             self.line(s);
         }
-        if self.replacements.is_empty() {
-            return;
-        }
-        let mut original = self.loops.clone();
-        for &(loop_index, index, [p0, p1, p2, p3]) in &self.replacements {
-            if let Some(seg) = original.get_mut(loop_index).and_then(|l| l.get_mut(index)) {
-                *seg = Seg2::Cubic { p0, p1, p2, p3 };
+        if !self.replacements.is_empty() {
+            let mut original = self.loops.clone();
+            for &(loop_index, index, [p0, p1, p2, p3]) in &self.replacements {
+                if let Some(seg) = original.get_mut(loop_index).and_then(|l| l.get_mut(index)) {
+                    *seg = Seg2::Cubic { p0, p1, p2, p3 };
+                }
             }
-        }
-        for &(loop_index, index, points) in &self.replacements {
-            let others: Vec<_> = original.iter().enumerate().filter(|(i, _)| *i != loop_index).map(|(_, l)| l.clone()).collect();
-            if !solidcraft_geom::cubic_cleanup_chord(points, self.noise, &others)
-                && let Some(seg) = self.loops.get_mut(loop_index).and_then(|l| l.get_mut(index))
-            {
-                let [p0, p1, p2, p3] = points;
-                *seg = Seg2::Cubic { p0, p1, p2, p3 };
+            for &(loop_index, index, points) in &self.replacements {
+                let others: Vec<_> = original.iter().enumerate().filter(|(i, _)| *i != loop_index).map(|(_, l)| l.clone()).collect();
+                if !solidcraft_geom::cubic_cleanup_chord(points, self.noise, &others)
+                    && let Some(seg) = self.loops.get_mut(loop_index).and_then(|l| l.get_mut(index))
+                {
+                    let [p0, p1, p2, p3] = points;
+                    *seg = Seg2::Cubic { p0, p1, p2, p3 };
+                }
             }
+            self.replacements.clear();
         }
-        self.replacements.clear();
     }
     fn cubic(&mut self, c1: Vec2, c2: Vec2, to: Vec2) {
         let (a, b) = (self.cur, to);
@@ -1136,15 +1136,27 @@ pub(crate) fn lay_text_with_missing_in(
                     }
                 };
                 let up = Vec2::new(-dir.y, dir.x);
-                let map = Box::new(move |gx: f32, gy: f32| {
-                    let (gx, gy) = (f64::from(gx) * face_scale, f64::from(gy) * face_scale);
-                    origin + dir * (gx + gy * face_shear) + up * (gy + rise)
-                });
-                let mut ob =
-                    Outline { replacements: Vec::new(), loops: Vec::new(), start: origin, cur: origin, noise: height * GLYPH_NOISE_FRACTION, map };
-                let _ = face_metrics.face.outline_glyph(gid, &mut ob);
-                ob.finish();
-                out.extend(ob.loops.iter().flatten().filter_map(LinkGeom::from_seg));
+                let noise = height * GLYPH_NOISE_FRACTION;
+                let outline = |origin: Vec2, dir: Vec2, up: Vec2, rise: f64| {
+                    let map = Box::new(move |gx: f32, gy: f32| {
+                        let (gx, gy) = (f64::from(gx) * face_scale, f64::from(gy) * face_scale);
+                        origin + dir * (gx + gy * face_shear) + up * (gy + rise)
+                    });
+                    let mut ob = Outline { replacements: Vec::new(), loops: Vec::new(), start: origin, cur: origin, noise, map };
+                    let _ = face_metrics.face.outline_glyph(gid, &mut ob);
+                    ob.finish();
+                    ob.loops
+                };
+                let mut loops = outline(origin, dir, up, rise);
+                // Asked of the glyph upright at the sketch's origin, so every copy of a letter gets
+                // the same answer, whatever way it faces, and it is worked out once.
+                let upright = outline(Vec2::ZERO, Vec2::X, Vec2::new(0.0, 1.0), 0.0);
+                if let Some(how) = text_corners::corner_for(&upright, noise, height)?
+                    && let Some(cut) = text_corners::cut_as(&upright, &loops, noise, how)
+                {
+                    loops = cut;
+                }
+                out.extend(loops.iter().flatten().filter_map(LinkGeom::from_seg));
                 // A font can give a glyph any number of points: stop where the link would be refused anyway.
                 if out.len() > MAX_LINK_ENTITIES {
                     return Err(SketchError::TooLarge);
@@ -1485,6 +1497,7 @@ mod style_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcraft_geom::TextCorner;
 
     #[test]
     fn letters_have_closed_outlines_at_the_cap_height() {
@@ -1590,6 +1603,105 @@ mod tests {
             map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
         };
         ob.cubic(points[1], points[2], points[3]);
+        assert_eq!(ob.loops[0][0], Seg2::Cubic { p0: points[0], p1: points[1], p2: points[2], p3: points[3] });
+    }
+
+    #[test]
+    fn ordinary_letters_have_no_curve_to_cut() {
+        let data = crate::fonts::font_data(None).unwrap();
+        let metrics = TextMetrics::new(&data, &TextStyle::default()).unwrap();
+        for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".chars() {
+            let loops = metrics.outline(metrics.face.glyph_index(letter).unwrap());
+            for corner in [TextCorner::Pointed, TextCorner::Flat] {
+                assert_eq!(text_corners::cut(&loops, metrics.cap * GLYPH_NOISE_FRACTION, text_corners::Cut::shortest(corner)), None, "{letter}");
+            }
+        }
+    }
+
+    /// A letter's direction has no part in whether it needs a corner, so turned copies share the
+    /// upright letter's answer and are cut as it is.
+    #[test]
+    fn turned_copies_of_a_letter_share_one_answer() {
+        let font = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/text-tight-curves.otf");
+        let data = crate::fonts::font_data(Some(font)).unwrap();
+        let (height, style) = (5.0, TextStyle::default());
+        let lay = |degrees: f64| {
+            let (geom, ..) = lay_text_in(&[], &data, false, "M", Vec2::ZERO, height, degrees.to_radians(), &style, None).unwrap();
+            let source = LinkSource::Text {
+                text: String::new(),
+                at: Vec2::ZERO,
+                height,
+                angle: 0.0,
+                font: None,
+                style: Default::default(),
+                exprs: Default::default(),
+                color: None,
+            };
+            let mut sketch = Sketch::default();
+            sketch.add_link(LinkKind::Text, source, &geom).unwrap();
+            let profiles = crate::profiles::without_text_counters(&sketch, crate::profiles::find_profiles(&sketch));
+            (geom.len(), profiles.iter().map(|p| p.region.area()).sum::<f64>())
+        };
+        let before = text_corners::WORKED_OUT.get();
+        let (curves, area) = lay(0.0);
+        // As drawn M has thirteen segments: corners add to them.
+        assert!(curves > 13, "{curves}");
+        for degrees in [17.0, 45.0, 90.0, 137.0, 180.0, -60.0] {
+            let (turned_curves, turned_area) = lay(degrees);
+            assert!(turned_curves > 13, "{degrees}: {turned_curves}");
+            assert!((turned_area - area).abs() < 1e-4 * area, "{degrees}: {turned_area} (upright {area})");
+        }
+        assert_eq!(text_corners::WORKED_OUT.get() - before, 1);
+    }
+
+    #[test]
+    fn a_synthetic_text_arch_gets_a_sharp_corner_and_extrudes() {
+        // Independent synthetic outline: no font data is used here.
+        for scale in [1.0, 4.0, 16.0] {
+            let mut ob = Outline {
+                replacements: Vec::new(),
+                loops: vec![vec![]],
+                start: Vec2::ZERO,
+                cur: Vec2::ZERO,
+                noise: 12.0 * scale / 500.0,
+                map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+            };
+            ob.cubic(Vec2::new(12.0, 12.0) * scale, Vec2::new(0.02, 12.0) * scale, Vec2::new(12.0, 0.0) * scale);
+            ob.line(Vec2::ZERO);
+            ob.finish();
+            let corner = text_corners::corner_for(&ob.loops, ob.noise, 12.0 * scale).unwrap();
+            assert_eq!(corner, Some(text_corners::Cut::shortest(TextCorner::Pointed)));
+            let segs = text_corners::cut(&ob.loops, ob.noise, corner.unwrap()).unwrap().remove(0);
+            assert_eq!(segs.iter().filter(|s| matches!(s, Seg2::Line { .. })).count(), 3);
+            let region = solidcraft_kernel::api::record::Region2 { outer: solidcraft_kernel::api::record::Loop2 { segs }, holes: vec![] };
+            let body = solidcraft_kernel::extrude_planar_regions(&solidcraft_kernel::api::record::Plane::XY, &[region], 0.0, 19.05).unwrap();
+            assert!(solidcraft_kernel::failing_check(&body).unwrap().passed());
+        }
+    }
+
+    /// The arch is y = 36 t (1 - t), highest at t = 1/2: (6.0075, 9). A spike of the same contour
+    /// rises inside it to 8.995. The tight stretch has to be 0.0015 wide (the box diagonal, 15, over
+    /// 10000), which the arch is only below 8.984, so the corner's box holds the spike's tip.
+    #[test]
+    fn a_tight_arch_beside_its_own_contour_keeps_its_curve() {
+        let mut ob = Outline {
+            replacements: Vec::new(),
+            loops: vec![vec![]],
+            start: Vec2::ZERO,
+            cur: Vec2::ZERO,
+            noise: 12.0 / 500.0,
+            map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+        };
+        let points = [Vec2::ZERO, Vec2::new(12.0, 12.0), Vec2::new(0.02, 12.0), Vec2::new(12.0, 0.0)];
+        ob.cubic(points[1], points[2], points[3]);
+        for to in [Vec2::new(6.25, 0.0), Vec2::new(6.0075, 8.995), Vec2::new(5.75, 0.0), Vec2::ZERO] {
+            ob.line(to);
+        }
+        ob.finish();
+        for corner in [TextCorner::Pointed, TextCorner::Flat] {
+            assert_eq!(text_corners::cut(&ob.loops, ob.noise, text_corners::Cut::shortest(corner)), None, "nothing is replaced");
+        }
+        assert_eq!(ob.loops[0].len(), 5);
         assert_eq!(ob.loops[0][0], Seg2::Cubic { p0: points[0], p1: points[1], p2: points[2], p3: points[3] });
     }
 

@@ -33,12 +33,16 @@ use solidcore::query::api_queries::{
 use solidcore::query::brep::{BrepClassifier, BrepQuery, LazyBrep, LiveBrepObjects, Ray};
 use solidcore::query::circle_edge;
 use solidcore::query::face::p1 as face_p1;
-use solidcore::query::face_normal_angle::{normal_angle_interval, normal_angle_interval_on_rounds};
+use solidcore::query::face_normal_angle::{
+    normal_angle_interval, normal_angle_interval_on_arcs, normal_angle_interval_on_rounds,
+};
 use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::topology::brep::p3::{
     brep_copy_mapped, merge_brep, notify_serial, topology_ref, with_kernel_callbacks,
 };
-use solidcore::topology::brep::{outward_solid_failure, solid_allowing_kinks_failure};
+use solidcore::topology::brep::{
+    outward_solid_failure, solid_allowing_kinks_failure, validity_allowing_kinks, KinkedValidity,
+};
 use solidcore::topology::edgeuse::p1 as eu1;
 use solidcore::topology::face::p2::{self as face_p2, face_side_regions};
 use solidcore::topology::face::p4 as face_p4;
@@ -270,7 +274,8 @@ pub enum ClassifiedPoint {
     Inside,
     /// Outside material, including holes and cavities.
     Outside,
-    /// On a trimmed face within the body's modelling tolerance.
+    /// A face, edge or vertex hit. A vertex hit can be farther from the reported face
+    /// than the combined body and face tolerances because it is tested per axis.
     On {
         /// Face index in the supplied record order.
         face: usize,
@@ -320,8 +325,10 @@ pub enum LocateFailure {
 }
 
 /// Where each of `points` lies against `b`, in order: `SmBrep::Point3DClassify` at the body's
-/// own zone tolerance (`SmTol::GetZoneTol3d`), with boundary intersections, so a point within
-/// that tolerance of a vertex, an edge or a face is on the boundary and never decided by a ray.
+/// own zone tolerance (`SmTol::GetZoneTol3d`), with boundary intersections. The point carries
+/// the body's zone tolerance. The intersection test adds the vertex, edge or face's own zone
+/// tolerance to it. For a vertex the sum applies separately to each coordinate, so
+/// the distance to the vertex can exceed the sum. A boundary hit needs no ray.
 /// The tolerance and one `BrepClassifier` (its private copy of `b`, which a solve may give UV
 /// trim curves, and its search structures) are made once for all the points. The kernel's own
 /// answer, before any rule for a region it is unsure of: [`Body::classify_points`] refuses such
@@ -573,10 +580,30 @@ pub struct EdgeCurve {
 impl Answer for EdgeCurve {}
 impl Answer for MembersClosest {}
 
-/// [`Body::closest_to_points`]' answer inside its kernel call: no refusal, whatever each point
-/// found.
+/// The answer of [`Body::closest_to_points`] and [`Body::closest_on_faces`] inside their kernel
+/// call: no refusal, whatever each point found.
 struct Measured(Vec<Option<MembersClosest>>);
 impl Answer for Measured {}
+
+/// What each point of a many-point solve found: `None` for one that could not be measured.
+fn each_measured(found: Vec<solidcore::Result<q::MembersClosest>>) -> solidcore::Result<Measured> {
+    let mut measured = Vec::new();
+    for c in found {
+        measured.push(match c {
+            Ok(c) => Some(MembersClosest {
+                distance: c.distance,
+                from: array(c.on_probe),
+                to: array(c.on_members),
+            }),
+            // (the kernel ends its call on a stop, so no point brings one here today.
+            // Kept on purpose: a point's error can be a stop by its type, and a stop is
+            // never mapped to a point that could not be measured)
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => None,
+        });
+    }
+    Ok(Measured(measured))
+}
 
 /// The closest points of selected exact geometry ([`Body::closest_to_curve`],
 /// [`Body::closest_to_point`], [`Body::closest_faces`]).
@@ -862,6 +889,45 @@ pub fn tangent_contact_circle_circle_2d(
 /// [`Error::Argument`] for a coordinate that is not finite.
 pub fn box_max_distance_to_point(lo: [f64; 3], hi: [f64; 3], p: [f64; 3]) -> Result<f64> {
     q::box_max_distance_to_point(point(lo)?, point(hi)?, point(p)?).map_err(status)
+}
+
+/// What an extension's least length is measured to ([`reach_to`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Toward {
+    /// The plane through `origin` square to `normal` (any length).
+    Plane {
+        /// A point of the plane.
+        origin: [f64; 3],
+        /// Its normal.
+        normal: [f64; 3],
+    },
+    /// What lies within the box `[lo, hi]` (a target's bounds).
+    Box {
+        /// The box's least corner.
+        lo: [f64; 3],
+        /// Its greatest corner.
+        hi: [f64; 3],
+    },
+}
+
+/// The least length an extension from the points `from` (on the edges it grows past) runs to
+/// reach `toward` from each: the farthest of them from it, a path on a surface being never
+/// shorter than the straight distance (`query::api_queries::farthest_from_plane`,
+/// `farthest_from_box`). 0 for no points, or a point already within the box.
+///
+/// # Errors
+/// [`Error::Argument`] for a coordinate that is not finite; the kernel's refusal of a normal of
+/// no length ([`Error::Refused`]).
+pub fn reach_to(from: &[[f64; 3]], toward: Toward) -> Result<f64> {
+    let from = from.iter().map(|p| point(*p)).collect::<Result<Vec<_>>>()?;
+    match toward {
+        Toward::Plane { origin, normal } => {
+            q::farthest_from_plane(&from, point(origin)?, point(normal)?).map_err(status)
+        }
+        Toward::Box { lo, hi } => {
+            q::farthest_from_box(&from, point(lo)?, point(hi)?).map_err(status)
+        }
+    }
 }
 
 /// Whether two points meet: their distance is within `tol` (the rounded distance of
@@ -1271,10 +1337,11 @@ impl Body {
     }
 
     /// Where `p` lies against this body (`SmBrep::Point3DClassify` at the body's own zone
-    /// tolerance, with boundary intersections): on the boundary when within that tolerance of a
-    /// face, an edge or a vertex (sheet faces too), else inside a material region or outside. A
-    /// body with no material has no inside. The kernel's classification may add UV trim curves
-    /// to the body.
+    /// tolerance, with boundary intersections). The boundary test combines the body's zone
+    /// tolerance with the face, edge or vertex tolerance (sheet faces too). At a vertex
+    /// the combined tolerance applies per axis, as in [`locate_points`].
+    /// Other points lie inside a material region or outside. A body with no material has no
+    /// inside. The kernel's classification may add UV trim curves to the body.
     ///
     /// # Errors
     /// [`Error::Argument`] for a coordinate that is not finite; [`Error::UnsureRegion`] for a
@@ -1364,6 +1431,19 @@ impl Body {
                 None => Ok(()),
                 Some(test) => Err(Error::NotSolidBecause(test)),
             })
+        })?
+    }
+
+    /// The body check of the body with kinks allowed, for a sheet as for a solid: valid but for
+    /// the kink findings it lists, invalid with the findings that are not kinks, or its pointers
+    /// invalid (`solidcore::topology::brep::validity_allowing_kinks`, by the checks' typed
+    /// codes). The check runs on a copy, so the body is unchanged.
+    ///
+    /// # Errors
+    /// The kernel's error from the check.
+    pub fn validity_allowing_kinks(&self) -> Result<KinkedValidity> {
+        measure_body("validity_allowing_kinks", self, |k, b| {
+            Ok(Ok(validity_allowing_kinks(k, b)?))
         })?
     }
 
@@ -1708,23 +1788,36 @@ impl Body {
             .map(|p| point(*p))
             .collect::<Result<Vec<_>>>()?;
         with_body("closest_to_points", self, |k, b| {
-            let found = q::closest_to_points(k, b, BrepId::from_index(0), &faces, &points)?;
-            let mut measured = Vec::with_capacity(found.len());
-            for c in found {
-                measured.push(match c {
-                    Ok(c) => Some(MembersClosest {
-                        distance: c.distance,
-                        from: array(c.on_probe),
-                        to: array(c.on_members),
-                    }),
-                    // (the kernel ends its call on a stop, so no point brings one here today.
-                    // Kept on purpose: a point's error can be a stop by its type, and a stop is
-                    // never mapped to a point that could not be measured)
-                    Err(e) if e.is_cancelled() => return Err(e),
-                    Err(_) => None,
-                });
-            }
-            Ok(Measured(measured))
+            each_measured(q::closest_to_points(
+                k,
+                b,
+                BrepId::from_index(0),
+                &faces,
+                &points,
+            )?)
+        })
+        .map(|Measured(found)| found)
+    }
+
+    /// [`Body::closest_to_point`] of each pair of `pairs`, its point against its one face, in
+    /// order, in one kernel call: the search objects, which read the whole body, are made once
+    /// for all the pairs (`query::api_queries::closest_on_faces`). `None` for a pair whose solve
+    /// finds no closest points or fails on its own, and a stop is the call's error, as in
+    /// [`Body::closest_to_points`].
+    ///
+    /// # Errors
+    /// As [`Body::closest_to_points`].
+    pub fn closest_on_faces(
+        &self,
+        order: &Order,
+        pairs: &[(usize, [f64; 3])],
+    ) -> Result<Vec<Option<MembersClosest>>> {
+        let pairs = pairs
+            .iter()
+            .map(|&(f, p)| Ok((order::face(order, f)?, point(p)?)))
+            .collect::<Result<Vec<_>>>()?;
+        with_body("closest_on_faces", self, |k, b| {
+            each_measured(q::closest_on_faces(k, b, BrepId::from_index(0), &pairs)?)
         })
         .map(|Measured(found)| found)
     }
@@ -1887,8 +1980,11 @@ impl Body {
     /// edges and vertices (the kernel's ray fire, `topology::brep::p2::ray_fire`, at the body's
     /// own zone tolerance): the entity it meets, by record index, and the distance along the
     /// unit ray. `None` where the ray meets nothing. At a tie the lowest-dimensional entity is
-    /// the answer, so a ray through an edge names the edge, not one of its faces. The kernel's
-    /// solve may add UV trim curves to the body, as a point classification does.
+    /// the answer, so a ray through an edge names the edge, not one of its faces. A ray through
+    /// a vertex names the vertex also where the vertex's edges and faces put the ray's start in
+    /// different regions, which the point classification refuses: the start's region is not
+    /// read here. The kernel's solve may add UV trim curves to the body, as a point
+    /// classification does.
     ///
     /// [`Body::face_hit_by_ray`] answers the first face alone, with the point and its (u, v);
     /// this names the edge or vertex a ray passes through, as a pick needs. Both take the ray
@@ -2100,6 +2196,34 @@ impl Body {
                     Ok([array(x.min()), array(x.max())])
                 })
                 .collect::<solidcore::Result<Vec<_>>>()
+        })
+    }
+
+    /// The kernel's face tolerance, floored at the reach-box zone tolerance.
+    /// This is the margin used by [`Body::face_boxes`].
+    ///
+    /// # Errors
+    /// An invalid record face index or the kernel's error reading its tolerance.
+    pub fn face_reach_tolerance(&self, order: &Order, face: usize) -> Result<f64> {
+        let f = order::face(order, face)?;
+        read_body("face_reach_tolerance", self, |_k, b| {
+            q::face_reach_tolerance(b, f)
+        })
+    }
+
+    /// Certified cylinder band of the built face, including boundary deviations.
+    ///
+    /// # Errors
+    /// An invalid face index or a kernel query error.
+    pub fn face_cylinder_band(
+        &self,
+        order: &Order,
+        face: usize,
+        tol: f64,
+    ) -> Result<Option<cad_geom::cylinder::RadiusBand>> {
+        let f = order::face(order, face)?;
+        read_body("face_cylinder_band", self, |_k, b| {
+            q::face_cylinder_band(b, f, tol)
         })
     }
 
@@ -3185,6 +3309,30 @@ impl Body {
                 Err(e) => return Ok(Err(e)),
             };
             Ok(Ok(normal_angle_interval_on_rounds(k, b, f, fu, d)?))
+        })?
+    }
+
+    /// [`Body::face_normal_angle_interval`] narrowed by exact arc bounds on cylinders and ring
+    /// tori ([`solidcore::query::face_normal_angle::normal_angle_interval_on_arcs`]). Used by
+    /// extrude To Next so a torus fillet whose bounding ball reaches its minor circle's spine
+    /// is still proved against the extrude direction.
+    ///
+    /// # Errors
+    /// Those of [`Body::face_normal_angle_interval`].
+    pub(crate) fn face_normal_angle_interval_on_arcs(
+        &self,
+        order: &Order,
+        face: usize,
+        direction: [f64; 3],
+    ) -> Result<Option<[f64; 2]>> {
+        let f = order::face(order, face)?;
+        let d = point(direction)?;
+        read_body("face_normal_angle_interval_on_arcs", self, |k, b| {
+            let fu = match outer_faceuse(b, f)? {
+                Ok(fu) => fu,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(Ok(normal_angle_interval_on_arcs(k, b, f, fu, d)?))
         })?
     }
 
@@ -4400,6 +4548,35 @@ pub(crate) mod tests {
     use super::*;
     use crate::{make_box, session};
     use solidcore::surface::surface::SurfaceKind;
+
+    /// The points' farthest reach to the plane x = 2 (normal 3 long) and to the box [0, 1]³
+    /// reaches the kernel: 5 each; a normal of no length or a coordinate not finite is refused.
+    #[test]
+    fn reach_to_a_plane_or_a_box_is_the_farthest_point() {
+        let pts = [[0.0, 0.0, 0.0], [7.0, 1.0, 1.0], [3.0, 9.0, -9.0]];
+        let plane = Toward::Plane {
+            origin: [2.0, 4.0, 4.0],
+            normal: [3.0, 0.0, 0.0],
+        };
+        assert_eq!(reach_to(&pts, plane), Ok(5.0));
+        let cube = Toward::Box {
+            lo: [0.0; 3],
+            hi: [1.0; 3],
+        };
+        assert_eq!(reach_to(&[[0.5; 3], [4.0, 5.0, 1.0]], cube), Ok(5.0));
+        assert!(reach_to(
+            &pts,
+            Toward::Plane {
+                origin: [0.0; 3],
+                normal: [0.0; 3]
+            }
+        )
+        .is_err());
+        assert_eq!(
+            reach_to(&[[f64::NAN, 0.0, 0.0]], cube),
+            Err(Error::Argument)
+        );
+    }
 
     fn all_fixes() {
         session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();

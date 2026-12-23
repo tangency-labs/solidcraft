@@ -129,6 +129,7 @@
 use crate::error::nurbs::BSplineFailure;
 use crate::surface::surface_point_solve::cell_index::CellIndex;
 use core::sync::atomic::{AtomicBool, Ordering};
+use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 use crate::error::{Result, SolidError, SM_ERR_NULL_POINTER};
@@ -846,6 +847,9 @@ fn is_closed(
     Ok(crate::surface::surface::p7::base_is_closed(k, srf, domain, dir, None, false)?.0)
 }
 
+/// A control net read in place: its counts in u and v, and one row of points per `u`.
+type ControlRows<'a> = (usize, usize, Cow<'a, [Vec<CPoint>]>);
+
 impl BSplineSurface {
     /// `SmBSplineSurface_TYPE` (`SURF_BASE_TYPE + 2`).
     pub const TYPE: i64 = SURF_BASE_TYPE + 2;
@@ -1392,6 +1396,18 @@ impl BSplineSurface {
         Ok((sur.n() + 1, sur.m() + 1, pts))
     }
 
+    /// The control point counts in u and v and the control points as stored, one row per
+    /// `u`, as [`BSplineSurface::control_points`] gives them but read in place: nothing is
+    /// copied unless a stored row holds more points than are in use.
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR` without NURB.
+    pub(crate) fn control_rows(&self) -> Result<ControlRows<'_>> {
+        let sur = self.nurb_or_err(OP_NET)?;
+        Ok((sur.n() + 1, sur.m() + 1, sur.cpts_borrowed()))
+    }
+
     /// Whether the surface degenerates to a curve (`IsDegenerateCurve`): passed to
     /// `SmSurface::IsDegenerateCurve`.
     ///
@@ -1834,7 +1850,9 @@ impl BSplineSurface {
     /// `InvalidInput` for a degree outside 1..=32, a weight count other than the point
     /// count, a point count other than the product of the counts the knots and degrees
     /// give, fewer multiplicities than knots or no control points; `SM_ERR` when NLib
-    /// fails.
+    /// fails, with NLib's failure as the cause:
+    /// [`NurbsFailure::Weight`](crate::error::nurbs::NurbsFailure::Weight) for a weight
+    /// outside `[WEIGHT_MIN, WEIGHT_MAX]` or NaN, among others.
     pub fn create_canonical(data: &CanonicalSurfaceData<'_>) -> Result<Self> {
         let u_degree = data.u_degree;
         let v_degree = data.v_degree;
@@ -1885,10 +1903,13 @@ impl BSplineSurface {
         }
 
         // when weights are all 1.0 within tolerance, make BSpline non-rational.
+        // A NaN weight counts as not 1.0 (upstream's `> EFF_ZERO` test alone is false
+        // for NaN and swapped NaN weights for 1.0): the weights then reach
+        // `iges_128_surface`, which refuses them.
         let mut non1_weight = false;
         if let Some(w) = data.weights {
             for &wi in w {
-                if (wi - 1.0).abs() > EFF_ZERO {
+                if wi.is_nan() || (wi - 1.0).abs() > EFF_ZERO {
                     non1_weight = true;
                 }
             }
@@ -2907,6 +2928,46 @@ mod tests {
             BSplineSurface::create_canonical(&bad),
             Err(SolidError::InvalidInput { .. })
         ));
+    }
+
+    /// NaN weights are refused, not replaced by 1.0 (#35667). The all-ones test
+    /// `(w - 1).abs() > EFF_ZERO` is false for NaN, so weights of 1.0 and NaN used to
+    /// build a non-rational surface as if every weight were 1.0. The refusal is the
+    /// NLib routine's failure with the weight check as its cause.
+    #[test]
+    fn canonical_refuses_nan_weights() {
+        let pts: Vec<Point3> = (0..4)
+            .map(|k| Point3::new(f64::from(k / 2), f64::from(k % 2), 0.0))
+            .collect();
+        let data = |weights: &'static [f64]| CanonicalSurfaceData {
+            u_degree: 1,
+            v_degree: 1,
+            control_points: &pts,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[2, 2],
+            v_multiplicities: &[2, 2],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(weights),
+            uv_domain: None,
+        };
+        let ones = BSplineSurface::create_canonical(&data(&[1.0; 4])).unwrap();
+        assert!(!ones.is_rational());
+        for weights in [&[1.0, f64::NAN, 1.0, 1.0][..], &[f64::NAN; 4][..]] {
+            let e = BSplineSurface::create_canonical(&data(weights)).unwrap_err();
+            assert_eq!(
+                e.nurbs_failure(),
+                Some(&NurbsFailure::BSpline(BSplineFailure::RoutineFailed)),
+                "{weights:?}: {e:?}"
+            );
+            assert_eq!(e.operation(), OP_CANON, "{e:?}");
+            assert_eq!(
+                e.cause().and_then(SolidError::nurbs_failure),
+                Some(&NurbsFailure::Weight),
+                "{weights:?}: {e:?}"
+            );
+        }
     }
 
     #[test]
