@@ -275,16 +275,6 @@ pub fn corrections(down: [bool; NUM_POINTER_BUTTONS], events: &[Event], observed
             }
         }
     }
-    // Only replay a missing pair. A press delivered in a previous frame needs only its
-    // normal release. A tap already in the raw input must not become a double click.
-    for button in [PointerButton::Primary, PointerButton::Secondary] {
-        let bit = button as usize;
-        if unseen & (1 << bit) != 0 && !down[bit] && down[PointerButton::Middle as usize] {
-            for pressed in [true, false] {
-                out.push(Event::PointerButton { pos, button, pressed, modifiers });
-            }
-        }
-    }
     for (bit, button) in BUTTONS.into_iter().enumerate() {
         let held = observed.buttons & (1 << bit) != 0;
         let pressed = match (down[bit], held) {
@@ -293,6 +283,16 @@ pub fn corrections(down: [bool; NUM_POINTER_BUTTONS], events: &[Event], observed
             _ => continue,
         };
         out.push(Event::PointerButton { pos, button, pressed, modifiers });
+    }
+    // Only replay a missing pair. A press delivered in a previous frame needs only its
+    // normal release. A tap already in the raw input must not become a double click.
+    for button in [PointerButton::Primary, PointerButton::Secondary] {
+        let bit = button as usize;
+        if unseen & (1 << bit) != 0 && !down[bit] {
+            for pressed in [true, false] {
+                out.push(Event::PointerButton { pos, button, pressed, modifiers });
+            }
+        }
     }
     out
 }
@@ -305,9 +305,14 @@ pub fn egui_down(ctx: &egui::Context) -> [bool; NUM_POINTER_BUTTONS] {
 
 #[cfg(target_arch = "wasm32")]
 /// Add the button events egui is missing to hold what the browser holds.
-pub fn reconcile(tracker: &std::cell::RefCell<Tracker>, ctx: &egui::Context, raw: &mut egui::RawInput) {
+pub fn reconcile(tracker: &std::cell::RefCell<Tracker>, ctx: &egui::Context, raw: &mut egui::RawInput, chord_release: bool) {
     let mut tracker = tracker.borrow_mut();
-    let Some(observed) = tracker.take() else { return };
+    let Some(mut observed) = tracker.take() else { return };
+    // Only the presets that use a release to change mode need these otherwise invisible
+    // taps. Other mappings must not get extra clicks or context menus.
+    if !chord_release {
+        observed.middle_chords = 0;
+    }
     let pos = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos())).unwrap_or_default();
     let modifiers = ctx.input(|i| i.modifiers);
     let fixes = corrections(egui_down(ctx), &raw.events, observed, pos, modifiers);
@@ -529,6 +534,12 @@ mod tests {
             let (down, _) = frame(&mut t, NONE, &[press(PointerButton::Middle, true)], pointer(MIDDLE, true));
             let both = pointer(MIDDLE | (1 << side as usize), false);
             let tap = [press(side, true), press(side, false)];
+            // Even the first press may have to be supplied by the tracker. It comes first.
+            let mut first = Tracker::default();
+            first.note(pointer(MIDDLE, true));
+            first.note(both);
+            let (_, fixes) = frame(&mut first, NONE, &[], pointer(MIDDLE, false));
+            assert_eq!(fixes, [press(PointerButton::Middle, true), tap[0].clone(), tap[1].clone()]);
             t.note(both);
             let (after, fixes) = frame(&mut t, down, &[], pointer(MIDDLE, false));
             assert_eq!(fixes, tap);
@@ -665,7 +676,9 @@ mod tests {
         assert!(fixes.is_empty() && down == NONE, "{fixes:?}");
         assert_eq!(t.take(), None, "an observation is used once");
         let touch_held = held(&[PointerButton::Primary]);
-        assert!(corrections(touch_held, &[], Observed { buttons: 1, middle_chords: 0, on_canvas: false, lost: false }, P, Modifiers::NONE).is_empty());
+        assert!(
+            corrections(touch_held, &[], Observed { buttons: 1, middle_chords: 0, on_canvas: false, lost: false }, P, Modifiers::NONE).is_empty()
+        );
     }
 
     /// The tracker asks for a frame only when the held buttons change.

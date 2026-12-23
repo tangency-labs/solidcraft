@@ -1662,7 +1662,8 @@ mod web {
         }
         fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
             // First, so everything after sees the buttons the browser holds.
-            crate::mouse_buttons::reconcile(&self.mouse_buttons, ctx, raw);
+            let chord_release = solidcraft_ui_egui::prefs::nav_chord_release(&self.app).is_some();
+            crate::mouse_buttons::reconcile(&self.mouse_buttons, ctx, raw, chord_release);
             // Match named and unnamed pen mirrors before duplicate-press recovery runs.
             let input = std::mem::take(&mut *self.pointer_stream.borrow_mut());
             let pen_touches = self.app.pointers.pen_touch_ids(&input, &raw.events);
