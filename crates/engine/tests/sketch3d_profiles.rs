@@ -276,6 +276,57 @@ fn a_patch_keeps_its_3d_loop_when_edited_with_its_sketch_rolled_back() {
     assert!((area - 100.0).abs() < 1e-9, "{area}");
 }
 
+/// A side deleted and drawn again, as a line or as an arc, leaves the patch on its loop, also in a
+/// row of cells that share sides (#36913).
+#[test]
+fn a_patch_keeps_its_3d_loop_when_a_side_is_drawn_again() {
+    let side = json!([[0, 0, 0], [40, 0, 0]]);
+    for (sides, cmd, redrawn, want) in [
+        (&[40.0][..], "sketch.line3d", json!({ "points": side }), 1600.0),
+        (&[40.0, 10.0][..], "sketch.line3d", json!({ "points": side }), 1600.0),
+        (&[40.0][..], "sketch.arc3d", json!({ "start": [0, 0, 0], "through": [20, -10, 0], "end": [40, 0, 0] }), 1879.56),
+    ] {
+        let (mut s, wires) = squares(sides);
+        run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0], "body_name": "P" }));
+        run(&mut s, "sketch.edit", json!({ "sketch": "A" }));
+        run(&mut s, "sketch.delete", json!({ "entities": [wires[0][0]] }));
+        run(&mut s, cmd, redrawn);
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(patch_error(&s), None, "{sides:?} {cmd}");
+        let (area, _) = patched(&mut s);
+        assert!((area - want).abs() < 0.01, "{sides:?} {cmd}: {area}");
+    }
+
+    let mut s = crate::session();
+    run(&mut s, "sketch.create3d", json!({ "name": "A" }));
+    let line = |s: &mut Session, points: Value| run(s, "sketch.line3d", json!({ "points": points }))["created"]["wires"].clone();
+    let mut middle_sides = Value::Null;
+    for k in 0..3 {
+        let (x, end) = (10 * k, 10 * k + 10);
+        let sides = line(&mut s, json!([[x, 10, 0], [x, 0, 0], [end, 0, 0]]));
+        line(&mut s, json!([[x, 10, 0], [end, 10, 0]]));
+        if k == 1 {
+            middle_sides = sides;
+        }
+    }
+    line(&mut s, json!([[30, 0, 0], [30, 10, 0]]));
+    run(&mut s, "sketch.finish", json!({}));
+    let loops = run(&mut s, "sketch.inspect", json!({ "sketch": "A" }))["profiles_3d"].clone();
+    // The middle cell is the one with this bottom side; its left side is the first cell's too.
+    let has = |l: &Value| l["curves"].as_array().unwrap().contains(&middle_sides[1]);
+    let middle = loops.as_array().unwrap().iter().position(has).unwrap();
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [middle], "body_name": "P" }));
+    let covers = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["bbox"].clone();
+    let before = covers(&mut s);
+    assert!(before.is_object() || before.is_array(), "{before}");
+    run(&mut s, "sketch.edit", json!({ "sketch": "A" }));
+    run(&mut s, "sketch.delete", json!({ "entities": [middle_sides[0]] }));
+    line(&mut s, json!([[10, 0, 0], [10, 10, 0]]));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(patch_error(&s), None);
+    assert_eq!(covers(&mut s), before, "still the middle cell");
+}
+
 /// The sides of a pyramid share their legs: with one leg gone, a patch on a side that had it does
 /// not move to a neighbour, and the patch on a side that did not stays (#36913).
 #[test]

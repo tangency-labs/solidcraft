@@ -353,10 +353,15 @@ pub struct Loop3d {
     /// single curve that crosses itself bounds several).
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub nth: usize,
-    /// Another loop of the sketch was bounded by some of these curves alone, or by all of them and
-    /// more, when they were saved: only a loop of exactly these curves is this one.
+    /// Another loop of the sketch was bounded by these curves too, by some of them alone, or by all
+    /// of them and more, when they were saved: having them all, or only them, does not make a loop
+    /// this one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exact: bool,
+    /// The highest number a curve of the sketch had when these were saved, by the letters before
+    /// it (`w` → 4 for `w1` to `w4`): a curve numbered higher was drawn after.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub last: std::collections::BTreeMap<String, u64>,
 }
 
 impl Loop3d {
@@ -364,6 +369,18 @@ impl Loop3d {
     pub fn names(&self, sketch: u64, index: usize) -> bool {
         self.sketch.0 == sketch && self.index == index
     }
+
+    /// Whether the curve `id` was drawn after these were saved. `false` where its id can't tell.
+    pub fn is_newer(&self, id: &str) -> bool {
+        numbered_id(id).is_some_and(|(letters, n)| self.last.get(letters).is_none_or(|last| n > *last))
+    }
+}
+
+/// A curve id the sketch numbered itself, as its letters and its number (`w12` → `w`, 12).
+pub(crate) fn numbered_id(id: &str) -> Option<(&str, u64)> {
+    let letters = id.trim_end_matches(|c: char| c.is_ascii_digit());
+    let n = id.strip_prefix(letters)?.parse().ok()?;
+    (!letters.is_empty() && letters.chars().all(|c| c.is_ascii_alphabetic())).then_some((letters, n))
 }
 
 /// The side of a sketch curve a region lies on: inside or outside a circle or arc (toward its
