@@ -1358,6 +1358,7 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
             ("drawing.centre_mark", "Center Mark"),
             ("drawing.centre_line", "Center Line"),
             ("drawing.note", "Note"),
+            ("drawing.sheet_sketch", "Sheet Sketch"),
         ] {
             v.push(tool(app, id, label, true));
         }

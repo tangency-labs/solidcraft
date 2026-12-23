@@ -702,6 +702,17 @@ foreign redo branches, one-step compound history and refusal after a nested
 line creator. Their execution status belongs to the exact-source validation
 receipt; these cases alone do not establish the full CI or editor acceptance.
 
+### Start a sketch on the sheet or on a view
+
+**Drawing Layout > Insert > Sheet Sketch**, or Sheet Sketch in the sheet's right-click menu.
+
+- With a view selected, the sketch is that view's. Its sizes are the model's, and it is drawn
+  at the view's scale.
+- On a sheet with no views, the sketch is the sheet's. Its sizes are the printed ones.
+- Otherwise the next click says which. A view lights up under the pointer and takes the click;
+  beside it, the sheet does. With Ctrl held (Cmd on a Mac) the sheet takes the click over a
+  view too. Esc, a right-click or Finish leaves without a sketch.
+
 ### Pick a finished sketch on the sheet
 
 A finished sketch is an object of its sheet, like a note.

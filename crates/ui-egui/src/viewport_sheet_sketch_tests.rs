@@ -308,6 +308,74 @@ fn a_finished_sketch_is_picked_on_the_sheet_and_opened_again() {
     }
 }
 
+/// The Sheet Sketch button on a sheet with a view waits for a click: on the view, lit under the
+/// pointer, the sketch is the view's; beside it, or over it with Ctrl held, the sheet's. Esc and the
+/// right button put the tool away with nothing made. A selected view, or a sheet with no views,
+/// needs no click.
+#[test]
+fn the_sheet_sketch_button_asks_what_to_sketch_on() {
+    use solidcraft_engine::doc::drawing::Owner;
+    let mut h = Harness::new();
+    h.app.preferences.workspace_follows_view = false;
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3})).unwrap();
+    crate::workspace::enter(&mut h.app, "drawing").unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.frames(4);
+    let sheet = h.app.session.drawing("test").unwrap().sheets[0].id;
+    let owner = |h: &Harness| h.app.session.active_sheet_sketch.as_ref().map(|open| open.owner);
+    let waits = |h: &Harness| crate::drawing_workspace::placing_sheet_sketch(&h.app);
+    let press = |h: &mut Harness| {
+        h.app.ui.tab = "DRAWING LAYOUT".into();
+        h.app.start("drawing.sheet_sketch");
+        h.frames(4);
+    };
+    let finish = |h: &mut Harness| {
+        h.app.run("sketch.cancel", json!({})).unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
+        h.frames_after_preview(4);
+    };
+    press(&mut h);
+    assert_eq!((waits(&h), owner(&h)), (false, Some(Owner::Sheet(sheet))), "a sheet with no views is all there is");
+    finish(&mut h);
+
+    let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [150, 150]})).unwrap();
+    let view = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.frames_after_preview(4);
+    let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+    let size = solidcraft_engine::drawing_scene::extract(&mut h.app.session, sheet).unwrap().scene.size_mm;
+    let at = |x: f64, y: f64| [paper.left() + paper.width() * (x / size.x) as f32, paper.bottom() - paper.height() * (y / size.y) as f32];
+    let (on_view, beside) = (at(155.0, 152.0), at(150.0, 220.0));
+
+    for (what, click, expected) in [
+        ("on the view", json!({"click": on_view}), Owner::View(view)),
+        ("beside it", json!({"click": beside}), Owner::Sheet(sheet)),
+        ("over it with Ctrl", json!({"click": on_view, "ctrl": true}), Owner::Sheet(sheet)),
+    ] {
+        press(&mut h);
+        assert_eq!((waits(&h), owner(&h)), (true, None), "{what}: the tool waits");
+        h.run(&json!([click, {"frames": 4}])).unwrap();
+        assert_eq!((waits(&h), owner(&h)), (false, Some(expected)), "{what}");
+        assert!(crate::sketch_view::tool_solved(&h.app).is_some_and(|solved| solved.sketch.curves.is_empty()), "{what}: the click draws nothing");
+        finish(&mut h);
+    }
+
+    let record = h.app.session.drawing("test").unwrap().clone();
+    for leave in [json!({"key": "Escape"}), json!({"click": on_view, "button": "right"})] {
+        press(&mut h);
+        h.run(&json!([{"move": on_view}, {"frames": 2}, leave, {"frames": 4}])).unwrap();
+        assert_eq!((waits(&h), owner(&h)), (false, None), "{leave}");
+        assert_eq!(h.app.session.drawing("test").unwrap(), &record, "{leave}: nothing is made");
+    }
+
+    let drawing = record.id;
+    h.app.run("select.set", json!({"items": [solidcraft_engine::Sel::Drawing { drawing, object: view }]})).unwrap();
+    h.frames(2);
+    press(&mut h);
+    assert_eq!((waits(&h), owner(&h)), (false, Some(Owner::View(view))), "a selected view is the answer");
+}
+
 /// The Sketch options panel on a sheet says what its sizes are, and leaves out what only a sketch of
 /// the model has.
 #[test]

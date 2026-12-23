@@ -38,7 +38,7 @@ pub(crate) struct Draft {
 }
 
 /// The view whose region holds `point`, the topmost of those that do.
-fn view_at(objects: &[SheetObject], point: Vec2) -> Option<u64> {
+pub(super) fn view_at(objects: &[SheetObject], point: Vec2) -> Option<u64> {
     objects.iter().rev().filter(|o| o.kind == ObjectKind::View).find(|o| o.boundary_mm.unwrap_or(o.bounds_mm).contains(point)).map(|o| o.object)
 }
 

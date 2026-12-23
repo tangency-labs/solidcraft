@@ -52,7 +52,7 @@ fn pixels(file: &str) -> Result<[u32; 2], String> {
 /// The tool's card: what a click does, then Finish (D08).
 pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
     let title = tr!("ui.drawing_panel.image");
-    if crate::drawing_tool_panel::hint(app, ctx, "drawing:image", "drawing.image", title, "ui.drawing_image_tool.place").is_some() {
+    if crate::drawing_tool_panel::hint(app, ctx, "drawing:image", "drawing.image", title, tr!("ui.drawing_image_tool.place")).is_some() {
         close_panel(app);
     }
 }

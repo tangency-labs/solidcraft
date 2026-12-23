@@ -992,6 +992,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         let clicked = response.clicked() && !response.double_clicked();
         crate::drawing_workspace::revision_tag::on_sheet(app, &painter, at, point, sheet, clicked);
     }
+    let placing_sketch = owns_tools && crate::drawing_workspace::placing_sheet_sketch(app);
+    let sketch_on = hover.filter(|_| placing_sketch).and_then(|point| {
+        let sheet_only = ui.input(|input| input.modifiers.command);
+        crate::drawing_workspace::sheet_sketch::on_sheet(app, &view.objects, sheet, point, sheet_only, response.clicked())
+    });
     // With the tool in hand a double-click on a placed dimension's text edits it where it is, as
     // the sketch's Dimension tool does, and the tool stays in hand; anywhere else it changes nothing.
     if response.double_clicked()
@@ -1012,6 +1017,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         || placing_centre_mark
         || placing_centre_line
         || placing_tag
+        || placing_sketch
         || gdt_clicks;
     view_tools::Canvas {
         interactive: owns_tools,
@@ -1107,6 +1113,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         lit.push(balloon_id);
     }
     lit.extend(hit.filter(|hit| drawing.has_object(hit.object) || view_tools::placed(hit.kind)).map(|hit| hit.object));
+    lit.extend(sketch_on);
     lit.retain(|object| !live.contains(object));
     if !lit.is_empty()
         && let Some(marks) = &app.drawing_workspace.page.marks

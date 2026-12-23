@@ -33,6 +33,7 @@ pub(crate) mod print;
 mod revision_table;
 pub(crate) mod revision_tag;
 pub(crate) mod section;
+pub(crate) mod sheet_sketch;
 pub(crate) mod table_window;
 mod templates;
 mod view_bodies;
@@ -437,6 +438,11 @@ pub(crate) fn placing_centre_mark(app: &SolveApp) -> bool {
 
 pub(crate) fn placing_centre_line(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::CentreLine)
+}
+
+/// Whether the Sheet Sketch button waits for a click on what to sketch on.
+pub(crate) fn placing_sheet_sketch(app: &SolveApp) -> bool {
+    app.drawing_workspace.options == Some(Tool::SheetSketch)
 }
 
 pub(crate) fn placing_balloon(app: &SolveApp) -> bool {
@@ -1627,6 +1633,7 @@ pub(crate) fn tool_card(app: &mut SolveApp, ctx: &egui::Context) {
         Some(Tool::CentreMark) => centre_mark::card(app, ctx),
         Some(Tool::CentreLine) => centre_line::card(app, ctx),
         Some(Tool::Image) => insert_image::card(app, ctx),
+        Some(Tool::SheetSketch) => sheet_sketch::card(app, ctx),
         Some(Tool::Balloon(None)) => balloon::card(app, ctx),
         Some(Tool::Balloon(Some(placed))) => balloon::editor(app, ctx, placed),
         Some(Tool::RevisionTag(selected)) => revision_tag::card(app, ctx, selected),

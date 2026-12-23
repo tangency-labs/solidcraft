@@ -611,7 +611,8 @@ pub(crate) fn prepare_sheet_start(app: &mut SolveApp, command: &str, params: &mu
     Ok(target)
 }
 
-/// Generic entry for the existing Sheet Sketch ribbon slot; pointer sketch authoring stays in its frontend.
+/// The Sheet Sketch button: a sketch on the selected view, on a sheet without views, or else on what
+/// the next click picks ([`crate::drawing_workspace::sheet_sketch`]).
 pub(crate) fn start_sheet(app: &mut SolveApp) -> Result<(), String> {
     sync(app)?;
     let focused = crate::view_windows::focused_view(app);
@@ -625,16 +626,21 @@ pub(crate) fn start_sheet(app: &mut SolveApp) -> Result<(), String> {
     crate::sheet_views::bind(app, &view)?;
     let record = app.session.doc.drawing(drawing).ok_or_else(|| tr!(app, "sketch_sheet.no_sheet").to_string())?;
     let selected = crate::drawing_sheet_page::selected_drawing_view(app).filter(|view| record.view(*view).is_some_and(|view| view.sheet == sheet));
-    let owner = selected
-        .or_else(|| {
-            app.session.selection.iter().find_map(|item| match item {
-                solidcraft_engine::Sel::Drawing { drawing: selected, object } if *selected == drawing => {
-                    record.view(*object).filter(|view| view.sheet == sheet).map(|view| view.id)
-                }
-                _ => None,
-            })
+    let owner = selected.or_else(|| {
+        app.session.selection.iter().find_map(|item| match item {
+            solidcraft_engine::Sel::Drawing { drawing: selected, object } if *selected == drawing => {
+                record.view(*object).filter(|view| view.sheet == sheet).map(|view| view.id)
+            }
+            _ => None,
         })
-        .unwrap_or(sheet);
+    });
+    // With a view on the sheet the next click says which it is for. A sheet with none is all there is.
+    let choice = record.views.iter().any(|view| view.sheet == sheet);
+    if owner.is_none() && choice && app.session.active_sheet_sketch.is_none() && crate::drawing_workspace::active(app) {
+        crate::drawing_workspace::sheet_sketch::start(app);
+        return Ok(());
+    }
+    let owner = owner.unwrap_or(sheet);
     app.run("drawing.sketch.create", serde_json::json!({"owner":solidcraft_engine::doc::ids::encode(owner),"view":focused}))?;
     Ok(())
 }

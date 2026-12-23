@@ -18,7 +18,9 @@ use crate::{SolveApp, drawing_sheet_page::OnScreen};
 /// does, then Finish (D08), which leaves the tool and keeps the marks it made.
 pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
     let title = tr!("ui.drawing_panel.center_mark");
-    if crate::drawing_tool_panel::hint(app, ctx, "drawing:centre_mark", "drawing.centre_mark", title, "ui.drawing_centre_mark_tool.pick").is_some() {
+    if crate::drawing_tool_panel::hint(app, ctx, "drawing:centre_mark", "drawing.centre_mark", title, tr!("ui.drawing_centre_mark_tool.pick"))
+        .is_some()
+    {
         close_panel(app);
     }
 }

@@ -46,6 +46,8 @@ pub(super) enum Tool {
     Detail(Option<u64>),
     Section,
     Break,
+    /// The Sheet Sketch button's pick of a view or the sheet ([`super::sheet_sketch`]).
+    SheetSketch,
 }
 
 impl Tool {
@@ -54,14 +56,29 @@ impl Tool {
     pub(super) fn carded(self) -> bool {
         matches!(
             self,
-            Self::PartsList(_) | Self::Detail(_) | Self::Balloon(_) | Self::RevisionTag(_) | Self::CentreMark | Self::CentreLine | Self::Image
+            Self::PartsList(_)
+                | Self::Detail(_)
+                | Self::Balloon(_)
+                | Self::RevisionTag(_)
+                | Self::CentreMark
+                | Self::CentreLine
+                | Self::Image
+                | Self::SheetSketch
         )
     }
 
     /// The placed object whose options these are, if they are one's.
     pub(super) fn object(self) -> Option<u64> {
         match self {
-            Self::Base | Self::Projected | Self::CentreMark | Self::CentreLine | Self::Image | Self::Export | Self::Section | Self::Break => None,
+            Self::Base
+            | Self::Projected
+            | Self::CentreMark
+            | Self::CentreLine
+            | Self::Image
+            | Self::Export
+            | Self::Section
+            | Self::Break
+            | Self::SheetSketch => None,
             Self::Edit(object)
             | Self::Dimension(object)
             | Self::Note(object)
@@ -118,6 +135,7 @@ impl Tool {
             Self::Detail(Some(_)) => tr!("ui.drawing_detail.edit_title"),
             Self::Section => tr!("ui.drawing_section.title"),
             Self::Break => tr!("cmd.drawing.view.break"),
+            Self::SheetSketch => tr!("cmd.drawing.sheet_sketch"),
         }
     }
 }
@@ -199,7 +217,8 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) {
         | Tool::Export
         | Tool::Detail(_)
         | Tool::Section
-        | Tool::Break => {}
+        | Tool::Break
+        | Tool::SheetSketch => {}
     }
 }
 
