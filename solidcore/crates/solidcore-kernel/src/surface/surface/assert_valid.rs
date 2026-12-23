@@ -82,6 +82,9 @@
 //! - **Extrusion origin zero (WR-511, #1508).** Test 8 point-solves the origin with
 //!   `SM_EFF_ZERO * (1 + origin.max_dimension())`, where upstream uses an unscaled
 //!   `SM_EFF_ZERO`; that solve only.
+//! - **Extrusion rounding.** Tests 5 and 9 allow the same zero at their own points, where
+//!   upstream's limits do not know the coordinates: test 5 as an angle of the generator
+//!   (`arc_angle_rounding`), test 9 as the distance it is.
 //! - `SmSTEPSurface` has no override and runs the base check.
 //! - **Contained checks.** Curve-bounded basis checks carry an explicit nesting
 //!   counter bounded by `MAX_GEOMETRY_NESTING` (32; fixtures reach at most 3).
@@ -874,11 +877,15 @@ fn net_doubles_back(k: &Kernel, s: &Surface, part: &BSplineSurface, tol: f64) ->
     // which one ulp of a coordinate is above past about 8192 mm from the origin, so
     // it reads a collapsed pole row carrying one ulp of noise as a zigzag that
     // reverses at every point (WR-737, #2560)
-    let non_monotonic = grid_has_non_monotonic_points_to_rounding(
+    // a net closed within `tol` ends where it starts: the step between the two is the gap the
+    // closure allows, not a step of the net
+    let non_monotonic = grid_non_monotonic(
         &net.points,
         net.v_count,
         closed_row,
         closed_col,
+        Zero::Rounding,
+        tol,
     )?;
     Ok(non_monotonic && (closed_row || closed_col || !certify_monotone_net(part, &net)?))
 }
@@ -898,7 +905,8 @@ pub(crate) fn fails_net_fold_test(k: &Kernel, s: &Surface) -> Result<bool> {
     };
     // A net whose rows and columns, each taken as closed, never turn back passes: closing a
     // line only adds turns to compare (its last step against the closing one, and that against
-    // its first), so the test's own scan finds none either. Most nets end here, without the
+    // its first), and the test's reading of a seam gap only passes more lines, so the test's
+    // own scan finds none either. Most nets end here, without the
     // degeneracy and closure evaluations below.
     let net = part.control_point_net()?;
     if !grid_has_non_monotonic_points_to_rounding(&net.points, net.v_count, true, true)? {
@@ -1453,7 +1461,14 @@ pub fn grid_has_non_monotonic_points(
     closed_col: bool,
     closed_row: bool,
 ) -> Result<bool> {
-    grid_non_monotonic(points, row_size, closed_col, closed_row, Zero::Absolute)
+    grid_non_monotonic(
+        points,
+        row_size,
+        closed_col,
+        closed_row,
+        Zero::Absolute,
+        0.0,
+    )
 }
 
 /// [`grid_has_non_monotonic_points`] taking a step for no step when it is within the
@@ -1490,7 +1505,14 @@ pub fn grid_has_non_monotonic_points_to_rounding(
     closed_col: bool,
     closed_row: bool,
 ) -> Result<bool> {
-    grid_non_monotonic(points, row_size, closed_col, closed_row, Zero::Rounding)
+    grid_non_monotonic(
+        points,
+        row_size,
+        closed_col,
+        closed_row,
+        Zero::Rounding,
+        0.0,
+    )
 }
 
 /// A bound on the rounding of the step from `p0` to `p1`, both Euclidean control points of
@@ -1547,15 +1569,33 @@ fn turns_back(v1: Vec3, v0: Vec3) -> bool {
     rad_to_deg(ang_rad) > 170.0
 }
 
+/// Whether a closed line turns back at its seam, `last` being its last step and `first` its
+/// first, over a closing step `gap` that is only the line's closure (`None` where the closing
+/// step has no direction or is a step of the line, `first` then being that step). The turn
+/// between the two has to be a reversal, and one read through the gap as well: two turns that
+/// share a sharp corner at the seam between them pass with the gap as a step, and passing over
+/// it must not refuse them.
+fn seam_turns_back(first: Vec3, last: Vec3, gap: Option<Vec3>) -> bool {
+    turns_back(first, last) && gap.is_none_or(|gap| turns_back(gap, last) || turns_back(first, gap))
+}
+
 /// [`grid_has_non_monotonic_points`] over a way of recognising a step that carries no
 /// direction (`zero`), passing over such a step instead of making it the last difference
 /// where `zero` says so.
+///
+/// The step of a closed line from its last point to its first carries no direction where it
+/// is `seam_gap` or shorter: the tolerance the line was found closed within, 0 for none. A
+/// section whose end misses its start by a rounding error closes with a step of that error,
+/// which points any way, and read as a direction it refuses a sound loft. The turn between the
+/// steps on either side of the seam is still compared ([`seam_turns_back`]), so a `seam_gap`
+/// only ever passes more lines than 0 does.
 fn grid_non_monotonic(
     points: &[Point3],
     row_size: usize,
     closed_col: bool,
     closed_row: bool,
     zero: Zero,
+    seam_gap: f64,
 ) -> Result<bool> {
     if row_size == 0 {
         return Err(invalid("point grid row size is zero"));
@@ -1586,6 +1626,8 @@ fn grid_non_monotonic(
         // get first point pair difference
         let mut vec0 = at(j1)? - at(j0)?;
         let mut zero0 = zero.is_zero(vec0, at(j0)?, at(j1)?);
+        let gap = (closed_row && !zero0 && vec0.length() <= seam_gap).then_some(vec0);
+        zero0 |= gap.is_some();
         let mut first_direction = (!zero0).then_some(vec0);
 
         // next row start
@@ -1629,7 +1671,10 @@ fn grid_non_monotonic(
             j1 += 1;
             j0 = j1 - 1;
         }
-        if closed_row && !zero0 && first_direction.is_some_and(|first| turns_back(first, vec0)) {
+        if closed_row
+            && !zero0
+            && first_direction.is_some_and(|first| seam_turns_back(first, vec0, gap))
+        {
             monotonic_row = false;
         }
         ii += 1;
@@ -1649,6 +1694,8 @@ fn grid_non_monotonic(
         // get first point pair difference
         let mut vec0 = at(i1)? - at(i0)?;
         let mut zero0 = zero.is_zero(vec0, at(i0)?, at(i1)?);
+        let gap = (closed_col && !zero0 && vec0.length() <= seam_gap).then_some(vec0);
+        zero0 |= gap.is_some();
         let mut first_direction = (!zero0).then_some(vec0);
 
         // next col start
@@ -1687,7 +1734,10 @@ fn grid_non_monotonic(
             i1 += row_size;
             i0 = i1 - row_size;
         }
-        if closed_col && !zero0 && first_direction.is_some_and(|first| turns_back(first, vec0)) {
+        if closed_col
+            && !zero0
+            && first_direction.is_some_and(|first| seam_turns_back(first, vec0, gap))
+        {
             monotonic_row = false;
         }
         jj += 1;
@@ -2394,6 +2444,27 @@ fn no_tangent_along(k: &Kernel, gen: &Curve, extrusion_vec: Vec3, tol: f64) -> R
     }
 }
 
+/// The angle (degrees) by which the STEP angle `step_deg` of a circle or ellipse may come
+/// back changed from its NURB parameter; `0` for every other generator, whose conversion goes
+/// through no point. Not upstream.
+///
+/// The way back reads the angle from the NURB's point, whose coordinates are rounded at their
+/// own size, however small the arc is. An error `e` of the point turns the angle by up to
+/// `e / r` radians, `r` the smaller radius (`d theta = (x dy - y dx) / r^2`). `e` is the
+/// coordinate-aware zero `SM_EFF_ZERO (1 + |p|)`, within which the conversion itself takes two
+/// points for one ([`crate::curve::ellipse::PolarConversion::convert_to_nurbs_parameter`]).
+fn arc_angle_rounding(gen: Option<&Curve>, step_deg: f64) -> f64 {
+    let Some(CurveKind::Ellipse(arc)) = gen.map(Curve::kind) else {
+        return 0.0;
+    };
+    let radius = min2(arc.radius_x.abs(), arc.radius_y.abs());
+    if radius > 0.0 {
+        EFF_ZERO * (1.0 + arc.step_point(step_deg).max_dimension()) / radius * 180.0 / PI
+    } else {
+        0.0
+    }
+}
+
 /// `SmSurfOfExtrusion::AssertValid`.
 #[allow(clippy::too_many_lines)]
 fn surf_of_extrusion_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) -> Result<bool> {
@@ -2477,10 +2548,11 @@ fn surf_of_extrusion_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>)
                 let nurb_uv = s.convert_uv_from_step_to_nurbs(k, step_uv)?;
                 let test_step_uv = s.convert_uv_from_nurbs_to_step(k, nurb_uv)?;
 
-                let good_u = is_zero_to_tol(step_uv.x - test_step_uv.x, tol_u);
+                let turn_tol = tol_u + arc_angle_rounding(extrusion_of(s)?.gen_curve(), step_uv.x);
+                let good_u = is_zero_to_tol(step_uv.x - test_step_uv.x, turn_tol);
                 let good_v = is_zero_to_tol(step_uv.y - test_step_uv.y, tol_v);
                 if !good_u || !good_v {
-                    rtn &= r.report(CLASS, 5, 0, good_u, tol_u, step_uv.x - test_step_uv.x)?;
+                    rtn &= r.report(CLASS, 5, 0, good_u, turn_tol, step_uv.x - test_step_uv.x)?;
                     rtn &= r.report(CLASS, 5, 0, good_v, tol_v, step_uv.y - test_step_uv.y)?;
                 }
 
@@ -2554,7 +2626,18 @@ fn surf_of_extrusion_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>)
         let dist = plane_point_distance(planar.point, planar.normal, curve_point)
             .map_err(|_| invalid("plane distance not computed (uninitialised upstream)"))?;
         let (parallel, off) = parallel_angle(angle_or_zero(planar.normal, curve_vec));
-        rtn &= r.report(CLASS, 9, 0, is_zero_to_tol(dist, EFF_ZERO), EFF_ZERO, dist)?;
+        // Not upstream: the coordinate-aware zero of test 8. A moved surface's point and the
+        // plane found again from its moved generator are each rounded at their coordinates.
+        let plane_tol =
+            EFF_ZERO * (1.0 + max2(curve_point.max_dimension(), planar.point.max_dimension()));
+        rtn &= r.report(
+            CLASS,
+            9,
+            0,
+            is_zero_to_tol(dist, plane_tol),
+            plane_tol,
+            dist,
+        )?;
         rtn &= r.report(CLASS, 10, 0, parallel, EFF_ZERO_RAD, off)?;
     }
 
@@ -3103,6 +3186,7 @@ mod tests {
     }
 
     use crate::curve::curve::Curve;
+    use crate::curve::ellipse::{Ellipse, EllipseOptions};
     use crate::geom::extent2d::Extent2d;
     use crate::geom::vector2d::Vec2;
     use crate::nurbs::b_spline_curve::p2::ControlPointForm;
@@ -4035,6 +4119,80 @@ mod tests {
         );
     }
 
+    /// A closed line whose last point misses its first by less than the tolerance it was found
+    /// closed within: the gap points anywhere, and is not a step. A gap past that tolerance is
+    /// one, and a line that turns back across the seam still does, gap or not.
+    #[test]
+    fn a_closed_lines_gap_within_its_closure_tolerance_is_not_a_reversal() {
+        const TOL: f64 = 1.0e-6;
+        let folds = |line: &[Point3], seam_gap: f64| {
+            let up = Vec3::new(0.0, 0.0, 10.0);
+            let points: Vec<_> = line
+                .iter()
+                .copied()
+                .chain(line.iter().map(|&p| p + up))
+                .collect();
+            grid_non_monotonic(&points, line.len(), false, true, Zero::Rounding, seam_gap).unwrap()
+        };
+        let p = |x, y| Point3::new(x, y, 0.0);
+        // a square ring from the middle of a side, travelling up, ending `gap` past its start
+        let ring = |gap: f64| {
+            [
+                p(1.0, 0.0),
+                p(1.0, 1.0),
+                p(-1.0, 1.0),
+                p(-1.0, -1.0),
+                p(1.0, -1.0),
+                p(1.0, gap),
+            ]
+        };
+        for gap in [1.0e-11, 1.0e-9, 0.9 * TOL] {
+            assert!(
+                folds(&ring(gap), 0.0),
+                "{gap}: read as a step, it turns back"
+            );
+            assert!(!folds(&ring(gap), TOL), "{gap}: within the closure");
+            assert!(!folds(&ring(-gap), TOL), "{gap}: short of the start");
+        }
+        assert!(
+            folds(&ring(2.0 * TOL), TOL),
+            "a step past the closure is a step"
+        );
+        // (0, 0) to (2, 0) and back to a gap from the start, which it leaves along +x again
+        for gap in [0.0, 1.0e-9] {
+            let line = [
+                p(0.0, 0.0),
+                p(2.0, 0.0),
+                p(2.0, 1.0),
+                p(3.0, 0.0),
+                p(gap, 0.0),
+            ];
+            assert!(
+                folds(&line, TOL),
+                "{gap}: the steps beside the seam turn back"
+            );
+        }
+        // a corner of 174 degrees at the seam, with the gap square to it: a turn of 87 degrees
+        // to the gap and one of 87 from it, which reading the gap as a step passes
+        let (sin, cos) = (det::sin(3f64.to_radians()), det::cos(3f64.to_radians()));
+        let corner = |gap: f64| {
+            [
+                p(0.0, 0.0),
+                p(cos, sin),
+                p(3.0, -1.0),
+                p(2.0, -2.0),
+                p(cos, -sin - gap),
+                p(0.0, -gap),
+            ]
+        };
+        assert!(folds(&corner(0.0), TOL), "no gap: a turn of 174 degrees");
+        assert!(!folds(&corner(1.0e-9), 0.0), "the gap read as a step");
+        assert!(
+            !folds(&corner(1.0e-9), TOL),
+            "a gap passed over refuses nothing the gap as a step passes"
+        );
+    }
+
     /// Put the same closed line along rows and columns. The other direction has only
     /// one step, so it cannot account for either result.
     fn expect_closed_grid_line(line: &[Point3], absolute: bool, rounding: bool) {
@@ -4513,6 +4671,79 @@ mod tests {
         let s = extrusion(Vec3::new(0.0, 0.0, 1.0), (0.0, 2.0), None);
         assert_clean(&s);
         assert_clean(&with_nurb(s));
+    }
+
+    /// A quarter circle of radius `r` about `center`, from 20 degrees past an axis that lies
+    /// along none of the coordinates', swept 2 along its normal.
+    fn corner_round(center: Point3, r: f64) -> Surface {
+        let k = Kernel::default();
+        let x = Vec3::new(0.36, 0.48, 0.8);
+        let y = Vec3::new(-0.8, 0.6, 0.0);
+        let turn = Extent1d::from_min_max(20.0, 110.0);
+        let opts = EllipseOptions::default();
+        let arc = Curve::from(Ellipse::new_circle(&k, center, x, y, turn, r, &opts).unwrap());
+        let origin = arc.evaluate_point(&k, 0.3).unwrap();
+        let d = Extent2d::from_bounds(20.0, 0.0, 110.0, 2.0);
+        with_nurb(Surface::from(
+            SurfOfExtrusion::new(&k, arc, origin, x.cross(y), d, false).unwrap(),
+        ))
+    }
+
+    /// The failed tests of the surface of extrusion itself.
+    fn extrusion_failures(s: &Surface) -> BTreeSet<u64> {
+        let (_, failed) = failures(s, 2);
+        let own = failed.iter().filter(|f| f.0 == SURF_OF_EXTRUSION_TYPE);
+        own.map(|f| f.1).collect()
+    }
+
+    /// A true corner round is valid wherever it stands, as built and after rigid moves: its
+    /// angle comes back from a point (test 5) and its plane is found again from moved points
+    /// (test 9), both rounded at the size of the coordinates and not of the round.
+    #[test]
+    fn a_corner_round_is_valid_however_far_from_the_origin() {
+        let k = Kernel::default();
+        for d in [0.0, 1e2, 1e3, 1e4, 1e5] {
+            for r in [0.01, 0.1, 1.0, 10.0] {
+                let mut s = corner_round(Vec3::new(d, -d, d), r);
+                assert_clean(&s);
+                for (x, y) in [
+                    (Vec3::new(0.6, 0.8, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+                    (Vec3::new(0.0, 0.28, 0.96), Vec3::new(1.0, 0.0, 0.0)),
+                    (Vec3::new(0.48, 0.6, 0.64), Vec3::new(-0.8, 0.6, 0.0)),
+                ] {
+                    let turn = Axis2Placement::new(Vec3::new(d / 3.0, d / 7.0, -d / 9.0), x, y);
+                    s.transform(&k, &turn, None).unwrap();
+                    assert_eq!(
+                        extrusion_failures(&s),
+                        BTreeSet::new(),
+                        "at {d}, radius {r}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// What tests 5 and 9 allow is the coordinates' zero, as a length on the surface: 1e-9 at
+    /// 1000. Ten times that is refused: a domain that runs past its arc by tests 5, 7 and 25, a
+    /// plane point off the arc's plane by test 9 alone. A tenth of it, off the plane, is not.
+    #[test]
+    fn a_corner_round_wrong_by_more_than_its_coordinates_round_is_refused() {
+        let wrong = |change: &dyn Fn(&mut SurfOfExtrusion)| {
+            let mut s = corner_round(Vec3::new(1e3, -1e3, 1e3), 0.02);
+            let SurfaceKind::SurfOfExtrusion(e) = s.kind_mut() else {
+                unreachable!("built as an extrusion")
+            };
+            change(e);
+            extrusion_failures(&s)
+        };
+        let past = 1e-8 / 0.02 * 180.0 / PI;
+        let domain =
+            wrong(&|e| e.anal_uv_domain = Extent2d::from_bounds(20.0, 0.0, 110.0 + past, 2.0));
+        assert_eq!(domain, BTreeSet::from([5, 7, 25]));
+        let off =
+            |by: f64| wrong(&move |e| e.set_curve_point(e.curve_point() + e.curve_vec() * by));
+        assert_eq!(off(1e-8), BTreeSet::from([9]));
+        assert_eq!(off(1e-10), BTreeSet::new());
     }
 
     #[test]
