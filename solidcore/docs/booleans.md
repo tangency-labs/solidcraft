@@ -401,7 +401,22 @@ the line to rounding is its own drop and stays with upstream's vertex/edge class
 their intersection tolerance of each other, end for end, are one coincident interval (points at the
 same fraction along both are an affine distance apart, so the ends bound it), and a point where the
 two cross gets no vertex definition (`coincident_line_edges`;
-`ProtoTopologyManager::set_coincident_edges`). An interval of a straight intersection curve whose
+`ProtoTopologyManager::set_coincident_edges`). That holds for the crossing of the two edges and for
+the end of a curve that runs along them: a curve at an angle φ to the pair is placed along it only to
+tol / sin φ. The end of a face pair's curve that crosses both edges at a clear angle is an event of
+its own (`crosses_edges_clear`): `Curve::crossing_reach` encloses a stretch about the end on which
+every tangent of the curve makes at least 10° with each edge, so a curve that bends to run along the
+pair near its end is not taken. A face that holds one edge of the pair and passes through the other
+edge's face plane along that curve (a twisted face above a cut whose edge lies on the body's edge) is
+then split along it, and the curve's end gets its vertex on both edges. The rule reads the curve the
+surface intersection gave. Two such faces touch at that point, so with the faces a little apart
+within the tolerance their curve turns before the pair and has no end on it; the rule does not see
+that curve. Measured on the twisted-leg case of `solidcore-ops/tests/boolean.rs`: the cut moved back
+by up to five times the tolerance, or down by up to the same, is built with the closed-form volume;
+moved up by 5e-7 to 1e-4 mm it is refused (the leg's remnant below the cut is thinner than the
+tolerance); moved forward into the body by 5e-7 to 1.5e-5 mm it removes nothing, which is wrong, and
+moved down by 5e-6 mm the result fails the check with a slow point on one 2D curve. The last three
+are open. An interval of a straight intersection curve whose
 ends lie on one straight face edge is classified on that edge when both ends lie within the
 intersection tolerance of its line (`CurveClassification::classify_edge_interval`). Such a certified
 run is coincident, not "maybe": upstream's `AreCoincidentMaybe` would remove it as mislabelled when
@@ -774,6 +789,22 @@ intervals beside them with each curve bounded over its certified hull. To declar
 proto vertices exist, `intersect_topology` first intersects every face pair, then makes their proto
 topology in the same order (shell vertices and wire edges before them, as upstream).
 
+A crossing beside a corner both operands have can be that corner whatever its distance. Let edge
+`e1` of one operand be coincident with edge `e3` of the other, end for end, and let `e3` and `e2`
+be two line edges of that other operand that meet at a vertex `v`. The result has one edge for `e1`
+and `e3`, and two lines meet once, so `e2` meets that edge at `v` only. The computed crossing of
+`e2` with `e1` is off `v` because `e1` lies a gap g within the tolerance off `e3`: it lies about
+g / sin θ from it, 2.2e-5 for 3.5e-6 at 9°. The two are one proto vertex by their regions, and
+their definitions are combined although they lie farther apart than the two tolerances' sum
+(`crossing_at_shared_corner`, `proto_topology/p2.rs`): kept, the crossing split `e1` and `e2` beside
+the corner and not `e3`, and the union was refused
+(`a_wedge_whose_side_leaves_a_shared_corner_at_a_shallow_angle_joins_its_plate`,
+`solidcore/tests/boolean_api.rs`). With no such `e3` the crossing stays: two walls that leave a
+corner at a shallow angle and cross beyond it are one up to the crossing and two past it. It
+stays too where a face of `e1` and a face of `e2` are flush, in one plane and facing one way, as
+the caps of two bodies of one height are (`flush_faces`): there the merge can refuse, without
+the crossing, a cut, an intersection or a union that it builds with it.
+
 **What a vertex stands for.** The points a proto vertex takes for one become one vertex in each
 body, placed at one of them, and that vertex stands for all of them: a curve that fixed another of
 the points still ends at that point, not at the vertex's. An edge's end has to lie within half its
@@ -1067,6 +1098,18 @@ What the port does today:
   tolerance each band takes the class of the point a hundred intersection tolerances off its
   middle, away from the other band. There is no lower bound: the circles are imprinted below the
   contact tolerance too.
+  The same proof holds for any two coaxial surfaces whose meridians are a line and a circle or
+  two circles (#34750): a torus about the axis of a cylinder, a cone, a plane square to it or a
+  ball centred on it, and two tori. Each circle meridian passes through both of the circles'
+  points, so its centre lies on the chord's bisector and its arc lies off the chord's middle by
+  its sagitta on the side away from its centre; the bands lie at most the difference of the two
+  offsets apart (a sagitta against a line, their sum for a lens, their difference for a
+  crescent). A torus's face between two of its circles may be either arc of the tube, so it
+  must hold the middle of the short one. The ring a cylinder of radius 22000.00002 keeps of the
+  30000/8000 torus was refused as empty, and the 30/8 torus cut from 7.99998 up was not a closed
+  solid. Not yet: a band that a torus's seam circle splits (the same torus inside a cylinder of
+  radius 37999.99998, which the check refuses), and a ball against a torus, whose crossing
+  circles the intersection does not find.
   Two planes crossing at a small angle θ leave the same kind of strip where one stops a hair
   inside the other (#32349, `plane_strip_witness`): a block's side drafted until its top edge
   stops g inside a box's wall crosses the wall g / sin θ below that edge, and between the

@@ -250,7 +250,6 @@ pub fn hull_round_axis(
     tangent: [f64; 3],
     near: f64,
 ) -> Option<[f64; 4]> {
-    let tau = std::f64::consts::TAU;
     if points.is_empty() || !near.is_finite() {
         return None;
     }
@@ -268,11 +267,70 @@ pub fn hull_round_axis(
         if !(len > 0.0 && len.is_finite() && h.is_finite()) {
             return None;
         }
-        let a = dot(off, tangent).det_atan2(dot(off, radial)) - near;
-        let a = near + (a - tau * (a / tau).round());
+        let a = angle_near(off, radial, tangent, near);
         b = [b[0].min(a), b[1].max(a), b[2].min(h), b[3].max(h)];
     }
     (b[1] - b[0] < std::f64::consts::PI && b.iter().all(|v| v.is_finite())).then_some(b)
+}
+
+/// The angle of `off` (square to the axis) from the unit `radial` towards the unit `tangent`, on
+/// the turn about the angle `near`: within a half turn of it.
+fn angle_near(off: [f64; 3], radial: [f64; 3], tangent: [f64; 3], near: f64) -> f64 {
+    let tau = std::f64::consts::TAU;
+    let a = dot(off, tangent).det_atan2(dot(off, radial)) - near;
+    near + (a - tau * (a / tau).round())
+}
+
+/// Where the three corners `points` of a triangle on the wall round the unit `axis` through
+/// `axis_point` lie on a schematic helical hatch: the height along the axis past `start` in
+/// units of `spacing`, less `turns` times the part of a turn round the axis (the angle from the
+/// unit `radial`, square to the axis, towards `axis × radial`, over 2π). The points where this is
+/// one whole number make one stroke, a helix rising `turns × spacing` a turn: right-handed for a
+/// positive `turns`, left-handed for a negative one, whichever way `axis` points. The corners'
+/// angles are taken on the turn about the first corner's, so a triangle across the seam at the
+/// half turn keeps its phases together; with a whole number of `turns`, a stroke leaving one
+/// triangle across the seam goes on into the next. `None` when a corner is on the axis or a
+/// number is not finite.
+#[must_use]
+pub fn helix_phases(
+    points: [[f64; 3]; 3],
+    axis_point: [f64; 3],
+    axis: [f64; 3],
+    radial: [f64; 3],
+    start: f64,
+    spacing: f64,
+    turns: f64,
+) -> Option<[f64; 3]> {
+    // These two can be infinite and still give finite phases, so the check on the phase below
+    // would miss them.
+    if !spacing.is_finite() || !radial.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let tangent = cross(axis, radial);
+    let mut near = 0.0;
+    let mut phases = [0.0; 3];
+    for (k, p) in points.into_iter().enumerate() {
+        let v = sub(p, axis_point);
+        let h = dot(v, axis);
+        let off = sub(v, scaled(axis, h));
+        // On the axis (or not a number): no angle.
+        let across = length_squared(off);
+        if across.is_nan() || across <= 0.0 {
+            return None;
+        }
+        let a = angle_near(off, radial, tangent, near);
+        if k == 0 {
+            near = a;
+        }
+        let phase = (h - start) / spacing - turns * a / std::f64::consts::TAU;
+        if !phase.is_finite() {
+            return None;
+        }
+        if let Some(slot) = phases.get_mut(k) {
+            *slot = phase;
+        }
+    }
+    Some(phases)
 }
 
 #[cfg(test)]
@@ -513,5 +571,75 @@ mod tests {
         assert!(hull_round_axis(&[], o, Z, x, y, 0.0).is_none());
         assert!(hull_round_axis(&[[f64::NAN, 1.0, 0.0]], o, Z, x, y, 0.0).is_none());
         assert!(hull_round_axis(&pts, o, Z, x, y, f64::INFINITY).is_none());
+    }
+
+    #[test]
+    fn helix_phases_rise_with_the_turn_for_a_right_hand_and_stay_together_across_the_seam() {
+        let tau = std::f64::consts::TAU;
+        let (x, o) = ([1.0, 0.0, 0.0], [0.0; 3]);
+        let at = |turn: f64, h: f64| {
+            [
+                2.0 * (tau * turn).det_cos(),
+                2.0 * (tau * turn).det_sin(),
+                h,
+            ]
+        };
+        // radius 2 round z, from height 1 in steps of 0.5: a quarter turn anticlockwise seen
+        // from +z takes a quarter of `turns` off the phase, so the stroke through a point rises
+        // there for a right hand (3) and falls for a left hand (-3); a step up adds 2
+        for turns in [3.0, -3.0] {
+            let got = helix_phases(
+                [at(0.0, 1.0), at(0.25, 1.0), at(0.0, 2.0)],
+                o,
+                Z,
+                x,
+                1.0,
+                0.5,
+                turns,
+            )
+            .unwrap();
+            let want = [0.0, -turns / 4.0, 2.0];
+            assert!(
+                got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-12),
+                "{turns}: {got:?}"
+            );
+        }
+        // the hand does not depend on which way the axis points: about -z, heights measured
+        // down from -1, every phase is the negative of the one about +z, so the strokes (whole
+        // numbers) are the same helices
+        let pts = [at(0.1, 1.3), at(0.35, 1.1), at(-0.2, 2.4)];
+        let up = helix_phases(pts, o, Z, x, 1.0, 0.5, 3.0).unwrap();
+        let down = helix_phases(pts, o, [0.0, 0.0, -1.0], x, -1.0, 0.5, 3.0).unwrap();
+        assert!(
+            up.iter().zip(down).all(|(u, d)| (u + d).abs() < 1e-12),
+            "{up:?} {down:?}"
+        );
+        // a triangle across the half turn: the corners keep together, not a whole turn apart
+        let seam = helix_phases(
+            [at(0.49, 1.0), at(0.51, 1.0), at(0.5, 1.5)],
+            o,
+            Z,
+            x,
+            1.0,
+            0.5,
+            1.0,
+        )
+        .unwrap();
+        assert!(
+            (seam[1] - seam[0] + 0.02).abs() < 1e-9 && (seam[2] - seam[0] - 0.99).abs() < 1e-9,
+            "{seam:?}"
+        );
+        // a corner on the axis or a number not finite: none
+        assert!(helix_phases([o, at(0.0, 1.0), at(0.1, 1.0)], o, Z, x, 0.0, 1.0, 1.0).is_none());
+        let nan = [at(0.0, f64::NAN), at(0.0, 1.0), at(0.1, 1.0)];
+        assert!(helix_phases(nan, o, Z, x, 0.0, 1.0, 1.0).is_none());
+        let flat = [at(0.0, 1.0), at(0.0, 1.0), at(0.1, 1.0)];
+        assert!(helix_phases(flat, o, Z, x, 0.0, 0.0, 1.0).is_none());
+        // nor for an infinite spacing or direction, though the phases would come out finite
+        let inf = f64::INFINITY;
+        assert!(helix_phases(pts, o, Z, x, 0.0, inf, 1.0).is_none());
+        assert!(helix_phases(pts, o, Z, x, 0.0, -inf, 1.0).is_none());
+        let (tilted, off) = ([0.6, 0.48, 0.64], [[-2.0; 3]; 3]);
+        assert!(helix_phases(off, o, tilted, [inf, 0.0, 0.0], 0.0, 1.0, 1.0).is_none());
     }
 }
