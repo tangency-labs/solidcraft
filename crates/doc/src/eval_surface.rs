@@ -2092,7 +2092,7 @@ impl SeamSides {
     /// so `refused` is the reason to give), or `refused` is no answer about the blend (work that
     /// was stopped or cancelled, or ran out of its allowance, and a failure inside the kernel).
     pub(super) fn left_short_for(&self, refused: &DocError) -> Option<Vec<String>> {
-        if stopped(refused) || matches!(refused, DocError::Kernel(kernel::KernelError::Internal(_))) {
+        if halted(refused) {
             return None;
         }
         if self.let_go.get() {
@@ -2205,6 +2205,29 @@ thread_local! {
     /// Tests: how many times seams were to be blended on this thread, and the failure each blend
     /// then gives (`None`: it is made).
     pub(crate) static SEAM_BLENDS: std::cell::Cell<(usize, Option<fn(String) -> kernel::KernelError>)> = const { std::cell::Cell::new((0, None)) };
+    /// Tests: the step after which another way is tried that fails on this thread, and its failure.
+    static SEAM_STEP_FAILS: std::cell::Cell<Option<(SeamStep, fn(String) -> kernel::KernelError)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The steps a test can make fail ([`SEAM_STEP_FAILS`]).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SeamStep {
+    /// The round onto the picked face of a solid alone.
+    OneFace,
+    /// Telling the faces of the solid the seam runs across.
+    CrossedFaces,
+    /// The blend with the seams' ends set apart.
+    EndsApart,
+}
+
+/// Fails where a test makes `step` fail.
+#[cfg(test)]
+fn forced_to_fail(step: SeamStep) -> Result<()> {
+    match SEAM_STEP_FAILS.get() {
+        Some((at, fails)) if at == step => Err(DocError::Kernel(fails("forced by a test".into()))),
+        _ => Ok(()),
+    }
 }
 
 /// Every seam of `sewn` (two surfaces sewn along the edges where they were cut, by a stitch whose
@@ -2241,6 +2264,8 @@ fn round_the_seam(sewn: &Traced, round: SeamBlend<'_>) -> Result<Traced> {
     }
     let rounded = match round(&sewn.body, &picks) {
         Ok(rounded) => rounded,
+        // (Not [`halted`]: a seam whose blend fails inside the kernel as it is may still build with its
+        // ends apart, as it always has; where it doesn't, that failure is the one returned.)
         Err(e) if stopped(&e) => return Err(e),
         Err(e) => {
             // The code of the blend as it is, before the try below fails with its own.
@@ -2250,7 +2275,7 @@ fn round_the_seam(sewn: &Traced, round: SeamBlend<'_>) -> Result<Traced> {
             };
             let e = match with_seam_ends_apart(&sewn.body, round, &picks) {
                 Ok(Some(rounded)) => return Ok(sewn.then(rounded.with_preserved_planar_sources(&sewn.body)?)),
-                Err(e) if stopped(&e) => return Err(e),
+                Err(e) if halted(&e) => return Err(e),
                 Ok(None) => e,
                 // The failure that stands is the blend's as it is, with its own code.
                 Err(_) => match e {
@@ -2281,6 +2306,8 @@ fn round_the_seam(sewn: &Traced, round: SeamBlend<'_>) -> Result<Traced> {
 /// on past a seam's end, or a split would cross a seam. Tried only once the blend of `sewn` as it is has failed, so a seam that
 /// blends as it is keeps its result.
 fn with_seam_ends_apart(sewn: &kernel::Body, round: SeamBlend<'_>, picks: &[Vec<Vec3>]) -> Result<Option<kernel::Body>> {
+    #[cfg(test)]
+    forced_to_fail(SeamStep::EndsApart)?;
     let Some(apart) = kernel::seam_ends_set_apart(sewn)? else { return Ok(None) };
     let blended = round(&apart.kept, picks)?;
     Ok(Some(kernel::seam_ends_rejoined(&apart, &blended)?))
@@ -2431,26 +2458,36 @@ fn round_to_solid_face(
         kernel::copy_faces(&solid_shown.body, &[solid.point.0])?
     };
     let face = Traced::step(face, &[&solid_shown]);
-    let one_face = match round_to_faces(st, f, i, &sb, sheet, solid, &face, trim, extend, false, round, sides) {
+    let mut onto_one_face = || {
+        #[cfg(test)]
+        forced_to_fail(SeamStep::OneFace)?;
+        round_to_faces(st, f, i, &sb, sheet, solid, &face, trim, extend, false, round, sides)
+    };
+    let one_face = match onto_one_face() {
         Ok(true) => return Ok(()),
         Ok(false) => None,
-        Err(e) if stopped(&e) => return Err(e),
+        Err(e) if halted(&e) => return Err(e),
         Err(e) => Some(e),
     };
     // The faces the seam runs across, when it runs on past the picked face's edges. Where there
     // are any, the seam is theirs, and what refuses the round across them (a radius too large) is
     // the reason. Where there are none, or they can't be told, the seam is the one face's: its
     // refusal stands, or the round ends partway along the longer cut edge.
+    let crossed_faces = || {
+        #[cfg(test)]
+        forced_to_fail(SeamStep::CrossedFaces)?;
+        kernel::faces_crossed_from(&solid_shown.body, &sb.body, solid.point.0, sheet.point.0, extend, sides.take).map_err(DocError::from)
+    };
     let crossed = if solid_shown.body.face_count() < 2 {
         None
     } else {
-        match kernel::faces_crossed_from(&solid_shown.body, &sb.body, solid.point.0, sheet.point.0, extend, sides.take).map_err(DocError::from) {
+        match crossed_faces() {
             Ok(crossed) => crossed.map(|(faces, further)| {
                 // What refuses the round across these faces may be the further side they were taken for.
                 further.into_iter().for_each(|side| sides.told(vec![side], Vec::new()));
                 faces
             }),
-            Err(e) if stopped(&e) => return Err(e),
+            Err(e) if halted(&e) => return Err(e),
             Err(_) => None,
         }
     };
@@ -2524,7 +2561,7 @@ fn round_to_faces(
     // they do not meet along whole edges.
     let rounded = match round_the_seam(&sewn, round) {
         Ok(rounded) => rounded,
-        Err(e) if whole || stopped(&e) || matches!(e, DocError::Kernel(kernel::KernelError::Internal(_))) => return Err(e),
+        Err(e) if whole || halted(&e) => return Err(e),
         Err(_) => return Err(refused(", and its round can't end partway along the seam there")),
     };
     let (piece, blends) = kernel::rounded_parts(&rounded.body, sheet.point.0, solid.point.0)?;
@@ -3027,6 +3064,12 @@ fn stopped(e: &DocError) -> bool {
         || crate::progress::cancelled()
 }
 
+/// Whether `e` is no answer about the input: work that was [`stopped`], or a failure inside the
+/// kernel (a defect, never a refusal to try another way after).
+fn halted(e: &DocError) -> bool {
+    stopped(e) || matches!(e, DocError::Kernel(kernel::KernelError::Internal(_)))
+}
+
 /// Why a Surface Loft through 3D sketch sections without guide rails is blended after all, as
 /// its warning says it, from the error `e` of the loft through the sections' own curves (#32055).
 /// Main blended every such loft, so any refusal of the exact loft falls back to the blend; work
@@ -3331,40 +3374,52 @@ mod tests {
         }
     }
 
+    /// A Surface Fillet of radius 2 of a sheet in x = 0, y from `from` to `to`, standing on the top
+    /// z = 0 of a box y 0…10, picked at y = 3; the top `split` at y = 5 or in one face.
+    fn sheet_on_a_box([from, to]: [f64; 2], split: bool) -> Result<()> {
+        let mut st = ModelState::default();
+        let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let up = vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(0.0, 10.0) }];
+        let sheet = kernel::extrude_sheet(&xz, &[up], -to, -from).unwrap();
+        st.bodies.push(ModelBody::new("S".into(), sheet, 0));
+        let mut solid = kernel::box_solid(Vec3::new(-10.0, 0.0, -10.0), Vec3::new(10.0, 10.0, 0.0)).unwrap();
+        if split {
+            let top = solid.face_at_point(Vec3::new(5.0, 3.0, 0.0)).unwrap().unwrap();
+            let across = Plane::new(Vec3::new(0.0, 5.0, 0.0), Vec3::X, Vec3::Z).unwrap();
+            solid = kernel::split_faces(&solid, &[top], &kernel::SplitTool::Plane(across)).unwrap();
+        }
+        st.bodies.push(ModelBody::new("Box".into(), solid, 0));
+        let at = |body: &str, x: f64, z: f64| FaceAt { body: body.into(), point: crate::Position(Vec3::new(x, 3.0, z)) };
+        let (a, b) = (at("S", 0.0, 6.0), at("Box", 5.0, 0.0));
+        let mut doc = Document::default();
+        let id = doc
+            .add_feature(
+                FeatureKind::SurfaceFillet {
+                    a,
+                    b,
+                    radius: "2".into(),
+                    trim: FilletTrim::Both,
+                    extend: false,
+                    section: crate::SurfaceFilletType::Constant,
+                },
+                None,
+            )
+            .unwrap();
+        let f = doc.feature(id).unwrap().clone();
+        let empty = ModelState::default();
+        let history = ReplayHistory { doc: &doc, results: &[], empty: &empty };
+        eval_feature(&doc, &BTreeMap::new(), &f, &mut st, &mut None, &mut None, &mut None, false, None, None, None, &history, None)
+    }
+
     /// A failure inside the kernel stays one where the round would end partway along the seam
-    /// (#32433, #36215): a sheet in x = 0, y −5…15, standing on the top of a box y 0…10, runs on past
-    /// the top at both ends. There an ordinary refusal of the round says it can't end partway, and a
-    /// failure inside the kernel or a stop is passed on as it is.
+    /// (#32433, #36215): a sheet y −5…15 runs on past the top of a box at both ends. There an
+    /// ordinary refusal of the round says it can't end partway, and a failure inside the kernel or a
+    /// stop is passed on as it is.
     #[test]
     fn a_failure_inside_the_kernel_is_no_refusal_of_a_round_that_ends_partway() {
         let made = |fails: fn(String) -> kernel::KernelError| {
-            let mut st = ModelState::default();
-            let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
-            let up = vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(0.0, 10.0) }];
-            let sheet = kernel::extrude_sheet(&xz, &[up], -15.0, 5.0).unwrap();
-            st.bodies.push(ModelBody::new("S".into(), sheet, 0));
-            st.bodies.push(ModelBody::new("Box".into(), kernel::box_solid(Vec3::new(-10.0, 0.0, -10.0), Vec3::new(10.0, 10.0, 0.0)).unwrap(), 0));
-            let at = |body: &str, x: f64, z: f64| FaceAt { body: body.into(), point: crate::Position(Vec3::new(x, 5.0, z)) };
-            let (a, b) = (at("S", 0.0, 6.0), at("Box", 5.0, 0.0));
-            let mut doc = Document::default();
-            let id = doc
-                .add_feature(
-                    FeatureKind::SurfaceFillet {
-                        a,
-                        b,
-                        radius: "2".into(),
-                        trim: FilletTrim::Both,
-                        extend: false,
-                        section: crate::SurfaceFilletType::Constant,
-                    },
-                    None,
-                )
-                .unwrap();
-            let f = doc.feature(id).unwrap().clone();
-            let empty = ModelState::default();
-            let history = ReplayHistory { doc: &doc, results: &[], empty: &empty };
             SEAM_BLENDS.with(|b| b.set((0, Some(fails))));
-            let made = eval_feature(&doc, &BTreeMap::new(), &f, &mut st, &mut None, &mut None, &mut None, false, None, None, None, &history, None);
+            let made = sheet_on_a_box([-5.0, 15.0], false);
             SEAM_BLENDS.with(|b| b.set((0, None)));
             made
         };
@@ -3373,6 +3428,42 @@ mod tests {
         for passed_on in [kernel::KernelError::Stopped as fn(String) -> kernel::KernelError, kernel::KernelError::Internal] {
             let made = made(passed_on);
             assert!(matches!(&made, Err(DocError::Kernel(e)) if *e == passed_on("forced by a test".into())), "{made:?}");
+        }
+    }
+
+    /// Each step of a round onto a solid that has another way after it goes on only where it is
+    /// refused (#36215); a failure inside the kernel and a stop are passed on as they are.
+    /// - The picked face alone, the front half (y 0…5) of a split top: refused, the round is made
+    ///   across both halves.
+    /// - Which faces the seam runs across, for a sheet that runs on past the top at both ends:
+    ///   refused, the round is made on the picked face, ending partway along the seam.
+    /// - The blend of that seam with its ends set apart, made because the blend of the seam as it
+    ///   is is refused: refused too, the round can't end partway.
+    #[test]
+    fn only_a_refused_step_of_a_round_onto_a_solid_is_followed_by_another_way() {
+        let cases = [
+            (SeamStep::OneFace, [0.0, 10.0], true, None),
+            (SeamStep::CrossedFaces, [-5.0, 15.0], false, None),
+            (SeamStep::EndsApart, [-5.0, 15.0], false, Some("can't end partway along the seam there")),
+        ];
+        for (step, along, split, refusal) in cases {
+            let made = |fails: fn(String) -> kernel::KernelError| {
+                SEAM_STEP_FAILS.set(Some((step, fails)));
+                let made = sheet_on_a_box(along, split);
+                SEAM_STEP_FAILS.set(None);
+                made
+            };
+            let refused = made(kernel::KernelError::Failed);
+            let as_wanted = match (&refused, refusal) {
+                (Ok(()), None) => true,
+                (Err(e), Some(why)) => e.to_string().contains(why),
+                _ => false,
+            };
+            assert!(as_wanted, "{step:?}: {refused:?}");
+            for passed_on in [kernel::KernelError::Stopped as fn(String) -> kernel::KernelError, kernel::KernelError::Internal] {
+                let made = made(passed_on);
+                assert!(matches!(&made, Err(DocError::Kernel(e)) if *e == passed_on("forced by a test".into())), "{step:?}: {made:?}");
+            }
         }
     }
 

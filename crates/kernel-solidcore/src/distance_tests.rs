@@ -167,3 +167,26 @@ fn a_tube_coped_round_another_stands_off_by_its_gap() {
         }
     }
 }
+
+/// Where a measurement gives no answer, only a refusal is one a caller may go on without: a panic the
+/// kernel caught and work that was stopped, by a cancel or its work limit, keep their kinds.
+#[test]
+fn a_measurement_that_failed_inside_the_kernel_or_was_stopped_is_no_refusal() {
+    use solidcore_ops::Error;
+    let internal = failed(&Error::Internal("closest_to_curve: boom".into()));
+    assert_eq!(internal, KernelError::Internal("measure: closest_to_curve: boom".into()));
+    for stop in [Error::Cancelled, Error::OutOfFuel { op: "closest_to_curve", spent: 3, limit: 2 }] {
+        assert_eq!(failed(&stop), KernelError::Stopped(format!("measure: {stop}")));
+    }
+    for refused in [Error::Argument, Error::Degenerate, Error::Reentered] {
+        assert_eq!(failed(&refused), KernelError::Failed(format!("measure: {refused}")));
+    }
+
+    let block = box_solid(v(0.0, 0.0, 0.0), v(2.0, 3.0, 4.0)).unwrap();
+    let above = || point_closest(v(1.0, 1.0, 9.0), &block, Members::Faces(&[0, 1, 2, 3, 4, 5]));
+    assert!((above().unwrap().unwrap().distance - 5.0).abs() < 1e-9);
+    let token = solidcore_ops::cancel::CancelToken::new();
+    token.cancel();
+    let stopped = solidcore_ops::cancel::within(&token, above);
+    assert!(matches!(stopped, Err(KernelError::Stopped(_))), "{stopped:?}");
+}

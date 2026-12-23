@@ -677,7 +677,8 @@ pub use solidcraft_kernel_api::body_values::Members;
 /// # Errors
 ///
 /// [`KernelError::Failed`] for a B-rep body the kernel can't take, and when the kernel finds no
-/// closest points or refuses the solve.
+/// closest points or refuses the solve; [`KernelError::Stopped`] and [`KernelError::Internal`]
+/// where the solve was stopped or failed inside the kernel.
 pub fn edges_closest(a: &Body, edges: &[usize], b: &Body, to: Members) -> Result<Option<BodyDistance>> {
     let (Some(form_a), Some(form_b)) = (exact_body(a)?, exact_body(b)?) else { return Ok(None) };
     let ((ops_a, order_a), (ops_b, order_b)) = (&*form_a, &*form_b);
@@ -699,7 +700,8 @@ pub fn edges_closest(a: &Body, edges: &[usize], b: &Body, to: Members) -> Result
 /// boundary curves and vertices. `None` for a mesh body, whose triangles are its geometry.
 ///
 /// # Errors
-/// [`KernelError::Failed`] when the kernel cannot take either body or answer the solve.
+/// [`KernelError::Failed`] when the kernel cannot take either body or answer the solve; stops and
+/// failures inside the kernel as [`edges_closest`].
 pub fn faces_closest(a: &Body, faces: &[usize], b: &Body, to: &[usize]) -> Result<Option<BodyDistance>> {
     if a.is_mesh() || b.is_mesh() {
         return Ok(None);
@@ -771,7 +773,8 @@ impl Body {
 /// # Errors
 ///
 /// [`KernelError::Failed`] for a B-rep body the kernel can't take, and when the kernel finds no
-/// closest point or refuses the solve.
+/// closest point or refuses the solve; stops and
+/// failures inside the kernel as [`edges_closest`].
 pub fn point_closest(p: Vec3, b: &Body, to: Members) -> Result<Option<BodyDistance>> {
     // A body another kernel holds: its kernel's nearest point, when it gives one, so no record
     // is made.
@@ -792,7 +795,8 @@ pub fn point_closest(p: Vec3, b: &Body, to: Members) -> Result<Option<BodyDistan
 ///
 /// # Errors
 ///
-/// [`KernelError::Failed`] when the kernel cannot take the body or measure the segment.
+/// [`KernelError::Failed`] when the kernel cannot take the body or measure the segment; stops and
+/// failures inside the kernel as [`edges_closest`].
 pub fn segment_closest(start: Vec3, end: Vec3, body: &Body, to: Members) -> Result<Option<BodyDistance>> {
     let Some(form) = exact_body(body)? else { return Ok(None) };
     let (ops, order) = &*form;
@@ -909,8 +913,15 @@ fn members<'a>(to: Members<'a>) -> (&'a [usize], &'a [usize]) {
     }
 }
 
+/// A measurement's error `e`: a panic the kernel caught and work that was stopped keep their kinds,
+/// so a caller that goes on without the measurement where it is refused passes them on; the rest is
+/// [`KernelError::Failed`].
 fn failed(e: &solidcore_ops::Error) -> KernelError {
-    KernelError::Failed(format!("measure: {e}"))
+    match e {
+        solidcore_ops::Error::Internal(message) => KernelError::Internal(format!("measure: {message}")),
+        e if crate::body::ops_stopped(e) => KernelError::Stopped(format!("measure: {e}")),
+        e => KernelError::Failed(format!("measure: {e}")),
+    }
 }
 
 #[cfg(test)]
