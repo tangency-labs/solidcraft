@@ -573,7 +573,7 @@ pub struct ExportParams {
     /// The file to write. A multi-file plugin writes a zip for a .zip ending, otherwise a folder.
     #[serde(default)]
     pub path: Option<String>,
-    /// The format: stl, stla, obj, step, 3mf, 3mf-tagged, glb, usd, 3dm, urdf, mjcf, sdf or json,
+    /// The format: stl, stla, obj, osd, step, 3mf, 3mf-tagged, glb, usd, 3dm, urdf, mjcf, sdf or json,
     /// or a file name whose extension names it (a `.xml` path alone is not MJCF), or an installed
     /// exporter plugin as `plugin_id.entry` (`plugin.list`'s `exporters`). Default: from the path's
     /// extension; an extension SolidCraft does not write goes to the exporter plugin that claims it.
@@ -1505,7 +1505,7 @@ fn kicad_representation_schema(_: &mut SchemaGenerator) -> Schema {
 /// Open a file as the design: a SolidCraft design (`.sc`, or a `.solidcraft` design from an
 /// earlier release), a `.dxf` or `.svg` drawing (a new, unsaved design with an XY sketch, with
 /// the units and defaults of `sketch.insert_dxf` and `sketch.insert_svg`), a STEP, IGES,
-/// FreeCAD, Rhino, 3MF, STL, OBJ or glTF file (a new design holding the file as a component
+/// FreeCAD, Rhino, 3MF, STL, OBJ, SprutCAM OSD or glTF file (a new design holding the file as a component
 /// named after it, as `file.insert_step` and `file.insert_mesh` make), or a `.ply`, `.pcd`,
 /// `.e57`, `.xyz`, `.pts` or `.asc` point cloud (a new design holding it, as `pointcloud.insert`
 /// makes). The open design is replaced, unless it is not empty: the window opens the file in a
