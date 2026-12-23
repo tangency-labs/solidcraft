@@ -495,8 +495,8 @@ fn lay_out(
 /// between them, every face there is on a surface, and all those surfaces hold one of the corners far closer than
 /// the corners are apart (surfaces that cross tell two corners apart as far as they are). That is their distance from
 /// the corner, not the corner's from the point they solve to: where they are tangent, a corner can lie on them all
-/// and still be far along the tangent band from that point. Each of the edge's faces keeps three
-/// edges or more, and no other face has both corners (it would touch itself there).
+/// and still be far along the tangent band from that point. Each of the edge's faces keeps three edges or more, and
+/// no other face has both corners (it would touch itself there).
 fn join_corners(
     chains: &mut Vec<Vec<usize>>,
     sides: &mut Vec<(usize, usize)>,
@@ -891,8 +891,9 @@ fn volume(verts: &[V3], tv: &[[u32; 3]], tris: &[usize]) -> f64 {
         .sum()
 }
 
-/// The point nearest `x0` on every surface, and how far the surfaces are from `x0` itself (Gauss-Newton, the least-norm step, halved while it does not bring the
-/// point closer; least squares past three surfaces), or None when they do not meet within `reach` of it, to `tol`.
+/// The point nearest `x0` on every surface (Gauss-Newton, the least-norm step, halved while it does not bring the
+/// point closer; least squares past three surfaces), with how far `x0` itself is off them at most, or None when they
+/// do not meet within `reach` of it, to `tol`.
 /// Where a step cannot be solved, the point so far is judged.
 /// Steps stop short of the surfaces only where they are tangent and the point is on both already.
 fn snap(x0: V3, on: &[Surface], tol: f64, reach: f64) -> Option<(V3, f64)> {
