@@ -49,6 +49,18 @@ impl NavCaps {
     }
 }
 
+/// A flat dialog can be open over a drawing. Only the sheet itself remaps a middle orbit drag.
+pub(crate) enum NavCanvas {
+    View(NavCaps),
+    DrawingSheet,
+}
+
+impl From<NavCaps> for NavCanvas {
+    fn from(caps: NavCaps) -> Self {
+        Self::View(caps)
+    }
+}
+
 /// Supplies the scroll phases browsers omit, before the shared navigation sees input.
 pub struct WebWheelGestures {
     last_scroll: Option<f64>,
@@ -874,11 +886,11 @@ pub(crate) struct CameraInput {
 /// and orbit snapping. Every camera page calls this, so the mouse moves the camera the same way
 /// in every workspace (#1454). With `caps.pick` off nothing under the pointer is treated as
 /// selectable, so a press that would start a selection navigates as on empty space; with
-/// `caps.orbit` off, bindings that orbit do nothing and pan and zoom work as usual.
-pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, caps: NavCaps) -> CameraInput {
+/// `caps.orbit` off, orbit is suppressed. A drawing sheet uses the middle orbit drag to pan.
+pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, canvas: impl Into<NavCanvas>) -> CameraInput {
     remember_selection_pivot(app);
     consume_middle_paste(app, ui, rect, resp);
-    let input = handle_input(app, ui, rect, resp, caps);
+    let input = handle_input(app, ui, rect, resp, canvas.into());
     hold_perspective_distance(app);
     input
 }
@@ -1014,7 +1026,11 @@ pub(crate) fn hold_perspective_distance(app: &mut SolveApp) {
     }
 }
 
-fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, caps: NavCaps) -> CameraInput {
+fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, canvas: NavCanvas) -> CameraInput {
+    let (caps, sheet) = match canvas {
+        NavCanvas::View(caps) => (caps, false),
+        NavCanvas::DrawingSheet => (NavCaps { orbit: false, pick: false }, true),
+    };
     // A framed Render image and its gray letterbox share input ownership, but
     // camera deltas and anchors use the exact image projection's pixel scale.
     let input_rect = rect;
@@ -1499,7 +1515,10 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         && primary_down
         && !middle
         && dragging;
-    let button_mode = if left_right_pan {
+    // A sheet cannot turn. Use its otherwise idle middle orbit drag to move the page.
+    // Resolve the preset, modifiers and drag lock first, leaving chords, Zoom and Nothing intact.
+    let sheet_pan = sheet && middle && chord.is_none() && button_mode == Some(NavMode::Orbit);
+    let button_mode = if left_right_pan || sheet_pan {
         Some(NavMode::Pan)
     } else if left_right_tilt {
         Some(NavMode::Orbit)
@@ -5719,6 +5738,8 @@ mod tests {
             s.execute("solid.box", &serde_json::json!({"length":40,"width":30,"height":20})).unwrap();
             let mut app = crate::SolveApp::new(s, crate::Services::default());
             app.preferences.nav = preset.into();
+            // A flat dialog can receive camera input while a drawing tab is active.
+            app.ui.tab = "DRAWING LAYOUT".into();
             app.viewport.spin = true;
             let ctx = crate::fonts::test_context();
             let mut time = 0.0;
@@ -5755,6 +5776,9 @@ mod tests {
                     frame(&mut app, mods, vec![Event::PointerButton { pos: at + vec2(48.0, 28.0), button, pressed: false, modifiers: mods }]);
                     frame(&mut app, Modifiers::NONE, vec![]);
                     assert_eq!((app.cam.yaw, app.cam.pitch), (before.yaw, before.pitch), "{preset}: {button:?} with {mods:?} turned a flat page");
+                    if preset == "solidworks" && button == PointerButton::Middle && mods == Modifiers::NONE {
+                        assert_eq!(app.cam.target, before.target, "a flat dialog does not inherit the sheet's middle pan");
+                    }
                     panned |= app.cam.target != before.target;
                 }
             }
