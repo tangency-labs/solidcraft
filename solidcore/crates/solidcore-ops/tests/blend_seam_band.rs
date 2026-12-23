@@ -1322,6 +1322,55 @@ fn a_round_beside_a_seam_that_ends_on_its_edge_equals_its_twin() {
     }
 }
 
+/// solidcraft#36895: a chamfer on an edge of the slanted flat holds its setback all along it
+/// wherever the cylinder's seam is. The wedge turns along the edge, so one offset for all of it
+/// is another size (0.02 % of the part on the issue's), which is what a seam gave in two places:
+/// - on the edge (11.5 to 36.9 degrees for the +X one), where it is two pieces, which were a
+///   chain of two edges and kept one offset;
+/// - on the wall that stays (180 to 360), where the seam splits the wall's rims: the far piece of
+///   a rim comes back to the flat at its other edge, where a ball of size 0 touches both, and
+///   that was read, or not, as the largest chamfer there is room for.
+///
+/// The stock with its seam at 90 degrees, cut away, has neither, and is its own mirror image.
+#[test]
+fn a_chamfer_on_a_slanted_flat_has_one_size_wherever_the_seam_is() {
+    all_fixes();
+    let edges = [[91.652, 40.0, 50.0], [-91.652, 40.0, 50.0]];
+    let chamfered = |seam: f64, at: [f64; 3], both: bool| {
+        let b = slanted_flat(seam);
+        let mut picks = vec![edge_within(&b, at, 1e-2)];
+        if both {
+            picks.push(edge_within(&b, [80.903, 58.777, 3.057], 1e-2));
+        }
+        blended_counts(&b, Blend::Chamfer, 3.5, &picks)
+            .unwrap_or_else(|e| panic!("seam at {seam}, {at:?}: {e}"))
+            .0
+    };
+    let twin = chamfered(90.0, edges[0], false);
+    let check = |got: f64, what: &str| {
+        // the chamfer takes some 700 of the part's two million
+        assert!(
+            (got - twin).abs() < 1e-3,
+            "{what}: volume {got} against the twin's {twin}"
+        );
+    };
+    for seam in [
+        15.0, 20.0, 28.0, 35.128, 60.0, 150.0, 185.0, 190.0, 205.0, 215.0, 230.0, 252.0, 275.0,
+        295.0, 315.0, 335.0, 350.0,
+    ] {
+        for at in edges {
+            check(
+                chamfered(seam, at, false),
+                &format!("seam at {seam}, {at:?}"),
+            );
+        }
+    }
+    check(
+        chamfered(35.128, edges[0], true),
+        "both pieces of the split edge",
+    );
+}
+
 /// The socket of solidcraft#21939: a 10 x 5 x 10 block at (-5, 0, 0), a channel r 0.9 cut 6 up
 /// from (0, -`d`, 5), its seam at `seam` degrees from +X, and a sphere r 1 about (0, 0, 5) cut.
 /// The channel leaves the face y = 0 at x = +-sqrt(0.81 - d^2) and runs over the socket's top.
