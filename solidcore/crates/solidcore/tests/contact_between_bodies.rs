@@ -206,6 +206,23 @@ fn a_peg_through_a_hole_it_clears_does_not_meet_the_plate() {
 }
 
 #[test]
+fn a_centred_shaft_with_a_small_gap_is_apart_before_the_pair_limit() {
+    let mut k = k();
+    // a shaft of radius 5 through a sleeve bored to 5.01: a gap of 0.2 % of the radius all
+    // round, a normal running fit (#34448)
+    let sleeve = create_cylinder(&mut k, Point3::ZERO, 8.0, 20.0).unwrap();
+    let bore = create_cylinder(&mut k, Point3::new(0.0, 0.0, -1.0), 5.01, 22.0).unwrap();
+    let mut sleeve = boolean_difference(&mut k, sleeve, bore).unwrap();
+    let mut shaft = create_cylinder(&mut k, Point3::new(0.0, 0.0, -5.0), 5.0, 30.0).unwrap();
+    let count = CancelToken::after_polls(u64::MAX);
+    k.set_cancel_token(count.clone());
+    verdict_is(&k, &mut shaft, &mut sleeve, 1e-3, Verdict::No);
+    // the radial gap is tried after the first 4096 pairs, not once the 262144 are used up
+    let polls = count.polls().unwrap();
+    assert!(polls < 1 << 16, "{polls} polls");
+}
+
+#[test]
 fn cube_penetration_stays_in_its_bracket_after_turning() {
     const TOL: f64 = 0.001;
     for (angle, shift) in [

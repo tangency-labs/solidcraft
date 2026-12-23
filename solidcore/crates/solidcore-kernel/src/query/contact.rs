@@ -27,9 +27,10 @@
 //! `lower > tol`, the boundaries do not touch, and the bodies meet only if one encloses the
 //! other: a point of each boundary is classified in the other body, `Yes` when one is
 //! inside its material, `No` when both are outside. A classification on the other's boundary
-//! or not decided is no answer. If the bracket still straddles `tol` at [`MAX_CONTACT_PAIRS`],
-//! a radial gap between the entire solids can still prove separation (a pin in a through
-//! bore). Otherwise return [`Verdict::Undecided`] with the bracket.
+//! or not decided is no answer. If the bracket still straddles `tol` after the first
+//! [`FIRST_CONTACT_PAIRS`], a radial gap between the entire solids can prove separation (a pin
+//! in a through bore). Where it does not, the bracket is refined up to [`MAX_CONTACT_PAIRS`];
+//! still straddling there, the answer is [`Verdict::Undecided`] with the bracket.
 //!
 //! Deviations: none (no upstream counterpart). No recursion: the pairs wait on a heap.
 
@@ -75,6 +76,9 @@ pub const MAX_PAIRS: usize = 1 << 16;
 /// The most piece pairs made for one contact answer: more than a distance gets, as faces
 /// close beside each other need finer pieces before the clearance is decided.
 pub const MAX_CONTACT_PAIRS: usize = 1 << 18;
+
+/// The pairs [`meets_prepared`] walks before it tries the radial gap.
+const FIRST_CONTACT_PAIRS: usize = 1 << 12;
 
 /// The times a witness is moved to the other surface's closest point and back.
 const PROJECTIONS: usize = 6;
@@ -1074,18 +1078,25 @@ pub fn meets_prepared(
     }
     let pb = Prepared::new(k, b, pa.origin)?;
     let stop = |lower: f64, upper: f64| upper <= tol || lower > tol;
-    let (mut lower, upper, witness, done) =
-        bracket(k, a, pa, b, &pb, tol, MAX_CONTACT_PAIRS, &stop)?;
+    // A radial gap costs far less to prove than the pairs of a close fit: try it as soon as
+    // the first pairs leave the answer open, and walk the rest only where it proves nothing
+    let first = bracket(k, a, pa, b, &pb, tol, FIRST_CONTACT_PAIRS, &stop)?;
+    let (lower, upper, witness, done) = if first.3 {
+        first
+    } else if let Some(gap) = usable_radial_gap(radial_clearance(k, a, pa, b, &pb, tol), first.1)? {
+        return Ok(Contact {
+            verdict: Verdict::No,
+            lower: first.0.max(gap),
+            upper: first.1,
+            witness: first.2,
+        });
+    } else {
+        bracket(k, a, pa, b, &pb, tol, MAX_CONTACT_PAIRS, &stop)?
+    };
     let verdict = if upper <= tol {
         Verdict::Yes
     } else if !done {
-        let clearance = radial_clearance(k, a, pa, b, &pb, tol);
-        if let Some(gap) = usable_radial_gap(clearance, upper)? {
-            lower = lower.max(gap);
-            Verdict::No
-        } else {
-            Verdict::Undecided
-        }
+        Verdict::Undecided
     } else {
         // the boundaries are more than tol apart: they meet only if one encloses the other
         match (point_in(k, b, &pb, a)?, point_in(k, a, pa, b)?) {
