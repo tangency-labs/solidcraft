@@ -1522,9 +1522,10 @@ impl Curve {
 
             // when solution ends at ivl2.max and starts after ivl2.min
             if are_same(ivl2.max(), ivl_tmp.max()) && ivl2.min() < ivl_tmp.min() {
-                // trim (upstream: sIvl1) to remove solution range (status ignored
-                // upstream)
-                ivl1.set_min_max(ivl2.min(), ivl_tmp.min())?;
+                // trim ivl2 to remove solution range (status ignored upstream). Upstream
+                // trims sIvl1 here, to the second curve's parameters: the general solve
+                // then ran over a first interval it does not have (#33642)
+                ivl2.set_min_max(ivl2.min(), ivl_tmp.min())?;
 
                 // for zero length regions - curve is entirely coincident - no more work
                 if ivl2.length().abs() < EFF_ZERO {
@@ -4501,6 +4502,71 @@ mod tests {
         s.start.parameters[..2].copy_from_slice(&start);
         s.end.parameters[..2].copy_from_slice(&end);
         s
+    }
+
+    /// A coincident range that ends at the second curve's end and starts inside it trims the
+    /// second curve's interval to the part before the range, as the other three cases trim
+    /// their own curve's (#33642). `a` runs from x = 2.5 back along the x axis to (1, 0), down
+    /// to (1, -1) and up across `b`'s first leg at (0.5, 0.5); `b` comes down that leg to
+    /// (1, 0) and runs along the x axis to (2, 0), its end. They coincide from (1, 0) to
+    /// (2, 0): inside `a` (t 1/9 to 1/3), at `b`'s end (t 0.5 to 1). The crossing at (0.5,
+    /// 0.5) is at `a`'s t 5/6 and `b`'s t 0.25; the second curve's trim put on the first
+    /// curve left `a` only t 0 to 0.5, and the crossing was not found.
+    #[test]
+    fn a_coincidence_at_the_second_curves_end_trims_the_second_curve() {
+        let k = Kernel::default();
+        let a = polyline(&[
+            [2.5, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, -1.0, 0.0],
+            [0.0, 2.0, 0.0],
+        ]);
+        let b = polyline(&[[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]);
+        let near = |x: f64, y: f64| (x - y).abs() < 1e-6;
+        // the coincidence checker gives the range the trim reads: inside `a`, at `b`'s end
+        let checked = a
+            .global_coincidence_checker(&k, &unit(), &b, &unit(), 1e-6, false, opts().handles)
+            .unwrap();
+        assert!(
+            checked
+                .solutions
+                .iter()
+                .any(|s| s.solution_type == SolutionType::RangeOfValues
+                    && near(s.start.parameters[1].max(s.end.parameters[1]), 1.0)
+                    && (s.start.parameters[1].min(s.end.parameters[1]) - 0.5).abs() < 1e-4
+                    && s.start.parameters[0].min(s.end.parameters[0]) > 0.1),
+            "{:?}",
+            checked.solutions
+        );
+        let sols = a
+            .global_curve_intersect(&k, &unit(), &b, &unit(), 1e-6, &opts())
+            .unwrap();
+        let found: Vec<_> = (0..sols.len())
+            .map(|i| {
+                let s = sols.get(i).unwrap();
+                (
+                    s.solution_type,
+                    s.start.parameters[0],
+                    s.start.parameters[1],
+                    s.end.parameters[0],
+                    s.end.parameters[1],
+                )
+            })
+            .collect();
+        assert!(
+            found.iter().any(|f| f.0 == SolutionType::SingleValue
+                && near(f.1, 5.0 / 6.0)
+                && near(f.2, 0.25)),
+            "the crossing at (0.5, 0.5): {found:?}"
+        );
+        assert!(
+            found.iter().any(|f| f.0 == SolutionType::RangeOfValues
+                && near(f.1.min(f.3), 1.0 / 9.0)
+                && near(f.1.max(f.3), 1.0 / 3.0)
+                && near(f.2.min(f.4), 0.5)
+                && near(f.2.max(f.4), 1.0)),
+            "the coincident range: {found:?}"
+        );
     }
 
     /// A point contact beside a coincident range is not moved across that range onto the
