@@ -7990,6 +7990,42 @@ fn a_variable_round_peaking_halfway_round_a_cone_rim_builds_at_every_height() {
     }
 }
 
+/// #29647: a variable fillet round a cylinder's top rim (radius 20, height 60), 1 mm at the rim's
+/// start, 2 mm halfway round and 1 mm back at the start, builds one valid body. It was refused:
+/// the radius turns where the rim closes. By Pappus the round takes 2 pi (20 a (7/3) - b (15/4)),
+/// a = 1 - pi/4 and b = 5/6 - pi/4 its section's area and first moment for a radius of 1, and 7/3
+/// and 15/4 the means of r^2 and r^3 round the rim; the slope of the radius along the rim, 1 in
+/// 20 pi, leaves at most 40 pi (7/3) / (20 pi)^2 = 0.074 of it. The bottom rim, on the same wall,
+/// takes such a fillet after it.
+#[test]
+fn a_variable_fillet_round_a_cylinder_rim_may_turn_where_the_rim_closes() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 60, "base": [0, 0, 0], "operation": "new", "body_name": "Part"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[0, -20, 60]], "radius": 1, "type": "variable", "radius2": 1, "start": [20, 0, 60], "mid": [[0.5, 2]]}),
+    );
+    let (a, b) = (1.0 - PI / 4.0, 5.0 / 6.0 - PI / 4.0);
+    let rounded = 24000.0 * PI - 2.0 * PI * (20.0 * a * 7.0 / 3.0 - b * 15.0 / 4.0);
+    let v = volume(&mut s);
+    assert!((v - rounded).abs() < 0.075, "{v}, want {rounded}");
+    let st = s.world_state().unwrap();
+    let body = &st.body("Part").unwrap().body;
+    assert_eq!(body.shell_count(), 1);
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    // the same at the bottom, half as large again: r^2 and r^3 by 1.5^2 and 1.5^3, the slope's
+    // part by 1.5^4
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[0, -20, 0]], "radius": 1.5, "type": "variable", "radius2": 1.5, "start": [20, 0, 0], "mid": [[0.5, 3]]}),
+    );
+    let both = rounded - 2.0 * PI * (20.0 * a * 2.25 * 7.0 / 3.0 - b * 3.375 * 15.0 / 4.0);
+    let v = volume(&mut s);
+    assert!((v - both).abs() < 0.075 + 0.376, "{v}, want {both}");
+}
+
 /// Fillet types: chord length (radius from the face angle) and a radius varying along the
 /// edge; volumes from the removed material.
 #[test]
