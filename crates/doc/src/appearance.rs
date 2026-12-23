@@ -645,7 +645,8 @@ impl Document {
                 } else if named.is_empty() {
                     near_pieces(b, lookup.faces_with_stem_slice(n).to_vec(), p)
                 } else {
-                    joined(b, lookup.faces_with_stem_slice(n), named)
+                    let candidates = lookup.faces_with_stem_slice(n);
+                    if isolated_named_face(b, candidates, &named) { named } else { joined(b, candidates, named) }
                 };
                 if !hits.is_empty() {
                     let table = slots.get_or_insert_with(|| FaceColorSlots::from_initial(std::mem::take(out)));
@@ -683,6 +684,25 @@ impl Document {
             Some(index) => index >= limit || self.features.get(index).is_some_and(|f| f.suppressed),
         }
     }
+}
+
+/// Many disjoint caps of one extrude share a stem. If the single face named by the paint
+/// has no edge in common with another candidate, no chain of joined pieces can start there.
+/// Only walk that face's edges. FaceNameLookup indexes each stem in increasing face order.
+fn isolated_named_face(b: &crate::ModelBody, candidates: &[usize], named: &[usize]) -> bool {
+    let [seed] = named else { return false };
+    if candidates.is_empty() || candidates == named {
+        return true;
+    }
+    let topology = b.body.topology();
+    let Some(loops) = topology.face_edge_loops(*seed) else { return false };
+    for (edge, _) in loops.into_iter().flatten() {
+        let Some(mut uses) = topology.edge_uses(edge as usize) else { return false };
+        if uses.any(|u| u.face as usize != *seed && candidates.binary_search(&(u.face as usize)).is_ok()) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Compact slot table maintaining last-writer order for `(face_index, Look)` pairs in `O(1)`
@@ -740,24 +760,49 @@ fn near_pieces(b: &crate::ModelBody, hits: Vec<usize>, p: Vec3) -> Vec<usize> {
     if hits.len() < 2 {
         return hits;
     }
+    let face_count = b.body.face_count();
+    let mut candidates: Vec<usize> = hits.iter().copied().filter(|&face| face < face_count).collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    let hit_within = |tolerance: f64| candidates.iter().copied().find(|&face| b.body.point_lies_on_face(face, p, tolerance).ok().flatten().is_some());
     // Tightest tolerance first: on a thin body the face behind the picked one is also within the pick tolerance.
     let size = b.body.size();
-    let seed = [1e-6, 1e-4, 1e-2].iter().find_map(|k| faces_within(b, p, size * k + 1e-9).into_iter().find(|f| hits.contains(f)));
-    let Some(seed) = seed.or_else(|| faces_within(b, p, pick_tolerance(b)).into_iter().find(|f| hits.contains(f))) else { return hits };
+    let seed = [1e-6, 1e-4, 1e-2].into_iter().find_map(|k| hit_within(size * k + 1e-9)).or_else(|| hit_within(pick_tolerance(b)));
+    let Some(seed) = seed else { return hits };
     joined(b, &hits, vec![seed])
 }
 
 /// `group` with every face of `hits` joined to it through shared B-rep edges, sorted.
 fn joined(b: &crate::ModelBody, hits: &[usize], mut group: Vec<usize>) -> Vec<usize> {
+    if group.is_empty() || hits.iter().all(|h| group.contains(h)) {
+        group.sort_unstable();
+        return group;
+    }
+    let relevant: std::collections::HashSet<usize> = hits.iter().chain(&group).copied().collect();
+    let mut adj: HashMap<usize, Vec<usize>> = HashMap::with_capacity(relevant.len());
     let topology = b.body.topology();
-    let touch = |x: usize, y: usize| {
-        (0..topology.edge_count()).any(|e| {
-            let faces = topology.edge_faces(e);
-            faces.contains(&x) && faces.contains(&y)
-        })
-    };
-    while let Some(h) = hits.iter().copied().find(|h| !group.contains(h) && group.iter().any(|&g| touch(g, *h))) {
-        group.push(h);
+    for e in 0..topology.edge_count() {
+        let faces = topology.edge_faces(e);
+        for (idx, &x) in faces.iter().enumerate().filter(|(_, f)| relevant.contains(f)) {
+            for &y in faces.iter().skip(idx + 1).filter(|f| relevant.contains(f)) {
+                if x != y {
+                    adj.entry(x).or_default().push(y);
+                    adj.entry(y).or_default().push(x);
+                }
+            }
+        }
+    }
+    let wanted: std::collections::HashSet<usize> = hits.iter().copied().collect();
+    let mut seen: std::collections::HashSet<usize> = group.iter().copied().collect();
+    let mut queue = group.clone();
+    while let Some(g) = queue.pop() {
+        let Some(neighbours) = adj.get(&g) else { continue };
+        for &h in neighbours {
+            if wanted.contains(&h) && seen.insert(h) {
+                group.push(h);
+                queue.push(h);
+            }
+        }
     }
     group.sort_unstable();
     group
@@ -911,6 +956,36 @@ mod tests {
             let z = if pick == top { 0.1 } else { 0. };
             assert_eq!(near_pieces(&b, vec![pick, other], Vec3::new(5., 5., z)), vec![pick]);
         }
+    }
+
+    #[test]
+    fn disjoint_caps_need_only_the_named_faces_edges() {
+        let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
+        let b = crate::ModelBody::new("Box".into(), body, 1);
+        let at = |c: Vec3| one_face_at(&b, c).unwrap();
+        let (top, bottom, side) = (at(Vec3::new(5., 5., 10.)), at(Vec3::new(5., 5., 0.)), at(Vec3::new(10., 5., 5.)));
+        let mut caps = vec![top, bottom];
+        caps.sort_unstable();
+        assert!(isolated_named_face(&b, &caps, &[top]));
+        assert!(!isolated_named_face(&b, &caps, &caps));
+        assert!(!isolated_named_face(&b, &caps, &[side]), "a former name may match outside the stem");
+        caps.push(side);
+        caps.sort_unstable();
+        assert!(!isolated_named_face(&b, &caps, &[top]), "the side joins the caps");
+    }
+
+    /// `near_pieces` tests only the candidate faces sharing the stem, so another face of the body
+    /// at the picked point (such as a side wall meeting the picked cap) cannot hide the seed, and
+    /// a point off every candidate leaves `hits` intact.
+    #[test]
+    fn near_pieces_ignores_other_faces_at_the_point_and_keeps_hits_when_off() {
+        let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 0.1)).unwrap();
+        let faces = body.faces(0.01).unwrap();
+        let at_z = |z: f64| faces.iter().find(|f| (f.centroid.z - z).abs() < 1e-6 && f.plane_normal.is_some_and(|n| n.z.abs() > 0.99)).unwrap().index;
+        let (bottom, top) = (at_z(0.), at_z(0.1));
+        let b = crate::ModelBody::new("Thin".into(), body, 1);
+        assert_eq!(near_pieces(&b, vec![top, bottom], Vec3::new(0., 5., 0.1)), vec![top]);
+        assert_eq!(near_pieces(&b, vec![bottom, top], Vec3::new(5., 5., 50.)), vec![bottom, top]);
     }
 
     /// A face found by its name brings the same-named pieces joined to it through edges (as the
