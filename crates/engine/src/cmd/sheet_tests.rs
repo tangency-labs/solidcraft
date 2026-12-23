@@ -12071,6 +12071,31 @@ fn a_round_notch_projection_saved_by_0_70_0_survives_a_change_of_the_flange_heig
     assert!((exact_volume(&s) - 83269.263).abs() < 1e-2, "{}", exact_volume(&s));
 }
 
+/// `sheet-round-notch-wide-lower-0.70.0.sc` and `-upper-` were saved by the released SolidCraft
+/// 0.70.0: a 120 × 78 × 1 mm plate with a flange of height `Z` = 45 mm, a round notch of radius
+/// 24 cut across the bend while unfolded, refolded, and a later sketch holding the lower or upper
+/// edge of the notch's wall. That release named the wall `F2:top`, and the plate's top face after
+/// its neighbours.
+///
+/// A 10 mm higher flange adds its 120 mm length, 1 mm thick, clear of the notch:
+/// 120 × 1 × 10 = 1200 mm³ to the 12720.392 mm³ at `Z` = 45.
+#[test]
+fn a_wide_round_notch_saved_by_0_70_0_keeps_both_edges_of_its_wall() {
+    for name in ["sheet-round-notch-wide-lower-0.70.0.sc", "sheet-round-notch-wide-upper-0.70.0.sc"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let built = |s: &Session| s.model.results.iter().all(|r| r.error.is_none()) && !format!("{:?}", s.model.results).contains("is lost");
+        let said = s.settle_recheck(true);
+        assert!(said.is_empty(), "{name}: {said:?}");
+        assert!(built(&s), "{name}: {:?}", s.model.results);
+        assert!((exact_volume(&s) - 12720.392).abs() < 1e-2, "{name}: {}", exact_volume(&s));
+        run(&mut s, "parameters.change", json!({"changes": {"Z": "55 mm"}}));
+        assert!(built(&s), "{name}: {:?}", s.model.results);
+        assert!((exact_volume(&s) - 13920.392).abs() < 1e-2, "{name}: {}", exact_volume(&s));
+    }
+}
+
 /// A primitive cut passes over a sheet its exact box is clear of: that sheet comes back the very
 /// same body, and the sheet the cut meets gets the hole.
 #[test]

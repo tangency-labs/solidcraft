@@ -143,20 +143,19 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
     let fid = o.feature.id;
     let mut named: Vec<Option<Named>> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect();
     let unnamed_before = unnamed_before(lineage);
-    let geometric =
-        if unnamed_before.is_empty() && named.iter().all(Option::is_some) { Vec::new() } else { crate::naming::geometric_names(b, o, named.len()) };
     if named.iter().any(Option::is_none) {
+        let geometric = crate::naming::geometric_names(b, o, named.len());
         // A face only a tool without roles made (a thread's groove) is named from geometry, after
         // the face of the body before it that it lies on or beside. Where exact history already
         // gives that name to a face of this body, the guess would share it with the face that owns
         // it and leave both without a name of their own (the untouched end face of a threaded
         // part, #18460): the tool's face is named by its place instead, still unverified.
         let exact: BTreeSet<String> = named.iter().flatten().map(|n| crate::naming::strip_piece(&n.name).to_string()).collect();
-        for (fi, (slot, name)) in named.iter_mut().zip(&geometric).enumerate() {
+        for (fi, (slot, name)) in named.iter_mut().zip(geometric).enumerate() {
             if slot.is_some() {
                 continue;
             }
-            let name = crate::naming::strip_piece(name);
+            let name = crate::naming::strip_piece(&name);
             let taken = exact.contains(name) && h.faces.get(fi).is_some_and(|face| built_by_unnamed_tool(face, &operands));
             let name = if taken { format!("F{fid}:face:{fi}") } else { name.to_string() };
             *slot = Some(Named { name, verified: false, ..Named::default() });
@@ -170,17 +169,12 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
     let legacy = lineage.pieces.as_ref().and_then(|_| former_pieces(&named, &adjacent, by_place(&o.feature, &centres)));
     // Every face's name as builds before gave it, where they named some of these from geometry.
     let then = (!unnamed_before.is_empty()).then(|| {
+        // Geometry lent them the names the faces before had then, not those they have now.
+        let geometric = crate::naming::geometric_names_from(b, o, named.len(), &names_before);
         let mut then: Vec<Named> = named.iter().map(|n| Named { name: n.former.clone().unwrap_or_else(|| n.name.clone()), ..n.clone() }).collect();
         for &fi in unnamed_before {
             let (Some(slot), Some(name)) = (then.get_mut(fi), geometric.get(fi)) else { continue };
-            let name = crate::naming::strip_piece(name);
-            // A face of the body before lent its name: the one it had then.
-            let lent = operands
-                .iter()
-                .flat_map(|op| op.names.faces.iter().zip(&op.names.info))
-                .find(|(now, _)| crate::naming::strip_piece(now) == name)
-                .and_then(|(_, info)| info.former.as_deref());
-            *slot = Named { name: crate::naming::strip_piece(lent.unwrap_or(name)).to_string(), ..Named::default() };
+            *slot = Named { name: crate::naming::strip_piece(name).to_string(), ..Named::default() };
         }
         let parents: Vec<(String, bool)> = then.iter().map(|n| (n.name.clone(), n.verified)).collect();
         fold_cap_pieces(qualify_at(then, &adjacent, by_place(&o.feature, &centres)), &parents, &lineage.cap_pieces).faces
@@ -196,6 +190,16 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
         None => names,
     };
     Some(part_shared_former_names(names, &adjacent, by_place(&o.feature, &centres)))
+}
+
+/// The names builds before gave the faces of `body` (see [`keep_earlier_names`]).
+fn names_before(body: &ModelBody) -> Arc<Vec<String>> {
+    let names = crate::naming::names(body);
+    let then = names.faces.iter().enumerate().map(|(i, now)| {
+        let info = names.info.get(i);
+        info.and_then(|x| x.edge_former.as_ref().or(x.former.as_ref())).unwrap_or(now).clone()
+    });
+    Arc::new(then.collect())
 }
 
 /// The faces of `lineage`'s body that builds before named from geometry (see
