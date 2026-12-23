@@ -2238,7 +2238,7 @@ fn a_cut_corner_a_hair_from_a_bend_line_refolds() {
 
 /// #37952: a hole drilled straight down with its middle on a flange's outer face, through the
 /// flange's bend. Its outline leaves the wall for the bend right on the bend's line, to rounding,
-/// and 0.70.0 lost the bend there: the part came out flat, without a word. On a 100 x 60 plate,
+/// and 0.70.0 lost the bend there: the part came out in two pieces, not bent, without a word. On a 100 x 60 plate,
 /// T 2, with a wall 30 high along y = 0 and a hole of radius `r` = 5 cut up to z = 10, the folded
 /// sheet less the hole, taken at each place as wide as it is at its widest through the thickness
 /// (the cut stands square to the sheet), is with `e = R + T`:
@@ -2278,7 +2278,7 @@ fn a_hole_drilled_on_a_flanges_outer_face_goes_through_its_bend() {
         assert!(body.shell_count() == 1 && body.validity().is_empty(), "R {bend}: {:?}", body.validity());
     }
 
-    // The part as 0.70.0 saved it, flat, opens as saved, says that it came out differently, and
+    // The part as 0.70.0 saved it, in two pieces, opens as saved, says that it came out differently, and
     // Undo shows it with its bend.
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/flange-face-drill-0.70.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
@@ -2290,7 +2290,7 @@ fn a_hole_drilled_on_a_flanges_outer_face_goes_through_its_bend() {
     assert!((volume(&mut s) - saved).abs() < 1e-3, "kept as saved");
     run(&mut s, "edit.undo", json!({}));
     let v = volume(&mut s);
-    assert!((v - want(1.5)).abs() < 2e-3, "rebuilt: {v}");
+    assert!((v - want(1.5)).abs() < 2e-3 && bends(&mut s) >= Some(1), "rebuilt: {v}");
 }
 
 /// #35449: after unfolding a slanted-edge flange (`material_outside`, 5 mm sheet, R 20, K 0.44,
