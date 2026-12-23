@@ -35,6 +35,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::topology::TopologyFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::geom::a_object;
+use crate::geom::object::NotifyOperation;
 use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -473,7 +475,7 @@ fn only_loop_from(b: &Brep, f: FaceId, v: VertexId) -> Result<Option<(LoopuseId,
 
 /// (not upstream) Two faces on one plane that meet only at vertex `v`, made one face, and `v`
 /// split into one vertex per fan of faces, both at its point; whether it was done. `keep`
-/// takes `gone`'s outline: the two loops are spliced at `v`, so that the one loop made passes
+/// takes `gone`'s outline and, as a face merge does, its attributes: the two loops are spliced at `v`, so that the one loop made passes
 /// `v` once between their edges on one side of the splice and once between those on the other
 /// ([`split_vertex_by_fans`] parts the two). The body is the same point set.
 ///
@@ -489,8 +491,8 @@ fn only_loop_from(b: &Brep, f: FaceId, v: VertexId) -> Result<Option<(LoopuseId,
 /// # Errors
 ///
 /// [`SolidError::NotFound`] for a dangling id; a [`TopologyFailure::Defect`] for a loop or edge
-/// use without mate where the kernel links them; those of the surface's point drops, the face's
-/// removal, the UV domain and [`split_vertex_by_fans`].
+/// use without mate where the kernel links them; those of the surface's point drops, the
+/// attributes' merge, the face's removal, the UV domain and [`split_vertex_by_fans`].
 pub fn join_faces_at_corner(
     k: &Kernel,
     b: &mut Brep,
@@ -582,6 +584,19 @@ pub fn join_faces_at_corner(
     }
     b.remove_loopuse_record(lg)?;
     b.remove_loopuse_record(lgm)?;
+    // the face kept carries what both carried, as after a face merge (an application's data
+    // of one kind is joined by its own rule)
+    let brep = crate::topology::brep::p2::brep_ref(b);
+    let of = |f| Some(crate::topology::loopuse::notify_ref(EntityRef::Face(f)));
+    a_object::notify(
+        &mut b.attributes,
+        None,
+        NotifyOperation::MergeInBrep,
+        brep,
+        of(keep),
+        of(gone),
+        None,
+    )?;
     b.clear_attributes(EntityRef::Face(gone))?;
     let fu = b
         .face(gone)?

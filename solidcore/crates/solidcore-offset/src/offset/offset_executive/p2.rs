@@ -2499,7 +2499,7 @@ impl OffsetExecutive {
         // each side's walls in its own point (`split_moved_face_pinches`). The input here is
         // the local operation's own copy, which the built faces replace
         if self.operation() == OffsetOperation::LocalOperation {
-            self.join_faces_parted_at_moved_corners(kernel, original)?;
+            self.join_faces_parted_at_moved_corners(kernel, original, notifications)?;
             self.split_moved_face_pinches(kernel, original)?;
         }
         // Not upstream (solidcraft#29963): the bands of revolution whose inset is empty
@@ -3653,15 +3653,18 @@ impl OffsetExecutive {
     /// vertex, those two made one and the vertex split
     /// ([`crate::topology::brep::vertex_fans::join_faces_at_corner`]): a boss whose corners
     /// lie on the rim of the face it stands on leaves that face in separate pieces, and a
-    /// side moved in runs them together.
+    /// side moved in runs them together. The offset copies each face's attributes from the
+    /// caller's stores, which hold them from before the join, so the face kept takes the
+    /// other's there too.
     ///
     /// # Errors
     ///
-    /// Those of the corner's readings and of the join.
+    /// Those of the corner's readings, of the join and of the attributes' merge.
     fn join_faces_parted_at_moved_corners(
         &mut self,
         kernel: &Kernel,
         original: &mut Brep,
+        notifications: &mut OffsetNotifications<'_>,
     ) -> Result<()> {
         let mut corners: Vec<(FaceId, VertexId)> = Vec::new();
         for &f in &self.local_faces {
@@ -3684,6 +3687,16 @@ impl OffsetExecutive {
             )? {
                 continue;
             }
+            let of = |f| Some((notifications.original_key_of)(EntityRef::Face(f)));
+            crate::geom::a_object::notify(
+                &mut *notifications.attributes,
+                None,
+                NotifyOperation::MergeInBrep,
+                crate::topology::brep::p2::brep_ref(original),
+                of(keep),
+                of(gone),
+                None,
+            )?;
             if let Some(i) = self.local_faces.iter().position(|&f| f == gone) {
                 if i < self.local_surfaces.len() {
                     self.local_faces.remove(i);
@@ -3739,7 +3752,8 @@ impl OffsetExecutive {
     /// The two faces [`Self::join_faces_parted_at_moved_corners`] joins at vertex `v` of the
     /// moved face `moved`, the one to keep first: going round the vertex, `keep` across one of
     /// `moved`'s edges there, `side` across the other and `gone` across `side`'s other edge.
-    /// Both kept faces are planar, on one plane and facing one way, share no edge at the
+    /// Both kept faces are planes (the surface kind: the one discarded is not measured
+    /// against the one kept), on one plane and facing one way, share no edge at the
     /// vertex, and have beyond their other edges there faces that stay where they are; and
     /// `side`'s edge with `gone` runs from the vertex back behind `moved`, so the corner moved
     /// in slides along it.
@@ -3812,10 +3826,10 @@ impl OffsetExecutive {
             // one plane (both through the vertex) facing one way, to the move's own reach
             let mut normals = Vec::new();
             for f in [keep, gone] {
-                let flat = match face::surface(original, f)? {
-                    Some(surface) => surface.is_planar(kernel, tolerance)?.is_planar,
-                    None => false,
-                };
+                let flat = matches!(
+                    face::surface(original, f)?.map(crate::surface::surface::Surface::kind),
+                    Some(crate::surface::surface::SurfaceKind::Plane(_))
+                );
                 let Some(outer) = face::outer_faceuse(original, f)? else {
                     break;
                 };
