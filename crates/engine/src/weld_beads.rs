@@ -47,6 +47,34 @@ fn shape_of(settings: &WeldSettings) -> WeldSettings {
     }
 }
 
+/// The settings of a weld that stands while its look is edited ([`Session::weld_stands`]): `saved`,
+/// whose beads it keeps, with the look `asked` for ([`shape_of`]'s fields). The saved numbers stay,
+/// so many edits each too small to build again do not add up to a size its beads do not have. A
+/// pick keeps its saved name and takes the source asked for with it.
+pub(crate) fn look_of(saved: &WeldSettings, asked: &WeldSettings) -> WeldSettings {
+    let mut kept = WeldSettings {
+        bead_colour: asked.bead_colour,
+        plain_texture: asked.plain_texture,
+        symbol_look: asked.symbol_look.clone(),
+        field_weld: asked.field_weld,
+        tail_text: asked.tail_text.clone(),
+        wps: asked.wps.clone(),
+        filler: asked.filler.clone(),
+        ndt: asked.ndt.clone(),
+        density: asked.density,
+        tangent_chain: asked.tangent_chain,
+        ..saved.clone()
+    };
+    for (group, picks) in &mut kept.picks {
+        for (pick, asked) in picks.iter_mut().zip(asked.picks.get(group).into_iter().flatten()) {
+            if asked.source.is_some() {
+                pick.source = asked.source.clone();
+            }
+        }
+    }
+    kept
+}
+
 /// Whether `asked`, an edited weld's settings as the Weld panel sends them, are those of `saved` but
 /// for its look ([`shape_of`]): the picks' saved names, which the panel does not send, are not
 /// compared, and a length only to what its text in the panel rounds away.
@@ -974,6 +1002,8 @@ impl Session {
             held.drafted = None;
             held.refused = None;
             held.measuring = many.then(|| of.clone());
+            // (known by their solids' addresses, which a later bead may be given again)
+            held.measured = None;
         }
         let Some((settings, beads)) = long else { return };
         // (with no thread to be had, the guard dropped with the closure says it is over)
