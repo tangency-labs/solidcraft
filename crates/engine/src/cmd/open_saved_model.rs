@@ -1864,6 +1864,90 @@ mod tests {
         assert_eq!(s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>(), ["A"]);
     }
 
+    /// A 10 mm box A intersected with a box B, `side` mm wide, which holds it: what is left is A. With
+    /// `broken` the Combine is refused: here, for its target listed as its own tool too.
+    fn combined(side: f64, broken: bool) -> Session {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "A", "length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("solid.box", &json!({"body_name": "B", "length": side, "width": side, "height": side})).unwrap();
+        s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "intersect"})).unwrap();
+        if broken {
+            let mut doc = (*s.doc).clone();
+            let combine = doc.features.last().unwrap().id;
+            if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = doc.feature_mut(combine).map(|f| &mut f.kind) {
+                tools.push(solidcraft_doc::BodyName("A".into()));
+            }
+            s.set_doc(doc);
+            s.refresh();
+        }
+        s
+    }
+
+    /// `opened` as the rebuild beside the window found it, saved when the Combine still built (B 20 mm
+    /// wide): its Combine had failed there too with `refused`.
+    fn rebuilt_beside(opened: &Session, refused: bool) -> super::Early {
+        let good = combined(20.0, false);
+        let saved = std::sync::Arc::new(good.model.saved(&good.doc).unwrap());
+        let combine = opened.doc.features.last().unwrap().id;
+        super::Early {
+            saved,
+            opened: opened.doc.clone(),
+            rebuilt: opened.model.state(),
+            bodies: Vec::new(),
+            refused: refused.then_some(combine).into_iter().collect(),
+        }
+    }
+
+    fn shown(s: &Session) -> Vec<String> {
+        s.model.state().bodies.iter().map(|b| b.name.clone()).collect()
+    }
+
+    /// The Combine is refused by this version, and a box is added during the rebuild: the tool B is left
+    /// out all the same, and the added box stays.
+    #[test]
+    fn an_edit_elsewhere_still_leaves_a_refused_combines_tool_out() {
+        let early = rebuilt_beside(&combined(20.0, true), true);
+        let mut s = combined(20.0, true);
+        s.execute("solid.box", &json!({"body_name": "C", "length": 1, "width": 1, "height": 1, "corner": [50, 0, 0], "operation": "new"})).unwrap();
+        let said = super::keep_edited(&mut s, &early).0.join(" ");
+        assert_eq!(shown(&s), ["A", "C"], "{said}");
+        assert!(said.contains("B is left out"), "{said}");
+    }
+
+    /// The Combine is refused by this version, and B is made wider during the rebuild: the edited B stays.
+    /// The Combine is still named.
+    #[test]
+    fn a_refused_combines_tool_edited_meanwhile_stays() {
+        let early = rebuilt_beside(&combined(20.0, true), true);
+        let mut s = combined(21.0, true);
+        let said = super::keep_edited(&mut s, &early).0.join(" ");
+        assert_eq!(shown(&s), ["A", "B"], "{said}");
+        assert!(said.contains("no longer builds") && !said.contains("left out"), "{said}");
+    }
+
+    /// The Combine built in this version too, until the edit made during the rebuild broke it: nothing is
+    /// taken away, and nothing is said of this version.
+    #[test]
+    fn a_combine_only_the_edit_broke_is_not_called_refused() {
+        let early = rebuilt_beside(&combined(20.0, false), false);
+        let mut s = combined(20.0, true);
+        let said = super::keep_edited(&mut s, &early).0.join(" ");
+        assert_eq!(shown(&s), ["A", "B"], "{said}");
+        assert!(said.is_empty(), "{said}");
+    }
+
+    /// The Combine is refused by this version, and B's edge is rounded during the rebuild: without B that
+    /// round would fail, so B stays.
+    #[test]
+    fn a_refused_combines_tool_rounded_meanwhile_stays() {
+        let early = rebuilt_beside(&combined(20.0, true), true);
+        let mut s = combined(20.0, true);
+        s.execute("solid.fillet", &json!({"edges": [[20, 20, 10]], "radius": 2})).unwrap();
+        let said = super::keep_edited(&mut s, &early).0.join(" ");
+        assert_eq!(shown(&s), ["A", "B"], "{said}");
+        assert!(s.model.results.last().unwrap().error.is_none() && !said.contains("left out"), "{said}");
+    }
+
     /// A plate with `n` x `n` holes cut by a pattern, from one corner or from the other: the same
     /// shape with its faces numbered in another order.
     fn plate(n: usize, reversed: bool) -> Session {

@@ -117,6 +117,7 @@ fn a_fillet_on_a_bump_lost_by_0_69_0_is_kept_as_saved_and_said() {
     assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.69.0 saved it");
     assert!(opened.rechecking(), "the saved extrusion must be rechecked");
     let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("built when this design was saved"), "told twice: {said}");
     assert!(said.contains("Body1 came out differently") && said.contains("The body as it was saved is kept"), "{said}");
     assert!(said.contains("a flat side now follows the curve it was drawn with"), "{said}");
     assert!(said.contains("Fillet1 can't be rebuilt in this version (") && said.contains("does not fit"), "{said}");
@@ -153,6 +154,7 @@ fn features_lost_with_a_bump_on_a_body_joined_later_are_suppressed_too() {
     let unchamfered = 320.0 - (1.0 - PI / 4.0) * 0.25 * 8.0 + 40.0;
     assert!(saved < unchamfered && saved > unchamfered - 0.1, "{saved} against {unchamfered}");
     let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("built when this design was saved"), "told twice: {said}");
     assert!(said.contains("The body as it was saved is kept"), "{said}");
     for step in ["Fillet1", "Chamfer1"] {
         assert!(said.contains(&format!("{step} can't be rebuilt in this version (")), "{said}");
@@ -182,6 +184,7 @@ fn a_low_bump_lost_by_0_69_0_is_kept_as_saved_and_said() {
             let saved = if filleted { 320.0 - (1.0 - PI / 4.0) * 0.25 * 8.0 } else { 320.0 };
             assert!((volume(&mut opened) - saved).abs() < 1e-6, "{case}: shown as saved");
             let said = opened.settle_recheck(true).join(" ");
+            assert!(!said.contains("built when this design was saved"), "told twice: {said}");
             assert!(said.contains("Body1 came out differently") && said.contains("The body as it was saved is kept"), "{case}: {said}");
             assert!(said.contains("a flat side now follows the curve it was drawn with"), "{case}: {said}");
             assert!((volume(&mut opened) - saved).abs() < 1e-6, "{case}: kept as saved");
@@ -206,6 +209,7 @@ fn a_fillet_lost_with_a_bump_is_suppressed_in_a_design_edited_meanwhile() {
     run(&mut opened, "doc.open", json!({"path": path}));
     run(&mut opened, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [20, 0, 0], "operation": "new"}));
     let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("built when this design was saved"), "told twice: {said}");
     assert!(said.contains("Body1 came out differently") && said.contains("The body as it was saved is kept"), "{said}");
     assert!(said.contains("Fillet1 can't be rebuilt in this version (") && said.contains("so it is suppressed in the timeline"), "{said}");
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "no step fails: {:?}", opened.model.results);
