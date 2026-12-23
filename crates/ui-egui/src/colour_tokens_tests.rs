@@ -148,6 +148,11 @@ fn analysis_colours_reach_the_shader_in_its_order() {
 /// hold none at all.
 const ALLOWED_LITERALS: &[(&str, usize, &str)] = &[
     ("gpu.rs", 1, "the white tint that shows the background picture as it is"),
+    (
+        "gpu/mesh_picture.rs",
+        1,
+        "the offscreen renderer's 1x1 white texel: the only texel a pictured mesh samples, as egui's font atlas holds it, so the picture is drawn as the window draws the meshes",
+    ),
     ("plugin_shaders.rs", 1, "the white tint that shows a plugin's background as its shader drew it"),
     ("plugin_tint.rs", 1, "the white tint that shows a plugin's panel tint as its shader answered it"),
     ("navigation.rs", 1, "the navigator's face shading, made from a token"),
