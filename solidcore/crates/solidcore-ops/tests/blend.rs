@@ -11889,25 +11889,25 @@ fn a_smaller_round_between_leaning_walls_runs_on_along_the_rim_rounds_mitre() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// A known limit beside tangency-labs/solidcraft#36776, not the right answer: R 8 round the top
-/// with r 6 on the corner edges at 5 and 15 degrees still gets the setback corner, with the
-/// volumes and faces it had before the smaller round ran on along the mitre. The right ones are
-/// [`unreached`]'s, 345.934890 and 327.725048 mm^3 off at four corners with 18 faces: a ball
-/// smaller than the rim's always fits along their mitre. The fillet session refuses it there as
-/// breaking through a wall (`band_cuts.rs`, `band_breaks_through_the_part`), so the selection
-/// keeps the corner it had. Near the mitre's lower end the ball already rests on the two
-/// walls, and that check looks for it on the rim's two cylinders, run on past the lines where
-/// they end on the walls: a ball the round does not have. When it judges the ball on the walls,
-/// these cells go into the grid of
+/// A known limit beside tangency-labs/solidcraft#36776: R 8 round the top with r 6 on the corner
+/// edges at 5 and 15 degrees is refused, and the body stays as it was. It got a setback corner
+/// before, which took off 456.763 and 504.303 mm^3 at four corners; the right volumes are
+/// [`unreached`]'s, 345.934890 and 327.725048 with 18 faces: a ball smaller than the rim's always
+/// fits along their mitre. The fillet session reads the round there as breaking through a wall
+/// (`band_cuts.rs`, `band_breaks_through_the_part`). Near the mitre's lower end the ball already
+/// rests on the two walls, and that check looks for it on the rim's two cylinders, run on past
+/// the lines where they end on the walls: a ball the round does not have. When it judges the ball
+/// on the walls, these cells go into the grid of
 /// [`a_smaller_round_between_leaning_walls_runs_on_along_the_rim_rounds_mitre`].
 #[test]
-fn a_corner_round_three_quarters_of_the_rims_still_gets_a_setback_corner_at_some_drafts() {
+fn a_corner_round_three_quarters_of_the_rims_is_refused_at_some_drafts() {
     rig_fixes();
     let (big_r, r) = (8.0, 6.0);
-    for (draft, right, now) in [
-        (5.0, 345.934_890, [456.763_353, 114.190_838, 228.381_676]),
-        (15.0, 327.725_048, [504.302_886, 126.075_722, 252.151_443]),
-    ] {
+    let options = BlendOptions {
+        turn: Turn::MitreFirst,
+        ..BlendOptions::default()
+    };
+    for (draft, right) in [(5.0, 345.934_890), (15.0, 327.725_048)] {
         let (corner, error) = unreached(draft, big_r, r);
         assert!(
             (4.0 * corner - right).abs() < 1e-6 + 4.0 * error,
@@ -11915,23 +11915,31 @@ fn a_corner_round_three_quarters_of_the_rims_still_gets_a_setback_corner_at_some
         );
         let body = leaning_box(draft, false);
         let (rim, walls) = leaning_box_edges(draft, false);
-        for ((rim, walls, faces), setback) in [
-            (&rim[..], &walls[..], 38),
-            (&rim[..], &walls[1..2], 17),
-            (&rim[..3], &walls[..2], 23),
-        ]
-        .into_iter()
-        .zip(now)
-        {
+        for (rim, walls) in [
+            (&rim[..], &walls[..]),
+            (&rim[..], &walls[1..2]),
+            (&rim[..3], &walls[..2]),
+        ] {
             let at = format!("{draft} deg, {} corners", walls.len());
-            let before = rounded_together(&body, &[(rim, big_r)], &at);
-            let after = rounded_together(&body, &[(rim, big_r), (walls, r)], &at);
-            let taken = before.volume(1e-10).unwrap() - after.volume(1e-10).unwrap();
-            assert!(
-                (taken - setback).abs() < 2e-5,
-                "{at}: {taken} against {setback}"
+            let b = body.copy().unwrap();
+            let edges: Vec<usize> = rim.iter().chain(walls).map(|&p| edge_at(&b, p)).collect();
+            let sizes: Vec<f64> = std::iter::repeat_n(big_r, rim.len())
+                .chain(std::iter::repeat_n(r, walls.len()))
+                .collect();
+            let refused = blend_with(
+                &b,
+                Blend::Round,
+                &edges,
+                &sizes,
+                &[],
+                Corners::Filled,
+                options,
             );
-            assert_eq!(after.counts().unwrap()[0], faces, "{at}");
+            assert!(
+                matches!(refused, Err(Error::TooLarge { .. })),
+                "{at}: {refused:?}"
+            );
+            assert_eq!(b.counts().unwrap(), body.counts().unwrap(), "{at}");
         }
     }
 }

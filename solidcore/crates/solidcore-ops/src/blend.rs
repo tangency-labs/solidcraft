@@ -2388,7 +2388,7 @@ fn take_first_pass_faces(b: &mut Brep) -> solidcore::Result<Vec<MadeBlendFace>> 
 }
 
 /// A planner of [`mixed_saddle_passes`]: [`mixed_saddle_plan`], then [`leaning_rim_plan`]
-/// ([`leaning_rim_in_passes`]) before the single pass, [`curved_rim_plan`] after every other
+/// before the single pass, [`curved_rim_plan`] after every other
 /// route refused ([`curved_rim_in_passes`]).
 type SaddlePlanner =
     fn(&Kernel, &mut Brep, &[EdgeId], &[f64]) -> solidcore::Result<MixedSaddlePlan>;
@@ -2618,70 +2618,6 @@ fn mixed_saddle_passes(
         holes: Vec::new(),
         made: Vec::new(),
     })))
-}
-
-/// (tangency-labs/solidcraft#36776) Two equal rounds on a flat face with a smaller round on the
-/// edge between the two walls leaning on it, in two passes ([`leaning_rim_plan`]): the pair
-/// first, then the smaller round along the wall edge and the mitre the pair left. The single
-/// pass filled that corner between three rounds stopped short of it, and took off far more than
-/// a rolling ball does. Built on a copy: where a pass does not build, `b`, the faces logged and
-/// the refusal noted are as they came in, and the selection goes on to the single pass, its
-/// setback corner as it was, so no selection is refused that built. `None` there, where the
-/// plan does not apply and where a swept turn is asked, which leaves no mitre to run on along.
-#[allow(clippy::too_many_arguments)]
-fn leaning_rim_in_passes(
-    k: &mut Kernel,
-    b: &mut Brep,
-    picked: &[EdgeId],
-    sizes: &[f64],
-    edge_turns: &[EdgeTurn],
-    options: BlendOptions,
-    expect: Expect,
-    trim: &ConcaveTrim,
-) -> solidcore::Result<Option<Blended>> {
-    if any_swept(options.turn, edge_turns)
-        || !matches!(
-            leaning_rim_plan(k, b, picked, sizes)?,
-            MixedSaddlePlan::Passes(_)
-        )
-    {
-        return Ok(None);
-    }
-    let log = k.blend_face_log.clone();
-    let note = crate::session::note();
-    let failed = crate::session::failed_so_far();
-    let mut dropped = vec![false; picked.len()];
-    let made = crate::attempts::run_nested("ops.session.leaning_rim", || {
-        b.with_rollback_untouched(
-            |b| {
-                let made = mixed_saddle_passes(
-                    k,
-                    b,
-                    picked,
-                    sizes,
-                    edge_turns,
-                    options,
-                    expect,
-                    &mut dropped,
-                    &mut Vec::new(),
-                    trim,
-                    leaning_rim_plan,
-                )?;
-                Ok(made.unwrap_or(Err(Error::NoRoom)))
-            },
-            |made| matches!(made, Ok(Ok(_))),
-        )
-    });
-    match made {
-        Ok(Ok(made)) => Ok(Some(made)),
-        Err(e) if e.is_cancelled() => Err(e),
-        Ok(Err(_)) | Err(_) => {
-            k.blend_face_log = log;
-            crate::session::note_back(note);
-            crate::session::failure_back(failed);
-            Ok(None)
-        }
-    }
 }
 
 /// The rounds of [`blend`] when blends of several edges overflow their faces (the first call
@@ -6457,25 +6393,24 @@ fn blend_on_body_inner(
         && corners == Corners::Filled
         && picked.len() >= 3
     {
-        if let Some(res) = mixed_saddle_passes(
-            k,
-            b,
-            &picked,
-            each,
-            edge_turns,
-            options,
-            expect,
-            &mut dropped,
-            crossing,
-            trim,
-            mixed_saddle_plan,
-        )? {
-            return Ok(res);
-        }
-        if let Some(made) =
-            leaning_rim_in_passes(k, b, &picked, each, edge_turns, options, expect, trim)?
-        {
-            return Ok(Ok(made));
+        // Then the smaller round between leaning walls (#36776): the plan says from the edges
+        // whether the corner is one, and a pass it does not build is a refusal, as there.
+        for planner in [mixed_saddle_plan as SaddlePlanner, leaning_rim_plan] {
+            if let Some(res) = mixed_saddle_passes(
+                k,
+                b,
+                &picked,
+                each,
+                edge_turns,
+                options,
+                expect,
+                &mut dropped,
+                crossing,
+                trim,
+                planner,
+            )? {
+                return Ok(res);
+            }
         }
     }
     let section: fn(&[f64]) -> Section<'_> = match kind {

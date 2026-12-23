@@ -1198,10 +1198,11 @@ given.
   the two equal rounds it meets there, all of one convexity: the two go first, and the smaller round
   runs on along their mitre to where their rails cross. That is the corner the rolling ball leaves,
   where the Setback takes off more. It keeps the Setback where the equal rounds use up the wall
-  edge, where the round along the mitre does not build (from about three quarters of their radius on
-  at some drafts, where the check for a round that breaks through a wall looks for the ball past the
-  end of theirs), where the selection also holds a corner built the other way round, its odd round
-  first, and where a swept turn is asked.
+  edge, where the selection also holds a corner built the other way round, its odd round first, and
+  where a swept turn is asked. A round along the mitre that does not build is refused (from about
+  three quarters of the equal rounds' radius on at some drafts, where the check for a round that
+  breaks through a wall looks for the ball past the end of theirs): the Setback would take off more
+  than the ball does, without a word.
   One more is built in two passes only where the single pass and every other route refuse the
   selection for a corner they do not build, as where a neighbouring mitre of the same rim cuts
   the Setback's setback off: a smaller round on an edge between two cylinders square to a plane
