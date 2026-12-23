@@ -221,12 +221,21 @@ impl Side {
     }
 }
 
+/// The place after `i` going round `n` places.
+fn after(i: usize, n: usize) -> usize {
+    if i + 1 < n {
+        i + 1
+    } else {
+        0
+    }
+}
+
 /// Whether `sides`, each starting where the one before ends, run once round a convex region
 /// counter-clockwise: every corner turns left, and all of the turning is one revolution.
 fn convex(sides: &[Side], tolerance: f64) -> bool {
     let mut turning = 0.0;
     for (i, side) in sides.iter().enumerate() {
-        let Some(next) = sides.get((i + 1) % sides.len()) else {
+        let Some(next) = sides.get(after(i, sides.len())) else {
             return false;
         };
         let ([_, end], [start, _]) = (side.ends(), next.ends());
@@ -290,7 +299,7 @@ pub fn outline(outline: &[Seg2], angle: f64, tolerance: f64) -> Option<Vec<Seg2>
         .collect();
     let mut joins: Vec<Option<Seg2>> = vec![None; sides.len()];
     for (i, side) in sides.iter().enumerate() {
-        let j = (i + 1) % sides.len();
+        let j = after(i, sides.len());
         let (next, leads, follows) = (sides.get(j)?, *front.get(i)?, *front.get(j)?);
         if leads == follows {
             continue;
@@ -310,15 +319,15 @@ pub fn outline(outline: &[Seg2], angle: f64, tolerance: f64) -> Option<Vec<Seg2>
             let half = 0.5 * angle;
             let (kept, gone) = (side.on_ray(way - half)?, next.on_ray(way + half)?);
             let [before, _] = side.split(kept);
-            let [_, after] = next.split(gone);
-            let (before, after) = (before.turned(angle), after);
-            let apart = length(less(before.ends()[1], after.ends()[0]));
-            if before.len() <= tolerance || after.len() <= tolerance || apart > 1e-9 * (1.0 + r) {
+            let [_, rest] = next.split(gone);
+            let before = before.turned(angle);
+            let apart = length(less(before.ends()[1], rest.ends()[0]));
+            if before.len() <= tolerance || rest.len() <= tolerance || apart > 1e-9 * (1.0 + r) {
                 return None;
             }
             // a side has one nearest point, so its other end is its own
             *out.get_mut(i)? = before;
-            *out.get_mut(j)? = after;
+            *out.get_mut(j)? = rest;
             continue;
         }
         // an arc no farther than the tolerance from its chord is the chord: a wall that short
