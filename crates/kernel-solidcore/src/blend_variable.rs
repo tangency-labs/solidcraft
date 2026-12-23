@@ -100,20 +100,46 @@ fn checked_chain(made: Body) -> Result<Body> {
 }
 
 /// The seam at `edges` rounded with the rolling ball whose contact with one of its faces follows
-/// the hold line `hold`: the law of [`hold_line_law`], which it is built with as read off the seam,
-/// at the seam's own parameter.
+/// the hold line `hold`: the law of [`hold_line_points`], which it is built with as read off the
+/// seam, at the seam's own parameter. It keeps the round within the first of [`HOLD_SHARES`] of the
+/// line's length whose law and round both come out: smooth where it can and straight between
+/// points where the line has corners.
 pub fn fillet_hold_line(body: &Body, edges: &[Vec3], hold: &[Vec3], first: usize, at: Vec3) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet_hold_line");
-    let law = hold_line_law(body, edges, hold, first, at)?;
+    let points = hold_line_points(body, edges, hold, first, at)?;
     let start = hold.first().copied().unwrap_or(at);
-    crate::checks::fillet_variable_chain(edges, start, &law)?;
-    crate::blend_smlib::fillet_measured_chain(body, edges, start, &law).and_then(checked_chain).map_err(|e| match e {
-        KernelError::Failed(_) | KernelError::Wrapper { .. } | KernelError::TooLarge(_) if has_corner(hold) => no_round(CORNER),
-        KernelError::Failed(_) | KernelError::Wrapper { .. } => no_round(
-            "the round along it could not be built: draw the line nearer the seam, or give a radius (a line far from a seam that curves tightly asks for a round the seam has no room for)",
-        ),
-        e => e,
-    })
+    let length: f64 = hold.iter().zip(hold.iter().skip(1)).map(|(a, b)| a.dist(*b)).sum();
+    let corner = has_corner(hold);
+    let mut refused = None;
+    // A law that keeps close to a corner turns too sharply for a round: only the loosest are tried.
+    for share in HOLD_SHARES.into_iter().skip(if corner { 3 } else { 0 }) {
+        let Some(law) = RadiusSpline::following(&points, share * length)? else { continue };
+        crate::checks::fillet_variable_chain(edges, start, &law)?;
+        match crate::blend_smlib::fillet_measured_chain(body, edges, start, &law).and_then(checked_chain) {
+            Ok(made) => return Ok(made),
+            Err(KernelError::TooLarge(_)) if !corner => {
+                return Err(no_round("the round along it is larger than the surfaces beside the seam have room for: draw the line nearer the seam"));
+            }
+            Err(e @ (KernelError::Failed(_) | KernelError::Wrapper { .. } | KernelError::TooLarge(_))) => refused = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    let Some(e) = refused else {
+        return Err(no_round(if turns(hold).map(|(turn, _)| turn).sum::<f64>() > BENT {
+            "it bends too often for the radius to follow it: use a line with fewer bends"
+        } else {
+            "the radius along it changes too often or too sharply to follow, as where the seam winds, or curves about as tightly as the round would: draw the line nearer the seam"
+        }));
+    };
+    // A round refused without its proofs may build with them: this wording is not final then.
+    if crate::rigor::rigor() == crate::rigor::Rigor::Fast && !matches!(e, KernelError::TooLarge(_)) {
+        crate::rigor::worded_by_rigor();
+    }
+    Err(no_round(if corner {
+        CORNER
+    } else {
+        "the round along it could not be built: draw the line nearer the seam, or give a radius (a line far from a seam that curves tightly asks for a round the seam has no room for)"
+    }))
 }
 
 /// A hold line refused, `why` read after "the hold line gives no round".
@@ -158,23 +184,23 @@ fn crosses(law: &[[f64; 3]]) -> bool {
 /// How far (radians) a line turns in all to be called bent.
 const BENT: f64 = 0.02;
 
-/// How close the round of a hold line keeps to it (mm), or [`HOLD_SHARE`] of the line's length
-/// where that is more ([`hold_line_law`]).
-const HOLD_TOLERANCE: f64 = 1e-3;
-const HOLD_SHARE: f64 = 1e-5;
+/// How close the round of a hold line keeps to it, as shares of the line's length, tried in turn
+/// ([`fillet_hold_line`]): 0.01 mm to 0.06 mm on a line of 1 m. A share, so that a shape builds at
+/// every size. The closest may ask for more radii than a law may have, and a round that does not
+/// come out along one law often does along the next: its surface runs through other sections.
+const HOLD_SHARES: [f64; 5] = [1e-5, 1.5e-5, 2.5e-5, 4e-5, 6e-5];
 
 /// The radius along the edges at `edges` (one tangent chain between the same two faces of the
 /// sewn body `body`), 0 at the chain's end nearest the first point of `hold`, of the rolling ball
 /// whose contact with one of the faces follows the hold line `hold` (points on or near that face,
-/// from one end of the chain to the other): the law [`fillet_hold_line`] rounds with.
+/// from one end of the chain to the other), as points `[position, radius, reach]`
+/// ([`RadiusSpline::following`]).
 /// The face is the one sewn from body `first` of the stitch that made `body` (0 or 1); where its
-/// history does not say, the one nearest `at`. The law keeps the round within 0.001 mm of the line
-/// (a hundred-thousandth of the line's length where that is more), smooth where it can and
-/// straight between points where the line has corners. A hold line no law follows (it touches
-/// the other face, turns back along the chain, stops short of an end, or bends too often) is
-/// refused with why, and so is one wholly past the seam, on the part of its surface cut away.
-fn hold_line_law(body: &Body, edges: &[Vec3], hold: &[Vec3], first: usize, at: Vec3) -> Result<RadiusSpline> {
-    let _span = solidcraft_profile::span("kernel", "hold_line_law");
+/// history does not say, the one nearest `at`. A hold line that gives no radius somewhere (it
+/// touches the other face, turns back along the chain or stops short of an end) is refused with
+/// why, and so is one wholly past the seam, on the part of its surface cut away.
+fn hold_line_points(body: &Body, edges: &[Vec3], hold: &[Vec3], first: usize, at: Vec3) -> Result<Vec<[f64; 3]>> {
+    let _span = solidcraft_profile::span("kernel", "hold_line_points");
     body.require_brep("fillet")?;
     let start = *hold.first().ok_or_else(|| KernelError::Invalid("a hold line needs its points".into()))?;
     let face = seam_face(body, edges, first)?;
@@ -191,14 +217,7 @@ fn hold_line_law(body: &Body, edges: &[Vec3], hold: &[Vec3], first: usize, at: V
     {
         return Err(no_round("it lies past where the surfaces meet, on the part of its surface that is cut away: draw it on the side kept"));
     }
-    let length: f64 = hold.iter().zip(hold.iter().skip(1)).map(|(a, b)| a.dist(*b)).sum();
-    RadiusSpline::following(&law, HOLD_TOLERANCE.max(HOLD_SHARE * length))?.ok_or_else(|| {
-        no_round(if turns(hold).map(|(turn, _)| turn).sum::<f64>() > BENT {
-            "it bends too often for the radius to follow it: use a line with fewer bends"
-        } else {
-            "beside it the seam curves about as tightly as the round would: draw the line nearer the seam"
-        })
-    })
+    Ok(law)
 }
 
 /// Whether every point of `hold` is as near the seam at `edges` as it is the face `face` beside

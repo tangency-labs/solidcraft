@@ -165,7 +165,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_fillet")
         .contract(&SURFACE_FILLET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("a, b: {body, point} (two bodies, a point [x,y,z] mm on each face: each a surface body of any number of faces (the seam runs across them, one round face per stretch of it between one face of each; a surface's own edges are not rounded, and where the seam turns at a sharp edge of one surface the rounds meet in a mitre that carries that edge on), or one of them a solid body, whose face at the point the ball rolls on; not both solids; the points pick the side of the other surface or face that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0; required unless hold is given); hold?: {sketch, curves: [ids]} (a hold line in place of radius: a chain of sketch curves on a's face, each point taken to the nearest point of the face, from one end of the seam to the other; the round meets a along it, its radius varying along the seam to the rolling ball's that touches a on the line and b too; the surfaces must meet along one seam between one face of each, and a line that touches b, crosses the seam, lies on the part of a that is cut away, turns back along the seam, stops short of an end or bends too often to follow is refused, saying which, and so is one with more than a slight corner; one that runs past an end is cut there; the round keeps within 0.001 mm of the line, or a hundred-thousandth of its length where that is more); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body; with a solid, both and first alike cut back only the surface and sew it to the round under the surface's name); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own round under the same trim (none: one new body per seam, named in the order of the rounds' face names (each round's first by name), which follow the design's history, not the seams' order: tell the bodies apart by where they lie, not by their names' order; rounds that run into each other, as a closed seam's halves or a seam's rounds across several faces, are one body); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each surface must be kept in one piece (a surface cut into several pieces is refused with first or none, and with a solid under any trim); a surface that ends inside the other without cutting it through is refused. Each is cut where the other meets it, the kept pieces are sewn and the seam is rounded with an exact fillet. A solid is never changed: the round is not joined to it. One undo step; nothing is made if they don't meet, or the ball does not fit", feature_common_doc!())),
+        .params(concat!("a, b: {body, point} (two bodies, a point [x,y,z] mm on each face: each a surface body of any number of faces (the seam runs across them, one round face per stretch of it between one face of each; a surface's own edges are not rounded, and where the seam turns at a sharp edge of one surface the rounds meet in a mitre that carries that edge on), or one of them a solid body, whose face at the point the ball rolls on; not both solids; the points pick the side of the other surface or face that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0; required unless hold is given); hold?: {sketch, curves: [ids]} (a hold line in place of radius: a chain of sketch curves on a's face, each point taken to the nearest point of the face, from one end of the seam to the other; the round meets a along it, its radius varying along the seam to the rolling ball's that touches a on the line and b too; the surfaces must meet along one seam between one face of each, and a line that touches b, crosses the seam, lies on the part of a that is cut away, turns back along the seam, stops short of an end or bends too often to follow is refused, saying which, and so is one with more than a slight corner; one that runs past an end is cut there; the round keeps within 1/100,000 of the line's length of it, or where no round comes out that close, within 6/100,000); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body; with a solid, both and first alike cut back only the surface and sew it to the round under the surface's name); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own round under the same trim (none: one new body per seam, named in the order of the rounds' face names (each round's first by name), which follow the design's history, not the seams' order: tell the bodies apart by where they lie, not by their names' order; rounds that run into each other, as a closed seam's halves or a seam's rounds across several faces, are one body); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each surface must be kept in one piece (a surface cut into several pieces is refused with first or none, and with a solid under any trim); a surface that ends inside the other without cutting it through is refused. Each is cut where the other meets it, the kept pieces are sewn and the seam is rounded with an exact fillet. A solid is never changed: the round is not joined to it. One undo step; nothing is made if they don't meet, or the ball does not fit", feature_common_doc!())),
     CommandSpec::new("surface.chamfer", "Surface Chamfer", crate::checked!("surface.chamfer", surface_chamfer)).begins_edit()
         .at("SURFACE", "MODIFY")
         .icon("surface_fillet")
@@ -2102,36 +2102,58 @@ mod tests {
         }
     }
 
-    /// The sheet z = 0 (x -10..10, y -20..20), or with `freeform` the spline sheet of
-    /// `surface_fillet_holds_the_round_to_a_line_with_a_freeform_surface`, as A; as B a wall
-    /// extruded 20 through the spline (-10, 0), (-4, bow), (3, -bow), (10, bow / 2), an S, or a
-    /// straight one with `bow` 0; and the polyline `hold` drawn on XY. The fillet to it, or why not.
-    fn held_to(freeform: bool, bow: f64, hold: Value) -> std::result::Result<Session, String> {
+    /// How [`held_to`] makes the sheet A.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Sheet {
+        /// z = 0, x -10..10 and y -20..20, as [`sheet`] draws it.
+        Drawn,
+        /// The same, extruded along x from a line on YZ.
+        Extruded,
+        /// The spline sheet of `surface_fillet_holds_the_round_to_a_line_with_a_freeform_surface`.
+        Freeform,
+    }
+
+    /// `f` run with every blend proved, as tests run, and then as the app runs a new design: fast,
+    /// and with proofs where that is refused.
+    fn proved_and_as_the_app(f: impl Fn(&str)) {
+        f("proved");
+        solidcraft_kernel::rigor::following_designs(|| f("as the app"));
+    }
+
+    /// The sheet `on` as A; as B a wall extruded 20 through the spline (-10, 0), (-4, bow),
+    /// (3, -bow), (10, bow / 2), an S, or a straight one with `bow` 0; and the polyline `hold` drawn
+    /// on XY; everything `size` times as large. The fillet to it, or why not.
+    fn held_to(on: Sheet, bow: f64, hold: &[[f64; 2]], size: f64) -> std::result::Result<Session, String> {
+        let sized = |points: &[[f64; 2]]| json!(points.iter().map(|p| [p[0] * size, p[1] * size]).collect::<Vec<_>>());
         let mut s = Session::default();
-        if freeform {
-            run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Profile"}));
-            run(&mut s, "sketch.spline.fit_point", json!({"points": [[-20, -3], [-8, 0.5], [0, 0], [9, -1.5], [20, -5]], "ids": ["s1"]}));
-            run(&mut s, "sketch.finish", json!({}));
-            let along = json!({"sketch": "Profile", "curves": ["s1"], "distance": 20, "direction": "symmetric", "body_name": "A"});
-            run(&mut s, "surface.extrude", along);
+        if on == Sheet::Drawn {
+            sheet(&mut s, "XY", "A", [-10.0 * size, -20.0 * size], [10.0 * size, 20.0 * size]);
         } else {
-            sheet(&mut s, "XY", "A", [-10.0, -20.0], [10.0, 20.0]);
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Profile"}));
+            let (command, points) = match on {
+                Sheet::Freeform => ("sketch.spline.fit_point", sized(&[[-20.0, -3.0], [-8.0, 0.5], [0.0, 0.0], [9.0, -1.5], [20.0, -5.0]])),
+                _ => ("sketch.line", sized(&[[-20.0, 0.0], [20.0, 0.0]])),
+            };
+            run(&mut s, command, json!({"points": points, "ids": ["s1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let along = json!({"sketch": "Profile", "curves": ["s1"], "distance": 20.0 * size, "direction": "symmetric", "body_name": "A"});
+            run(&mut s, "surface.extrude", along);
         }
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wall"}));
         let wall = if bow == 0.0 {
-            run(&mut s, "sketch.line", json!({"points": [[-10, 0], [10, 0]]}))
+            run(&mut s, "sketch.line", json!({"points": sized(&[[-10.0, 0.0], [10.0, 0.0]])}))
         } else {
-            run(&mut s, "sketch.spline.fit_point", json!({"points": [[-10, 0], [-4, bow], [3, -bow], [10, bow / 2.0]]}))
+            run(&mut s, "sketch.spline.fit_point", json!({"points": sized(&[[-10.0, 0.0], [-4.0, bow], [3.0, -bow], [10.0, bow / 2.0]])}))
         };
         run(&mut s, "sketch.finish", json!({}));
-        let up = json!({"sketch": "Wall", "curves": wall["created"]["curves"], "distance": 20, "direction": "symmetric", "body_name": "B"});
+        let up = json!({"sketch": "Wall", "curves": wall["created"]["curves"], "distance": 20.0 * size, "direction": "symmetric", "body_name": "B"});
         run(&mut s, "surface.extrude", up);
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hold"}));
-        let line = run(&mut s, "sketch.line", json!({"points": hold}));
+        let line = run(&mut s, "sketch.line", json!({"points": sized(hold)}));
         run(&mut s, "sketch.finish", json!({}));
-        let on = if freeform { json!([0, 9, -1.5]) } else { json!([0, 19, 0]) };
+        let at = if on == Sheet::Freeform { json!([0, 9.0 * size, -1.5 * size]) } else { json!([0, 19.0 * size, 0]) };
         let params = json!({
-            "a": {"body": "A", "point": on}, "b": {"body": "B", "point": [-10, 0, 9.5]},
+            "a": {"body": "A", "point": at}, "b": {"body": "B", "point": [-10.0 * size, 0, 9.5 * size]},
             "hold": {"sketch": "Hold", "curves": line["created"]["curves"]}
         });
         s.execute("surface.fillet", &params).map(|_| ()).map_err(|e| e.to_string())?;
@@ -2146,29 +2168,86 @@ mod tests {
     /// point, and the round's edge runs within 0.002 mm of that point at every x.
     #[test]
     fn surface_fillet_holds_the_round_to_a_straight_line_beside_an_s_shaped_seam() {
-        for (bow, y) in [(0.1, 5.0), (0.35, 3.0), (0.4, 3.0), (0.5, 3.0), (0.6, 2.0), (0.6, 5.0), (1.0, 2.0), (1.0, 3.0)] {
-            let mut s = held_to(false, bow, json!([[-12, y], [12, y]])).unwrap_or_else(|e| panic!("bow {bow}, y = {y}: {e}"));
-            let (left, n) = flats(&mut s, "A");
-            assert_eq!(n, 1, "bow {bow}, y = {y}");
-            assert!((left - 20.0 * (20.0 - y)).abs() < 0.01, "bow {bow}, y = {y}: {left}");
-        }
-        let mut bare = Session::default();
-        run(&mut bare, "sketch.create", json!({"plane": "YZ", "name": "Profile"}));
-        run(&mut bare, "sketch.spline.fit_point", json!({"points": [[-20, -3], [-8, 0.5], [0, 0], [9, -1.5], [20, -5]], "ids": ["s1"]}));
-        run(&mut bare, "sketch.finish", json!({}));
-        let across = json!({"sketch": "Profile", "curves": ["s1"], "distance": 20, "direction": "symmetric", "body_name": "A"});
-        run(&mut bare, "surface.extrude", across);
-        let section = edge_lines(&bare, "A", 1e-6).into_iter().find(|l| l.iter().all(|p| (p[0] - 10.0).abs() < 1e-9)).unwrap();
-        for (bow, y) in [(0.1, 5.0), (0.3, 3.0), (0.6, 3.0), (1.0, 3.0)] {
-            let s = held_to(true, bow, json!([[-12, y], [12, y]])).unwrap_or_else(|e| panic!("freeform, bow {bow}, y = {y}: {e}"));
-            let [_, at_y, at_z] = nearest(&section, [10.0, y, 0.0]).1;
-            let made = edge_lines(&s, "A", 1e-6);
-            for i in -9..=9 {
-                let want = [f64::from(i), at_y, at_z];
-                let off = made.iter().map(|l| nearest(l, want).0).fold(f64::INFINITY, f64::min);
-                assert!(off < 0.002, "freeform, bow {bow}, y = {y}: {off} from {want:?}");
+        proved_and_as_the_app(|how| {
+            for (bow, y) in [(0.1, 5.0), (0.35, 3.0), (0.4, 3.0), (0.5, 3.0), (0.6, 2.0), (0.6, 5.0), (1.0, 2.0), (1.0, 3.0)] {
+                for on in [Sheet::Drawn, Sheet::Extruded] {
+                    let what = format!("{how}, {on:?}, bow {bow}, y = {y}");
+                    let mut s = held_to(on, bow, &[[-12.0, y], [12.0, y]], 1.0).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let (left, n) = flats(&mut s, "A");
+                    assert_eq!(n, 1, "{what}");
+                    assert!((left - 20.0 * (20.0 - y)).abs() < 0.01, "{what}: {left}");
+                }
             }
-        }
+            let mut bare = Session::default();
+            run(&mut bare, "sketch.create", json!({"plane": "YZ", "name": "Profile"}));
+            run(&mut bare, "sketch.spline.fit_point", json!({"points": [[-20, -3], [-8, 0.5], [0, 0], [9, -1.5], [20, -5]], "ids": ["s1"]}));
+            run(&mut bare, "sketch.finish", json!({}));
+            let across = json!({"sketch": "Profile", "curves": ["s1"], "distance": 20, "direction": "symmetric", "body_name": "A"});
+            run(&mut bare, "surface.extrude", across);
+            let section = edge_lines(&bare, "A", 1e-6).into_iter().find(|l| l.iter().all(|p| (p[0] - 10.0).abs() < 1e-9)).unwrap();
+            for (bow, y) in [(0.1, 5.0), (0.3, 3.0), (0.5, 5.0), (0.6, 3.0), (1.0, 3.0)] {
+                let what = format!("{how}, freeform, bow {bow}, y = {y}");
+                let s = held_to(Sheet::Freeform, bow, &[[-12.0, y], [12.0, y]], 1.0).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let [_, at_y, at_z] = nearest(&section, [10.0, y, 0.0]).1;
+                let made = edge_lines(&s, "A", 1e-6);
+                for i in -9..=9 {
+                    let want = [f64::from(i), at_y, at_z];
+                    let off = made.iter().map(|l| nearest(l, want).0).fold(f64::INFINITY, f64::min);
+                    assert!(off < 0.002, "{what}: {off} from {want:?}");
+                }
+            }
+        });
+    }
+
+    /// The S-shaped seam of the test above on parts of 1, 100 and 1000 mm: a shape that builds at
+    /// 20 mm builds at every size, and leaves 20 x (20 - y) of the sheet times the size squared,
+    /// within the same share of it.
+    #[test]
+    fn surface_fillet_holds_the_round_at_every_size() {
+        proved_and_as_the_app(|how| {
+            for size in [0.05, 5.0, 50.0] {
+                for (bow, y) in [(0.6, 2.0), (0.6, 3.0), (0.6, 5.0), (1.0, 2.0)] {
+                    let what = format!("{how}, {size} times, bow {bow}, y = {y}");
+                    let mut s = held_to(Sheet::Extruded, bow, &[[-12.0, y], [12.0, y]], size).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let (left, n) = flats(&mut s, "A");
+                    assert_eq!(n, 1, "{what}");
+                    let left = left / (size * size);
+                    assert!((left - 20.0 * (20.0 - y)).abs() < 0.01, "{what}: {left}");
+                }
+            }
+        });
+    }
+
+    /// A hold line above a wall on the arc through (-10, 0), (0, 3) and (10, 0), 20 or 60 tall, on
+    /// the sheet extruded from a line: the level line leaves 20 x (20 - y) of the sheet. The fast
+    /// build of three of these is refused, and the round comes from the one with proofs.
+    #[test]
+    fn surface_fillet_holds_the_round_beside_a_bowed_seam_as_the_app_builds_it() {
+        proved_and_as_the_app(|how| {
+            for (tall, y) in [(20.0, 5.0), (20.0, 7.0), (60.0, 5.0), (60.0, 7.0), (60.0, 10.0)] {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Profile"}));
+                run(&mut s, "sketch.line", json!({"points": [[-20, 0], [20, 0]], "ids": ["s1"]}));
+                run(&mut s, "sketch.finish", json!({}));
+                let along = json!({"sketch": "Profile", "curves": ["s1"], "distance": 20, "direction": "symmetric", "body_name": "A"});
+                run(&mut s, "surface.extrude", along);
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wall"}));
+                let wall = run(&mut s, "sketch.arc.three_point", json!({"start": [-10, 0], "through": [0, 3], "end": [10, 0]}));
+                run(&mut s, "sketch.finish", json!({}));
+                let up = json!({"sketch": "Wall", "curves": wall["created"]["curves"], "distance": tall, "direction": "symmetric", "body_name": "B"});
+                run(&mut s, "surface.extrude", up);
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hold"}));
+                let line = run(&mut s, "sketch.line", json!({"points": [[-20, y], [20, y]]}));
+                run(&mut s, "sketch.finish", json!({}));
+                let params = json!({
+                    "a": {"body": "A", "point": [0, 19, 0]}, "b": {"body": "B", "point": [0, 3, tall / 2.0 - 1.0]},
+                    "hold": {"sketch": "Hold", "curves": line["created"]["curves"]}
+                });
+                s.execute("surface.fillet", &params).unwrap_or_else(|e| panic!("{how}, {tall} tall, y = {y}: {e}"));
+                let (left, _) = flats(&mut s, "A");
+                assert!((left - 20.0 * (20.0 - y)).abs() < 0.01, "{how}, {tall} tall, y = {y}: {left}");
+            }
+        });
     }
 
     /// Hold lines no round follows are refused for what is wrong with them (#30367), on the flat
@@ -2179,7 +2258,7 @@ mod tests {
     /// 10 above it and square to it, the same less of its 20 x 10, 139.
     #[test]
     fn surface_fillet_refuses_a_hold_line_for_what_is_wrong_with_it() {
-        let corner = |up: f64| held_to(false, 0.0, json!([[-10, 3], [0, 3.0 + up], [10, 3]]));
+        let corner = |up: f64| held_to(Sheet::Drawn, 0.0, &[[-10.0, 3.0], [0.0, 3.0 + up], [10.0, 3.0]], 1.0);
         let mut s = corner(0.1).unwrap();
         let (left, n) = flats(&mut s, "A");
         assert!(n == 2 && (left - 478.0).abs() < 0.01, "{left}");
@@ -2188,11 +2267,17 @@ mod tests {
             assert!(e.contains("has a corner"), "{up}: {e}");
         }
         for end in [-3.0, -1.7] {
-            let e = held_to(false, 0.0, json!([[-10, 3], [10, end]])).err().unwrap();
+            let e = held_to(Sheet::Drawn, 0.0, &[[-10.0, 3.0], [10.0, end]], 1.0).err().unwrap();
             assert!(e.contains("crosses the seam"), "to y = {end}: {e}");
         }
-        let e = held_to(false, 1.0, json!([[-12, 8], [12, 8]])).err().unwrap();
-        assert!(e.contains("curves about as tightly"), "{e}");
+        // At any size: the reason is the shape.
+        for size in [1.0, 5.0] {
+            let e = held_to(Sheet::Drawn, 1.0, &[[-12.0, 8.0], [12.0, 8.0]], size).err().unwrap();
+            assert!(e.contains("curves about as tightly"), "{size} times: {e}");
+        }
+        // Closer to that limit the law is there, and its round wants more than the surfaces have.
+        let e = held_to(Sheet::Drawn, 1.0, &[[-12.0, 5.0], [12.0, 5.0]], 1.0).err().unwrap();
+        assert!(e.contains("the hold line gives no round") && e.contains("have room for"), "{e}");
     }
 
     /// A hold line where the seam meets the first sheet's side at an angle (#30367): the sheet A,
