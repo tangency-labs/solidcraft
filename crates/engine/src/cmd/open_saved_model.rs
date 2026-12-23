@@ -645,7 +645,7 @@ fn linked_component(doc: &Document, body: &ModelBody) -> Option<String> {
 /// rebuild differs from it (see the module notes). Returns what the open says about it: nothing
 /// when every body matches.
 pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<String> {
-    if !saved.supports_rib_draft(&s.doc) {
+    if !saved.supports_rib_draft(&s.doc) || !saved.supports_rib_new_body(&s.doc) {
         return Vec::new();
     }
     let Ok(saved_state) = saved.final_state() else { return Vec::new() };
@@ -860,6 +860,14 @@ fn keep_bodies(s: &mut Session, saved_state: &ModelState, edited: Option<&[(Stri
     }
     s.set_doc(doc);
     s.refresh();
+    let now = s.model.state();
+    for k in &kept {
+        if let (Some(was), Some(body)) = (saved_state.body(&k.body), now.body(&k.body))
+            && let Some(lost) = super::remove_history::lost_looks((&before.doc, was), (&s.doc, body))
+        {
+            warnings.push(format!("{}: {lost}", k.body));
+        }
+    }
     if s.read_only && clean {
         s.saved = s.doc.clone();
         s.forget_dirty_answer();

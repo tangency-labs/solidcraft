@@ -9,6 +9,23 @@ use cad_values::Vec3;
 use crate::Backend;
 use crate::modelling::SplitTool;
 
+/// The cone a thread's end already runs out into (a hole's countersink, a shaft's chamfer made by
+/// another feature), found from the end's crest circle ([`FacePicks::end_opening`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EndOpening {
+    /// How far out along the axis from the end's plane the cone's outer rim lies.
+    pub rise: f64,
+    /// The outer rim's radius.
+    pub rim_radius: f64,
+    /// How fast the cone's radius changes along the axis: the tangent of its angle to it.
+    pub slope: f64,
+    /// Where the outer rim lies on a flat face square to the axis with air beyond it: the radius
+    /// that face stays flat out to, by its coaxial circles beyond the rim only (a straight edge or
+    /// a step wall nearer the axis is not seen; `f64::INFINITY` for a free end). `None` where it does not (the
+    /// part goes on past the rim, the face is slanted or curved, or another cone follows).
+    pub flat_to: Option<f64>,
+}
+
 /// A cylindrical face of a body: where its axis is, which way, its radius, the extent of the face
 /// along the axis (from the axis point), and whether it is a hole (the material outside the
 /// cylinder).
@@ -97,6 +114,11 @@ pub trait FacePicks: Backend {
     /// Face `face` as a cone: apex as `axis_point`, axis into the cone, extent, larger-end radius
     /// and side, with its half-angle in radians.
     fn cone_face(&self, body: &Self::Form, face: usize) -> Option<(CylinderFace, f64)>;
+    /// The cone the end of a thread's crest, the circle of `radius` about the axis through `axis`
+    /// (the way out of the part) at `centre`, runs out into: a cone about the same axis with one
+    /// rim that circle and the other further out, wider in a `bore`, narrower on a shaft. `None`
+    /// where there is none.
+    fn end_opening(&self, body: &Self::Form, centre: Vec3, axis: Vec3, radius: f64, bore: bool) -> Option<EndOpening>;
     /// The cylindrical face one of whose end circles is centred at `p`, the nearest when several
     /// are.
     fn cylinder_end_at(&self, body: &Self::Form, p: Vec3) -> Option<CylinderFace>;
