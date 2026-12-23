@@ -498,6 +498,11 @@ fn requeue_held(held: &mut std::collections::VecDeque<ControlRequest>, req: Cont
 }
 
 /// Engine commands that only read the design or the open documents.
+/// Commands that mutate session/view state (`inspect.interference` via `exclude_pairs`,
+/// `inspect.thickness`, `inspect.draft`, `inspect.curvature_comb`, `inspect.curvature_map`,
+/// `inspect.compare` with `color`), write files (`inspect.compare_picture`), scan disk
+/// (`inspect.where_used`), or run heavy geometry checks with caches (`inspect.clearance`) are
+/// intentionally excluded.
 const READ_ONLY_COMMANDS: &[&str] = &[
     "document.inspect",
     "document.list",
@@ -508,20 +513,26 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "engine.describe",
     "body.list",
     "body.topology",
+    "browser.find",
     "component.list",
     "component.links",
     "feature.list",
     "timeline.list",
+    "timeline.inspect",
     "parameter.list",
+    "parameters.list",
     "material.list",
+    "material.inspect",
     "joint.list",
     "joint.inspect",
     "configuration.list",
     "view.list",
     "inspect.measure",
+    "model.body_features",
     "model.edges",
     "model.faces",
     "model.select",
+    "model.threads",
     "sketch.inspect",
 ];
 
@@ -4414,7 +4425,7 @@ mod tests {
     fn a_batch_passes_over_every_read_only_command() {
         let none = json!({});
         let mut engine = 0;
-        for command in READ_ONLY_COMMANDS.iter().copied().chain(["browser.find"]) {
+        for command in READ_ONLY_COMMANDS.iter().copied() {
             let Some(id) = spec_id(command) else { continue };
             engine += 1;
             assert_eq!(solidcraft_engine::control_pending::command_effect(id, &none), solidcraft_control::Effect::ReadsOnly, "{id}");

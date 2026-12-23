@@ -629,12 +629,13 @@ fn an_auto_bridge_follows_the_app_to_its_new_port() {
     use crate::Backend;
     use std::cell::Cell;
     use std::rc::Rc;
+    // The app is bound first, so the free port picked for `gone` can never be its port.
+    let (addr, seen) = scripted_app(|_| json!({"ok": true, "result": {"version": "0.52.0", "commit": "abc1234"}}));
+    let moved = addr.parse::<std::net::SocketAddr>().unwrap().port();
     let gone = {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
     };
-    let (addr, seen) = scripted_app(|_| json!({"ok": true, "result": {"version": "0.52.0", "commit": "abc1234"}}));
-    let moved = addr.parse::<std::net::SocketAddr>().unwrap().port();
     let port = Rc::new(Cell::new(Some(gone)));
     let discover = port.clone();
     let token = Some("0123456789abcdef0123456789abcdef");

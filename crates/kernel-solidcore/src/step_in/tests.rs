@@ -3568,6 +3568,147 @@ fn ap242_unreadable_tessellation_warns_with_product_name() {
     }
 }
 
+/// A box of 1 × 2 × 3 file units given as triangles: its four sides as one strip that goes round
+/// them (#781), its bottom as a strip (#782) and its top as a fan (#783), over one list of points.
+/// Each side of a box is two triangles, so the box has 12.
+const BOX_FACES: &str = "#780=COORDINATES_LIST('',8,((0.,0.,0.),(1.,0.,0.),(1.,2.,0.),(0.,2.,0.),(0.,0.,3.),(1.,0.,3.),(1.,2.,3.),(0.,2.,3.)));\n\
+    #781=COMPLEX_TRIANGULATED_FACE('',#780,8,(),$,(),((5,1,6,2,7,3,8,4,5,1)),());\n\
+    #782=COMPLEX_TRIANGULATED_FACE('',#780,4,((0.,0.,-1.)),$,(1,4,2,3),((1,2,3,4)),());\n\
+    #783=COMPLEX_TRIANGULATED_FACE('',#780,8,(),$,(),(),((5,6,7,8)));\n";
+
+/// An AP242 part 'Plate' in the length unit `unit` whose shape is tessellated item #770 (`item`).
+fn tessellated_plate(unit: &str, item: &str) -> String {
+    let mut t =
+        HEAD.replace("AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }", "AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }");
+    t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
+    t += &context(20, unit);
+    t += &product(50, "Plate");
+    t += "#760=TESSELLATED_SHAPE_REPRESENTATION('',(#770),#20);\n#761=SHAPE_DEFINITION_REPRESENTATION(#54,#760);\n";
+    t += &format!("#770={item};\n{BOX_FACES}{TAIL}");
+    t
+}
+
+const MILLIMETRES: &str = "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))";
+const INCHES: &str = "(CONVERSION_BASED_UNIT('INCH',#30)LENGTH_UNIT()NAMED_UNIT(*));\n\
+    #30=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#31);\n#31=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))";
+const BOX_SOLID: &str = "TESSELLATED_SOLID('',(#781,#782,#783),$)";
+
+/// #35861: a part given as a tessellated solid, its faces strips and fans of triangles, comes in
+/// as a closed mesh body in the file's unit, with the part's name and its own colour.
+#[test]
+fn ap242_tessellated_solid_of_strips_and_fans_comes_in_as_a_closed_mesh() {
+    let orange = "#71=PRESENTATION_STYLE_ASSIGNMENT((#72));\n#70=STYLED_ITEM('',(#71),#770);\n#72=SURFACE_STYLE_USAGE(.BOTH.,#73);\n\
+        #73=SURFACE_SIDE_STYLE('',(#74));\n#74=SURFACE_STYLE_FILL_AREA(#75);\n#75=FILL_AREA_STYLE('',(#76));\n\
+        #76=FILL_AREA_STYLE_COLOUR('',#77);\n#77=COLOUR_RGB('',1.,0.5,0.);\n";
+    for (unit, mm) in [(MILLIMETRES, 1.0), (INCHES, 25.4)] {
+        let imp = step_import(&tessellated_plate(unit, BOX_SOLID).replace(TAIL, &format!("{orange}{TAIL}"))).unwrap();
+        assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+        assert_eq!(imp.bodies.len(), 1);
+        let part = &imp.bodies[0];
+        assert!(part.body.is_mesh() && part.closed);
+        assert_eq!(part.name, "Plate");
+        assert_eq!(part.color, Some([1.0, 0.5, 0.0]));
+        let m = measure(&part.body).unwrap();
+        assert_eq!(m.faces, 12);
+        // 1 × 2 × 3 = 6 cubic units, in 2 (1·2 + 1·3 + 2·3) = 22 square units.
+        assert!(rel(m.volume, 6.0 * mm * mm * mm) < 1e-12, "{}", m.volume);
+        assert!(rel(m.area, 22.0 * mm * mm) < 1e-12, "{}", m.area);
+        assert!(m.bbox.min.dist(Vec3::ZERO) < 1e-12 && m.bbox.max.dist(Vec3::new(mm, 2.0 * mm, 3.0 * mm)) < 1e-9, "{:?}", m.bbox);
+    }
+}
+
+/// A tessellated solid of an assembly's part goes where the assembly puts the part, as a
+/// triangulated surface set does: turned 90° about Z and moved 100 mm along X.
+#[test]
+fn ap242_tessellated_solid_keeps_assembly_placement() {
+    let text = tessellated_assembly(BOX_SOLID).replace(TAIL, &format!("{BOX_FACES}{TAIL}"));
+    let imp = step_import(&text).unwrap();
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 2);
+    assert_eq!(imp.tree[0].children[1].bodies, vec![1]);
+    let mesh = &imp.bodies[1];
+    assert!(mesh.body.is_mesh() && mesh.closed);
+    // In centimetres: 10 × 20 × 30 mm, and (x, y) goes to (100 − y, x).
+    let m = measure(&mesh.body).unwrap();
+    assert!(rel(m.volume, 6000.0) < 1e-12, "{}", m.volume);
+    assert!(m.bbox.min.dist(Vec3::new(80.0, 0.0, 0.0)) < 1e-9 && m.bbox.max.dist(Vec3::new(100.0, 10.0, 30.0)) < 1e-9, "{:?}", m.bbox);
+}
+
+/// A tessellated shell is a surface of its faces: the box without its top is an open mesh of 10
+/// triangles and 22 − 2 = 20 square units, which is no defect to warn about.
+#[test]
+fn ap242_tessellated_shell_comes_in_as_an_open_mesh() {
+    let imp = step_import(&tessellated_plate(MILLIMETRES, "TESSELLATED_SHELL('Tray',(#781,#782),$)")).unwrap();
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    let part = &imp.bodies[0];
+    assert!(part.body.is_mesh() && !part.closed);
+    assert_eq!(part.name, "Tray");
+    let m = measure(&part.body).unwrap();
+    assert_eq!(m.faces, 10);
+    assert!(rel(m.area, 20.0) < 1e-12, "{}", m.area);
+}
+
+/// A face that cannot be read is left out of a tessellated solid and named with the part; with
+/// none left there is no body, and the error says why.
+#[test]
+fn ap242_tessellated_solid_leaves_out_a_broken_face_and_names_it() {
+    let text = tessellated_plate(MILLIMETRES, BOX_SOLID);
+    let imp = step_import(&text.replace("((5,6,7,8))", "((5,6,7,9))")).unwrap();
+    assert_eq!(imp.bodies.len(), 1);
+    assert!(imp.bodies[0].body.is_mesh() && !imp.bodies[0].closed);
+    assert_eq!(measure(&imp.bodies[0].body).unwrap().faces, 10);
+    let left_out = "product 'Plate', tessellated item #770: left out: face #783: tessellated index refers to a missing vertex";
+    assert!(imp.warnings.iter().any(|w| w == left_out), "{:?}", imp.warnings);
+    assert!(imp.report.issues.iter().any(|i| i.kind == IssueKind::FaceLeftOut && i.faces == 1), "{:?}", imp.report.issues);
+
+    let refused = step_import(&text.replace("COORDINATES_LIST('',8", "COORDINATES_LIST('',9")).unwrap_err().to_string();
+    assert!(refused.contains("no bodies") && refused.contains("Plate") && refused.contains("none of its 3 faces"), "{refused}");
+}
+
+/// A file may give a part's exact shape and a tessellation linked to it: the part comes in once,
+/// as its exact solid. A tessellated solid with no such link is a body of its own.
+#[test]
+fn ap242_tessellation_of_an_exact_solid_is_not_imported_twice() {
+    let exact = "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+    let both = |item: &str| {
+        let text = tessellated_plate(MILLIMETRES, item).replace(TAIL, &format!("{}{exact}{TAIL}", cube_entities()));
+        step_import(&text).unwrap()
+    };
+    let once = both("TESSELLATED_SOLID('',(#781,#782,#783),#101)");
+    assert!(once.warnings.is_empty(), "{:?}", once.warnings);
+    assert_eq!(once.bodies.len(), 1);
+    assert!(!once.bodies[0].body.is_mesh());
+    assert_eq!((once.report.parts, once.report.solids), (1, 1));
+    let apart = both(BOX_SOLID);
+    assert_eq!(apart.bodies.len(), 2);
+    assert_eq!(apart.bodies.iter().filter(|b| b.body.is_mesh()).count(), 1);
+    // Only one of the three faces is linked: the other two would be lost with the item.
+    let text = tessellated_plate(MILLIMETRES, BOX_SOLID).replace(TAIL, &format!("{}{exact}{TAIL}", cube_entities()));
+    let face =
+        text.replace("#782=COMPLEX_TRIANGULATED_FACE('',#780,4,((0.,0.,-1.)),$", "#782=COMPLEX_TRIANGULATED_FACE('',#780,4,((0.,0.,-1.)),#411");
+    assert_ne!(face, text);
+    assert_eq!(step_import(&face).unwrap().bodies.len(), 2);
+}
+
+/// Where the exact solid a tessellation is linked to cannot be read, the triangles come in, in the
+/// part's place and with the exact solid's warning. With one worker and with several.
+#[test]
+fn ap242_tessellation_stands_in_for_an_exact_solid_that_cannot_be_read() {
+    let exact = "#101=MANIFOLD_SOLID_BREP('',#102);\n#102=CLOSED_SHELL('',());\n\
+        #60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+    let text = tessellated_plate(MILLIMETRES, "TESSELLATED_SOLID('',(#781,#782,#783),#101)").replace(TAIL, &format!("{exact}{TAIL}"));
+    for workers in [1, 8] {
+        let imp = step_import_with_workers(&text, workers).unwrap();
+        assert_eq!(imp.bodies.len(), 1);
+        assert!(imp.bodies[0].body.is_mesh() && imp.bodies[0].closed);
+        assert_eq!((imp.bodies[0].name.as_str(), imp.bodies[0].source_item), ("Plate", 770));
+        assert!(rel(measure(&imp.bodies[0].body).unwrap().volume, 6.0) < 1e-12);
+        assert_eq!(imp.tree[0].bodies, [0]);
+        assert!(imp.warnings.iter().any(|w| w.contains("not imported")), "{:?}", imp.warnings);
+    }
+}
+
 #[test]
 fn hand_written_assembly() {
     let t = two_instance_assembly();
