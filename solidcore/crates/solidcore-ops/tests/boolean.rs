@@ -16625,6 +16625,76 @@ fn a_sphere_cut_by_a_cylinder_touching_its_pole_passes_the_check() {
     }
 }
 
+/// #35225: a hole drilled through an open, hollowed block (`0.6k x 0.4k x 0.25k`, wall
+/// `0.03k`) so that its cylindrical side (`r = 0.05k`) bites `2e-5` (and `2.01e-5`,
+/// `2.05e-5`) into the inner wall `x = 0.03k` builds a valid 13-face solid matching the
+/// closed-form volume across sizes `k = 1, 2, 5, 10, 100` and when turned about the origin.
+///
+/// The prism-shell route (`extrude_region`) gives the inner floor face a planar surface
+/// whose UV domain extends past its trim loop `x = 0.03k` (and a turned block's UV box
+/// extends past its diagonal wall edge even when tight). The floor-cylinder intersection
+/// circle therefore continues past the two crossings into the `Unknown` outside-face arc,
+/// where `Curve::crossing_reach`'s symmetric tangent-cone window returned `None` and fell
+/// back to the `0.01` capture distance—collapsing the two floor crossings (`2.83e-3`..
+/// `8.94e-3 < 0.01` apart for `k = 1..10`) into one vertex while the top kept two, refusing
+/// the cut or dropping the bite.
+#[test]
+#[allow(clippy::disallowed_methods)] // test operands and closed-form volume check
+fn a_hole_biting_2e5_into_a_shelled_blocks_wall_cuts_cleanly_at_every_size_and_angle() {
+    all_fixes();
+    let expected_vol = |k: f64, bite: f64| -> f64 {
+        let r = 0.05 * k;
+        let v_hollow = (0.6 * k) * (0.4 * k) * (0.25 * k) - (0.54 * k) * (0.34 * k) * (0.22 * k);
+        let v_floor_hole = PI * r * r * (0.03 * k);
+        let d = r - bite;
+        let seg_area = r * r * (d / r).acos() - d * (r * r - d * d).sqrt();
+        v_hollow - v_floor_hole - seg_area * (0.22 * k)
+    };
+    let check_case = |label: &str, k: f64, bite: f64, angle_deg: f64| {
+        let r = 0.05 * k;
+        let block = make_box([0.0, 0.0, 0.0], [0.6 * k, 0.4 * k, 0.25 * k]).unwrap();
+        let (rec, ord) = block.to_record().unwrap();
+        let top = flat_record_face(&rec, 2, 0.25 * k);
+        solidcore_ops::shell(&block, &ord, &[top], -0.03 * k).unwrap();
+        let hole =
+            solidcore_ops::make_cylinder([0.03 * k + r - bite, 0.2 * k, 0.0], r, 0.25 * k).unwrap();
+        let target = round_tripped(&block);
+        let tool = round_tripped(&hole);
+        if angle_deg != 0.0 {
+            let (sn, cs) = det::sin_cos(angle_deg.to_radians());
+            let rot = [
+                [cs, -sn, 0.0, 0.0],
+                [sn, cs, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            target.transform(&rot).unwrap();
+            tool.transform(&rot).unwrap();
+        }
+        let cut = boolean(target, tool, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{label}: boolean refused: {e:?}"))
+            .unwrap_or_else(|| panic!("{label}: boolean returned empty"));
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1, "{label}");
+        assert_eq!(cut.counts().unwrap()[0], 13, "{label}: expected 13 faces");
+        let want = expected_vol(k, bite);
+        let got = volume(&cut);
+        assert!(
+            (got - want).abs() <= 1e-9 * want,
+            "{label}: volume {got} vs closed form {want}"
+        );
+    };
+
+    for k in [1.0, 2.0, 5.0, 10.0, 100.0] {
+        check_case(&format!("k={k} bite=2e-5"), k, 2.0e-5, 0.0);
+    }
+    for bite in [2.01e-5, 2.05e-5] {
+        check_case(&format!("k=1 bite={bite:e}"), 1.0, bite, 0.0);
+    }
+    check_case("k=1 bite=2e-5 turned 35 deg", 1.0, 2.0e-5, 35.0);
+}
+
 /// #33627: union of two externally tangent pins (`r = 0.07`, `h = 0.3`, `z in [-0.14, 0.16]` at
 /// `(1.5, -0.07)` and `(1.5, 0.07)`), a near-tangent box `q = (1.570005, -0.12, -0.14) + [0.1,
 /// 0.1, 0.3]` (first unioned with `p1`), and the block `[-2, 2]^2 x [0, 1]` must be valid and
