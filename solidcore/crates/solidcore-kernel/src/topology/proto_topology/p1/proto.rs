@@ -25,13 +25,15 @@ use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{max2, min2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::math::gamma;
+use crate::query::api_queries::face_normal_at_uv;
 use crate::query::face::p2 as face_p2;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p2 as brep_p2;
 use crate::topology::edgeuse::p1 as eu1;
+use crate::topology::face::p2 as face_p2_topology;
 use crate::topology::proto_topology::p2::EXACT_TOL_FACTOR;
 use crate::topology::topology as topo;
-use crate::topology::{edge, vertex, vertexuse, Brep, EdgeId, VertexId};
+use crate::topology::{edge, vertex, vertexuse, Brep, EdgeId, FaceId, VertexId};
 
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 
@@ -171,6 +173,42 @@ pub trait ProtoTopology<O> {
     ///
     /// Those of the implementation's topology walk.
     fn edge_faces(&self, edge: O) -> Result<Vec<O>>;
+    /// Not upstream: a point of the planar face `face` and its normal out of its body;
+    /// `None` for a face that is not planar, or whose B-rep the implementation does not
+    /// have (the default).
+    ///
+    /// # Errors
+    ///
+    /// Those of the implementation's queries.
+    fn face_outward_plane(&self, k: &Kernel, face: O) -> Result<Option<(Point3, Vec3)>> {
+        let _ = (k, face);
+        Ok(None)
+    }
+}
+
+/// [`ProtoTopology::face_outward_plane`] of face `f` of `b`. A normal that cannot be
+/// read gives `None`, except for a stop.
+///
+/// # Errors
+///
+/// Those of the face's lookups and of its planarity test.
+pub(crate) fn outward_plane(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
+    let Some(surface) = face_p2_topology::surface(b, f)? else {
+        return Ok(None);
+    };
+    let planar = surface.is_planar(k, face_p2_topology::tolerance(b, f)?)?;
+    let Some(faceuse) = face_p2_topology::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    if !planar.is_planar {
+        return Ok(None);
+    }
+    let uv = face_p2_topology::uv_domain(b, f)?.mid();
+    match face_normal_at_uv(k, b, f, uv, faceuse) {
+        Ok(normal) => Ok(Some((planar.point, normal.value))),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// An [`EntityRef`] of `kind`, else an invalid-input error (a failed `dynamic_cast`
@@ -241,6 +279,13 @@ impl ProtoTopology<EntityRef> for Brep {
             .into_iter()
             .map(EntityRef::Face)
             .collect())
+    }
+
+    fn face_outward_plane(&self, k: &Kernel, face: EntityRef) -> Result<Option<(Point3, Vec3)>> {
+        match face {
+            EntityRef::Face(f) => outward_plane(k, self, f),
+            _ => Err(dangling("handle is not a face")),
+        }
     }
 }
 
@@ -3754,6 +3799,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     #[must_use]
     pub fn are_coincident_edges(&self, edge1: O, edge2: O) -> bool {
         self.coincident_edges.contains(&(edge1, edge2))
+    }
+
+    /// The coincident line edge pairs, `(B-rep 1's edge, B-rep 2's edge)`
+    /// ([`ProtoTopologyManager::set_coincident_edges`]). Not upstream.
+    #[must_use]
+    pub(crate) fn coincident_edge_pairs(&self) -> &[(O, O)] {
+        &self.coincident_edges
     }
 
     /// Final vertices `(vertex, max_gap, speck_start, speck_end)` whose collapsed speck
@@ -7697,9 +7749,9 @@ mod tests {
             }
             fn topology_entity(&self, o: H) -> Option<(&Brep, EntityRef)> {
                 let entity = match o.1 {
-                    ClassObjectKind::Face => EntityRef::Face(crate::topology::FaceId::from_index(
-                        u32::try_from(o.0).ok()?,
-                    )),
+                    ClassObjectKind::Face => {
+                        EntityRef::Face(FaceId::from_index(u32::try_from(o.0).ok()?))
+                    }
                     _ => return None,
                 };
                 Some((&self.brep, entity))

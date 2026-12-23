@@ -1,0 +1,1 @@
+offset: a Move or Offset Faces put-back that reblends across a cylinder's seam leaves a seam inside the band where it is, as the blend does (coupled with blend-band-seam-only-where-refused, #34107)
