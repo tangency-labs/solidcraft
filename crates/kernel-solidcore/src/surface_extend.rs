@@ -213,6 +213,7 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
         return Err(two_edges());
     }
     let record = crate::native::brep_record(body)?;
+    let at = &off_seams(&record, body.size(), at)?;
     if let ExtendLimit::EachOther = opts.limit {
         // The usual refusals: edges between two faces, edges of holes.
         let picked = picked_edges(&record, body.size(), at)?;
@@ -347,31 +348,70 @@ fn plain_planar(record: &brep::Brep) -> bool {
         && edges.iter().all(|u| record.edges.get(u.edge as usize).is_some_and(|e| matches!(e.curve, brep::Curve::Line { .. })))
 }
 
-/// The boundary edges the points pick, each with its face: for each point, the record edge
-/// nearest it (by samples along each edge), within a twentieth of the body's size. An edge two
-/// faces share, or one of a hole, is refused.
-fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usize, usize)>> {
-    let curves: Vec<ExactCurve> = record
+/// The record edge nearest `p` by samples along each edge (`curves`, one per edge), and its
+/// distance: the first of equals.
+fn nearest_edge(record: &brep::Brep, curves: &[ExactCurve], p: Vec3) -> Option<(f64, usize)> {
+    let mut best: Option<(f64, usize)> = None;
+    for (i, (e, c)) in record.edges.iter().zip(curves).enumerate() {
+        let [t0, t1] = e.interval;
+        for k in 0..=PICK_SAMPLES {
+            let Some(q) = c.point(t0 + (t1 - t0) * k as f64 / PICK_SAMPLES as f64) else { continue };
+            let d = q.dist(p);
+            if best.is_none_or(|(b, _)| d < b) {
+                best = Some((d, i));
+            }
+        }
+    }
+    best
+}
+
+/// Each record edge's curve.
+fn edge_curves(record: &brep::Brep) -> Result<Vec<ExactCurve>> {
+    record
         .edges
         .iter()
         .enumerate()
         .map(|(i, e)| ExactCurve::read(e.parameters()).map_err(|err| KernelError::Failed(format!("extend: edge {i}'s curve: {err}"))))
-        .collect::<Result<_>>()?;
+        .collect()
+}
+
+/// Whether `e` is an edge an extension can grow: one face's, on its outer loop (its first).
+fn on_an_outline(e: &brep::Edge) -> bool {
+    matches!(e.uses.as_slice(), [only] if only.r#loop == 0)
+}
+
+/// The picks `at`, one moved where [`picked_edges`] would take an edge that can't be extended at a
+/// point where an outline edge ends too (where a full cylinder's seam meets its rim, [r, 0, h]):
+/// to the middle of that outline edge, so that every later pick from the point finds it.
+fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
+    let on = size * 1e-9 + 1e-9;
+    let curves = edge_curves(record)?;
+    let mut out = at.to_vec();
+    for p in &mut out {
+        let Some((d, taken)) = nearest_edge(record, &curves, *p) else { continue };
+        let ends_here = |(e, c): (&brep::Edge, &ExactCurve)| e.interval.into_iter().filter_map(|t| c.point(t)).any(|q| q.dist(*p) <= on);
+        // Only a pick at an end of the unextendable edge moves: one along its middle is on it.
+        let at_its_end = record.edges.get(taken).zip(curves.get(taken)).is_some_and(|(e, c)| !on_an_outline(e) && ends_here((e, c)));
+        if d > on || !at_its_end {
+            continue;
+        }
+        let rim = record.edges.iter().zip(&curves).position(|(e, c)| on_an_outline(e) && ends_here((e, c)));
+        if let Some(rim) = rim {
+            *p = edge_middle(record, rim)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The boundary edges the points pick, each with its face: for each point, the record edge
+/// nearest it (by samples along each edge), within a twentieth of the body's size. An edge two
+/// faces share, or one of a hole, is refused.
+fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usize, usize)>> {
+    let curves = edge_curves(record)?;
     let reach = size * 0.05 + 1e-6;
     let mut picked = Vec::with_capacity(at.len());
     for p in at {
-        let mut best: Option<(f64, usize)> = None;
-        for (i, (e, c)) in record.edges.iter().zip(&curves).enumerate() {
-            let [t0, t1] = e.interval;
-            for k in 0..=PICK_SAMPLES {
-                let Some(q) = c.point(t0 + (t1 - t0) * k as f64 / PICK_SAMPLES as f64) else { continue };
-                let d = q.dist(*p);
-                if best.is_none_or(|(b, _)| d < b) {
-                    best = Some((d, i));
-                }
-            }
-        }
-        let (index, edge) = match best {
+        let (index, edge) = match nearest_edge(record, &curves, *p) {
             Some((d, i)) if d <= reach => record.edges.get(i).map(|e| (i, e)),
             _ => None,
         }
@@ -3016,6 +3056,23 @@ mod tests {
         assert_eq!(join_refusal(solidcore_ops::Error::Unsupported("turns")), Ok(()));
     }
 
+    /// A pick along the middle of a tube's seam stays there, though an outline edge ends at it.
+    #[test]
+    fn a_pick_along_a_seam_stays_where_an_outline_edge_ends_on_it() {
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: 2.0 * PI }];
+        let tube = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 10.0).unwrap();
+        let mut record = crate::native::brep_record(&tube).unwrap();
+        let mid = Vec3::new(5.0, 0.0, 5.0);
+        assert_eq!(off_seams(&record, tube.size(), &[mid]).unwrap(), vec![mid]);
+        // Another sheet's outline edge ending at the seam's middle (only its curve and use matter).
+        let mut fin = record.edges.iter().find(|e| on_an_outline(e)).unwrap().clone();
+        fin.curve = brep::Curve::Line { start: [5.0, 0.0, 5.0], end: [8.0, 0.0, 5.0] };
+        fin.nurbs = None;
+        fin.interval = [0.0, 1.0];
+        record.edges.push(fin);
+        assert_eq!(off_seams(&record, tube.size(), &[mid]).unwrap(), vec![mid]);
+    }
+
     /// The kernel's refusal of `distance` as too far for `why`, naming no length.
     fn too_far_for(why: ExtendRefusal, distance: f64) -> Refusal {
         Refusal::TooFar { at: Some(Vec3::new(0.0, 0.0, 0.0)), distance, why, largest: None }
@@ -3479,6 +3536,36 @@ mod tests {
             let (out, notes) = extend_surface_noted(&c, &[side], &with(mode, ExtendLimit::Distance(15.0), true)).unwrap();
             assert_eq!(out.face_count(), 1, "{mode:?}");
             assert!(notes.is_empty(), "{mode:?}: {notes:?}");
+        }
+    }
+
+    /// Curved sheets whose extensions run away from their faces, a guard on the self-crossing
+    /// read (#35351): the parabola z = x²/20 past x = 10 (Tangent and Curvature, 10 mm: it opens
+    /// upward, and both continuations rise away from it), and the S-shaped cubic of
+    /// [`tangent_runs_off_flat_where_the_surface_bends_only_past_the_edge`], untrimmed, past
+    /// either end (Natural 10 and 30, Curvature 10, Tangent 10: each end bends away from the rest
+    /// of the S). Each is checked (none is a surface's own continuation) and builds as one face
+    /// with nothing said: the crossing read refuses nothing that does not cross.
+    #[test]
+    fn extensions_clear_of_their_faces_are_checked_and_say_nothing() {
+        let v = Vec2::new;
+        let s = vec![Seg2::Cubic { p0: v(-10.0, 5.0), p1: v(-10.0 / 3.0, 0.0), p2: v(10.0 / 3.0, 0.0), p3: v(10.0, -5.0) }];
+        let s_curve = crate::extrude_sheet(&Plane::XZ, &[s], 0.0, 10.0).unwrap();
+        let p = parabola();
+        let mut cases: Vec<(&str, &Body, Vec3, ExtendMode, f64)> = vec![
+            ("parabola", &p, Vec3::new(10.0, 5.0, 5.0), ExtendMode::Tangent, 10.0),
+            ("parabola", &p, Vec3::new(10.0, 5.0, 5.0), ExtendMode::Curvature, 10.0),
+        ];
+        for at in [Vec3::new(10.0, 5.0, 5.0), Vec3::new(-10.0, 5.0, -5.0)] {
+            for (mode, d) in [(ExtendMode::Natural, 10.0), (ExtendMode::Natural, 30.0), (ExtendMode::Curvature, 10.0), (ExtendMode::Tangent, 10.0)] {
+                cases.push(("S-curve", &s_curve, at, mode, d));
+            }
+        }
+        for (what, sheet, at, mode, d) in cases {
+            let (out, notes) = extend_surface_noted(sheet, &[at], &with(mode, ExtendLimit::Distance(d), true))
+                .unwrap_or_else(|e| panic!("{what} at {at:?}, {mode:?} {d}: {e}"));
+            assert_eq!(out.face_count(), 1, "{what} at {at:?}, {mode:?} {d}");
+            assert!(notes.is_empty(), "{what} at {at:?}, {mode:?} {d}: {notes:?}");
         }
     }
 
