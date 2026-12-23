@@ -30,13 +30,14 @@
 //!
 //! Face `f` is a piece of the band where every edge of it lies in the band: circles about the
 //! axis, at two different `t` at least, and lines and arcs from one to another, whose ends and
-//! middles lie there. An end on a crossing may lie past `c` by what half of `δ` allows. `f` is
-//! connected and crosses no edge of its own, so it is then a piece of the band or all of the
-//! surface but a piece of it; a point of the band midway between its outermost circles,
-//! classified against its loops, tells which. The foot of that point on the other wall must
-//! lie in a face of that wall: every edge of the other operand that reaches the band is
-//! imprinted in it, so `f` crosses none, and what lies beside it at one point lies beside it
-//! everywhere.
+//! middles lie there. An end on a crossing may lie past `c` as far as where the walls have
+//! parted again by half of `δ`: half the chord of the same two meridians moved `δ / 2` further
+//! past touching, about `√(3/2) c`. `f` is connected and crosses no edge of its own, so it is
+//! then a piece of the band or all of the surface but a piece of it; a point of the band midway
+//! between its outermost circles, classified against its loops, tells which. The foot of that
+//! point on the other wall must lie in a face of that wall: every edge of the other operand that
+//! reaches the band is imprinted in it, so `f` crosses none, and what lies beside it at one
+//! point lies beside it everywhere.
 //!
 //! Where the walls' seams lie at one angle, a hair apart, the intersection can pair one half of
 //! the band's seam with a stretch of the other wall's, and neither the other half nor the
@@ -77,10 +78,6 @@ const COAXIAL: f64 = 0.01;
 /// How far off the piece the witness lies, in intersection tolerances: clear of the other wall,
 /// and no further, since the other operand can be a thin pipe.
 const WITNESS_STEP: f64 = 3.0;
-
-/// How far past a crossing, in half chords, the walls have parted again by half of what they
-/// part between the crossings: `√(3/2)`, rounded down.
-const PAST_CROSSING: f64 = 1.2;
 
 /// An axis: a point of it and its unit direction.
 #[derive(Clone, Copy)]
@@ -201,6 +198,8 @@ struct Band {
     u: (f64, f64),
     /// Half the chord between the crossings, `c`.
     half: f64,
+    /// The `t` past a crossing where the walls have parted again by half the band's depth.
+    past: f64,
     /// The first and the second wall's arcs.
     arcs: [Arc; 2],
     /// Whether the first wall lies further along `u` than the second in the band.
@@ -214,7 +213,7 @@ impl Band {
     /// than `deep.0`, at most `deep.1` deep and at most half the smaller radius to each side.
     fn of(centre: (f64, f64), radius: f64, other: Meridian, deep: (f64, f64)) -> Option<Self> {
         let round = Arc::Round(0.0, radius, true);
-        let (u, square, arc, first_out, depth, smaller) = match other {
+        let (u, squares, arc, first_out, depth, smaller) = match other {
             Meridian::Line { from, to } => {
                 let (x, y) = (to.0 - from.0, to.1 - from.1);
                 let length = det::hypot(x, y);
@@ -223,7 +222,9 @@ impl Band {
                 let u = (normal.0 * d.signum(), normal.1 * d.signum());
                 let d = d.abs();
                 let depth = radius - d;
-                (u, depth * (radius + d), Arc::Flat(d), true, depth, radius)
+                let square = |d: f64| (radius - d) * (radius + d);
+                let squares = [square(d), square(d - 0.5 * depth)];
+                (u, squares, Arc::Flat(d), true, depth, radius)
             }
             Meridian::Circle {
                 centre: next,
@@ -232,25 +233,32 @@ impl Band {
                 let (x, y) = (next.0 - centre.0, next.1 - centre.1);
                 let d = det::hypot(x, y);
                 let (beside, within, around) = (radius + r - d, d + r - radius, d + radius - r);
-                let square = beside * within * around * (radius + r + d) / (4.0 * d * d);
+                let square = |d: f64| {
+                    let (beside, within, around) = (radius + r - d, d + r - radius, d + radius - r);
+                    beside * within * around * (radius + r + d) / (4.0 * d * d)
+                };
+                let at = |moved: f64| [square(d), square(d + moved)];
                 let u = (x / d, y / d);
                 let smaller = radius.min(r);
                 if beside <= within && beside <= around {
-                    (u, square, Arc::Round(d, r, false), true, beside, smaller)
+                    let squares = at(-0.5 * beside);
+                    (u, squares, Arc::Round(d, r, false), true, beside, smaller)
                 } else if within <= around {
-                    (u, square, Arc::Round(d, r, true), false, within, smaller)
+                    let squares = at(0.5 * within);
+                    (u, squares, Arc::Round(d, r, true), false, within, smaller)
                 } else {
-                    let u = (-u.0, -u.1);
-                    (u, square, Arc::Round(-d, r, true), true, around, smaller)
+                    let (u, squares) = ((-u.0, -u.1), at(0.5 * around));
+                    (u, squares, Arc::Round(-d, r, true), true, around, smaller)
                 }
             }
         };
-        let half = square.sqrt();
+        let [half, past] = squares.map(f64::sqrt);
         // (a NaN depth or chord is no band)
         (depth > deep.0 && depth <= deep.1 && half > 0.0 && half <= 0.5 * smaller).then_some(Self {
             centre,
             u,
             half,
+            past,
             arcs: [round, arc],
             first_out,
             radius: smaller,
@@ -274,7 +282,7 @@ impl Band {
     /// The `t` of a point that lies in the band, on `arc` to within `tol`.
     fn within(&self, arc: &Arc, p: (f64, f64), tol: f64) -> Option<f64> {
         let (t, height) = self.coordinates(p);
-        (t.abs() <= PAST_CROSSING * self.half && (height - arc.at(t)).abs() <= tol).then_some(t)
+        (t.abs() <= self.past && (height - arc.at(t)).abs() <= tol).then_some(t)
     }
 }
 
@@ -476,11 +484,11 @@ fn piece(
 mod tests {
     use super::*;
 
-    /// The crossings of the meridian about `(0, 0)` of radius 8 and `other`, `depth` past
+    /// The crossings of the circle about `(x, 0)` of radius `radius` and `other`, `depth` past
     /// touching, are where both meridians have the same height over the band's `t`, and between
     /// them the wall that bulges is the one the band says, by `depth` at the middle.
-    fn crossings(other: Meridian, depth: f64) {
-        let band = Band::of((30.0, 0.0), 8.0, other, (1e-5, 4e-5)).unwrap();
+    fn crossings_of(x: f64, radius: f64, other: Meridian, depth: f64) {
+        let band = Band::of((x, 0.0), radius, other, (1e-5, 4e-5)).unwrap();
         let [first, second] = band.arcs;
         let part = |t: f64| {
             let apart = first.at(t) - second.at(t);
@@ -494,12 +502,20 @@ mod tests {
         for t in [-band.half, band.half] {
             assert!(part(t).abs() < 1e-12, "{}", part(t));
             assert!(part(0.9 * t) > 0.0);
-            // what a crossing's circle may lie past it by, and no more
-            assert!(part(PAST_CROSSING * t) < 0.0 && part(PAST_CROSSING * t) >= -0.5 * depth);
             // the coordinates and the point are each other's inverse
             let (back, height) = band.coordinates(band.point(t, 3.0));
             assert!((back - t).abs() < 1e-12 && (height - 3.0).abs() < 1e-12);
         }
+        // how far past it a crossing's circle may lie: where the walls part by half the depth
+        assert!(band.past > band.half);
+        for t in [-band.past, band.past] {
+            assert!((part(t) + 0.5 * depth).abs() < 1e-12, "{}", part(t));
+        }
+    }
+
+    /// [`crossings_of`] the circle about `(30, 0)` of radius 8.
+    fn crossings(other: Meridian, depth: f64) {
+        crossings_of(30.0, 8.0, other, depth);
     }
 
     #[test]
@@ -527,6 +543,9 @@ mod tests {
         crossings(circle(30.0, 14.0 - d, 6.0), d);
         crossings(circle(32.0, 0.0, 6.0 + d), d);
         crossings(circle(0.0, 0.0, 38.0 - d), d);
+        // tiny circles nearly alike, whose arcs part faster past the crossings than parabolas
+        crossings_of(1.0, 0.0039, circle(1.000429, 0.0, 0.00429), 3.9e-5);
+        crossings_of(1.0, 0.00429, circle(1.000429, 0.0, 0.0039), 3.9e-5);
     }
 
     #[test]
