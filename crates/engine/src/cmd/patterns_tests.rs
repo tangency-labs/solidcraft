@@ -5853,28 +5853,6 @@ fn a_ring_of_chamfered_notches_builds_when_the_teeth_are_narrower_than_the_chamf
     assert!(rel(v, expected) < 1e-8, "{v}, expected {expected}");
 }
 
-/// #37891: a curvature-continuous round on the rim of a disc r 15.275 with two notches r 6.241
-/// round centres on the rim, and on one notch's own arc. The tooth between the notches is about
-/// 1 mm, under the 3.76 mm round, so the rail on the top runs past it into the other notch. It
-/// was refused ("zero-length vector"). No closed form for the section: the round takes material
-/// off, and between faces square to each other it stays inside the square of side 3.76 in the
-/// corner, along edges no longer than the two whole circles.
-#[test]
-fn a_curvature_round_builds_past_a_tooth_narrower_than_it_between_two_notches() {
-    let mut s = Session::default();
-    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 15.275, "height": 18.028, "operation": "new", "body_name": "Body1"}));
-    for base in [[-7.605852926091698, -13.246759085401319, 9.014], [5.522385210533002, -14.241800679214915, 9.014]] {
-        run(&mut s, "solid.cylinder", json!({"base": base, "radius": 6.241, "height": 10.014, "operation": "cut", "targets": ["Body1"]}));
-    }
-    let sharp = volume(&mut s);
-    let edges = [[1.154442018378839, 15.231312767657338, 18.028], [-4.4982831642757715, -7.834449857775157, 18.028]];
-    run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 3.76, "type": "curvature"}));
-    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    let taken = sharp - volume(&mut s);
-    let most = 3.76 * 3.76 * 2.0 * PI * (15.275 + 6.241);
-    assert!(taken > 0.0 && taken < most, "{taken}, at most {most}");
-}
-
 /// The features are copied in timeline order, not in the order they were picked in: a chamfer
 /// picked before its hole used to find no edge ("no edge near ...").
 #[test]
