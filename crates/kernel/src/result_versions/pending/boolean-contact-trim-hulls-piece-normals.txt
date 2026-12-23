@@ -1,1 +1,1 @@
-boolean: certified body contact proves pieces off a face against its trim parts' hulls and bounds piece pairs along their normals, so close coaxial faces are decided instead of undecided (#34448)
+boolean: a join with several targets leaves out a target the tool clears by a small gap (a hexagonal or tilted pin in a bore), which the contact test left undecided and the join took as touching (#34448)
