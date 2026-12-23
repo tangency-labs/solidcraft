@@ -122,12 +122,11 @@
 //! boolean, its seam ending on its foot 35.13 degrees from where a top rim runs tangentially into
 //! the foot, had the foot blended in two pieces there, the piece between the seam and the rim not
 //! picked: the chamfers came out with four faces more or were refused (solidcraft#36264). A
-//! boss's
-//! seam 0.70 mm short of a pocket's side wall, the boss's floor edge meeting the wall's at
+//! boss's seam 0.70 mm short of a pocket's side wall, the boss's floor edge meeting the wall's at
 //! 48.19 degrees, lies within the corner's reach from a round of 0.313: the corner's round runs
 //! on past the seam into the piece across it, which the piece's own round does not reach, and
-//! rounds of 0.35 to 0.55 were refused (solidcraft#30374). A chain whose
-//! pieces at a seam are all longer, or asked at different sizes (joined, they are one edge,
+//! rounds of 0.35 to 0.55 were refused (solidcraft#30374). A chain whose pieces at a seam are all
+//! longer, or asked at different sizes (joined, they are one edge,
 //! which takes one size), or chamfered along different sides (one along the seam's face, the
 //! other along the face across: one edge runs along one face), is blended as before: the Join
 //! at the seam holds. A face's seam is turned whole, and [`turn_seam`] joins the pieces at every
