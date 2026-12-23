@@ -508,6 +508,20 @@ pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> V
     Verdict::Run { change: !reads_only(id) }
 }
 
+/// How many of a batch's asking steps the question names ([`batch_question`]).
+const SHOWN_STEPS: usize = 6;
+
+/// The question a batch asks, from what each of its steps would ask, in their order, and whether the
+/// step reads a second file ([`reads_preset`]). One answer lets the whole batch run, so after the
+/// first [`SHOWN_STEPS`] every step that reads a file is still named, and the rest are counted
+/// (#36103 review).
+fn batch_question(asks: &[(String, bool)]) -> String {
+    let shown: Vec<&str> = asks.iter().enumerate().filter(|(i, (_, reads))| *i < SHOWN_STEPS || *reads).map(|(_, (ask, _))| ask.as_str()).collect();
+    let more = asks.len() - shown.len();
+    let rest = if more == 0 { String::new() } else { format!("; and {more} more") };
+    format!("batch: {}{rest}", shown.join("; "))
+}
+
 /// One request from the agent's tools: `method` and its `params` as the control channel has them.
 pub fn request(method: &str, params: &Value, undo_left: usize) -> Verdict {
     request_as(method, params, undo_left, Reach::AppOnly)
@@ -541,7 +555,7 @@ pub fn request_as(method: &str, params: &Value, undo_left: usize, reach: Reach) 
                 match command_as(id, s.get("params").unwrap_or(&Value::Null), undo_left, reach) {
                     Verdict::Refuse(e) => return Verdict::Refuse(e),
                     Verdict::Unknown(e) => return Verdict::Unknown(e),
-                    Verdict::Ask(a) => asks.push(a),
+                    Verdict::Ask(a) => asks.push((a, reads_preset(resolve(id).unwrap_or(id), s.get("params").unwrap_or(&Value::Null)))),
                     Verdict::Run { change: c } => {
                         change |= c;
                         if resolve(id) == Some("edit.undo") {
@@ -552,11 +566,7 @@ pub fn request_as(method: &str, params: &Value, undo_left: usize, reach: Reach) 
                     }
                 }
             }
-            if asks.is_empty() {
-                Verdict::Run { change }
-            } else {
-                Verdict::Ask(format!("batch: {}", asks.into_iter().take(6).collect::<Vec<_>>().join("; ")))
-            }
+            if asks.is_empty() { Verdict::Run { change } } else { Verdict::Ask(batch_question(&asks)) }
         }
         // A picture saved to a file names it.
         // The folders the request may use (`allow_paths`, `design_folders`) are the chat's own
@@ -1507,6 +1517,30 @@ mod tests {
             let spelled = json!({"id": format!(" {} ", id.to_uppercase()), "params": {"path": "out.3mf", "preset": "mine.3mf"}});
             assert_eq!(tool_key("engine.execute", &spelled), with_preset);
         }
+    }
+
+    /// #36103 review: one answer lets a whole batch run, so its question names every file a step
+    /// reads settings from, wherever the step is, and says how many steps it leaves out. Before, it
+    /// named the first six and left the rest out without a word.
+    #[test]
+    fn a_batch_names_every_preset_it_reads_and_counts_what_it_leaves_out() {
+        solidcraft_engine_app::install();
+        let plain = |i: usize| json!({"command": "file.export_3mf", "params": {"path": format!("out{i}.3mf")}});
+        let into = |i: usize| json!({"command": "File.Export_3MF", "params": {"path": format!("into{i}.3mf"), "preset": format!("mine{i}.3mf")}});
+        let ask = |steps: Vec<Value>| match request("engine.batch", &json!({"commands": steps}), 0) {
+            Verdict::Ask(question) => question,
+            other => panic!("{other:?}"),
+        };
+        let mut steps: Vec<Value> = (0..8).map(plain).collect();
+        steps.insert(7, into(1));
+        steps.push(into(2));
+        let question = ask(steps);
+        for i in [1, 2] {
+            assert!(question.contains(&format!("write into{i}.3mf, with the print settings read from mine{i}.3mf")), "{question}");
+        }
+        assert!(question.contains("out5.3mf") && !question.contains("out6.3mf") && question.ends_with("; and 2 more"), "{question}");
+        let six = ask((0..6).map(plain).collect());
+        assert!(six.contains("out5.3mf") && !six.contains("more"), "{six}");
     }
 
     /// Closing a design and throwing away its unsaved changes asks every agent, an agent program

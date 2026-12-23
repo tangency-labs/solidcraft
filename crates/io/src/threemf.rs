@@ -861,6 +861,9 @@ const SLICE_INFO: &str = "Metadata/slice_info.config";
 const SLICER_NS: &str = "http://schemas.bambulab.com/package/2021";
 /// How much of a project's root model is read for its metadata, which comes before its objects.
 const MODEL_HEAD_BYTES: u64 = 1 << 20;
+/// The most a preset's settings may expand to: a project's own are well under 1 MB, and they stay in
+/// memory, as text and as JSON, while the file is written.
+const PRESET_PART: u64 = 32 << 20;
 /// The most client header items a project's slice info is read for.
 const MAX_CLIENT_ITEMS: usize = 64;
 
@@ -897,7 +900,7 @@ impl SlicerProject {
         if zip.len() > MAX_ENTRIES {
             return bad(format!("the preset has {} zip entries", zip.len()));
         }
-        let Some(settings) = read_part(&mut zip, PROJECT_SETTINGS)? else {
+        let Some(settings) = read_part_within(&mut zip, PROJECT_SETTINGS, PRESET_PART)? else {
             return bad(format!(
                 "the preset has no print settings ({PROJECT_SETTINGS}): open it in Bambu Studio or OrcaSlicer and save it as a project (File > Save Project), not as an exported model"
             ));
@@ -917,7 +920,8 @@ impl SlicerProject {
                 "the preset's model names no slicer (it has no Application metadata): open it in Bambu Studio or OrcaSlicer and save it as a project",
             );
         };
-        let client = match read_part(&mut zip, SLICE_INFO)? {
+        // (the header comes before the plates, so the part's start is enough)
+        let client = match read_part_start(&mut zip, SLICE_INFO, MODEL_HEAD_BYTES)? {
             Some(info) => client_header(&info),
             None => Vec::new(),
         };
@@ -927,20 +931,25 @@ impl SlicerProject {
 
 /// Whether `settings` holds a print setting ([`PRINT_SETTING_KEYS`]) with a value.
 fn holds_print_settings(settings: &serde_json::Map<String, serde_json::Value>) -> bool {
+    PRINT_SETTING_KEYS.iter().filter_map(|key| settings.get(*key)).any(has_value)
+}
+
+/// Whether a setting's JSON gives it a value: some text, a number, or a list (one entry for each
+/// filament or extruder) with a value in it.
+fn has_value(setting: &serde_json::Value) -> bool {
     use serde_json::Value;
-    PRINT_SETTING_KEYS.iter().filter_map(|key| settings.get(*key)).any(|value| match value {
+    match setting {
         Value::String(s) => !s.trim().is_empty(),
-        Value::Array(list) => !list.is_empty(),
+        Value::Array(list) => list.iter().any(has_value),
         Value::Number(_) => true,
         Value::Null | Value::Bool(_) | Value::Object(_) => false,
-    })
+    }
 }
 
 /// The root model's `Application` and `BambuStudio:3mfVersion` metadata. Only the model's start is
 /// read: metadata comes before its objects, which a project may hold inline.
 fn model_head(zip: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Result<(Option<String>, Option<String>)> {
-    let want = part_key("3D/3dmodel.model");
-    let Some(idx) = (0..zip.len()).find(|i| zip.name_for_index(*i).and_then(|n| n.ok()).is_some_and(|n| part_key(&n) == want)) else {
+    let Some(idx) = part_index(zip, "3D/3dmodel.model") else {
         return Ok((None, None));
     };
     let part = zip.by_index(idx).map_err(|e| IoError::Invalid(format!("3MF: the preset's model: {e}")))?;
@@ -1102,14 +1111,37 @@ fn part_key(name: &str) -> String {
 }
 
 fn read_part(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, name: &str) -> Result<Option<Vec<u8>>> {
-    let want = part_key(name);
-    let Some(idx) = (0..zip.len()).find(|i| zip.name_for_index(*i).and_then(|n| n.ok()).is_some_and(|n| part_key(&n) == want)) else {
+    read_part_within(zip, name, MAX_PART)
+}
+
+/// The part `name` uncompressed, refused when it expands to more than `limit` bytes.
+fn read_part_within(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, name: &str, limit: u64) -> Result<Option<Vec<u8>>> {
+    let Some(idx) = part_index(zip, name) else {
         return Ok(None);
     };
-    match read_entry(zip, idx, name, MAX_PART)? {
+    match read_entry(zip, idx, name, limit)? {
         Some(data) => Ok(Some(data)),
-        None => bad(format!("{name} expands to more than 1 GB")),
+        None if limit == MAX_PART => bad(format!("{name} expands to more than 1 GB")),
+        None => bad(format!("{name} expands to more than {} MB", limit >> 20)),
     }
+}
+
+/// The first `limit` bytes of the part `name` uncompressed, for a part whose start holds all that is
+/// asked of it: the rest is never expanded.
+fn read_part_start(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, name: &str, limit: u64) -> Result<Option<Vec<u8>>> {
+    let Some(idx) = part_index(zip, name) else {
+        return Ok(None);
+    };
+    let failed = |e: String| IoError::Invalid(format!("3MF {name}: {e}"));
+    let mut start = Vec::new();
+    zip.by_index(idx).map_err(|e| failed(e.to_string()))?.take(limit).read_to_end(&mut start).map_err(|e| failed(e.to_string()))?;
+    Ok(Some(start))
+}
+
+/// The entry that holds the part `name`.
+fn part_index(zip: &zip::ZipArchive<Cursor<&[u8]>>, name: &str) -> Option<usize> {
+    let want = part_key(name);
+    (0..zip.len()).find(|i| zip.name_for_index(*i).and_then(|n| n.ok()).is_some_and(|n| part_key(&n) == want))
 }
 
 /// Entry `idx` uncompressed, or `None` when it expands to more than `limit` bytes (zip bombs stop
@@ -3375,20 +3407,10 @@ pub(crate) mod tests {
             " { } ",
             r#"{"title": "Lid", "plates": [1, 2]}"#,
             r#"{"layer_height": null, "printer_settings_id": " ", "printable_area": []}"#,
+            r#"{"filament_type": [""]}"#,
+            r#"{"filament_type": [null, " "], "nozzle_diameter": [[], [""]], "layer_height": {"value": 0.2}}"#,
         ] {
-            let mut from = zip::ZipArchive::new(Cursor::new(good.as_slice())).unwrap();
-            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-            for i in 0..from.len() {
-                let mut part = from.by_index(i).unwrap();
-                let name = part.name().unwrap().into_owned();
-                let mut data = Vec::new();
-                part.read_to_end(&mut data).unwrap();
-                let data = if name == PROJECT_SETTINGS { settings.as_bytes().to_vec() } else { data };
-                zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
-                zip.write_all(&data).unwrap();
-            }
-            let bytes = zip.finish().unwrap().into_inner();
-            let err = SlicerProject::read(&bytes).unwrap_err().to_string();
+            let err = SlicerProject::read(&with_part(&good, PROJECT_SETTINGS, settings.as_bytes())).unwrap_err().to_string();
             assert!(
                 err.contains("no print settings")
                     && err.contains("holds no printer, filament or process settings")
@@ -3397,6 +3419,53 @@ pub(crate) mod tests {
             );
         }
         assert!(SlicerProject::read(&good).is_ok());
+        // one value is enough, also beside empty entries (a printer's unused second extruder)
+        for settings in [r#"{"filament_type": ["PETG"]}"#, r#"{"nozzle_diameter": ["", "0.4"]}"#, r#"{"layer_height": 0.2}"#] {
+            assert!(SlicerProject::read(&with_part(&good, PROJECT_SETTINGS, settings.as_bytes())).is_ok(), "{settings}");
+        }
+    }
+
+    /// `project` with the part `part` holding `data`.
+    fn with_part(project: &[u8], part: &str, data: &[u8]) -> Vec<u8> {
+        let mut from = zip::ZipArchive::new(Cursor::new(project)).unwrap();
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let mut write = |name: &str, data: &[u8]| {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(data).unwrap();
+        };
+        for i in 0..from.len() {
+            let mut entry = from.by_index(i).unwrap();
+            let name = entry.name().unwrap().into_owned();
+            let mut own = Vec::new();
+            entry.read_to_end(&mut own).unwrap();
+            if name != part {
+                write(&name, &own);
+            }
+        }
+        write(part, data);
+        zip.finish().unwrap().into_inner()
+    }
+
+    /// #36103 review: a preset is another program's file, read into memory before anything is
+    /// written. Settings that expand past 32 MB (here 33 MB of spaces round a real setting, 33 kB in
+    /// the file) are refused by their size; before, up to 1 GB of them was expanded and parsed. Of
+    /// the slicer's own plates only the header before them is read: 4 MB of plates after it change
+    /// nothing, and a header past the part's first 1 MB is not looked for.
+    #[test]
+    fn a_presets_parts_are_expanded_only_as_far_as_they_are_needed() {
+        let good = slicer_project(None);
+        let padded = format!("{{\"layer_height\": 0.2{}}}", " ".repeat(33 << 20));
+        let bytes = with_part(&good, PROJECT_SETTINGS, padded.as_bytes());
+        assert!(bytes.len() < 1 << 20, "{} bytes", bytes.len());
+        let err = SlicerProject::read(&bytes).map(|_| ()).unwrap_err().to_string();
+        assert!(err.contains("expands to more than 32 MB"), "{err}");
+
+        let header = r#"<header><header_item key="X-BBL-Client-Type" value="slicer"/></header>"#;
+        let plates = format!("<plate>{}</plate>", " ".repeat(4 << 20));
+        let client = |info: String| SlicerProject::read(&with_part(&good, SLICE_INFO, info.as_bytes())).unwrap().client;
+        let want = [("X-BBL-Client-Type".to_string(), "slicer".to_string())];
+        assert_eq!(client(format!("<config>{header}{plates}</config>")), want);
+        assert_eq!(client(format!("<config>{}{header}</config>", " ".repeat(2 << 20))), []);
     }
 
     /// #34951 review: the build is moved by the vertices the file keeps. Beside a tetrahedron, a
