@@ -175,6 +175,27 @@ mod tests {
     }
 
     #[test]
+    fn sided_profile_picks_bound_nonempty_lists_and_total_curve_entries() {
+        let valid = |pick: Value| validate_raw(&json!({"features":[{"type":"extrude","profiles":pick}]})).is_ok();
+        // An empty curves pick had no side data and remains readable.
+        assert!(valid(json!({"type":"curves","loops":[],"sides":[]})));
+        assert!(!valid(json!({"type":"sided_curves","loops":[[]]})));
+        let mut sides = vec![json!([{"curve":"c1","side":"inside"}]); 133];
+        let loops = vec![["c1"]; 133];
+        assert!(valid(json!({"type":"curves","loops":loops,"sides":sides})));
+        sides.pop();
+        assert!(!valid(json!({"type":"curves","loops":loops,"sides":sides})));
+        // A single extra entry past the previous 128 × 512 worst case must still fail.
+        let full = (0..512).map(|i| json!({"curve":format!("c{i}"),"side":"left"})).collect::<Vec<_>>();
+        let mut many = vec![serde_json::to_string(&full).unwrap(); 128];
+        let check =
+            |rows: &[String]| crate::format::validate_profile_selection(&format!(r#"{{"type":"sided_curves","loops":[{}]}}"#, rows.join(",")));
+        assert!(check(&many).is_ok());
+        many.push(r#"[{"curve":"extra","side":"left"}]"#.into());
+        assert!(check(&many).is_err());
+    }
+
+    #[test]
     fn a_whole_boundary_loop_is_accepted_in_any_written_order() {
         // Any start and either direction of one closed loop name the same region (#6499).
         for curves in
@@ -318,6 +339,7 @@ mod tests {
             outputs: vec!["offset".into()],
             distance: 1.,
             closed: true,
+            free_ends: false,
             topology: None,
         });
         let mut document = Document::new("legacy offset circles");
