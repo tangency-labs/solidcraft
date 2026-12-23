@@ -25,7 +25,11 @@ pub mod drawing_detail;
 pub mod drawing_sheet;
 pub mod drawing_view;
 pub mod env;
-pub mod fill;
+/// The one-surface fill of a closed loop: `solidcore_nurbs::fill`, moved there from here, under its
+/// old path while callers move.
+pub mod fill {
+    pub use solidcore_nurbs::fill::*;
+}
 pub mod fill_general;
 pub mod fill_iso;
 pub mod fill_matched;
@@ -79,6 +83,7 @@ pub use mesh::Mesh;
 pub use mesh::MeshBufferLimits;
 pub use mesh::MeshGeom;
 pub use mesh::MeshMeasure;
+pub use mesh::SurfacePatches;
 pub use mesh::TANGENT_CHAIN;
 pub use mesh::find_close_pair;
 pub use mesh::weld_distance;
