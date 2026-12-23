@@ -4,7 +4,7 @@
   "sources": [
     "tangency-labs/solidcraft#11377"
   ],
-  "what": "One right-handed turn of square-section spring, r=9..11, z=-1..1 at +X, pitch 8. Offset the outer wall outwards by 2 mm. V = 2*pi*((11+d)^2 - 9^2): integrate the 2 mm high radial section over one turn, independently of pitch. Walls are made in profile order (bottom, outer, top, inner), first half turn then second; caps follow. Both cylindrical half-turn faces are selected explicitly; the adapter regression picks this wall at their shared seam. Boundary area <2000 mm^2 times the existing 8e-4 mm construction certificate permits 1.6 mm^3; the original outer 2 mm case retains its tighter 0.8 mm^3 bound.",
+  "what": "One right-handed turn of square-section spring, r=9..11, z=-1..1 at +X, pitch 8. Offset the outer wall outwards by 2 mm. V = 2*pi*((11+d)^2 - 9^2): integrate the 2 mm high radial section over one turn, independently of pitch. The record lists the faces as: inner wall 0 and 1, start cap 2, upper flank 3 and 4, end cap 5, lower flank 6 and 7, outer wall 8 and 9. Both cylindrical half-turn faces are selected explicitly; the adapter regression picks this wall at their shared seam. Boundary area <2000 mm^2 times the existing 8e-4 mm construction certificate permits 1.6 mm^3; the original outer 2 mm case retains its tighter 0.8 mm^3 bound.",
   "bodies": {},
   "calls": [
     {
@@ -97,10 +97,10 @@
           "kind": "face",
           "picked": [
             {
-              "index": 1
+              "index": 8
             },
             {
-              "index": 5
+              "index": 9
             }
           ]
         },

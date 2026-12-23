@@ -2932,15 +2932,14 @@ fn joined_nets_piece(
         at_middle.y.v.mid(),
         at_middle.z.v.mid(),
     );
-    let joined = match rows.get() {
-        Some(joined) => joined,
-        None => {
-            let Some(joined) = net::joined_rows(k, a, b, at, tolerance)? else {
-                return Ok(None);
-            };
-            rows.set(Some(joined));
-            joined
-        }
+    let joined = if let Some(joined) = rows.get() {
+        joined
+    } else {
+        let Some(joined) = net::joined_rows(k, a, b, at, tolerance)? else {
+            return Ok(None);
+        };
+        rows.set(Some(joined));
+        joined
     };
     let Some(distance) = net::joined_row_distance(a, b, joined, at)? else {
         return Ok(Some(PieceBound::Unknown));
