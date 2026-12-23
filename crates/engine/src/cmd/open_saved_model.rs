@@ -48,9 +48,9 @@ const BASE_TOL: f64 = 1e-6;
 /// How far (mm) the edge between two pieces of one smooth surface may have slid along them and still
 /// be the same edge ([`slid`]).
 const SLIDE: f64 = 1e-3;
-/// The cosine of one degree: two faces that meet at no more than that are pieces of one smooth
-/// surface.
-const SMOOTH: f64 = 0.999_847_7;
+/// The angle in degrees between the normals of two faces that meet as pieces of one smooth surface,
+/// at most.
+const SMOOTH: f64 = 1.0;
 
 /// What a body whose flat side came back curved between the points looked at is said to differ by.
 const FOLLOWS_ITS_CURVE: &str = "a flat side now follows the curve it was drawn with";
@@ -337,7 +337,7 @@ fn slid(from: &solidcraft_kernel::Body, edge: usize, to: &Target, p: [f64; 3], t
         let normal = |f: usize| to.query.face_uv(f, v(c.to), tol + BASE_TOL).and_then(|uv| to.query.face_normal(f, uv));
         holds(f)
             && holds(g)
-            && normal(f).zip(normal(g)).is_some_and(|(x, y)| x.dot(y) >= SMOOTH)
+            && normal(f).zip(normal(g)).is_some_and(|(x, y)| solidcraft_kernel::angle_between_deg(x.into(), y.into()) <= SMOOTH)
             && area(from, mine).zip(area(to.body, [f, g])).is_some_and(|(x, y)| (x - y).abs() <= 1e-5 * x.max(y))
     })
 }
