@@ -2252,6 +2252,11 @@ impl std::fmt::Display for Length {
     }
 }
 
+/// Whether two lengths read alike to six decimals ([`Length`]): 4.9999999 and 5 do ("5").
+pub(crate) fn reads_alike(a: f64, b: f64) -> bool {
+    Length(a).to_string() == Length(b).to_string()
+}
+
 /// An operation's result.
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -2694,6 +2699,22 @@ mod not_one_foot_tests {
             typed.to_string(),
             solidcore::error::boolean::BooleanFailure::RESULT_BOUNDS_NO_MATERIAL
         );
+    }
+}
+
+/// tangency-labs/solidcraft#31451: which lengths read alike once written to six decimals.
+#[cfg(test)]
+mod length_tests {
+    use super::reads_alike;
+
+    #[test]
+    fn lengths_read_alike_to_six_decimals() {
+        for alike in [(5.0, 5.0), (4.999_999_9, 5.0), (3_999.999_999_9, 4_000.0)] {
+            assert!(reads_alike(alike.0, alike.1), "{alike:?}");
+        }
+        for apart in [(4.999_999, 5.0), (4.999, 5.0), (3_999.999, 4_000.0)] {
+            assert!(!reads_alike(apart.0, apart.1), "{apart:?}");
+        }
     }
 }
 

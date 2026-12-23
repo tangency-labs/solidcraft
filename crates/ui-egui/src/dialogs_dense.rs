@@ -477,8 +477,9 @@ fn finger_joint_count_row(host: &mut impl ToolBody, app: &SolveApp, value: &mut 
 
 /// One rectangular pattern direction (`index` 0 or 1) as its own titled group: the direction's
 /// pick, its Distance Type, the values that type takes (Quantity, Pitch, Extent, Spacing List,
-/// Copy at the end) and (for features) Alignment, in the same order for both directions, so a direction's
-/// settings sit together (#9634, #8523).
+/// Copy at the end) and Alignment, in the same order for both directions, so a direction's
+/// settings sit together (#9634, #8523). Alignment's Flip direction is the only way back for a
+/// type that takes no negative length, whatever the pattern copies (#36068).
 fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, index: usize) -> bool {
     let (key, title, quantity_label, spacing_label) = if index == 0 {
         ("pattern_direction1", "Direction 1", "Quantity", "ui.pattern_pitch")
@@ -491,7 +492,6 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
         ("ui.pattern_distance_type_2", "ui.pattern_extent_2", "ui.pattern_copy_at_end_2", "distance2", "copy_at_end2")
     };
     let list_label = if index == 0 { "ui.pattern_spacing_list" } else { "ui.pattern_spacing_list_2" };
-    let features = d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES);
     let Some(&reference_label) = PATTERN_REFERENCE_LABELS.get(index) else { return false };
     if !host.expanded(key, title, true) {
         // A closed group keeps its reference out of sight with it.
@@ -594,9 +594,7 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
         {
             *slot = value.as_bool();
         }
-        if features {
-            solid_pattern_alignment_row(host, &mut d.extra, index);
-        }
+        solid_pattern_alignment_row(host, &mut d.extra, index);
         enter
     }
 }

@@ -1,1 +1,0 @@
-split: a surface intersection trace also ends where the two surfaces' sides cross in a point, so a round on a thickened loft's rim closes at the loft's end again (#36577)
