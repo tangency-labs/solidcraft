@@ -11,7 +11,7 @@ use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
 
 use super::{LCurve, Layout, curve_points, pair_by_radius, point_roles, radii_apart, same_shape};
-use crate::model::{ConstraintKind, Result, Sketch};
+use crate::model::{ConstraintKind, CurveKind, Result, Sketch};
 
 /// Positions closer than this, relative to their distance from the origin, are one place.
 const TOL: f64 = 1e-6;
@@ -794,15 +794,14 @@ impl Sketch {
             .collect();
         let mut curve_ids: BTreeMap<String, String> = BTreeMap::new();
         // A new curve that is an old one keeps how the sketch used it: a projected outline set to
-        // construction stays out of profiles (#17732), and one drawn in chords keeps the walls
-        // named after them (#34064).
-        let mut curve_flags: BTreeMap<String, (bool, bool, bool)> = BTreeMap::new();
+        // construction stays out of profiles (#17732).
+        let mut curve_flags: BTreeMap<String, (bool, bool)> = BTreeMap::new();
         let mut reversed = BTreeSet::new();
         let mut unknown_direction = BTreeSet::new();
         for (k, (j, dir)) in &identities {
             if let (Some(new), Some(old)) = (self.curves.get(first_curve + j), curves.get(*k).and_then(|c| self.curves.get(*c))) {
                 curve_ids.insert(new.id.clone(), old.id.clone());
-                curve_flags.insert(new.id.clone(), (old.construction, old.centerline, old.chords));
+                curve_flags.insert(new.id.clone(), (old.construction, old.centerline));
                 match dir {
                     Some(true) => {
                         reversed.insert(old.id.clone());
@@ -822,7 +821,7 @@ impl Sketch {
                 if curve_ids.contains_key(&new.id) || !stable_ids.insert(old.id.clone()) {
                     continue;
                 }
-                curve_flags.insert(new.id.clone(), (old.construction, old.centerline, old.chords));
+                curve_flags.insert(new.id.clone(), (old.construction, old.centerline));
                 curve_ids.insert(new.id.clone(), old.id.clone());
             }
         }
@@ -830,14 +829,20 @@ impl Sketch {
         // not stable ids still named by offsets, equations, patterns or features.
         let retired: BTreeMap<String, String> = curve_ids.iter().map(|(new, old)| (old.clone(), new.clone())).collect();
         let old_curves: BTreeSet<usize> = curves.iter().copied().collect();
+        // A link drawn in chords stays so whole, the pieces its edges were split into too: the
+        // walls named after the chords stay, beside others of the same kind (#34064).
+        let in_chords = curves.iter().any(|c| self.curves.get(*c).is_some_and(|c| c.chords));
         for (i, curve) in self.curves.iter_mut().enumerate() {
             if old_curves.contains(&i) {
                 if let Some(temporary) = retired.get(&curve.id) {
                     curve.id.clone_from(temporary);
                 }
             } else {
-                if let Some((construction, centerline, chords)) = curve_flags.get(&curve.id) {
-                    (curve.construction, curve.centerline, curve.chords) = (*construction, *centerline, *chords);
+                if in_chords && i >= first_curve && matches!(curve.kind, CurveKind::Spline { nurbs: Some(_), .. }) {
+                    curve.chords = true;
+                }
+                if let Some((construction, centerline)) = curve_flags.get(&curve.id) {
+                    (curve.construction, curve.centerline) = (*construction, *centerline);
                 }
                 if let Some(stable) = curve_ids.get(&curve.id) {
                     curve.id.clone_from(stable);

@@ -892,8 +892,9 @@ fn a_rebuilt_link_keeps_its_curves_set_to_construction() {
 /// #34064: a projected weighted spline drawn in chords, as a design saved before its spans had
 /// rational pieces has it, stays in chords when the link is read again: its control points and
 /// weights changed (the curve is kept), and the face changed shape (a notch splits its straight
-/// edge, so the link is rebuilt and the new curve takes the old one's id). A projection made
-/// now is not in chords.
+/// edge, so the link is rebuilt and the new curve takes the old one's id). So do both pieces when
+/// the curve itself is split: the halves of the cubic at t = 1/2, by de Casteljau on (w x, w y, w).
+/// A projection made now is not in chords.
 #[test]
 fn a_projected_spline_in_chords_stays_so_when_its_link_is_read_again() {
     let (left, right) = (Vec2::new(0.0, 0.0), Vec2::new(40.0, 0.0));
@@ -919,7 +920,24 @@ fn a_projected_spline_in_chords_stays_so_when_its_link_is_read_again() {
     let now = [LinkGeom::Line(right, notch), LinkGeom::Line(notch, left), spline(20.0, 3.0)];
     assert!(sk.update_link(&link, &now).unwrap());
     assert_eq!(marked(&sk, "s1"), Some(true));
-    assert_eq!(sk.segs(sk.curve_index("s1").unwrap()).len(), 24);
+    assert_eq!(sk.exact_segs(sk.curve_index("s1").unwrap()), None);
+
+    let mid = |a: [f64; 3], b: [f64; 3]| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0];
+    let whole = [[0.0, 0.0, 1.0], [20.0, 28.0, 2.0], [75.0, 60.0, 3.0], [40.0, 0.0, 1.0]];
+    let (ab, bc, cd) = (mid(whole[0], whole[1]), mid(whole[1], whole[2]), mid(whole[2], whole[3]));
+    let (abc, bcd) = (mid(ab, bc), mid(bc, cd));
+    let top = mid(abc, bcd);
+    let piece = |p: [[f64; 3]; 4]| LinkGeom::Spline {
+        pts: p.iter().map(|h| Vec2::new(h[0] / h[2], h[1] / h[2])).collect(),
+        control: true,
+        degree: 3,
+        periodic: false,
+        nurbs: Some(crate::Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: p.iter().map(|h| h[2]).collect() }),
+    };
+    let [line_a, line_b, _] = now;
+    sk.update_link(&link, &[line_a, line_b, piece([whole[0], ab, abc, top]), piece([top, bcd, cd, whole[3]])]).unwrap();
+    let splines: Vec<bool> = sk.curves.iter().filter(|c| matches!(c.kind, CurveKind::Spline { .. })).map(|c| c.chords).collect();
+    assert_eq!(splines, [true, true]);
 }
 
 /// #17172 made a fresh projection of a closed circular edge one circle, not its two halves. A
