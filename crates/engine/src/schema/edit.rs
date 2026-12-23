@@ -1933,7 +1933,9 @@ pub struct TimelineRedefined {
     pub restored: usize,
     /// Whether the feature is after the history marker, so the edit is not built yet.
     pub rolled_back: bool,
-    /// What the feature's command noticed building it. Absent when there is nothing.
+    /// What the feature's command noticed building it. Also, where a value in `params` reads
+    /// differently in the world and in the component's coordinates: that it was kept as saved, or
+    /// that it was within 1e-9 of the saved one and read in the world. Absent when there is nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
     /// With `rolled_back`: that the feature is not built, and what to do about it. Also that a

@@ -1886,8 +1886,8 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
         let mut out = params.clone();
         out["params"] = transform_face_local(s, inner, Some(s.model.state_before(feature.id)))?;
         if placed(s) {
-            let kept = kept_vectors(s, TRANSFORM_FACE, &feature.kind, params, &s.active_component_frame());
-            keep_vectors(&mut out["params"], kept);
+            let read = read_vectors(s, TRANSFORM_FACE, &feature.kind, params, &s.active_component_frame());
+            keep_vectors(&mut out["params"], read);
         }
         return Ok(Some(out));
     }
@@ -2168,13 +2168,13 @@ fn map_local_with_input(
         };
         // The vectors sent back as `timeline.inspect` prints them, in the component's coordinates,
         // keep what is saved (#37460). Only a placed design tells the two readings apart.
-        let kept = if placed(s) { kept_vectors(s, cmd, &feature.kind, params, &context.active_component_frame()) } else { Vec::new() };
+        let read = if placed(s) { read_vectors(s, cmd, &feature.kind, params, &context.active_component_frame()) } else { ReadVectors::default() };
         let copies = edited_copy_frames(s, params);
         let mapped =
             if placed(s) || copies.is_some() { map_local_with_input(&context, world, edited, params.get("params")?, input, copies) } else { None };
         let mut inner = match mapped {
             Some(inner) => inner,
-            None if stored_axis.is_some() || !kept.is_empty() || matches!(cmd, "solid.revolve" | "surface.revolve") => params.get("params")?.clone(),
+            None if stored_axis.is_some() || !read.is_empty() || matches!(cmd, "solid.revolve" | "surface.revolve") => params.get("params")?.clone(),
             None => return None,
         };
         // An untouched explicit axis is displayed in world coordinates by Edit
@@ -2258,7 +2258,7 @@ fn map_local_with_input(
         {
             inner["offset_faces"] = Value::Array(given.clone());
         }
-        keep_vectors(&mut inner, kept);
+        keep_vectors(&mut inner, read);
         let mut out = params.clone();
         out["params"] = inner;
         return Some(out);
@@ -2747,7 +2747,8 @@ fn map_local_with_input(
     m.changed.then_some(Value::Object(out))
 }
 
-/// The key under which `timeline.redefine`'s mapped params name the saved values to keep.
+/// The key under which `timeline.redefine`'s mapped params name the saved values to keep (`at`)
+/// and say what the reply's `warning` must (`warning`).
 pub(crate) const KEPT_VECTORS: &str = "_kept_vectors";
 
 /// The axes, directions, origins and translations of command `cmd` that `timeline.redefine` reads
@@ -2782,55 +2783,110 @@ struct KeptVector {
     saved: &'static str,
 }
 
+/// What [`read_vectors`] decides: the values to keep, and what to tell the caller.
+#[derive(Default)]
+struct ReadVectors {
+    kept: Vec<KeptVector>,
+    warning: Option<String>,
+}
+
+impl ReadVectors {
+    fn is_empty(&self) -> bool {
+        self.kept.is_empty() && self.warning.is_none()
+    }
+}
+
+/// A point or vector as given or saved, each coordinate a number or an expression.
+fn evaluated(s: &Session, v: &Value) -> Option<Vec3> {
+    let expr: solidcraft_doc::PointExpr = serde_json::from_value::<[Value; 3]>(v.clone())
+        .ok()?
+        .map(|c| solidcraft_doc::Expr::new(c.as_str().map_or_else(|| c.to_string(), str::to_string)));
+    s.doc.eval_point(&expr).ok()
+}
+
+/// Whether `a` and `b` are within 1e-9 of each other.
+fn nearly(a: Vec3, b: Vec3) -> bool {
+    cad_geom::loop_flatten::within(a, b, 1e-9)
+}
+
+/// What the reply says of the vectors whose two readings differ: those `kept` as saved, and those
+/// only nearly equal to the saved ones, so `rounded` and read in the world.
+fn vectors_warning(kept: &[&str], rounded: &[&str]) -> Option<String> {
+    let names = |list: &[&str]| list.iter().map(|p| format!("`{}`", p.trim_start_matches('/').replace('/', "."))).collect::<Vec<_>>().join(", ");
+    let kept = (!kept.is_empty()).then(|| {
+        format!(
+            "Kept as saved, matching the component's coordinates as timeline.inspect prints them: {}. `world: true` reads them in the world",
+            names(kept)
+        )
+    });
+    let rounded = (!rounded.is_empty()).then(|| {
+        format!(
+            "Read in the world, though within 1e-9 of the saved numbers: {}. The exact numbers timeline.inspect prints keep the saved value",
+            names(rounded)
+        )
+    });
+    [kept, rounded].into_iter().flatten().reduce(|a, b| format!("{a}. {b}"))
+}
+
 /// The vectors of `params` (`timeline.redefine`'s own, unmapped) equal to what `kind` saves, each
-/// decided on its own. `world: true` says every value is a world one (the Edit Feature windows).
-fn kept_vectors(s: &Session, cmd: &str, kind: &solidcraft_doc::FeatureKind, params: &Value, frame: &Mat) -> Vec<KeptVector> {
+/// decided on its own, with a warning where the component's placement makes the choice matter.
+/// `world: true` says every value is a world one (the Edit Feature windows).
+fn read_vectors(s: &Session, cmd: &str, kind: &solidcraft_doc::FeatureKind, params: &Value, frame: &Mat) -> ReadVectors {
     let rows = world_vectors(cmd);
     if rows.is_empty() || params.get("world").and_then(Value::as_bool) == Some(true) {
-        return Vec::new();
+        return ReadVectors::default();
     }
-    let (Ok(saved), Some(inner)) = (serde_json::to_value(kind), params.get("params")) else { return Vec::new() };
+    let (Ok(saved), Some(inner)) = (serde_json::to_value(kind), params.get("params")) else { return ReadVectors::default() };
     // The pattern, the sweeps and these surfaces take their vectors from the world into the
     // component themselves, after this mapping.
     let constructor_maps = matches!(cmd, "solid.pattern.rectangular" | "solid.pattern.circular" | "solid.sweep") || picks_stay_world(cmd);
-    rows.iter()
-        .filter_map(|&(param, at, point)| {
-            let given = inner.pointer(param)?;
-            let given = xyz_array(given).unwrap_or_else(|| given.clone());
-            let stored = saved.pointer(at)?;
-            if !same_coordinates(&given, stored) {
-                return None;
+    let mut kept = Vec::new();
+    let (mut told, mut rounded) = (Vec::new(), Vec::new());
+    for &(param, at, point) in rows {
+        let Some(given) = inner.pointer(param) else { continue };
+        let given = xyz_array(given).unwrap_or_else(|| given.clone());
+        let Some(stored) = saved.pointer(at) else { continue };
+        // Where the component's placement takes the saved value: the two readings of the same
+        // numbers differ only if that is somewhere else.
+        let was = evaluated(s, stored);
+        let differs = was.is_some_and(|v| !nearly(v, if point { apply_point(frame, v) } else { apply_vector(frame, v) }));
+        if !same_coordinates(&given, stored) {
+            if differs && evaluated(s, &given).zip(was).is_some_and(|(g, w)| nearly(g, w)) {
+                rounded.push(param);
             }
-            let value = if !constructor_maps {
-                given
-            } else if point {
-                let expr: solidcraft_doc::PointExpr = serde_json::from_value::<[Value; 3]>(stored.clone())
-                    .ok()?
-                    .map(|c| solidcraft_doc::Expr::new(c.as_str().map_or_else(|| c.to_string(), str::to_string)));
-                pt(apply_point(frame, s.doc.eval_point(&expr).ok()?))
-            } else {
-                pt(apply_vector(frame, vec3(stored)?))
-            };
-            Some(KeptVector { param, value, saved: at })
-        })
-        .collect()
+            continue;
+        }
+        let value = if !constructor_maps {
+            Some(given)
+        } else if point {
+            was.map(|p| pt(apply_point(frame, p)))
+        } else {
+            vec3(stored).map(|v| pt(apply_vector(frame, v)))
+        };
+        let Some(value) = value else { continue };
+        if differs {
+            told.push(param);
+        }
+        kept.push(KeptVector { param, value, saved: at });
+    }
+    ReadVectors { kept, warning: vectors_warning(&told, &rounded) }
 }
 
 /// Put the kept values into the mapped `inner` params, and name them for `timeline.redefine`,
 /// which keeps the saved definition of each exactly.
-fn keep_vectors(inner: &mut Value, kept: Vec<KeptVector>) {
-    if kept.is_empty() {
+fn keep_vectors(inner: &mut Value, read: ReadVectors) {
+    if read.is_empty() {
         return;
     }
     let mut names = Vec::new();
-    for k in kept {
+    for k in read.kept {
         if let Some(slot) = inner.pointer_mut(k.param) {
             *slot = k.value;
             names.push(Value::from(k.saved));
         }
     }
     if let Some(o) = inner.as_object_mut() {
-        o.insert(KEPT_VECTORS.into(), Value::Array(names));
+        o.insert(KEPT_VECTORS.into(), serde_json::json!({"at": names, "warning": read.warning}));
     }
 }
 

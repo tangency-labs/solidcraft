@@ -1081,3 +1081,58 @@ fn redefine_keeps_vectors_sent_back_as_inspected() {
     redefine(&mut s, &moved, "solid.move", json!({"bodies": ["Block"], "translate": [0, 7, 0]}));
     assert_eq!(translate(read(&mut s, &moved)), [7.0, 0.0, 0.0]);
 }
+
+/// `timeline.redefine` says what it did with a value that reads two ways (#37460).
+#[test]
+fn redefine_warns_where_the_two_readings_differ() {
+    let block = |s: &mut Session, component: &str, matrix: serde_json::Value| {
+        run(s, "component.create", json!({"name": component, "grounded": false, "activate": true}));
+        if !matrix.is_null() {
+            run(s, "occurrence.move", json!({"occurrence": format!("{component}:1"), "to_matrix": matrix}));
+        }
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": component}));
+    };
+    let redefine = |s: &mut Session, feature: &serde_json::Value, params: serde_json::Value| {
+        run(s, "timeline.redefine", json!({"feature": feature, "command": "solid.move", "params": params}))["warning"].clone()
+    };
+
+    // Moved 100 along X: the world point (100, 0, 0) is the component's origin (0, 0, 0), and a
+    // direction is the same in both.
+    let mut s = Session::default();
+    block(&mut s, "A", json!([1, 0, 0, 100, 0, 1, 0, 0, 0, 0, 1, 0]));
+    let moved = run(
+        &mut s,
+        "solid.move",
+        json!({"bodies": ["A"], "translate": [0, 5, 0], "origin": [100, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"}),
+    )["feature"]
+        .clone();
+    let warning =
+        redefine(&mut s, &moved, json!({"bodies": ["A"], "translate": [0, 5, 0], "origin": [0, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"}));
+    let warning = warning.as_str().unwrap();
+    assert!(warning.contains("Kept as saved") && warning.contains("`origin`") && warning.contains("`world: true`"), "{warning}");
+    assert!(!warning.contains("`translate`") && !warning.contains("`axis`"), "{warning}");
+
+    // Turned 90 degrees as well: the component's (0, -5, 0) is the world's (5, 0, 0).
+    let mut s = Session::default();
+    block(&mut s, "A", json!([0, -1, 0, 100, 1, 0, 0, 20, 0, 0, 1, 0]));
+    let moved = run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [5, 0, 0]}))["feature"].clone();
+    // 1e-10 from the saved value: read in the world, where (0, -5, 0) is the component's (-5, 0, 0).
+    let warning = redefine(&mut s, &moved, json!({"bodies": ["A"], "translate": [0, -5.000_000_000_1, 0]}));
+    let warning = warning.as_str().unwrap();
+    assert!(warning.contains("Read in the world") && warning.contains("`translate`"), "{warning}");
+    assert!(!warning.contains("Kept as saved"), "{warning}");
+    let definition = run(&mut s, "timeline.inspect", json!({"feature": moved}))["definition"].clone();
+    let x = &definition["translate"][0];
+    let x = x.as_f64().or_else(|| x.as_str().and_then(|t| t.parse().ok())).unwrap();
+    assert!((x + 5.0).abs() < 1e-6, "{x}");
+
+    // A component at the origin, beside a moved one: both readings agree, so nothing is said.
+    let mut s = Session::default();
+    block(&mut s, "Away", json!([0, -1, 0, 100, 1, 0, 0, 20, 0, 0, 1, 0]));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    block(&mut s, "Home", serde_json::Value::Null);
+    let moved = run(&mut s, "solid.move", json!({"bodies": ["Home"], "translate": [5, 0, 0]}))["feature"].clone();
+    for x in [5.0, 5.000_000_000_1] {
+        assert_eq!(redefine(&mut s, &moved, json!({"bodies": ["Home"], "translate": [x, 0, 0]})), serde_json::Value::Null);
+    }
+}
