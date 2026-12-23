@@ -1743,6 +1743,9 @@ pub struct Session {
     /// What the features before each body kept as saved build, to tell an edit it ignores.
     kept_watch: cmd::kept_body::Watch,
     saved: Arc<Document>,
+    /// The name a recovered design has in its file, as `saved` holds nothing of that file
+    /// ([`Session::mark_unsaved`]) until the design is saved.
+    recovered_name: Option<String>,
     /// Messages for the command line / log.
     pub log: Vec<String>,
     /// Increments on every document change (views use it to refresh).
@@ -2863,6 +2866,7 @@ impl Session {
             deferred_edits: Vec::new(),
             deferred_dirty: false,
             saved: doc.clone(),
+            recovered_name: None,
             forms_prototype: None,
             doc,
             model,
@@ -3354,9 +3358,16 @@ impl Session {
     pub fn save_as_name(&self) -> String {
         let stem = self.path.as_deref().and_then(|p| std::path::Path::new(p).file_stem()).map(|s| s.to_string_lossy().trim().to_string());
         match stem {
-            Some(stem) if !stem.is_empty() && self.doc.name == self.saved.name => stem,
+            Some(stem) if !stem.is_empty() && !self.renamed_since_saved() => stem,
             _ => self.doc.name.clone(),
         }
+    }
+
+    /// Whether the design's name is another than the one its file holds.
+    pub(crate) fn renamed_since_saved(&self) -> bool {
+        // `saved` without a name is the blank one a recovered design has until it is saved.
+        let saved = if self.saved.name.is_empty() { self.recovered_name.as_deref().unwrap_or_default() } else { &self.saved.name };
+        self.doc.name != saved
     }
 
     pub fn render_backend(&self) -> render::BackendDescriptor {
@@ -6890,6 +6901,7 @@ impl Session {
             kept_watch: self.kept_watch.clone(),
             provisional: self.provisional,
             saved: self.saved.clone(),
+            recovered_name: self.recovered_name.clone(),
             log: Vec::new(),
             revision: self.revision,
             visibility_revision: self.visibility_revision,
@@ -7179,6 +7191,7 @@ impl Session {
             kept_watch: Default::default(),
             provisional: self.provisional,
             saved: Arc::clone(&self.doc),
+            recovered_name: None,
             log: Vec::new(),
             revision: self.revision,
             visibility_revision: self.visibility_revision,

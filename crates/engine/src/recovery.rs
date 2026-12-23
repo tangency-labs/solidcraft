@@ -107,6 +107,10 @@ pub(crate) struct Saving {
     pub(crate) disk: Option<FileStamp>,
     #[serde(default)]
     pub(crate) read_only: bool,
+    /// The design was renamed since that file was read or written, so it no longer goes by the
+    /// file's name ([`Session::save_as_name`]).
+    #[serde(default)]
+    pub(crate) renamed: bool,
 }
 
 /// `<id>.json` as written.
@@ -630,7 +634,7 @@ impl SavedSource {
 
 impl Saving {
     fn of(s: &Session) -> Saving {
-        Saving { disk: s.disk, read_only: s.read_only }
+        Saving { disk: s.disk, read_only: s.read_only, renamed: s.path.is_some() && s.renamed_since_saved() }
     }
 }
 
@@ -1038,6 +1042,74 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), newer);
             fs::remove_dir_all(&d).unwrap();
         }
+    }
+
+    /// A recovered design goes by its file's name, as it did before the crash and as it does when
+    /// the file is opened, whatever name the file holds. One renamed since it was saved, or never
+    /// saved, goes by its own. It has unsaved changes either way, until it is saved.
+    #[test]
+    fn a_recovered_design_goes_by_its_files_name() {
+        let recover = |recovery: &Path, s: &Session| {
+            let mut a = Autosaver::new(recovery, Duration::ZERO).unwrap();
+            assert!(a.save(s).unwrap());
+            let id = a.id.clone();
+            drop(a);
+            let mut recovered = Session::default();
+            recovered.execute("doc.recover", &json!({"dir": recovery.to_string_lossy(), "id": id})).unwrap();
+            (recovered, id)
+        };
+        let d = dir("file-name");
+        fs::create_dir_all(&d).unwrap();
+        let recovery = d.join("recovery");
+        let (plate, copy) = (d.join("Plate.sc"), d.join("Plate-b.sc"));
+        let boxed = json!({"length": 10, "width": 10, "height": 10});
+        let mut s = Session::default();
+        s.execute("solid.box", &boxed).unwrap();
+        s.execute("file.save_as", &json!({"path": plate})).unwrap();
+        // Renamed outside the app: the file still holds the name `Plate`.
+        fs::rename(&plate, &copy).unwrap();
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": copy})).unwrap();
+        s.execute("parameters.add", &json!({"name": "unsaved", "expression": "1 mm"})).unwrap();
+        assert_eq!((s.doc.name.as_str(), s.save_as_name().as_str()), ("Plate", "Plate-b"));
+
+        let (mut recovered, id) = recover(&recovery, &s);
+        assert_eq!((recovered.doc.name.as_str(), recovered.save_as_name().as_str()), ("Plate", "Plate-b"));
+        assert!(recovered.is_dirty(), "recovered, not saved");
+        // Recovered, and recovered again after another crash.
+        let (again, _) = recover(&recovery, &recovered);
+        assert_eq!(again.save_as_name(), "Plate-b");
+        // A copy an earlier release wrote does not say whether the design was renamed.
+        let sidecar = file(&recovery, &id, "json");
+        let mut entry: serde_json::Value = serde_json::from_slice(&fs::read(&sidecar).unwrap()).unwrap();
+        assert_eq!(entry["saving"].as_object_mut().unwrap().remove("renamed"), Some(json!(false)));
+        fs::write(&sidecar, serde_json::to_vec(&entry).unwrap()).unwrap();
+        let mut old = Session::default();
+        old.execute("doc.recover", &json!({"dir": recovery.to_string_lossy(), "id": id})).unwrap();
+        assert_eq!(old.save_as_name(), "Plate-b");
+
+        // Emptied, it still differs from its file.
+        let mut emptied = recovered.scratch();
+        emptied.doc = Arc::new(Document::new(&recovered.doc.name));
+        assert!(emptied.is_dirty(), "a design left blank is still not what its file holds");
+        // Renamed after the recovery, then before the crash.
+        recovered.doc_mut().name = "Cover".into();
+        assert_eq!(recovered.save_as_name(), "Cover");
+        let (renamed, _) = recover(&recovery, &recovered);
+        assert_eq!((renamed.save_as_name().as_str(), renamed.is_dirty()), ("Cover", true));
+        // Saved, it is as any saved design: a name it had before is a new name now.
+        recovered.execute("file.save", &json!({})).unwrap();
+        assert_eq!((recovered.save_as_name().as_str(), recovered.is_dirty()), ("Plate-b", false));
+        recovered.doc_mut().name = "Plate".into();
+        assert_eq!((recovered.save_as_name().as_str(), recovered.is_dirty()), ("Plate", true));
+
+        // Never saved to a file.
+        let mut unsaved = Session::default();
+        unsaved.execute("file.new", &json!({"name": "Sketchy"})).unwrap();
+        unsaved.execute("solid.box", &boxed).unwrap();
+        let (unsaved, _) = recover(&recovery, &unsaved);
+        assert_eq!((unsaved.save_as_name().as_str(), unsaved.is_dirty()), ("Sketchy", true));
+        fs::remove_dir_all(&d).unwrap();
     }
 
     /// With the file as the crashed app left it, a recovered design saves without a question.

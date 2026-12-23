@@ -920,6 +920,39 @@ mod tests {
         app
     }
 
+    /// The tab of a recovered design reads as it did before the crash: its file's name, or the
+    /// design's own with the preference off. Closing it still asks, as nothing of it is saved.
+    #[test]
+    fn a_recovered_designs_tab_shows_its_files_name() {
+        let (mut app, dir) = app("tab-name", Duration::ZERO);
+        let files = std::env::temp_dir().join(format!("solidcraft-recovery-tab-name-files-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&files);
+        fs::create_dir_all(&files).unwrap();
+        let (plate, copy) = (files.join("Plate.sc"), files.join("Plate-b.sc"));
+        edit(&mut app);
+        app.run("file.save_as", json!({"path": plate})).unwrap();
+        fs::rename(&plate, &copy).unwrap();
+        app.run("doc.open", json!({"path": copy})).unwrap();
+        edit(&mut app);
+        assert_eq!(documents::tab_name(&app, &app.session), "Plate-b");
+        tick_and_wait(&mut app);
+        drop(app);
+
+        let mut restarted = restart(&dir);
+        let entry = restarted.recoverable.first().unwrap().clone();
+        restarted.run("doc.recover", json!({"dir": dir, "id": entry.id})).unwrap();
+        assert!(restarted.preferences.names_from_file, "on by default");
+        assert_eq!(documents::tab_name(&restarted, &restarted.session), "Plate-b");
+        restarted.preferences.names_from_file = false;
+        assert_eq!(documents::tab_name(&restarted, &restarted.session), "Plate");
+        assert!(restarted.session.is_dirty());
+        documents::close(&mut restarted, 0, false);
+        assert_eq!(restarted.docs.closing, Some(0), "closing asks to save it");
+        drop(restarted);
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(files).unwrap();
+    }
+
     #[test]
     fn a_recovered_form_is_ready_to_edit_and_its_panel_belongs_to_its_tab() {
         let (mut app, dir) = app("forms", Duration::ZERO);

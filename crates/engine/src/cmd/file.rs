@@ -6930,6 +6930,8 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
     let saving = crate::recovery::saving(&dir, id);
     recovered.disk = saving.disk;
     recovered.read_only = saving.read_only;
+    // It goes by its file's name, as when that is opened, unless it was renamed before the copy.
+    recovered.recovered_name = (!saving.renamed).then(|| recovered.doc.name.clone());
     // Where each drawing kept in a file of its own is, so a save writes it there again.
     recovered.drawing_files = crate::recovery::drawing_files(&dir, id, &recovered.doc);
     s.replace_design(recovered);
