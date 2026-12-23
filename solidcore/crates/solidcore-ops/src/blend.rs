@@ -7964,11 +7964,11 @@ fn splits_out_at(
             }) else {
                 return Ok(None);
             };
-            // where that cannot be read, the lines come out with the other splits
+            // where that cannot be read, no line is taken out unsaid
             match clear_of_bands(k, &mut c, &lines, &picks, sizes) {
                 Ok(clear) => clear,
                 Err(e) if e.is_cancelled() => return Err(e),
-                Err(_) => Vec::new(),
+                Err(_) => lines,
             }
         }
         _ => Vec::new(),
