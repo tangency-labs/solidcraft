@@ -109,7 +109,7 @@
 //! on one operand and E' from end to end on the other (here that of each wall with the other
 //! half's cut face). Of a curve of F and G, take every interval with both its ends on E (or
 //! its vertices) on F and on E' (or its vertices) on G. When one of them is inside both faces,
-//! and every one is proved within [`LIMIT`] body tolerances of E and of E'
+//! and every one is proved within [`SHARED_LIMIT`] body tolerances of E and of E'
 //! ([`CurveClassification::interval_gap_from_edge`]), they are all second readings of the
 //! shared edge: E and E' take the largest distance as their tolerance and the intervals are
 //! dropped. The curve that is the edge from end to end imprints it on both operands, and the
@@ -123,8 +123,8 @@
 //! ARGUED, not proven: F and G are within tolerance of each other all over the sliver between
 //! the edge and the curve. They meet on both its sides, so across a width `g` they part by at
 //! most `c g^2 / 8`, with `c` the difference of their curvatures there: at the limit
-//! (5e-3 at a body tolerance of 1e-5) that is under the tolerance for every `c` up to 3 per
-//! unit of length.
+//! (1e-3 at a body tolerance of 1e-5) that is under the tolerance for every `c` up to 80 per
+//! unit of length, a radius of 0.0125.
 //!
 //! Not covered: the bead of the first rule at other sizes can still fail where a steep piece at the
 //! bead's end meets the raised edge (radius 30 with height 8, radius 28 with height 8).
@@ -153,6 +153,11 @@ const OP_SHARED: &str =
 /// The tolerance the rule may give an edge, in body tolerances: half of
 /// [`LARGE_SMALL_SIZE_RATIO`] (module docs, "The limit").
 const LIMIT: f64 = 0.5 * LARGE_SMALL_SIZE_RATIO;
+
+/// How far beside an edge both operands have a curve may run and still be that edge, in body
+/// tolerances (module docs, "An edge both operands have"): over a wider strip two faces of
+/// small radius could part by more than the tolerance.
+const SHARED_LIMIT: f64 = 0.1 * LARGE_SMALL_SIZE_RATIO;
 
 /// The edge a classification object names (an edge or its use), with its B-rep.
 fn edge_of<O: ClassObject>(g: &impl ClassGeometry<O>, o: O) -> Option<(&Brep, EdgeId)> {
@@ -400,12 +405,18 @@ fn shared_edge_beside<O: ClassObject>(
 
 /// The edge pairs (one edge of each operand) that some curve of the intersection is from end
 /// to end on both operands, the first operand's edge first.
+///
+/// # Errors
+///
+/// Cancellation; those of the classification reads.
 fn shared_edges<O: ClassObject>(
+    k: &Kernel,
     g: &impl ClassGeometry<O>,
     intersections: &[FacePairIntersection<O>],
 ) -> Result<Vec<[O; 2]>> {
     let mut shared: Vec<[O; 2]> = Vec::new();
     for (_, _, _, fi, _) in intersections {
+        k.check_cancelled(OP_SHARED)?;
         for (c1, c2) in fi.cc1.iter().zip(&fi.cc2) {
             for ll in 0..c1.size().min(c2.size()) {
                 let (i1, i2) = (c1.at(ll)?, c2.at(ll)?);
@@ -463,7 +474,7 @@ pub(super) fn drop_runs_beside_shared_edges<O: ClassObject>(
             }
             let shared = match &mut shared {
                 Some(found) => found,
-                none => none.insert(shared_edges(&*brep, intersections)?),
+                none => none.insert(shared_edges(k, &*brep, intersections)?),
             };
             // the intervals beside each shared edge, with whether one is inside both faces
             let mut beside: Vec<([O; 2], bool, Vec<usize>)> = Vec::new();
@@ -490,7 +501,7 @@ pub(super) fn drop_runs_beside_shared_edges<O: ClassObject>(
                         break;
                     };
                     let (edge_tol, body_tol) = (edge::tolerance(eb, id)?, eb.tolerance());
-                    let limit = LIMIT * body_tol;
+                    let limit = SHARED_LIMIT * body_tol;
                     for &ll in &list {
                         let found = cc.interval_gap_from_edge(
                             k,
