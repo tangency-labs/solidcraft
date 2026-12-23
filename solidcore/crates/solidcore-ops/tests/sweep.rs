@@ -6552,6 +6552,110 @@ fn a_loft_from_a_holed_section_to_a_plain_one_is_refused_by_name() {
     assert_eq!(e, Error::SectionLayersDiffer { first: 2, this: 1 });
 }
 
+/// #37262: the capped extrusions' own shapes, and the faces each has: a wall per curve and two
+/// caps.
+fn thin_profiles() -> [(&'static str, Vec<Curve>, usize); 5] {
+    let mut holed = square(0.0, 0.0, 10.0, 0.0);
+    holed.push(circle([5.0, 5.0, 0.0], Z, [1.0, 0.0, 0.0], 2.0));
+    let triangle = polygon(&[[0.0; 3], [10.0, 0.0, 0.0], [3.0, 7.0, 0.0]]);
+    let disc = vec![circle([0.0; 3], Z, [1.0, 0.0, 0.0], 5.0)];
+    [
+        ("square", square(0.0, 0.0, 10.0, 0.0), 6),
+        ("triangle", triangle, 5),
+        ("circle", disc, 3),
+        ("half circles", halves(), 4),
+        ("square with a hole", holed, 7),
+    ]
+}
+
+/// #37262: a capped extrusion shorter than the kernel's tolerance (1e-5 mm) came back as its
+/// two caps glued to each other, every side missing, its volume right or negated. No body with
+/// its sides exists within the tolerance, so it is refused with the distance and the tolerance.
+/// The distances over it still build every side, with the volume of the profile's area times
+/// the distance.
+#[test]
+fn an_extrusion_shorter_than_the_tolerance_is_refused_and_a_longer_one_keeps_its_sides() {
+    rig_fixes();
+    for (name, profile, sides_and_caps) in thin_profiles() {
+        let area = extrude(&profile, Z, 1.0, 0.0, DraftCorner::Tangent, true)
+            .unwrap()
+            .volume(1e-8)
+            .unwrap();
+        for distance in [2e-9, 1e-6, 2e-6, 9e-6, 9.99e-6] {
+            let e = extrude(&profile, Z, distance, 0.0, DraftCorner::Tangent, true).unwrap_err();
+            assert_eq!(
+                e,
+                Error::SweepDistanceTooSmall {
+                    distance,
+                    tolerance: 1e-5
+                },
+                "{name}, {distance} mm"
+            );
+        }
+        for distance in [2.1e-5, 1e-3] {
+            let b = extrude(&profile, Z, distance, 0.0, DraftCorner::Tangent, true).unwrap();
+            assert_eq!(faces(&b), sides_and_caps, "{name}, {distance} mm");
+            let volume = b.volume(1e-8).unwrap();
+            assert!(
+                rel(volume, area * distance) < 1e-9,
+                "{name}, {distance} mm: volume {volume}"
+            );
+        }
+    }
+}
+
+/// #37262: a drafted circle shorter than the tolerance came back as its two discs too.
+#[test]
+fn a_drafted_circle_shorter_than_the_tolerance_is_refused() {
+    rig_fixes();
+    let disc = [circle([0.0; 3], Z, [1.0, 0.0, 0.0], 5.0)];
+    for draft in [0.1, -0.1] {
+        for distance in [2e-9, 1e-6, 9e-6] {
+            let e = extrude(&disc, Z, distance, draft, DraftCorner::Tangent, true).unwrap_err();
+            assert_eq!(
+                e,
+                Error::SweepDistanceTooSmall {
+                    distance,
+                    tolerance: 1e-5
+                },
+                "draft {draft}, {distance} mm"
+            );
+        }
+        let b = extrude(&disc, Z, 2.1e-5, draft, DraftCorner::Tangent, true).unwrap();
+        assert_eq!(faces(&b), 3, "draft {draft}");
+    }
+}
+
+/// #37262: at the tolerance itself the rounding of the ends' coordinates decides whether the
+/// caps are closer than it. The square is built with all its six faces or refused, wherever it
+/// lies and whichever way it goes, never built with sides missing.
+#[test]
+fn an_extrusion_of_the_tolerance_itself_never_loses_its_sides() {
+    rig_fixes();
+    let mut built = 0;
+    for z in [0.0, 0.1, 1.0, 7.3, 100.0, 1234.567, -99.9, 54321.1] {
+        for (y, n) in [(1.0, 0.0), (0.8, 0.6), (0.28, 0.96)] {
+            let at = |u: f64, v: f64| [u, v * y - z * n, v * n + z * y];
+            let profile = polygon(&[at(0.0, 0.0), at(10.0, 0.0), at(10.0, 10.0), at(0.0, 10.0)]);
+            for side in [1.0, -1.0] {
+                let direction = [0.0, -n * side, y * side];
+                let made = extrude(&profile, direction, 1e-5, 0.0, DraftCorner::Tangent, true);
+                match made {
+                    Ok(b) => {
+                        assert_eq!(faces(&b), 6, "z {z}, normal {direction:?}");
+                        built += 1;
+                    }
+                    Err(e) => assert!(
+                        matches!(e, Error::SweepDistanceTooSmall { .. } | Error::NotSolid),
+                        "z {z}, normal {direction:?}: {e:?}"
+                    ),
+                }
+            }
+        }
+    }
+    assert!(built > 0, "the tolerance itself still builds");
+}
+
 /// #31749: a full-turn revolve of a right triangle or rectangle leaving a tiny hole
 /// (`0.0001..0.0005` mm in radius) far from the origin (`(50_000, 50_000, 0)` and
 /// `(100_000, -200_000, 50_000)`) must build one valid solid (`CheckLevel::All`) matching

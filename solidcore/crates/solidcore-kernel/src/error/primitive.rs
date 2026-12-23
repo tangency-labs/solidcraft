@@ -13,7 +13,7 @@
 //! | [`PrimitiveFailure::Defect`]           | `SM_ERR` (or the site's, through `with_status`) |
 //! | [`PrimitiveFailure::EdgeWithoutCurve`], [`PrimitiveFailure::NoCurveGiven`], [`PrimitiveFailure::NoRegion`], [`PrimitiveFailure::TreeLeftNoBrep`], [`PrimitiveFailure::MergeOperandMissing`], [`PrimitiveFailure::MergeGaveNoBrep`], [`PrimitiveFailure::PlanarDifferenceEmpty`], [`PrimitiveFailure::FaceWithoutSurface`], [`PrimitiveFailure::EdgeWithoutFace`], [`PrimitiveFailure::SphereEdgeNotDropped`], [`PrimitiveFailure::ClosestPointNotFound`] | `SM_ERR_NULL_POINTER` |
 //! | [`PrimitiveFailure::Failed`]           | `SM_ERR`                      |
-//! | [`PrimitiveFailure::HeightTooSmall`], [`PrimitiveFailure::TreeLeavesMoreBreps`], [`PrimitiveFailure::PathTurnsBack`], [`PrimitiveFailure::SweepDoesNotClose`], [`PrimitiveFailure::SweepEnclosesNoMaterial`], [`PrimitiveFailure::SweepAngleTooSmall`], [`PrimitiveFailure::ConeSideTooShort`], [`PrimitiveFailure::ConeHasNoRadius`], [`PrimitiveFailure::ProfileFrameDegenerate`], [`PrimitiveFailure::TooFewProfiles`], [`PrimitiveFailure::ProfilesDoNotMatch`], [`PrimitiveFailure::ProfileMakesSeveralFaces`], [`PrimitiveFailure::ProfileNotOneComposite`], [`PrimitiveFailure::OffsetMakesNoCurves`], [`PrimitiveFailure::SeamWeightNotPositive`], [`PrimitiveFailure::SeamLeavesSpan`], [`PrimitiveFailure::CurvesMakeNoLoop`], [`PrimitiveFailure::OffsetMakesNoSurface`], [`PrimitiveFailure::HelixNotEvaluated`], [`PrimitiveFailure::PolygonSideNotMade`], [`PrimitiveFailure::SheetHasNoFace`], [`PrimitiveFailure::CircleNotMade`], [`PrimitiveFailure::CylinderDomainNotSet`], [`PrimitiveFailure::ConeSurfaceNotMade`], [`PrimitiveFailure::AnalyticSweepRefused`], [`PrimitiveFailure::SweptSurfaceNotMade`], [`PrimitiveFailure::SweptFaceNotMade`], [`PrimitiveFailure::NoProfiles`], [`PrimitiveFailure::SectionNotFinite`], [`PrimitiveFailure::SectionLoopNoInterval`], [`PrimitiveFailure::SectionLayersDiffer`], [`PrimitiveFailure::OffsetMapMissing`], [`PrimitiveFailure::OffsetMapIndexOutOfRange`], [`PrimitiveFailure::OffsetFacesMissing`], [`PrimitiveFailure::RuledSidesTooShort`], [`PrimitiveFailure::ProfileSlotEmpty`], [`PrimitiveFailure::ProfileMakesNoWire`], [`PrimitiveFailure::CappedSweepNoRepetition`], [`PrimitiveFailure::CappedRevolutionRepeats`], [`PrimitiveFailure::AxisNormalToProfile`] | `SM_ERR` |
+//! | [`PrimitiveFailure::HeightTooSmall`], [`PrimitiveFailure::TreeLeavesMoreBreps`], [`PrimitiveFailure::PathTurnsBack`], [`PrimitiveFailure::SweepDoesNotClose`], [`PrimitiveFailure::SweepEnclosesNoMaterial`], [`PrimitiveFailure::SweepAngleTooSmall`], [`PrimitiveFailure::SweepDistanceTooSmall`], [`PrimitiveFailure::ConeSideTooShort`], [`PrimitiveFailure::ConeHasNoRadius`], [`PrimitiveFailure::ProfileFrameDegenerate`], [`PrimitiveFailure::TooFewProfiles`], [`PrimitiveFailure::ProfilesDoNotMatch`], [`PrimitiveFailure::ProfileMakesSeveralFaces`], [`PrimitiveFailure::ProfileNotOneComposite`], [`PrimitiveFailure::OffsetMakesNoCurves`], [`PrimitiveFailure::SeamWeightNotPositive`], [`PrimitiveFailure::SeamLeavesSpan`], [`PrimitiveFailure::CurvesMakeNoLoop`], [`PrimitiveFailure::OffsetMakesNoSurface`], [`PrimitiveFailure::HelixNotEvaluated`], [`PrimitiveFailure::PolygonSideNotMade`], [`PrimitiveFailure::SheetHasNoFace`], [`PrimitiveFailure::CircleNotMade`], [`PrimitiveFailure::CylinderDomainNotSet`], [`PrimitiveFailure::ConeSurfaceNotMade`], [`PrimitiveFailure::AnalyticSweepRefused`], [`PrimitiveFailure::SweptSurfaceNotMade`], [`PrimitiveFailure::SweptFaceNotMade`], [`PrimitiveFailure::NoProfiles`], [`PrimitiveFailure::SectionNotFinite`], [`PrimitiveFailure::SectionLoopNoInterval`], [`PrimitiveFailure::SectionLayersDiffer`], [`PrimitiveFailure::OffsetMapMissing`], [`PrimitiveFailure::OffsetMapIndexOutOfRange`], [`PrimitiveFailure::OffsetFacesMissing`], [`PrimitiveFailure::RuledSidesTooShort`], [`PrimitiveFailure::ProfileSlotEmpty`], [`PrimitiveFailure::ProfileMakesNoWire`], [`PrimitiveFailure::CappedSweepNoRepetition`], [`PrimitiveFailure::CappedRevolutionRepeats`], [`PrimitiveFailure::AxisNormalToProfile`] | `SM_ERR` |
 //! | [`PrimitiveFailure::HelixDeviates`]    | `SM_ERR_NOT_WITHIN_TOLERANCE` |
 //! | [`PrimitiveFailure::Missing`]          | `SM_ERR_NULL_POINTER`         |
 //! | [`PrimitiveFailure::PlaneCannotCover`] | `SM_ERR_INVALID_INPUT`        |
@@ -278,6 +278,16 @@ pub enum PrimitiveFailure {
         /// circle builder's `CONIC_ANGLE_TOL_DEG`, below which its arcs are full turns).
         minimum: f64,
     },
+    /// The walls of the caller's capped straight or drafted sweep are shorter than the
+    /// B-rep's tolerance, so the stitch takes each profile edge and its copy on the far cap
+    /// as one edge and drops the wall between them (not upstream, SolidCraft #37262).
+    /// [`ErrorKind::InvalidInput`], status `SM_ERR`.
+    SweepDistanceTooSmall {
+        /// The caller's sweep distance (its size, whichever way it goes).
+        distance: f64,
+        /// The B-rep's tolerance: a distance over it builds.
+        tolerance: f64,
+    },
     /// The sweep of the caller's closed profile meant as a solid does not close, for
     /// example at a corner too sharp for its mitre (not upstream: WR-793).
     /// [`ErrorKind::Unsupported`], status `SM_ERR`.
@@ -424,6 +434,7 @@ impl PrimitiveFailure {
             | Self::SectionNotFinite
             | Self::SheetHasNoFace
             | Self::SweepAngleTooSmall { .. }
+            | Self::SweepDistanceTooSmall { .. }
             | Self::SweepDoesNotClose
             | Self::SweepEnclosesNoMaterial
             | Self::SweptFaceNotMade
@@ -493,6 +504,7 @@ impl PrimitiveFailure {
             | Self::SectionLoopNoInterval
             | Self::SectionNotFinite
             | Self::SweepAngleTooSmall { .. }
+            | Self::SweepDistanceTooSmall { .. }
             | Self::TooFewProfiles { .. }
             | Self::TreeLeavesMoreBreps { .. }
             | Self::MergeOperandMissing { .. }
@@ -656,6 +668,13 @@ impl core::fmt::Display for PrimitiveFailure {
             Self::SweepAngleTooSmall { angle, minimum } => write!(
                 f,
                 "the sweep angle {angle} is below the zero tolerance {minimum}"
+            ),
+            Self::SweepDistanceTooSmall {
+                distance,
+                tolerance,
+            } => write!(
+                f,
+                "the sweep distance {distance} is within the tolerance {tolerance}"
             ),
             Self::SweepDoesNotClose => f.write_str("the sweep does not close"),
             Self::SweepEnclosesNoMaterial => f.write_str("the sweep encloses no material"),
@@ -923,6 +942,15 @@ mod tests {
                 SM_ERR,
                 K::InvalidInput,
                 "the sweep angle 0 is below the zero tolerance 0.5",
+            ),
+            (
+                PrimitiveFailure::SweepDistanceTooSmall {
+                    distance: 0.25,
+                    tolerance: 0.5,
+                },
+                SM_ERR,
+                K::InvalidInput,
+                "the sweep distance 0.25 is within the tolerance 0.5",
             ),
             (
                 PrimitiveFailure::ConeSideTooShort {
