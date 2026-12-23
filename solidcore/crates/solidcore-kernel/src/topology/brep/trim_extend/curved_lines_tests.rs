@@ -549,6 +549,11 @@ fn assert_side_kept(k: &mut Kernel, on: &On, (b, f): (&Brep, FaceId), how: Conti
     assert!(out.brep.vertex_list().iter().any(on_side), "{how:?}");
 }
 
+/// The surface of `on` continued 6 as itself past every side.
+fn continued(k: &Kernel, on: &On) -> Surface {
+    grown(k, &on.surface, &BoxSide::ALL, Continuity::Natural, 6.0).expect("continued")
+}
+
 /// The side `s` = 10 is left out only where the patch continued past `h` = 10 alone holds the new
 /// edges. A line `off` past it is 1.101 `off` from the patch at `h` = 12 (across the side there:
 /// (1, 0, 0.72) less its part along (0, 1, 1.2)): held to 0.4 of the tolerance, and with more the
@@ -558,6 +563,7 @@ fn a_side_stays_where_the_surface_without_it_does_not_hold_the_trim() {
     let k = Kernel::default();
     let on = bent_patch();
     let read = [BoxSide::UMax, BoxSide::VMax];
+    let probe = continued(&k, &on);
     for (off, left_out) in [
         (0.0, true),
         (3e-7, true),
@@ -567,7 +573,8 @@ fn a_side_stays_where_the_surface_without_it_does_not_hold_the_trim() {
     ] {
         let side = on.line([10.0 + off, 0.0], [10.0 + off, 12.0]);
         let moved = on.line([0.0, 12.0], [10.0 + off, 12.0]);
-        let needed = sides_needed(&k, &on.surface, &read, &[&side, &moved], 2.0, 1e-6);
+        let trim = [&side, &moved];
+        let needed = sides_needed(&k, &on.surface, &probe, &read, &trim, 2.0, 1e-6);
         let expected: &[BoxSide] = if left_out { &[BoxSide::VMax] } else { &read };
         assert_eq!(needed.expect("read").as_slice(), expected, "{off}");
     }
@@ -587,7 +594,8 @@ fn an_edge_that_leaves_between_two_points_read_is_not_held() {
     // between the points at 10 / 32 and 11 / 32: the basis on these five knots is the fifth
     edge.insert_knots(&[0.315, 0.321, 0.327, 0.333, 0.339].map(|t| ivl.evaluate(t)))
         .expect("knots");
-    let held = |c: &BSplineCurve| holds(&k, &on.surface, &[&Curve::from(c.clone())], 1e-6);
+    let probe = continued(&k, &on);
+    let held = |c: &BSplineCurve| holds(&k, &on.surface, &probe, &[&Curve::from(c.clone())], 1e-6);
     assert_eq!(held(&edge), Ok(true));
     let (points, _) = edge.control_polygon().expect("its points");
     let beside = points.get(4).expect("the fifth");
@@ -621,29 +629,92 @@ fn an_edge_joined_from_two_is_read_as_joined() {
         one: vec![(1, 2, made(10.0 + 1e-5, [0.0, 10.0]))],
         ways: [Way::Geodesic, Way::Geodesic],
     };
+    let probe = continued(&k, &on);
     let pieces: Vec<&Curve> = trim.fresh().collect();
-    assert_eq!(holds(&k, &on.surface, &pieces, 1e-6), Ok(true));
+    assert_eq!(holds(&k, &on.surface, &probe, &pieces, 1e-6), Ok(true));
     assert_eq!(trim.built().len(), 2);
-    assert_eq!(holds(&k, &on.surface, &trim.built(), 1e-6), Ok(false));
+    let held = holds(&k, &on.surface, &probe, &trim.built(), 1e-6);
+    assert_eq!(held, Ok(false));
 }
 
-/// A Tangent continuation bends otherwise than the surface continued as itself, so the trim is read
-/// on it too: along its row at `h` = 12, straight in `s`, an edge that ends on the side `s` = 10 is
-/// held without that side, and one that ends 0.01 past it is not: the side is kept.
+/// An edge as far off the face as its body allows, 0.9 of the tolerance above the middle of the
+/// patch, asks for no side: no continuation comes nearer to it. The same edge that far out past
+/// `s` = 10, on the patch continued there, does.
 #[test]
-fn a_side_the_trim_runs_past_as_asked_stays() {
+fn an_edge_off_the_surface_everywhere_asks_for_no_side() {
     let k = Kernel::default();
     let on = bent_patch();
-    let past = |sides: &[BoxSide]| grown(&k, &on.surface, sides, Continuity::Tangent, 6.0);
-    let without = past(&[BoxSide::VMax]).expect("continued");
-    let with = past(&[BoxSide::UMax, BoxSide::VMax]).expect("continued");
-    for (end, held) in [(10.0, true), (10.01, false)] {
-        let at = |u: f64| with.evaluate_point(&k, Point2::new(u, 12.0));
-        let (from, to) = (at(5.0).expect("a point"), at(end).expect("a point"));
-        let edge = BSplineCurve::create_line_segment(3, from, to).expect("a line");
-        let edge = Curve::from(edge);
-        assert_eq!(holds(&k, &with, &[&edge], 1e-6), Ok(true), "{end}");
-        assert_eq!(holds(&k, &without, &[&edge], 1e-6), Ok(held), "{end}");
+    let probe = continued(&k, &on);
+    // along h = 0, where the patch is the plane z = 0 to first order
+    let edge = |s: [f64; 2], z: f64| {
+        let ends = s.map(|s| Point3::new(s, 0.0, z));
+        Curve::from(BSplineCurve::create_line_segment(3, ends[0], ends[1]).expect("a line"))
+    };
+    for (edge, held) in [
+        (edge([2.0, 8.0], 9e-7), true),
+        (edge([2.0, 10.0 + 9e-7], 0.0), false),
+    ] {
+        assert_eq!(holds(&k, &on.surface, &probe, &[&edge], 1e-6), Ok(held));
+    }
+}
+
+/// The sheet (s, h, s + h^3 / 1000) over 0 to 10 both ways, its side `h` = 10 moved 2, its right
+/// side a cut from (9.657, 0) to (9.99, 10) in `[s, h]`. The sheet is a cylinder along (1, 0, 1):
+/// unrolled, the cut runs on straight, and the moved edge is the straight line 2 beside the old
+/// one. The side `s` = 10 is a curve there, bending out past the cut, so the new corner is read as
+/// out past it. Continued as itself that side is 0.0018 outside the corner, at s = 9.9982; mirrored
+/// (Tangent), as the sheet bends less before `h` = 10 than after, it is 0.0018 inside it, at
+/// s = 10.0019 (both by quadrature of the unrolled lengths). So the side is left out for the one
+/// and continued past for the other, where the rows are all mirrored alike and nothing creases.
+#[test]
+fn a_side_the_trim_runs_past_as_asked_is_continued_past() {
+    use crate::nurbs::b_spline_surface::BSplineSurface;
+    use crate::nurbs::math::CPoint;
+    let mut k = Kernel::default();
+    let third = 10.0 / 3.0;
+    let row = |s: f64| {
+        [(0.0, 0.0), (third, 0.0), (2.0 * third, 0.0), (10.0, 1.0)]
+            .map(|(h, z)| CPoint::new(s, h, s + z, 1.0))
+            .to_vec()
+    };
+    let across = [0.0, 0.0, 10.0, 10.0];
+    let along = [0.0, 0.0, 0.0, 0.0, 10.0, 10.0, 10.0, 10.0];
+    let net = [row(0.0), row(10.0)];
+    let sheet = BSplineSurface::from_data(1, 3, 1, 3, 3, 7, &net, &across, &along);
+    let on = On {
+        name: "cut sheet",
+        surface: Surface::from(sheet.expect("a sheet")),
+        at: Box::new(|s, h| Point3::new(s, h, s + h * h * h / 1000.0)),
+        strip: Box::new(|_| f64::NAN),
+    };
+    let (b, f) = on.face(
+        &mut k,
+        vec![
+            on.line([0.0, 0.0], [9.657, 0.0]),
+            on.line([9.657, 0.0], [9.99, 10.0]),
+            on.line([9.99, 10.0], [0.0, 10.0]),
+            on.line([0.0, 10.0], [0.0, 0.0]),
+        ],
+    );
+    for (how, corner) in [
+        (Continuity::Natural, 9.9982),
+        (Continuity::Tangent, 10.0019),
+    ] {
+        let out = grown_by(&mut k, &on, (&b, f), [5.0, 10.0], 2.0, how);
+        // (x is s: each row of the sheet stays in its plane)
+        let reached = out.brep.vertex_list().iter();
+        let reached = reached.map(|v| out.brep.vertex(*v).expect("vertex").point.x);
+        let reached = reached.fold(0.0, f64::max);
+        assert!((reached - corner).abs() < 1e-4, "{how:?}: {reached}");
+        let surface = out.brep.face(out.face).expect("face").surface.as_ref();
+        let surface = surface.expect("a surface");
+        let dom = surface.natural_uv_domain_with_nurb(&k).expect("a box");
+        let far = [dom.min(), dom.max()].map(|uv| {
+            let p = surface.evaluate_point(&k, uv).expect("a corner");
+            p.x
+        });
+        let past = far[0].max(far[1]) > 10.5;
+        assert_eq!(past, how == Continuity::Tangent, "{how:?}");
     }
 }
 

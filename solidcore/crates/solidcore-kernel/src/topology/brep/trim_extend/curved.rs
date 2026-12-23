@@ -446,47 +446,45 @@ pub fn extend_trim_keeping_on_surface(
     )?;
     // a neighbour follows its line where that makes a corner both on the surface continued as
     // itself, which says which sides are crossed, and on the surface continued as asked, which the
-    // trim is built on: one more round for each found not to on the second (two at most). A side
-    // read as crossed is left out where the surface past the others holds the trim: as itself, and
-    // as asked, where it bends otherwise (one more round, with every side, where it does not)
-    let mut every = false;
-    let (on, trim, continued) = loop {
+    // trim is built on: one more round for each found not to on the second (two at most)
+    let (on, trim, continued) = 'ways: loop {
         let trial = trimmed(k, &probe, None, &asked, ways)?;
         let read = sides_crossed(k, &own, &whole, trial.fresh(), tol)?;
         if read.is_empty() {
             // within the box the continued surface is the face's own, bit for bit
             break (own.clone(), trial, false);
         }
-        let crossed = if every {
-            read.clone()
-        } else {
-            sides_needed(k, &own, &read, &trial.built(), distance, tol)?
-        };
-        // each side crossed continued as far as the probe's
-        let on = grown(k, &own, &crossed, how, GROWTH * distance)?;
-        if how == Continuity::Natural {
-            // continued as itself, the surface past them is the probe's
-            break (on, trial, true);
+        let mut crossed = sides_needed(k, &own, &probe, &read, &trial.built(), distance, tol)?;
+        loop {
+            // each side crossed continued as far as the probe's
+            let on = grown(k, &own, &crossed, how, GROWTH * distance)?;
+            if how == Continuity::Natural {
+                // continued as itself, the surface past them is the probe's
+                break 'ways (on, trial, true);
+            }
+            // the geodesics the corners are found on run on past it: there the surface continued
+            // on as itself (the face does not reach it)
+            let work = grown(
+                k,
+                &on,
+                &BoxSide::ALL,
+                Continuity::Natural,
+                GROWTH * distance,
+            )?;
+            let trim = trimmed(k, &work, Some(&on), &asked, trial.ways)?;
+            let same = trim.ways == trial.ways;
+            // continued as asked the surface bends otherwise than as itself: a side left out
+            // stays so only where it holds the trim there too, its neighbours going the same way
+            if crossed.len() < read.len() && !(same && holds(k, &on, &work, &trim.built(), tol)?) {
+                crossed.clone_from(&read);
+                continue;
+            }
+            if same {
+                break 'ways (on, trim, true);
+            }
+            ways = trim.ways;
+            break;
         }
-        // the geodesics the corners are found on run on past it: there the surface continued on
-        // as itself (the face does not reach it)
-        let work = grown(
-            k,
-            &on,
-            &BoxSide::ALL,
-            Continuity::Natural,
-            GROWTH * distance,
-        )?;
-        let trim = trimmed(k, &work, Some(&on), &asked, trial.ways)?;
-        let same = trim.ways == trial.ways;
-        if crossed.len() < read.len() && !(same && holds(k, &on, &trim.built(), tol)?) {
-            every = true;
-            continue;
-        }
-        if same {
-            break (on, trim, true);
-        }
-        ways = trim.ways;
     };
     if continued && !within(k, &on, trim.fresh(), tol)? {
         return Err(too_long(ExtendRefusal::PastContinuation));
@@ -721,19 +719,27 @@ fn sides_crossed<'a>(
     Ok(crossed)
 }
 
-/// How near, in tolerances, the trim is to a surface that holds it ([`holds`]). A body is valid
+/// How near, in tolerances, a curve is to a surface that holds it ([`holds`]). A body is valid
 /// only with its vertices within half the tolerance of their faces; a vertex stands at the end of a
-/// curve measured, and a tenth is left for the points between those measured. The curves stay
-/// within it: each is within a tenth of the surface, and one joined on ([`continuing`]) is moved by
-/// at most 4/9 of half the tolerance (a cubic by its second control point).
+/// curve, and a tenth is left for the points between those measured.
 const HELD: f64 = 0.4;
 
-/// Whether surface `s`, not continued any further, holds `curves`: every point measured is within
-/// [`HELD`] of it. Measured at the ends and at [`SAMPLES`] steps between them, and at each knot and
-/// the quarters between knots, as closely as an offset is fitted ([`offset_by_pieces`]), so that no
-/// bend of the curve lies between two points. A point without a foot is not held.
-fn holds(k: &Kernel, s: &Surface, curves: &[&Curve], tol: f64) -> Result<bool> {
-    let whole = s.natural_uv_domain_with_nurb(k)?;
+/// Whether surface `s`, not continued any further, holds `curves`, which were made on `on`, `s`
+/// continued on past every side: each point measured is within [`HELD`] of `s`, or `on` is no
+/// nearer to it (by more than a hundredth of the tolerance), so that no side continued past brings
+/// the surface to it (the old stretch of a neighbour, as far off as the body has it). Measured at
+/// the ends and at [`SAMPLES`] steps between them, and at each knot and the quarters between
+/// knots, as closely as an offset is fitted ([`offset_by_pieces`]). A point without a foot is not
+/// held.
+fn holds(k: &Kernel, s: &Surface, on: &Surface, curves: &[&Curve], tol: f64) -> Result<bool> {
+    let gap = |s: &Surface, dom: &Extent2d, p: Point3| -> Result<f64> {
+        let d = s.drop_point::<NoObject>(k, p, dom, &DropPointOptions::default())?;
+        Ok(if d.success { d.gap } else { f64::INFINITY })
+    };
+    let (box_s, box_on) = (
+        s.natural_uv_domain_with_nurb(k)?,
+        on.natural_uv_domain_with_nurb(k)?,
+    );
     for c in curves {
         let ivl = c.natural_interval();
         let steps = (0..=SAMPLES).map(|i| ivl.evaluate(f64::from(i) / f64::from(SAMPLES)));
@@ -745,9 +751,12 @@ fn holds(k: &Kernel, s: &Surface, curves: &[&Curve], tol: f64) -> Result<bool> {
         }
         for t in at {
             let p = c.evaluate_point(k, t)?;
-            let d = s.drop_point::<NoObject>(k, p, &whole, &DropPointOptions::default())?;
+            let off = gap(s, &box_s, p)?;
+            if off <= HELD * tol {
+                continue;
+            }
             #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN is not held
-            if !d.success || !(d.gap <= HELD * tol) {
+            if !(off.is_finite() && off <= gap(on, &box_on, p)? + 0.01 * tol) {
                 return Ok(false);
             }
         }
@@ -755,9 +764,9 @@ fn holds(k: &Kernel, s: &Surface, curves: &[&Curve], tol: f64) -> Result<bool> {
     Ok(true)
 }
 
-/// Of the sides `read` of `s`'s box that `trim`, the new edges grown on `s` continued as itself
-/// past every side, was read to cross ([`sides_crossed`]), those `s` has to be continued past to
-/// hold it. Decided before anything is built, from where the edges run.
+/// Of the sides `read` of `s`'s box that `trim`, the new edges grown on `probe`, `s` continued as
+/// itself past every side, was read to cross ([`sides_crossed`]), those `s` has to be continued past
+/// to hold it. Decided before the face is built, from where the edges run.
 ///
 /// A point past one side is read against the sides beside it from the corner of the box, along
 /// the surface's directions there. Where the surface bends on past the first side, a point of the
@@ -771,6 +780,7 @@ fn holds(k: &Kernel, s: &Surface, curves: &[&Curve], tol: f64) -> Result<bool> {
 fn sides_needed(
     k: &Kernel,
     s: &Surface,
+    probe: &Surface,
     read: &[BoxSide],
     trim: &[&Curve],
     distance: f64,
@@ -784,7 +794,7 @@ fn sides_needed(
         }
         let rest: Vec<BoxSide> = needed.iter().filter(|x| *x != side).copied().collect();
         let over = grown(k, s, &rest, Continuity::Natural, GROWTH * distance)?;
-        if holds(k, &over, trim, tol)? {
+        if holds(k, &over, probe, trim, tol)? {
             needed = rest;
         }
     }
