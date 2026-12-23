@@ -263,6 +263,61 @@ mod tests {
         h.frames(3);
     }
 
+    /// Sets the History row's height in every layout the saved settings hold (each is JSON kept as text).
+    fn set_saved_history_height(value: &mut serde_json::Value, height: f32) -> usize {
+        match value {
+            serde_json::Value::Array(items) => items.iter_mut().map(|item| set_saved_history_height(item, height)).sum(),
+            serde_json::Value::Object(fields) => fields.values_mut().map(|field| set_saved_history_height(field, height)).sum(),
+            serde_json::Value::String(text) => {
+                let Ok(mut record) = serde_json::from_str::<serde_json::Value>(text) else { return 0 };
+                let Some(sections) = record.pointer_mut("/layout/sections").and_then(|sections| sections.as_array_mut()) else { return 0 };
+                let mut changed = 0;
+                for section in sections.iter_mut().filter(|s| s["tabs"].as_array().is_some_and(|tabs| tabs.contains(&json!("history")))) {
+                    section["size"]["height"] = json!(height);
+                    changed += 1;
+                }
+                *text = record.to_string();
+                changed
+            }
+            _ => 0,
+        }
+    }
+
+    /// Settings saved by a version whose 2D Timeline went down to one row open in the view they were
+    /// saved in: a height below today's two rows comes back as two rows, the others as they were.
+    #[test]
+    fn a_saved_history_height_opens_in_the_view_it_was_saved_in() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.timeline_2d = true;
+        h.call("ui.resize", json!({"width": 1400, "height": 900}));
+        h.frames(4);
+        let two_rows = canvas::MIN_DOCK_HEIGHT + panel_rect(&h, "history").unwrap().height() - grid_height(&h);
+        let tall: serde_json::Value = serde_json::from_str(&h.app.prefs()).unwrap();
+        h.app.preferences.timeline_2d = false;
+        h.frames(4);
+        let strip = panel_rect(&h, "history").unwrap().height();
+        let low: serde_json::Value = serde_json::from_str(&h.app.prefs()).unwrap();
+
+        let one_row = two_rows - canvas::ROW_HEIGHT;
+        for (settings, saved, opens, is_2d) in [
+            (&tall, one_row, two_rows, true),
+            (&tall, 170.0, two_rows, true),
+            (&tall, two_rows + 10.0, two_rows + 10.0, true),
+            (&low, strip, strip, false),
+        ] {
+            let mut settings = settings.clone();
+            assert!(set_saved_history_height(&mut settings, saved) > 0, "the settings hold the History row");
+            *h.app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            h.app.load_prefs(&settings.to_string());
+            h.app.home.open = false;
+            h.frames(4);
+            assert_eq!(panel_rect(&h, "history").unwrap().height(), opens, "saved at {saved}");
+            assert_eq!(crate::panel_runtime::timeline_tall(&h.app), is_2d, "saved at {saved}");
+            assert_eq!(h.app.preferences.timeline_2d, is_2d, "saved at {saved}");
+        }
+    }
+
     /// The bottom History is the 2D Timeline once its row is tall: the preference raises it to the
     /// standard height, its top edge resizes it (skipping the gap below the 2D minimum, where it
     /// snaps back to the one-row strip), and turning the preference off lowers it. Across that gap
@@ -289,17 +344,6 @@ mod tests {
         h.app.preferences.timeline_2d = true;
         h.frames(4);
         let gap = two_rows - strip;
-
-        // A layout saved at the old one-row minimum lies in the gap nearer two rows, so it loads as 2D.
-        {
-            use solidcraft_engine::panels::{InstanceId, normalize_column_widths};
-            let service = h.app.panel_runtime().unwrap().layout();
-            let mut saved = service.layout().clone();
-            let history = saved.containing(&InstanceId::new("history").unwrap()).unwrap().id.clone();
-            saved.sections.iter_mut().filter(|s| s.id == history).for_each(|s| s.size.height = two_rows - canvas::ROW_HEIGHT);
-            normalize_column_widths(&mut saved, service.registry()).unwrap();
-            assert_eq!(saved.section(&history).unwrap().size.height, two_rows, "an old one-row 2D layout comes back as two rows");
-        }
 
         // From 2D, a drag into the middle of the gap stops at two rows and stays 2D.
         let tall = panel_rect(&h, "history").unwrap().height();
