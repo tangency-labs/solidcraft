@@ -227,20 +227,137 @@ pub(crate) fn clear_history(app: &mut SolveApp) {
 
 /// The feature that made a face, edge or vertex of `body` (its world name): a face's own creator,
 /// as Edit Feature on a face finds it (the hole, not the plate it was cut into), else the feature
-/// that made the body.
+/// that made the body. Asked at every frame, for the face under the pointer and the face picked,
+/// it works out no face names: on a body whose names are not worked out yet (a large design just
+/// opened, or a body made again by the last command) it lights the feature that made the body at
+/// once instead of walking the history on the window thread. The names are then worked out on a
+/// thread of their own ([`name_followed`]), and the face's creator lights once they are.
 fn geometry_feature(app: &SolveApp, body: &str, face: Option<usize>) -> Option<u64> {
-    // Asked at every frame for a face picked in the view (the timeline follows the pick).
     let world = crate::open_meshing::still_world(app);
-    let model_body = world.body(body)?;
+    body_feature(app, world.body(body)?, face)
+}
+
+/// [`geometry_feature`] for a body already found.
+fn body_feature(app: &SolveApp, model_body: &solidcraft_engine::doc::ModelBody, face: Option<usize>) -> Option<u64> {
     let owner = app.session.doc.feature(model_body.feature);
     // An imported mesh can only highlight its import feature. Looking up a geometric face
     // name here would scan the mesh on the UI thread the first time its face is hovered.
-    if model_body.body.triangle_mesh().is_some()
-        && owner.is_some_and(|feature| matches!(feature.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. }))
-    {
+    if imported_mesh(app, model_body) {
         return Some(model_body.feature);
     }
-    face.and_then(|index| crate::context_menu::face_feature(app, model_body, index)).or_else(|| owner.map(|feature| feature.id))
+    let made = face.and_then(|index| {
+        let names = followed_names(model_body)?;
+        crate::context_menu::face_feature_named(app, model_body, index, &names)
+    });
+    made.or_else(|| owner.map(|feature| feature.id))
+}
+
+/// Whether `model_body` is an imported mesh, whose faces all light its import feature.
+pub(crate) fn imported_mesh(app: &SolveApp, model_body: &solidcraft_engine::doc::ModelBody) -> bool {
+    model_body.body.triangle_mesh().is_some()
+        && app
+            .session
+            .doc
+            .feature(model_body.feature)
+            .is_some_and(|feature| matches!(feature.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. }))
+}
+
+/// The face names of `model_body` as what follows the pointer reads them, at every frame: those
+/// already worked out, else `None` until [`name_followed`] has had them worked out. The web build
+/// has no thread to do that on, so there they are worked out here.
+pub(crate) fn followed_names(model_body: &solidcraft_engine::doc::ModelBody) -> Option<std::sync::Arc<Vec<String>>> {
+    if cfg!(target_arch = "wasm32") {
+        Some(solidcraft_engine::doc::naming::face_names(model_body))
+    } else {
+        solidcraft_engine::doc::naming::face_names_ready(model_body)
+    }
+}
+
+/// Whether [`name_followed`] still has to have the face names of `model_body` worked out. An
+/// imported mesh's are never asked for: all its faces are its import's.
+pub(crate) fn names_missing(app: &SolveApp, model_body: &solidcraft_engine::doc::ModelBody) -> bool {
+    !imported_mesh(app, model_body) && followed_names(model_body).is_none()
+}
+
+/// The feature that made face `index` of `model_body`, as Edit Feature finds it, read from
+/// [`followed_names`]; `None` while they are not known.
+pub(crate) fn followed_face_feature(app: &SolveApp, model_body: &solidcraft_engine::doc::ModelBody, index: usize) -> Option<u64> {
+    if imported_mesh(app, model_body) {
+        return Some(model_body.feature);
+    }
+    crate::context_menu::face_feature_named(app, model_body, index, &followed_names(model_body)?)
+}
+
+thread_local! {
+    /// The thread working out the face names of what is picked or under the pointer
+    /// ([`name_in_background`]): one at a time. Nothing stops it early, so the world it names,
+    /// and with it a design closed meanwhile, stays in memory until it is done.
+    static NAMING: std::cell::RefCell<Option<std::thread::JoinHandle<()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether face names are still being worked out ([`name_in_background`]).
+pub(crate) fn naming_at_work() -> bool {
+    NAMING.with(|naming| naming.borrow().as_ref().is_some_and(|thread| !thread.is_finished()))
+}
+
+/// Waits for the thread [`name_in_background`] started, if one is at work.
+#[cfg(test)]
+pub(crate) fn finish_naming() {
+    if let Some(thread) = NAMING.with(|naming| naming.borrow_mut().take()) {
+        thread.join().unwrap();
+    }
+}
+
+/// Has the face names the picked face or edge, the face under the pointer and a click waiting for
+/// its values ([`crate::feature_dims::waiting_body`]) need worked out on a thread of their own, so
+/// the window does not wait for a body's history to be walked (seconds on a large assembly).
+/// Meanwhile the timeline lights the feature that made the body, and the face's own creator at the
+/// first frame after. In the Features selection mode the face under the pointer lights all the
+/// faces of its feature, on any body, so there every visible body is named.
+///
+/// `true` while names are being worked out: the window keeps drawing until they are, so the light
+/// moves without waiting for the pointer to.
+pub(crate) fn name_followed(app: &SolveApp) -> bool {
+    use solidcraft_engine::Sel;
+    if naming_at_work() {
+        return true;
+    }
+    let hovered = match &app.viewport.hover {
+        Some(crate::viewport::Hit::Face { body, .. }) => Some(body.clone()),
+        _ => None,
+    };
+    let picked = app.session.selection.iter().find_map(|s| match s {
+        Sel::Face { body, .. } | Sel::Edge { body, .. } => Some(body.clone()),
+        _ => None,
+    });
+    let whole_feature = hovered.is_some() && crate::selection_mode::lights_features(app);
+    let world = if whole_feature { crate::open_meshing::shown_world(app) } else { crate::open_meshing::still_world(app) };
+    let missing = |name: &String| world.body(name).is_some_and(|b| names_missing(app, b));
+    let mut cold: Vec<String> = [picked, crate::feature_dims::waiting_body(), hovered].into_iter().flatten().filter(missing).collect();
+    if whole_feature {
+        cold.extend(world.bodies.iter().filter(|b| names_missing(app, b) && app.body_visible(&b.name)).map(|b| b.name.clone()));
+    }
+    !cold.is_empty() && name_in_background(world, cold)
+}
+
+/// Works out the face names of `bodies` in `world`, in that order, on a thread of its own;
+/// `false` when none was started (one is still at work, or no thread: the web build).
+fn name_in_background(world: std::sync::Arc<solidcraft_engine::doc::ModelState>, bodies: Vec<String>) -> bool {
+    if cfg!(target_arch = "wasm32") || naming_at_work() {
+        return false;
+    }
+    NAMING.with(|naming| {
+        let mut naming = naming.borrow_mut();
+        *naming = std::thread::Builder::new()
+            .name("pick-names".into())
+            .spawn(move || {
+                for b in bodies.iter().filter_map(|name| world.body(name)) {
+                    let _ = solidcraft_engine::doc::naming::face_names(b);
+                }
+            })
+            .ok();
+        naming.is_some()
+    })
 }
 
 /// The sketch feature `id`, when the design has one.
@@ -297,6 +414,10 @@ pub(crate) fn picked_feature(app: &SolveApp) -> Option<u64> {
         | Sel::ExternalSketchPoint { sketch, .. }
         | Sel::PlacedSketchPoint { sketch, .. }
         | Sel::SketchCurve { sketch: Some(sketch), .. } => sketch_feature(app, *sketch),
+        // A point of the open sketch named with it, as a 3D point of it always is.
+        Sel::SketchPoint { id } if Sel::point_sketch(id).is_some_and(|(sketch, _)| app.session.active_sketch == Some(sketch)) => {
+            app.session.active_sketch.and_then(|sketch| sketch_feature(app, sketch))
+        }
         item if of_open_sketch(item) => app
             .tree
             .open_sketch_pick
@@ -317,10 +438,14 @@ pub(crate) fn from_view(app: &SolveApp) -> [Option<u64>; 2] {
 
 /// Whether `item` is a curve, point, midpoint or constraint of the open sketch that names no
 /// sketch: it means whichever sketch is open, and a pick of it outlives Finish Sketch (a command
-/// started from it takes it).
+/// started from it takes it). A point Finish Sketch left named with its sketch is not one.
 fn of_open_sketch(item: &solidcraft_engine::Sel) -> bool {
     use solidcraft_engine::Sel;
-    matches!(item, Sel::SketchCurve { sketch: None, .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. })
+    match item {
+        Sel::SketchPoint { id } => Sel::point_sketch(id).is_none(),
+        Sel::SketchCurve { sketch: None, .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } => true,
+        _ => false,
+    }
 }
 
 /// Note which sketch was open when the picks of open-sketch geometry were made. The same picks
@@ -432,9 +557,11 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::SurfaceUntrim { .. } => "surface_untrim",
         FeatureKind::SurfaceBlend { .. } => "surface_blend",
         FeatureKind::SurfaceBoundary { .. } | FeatureKind::SurfaceNetwork { .. } => "surface_boundary",
+        FeatureKind::SurfaceTspline { .. } => "surface_tspline",
         FeatureKind::SurfaceMatch { .. } => "continuity",
         FeatureKind::SurfaceFair { .. } => "surface_fair",
-        FeatureKind::SurfaceRebuild { .. } => "surface_fair",
+        FeatureKind::SurfaceRebuild { .. } | FeatureKind::SurfaceFromNet { .. } => "surface_fair",
+        FeatureKind::EditFace { .. } => "surface_fair",
         FeatureKind::SurfaceMorph { .. } => "surface_morph",
         FeatureKind::Revolve { .. } => "revolve",
         FeatureKind::Fillet { .. } => "fillet",
@@ -476,7 +603,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::Sweep { .. } => "sweep",
         FeatureKind::Shell { .. } => "shell",
         FeatureKind::Dome { .. } => "dome",
-        FeatureKind::Draft { .. } => "draft",
+        FeatureKind::Draft { .. } | FeatureKind::PartingDraft { .. } => "draft",
         FeatureKind::Split { .. } => "split",
         FeatureKind::Move { .. } | FeatureKind::TransformFace { .. } => "move",
         FeatureKind::CapturePosition { .. } => "capture",
@@ -771,11 +898,10 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         v.push(rule.one(Item::action("ui.editFeature", edit, icon).with(json!({ "feature": id }))));
     }
     if matches!(feature.kind, FeatureKind::Sketch { .. }) {
-        // Redefine Sketch Plane and the sketch's own colour (#18115), from the sketch's own menu,
-        // which already has the rule on it.
+        // Reuse the sketch menu's in-place edit, plane and colour entries with their selection rules.
         let from_sketch = crate::context_menu::items(app, &crate::context_menu::Target::Sketch { id })
             .into_iter()
-            .filter(|item| item.id == "ui.redefineSketch" || item.id == "sketch.set_color");
+            .filter(|item| matches!(item.id.as_str(), "ui.editSketchInPlace" | "ui.redefineSketch" | "sketch.set_color"));
         v.extend(from_sketch);
     }
     if let Some(sketch) = TimelineKind::of(&feature.kind).profile_sketch() {
@@ -813,7 +939,9 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let find = if rule.many { json!({ "features": targets }) } else { json!({ "feature": id }) };
     v.push(Item::action("ui.findBrowser", "Find in Browser", "list").with(find));
     if !rule.many {
+        v.extend(convert_blend_items(&feature.kind, id));
         v.extend(transfer_items(&feature.kind, id));
+        v.extend(kept_items(doc, id));
     }
     v.extend([
         Item::sep(),
@@ -890,6 +1018,22 @@ pub(crate) fn transfer_tip(doc: &Document, kind: &FeatureKind) -> Option<String>
     let bodies = bodies.iter().map(|b| crate::i18n::tr_name(&b.0)).collect::<Vec<_>>().join(", ");
     let (from, to) = (component(*from), component(*to));
     Some(solidcraft_ui_text::format("timeline.body_transfer_moves", &[("bodies", &bodies), ("from", &from), ("to", &to)]))
+}
+
+/// In-place Fillet <-> Chamfer conversion menu item for History, Browser and 2D Timeline menus
+/// (#31985). Disabled with the engine's refusal reason when the blend does not map one-to-one.
+pub(crate) fn convert_blend_items(kind: &FeatureKind, id: u64) -> Vec<Item> {
+    let (label_key, icon, target) = match kind {
+        FeatureKind::Fillet { .. } => ("timeline.convert_to_chamfer", "chamfer", "chamfer"),
+        FeatureKind::Chamfer { .. } => ("timeline.convert_to_fillet", "fillet", "fillet"),
+        _ => return Vec::new(),
+    };
+    let refusal = solidcraft_engine::convert_blend_refusal(kind);
+    vec![
+        Item::action("solid.convert_blend", solidcraft_ui_text::tr_by_id(label_key), icon)
+            .with(json!({ "feature": id, "target": target }))
+            .off_because(refusal),
+    ]
 }
 
 /// A body transfer's menu items, in the History and in the Browser (#26732): Find in Browser for
@@ -1124,18 +1268,93 @@ pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_secs_f32(OPEN_REBUILD_IDLE));
         return;
     }
+    // Its bodies are new ones: meshed on the rebuild's threads, not in the frame that takes them.
+    app.session.draw_recheck_at(crate::prefs::drawn_quality(app));
     app.session.begin_recheck();
     let wake = ctx.clone();
     app.session.on_recheck_end(std::sync::Arc::new(move || wake.request_repaint()));
     let said = app.session.settle_recheck(false);
     if !said.is_empty() {
         app.set_status(said.join(" "), false);
+        app.status_use_rebuilt = rebuilt_to_use(app);
     }
     if app.session.recheck_waiting() {
         // A design edited while it rebuilt is rebuilt again from a later idle frame, which nothing
         // else asks for.
         ctx.request_repaint_after(std::time::Duration::from_secs_f32(OPEN_REBUILD_IDLE));
     }
+}
+
+/// Whether a body of the design is kept as it was saved and there is a rebuilt one to use, for each
+/// of those the message names.
+fn rebuilt_to_use(app: &SolveApp) -> bool {
+    let bodies = app.session.rebuilt_to_use();
+    !bodies.is_empty() && app.status_rebuilt_bodies.iter().all(|b| bodies.contains(b))
+}
+
+/// The status line of an open whose `reply` says a body is kept as it was saved offers the
+/// rebuilt one.
+pub(crate) fn offer_rebuilt(app: &mut SolveApp, reply: &Value) {
+    let says = |w: &Value| w.as_str().is_some_and(|w| w.contains("The body as it was saved is kept"));
+    if reply.get("warnings").and_then(Value::as_array).and_then(|w| w.first()).is_some_and(says) {
+        app.status_use_rebuilt = rebuilt_to_use(app);
+        app.notice_frame.status_history = app.undo_history();
+    }
+}
+
+/// An edit of a feature before a body kept as it was saved changes nothing in the body shown: say
+/// so on the status line, with the button that shows the rebuilt body. However the edit was made
+/// (a dialog, a sketch, a parameter), it is seen in the design it left. An error the edit gave
+/// stays in front.
+pub(crate) fn tick_kept_bodies(app: &mut SolveApp) {
+    if app.kept_seen == Some((app.session.uid, app.session.revision)) {
+        return;
+    }
+    app.kept_seen = Some((app.session.uid, app.session.revision));
+    if app.offers_rebuilt() && !rebuilt_to_use(app) {
+        // Switched or undone: there is no rebuilt body to offer any more.
+        app.status = None;
+        app.status_use_rebuilt = false;
+    }
+    let bodies = app.session.take_ignored_edits();
+    if bodies.is_empty() {
+        return;
+    }
+    let names = bodies.iter().map(|b| crate::i18n::tr_name(b)).collect::<Vec<_>>().join(", ");
+    let said = match bodies.len() {
+        1 => tr!("kept_body.edit_ignored_one", body = &names),
+        _ => tr!("kept_body.edit_ignored_other", bodies = &names),
+    };
+    match app.status.take() {
+        Some((failed, _, true)) => app.set_localized_status(format!("{failed} {said}"), true),
+        _ => app.set_localized_status(said, false),
+    }
+    // The button switches the bodies named, not others kept as well.
+    let to_use = app.session.rebuilt_to_use();
+    app.status_rebuilt_bodies = bodies.into_iter().filter(|b| to_use.contains(b)).collect();
+    app.status_use_rebuilt = !app.status_rebuilt_bodies.is_empty();
+}
+
+/// What a feature that keeps a body as it was saved is for, in its tooltip.
+pub(crate) fn kept_tip(doc: &Document, id: u64) -> Option<String> {
+    let feature = doc.feature(id)?;
+    if !matches!(feature.kind, FeatureKind::Import { .. } | FeatureKind::Remove { .. }) {
+        return None;
+    }
+    let kept = solidcraft_engine::cmd::kept_body::kept_as_saved(doc);
+    let k = kept.iter().find(|k| k.base == id || k.remove == Some(id))?;
+    let body = crate::i18n::tr_name(&k.body);
+    Some(if k.base == id { tr!("kept_body.saved_tip", body = &body) } else { tr!("kept_body.remove_tip", body = &body) })
+}
+
+/// Use Rebuilt Body, in the menus of the two features that keep a body as it was saved.
+pub(crate) fn kept_items(doc: &Document, id: u64) -> Vec<Item> {
+    use solidcraft_engine::cmd::kept_body::{kept_as_saved, shown_name};
+    let kept = kept_as_saved(doc);
+    kept.iter()
+        .filter(|k| k.remove.is_some() && (k.base == id || k.remove == Some(id)))
+        .map(|k| Item::action("timeline.use_rebuilt", tr!("cmd.timeline.use_rebuilt"), "compute").with(json!({ "bodies": [shown_name(&kept, k)] })))
+        .collect()
 }
 
 /// SMLib's check of an import's parts runs on after the design shows (#17697). When it ends,
@@ -1182,6 +1401,21 @@ pub(crate) fn import_summary(report: &ImportReport) -> String {
     let counted =
         |key: &str, n: usize| solidcraft_ui_text::format(&format!("{key}_{}", if n == 1 { "one" } else { "other" }), &[("count", &n.to_string())]);
     let mut out = Vec::new();
+    // The unit is each file's own: in an assembly the sentence names the files, the first few.
+    let files_of = |kind: IssueKind| {
+        let files: Vec<&str> = report.issues.iter().filter(|i| i.kind == kind && !i.part.is_empty()).map(|i| i.part.as_str()).collect();
+        let more = if files.len() > 3 { ", …" } else { "" };
+        (!files.is_empty()).then(|| format!("{}{more}", files.iter().take(3).copied().collect::<Vec<_>>().join(", ")))
+    };
+    if report.issues.iter().any(|i| i.kind == IssueKind::UnitAssumed && i.part.is_empty()) {
+        out.push(tr!("import_report.unit_assumed").to_string());
+    }
+    if let Some(files) = files_of(IssueKind::UnitAssumed) {
+        out.push(tr!("import_report.unit_assumed_parts", files = &files));
+    }
+    if let Some(files) = files_of(IssueKind::PositionUnitAssumed) {
+        out.push(tr!("import_report.unit_assumed_positions", files = &files));
+    }
     if report.parts > 1 && report.solids < report.parts {
         out.push(tr!("import_report.solids", solids = &report.solids.to_string(), parts = &report.parts.to_string()));
     }
@@ -1840,7 +2074,10 @@ impl history_bar::Contents for BarSteps<'_> {
             let sketch_state = matches!(kind, TimelineKind::Sketch).then(|| sketch_states.get(*id)).flatten();
             let res = results.get(&app.session.model, at, *id);
             let rolled = i >= self.marker_view;
-            let transfer = || app.session.doc.feature(*id).and_then(|f| transfer_tip(&app.session.doc, &f.kind));
+            let transfer = || {
+                let doc = &app.session.doc;
+                doc.feature(*id).and_then(|f| transfer_tip(doc, &f.kind)).or_else(|| kept_tip(doc, *id))
+            };
             let tip = || feature_tooltip(name, ty, res, rolled, sketch_state, transfer());
             let display_name = crate::i18n::tr_name(name);
             let rect = s.step(&history_bar::Step {
@@ -2302,6 +2539,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(super::import_summary(&repaired), "Small flaws were repaired in 1 part.");
+        // A unit the reader does not know: the sentence says so and how to put the size right.
+        let assumed = ImportReport { issues: vec![issue(IssueKind::UnitAssumed, None, 0, "…")], ..repaired };
+        assert_eq!(
+            super::import_summary(&assumed),
+            "The file's length unit wasn't recognized, so its sizes were taken as millimeters. If it was drawn in inches, scale it by 25.4."
+        );
+        // In an assembly: the part files by name, and the assembly file for its positions alone.
+        let about = |kind, file: &str| ImportIssue { part: file.into(), ..issue(kind, None, 0, "…") };
+        let mut named = ImportReport { issues: vec![about(IssueKind::UnitAssumed, "BRACKEU.prt")], ..assumed };
+        assert_eq!(
+            super::import_summary(&named),
+            "Length unit not recognized in BRACKEU.prt: its sizes were taken as millimeters. If a part was drawn in inches, scale only that part by 25.4."
+        );
+        named.issues = ["a.prt", "b.prt", "c.prt", "d.prt"].map(|f| about(IssueKind::UnitAssumed, f)).to_vec();
+        assert!(super::import_summary(&named).contains("in a.prt, b.prt, c.prt, …: "), "{}", super::import_summary(&named));
+        named.issues = vec![about(IssueKind::PositionUnitAssumed, "TOP.asm")];
+        assert_eq!(
+            super::import_summary(&named),
+            "Length unit not recognized in TOP.asm: the positions of the parts it places were taken as millimeters."
+        );
     }
 
     #[test]
@@ -2382,7 +2639,7 @@ mod tests {
             ("two_edges", PointDef::TwoEdges { a: point(), b: point() }),
             ("three_planes", PointDef::ThreePlanes { a: point(), b: point(), c: point() }),
             ("center", PointDef::Center { of: point() }),
-            ("edge_plane", PointDef::EdgeAndPlane { edge: point(), plane: point() }),
+            ("edge_plane", PointDef::EdgeAndPlane { edge: point(), plane: point(), other_side: false }),
             ("along_path", PointDef::AlongPath { path: point(), t: "0.5".into(), chain: false }),
             ("average", PointDef::Average { points: vec![point(), point()] }),
         ] {
@@ -2393,7 +2650,7 @@ mod tests {
             ("axis_point", PlaneRef::AxisPoint { axis: reference(), point: reference() }),
             ("two_edges", PlaneRef::TwoEdges { a: reference(), b: reference() }),
             ("three_points", PlaneRef::ThreePoints { a: reference(), b: reference(), c: reference() }),
-            ("tangent", PlaneRef::Tangent { face: reference(), at: Vec3::ZERO, reference: None, angle: None }),
+            ("tangent", PlaneRef::Tangent { face: reference(), at: Vec3::ZERO, reference: None, angle: None, point: None }),
             ("along_path", PlaneRef::AlongPath { path: reference(), t: "0.5".into(), chain: false, lie_along: false }),
             ("perpendicular", PlaneRef::Perpendicular { plane: reference(), line: reference() }),
         ] {
@@ -2423,6 +2680,10 @@ mod tests {
                 "surface.rebuild",
                 json!({"type":"surface_rebuild", "body":"A", "faces":[[0,0,0]], "degree":{"u":3,"v":3}, "spans":{"u":4,"v":4}, "tolerance":"0.01"}),
             ),
+            (
+                "surface.from_net",
+                json!({"type":"surface_from_net", "net":{"degree":{"u":1,"v":1}, "control_points":[[[0,0,0],[0,1,0]],[[1,0,0],[1,1,0]]]}}),
+            ),
             ("solid.rib", json!({"type":"rib", "sketch":0, "curves":[], "thickness":"2"})),
             ("solid.web", json!({"type":"rib", "sketch":0, "curves":[], "thickness":"2", "web":true})),
             ("solid.finger_joint", json!({"type":"finger_joint", "bodies":["A","B"], "count":3, "clearance":"0"})),
@@ -2438,6 +2699,8 @@ mod tests {
     fn a_path_pattern_keeps_its_path_icon_in_history() {
         use solidcraft_engine::doc::{FeatureKind, PatternKind};
         let feature = FeatureKind::Pattern {
+            faces: Vec::new(),
+            faces_body: None,
             body_name_template: None,
             body_name_start: None,
             features: Vec::new(),
@@ -3534,6 +3797,22 @@ mod tests {
         assert_eq!(crate::timeline::picked_feature(&h.app), None, "the next sketch is not lit for the last one's pick");
     }
 
+    /// A point named with its sketch (a 3D point of a sketch always is) lights that sketch while
+    /// it is open, and nothing once another sketch is.
+    #[test]
+    fn a_point_named_with_its_sketch_lights_it_only_while_it_is_open() {
+        let mut h = Harness::new();
+        let first = h.app.run("sketch.create", json!({"plane": "XY", "name": "First"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.session.selection = vec![solidcraft_engine::Sel::SketchPoint { id: format!("{first}:w:0") }];
+        crate::timeline::follow_view_pick(&mut h.app);
+        assert_eq!(crate::timeline::picked_feature(&h.app), Some(first), "a 3D point of the open sketch lights it");
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XZ", "name": "Second"})).unwrap();
+        h.app.session.selection = vec![solidcraft_engine::Sel::SketchPoint { id: format!("{first}:w:0") }];
+        crate::timeline::follow_view_pick(&mut h.app);
+        assert_eq!(crate::timeline::picked_feature(&h.app), None, "the second sketch is not lit for a point of the first");
+    }
+
     /// A face picked in the view lights the feature that made it, the hole rather than the block
     /// it was cut into, and scrolls both timelines to it once; hovering finds the same feature.
     #[test]
@@ -3578,6 +3857,91 @@ mod tests {
             assert!(shown(&h), "left={left}: the pick scrolled the hole into the timeline");
             assert!(h.app.tree.timeline_reveal.is_none(), "left={left}: once, not on every frame");
         }
+    }
+
+    /// Passing the pointer over a face, or picking it, must not work out the face names of a body
+    /// nobody named yet: on a large design just opened that walks its history on the window
+    /// thread, at every frame the timeline follows the pick. The body's own feature lights
+    /// meanwhile, the names are worked out on a thread of their own, and the face's creator
+    /// lights once they are known.
+    #[test]
+    fn hovering_or_picking_a_face_does_not_name_a_body_nobody_named() {
+        use solidcraft_engine::doc::naming::{face_names, face_names_ready};
+        use solidcraft_engine::doc::{ModelBody, ModelState};
+
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Block", "body_name": "Plate"})).unwrap();
+        let hole = h.app.run("solid.cylinder", json!({"base": [10, 10, -1], "radius": 3, "height": 12, "operation": "cut", "name": "Hole"})).unwrap()
+            ["feature"]
+            .as_u64()
+            .unwrap();
+        let world = crate::open_meshing::session_world(&h.app.session);
+        let named = world.bodies.first().unwrap();
+        let index = face_names(named).iter().position(|name| solidcraft_engine::doc::persistent_name::made_by(name) == Some(hole)).unwrap();
+
+        // The same shape with nothing worked out: a body whose names nobody has asked for.
+        let cold = ModelBody::new(named.name.clone(), named.body.clone(), named.feature);
+        assert!(face_names_ready(&cold).is_none());
+        // How many bodies had their names worked out: the hover and the pick leave this at 0.
+        let worked_out = |body: &ModelBody| usize::from(face_names_ready(body).is_some());
+        assert_eq!(super::body_feature(&h.app, &cold, Some(index)), Some(named.feature), "the body's own feature lights meanwhile");
+        assert_eq!(worked_out(&cold), 0, "the window worked the names out");
+        assert_eq!(super::body_feature(&h.app, &cold, None), Some(named.feature));
+        assert_eq!(worked_out(&cold), 0);
+
+        // A picked face's names are worked out on a thread, one at a time.
+        let mut cold_world = ModelState::default();
+        cold_world.bodies.push(cold);
+        let cold_world = std::sync::Arc::new(cold_world);
+        assert!(super::name_in_background(cold_world.clone(), vec![named.name.clone()]), "a thread works the names out");
+        super::finish_naming();
+        assert_eq!(worked_out(cold_world.body(&named.name).unwrap()), 1, "the thread worked the names out");
+        // Once they are known the hovered or picked face finds its creator.
+        assert!(face_names_ready(named).is_some());
+        assert_eq!(super::body_feature(&h.app, named, Some(index)), Some(hole), "a named body's face finds the hole");
+        h.app.run("select.set", json!({"items": [{"type": "face", "body": named.name.clone(), "index": index, "point": [0, 0, 0]}]})).unwrap();
+        assert_eq!(super::picked_feature(&h.app), Some(hole), "the picked face lights the hole");
+    }
+
+    /// A hover alone has the names of the body under the pointer worked out, on a body the last
+    /// command made and nobody named: the body's own feature lights at first, then the face's
+    /// creator, without the pointer moving or a pick.
+    #[test]
+    fn a_hovered_face_moves_the_light_to_its_creator_once_the_names_are_known() {
+        use solidcraft_engine::doc::naming::{face_names, face_names_ready};
+        let plate = || {
+            let mut h = Harness::new();
+            h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Block", "body_name": "Plate"})).unwrap();
+            let hole =
+                h.app.run("solid.hole", json!({"position": [10, 10, 10], "diameter": 6, "depth": "10 mm", "name": "Hole"})).unwrap()["feature"]
+                    .as_u64()
+                    .unwrap();
+            // Exact names of the cut can already be resolved when its evaluation is cached.
+            // An in-place Move keeps its naming history instead of detaching it for the cache,
+            // so the hover meets a genuinely unnamed body while the hole stays the face's maker.
+            h.app.run("solid.move", json!({"bodies": ["Plate"], "translate": [1, 0, 0]})).unwrap();
+            (h, hole)
+        };
+        // The hole's face, found on a second plate, so nobody asks the first one for its names.
+        let (twin, made) = plate();
+        let twin = crate::open_meshing::session_world(&twin.app.session);
+        let index = face_names(twin.body("Plate").unwrap())
+            .iter()
+            .position(|name| solidcraft_engine::doc::persistent_name::made_by(name) == Some(made))
+            .unwrap();
+
+        let (mut h, hole) = plate();
+        super::finish_naming();
+        let world = crate::open_meshing::still_world(&h.app);
+        let body = world.body("Plate").unwrap();
+        let block = body.feature;
+        assert!(face_names_ready(body).is_none(), "nobody named the body the last command made");
+        h.app.viewport.hover = Some(crate::viewport::Hit::Face { body: "Plate".into(), index, point: cad_values::Vec3::ZERO });
+        assert_eq!(super::hovered_feature(&h.app), Some(block), "the body's own feature lights at first");
+        assert!(super::name_followed(&h.app), "the hover starts the naming, and the window keeps drawing");
+        super::finish_naming();
+        assert_eq!(super::hovered_feature(&h.app), Some(hole), "then the hole");
+        assert!(!super::name_followed(&h.app), "nothing is left to work out");
     }
 
     #[test]
@@ -3853,6 +4217,25 @@ mod tests {
         h.app.run("select.set", json!({"items": [{"type": "feature", "id": ids(&h, &["First"])[0]}]})).unwrap();
         h.step(&json!({"click": {"handle": "timeline:Second"}, "shift": true})).unwrap();
         assert_eq!(super::selected_feature_ids(&h.app), ids(&h, &["First", "Second"]));
+    }
+
+    #[test]
+    fn edit_sketch_in_place_from_either_history_layout_leaves_the_solid_built() {
+        for left in [false, true] {
+            let mut h = Harness::new();
+            h.app.run("view.history_layout", json!({"dock":if left { "left" } else { "bottom" }})).unwrap();
+            let id = h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap()["sketch"].as_u64().unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("solid.extrude", json!({"sketch":"Base","distance":10})).unwrap();
+            h.settle();
+            h.step(&json!({"click":{"handle":"timeline:Base"},"button":"right"})).unwrap();
+            h.step(&json!({"widget":"Edit Sketch in Place"})).unwrap();
+            h.settle();
+            assert_eq!(h.app.session.active_sketch, Some(id));
+            assert_eq!(h.app.session.doc.marker, None);
+            assert_eq!(h.app.session.model.state().bodies.len(), 1);
+        }
     }
 
     /// Delete in the menu of a selected feature deletes the whole selection in one undo step,
@@ -5142,7 +5525,9 @@ mod tests {
     /// the first frame of the same design, which builds them. `every_chip`: each feature has its
     /// own chip (no run folds), in the design's order.
     fn assert_a_warm_frame_matches_the_first(h: &mut Harness, every_chip: bool, what: &str) {
-        h.frames(2);
+        // Let the visible scrollbar finish animating before comparing the two frames.
+        let settle = (h.ctx.global_style().animation_time * 60.0).ceil() as usize + 2;
+        h.frames(settle.max(2));
         let bar = |h: &Harness| {
             let card = h.app.shell.history.expect("the History bar is shown");
             let shapes: Vec<egui::epaint::ClippedShape> =
@@ -5529,5 +5914,49 @@ mod tests {
             check(&mut h, b, "another tab's design", true, |h| parked = Some(std::mem::replace(&mut h.app.session, other)));
             check(&mut h, b, "back to the first tab", true, |h| h.app.session = parked.take().expect("the first tab"));
         }
+    }
+
+    #[test]
+    fn context_menu_converts_fillet_and_chamfer_in_place_and_explains_refusals() {
+        use crate::context_menu::{Target, items, run_item};
+
+        let mut h = Harness::new();
+        let _lang = solidcraft_ui_text::scope("en");
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 30, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+        let box_id = h.app.session.doc.features[0].id;
+        assert!(
+            items(&h.app, &Target::Timeline { feature: box_id }).iter().all(|item| item.id != "solid.convert_blend"),
+            "non-blend features do not offer blend conversion"
+        );
+
+        let fillet_id =
+            h.app.run("solid.fillet", json!({"edges": [[15, 0, 20]], "radius": 3, "name": "EdgeTreat"})).unwrap()["feature"].as_u64().unwrap();
+        for target in [Target::Timeline { feature: fillet_id }, Target::Feature { id: fillet_id }] {
+            let entries = items(&h.app, &target);
+            let convert = entries.iter().find(|item| item.id == "solid.convert_blend").expect("Convert to Chamfer item");
+            assert_eq!(convert.label, "Convert to Chamfer");
+            assert!(convert.enabled && convert.tip.is_none());
+        }
+        let convert = items(&h.app, &Target::Timeline { feature: fillet_id }).into_iter().find(|item| item.id == "solid.convert_blend").unwrap();
+        run_item(&mut h.app, &convert, egui::pos2(0.0, 0.0));
+        assert!(matches!(h.app.session.doc.feature(fillet_id).unwrap().kind, FeatureKind::Chamfer { .. }));
+
+        let convert_back = items(&h.app, &Target::Feature { id: fillet_id })
+            .into_iter()
+            .find(|item| item.id == "solid.convert_blend")
+            .expect("Convert to Fillet item");
+        assert_eq!(convert_back.label, "Convert to Fillet");
+        assert!(convert_back.enabled && convert_back.tip.is_none());
+        run_item(&mut h.app, &convert_back, egui::pos2(0.0, 0.0));
+        assert!(matches!(h.app.session.doc.feature(fillet_id).unwrap().kind, FeatureKind::Fillet { .. }));
+
+        // Non-1:1 blends show the item disabled with the refusal reason tooltip.
+        let angle_cmd = json!({"edges": [[15, 30, 20]], "distance": 2, "angle": "30 deg", "name": "Angled"});
+        let angle_chamfer = h.app.run("solid.chamfer", angle_cmd).unwrap()["feature"].as_u64().unwrap();
+        let entries = items(&h.app, &Target::Timeline { feature: angle_chamfer });
+        let disabled = entries.iter().find(|item| item.id == "solid.convert_blend").expect("disabled Convert to Fillet item");
+        assert!(!disabled.enabled);
+        assert!(disabled.tip.as_deref().is_some_and(|tip| tip.contains("distance-and-angle")));
     }
 }

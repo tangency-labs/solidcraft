@@ -624,6 +624,25 @@ fn faces_tell_their_holes_from_bosses_and_ends() {
         "a boss is no hole"
     );
 
+    // round ones (a bolt hole, a stud): a rim on a cylinder is read from its axis
+    let base = block(&mut k, [0.0; 3], [100.0, 100.0, 10.0]);
+    let bore = create_cylinder(&mut k, Point3::new(50.0, 50.0, -1.0), 3.0, 12.0).unwrap();
+    let mut bored = boolean_difference(&mut k, base, bore).unwrap();
+    let top = top_of(&k, &bored);
+    assert_eq!(
+        hole_loops(&k, &mut bored, top).unwrap().len(),
+        1,
+        "a round hole"
+    );
+    let base = block(&mut k, [0.0; 3], [100.0, 100.0, 10.0]);
+    let stud = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 3.0, 5.0).unwrap();
+    let mut studded = boolean_union(&mut k, base, stud).unwrap();
+    let top = top_of(&k, &studded);
+    assert!(
+        hole_loops(&k, &mut studded, top).unwrap().is_empty(),
+        "a stud is no hole"
+    );
+
     let mut rod = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 15.0, 50.0).unwrap();
     let side = face_at(&k, &rod, [65.0, 50.0, 10.0], [65.0, 50.0, 60.0]);
     assert!(

@@ -352,6 +352,32 @@ impl ArenaPair<'_> {
             .ok_or_else(|| invalid("handle names an absent B-rep"))
     }
 
+    /// The shells of the faces at the face, edge or vertex `h`, read through each
+    /// face's primary face use (#34101).
+    fn topo_shells(&self, h: H) -> crate::Result<Vec<crate::topology::ShellId>> {
+        let faces = match h.kind {
+            K_FACE => vec![h],
+            K_EDGE => ProtoTopology::edge_faces(self, h)?,
+            K_VERTEX => ProtoTopology::vertex_use_faces(self, h)?
+                .into_iter()
+                .flatten()
+                .collect(),
+            _ => return Err(invalid("not a face, edge or vertex handle")),
+        };
+        let b = self.brep_r(h)?;
+        let mut shells = Vec::new();
+        for f in faces {
+            if let Some(fu) = b.face(fid(f))?.faceuse {
+                if let Some(s) = b.faceuse(fu)?.shell {
+                    if !shells.contains(&s) {
+                        shells.push(s);
+                    }
+                }
+            }
+        }
+        Ok(shells)
+    }
+
     /// The edge's curve handle (`ProtoBrep::edge_curve`'s shape).
     #[allow(clippy::option_option)]
     fn edge_curve_h(&self, e: H) -> Option<Option<H>> {
@@ -860,8 +886,8 @@ impl ProtoBrep<H> for ArenaPair<'_> {
             return Err(invalid("not a face handle"));
         }
         let b = self.brep_m(face)?;
-        b.face(fid(face))
-            .map_err(|_| invalid("unknown face handle"))?;
+        let f = fid(face);
+        b.face(f).map_err(|_| invalid("unknown face handle"))?;
         let mut output = crate::topology::face::p1::UvDomainFromTrim {
             domain: Extent2d::new(),
             max_uv_loop_gap: 0.0,
@@ -870,7 +896,7 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         let result = crate::topology::face::p1::calculate_uv_domain_from_uv_trim_curves_into(
             k,
             b,
-            fid(face),
+            f,
             true,
             false,
             false,
@@ -973,7 +999,21 @@ impl ProtoBrep<H> for ArenaPair<'_> {
             }
             _ => None,
         };
-        let edges = crate::topology::face::p4::edges(b, fid(face), None, false, None)?;
+        let common = vx::common_edges(b, vid(start), Some(vid(end)), None)?;
+        let mut incident = Vec::new();
+        for e in common {
+            if ed::is_connected_to_face(b, e, Some(fid(face)))? {
+                incident.push(e);
+            }
+        }
+        if incident.is_empty() {
+            return Ok(None);
+        }
+        let edges = if incident.len() == 1 {
+            incident
+        } else {
+            crate::topology::face::p4::edges(b, fid(face), None, false, None)?
+        };
         let query = crate::geom::tools::CoincidentEdgeQuery {
             start_vertex: vid(start),
             end_vertex: vid(end),
@@ -1013,7 +1053,21 @@ impl ProtoBrep<H> for ArenaPair<'_> {
             return Err(invalid("not a face and two of its B-rep's vertices"));
         }
         let b = self.brep_r(face)?;
-        let edges = crate::topology::face::p4::edges(b, fid(face), None, false, None)?;
+        let common = vx::common_edges(b, vid(start), Some(vid(end)), None)?;
+        let mut incident = Vec::new();
+        for e in common {
+            if ed::is_connected_to_face(b, e, Some(fid(face)))? {
+                incident.push(e);
+            }
+        }
+        if incident.is_empty() {
+            return Ok(None);
+        }
+        let edges = if incident.len() == 1 {
+            incident
+        } else {
+            crate::topology::face::p4::edges(b, fid(face), None, false, None)?
+        };
         let query = crate::geom::tools::CoincidentEdgeQuery {
             start_vertex: vid(start),
             end_vertex: vid(end),
@@ -1046,6 +1100,52 @@ impl ProtoBrep<H> for ArenaPair<'_> {
             Self::entity_h(operand, e)
                 .ok_or_else(|| invalid("classification object without a handle"))
         })
+    }
+
+    fn source_point_3d_classify(
+        &mut self,
+        k: &Kernel,
+        topo: H,
+        found: Option<H>,
+        point: Point3,
+        tolerance: f64,
+    ) -> crate::Result<Option<PointClassification<H>>> {
+        use crate::topology::proto_topology::p1::proto::are_connected;
+        // Only an object of another shell: on the source's own shell the whole B-rep's
+        // classification is upstream's and stays.
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        if found.b == topo.b {
+            let found_shells = self.topo_shells(found)?;
+            let topo_shells = self.topo_shells(topo)?;
+            if found_shells.is_empty()
+                || topo_shells.is_empty()
+                || topo_shells.iter().any(|s| found_shells.contains(s))
+            {
+                return Ok(None);
+            }
+        }
+        let faces = match topo.kind {
+            K_FACE => vec![topo],
+            K_EDGE => ProtoTopology::edge_faces(self, topo)?,
+            _ => return Err(invalid("not a face or edge handle")),
+        };
+        // An edge's point is classified on each face of the edge in turn: the first that
+        // finds the edge or one of its ends.
+        for face in faces {
+            let mut pc = PointClassification::new(tolerance);
+            self.face_point_3d_classify(k, face, point, tolerance, true, &mut pc, None)?;
+            let on = match pc.point_class() {
+                PointClassType::Vertex | PointClassType::Edge => true,
+                PointClassType::Face => topo.kind == K_FACE,
+                _ => false,
+            };
+            if on && are_connected(&*self, Some(topo), pc.object())? {
+                return Ok(Some(pc));
+            }
+        }
+        Ok(None)
     }
 
     fn face_curve_on_classify(
