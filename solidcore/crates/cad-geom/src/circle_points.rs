@@ -203,7 +203,9 @@ pub fn gapped_cross(
 
 /// The way a centre mark's +x arm points once the mark is turned to lie along the straight edge
 /// from `ends[0]` to `ends[1]`: the edge's own way or a quarter turn of it, whichever lies nearest
-/// the plane's +x (from -45 degrees up to, but not including, 45 degrees), as a unit vector. A
+/// the plane's +x (from -45 degrees up to, but not including, 45 degrees), as a unit vector. An
+/// edge within a billionth of 45 degrees gives -45 whichever way it is rounded, so an edge read
+/// in the model and again on paper turns both the same way. A
 /// cross looks the same after each quarter turn, so each arm stays nearest the axis it is named
 /// for, and which way the edge runs makes no difference. `None` when the edge is no longer than
 /// `tol` (it is seen end on), `tol` is negative, or a value isn't finite.
@@ -217,7 +219,11 @@ pub fn cross_turn(ends: [Vec2; 2], tol: f64) -> Option<Vec2> {
         return None;
     }
     let u = run * (1.0 / len);
-    // The edge's way and its three quarter turns: exactly one lies in the half-open quarter.
+    // Below the quarter's upper limit, set a hair under 45 degrees. The lower limit is the same
+    // test a quarter turn on, so whatever the rounding, exactly one of the four passes both.
+    let below = |v: Vec2| v.y < v.x * (1.0 - 1e-9);
+    let next = |v: Vec2| Vec2::new(-v.y, v.x);
+    // The edge's way and its three quarter turns.
     [
         u,
         Vec2::new(-u.y, u.x),
@@ -225,7 +231,7 @@ pub fn cross_turn(ends: [Vec2; 2], tol: f64) -> Option<Vec2> {
         Vec2::new(u.y, -u.x),
     ]
     .into_iter()
-    .find(|v| v.x > 0.0 && v.y < v.x && v.y >= -v.x)
+    .find(|&v| below(v) && !below(next(v)))
 }
 
 /// `basis` turned in its own plane so its x runs as the +x arm of a mark that lies along the
@@ -859,6 +865,41 @@ mod tests {
         }
         let huge = [Vec2::new(-1.0e308, 0.0), Vec2::new(1.0e308, 0.0)];
         assert_eq!(cross_turn(huge, TOL), None, "longer than an f64 holds");
+    }
+
+    /// An edge along either diagonal turns a cross to -45 degrees, and so does one a rounding
+    /// step off it to either side; a thousandth of a degree off, the nearest quarter decides.
+    #[test]
+    fn a_cross_on_a_diagonal_turns_one_way_whatever_the_rounding() {
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let near = |end: Vec2, want: Vec2| {
+            let got = cross_turn([Vec2::ZERO, end], TOL);
+            assert!(
+                got.is_some_and(|got| got.dist(want) < 1e-12),
+                "{end:?}: {got:?}"
+            );
+        };
+        for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)] {
+            for long in [0.1_f64, 1.0, 8.93, 1234.5] {
+                for off in [long.next_down(), long, long.next_up()] {
+                    near(Vec2::new(sx * long, sy * off), Vec2::new(half, -half));
+                    near(Vec2::new(sx * off, sy * long), Vec2::new(half, -half));
+                }
+            }
+        }
+        let hair = 0.001_f64.to_radians();
+        for quarter in 0..4 {
+            let turn = f64::from(quarter) * std::f64::consts::FRAC_PI_2;
+            let diagonal = turn + std::f64::consts::FRAC_PI_4;
+            near(
+                Vec2::from_angle(diagonal - hair),
+                Vec2::from_angle(std::f64::consts::FRAC_PI_4 - hair),
+            );
+            near(
+                Vec2::from_angle(diagonal + hair),
+                Vec2::from_angle(hair - std::f64::consts::FRAC_PI_4),
+            );
+        }
     }
 
     /// A point turned about a centre keeps its distance from it: +x turned to +y goes a quarter
