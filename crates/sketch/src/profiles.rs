@@ -7,7 +7,7 @@
 //! the innermost loop containing it, so a circle inside a rectangle gives two profiles: the
 //! rectangle with a hole, and the disc.
 
-use cad_geom::curve_crossings::{chords_stand_for, control_box, curve_crossings, joined_smoothly, runs_within};
+use cad_geom::curve_crossings::{chords_stand_for, control_box, curve_crossings, joined_smoothly, runs_within, touches_line};
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::HashSet;
@@ -2283,7 +2283,10 @@ impl ExactCrossings {
                 if looked_at > EXACT_PAIRS {
                     return ExactCrossings { at: std::collections::HashMap::new(), segs: HashSet::default() };
                 }
-                if joined_smoothly(a, b, tol, TANGENT_ANGLE_TOL) {
+                // A curve that only touches a line keeps its chords: crossings a hair over the
+                // line, taken from the curves, are corners the drawing does not have (#31446).
+                let touch = (!*fa && touches_line(b, a.start(), a.end(), tol)) || (!*fb && touches_line(a, b.start(), b.end(), tol));
+                if touch || joined_smoothly(a, b, tol, TANGENT_ANGLE_TOL) {
                     continue;
                 }
                 let Some(found) = curve_crossings(a, b, tol) else { continue };
@@ -2623,17 +2626,13 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             {
                 continue;
             }
-            // Such a segment's chord was wrong about where it runs: an end near the chord alone,
-            // off the curve, cuts nothing.
-            if let Some(key @ (ci, s)) = seg_of(i)
-                && crossed.takes(key)
-                && let Some(p) = ends.get(k)
-                && exact.get(&ci).and_then(|ex| ex.get(s)).is_some_and(|seg| seg.distance_to(*p) > tol)
-            {
-                continue;
-            }
             if let Some(p) = ends.get(k)
                 && let Some(t) = sh.param_on(*p, tol)
+                // A segment whose crossings were taken from the curves had a chord that was wrong
+                // about where it runs: an end near the chord alone, off the curve, cuts nothing.
+                && !seg_of(i).is_some_and(|key @ (ci, s)| {
+                    crossed.takes(key) && exact.get(&ci).and_then(|ex| ex.get(s)).is_some_and(|seg| seg.distance_to(*p) > tol)
+                })
                 && let Some(cu) = cuts.get_mut(i)
             {
                 // Two curves a few micrometres apart cross a line at two points nearer each other

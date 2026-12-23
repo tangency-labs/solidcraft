@@ -249,6 +249,42 @@ pub fn chords_stand_for(
     })
 }
 
+/// Whether `seg` only touches the line through `a` and `b`: it comes within `tol` of the line and
+/// goes no further than `tol` past it. A curve whose tangent is the line, a hair over or short of
+/// it, does this; one that crosses it goes further on both sides.
+#[must_use]
+pub fn touches_line(seg: &Seg2, a: Vec2, b: Vec2, tol: f64) -> bool {
+    let Some(side) = (b - a).normalized().map(Vec2::perp) else {
+        return false;
+    };
+    [side, side * -1.0]
+        .into_iter()
+        .any(|to| !reaches(seg, a, to, tol) && reaches(seg, a, to, -tol))
+}
+
+/// Whether some point of `seg` lies more than `height` from `origin` towards `to`. Also true where
+/// that is not settled: an arc, or a curve that runs along that very level.
+fn reaches(seg: &Seg2, origin: Vec2, to: Vec2, height: f64) -> bool {
+    let over = |p: Vec2| (p - origin).dot(to) > height;
+    let mut pieces = vec![*seg];
+    let mut looked_at = 0;
+    while let Some(piece) = pieces.pop() {
+        looked_at += 1;
+        let Some(hull) = Hull::of(&piece) else {
+            return true;
+        };
+        if !hull.iter().any(over) {
+            continue;
+        }
+        if over(piece.start()) || over(piece.end()) || looked_at > MAX_PAIRS {
+            return true;
+        }
+        let (x, y) = piece.split_half();
+        pieces.extend([x, y]);
+    }
+    false
+}
+
 /// The box round the control points of `seg`, which holds the curve and every chord of it.
 /// `None` where [`curve_crossings`] takes no such segment.
 #[must_use]
@@ -393,6 +429,19 @@ mod tests {
             1e-6,
             1e-6
         ));
+    }
+
+    /// y = x (2 - x) / 2 has its top, 0.5, at x = 1: a level line there, or 1e-6 under it, is
+    /// touched; one 0.1 under it is crossed, and one 0.1 over it is not reached.
+    #[test]
+    fn a_curve_touches_a_line_it_neither_crosses_nor_misses() {
+        let conic = parabola(0.0, 2.0, [0.0, 1.0, 0.0]);
+        let touches = |y: f64| touches_line(&conic, Vec2::new(-1.0, y), Vec2::new(3.0, y), 1e-5);
+        assert!(touches(0.5));
+        assert!(touches(0.5 - 1e-6));
+        assert!(touches(0.5 + 1e-6));
+        assert!(!touches(0.4));
+        assert!(!touches(0.6));
     }
 
     /// Crossings at x = 0 and x = 1. Chords crossing 0.001 from each stand for them; one of them

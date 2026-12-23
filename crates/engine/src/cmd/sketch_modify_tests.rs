@@ -12125,6 +12125,28 @@ fn near_parallel_outlines_extrude_as_drawn() {
     }
 }
 
+/// An ellipse as wide and as tall as a rectangle touches its four sides. With its axis a hair off
+/// square, or a hair too wide, its curves meet each side twice within the node tolerance, and no
+/// longer crossing there it must stay the five profiles the drawing has: the ellipse and four
+/// corners (#31446).
+#[test]
+fn an_ellipse_touching_a_rectangle_keeps_its_five_profiles() {
+    // The ellipse and the corners fill the rectangle: 110 x 130 x 1. What bulges past a side is
+    // under 1e-4 mm².
+    for (major, minor) in [([0.0003, 65.0], 55.0), ([0.0, 65.0], 55.000001)] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-55, -65], "p1": [55, 65]}));
+        run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": major, "minor_radius": minor}));
+        assert_eq!(solidcraft_sketch::find_profiles(&sketch(&s)).len(), 5, "{major:?} {minor}");
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"profiles": "all", "distance": 1, "operation": "new"}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{major:?} {minor}");
+        let got = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+        assert!((got - 14300.0).abs() < 1e-3, "{major:?} {minor}: {got}");
+    }
+}
+
 /// Two closed splines that cross at four points, their regions picked by number and extruded:
 /// 0.69.0 saved `two-splines-picked-by-number-0.69.0.sc` from the commands below. A saved pick
 /// lists a free-form curve once for each chord along its region, so curves that cross plainly
