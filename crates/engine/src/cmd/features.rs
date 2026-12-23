@@ -1338,6 +1338,7 @@ pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
 /// [`solidcraft_doc::Document::eval`] reads it as mm. So does a bare number in a formula naming
 /// none (`1 + 0` is 1 in and 0 in).
 pub(super) fn built_length(s: &Session, e: &str) -> solidcraft_doc::Result<f64> {
+    typed(e)?;
     // Only a formula reads differently; a plain number needs no parameter values.
     if solidcraft_doc::expr::is_literal(e) {
         s.doc.eval(e, Kind::Length)
@@ -1346,9 +1347,22 @@ pub(super) fn built_length(s: &Session, e: &str) -> solidcraft_doc::Result<f64> 
     }
 }
 
+/// Refuse a value given as a number with a thousands separator, which evaluating reads as a
+/// product ([`solidcraft_doc::expr::thousands_separator`]). Only for a value being given: a saved
+/// one is read as it was built.
+pub(super) fn typed(e: &str) -> solidcraft_doc::Result<()> {
+    solidcraft_doc::expr::thousands_separator(e).map_or(Ok(()), |why| Err(solidcraft_doc::DocError::Expr(why)))
+}
+
+/// [`solidcraft_doc::Document::eval`] of a value being given, not of a saved one ([`typed`]).
+pub(super) fn typed_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind) -> solidcraft_doc::Result<f64> {
+    typed(e)?;
+    doc.eval(e, kind)
+}
+
 /// Whether `e` can be read as a `kind`: a length as the feature reads it ([`built_length`]).
 pub(super) fn check_expr(s: &Session, e: &str, kind: Kind, cmd: &str, what: &str) -> Result<()> {
-    let read = if kind == Kind::Length { built_length(s, e) } else { s.doc.eval(e, kind) };
+    let read = if kind == Kind::Length { built_length(s, e) } else { typed_value(&s.doc, e, kind) };
     read.map(|_| ()).map_err(|err| bad(cmd, format!("{what}: {err}")))
 }
 
@@ -1366,7 +1380,7 @@ pub(super) fn optional_expr(p: &Value, key: &str, cmd: &str) -> Result<Option<Ex
 /// A pattern count: a whole, unit-less number (see `expr::eval_count`).
 pub(super) fn check_count(s: &Session, e: &str, cmd: &str, what: &str) -> Result<()> {
     let (vals, _) = s.doc.param_values();
-    solidcraft_doc::expr::eval_count(e, &vals).map(|_| ()).map_err(|err| bad(cmd, format!("{what}: {err}")))
+    typed(e).and_then(|()| solidcraft_doc::expr::eval_count(e, &vals)).map(|_| ()).map_err(|err| bad(cmd, format!("{what}: {err}")))
 }
 
 /// A pattern's spacing `what` of zero, with `count` asking for more than one copy, puts every copy
@@ -3296,7 +3310,7 @@ pub(super) fn point_param(s: &Session, p: &Value, key: &str, cmd: &str) -> Resul
     let mut out = PointExpr::default();
     for (slot, (c, axis)) in out.iter_mut().zip(coords.into_iter().zip(["x", "y", "z"])) {
         let e = expr(&json!({ "v": c }), "v").ok_or_else(want)?;
-        let x = s.doc.eval(&e, Kind::Length).map_err(|err| bad(cmd, format!("{key} {axis}: {err}")))?;
+        let x = typed_value(&s.doc, &e, Kind::Length).map_err(|err| bad(cmd, format!("{key} {axis}: {err}")))?;
         if !(x.is_finite() && x.abs() < 1e9) {
             return Err(bad(cmd, format!("{key} {axis} is out of range")));
         }
@@ -3389,8 +3403,8 @@ pub(super) fn dir_expr_now(s: &Session, d: solidcraft_doc::DirExpr, key: &str, c
     let mut now = [0.0; 3];
     for ((slot, e), axis) in now.iter_mut().zip(&d).zip(["x", "y", "z"]) {
         // A parameter added as a plain number is a length, which a direction can't take as it is.
-        let x = s.doc.eval(e, Kind::Unitless).map_err(|err| {
-            let hint = if s.doc.eval(e, Kind::Length).is_ok() {
+        let x = typed_value(&s.doc, e, Kind::Unitless).map_err(|err| {
+            let hint = if typed_value(&s.doc, e, Kind::Length).is_ok() {
                 let noun = if key == "axis" { "an axis" } else { "a direction" };
                 format!(" ({noun} has no unit: divide a length by its unit, as in `n / 1 mm`)")
             } else {
@@ -5159,7 +5173,8 @@ fn world_move(s: &Session, p: &Value) -> Result<Value> {
     let mut transform = json!({});
     for key in ["translate", "origin"] {
         if let Some(coords) = point_param(s, p, key, cmd)? {
-            let values = coords.iter().map(|e| s.doc.eval(e, Kind::Length).map_err(|e| bad(cmd, e.to_string()))).collect::<Result<Vec<_>>>()?;
+            let values =
+                coords.iter().map(|e| typed_value(&s.doc, e, Kind::Length).map_err(|e| bad(cmd, e.to_string()))).collect::<Result<Vec<_>>>()?;
             transform[key] = json!(values);
         }
     }
@@ -5167,7 +5182,7 @@ fn world_move(s: &Session, p: &Value) -> Result<Value> {
         transform["axis"] = axis.clone();
     }
     if let Some(angle) = expr(p, "angle") {
-        transform["angle"] = json!(s.doc.eval(&angle, Kind::Angle).map_err(|e| bad(cmd, e.to_string()))?);
+        transform["angle"] = json!(typed_value(&s.doc, &angle, Kind::Angle).map_err(|e| bad(cmd, e.to_string()))?);
     }
     Ok(transform)
 }
@@ -6659,7 +6674,10 @@ fn pattern_direction(s: &Session, p: &Value, cmd: &str, k: &str, used: bool, ref
     // unit, so a length the row accepts below isn't refused here first.
     let vals = s.doc.evaluation_values();
     let check_length = |e: &str, what: &str| -> Result<()> {
-        solidcraft_doc::Document::eval_as_features(&vals, e, Kind::Length).map(|_| ()).map_err(|err| bad(cmd, format!("{what}: {err}")))
+        typed(e)
+            .and_then(|()| solidcraft_doc::Document::eval_as_features(&vals, e, Kind::Length))
+            .map(|_| ())
+            .map_err(|err| bad(cmd, format!("{what}: {err}")))
     };
     let list = spacing_list(p, cmd, &key("spacing_list"), &check_length)?;
     if used && distance.uses_list() && list.is_empty() {
@@ -8482,7 +8500,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     };
     let at_value = match &at {
         Some([x, y, z]) => {
-            let c = |e: &solidcraft_doc::Expr| s.doc.eval(e, Kind::Length).map_err(|e| bad(cmd, format!("`position`: {e}")));
+            let c = |e: &solidcraft_doc::Expr| typed_value(&s.doc, e, Kind::Length).map_err(|e| bad(cmd, format!("`position`: {e}")));
             Some(Vec3::new(c(x)?, c(y)?, c(z)?)).filter(|v| v.is_finite())
         }
         None => None,
@@ -8888,7 +8906,7 @@ const MIN_TIP_ANGLE_DEG: f64 = 0.115;
 /// Validate a drill tip angle on new input (`solid.hole` and hole edits, #9088).
 /// Accepted range is `(0.115°, 180°]`; `180°` produces a flat-bottomed hole.
 fn check_hole_tip_angle(s: &Session, angle: &Expr, cmd: &str) -> Result<()> {
-    let rad = s.doc.eval(angle, Kind::Angle).map_err(|err| bad(cmd, format!("tip_angle: {err}")))?;
+    let rad = typed_value(&s.doc, angle, Kind::Angle).map_err(|err| bad(cmd, format!("tip_angle: {err}")))?;
     if !(rad.is_finite() && rad > MIN_TIP_ANGLE_DEG.to_radians() && rad <= std::f64::consts::PI) {
         return Err(bad(
             cmd,
@@ -9572,7 +9590,7 @@ pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepO
         None | Some(Value::Null) => None,
         Some(_) => {
             let t = expr(p, "twist").ok_or_else(|| bad(cmd, "`twist` must be an angle or an expression"))?;
-            let v = s.doc.eval(&t, Kind::Angle).map_err(|e| bad(cmd, format!("twist: {e}")))?;
+            let v = typed_value(&s.doc, &t, Kind::Angle).map_err(|e| bad(cmd, format!("twist: {e}")))?;
             if !(v.is_finite() && v.abs() <= solidcraft_kernel::SweepOptions::MAX_TWIST) {
                 return Err(bad(cmd, "`twist` must be within four turns (1440 deg)"));
             }
@@ -9583,7 +9601,7 @@ pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepO
         None | Some(Value::Null) => None,
         Some(_) => {
             let k = req_expr(cmd, p, "scale")?;
-            let v = s.doc.eval(&k, Kind::Unitless).map_err(|e| bad(cmd, format!("scale: {e}")))?;
+            let v = typed_value(&s.doc, &k, Kind::Unitless).map_err(|e| bad(cmd, format!("scale: {e}")))?;
             let range = solidcraft_kernel::SweepOptions::MIN_SCALE..=solidcraft_kernel::SweepOptions::MAX_SCALE;
             if !(v.is_finite() && range.contains(&v)) {
                 return Err(bad(cmd, "`scale` (the end scale) must be between 0.01 and 100"));
@@ -10462,7 +10480,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     // same as none, as a design saved with one reads back. A `factor` that every one of `factors`
     // equals to 1e-4 of its size (so [2.0001, 2, 2] beside 2) is the same scale, and passes.
     let near = |f: f64, x: f64| (f - x).abs() <= 1e-4 * f.abs().max(x.abs()).max(1e-9);
-    let unitless = |e: &Expr| s.doc.eval(e, Kind::Unitless);
+    let unitless = |e: &Expr| typed_value(&s.doc, e, Kind::Unitless);
     if let (Some(fs), Some(f)) = (&factors, optional_expr(p, "factor", cmd)?)
         && let (Ok(f), Ok(x), Ok(y), Ok(z)) = (unitless(&f), unitless(&fs[0]), unitless(&fs[1]), unitless(&fs[2]))
         && (f - 1.0).abs() > 1e-9

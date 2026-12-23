@@ -1341,6 +1341,7 @@ fn finish_decode(
     // Fill in what older designs (and hand-edited files) may lack; a no-op otherwise.
     normalise(&mut d, unit_words)?;
     d.recover_unit_word_params(recovered)?;
+    warn_thousands_separators(&mut d);
     for drawing in &drawings {
         d.load_warnings.extend(drawing.load_warnings.iter().cloned());
     }
@@ -1358,6 +1359,33 @@ fn finish_decode(
     d.format = format_string(FORMAT);
     d.format_pending = pending_names();
     Ok(d)
+}
+
+/// A value saved as `2 500 mm` or `1,000.5` is still read as the product it was built with, and
+/// the design says so: it may have been typed as a number with a thousands separator.
+fn warn_thousands_separators(d: &mut Document) {
+    /// Most values named one by one.
+    const NAMED: usize = 20;
+    let cells = d.configs.columns.iter().enumerate().filter_map(|(i, c)| match c {
+        crate::config::Column::Param(name) => Some((i, name)),
+        _ => None,
+    });
+    let cells = cells.flat_map(|(i, name)| {
+        d.configs.rows.iter().filter_map(move |r| Some((format!("{name} in configuration {}", r.name), r.cells.get(i)?.clone(), name)))
+    });
+    let found: Vec<String> = d
+        .param_defs()
+        .into_iter()
+        .map(|p| (p.name.clone(), p.expr, p.name))
+        .chain(cells.map(|(at, value, name)| (at, value, name.clone())))
+        .filter(|(_, _, name)| d.text_param(name).is_none())
+        .filter_map(|(at, value, _)| crate::expr::thousands_separator(&value).map(|why| format!("{at}: {why}")))
+        .collect();
+    let more = found.len().saturating_sub(NAMED);
+    d.load_warnings.extend(found.into_iter().take(NAMED));
+    if more > 0 {
+        d.load_warnings.push(format!("{more} more values read as a product where a thousands separator may have been meant"));
+    }
 }
 
 /// Gives every Tab and Slot plate pick without a key one, as `next_id` is made safe above: a
