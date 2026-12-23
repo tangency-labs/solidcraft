@@ -1,0 +1,1 @@
+blend: preserve distinct grazing crossings on the same source topology when covering exceeds the wide-vertex limit (#33617)
