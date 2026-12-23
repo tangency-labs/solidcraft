@@ -3006,7 +3006,7 @@ fn an_agents_new_design_leaves_unsaved_changes_in_their_own_tab() {
 /// before any step runs, and says what to send instead.
 #[test]
 fn an_agents_batch_never_replaces_unsaved_changes() {
-    let new_design = json!({"command": "file.new"});
+    let new_design = json!({"command": "file.new", "params": {"name": "Other"}});
     for (dirty, steps) in [(true, json!([new_design, boxed(0.0)])), (false, json!([boxed(0.0), new_design]))] {
         let (mut app, _script, ctx) = app_with_script();
         let (tx, rx) = channel();
@@ -3020,7 +3020,10 @@ fn an_agents_batch_never_replaces_unsaved_changes() {
         send(&mut app, &ctx, "start another design".into());
         let reply = chat_tool(&mut app, &tx, &ctx, "engine.batch", json!({"commands": steps}));
         assert_eq!(reply["ok"], false, "{reply}");
-        assert!(reply["error"].as_str().is_some_and(|e| e.contains("by itself first")), "{reply}");
+        let error = reply["error"].as_str().unwrap();
+        // The exact next call, and the end the MCP server knows a change of design by.
+        assert!(error.contains(r#"`execute` with {"command":"file.new","params":{"name":"Other"}}"#), "{error}");
+        assert!(error.starts_with("engine.batch unavailable:") && error.ends_with("switches to another design"), "{error}");
         assert!(Arc::ptr_eq(&app.session.doc, &before) && app.docs.count() == 1);
     }
 }

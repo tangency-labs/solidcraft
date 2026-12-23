@@ -453,8 +453,18 @@ fn batch_replaces_unsaved(steps: &[Value], unsaved: bool) -> Option<String> {
         .enumerate()
         .filter(|(i, step)| (unsaved || *i > 0) && switches_design(step).is_none())
         .find_map(|(i, step)| REPLACES_DESIGN.into_iter().find(|id| is_command(command(step), id)).map(|c| (i, c)))?;
+    // The call to make next, whole: the command with its own parameters.
+    let params = steps[i].get("params").filter(|p| !p.is_null()).cloned().unwrap_or_else(|| json!({}));
+    let next = json!({"command": c, "params": params});
+    let (before, after) = if i == 0 {
+        ("Nothing ran. Next, call".to_string(), format!("steps 1 to {}", steps.len().saturating_sub(1)))
+    } else {
+        (format!("Nothing ran. Next, send steps 0 to {} as a batch if you still want them, then call", i - 1), format!("the steps after {i}"))
+    };
+    let after = if i + 1 == steps.len() { String::new() } else { format!(" Then send {after} as a batch.") };
     Some(format!(
-        "engine.batch unavailable: the design has unsaved changes. Send step {i} ({c}) by itself first, which opens a new tab, then the other steps: it switches to another design"
+        "engine.batch unavailable: step {i} would replace a design with unsaved changes. {before} `execute` with {next}: it opens a tab of its own, \
+         and your next commands act there.{after} Not allowed inside a batch, since it switches to another design"
     ))
 }
 
