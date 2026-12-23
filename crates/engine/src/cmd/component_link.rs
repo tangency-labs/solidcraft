@@ -6644,7 +6644,9 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         if let Some(paths) = failed[0].cycle.clone() {
             return Err(EngineError::LinkCycle { paths });
         }
-        return Err(bad(cmd, format!("{}: {}", failed[0].name, failed[0].error)));
+        // Every one is named: the window has only this error to show them from (#37785).
+        let each: Vec<String> = failed.iter().map(|f| format!("{}: {}", f.name, f.error)).collect();
+        return Err(bad(cmd, each.join("; ")));
     }
 
     // Phase 4: ONE refresh for all mutated links, then rebind faces and sync structured trees
@@ -10170,6 +10172,10 @@ mod tests {
         {
             assert!(a.execute("component.update_links", &bad).is_err(), "{bad}");
         }
+        // With none of several readable, the error names each (#37785).
+        std::fs::write(&plate, b"not a design").unwrap();
+        let err = a.execute("component.update_links", &json!({"components": [first, third]})).unwrap_err().to_string();
+        assert!(err.contains("plate: ") && err.contains("; block: "), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
