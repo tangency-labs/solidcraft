@@ -156,10 +156,23 @@ class WarmTarget(unittest.TestCase):
         self.assertEqual(self.run_ci(MAIN, writer=True), [(101, {"base", "other", "user"})])
         self.assertEqual([n for n in os.listdir(self.disk) if n.startswith(".warm")], [".warm-times"])
 
+    def test_a_failed_write_leaves_no_times_behind(self):
+        self.run_ci(MAIN, writer=True)
+        self.commit(BROKEN)
+        # A directory in the way of the new file: it cannot be written.
+        blocked = os.path.join(self.disk, ".warm-times.new")
+        os.mkdir(blocked)
+        self.run_ci(("build", "--workspace"), writer=True)
+        self.assertFalse(os.path.exists(os.path.join(self.disk, ".warm-times")))
+        os.rmdir(blocked)
+        # The content from before that run again, on the disk that holds what it built.
+        self.assertEqual(self.run_ci(MAIN, at="HEAD~1"), [(0, {"base", "other", "user"})])
+
     def test_damaged_times_are_replaced(self):
         self.run_ci(MAIN, writer=True)
         times = os.path.join(self.disk, ".warm-times")
-        for text in ("", "{", "[]", "{}", '{"files": {"a": ["x"]}, "dirs": {}}', '{"files": {"a": ["x", "y"]}, "dirs": {}}', '{"files": {}, "dirs": {".": null}}'):
+        for text in ("", "{", "[]", "{}", '{"files": {"a": ["x"]}, "dirs": {}}', '{"files": {"a": ["x", "y"]}, "dirs": {}}', '{"files": {}, "dirs": {".": null}}',
+                     '{"files": {}, "dirs": {".": -1}}', '{"files": {}, "dirs": {".": 1e309}}'):
             with open(times, "w", encoding="utf-8") as f:
                 f.write(text)
             self.assertEqual(self.run_ci(MAIN), [(0, {"base", "other", "user"})], text)

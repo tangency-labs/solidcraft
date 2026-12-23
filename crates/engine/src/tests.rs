@@ -2299,6 +2299,7 @@ mod narrow_bevelled_end_chamfer_saved;
 mod native_cad_import;
 mod nudge_slivers;
 mod offset_blunt_rounds_saved;
+mod offset_over_features;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
@@ -2329,6 +2330,7 @@ mod thin_lens_saved;
 mod torus_junction_saved;
 mod torus_round_used_saved;
 mod transform_face_through_saved;
+mod window_round_saved;
 mod xz_plane;
 
 /// Plan area a round of radius `r` fills at the concave corner `x` where circles (c1, r1) and
