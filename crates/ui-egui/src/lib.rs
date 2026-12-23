@@ -209,6 +209,7 @@ mod loft_centerline_dialog_tests;
 pub(crate) mod loft_handles;
 #[cfg(test)]
 mod loft_rails_dialog_tests;
+pub(crate) mod loft_sections;
 pub mod log_file;
 #[cfg(test)]
 mod look_at_tests;
