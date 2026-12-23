@@ -158,9 +158,14 @@ fn profile_body(s: &Session, d: &Dialog) -> Option<String> {
     (inside || solidcraft_engine::joinable_body(s, &body)).then_some(body)
 }
 
-/// [`profile_body`] when it is in a component inside the active one.
-pub(crate) fn inside_body(s: &Session, d: &Dialog) -> Option<String> {
-    profile_body(s, d).filter(|body| !solidcraft_engine::joinable_body(s, body))
+/// The bodies Target Bodies fill in with when the operation is Join, or empty (All) when none
+/// apply or the user cleared Target Bodies: used by automatic operation checks so New Body, Join
+/// and Cut all probe the same target scope (#35310).
+pub(crate) fn join_default_targets(s: &Session, d: &Dialog) -> Vec<String> {
+    if d.auto_targets.cleared {
+        return Vec::new();
+    }
+    default_targets(s, d, crate::op_auto::JOIN).0
 }
 
 /// The bodies Target Bodies fill in with ([`sync`]), and among them each side's To body
@@ -322,6 +327,19 @@ pub(crate) fn empty_prompt(d: &Dialog, inp: &SelInput) -> Option<&'static str> {
     (inp.label == TARGETS && operation(&d.kind).is_some()).then(|| tr!("dialog.targets_all"))
 }
 
+/// The hidden bodies the previewed Join takes in, said under Target Bodies: All joins them too, and
+/// nothing in the view tells which bodies were hidden (#28150). The Join is evaluated ahead of OK
+/// for a new feature ([`crate::op_auto`]); `None` until it is in, and for a preview that shows only
+/// the feature's own material (a Cut, an edit). Nor while the preview shown is of other inputs
+/// (one still computes, or failed): its bodies may not be the ones OK would join.
+pub(crate) fn hidden_joined_note(app: &crate::SolveApp, operation: usize) -> Option<String> {
+    if operation != crate::op_auto::JOIN || app.preview.answer() != Some(Ok(())) {
+        return None;
+    }
+    let hidden: Vec<&str> = app.preview.effective_replaced().iter().map(String::as_str).filter(|b| !app.session.body_visible(b)).collect();
+    (!hidden.is_empty()).then(|| tr!(app, "dialog.targets_hidden_joined", bodies = &hidden.join(", ")))
+}
+
 /// Whether Target Bodies hold bodies chosen by hand, not what the window put there by itself
 /// ([`sync`]): the window then stops choosing its operation.
 pub(crate) fn picked_by_hand(inputs: &[SelInput], auto: &AutoTargets) -> bool {
@@ -380,10 +398,11 @@ pub(crate) fn set_input(inputs: &mut Vec<SelInput>, active: &mut usize, extra: &
         3 => Some("dialog.targets_intersect_tip"),
         _ => None,
     };
+    let accept = crate::selection::BODY_OR_FEATURE;
     let at = inputs.iter().position(|i| i.label == TARGETS);
     match (at, tip) {
         (None, Some(tip)) => {
-            let mut input = SelInput::new(TARGETS, crate::selection::BODY_OR_FEATURE, true).tip(tip).follows_control();
+            let mut input = SelInput::new(TARGETS, accept, true).tip(tip).follows_control();
             // Stored targets kept aside while the operation had no Target Bodies move into the
             // input, which now owns the selection.
             if let Some(Value::Array(targets)) = extra.remove("targets") {
@@ -396,6 +415,7 @@ pub(crate) fn set_input(inputs: &mut Vec<SelInput>, active: &mut usize, extra: &
         }
         (Some(at), Some(tip)) => {
             if let Some(input) = inputs.get_mut(at) {
+                input.accept = accept;
                 input.tip = Some(tip);
             }
         }
