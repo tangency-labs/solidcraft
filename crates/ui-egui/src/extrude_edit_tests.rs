@@ -276,6 +276,10 @@ fn an_editor_open_when_another_builds_design_is_rebuilt_keeps_ok_and_cancel() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert!(!h.app.session.rechecking(), "ok={ok}: the rebuild is taken after the editor closed");
+        // The rebuild of the edited design is the window's own (the one above was started here).
+        let quality = crate::prefs::drawn_quality(&h.app);
+        let drawn = h.app.session.model.state().bodies.iter().all(|b| b.plan_mesh_in_place_made(quality));
+        assert!(drawn || !ok, "what the window draws the rebuild from was made beside the window");
         let top = crate::open_meshing::session_world(&h.app.session).body("Main").unwrap().mesh().bounds().max.z;
         assert_eq!(top, if ok { 15.0 } else { 10.0 });
         assert!(!h.app.session.is_dirty() || ok, "Cancel leaves nothing unsaved");
@@ -2584,7 +2588,13 @@ fn extrude_body_name_row_shows_for_new_body_and_a_typed_name_is_sent() {
     // Editing shows the name the body has, and keeps it.
     open(&mut h);
     assert!(shows(&h));
-    assert_eq!(sent(&h).as_deref(), Some("Main"));
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("body_name"), Some(&json!("Main")));
+    // An unchanged name is not sent, so the feature keeps its own (#29701).
+    assert_eq!(sent(&h), None);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert!(h.app.session.world_state().unwrap().body("Main").is_some());
+    open(&mut h);
     // Join and Cut hide the row and send no name.
     for operation in [1, 2] {
         if let Some(Kind::Extrude { operation: op, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
@@ -3254,6 +3264,31 @@ fn rib_and_web_take_a_name_as_the_feature_is_made() {
         h.step(&json!({"widget":"OK"})).unwrap();
         assert!(h.app.dialog.is_none(), "{command}: {:?}", h.app.dialog.as_ref().map(|d| d.error.clone()));
         assert_eq!(h.app.session.doc.features.last().map(|f| f.name.as_str()), Some("Mine"), "{command}");
+    }
+}
+
+#[test]
+fn rib_draft_and_pull_survive_opening_the_feature_editor() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0]})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "offset": 15, "name": "R"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[10, 20], [30, 20]], "ids": ["l1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app
+            .run(command, json!({"sketch":"R", "curves":["l1"], "direction":"normal", "thickness":2, "draft":"2 deg", "pull":"Z", "name":"Fin"}))
+            .unwrap();
+        h.frames(4);
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":"Fin"}})).unwrap();
+        h.frames(6);
+        let d = h.app.dialog.as_ref().unwrap();
+        let crate::dialogs::Kind::Rib { draft, pull, .. } = &d.kind else { panic!("rib") };
+        assert!(!draft.is_empty());
+        assert_eq!(serde_json::from_str::<Value>(pull).unwrap(), json!([0.0, 0.0, 1.0]));
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        let fin = h.app.session.doc.find_feature("Fin").unwrap();
+        assert!(matches!(fin.kind, FeatureKind::Rib { draft: Some(_), pull: Some(_), .. }));
     }
 }
 
