@@ -25,7 +25,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         })
         .contract(&CONTRACT)
         .output(output_schema_for::<KnurlResult>)
-        .params("face: point [x,y,z] in mm or name from model.faces; body?: body name; pattern?: straight (default); pitch, depth: length expressions; angle?: included V-groove profile angle expression (default 90 deg); offset?: axial length expression (default 0); length: axial length expression, or full_length: true for the entire cylinder with zero offset. Returns groove_count, effective_pitch and root_diameter (mm)."),
+        .params(concat!(
+            "face: point [x,y,z] in mm or name from model.faces; body?: body name; pattern?: straight (default); pitch, depth: length expressions; angle?: included V-groove profile angle expression (default 90 deg); offset?: axial length expression (default 0); length: axial length expression, or full_length: true for the entire cylinder with zero offset. Returns groove_count, effective_pitch and root_diameter (mm)",
+            feature_common_doc!(),
+        )),
 ];
 
 pub(super) fn pattern_from_params(params: &Value) -> Result<KnurlPattern> {

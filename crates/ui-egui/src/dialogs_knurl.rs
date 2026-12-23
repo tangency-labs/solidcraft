@@ -3,7 +3,7 @@
 use crate::{
     SolveApp,
     dialogs::tool_body::ToolBody,
-    dialogs::{Dialog, Kind, shown_expr},
+    dialogs::{Dialog, Kind, shown_error, shown_expr},
     selection::{FACES, SelInput, items},
     tool_form::{Content, Field},
 };
@@ -95,7 +95,7 @@ impl Knurl {
         let result = state
             .body(body)
             .ok_or_else(|| tr!("knurl.ui.missing_face").to_string())
-            .and_then(|owner| knurl_face(owner, *index).map_err(|error| crate::i18n::tr_engine_error(&error.to_string())));
+            .and_then(|owner| knurl_face(owner, *index).map_err(|error| shown_error(&error.to_string())));
         *cached = Some(FaceCheck { revision: session.revision, body: body.clone(), index: *index, language, result: result.clone() });
         result
     }
@@ -135,7 +135,7 @@ impl Knurl {
         if let Some(label) = self.pattern.unavailable_label_key() {
             return Err(solidcraft_ui_text::tr_by_id(label).into());
         }
-        face.measure(session, params).map_err(|error| crate::i18n::tr_engine_error(&error.to_string()))
+        face.measure(session, params).map_err(|error| shown_error(&error.to_string()))
     }
 }
 

@@ -13,7 +13,7 @@
     "knurl.validation.positive_depth": "Enter a radial groove depth greater than zero.",
     "knurl.validation.positive_pitch": "Enter a pitch greater than zero.",
     "knurl.validation.rim_clearance": "Use a partial length with clearance from both rims of the cylinder.",
-    "knurl.validation.size": "Enter finite dimensions and a groove depth greater than the solid's modelling tolerance.",
+    "knurl.validation.size": "Enter finite dimensions and a groove depth greater than the solid's modeling tolerance.",
     "knurl.validation.wall": "Reduce the groove depth so that the groove roots stop short of the cylinder axis."
   },
   "ar": {

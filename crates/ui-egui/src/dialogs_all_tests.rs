@@ -7233,7 +7233,7 @@ mod knurl {
         enabled(&mut h, false);
         add_pick(&mut h, cap);
         enabled(&mut h, false);
-        assert!(commands(&h).is_err());
+        assert_eq!(commands(&h).unwrap_err(), "Select an external cylindrical face.");
 
         add_pick(&mut h, wall);
         enabled(&mut h, true);
@@ -7288,7 +7288,8 @@ mod knurl {
                 other => panic!("unknown Knurl test parameter `{other}`"),
             } = text.into();
             enabled(&mut h, false);
-            assert!(commands(&h).is_err(), "{key} = {text}");
+            let refused = commands(&h).unwrap_err();
+            assert!(!refused.contains(COMMAND), "{key} = {text}: the dialog shows the command's id: {refused}");
             assert!(h.widget_near("94", "Groove count").is_none(), "{key} = {text}: stale count");
         }
 
