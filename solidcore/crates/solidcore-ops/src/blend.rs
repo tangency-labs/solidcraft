@@ -4337,7 +4337,7 @@ fn blend_impl_in(
         return or_split_at_crossings(body, run);
     }
     or_join_band_seams(body, |take| {
-        with_band_seams(take, || or_split_at_crossings(body, &run))
+        with_band_seams(take, || or_split_at_crossings(body, run))
     })
 }
 
