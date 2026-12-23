@@ -2370,6 +2370,110 @@ mod tests {
             .collect()
     }
 
+    /// A square of side 1 from x = 1, its top edge `gap` above y = 1 and a short edge of
+    /// length `gap` down to the corner (1, 1): what a trim leaves where one sheet's boundary
+    /// runs a little past the other's.
+    fn add_square_with_sliver(k: &mut Kernel, b: &mut Brep, gap: f64) {
+        use crate::math::Point3;
+
+        let p = |x: f64, y: f64| Point3::new(x, y, 0.0);
+        let corners = [
+            p(1.0, 0.0),
+            p(2.0, 0.0),
+            p(2.0, 1.0 + gap),
+            p(1.0, 1.0 + gap),
+            p(1.0, 1.0),
+        ];
+        add_planar_face(k, b, &polygon(&corners));
+    }
+
+    fn vertex_at(b: &Brep, x: f64, y: f64) -> VertexId {
+        let at = crate::math::Point3::new(x, y, 0.0);
+        bp1::vertices(b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&v| vertex::point(b, v).unwrap().distance(at) < 1e-9)
+            .unwrap()
+    }
+
+    /// Every vertex has its edges' ends within half its tolerance, as the check asks.
+    fn assert_ends_stated(k: &Kernel, b: &Brep, case: &str) {
+        for v in bp1::vertices(b, None).unwrap() {
+            let reach = vertex::edge_end_reach(k, b, v).unwrap();
+            let tol = vertex::tolerance(b, v).unwrap();
+            // (the two edges' end bounds differ by rounding)
+            assert!(
+                reach <= tol / 2.0 + 1e-12,
+                "{case}: reach {reach}, tolerance {tol}"
+            );
+        }
+    }
+
+    fn sliver_brep(k: &mut Kernel) -> Brep {
+        crate::topology::brep::p3::new_brep(
+            k,
+            crate::geom::tol::USE_DEFAULT,
+            crate::geom::tol::USE_DEFAULT,
+        )
+        .unwrap()
+    }
+
+    /// (#37170) Squeezing the short edge onto either end moves the other end's edge by the
+    /// edge's length, `gap`: the line that ended at the removed vertex now stops `gap` from
+    /// the kept one, so the kept vertex's tolerance must be at least twice that. The gaps
+    /// are the lengths of the slivers of the reported corner at several heights.
+    #[test]
+    fn a_squeezed_edge_leaves_its_length_in_the_kept_vertex() {
+        for gap in [4e-5, 9.9447e-5, 1.3593e-4] {
+            for keep_y in [1.0, 1.0 + gap] {
+                let case = format!("gap {gap}, kept at y = {keep_y}");
+                let mut k = Kernel::default();
+                let mut b = sliver_brep(&mut k);
+                add_square_with_sliver(&mut k, &mut b, gap);
+                let keep = vertex_at(&b, 1.0, keep_y);
+                let short = bp1::edges(&b, None)
+                    .unwrap()
+                    .into_iter()
+                    .find(|&e| edge_length(&k, &b, e, 5).unwrap() < 2.0 * gap)
+                    .unwrap();
+                let mut cb = DefaultStitchCallback::new();
+                let mut s = Stitch::new(&mut cb, 1e-3, true, true);
+                s.edit_squeeze_edge(&mut k, &mut b, Some(short), keep)
+                    .unwrap();
+                assert_ends_stated(&k, &b, &case);
+                assert!(vertex::tolerance(&b, keep).unwrap() >= 2.0 * gap, "{case}");
+            }
+        }
+    }
+
+    /// (#37170) Two squares meeting along x = 1, one with the sliver at the corner: a sliver
+    /// shorter than the stitch tolerance is squeezed out and its length stated; one longer
+    /// is left, so the gap is not closed over.
+    #[test]
+    fn a_stitch_states_a_squeezed_slivers_gap_and_keeps_a_longer_edge() {
+        use crate::math::Point3;
+
+        for (gap, squeezed) in [(4e-5, true), (1.3593e-4, true), (4e-3, false)] {
+            let case = format!("gap {gap}");
+            let p = |x: f64, y: f64| Point3::new(x, y, 0.0);
+            let mut k = Kernel::default();
+            let mut b = sliver_brep(&mut k);
+            let square = [p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1.0), p(0.0, 1.0)];
+            add_planar_face(&mut k, &mut b, &polygon(&square));
+            add_square_with_sliver(&mut k, &mut b, gap);
+            let mut cb = DefaultStitchCallback::new();
+            let mut s = Stitch::new(&mut cb, 1e-3, true, true);
+            s.squeeze_small_edges = true;
+            s.do_stitching(&mut k, &mut b, None, None, MinGapRequest::default())
+                .unwrap();
+            // (0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1 + gap), and the far end (1, 1 + gap)
+            // of a sliver that is kept
+            let expected = if squeezed { 6 } else { 7 };
+            assert_eq!(bp1::vertices(&b, None).unwrap().len(), expected, "{case}");
+            assert_ends_stated(&k, &b, &case);
+        }
+    }
+
     /// The faces of the cube `[lo, hi]^3` as loose planar faces of `b`, each loop
     /// counterclockwise about the outward normal (`inward`: about the inward one, the
     /// faces of a cavity).

@@ -1347,11 +1347,25 @@ impl<'c> Stitch<'c> {
         e: Option<EdgeId>,
         keep: VertexId,
     ) -> Result<()> {
+        // Not upstream (#37170): the other vertex's edges now end at `keep`, a squeezed
+        // edge's length away, and `keep` must state that gap.
+        let gone = match e {
+            Some(e) => edge::other_vertex(b, e, Some(keep))?,
+            None => None,
+        };
+        let moved = match gone {
+            Some(gone) => {
+                vertex::point(b, keep)?.distance(vertex::point(b, gone)?)
+                    + vertex::tolerance(b, gone)?
+            }
+            None => 0.0,
+        };
         if let Some(edits) = self.edits.as_deref_mut() {
-            edits.squeeze_edge(k, b, e, keep)
+            edits.squeeze_edge(k, b, e, keep)?;
         } else {
-            squeeze_edge_to(k, b, e, keep)
+            squeeze_edge_to(k, b, e, keep)?;
         }
+        vertex::cover_squeezed_ends(k, b, keep, moved)
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn edit_split_edge(
