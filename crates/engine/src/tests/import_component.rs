@@ -3261,3 +3261,33 @@ fn old_design_cut_at_ten_thousand_step_bodies_keeps_cut_warning_on_open_and_resa
     let warn2 = reopened_again.model.result(feat_id).and_then(|r| r.warning.clone()).expect("cut warning must survive re-save");
     assert!(warn2.contains("cut at 10000 bodies") && warn2.contains("insert it again"), "{warn2}");
 }
+
+/// #35269 with #31156: a closed surface body chosen for a STEP export stays a surface when the
+/// design has components, as it does in the whole design's file. `Ring` holds a closed profile
+/// turned all the way round, which encloses a volume but is not a solid.
+#[test]
+fn step_export_of_a_chosen_closed_surface_body_stays_a_surface() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Ring"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 0], "p1": [10, -10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.revolve", json!({"sketch": "S", "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "body_name": "R"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let bodies: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    for (file, params) in [("whole.step", json!({})), ("chosen.step", json!({"bodies": bodies}))] {
+        let path = dir.path().join(file);
+        let mut params = params;
+        params["path"] = json!(path.to_string_lossy());
+        run(&mut s, "file.export_step", params);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let kinds = ["MANIFOLD_SOLID_BREP(", "SHELL_BASED_SURFACE_MODEL("].map(|kind| text.matches(kind).count());
+        assert_eq!(kinds, [0, 1], "{file}: solids and surface models");
+        let mut back = Session::default();
+        run(&mut back, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let world = back.world_state().unwrap();
+        assert_eq!(world.bodies.iter().map(|b| b.is_surface()).collect::<Vec<_>>(), [true], "{file}: read back");
+    }
+}
