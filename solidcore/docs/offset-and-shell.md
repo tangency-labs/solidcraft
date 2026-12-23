@@ -1159,9 +1159,12 @@ local operation.
   own distance (§5.2) hide the touch, so the second builds, and the first with "Certify geometry"
   off. But then a Form Quadball is refused at 1.0 to 1.5, and with "Certify geometry" off a Form Box
   of 3 x 3 x 3 faces at 2.1 comes out with a wrong volume.
-- A symmetric thicken of an open sheet offsets an offset, which has no certified net
-  (`certified_offset_net`). The app's export fits it densely instead, which on spline patches of
-  20 and more knots a side takes many minutes.
+- A symmetric thicken of an open sheet leaves the skin behind on implicit offsets, as a sheet
+  offset does. The app's export writes the certified net of such a face (`certified_offset_net`),
+  except one with a `C0` knot not proved smooth, which a later offset can refuse as a crease:
+  that face is fitted densely, which on spline patches of 20 and more knots a side takes many
+  minutes. Only where the fit ends above the tolerance is that net written, and a later offset of
+  the face can then be refused.
 
 ## 10. If you're stuck
 

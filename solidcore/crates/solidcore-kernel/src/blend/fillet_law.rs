@@ -98,6 +98,10 @@ pub struct FilletLaw {
     pub extended: Option<BSplineCurve>,
     /// Not upstream: the round the law builds ([`RoundSection::RollingBall`] by default).
     pub section: RoundSection,
+    /// Not upstream: the law stays on its edge's own parameter even where it has no corner
+    /// inside that edge ([`FilletLaw::along_arc_length`] declines it): a piece of a chain
+    /// whose law has a corner on some piece.
+    pub keeps_parameter: bool,
 }
 
 impl FilletLaw {
@@ -111,6 +115,7 @@ impl FilletLaw {
             edge_arc_length: 0.0,
             extended: None,
             section: RoundSection::RollingBall,
+            keeps_parameter: false,
         }
     }
 
@@ -118,6 +123,13 @@ impl FilletLaw {
     #[must_use]
     pub fn with_section(mut self, section: RoundSection) -> Self {
         self.section = section;
+        self
+    }
+
+    /// This law staying on its edge's parameter ([`Self::keeps_parameter`]).
+    #[must_use]
+    pub fn keeping_parameter(mut self) -> Self {
+        self.keeps_parameter = true;
         self
     }
 
