@@ -177,7 +177,7 @@ fn draw_opaque(pass: &mut wgpu::RenderPass<'_>, pipelines: &OpaquePipelines, lay
         let uncounted = super::Tally::default();
         // The blocks' opaque triangles, for the same depth.
         for key in &batch.block_order {
-            if let Some(block) = batch.blocks.get(key).filter(|b| b.class(super::TriClass::Opaque).is_some()) {
+            if let Some(block) = batch.blocks.get(key).filter(|b| b.draws(super::TriClass::Opaque)) {
                 pass.set_pipeline(&pipelines.built);
                 block.draw(pass, super::TriClass::Opaque, &uncounted);
             }

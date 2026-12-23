@@ -2196,7 +2196,8 @@ impl InstancedDraw {
     /// Draw every placement in view, from its level, with `smooth` or `flat` as the level's
     /// triangles are lit.
     pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, smooth: &Pipe, flat: &Pipe, tally: &Tally) {
-        for level in &self.levels {
+        // A level without a placement in view needs no pipeline: the first use of one links it.
+        for level in self.levels.iter().filter(|l| l.count > 0) {
             pass.set_pipeline(if level.flat { flat } else { smooth });
             level.draw(pass, tally);
         }
@@ -2438,6 +2439,11 @@ impl BlockGpu {
             TriClass::Faded => self.faded.as_ref(),
             TriClass::Pbr => self.pbr.as_ref(),
         }
+    }
+
+    /// Whether [`BlockGpu::draw`] draws anything of `class`: not where all of it is out of view.
+    fn draws(&self, class: TriClass) -> bool {
+        self.class(class).is_some() && !self.culled.as_ref().and_then(|c| c.get(class as usize)).is_some_and(Vec::is_empty)
     }
 
     /// Draw `class`'s triangles with the pipeline already set (`tally`: what is counted).
@@ -6198,7 +6204,7 @@ impl Renderer {
         let blocks_of = |pass: &mut wgpu::RenderPass<'static>, p: &Pipe, class: TriClass, b: &Batches| {
             for key in &b.block_order {
                 let Some(block) = b.blocks.get(key) else { continue };
-                if block.class(class).is_some() {
+                if block.draws(class) {
                     pass.set_pipeline(p);
                     block.draw(pass, class, tally);
                 }
