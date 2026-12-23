@@ -3820,7 +3820,7 @@ fn check_snapped_span_domains(
     to: &TsectPnt,
     uv_tol: [f64; 2],
 ) -> Result<()> {
-    let step = to.curve_parameter - from.curve_parameter;
+    let step = super::p1::span_speed(from, to);
     for (i, s) in [SrfIndex::First, SrfIndex::Second].into_iter().enumerate() {
         let uv_span = HermiteCurve::from_2d(
             from.uv_pos(s),
