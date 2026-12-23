@@ -1313,8 +1313,7 @@ pub(crate) fn start_export(app: &mut SolveApp, id: &str) -> bool {
 /// file while Preferences › General › Export STEP and IGES with cadmpeg is on; else left out, so
 /// SolidCraft's own writer writes it. The command never reads the preference itself.
 pub(crate) fn with_export_writer(app: &SolveApp, name: &str, params: &mut Value) {
-    let step_or_iges =
-        matches!(solidcraft_engine::io::Format::from_name(name), Ok(solidcraft_engine::io::Format::Step | solidcraft_engine::io::Format::Iges));
+    let step_or_iges = solidcraft_engine::io::Format::from_name(name).is_ok_and(|f| f.takes("writer"));
     if app.preferences.cadmpeg_export && step_or_iges {
         params["writer"] = json!("cadmpeg");
     }
@@ -1377,7 +1376,7 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
 /// whole design and refuse `visible_only`.
 fn takes_visible_only(name: &str) -> bool {
     use solidcraft_engine::io::Format;
-    Format::from_name(name).is_ok_and(|format| !matches!(format, Format::Design | Format::Urdf | Format::Mjcf | Format::Sdf))
+    Format::from_name(name).is_ok_and(|format| format.takes("visible_only"))
 }
 
 /// The status line after an export: where the file went, with the bodies the exporter skipped and
@@ -3970,14 +3969,14 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     // A sketch left blank is taken away instead, in one undo step, so no empty
                     // sketch stays behind.
                     let blank = app.session.doc.sketch(sketch).is_ok_and(crate::sketch_palette::is_blank);
-                    let depth = app.session.undo.len();
+                    let start = crate::undo_merge::GestureStart::of(&app.session.undo);
                     app.finish_sketch();
                     if blank
                         && app.session.active_sketch.is_none()
                         && app.session.doc.feature(sketch).is_some()
                         && app.run("timeline.delete", json!({ "feature": sketch })).is_ok()
                     {
-                        app.session.undo.truncate(depth + 1);
+                        start.fold(&mut app.session.undo);
                     }
                     continue;
                 }
