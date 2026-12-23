@@ -28,7 +28,9 @@ mod gl_shader;
 mod gpu_cull;
 mod hiz;
 mod indirect;
+mod lazy_pipeline;
 pub use clouds::{CELL_SIZE, Cell, CloudFilter, CloudStyle, ColorMode, FILTERS, GpuCloud, cloud_cell};
+use lazy_pipeline::{Maker, Pipe};
 pub mod ground_shadow;
 mod motions;
 use motions::MotionTable;
@@ -2194,8 +2196,9 @@ struct InstancedDraw {
 impl InstancedDraw {
     /// Draw every placement in view, from its level, with `smooth` or `flat` as the level's
     /// triangles are lit.
-    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, smooth: &wgpu::RenderPipeline, flat: &wgpu::RenderPipeline, tally: &Tally) {
-        for level in &self.levels {
+    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, smooth: &Pipe, flat: &Pipe, tally: &Tally) {
+        // A level without a placement in view needs no pipeline: the first use of one links it.
+        for level in self.levels.iter().filter(|l| l.count > 0) {
             pass.set_pipeline(if level.flat { flat } else { smooth });
             level.draw(pass, tally);
         }
@@ -2439,6 +2442,11 @@ impl BlockGpu {
         }
     }
 
+    /// Whether [`BlockGpu::draw`] draws anything of `class`: not where all of it is out of view.
+    fn draws(&self, class: TriClass) -> bool {
+        self.class(class).is_some() && !self.culled.as_ref().and_then(|c| c.get(class as usize)).is_some_and(Vec::is_empty)
+    }
+
     /// Draw `class`'s triangles with the pipeline already set (`tally`: what is counted).
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, class: TriClass, tally: &Tally) {
         let draw = if class == TriClass::Opaque { self.visible_opaque.as_ref().or(self.opaque.as_ref()) } else { self.class(class) };
@@ -2503,7 +2511,7 @@ fn scene_bind<'a>(scene: &'a Batches, fallback: &'a wgpu::BindGroup) -> &'a wgpu
 /// any more (the model changed since the highlight was built) draws nothing.
 fn lit_lines(
     pass: &mut wgpu::RenderPass<'static>,
-    p: &wgpu::RenderPipeline,
+    p: &Pipe,
     blocks: &std::collections::HashMap<u64, BlockGpu>,
     edges: &[LitEdges],
     style: fn(&LitEdges) -> Option<u32>,
@@ -3566,15 +3574,7 @@ impl Batches {
     /// Draw the instanced placements of look `look` (only closed bodies' when `closed_only`):
     /// indirectly, a call per pipeline, where the device can; the rest one mesh and level at a
     /// time.
-    fn draw_instanced(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        look: InstanceLook,
-        closed_only: bool,
-        smooth: &wgpu::RenderPipeline,
-        flat: &wgpu::RenderPipeline,
-        tally: &Tally,
-    ) {
+    fn draw_instanced(&self, pass: &mut wgpu::RenderPass<'_>, look: InstanceLook, closed_only: bool, smooth: &Pipe, flat: &Pipe, tally: &Tally) {
         if let Some(indirect) = &self.indirect {
             indirect.draw(pass, look, closed_only, smooth, flat, tally);
         }
@@ -3703,25 +3703,27 @@ struct Cut {
     /// Counts the crossings in the stencil from [`STENCIL_BASE`]: a back face past where the view
     /// ray comes into what the section keeps adds one, a front face takes one away. No colour, no depth. Above the base, the plane is
     /// inside a body; at or below it, outside (an open sheet seen from its front counts below).
-    count: wgpu::RenderPipeline,
+    count: Pipe,
     /// Where the count is above the base, the nearest closed body's back face past that point,
     /// by its true depth, in its body's cut colour (the body the cut lies inside: the ray leaves
     /// it there), hidden itself where the body reaches past another plane first. An open body
     /// is left out: its back face is no cut face, and a sheet inside a cut solid painted the
     /// cap in its colour from one side only (#4258); `rest` leaves it out there too.
-    fill: wgpu::RenderPipeline,
+    fill: Pipe,
     /// The cap again, only there, at the section plane's depth (pushed as faces are), so what
     /// lies on the cut face draws over it: depth only, as `fill` drew its colour (#6728), from
     /// the same closed bodies.
-    cap: wgpu::RenderPipeline,
+    cap: Pipe,
     /// Elsewhere, the faces as they are drawn without a section, pushed back by
     /// `FACE_BIAS` so their edges draw over them (#1434); a back face there is an open body's
     /// inside, lit, not hatched.
-    rest: wgpu::RenderPipeline,
+    rest: Pipe,
 }
 
 /// The viewport's pipelines and the scenes uploaded to one device, for one kind of target.
 pub struct Renderer {
+    /// Makes the pipelines, at start or at their first use ([`lazy_pipeline`]).
+    maker: Maker,
     /// Lazily created depth-only pipelines for feedback over a live product image.
     product_depth: Option<product_highlights::DepthPipelines>,
     /// Why the last `prepare` could not upload a scene (the device refused a buffer), if so.
@@ -3737,26 +3739,26 @@ pub struct Renderer {
     parked: std::collections::HashMap<u64, Picture>,
     /// The AO depth prepass resources (a 1 × 1 stand-in while ambient occlusion is off).
     ao: ao::Resources,
-    ground_ao: wgpu::RenderPipeline,
-    tri: wgpu::RenderPipeline,
+    ground_ao: Pipe,
+    tri: Pipe,
     /// `tri` and `tri_cut` for planned bodies (positions and normals from the GPU evaluation,
     /// colours per vertex, indexed).
-    tri_planned: wgpu::RenderPipeline,
+    tri_planned: Pipe,
     tri_cut_planned: Option<Cut>,
     /// `tri` and `tri_cut` for instanced meshes (shared triangles, a move and colour per
     /// placement).
-    tri_instanced: wgpu::RenderPipeline,
+    tri_instanced: Pipe,
     tri_cut_instanced: Option<Cut>,
     /// `tri_instanced` and `tri_cut_instanced` for flat triangles.
-    tri_instanced_flat: wgpu::RenderPipeline,
+    tri_instanced_flat: Pipe,
     /// `tri`, `tri_planned`, `tri_instanced` and `tri_instanced_flat` while no section is shown,
     /// with nothing to cut away (`fs_solid_whole`: no `discard`, so the GPU may skip what nearer
     /// faces hide).
-    tri_whole: [wgpu::RenderPipeline; 4],
+    tri_whole: [Pipe; 4],
     /// `glass_far`, `glass_near` and `trans` for instanced meshes, smooth and flat.
-    glass_far_instanced: (wgpu::RenderPipeline, wgpu::RenderPipeline),
-    glass_near_instanced: (wgpu::RenderPipeline, wgpu::RenderPipeline),
-    trans_instanced: (wgpu::RenderPipeline, wgpu::RenderPipeline),
+    glass_far_instanced: (Pipe, Pipe),
+    glass_near_instanced: (Pipe, Pipe),
+    trans_instanced: (Pipe, Pipe),
     tri_cut_instanced_flat: Option<Cut>,
     /// The tessellation compute pipeline, where the device runs compute shaders.
     tess: Option<crate::TessGpu>,
@@ -3769,59 +3771,59 @@ pub struct Renderer {
     /// section plane's depth, so it hides the inside, then the other faces ([`Cut`]).
     tri_cut: Option<Cut>,
     /// Highlight triangles over the model (depth test ≤, no depth write).
-    tri_hl: wgpu::RenderPipeline,
+    tri_hl: Pipe,
     /// Whole highlighted bodies, redrawn from the model's planned chunks in the hover and the
     /// selection colour (depth test ≤, no depth write).
-    tri_hl_hover: wgpu::RenderPipeline,
-    tri_hl_selected: wgpu::RenderPipeline,
+    tri_hl_hover: Pipe,
+    tri_hl_selected: Pipe,
     /// The same for bodies the model builds on the CPU, from its blocks' triangle buffers.
-    tri_hl_hover_built: wgpu::RenderPipeline,
-    tri_hl_hover_instanced: wgpu::RenderPipeline,
-    tri_hl_hover_instanced_flat: wgpu::RenderPipeline,
-    tri_hl_selected_built: wgpu::RenderPipeline,
+    tri_hl_hover_built: Pipe,
+    tri_hl_hover_instanced: Pipe,
+    tri_hl_hover_instanced_flat: Pipe,
+    tri_hl_selected_built: Pipe,
     /// The same for bodies drawn as placements of shared triangles (the placement's colour is
     /// the highlight's), smooth and flat.
-    tri_hl_instanced: wgpu::RenderPipeline,
-    tri_hl_instanced_flat: wgpu::RenderPipeline,
+    tri_hl_instanced: Pipe,
+    tri_hl_instanced_flat: Pipe,
     /// The highlight scene's own bodies drawn from their plans ([`GpuScene::planned`] of the
     /// highlight, evaluated on the GPU), in their palette colours, as `tri_hl` draws built ones.
-    tri_hl_planned: wgpu::RenderPipeline,
-    pbr: wgpu::RenderPipeline,
+    tri_hl_planned: Pipe,
+    pbr: Pipe,
     /// `pbr` for built triangles whose palette entries name their materials (the product
     /// preview's blocks, [`TriClass::Pbr`]).
-    pbr_palette: wgpu::RenderPipeline,
+    pbr_palette: Pipe,
     /// `pbr_palette` for placements of a shared smooth mesh ([`InstanceLook::Pbr`]).
-    pbr_instanced: wgpu::RenderPipeline,
+    pbr_instanced: Pipe,
     /// Unbiased translucent overlays (sketch fills and highlights) drawn over opaque faces.
-    trans: wgpu::RenderPipeline,
+    trans: Pipe,
     /// Faded model faces (non-OIT fallback), pushed back by [`SEE_THROUGH_BIAS`].
-    faded: wgpu::RenderPipeline,
+    faded: Pipe,
     /// Glass: far sides (front faces culled), then near sides (back faces culled).
-    glass_far: wgpu::RenderPipeline,
-    glass_near: wgpu::RenderPipeline,
-    ghost: wgpu::RenderPipeline,
-    xray: wgpu::RenderPipeline,
+    glass_far: Pipe,
+    glass_near: Pipe,
+    ghost: Pipe,
+    xray: Pipe,
     /// A preview's opaque faces again, over the x-ray highlights, where they are nearest (depth
     /// test ≤ against their own depth, no depth write).
-    preview_over: wgpu::RenderPipeline,
-    line: wgpu::RenderPipeline,
+    preview_over: Pipe,
+    line: Pipe,
     /// Lines behind the model (depth test >).
-    line_hidden: wgpu::RenderPipeline,
+    line_hidden: Pipe,
     /// Instanced edges, where the device draws them ([`edges`]).
     edge_pipes: Option<edges::Pipelines>,
     /// The scene's own lines in another colour and width ([`LitEdges`], `vs_line_lit`), where
     /// they are seen and where the model hides them.
-    line_lit: wgpu::RenderPipeline,
-    line_lit_hidden: wgpu::RenderPipeline,
+    line_lit: Pipe,
+    line_lit_hidden: Pipe,
     /// The model's edges' depth alone, before its see-through faces: a faded or see-through face
     /// behind an edge then leaves it alone instead of blending over it ([`EDGE_DEPTH_BIAS`]).
-    line_depth: wgpu::RenderPipeline,
-    overlay: wgpu::RenderPipeline,
-    ink: wgpu::RenderPipeline,
-    ink_fractional: Option<wgpu::RenderPipeline>,
+    line_depth: Pipe,
+    overlay: Pipe,
+    ink: Pipe,
+    ink_fractional: Option<Pipe>,
     /// Reference planes, axes and the ground shadow: as `trans` and `line`, but not cut by a section.
-    guide_trans: wgpu::RenderPipeline,
-    guide_line: wgpu::RenderPipeline,
+    guide_trans: Pipe,
+    guide_line: Pipe,
     uniform: wgpu::Buffer,
     /// The layout of group 0 (the uniform and a palette), for per-scene bind groups.
     uniform_bgl: Group0,
@@ -3835,7 +3837,7 @@ pub struct Renderer {
     product: Batches,
     empty: Batches,
     preview: Batches,
-    image: wgpu::RenderPipeline,
+    image: Pipe,
     image_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     /// Textures by image id: (version, bind group).
@@ -3857,13 +3859,13 @@ pub struct Renderer {
     /// The device's largest 2D texture side (#869).
     max_texture: u32,
     /// Supersampling (#1288): the filter that draws the supersampled frame into the viewport.
-    ss_blit: wgpu::RenderPipeline,
+    ss_blit: Pipe,
     /// The same filter into an offscreen texture of its own (no depth, one sample): the picture
     /// [`Renderer::cached`] keeps for still frames.
-    ss_filter: wgpu::RenderPipeline,
+    ss_filter: Pipe,
     /// The frame drawn offscreen at the viewport's own size (for the see-through surfaces' order-
     /// independent transparency), copied as it is.
-    copy_blit: wgpu::RenderPipeline,
+    copy_blit: Pipe,
     /// Order-independent transparency for the model's see-through surfaces (`None` where the
     /// device cannot blend into float targets: they are sorted instead).
     oit: Option<oit::Pipelines>,
@@ -3894,10 +3896,10 @@ pub struct Renderer {
     lowered: bool,
     /// Reversed depth drawn into the window's pass: egui clears its depth to 1, which is the near
     /// plane then, so the viewport first sets its rectangle to the far plane (0).
-    depth_reset: Option<wgpu::RenderPipeline>,
+    depth_reset: Option<Pipe>,
     /// The scene target's stencil set to [`STENCIL_BASE`] before a section's crossing count
     /// ([`Cut`]); depth and colour untouched.
-    section_stencil: Option<wgpu::RenderPipeline>,
+    section_stencil: Option<Pipe>,
     /// The new resolve textures [`clear_resolve_targets`] has cleared (tests count them).
     #[cfg(test)]
     resolve_clears: u32,
@@ -4400,6 +4402,14 @@ impl Renderer {
     /// kind. When the two differ (a 1× window pass with no depth, say, and a multisampled scene
     /// target), the scene is always drawn offscreen and blitted into the window's pass.
     pub fn with_window_target(device: &wgpu::Device, t: GpuTarget, window: GpuTarget, tess: Option<crate::TessGpu>) -> Self {
+        let first_use = lazy_pipeline::at_first_use(device.adapter_info().backend, cfg!(target_arch = "wasm32"));
+        Self::with_pipelines(device, t, window, tess, first_use)
+    }
+
+    /// [`Renderer::with_window_target`], with the pipelines made at their first use when
+    /// `first_use`, else all of them now.
+    fn with_pipelines(device: &wgpu::Device, t: GpuTarget, window: GpuTarget, tess: Option<crate::TessGpu>, first_use: bool) -> Self {
+        let make = Maker::new(device, first_use);
         let viewport = gl_shader::viewport_shader(device.adapter_info().backend);
         let source = format!("{viewport}\n{}", pbr::SOURCE);
         let module =
@@ -4532,7 +4542,7 @@ impl Renderer {
                         blend: Option<wgpu::BlendState>| {
             let (ds, push) = split_push(ds);
             let push = face_push(push);
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            make.pipe(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState { module: &module, entry_point: Some(vs), buffers: &[Some(buf)], compilation_options: push_options(&push) },
@@ -4554,7 +4564,7 @@ impl Renderer {
         let glass = |label: &str, cull: wgpu::Face| {
             let (ds, push) = see_through_depth();
             let push = face_push(push);
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            make.pipe(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
@@ -4581,7 +4591,7 @@ impl Renderer {
         let see_through = |label: &str, source: TriSource, cull: Option<wgpu::Face>| {
             let (ds, push) = see_through_depth();
             let push = face_push(push);
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            make.pipe(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
@@ -4631,7 +4641,7 @@ impl Renderer {
         });
         const IA: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32, 3 => Uint32];
         let image = || {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            make.pipe(&wgpu::RenderPipelineDescriptor {
                 label: Some("sc_image"),
                 layout: Some(&image_layout),
                 vertex: wgpu::VertexState {
@@ -4671,14 +4681,14 @@ impl Renderer {
             }],
         });
         let ao_layout = ao::Resources::layout(device);
-        let ao = || ao::Resources::new(device, &ao_layout, &bgl, &module, reversed);
+        let ao = || ao::Resources::new(device, &make, &ao_layout, &bgl, &module, reversed);
         let solid_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sc_solid"),
             bind_group_layouts: &[Some(&bgl), Some(&access_bgl), Some(&ao_layout)],
             immediate_size: 0,
         });
         let ground_ao = || {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            make.pipe(&wgpu::RenderPipelineDescriptor {
                 label: Some("sc_ground_ao"),
                 layout: Some(&solid_layout),
                 vertex: wgpu::VertexState {
@@ -4708,7 +4718,7 @@ impl Renderer {
             let fs = source.fragment(fs);
             let (ds, push) = split_push(ds);
             let push = face_push(push);
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            make.pipe(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&solid_layout),
                 vertex: wgpu::VertexState {
@@ -4786,9 +4796,8 @@ impl Renderer {
                 .as_ref()
                 .map(|(_, _, _, cap)| solid_writes("sc_tris_cap", "fs_solid_cut", Some(wgpu::Face::Front), Some(cap.clone()), source, false))
         };
-        type Marks = (wgpu::RenderPipeline, wgpu::RenderPipeline, wgpu::RenderPipeline);
-        let cut =
-            |marks: Option<Marks>, cap: Option<wgpu::RenderPipeline>| marks.zip(cap).map(|((count, fill, rest), cap)| Cut { count, fill, cap, rest });
+        type Marks = (Pipe, Pipe, Pipe);
+        let cut = |marks: Option<Marks>, cap: Option<Pipe>| marks.zip(cap).map(|((count, fill, rest), cap)| Cut { count, fill, cap, rest });
         let access_bind = access_texture(device, None, &access_bgl, 1, &[]);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sc_image"),
@@ -4836,7 +4845,7 @@ impl Renderer {
         // The frame is premultiplied (drawn over transparent black), so it goes over the
         // viewport's background premultiplied; the viewport's depth is left as it is.
         let blit = |entry: &str, samples: u32, depth_stencil: Option<wgpu::DepthStencilState>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            make.now(&wgpu::RenderPipelineDescriptor {
                 label: Some("sc_ssaa"),
                 layout: Some(&ss_layout),
                 vertex: wgpu::VertexState { module: &ss_module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
@@ -4866,8 +4875,9 @@ impl Renderer {
                 blit("fs", 1, None),
             )
         };
-        let oit = || oit::Pipelines::new(device, &module, &layout, t.format, t.depth, t.samples);
-        let resets = || (window.reversed_depth().then(|| depth_reset_pipeline(device, window)).flatten(), stencil_set_pipeline(device, t));
+        let oit = || oit::Pipelines::new(&make, device, &module, &layout, t.format, t.depth, t.samples);
+        let resets =
+            || (window.reversed_depth().then(|| depth_reset_pipeline(device, &make, window)).flatten(), stencil_set_pipeline(device, &make, t));
         let opaque = || pushed(wgpu::CompareFunction::Less, true, FACE_BIAS);
         // One job per fragment shader, the costly part: wgpu compiles a shader for the first
         // pipeline that uses it and reuses it for the next, so each is still compiled once. A
@@ -4942,7 +4952,7 @@ impl Renderer {
             (
                 pipeline("sc_pbr", "vs_pbr", "fs_pbr", pbr_layout(), opaque(), None),
                 pipeline("sc_pbr_palette", "vs_pbr_palette", "fs_pbr", tri_layout(), opaque(), None),
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                make.pipe(&wgpu::RenderPipelineDescriptor {
                     label: Some("sc_pbr_instanced"),
                     layout: Some(&layout),
                     vertex: wgpu::VertexState {
@@ -4993,7 +5003,7 @@ impl Renderer {
                 pipeline("sc_guide_lines", "vs_line", "fs_line_all", line_layout(), depth(wgpu::CompareFunction::LessEqual, false), alpha),
             )
         };
-        let cloud_pipes = || clouds::CloudPipes::new(device, &module, &bgl, t, depth(wgpu::CompareFunction::Less, true));
+        let cloud_pipes = || clouds::CloudPipes::new(device, &make, &module, &bgl, t, depth(wgpu::CompareFunction::Less, true));
         let guide_trans = || pipeline("sc_guide_trans", "vs_tri", "fs_tri_all", tri_layout(), depth(wgpu::CompareFunction::LessEqual, false), alpha);
         // Each job on a thread of its own where the device allows it: D3D12 compiles every shader
         // as its pipeline is made, which took seconds one after another (#4860).
@@ -5098,6 +5108,7 @@ impl Renderer {
             let oit = oit.join();
             environment.set(studio.join());
             Renderer {
+                maker: make.clone(),
                 product_depth: None,
                 refused_upload: None,
                 ao: ao.join(),
@@ -5262,7 +5273,7 @@ const GHOST_BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState { constant: 2 * FA
 
 /// A pipeline that sets the depth of the viewport in a pass of `t`'s kind back to the far plane,
 /// leaving colour and stencil as they are. None without a depth buffer.
-fn depth_reset_pipeline(device: &wgpu::Device, t: GpuTarget) -> Option<wgpu::RenderPipeline> {
+fn depth_reset_pipeline(device: &wgpu::Device, make: &Maker, t: GpuTarget) -> Option<Pipe> {
     let format = t.depth?;
     let reset = wgpu::DepthStencilState {
         format,
@@ -5271,13 +5282,13 @@ fn depth_reset_pipeline(device: &wgpu::Device, t: GpuTarget) -> Option<wgpu::Ren
         stencil: Default::default(),
         bias: Default::default(),
     };
-    Some(viewport_pipeline(device, t, "sc_depth_reset", reset))
+    Some(viewport_pipeline(device, make, t, "sc_depth_reset", reset))
 }
 
 /// A pipeline that sets the stencil of the viewport in a pass of `t`'s kind to the reference,
 /// leaving colour and depth as they are: a section's crossing count starts from it ([`Cut`]).
 /// None without a stencil.
-fn stencil_set_pipeline(device: &wgpu::Device, t: GpuTarget) -> Option<wgpu::RenderPipeline> {
+fn stencil_set_pipeline(device: &wgpu::Device, make: &Maker, t: GpuTarget) -> Option<Pipe> {
     let format = t.depth.filter(|f| f.has_stencil_aspect())?;
     let replace = wgpu::StencilFaceState {
         compare: wgpu::CompareFunction::Always,
@@ -5292,18 +5303,18 @@ fn stencil_set_pipeline(device: &wgpu::Device, t: GpuTarget) -> Option<wgpu::Ren
         stencil: wgpu::StencilState { front: replace, back: replace, read_mask: 0xff, write_mask: 0xff },
         bias: Default::default(),
     };
-    Some(viewport_pipeline(device, t, "sc_stencil_set", set))
+    Some(viewport_pipeline(device, make, t, "sc_stencil_set", set))
 }
 
 /// A triangle over the whole viewport in a pass of `t`'s kind, writing no colour, with `ds`.
-fn viewport_pipeline(device: &wgpu::Device, t: GpuTarget, label: &str, ds: wgpu::DepthStencilState) -> wgpu::RenderPipeline {
+fn viewport_pipeline(device: &wgpu::Device, make: &Maker, t: GpuTarget, label: &str, ds: wgpu::DepthStencilState) -> Pipe {
     let far = if t.reversed_depth() { "0.0" } else { "1.0" };
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(DEPTH_RESET_SHADER.replace("FAR", far).into()),
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[], immediate_size: 0 });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    make.pipe(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: Some(&layout),
         vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
@@ -6119,7 +6130,7 @@ impl Renderer {
             return;
         }
         if self.pic.shadow.is_none() {
-            self.pic.shadow = ground_shadow::Resources::new(device, &self.image_bgl, &self.uniform_bgl.layout);
+            self.pic.shadow = ground_shadow::Resources::new(device, &self.maker, &self.image_bgl, &self.uniform_bgl.layout);
         }
         let projection = original.with_preview(if cb.pv_hide { None } else { cb.preview_bounds });
         let projection = projection.as_ref().unwrap_or(&original);
@@ -6163,7 +6174,7 @@ impl Renderer {
     fn draw(&self, cb: &Frame, pass: &mut wgpu::RenderPass<'static>, phase: Phase, tally: &Tally) {
         let res = self;
         pass.set_bind_group(0, &res.bind, &[]);
-        let tris = |pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline, b: &Option<Batch>| {
+        let tris = |pass: &mut wgpu::RenderPass<'static>, p: &Pipe, b: &Option<Batch>| {
             if let Some(b) = b {
                 pass.set_pipeline(p);
                 for (buffer, count) in &b.parts {
@@ -6173,7 +6184,7 @@ impl Renderer {
                 }
             }
         };
-        let lines = |pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline, b: &Option<Batch>| {
+        let lines = |pass: &mut wgpu::RenderPass<'static>, p: &Pipe, b: &Option<Batch>| {
             if let Some(b) = b {
                 pass.set_pipeline(p);
                 for (buffer, count) in &b.parts {
@@ -6191,16 +6202,16 @@ impl Renderer {
             (&res.pic.model, &res.pic.sketch, &res.pic.highlight, &res.preview)
         };
         // A scene's block triangles of one class, drawn from each block's canonical vertex buffer.
-        let blocks_of = |pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline, class: TriClass, b: &Batches| {
+        let blocks_of = |pass: &mut wgpu::RenderPass<'static>, p: &Pipe, class: TriClass, b: &Batches| {
             for key in &b.block_order {
                 let Some(block) = b.blocks.get(key) else { continue };
-                if block.class(class).is_some() {
+                if block.draws(class) {
                     pass.set_pipeline(p);
                     block.draw(pass, class, tally);
                 }
             }
         };
-        let block_class = |pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline, class: TriClass| blocks_of(pass, p, class, m);
+        let block_class = |pass: &mut wgpu::RenderPass<'static>, p: &Pipe, class: TriClass| blocks_of(pass, p, class, m);
         // The dragged bodies ([`MovingLayer`]): drawn after the model's part of each step, with
         // their own palette and uniform. The model's bind is set again after them.
         let moving = (res.pic.moving_on && !cb.product).then_some(&res.pic.moving);
@@ -6227,7 +6238,7 @@ impl Renderer {
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
         // `counting`: only closed bodies, for a section's crossing count, fill and cap ([`Cut`]),
         // the see-through ones too: their cut is material, capped and hatched (#20870).
-        let planned = |pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline, b: &Batches, counting: bool| {
+        let planned = |pass: &mut wgpu::RenderPass<'static>, p: &Pipe, b: &Batches, counting: bool| {
             let drawn = |d: &&PlannedDraw| {
                 if counting { d.closed && matches!(d.class, TriClass::Opaque | TriClass::Glass) } else { d.class == TriClass::Opaque }
             };
@@ -6241,16 +6252,15 @@ impl Renderer {
             }
         };
         // Instanced meshes, with the pipeline for smooth and for flat triangles.
-        let instanced =
-            |pass: &mut wgpu::RenderPass<'static>, smooth: &wgpu::RenderPipeline, flat: &wgpu::RenderPipeline, b: &Batches, counting: bool| {
-                b.draw_instanced(pass, InstanceLook::Opaque, counting, smooth, flat, tally);
-                if counting {
-                    b.draw_instanced(pass, InstanceLook::Glass, true, smooth, flat, tally);
-                }
-            };
+        let instanced = |pass: &mut wgpu::RenderPass<'static>, smooth: &Pipe, flat: &Pipe, b: &Batches, counting: bool| {
+            b.draw_instanced(pass, InstanceLook::Opaque, counting, smooth, flat, tally);
+            if counting {
+                b.draw_instanced(pass, InstanceLook::Glass, true, smooth, flat, tally);
+            }
+        };
         // Whole highlighted bodies: the model's own evaluated plan triangles, drawn again in a
         // highlight colour (the pipeline adds or replaces the vertex colour).
-        let tinted = |pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline, plans: &[Arc<dyn cad_mesh::DisplayPlan>]| {
+        let tinted = |pass: &mut wgpu::RenderPass<'static>, p: &Pipe, plans: &[Arc<dyn cad_mesh::DisplayPlan>]| {
             for plan in plans {
                 let address = Arc::as_ptr(plan).cast::<()>() as usize;
                 for d in &m.planned {
@@ -6265,7 +6275,7 @@ impl Renderer {
         };
         // Whole highlighted bodies the model builds on the CPU: their runs of a block's vertex
         // buffer (a block too large for one vertex buffer has its highlight skipped).
-        let tinted_blocks = |pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline, refs: &[BlockTris]| {
+        let tinted_blocks = |pass: &mut wgpu::RenderPass<'static>, p: &Pipe, refs: &[BlockTris]| {
             for r in refs {
                 let Some(block) = m.blocks.get(&r.block) else { continue };
                 let Some(vertices) = &block.vertices else { continue };
@@ -6279,12 +6289,11 @@ impl Renderer {
         };
         // Whole highlighted bodies the model draws as placements of shared triangles: the same
         // placements, with the highlight colour on each.
-        let tinted_instanced =
-            |pass: &mut wgpu::RenderPass<'static>, smooth: &wgpu::RenderPipeline, flat: &wgpu::RenderPipeline, list: &[InstancedDraw]| {
-                for d in list.iter().filter(|d| d.look == InstanceLook::Opaque) {
-                    d.draw(pass, smooth, flat, tally);
-                }
-            };
+        let tinted_instanced = |pass: &mut wgpu::RenderPass<'static>, smooth: &Pipe, flat: &Pipe, list: &[InstancedDraw]| {
+            for d in list.iter().filter(|d| d.look == InstanceLook::Opaque) {
+                d.draw(pass, smooth, flat, tally);
+            }
+        };
         let sectioned = cb.clip[0][..3].iter().map(|c| c * c).sum::<f32>() > 0.25;
         match (
             res.tri_cut.as_ref().filter(|_| sectioned),
@@ -6298,7 +6307,7 @@ impl Renderer {
                 // preview's with its own.
                 // `closed_only`: the crossing count, the fill and the cap, which leave open bodies
                 // out (an open body has no inside, so its back face is no cut face, #4258).
-                let all = |pass: &mut wgpu::RenderPass<'static>, pick: fn(&Cut) -> &wgpu::RenderPipeline, closed_only: bool| {
+                let all = |pass: &mut wgpu::RenderPass<'static>, pick: fn(&Cut) -> &Pipe, closed_only: bool| {
                     pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
                     tris(pass, pick(cut), &m.tris);
                     if closed_only {
@@ -6584,12 +6593,11 @@ impl Renderer {
             return;
         }
         // See-through instanced meshes (placements back to front) with the rest of their kind.
-        let see_through =
-            |pass: &mut wgpu::RenderPass<'static>, look: InstanceLook, (smooth, flat): &(wgpu::RenderPipeline, wgpu::RenderPipeline), b: &Batches| {
-                b.draw_instanced(pass, look, false, smooth, flat, tally);
-            };
+        let see_through = |pass: &mut wgpu::RenderPass<'static>, look: InstanceLook, (smooth, flat): &(Pipe, Pipe), b: &Batches| {
+            b.draw_instanced(pass, look, false, smooth, flat, tally);
+        };
         // The preview has its own palette, including each new body's opacity.
-        let preview_glass = |pass: &mut wgpu::RenderPass<'static>, pipeline: &wgpu::RenderPipeline| {
+        let preview_glass = |pass: &mut wgpu::RenderPass<'static>, pipeline: &Pipe| {
             if pv.glass.is_some() {
                 pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
                 tris(pass, pipeline, &pv.glass);
@@ -6629,8 +6637,8 @@ impl Renderer {
         pv: &Batches,
         m: &Batches,
         moving: Option<&Batches>,
-        tris: &dyn Fn(&mut wgpu::RenderPass<'static>, &wgpu::RenderPipeline, &Option<Batch>),
-        lines: &dyn Fn(&mut wgpu::RenderPass<'static>, &wgpu::RenderPipeline, &Option<Batch>),
+        tris: &dyn Fn(&mut wgpu::RenderPass<'static>, &Pipe, &Option<Batch>),
+        lines: &dyn Fn(&mut wgpu::RenderPass<'static>, &Pipe, &Option<Batch>),
     ) {
         pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);
         tris(pass, &res.trans, &sk.trans);
@@ -9657,6 +9665,69 @@ mod glass_tests {
             sky: [0.0; 4],
             ssaa,
         }
+    }
+
+    /// In a browser on WebGL a pipeline waits for its first use: at start only the blits and
+    /// the two that show whether see-through surfaces can be drawn without sorting, none more for
+    /// an empty design's first picture, then one for each new kind of thing drawn, made once.
+    #[test]
+    fn a_pipeline_made_at_its_first_use_is_made_once_and_only_when_drawn_with() {
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        // The browser app's targets: the scene has depth, the window's pass has none.
+        let window = GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false };
+        let target = GpuTarget { depth: Some(crate::depth_format(&device, true)), ..window };
+        let mut renderer = Renderer::with_pipelines(&device, target, window, None, true);
+        let made = |r: &Renderer| {
+            let mut made = r.maker.made();
+            made.sort();
+            made
+        };
+        // Three blits: into the window's pass, filtered and as it is, and into the kept picture.
+        let mut expected = vec!["sc_ssaa vs fs", "sc_ssaa vs fs", "sc_ssaa vs fs_copy"];
+        if renderer.oit.is_some() {
+            expected.extend(["sc_oit vs_tri fs_oit", "sc_oit_composite vs fs"]);
+        }
+        expected.sort_unstable();
+        assert_eq!(made(&renderer), expected, "at start");
+
+        let line = |scene: &mut GpuScene| {
+            let black = scene.color([0, 0, 0, 255]);
+            scene.line([-5.0, 0.0, 0.0], [5.0, 0.0, 0.0], black, 2.0, false);
+        };
+        let draw = |renderer: &mut Renderer, key, scene| {
+            let mut frame = test_frame(scene, 1.0);
+            frame.key = key;
+            render_frame(renderer, &device, &queue, &frame, false);
+        };
+        draw(&mut renderer, 1, GpuScene::default());
+        assert_eq!(made(&renderer), expected, "an empty design's picture");
+
+        let mut scene = GpuScene::default();
+        line(&mut scene);
+        draw(&mut renderer, 2, scene);
+        expected.push("sc_lines vs_line fs_line");
+        expected.sort_unstable();
+        assert_eq!(made(&renderer), expected, "the first line");
+
+        let mut scene = test_scene();
+        line(&mut scene);
+        draw(&mut renderer, 3, scene.clone());
+        expected.push("sc_tris_whole vs_tri fs_solid_whole");
+        expected.sort_unstable();
+        assert_eq!(made(&renderer), expected, "the first face");
+        draw(&mut renderer, 4, scene);
+        assert_eq!(made(&renderer), expected, "drawn again");
+
+        // Elsewhere every pipeline is made at start, those not drawn with yet included.
+        let eager = made(&Renderer::with_pipelines(&device, target, window, None, false));
+        for name in expected {
+            assert!(eager.iter().any(|m| m == name), "{name} at start");
+        }
+        assert!(eager.iter().any(|m| m == "sc_xray vs_tri fs_tri"), "one that nothing has drawn with");
     }
 
     #[test]
