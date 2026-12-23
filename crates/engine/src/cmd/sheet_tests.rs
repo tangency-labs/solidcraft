@@ -16181,8 +16181,13 @@ fn outside_edge_flange_on_mitred_flange_far_edge_leaves_one_solid() {
 /// triangular prism around `(1.25, -29.6, -34.17)`). Opening it as saved — and with its cached
 /// results retagged at this build's kernel result numbers, where only the `SheetFlange`
 /// `"sheet-mitred-flange-overhang-34871"` fingerprint salt triggers a rebuild — shows the saved
-/// two-shell body, reports that the part came out differently, and `edit.undo` switches to the
-/// rebuilt single-shell solid (`82490.965 mm³`, `7.8125 mm³` less) without the loose prism.
+/// two-shell body and reports that the part came out differently.
+///
+/// `edit.undo` switches to one solid without that prism. That solid is not the saved body minus
+/// only the prism: the corner between the 45° flange and the 90° wall now closes as a butt, so
+/// the 90° wall keeps the square end it was drawn with, the 45° flange is set back by the
+/// thickness plus the gap, and the drip follows that square end. Undo shows the same solid as
+/// building those flanges now.
 #[test]
 fn a_mitred_edge_flange_overhang_saved_by_0_69_0_says_it_came_out_differently() {
     use std::io::{Read as _, Write as _};
@@ -16214,7 +16219,43 @@ fn a_mitred_edge_flange_overhang_saved_by_0_69_0_says_it_came_out_differently() 
 
     let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or_default();
     let saved = 82498.7771;
-    let loose_prism = 2.5 * (0.5 * 2.5 * 2.5);
+    let mut fresh = Session::default();
+    run(
+        &mut fresh,
+        "sheet.manage_rules",
+        json!({
+            "name": "S25",
+            "thickness": "2.5 mm",
+            "bend_radius": "2.5 mm",
+            "k_factor": 0.44,
+            "gap": "0.2 mm",
+            "corner_relief_shape": "round",
+            "corner_relief": "8 mm",
+            "active": true
+        }),
+    );
+    run(&mut fresh, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut fresh, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [200, 100]}));
+    run(&mut fresh, "sketch.finish", json!({}));
+    run(&mut fresh, "sheet.flange", json!({"sketch": "Base", "flip": true}));
+    run(
+        &mut fresh,
+        "sheet.flange",
+        json!({"type": "edge", "edges": [[100, 0, 0]], "height": "42.43 mm", "angle": "45 deg", "position": "inside", "flip": true, "name": "Diagonal"}),
+    );
+    run(
+        &mut fresh,
+        "sheet.flange",
+        json!({"type": "edge", "edges": [[0, 50, 0]], "height": "30 mm", "angle": "90 deg", "position": "inside", "flip": true, "name": "End"}),
+    );
+    run(
+        &mut fresh,
+        "sheet.flange",
+        json!({"type": "edge", "edges": [[0, 50, -30]], "height": "14.5 mm", "angle": "90 deg", "position": "outside", "name": "Drip"}),
+    );
+    assert!(no_errors_or_warnings(&fresh), "{:?}", fresh.model.results);
+    assert_eq!(fresh.model.state().bodies[0].body.shell_count(), 1, "the flanges built now are one solid");
+    let fresh_volume = volume(&mut fresh);
     let loose_pt = json!([[1.25, -29.6, -34.17]]);
     let loose_class = |s: &mut Session| {
         run(s, "inspect.classify_points", json!({"body": "Body1", "points": loose_pt}))["results"][0]["class"]
@@ -16236,7 +16277,7 @@ fn a_mitred_edge_flange_overhang_saved_by_0_69_0_says_it_came_out_differently() 
         let rebuilt = volume(&mut s);
         assert_eq!(s.model.state().bodies[0].body.shell_count(), 1, "{file:?} rebuilt as 1 shell");
         assert_eq!(loose_class(&mut s), "outside", "{file:?} rebuilt loose prism removed");
-        assert!((rebuilt - (saved - loose_prism)).abs() < 0.01, "{file:?} rebuilt volume {rebuilt} vs expected {}", saved - loose_prism);
+        assert!((rebuilt - fresh_volume).abs() < 0.01, "{file:?} rebuilt volume {rebuilt} vs the same flanges built now {fresh_volume}");
     }
 }
 
