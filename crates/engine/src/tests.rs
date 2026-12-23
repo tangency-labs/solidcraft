@@ -9979,10 +9979,72 @@ fn transfer_appearance_body_copies_keep_only_explicit_face_paint() {
                 run(&mut s, "edit.undo", json!({}));
                 run(&mut s, "timeline.copy", json!({"features":["Pat"]}));
                 let reply = run(&mut s, "timeline.paste", json!({}));
-                run(&mut s, "timeline.edit", json!({"feature":reply["pasted"][0]["id"],"set":{"pattern":{"count1":"3"}}}));
+                let pasted = reply["pasted"][0]["id"].as_u64().unwrap();
+                let copy = s.model.state().bodies.iter().find(|b| b.feature == pasted).unwrap().name.clone();
+                assert_eq!(face_count_in_color(&mut s, &copy, "#297acd"), usize::from(enabled));
+                run(&mut s, "timeline.edit", json!({"feature":pasted,"set":{"pattern":{"count1":"3"}}}));
                 assert_eq!(face_count_in_color(&mut s, "Plate (3)", "#297acd"), usize::from(enabled));
             }
         }
+    }
+}
+
+#[test]
+fn transfer_appearance_redefine_changes_only_an_explicit_pattern_choice() {
+    let mut s = plate_with_painted_top();
+    let mut p = json!({"bodies":["Plate"],"dir1":[1,0,0],"count1":2,"spacing1":70,"name":"Pat"});
+    run(&mut s, "solid.pattern.rectangular", p.clone());
+    p.as_object_mut().unwrap().remove("name");
+    for (count, enabled) in [(3, false), (4, true)] {
+        p["count1"] = json!(count);
+        p["transfer_appearance"] = json!(enabled);
+        run(&mut s, "timeline.redefine", json!({"feature":"Pat","command":"solid.pattern.rectangular","params":p}));
+        assert_eq!(s.doc.find_feature("Pat").unwrap().transfer_appearance, enabled);
+        assert_eq!(face_count_in_color(&mut s, &format!("Plate ({count})"), "#297acd"), usize::from(enabled));
+    }
+}
+
+#[test]
+fn transfer_appearance_refuses_pattern_growth_over_budget_without_consuming_the_copy() {
+    let mut s = plate_with_painted_top();
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies":["Plate"],"dir1":[1,0,0],"count1":2,"spacing1":70,"name":"Pat"}));
+    let faces = s.doc.appearances.faces.len();
+    let mut filler = s.doc.appearances.faces[0].clone();
+    filler.body = "Unused".into();
+    let limit = 100_000 - s.doc.appearances.bodies.len();
+    s.doc_mut().appearances.faces.resize(limit, filler);
+    let edit = json!({"feature":"Pat","set":{"pattern":{"count1":"3"}}});
+    let before = s.doc.clone();
+    let error = s.execute("timeline.edit", &edit).unwrap_err();
+    assert!(error.to_string().contains("appearance"), "{error}");
+    assert_eq!(s.doc, before);
+    assert_eq!(s.model.state().bodies.len(), 2);
+    s.doc_mut().appearances.faces.truncate(faces);
+    run(&mut s, "timeline.edit", edit);
+    assert_eq!(face_count_in_color(&mut s, "Plate (3)", "#297acd"), 1);
+}
+
+#[test]
+fn transfer_appearance_surface_blends_compare_body_finishes_without_freezing_the_target() {
+    for second in [Some("#297acd"), Some("#e33129"), None] {
+        let mut s = Session::default();
+        for (name, plane, color) in [("A", "XY", Some("#297acd")), ("B", "XZ", second)] {
+            run(&mut s, "sketch.create", json!({"plane":plane,"name":name}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-10,-10],"p1":[10,10]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch":name,"body_name":name}));
+            if let Some(color) = color {
+                run(&mut s, "appearance.assign", json!({"bodies":[name],"color":color}));
+            }
+        }
+        run(&mut s, "surface.fillet", json!({"a":{"body":"A","point":[0,-5,0]},"b":{"body":"B","point":[0,0,5]},"radius":2}));
+        run(&mut s, "appearance.assign", json!({"bodies":["A"],"color":"#228833"}));
+        let inherited = match second {
+            Some("#297acd") => 2,
+            Some(_) => 1,
+            None => 0,
+        };
+        assert_eq!(face_count_in_color(&mut s, "A", "#228833"), 3 - inherited);
     }
 }
 

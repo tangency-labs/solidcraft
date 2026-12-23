@@ -487,6 +487,16 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     s.refresh();
+    // A pasted pattern has no pre-edit copy snapshot. Paint its initial outputs
+    // now, while a failed transfer can still roll back the paste.
+    for pasted in &made {
+        let id = pasted.id;
+        if s.doc.feature(id).is_some_and(|f| f.transfer_appearance && !f.suppressed && matches!(f.kind, FeatureKind::Pattern { .. }))
+            && s.model.result(id).is_some_and(|r| r.error.is_none() && !r.skipped && !r.stale)
+        {
+            super::transfer_appearance(s, id, None)?;
+        }
+    }
     let errors: Vec<PasteError> = made
         .iter()
         .map(|m| m.id)

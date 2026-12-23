@@ -24,11 +24,11 @@ struct Source<'a> {
 }
 
 impl<'a> Source<'a> {
-    fn new(doc: &Document, body: &'a ModelBody, target: &str) -> Self {
+    fn new(doc: &Document, body: &'a ModelBody, target: Option<&str>) -> Self {
         // The target already follows its body appearance. Freezing that fallback into a
         // face assignment would stop a later repaint of the body reaching these faces.
         // Leave physical material defaults out of the copied paint as well.
-        let whole = if body.definition_name() == target {
+        let whole = if Some(body.definition_name()) == target {
             None
         } else {
             let look = doc.appearances.bodies.get(body.definition_name()).or_else(|| doc.appearances.components.get(&doc.model_body_component(body)));
@@ -80,7 +80,7 @@ fn profile_look(doc: &Document, origin: &NamingOrigin, target: &str) -> Option<L
             if !names.verified(face) {
                 return None;
             }
-            let look = Source::new(doc, source, target).face(face)?.clone();
+            let look = Source::new(doc, source, Some(target)).face(face)?.clone();
             if result.as_ref().is_some_and(|previous| previous != &look) {
                 return None;
             }
@@ -103,7 +103,7 @@ impl Transfer<'_> {
         matches!(self.origin.feature.kind, FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. })
     }
 
-    fn colors(&self, lineage: &Lineage, depth: usize) -> Vec<Option<Look>> {
+    fn colors(&self, lineage: &Lineage, depth: usize, compare_seam: bool) -> Vec<Option<Look>> {
         // Intermediate bodies (for example a cut before separation into lumps)
         // have a history of their own. Never follow unbounded chains.
         if depth > 32 {
@@ -111,6 +111,7 @@ impl Transfer<'_> {
         }
         let mut sources = HashMap::new();
         let mut stages = HashMap::new();
+        let mut finishes = HashMap::new();
         for (i, operand) in lineage.operands.iter().enumerate() {
             let body = match operand.as_ref() {
                 Operand::Body(body) | Operand::Copy { body, .. } | Operand::Inner(body) | Operand::Grown { body: Some(body), .. } => {
@@ -118,13 +119,18 @@ impl Transfer<'_> {
                 }
                 Operand::Historical(body) => Some(body.as_ref()),
                 Operand::Stage(stage) => {
-                    stages.insert(i, self.colors(&stage.lineage, depth + 1));
+                    stages.insert(i, self.colors(&stage.lineage, depth + 1, compare_seam));
+                    // Compare the actual finishes, including the target body fallback.
+                    // Never bake that fallback into the two surviving faces.
+                    if depth == 0 && self.surface_blend() {
+                        finishes.insert(i, self.colors(&stage.lineage, depth + 1, true));
+                    }
                     None
                 }
                 _ => None,
             };
             if let Some(body) = body {
-                let mut source = Source::new(self.doc, body, self.target);
+                let mut source = Source::new(self.doc, body, (!compare_seam).then_some(self.target));
                 if let FeatureKind::Fillet { faces, .. } = &self.origin.feature.kind
                     && !source.faces.is_empty()
                 {
@@ -165,12 +171,15 @@ impl Transfer<'_> {
                 // A surface round or bevel replaces the seam of an intermediate
                 // sewn sheet. Its adjacent faces already refer to the two inputs.
                 if self.surface_blend()
-                    && let Some(colors) = stages.get(&operand)
+                    && let Some(colors) = finishes.get(&operand)
                 {
                     let Operand::Stage(stage) = lineage.operands.get(operand)?.as_ref() else { return None };
                     let topology = stage.body.body.topology();
                     let uses = topology.edge_uses(edge)?;
-                    return agreed(uses.filter_map(|u| colors.get(u.face as usize)?.as_ref()));
+                    let mut sides = uses.map(|u| colors.get(u.face as usize)?.as_ref());
+                    let first = sides.next()??;
+                    let second = sides.next()??;
+                    return (first == second && sides.all(|side| side == Some(first))).then_some(first);
                 }
                 sources.get(&operand)?.edge(edge)
             }
@@ -337,7 +346,7 @@ impl Document {
         let mut colors = if matches!(origin.feature.kind, FeatureKind::SheetFlange { .. }) {
             flange_colors(self, origin, result, body).unwrap_or_default()
         } else {
-            transfer.colors(lineage, 0)
+            transfer.colors(lineage, 0, false)
         };
         if colors.iter().all(Option::is_none) {
             return Vec::new();

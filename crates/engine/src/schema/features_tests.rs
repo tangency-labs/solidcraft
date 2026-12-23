@@ -36,6 +36,7 @@ fn schemas_and_the_key_check_agree() {
             "origin",
             "participants",
             "tolerance",
+            "transfer_appearance",
             "translate",
         ],
     );
@@ -1809,6 +1810,7 @@ fn pattern_schemas_and_the_key_check_agree() {
             "spacing2",
             "spacing_list1",
             "spacing_list2",
+            "transfer_appearance",
         ],
     );
     assert_keys(
