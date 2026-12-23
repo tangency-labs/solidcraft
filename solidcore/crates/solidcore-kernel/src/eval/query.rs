@@ -2222,11 +2222,17 @@ fn enclosing_box(surface: &Surface) -> Option<(Vec3, Vec3)> {
     }
 }
 
-/// Whether `p` lies outside the box `lo`..`hi` grown by `accept` and 1e-8 of the box's size (as
-/// [`ray_reaches_box`] grows it, so rounding never puts a point of the box outside it).
+/// Whether `p` lies outside the box `lo`..`hi` grown by `accept`, 1e-8 of the box's size and 1e-12
+/// of the largest coordinate, so rounding never puts a point of the box outside it: far from the
+/// origin a control point dropped from its weight and the evaluated surface differ by units in the
+/// last place of the coordinate, whatever the box's size.
 fn outside_box(p: Vec3, lo: Vec3, hi: Vec3, accept: f64) -> bool {
     let size = (hi.x - lo.x).max(hi.y - lo.y).max(hi.z - lo.z).max(0.0);
-    let pad = accept.abs() + size * 1e-8;
+    let far = [lo, hi, p]
+        .iter()
+        .flat_map(|v| [v.x, v.y, v.z])
+        .fold(0.0_f64, |m, c| m.max(c.abs()));
+    let pad = accept.abs() + size * 1e-8 + far * 1e-12;
     p.x < lo.x - pad
         || p.x > hi.x + pad
         || p.y < lo.y - pad
@@ -2540,6 +2546,38 @@ mod tests {
             let projected = q.projected.get();
             assert!((n..=3 * n).contains(&projected), "{n} walls: {projected}");
         }
+    }
+
+    /// Far from the origin the box of a weighted wall and the wall's evaluated points round apart: at
+    /// 1e10 mm a unit in the last place is 2e-6 mm. A face that holds a point near the tolerance is
+    /// still found there.
+    #[test]
+    fn a_face_far_from_the_origin_is_found_at_every_point_it_holds() {
+        let accept = 4e-6;
+        let (near, _) = zigzag_walls(1);
+        let mut held = 0;
+        for i in 0..40 {
+            let x = 1e10 + 0.37 * f64::from(i);
+            let row = |y: f64, w: f64| vec![[x * w, y * w, 0., w], [x * w, y * w, 10. * w, w]];
+            let mut record = near.record().clone();
+            record.faces[0].parameters = Some(Surface::RationalSpline {
+                u_knots: vec![0., 0., 1., 1.],
+                v_knots: vec![0., 0., 1., 1.],
+                homogeneous: vec![row(0., 0.7), row(1., 1.3)],
+            });
+            let q = Query::new(record);
+            for uv in [[0.3, 0.4], [0.5, 0.5], [0.8, 0.7]] {
+                let on = q.face_point(0, uv).unwrap();
+                for off in [-1., -0.9, -0.5, 0., 0.5, 0.9, 1.] {
+                    let p = on + Vec3::X * (off * accept);
+                    if q.face_contains(0, p, accept) {
+                        held += 1;
+                        assert_eq!(q.faces_at(p, accept).len(), 1, "x {x} uv {uv:?} off {off}");
+                    }
+                }
+            }
+        }
+        assert!(held > 400, "{held}");
     }
 
     /// The faces found at a point are those that hold it when every face is asked, with the point
