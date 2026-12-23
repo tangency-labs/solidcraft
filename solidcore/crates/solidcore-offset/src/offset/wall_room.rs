@@ -29,6 +29,7 @@ use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
+use crate::offset::offset_executive::reach::smooth_openings;
 use crate::query::api_queries::{face_bounding_box, face_classify_uv, face_closest_point_in_shape};
 use crate::query::brep::{BrepQuery, LiveBrepObjects};
 use crate::query::distance_bound::{
@@ -45,9 +46,9 @@ use crate::topology::face::{
     p2::{interior_line_samples, outer_faceuse},
 };
 use crate::topology::trimming_tools::create_uv_trim_curves;
-use crate::topology::{Brep, BrepId, FaceId};
+use crate::topology::{edge, Brep, BrepId, FaceId};
 use crate::{Result, SolidError};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const OP: &str = "offset::wall_room::shell_wall_room";
 
@@ -363,10 +364,50 @@ pub(crate) fn feature_wall_room(
 /// between two or three square faces its sharp corner reaches 1.42 or 1.74 walls.
 const CLEAR_OF_WALLS: f64 = 2.0;
 
+/// The angle in degrees up to which a wall runs on over an open face for longer than
+/// [`CLEAR_OF_WALLS`]: at the angle `a` its inner side meets the face `1 / sin a` walls in.
+const SHALLOW: f64 = 30.0;
+
+/// The faces of `open` on which a wall can keep a rim wider than [`CLEAR_OF_WALLS`]: those a wall
+/// meets within [`SHALLOW`] degrees of straight on, and every open face joined to one by edges.
+/// A dome split near the height its side's inner wall comes out at keeps one part whole.
+///
+/// # Errors
+/// Those of the tangency test and of listing the edges.
+fn under_a_wide_rim(k: &mut Kernel, b: &mut Brep, open: &[FaceId]) -> Result<BTreeSet<FaceId>> {
+    let mut found: BTreeSet<FaceId> = smooth_openings(k, b, open, SHALLOW)?
+        .into_iter()
+        .map(|at| at.open)
+        .collect();
+    if found.is_empty() {
+        return Ok(found);
+    }
+    let mut joined = Vec::new();
+    for e in brep_p1::edges(b, None)? {
+        let mut faces = edge::faces(b, e, None)?;
+        faces.retain(|f| open.contains(f));
+        if faces.len() > 1 {
+            joined.push(faces);
+        }
+    }
+    loop {
+        let before = found.len();
+        for faces in &joined {
+            if faces.iter().any(|f| found.contains(f)) {
+                found.extend(faces);
+            }
+        }
+        if found.len() == before {
+            return Ok(found);
+        }
+    }
+}
+
 /// (not upstream, solidcraft#37404) Whether the inward shell `made` of the solid `b` left one of
 /// the faces `open` closed where the wall leaves room for an opening: the face has points
 /// [`CLEAR_OF_WALLS`] walls or more from every offset face, and each of them sampled still lies on
 /// `made`. The hollow behind that face was lost on the way, though what is left is a sound solid.
+/// Faces [`under_a_wide_rim`] are not judged.
 ///
 /// Samples as [`shell_wall_room`]'s. `false` is no claim that the hollow is whole.
 ///
@@ -399,6 +440,11 @@ pub(crate) fn opening_lost(
         let domain = probe.face(f)?.uv_domain;
         sample_wall(k, &mut probe, f, domain, 1.0, i, &mut samples)?;
     }
+    let wide = match under_a_wide_rim(k, &mut probe, open) {
+        Ok(wide) => wide,
+        Err(e) if e.is_operation_failure() => return Ok(false),
+        Err(e) => return Err(e),
+    };
     let query = BrepQuery::of_brep(&probe);
     let identity = query.effective_identity();
     let objects = LiveBrepObjects::new(&mut probe, &identity, None)?;
@@ -416,7 +462,10 @@ pub(crate) fn opening_lost(
         near.push((f, (bx.min(), bx.max()), None::<Shape>));
     }
     let result_objects = LiveBrepObjects::new(&mut result, &result_identity, None)?;
-    for i in 0..open.len() {
+    for (i, face) in open.iter().enumerate() {
+        if wide.contains(face) {
+            continue;
+        }
         let mut closed = false;
         let mut opened = false;
         for &(p, _, _) in samples.iter().filter(|s| s.2 == i) {

@@ -92,7 +92,7 @@ fn moved_in(corners: &[[f64; 2]], d: f64) -> Vec<[f64; 2]> {
     let side = |i: usize| {
         let (a, b) = (corners[i % n], corners[(i + 1) % n]);
         let (x, y) = (b[0] - a[0], b[1] - a[1]);
-        let l = x.hypot(y);
+        let l = (x * x + y * y).sqrt();
         ([x / l, y / l], (x * a[1] - y * a[0]) / l + d)
     };
     (0..n)
