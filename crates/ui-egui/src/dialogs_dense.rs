@@ -249,6 +249,11 @@ const FILLET_TURNS: [(&str, &str); 3] = [("ui.fillet_turn_auto", "auto"), ("ui.f
 pub(super) fn fillet_option_applies(extra: &serde_json::Map<String, Value>, key: &str) -> bool {
     let constant = extra.get("type").and_then(Value::as_str).is_none_or(|t| t == "constant");
     let exact = extra.get("fit").and_then(Value::as_str).is_none_or(|fit| fit == "exact");
+    let between = extra.contains_key("between_faces");
+    let curvature_corner = !between && exact && extra.get("corner").and_then(Value::as_str) == Some("g2");
+    if between && matches!(key, "corner" | "setbacks" | "tangent_chain") {
+        return false;
+    }
     match key {
         "radius2" | "mid" | "smooth" => extra.get("type").and_then(Value::as_str) == Some("variable"),
         "radii" | "knots" => extra.get("type").and_then(Value::as_str) == Some("spline"),
@@ -257,11 +262,7 @@ pub(super) fn fillet_option_applies(extra: &serde_json::Map<String, Value>, key:
         "corner" => constant && exact,
         "setbacks" => constant && exact && extra.get("corner").and_then(Value::as_str) == Some("g2"),
         // A swept turn takes an exact or reduced radius and rolling-ball corners.
-        "turn" => {
-            constant
-                && extra.get("fit").and_then(Value::as_str) != Some("taper")
-                && !(exact && extra.get("corner").and_then(Value::as_str) == Some("g2"))
-        }
+        "turn" => constant && extra.get("fit").and_then(Value::as_str) != Some("taper") && !curvature_corner,
         _ => true,
     }
 }
@@ -274,6 +275,14 @@ pub(super) fn fillet_option_applies(extra: &serde_json::Map<String, Value>, key:
 pub(super) fn keep_edges_applies(extra: &serde_json::Map<String, Value>) -> bool {
     extra.get("type").and_then(Value::as_str).is_none_or(|t| t == "constant")
         && extra.get("fit").and_then(Value::as_str).is_none_or(|fit| fit == "exact")
+}
+
+fn lone_fillet_edge(s: &Session, items: &[Sel], between: bool) -> bool {
+    if !between {
+        return items.len() <= 1;
+    }
+    let [Sel::Face { body, index: a, .. }, Sel::Face { body: other, index: b, .. }] = items else { return false };
+    body == other && a != b && crate::open_meshing::session_world(s).body(body).is_some_and(|bdy| bdy.shared_edges(*a, *b).len() == 1)
 }
 
 /// A fillet's Corners row (`corner`) and, with a smooth patch, its Setback (`setbacks`, one
@@ -477,8 +486,9 @@ fn finger_joint_count_row(host: &mut impl ToolBody, app: &SolveApp, value: &mut 
 
 /// One rectangular pattern direction (`index` 0 or 1) as its own titled group: the direction's
 /// pick, its Distance Type, the values that type takes (Quantity, Pitch, Extent, Spacing List,
-/// Copy at the end) and (for features) Alignment, in the same order for both directions, so a direction's
-/// settings sit together (#9634, #8523).
+/// Copy at the end) and Alignment, in the same order for both directions, so a direction's
+/// settings sit together (#9634, #8523). Alignment's Flip direction is the only way back for a
+/// type that takes no negative length, whatever the pattern copies (#36068).
 fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, index: usize) -> bool {
     let (key, title, quantity_label, spacing_label) = if index == 0 {
         ("pattern_direction1", "Direction 1", "Quantity", "ui.pattern_pitch")
@@ -491,7 +501,6 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
         ("ui.pattern_distance_type_2", "ui.pattern_extent_2", "ui.pattern_copy_at_end_2", "distance2", "copy_at_end2")
     };
     let list_label = if index == 0 { "ui.pattern_spacing_list" } else { "ui.pattern_spacing_list_2" };
-    let features = d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES);
     let Some(&reference_label) = PATTERN_REFERENCE_LABELS.get(index) else { return false };
     if !host.expanded(key, title, true) {
         // A closed group keeps its reference out of sight with it.
@@ -594,9 +603,7 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
         {
             *slot = value.as_bool();
         }
-        if features {
-            solid_pattern_alignment_row(host, &mut d.extra, index);
-        }
+        solid_pattern_alignment_row(host, &mut d.extra, index);
         enter
     }
 }
@@ -1011,6 +1018,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         }
         crate::command_sketch::offer_row(app, d, host);
     }
+    // A loft's sections, as its picks make them, to move about or reverse (#34781).
+    crate::loft_sections::rows(app, d, host);
     host.advance_focus(d);
     split_trim::piece_row(app, d, host);
     d.sync_material(&app.session);
@@ -1346,6 +1355,15 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if *chamfer {
                 render(host, [Field::choice("ch_type", "Chamfer Type", ctype, &CHAMFER_TYPES)]);
             }
+            let mut between = d.extra.contains_key("between_faces");
+            if !*chamfer && (between || matches!(selection::items(&d.inputs, 0), [Sel::Face { .. }, Sel::Face { .. }])) {
+                render(host, [Field::toggle("between_faces", "ui.fillet_between_faces", &mut between).with_help(tr!("ui.fillet_between_faces_tip"))]);
+                if between {
+                    d.extra.insert("between_faces".into(), json!(true));
+                } else {
+                    d.extra.remove("between_faces");
+                }
+            }
             let mut rtype = fillet_type(&d.extra);
             if !*chamfer {
                 let previous = rtype;
@@ -1389,7 +1407,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let mut editing = host.value_has_focus().then_some(0usize);
             if !*chamfer && rtype == 0 {
                 fillet_fit_rows(app, host, &mut d.extra);
-                enter |= fillet_corner_rows(host, &app.session, &mut d.extra, &d.inputs, radius, setback);
+                if !between {
+                    enter |= fillet_corner_rows(host, &app.session, &mut d.extra, &d.inputs, radius, setback);
+                }
                 fillet_turn_row(host, &mut d.extra);
             }
             if *chamfer && *ctype == 1 {
@@ -1417,11 +1437,15 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             // option does. Kept in `extra` as solid.fillet's `overflow`.
             let kept_edges = d.extra.get("overflow").and_then(Value::as_str) != Some("roll_past");
             let mut keep_edges = kept_edges;
-            let mut sheet_corners = d.sheet_corners;
-            let mut options = vec![Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip"))];
-            if cfg!(feature = "solidcore") && !app.session.model.state().surface_sheets.is_empty() {
-                options
-                    .push(Field::toggle("sheet_corners", "ui.sheet_panel_corners", &mut sheet_corners).with_help(tr!("ui.sheet_panel_corners_tip")));
+            let mut sheet_corners = d.sheet_corners && !between;
+            let mut options = Vec::new();
+            if !between {
+                options.push(Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip")));
+                if cfg!(feature = "solidcore") && !app.session.model.state().surface_sheets.is_empty() {
+                    options.push(
+                        Field::toggle("sheet_corners", "ui.sheet_panel_corners", &mut sheet_corners).with_help(tr!("ui.sheet_panel_corners_tip")),
+                    );
+                }
             }
             if !*chamfer {
                 // Greyed where it has no effect yet: a fillet other than a constant round of the
@@ -1429,7 +1453,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 // still saves `keep_edges`, so the fillet keeps the edge once those land.
                 // (not an option `fillet_option_applies` drops: a fillet's saved `overflow` is
                 // always sent, so editing it never changes its choice)
-                let lone = d.inputs.first().is_none_or(|i| i.items.len() <= 1);
+                let lone = lone_fillet_edge(&app.session, selection::items(&d.inputs, 0), between);
                 let applies = keep_edges_applies(&d.extra) && lone;
                 let help = if applies { tr!("ui.fillet_keep_edges_tip") } else { tr!("ui.fillet_keep_edges_not_yet") };
                 options.push(Field::toggle("keep_edges", "Keep Edges", &mut keep_edges).enabled(applies).with_help(help));
@@ -3638,6 +3662,50 @@ mod tests {
         h
     }
 
+    #[test]
+    fn between_faces_ignores_but_keeps_the_corner_draft() {
+        let mut extra = serde_json::Map::new();
+        extra.insert("corner".into(), json!("g2"));
+        assert!(!fillet_option_applies(&extra, "turn"));
+        extra.insert("between_faces".into(), json!(true));
+        assert!(!fillet_option_applies(&extra, "corner"));
+        assert!(fillet_option_applies(&extra, "turn"));
+        extra.remove("between_faces");
+        assert_eq!(extra["corner"], "g2");
+        assert!(!fillet_option_applies(&extra, "turn"));
+    }
+
+    #[test]
+    fn between_faces_uses_the_two_face_picks_without_changing_the_default() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        sample(&mut h);
+        let top = face_sel(&h.app.session, Vec3::new(5., 5., 5.)).unwrap();
+        let front = face_sel(&h.app.session, Vec3::new(5., 0., 2.)).unwrap();
+        let picked = [top, front];
+        assert!(!lone_fillet_edge(&h.app.session, &picked, false));
+        assert!(lone_fillet_edge(&h.app.session, &picked, true));
+        h.app.session.selection = picked.to_vec();
+        h.step(&json!({"start":"solid.fillet"})).unwrap();
+        h.frames(4);
+        let both = parameters(&h);
+        assert!(both.get("between_faces").is_none());
+        assert_eq!(both["faces"].as_array().unwrap().len(), 2);
+        let toggle = json!({"click":{"handle":"dialog:ui.fillet_between_faces"}});
+        h.step(&toggle).unwrap();
+        let shared = parameters(&h);
+        assert_eq!(shared["between_faces"], both["faces"]);
+        // An older engine ignoring the new key must have nothing to round.
+        assert!(shared.get("faces").is_none());
+        assert_eq!(shared["tangent_chain"], false);
+        assert!(shared.get("edges").is_none());
+        h.step(&toggle).unwrap();
+        assert_eq!(parameters(&h), both);
+        h.app.run("solid.fillet", shared).unwrap();
+        let f = h.app.session.doc.features.last().unwrap();
+        assert!(matches!(&f.kind, FeatureKind::Fillet { edges, faces, .. } if edges.len() == 1 && faces.is_empty()));
+    }
+
     /// #10863: a round's joins are smooth and Fillet refuses them, so picking the top face of a
     /// plate whose outer top edges are rounded rounds the hole's rim alone.
     #[test]
@@ -4297,6 +4365,35 @@ mod tests {
             let (cmd, p) = commands.first().unwrap();
             assert_eq!((cmd.as_str(), &p["command"]), ("timeline.redefine", &json!("solid.chamfer")), "{p}");
             assert_eq!(p["params"].get("corner").and_then(Value::as_str), sent, "{corner:?}: {p}");
+            h.step(&json!({"widget":"Cancel"})).unwrap();
+            h.frames(2);
+            h.app.run("timeline.delete", json!({"features": [saved]})).unwrap();
+        }
+    }
+
+    /// Editing a chamfer sends its own `overflow` back, so an edit never changes whether it keeps
+    /// the far edge of a face it is bigger than (#36390); a new chamfer sends none.
+    #[test]
+    fn editing_a_chamfer_keeps_its_overflow() {
+        let mut h = Harness::new();
+        sample(&mut h);
+        let edge = edge_sel(&h.app.session, Vec3::new(5.0, 0.0, 5.0)).unwrap();
+        h.app.session.selection = vec![edge];
+        h.step(&json!({"start":"solid.chamfer"})).unwrap();
+        h.frames(4);
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert!(commands.first().unwrap().1.get("overflow").is_none(), "{commands:?}");
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+        h.frames(2);
+        for overflow in ["keep_edges", "roll_past"] {
+            h.app.run("solid.chamfer", json!({"edges": [[5.0, 0.0, 5.0]], "distance": "1", "overflow": overflow})).unwrap();
+            let saved = h.app.session.doc.features.last().unwrap().id;
+            h.app.edit_feature(saved);
+            h.frames(4);
+            let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            let (cmd, p) = commands.first().unwrap();
+            assert_eq!((cmd.as_str(), &p["command"]), ("timeline.redefine", &json!("solid.chamfer")), "{p}");
+            assert_eq!(p["params"]["overflow"], json!(overflow), "{p}");
             h.step(&json!({"widget":"Cancel"})).unwrap();
             h.frames(2);
             h.app.run("timeline.delete", json!({"features": [saved]})).unwrap();

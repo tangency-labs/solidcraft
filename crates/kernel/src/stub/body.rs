@@ -967,6 +967,14 @@ impl Body {
         refused("closest to points")
     }
 
+    /// The point of each pair's face nearest the pair's point.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn closest_on_faces(&self, _pairs: &[(usize, [f64; 3])]) -> Result<Vec<Option<MembersClosest>>> {
+        refused("closest on faces")
+    }
+
     /// Whether the evaluated Form over `faces` of `cage` keeps an offset from this body.
     ///
     /// # Errors
