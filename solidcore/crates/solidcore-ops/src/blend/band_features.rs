@@ -204,10 +204,16 @@ pub(super) fn round_over(
     };
     // each island watched by its probes: a hole's in its void, a boss's in its material. All are
     // read in one call: the body is prepared for classifying once, not once a probe. Those round
-    // its far face are read for a caller that is told what is lost, not for a round on its own: a
-    // tube beside the wall would be refused that builds right
+    // its far face are read for a caller that is told what is lost, not for a round on its own,
+    // and not in a tube: one beside the wall keeps its whole top, and would be refused
     let closely = told();
-    let around = |i: &BandIsland| if closely { i.around.len() } else { 0 };
+    let around = |i: &BandIsland| {
+        if closely && !i.ring {
+            i.around.len()
+        } else {
+            0
+        }
+    };
     let asked: Vec<[f64; 3]> = islands
         .iter()
         .flat_map(|i| std::iter::once(&i.probe).chain(i.around.iter().take(around(i))))

@@ -14,7 +14,8 @@ use crate::kernel::Kernel;
 use crate::mass::integrator::properties::region_material;
 use crate::math::{Point3, Vec3};
 use crate::query::api_queries::{
-    edge_closest_point, face_internal_point, face_normal_at_edge, face_normal_at_point,
+    edge_closest_point, face_get_boundary_loops, face_internal_point, face_normal_at_edge,
+    face_normal_at_point,
 };
 use crate::query::brep::BrepClassifier;
 use crate::topology::{edge, Brep, EdgeId, FaceId};
@@ -205,6 +206,8 @@ pub struct BandIsland {
     /// More of them, by the far face's own rim: a round can cover the middle of a short boss's
     /// top and not its far side (solidcraft#36825).
     pub around: Vec<Point3>,
+    /// Whether its far face has an opening in it: a tube's top.
+    pub ring: bool,
     /// The outward normal of the face it stands on, at its rim.
     up: Vec3,
     /// Its far face, which the probe was stepped off.
@@ -369,12 +372,14 @@ fn probe(
         Err(e) if e.is_cancelled() => return Err(e),
         Err(_) => Vec::new(),
     };
+    let ring = face_get_boundary_loops(b, f).is_ok_and(|l| l.edge_counts.len() > 1);
     Ok(Some(BandIsland {
         faces,
         at: middle,
         rim: along,
         probe: p + off,
         around,
+        ring,
         up,
         far: f,
         off,
