@@ -16162,12 +16162,12 @@ fn a_flange_beside_a_cut_keeps_the_strip_past_its_bends_end() {
 }
 
 /// A slanted plate's corners past a bend's ends go with the bend however the plate's outline is drawn
-/// there (#37295): with one point more on their straight sides, chamfered by 1 mm, or rounded by 1 mm,
+/// there (#37295): with one point more on their straight sides, chamfered by 1 mm, or rounded by 0.5 mm,
 /// the flange is the one the sharp corners get, all of each corner lying in what the bend takes.
 #[test]
 fn a_split_chamfered_or_rounded_corner_past_a_bends_end_goes_with_the_bend() {
     // The right corner's points from the front edge up (the left one's mirrored), whether an arc of
-    // 1 mm joins them, and how much shorter the front edge is at each end.
+    // 0.5 mm joins them, and how much shorter the front edge is at each end.
     let made = |corner: &[[f64; 2]], round: bool, shorter: f64| {
         let mut s = Session::default();
         run(&mut s, "sheet.manage_rules", json!({"name": "Sheet", "thickness": 2, "bend_radius": 1, "k_factor": 0.44, "active": true}));
@@ -16176,8 +16176,8 @@ fn a_split_chamfered_or_rounded_corner_past_a_bends_end_goes_with_the_bend() {
         let top = [[70.0, 30.0], [-70.0, 30.0]];
         if round {
             let ([a, b], [c, d]) = ([corner[0], corner[1]], [left[0], left[1]]);
-            run(&mut s, "sketch.arc.center_point", json!({"center": [a[0], a[1] + 1.0], "start": a, "end": b}));
-            run(&mut s, "sketch.arc.center_point", json!({"center": [d[0], d[1] + 1.0], "start": c, "end": d}));
+            run(&mut s, "sketch.arc.center_point", json!({"center": [a[0], a[1] + 0.5], "start": a, "end": b}));
+            run(&mut s, "sketch.arc.center_point", json!({"center": [d[0], d[1] + 0.5], "start": c, "end": d}));
             run(&mut s, "sketch.line", json!({"points": [d, a]}));
             run(&mut s, "sketch.line", json!({"points": [b, top[0], top[1], c]}));
         } else {
@@ -16196,8 +16196,8 @@ fn a_split_chamfered_or_rounded_corner_past_a_bends_end_goes_with_the_bend() {
     };
     let sharp = made(&[[100.0, -30.0]], false, 0.0);
     // The side runs from (100, -30) at 1 : 2 back: 1 mm along it is (1, 2) / sqrt 5, and a round of
-    // 1 mm touches both sides (1 + sqrt 5) / 2 from the corner.
-    let (w, back) = (1.0 / 5f64.sqrt(), (1.0 + 5f64.sqrt()) / 2.0);
+    // 0.5 mm touches both sides (1 + sqrt 5) / 4 from the corner. The bend takes the plate's first 1 mm.
+    let (w, back) = (1.0 / 5f64.sqrt(), (1.0 + 5f64.sqrt()) / 4.0);
     let up = |far: f64| [100.0 - far * w, -30.0 + 2.0 * far * w];
     for (what, corner, round, shorter) in [
         ("split", [[100.0, -30.0], [99.4, -28.8]], false, 0.0),

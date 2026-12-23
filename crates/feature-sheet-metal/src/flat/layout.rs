@@ -1448,12 +1448,8 @@ fn add_zone(
         // bend's to trim (#37295).
         let far_outside = band_extent(region, region_place, frame, line + depth + sign * 2.0 * EDGE_TOL, 0.0);
         let origins = out.panels.get(panel).and_then(Option::as_ref).and_then(|flat| flat.origins.first()).map(Vec::as_slice).unwrap_or_default();
-        // Its relief's slot is the bend's end too: what lies beside it there is cut off.
-        let overhang = |r: &Relief, u: f64, out_dir: f64, slot_depth: f64| {
-            let width = match *r {
-                Relief::Slot { width, .. } | Relief::Obround { width, .. } => width.max(0.0),
-                _ => 0.0,
-            };
+        // The bend ends at `u`, and its relief's slot `width` past it.
+        let overhang = |width: f64, u: f64, out_dir: f64, slot_depth: f64| {
             let inner = line - sign * (slot_depth + 2.0 * EDGE_TOL);
             Overhang::of(region, origins, region_place, frame, (inner, line + depth), line, u + width * out_dir, out_dir)
         };
@@ -1469,7 +1465,7 @@ fn add_zone(
                 (None, None) => None,
             };
             (if out_dir < 0.0 { keeps[0] } else { keeps[1] })
-                || overhang(r, u, out_dir, slot_depth).strip
+                || overhang(w, u, out_dir, slot_depth).strip
                 || outside.is_some_and(|(klo, khi)| if out_dir < 0.0 { klo < u - w - EDGE_TOL } else { khi > u + w + EDGE_TOL })
         };
         // At an end that follows the panels' outlines, the panel's side there bounds what the
@@ -1487,11 +1483,11 @@ fn add_zone(
                 run_on > EDGE_TOL && !relieved(relief) && !narrow(relief, run_on) && !supported(relief, u, out_dir)
             };
             let (at_start, at_end) = (trimmed(&bend.relief.0, u0 - lo, u0, -1.0), trimmed(&bend.relief.1, hi - u1, u1, 1.0));
-            for (end, at, relief, u, out_dir) in [(0, at_start, &bend.relief.0, u0, -1.0), (1, at_end, &bend.relief.1, u1, 1.0)] {
+            for (end, at, u, out_dir) in [(0, at_start, u0, -1.0), (1, at_end, u1, 1.0)] {
                 if !at {
                     continue;
                 }
-                if !overhang(relief, u, out_dir, 0.0).closed {
+                if !overhang(0.0, u, out_dir, 0.0).closed {
                     out.trimmed_corners.push((j, panel, u));
                 }
                 out.overhangs.push((j, side_no, end));
@@ -2495,15 +2491,15 @@ impl Course {
                 if past(a) || !past(place(1)) || !within(out) {
                     continue;
                 }
-                let Some(back) = (2..=n).find(|&i| !past(place(i)) || !within(place(i - 1).1)) else { continue };
+                let Some(back) = (2..=n).find(|&i| !past(place(i)) || place(i).1 < -EDGE_TOL) else { continue };
                 let home = crossing(place(back), place(back - 1));
-                // Off the band past the bend's end (a corner's side, into the panel), or the same
-                // way seen from its other end.
-                if past(place(back)) || !within(place(back - 1).1) || !within(home) || home <= out {
+                // Over the band's outer line, round the panel (a corner's side runs on into it, and
+                // the outline comes back above the band), or the same way seen from its other end.
+                if past(place(back)) || !within(home) || home <= out {
                     continue;
                 }
-                // On along what brought it back, to where that turns or leaves the band.
-                let last = (back..back + n).find(|&i| !within(place(i).1) || turns(i).0.abs() > Self::STRAIGHT).unwrap_or(back);
+                // On along what brought it back, to where that turns.
+                let last = (back..back + n).find(|&i| turns(i).0.abs() > Self::STRAIGHT).unwrap_or(back);
                 let (mut inner_corner, mut sides) = (false, 0);
                 for i in 1..=last {
                     let ((at, along), (d, before)) = (turns(i), (place(i).1, place(i - 1).1));
@@ -2515,7 +2511,7 @@ impl Course {
                 // Back along the bend (at less than 1 : 2) to a cut-out's inner corner past the
                 // tangent line, round an end of the strip's own: a closed corner's side is steeper.
                 let ((u0, d0), (u1, d1)) = (place(back - 1), place(back));
-                let turns_in = within(place(last).1) && turns(last).0 < -Self::STRAIGHT;
+                let turns_in = turns(last).0 < -Self::STRAIGHT;
                 let along_the_bend = turns_in && sides > 1 && (u1 - u0).abs() > 2.0 * (d1 - d0).abs();
                 let on_the_tangent_line = (back..=last).any(|i| within(place(i).1) && place(i).1 > tangent - EDGE_TOL);
                 found.push(match () {
@@ -2530,10 +2526,9 @@ impl Course {
 }
 
 impl Overhang {
-    /// Of `region` (its outer loop's edges from `origins`) past `u` (where the bend's end and its
-    /// relief end) the way of `out_dir`, between
-    /// the two lines `band` across the bend, the one on the panel's side first; `line` is the
-    /// panel's tangent line.
+    /// Of `region` (its outer loop's edges from `origins`) past `u` (the bend's end, or its relief's
+    /// far side) the way of `out_dir`, between the two lines `band` across the bend, the one on the
+    /// panel's side first; `line` is the panel's tangent line.
     fn of(region: &Region2, origins: &[EdgeFrom], place: &Rigid2, frame: &JointFrame, band: (f64, f64), line: f64, u: f64, out_dir: f64) -> Self {
         let depth = (band.0 - band.1).abs();
         // How far into the band a place across the bend lies, from the line away from the panel.
