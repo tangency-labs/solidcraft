@@ -3907,6 +3907,7 @@ impl FilletSession<'_> {
                                     &mut self.objects,
                                     &solvers,
                                     true,
+                                    false,
                                 )?
                             {
                                 self.executive.note_open_fit(

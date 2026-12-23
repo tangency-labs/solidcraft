@@ -298,7 +298,14 @@ fn slab_into_a_drum_of_volume(drum: f64, r: f64) -> f64 {
 /// above). Fails on the old call, which kept the corner's failure: "not refused with a size".
 #[test]
 fn an_overflow_into_a_wider_drum_whose_corner_fails_names_where_the_round_stays_on_its_faces() {
-    for (drum, r) in [(4.0, 5.9), (4.0, 6.0), (4.0, 8.0), (6.0, 8.0)] {
+    for (drum, r) in [
+        (3.0, 5.0),
+        (3.0, 8.0),
+        (4.0, 5.9),
+        (4.0, 6.0),
+        (4.0, 8.0),
+        (6.0, 8.0),
+    ] {
         let mut k = kernel();
         let mut b = slab_into_a_drum_of(&mut k, drum);
         let want = 3.0 - margin(&k, &b, FRONT_TOP);

@@ -7213,6 +7213,45 @@ fn two_blends_that_end_on_the_two_sides_of_one_arc_share_its_open_turn() {
     }
 }
 
+/// #10843: the refusal of that round past its room names the size that builds. The round's
+/// rails stay on the plate's bottom, 10 wide, up to 10, an open bound, so the size is 10 less
+/// the fit margin. At 10 and 10.2 the end takes all of the turn the arc leaves open; from
+/// 10.5 on, past the top of the arc's circle at 10.42, the rail passes over the whole of it.
+/// Each was refused naming no size. The named size builds, to the closed form's volume.
+#[test]
+fn a_round_past_the_arc_it_ends_on_names_the_size_that_builds() {
+    all_fixes();
+    let b = plate_with_an_arc_turning_back();
+    let before = volume(&b);
+    let e = edge_at(&b, [17.5, 0.0, 0.0]);
+    let mut named = Vec::new();
+    for r in [10.0, 10.2, 10.41, 10.5, 11.0, 14.0] {
+        match blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled) {
+            Err(Error::TooLarge {
+                size,
+                kind: FitKind::Radius,
+                why: Some(solidcore_ops::RoomReason::RailLeavesFace),
+                builds: true,
+                ..
+            }) => named.push(size),
+            other => panic!("r {r}: not refused with a size that builds: {other:?}"),
+        }
+    }
+    let size = named[0];
+    assert!(9.98 < size && size < 10.0, "{size}");
+    assert!(
+        named.iter().all(|s| s.to_bits() == size.to_bits()),
+        "{named:?}"
+    );
+    blend(&b, Blend::Round, &[e], &[size], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let (got, want) = (
+        volume(&b),
+        before - taken_beside_the_arc(Blend::Round, size),
+    );
+    assert!(rel(got, want) < 1e-9, "{size}: {got}, exact {want}");
+}
+
 /// The same plate past its room: at 10 the rail is the plate's far side, where the arc's other
 /// end is, so the blend's end would close the arc's cylinder; at 11 the rail passes over the
 /// whole circle, whose top is at 5 + 65/12 = 10.42. Both are refused as too large for the

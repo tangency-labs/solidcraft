@@ -123,6 +123,11 @@ pub(super) fn caught<T>(result: Result<T>) -> Result<Result<T>> {
     }
 }
 
+/// The comment of the refusal of a blend whose ends take all of the turn its end face leaves
+/// open (#33590, [`FilletExecutive::calculate_corner_edges`]), noted at no corner and with no
+/// size; `FilletExecutive::refuse_corner_past_its_fit` sizes it (#10843).
+const END_TAKES_THE_OPEN_TURN: &str = "Fillet Error: a blend's contact line runs past the other side of the face the blend ends on (its end would take all of the turn that face leaves open: the blend is larger than the faces allow)";
+
 /// [`caught`] of a corner's vertex geometry, except that a refusal the corner made, with
 /// its typed cause ([`crate::error::blend::BlendFailure::NoRoom`], its error info and fit
 /// noted by the corner), is passed on as it is, as a corner refused at its topology keeps
@@ -4437,12 +4442,20 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     /// where the round fails to meet the drum's side face ([`SIDE_FACE_INTERSECTION_FAILED`],
     /// at 5.5), and an End whose rail runs on past its side edge onto the face its end face
     /// runs into ([`END_RUNS_ON_PAST_END_FACE`], a slab ending in a round end as wide as it,
-    /// past 3), noted with no size where it was found, its message kept. Pinned by
+    /// past 3), noted with no size where it was found, its message kept. So are the two
+    /// refusals of a blend past the closed face it ends on (#33590), noted with no size too: a
+    /// contact line that passes over the whole of that face
+    /// ([`NoRoomReason::EndPassesOverEndFace`]: the drum from about 5.9), and ends that take all
+    /// of the turn it leaves open ([`END_TAKES_THE_OPEN_TURN`], noted at no corner, so every
+    /// round of the session is asked). A round refused for want of room already is sized at its
+    /// bound too, not only past it: the bound is open, so a round as wide as its face is refused
+    /// and the size just under it builds. Pinned by
     /// `issue_2401_refusal_sizes`'s
     /// `an_overflow_into_a_wider_drum_whose_corner_fails_names_where_the_round_stays_on_its_faces`
     /// and `blend_room`'s
     /// `a_round_whose_corner_edge_misses_the_drum_names_where_it_stays_on_its_faces` and
-    /// `a_round_into_a_tall_round_end_names_where_it_stays_on_its_faces`: without it, those
+    /// `a_round_into_a_tall_round_end_names_where_it_stays_on_its_faces`, and `blend`'s
+    /// `a_round_past_the_arc_it_ends_on_names_the_size_that_builds`: without it, those
     /// radii are refused with no size. The refusal at the corner's edges has its own comment
     /// ([`CORNER_EDGES_FIT_SIZED`]), so a face move keeps the explanation it gave before #10843;
     /// the smooth corner's keeps `main`'s ([`CORNER_FIT_SIZED`]), a bare `NoRoom` there.
@@ -4459,14 +4472,18 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         // there, an edge where a round meets a side face, or an End whose rail runs on past
         // its side edge onto the face its end face runs into, refused with no size
         let vertex_problem = self.error.code == 3; // SM_FILERR_VERTEX_PROBLEM
-        let runs_on = self.error.code == FilletErrorType::NoRoom as i32
+                                                   // refused for want of room there already, with no size: its words are kept
+        let takes_the_turn = self.error.comment == END_TAKES_THE_OPEN_TURN;
+        let no_room = self.error.code == FilletErrorType::NoRoom as i32
             && self.fit_radius < 0.0
-            && self.error.comment == END_RUNS_ON_PAST_END_FACE;
+            && (takes_the_turn
+                || self.error.comment == END_RUNS_ON_PAST_END_FACE
+                || self.error.no_room_reason() == Some(NoRoomReason::EndPassesOverEndFace));
         let edges = (vertex_problem
             && self.error.comment == "Fillet Corner Error: Vertex Computation Failure")
             || (self.error.code == 5 // SM_FILERR_BAD_INT
                 && self.error.comment == SIDE_FACE_INTERSECTION_FAILED)
-            || runs_on;
+            || no_room;
         if failed.is_cancelled()
             || !(edges
                 || (vertex_problem
@@ -4474,15 +4491,17 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         {
             return Err(failed);
         }
-        let Some(vertex) = self.error.vertex else {
+        let vertex = self.error.vertex;
+        if vertex.is_none() && !(no_room && takes_the_turn) {
             return Err(failed);
-        };
-        // the rounds meeting the failed corner: those of the edges it blends, each once
+        }
+        // the rounds meeting the failed corner: those of the edges it blends, each once; those
+        // of every corner where the refusal names none
         let mut solvers = Vec::new();
         let mut c = 0;
         while let Some(corner) = self.corners.get(c).copied() {
             c += 1;
-            if access.vertices_corner_vertex(corner)? != Some(vertex) {
+            if vertex.is_some() && access.vertices_corner_vertex(corner)? != vertex {
                 continue;
             }
             let blended = access.geometry_corner_blended_edges(corner)?;
@@ -4499,7 +4518,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         // construction builds the round (on the face continued, trimmed at the cliff's far
         // face), which another pass may take; that is not this refusal's to decide. At the
         // corner's edges this pass has built it already (#10843)
-        let Some((limit, solver)) = Self::least_round_past_its_faces(k, access, &solvers, edges)?
+        let Some((limit, solver)) =
+            Self::least_round_past_its_faces(k, access, &solvers, edges, no_room)?
         else {
             return Err(failed);
         };
@@ -4519,8 +4539,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         let edge = access.geometry_edge(solver)?;
         let refused = self.record_no_room(
             NoRoomReason::RailLeavesFace,
-            if runs_on {
-                END_RUNS_ON_PAST_END_FACE
+            if no_room {
+                &comment
             } else if edges {
                 CORNER_EDGES_FIT_SIZED
             } else {
@@ -4538,6 +4558,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     /// that bound by more than its edge's tolerance, and that blend: within the tolerance of
     /// the bound the blend is at it, not past it. A bound at a cliff counts only with
     /// `any_bound`, else only one at a smooth edge of the face ([`FaceFit::smooth_bound`]).
+    /// With `at_bound`, for a round refused for want of room already, a blend at its bound
+    /// counts as well: one past the bound less its fit margin, the size noted for it.
     /// The least is the least size noted, the bound less the blend's fit margin as
     /// [`Self::note_open_fit`] takes it off, so the size named lies within every such blend's
     /// noted size, not only within the least raw bound's (#36093 review); the bound itself is
@@ -4552,6 +4574,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         access: &mut impl BrepCreationAccess<O>,
         solvers: &[O],
         any_bound: bool,
+        at_bound: bool,
     ) -> Result<Option<(f64, O)>> {
         let mut least: Option<(f64, f64, O)> = None;
         for &solver in solvers {
@@ -4574,12 +4597,14 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 continue;
             }
             let radius = smos_max(d0.abs(), d1.abs());
-            if radius.partial_cmp(&(limit + fit.tolerance)) != Some(std::cmp::Ordering::Greater) {
-                continue;
-            }
             // ordered by the size `note_open_fit` notes for it
             let noted = limit - fit.fit_margin;
-            if noted.is_nan() {
+            let past = if at_bound {
+                noted
+            } else {
+                limit + fit.tolerance
+            };
+            if noted.is_nan() || radius.partial_cmp(&past) != Some(std::cmp::Ordering::Greater) {
                 continue;
             }
             if least.is_none_or(|(_, l, _)| noted < l) {
@@ -4675,10 +4700,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     ) -> Result<()> {
         crate::profile::profile_scope!(k, "blend::executive::corner_edges");
         if !access.edges_reach_rail_ends(k)? {
-            return self.record_no_room(
-                NoRoomReason::RailLeavesFace,
-                "Fillet Error: a blend's contact line runs past the other side of the face the blend ends on (its end would take all of the turn that face leaves open: the blend is larger than the faces allow)",
-            );
+            return self.record_no_room(NoRoomReason::RailLeavesFace, END_TAKES_THE_OPEN_TURN);
         }
         let mut index = 0;
         while let Some(corner) = self.corners.get(index).copied() {
