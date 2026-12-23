@@ -10635,6 +10635,16 @@ mod tests {
                 .to_string();
             assert!(e.contains("not a closed solid"), "{angle} {thickness}: {e}");
         }
+        // A cone cut 0.05 short of the axis, 7 along the slant at 15 degrees to it: half of 1 back
+        // reaches past the axis (0.5 cos 15 = 0.48), so that move folds the sheet onto a new tip.
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0.05, 0], [1.861733, 6.761481]], "ids": ["c0"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.revolve", json!({"sketch": "S", "curves": ["c0"], "axis": "y", "angle": "90 deg", "body_name": "Cone"}));
+        let e =
+            s.execute("surface.thicken", &json!({"bodies": ["Cone"], "thickness": 1, "symmetric": true, "body_name": "T"})).unwrap_err().to_string();
+        assert!(e.contains("not a closed solid"), "cut short of the tip: {e}");
 
         let mut s = cone("360 deg");
         run(&mut s, "surface.thicken", json!({"bodies": ["Cone"], "thickness": 1, "body_name": "T"}));
