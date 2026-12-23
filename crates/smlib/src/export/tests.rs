@@ -41,6 +41,78 @@ mod native_tests {
         }
     }
 
+    /// A 50 x 50 x 6 box cut by a through cylinder of radius 5, each trim's end knots then moved
+    /// 4e-9 of its interval past its edge's, as on an imported part whose booleans were refused
+    /// (solidcraft#32173). The rims are on their circles' splines, which have no point past
+    /// their end knots, so those trims were not found on their edges. They are within tolerance:
+    /// the record is a closed solid of 50 * 50 * 6 - pi * 5^2 * 6 mm^3.
+    #[test]
+    fn a_boolean_with_overhanging_spline_trims_keeps_its_closed_volume() {
+        let block = Brep::make_box([0.0; 3], [50.0, 50.0, 6.0]).unwrap();
+        let tool = Brep::make_cylinder([25.0, 25.0, -1.0], 5.0, 8.0).unwrap();
+        let cut = block.boolean(&tool, crate::BooleanOp::Subtract).unwrap().unwrap();
+        let mut arrays = cut.arrays().unwrap();
+        let counts = arrays.ints[&EDGEUSE_NURBS_VERTEX_COUNT].clone();
+        let orders = arrays.ints[&EDGEUSE_NURBS_ORDER].clone();
+        let knots = arrays.reals.get_mut(&EDGEUSE_NURBS_KNOTS).unwrap();
+        let mut offset = 0;
+        for (n, order) in counts.iter().zip(&orders) {
+            let (n, order) = (*n as usize, *order as usize);
+            if n == 0 {
+                continue;
+            }
+            let k = &mut knots[offset..offset + n + order];
+            let (a, z) = (k[order - 1], k[n]);
+            let gap = 4e-9 * (z - a);
+            for t in k {
+                if *t == a {
+                    *t -= gap;
+                } else if *t == z {
+                    *t += gap;
+                }
+            }
+            offset += n + order;
+        }
+        // The uses this is about: more than a rounding past an edge whose spline ends there.
+        let flat = View(&arrays);
+        let uses = flat.i(EDGEUSE_EDGE);
+        let (edges, _) = curves(flat, flat.i(EDGE_CURVE_TYPE).len()).unwrap();
+        let faces = surfaces(flat, flat.i(FACE_LOOP_COUNT).len()).unwrap();
+        let face_loops = blocks(flat.i(FACE_LOOP_COUNT), flat.i(LOOP_EDGEUSE_COUNT).len(), "loops").unwrap();
+        let loop_uses = blocks(flat.i(LOOP_EDGEUSE_COUNT), uses.len(), "edgeuses").unwrap();
+        // What the overhang bound says of each such use, told where the body is refused.
+        let mut told = Vec::new();
+        let mut past = 0;
+        for (u, trim) in trims(View(&arrays), uses.len()).unwrap().iter().enumerate() {
+            let (curve, form, [a, z], Some(map)) = &edges[uses[u] as usize] else { continue };
+            let (Some(trim), Some(edge)) = (trim, solidcore_ops::pcurve::EdgePointEval::new(form.as_ref().unwrap_or(curve))) else { continue };
+            let same = arrays.ints[&EDGEUSE_ORIENTATION][u] == 1;
+            let [lo, hi] = trim.interval().unwrap();
+            let ends = if same { [lo, hi] } else { [-hi, -lo] };
+            let beyond = ends.iter().any(|t| edge.point(map[0] * t + map[1]).is_none());
+            let refused = mapped(trim, same, *map, [a.min(*z), a.max(*z)], &|_, _| false, &|_| false).is_err();
+            past += usize::from(beyond && refused);
+            if beyond && refused {
+                let f = face_loops.iter().position(|loops| loops.clone().any(|l| loop_uses[l].contains(&u))).unwrap();
+                let (surface, nurbs) = &faces[f];
+                let params = nurbs.as_ref().unwrap_or(surface);
+                let reach = arrays.reals.get(&EDGE_TOLERANCE).map(|t| t[uses[u] as usize]);
+                let within = |start: bool, t: f64| reach.map(|r| overhang_within(trim, params, same, *map, start, t, r));
+                let plane = matches!(params, b::Surface::Plane { .. });
+                let [start, end] = [within(true, a.min(*z)), within(false, a.max(*z))];
+                told.push(format!("use {u}, face {f} (plane: {plane}), reach {reach:?}: start {start:?}, end {end:?}"));
+            }
+        }
+        assert!(past > 0, "no trim runs past its edge's spline");
+        let (record, _) = native(&arrays).unwrap_or_else(|e| panic!("{e}; {told:#?}"));
+        solidcore_ops::record_check::validate(&record).unwrap();
+        let back = Brep::from_record(&record, true).unwrap();
+        assert!(back.is_manifold_solid().unwrap());
+        let want = 50.0 * 50.0 * 6.0 - PI * 25.0 * 6.0;
+        let got = back.mass_properties(MEASURE_ACCURACY).unwrap().volume;
+        assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
+    }
+
     #[test]
     fn every_primitive_goes_round_through_schema_4_unchanged() {
         for (name, s, _) in primitives() {
@@ -693,6 +765,78 @@ mod mapped_tests {
         // Reversed: the use's end is the edge's start.
         assert_eq!(eval(&out, edge[0]), eval(&trim, -a));
         assert_eq!(eval(&out, edge[1]), eval(&trim, -z));
+    }
+
+    /// The trim of solidcraft#32173, which starts 4.235e-9 before its edge's spline: on a plane at
+    /// unit speed, 4.235e-9 mm along the face, within the edge's 1e-6 mm, so it is the edge's.
+    /// Asked of the edge's spline, which has no point there, it was refused. The same for the use
+    /// against the edge (the trim reversed by t -> -t, its last end past the edge's start), and
+    /// for an edge parameter mapped by 2t - 1. A trim moving 1e6 mm per unit there is 4.235e-3 mm
+    /// off the edge's start, over the tolerance: still refused.
+    #[test]
+    fn an_imported_trim_overhanging_its_spline_domain_maps_to_its_edge() {
+        let (a, t0, t1) = (3.9999999957650445, 4.0, 4.088763269888404);
+        let plane = b::Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+        let line = |from: f64, to: f64, speed: f64| b::Curve2::Spline {
+            knots: vec![from, from, to, to],
+            points: vec![[speed * from.abs(), 0.0], [speed * to.abs(), 0.0]],
+        };
+        let run = |trim: &b::Curve2, same: bool, map: [f64; 2]| {
+            let edge = [map[0] * t0 + map[1], map[0] * t1 + map[1]];
+            let curve = b::Curve::Spline { knots: vec![edge[0], edge[0], edge[1], edge[1]], points: vec![[t0, 0.0, 0.0], [t1, 0.0, 0.0]] };
+            let evaluator = solidcore_ops::pcurve::EdgePointEval::new(&curve).unwrap();
+            assert!(evaluator.point(map[0] * a + map[1]).is_none(), "the edge has no point before its first knot");
+            let on_edge = |_: f64, t: f64| overhang_within(trim, &plane, same, map, t == edge[0], t, 1e-6);
+            let along = |c: &b::Curve2| along_edge(c, &plane, Some(&evaluator), edge, 1e-6);
+            mapped(trim, same, map, edge, &on_edge, &along).map(|out| {
+                check_curve2(&out, &mut Budget::input()).unwrap();
+                assert_eq!(out.interval(), Some(edge));
+                assert!(along(&out), "{out:?}");
+            })
+        };
+        for map in [[1.0, 0.0], [2.0, -1.0]] {
+            run(&line(a, t1, 1.0), true, map).unwrap_or_else(|e| panic!("{map:?}: {e}"));
+            run(&line(-t1, -a, 1.0), false, map).unwrap_or_else(|e| panic!("{map:?}, reversed: {e}"));
+        }
+        let e = run(&line(a, t1, 1e6), true, [1.0, 0.0]).unwrap_err().to_string();
+        assert!(e.contains("its start") && e.contains("not at one point of the edge within its tolerance"), "{e}");
+    }
+
+    /// Both ends coincide, but the quadratic's middle reaches y = 0.5.
+    #[test]
+    fn a_trim_overhang_that_leaves_and_returns_is_refused() {
+        let a = 4.0 - 1.0 / 1_048_576.0;
+        let plane = b::Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+        let trim = b::Curve2::Spline {
+            knots: vec![a, a, a, 4.0, 4.0, 5.0, 5.0, 5.0],
+            points: vec![[0.0, 0.0], [0.0, 1.0], [0.0, 0.0], [0.5, 0.0], [1.0, 0.0]],
+        };
+        assert!(!solidcore_ops::pcurve::trim_overhang_within(&trim, &plane, true, 4.0, 1e-6));
+        let issue_trim = b::Curve2::Spline {
+            knots: vec![3.9999999957650445, 3.9999999957650445, 4.088763269888404, 4.088763269888404],
+            points: vec![[3.9999999957650445, 0.0], [4.088763269888404, 0.0]],
+        };
+        assert!(solidcore_ops::pcurve::trim_overhang_within(&issue_trim, &plane, true, 4.0, 1e-6));
+    }
+
+    /// A rim of a cylinder's NURBS form lies on the patch's last v knot and starts and ends on its
+    /// u knots, so the box of an overhang there passes those knots by the interval arithmetic's
+    /// rounding (solidcraft#32173): 4e-9 of a quarter turn of radius 5 is within 1e-6 mm. A trim
+    /// whose control points run 1e-6 past the u knots is off the patch: still refused.
+    #[test]
+    fn a_trim_overhang_along_a_nurbs_face_boundary_is_within_its_edge() {
+        let (w, g) = (std::f64::consts::FRAC_1_SQRT_2, 4e-9);
+        let row = |x: f64, y: f64, w: f64| vec![[w * x, w * y, w, w], [w * x, w * y, w * 7.0, w]];
+        let quarter = b::Surface::RationalSpline {
+            u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            v_knots: vec![1.0, 1.0, 7.0, 7.0],
+            homogeneous: vec![row(5.0, 0.0, 1.0), row(5.0, 5.0, w), row(0.0, 5.0, 1.0)],
+        };
+        let rim = |from: f64| b::Curve2::Spline { knots: vec![-g, -g, 1.0 + g, 1.0 + g], points: vec![[from, 7.0], [1.0, 7.0]] };
+        for (first, at) in [(true, 0.0), (false, 1.0)] {
+            assert!(solidcore_ops::pcurve::trim_overhang_within(&rim(0.0), &quarter, first, at, 1e-6), "first: {first}");
+        }
+        assert!(!solidcore_ops::pcurve::trim_overhang_within(&rim(-1e-6), &quarter, true, 0.0, 1e-6));
     }
 
     /// A trim already on its edge is left as it is.
