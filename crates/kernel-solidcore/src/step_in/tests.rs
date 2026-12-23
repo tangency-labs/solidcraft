@@ -3319,6 +3319,31 @@ fn supplemental_geometry_is_no_body_of_the_part() {
     assert!(said(&imp).is_empty(), "{:?}", imp.warnings);
 }
 
+/// The construction plane is left out only for something the reader plans (#37224): a
+/// tessellation no representation lists is planned by nothing, so the plane is then the file's
+/// one body and stays; a solid no representation lists is read from the topology instead.
+#[test]
+fn supplemental_geometry_stays_unless_another_body_can_be_planned() {
+    let file = |other: &str| {
+        let mut t = String::from(HEAD);
+        t += &construction_plane();
+        t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+        t += other;
+        t += TAIL;
+        t
+    };
+    let items = |imp: &StepImport| imp.bodies.iter().map(|b| b.source_item).collect::<Vec<_>>();
+    let said = |imp: &StepImport| imp.warnings.iter().filter(|w| w.contains("supplemental")).count();
+    let mesh = format!("#771=COORDINATES_LIST('',4,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.),(0.,0.,1.)));\n#770={TETRAHEDRON};\n");
+    let imp = step_import(&file(&mesh)).unwrap();
+    assert_eq!(items(&imp), [968], "{:?}", imp.warnings);
+    assert_eq!(said(&imp), 0, "{:?}", imp.warnings);
+
+    let imp = step_import(&file(&cube_entities())).unwrap();
+    assert_eq!(items(&imp), [101], "{:?}", imp.warnings);
+    assert_eq!(said(&imp), 1, "{:?}", imp.warnings);
+}
+
 /// A part the file declares a surface (a surface model of open shells, as PCB exports write
 /// silkscreen and soldermask: one open shell of one planar face) is open by definition: it comes
 /// in as a surface body with no open-body note. The note is for a shell the file calls closed

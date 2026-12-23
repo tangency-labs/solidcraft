@@ -7626,6 +7626,52 @@ fn a_healed_import_keeps_its_model_cache_across_save_and_open() {
     assert!(!adopted.is_current(&doc));
 }
 
+/// A heal is of one reading of the text: it stays while the import reads the same way (a design
+/// saved before #37224 keeps the old way), and goes when the reading changes, which may number
+/// the bodies otherwise.
+#[test]
+fn a_healed_import_drops_its_heal_when_its_reading_changes() {
+    let _on = kernel::heal_preference_for_tests(true);
+    for leave_out in [false, true] {
+        let mut doc = placed_imports(1);
+        let import = doc.features[0].id;
+        doc.feature_mut(import).unwrap().supplemental_left_out = leave_out;
+        let mut model = Model::new();
+        model.evaluate(&doc);
+
+        let issue = kernel::ImportIssue {
+            kind: kernel::IssueKind::Repaired,
+            item: Some(1),
+            part: String::new(),
+            paths: Vec::new(),
+            faces: 0,
+            times: 1,
+            detail: "healed SMLib's check failures".into(),
+        };
+        // The first 10 mm box healed to a 3 mm one, so the heal shows in the volume.
+        let healed = kernel::box_solid(Vec3::ZERO, Vec3::new(3.0, 3.0, 3.0)).unwrap();
+        let n = healed.face_count();
+        let checks = kernel::ImportChecks::ended_for_tests(
+            vec![issue],
+            vec![kernel::HealedBody { index: 0, body: healed, face_origin: vec![0; n], face_source: (0..n).collect() }],
+        );
+        let r = model.results.iter_mut().find(|r| r.id == import).unwrap();
+        r.import_report =
+            Some(Arc::new(kernel::ImportReport { parts: 2, solids: 2, issues: Vec::new(), single_root: false, split_edges: 0, checks }));
+        assert!(model.settle_import_checks_under(true));
+        model.evaluate(&doc);
+        assert!(model.has_import_heals());
+        let volume = model.state().bodies[0].body.volume_at(1e-6).unwrap();
+        assert!((volume - 27.0).abs() < 1e-6, "{volume}");
+
+        doc.feature_mut(import).unwrap().supplemental_left_out = !leave_out;
+        model.evaluate(&doc);
+        assert!(!model.has_import_heals(), "a heal of the other reading is not applied");
+        let volume = model.state().bodies[0].body.volume_at(1e-6).unwrap();
+        assert!((volume - 1000.0).abs() < 1e-6, "{volume}");
+    }
+}
+
 /// A cut measures the tight box of its tool, and the body's only when the box can show
 /// the tool apart of it (#18821): the kernel takes minutes to work out the tight box of
 /// a body with many faces (347 s for the cup of the report), against 30 s for the cut

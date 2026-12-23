@@ -519,8 +519,9 @@ impl Reader {
     /// Finds the file's supplemental geometry: the solids, surface models and tessellated items
     /// that a `CONSTRUCTIVE_GEOMETRY_REPRESENTATION` lists and no other representation does
     /// (construction planes and the like, which styling may also refer to). The walk makes no
-    /// body of them, and the warnings count them. A file whose every such item is supplemental
-    /// keeps them: an empty import would be worse. Run after [`Self::index`].
+    /// body of them, and the warnings count them. A file with nothing else the reader would plan
+    /// (a representation's other body items, or the unlisted topology) keeps them: an empty
+    /// import would be worse. Run after [`Self::index`].
     fn find_supplemental(&mut self) {
         let ex = self.ex.clone();
         let is_body = |id: u64| ex.get(id).is_some_and(|e| solidcore_step::topology::is_solid_item(e.name()) || tessellated::is_item(e));
@@ -533,7 +534,15 @@ impl Reader {
             into.extend(items.iter().copied());
         }
         construction.retain(|&id| !shape.contains(&id) && is_body(id));
-        if construction.is_empty() || !ex.entities.keys().any(|&id| !construction.contains(&id) && is_whole(id)) {
+        if construction.is_empty() {
+            return;
+        }
+        // What the walk and the loose scan would plan, or failing that the topology fallback,
+        // which never takes a construction item: a representation refers to each.
+        let listed = self.reps.iter().any(|(&rep, (items, _))| {
+            items.iter().any(|&id| !construction.contains(&id) && ex.get(id).is_some_and(|e| body_item(rep, e.name()) && !tessellated::is_piece(e)))
+        });
+        if !listed && solidcore_step::topology::roots(&ex).is_empty() {
             return;
         }
         let n = construction.len();
