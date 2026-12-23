@@ -4890,15 +4890,24 @@ fn or_with_corner_splits_out<T>(
             | Error::OutOfFuel { .. }
             | Error::ChangedMeanwhile),
         ) => return Err(e),
-        Err(e) if !corner_splits_out() && picks_part_at_a_vertex(body, order, edges)? => e,
+        Err(e) if !corner_splits_out() => e,
         made => return made,
     };
+    // the first refusal keeps its own code and words, whatever is asked or tried after it
+    let failed = crate::session::failed_so_far();
+    if !picks_part_at_a_vertex(body, order, edges)? {
+        crate::session::failure_back(failed);
+        return Err(refused);
+    }
     let was = CORNER_SPLITS_OUT.try_with(|c| c.replace(true));
     let again = build();
     let _ = CORNER_SPLITS_OUT.try_with(|c| c.set(was.unwrap_or(false)));
     match again {
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
-        Err(_) => Err(refused),
+        Err(_) => {
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
         made => made,
     }
 }
@@ -9273,6 +9282,26 @@ fn blend_on_body_inner(
         None => blend_expect(k, b, contract)?,
     }
     .judged_by(options.judge);
+    // A chamfer built once more with the splits at its picks' vertices out
+    // ([`or_with_corner_splits_out`], #35976): they come out before any of its passes is planned,
+    // which would meet the corner they make. The rounds' come out below.
+    let mut picked = picked;
+    let mut left = each.to_vec();
+    // each pick's place among the asked edges
+    let mut asked_at: Vec<usize> = (0..picked.len()).collect();
+    if kind == Blend::Chamfer && back.is_empty() && corner_splits_out() {
+        if let Some(d) = without_splits_with_ends(k, b, &picked, each)? {
+            *b = d.body;
+            left = d
+                .kept
+                .iter()
+                .filter_map(|&i| each.get(i).copied())
+                .collect();
+            picked = d.picks;
+            asked_at = d.kept;
+        }
+    }
+    let each = left.as_slice();
     let mut dropped = vec![false; edges.len()];
     if picked.len() > 1
         && back.is_empty()
@@ -9434,7 +9463,10 @@ fn blend_on_body_inner(
             };
             if let Some(e) = refused {
                 // (#19967) for [`crossing_in_turns`]
-                let at = |e: &EdgeId| picked.iter().position(|a| a == e);
+                let at = |e: &EdgeId| {
+                    let i = picked.iter().position(|a| a == e)?;
+                    asked_at.get(i).copied()
+                };
                 let (pairs, _) = stopped.meeting.as_chunks::<2>();
                 crossing.extend(pairs.iter().filter_map(|[x, y]| Some([at(x)?, at(y)?])));
                 return Ok(Err(e));
