@@ -781,6 +781,25 @@ impl crate::AxisRef {
         use crate::walk::Walk;
         self.walk_geometry_mut(&mut |g| map_geometry(m, g));
     }
+
+    /// The axis as the line it is in the frame of `component` of `doc`, for an axis fixed in
+    /// that frame: X, Y or Z, an origin axis of a placement, and a line stated in numbers, as it
+    /// is. [`Self::transform_geometry`] carries the line as it carries any stated in numbers,
+    /// where it would leave X, Y, Z and an origin axis as they are. `None` for an axis on a
+    /// sketch, a construction axis, an edge or a face, which goes with what it is on, and for an
+    /// origin axis that is not found.
+    pub fn fixed_line(&self, doc: &Document, component: u64) -> Option<Self> {
+        let (origin, direction) = match self {
+            Self::Line { .. } => return Some(self.clone()),
+            Self::World { axis } => (Vec3::ZERO, crate::eval::world_axis(axis).ok()?.1),
+            Self::Model { geo: crate::construct::GeoRef::Datum { datum } } => match crate::construct::resolve_datum_in(doc, datum, component).ok()? {
+                crate::construct::ConstructGeom::Axis { origin, dir } => (origin, dir),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(Self::Line { origin: crate::point_expr(origin), dir: crate::Dir(direction) })
+    }
 }
 
 impl crate::forms::Pipe {

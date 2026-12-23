@@ -19183,7 +19183,7 @@ mod world_axis_in_plane_tests {
 }
 
 /// The world axis `axis` names: its letter, and its direction through the origin.
-fn world_axis(axis: &str) -> Result<(&'static str, Vec3)> {
+pub(crate) fn world_axis(axis: &str) -> Result<(&'static str, Vec3)> {
     match axis.to_ascii_uppercase().as_str() {
         "X" => Ok(("X", Vec3::X)),
         "Y" => Ok(("Y", Vec3::Y)),
