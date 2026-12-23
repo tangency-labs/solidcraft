@@ -11,6 +11,9 @@
 pub struct RoundFeature {
     /// Its faces (record face indices), ascending.
     pub faces: Vec<usize>,
+    /// Its rims (record edge indices), ascending: the circles at its two ends, as many pieces as
+    /// they are split into. Seams and edges between two of its faces are not rims.
+    pub rims: Vec<usize>,
     /// The axis point at its lower level along `axis`.
     pub origin: [f64; 3],
     /// The unit axis.

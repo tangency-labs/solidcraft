@@ -4478,7 +4478,11 @@ fn view_tip(view: &DesignView, place: usize) -> String {
         ViewKind::Render => "tab_strip.workspace_render",
         ViewKind::Animation => "tab_strip.workspace_animation",
     });
-    if place < 9 { format!("{} · {workspace} · Alt+{}", view.name, place + 1) } else { format!("{} · {workspace}", view.name) }
+    if place >= 9 {
+        return format!("{} · {workspace}", view.name);
+    }
+    let key = crate::ui_kit::chord_label(&format!("Alt+{}", place + 1));
+    format!("{} · {workspace} · {key}", view.name)
 }
 
 /// A view as the strip draws it: its icon in the view's colour (the bar is dark in every theme)
