@@ -120,6 +120,15 @@
 //! vertex the seam ended at: a face with such a pair at any of its seam's vertices, or a touch
 //! whose next piece the blend does not cover (below), is not turned.
 //!
+//! **A foot refused in pieces.** A boss's foot that hangs over one side of its plate is split by
+//! the boss's seam into two long pieces, and the Join between them does not hold where the blend
+//! runs off the plate past another side: that side's wall, carried on, trims the blend of one
+//! edge whose rail leaves the face and comes back ([`crate::blend::fillet_solver::p5`]), and here
+//! a piece's rail ends off the face, or the next piece is a second blend that adds material. Such
+//! a blend is built once more with the seam off its concave edges, however long their pieces
+//! ([`PieceLength::AnyConcave`], solidcraft#32172). A ball's foot keeps its pieces: its seam
+//! goes to the middle of the chain, not into the gap.
+//!
 //! **A seam that touches the chain.** Where the seam of a cone or cylinder runs on through the
 //! chain's vertex instead of ending at it ([`seam_touch`]: the vertex's other edges are the
 //! next piece, G1 between the same two faces, and two seam edges of the cone's face, which lies
@@ -179,6 +188,17 @@ use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 /// [`Curve::proved_length_at_most`]: crate::curve::curve::Curve::proved_length_at_most
 const LENGTH_PIECES: usize = 256;
 
+/// Which pieces of a chain, asked at one size along one side, are taken off the seam between them
+/// (module docs, "Which pieces").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PieceLength {
+    /// Those the blend's reach makes too short for the Join at the seam.
+    Short,
+    /// Those, and concave ones of any length: for a blend refused with them apart (module docs,
+    /// "A foot refused in pieces").
+    AnyConcave,
+}
+
 /// The chain `edges` of a blend taken off the seams of closed faces where a seam's vertex cuts
 /// off a piece of the chain no longer than the blend reaches there, or where a seam touches the
 /// chain at a vertex (module docs), in `b`.
@@ -211,6 +231,7 @@ pub fn chain_off_short_seam_pieces(
     edges: &[EdgeId],
     reach: &[f64],
     along: &[FaceId],
+    length: PieceLength,
 ) -> Result<Option<Vec<(usize, EdgeId)>>> {
     let Pieces {
         faces,
@@ -219,7 +240,7 @@ pub fn chain_off_short_seam_pieces(
         through,
         joins,
         points,
-    } = pieces(k, b, edges, reach, along)?;
+    } = pieces(k, b, edges, reach, along, length)?;
     if faces.is_empty()
         && splits.is_empty()
         && through.is_empty()
@@ -533,8 +554,8 @@ fn middle(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<Point3>> {
 }
 
 /// The faces of `b` whose seam [`chain_off_short_seam_pieces`] would move off the chain
-/// `edges` (`reach` as it takes it): each seam's face at a vertex where the seam cuts off a
-/// piece of the chain no longer than the blend reaches (whatever its surface) or touches the
+/// `edges` (`reach` and `length` as it takes them): each seam's face at a vertex where the seam
+/// cuts off a piece of the chain that `length` names (whatever its surface) or touches the
 /// chain (a cone's or cylinder's), and the two faces of each seam split there it would join.
 /// Empty where there is none; `b` is not edited.
 ///
@@ -545,6 +566,7 @@ pub fn short_seam_piece_faces(
     b: &mut Brep,
     edges: &[EdgeId],
     reach: &[f64],
+    length: PieceLength,
 ) -> Result<Vec<FaceId>> {
     let Pieces {
         mut faces,
@@ -553,7 +575,7 @@ pub fn short_seam_piece_faces(
         joins,
         points,
         ..
-    } = pieces(k, b, edges, reach, &[])?;
+    } = pieces(k, b, edges, reach, &[], length)?;
     for (v, _) in points {
         if let Some(&at) = vertex::edges(b, v, None)?.first() {
             faces.extend(edge::faces(b, at, None)?);
@@ -612,6 +634,7 @@ fn pieces(
     edges: &[EdgeId],
     reach: &[f64],
     along: &[FaceId],
+    length: PieceLength,
 ) -> Result<Pieces> {
     if !(reach.len() == 1 || reach.len() == edges.len()) {
         return Err(SolidError::invalid_input(
@@ -812,6 +835,9 @@ fn pieces(
             } else {
                 within_corner_reach(k, b, e, at, edges, reach)?
                     || within_corner_reach(k, b, n, at, edges, reach)?
+                    || (length == PieceLength::AnyConcave
+                        && is_concave_edge(k, b, e)?
+                        && is_concave_edge(k, b, n)?)
                     || (along.is_empty()
                         && seam_inside_band(k, b, e, n, at, split.as_ref(), &seam_faces, reach)?)
             };
@@ -2283,17 +2309,20 @@ mod tests {
 
         // Control: at r = 2.0 (< 3.724875), the cylinder rail crosses the seam -> untouched.
         assert!(
-            short_seam_piece_faces(&kernel, &mut body, &rim_edges, &[2.0])?.is_empty(),
+            short_seam_piece_faces(&kernel, &mut body, &rim_edges, &[2.0], PieceLength::Short)?
+                .is_empty(),
             "r = 2.0 crosses the cylinder seam and must not trigger seam turning"
         );
 
         // Above r = 3.724875: r = 6.0 and r = 8.0 trigger seam relocation from geometry alone.
         assert!(
-            !short_seam_piece_faces(&kernel, &mut body, &rim_edges, &[6.0])?.is_empty(),
+            !short_seam_piece_faces(&kernel, &mut body, &rim_edges, &[6.0], PieceLength::Short)?
+                .is_empty(),
             "r = 6.0 swallows the cylinder seam and must be detected proactively"
         );
         assert!(
-            !short_seam_piece_faces(&kernel, &mut body, &rim_edges, &[8.0])?.is_empty(),
+            !short_seam_piece_faces(&kernel, &mut body, &rim_edges, &[8.0], PieceLength::Short)?
+                .is_empty(),
             "r = 8.0 swallows the cylinder seam and must be detected proactively"
         );
 
@@ -2301,14 +2330,28 @@ mod tests {
         let mut mixed_sizes = body.clone_standing_for_self_keeping_definitions()?;
         let reaches: Vec<f64> = (0..rim_edges.len()).map(|i| 6.0 + i as f64).collect();
         assert!(
-            chain_off_short_seam_pieces(&mut kernel, &mut mixed_sizes, &rim_edges, &reaches, &[])?
-                .is_none(),
+            chain_off_short_seam_pieces(
+                &mut kernel,
+                &mut mixed_sizes,
+                &rim_edges,
+                &reaches,
+                &[],
+                PieceLength::Short
+            )?
+            .is_none(),
             "must refuse joining a seam split with unequal sizes"
         );
 
         // Equal sizes at r = 6.0 join the seam split and remove `split_v`.
-        let kept = chain_off_short_seam_pieces(&mut kernel, &mut body, &rim_edges, &[6.0], &[])?
-            .expect("r = 6.0 must join the swallowed cylinder seam split");
+        let kept = chain_off_short_seam_pieces(
+            &mut kernel,
+            &mut body,
+            &rim_edges,
+            &[6.0],
+            &[],
+            PieceLength::Short,
+        )?
+        .expect("r = 6.0 must join the swallowed cylinder seam split");
         assert!(!body.vertex_list().contains(&split_v));
         assert!(kept.len() < rim_edges.len());
         Ok(())
