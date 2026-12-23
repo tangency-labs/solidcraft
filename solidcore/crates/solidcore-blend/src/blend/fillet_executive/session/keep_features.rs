@@ -68,6 +68,12 @@
 //!   island in its middle: the chamfers round the groove's ends have boxes spanning the
 //!   island's ends, 0.9 clear of them. The refusal names the curved face
 //!   ([`KeepStop::BossOnCurvedFace`]), not walls that are not upright.
+//! - **An opening of a sheet (#37539).** A hole of a sheet, or a tube standing round one, has a
+//!   rim that bounds no material: neither a boss's nor a cut's, with no wall to carry to the
+//!   round. The fork's convexity test fails on it, and the fillet with it, however far the hole
+//!   is. It is no feature here, and the fillet is merged as before; one the band reaches is
+//!   refused ([`KeepStop::SheetOpeningInBand`]), as the merge would lose what of it lies in the
+//!   band.
 //! - **The side a boss rises to (#3741).** The fork takes it from a point inside the boss's
 //!   first wall; here from the support face's outward normal at the rim (`rising`), the side
 //!   a concave rim's walls leave it on. The interior point sampler crosses a face's stored UV
@@ -88,7 +94,7 @@ use super::{invalid, FilletObject, FilletSession};
 use crate::blend::chamfer_side;
 use crate::blend::fillet_cliff_overflow::{distance_to_surface, edge_curve, plane_of, Refusal};
 use crate::blend::fillet_geom::p1::{FilletErrorType, FilletGeomType, FilletSurfaceStorage};
-use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::blend::fillet_solver::p5::{edge_bounds_material_linked, is_concave_edge};
 use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, KeepStop, OverflowInput};
@@ -106,6 +112,7 @@ use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::knots::Side;
 use crate::primitive::primitive_creation::p1::PrimitiveCreation;
+use crate::query::api_queries::{edge_bounding_box, edge_closest_point, face_bounding_box};
 use crate::query::face::p1::point_on_face;
 use crate::query::face::p2::{curve_on_classify_cached, CurveOnClassifyCache};
 use crate::surface::surface::p2::TsectCurveType;
@@ -463,6 +470,103 @@ impl Footprint<'_> {
     }
 }
 
+/// Nine points along each of `rim_curves`, their ends among them.
+fn points_along(k: &Kernel, rim_curves: &[Curve]) -> Result<Vec<Point3>> {
+    let mut points = Vec::new();
+    for rim_curve in rim_curves {
+        let ivl = rim_curve.natural_interval();
+        for j in 0..=8u32 {
+            points.push(rim_curve.evaluate_point(k, ivl.evaluate(f64::from(j) / 8.0))?);
+        }
+    }
+    Ok(points)
+}
+
+/// The point of `edges` nearest `p`; `None` for no edges.
+fn nearest_on(k: &Kernel, b: &Brep, edges: &[EdgeId], p: Point3) -> Result<Option<Point3>> {
+    let mut nearest: Option<(f64, Point3)> = None;
+    for &e in edges {
+        let at = edge_closest_point(k, b, e, p)?.closest;
+        if nearest.is_none_or(|(d, _)| at.distance < d) {
+            nearest = Some((at.distance, at.point));
+        }
+    }
+    Ok(nearest.map(|(_, point)| point))
+}
+
+/// Not the fork's (#37539): whether the band on `support` (the strip between the blended edges
+/// and the rails) reaches `rim`, an inner loop of it that bounds no material. The boxes first: a
+/// rim clear of the box of the rounds and the blended edges is out of the band. Then a round's
+/// face touches the rim or its rail crosses it ([`Footprint::reached_by`]); or the rim, which
+/// then lies on one side of the rails, is on the blended edge's side of the nearest one.
+#[allow(clippy::too_many_arguments)] // the sheet, the target and the rim of one question
+fn band_reaches_opening(
+    k: &Kernel,
+    target: &Brep,
+    sheet: &mut Brep,
+    sheet_faces: &[FaceId],
+    reach: &BTreeMap<FaceId, Vec<FaceId>>,
+    blended_edges: &[EdgeId],
+    support: FaceId,
+    rim: &[EdgeId],
+    tol: f64,
+) -> Result<bool> {
+    let mut rim_box = Extent3d::default();
+    let mut rim_curves = Vec::new();
+    for &e in rim {
+        rim_box = rim_box.union(&edge_bounding_box(k, target, e, false)?);
+        rim_curves.push(edge_curve(k, target, e)?);
+    }
+    let mut band_box = Extent3d::default();
+    let mut blended = Vec::new();
+    for &e in blended_edges {
+        if edge::faces(target, e, None)?.contains(&support) {
+            band_box = band_box.union(&edge_bounding_box(k, target, e, false)?);
+            blended.push(e);
+        }
+    }
+    let mut rounds = Vec::new();
+    for &f in sheet_faces {
+        if reaches(reach, f, support) {
+            let face_box = face_bounding_box(k, sheet, f, false)?;
+            band_box = band_box.union(&face_box);
+            rounds.push((f, face_box));
+        }
+    }
+    if band_box.are_disjoint(&rim_box, tol) {
+        return Ok(false);
+    }
+    let rim_points = points_along(k, &rim_curves)?;
+    let footprint = Footprint {
+        target,
+        support,
+        rim_curves: &rim_curves,
+        rim_points: &rim_points,
+    };
+    let mut rails = Vec::new();
+    for (f, face_box) in rounds {
+        if !face_box.are_disjoint(&rim_box, tol) && footprint.reached_by(k, sheet, f, tol)? {
+            return Ok(true);
+        }
+        for e in face::p4::edges(sheet, f, None, false, None)? {
+            if edge_on_surface(k, sheet, e, target, support, tol)? {
+                rails.push(e);
+            }
+        }
+    }
+    let Some(&p) = rim_points.first() else {
+        return Ok(false);
+    };
+    // with no rail or blended edge on the support to judge by, the overlapping boxes stand
+    let Some(on_rail) = nearest_on(k, sheet, &rails, p)? else {
+        return Ok(true);
+    };
+    let Some(on_edge) = nearest_on(k, target, &blended, on_rail)? else {
+        return Ok(true);
+    };
+    Ok((p - on_rail).dot(on_edge - on_rail) > 0.0)
+}
+
 /// Not the fork's (#22144): per sheet face, the faces its round rolls on. A round is the
 /// sheet's faces joined by edges to a solver's own faces, and rolls on the faces that solver's
 /// rails lie on (on every such solver's, where one round holds several). A round's faces are left
@@ -713,6 +817,7 @@ fn restore_geometry_owners(b: &mut Brep, built: &GeometryOwners) -> Result<()> {
 /// What the refusals say.
 const NOT_UPRIGHT: &str = "Fillet Error: a boss inside a round's band, kept, whose walls are not upright to a planar face it stands on (its walls continued are not built yet)";
 const ON_CURVED_FACE: &str = "Fillet Error: a boss inside a round's band, kept, standing on a curved face (its walls continued down a curved face are not built yet)";
+const SHEET_OPENING: &str = "Fillet Error: a hole in a surface reaches into the blend's band (a hole there is not kept yet)";
 const NO_ROUND: &str = "Fillet Error: a kept boss's wall continued down meets no round";
 const NOT_CLOSED: &str = "Fillet Error: a round kept round a feature does not close on the body (its rails and creases enclose no part of it)";
 const NOT_SEWN: &str =
@@ -730,6 +835,12 @@ impl FilletSession<'_> {
     fn boss_on_curved_face(&mut self) -> SolidError {
         self.note_keep_refusal(FilletErrorType::NotExact, ON_CURVED_FACE);
         not_built(KeepStop::BossOnCurvedFace)
+    }
+
+    /// Not the fork's (#37539): the refusal of a sheet's opening that a band reaches.
+    fn sheet_opening_in_band(&mut self) -> SolidError {
+        self.note_keep_refusal(FilletErrorType::NotExact, SHEET_OPENING);
+        not_built(KeepStop::SheetOpeningInBand)
     }
 
     /// The fork's `SmFilletExecutive::KeepFeaturesInBands` (`eb883ad`): trim the rounds in place
@@ -912,7 +1023,14 @@ impl FilletSession<'_> {
                 let mut concave = 0usize;
                 let mut walls: Vec<FaceId> = Vec::new();
                 let mut manifold = true;
+                let mut opening = false;
                 for &e in &rim {
+                    // a sheet's edge bounds no material and is neither convex nor concave
+                    // (`is_concave_edge` refuses it; #37539)
+                    if !edge_bounds_material_linked(self.objects.target, e)? {
+                        opening = true;
+                        break;
+                    }
                     if is_concave_edge(k, self.objects.target, e)? {
                         concave += 1;
                     }
@@ -925,6 +1043,22 @@ impl FilletSession<'_> {
                     if !walls.contains(&wall) {
                         walls.push(wall);
                     }
+                }
+                if opening {
+                    if band_reaches_opening(
+                        k,
+                        &*self.objects.target,
+                        sheet,
+                        &sheet_faces,
+                        reach,
+                        blended_edges,
+                        support,
+                        &rim,
+                        on_tol,
+                    )? {
+                        return Err(self.sheet_opening_in_band());
+                    }
+                    continue;
                 }
                 // a footprint whose rim is all of one kind: a boss's, or a cut's
                 if !manifold || (concave != 0 && concave != rim.len()) {
@@ -1050,15 +1184,10 @@ impl FilletSession<'_> {
                 // island's end), so the face reaches the footprint only where it touches the rim
                 // or its rail crosses it; or, the footprint inside the band, where the round
                 // crosses the boss's own walls (`tilted_walls`, below).
+                let rim_points = points_along(k, &feature.rim_curves)?;
                 let mut rim_box = Extent3d::default();
-                let mut rim_points = Vec::new();
-                for rim_curve in &feature.rim_curves {
-                    let ivl = rim_curve.natural_interval();
-                    for j in 0..=8u32 {
-                        let p = rim_curve.evaluate_point(k, ivl.evaluate(f64::from(j) / 8.0))?;
-                        rim_box.add_point(p);
-                        rim_points.push(p);
-                    }
+                for &p in &rim_points {
+                    rim_box.add_point(p);
                 }
                 for (b, &f) in sheet_boxes.iter().zip(&sheet_faces) {
                     if !reaches(reach, f, feature.support) || b.are_disjoint(&rim_box, on_tol) {
