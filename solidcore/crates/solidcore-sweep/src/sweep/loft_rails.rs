@@ -209,6 +209,7 @@ impl Tolerance {
 }
 
 /// How a railed loft is built.
+#[allow(clippy::struct_excessive_bools)] // independent settings, not exclusive states
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RailLoftOptions {
     /// How the rails size a station.
@@ -227,9 +228,12 @@ pub struct RailLoftOptions {
     pub max_wires: usize,
     /// Whether stations warped along three or more rails lean where their guided points lie
     /// across the loft's direction, as they did before that was mended (the walls beside such a
-    /// section then tilt off it): for a caller that keeps the shape of a loft it made then. Off,
-    /// every station's guided points land on the rails.
+    /// section then tilt off it): for a caller that keeps the shape of a loft it made
+    /// then. Off, every station's guided points land on the rails.
     pub leaning_warp: bool,
+    /// Whether the wires are spaced as before #33625 ([`SkinStarts::homogeneous_spacing`]): for
+    /// a caller that keeps the shape of a loft it made then.
+    pub homogeneous_spacing: bool,
 }
 
 impl RailLoftOptions {
@@ -245,6 +249,7 @@ impl RailLoftOptions {
             tolerance: Tolerance::Absolute(tolerance),
             max_wires: DEFAULT_MAX_WIRES,
             leaning_warp: false,
+            homogeneous_spacing: false,
         }
     }
 
@@ -2323,6 +2328,10 @@ fn skin_of(
         SkinStarts::MATCHED
     } else {
         SkinStarts::default()
+    };
+    let starts = SkinStarts {
+        homogeneous_spacing: opts.homogeneous_spacing,
+        ..starts
     };
     skin_through(k, &curves, opts.degree, opts.cap, starts)
 }
