@@ -161,6 +161,11 @@ pub trait Tools {
     fn definition(&mut self, name: &str) -> Option<Value> {
         self.list().into_iter().find(|t| t["name"].as_str() == Some(name))
     }
+    /// Tool definitions used for unknown-tool suggestions without triggering side-effecting
+    /// dynamic lookups (such as remote plugin queries). Defaults to [`Tools::list`].
+    fn builtin_definitions(&mut self) -> Vec<Value> {
+        self.list()
+    }
     /// Run tool `name`. The server calls it right after the [`Tools::definition`] its arguments were
     /// checked against ([`crate::check_arguments`]), so it runs the tool as that listing defined
     /// it. Failures are tool results with `isError: true` ([`crate::text_result`]); it never
@@ -516,7 +521,15 @@ impl<T: Tools> Server<T> {
                 };
                 let definition = self.tools.definition(name);
                 read_quoted_booleans(definition.as_slice(), name, &mut args);
-                check_arguments(definition.as_slice(), name, &args).map_err(|e| (INVALID_PARAMS, e))?;
+                let listed;
+                let defs = match definition.as_slice() {
+                    [] => {
+                        listed = self.tools.builtin_definitions();
+                        listed.as_slice()
+                    }
+                    found => found,
+                };
+                check_arguments(defs, name, &args).map_err(|e| (INVALID_PARAMS, e))?;
                 let progress =
                     progress_token(params).and_then(|token| self.notifier.as_ref().and_then(|emit| ProgressReporter::new(token, Arc::clone(emit))));
                 Ok(self.tools.call_with_progress(name, &args, progress.as_ref()))

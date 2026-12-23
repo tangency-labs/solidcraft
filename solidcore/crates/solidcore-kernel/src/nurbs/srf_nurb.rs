@@ -116,6 +116,9 @@ const SMALL_NP: usize = 8;
 /// [`SMALL_NP`] for degrees up to cubic.
 const TINY_NP: usize = 4;
 
+/// [`TINY_NP`] for degrees up to quadratic (cones, cylinders, spheres, tori, planes).
+const DEG2_NP: usize = 3;
+
 /// `NL_BASISFUNCTIONS` (`N = NP`, or `SMALL_NP` / `TINY_NP` for small degrees).
 type BasisFunctions<const N: usize> = [[f64; N]; N];
 
@@ -566,6 +569,134 @@ fn univariate_first<const N: usize>(
     Ok((ku, d0, d1))
 }
 
+/// [`univariate_derivs`] for `dr < D` (`dr <= 3`) and degree `pu < N`, using `usize`
+/// stack tables with the exact same arithmetic in the exact same order.
+fn univariate_small<const N: usize, const D: usize>(
+    uk: &[f64],
+    m: usize,
+    pu: usize,
+    t: f64,
+    side: Side,
+    dr: usize,
+    op: &'static str,
+) -> Result<(usize, [[f64; N]; D])> {
+    if pu >= N || dr >= D {
+        return Err(oob(op));
+    }
+    let knt = KnotVector::new(uk, m)?;
+    let ku = knt.find_span(pu, t, side)?;
+    let at = |i: usize| uk.get(i).copied();
+    let g = |a: &[[f64; N]; N], i: usize, j: usize| {
+        a.get(i).and_then(|r| r.get(j)).copied().unwrap_or(0.0)
+    };
+    let put = |a: &mut [[f64; N]; N], i: usize, j: usize, v: f64| {
+        if let Some(x) = a.get_mut(i).and_then(|r| r.get_mut(j)) {
+            *x = v;
+        }
+    };
+    let mut left = [0.0_f64; N];
+    let mut right = [0.0_f64; N];
+    let mut ndu = [[0.0_f64; N]; N];
+    put(&mut ndu, 0, 0, 1.0);
+    for j in 1..=pu {
+        let lo = (ku + 1)
+            .checked_sub(j)
+            .and_then(at)
+            .ok_or_else(|| oob(op))?;
+        let hi = at(ku + j).ok_or_else(|| oob(op))?;
+        if let (Some(l), Some(r)) = (left.get_mut(j), right.get_mut(j)) {
+            *l = t - lo;
+            *r = hi - t;
+        }
+        let mut saved = 0.0;
+        for r in 0..j {
+            let rt = right.get(r + 1).copied().unwrap_or(0.0);
+            let lf = left.get(j - r).copied().unwrap_or(0.0);
+            put(&mut ndu, j, r, rt + lf);
+            let temp = g(&ndu, r, j - 1) / g(&ndu, j, r);
+            put(&mut ndu, r, j, saved + rt * temp);
+            saved = lf * temp;
+        }
+        put(&mut ndu, j, j, saved);
+    }
+    let mut du = [[0.0_f64; N]; D];
+    if let Some(row0) = du.first_mut() {
+        for (j, x) in row0.iter_mut().enumerate().take(pu + 1) {
+            *x = g(&ndu, j, pu);
+        }
+    }
+    let mder = pu.min(dr);
+    if mder >= 1 {
+        let mut a = [[0.0_f64; N]; 2];
+        for r in 0..=pu {
+            let mut s1 = 0_usize;
+            let mut s2 = 1_usize;
+            if let Some(slot) = a.get_mut(s1).and_then(|row| row.first_mut()) {
+                *slot = 1.0;
+            }
+            for k in 1..=mder {
+                let mut dd = 0.0;
+                let pk = pu - k;
+                if r >= k {
+                    let rk = r - k;
+                    let a0 = a
+                        .get(s1)
+                        .and_then(|row| row.first())
+                        .copied()
+                        .unwrap_or(0.0);
+                    let v = a0 / g(&ndu, pk + 1, rk);
+                    if let Some(slot) = a.get_mut(s2).and_then(|row| row.first_mut()) {
+                        *slot = v;
+                    }
+                    dd = v * g(&ndu, rk, pk);
+                }
+                let j1 = if r + 1 >= k { 1 } else { k - r };
+                let j2 = if r <= pk + 1 { k - 1 } else { pu - r };
+                for j in j1..=j2 {
+                    let aj = a.get(s1).and_then(|row| row.get(j)).copied().unwrap_or(0.0);
+                    let ajm1 = a
+                        .get(s1)
+                        .and_then(|row| row.get(j - 1))
+                        .copied()
+                        .unwrap_or(0.0);
+                    let idx = (r + j).saturating_sub(k);
+                    let v = (aj - ajm1) / g(&ndu, pk + 1, idx);
+                    if let Some(slot) = a.get_mut(s2).and_then(|row| row.get_mut(j)) {
+                        *slot = v;
+                    }
+                    dd += v * g(&ndu, idx, pk);
+                }
+                if r <= pk {
+                    let akm1 = a
+                        .get(s1)
+                        .and_then(|row| row.get(k - 1))
+                        .copied()
+                        .unwrap_or(0.0);
+                    let v = -akm1 / g(&ndu, pk + 1, r);
+                    if let Some(slot) = a.get_mut(s2).and_then(|row| row.get_mut(k)) {
+                        *slot = v;
+                    }
+                    dd += v * g(&ndu, r, pk);
+                }
+                if let Some(slot) = du.get_mut(k).and_then(|row| row.get_mut(r)) {
+                    *slot = dd;
+                }
+                core::mem::swap(&mut s1, &mut s2);
+            }
+        }
+        let mut fac = pu;
+        for k in 1..=mder {
+            if let Some(row) = du.get_mut(k) {
+                for x in row.iter_mut().take(pu + 1) {
+                    *x *= fac as f64;
+                }
+            }
+            fac *= pu - k;
+        }
+    }
+    Ok((ku, du))
+}
+
 /// Span index and basis derivatives `d0`, `d1`, `d2` returned by [`univariate_second`].
 type UnivariateSecond<const N: usize> = (usize, [f64; N], [f64; N], [f64; N]);
 
@@ -690,11 +821,18 @@ fn blend_spec(noz: bool, now: bool, alpha: f64, a: CPoint, b: &mut CPoint) {
 }
 
 /// `NI_CPtToPtEuclid_specialized`.
+#[inline]
 fn to_euclid_spec(noz: bool, now: bool, pw: CPoint) -> Vec3 {
     if !now {
-        let reciprocal_w = 1.0 / pw.w;
-        let z = if !noz { pw.z * reciprocal_w } else { 0.0 };
-        Vec3::new(pw.x * reciprocal_w, pw.y * reciprocal_w, z)
+        #[allow(clippy::float_cmp)] // exact 1.0 skips division bit-for-bit identically
+        if pw.w == 1.0 {
+            let z = if !noz { pw.z } else { 0.0 };
+            Vec3::new(pw.x, pw.y, z)
+        } else {
+            let reciprocal_w = 1.0 / pw.w;
+            let z = if !noz { pw.z * reciprocal_w } else { 0.0 };
+            Vec3::new(pw.x * reciprocal_w, pw.y * reciprocal_w, z)
+        }
     } else {
         let z = if !noz { pw.z } else { 0.0 };
         Vec3::new(pw.x, pw.y, z)
@@ -1096,6 +1234,17 @@ impl Surface {
             let [d0, d1, d2] = sd;
             return Ok(vec![d0.to_vec(), d1.to_vec(), d2.to_vec()]);
         }
+        // upper-triangular 3rd derivatives: fused stack evaluation without
+        // allocating `BasisDerivs` (bit-for-bit identical to `derivs_general`)
+        if upper && udr == 3 && vdr == 3 && pu <= MAX_DEGREE && qu <= MAX_DEGREE {
+            let mut sd = [[Vec3::ZERO; 4]; 4];
+            self.derivs_upper_into(u, v, ufl, vfl, udr, &mut sd)?;
+            return Ok(sd
+                .iter()
+                .take(udr + 1)
+                .map(|row| row.get(..=udr).unwrap_or(&[]).to_vec())
+                .collect());
+        }
         self.derivs_general(u, v, ufl, vfl, upper, udr, vdr)
     }
 
@@ -1232,6 +1381,9 @@ impl Surface {
                 )
             };
         }
+        if pu < DEG2_NP && qu < DEG2_NP {
+            return span!(DEG2_NP, DEG2_NP);
+        }
         match (size(pu), size(qu)) {
             (0, 0) => span!(TINY_NP, TINY_NP),
             (0, 1) => span!(TINY_NP, SMALL_NP),
@@ -1243,6 +1395,400 @@ impl Surface {
             (_, 1) => span!(NP, SMALL_NP),
             _ => span!(NP, NP),
         }
+    }
+
+    /// Upper-triangular surface derivatives `SD[k][l]` (`k + l <= order`, `order <= 3`)
+    /// written into `sd` with zero heap allocation (bit-for-bit identical to
+    /// [`Surface::derivs`] with `upper = true`, `udr = vdr = order`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Surface::derivs`].
+    pub(crate) fn derivs_upper_into(
+        &self,
+        u: f64,
+        v: f64,
+        ufl: Side,
+        vfl: Side,
+        order: usize,
+        sd: &mut [[Vec3; 4]; 4],
+    ) -> Result<()> {
+        const OP: &str = "nurbs::srf_nurb::Surface::derivs";
+        const BD_OP: &str = "nurbs::srf_nurb::Surface::basis_derivs";
+        *sd = [[Vec3::ZERO; 4]; 4];
+        if order == 1 {
+            let mut s1 = [[Vec3::ZERO; 2]; 2];
+            self.first_derivs_into(u, v, ufl, vfl, true, &mut s1)?;
+            sd[0][0] = s1[0][0];
+            sd[0][1] = s1[0][1];
+            sd[1][0] = s1[1][0];
+            return Ok(());
+        }
+        let (pu, qu) = self.degrees();
+        if (order != 2 && order != 3) || pu > MAX_DEGREE || qu > MAX_DEGREE {
+            let full = self.derivs_general(u, v, ufl, vfl, true, order, order)?;
+            for (dst_row, src_row) in sd.iter_mut().zip(&full) {
+                for (dst, &src) in dst_row.iter_mut().zip(src_row) {
+                    *dst = src;
+                }
+            }
+            return Ok(());
+        }
+        if order == 2 {
+            if pu < DEG2_NP && qu < DEG2_NP {
+                return self.derivs_upper2_span::<DEG2_NP, DEG2_NP>(u, v, ufl, vfl, sd, OP, BD_OP);
+            }
+            if pu < TINY_NP && qu < TINY_NP {
+                return self.derivs_upper2_span::<TINY_NP, TINY_NP>(u, v, ufl, vfl, sd, OP, BD_OP);
+            }
+            if pu < SMALL_NP && qu < SMALL_NP {
+                return self
+                    .derivs_upper2_span::<SMALL_NP, SMALL_NP>(u, v, ufl, vfl, sd, OP, BD_OP);
+            }
+            return self.derivs_upper2_span::<NP, NP>(u, v, ufl, vfl, sd, OP, BD_OP);
+        }
+        if pu < DEG2_NP && qu < DEG2_NP {
+            return self.derivs_upper3_span::<DEG2_NP, DEG2_NP>(u, v, ufl, vfl, sd, OP, BD_OP);
+        }
+        if pu < TINY_NP && qu < TINY_NP {
+            return self.derivs_upper3_span::<TINY_NP, TINY_NP>(u, v, ufl, vfl, sd, OP, BD_OP);
+        }
+        if pu < SMALL_NP && qu < SMALL_NP {
+            return self.derivs_upper3_span::<SMALL_NP, SMALL_NP>(u, v, ufl, vfl, sd, OP, BD_OP);
+        }
+        self.derivs_upper3_span::<NP, NP>(u, v, ufl, vfl, sd, OP, BD_OP)
+    }
+
+    /// Fused upper-triangular 2nd derivatives (`k + l <= 2`) without allocating
+    /// [`BasisDerivs`], matching [`Surface::derivs_general`] bit for bit.
+    #[allow(clippy::too_many_arguments)]
+    fn derivs_upper2_span<const NU: usize, const NV: usize>(
+        &self,
+        u: f64,
+        v: f64,
+        ufl: Side,
+        vfl: Side,
+        sd: &mut [[Vec3; 4]; 4],
+        op: &'static str,
+        bd_op: &'static str,
+    ) -> Result<()> {
+        let (pu, qu) = self.degrees();
+        if pu >= NU || qu >= NV {
+            return Err(oob(op));
+        }
+        let (_, _, s1u, s2u) = self.array_sizes();
+        let (ku, du) = univariate_small::<NU, 3>(self.u_knots(), s1u, pu, u, ufl, 2, bd_op)?;
+        let (kv, dv) = univariate_small::<NV, 3>(self.v_knots(), s2u, qu, v, vfl, 2, bd_op)?;
+        let p00 = self.cpt(0, 0)?;
+        let no_w = p00.w == NOW;
+        let no_z = p00.z == NOZ;
+        let first_u = ku.checked_sub(pu).ok_or_else(|| oob(op))?;
+        let first_v = kv.checked_sub(qu).ok_or_else(|| oob(op))?;
+
+        let add = |s: &mut Vec3, alpha: f64, pt: Vec3| {
+            s.x += alpha * pt.x;
+            s.y += alpha * pt.y;
+            if !no_z {
+                s.z += alpha * pt.z;
+            }
+        };
+        let (mut s00, mut s01, mut s02) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
+        let (mut s10, mut s11, mut s20) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
+
+        if no_w {
+            for i in 0..=pu {
+                let net_row = self
+                    .row(first_u + i)?
+                    .get(first_v..=first_v + qu)
+                    .ok_or_else(|| oob(op))?;
+                let (a0, a1, a2) = (
+                    du[0].get(i).copied().unwrap_or(0.0),
+                    du[1].get(i).copied().unwrap_or(0.0),
+                    du[2].get(i).copied().unwrap_or(0.0),
+                );
+                for (j, c) in net_row.iter().enumerate() {
+                    let pt = to_euclid_spec(no_z, true, *c);
+                    let (b0, b1, b2) = (
+                        dv[0].get(j).copied().unwrap_or(0.0),
+                        dv[1].get(j).copied().unwrap_or(0.0),
+                        dv[2].get(j).copied().unwrap_or(0.0),
+                    );
+                    add(&mut s00, a0 * b0, pt);
+                    add(&mut s01, a0 * b1, pt);
+                    add(&mut s02, a0 * b2, pt);
+                    add(&mut s10, a1 * b0, pt);
+                    add(&mut s11, a1 * b1, pt);
+                    add(&mut s20, a2 * b0, pt);
+                }
+            }
+        } else {
+            let mut w = [[0.0_f64; NV]; NU];
+            let mut pe = [[Vec3::ZERO; NV]; NU];
+            for (i, (w_row, p_row)) in w.iter_mut().zip(pe.iter_mut()).take(pu + 1).enumerate() {
+                let net_row = self
+                    .row(first_u + i)?
+                    .get(first_v..=first_v + qu)
+                    .ok_or_else(|| oob(op))?;
+                for ((wij, pij), c) in w_row.iter_mut().zip(p_row.iter_mut()).zip(net_row) {
+                    *wij = c.w;
+                    *pij = to_euclid_spec(no_z, false, *c);
+                }
+            }
+            let mut d = [[0.0_f64; 3]; 3];
+            for (l, dvl) in dv.iter().enumerate() {
+                let mut tu = [0.0_f64; NU];
+                for (t, w_row) in tu.iter_mut().zip(&w).take(pu + 1) {
+                    for (wij, dvlj) in w_row.iter().zip(dvl).take(qu + 1) {
+                        *t += wij * dvlj;
+                    }
+                }
+                for (duk, dk) in du.iter().zip(d.iter_mut()).take(3 - l) {
+                    let mut x = 0.0;
+                    for (t, duki) in tu.iter().zip(duk).take(pu + 1) {
+                        x += t * duki;
+                    }
+                    if let Some(slot) = dk.get_mut(l) {
+                        *slot = x;
+                    }
+                }
+            }
+            let (d00, d01, d02) = (d[0][0], d[0][1], d[0][2]);
+            let (d10, d11, d20) = (d[1][0], d[1][1], d[2][0]);
+            if float_op_is_bad(1.0, d00, FloatOp::Division) {
+                return Err(SolidError::nurbs(bd_op, NurbsFailure::NotConverged));
+            }
+            let inv_w00 = 1.0 / d00;
+            let (c0_21, c1_21) = (2.0 * d01, 2.0 * d10);
+            for (i, (w_row, p_row)) in w.iter().zip(&pe).enumerate().take(pu + 1) {
+                let (a0, a1, a2) = (
+                    du[0].get(i).copied().unwrap_or(0.0),
+                    du[1].get(i).copied().unwrap_or(0.0),
+                    du[2].get(i).copied().unwrap_or(0.0),
+                );
+                for (j, (&wnm, &pt)) in w_row.iter().zip(p_row).enumerate().take(qu + 1) {
+                    let (b0, b1, b2) = (
+                        dv[0].get(j).copied().unwrap_or(0.0),
+                        dv[1].get(j).copied().unwrap_or(0.0),
+                        dv[2].get(j).copied().unwrap_or(0.0),
+                    );
+                    let r00 = (wnm * a0 * b0) * inv_w00;
+                    let r01 = (wnm * a0 * b1 - d01 * r00) * inv_w00;
+                    let r02 = (wnm * a0 * b2 - c0_21 * r01 - d02 * r00) * inv_w00;
+                    let r10 = (wnm * a1 * b0 - d10 * r00) * inv_w00;
+                    let mut v11 = wnm * a1 * b1;
+                    v11 -= d01 * r10;
+                    v11 -= d10 * r01;
+                    let v2 = 0.0 + d11 * r00;
+                    v11 -= v2;
+                    let r11 = v11 * inv_w00;
+                    let mut v20 = wnm * a2 * b0;
+                    v20 -= c1_21 * r10;
+                    v20 -= d20 * r00;
+                    let r20 = v20 * inv_w00;
+                    add(&mut s00, r00, pt);
+                    add(&mut s01, r01, pt);
+                    add(&mut s02, r02, pt);
+                    add(&mut s10, r10, pt);
+                    add(&mut s11, r11, pt);
+                    add(&mut s20, r20, pt);
+                }
+            }
+        }
+        sd[0][0] = s00;
+        sd[0][1] = s01;
+        sd[0][2] = s02;
+        sd[1][0] = s10;
+        sd[1][1] = s11;
+        sd[2][0] = s20;
+        Ok(())
+    }
+
+    /// Fused upper-triangular 3rd derivatives (`k + l <= 3`) without allocating
+    /// [`BasisDerivs`], matching [`Surface::derivs_general`] bit for bit.
+    #[allow(clippy::too_many_arguments)]
+    fn derivs_upper3_span<const NU: usize, const NV: usize>(
+        &self,
+        u: f64,
+        v: f64,
+        ufl: Side,
+        vfl: Side,
+        sd: &mut [[Vec3; 4]; 4],
+        op: &'static str,
+        bd_op: &'static str,
+    ) -> Result<()> {
+        let (pu, qu) = self.degrees();
+        if pu >= NU || qu >= NV {
+            return Err(oob(op));
+        }
+        let (_, _, s1u, s2u) = self.array_sizes();
+        let (ku, du) = univariate_small::<NU, 4>(self.u_knots(), s1u, pu, u, ufl, 3, bd_op)?;
+        let (kv, dv) = univariate_small::<NV, 4>(self.v_knots(), s2u, qu, v, vfl, 3, bd_op)?;
+        let p00 = self.cpt(0, 0)?;
+        let no_w = p00.w == NOW;
+        let no_z = p00.z == NOZ;
+        let first_u = ku.checked_sub(pu).ok_or_else(|| oob(op))?;
+        let first_v = kv.checked_sub(qu).ok_or_else(|| oob(op))?;
+
+        let add = |s: &mut Vec3, alpha: f64, pt: Vec3| {
+            s.x += alpha * pt.x;
+            s.y += alpha * pt.y;
+            if !no_z {
+                s.z += alpha * pt.z;
+            }
+        };
+        let (mut s00, mut s01, mut s02, mut s03) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
+        let (mut s10, mut s11, mut s12) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
+        let (mut s20, mut s21, mut s30) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
+
+        if no_w {
+            for i in 0..=pu {
+                let net_row = self
+                    .row(first_u + i)?
+                    .get(first_v..=first_v + qu)
+                    .ok_or_else(|| oob(op))?;
+                let (a0, a1, a2, a3) = (
+                    du[0].get(i).copied().unwrap_or(0.0),
+                    du[1].get(i).copied().unwrap_or(0.0),
+                    du[2].get(i).copied().unwrap_or(0.0),
+                    du[3].get(i).copied().unwrap_or(0.0),
+                );
+                for (j, c) in net_row.iter().enumerate() {
+                    let pt = to_euclid_spec(no_z, true, *c);
+                    let (b0, b1, b2, b3) = (
+                        dv[0].get(j).copied().unwrap_or(0.0),
+                        dv[1].get(j).copied().unwrap_or(0.0),
+                        dv[2].get(j).copied().unwrap_or(0.0),
+                        dv[3].get(j).copied().unwrap_or(0.0),
+                    );
+                    add(&mut s00, a0 * b0, pt);
+                    add(&mut s01, a0 * b1, pt);
+                    add(&mut s02, a0 * b2, pt);
+                    add(&mut s03, a0 * b3, pt);
+                    add(&mut s10, a1 * b0, pt);
+                    add(&mut s11, a1 * b1, pt);
+                    add(&mut s12, a1 * b2, pt);
+                    add(&mut s20, a2 * b0, pt);
+                    add(&mut s21, a2 * b1, pt);
+                    add(&mut s30, a3 * b0, pt);
+                }
+            }
+        } else {
+            let mut w = [[0.0_f64; NV]; NU];
+            let mut pe = [[Vec3::ZERO; NV]; NU];
+            for (i, (w_row, p_row)) in w.iter_mut().zip(pe.iter_mut()).take(pu + 1).enumerate() {
+                let net_row = self
+                    .row(first_u + i)?
+                    .get(first_v..=first_v + qu)
+                    .ok_or_else(|| oob(op))?;
+                for ((wij, pij), c) in w_row.iter_mut().zip(p_row.iter_mut()).zip(net_row) {
+                    *wij = c.w;
+                    *pij = to_euclid_spec(no_z, false, *c);
+                }
+            }
+            let mut d = [[0.0_f64; 4]; 4];
+            for (l, dvl) in dv.iter().enumerate() {
+                let mut tu = [0.0_f64; NU];
+                for (t, w_row) in tu.iter_mut().zip(&w).take(pu + 1) {
+                    for (wij, dvlj) in w_row.iter().zip(dvl).take(qu + 1) {
+                        *t += wij * dvlj;
+                    }
+                }
+                for (duk, dk) in du.iter().zip(d.iter_mut()).take(4 - l) {
+                    let mut x = 0.0;
+                    for (t, duki) in tu.iter().zip(duk).take(pu + 1) {
+                        x += t * duki;
+                    }
+                    if let Some(slot) = dk.get_mut(l) {
+                        *slot = x;
+                    }
+                }
+            }
+            let (d00, d01, d02, d03) = (d[0][0], d[0][1], d[0][2], d[0][3]);
+            let (d10, d11, d12) = (d[1][0], d[1][1], d[1][2]);
+            let (d20, d21, d30) = (d[2][0], d[2][1], d[3][0]);
+            if float_op_is_bad(1.0, d00, FloatOp::Division) {
+                return Err(SolidError::nurbs(bd_op, NurbsFailure::NotConverged));
+            }
+            let inv_w00 = 1.0 / d00;
+            let (c0_21, c0_31, c0_32) = (2.0 * d01, 3.0 * d01, 3.0 * d02);
+            let (c1_21, c1_31, c1_32) = (2.0 * d10, 3.0 * d10, 3.0 * d20);
+            let c2_1_21 = 2.0 * d11;
+            for (i, (w_row, p_row)) in w.iter().zip(&pe).enumerate().take(pu + 1) {
+                let (a0, a1, a2, a3) = (
+                    du[0].get(i).copied().unwrap_or(0.0),
+                    du[1].get(i).copied().unwrap_or(0.0),
+                    du[2].get(i).copied().unwrap_or(0.0),
+                    du[3].get(i).copied().unwrap_or(0.0),
+                );
+                for (j, (&wnm, &pt)) in w_row.iter().zip(p_row).enumerate().take(qu + 1) {
+                    let (b0, b1, b2, b3) = (
+                        dv[0].get(j).copied().unwrap_or(0.0),
+                        dv[1].get(j).copied().unwrap_or(0.0),
+                        dv[2].get(j).copied().unwrap_or(0.0),
+                        dv[3].get(j).copied().unwrap_or(0.0),
+                    );
+                    let r00 = (wnm * a0 * b0) * inv_w00;
+                    let r01 = (wnm * a0 * b1 - d01 * r00) * inv_w00;
+                    let r02 = (wnm * a0 * b2 - c0_21 * r01 - d02 * r00) * inv_w00;
+                    let r03 = (wnm * a0 * b3 - c0_31 * r02 - c0_32 * r01 - d03 * r00) * inv_w00;
+                    let r10 = (wnm * a1 * b0 - d10 * r00) * inv_w00;
+                    let mut v11 = wnm * a1 * b1;
+                    v11 -= d01 * r10;
+                    v11 -= d10 * r01;
+                    let v2 = 0.0 + d11 * r00;
+                    v11 -= v2;
+                    let r11 = v11 * inv_w00;
+                    let mut v12 = wnm * a1 * b2;
+                    v12 -= c0_21 * r11;
+                    v12 -= d02 * r10;
+                    v12 -= d10 * r02;
+                    let mut v2 = 0.0;
+                    v2 += c2_1_21 * r01;
+                    v2 += d12 * r00;
+                    v12 -= v2;
+                    let r12 = v12 * inv_w00;
+                    let mut v20 = wnm * a2 * b0;
+                    v20 -= c1_21 * r10;
+                    v20 -= d20 * r00;
+                    let r20 = v20 * inv_w00;
+                    let mut v21 = wnm * a2 * b1;
+                    v21 -= d01 * r20;
+                    v21 -= c1_21 * r11;
+                    let v2a = 0.0 + d11 * r10;
+                    v21 -= 2.0 * v2a;
+                    v21 -= d20 * r01;
+                    let v2b = 0.0 + d21 * r00;
+                    v21 -= v2b;
+                    let r21 = v21 * inv_w00;
+                    let mut v30 = wnm * a3 * b0;
+                    v30 -= c1_31 * r20;
+                    v30 -= c1_32 * r10;
+                    v30 -= d30 * r00;
+                    let r30 = v30 * inv_w00;
+                    add(&mut s00, r00, pt);
+                    add(&mut s01, r01, pt);
+                    add(&mut s02, r02, pt);
+                    add(&mut s03, r03, pt);
+                    add(&mut s10, r10, pt);
+                    add(&mut s11, r11, pt);
+                    add(&mut s12, r12, pt);
+                    add(&mut s20, r20, pt);
+                    add(&mut s21, r21, pt);
+                    add(&mut s30, r30, pt);
+                }
+            }
+        }
+        sd[0][0] = s00;
+        sd[0][1] = s01;
+        sd[0][2] = s02;
+        sd[0][3] = s03;
+        sd[1][0] = s10;
+        sd[1][1] = s11;
+        sd[1][2] = s12;
+        sd[2][0] = s20;
+        sd[2][1] = s21;
+        sd[3][0] = s30;
+        Ok(())
     }
 
     /// [`Surface::first_derivs_into`] for degrees below `N`, rational or not: the
@@ -4074,6 +4620,82 @@ mod tests {
                 "FIRSTDERIVS rational={rational} 8x8 {square:.4} us  8x4 {sized:.4} us  ({:.1}%)",
                 (sized / square - 1.0) * 100.0
             );
+        }
+    }
+
+    #[test]
+    fn derivs_upper_into_matches_derivs_general_bit_for_bit() {
+        let make = |p: usize, q: usize, nu: usize, nv: usize, rational: bool| -> Surface {
+            let clamped = |n: usize, d: usize| -> Vec<f64> {
+                let mut k = vec![0.0; d + 1];
+                let spans = n - d;
+                for i in 1..spans {
+                    k.push(i as f64 / spans as f64);
+                }
+                k.extend(core::iter::repeat_n(1.0, d + 1));
+                k
+            };
+            let uk = clamped(nu, p);
+            let vk = clamped(nv, q);
+            let mut net = Vec::new();
+            for i in 0..nu {
+                let mut row = Vec::new();
+                for j in 0..nv {
+                    let w = if !rational {
+                        NOW
+                    } else if (i + j) % 2 == 0 {
+                        1.0
+                    } else {
+                        std::f64::consts::FRAC_1_SQRT_2 + 0.1 * (i as f64)
+                    };
+                    let x = (i as f64) * 1.3 - 0.4 * (j as f64);
+                    let y = (j as f64) * 0.9 + 0.25 * (i * j) as f64;
+                    let z = 0.5 * det::sin((i as f64) - (j as f64));
+                    row.push(if rational {
+                        CPoint::new(x * w, y * w, z * w, w)
+                    } else {
+                        CPoint::new(x, y, z, NOW)
+                    });
+                }
+                net.push(row);
+            }
+            Surface::new(net, p, q, uk, vk).unwrap()
+        };
+
+        for (p, q, nu, nv) in [
+            (1, 1, 3, 3),
+            (2, 1, 5, 2),
+            (1, 2, 2, 5),
+            (2, 2, 5, 5),
+            (3, 2, 6, 4),
+            (4, 3, 6, 5),
+        ] {
+            for rational in [false, true] {
+                let s = make(p, q, nu, nv, rational);
+                for (u, v) in [(0.0, 0.0), (0.25, 0.5), (0.5, 0.73), (1.0, 1.0)] {
+                    for (ufl, vfl) in [(Side::Left, Side::Left), (Side::Right, Side::Right)] {
+                        for order in 0..=3 {
+                            let expected = s
+                                .derivs_general(u, v, ufl, vfl, true, order, order)
+                                .unwrap();
+                            let mut got = [[Vec3::ZERO; 4]; 4];
+                            s.derivs_upper_into(u, v, ufl, vfl, order, &mut got)
+                                .unwrap();
+                            for k in 0..=order {
+                                for l in 0..=order {
+                                    let a = expected[k][l];
+                                    let b = got[k][l];
+                                    assert_eq!(
+                                        [a.x.to_bits(), a.y.to_bits(), a.z.to_bits()],
+                                        [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()],
+                                        "deg=({p},{q}) rat={rational} uv=({u},{v}) order={order} ({k},{l}): expected {a:?} got {b:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
