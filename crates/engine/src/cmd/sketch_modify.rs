@@ -4899,9 +4899,14 @@ const CLOSING_TRIES: usize = 64;
 /// (a construction line on a corner of drawn curves) never breaks the chain and is no stray.
 ///
 /// A construction curve that is not picked and runs across the curve it would follow (or across the
-/// first one) is a helper line, not the outline's next piece: the chain passes it over, as an
-/// offset of the two together would cross itself (#37106).
+/// first one) is a helper line, not the outline's next piece: where it is the only way on, the
+/// chain ends before it, as an offset of the two together would cross itself (#37106).
 fn chain(sk: &Sketch, start: usize, pool: &[usize], picks: &[usize]) -> (Vec<(usize, bool)>, bool, Vec<usize>) {
+    chain_with(sk, start, pool, picks, false)
+}
+
+/// [`chain`], which with `helpers` goes on along a helper line too.
+fn chain_with(sk: &Sketch, start: usize, pool: &[usize], picks: &[usize], helpers: bool) -> (Vec<(usize, bool)>, bool, Vec<usize>) {
     // Ends joined by a coincident constraint are one joint, as well as a shared point: lines drawn
     // one by one meet at their own points, held together by constraints, and must chain the same
     // (else each is offset on its own, to the left of the way it was drawn).
@@ -4954,12 +4959,10 @@ fn chain(sk: &Sketch, start: usize, pool: &[usize], picks: &[usize]) -> (Vec<(us
     };
     let walk = |picked: &[usize]| -> (Vec<(usize, bool)>, bool) {
         let next = |from: usize, at: usize, used: &[usize]| -> Option<usize> {
-            let others: Vec<usize> = near(at)
-                .into_iter()
-                .filter(|c| *c != from && meets(*c, at))
-                .filter(|c| picks.contains(c) || *c == start || !(runs_across(*c, from) || runs_across(*c, start)))
-                .collect();
+            let others: Vec<usize> = near(at).into_iter().filter(|c| *c != from && meets(*c, at)).collect();
+            let helper = |c: usize| !helpers && !picks.contains(&c) && c != start && (runs_across(c, from) || runs_across(c, start));
             let chosen = match others.as_slice() {
+                [only] if helper(*only) => return None,
                 [only] => *only,
                 _ => match others.iter().copied().filter(|c| picked.contains(c)).collect::<Vec<_>>().as_slice() {
                     [only] => *only,
@@ -5828,12 +5831,38 @@ fn tangent_matched_distance(
 /// a closed chain leaves alone (see [`chain`]) come back with the sides.
 /// `selection` is every curve the command was given, in pick order. It stays put while groups
 /// are consumed, so a line offset after the curve it ends on still sees that curve.
+/// Where the chain that ends before a helper line (see [`chain`]) can't be offset, the one that goes
+/// on along it is tried.
 fn offset_group(
     sk: &mut Sketch,
     ids: &[String],
     selection: &[usize],
     eligible: &std::collections::HashSet<String>,
     options: OffsetOptions,
+) -> Result<(Vec<Side>, Vec<String>)> {
+    // Only a chain of construction curves can meet a helper line.
+    let construction = ids.first().and_then(|id| sk.curve_index(id)).and_then(|c| sk.curves.get(c)).is_some_and(|c| c.construction);
+    if !(options.chain && construction) {
+        return offset_group_with(sk, ids, selection, eligible, options, false);
+    }
+    let mut tried = sk.clone();
+    match offset_group_with(&mut tried, ids, selection, eligible, options, false) {
+        Ok(made) => {
+            *sk = tried;
+            Ok(made)
+        }
+        Err(refused) => offset_group_with(sk, ids, selection, eligible, options, true).map_err(|_| refused),
+    }
+}
+
+/// [`offset_group`] with the chain that ends before a helper line, or with `helpers` goes on along it.
+fn offset_group_with(
+    sk: &mut Sketch,
+    ids: &[String],
+    selection: &[usize],
+    eligible: &std::collections::HashSet<String>,
+    options: OffsetOptions,
+    helpers: bool,
 ) -> Result<(Vec<Side>, Vec<String>)> {
     let OffsetOptions { side, side_of_chain, chain: use_chain, distance: d0, symmetric, distance2 } = options;
     let cmd = "sketch.offset";
@@ -5890,7 +5919,7 @@ fn offset_group(
     // A line or an arc says directly which side `side` is on (the half-plane; inside or outside
     // the circle, as for a circle above), so neither rounding of a tiny step nor an arc too small
     // for the distance can turn it round; other curves compare both offsets' distance to it.
-    let (order, closed, strays) = chain(sk, first, &pool, &sel);
+    let (order, closed, strays) = chain_with(sk, first, &pool, &sel, helpers);
     let strays: Vec<String> = strays.iter().filter_map(|i| sk.curves.get(*i).map(|c| c.id.clone())).collect();
     let d = match side {
         Some(q) => {

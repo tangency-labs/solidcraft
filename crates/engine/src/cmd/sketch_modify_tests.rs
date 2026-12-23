@@ -212,6 +212,21 @@ fn offset_chain_passes_over_a_helper_line_that_crosses_the_spline() {
     assert_eq!(offset(json!([[0, 96], [-20, 130]]), false).unwrap(), (4, 2), "a line that goes on from the end is taken along");
 }
 
+/// #37106: where a helper line that crosses the outline and one other construction curve meet it,
+/// the chain ends there as before: it does not go on along the other one.
+#[test]
+fn offset_chain_ends_at_a_corner_where_a_helper_line_and_another_curve_meet() {
+    let mut s = new_sketch();
+    let control = json!([[0, 0], [6.40413, -1.0752], [9.39169, 3.79072], [13.65803, 6.43296], [17.3917, 10.00148]]);
+    run(&mut s, "sketch.spline.control_point", json!({"points": control, "construction": true, "connect": false}));
+    let fit = json!([[17.3917, 10.00148], [21.90017, 15.99986], [28.33553, 19.66404], [30.62413, 28.35157], [39.89646, 28.57904]]);
+    run(&mut s, "sketch.spline.fit_point", json!({"points": fit, "construction": true, "connect": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [56.54355, 39.17019]], "construction": true}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[17.3917, 10.00148], [31.46243, 22.33655]], "construction": true}));
+    let made = run(&mut s, "sketch.offset", json!({"curves": ids(&line["curves"]), "distance": -0.2, "chain": true}));
+    assert_eq!(ids(&made["curves"]).len(), 1, "the picked line alone: {made}");
+}
+
 /// #37106: a picked construction curve that crosses the first pick is not passed over, whichever
 /// way the shape could close without it.
 #[test]
