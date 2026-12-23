@@ -1017,7 +1017,7 @@ fn plane_of_class(k: &Kernel, surface: &Surface, class: Option<&Exact>) -> Resul
     match class {
         Some(Exact::Plane(plane)) => Ok(Some(*plane)),
         Some(Exact::Net(_)) => {
-            let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, surface)? else {
+            let Some(form) = as_b_spline(k, surface)? else {
                 return Ok(None);
             };
             let Some(Implicit::Plane { origin, normal }) = implicit::plane_of_net(&form)? else {
