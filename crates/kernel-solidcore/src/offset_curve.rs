@@ -42,6 +42,7 @@ use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::tangent::across::SmoothFaces;
 use solidcore_record::Vec3;
 use solidcore_record::brep;
+use solidcraft_geom::Aabb3;
 
 use crate::body::Body;
 use crate::iso::FaceTrims;
@@ -616,7 +617,15 @@ pub fn offset_on_face_measured(
     if trims.is_empty() {
         trims.push(FaceTrims::new(body, face)?);
     }
-    let ons: Vec<OnFace<'_>> = trims.iter().map(|t| OnFace { trims: t, accept, eps: t.widths(size * 1e-6 + 1e-7), same: OnceCell::new() }).collect();
+    // a point is asked of every joined face, most of them far from it: their boxes say so sooner
+    // than a projection onto each
+    let boxes = if alone { None } else { body.face_boxes() };
+    let bounds = |f: usize| boxes.as_ref().and_then(|b| b.get(f)).map(|b| (*b, 0.01 * size));
+    let ons: Vec<OnFace<'_>> = trims
+        .iter()
+        .zip(&faces)
+        .map(|(t, &f)| OnFace { trims: t, accept, eps: t.widths(size * 1e-6 + 1e-7), same: OnceCell::new(), bounds: bounds(f) })
+        .collect();
     let near = on_face_reading(alone, tolerance, size);
     // a point reads as on a face up to the larger of these past it: a part no longer than `TOUCH`
     // times that may only touch it
@@ -1145,6 +1154,11 @@ struct OnFace<'a> {
     eps: [f64; 2],
     /// [`Region::on_surface_of`] this face, once asked.
     same: OnceCell<Vec<usize>>,
+    /// The face's box ([`Body::face_boxes`]) and how far past it a point is still asked of the
+    /// surface, a hundredth of the body's size: the trims read a millionth of the size past the face,
+    /// told in (u, v) at its middle, which is more in mm where the surface is stretched. None for a
+    /// face alone, whose surface is asked for every point.
+    bounds: Option<(Aabb3, f64)>,
 }
 
 impl OnFace<'_> {
@@ -1185,7 +1199,11 @@ impl OnFace<'_> {
     /// [`Self::inside`] for a point that may lie off the surface by `near` too (an offset fitted
     /// within that tolerance).
     fn inside_near(&self, p: Vec3, near: f64) -> bool {
-        self.trims.uv_of(p, self.accept.max(near)).is_some_and(|uv| self.trims.contains(uv, self.eps))
+        let reach = self.accept.max(near);
+        if self.bounds.as_ref().is_some_and(|(b, room)| b.distance_to(p) > reach + room) {
+            return false;
+        }
+        self.trims.uv_of(p, reach).is_some_and(|uv| self.trims.contains(uv, self.eps))
     }
 
     /// Whether `p`, off the surface by up to `near` or the face's own reading, lies on the face
@@ -1292,7 +1310,7 @@ mod region_tests {
         let size = body.size().max(1e-9);
         assert!((size - 500f64.sqrt()).abs() < 1e-9, "{size}");
         let trims = FaceTrims::new(&body, 0).unwrap();
-        let ons = [OnFace { trims: &trims, accept: size * 1e-6 + 1e-6, eps: trims.widths(size * 1e-6 + 1e-7), same: OnceCell::new() }];
+        let ons = [OnFace { trims: &trims, accept: size * 1e-6 + 1e-6, eps: trims.widths(size * 1e-6 + 1e-7), same: OnceCell::new(), bounds: None }];
         let region = |alone: bool, tolerance: f64| Region {
             body: &body,
             faces: vec![0],
