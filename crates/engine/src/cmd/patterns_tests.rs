@@ -3092,7 +3092,14 @@ fn pattern_on_a_closed_path_follows_the_body_round_the_loop() {
 /// and four bosses of 144 make 72576. Over 324 mm (9/10 of the turn) they are 81 mm apart, the
 /// last at (9, 0), clear of the original: five bosses make 72720. Round a circle of radius 30 the
 /// copies also turn a quarter each and the fifth is turned a whole turn: an 80 × 80 × 5 plate,
-/// 32000, and four bosses make 32576.
+/// 32000, and four bosses make 32576. A boss extruded from a sketch picked with it is the same:
+/// the sketch is not copied.
+///
+/// A hole of radius 3 through the 5 mm plate takes 45π, and four take 180π. With the user's own
+/// exclusions, instance 5 (the one on the original) is out already: the original and copies 2 to
+/// 4 make 72576. Without instance 3 there are three bosses, 72432. Nine instances over 720 mm go
+/// round twice, instances 5 and 9 on the original and 6 to 8 on 2 to 4: with 2 to 5 excluded,
+/// only 9 is left to report, and the original and 6 to 8 make 72576.
 #[test]
 fn a_full_turn_of_a_closed_path_leaves_out_the_copy_on_the_original() {
     let note = "the copies go all the way round the closed path, so the last one would lie on the original; it was left out";
@@ -3106,8 +3113,10 @@ fn a_full_turn_of_a_closed_path_leaves_out_the_copy_on_the_original() {
             run(&mut s, "sketch.line", json!({"points": [a, b], "connect": false, "ids": [id]}));
         }
         run(&mut s, "sketch.finish", json!({}));
-        let boss = json!({"length": 6, "width": 6, "height": 4, "corner": [42, -3, 0], "name": "Boss", "operation": operation});
-        run(&mut s, "solid.box", boss);
+        if !operation.is_empty() {
+            let boss = json!({"length": 6, "width": 6, "height": 4, "corner": [42, -3, 0], "name": "Boss", "operation": operation});
+            run(&mut s, "solid.box", boss);
+        }
         s
     };
     let along = json!({"features": ["Boss"], "path_sketch": "Loop", "path": ["l1", "l2", "l3", "l4"], "count": 5, "distance": 360});
@@ -3127,7 +3136,7 @@ fn a_full_turn_of_a_closed_path_leaves_out_the_copy_on_the_original() {
 
     // Copies that are bodies of their own are all kept: the original and four more.
     let mut s = square(false, "new");
-    let reply = run(&mut s, "solid.pattern.path", along);
+    let reply = run(&mut s, "solid.pattern.path", along.clone());
     assert!(reply["warning"].is_null(), "{reply}");
     assert_eq!(body_boxes(&mut s).len(), 5);
 
@@ -3143,10 +3152,47 @@ fn a_full_turn_of_a_closed_path_leaves_out_the_copy_on_the_original() {
     assert_eq!(reply["warning"], note);
     assert!(rel(volume(&mut s), 32_576.0) < 1e-6);
 
-    // An open path says nothing.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 80, "height": 5, "corner": [-40, -40, -5], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 30, "id": "c1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Square"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [27, -3], "p1": [33, 3]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Square", "distance": 4, "operation": "join", "name": "Boss"}));
+    let with_sketch = json!({"features": ["Square", "Boss"], "path_sketch": "Ring", "path": ["c1"], "count": 5,
+        "distance": format!("{} mm", 60.0 * PI), "orientation": "path"});
+    let reply = run(&mut s, "solid.pattern.path", with_sketch);
+    assert_eq!(reply["warning"], note);
+    assert!(rel(volume(&mut s), 32_576.0) < 1e-6);
+
+    let mut s = square(true, "");
+    run(&mut s, "solid.hole", json!({"position": [45, 0, 0], "direction": [0, 0, -1], "diameter": 6, "depth": 10, "name": "Hole"}));
+    let mut drilled = along.clone();
+    drilled["features"] = json!(["Hole"]);
+    let reply = run(&mut s, "solid.pattern.path", drilled);
+    assert_eq!(reply["warning"], note);
+    assert!(rel(volume(&mut s), 72_000.0 - 180.0 * PI) < 1e-6);
+
+    for (count, distance, skip, warning, expected) in
+        [(5, 360, json!([5]), None, 72_576.0), (5, 360, json!([3]), Some(note), 72_432.0), (9, 720, json!([2, 3, 4, 5]), Some(note), 72_576.0)]
+    {
+        let mut s = square(true, "join");
+        let mut params = along.clone();
+        params["count"] = json!(count);
+        params["distance"] = json!(distance);
+        params["skip"] = skip;
+        let reply = run(&mut s, "solid.pattern.path", params);
+        assert_eq!(reply["warning"].as_str(), warning, "{reply}");
+        assert!(rel(volume(&mut s), expected) < 1e-6);
+    }
+
+    // An open path says nothing, and keeps all three holes, at x = 10, 50 and 90.
     let mut s = plate_with_hole();
     let reply = run(&mut s, "solid.pattern.path", json!({"features": ["Hole1"], "path_sketch": "Path", "path": ["l1"], "count": 3, "distance": 80}));
     assert!(reply["warning"].is_null(), "{reply}");
+    assert!(rel(volume(&mut s), PLATE - 3.0 * HOLE) < 1e-6);
 }
 
 /// #18476: a pattern of a feature follows a bend from where the feature sits, not from the

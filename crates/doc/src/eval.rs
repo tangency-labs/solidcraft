@@ -29794,29 +29794,50 @@ fn looped_copies(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState
     let FeatureKind::Pattern { features, bodies, pattern, join, .. } = &f.kind else { return Ok((mats, None)) };
     let Some((at, tol)) = closed_path.get() else { return Ok((mats, None)) };
     let repeats_change_nothing = if bodies.is_empty() {
-        replayed_sources(doc, features).into_iter().filter(|g| !g.suppressed).all(|g| match &g.kind {
-            // Its own sources are in the list too.
-            FeatureKind::Pattern { bodies, components, .. } => bodies.is_empty() && components.is_empty(),
-            FeatureKind::Mirror { bodies, .. } => bodies.is_empty(),
-            _ => matches!(feature_operation(g), Some(Operation::Join | Operation::Cut)),
-        })
+        // A sketch picked with the features built from it is not copied ([`copy_order`]).
+        let copied: Vec<&Feature> =
+            replayed_sources(doc, features).into_iter().filter(|g| !g.suppressed && !matches!(g.kind, FeatureKind::Sketch { .. })).collect();
+        !copied.is_empty()
+            && copied.iter().all(|g| match &g.kind {
+                // Its own sources are in the list too.
+                FeatureKind::Pattern { bodies, components, .. } => bodies.is_empty() && components.is_empty(),
+                FeatureKind::Mirror { bodies, .. } => bodies.is_empty(),
+                // Its copies join, but it made a body of its own.
+                FeatureKind::Combine { operation: Operation::NewBody, .. } => false,
+                // What the replay does with its copies: a Hole's cut.
+                _ => matches!(copy_targets(doc, st, f, g).0, Operation::Join | Operation::Cut),
+            })
     } else {
         *join
     };
     if !repeats_change_nothing {
         return Ok((mats, None));
     }
-    // Both where it is and how it is turned must be the original's. 1e-4 allows the turn that
-    // goes with `tol` of travel round a circle.
-    let on_original = |m: &Mat| {
-        let turned = m
+    // Every part of the copy must be within `tol` of the original, not only the point on the
+    // path: a slight turn moves what lies far from that point much further. Only what is at the
+    // bodies can change them, so their boxes bound how far that is.
+    let on_original = |m: &Mat, reach: f64| {
+        let slack = tol - crate::apply_point(m, at).dist(at);
+        // The sum of squares of the turn's difference from none: no point moves further than
+        // its square root times the point's distance from `at`.
+        let turn: f64 = m
             .iter()
             .take(3)
             .enumerate()
-            .any(|(c, column)| column.iter().take(3).enumerate().any(|(r, v)| (v - f64::from(u8::from(c == r))).abs() > 1e-4));
-        !turned && crate::apply_point(m, at).dist(at) <= tol
+            .flat_map(|(c, column)| column.iter().take(3).enumerate().map(move |(r, v)| v - f64::from(u8::from(c == r))))
+            .map(|d| d * d)
+            .sum();
+        slack >= 0.0 && turn * reach * reach <= slack * slack
     };
-    let left_out: Vec<usize> = mats.iter().enumerate().filter(|(_, m)| on_original(m)).map(|(k, _)| k).collect();
+    // Those that bring the point on the path back, before the boxes are measured.
+    let back: Vec<(usize, &Mat)> = mats.iter().enumerate().filter(|(_, m)| on_original(m, 0.0)).collect();
+    if back.is_empty() {
+        return Ok((mats, None));
+    }
+    let Some(reach) = farthest_from(doc, st, f.component, at) else { return Ok((mats, None)) };
+    let excluded = |k: usize| pattern.skips().contains(&PatternAddress::Steps(vec![pattern_step(FeatureId::DANGLING, k + 1, 1)]));
+    // Copies the user left out already are neither counted nor reported again.
+    let left_out: Vec<usize> = back.into_iter().filter(|&(k, m)| !excluded(k) && on_original(m, reach)).map(|(k, _)| k).collect();
     if left_out.is_empty() {
         return Ok((mats, None));
     }
@@ -29835,6 +29856,25 @@ fn looped_copies(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState
         PatternAddress::Steps(vec![step])
     }));
     Ok((mats, Some((pattern, note))))
+}
+
+/// How far from `at` the boxes of the bodies reach, in component `own`'s frame. `None` when one
+/// of them can't be measured.
+fn farthest_from(doc: &Document, st: &ModelState, own: u64, at: Vec3) -> Option<f64> {
+    let mut far = 0.0_f64;
+    for b in &st.bodies {
+        let bounds = b.exact_box()?;
+        let frame = body_in(doc, own, b);
+        for x in [bounds.min.x, bounds.max.x] {
+            for y in [bounds.min.y, bounds.max.y] {
+                for z in [bounds.min.z, bounds.max.z] {
+                    let p = Vec3::new(x, y, z);
+                    far = far.max(frame.map_or(p, |m| crate::apply_point(&m, p)).dist(at));
+                }
+            }
+        }
+    }
+    Some(far)
 }
 
 /// The transform of mirror `f`'s one copy, across `plane`, in its component's frame.
