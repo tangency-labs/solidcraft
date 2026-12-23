@@ -5271,6 +5271,7 @@ fn a_cube_met_by_a_slightly_turned_box_gives_their_overlap_or_is_refused() {
                 let out = |b: Body| b.classify_point(at).unwrap() == PointClass::Outside;
                 assert!(out(cube()) || out(tool()), "{call}: {at:?} is in both");
             }
+            Err(e @ Error::Internal { .. }) => panic!("{call}: {e}"),
             Err(e) => println!("{call}: refused: {e}"),
         }
     }
