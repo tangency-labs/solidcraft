@@ -390,7 +390,7 @@ fn the_tagged_3mf_export_and_the_snapshot_agree_on_faces() {
         let mut model = Model::new();
         model.evaluate(&doc);
         let world = solidcraft_doc::world_state(&doc, &model.state()).unwrap();
-        let bytes = solidcraft_io::export(&world, &[], solidcraft_io::Format::ThreeMfTagged, "x").unwrap();
+        let bytes = solidcraft_io::export(&world, &[], solidcraft_io::Format::THREE_MF_TAGGED, "x").unwrap();
         let (objects, _) = solidcraft_io::read_3mf(&bytes).unwrap();
         let tagged = face_tags(&bytes);
         assert_eq!(objects.len(), s.bodies.len());
@@ -470,6 +470,15 @@ fn hostile_input_is_refused_without_panicking() {
     for t in [Tolerance::Relative(0.0), Tolerance::Relative(f64::NAN), Tolerance::Relative(5.0), Tolerance::Absolute(-1.0), Tolerance::Absolute(1e-9)]
     {
         assert!(matches!(design.snapshot(&Options::default().with_tolerance(t)), Err(Error::Invalid(_))), "{t:?}");
+    }
+    // The refusal says the value with its unit and the range, not `Absolute(-1.0)`.
+    for (t, says) in [
+        (Tolerance::Absolute(-1.0), "chord tolerance -1 mm is out of range: 0.001 to 10000 mm"),
+        (Tolerance::Absolute(f64::NAN), "chord tolerance NaN mm is out of range: 0.001 to 10000 mm"),
+        (Tolerance::Relative(5.0), "relative chord tolerance 5 is out of range: 1e-6 to 0.1 of each body's size"),
+    ] {
+        let Err(Error::Invalid(text)) = design.snapshot(&Options::default().with_tolerance(t)) else { panic!("{t:?} was accepted") };
+        assert_eq!(text, says);
     }
     assert!(matches!(design.snapshot(&Options::default().with_bodies(vec!["Body9".into()])), Err(Error::NoBody(_))));
     // A value the feature cannot take fails the evaluation, naming the feature; the design still
