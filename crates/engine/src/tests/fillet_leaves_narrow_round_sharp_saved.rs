@@ -50,3 +50,24 @@ fn a_fillet_0_69_0_left_an_edge_of_sharp_is_refused_when_its_design_is_opened() 
     assert!(why.contains("larger than the faces beside its edges allow, at the edge at (15.000, 19.825, 30.928)"), "{why}");
     holds(&mut s, "rebuilt", bar(), 10);
 }
+
+/// #37198: `fillet-leaves-narrow-round-sharp-0.70.0.sc`, saved by SolidCraft 0.70.0, is a bar of the
+/// same kind with a fillet of radius 3.521 on the same two edges. 0.69.0 refused that fillet; 0.70.0
+/// rounds only the leaning side's edge and leaves the arc's sharp.
+///
+/// The design opens as saved, the note says A came out differently, and Undo shows both edges rounded:
+/// 60409.920090704465 mm³, the volume of the bar whose end was rounded all along that side before its
+/// upper corner was cut off.
+#[test]
+fn a_fillet_0_70_0_left_an_edge_of_sharp_rounds_both_when_its_design_is_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-leaves-narrow-round-sharp-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let one_edge_rounded = 60417.61143438853;
+    holds(&mut s, "shown as saved", one_edge_rounded, 11);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently"), "{said}");
+    holds(&mut s, "kept as saved", one_edge_rounded, 11);
+    run(&mut s, "edit.undo", json!({}));
+    holds(&mut s, "rebuilt", 60409.920090704465, 12);
+}
