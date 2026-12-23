@@ -235,9 +235,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&FILLET_CONTRACT)
         .output(output_schema_for::<FilletResult>)
         .params(concat!(
-            "edges: [[x,y,z] point on edge | {body, index}] ; ",
+            "edges?: [[x,y,z] point on edge | {body, index}], faces?: [point or face name] (round each face's boundary edges); ",
+            "between_faces?: [point or face name, point or face name] (two adjacent faces on one solid, without faces, edges, edge_radii or tangent_chain: true. Only their shared edges are rounded and saved); ",
             "radius: expr (required except with type: two_distance); ",
-            "tangent_chain?: bool (default true: each picked edge's tangent chain is rounded with it; false: exactly the picked edges); ",
+            "tangent_chain?: bool (default false with between_faces, true otherwise: each picked edge's tangent chain is rounded with it; false: exactly the picked edges); ",
             "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them); ",
             "type?: constant|curvature (alias g2: matches the curvature of both faces, including along a closed spline edge or between lofted spline faces, with the same section area as a circular round between planes. The radius sets the equivalent circular setback. Exact fit only)|chord (radius is the width across)|two_distance (a tangent conic between two face setbacks)|variable (radius at the end nearest start, radius2 at the other; one end may be 0, where the round closes to the corner)|spline (the radius along the edge is a clamped B-spline from the end nearest start: radius is its first control radius, radii the rest, knots its knot vector from 0 to 1; one end may be 0); a variable or spline radius runs along each picked edge's whole tangent chain when tangent_chain is on and the chain has two ends (a chain that closes on itself takes the picked edge alone); ",
             "distance?, distance2?: two positive setback expressions with type: two_distance; flip?: bool swaps their faces; ",
@@ -4195,11 +4196,77 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+/// Resolve two adjacent faces to ordinary named edge picks. A face pick kept
+/// in the feature would round its entire boundary on every rebuild.
+fn between_face_edges(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
+    let Some([first, second]) = p.get("between_faces").and_then(Value::as_array).map(Vec::as_slice) else {
+        return Err(bad(cmd, "`between_faces` needs two faces on one solid"));
+    };
+    if p.get("faces").is_some() || p.get("edges").is_some() || p.get("edge_radii").is_some() {
+        return Err(bad(cmd, "give `between_faces` without `faces`, `edges` or `edge_radii`"));
+    }
+    if bool_(p, "tangent_chain") == Some(true) {
+        return Err(bad(cmd, "`between_faces` rounds only shared edges, so turn off `tangent_chain`"));
+    }
+    let st = s.model.state();
+    let body = str_(p, "body");
+    let resolve = |value: &Value, nth: usize| -> Result<(&solidcraft_doc::ModelBody, usize)> {
+        match super::face::face_ref_form(value).map_err(|why| bad(cmd, why))? {
+            super::face::FaceRefForm::Name(name) => {
+                let hit = solidcraft_doc::naming::locate_one(&st, body, name).map_err(|why| bad(cmd, why))?;
+                let b = st.bodies.get(hit.body).ok_or_else(|| bad(cmd, format!("no face is named `{name}`")))?;
+                Ok((b, hit.face))
+            }
+            super::face::FaceRefForm::Point(point) => {
+                let names = body.map_or_else(|| super::face::bodies_on_boundary_nth(&st, point, nth), |n| vec![n.to_string()]);
+                let [name] = names.as_slice() else {
+                    return Err(bad(cmd, "pick inside a face on one solid or give `body`"));
+                };
+                let b = st.body(name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
+                let held = solidcraft_doc::appearance::faces_within(b, point, b.body.tolerance());
+                let &[face] = held.as_slice() else {
+                    return Err(bad(cmd, solidcraft_doc::appearance::one_face_problem(name, point, &held)));
+                };
+                Ok((b, face))
+            }
+        }
+    };
+    let (b, a) = resolve(first, 0)?;
+    let (other, c) = resolve(second, usize::from(first == second))?;
+    if b.name != other.name || b.body.is_surface() || b.body.is_mesh() {
+        return Err(bad(cmd, "`between_faces` needs two faces on one solid"));
+    }
+    if a == c {
+        return Err(bad(cmd, "pick two different faces"));
+    }
+    let mut points = Vec::new();
+    for edge in b.shared_edges(a, c) {
+        if points.len() >= 1000 {
+            return Err(bad(cmd, "the faces share more than 1000 edges"));
+        }
+        let mid = solidcraft_kernel::edge_middle(&b.body, edge)?.ok_or_else(|| bad(cmd, "cannot locate the middle of a shared edge"))?;
+        points.push(mid);
+    }
+    if points.is_empty() {
+        return Err(bad(cmd, "the two faces must share an edge"));
+    }
+    Ok(EdgePicks { points, body: Some(b.name.clone()) })
+}
+
 fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.fillet";
-    let faces = if p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
+    // Keep these picks out of `faces`: older engines that ignore an unknown
+    // option must see no selection, or they could round both perimeters.
+    let between = p.get("between_faces").is_some();
+    let faces = if !between && p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
     let face_picked = (p.get("edges").is_none() && !faces.is_empty()).then(|| faces_body(s, p, &faces));
-    let picks = if let Some(picked) = &face_picked { EdgePicks { points: Vec::new(), body: picked.body.clone() } } else { edge_points(s, p, cmd)? };
+    let picks = if between {
+        between_face_edges(s, p, cmd)?
+    } else if let Some(picked) = &face_picked {
+        EdgePicks { points: Vec::new(), body: picked.body.clone() }
+    } else {
+        edge_points(s, p, cmd)?
+    };
     // Each picked edge's own radius, in the order of `edges` (all rounded in one blend).
     let mut edge_radii = Vec::new();
     if let Some(list) = p.get("edge_radii") {
@@ -4335,7 +4402,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     // What a round bigger than a face beside its edge does at that face's far edge: a new
     // fillet keeps it (#30466); `roll_past` rolls past it and swallows it, as before.
     let overflow = overflow_param(p, cmd)?.unwrap_or(solidcraft_doc::FilletOverflow::NEW);
-    let tangent_chain = bool_(p, "tangent_chain").unwrap_or(true);
+    let tangent_chain = bool_(p, "tangent_chain").unwrap_or(!between);
     if !edge_radii.is_empty()
         && (!style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || !turn.takes_edge_radii() || tangent_chain)
     {
