@@ -201,13 +201,19 @@ impl Sketch {
     /// offset of its chain would turn back towards the first lines (#36431).
     pub fn runs_back(&self, id: &str) -> bool {
         let along = |id: &str| match self.curves.get(self.curve_index(id)?)?.kind {
-            CurveKind::Line { a, b } => Some(self.point(b)? - self.point(a)?),
+            CurveKind::Line { a, b } => {
+                let run = self.point(b)? - self.point(a)?;
+                Some([run.x, run.y, 0.0])
+            }
             _ => None,
         };
         self.offsets.iter().any(|offset| {
             let Some((source, forward)) = offset.outputs.iter().position(|o| o == id).and_then(|i| offset.sources.get(i)) else { return false };
             self.joined_infinite(offset.sources.iter().map(|(id, _)| id.as_str()))
-                && along(source).zip(along(id)).is_some_and(|(s, o)| if *forward { s.dot(o) < 0.0 } else { s.dot(o) > 0.0 })
+                && along(source)
+                    .zip(along(id))
+                    .and_then(|(s, o)| solidcraft_kernel::direction_cosine(s, o))
+                    .is_some_and(|cosine| if *forward { cosine < 0.0 } else { cosine > 0.0 })
         })
     }
 
