@@ -990,7 +990,7 @@ impl<O: ClassObject> CurveClassification<O> {
             }
         }
         // A seam is a chart cut. An exact defining surface proved disjoint
-        // from its analytic curve contributes no crossing, even inside the
+        // from its analytic curve, past rounding, contributes no crossing, even inside the
         // intersection search band. Keep material-edge contact rules unchanged.
         if ordinary && edge.seam.is_some() {
             if let (Some(target), Some((support, _))) = (
