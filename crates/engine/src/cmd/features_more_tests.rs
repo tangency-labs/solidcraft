@@ -1559,6 +1559,26 @@ fn a_mirrored_wall_along_the_normal_goes_to_the_side_the_wall_took() {
     }
 }
 
+/// Walls kept as separate bodies (#36492) are mirrored to the same side too: both walls stand on
+/// the sketch at z = 0 and end on the upper plate at z = 10, 400 mm3 each, and the plates keep
+/// their 20000.
+#[test]
+fn a_mirrored_separate_wall_along_the_normal_goes_to_the_side_the_wall_took() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = normal_wall_between_plates(command, &json!({"operation": "new"}));
+        run(&mut s, "solid.mirror", json!({"plane": "YZ", "features": ["Wall"]}));
+        let measured = measure(&mut s);
+        let bodies = measured["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 4, "{command}: {measured}");
+        let walls = bodies.iter().filter(|b| {
+            let z = |end: &str| b["bbox"][end][2].as_f64().unwrap_or(f64::NAN);
+            z("min").abs() < 1e-6 && (z("max") - 10.0).abs() < 1e-6
+        });
+        assert_eq!(walls.count(), 2, "{command}: {measured}");
+        assert!(rel(volume(&mut s), 40800.0) < 1e-7, "{command}: {}", volume(&mut s));
+    }
+}
+
 /// A copy with no plate on the side its wall took still grows to the plate it does have: here a
 /// 40 x 40 x 5 plate (8000) below the copy, 100 along.
 #[test]
