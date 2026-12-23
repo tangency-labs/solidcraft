@@ -36,8 +36,9 @@
 //! joined to the far side of a face they lie wholly behind reaches the layer (a flat on a bolt's
 //! head alone, moved in past the top of the shaft: the shaft is not behind the flat, and
 //! stays). Outward: a wall of another kind, or one askew to the plane, a round the faces run
-//! into tangentially (a blend on their edge), two walls that touch at a corner, or sides that
-//! only touch at the new plane, though one closes there.
+//! into tangentially (a blend on their edge), two walls that touch at a corner, sides that only
+//! touch at the new plane, though one closes there, or a side that closes there between two that
+//! run on as one line or circle (a groove's axis under the side of a boss).
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the searches are bounded by the
 //! edges of the faces beside the moved ones and, outward, by the pairs of the outline's sides.
@@ -202,11 +203,54 @@ fn behind(k: &Kernel, b: &mut Brep, m: &Moved<'_>, depth: f64) -> Result<Option<
         Some(largest) => Some(FlatEvent::WallEnds { largest }),
         None => within.then_some(FlatEvent::EdgeEnds),
     };
-    Ok(if event.is_some() && lies_in(k, b, m, depth)? {
-        None
-    } else {
-        event
-    })
+    Ok(
+        if event.is_some() && (lies_in(k, b, m, depth)? || stands_out(k, b, m, depth)?) {
+            None
+        } else {
+            event
+        },
+    )
+}
+
+/// Whether something stands out of the body, in the layer, on a wall that a face beside the moved
+/// ones only leads to (a rod on the side below a chamfer): it is not behind the moved faces,
+/// though it is one piece with what is. The walls are those met over convex edges in the layer;
+/// not a face that faces the way of the move (under a bolt's head: the shank on it is behind).
+fn stands_out(k: &Kernel, b: &mut Brep, m: &Moved<'_>, depth: f64) -> Result<bool> {
+    let mut walls = m.beside.clone();
+    let mut next = 0;
+    while let Some(&g) = walls.get(next) {
+        let led_to = next >= m.beside.len();
+        next += 1;
+        let support = face_ops::surface(b, g)?.and_then(AnalyticSupport::of);
+        for e in face4::edges(b, g, None, false, None)? {
+            let faces = edge::faces(b, e, None)?;
+            if faces.iter().any(|f| m.picked.contains(f)) {
+                continue;
+            }
+            let Some([low, high, ..]) = heights(k, b, e, m.origin, m.way)? else {
+                continue;
+            };
+            if high <= m.tol || low > depth + m.tol {
+                continue;
+            }
+            if convex(k, b, e)? {
+                for f in faces {
+                    let back = outward(k, b, f)?.is_some_and(|(_, n)| n.dot(m.way) > SQUARE);
+                    if !back && !walls.contains(&f) {
+                        walls.push(f);
+                    }
+                }
+            } else if led_to
+                && low < depth - m.tol
+                && faces.iter().any(|f| *f != g && !m.beside.contains(f))
+                && inside_of(k, b, m, g, support.as_ref())?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a plane face of the body at the faces beside the moved ones (one of them, or one
@@ -853,13 +897,26 @@ fn passed(k: &Kernel, b: &Brep, m: &Moved<'_>, depth: f64) -> Result<Option<Flat
             return Ok(Some(FlatEvent::EdgesCross));
         }
         if now.iter().flatten().any(|p| p.closed) {
-            // (one that closes at the new plane, where two others just touch: the general move
-            // knows that place)
-            let told = t < depth || !pair(Piece::touches);
+            // (one that closes at the new plane, where two others just touch or the two it
+            // parted run on as one line or circle: the general move knows that place)
+            let joined = t >= depth - m.tol && parted_run_on(&now, m.tol);
+            let told = !joined && (t < depth || !pair(Piece::touches));
             return Ok(told.then_some(FlatEvent::EdgeEnds));
         }
     }
     Ok(None)
+}
+
+/// Whether the two sides beside each side of the loops `now` that has closed to nothing lie on
+/// one line or circle, the outline's inside on the same side of both.
+fn parted_run_on(now: &[Vec<Piece>], tol: f64) -> bool {
+    now.iter().all(|one| {
+        (0..one.len()).all(|i| {
+            let before = &one[(i + one.len() - 1) % one.len()];
+            let after = &one[(i + 1) % one.len()];
+            !one[i].closed || (before.runs_on(after, tol) && before.runs_with(after))
+        })
+    })
 }
 
 /// Each two sides of the loops `now` that are not beside each other; one that has closed to

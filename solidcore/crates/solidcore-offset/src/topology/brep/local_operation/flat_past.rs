@@ -1449,6 +1449,9 @@ fn moved_past(
     b.set_editing_enabled(editing);
     moved?;
     b.refresh_cached_topology();
+    // a closed cavity copied in is a region of its own, made material: its void flag is read
+    // from the faces again, as the general move reads it (#18570)
+    p5::set_alternating_void_flags(b)?;
     refuse_unsound(k, b, &mut input)?;
     Ok(Some(FlatPast::Moved))
 }

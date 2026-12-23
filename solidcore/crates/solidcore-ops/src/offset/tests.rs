@@ -20244,7 +20244,18 @@ fn x_cylinder(x: f64, y: f64, z: f64, r: f64, length: f64) -> Body {
 
 /// `b` with its one plane face at z = `z` whose box holds (`x`, `y`) moved `d`: its volume,
 /// checked at every level, or the refusal.
-fn face_at_z_moved(b: &Body, z: f64, (x, y): (f64, f64), d: f64) -> Result<f64, Error> {
+fn face_at_z_moved(b: &Body, z: f64, at: (f64, f64), d: f64) -> Result<f64, Error> {
+    face_at_z_moved_with(b, z, at, d, Contract::Proved)
+}
+
+/// [`face_at_z_moved`] under `contract`.
+fn face_at_z_moved_with(
+    b: &Body,
+    z: f64,
+    (x, y): (f64, f64),
+    d: f64,
+    contract: Contract,
+) -> Result<f64, Error> {
     let o = order(b);
     let hits: Vec<usize> = {
         let k = Kernel::default();
@@ -20265,7 +20276,7 @@ fn face_at_z_moved(b: &Body, z: f64, (x, y): (f64, f64), d: f64) -> Result<f64, 
         1,
         "faces at z = {z} through ({x}, {y}): {hits:?}"
     );
-    offset_faces(b, &o, &hits, d)?;
+    offset_faces_with(b, &o, &hits, d, contract)?;
     assert!(
         b.check(crate::CheckLevel::All).unwrap().is_valid(),
         "moved {d}: the body fails its check"
@@ -20480,6 +20491,135 @@ fn a_flat_moved_out_past_where_its_sides_cross_into_another_face_is_refused() {
         wrong.push(format!("triangle: {got:?}"));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// (#33940, review) A flat moved past a bevel beside it leaves alone what is not behind it: the
+/// top of a 20 x 20 x 10 block, its edge at y = 20 chamfered 1.5 or not, moved in past
+/// - a rod of radius 3 along y at z = 4 that stands 8 out of the side under the chamfer, 5 in:
+///   20 20 5 + 9 pi 8;
+/// - a closed cylindrical cavity of radius 1 from z = 3 to 7, 2 in: 20 20 8 - 4 pi;
+/// - an arm 10 wide from z = 1 to 8 that stands 7 out of that side, 5 in: 20 20 5 + 10 7 7.
+///
+/// None of them depends on the chamfer, which the move takes away. Each body is moved as the
+/// application moves it: read back from its record, under `Contract::Closed`.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_moved_past_a_bevel_leaves_what_is_not_behind_it() {
+    all_fixes();
+    let (union, cut) = (crate::BooleanOp::Union, crate::BooleanOp::Subtract);
+    let block = |bevel: bool| {
+        let b = make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap();
+        if bevel {
+            let e = edge_through(&b, &order(&b), [10.0, 20.0, 10.0]);
+            blend(&b, Blend::Chamfer, &[e], &[1.5], &[], Corners::Filled).unwrap();
+        }
+        b
+    };
+    let y_cylinder = |x: f64, y: f64, z: f64, r: f64, length: f64| {
+        let b = make_cylinder([x, -z, y], r, length).unwrap();
+        let turn = crate::affine::rotation([0.0; 3], [1.0, 0.0, 0.0], -PI / 2.0).unwrap();
+        b.transform(&turn).unwrap();
+        b
+    };
+    let mut wrong = Vec::new();
+    let mut check = |name: String, b: Body, other: Vec<(Body, crate::BooleanOp)>, d: f64, want| {
+        let b = other.into_iter().fold(b, |b, (tool, op)| {
+            crate::boolean::boolean(b, tool, op).unwrap().unwrap()
+        });
+        let (b, _) = Body::from_record(&b.to_record().unwrap().0, true).unwrap();
+        let got = face_at_z_moved_with(&b, 10.0, (10.0, 10.0), d, Contract::Closed);
+        if !got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9) {
+            wrong.push(format!("{name}: {got:?}, expected {want}"));
+        }
+    };
+    for bevel in [true, false] {
+        let rod = y_cylinder(10.0, 12.0, 4.0, 3.0, 16.0);
+        let want = 2000.0 + 72.0 * PI;
+        check(
+            format!("rod, bevel {bevel}"),
+            block(bevel),
+            vec![(rod, union)],
+            -5.0,
+            want,
+        );
+        let cavity = make_cylinder([12.0, 8.0, 3.0], 1.0, 4.0).unwrap();
+        let want = 3200.0 - 4.0 * PI;
+        check(
+            format!("cavity, bevel {bevel}"),
+            block(bevel),
+            vec![(cavity, cut)],
+            -2.0,
+            want,
+        );
+        let arm = make_box([5.0, 15.0, 1.0], [10.0, 12.0, 7.0]).unwrap();
+        check(
+            format!("arm, bevel {bevel}"),
+            block(bevel),
+            vec![(arm, union)],
+            -5.0,
+            2490.0,
+        );
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #33705: a 20 x 20 x 10 block with a boss 6 x 5 on it from y = 9 up to z = 15 and a groove of
+/// radius 2 along y about (4, 11), from the front to y = 11 or right through, as the application
+/// hands them over; one has its edge at x = 20 chamfered 1.5. The top right of the groove moves
+/// out to the groove's axis, or to a thousandth short of it. The top's edge along the front of
+/// the boss closes there, between the groove and the boss's side, which run on as one line: the
+/// general move builds it (0.70.0 did), and the layer's Booleans refused it.
+///
+/// The top out by d makes 400 (10 + d) and the boss 30 (5 - d) above it. The groove takes its
+/// circle's part below the top where the top is moved, and the whole circle in the boss. The
+/// smaller top left of the groove stays: missing is what lies over it, up to the groove.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_moved_out_to_a_grooves_axis_under_the_side_of_a_boss_builds() {
+    all_fixes();
+    let bodies: [(&str, &[u8], f64, f64, bool); 3] = [
+        (
+            "groove",
+            include_bytes!("../../tests/data/issue_33705_grooved_boss_from_the_app.smb"),
+            9.0,
+            2.0,
+            false,
+        ),
+        (
+            "groove, chamfer",
+            include_bytes!(
+                "../../tests/data/issue_33705_grooved_boss_with_chamfer_from_the_app.smb"
+            ),
+            9.0,
+            2.0,
+            true,
+        ),
+        (
+            "groove through",
+            include_bytes!("../../tests/data/issue_33705_boss_grooved_through_from_the_app.smb"),
+            15.0,
+            5.0,
+            false,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, bytes, open, inside, chamfer) in bodies {
+        for d in [0.5, 0.999, 1.0] {
+            let b = Body::from_smb(bytes.to_vec(), false).unwrap();
+            let below: f64 = 1.0 - d; // the moved top below the groove's axis
+            let part = 4.0 * (below / 2.0).acos() - below * (4.0 - below * below).sqrt();
+            let under = |u: f64| 0.5 * u * (4.0 - u * u).sqrt() + 2.0 * (0.5 * u).asin();
+            let left = 4.0 * d - (under(-below) - under(-1.0));
+            let taken = open * (part + left) + inside * 4.0 * PI;
+            let leg = if chamfer { 1.5 + d } else { 0.0 };
+            let want = 400.0 * (10.0 + d) + 30.0 * (5.0 - d) - taken - 10.0 * leg * leg;
+            let got = face_at_z_moved_with(&b, 10.0, (14.0, 5.0), d, Contract::Closed);
+            if !got.as_ref().is_ok_and(|v| rel(*v, want) < 1e-9) {
+                wrong.push(format!("{name}, out {d}: {got:?}, expected {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// #33411: drafting the +X face of a 20 x 20 x 20 mm cube inward about the top neutral plane
