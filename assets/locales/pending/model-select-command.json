@@ -19,5 +19,8 @@
   },
   "zh": {
     "cmd.model.select": "查找面或边"
+  },
+  "de": {
+    "cmd.model.select": "Flächen oder Kanten suchen"
   }
 }

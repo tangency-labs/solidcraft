@@ -19,5 +19,8 @@
   },
   "zh": {
     "ui.split_face_missing_target": "无法恢复一个已保存的面。请清除面选择，然后重新选择要分割的面。"
+  },
+  "de": {
+    "ui.split_face_missing_target": "Eine gespeicherte Fläche konnte nicht wiederhergestellt werden. Löschen Sie die Flächenauswahl, und wählen Sie die zu teilenden Flächen erneut."
   }
 }

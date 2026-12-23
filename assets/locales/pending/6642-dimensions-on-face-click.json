@@ -22,5 +22,9 @@
   "zh": {
     "cmd.select_dimensions_on_click": "单击时显示尺寸",
     "select.dimensions_on_click": "单击时显示尺寸"
+  },
+  "de": {
+    "cmd.select_dimensions_on_click": "Bemaßungen beim Anklicken anzeigen",
+    "select.dimensions_on_click": "Bemaßungen beim Anklicken anzeigen"
   }
 }
