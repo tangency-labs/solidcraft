@@ -260,11 +260,12 @@ fn dot_poly(a: &[Point2], b: &[Point2]) -> Vec<f64> {
 
 /// The proved bound of `|F - O|` for the profile piece `bz` and the fitted piece `fz`, both
 /// on the same span (their own `[0, 1]`), offset `d`, split while it is over `tol`; `None` where `F` is not proved on the
-/// offset's side or the offset not regular ([`MIN_SPEED_RATIO`]) within the splits.
+/// offset's side or the offset not regular (its speed under `least` of the profile's) within the splits.
 fn piece_bound(
     bz: &[Point2],
     fz: &[Point2],
     d: f64,
+    least: f64,
     tol: f64,
     depth: u32,
     max_depth: u32,
@@ -275,8 +276,8 @@ fn piece_bound(
         }
         let (bl, br) = split_points(bz, 0.5);
         let (fl, fr) = split_points(fz, 0.5);
-        let l = piece_bound(&bl, &fl, d, tol, depth + 1, max_depth)?;
-        let r = piece_bound(&br, &fr, d, tol, depth + 1, max_depth)?;
+        let l = piece_bound(&bl, &fl, d, least, tol, depth + 1, max_depth)?;
+        let r = piece_bound(&br, &fr, d, least, tol, depth + 1, max_depth)?;
         Some(l.max(r))
     };
     // (the two on one degree: the profile's piece raised to the fit's, or the other way)
@@ -295,14 +296,14 @@ fn piece_bound(
     let s = dot_poly(&b1, &b1);
     let s_min = coeff_min(&s);
     let s_mag = coeff_max_abs(&s);
-    // the offset regular: 1 + d c / |B'|^3 >= MIN_SPEED_RATIO, c = B' x B''. Where d c >= 0
+    // the offset regular: 1 + d c / |B'|^3 >= least, c = B' x B''. Where d c >= 0
     // it is at least 1; elsewhere (1 - m)^2 s^3 - d^2 c^2 > 0 proves it
     let c = cross_poly(&b1, &b2);
     let dc = scale(&c, d);
     let regular = coeff_min(&dc) >= 0.0 || {
         let s3 = product(&product(&s, &s), &s);
         let c2 = product(&c, &c);
-        let m = (1.0 - MIN_SPEED_RATIO) * (1.0 - MIN_SPEED_RATIO);
+        let m = (1.0 - least) * (1.0 - least);
         let lhs = scale(&s3, m);
         let rhs = scale(&elevate(&c2, s3.len().saturating_sub(c2.len())), d * d);
         let h = sub(&lhs, &rhs);
@@ -341,14 +342,14 @@ pub fn certify_offset_piece(bz: &[Point2], fz: &[Point2], d: f64, tol: f64) -> O
     if bz.len() < 2 || fz.len() < 2 || !d.is_finite() || d == 0.0 || tol.is_nan() {
         return None;
     }
-    piece_bound(bz, fz, d, tol, 0, MAX_BOUND_SPLITS)
+    piece_bound(bz, fz, d, MIN_SPEED_RATIO, tol, 0, MAX_BOUND_SPLITS)
 }
 
 /// The exact offset's point and its first two derivatives (in t) at the start (`end = false`)
 /// or end of the profile piece `bz` on `[a, b]`: `O' = B' k`, `k = 1 + d kappa`, and
 /// `O'' = B'' k + B' d kappa'`, with `kappa = c / |B'|^3`, `c = B' x B''`,
 /// `kappa' = (B' x B''') / |B'|^3 - 3 c (B' . B'') / |B'|^5`.
-fn offset_jet(bz: &[Point2], a: f64, b: f64, end: bool, d: f64) -> Option<[Point2; 3]> {
+fn offset_jet(bz: &[Point2], a: f64, b: f64, end: bool, d: f64, least: f64) -> Option<[Point2; 3]> {
     let h = b - a;
     let b1 = hodograph(bz);
     let b2 = hodograph(&b1);
@@ -381,7 +382,7 @@ fn offset_jet(bz: &[Point2], a: f64, b: f64, end: bool, d: f64) -> Option<[Point
     let kappa = c / (s * len);
     let k = 1.0 + d * kappa;
     // the offset folds (or nearly) here: no fit
-    if k < MIN_SPEED_RATIO || k.is_nan() {
+    if k < least || k.is_nan() {
         return None;
     }
     let c1 = v.x * z.y - v.y * z.x;
@@ -397,9 +398,9 @@ fn offset_jet(bz: &[Point2], a: f64, b: f64, end: bool, d: f64) -> Option<[Point
 /// The quintic Hermite piece through the offset's jets at the ends of `[a, b]` (the profile
 /// piece `bz` there, in its own `[0, 1]`): `P1 = P0 + h/5 O'`, `P2 = P0 + 2h/5 O' + h^2/20 O''`,
 /// mirrored at the end.
-fn hermite(bz: &[Point2], a: f64, b: f64, d: f64) -> Option<Vec<Point2>> {
-    let [p0, v0, a0] = offset_jet(bz, a, b, false, d)?;
-    let [p1, v1, a1] = offset_jet(bz, a, b, true, d)?;
+fn hermite(bz: &[Point2], a: f64, b: f64, d: f64, least: f64) -> Option<Vec<Point2>> {
+    let [p0, v0, a0] = offset_jet(bz, a, b, false, d, least)?;
+    let [p1, v1, a1] = offset_jet(bz, a, b, true, d, least)?;
     let h = b - a;
     let (f, g) = (h / 5.0, h * h / 20.0);
     Some(vec![
@@ -428,11 +429,26 @@ fn hermite(bz: &[Point2], a: f64, b: f64, d: f64) -> Option<Vec<Point2>> {
 /// [`MAX_OFFSET_SPANS`] spans.
 #[must_use]
 pub fn fit_planar_offset(pieces: &[ProfilePiece], d: f64, tol: f64) -> Option<OffsetFit> {
+    fit_planar_offset_down_to(pieces, d, MIN_SPEED_RATIO, tol)
+}
+
+/// [`fit_planar_offset`], the offset allowed to slow to `least` of the profile's speed (above
+/// zero) in place of [`MIN_SPEED_RATIO`]: for an offset that ends just short of a fold.
+#[must_use]
+pub fn fit_planar_offset_down_to(
+    pieces: &[ProfilePiece],
+    d: f64,
+    least: f64,
+    tol: f64,
+) -> Option<OffsetFit> {
+    if least <= 0.0 || least.is_nan() {
+        return None;
+    }
     if pieces.is_empty() || tol <= 0.0 || tol.is_nan() || !d.is_finite() || d == 0.0 {
         return None;
     }
-    let dense = hermite_offset(pieces, d, DENSE_SHARE * tol)?;
-    Some(coarsened(pieces, d, tol, &dense).unwrap_or(dense))
+    let dense = hermite_offset(pieces, d, least, DENSE_SHARE * tol)?;
+    Some(coarsened(pieces, d, least, tol, &dense).unwrap_or(dense))
 }
 
 /// The share of the tolerance the Hermite pieces take; the coarser refit gets the rest
@@ -441,7 +457,7 @@ const DENSE_SHARE: f64 = 0.4;
 
 /// [`fit_planar_offset`]'s first step: one quintic Hermite piece per span through the offset's
 /// jets, a span halved where its piece is not proved within `tol`, joined with one derivative.
-fn hermite_offset(pieces: &[ProfilePiece], d: f64, tol: f64) -> Option<OffsetFit> {
+fn hermite_offset(pieces: &[ProfilePiece], d: f64, least: f64, tol: f64) -> Option<OffsetFit> {
     // each fitted piece: (a, b, its Bezier); a piece over tol is halved
     let mut out: Vec<(f64, f64, Vec<Point2>)> = Vec::new();
     for pc in pieces {
@@ -458,8 +474,8 @@ fn hermite_offset(pieces: &[ProfilePiece], d: f64, tol: f64) -> Option<OffsetFit
             let bz = restrict(&pc.cps, u0, u1);
             let a = pc.a + u0 * (pc.b - pc.a);
             let b = pc.a + u1 * (pc.b - pc.a);
-            let fz = hermite(&bz, a, b, d)?;
-            match piece_bound(&bz, &fz, d, tol, 0, SEARCH_SPLITS) {
+            let fz = hermite(&bz, a, b, d, least)?;
+            match piece_bound(&bz, &fz, d, least, tol, 0, SEARCH_SPLITS) {
                 Some(e) if e <= tol => done.push((a, b, fz, e)),
                 _ => {
                     let m = 0.5 * (u0 + u1);
@@ -505,7 +521,7 @@ fn hermite_offset(pieces: &[ProfilePiece], d: f64, tol: f64) -> Option<OffsetFit
     let stored = bezier_pieces(&curve)?;
     let mut stored_bound = 0.0_f64;
     for (sp, pc) in stored.iter().zip(split_profile_at(pieces, &breaks)?.iter()) {
-        let e = piece_bound(&pc.cps, &sp.cps, d, tol, 0, MAX_BOUND_SPLITS)?;
+        let e = piece_bound(&pc.cps, &sp.cps, d, least, tol, 0, MAX_BOUND_SPLITS)?;
         stored_bound = stored_bound.max(e);
     }
     if stored_bound > tol {
@@ -522,12 +538,25 @@ fn hermite_offset(pieces: &[ProfilePiece], d: f64, tol: f64) -> Option<OffsetFit
 /// and their derivatives held, every knot of the profile held four times), kept only when it has
 /// fewer control points and is proved within `tol` of the exact offset ([`piece_bound`] on
 /// every span of the refit cut at the profile's knots).
-fn coarsened(pieces: &[ProfilePiece], d: f64, tol: f64, dense: &OffsetFit) -> Option<OffsetFit> {
+fn coarsened(
+    pieces: &[ProfilePiece],
+    d: f64,
+    least: f64,
+    tol: f64,
+    dense: &OffsetFit,
+) -> Option<OffsetFit> {
     // the refit's budget against the dense fit is what the dense fit leaves; where the proof
     // against the exact offset then fails (the certificate's slack), once more on a smaller one
-    COARSE_SHARES
-        .iter()
-        .find_map(|&share| coarsened_at(pieces, d, tol, dense, share * (1.0 - DENSE_SHARE) * tol))
+    COARSE_SHARES.iter().find_map(|&share| {
+        coarsened_at(
+            pieces,
+            d,
+            least,
+            tol,
+            dense,
+            share * (1.0 - DENSE_SHARE) * tol,
+        )
+    })
 }
 
 /// The shares of what the dense fit leaves that [`coarsened`] tries as the refit's budget.
@@ -537,6 +566,7 @@ const COARSE_SHARES: [f64; 2] = [1.0, 0.5];
 fn coarsened_at(
     pieces: &[ProfilePiece],
     d: f64,
+    least: f64,
     tol: f64,
     dense: &OffsetFit,
     budget: f64,
@@ -583,7 +613,15 @@ fn coarsened_at(
     }
     let mut bound = 0.0_f64;
     for (sp, pc) in stored.iter().zip(&cut) {
-        bound = bound.max(piece_bound(&pc.cps, &sp.cps, d, tol, 0, MAX_BOUND_SPLITS)?);
+        bound = bound.max(piece_bound(
+            &pc.cps,
+            &sp.cps,
+            d,
+            least,
+            tol,
+            0,
+            MAX_BOUND_SPLITS,
+        )?);
         if bound > tol {
             return None;
         }

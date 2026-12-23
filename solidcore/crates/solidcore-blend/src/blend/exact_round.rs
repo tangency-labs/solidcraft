@@ -21,7 +21,7 @@
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use crate::blend::blend_corner::ball::ball_triangle_face;
-use crate::eval::{Curve, Curve2, Frame, Surface};
+use crate::eval::{Curve, Curve2, CurveEval, Frame, Surface};
 use crate::math::det;
 use crate::surface::face_surface::record_face;
 use crate::topology::FaceId;
@@ -1242,6 +1242,51 @@ pub fn plane_pcurve(
     }
 }
 
+/// The pcurve on `plane` of a spline on it (exact: the spline of its control points' (u, v)),
+/// with those points: [`plane_pcurve`] for the curves it leaves out.
+#[must_use]
+pub fn plane_spline_pcurve(plane: &Surface, curve: &Curve) -> Option<(Curve2, Vec<[f64; 2]>)> {
+    let plane = Plane::of(plane)?;
+    let Curve::Spline { knots, points } = curve else {
+        return None;
+    };
+    let points: Vec<[f64; 2]> = points.iter().map(|p| plane.uv(*p)).collect::<Option<_>>()?;
+    Some((
+        Curve2::Spline {
+            knots: knots.clone(),
+            points: points.clone(),
+        },
+        points,
+    ))
+}
+
+/// The points a spline is followed at on each of its spans, less one.
+const FOLLOWED: u32 = 8;
+
+/// A spline's points over `interval`, [`FOLLOWED`] and one to each of its spans.
+fn followed(curve: &Curve, interval: [f64; 2]) -> Option<Vec<V3>> {
+    let Curve::Spline { knots, .. } = curve else {
+        return None;
+    };
+    let eval = CurveEval::new(curve).ok()?;
+    let [lo, hi] = interval;
+    let mut breaks = vec![lo];
+    breaks.extend(knots.iter().copied().filter(|k| *k > lo && *k < hi));
+    breaks.push(hi);
+    breaks.dedup();
+    let mut out = Vec::new();
+    for w in breaks.windows(2) {
+        let [a, b] = w else { return None };
+        for i in 0..FOLLOWED {
+            let p = eval.point(a + (b - a) * f64::from(i) / f64::from(FOLLOWED))?;
+            out.push([p.x, p.y, p.z]);
+        }
+    }
+    let p = eval.point(hi)?;
+    out.push([p.x, p.y, p.z]);
+    Some(out)
+}
+
 /// `domain` grown round the (u, v) `points`.
 #[must_use]
 pub fn grown(domain: [[f64; 2]; 2], points: &[[f64; 2]]) -> [[f64; 2]; 2] {
@@ -1271,6 +1316,9 @@ pub struct PlaneEdge<'a> {
     pub changed: bool,
     /// The face's loop it is on.
     pub r#loop: usize,
+    /// For a spline to be followed along its points, whether the loop runs its way; `None`
+    /// holds a spline by its box.
+    pub follow: Option<bool>,
 }
 
 /// What a plane face's edge is in the face's (u, v).
@@ -1309,6 +1357,17 @@ pub fn plane_loops_hold(
                 let mut path = Vec::new();
                 for i in 0..=32 {
                     path.push(plane.uv(arc_point(knots, homogeneous, f64::from(i) / 32.0)?)?);
+                }
+                Piece::Path(path)
+            }
+            (Curve::Spline { .. }, None) if e.follow.is_some() => {
+                let mut path = followed(e.curve, e.interval)?
+                    .iter()
+                    .map(|p| plane.uv(*p))
+                    .collect::<Option<Vec<_>>>()?;
+                // the loop's way, for the nesting below
+                if e.follow == Some(false) {
+                    path.reverse();
                 }
                 Piece::Path(path)
             }
@@ -1571,6 +1630,7 @@ pub fn is_plane(surface: &Surface) -> bool {
 }
 
 pub mod chain;
+pub mod wall_tips;
 
 #[cfg(test)]
 mod tests;

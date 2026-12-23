@@ -75,6 +75,38 @@ pub fn candidate_under(bound: f64, size: f64, past: f64) -> Option<f64> {
     (n >= 1.0 && candidate > past * (1.0 + 1e-9) && candidate < size).then_some(candidate)
 }
 
+/// The largest size under `size`, and over `past`, that `room` holds for, of the sizes
+/// [`largest_that_fits`] takes: one is looked for a fifth smaller each time, then the steps
+/// between it and the one refused before it are halved. For a test that builds nothing. `None`
+/// where none is found.
+pub fn largest_with_room(size: f64, past: f64, mut room: impl FnMut(f64) -> bool) -> Option<f64> {
+    if !(size.is_finite() && size > 1e-6) {
+        return None;
+    }
+    let q = fit_step(size);
+    let at = |n: u64| n as f64 * q;
+    let mut without = (size / q).ceil() as u64;
+    let mut with = loop {
+        let n = without - without.div_ceil(5);
+        if n == 0 || at(n) <= past {
+            return None;
+        }
+        if room(at(n)) {
+            break n;
+        }
+        without = n;
+    };
+    while without - with > 1 {
+        let n = with + (without - with) / 2;
+        if room(at(n)) {
+            with = n;
+        } else {
+            without = n;
+        }
+    }
+    Some(at(with))
+}
+
 /// The largest size n·q below `size` (q: [`fit_step`], three significant digits of it) at which
 /// `blend` builds, over at most `budget` blends. `refusal` says how a candidate failed. A
 /// candidate refused ([`FitRefusal::TooLarge`] or [`FitRefusal::Failed`]) narrows the search: a size that does not build is not one

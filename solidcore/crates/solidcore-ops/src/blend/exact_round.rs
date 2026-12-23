@@ -22,8 +22,9 @@
 
 use solidcore::blend::exact_round::{
     self as x, arc, ball_centre, corner_face, curve_points, grown, interval_has_length,
-    keep_definitions, line_parameter, overlap, plane_loops_hold, plane_pcurve, round_face,
-    same_point, surface_points, End, KeptCorner, KeptRound, PlaneEdge, Round, RoundFace, Side,
+    keep_definitions, line_parameter, overlap, plane_loops_hold, plane_pcurve, plane_spline_pcurve,
+    round_face, same_point, surface_points, End, KeptCorner, KeptRound, PlaneEdge, Round,
+    RoundFace, Side,
 };
 use solidcore::eval as k;
 use solidcore::topology::brep::p3::brep_copy;
@@ -65,6 +66,8 @@ pub(crate) enum Made {
     },
     /// A corner's patch on the ball of `radius` about `centre`.
     Corner { centre: x::V3, radius: f64 },
+    /// A patch its net alone defines ([`wall_tips`]): no definition to keep.
+    Net,
 }
 
 /// One use of an edge on a face.
@@ -1105,7 +1108,9 @@ fn build(
             // a plane face the rounds change: its pcurves anew, its domain round its loops,
             // which must still be simple and nested as they were
             let (plane, _) = input.plane(fi)?;
-            replane(&mut face, plane, &edges, &vertices, &changed, tolerance)?;
+            replane(
+                &mut face, plane, &edges, &vertices, &changed, tolerance, false,
+            )?;
         }
         face_source.push(Some(fi));
         shell.push(OrientedFace {
@@ -1388,7 +1393,8 @@ fn start_of(edges: &[r::Edge], u: &OrientedEdge) -> Option<u32> {
 
 /// A plane face the rounds change: the pcurves of the edges the rounds made or cut back worked
 /// out on its plane, its domain grown round its edges, and its loops checked to be simple and
-/// nested still (`None` where they are not).
+/// nested still (`None` where they are not). With `follow`, a spline is followed along its
+/// points and may be one of the changed edges; without, it is held by its box and may not.
 fn replane(
     face: &mut r::Face,
     plane: &k::Surface,
@@ -1396,6 +1402,7 @@ fn replane(
     vertices: &[r::Vertex],
     changed: &[bool],
     tolerance: f64,
+    follow: bool,
 ) -> Option<()> {
     // per use: its curve and form, interval, vertices and their points, changed, loop
     type Use = (
@@ -1406,6 +1413,7 @@ fn replane(
         [x::V3; 2],
         bool,
         usize,
+        Option<bool>,
     );
     let mut domain = face.domain;
     let mut all: Vec<Use> = Vec::new();
@@ -1421,7 +1429,12 @@ fn replane(
                 None => None,
             };
             let is_changed = changed.get(u.edge as usize).copied().unwrap_or(true);
-            match plane_pcurve(plane, &curve, form.as_ref(), e.interval) {
+            let follow = (follow && matches!(curve, k::Curve::Spline { .. })).then_some(u.forward);
+            let on_plane = match follow {
+                Some(_) if form.is_none() => plane_spline_pcurve(plane, &curve),
+                _ => plane_pcurve(plane, &curve, form.as_ref(), e.interval),
+            };
+            match on_plane {
                 Some((pcurve, points)) => {
                     if is_changed {
                         u.pcurve = record_curve2(pcurve);
@@ -1436,13 +1449,15 @@ fn replane(
                 vertices.get(s as usize)?.point,
                 vertices.get(t as usize)?.point,
             ];
-            all.push((curve, form, e.interval, e.vertices, points, is_changed, li));
+            all.push((
+                curve, form, e.interval, e.vertices, points, is_changed, li, follow,
+            ));
         }
     }
     let pieces: Vec<PlaneEdge<'_>> = all
         .iter()
         .map(
-            |(curve, form, interval, vs, points, is_changed, li)| PlaneEdge {
+            |(curve, form, interval, vs, points, is_changed, li, follow)| PlaneEdge {
                 curve,
                 nurbs: form.as_ref(),
                 interval: *interval,
@@ -1450,6 +1465,7 @@ fn replane(
                 points: *points,
                 changed: *is_changed,
                 r#loop: *li,
+                follow: *follow,
             },
         )
         .collect();
@@ -1626,6 +1642,7 @@ fn on_kernel(
                 centre,
                 radius,
             }),
+            Made::Net => {}
         }
     }
     match keep_definitions(k, &mut out, &kept_rounds, &kept_corners) {
@@ -1639,3 +1656,4 @@ fn on_kernel(
 pub(crate) mod chain;
 #[cfg(test)]
 mod tests;
+pub(crate) mod wall_tips;
