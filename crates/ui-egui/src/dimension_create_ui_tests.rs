@@ -1352,6 +1352,37 @@ fn dimension_tool_drag_is_undone_in_one_step() {
     crate::dim_view::cancel();
 }
 
+/// #37132: with the undo history full, which drops its oldest step for each new one, a drag is still
+/// one undo step.
+#[test]
+fn a_dimension_drag_is_one_undo_step_with_a_full_history() {
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+    let mut len = 0;
+    for i in 0.. {
+        h.app.run("parameters.add", json!({"name": format!("fill{i}"), "expression": "1 mm"})).unwrap();
+        if h.app.session.undo.len() == len {
+            break;
+        }
+        len = h.app.session.undo.len();
+    }
+    assert!(len > 100, "the history filled up: {len}");
+    h.settle();
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    h.frames(5);
+    let last = h.app.session.undo.last().unwrap().doc.clone();
+    let (from, to) = drag_d1(&mut h);
+    assert!((to[0] - from[0]).abs() > 20.0, "the drag moved the value: {from:?} -> {to:?}");
+    let undo = &h.app.session.undo;
+    assert!(undo.len() <= len && undo.len() + 2 >= len, "{len} steps, then {}", undo.len());
+    assert!(std::sync::Arc::ptr_eq(&undo[undo.len() - 2].doc, &last), "one step on top of the last one before the drag");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(5);
+    let back = h.at(&json!({"dimension":"d1"})).unwrap();
+    assert!((back[0] - from[0]).abs() < 1.0 && (back[1] - from[1]).abs() < 1.0, "undo put it back: {from:?} -> {back:?}");
+    crate::dim_view::cancel();
+}
+
 /// #29994: while a value is open in the editor, a drag on it does not move it: presses then belong
 /// to the editor (a press away closes it).
 #[test]

@@ -1245,6 +1245,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if super::targets::picked_by_hand(&d.inputs, &d.auto_targets) {
                 *auto_op = false;
             }
+            if let Some(note) = super::targets::hidden_joined_note(app, *operation) {
+                render(host, [Field::warning("targets_hidden_joined", &note)]);
+            }
             enter |= crate::dialogs_new_component::name_row(d, host);
             let cuts = crate::dialogs::keep_removed_offered(&d.kind);
             // Reborrow the draft after the host has presented the pick role. The shared
