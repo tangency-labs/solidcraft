@@ -400,12 +400,6 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   well inside both limits (an eighth of the tolerance, a quarter of the angle) grows it by 1.5.
 - **End.** The trace stops at a domain boundary, at a through, start or end point it snaps to
   (`test_point`), on reaching a curve already found, or after 5000 points (an error).
-- **A start point beside a long step.** On a nearly flat pair a step can be as long as the face, and
-  the start point of a second branch can lie millimetres beside it, inside the half chord within
-  which `is_point_on_tsect_curve` (`p1.rs`) takes a point to be on the span. The trace snaps to a
-  start point farther off than the tolerance only where the span that would end there passes the span
-  test (`trace_runs_to`, `p3.rs`): the curve does run to it, and the step had overshot. Otherwise the
-  start point belongs to another branch, which is traced from it.
 - **Two branches that nearly cross.** Where a step's normals come within 3 degrees of parallel, the
   trace looks for a point with parallel normals nearby and steps onto it (`compute_point_values_on`,
   `p2.rs`). It is a branch point only where the surfaces meet there. Where they are apart by more than

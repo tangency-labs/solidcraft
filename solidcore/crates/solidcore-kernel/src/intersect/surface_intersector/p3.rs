@@ -145,8 +145,8 @@ use crate::topology::ObjectHandle;
 use std::sync::Arc;
 
 use super::p1::{
-    compute_curve_type, is_point_on_tsect_curve, place_on_tsect_curve, IntersectionPointType,
-    SpanPlace, SrfIndex, SurfaceIntersector, TsectId, TsectPnt, MAX_USER_DOUBLES,
+    compute_curve_type, is_point_on_tsect_curve, IntersectionPointType, SrfIndex,
+    SurfaceIntersector, TsectId, TsectPnt, MAX_USER_DOUBLES,
 };
 use super::p2::{LawPointOptions, TsectCurves};
 use super::tangent_curves::remove_curve;
@@ -3734,36 +3734,6 @@ pub fn update_tsect_point_at_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?S
     Ok(())
 }
 
-/// Not upstream (#37154): whether the traced curve runs from `prev` to the start point
-/// `target`, which the step to `next` passed beside, farther off than the tolerance: the
-/// span that would end at `target` keeps within the tolerance of both surfaces, as every
-/// traced span does. A step may be as long as the surfaces, and half its length is no
-/// measure of what lies on it: a second branch of the intersection that starts beside a long
-/// step is not on the curve, and a span turned onto it leaves both surfaces.
-///
-/// # Errors
-///
-/// Those of the surface evaluations.
-fn trace_runs_to<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
-    v: &mut V,
-    k: &Kernel,
-    prev: TsectId,
-    next: TsectId,
-    target: TsectId,
-) -> Result<bool> {
-    let (next_was, target_was) = (
-        v.intersector().point(next)?.clone(),
-        v.intersector().point(target)?.clone(),
-    );
-    let snapped = update_tsect_point_with(v, k, prev, next, target);
-    let end = v.intersector().point(next)?.clone();
-    *v.intersector_mut().point_mut(next)? = next_was;
-    *v.intersector_mut().point_mut(target)? = target_was;
-    snapped?;
-    let si = v.intersector();
-    si.span_keeps_accuracy(k, si.point(prev)?, &end)
-}
-
 /// Snap a trace step to a target, keeping a knot station's arriving evaluation.
 /// A target inside the arriving span may shorten it if the new span passes the same tests.
 fn snap_trace_point<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
@@ -4033,17 +4003,13 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
         }
 
         // if StartTsp is on xsect curve segment
-        let place = place_on_tsect_curve(
+        if is_point_on_tsect_curve(
             k,
             v.intersector().point(start)?,
             v.intersector().point(p1)?,
             v.intersector().point(next)?,
             tol,
-        )?;
-        // (not upstream, #37154: one beside the segment only where the curve runs to it)
-        if place != SpanPlace::Off
-            && (place == SpanPlace::On || trace_runs_to(v, k, p1, next, start)?)
-            && snap_trace_point(v, k, p1, next, start, None)?
+        )? && snap_trace_point(v, k, p1, next, start, None)?
         {
             // Remove the start point we just crossed (not singular or tangent ones)
             let next_type = v.intersector().point(next)?.point_type;
