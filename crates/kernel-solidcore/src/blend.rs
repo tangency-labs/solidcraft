@@ -813,7 +813,7 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
     fn stands_on(&self, faces: &[usize], points: &[[f64; 3]]) -> Result<bool> {
         let what = "checking what stands on the carried face";
         let form = self.body.ops_body_result(what, || KernelError::Invalid("a mesh body has no faces".into()))?;
-        form.0.any_inside_faces(&form.1, faces, points).map_err(|err| crate::body::ops_failure(what, err))
+        form.0.any_on_faces(&form.1, faces, points).map_err(|err| crate::body::ops_failure(what, err))
     }
 
     fn thicken_both_sides(&self, sheet: &Body, thickness: f64) -> Result<Body> {

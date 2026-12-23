@@ -3187,14 +3187,14 @@ impl Body {
         })?
     }
 
-    /// Whether any of `points` lies on one of the record faces `faces` away from its edges, within
-    /// the body's tolerance (`query::face::p1::point_inside_face`): a point over an opening in a
-    /// face, or on the opening's edge, does not.
+    /// Whether any of `points` lies on one of the record faces `faces`, its edges included, within
+    /// the body's tolerance ([`Body::point_on_face`]): a point over an opening in a face, away from
+    /// the opening's edge, does not.
     ///
     /// # Errors
     /// [`Error::Argument`] for an index past the faces or a coordinate that is not finite; the
     /// kernel's error.
-    pub fn any_inside_faces(
+    pub fn any_on_faces(
         &self,
         order: &Order,
         faces: &[usize],
@@ -3208,11 +3208,11 @@ impl Body {
             .iter()
             .map(|&p| point(p))
             .collect::<Result<Vec<_>>>()?;
-        with_body("any_inside_faces", self, |k, b| {
+        with_body("any_on_faces", self, |k, b| {
             let tolerance = b.tolerance();
             for &f in &faces {
                 for &p in &points {
-                    if face_p1::point_inside_face(k, b, f, p, tolerance)? {
+                    if face_p1::point_on_face(k, b, f, p, tolerance)?.is_some() {
                         return Ok(Ok(true));
                     }
                 }

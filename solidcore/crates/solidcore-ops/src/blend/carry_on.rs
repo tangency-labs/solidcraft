@@ -80,8 +80,8 @@ pub trait CarryOnOps {
     /// # Errors
     /// The application's.
     fn faces_sheet(&self, faces: &[usize]) -> Result<Self::Body, Self::Error>;
-    /// Whether any of `points` lies on one of the asked body's faces `faces` away from its edges
-    /// ([`crate::Body::any_inside_faces`]).
+    /// Whether any of `points` lies on one of the asked body's faces `faces`, its edges included
+    /// ([`crate::Body::any_on_faces`]).
     ///
     /// # Errors
     /// The application's.
@@ -195,8 +195,8 @@ fn v(a: [f64; 3]) -> Vec3 {
 /// the slab as a boss there, and a round that covers it in part is refused as losing it
 /// (solidcraft#38036). Of what the blend adds, only what stands over the faces' own outline is
 /// kept, and it is joined to the asked body, which has the pin whole: so where every boss lost
-/// stands clear of the faces (no point of its rim inside one), the blend is made again without
-/// them. A boss on the faces themselves is refused as before.
+/// stands clear of the faces (no point of its rim on one), the blend is made again without
+/// them. A boss on the faces themselves, whose rim is an edge of theirs, is refused as before.
 fn blend_carried<O: CarryOnOps>(
     ops: &O,
     faces: &[usize],
