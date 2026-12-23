@@ -34,13 +34,14 @@ fn material([bore, height, chamfer]: [f64; 3], width: f64, [near, far]: [f64; 2]
     sum
 }
 
-/// The side's plane crosses each rim of the bore twice, 0.005 to 0.01 mm apart. 0.70.0 kept the two
+/// #37299. The side's plane crosses each rim of the bore twice, 0.005 to 0.01 mm apart. 0.70.0 kept the two
 /// crossings apart at one vertex and refused all five: an edge between them shorter than its
 /// tolerance, or the intersection loop left open. One vertex holds both, as in 0.69.0.
 #[test]
 fn a_box_side_a_hair_inside_a_chamfered_bore_combines() {
     // [outside, bore, height, chamfer], the box's corner and sizes, the axis its side faces along
-    let cases = [
+    type Case = ([f64; 4], [f64; 3], [f64; 3], usize, &'static str);
+    let cases: [Case; 5] = [
         (
             [14.597706276681706, 5.839082510672682, 40.0, 0.5],
             [2.1109134063070236, -11.692162804137539, -39.8],

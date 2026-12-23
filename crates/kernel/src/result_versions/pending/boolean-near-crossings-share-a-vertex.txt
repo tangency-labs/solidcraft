@@ -1,1 +1,1 @@
-boolean: two crossings of an edge and a face that one vertex can hold share it again, up to the widest vertex the check accepts
+boolean: two crossings of an edge and a face that one vertex can hold share it again, up to the widest vertex the check accepts (#37299)

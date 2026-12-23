@@ -2804,7 +2804,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         //
         // Splitting at the ratio limit itself is too early: a plane a hair inside a bore's side
         // crosses the bore's rim twice, 0.005 to 0.01 mm apart, one vertex covers both, and two
-        // definitions leave an edge shorter than its tolerance or the intersection loop open.
+        // definitions leave an edge shorter than its tolerance or the intersection loop open
+        // (#37299).
         let matching = self.matching_vertex_definitions(pv, Some(topo1), Some(topo2))?;
         if !matching.is_empty() {
             let is_vertex = |t: O| t.class_kind() == ClassObjectKind::Vertex;
