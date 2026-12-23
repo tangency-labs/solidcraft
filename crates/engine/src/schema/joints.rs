@@ -793,8 +793,9 @@ pub struct CreateJointParams {
     #[schemars(with = "JointValue")]
     pub offset_y: Option<JointValue>,
     /// The turn about that distance, in degrees or an expression; for an angle relation, its tilt
-    /// from mated. Default: none, or a half turn where that turns b less, so faces that already
-    /// meet stay as they are.
+    /// from mated. It is fixed: the joint's values start from there and don't include it.
+    /// Default: none, or a half turn where that turns b less, so faces that already meet stay as
+    /// they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointValue")]
     pub angle: Option<JointValue>,
@@ -1567,6 +1568,9 @@ pub struct ListedJoint {
     pub offset: f64,
     /// The offsets along a's frame x and y, in mm, before the joint's motion.
     pub offset_xy: [f64; 2],
+    /// The fixed turn from a's frame to b's about z, in degrees, before the joint's motion: the
+    /// values turn b on from there. An angle relation's tilt from mated.
+    pub angle: f64,
     /// Whether the joint is suppressed (it places nothing).
     pub suppressed: bool,
     /// Whether the joint is shown in the viewport.

@@ -8189,6 +8189,14 @@ fn blend_running_out(
     let Some((plans, expect)) = planned else {
         return Ok(None);
     };
+    // a chamfer that keeps the far edge leaves all that stands on its faces standing, and never
+    // a piece loose: what stood on the floor of a pocket in the strip it takes off, say
+    let whole = if kind == RunOutKind::Chamfer && matches!(which, RunOutPlan::PastNarrowSide { .. })
+    {
+        Some(snapshot.solid_count()?)
+    } else {
+        None
+    };
     let mut built = None;
     // The next run is last. A fill that would weld a loose solid is put
     // back once, stopped short of it where it reaches that solid's edge.
@@ -8274,11 +8282,13 @@ fn blend_running_out(
             blended = next;
         }
         // The part as cut is kept unless it came apart and what came loose can be left
-        // standing. A failure here leaves it so too, except a stop.
+        // standing. A failure here leaves it so too, except a stop, or where all that stands
+        // has to stay.
         if !p.concave && !p.cut_together {
-            match leaving_what_stands(out, &blended, &pieces, p) {
+            match leaving_what_stands(out, &blended, &pieces, p, whole.is_some()) {
                 Ok(Some(standing)) => blended = standing,
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                Err(_) if whole.is_some() => return Ok(None),
                 Ok(None) | Err(_) => {}
             }
         }
@@ -8309,6 +8319,11 @@ fn blend_running_out(
     let Some(out) = built else {
         return Ok(None);
     };
+    if let Some(whole) = whole {
+        if out.solid_count()? > whole {
+            return Ok(None);
+        }
+    }
     // Check the made faces (what the booleans left of the prisms' marked faces, however a
     // face was cut or covered), then read their indices again off the finished body.
     let made: Vec<usize> = with_body("blend_running_out", &out, |k, b| {
@@ -8584,7 +8599,9 @@ fn blend_pieces(within: &Body, p: &solidcore::blend::run_out::RunOut) -> Result<
 /// a pin's sides run on down to the blend's face, as where the executives' blend meets a pin on
 /// its face, and nothing past the face's own plane is cut. A piece nothing can hold (a peg on a
 /// side wall the blend takes whole) comes loose all the same. `None` where `cut` did not come
-/// apart, nothing stands in the band, or no fewer pieces come loose than in `cut`.
+/// apart, nothing stands in the band, or no fewer pieces come loose than in `cut`; with
+/// `keep_all`, only where nothing stands there (a bridge's foot is left standing too, though the
+/// bridge's other foot holds it).
 ///
 /// # Errors
 /// The kernel's errors from the counts, the prisms, the booleans and the classification.
@@ -8593,11 +8610,12 @@ fn leaving_what_stands(
     cut: &Body,
     pieces: &[Body],
     p: &solidcore::blend::run_out::RunOut,
+    keep_all: bool,
 ) -> Result<Option<Body>> {
     use solidcore::prism::profile::{Loop2, Region2, Seg2};
     use solidcore::Point2 as P;
     let loose = cut.solid_count()?;
-    if loose <= out.solid_count()? {
+    if !keep_all && loose <= out.solid_count()? {
         return Ok(None);
     }
     let mut kept = Vec::new();
@@ -8662,7 +8680,7 @@ fn leaving_what_stands(
         result = less;
     }
     // a piece nothing can hold still comes loose; what can stand stands beside it
-    Ok((result.solid_count()? < loose).then_some(result))
+    Ok((keep_all || result.solid_count()? < loose).then_some(result))
 }
 
 /// The air behind the fill, before selecting its connected pieces.
