@@ -2087,6 +2087,63 @@ fn rectangular_pattern_refuses_unusable_extents_atomically() {
     }
 }
 
+/// #9088: a spacing of zero, given with more than one copy, put every copy on the original: a
+/// rectangular pattern by count and spacing built with only a warning that its copies removed no
+/// material, and a path pattern built them all in one place. Both are refused when given, also
+/// through a parameter, and leave the design as it was. A negative spacing still runs the other
+/// way, and one copy needs no spacing.
+#[test]
+fn a_pattern_spacing_of_zero_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "0 mm"}));
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    let cases = [
+        (json!({"count1": 3, "spacing1": 0}), "`spacing1` must not be zero"),
+        (json!({"count1": 3, "spacing1": "0 mm"}), "`spacing1` must not be zero"),
+        (json!({"count1": 3, "spacing1": "gap"}), "`spacing1` must not be zero"),
+        (json!({"distance1": "count_spacing", "count1": 2, "spacing1": 0}), "`spacing1` must not be zero"),
+        (json!({"count1": 2, "spacing1": 20, "dir2": [0, 1, 0], "count2": 2, "spacing2": 0}), "`spacing2` must not be zero"),
+    ];
+    for (mut p, message) in cases {
+        p["bodies"] = json!(["Cube"]);
+        p["dir1"] = json!([1, 0, 0]);
+        let error = s.execute("solid.pattern.rectangular", &p).err().map(|e| e.to_string());
+        assert!(error.as_deref().is_some_and(|e| e.contains(message)), "{p}: {error:?}");
+        assert_eq!(s.doc.to_json(), before, "{p}");
+        assert_eq!(s.undo.len(), undo, "{p}");
+    }
+    // One copy needs no spacing, and a negative one runs the other way.
+    for spacing in [0, -20] {
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&before).unwrap());
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"bodies": ["Cube"], "dir1": [1, 0, 0], "count1": if spacing == 0 { 1 } else { 2 }, "spacing1": spacing}),
+        );
+    }
+
+    let mut s = plate_with_hole();
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    for (extra, message) in [
+        (json!({"spacing": 0}), "`spacing` must not be zero"),
+        (json!({"spacing": "0 mm"}), "`spacing` must not be zero"),
+        (json!({"distance": 0}), "`distance` must not be zero"),
+    ] {
+        let mut p = json!({"features": ["Hole1"], "path_sketch": "Path", "path": ["l1"], "count": 3});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        let error = s.execute("solid.pattern.path", &p).err().map(|e| e.to_string());
+        assert!(error.as_deref().is_some_and(|e| e.contains(message)), "{p}: {error:?}");
+        assert_eq!(s.doc.to_json(), before, "{p}");
+        assert_eq!(s.undo.len(), undo, "{p}");
+    }
+    run(&mut s, "solid.pattern.path", json!({"features": ["Hole1"], "path_sketch": "Path", "path": ["l1"], "count": 1, "spacing": 0}));
+}
+
 /// A construction axis picked in the dialog comes as its name (#2885): the copies turn about it,
 /// and follow it when it is edited.
 #[test]

@@ -940,6 +940,14 @@ fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Re
         _ => stem,
     };
     let file_name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
+    // A part that came in as surfaces and an assumed unit come before what the decoder says, which
+    // can be hundreds of notes: a caller that shows only the first warning shows one that matters.
+    let main = |w: &String| {
+        use solidcraft_kernel::IssueKind::{ImportedAsSurfaces, PositionUnitAssumed, UnitAssumed};
+        imp.report.issues.iter().any(|i| matches!(i.kind, ImportedAsSurfaces | UnitAssumed | PositionUnitAssumed) && i.detail == *w)
+    };
+    let (first, rest): (Vec<String>, Vec<String>) = imp.warnings.iter().cloned().partition(main);
+    let warnings = first.into_iter().chain(decode_warnings).chain(rest).collect();
     Ok(StepFeature {
         name,
         body_names,
@@ -952,7 +960,7 @@ fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Re
             records: Some(solidcraft_kernel::SharedRecords::new(records)),
             body_index: None,
         },
-        warnings: decode_warnings.into_iter().chain(imp.warnings.iter().cloned()).collect(),
+        warnings,
         import: imp,
     })
 }

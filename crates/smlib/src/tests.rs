@@ -209,6 +209,7 @@ const ANSWERING: &[&str] = &[
     "fillet_two_distances",
     "shell",
     "shell_faces",
+    "shell_faces_with_walls",
     "offset_faces_by_index",
     "offset_faces",
     "transform_face",
@@ -393,6 +394,7 @@ fn every_entry_point_answers() {
     says("fillet_two_distances", a.fillet_two_distances(&edge, 0.1, [1.0, 2.0], false));
     says("shell", a.shell(&top, 0.1, 1.0));
     says("shell_faces", a.shell_faces(&[0], 1.0));
+    says("shell_faces_with_walls", a.shell_faces_with_walls(&[0], 1.0).map(|(made, _)| made));
     assert!(a.shell_faces(&[usize::MAX], 1.0).is_err());
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
     says("offset_faces_by_index", a.offset_faces_by_index(&[0], 1.0));
