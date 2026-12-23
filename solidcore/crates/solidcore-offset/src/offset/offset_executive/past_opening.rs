@@ -397,7 +397,7 @@ fn side_cavity(k: &mut Kernel, side: Side, options: ShellOptions) -> Result<Opti
         Err(_) => return Ok(None),
     }
     declined(as_it_came(k, |k| {
-        isolated::private_cavity(k, &mut part, options, &open, false)
+        isolated::private_cavity(k, &mut part, options, &open, false, &[])
     }))
 }
 

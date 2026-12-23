@@ -643,7 +643,8 @@ fn retains_end_run(
 /// The two rails of original face `p`, a plane strip or a sector of a band of revolution,
 /// where its inset by `d` is empty between them (the module notes), `tan_tol_deg` the
 /// tangency tolerance and `unmoved` the faces the offset leaves in place. `None` for any
-/// other face.
+/// other face. Beside the walls `cut_after` the caller takes the piece of a hole's wall that no
+/// edge leads to out of the cavity (`past_side`), and it is not refused here.
 ///
 /// # Errors
 ///
@@ -656,6 +657,7 @@ pub(super) fn rails(
     tan_tol_deg: f64,
     unmoved: &[FaceId],
     merge_results: bool,
+    cut_after: &[FaceId],
 ) -> Result<Option<Eliminated>> {
     // the face is on the body's outside: `plane` gives its normal out of the material
     let Some(fu) = face2::outer_faceuse(b, p)? else {
@@ -707,11 +709,16 @@ pub(super) fn rails(
             return Ok(Some(Eliminated::Mated([e1, e2])));
         }
         // (solidcraft#37123) a piece of the hole's wall that no edge leads to
-        if let Some(side) = super::short_wall::cut_open(k, b, p, [ua, ub], d, parallel, unmoved)? {
+        let cut = if cut_after.contains(&p) {
+            None
+        } else {
+            super::short_wall::cut_open(k, b, p, [ua, ub], d, parallel, unmoved)?
+        };
+        if let Some(past) = cut {
             return Err(Failure::new(
                 "offset::offset_executive::short_wall",
                 OffsetFailure::LoopsCross {
-                    face: Some(side),
+                    face: Some(past.side),
                     crossing: LoopCrossing::ComesApartAroundHole,
                 },
             )
@@ -2310,7 +2317,7 @@ mod tests {
                 continue;
             }
             let bb = crate::query::face::p1::calculate_bounding_box(&k, &b, f, true).unwrap();
-            let got = rails(&k, &mut b, f, 4.0, 0.5, &[], true).unwrap();
+            let got = rails(&k, &mut b, f, 4.0, 0.5, &[], true, &[]).unwrap();
             if bb.min().x < 0.0 {
                 assert!(
                     got.is_none(),

@@ -139,13 +139,17 @@ fn a_shell_beside_a_short_side_saved_by_0_69_0_says_it_came_out_differently() {
 /// `shell-past-the-next-side-0.69.0.sc`, saved by SolidCraft 0.69.0: a 70 x 70 x 9 plate with a
 /// hole of radius 3 about (-1.8, 3.3) running into a rectangular one, x 0 to 7 and y 0 to 6,
 /// shelled 4.1 with the top open. 0.69.0 left out the piece of the hole's wall that comes back out
-/// past the side y = 6, moved in, and built 4.020 mm³ too little wall (#37123). That piece is not
-/// made, so the shell is refused now: the design opens as saved, and a rebuild says why.
+/// past the side y = 6, moved in, and built 4.020 mm³ too little wall (#37123). The design opens
+/// as saved, and a rebuild makes the wall whole: the cavity is 4.9 high on the 61.8 square less
+/// the 15.2 x 14.2 rectangle and the parts of the disc of radius 7.1 past its left, 2.3 from the
+/// centre, and past its top, 6.8 from it.
 #[test]
-fn a_shell_saved_by_0_69_0_with_a_thin_wall_past_a_hole_is_kept_and_then_refused() {
+fn a_shell_saved_by_0_69_0_with_a_thin_wall_past_a_hole_is_kept_and_then_made_whole() {
     // the disc of radius 3 and the rectangle share the disc's part past x = 0, 1.8 from its axis
     let shared = 9.0 * 0.6_f64.det_acos() - 1.8 * 2.4;
     let plate = 9.0 * (4900.0 - PI * 9.0 - 42.0 + shared);
+    let past = |h: f64| 7.1 * 7.1 * (h / 7.1).det_acos() - h * (7.1 * 7.1 - h * h).sqrt();
+    let right = plate - 4.9 * (61.8 * 61.8 - 15.2 * 14.2 - past(2.3) - past(6.8));
 
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-past-the-next-side-0.69.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
@@ -156,6 +160,6 @@ fn a_shell_saved_by_0_69_0_with_a_thin_wall_past_a_hole_is_kept_and_then_refused
     assert!(said.contains("came out differently"), "{said}");
     assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
     run(&mut s, "edit.undo", json!({}));
-    assert!(s.model.results.iter().any(|r| r.error.is_some()), "{:?}", s.model.results);
-    assert!(rel(volume(&mut s), plate) < 1e-9, "unshelled: {} against {plate}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(rel(volume(&mut s), right) < 1e-9, "rebuilt: {} against {right}", volume(&mut s));
 }

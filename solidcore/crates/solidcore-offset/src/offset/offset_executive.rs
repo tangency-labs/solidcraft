@@ -36,6 +36,7 @@ pub mod p1;
 pub mod p2;
 pub mod past_axis;
 mod past_opening;
+mod past_side;
 mod periodic_boundary;
 pub mod reach;
 mod short_wall;

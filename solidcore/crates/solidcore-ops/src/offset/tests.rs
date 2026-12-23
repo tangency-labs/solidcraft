@@ -1851,18 +1851,22 @@ fn a_hole_that_comes_back_out_is_refused_with_its_wall_in_two_faces_too() {
 /// y 6.3, past the slot's side y = 6. Inset by 4.1 some of the side x = 0 is left (the circle of
 /// radius 7.1 crosses x = -4.1 at y = 10.02, under the corner at 10.1) and the circle crosses
 /// y = 10.1 at x = -3.84 and 0.24, both past that corner: the piece of the hole's wall above the
-/// side is not made, and was left out without a word, so it is refused.
+/// side, which no edge leads to, was left out without a word (4.020 mm³). The cavity is 4.9 high
+/// on the 61.8 square less the grown rectangle and the parts of the disc past its left, 2.3 from
+/// the centre, and past its top, 6.8 from it; the two do not overlap, the corner being 7.18 off.
+/// Cut only part of the way down the plate, the shell is refused: the piece would end on the
+/// floor's inset.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
-fn a_hole_that_comes_back_out_past_a_side_that_is_still_there_is_refused() {
+fn a_hole_that_comes_back_out_past_a_side_that_is_still_there_keeps_its_wall() {
     all_fixes();
     let cut = |b: Body, tool: Body| {
         crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
             .unwrap()
             .unwrap()
     };
-    let part = |to: f64| {
-        let plate = make_box([-35.0, -35.0, 0.0], [70.0, 70.0, 9.0]).unwrap();
+    let part = |to: f64, foot: f64| {
+        let plate = make_box([-35.0, -35.0, foot], [70.0, 70.0, 9.0 - foot]).unwrap();
         let hole = make_cylinder([-1.8, 3.3, -1.0], 3.0, 11.0).unwrap();
         let slot = make_box([0.0, 0.0, -1.0], [7.0, to, 11.0]).unwrap();
         cut(cut(plate, hole), slot)
@@ -1873,7 +1877,30 @@ fn a_hole_that_comes_back_out_past_a_side_that_is_still_there_is_refused() {
         })
     };
 
-    let b = part(6.0);
+    let b = part(6.0, 0.0);
+    let before = volume(&b);
+    let holes = 15.2 * 14.2 + disc_segment(7.1, 2.3) + disc_segment(7.1, 6.8);
+    let want = before - 4.9 * (61.8 * 61.8 - holes);
+    shells_to(&b, &[open(&b)], 4.1, want, "the hole's wall past the side");
+    // round are the hole's wall and the two pieces of its inset
+    let (record, _) = b.to_record().unwrap();
+    let round = record
+        .faces
+        .iter()
+        .filter(|f| !matches!(f.surface, solidcore_record::brep::Surface::Plane { .. }))
+        .count();
+    assert_eq!(round, 3);
+
+    // open at the bottom too, the cavity goes right through
+    let b = part(6.0, 0.0);
+    let bottom = face(&b, &order(&b), |x| {
+        x.min.z.abs() < 1e-6 && x.max.z.abs() < 1e-6
+    });
+    let want = before - 9.0 * (61.8 * 61.8 - holes);
+    shells_to(&b, &[open(&b), bottom], 4.1, want, "open at both ends");
+
+    // the hole and the slot end 1 below z = 0, in a plate that goes down to z = -11
+    let b = part(6.0, -11.0);
     let before = volume(&b);
     let made = shell(&b, &order(&b), &[open(&b)], -4.1);
     let said = format!("{made:?}");
@@ -1883,10 +1910,48 @@ fn a_hole_that_comes_back_out_past_a_side_that_is_still_there_is_refused() {
     // With the slot's side at y = 6.5, moved to 10.6, the circle (up to 10.4) stays under it
     // and the part is built: the cavity is 4.9 high on the 61.8 square less the 15.2 x 14.7
     // rectangle and the part of the disc left of x = -4.1.
-    let b = part(6.5);
+    let b = part(6.5, 0.0);
     let holes = 15.2 * 14.7 + disc_segment(7.1, 2.3);
     let want = volume(&b) - 4.9 * (61.8 * 61.8 - holes);
     shells_to(&b, &[open(&b)], 4.1, want, "the side past the hole's wall");
+}
+
+/// solidcraft#37123 with a second wall that closes: a 60 x 60 x 12 plate with a hole of radius
+/// 7.84 about (-5.28, -0.33) and a slot, x -13.01 to -7.75 and y 3.03 to 7.48. Inset by 3.87 the
+/// hole's circle, of radius 11.71, comes back out past the slot's side y = 7.48 beside the wall
+/// x = -7.75, and it runs past the corner of x = -13.01 and y = 3.03: that corner, inset, is
+/// 11.61 from the centre, so nothing is left of the wall y = 3.03. The cavity keeps that corner,
+/// 0.1 inside the grown hole, and came out 1.464 mm³ too big. It is refused, and the part left
+/// as it was.
+#[test]
+fn a_hole_past_the_next_side_with_another_wall_closed_is_refused() {
+    all_fixes();
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let plate = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 12.0]).unwrap();
+    let hole = make_cylinder(
+        [-5.278380224824784, -0.33407329421694043, -1.0],
+        7.836510591228114,
+        14.0,
+    )
+    .unwrap();
+    let slot = make_box(
+        [-13.008231804713457, 3.0312661348195538, -1.0],
+        [5.254603933064646, 4.453109892620077, 14.0],
+    )
+    .unwrap();
+    let b = cut(cut(plate, hole), slot);
+    let top = face(&b, &order(&b), |x| {
+        (x.min.z - 12.0).abs() < 1e-6 && (x.max.z - 12.0).abs() < 1e-6
+    });
+    let before = volume(&b);
+    let made = shell(&b, &order(&b), &[top], -3.8721370016892247);
+    let said = format!("{made:?}");
+    assert!(said.contains("ComesApartAroundHole"), "{said}");
+    assert!(rel(volume(&b), before) < 1e-12, "changed");
 }
 
 /// solidcraft#37123, the side past the corner round: the slot x 0 to 7 ends in an arc of radius
@@ -1895,9 +1960,12 @@ fn a_hole_that_comes_back_out_past_a_side_that_is_still_there_is_refused() {
 /// x = -3 at y = 4.8 + sqrt(25 - 1.44) = 9.65, under the corner with the arc, now of radius 22,
 /// at 30.75 - sqrt(484 - 42.25) = 9.73. The circle's centre is sqrt(28.09 + 673.4025) = 26.49
 /// from the arc's, so it reaches 26.49 - 5 = 21.49 from it, 0.51 past the arc: a second piece
-/// of the hole's wall, which is not made.
+/// of the hole's wall. The cavity is 6 high on the 64 square less three parts: the slot's inset,
+/// x -3 to 10 from y = -3 up to the arc; the hole's disc past x = -3, 1.2 from its centre; and
+/// the lens the two discs share.
 #[test]
-fn a_hole_that_comes_back_out_past_a_round_side_is_refused() {
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_hole_that_comes_back_out_past_a_round_side_keeps_its_wall() {
     all_fixes();
     let cut = |b: Body, tool: Body| {
         crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
@@ -1914,10 +1982,14 @@ fn a_hole_that_comes_back_out_past_a_round_side_is_refused() {
     });
 
     let before = volume(&b);
-    let made = shell(&b, &order(&b), &[top], -3.0);
-    let said = format!("{made:?}");
-    assert!(said.contains("ComesApartAroundHole"), "{said}");
-    assert!(rel(volume(&b), before) < 1e-12, "changed");
+    let under_arc = 6.5 * (484.0_f64 - 42.25).sqrt() + 484.0 * det::asin(6.5 / 22.0);
+    let slot = 13.0 * 33.75 - under_arc;
+    let apart = (28.09_f64 + 673.4025).sqrt();
+    // the chord the two circles share, from each centre
+    let near = (apart * apart + 25.0 - 484.0) / (2.0 * apart);
+    let lens = disc_segment(5.0, near) + disc_segment(22.0, apart - near);
+    let want = before - 6.0 * (4096.0 - slot - disc_segment(5.0, 1.2) - lens);
+    shells_to(&b, &[top], 3.0, want, "the hole's wall past the round side");
 }
 
 /// solidcraft#37123, the hole through two neighbouring sides: a 60 x 50 x 15 plate with a
@@ -1934,7 +2006,9 @@ fn a_hole_that_comes_back_out_past_a_round_side_is_refused() {
 ///
 /// With the round hole of radius 4.1 about (18.5, 31) instead, it crosses the side x = 20 and
 /// reaches y = 35.1, but left of x = 19.4, off the side y = 35: no edge leads to the piece of its
-/// wall past that side, and a wall of 4 is refused.
+/// wall past that side. Shelled 4, the cavity is 11 high on 52 x 42 less the 28 square and the
+/// parts of the disc of radius 8.1 past its left, 2.5 from the centre, and past its top, 8 from
+/// it; the corner is 8.38 off, so they do not overlap.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_hole_through_two_neighbouring_sides_is_shelled() {
@@ -1967,10 +2041,9 @@ fn a_hole_through_two_neighbouring_sides_is_shelled() {
 
     let b = part([18.5, 31.0], 4.1);
     let before = volume(&b);
-    let made = shell(&b, &order(&b), &[open(&b)], -4.0);
-    let said = format!("{made:?}");
-    assert!(said.contains("ComesApartAroundHole"), "{said}");
-    assert!(rel(volume(&b), before) < 1e-12, "changed");
+    let holes = 28.0 * 28.0 + disc_segment(8.1, 2.5) + disc_segment(8.1, 8.0);
+    let want = before - 11.0 * (52.0 * 42.0 - holes);
+    shells_to(&b, &[open(&b)], 4.0, want, "a hole just off the corner");
 }
 
 /// solidcraft#37123, the piece past the side is the plate's wall already: a plate x -35 to 35,
@@ -1984,8 +2057,10 @@ fn a_hole_through_two_neighbouring_sides_is_shelled() {
 /// under(x) = (x sqrt(r^2 - x^2) + r^2 asin(x / r)) / 2. Outside, the part is 9 high on the plate
 /// less 5.8 x 13.27 and the disc but for its segment past x = 0: 15996.469.
 ///
-/// With the plate to y = 19.29 its wall starts at 16.29, over the top of the arc only, so the
-/// piece is missing on both sides of that and the shell stays refused.
+/// With the plate to y = 19.29 its wall starts at 16.29, over the top of the arc only: the piece
+/// between 16.27 and 16.29, the disc's segment 5.03 from its centre less the one 5.05 from it, is
+/// wall too. The cavity is 6 high on 64 x 48.29 less 11.8 x 19.27, that piece and the disc's
+/// segment 2.34 from its centre; the corners at x = -3 are over 5.5 from it, so nothing overlaps.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_piece_of_a_hole_inside_the_plates_wall_is_no_reason_to_refuse() {
@@ -2022,12 +2097,17 @@ fn a_piece_of_a_hole_inside_the_plates_wall_is_no_reason_to_refuse() {
         "a piece past the side inside the plate's wall",
     );
 
+    let piece = disc_segment(r, 5.03) - disc_segment(r, 5.05);
+    let cavity = 64.0 * 48.29 - 11.8 * 19.27 - disc_segment(r, 2.34) - piece;
+    let outside = 70.0 * 54.29 - 5.8 * 13.27 - (PI * 2.06 * 2.06 - disc_segment(2.06, 0.66));
     let b = part(19.29);
-    let before = volume(&b);
-    let made = shell(&b, &order(&b), &[open(&b)], -3.0);
-    let said = format!("{made:?}");
-    assert!(said.contains("ComesApartAroundHole"), "{said}");
-    assert!(rel(volume(&b), before) < 1e-12, "changed");
+    shells_to(
+        &b,
+        &[open(&b)],
+        3.0,
+        9.0 * outside - 6.0 * cavity,
+        "a piece past the side partly inside the plate's wall",
+    );
 }
 
 /// solidcraft#37123, the piece past the side is inside a second hole's wall: a 70 x 70 x 9 plate,

@@ -27,10 +27,11 @@
 //! **A hole that comes back out** (solidcraft#37123). With some of P' left, the hole's wall,
 //! moved in, can still cross the line or circle of the side beyond P's reentrant corner twice
 //! past that corner: a second piece of the hole's wall belongs to the outline there. Where the hole
-//! and that side do not meet, no edge of the body leads to it, so it is not made and the offset is
-//! refused. Where the side meets the hole's cylinder, if only with a piece of the hole's wall apart
-//! from the one across P (a hole through two neighbouring sides, the corner between them left
-//! standing), that edge leads to it.
+//! and that side do not meet, no edge of the body leads to it: a shell takes it out of the cavity
+//! once that is made where it can (`past_side`), and any other offset is refused. Where the side
+//! meets the hole's cylinder, if only with a piece of the hole's wall apart from the one across P
+//! (a hole through two neighbouring sides, the corner between them left standing), that edge
+//! leads to it.
 //!
 //! **Where that piece is wall already**, it is no part of the outline and leaving it out loses
 //! nothing: its arc can lie past the inset of a side on the body's outside, within `d` of a flat
@@ -77,7 +78,7 @@ fn cross(a: P2, b: P2) -> f64 {
 
 /// A wall's section: a line or a circle with its normal out of the material.
 #[derive(Clone, Copy, Debug)]
-enum Section {
+pub(super) enum Section {
     /// The points `x` with `n . x = c`.
     Line { n: P2, c: f64 },
     /// `out` is 1 for a boss (the material inside) and -1 for a hole.
@@ -114,6 +115,17 @@ impl Section {
             Self::Circle { at, r, out } => {
                 let r = r - out * d;
                 (r > tol).then_some(Self::Circle { at, r, out })
+            }
+        }
+    }
+
+    /// How far `x` stands off it, out of the material.
+    fn height(self, x: P2) -> f64 {
+        match self {
+            Self::Line { n, c } => dot(n, x) - c,
+            Self::Circle { at, r, out } => {
+                let from = sub(x, at);
+                out * (dot(from, from).sqrt() - r)
             }
         }
     }
@@ -468,6 +480,20 @@ impl Wall {
         })
     }
 
+    /// The hole's inset by `d` and the next side's, that one moved back into the void by half
+    /// the depth at which the hole's inset meets this wall's; `None` where they do not meet.
+    fn past_side(&self, d: f64, tol: f64) -> Option<[Section; 2]> {
+        let ([first, second], [_, turn]) = (self.beside, self.turns);
+        let (next, hole, turn) = if self.reentrant == 0 {
+            (first, second, turn)
+        } else {
+            (second, first, self.turns[0])
+        };
+        let (round, side) = (hole.inset(d, tol)?, next.inset(d, tol)?);
+        let depth = side.height(self.p.inset(d, tol)?.meet(round, turn)?);
+        Some([round, next.inset(d - 0.5 * depth, tol)?])
+    }
+
     /// Whether nothing of the wall is left at the inset `d` and its neighbours meet there.
     fn closes(&self, d: f64, tol: f64, parallel: f64) -> bool {
         let (Some((open, _)), Some((shut, _))) = (self.length(0.0, tol), self.length(d, tol))
@@ -613,6 +639,39 @@ fn across(
     )
 }
 
+/// Where a hole's inset wall comes back out past the side next to the one it runs into.
+pub(super) struct PastSide {
+    /// That side, and the hole's wall.
+    pub(super) side: FaceId,
+    pub(super) hole: FaceId,
+    /// The hole's inset circle.
+    pub(super) round: Section,
+    /// The side's inset moved back into the void by half the depth at which the hole's inset
+    /// meets the wall between them.
+    pub(super) back: Section,
+    /// The section's axes `x`, `y` and the direction across it, from `origin`, and the sine
+    /// within which a face runs along that direction.
+    pub(super) axes: [Vec3; 3],
+    pub(super) origin: Point3,
+    pub(super) slack: f64,
+}
+
+impl PastSide {
+    /// Whether face `f` of `b` lies on the hole's inset cylinder, the material inside.
+    ///
+    /// # Errors
+    ///
+    /// Those of the surface evaluations.
+    pub(super) fn is_round(&self, k: &Kernel, b: &Brep, f: FaceId) -> Result<bool> {
+        let Section::Circle { at, r, .. } = self.round else {
+            return Ok(false);
+        };
+        let round = Section::Circle { at, r, out: 1.0 };
+        Ok(section(k, b, f, self.axes, self.origin, self.slack)?
+            .is_some_and(|s| s.same(round, b.tolerance(), self.slack)))
+    }
+}
+
 /// The side beyond the reentrant corner of wall `p` that the hole across `p` comes back out
 /// past, some of `p` left at the inset `d` (the module notes); `None` where there is none. A
 /// hole that already meets that side has an edge with it, and its wall is trimmed there: an edge
@@ -631,7 +690,7 @@ pub(super) fn cut_open(
     d: f64,
     parallel: f64,
     unmoved: &[FaceId],
-) -> Result<Option<FaceId>> {
+) -> Result<Option<PastSide>> {
     let Some(Across {
         edges: [e1, e2],
         faces: [f1, f2],
@@ -663,14 +722,23 @@ pub(super) fn cut_open(
     if meets_along(b, side, hole, &of, hole_edge, v, slack)? {
         return Ok(None);
     }
+    let cut = wall.past_side(d, tol).map(|[round, back]| PastSide {
+        side,
+        hole: hole_face,
+        round,
+        back,
+        axes,
+        origin,
+        slack,
+    });
     // only a straight side is judged so far: past a round one the hole stays refused
     let (Some(Section::Line { n, c }), Some(Section::Circle { at, r, .. })) =
         (next.inset(d, tol), hole.inset(d, tol))
     else {
-        return Ok(Some(side));
+        return Ok(cut);
     };
     let Some((base, along, length)) = ruling(b, hole_edge)? else {
-        return Ok(Some(side));
+        return Ok(cut);
     };
     let end = along.dot(v) * length;
     let reach = [end.min(0.0), end.max(0.0)];
@@ -687,7 +755,7 @@ pub(super) fn cut_open(
     };
     let covers = walls.covers(hole, d, at, r)?;
     let leads = walls.leads(hole, d, parallel)?;
-    Ok((!covered(at, r, n, c, &covers, &leads, tol)).then_some(side))
+    Ok(cut.filter(|_| !covered(at, r, n, c, &covers, &leads, tol)))
 }
 
 /// What it takes to read the walls round a piece of a hole's circle, over the heights `reach`

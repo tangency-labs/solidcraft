@@ -4441,6 +4441,7 @@ impl OffsetExecutive {
                 self.tangency_tol_degrees(),
                 &unmoved,
                 self.merge_results(),
+                &self.cut_after,
             )? {
                 self.collapsed_faces.push(id);
                 match eliminated {
@@ -6153,6 +6154,19 @@ fn run_shell_offset(
         })?;
         let seams = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
         let triangles = !open.is_empty() && chart_planar_triangles(kernel, &mut source, &open)?;
+        // (not upstream, solidcraft#37123) a hole whose inset comes back out past the side next
+        // to the one it runs into
+        let parallel = crate::math::det::sin(
+            crate::offset::offset_geometry_creation::OffsetGeometryCreation::default_tangency_tol_radians(),
+        );
+        let past = super::past_side::pieces(kernel, &source, &open, t, parallel)?;
+        if !past.is_empty() {
+            if let Some(cavity) =
+                super::past_side::cavity(kernel, &source, options, &open, triangles, past)?
+            {
+                return super::isolated::adopt(cavity, notifications);
+            }
+        }
         (was_clipped || joined || sharpened || seams || triangles)
             .then_some((source, open, triangles))
     } else {
