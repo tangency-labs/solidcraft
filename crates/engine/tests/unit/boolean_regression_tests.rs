@@ -7606,6 +7606,63 @@ fn feature_body_selection_split_tool_body_features() {
     assert_eq!(loaded.feature(feat_only_id).unwrap().kind.feature_body_ids(), vec![solidcraft_doc::FeatureId(pat_id)]);
 }
 
+/// #29630: a cylinder along X whose lowest line passes within 0.0001 mm of a triangular prism's
+/// sloping bottom face. At Ø15.1 the slit it leaves there ends in a tip of radius
+/// 7.55 * 0.0002 / 4.7862 = 3.15e-4 mm, and the cut was refused ("Bad CurveCusp"); 0.01 mm either
+/// side it was made. All three are made, and each leaves the closed form's volume.
+#[test]
+fn a_cylinder_grazing_a_triangular_prisms_planar_face_cuts() {
+    // The section's corners: bottom left, bottom right, and right.
+    let (a, b, c) = ([-2.3934, -7.5499], [2.3928, -7.5501], [8.2373, -3.7476]);
+    // The cylinder ends at x = -16 + 22.5, inside the prism.
+    let end = 6.5;
+    // What is left: the area times 100, less the integral of 2 sqrt(r^2 - y^2) over the part of
+    // the section with x < 6.5 and |y| < r. F(y) = y sqrt(r^2 - y^2) + r^2 asin(y / r) is that
+    // integrand's antiderivative (constant below -r) and H(y) is F's, so a side y(x) of slope m
+    // gives the integral of F(y(x)) dx as (H(y1) - H(y0)) / m: the top side's less the two below.
+    let left = |r: f64| {
+        let h = |y: f64| {
+            let s = y.max(-r);
+            let w = (r * r - s * s).max(0.0).sqrt();
+            let below = (y - s) * -std::f64::consts::FRAC_PI_2 * r * r;
+            -w * w * w / 3.0 + r * r * (s * (s / r).det_asin() + w) + below
+        };
+        let side = |p: [f64; 2], q: [f64; 2], x1: f64| {
+            let m = (q[1] - p[1]) / (q[0] - p[0]);
+            (h(p[1] + m * (x1 - p[0])) - h(p[1])) / m
+        };
+        let area = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) / 2.0;
+        area * 100.0 - (side(a, c, end) - side(a, b, b[0]) - side(b, c, end))
+    };
+    // The same closed form at 50 digits.
+    for (diameter, want) in [(15.09, 846.305986729093), (15.1, 846.063239004219), (15.11, 845.828677824611)] {
+        // In f64 the bottom side's slope of 4.2e-5 divides a difference of terms near 700, each
+        // rounded by about 1e-13: the closed form holds to about 1e-7 here.
+        assert!((left(diameter / 2.0) - want).abs() < 1e-6, "diameter {diameter}: {} vs {want}", left(diameter / 2.0));
+        let mut s = crate::session();
+        for (command, params) in [
+            ("sketch.create", json!({"plane": "XY", "name": "Section"})),
+            ("sketch.line", json!({"points": [c, a, b], "closed": true})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "Section", "profiles": [0], "distance": 100, "direction": "symmetric", "body_name": "Prism"})),
+            (
+                "solid.cylinder",
+                json!({"diameter": diameter, "height": 22.5, "base": [-16, 0, 25], "axis": [1, 0, 0], "operation": "cut", "targets": ["Prism"]}),
+            ),
+        ] {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("diameter {diameter}, {command}: {e}"));
+        }
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "diameter {diameter}");
+        let body = &state.body("Prism").unwrap().body;
+        assert!(body.validity().is_empty(), "diameter {diameter}: {:?}", body.validity());
+        assert_eq!(body.shell_count(), 1, "diameter {diameter}");
+        solidcraft_kernel::check_kept(body).unwrap_or_else(|e| panic!("diameter {diameter}: {e}"));
+        let got = volume(&s, "Prism");
+        assert!((got - want).abs() < 1e-6, "diameter {diameter}: {got} vs {want}");
+    }
+}
+
 /// Runs `op` between a plate and a box flush with its lower side, and gives the total volume of
 /// the bodies left. The plate, `height` thick, lies between y 3 and the cubic spline through
 /// `points` (its control polygon, on uniform knots 1 apart, with x running evenly); the box has a
