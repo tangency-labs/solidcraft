@@ -1112,6 +1112,45 @@ pub struct BrowserSwapParams {
 #[schemars(deny_unknown_fields)]
 pub struct BrowserToggleParams {}
 
+/// `browser.toggle_notes`: show or hide every component's notes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BrowserToggleNotesParams {
+    /// Show (true) or hide (false) them; without it, hidden when the view draws any note,
+    /// shown otherwise.
+    #[serde(default)]
+    pub visible: Option<bool>,
+}
+
+/// A note `browser.toggle_notes` was asked to show that stays out of the view, and why.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HiddenNote {
+    /// The note's id.
+    #[schemars(with = "u64")]
+    pub note: ObjectId,
+    /// Its own eye is off (`note.update` with `hidden: false` shows it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    /// The hidden Annotations folder holding it, as `tree_folders` takes it (`c0/annotations`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// The hidden annotation plane it lies on (`annotation.plane.edit` shows it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane: Option<u64>,
+}
+
+/// What `browser.toggle_notes` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ToggledNotes {
+    /// Whether the notes were asked to show.
+    pub visible: bool,
+    /// How many components' Notes folders the call hid or showed.
+    pub changed: usize,
+    /// When showing: the notes that stay out of the view.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub still_hidden: Vec<HiddenNote>,
+}
+
 /// Show or hide what is in the Browser: name one kind of target (`items`, `joints`, `features`,
 /// `folder`, `tree_folders` or `paths`). Saved with the design and undone like any other
 /// change; the camera is not. With `isolate`, everything else is hidden; `unisolate` undoes that.

@@ -1766,6 +1766,8 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             || !vis.hidden_joints.is_empty();
         let show_all_key = crate::keymap::display_for(app, "browser.show_all").unwrap_or_default();
         v.push(act("ui.showAll", "Show All", "eye").key(&show_all_key).on(anything_hidden));
+        // Every component's notes at once; greyed out while the design has none.
+        v.push(cmd(app, "browser.toggle_notes", "Show/Hide Notes"));
         // Flips what shows and what is hidden, for working on the hidden parts and back.
         v.push(cmd(app, "browser.swap_visibility", "Swap Shown and Hidden"));
         // The same Unisolate as the toggled Isolate entry on the item menus (#8120).
@@ -4470,6 +4472,37 @@ mod tests {
         assert!(!h.app.origin_shown());
         h.app.start("browser.show_all");
         assert!(h.app.session.body_visible("A") && h.app.session.body_visible("B"));
+    }
+
+    /// Show/Hide Notes beside Show All in the empty-space menu: greyed out with no note, its key
+    /// beside it, and it says how many notes stay hidden.
+    #[test]
+    fn show_hide_notes_from_the_menu_and_its_key() {
+        let mut h = crate::scenario::Harness::new();
+        let entry = |h: &crate::scenario::Harness| {
+            let menu = items(&h.app, &Target::Viewport);
+            let show_all = menu.iter().position(|i| i.id == "ui.showAll").expect("Show All");
+            assert_eq!(menu[show_all + 1].id, "browser.toggle_notes");
+            menu[show_all + 1].clone()
+        };
+        assert!(!entry(&h).enabled, "no note yet");
+        let note = h.app.run("note.add", json!({"text": "Deburr"})).unwrap()["note"].as_u64().unwrap();
+        let item = entry(&h);
+        assert!(item.enabled);
+        assert_eq!(item.shortcut, crate::ui_kit::chord_label("Alt+Shift+N"));
+        assert_eq!(crate::keymap::commands_for(&h.app, "Alt+Shift+N"), ["browser.toggle_notes"]);
+        run_item(&mut h.app, &item, Pos2::ZERO);
+        assert!(h.app.session.folder_hidden("c0/annotations/notes"));
+        crate::keymap::press(&mut h.app, "Alt+Shift+N", false);
+        assert!(!h.app.session.folder_hidden("c0/annotations/notes"), "the key shows them again");
+        let steps = h.app.session.undo.len();
+        crate::keymap::press(&mut h.app, "Alt+Shift+N", true);
+        assert!(!h.app.session.folder_hidden("c0/annotations/notes"), "holding the key does not flicker them");
+        assert_eq!(h.app.session.undo.len(), steps);
+        h.app.run("note.update", json!({"note": note, "hidden": true})).unwrap();
+        crate::keymap::press(&mut h.app, "Alt+Shift+N", false);
+        let status = h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error));
+        assert!(status.is_some_and(|(text, error)| !error && text.starts_with("Notes still hidden: 1.")), "{status:?}");
     }
 
     #[test]

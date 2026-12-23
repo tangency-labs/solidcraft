@@ -390,10 +390,7 @@ pub(crate) const NOTES: &str = "notes";
 /// Whether the view draws note `note` (not hidden itself): its component's Annotations folder and
 /// Notes eye show it, and the annotation plane it lies on, when it has one, is shown.
 pub(crate) fn note_shown(app: &SolveApp, note: &solidcraft_engine::doc::Note) -> bool {
-    let c = note.component;
-    !app.session.folder_hidden(&folder_key(c))
-        && !app.session.folder_hidden(&kind_key(c, NOTES))
-        && note.plane.and_then(|id| app.session.doc.annotations.plane(id)).is_none_or(|plane| !plane.hidden)
+    app.session.note_hidden_by(note) == (None, None)
 }
 
 /// The notes of component `component` on plane `plane` (None: on no plane of the component's,
