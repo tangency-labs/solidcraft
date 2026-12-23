@@ -12433,3 +12433,27 @@ fn a_press_on_a_fillets_flat_outline_names_the_rim_under_it() {
         assert_eq!(line["source"]["kind"], "silhouette", "{line}");
     }
 }
+
+/// A view of another configuration is read from a copy that evaluates the design, which the
+/// pointer moving over it must not make: the hover keeps the outline and the click names the rim.
+/// The head is 12 high in that row, so at 2:1 round (100, 100) its flat top lies on y = 112.
+#[test]
+fn a_hover_over_another_rows_view_does_not_read_the_rim_under_its_outline() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "L", "expression": "10 mm"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 8, "height": "L", "base": [0, 0, 0], "axis": "Z", "body_name": "Head"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[8, 0, 10]], "radius": 1}));
+    run(&mut s, "config.configure", json!({"params": ["L"]}));
+    let table = run(&mut s, "config.row", json!({"name": "Tall", "values": {"L": "12 mm"}}));
+    let tall = table["rows"].as_array().and_then(|rows| rows.iter().find(|row| row["name"] == "Tall")).and_then(|row| row["id"].as_u64()).unwrap();
+    run(&mut s, "drawing.create", json!({"name": "D"}));
+    let at = json!({"sheet": "Sheet 1", "view": "front", "scale": "2:1", "position_mm": [100, 100], "configuration": tall});
+    run(&mut s, "drawing.view.base", at);
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let point = Vec2::new(100.0, 112.0);
+    let clicked = line_at(&mut s, sheet, point, 0.5).unwrap().unwrap();
+    assert!(matches!(clicked.source, Source::Edge { .. }), "{:?}", clicked.source);
+    let hovered = line_shown_at(&mut s, sheet, point, 0.5).unwrap().unwrap();
+    assert!(matches!(hovered.source, Source::Silhouette { .. }), "{:?}", hovered.source);
+    assert_eq!(hovered.path, clicked.path);
+}

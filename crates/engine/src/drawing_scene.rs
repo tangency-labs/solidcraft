@@ -695,7 +695,7 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
     let Some(body) = owners.bodies.get(shown).cloned() else { return Ok(None) };
     let turn = crate::drawing_dimension_paper::Turn::of(entry.view.rotation);
     let under = match source {
-        Source::Silhouette { face } => edge_under_outline(s, entry, &body, face, &shifted(&path, Vec2::ZERO - centre), point),
+        Source::Silhouette { face } => edge_under_outline(s, entry, &body, face, &shifted(&path, Vec2::ZERO - centre), point, draw),
         Source::Edge { .. } => None,
     };
     // Only a tangent edge is left undrawn under an outline: a drawn edge covers it.
@@ -711,8 +711,9 @@ const OUTLINE_EDGE_MM: f64 = 1e-3;
 /// same (#37684): a height is measured from it, and the torus's radius from its curved outline.
 /// `outline` is its stroke and `point` the pointer, both on paper from the view's centre. The edges
 /// are placed by the frame `entry`'s lines were drawn through, so they lie where the sheet shows the
-/// outline. None where the outline stands alone.
-fn edge_under_outline(s: &Session, entry: &Entry, body: &Shown, face: usize, outline: &[Seg2], point: Vec2) -> Option<usize> {
+/// outline. None where the outline stands alone, and while the pointer only moves (`click` false)
+/// over a view whose copy of the design takes an evaluation to make.
+fn edge_under_outline(s: &Session, entry: &Entry, body: &Shown, face: usize, outline: &[Seg2], point: Vec2, click: bool) -> Option<usize> {
     use solidcraft_feature_drawing::view_break;
     let seg = outline.iter().min_by(|x, y| x.distance_to(point).total_cmp(&y.distance_to(point)))?;
     let Seg2::Line { a, b } = *seg else { return None };
@@ -720,6 +721,11 @@ fn edge_under_outline(s: &Session, entry: &Entry, body: &Shown, face: usize, out
     let frame = entry.drawn.frame?;
     let breaks = entry.view.breaks.as_ref().map(|b| b.map(entry.view.scale.value)).transpose().ok()?;
     let mut sessions = ViewSessions::new(s);
+    // Such a copy is not made as the pointer moves (`Choice::evaluates`): the hover shades the
+    // same stroke either way.
+    if !click && sessions.choice(&entry.view).evaluates() {
+        return None;
+    }
     let from = sessions.of(&entry.view).ok()?;
     let mut left = view_break::MAX_CUT_WORK;
     for (edge, points) in from.doc.torus_face_edges(&from.model, &body.body, face, &body.path) {
