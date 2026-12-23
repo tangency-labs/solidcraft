@@ -62,7 +62,6 @@ use crate::error::{ignore_status, Failure, Result, SolidError, SM_ERR, SM_ERR_NU
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::object::NotifyOperation;
-use crate::geom::tol::vertex_tol_covering_gap;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO_PARAM};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
@@ -2290,7 +2289,7 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
     vertex::refresh_tolerance(b, end_vertex, false)?;
     // Not upstream (WR-469): each vertex's tolerance grows to twice the farthest edge end
     // at it (the new edge's and every other edge's), so each end lies within half of it
-    // (`AssertValid`), and covers the rounding of measuring that gap again.
+    // (`AssertValid`).
     {
         let record = b.edge(edge_id)?;
         let curve = required(record.curve.as_ref(), "new edge without curve")?;
@@ -2300,23 +2299,14 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         );
         // the farthest end at the vertex, of the new edge and of every other edge there,
         // so that every end at the vertex lies within half the grown tolerance
-        let (start_point, end_point) = (
-            vertex::point(b, start_vertex)?,
-            vertex::point(b, end_vertex)?,
-        );
-        let start_gap =
-            curve_start
-                .distance(start_point)
-                .max(farthest_end_gap(k, b, start_vertex)?);
+        let start_gap = curve_start
+            .distance(vertex::point(b, start_vertex)?)
+            .max(farthest_end_gap(k, b, start_vertex)?);
         let end_gap = curve_end
-            .distance(end_point)
+            .distance(vertex::point(b, end_vertex)?)
             .max(farthest_end_gap(k, b, end_vertex)?);
-        let (start_tol, end_tol) = (
-            vertex_tol_covering_gap(start_gap, start_point),
-            vertex_tol_covering_gap(end_gap, end_point),
-        );
-        vertex::set_tolerance(b, start_vertex, start_tol, true, true)?;
-        vertex::set_tolerance(b, end_vertex, end_tol, true, true)?;
+        vertex::set_tolerance(b, start_vertex, 2.0 * start_gap, true, true)?;
+        vertex::set_tolerance(b, end_vertex, 2.0 * end_gap, true, true)?;
     }
     // These skeleton caches are derived from the authoritative use lists.
     sync_face_cache(b, face)?;

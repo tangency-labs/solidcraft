@@ -5646,8 +5646,7 @@ fn vertex_gaps_within_xsect(body: &Body, max_tol: f64) {
 /// #16532: a slab whose near face is `dx` past a fillet spring. The cube less one rounded edge is
 /// `960 + 10 PI`; the overlap is the slab's 6 by 5 section over the 5 mm both bodies share, 150
 /// (the offset keeps both of the slab's x faces inside the cube). The result must check valid and
-/// no vertex may grow past 5e-5, twice the largest offset, and the pad for measuring that gap
-/// again: 4096 ulp of a coordinate up to 10, 7.3e-12.
+/// no vertex may grow past 5e-5.
 ///
 /// The volume bound is derived from the move. The join places the vertex between the round and
 /// the slab face within `dx` of the slab face (the round meets the flat face at x = 2, the slab
@@ -5681,7 +5680,7 @@ fn slab_past_spring_case(dx: f64, op: BooleanOp) {
         near(got, expected) || (got - expected).abs() <= moved_volume + 1e-7 * expected.abs(),
         "{op:?} dx {dx}: {got} vs {expected}, bound {moved_volume}"
     );
-    vertex_gaps_within_xsect(&result, 5e-5 + 1e-11);
+    vertex_gaps_within_xsect(&result, 5e-5 + 1e-12);
 }
 
 macro_rules! slab_past_spring_cases {
