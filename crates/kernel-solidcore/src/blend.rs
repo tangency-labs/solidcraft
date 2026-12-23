@@ -4691,10 +4691,10 @@ mod tests {
     #[test]
     fn the_left_sharp_check_takes_more_picks_than_a_blend_along_chains() {
         let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
-        let picks = vec![Vec3::new(10.0, 0.0, 20.0); crate::checks::BLEND_EDGES_MAX + 1];
+        let picks = vec![Vec3::new(10.0, 0.0, 20.0); solidcraft_smlib::MAX_POINTS + 1];
         assert!(tangent_chain_beyond_points(&body, &picks, 3).unwrap().is_empty(), "a box edge runs on into none");
         let e = tangent_chain(&body, &picks).unwrap_err().to_string();
-        assert!(e.contains("this blend has 1001 edges"), "{e}");
+        assert!(e.contains("this blend has 4097 edges") && e.contains("at most 1000"), "{e}");
         assert!(tangent_chain_beyond_points(&body, &[], 3).is_err());
     }
 

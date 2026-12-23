@@ -26,9 +26,9 @@ pub(crate) fn blend_size_refusal(x: f64, subject: &str, positive: &str) -> Kerne
     }
 }
 
-/// The most edges of one body that a blend following tangent chains takes, and a chamfer or a
-/// chord, two-distance or curvature fillet with or without them. Other fillets of exactly the
-/// picked edges take [`solidcraft_smlib::MAX_POINTS`].
+/// The most picks a blend follows tangent chains from ([`crate::tangent_chain`]), and the most
+/// edges the blends checked against it take. A plain fillet of the edges given is held only to
+/// [`solidcraft_smlib::MAX_POINTS`].
 pub(crate) const BLEND_EDGES_MAX: usize = 1000;
 
 /// Refuses a blend of `count` edges of one body when that is none or more than `most`, what the

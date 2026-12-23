@@ -31283,7 +31283,7 @@ fn fillet_copies_together(
     if kept.len() < fillet_copies_together_min() || found.is_empty() {
         return Ok(false);
     }
-    // The other copies go to the kernel in one call, which takes at most `KERNEL_MAX_PICKS`
+    // The other copies go to the kernel in one call, held to `KERNEL_MAX_PICKS`
     // picks: more go one by one, before any pick is resolved or any copy blended twice.
     let joint = kept.len().saturating_sub(1).checked_mul(found.len());
     if joint.is_none_or(|n| n > kernel_max_picks()) {
