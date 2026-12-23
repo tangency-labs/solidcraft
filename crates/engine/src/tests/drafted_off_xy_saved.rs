@@ -214,6 +214,30 @@ fn a_fillet_lost_with_a_bump_is_suppressed_in_a_design_edited_meanwhile() {
     assert!((volume - (saved + 1.0)).abs() < 1e-6, "{volume} against {saved} and the box");
 }
 
+/// A side drawn as a spline through 40 points on a straight 900 mm line, 19 m from the origin and
+/// turned: rounding leaves the spline's points off the line by more than 1e-12 mm, which is no
+/// bend. The wall is flat, so Offset Face moves it: 900 x 450 x 10, then 1 more on the 900 x 10
+/// side, 4 059 000 mm3. Taken for bent, the side was a spline face and the move refused.
+#[test]
+fn a_straight_spline_side_far_from_the_origin_is_a_flat_face() {
+    let turn = 0.125_330_719_181_161_34;
+    let (s, c) = (cad_geom::det::sin(turn), cad_geom::det::cos(turn));
+    let at = |x: f64, y: f64| [c * x - s * y - 18_784.0, s * x + c * y + 6_867.0];
+    let mut session = Session::default();
+    run(&mut session, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let points: Vec<[f64; 2]> = (0..40).map(|i| at(900.0 * f64::from(i) / 39.0, 0.0)).collect();
+    run(&mut session, "sketch.spline.fit_point", json!({"points": points}));
+    run(&mut session, "sketch.line", json!({"points": [at(900.0, 0.0), at(900.0, -450.0), at(0.0, -450.0), at(0.0, 0.0)]}));
+    run(&mut session, "sketch.finish", json!({}));
+    run(&mut session, "solid.extrude", json!({"sketch": "S", "distance": 10}));
+    let volume = |session: &mut Session| body_volumes(session).into_iter().map(|(_, v)| v).sum::<f64>();
+    assert!((volume(&mut session) - 4_050_000.0).abs() < 1e-3);
+    let [x, y] = at(450.0, 0.0);
+    run(&mut session, "solid.offset_face", json!({"faces": [[x, y, 5]], "distance": 1}));
+    let moved = volume(&mut session);
+    assert!((moved - 4_059_000.0).abs() < 1e-3, "{moved}");
+}
+
 /// A Fillet, Chamfer, Shell or Offset Face on a side with a narrow bump (#36318: the wall above,
 /// the point at x = 2.84 raised 0.3, 0.03 or 0.003) that is refused says where the bump is, half
 /// way up the wall at that point, and what helps. One on another side is made, and one refused

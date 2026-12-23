@@ -223,6 +223,13 @@ fn curve_is_line(
 /// The most halvings [`stays_on_line`] makes of one span before it stops telling.
 const MAX_LINE_HALVINGS: u32 = 24;
 
+/// How many rounding steps of its largest coordinate a control point may lie off a line and still
+/// be on it for [`stays_on_line`]. Control points fitted through evenly spaced points of a line
+/// are off it by up to 4; through unevenly spaced ones the fit's equations magnify the points' own
+/// rounding, measured to 2200 over 350 random fits of up to 40 points. At 20 000 from the origin
+/// this many steps are 2e-8, still far under any bump that is drawn.
+const LINE_ROUNDING_STEPS: f64 = 4096.0;
+
 /// Whether `curve` strays from the line through `start` along `base` by no more than `tol`
 /// anywhere (not upstream: tangency-labs/solidcraft#36318, where the few points
 /// `Curve::is_linear` looks at missed a narrow bump between them). A piece of positive weights lies within its control
@@ -230,7 +237,9 @@ const MAX_LINE_HALVINGS: u32 = 24;
 /// whose control points are all within `tol` is; one whose end point, a point of the curve, is
 /// past `tol` is not; any other is halved. A piece neither has settled after
 /// [`MAX_LINE_HALVINGS`] strays by `tol` to rounding and counts as within. One that runs along
-/// the line past its own ends still lies on it: `true`. A weight that is not
+/// the line past its own ends still lies on it: `true`. `tol` is taken as no less than
+/// [`LINE_ROUNDING_STEPS`] of the largest coordinate: far from the origin a straight curve's
+/// points are off their line by that much. A weight that is not
 /// positive says nothing of the hull, and a curve without control points or whose spans cannot
 /// be taken out shows nothing more: `true`, the points looked at before standing.
 ///
@@ -261,8 +270,14 @@ pub(crate) fn stays_on_line(
         let z = if c.z == NOZ { 0.0 } else { c.z };
         (Vec3::new(c.x, c.y, z), w)
     };
-    let within = |cp: &[(Vec3, f64)]| cp.iter().all(|&(p, w)| off(p / w) <= tol);
     let whole: Vec<(Vec3, f64)> = nurb.cpts().iter().map(homogeneous).collect();
+    let largest = whole
+        .iter()
+        .map(|&(p, w)| p / w)
+        .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
+        .fold(0.0_f64, f64::max);
+    let tol = tol.max(LINE_ROUNDING_STEPS * f64::EPSILON * largest);
+    let within = |cp: &[(Vec3, f64)]| cp.iter().all(|&(p, w)| off(p / w) <= tol);
     if whole
         .iter()
         .any(|&(p, w)| !(w > 0.0 && w.is_finite() && p.length_squared().is_finite()))
@@ -2486,6 +2501,56 @@ mod tests {
             let c = crate::curve::curve::p2::Curve::from(curve(h));
             assert!(c.may_be_linear(&k, 1e-9).unwrap(), "{h}");
         }
+    }
+
+    /// A straight cubic far from the origin, turned: rounding leaves its control points off its
+    /// line by about a rounding step of a coordinate (1.8e-12 at 10 000 to 16 000), over a
+    /// tolerance of 1e-12. It is linear all the same; one raised 0.003, far over the rounding, is
+    /// not, there or further out.
+    #[test]
+    fn a_straight_spline_far_from_the_origin_is_linear() {
+        let (s, c) = (cad_geom::det::sin(0.7), cad_geom::det::cos(0.7));
+        let k = Kernel::default();
+        let mut off = 0.0_f64;
+        for far in [0.0, 5000.0, 20_000.0, 200_000.0] {
+            for h in [0.0, 0.003] {
+                let points: Vec<CPoint> = (0..40)
+                    .map(|i| {
+                        let (x, y) = (f64::from(i) / 3.0, if i == 17 { h } else { 0.0 });
+                        CPoint::new(c * x - s * y - far, s * x + c * y + 0.3 * far, 0.0, NOW)
+                    })
+                    .collect();
+                let mut knots = vec![0.0; 4];
+                knots.extend((1..37).map(f64::from));
+                knots.extend([37.0; 4]);
+                let (first, last) = (&points[0], &points[39]);
+                let start = Vec3::new(first.x, first.y, 0.0);
+                let base = Vec3::new(last.x, last.y, 0.0) - start;
+                if h == 0.0 {
+                    let unit = base / base.length();
+                    for p in &points {
+                        let d = Vec3::new(p.x, p.y, 0.0) - start;
+                        off = off.max((d - unit * d.dot(unit)).length());
+                    }
+                }
+                let b = BSplineCurve::from_nurb(Curve::new(points, 3, knots).unwrap(), 3, false);
+                assert_eq!(
+                    stays_on_line(&b, start, base, 1e-12).unwrap(),
+                    h == 0.0,
+                    "{far} {h}"
+                );
+                let whole = crate::curve::curve::p2::Curve::from(b);
+                assert_eq!(
+                    whole.is_linear(&k, 1e-9, false).unwrap().linear,
+                    h == 0.0,
+                    "{far} {h}"
+                );
+            }
+        }
+        assert!(
+            off > 1e-12,
+            "the points are off their line by rounding: {off:e}"
+        );
     }
 
     #[test]
