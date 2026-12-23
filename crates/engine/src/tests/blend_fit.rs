@@ -1861,3 +1861,19 @@ fn a_fillet_and_a_shell_after_that_chamfer_saved_by_0_69_0_rebuild() {
         assert!((got - want).abs() < 1e-4, "{what}: rebuilt {got}, not {want}");
     }
 }
+
+/// The bar with its end at -5 degrees and a 0.2 mm shell, saved by SolidCraft 0.69.0. On the
+/// chamfer of the right size that shell is refused: the design opens with the body as saved, says
+/// that the shell no longer builds, and keeps that body until it is rebuilt.
+#[test]
+fn a_shell_after_that_chamfer_that_is_now_refused_opens_as_0_69_0_saved_it() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-into-a-slanted-rounded-end-then-refused-shell-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 187.13072936646157;
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as 0.69.0 saved it");
+    let said = s.settle_recheck(true).join(" ");
+    println!("SAID {said}");
+    assert!(!said.is_empty(), "the refused shell is not passed over in silence");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as 0.69.0 saved it");
+}
