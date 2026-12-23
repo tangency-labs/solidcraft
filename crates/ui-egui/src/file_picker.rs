@@ -303,7 +303,7 @@ impl SolveApp {
         let (mut savable, mut unsavable, mut not_kept) = (false, false, None);
         let mut autosave = self.autosave.as_mut();
         for session in self.docs.background().chain([&self.session]).filter(|s| s.is_dirty()) {
-            if session.path.is_some() && !session.read_only {
+            if crate::recovery_ui::has_own_file(session) {
                 savable = true;
                 continue;
             }
@@ -625,13 +625,23 @@ mod tests {
     }
 
     /// #37497: a dialog that cannot be made fails again on every retry. The message says to quit
-    /// and reopen, and a design with no file is still there afterwards, even after Don't Save.
+    /// and reopen, and a design with no file is still there afterwards, even after Don't Save,
+    /// with the changes made since. Once saved, it is not offered again.
     #[test]
     fn a_failed_save_panel_keeps_a_never_saved_design_through_quit() {
-        for saved_later in [false, true] {
+        use crate::documents::{Answer, answer_prompt, close, request_quit};
+        #[derive(Clone, Copy, Debug)]
+        enum Then {
+            // The dialog works after all.
+            Save,
+            SaveWhileClosing,
+            EditAndCloseUnsaved,
+            EditAndQuitUnsaved,
+        }
+        for then in [Then::Save, Then::SaveWhileClosing, Then::EditAndCloseUnsaved, Then::EditAndQuitUnsaved] {
             let mut h = crate::scenario::Harness::new();
             h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
-            let before = h.app.session.doc.to_json();
+            let mut latest = h.app.session.doc.to_json();
             let dir = h.dir.join("panel-kept");
             crate::recovery_ui::start(&mut h.app, &dir, std::time::Duration::ZERO);
             h.app.services.pick_save = Some(Box::new(|_, _| panic!("unexpected NULL returned from +[NSSavePanel savePanel]")));
@@ -643,23 +653,45 @@ mod tests {
             let status = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
             assert!(status.contains("choose Don't Save") && status.contains("Quit and reopen SolidCraft"), "{status}");
             assert!(!status.contains("File > Save"), "a never-saved design has no file to save to: {status}");
-            if saved_later {
-                // The dialog worked after all: the copy goes with the save.
-                let path = h.dir.join("Kept.sc").to_string_lossy().into_owned();
-                h.app.run("file.save", json!({"path": path})).unwrap();
-            } else {
-                crate::documents::request_quit(&mut h.app);
-                crate::documents::answer_prompt(&mut h.app, crate::documents::Answer::DontSave);
-                assert!(h.app.quit_requested);
+            let path = h.dir.join("Kept.sc").to_string_lossy().into_owned();
+            if matches!(then, Then::EditAndCloseUnsaved | Then::EditAndQuitUnsaved) {
+                h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
+                assert_ne!(h.app.session.doc.to_json(), latest);
+                latest = h.app.session.doc.to_json();
+            }
+            match then {
+                Then::Save => {
+                    h.app.run("file.save", json!({"path": path})).unwrap();
+                }
+                Then::SaveWhileClosing => {
+                    let chosen = path.clone();
+                    h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+                    close(&mut h.app, 0, false);
+                    answer_prompt(&mut h.app, Answer::Save);
+                    tick(&mut h.app, &h.ctx);
+                    crate::save_job::tick(&mut h.app, true);
+                    assert!(h.app.session.path.is_none() && !h.app.session.is_dirty(), "the saved tab closed");
+                    assert!(std::path::Path::new(&path).is_file());
+                }
+                Then::EditAndCloseUnsaved => {
+                    close(&mut h.app, 0, false);
+                    answer_prompt(&mut h.app, Answer::DontSave);
+                    assert!(!h.app.session.is_dirty(), "the tab closed");
+                }
+                Then::EditAndQuitUnsaved => {
+                    request_quit(&mut h.app);
+                    answer_prompt(&mut h.app, Answer::DontSave);
+                    assert!(h.app.quit_requested);
+                }
             }
             assert!(crate::recovery_ui::close(&mut h.app).is_empty());
             let left = solidcraft_engine::recovery::orphans(&dir);
-            if saved_later {
-                assert!(left.is_empty(), "{left:?}");
+            if matches!(then, Then::Save | Then::SaveWhileClosing) {
+                assert!(left.is_empty(), "{then:?}: {left:?}");
             } else {
-                assert_eq!(left.len(), 1, "{left:?}");
+                assert_eq!(left.len(), 1, "{then:?}: {left:?}");
                 let (doc, _) = solidcraft_engine::recovery::load(&dir, &left[0].id).unwrap();
-                assert_eq!(doc.to_json(), before);
+                assert_eq!(doc.to_json(), latest, "{then:?}");
             }
         }
     }

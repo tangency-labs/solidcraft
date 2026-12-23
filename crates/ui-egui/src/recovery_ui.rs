@@ -39,7 +39,8 @@ pub struct Autosaves {
     /// The record last written here (no writer thread) failed.
     record_failed: bool,
     /// Copies of designs no file dialog could save ([`Autosaves::keep_copy`]), by session. Each
-    /// holds its lock while the app runs, and its entry stays for the next launch.
+    /// holds its lock while the app runs, and its entry stays for the next launch. One is brought
+    /// up to date before its design closes or is discarded ([`settle_kept_copy`]).
     kept: Vec<(u64, Autosaver)>,
 }
 
@@ -166,6 +167,22 @@ impl Autosaves {
         Ok(())
     }
 
+    /// `session`'s tab is closing, or its unsaved changes are about to be discarded. A design that
+    /// has been saved to a file of its own needs its copy no more; any other leaves the copy
+    /// holding the design as it is now.
+    fn settle_copy(&mut self, session: &Session) -> EngineResult<()> {
+        let Some(i) = self.kept.iter().position(|(uid, _)| *uid == session.uid) else { return Ok(()) };
+        if has_own_file(session) {
+            self.kept.remove(i).1.discard();
+        } else if session.is_dirty()
+            && let Some((_, copy)) = self.kept.get_mut(i)
+        {
+            // A clean design is not written: that would delete the copy.
+            copy.save(session)?;
+        }
+        Ok(())
+    }
+
     /// Save the active design immediately, including when taking over a recovered entry.
     pub fn save(&mut self, session: &Session) -> EngineResult<bool> {
         save_slot(&self.dir, &mut self.active, session, true, None)
@@ -206,6 +223,23 @@ fn save_slot(dir: &Path, slot: &mut Option<Autosaver>, session: &Session, due: b
     }
 }
 
+/// Whether File > Save writes `session` with no dialog. A read-only design has a path, but its
+/// changes are not in that file.
+pub(crate) fn has_own_file(session: &Session) -> bool {
+    session.path.is_some() && !session.read_only
+}
+
+/// [`Autosaves::settle_copy`] for the open design `uid`. False, with why in the status bar, when
+/// the copy could not be written: the design must then stay open.
+pub(crate) fn settle_kept_copy(app: &mut SolveApp, uid: u64) -> bool {
+    let Some(a) = app.autosave.as_mut() else { return true };
+    let Some(session) = app.docs.background().chain([&app.session]).find(|s| s.uid == uid) else { return true };
+    let Err(error) = a.settle_copy(session) else { return true };
+    let message = format!("{} {error}", tr!(app, "file.picker_keep_open"));
+    app.set_status(message, true);
+    false
+}
+
 /// A design saved to a file of its own since [`Autosaves::keep_copy`] needs its copy no more.
 fn drop_saved_copies(app: &mut SolveApp) {
     let Some(a) = app.autosave.as_mut() else { return };
@@ -213,10 +247,7 @@ fn drop_saved_copies(app: &mut SolveApp) {
         return;
     }
     for session in app.docs.background().chain([&app.session]) {
-        // A read-only design has a path, but its changes are not in that file.
-        if session.path.is_some()
-            && !session.read_only
-            && !session.is_dirty()
+        if has_own_file(session)
             && let Some(i) = a.kept.iter().position(|(uid, _)| *uid == session.uid)
         {
             a.kept.remove(i).1.discard();
