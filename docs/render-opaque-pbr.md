@@ -38,7 +38,11 @@ still refuse; an inert label never enables refraction.
 `material.create/edit` accept the same optional `pbr` block alongside a default
 appearance/color. A named PBR default also requires opacity exactly one, even
 when the command omits `pbr`; invalid combinations refuse before creating or
-editing the material. A density-only edit retains the entire existing look. Visual
+editing the material. A density-only edit retains the entire existing look.
+`material.edit` with `opacity` or `pbr` but no `appearance` or `color` changes the
+material's current look; a PBR look made translucent needs `pbr: null` too, and a
+material without a look needs a `color` (the colour its bodies show depends on the
+theme, so none is assumed). Visual
 response changes do not modify density, geometry, placement or engineering axes.
 No grade-specific optical or mechanical values are inferred from a name or color.
 

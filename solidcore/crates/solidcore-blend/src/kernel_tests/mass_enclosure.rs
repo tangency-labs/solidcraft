@@ -406,6 +406,116 @@ fn a_linear_radius_round_is_enclosed_on_its_definition() {
     }
 }
 
+/// #13644's "Done when": a G² round's enclosure holds the closed-form volume of the defined
+/// round. The box `LENGTH` x 30 x 20 has its edge through (20, 30, 20) rounded at radius `R`
+/// with a section of contact order 2 at the equal-area thumbweight, the default of a
+/// curvature-continuous round. Between two planes the definition takes that thumbweight at
+/// every station from the wedge, so that the section takes off the area the ball's circle
+/// does, `r^2 (cot(alpha/2) - (pi - alpha)/2)` (`GnSectionFsg::equal_area_thumbweight`), at a
+/// right angle `(1 - pi/4) r^2`. The ends are square to the edge, so the defined body's
+/// volume is the box's less `(1 - pi/4) r^2` times the length, as
+/// `issue_2972_volume_sign_enclosure.rs` takes it. (The definition's area integral is
+/// Simpson's rule on 2 048 intervals of a smooth integrand, an error of the order of
+/// `h^4`, about 6e-14 of the area, far below the enclosure's width.)
+/// The round's net then has its middle control point moved half a unit along z, past its
+/// certified bound but inside the face. Read on the nets, the two enclosures are apart.
+/// Read on the definition, both hold the closed-form volume.
+#[test]
+fn an_equal_area_g2_rounds_enclosure_holds_the_closed_form_volume_whatever_its_net() {
+    use crate::blend::fillet_executive::api::fillet_edges;
+    use crate::blend::fillet_section::definition_box::section_enclosable;
+    use crate::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
+    use crate::math::Vec3;
+    use crate::nurbs::b_spline_curve::ControlPointForm;
+    use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    use crate::surface::surface::SurfaceKind;
+    use crate::topology::brep::p1;
+    use crate::topology::face;
+
+    const LENGTH: f64 = 40.0;
+    const R: f64 = 3.0;
+    const WIDTH: f64 = 1e-3;
+    let mut k = Kernel::default();
+    let mut b = crate::primitive::api_primitives::create_box(
+        &mut k,
+        Point3::new(0.0, 0.0, 0.0),
+        LENGTH,
+        30.0,
+        20.0,
+    )
+    .unwrap();
+    let q = Point3::new(20.0, 30.0, 20.0);
+    let edge = b
+        .edge_list()
+        .iter()
+        .copied()
+        .find(|&e| {
+            crate::query::api_queries::edge_closest_point(&k, &b, e, q)
+                .is_ok_and(|c| c.closest.distance < 1e-9)
+        })
+        .unwrap();
+    fillet_edges(&mut k, &mut b, &[edge], R, 2, 2, GN_THUMBWEIGHT_EQUAL_AREA).unwrap();
+    assert_eq!(p1::faces(&b, None).unwrap().len(), 7);
+    assert_eq!(p1::edges(&b, None).unwrap().len(), 15);
+    assert_eq!(p1::vertices(&b, None).unwrap().len(), 10);
+    // Both the solid region and the unbounded region have a shell on this boundary.
+    assert_eq!(p1::shells(&mut k, &b, None).unwrap().len(), 2);
+    let round = b
+        .faces()
+        .ids()
+        .find(|&f| {
+            face::p2::surface(&b, f).unwrap().is_some_and(|s| {
+                matches!(s.kind(), SurfaceKind::ProceduralBlend(d)
+                    if d.order() == 2 && d.law().is_none())
+            })
+        })
+        .expect("the round, a G² section at the equal-area thumbweight");
+    assert!(
+        face::p2::surface(&b, round)
+            .unwrap()
+            .is_some_and(section_enclosable),
+        "the round is read on its definition"
+    );
+    let original = enclose_volume(&k, &mut b, WIDTH).unwrap();
+    let original_net = enclose_volume_on_nets(&k, &mut b, WIDTH).unwrap();
+
+    let s = b.face_mut(round).unwrap().surface.as_mut().unwrap();
+    let SurfaceKind::ProceduralBlend(d) = s.kind_mut() else {
+        unreachable!();
+    };
+    let net = d.net_mut();
+    let (nu, nv) = (
+        net.number_control_points(SurfParamType::U),
+        net.number_control_points(SurfParamType::V),
+    );
+    assert!(nu > 2 && nv > 2);
+    let (i, j) = (nu / 2, nv / 2);
+    let form = ControlPointForm::EuclideanRational;
+    let (p, w) = net.control_point(form, i, j).unwrap();
+    net.set_control_point(form, i, j, p + Vec3::new(0.0, 0.0, 0.5), w)
+        .unwrap();
+    let moved = enclose_volume(&k, &mut b, WIDTH).unwrap();
+    let moved_net = enclose_volume_on_nets(&k, &mut b, WIDTH).unwrap();
+
+    let gap = (moved_net.lo - original_net.hi).max(original_net.lo - moved_net.hi);
+    assert!(
+        original.hi - original.lo < gap && moved.hi - moved.lo < gap,
+        "nets apart by {gap}: {original_net:?}, {moved_net:?}; defined: {original:?}, {moved:?}"
+    );
+    let exact = LENGTH * 30.0 * 20.0 - (1.0 - std::f64::consts::FRAC_PI_4) * R * R * LENGTH;
+    for e in [original, moved] {
+        assert!(
+            e.lo <= exact && exact <= e.hi,
+            "closed-form volume {exact}: {e:?}"
+        );
+        assert!(
+            matches!(e.stop, EnclosureStop::Reached | EnclosureStop::Floor),
+            "{e:?}"
+        );
+        assert_eq!(e.counts.on_net, 0, "{e:?}");
+    }
+}
+
 /// #31253's review: a round whose definition is not enclosed at a trim's end is read on its
 /// net for the whole enclosure, as main reads every face, and counted; the body is not
 /// refused. `wr698`'s pipe root rounded r 2 is read with every point's box on the round
