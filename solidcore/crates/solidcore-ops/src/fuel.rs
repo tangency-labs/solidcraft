@@ -20,7 +20,9 @@
 //!   measurement (tangency-labs/solidcore#3390).
 //! - **Callers** change it for the calls made inside [`within`]: [`Fuel::Times`] for a
 //!   "try harder" retry (no effect until calls have defaults), [`Fuel::Limit`] for an exact
-//!   budget, [`Fuel::Unlimited`] for none.
+//!   budget, [`Fuel::Unlimited`] for none. [`counting`] measures the fuel spent by the calls
+//!   made inside it without imposing a limit of its own, keeping ordinary unlimited calls
+//!   outside it on their parallel path.
 //!   Work that starts threads hands them [`current`] and runs each [`within`] it.
 
 use std::cell::Cell;
@@ -74,6 +76,7 @@ pub fn default_limit(call: &str) -> Option<u64> {
 
 thread_local! {
     static CURRENT: Cell<Fuel> = const { Cell::new(Fuel::Default) };
+    static SPENT: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 /// Runs `f` with `fuel` over the ops calls it makes on this thread, putting back the fuel before
@@ -89,6 +92,48 @@ pub fn within<R>(fuel: Fuel, f: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore(CURRENT.with(|c| c.replace(fuel)));
     f()
+}
+
+/// Runs `f` while counting the fuel units spent by the ops calls made on this thread, returning
+/// `f`'s result and the total units spent.
+///
+/// Outside `counting`, unlimited calls carry no counter and keep their parallel paths. Inside
+/// `counting`, each call runs with a counter (serially where deterministic poll counts require
+/// it) and adds the units it spent to this scope, whether it finishes, refuses, runs out of
+/// fuel, or is cancelled. Any active fuel limit from [`within`] still stops a call with
+/// [`crate::Error::OutOfFuel`] as usual. Nested `counting` scopes each report the units spent
+/// inside them and credit enclosing scopes too; a panic restores the enclosing state.
+pub fn counting<R>(f: impl FnOnce() -> R) -> (R, u64) {
+    /// Restores the enclosing counter on drop (normal return or panic), adding this scope's total.
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let outer = self.0;
+            SPENT.with(|s| {
+                let inner = s.get().unwrap_or(0);
+                s.set(outer.map(|prev| prev.saturating_add(inner)));
+            });
+        }
+    }
+    let restore = Restore(SPENT.with(|s| s.replace(Some(0))));
+    let value = f();
+    let spent = SPENT.with(|s| s.get().unwrap_or(0));
+    drop(restore);
+    (value, spent)
+}
+
+/// Whether this thread is inside a [`counting`] scope.
+pub(crate) fn is_counting() -> bool {
+    SPENT.with(|s| s.get().is_some())
+}
+
+/// Adds `units` spent by a kernel call to this thread's active [`counting`] scope, if any.
+pub(crate) fn add_spent(units: u64) {
+    SPENT.with(|s| {
+        if let Some(total) = s.get() {
+            s.set(Some(total.saturating_add(units)));
+        }
+    });
 }
 
 /// How many polar boxes of surface patches the kernel computed on this thread so far: a count
@@ -147,5 +192,38 @@ mod tests {
         if let Some(&(call, n)) = DEFAULTS.first() {
             assert_eq!(Fuel::Times(3).limit(call), Some(n * 3));
         }
+    }
+
+    #[test]
+    fn counting_scopes_nest_and_restore_on_panic() {
+        assert!(!is_counting());
+        add_spent(5);
+        assert!(!is_counting());
+
+        let (inner, outer_spent) = counting(|| {
+            assert!(is_counting());
+            add_spent(4);
+            let (tag, inner_spent) = counting(|| {
+                assert!(is_counting());
+                add_spent(7);
+                "done"
+            });
+            assert_eq!(tag, "done");
+            assert_eq!(inner_spent, 7);
+            add_spent(2);
+            inner_spent
+        });
+        assert_eq!(inner, 7);
+        assert_eq!(outer_spent, 13);
+        assert!(!is_counting());
+
+        let panicked = std::panic::catch_unwind(|| {
+            counting(|| {
+                add_spent(9);
+                panic!("inside counting");
+            })
+        });
+        assert!(panicked.is_err());
+        assert!(!is_counting());
     }
 }
