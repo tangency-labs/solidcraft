@@ -1378,6 +1378,56 @@ fn one_corner_is_coped_by_its_override() {
     }
 }
 
+/// Where three members end, their corner's own Coped goes for the third too (#36439): each member is built as on a
+/// frame with that Coped, whatever this frame's is, in the sketch's plane and out of it. Without its own, or on a
+/// mitre, which has none, the third follows the frame.
+#[test]
+fn the_third_member_at_a_corner_follows_the_corners_coped() {
+    let build = |spatial: bool, frame_coped: bool, kind: &str, corner_coped: Option<bool>| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        for (id, end) in [("l1", [600, 0]), ("l2", [0, 400]), ("l3", [300, 300])] {
+            if id != "l3" || !spatial {
+                run(&mut s, "sketch.line", json!({"points": [[0, 0], end], "ids": [id]}));
+            }
+        }
+        run(&mut s, "sketch.point", json!({"point": [0, 0], "id": "o"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Up"}));
+        run(&mut s, "sketch.point", json!({"point": [300, 300], "id": "u"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let third = if spatial { "pair1" } else { "l3" };
+        let mut corner = json!({"members": ["l1", "l2", third], "kind": kind});
+        if let Some(c) = corner_coped {
+            corner["coped"] = json!(c);
+        }
+        let mut p = json!({"sketch": "S", "profile": tube(), "corner": "auto", "coped": frame_coped, "corners": [corner]});
+        if spatial {
+            p["pairs"] = json!([{"a": {"sketch": "S", "point": "o"}, "b": {"sketch": "Up", "point": "u"}}]);
+        }
+        let r = run(&mut s, "frame.member", p);
+        let built = bodies(&mut s);
+        // frame.multi_trim takes the corner's own Coped away again: the frame's applies.
+        run(&mut s, "frame.multi_trim", json!({"feature": r["feature"].clone(), "members": ["l1", "l2", third], "kind": kind}));
+        (built, bodies(&mut s))
+    };
+    for spatial in [false, true] {
+        for kind in ["auto", "butt"] {
+            let [plain, coped] = [false, true].map(|c| build(spatial, c, kind, None).0);
+            assert_eq!((plain.len(), coped.len()), (3, 3));
+            assert!((coped[2].1 - plain[2].1).abs() > 100.0, "the third member shows its Coped: {plain:?} {coped:?}");
+            for (frame, corner) in [(false, true), (true, false), (true, true), (false, false)] {
+                let (own, back) = build(spatial, frame, kind, Some(corner));
+                assert_eq!(&own, if corner { &coped } else { &plain }, "spatial {spatial}, {kind}, frame {frame}, corner {corner}");
+                assert_eq!(&back, if frame { &coped } else { &plain }, "spatial {spatial}, {kind}, frame {frame}, corner {corner} taken back");
+            }
+        }
+        let [plain, coped] = [false, true].map(|c| build(spatial, c, "mitre", None).0);
+        assert_eq!(build(spatial, false, "mitre", Some(true)).0, plain, "a mitre has no Coped");
+        assert_eq!(build(spatial, true, "mitre", Some(false)).0, coped, "a mitre has no Coped");
+    }
+}
+
 /// Angle iron coped at a rectangle's butts fills each corner: an angle is open on one side, and a cope that stopped
 /// halfway through the through member would leave its upright leg short of the other's. Each post runs on to both
 /// rails' far faces (450 mm of section, 50 × 5 + 45 × 5) less what lies in each rail there: where both bottom legs
@@ -8445,6 +8495,102 @@ fn a_member_is_coped_to_a_body_and_reads_as_changed() {
     // A coped end is no plane a later trim could rebuild it from: that trim is refused.
     let err = s.execute("frame.trim", &json!({"members": m, "to": {"plane": {"origin": [-50, 0, 0], "normal": [1, 0, 0]}}})).unwrap_err().to_string();
     assert!(err.contains("changed after it was made"), "{err}");
+}
+
+/// Coped with a gap to a surface body, the member is cut by the body's faces offset by the gap
+/// (`kernel::offset_surface`), so its result names the offset family (#33587): a change to what
+/// the offset makes reaches it. The body is two flat faces in x = 200 across the bar's way,
+/// y −100…0 and 0…100, sharing the edge at y = 0: the stitch check of #33587 reads that seam,
+/// and moved 2 towards the bar the two stay one sheet in x = 198. The bar (45 × 45, area 2025,
+/// from x = 0) ends at x = 198. A save from before, whose tag leaves offset out, is coped again
+/// once on opening.
+#[test]
+fn a_member_coped_to_a_surface_body_names_the_offset_family() {
+    use solidcraft_kernel::result_versions::{Family, version};
+    let mut s = Session::default();
+    let (m, _, _) = bar_along_x(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "L"}));
+    let l = run(&mut s, "sketch.line", json!({"points": [[200, -100], [200, 0], [200, 100]]}));
+    let curves = l["created"]["curves"].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "L", "curves": curves, "distance": 100, "direction": "symmetric", "body_name": "Sheet"}));
+    run(&mut s, "frame.trim", json!({"members": m, "to": {"body": "Sheet"}, "gap": 2}));
+    // The sheet has no volume, so the bar is read on its own (`bodies` reads every body's).
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let bar = measured["bodies"].as_array().expect("bodies").iter().find(|b| b["name"] == m[0].as_str()).expect("the bar");
+    let (volume, hi) = (f(&bar["volume_mm3"]), f(&bar["bbox"]["max"][0]));
+    assert!((hi - 198.0).abs() < 1e-6, "{hi}");
+    assert!(rel(volume, 2025.0 * 198.0) < MEASURED, "{volume}");
+
+    let saved = s.model.saved(&s.doc).expect("the model saves");
+    let mut older = solidcraft_doc::SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+    let at = older.records["features"].as_array().expect("records").len() - 1;
+    let tag = older.records["features"][at]["results"].as_object_mut().expect("the trim's tag");
+    assert_eq!(tag.get("offset").and_then(Value::as_u64), Some(u64::from(version(Family::Offset))));
+    tag.remove("offset");
+    let doc = (*s.doc).clone();
+    let kept = older.up_to_first_changed(&doc).expect("kept up to the trim");
+    assert!(kept.records["features"][at].get("state").is_none() && kept.records["features"][at - 1].get("state").is_some());
+    assert!(solidcraft_doc::Model::adopt(&doc, &older).is_err(), "not this build's own model");
+    assert_eq!(solidcraft_doc::Model::adopt(&doc, &kept).expect("taken").last_recomputed, 1, "only the trim is made again");
+}
+
+/// A Frame Trim offsets its target only with a gap above 0 (`frame::trim_offsets`), so only then
+/// does its saved result need the offset family. Coped with no gap, or a gap given as 0, to a
+/// solid plate (x 200…210 across the bar's way), the bar ends on the plate's near face, x = 200
+/// (45 × 45, area 2025, from x = 0): its tag names no offset, and the save is taken whole by this
+/// build, nothing made again. Coped with a 2 mm gap to the same solid (grown, no offset sheet),
+/// the bar ends at x = 198 and its tag names offset, so that save is taken whole too.
+#[test]
+fn a_member_coped_to_a_solid_is_taken_from_its_save_with_or_without_a_gap() {
+    use solidcraft_kernel::result_versions::{Family, version};
+    let mut s = Session::default();
+    let (m, _, _) = bar_along_x(&mut s);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 200, "height": 100, "corner": [200, -100, -50], "body_name": "Plate"}));
+    let f = run(&mut s, "frame.trim", json!({"members": m, "to": {"body": "Plate"}}))["feature"].clone();
+    for (gap, end) in [(None, 200.0), (Some(0.0), 200.0), (Some(2.0), 198.0)] {
+        if let Some(gap) = gap {
+            run(
+                &mut s,
+                "timeline.redefine",
+                json!({"feature": f, "command": "frame.trim", "params": {"members": m, "to": {"body": "Plate"}, "gap": gap}}),
+            );
+        }
+        let (volume, _, hi) = bar_volume_and_box(&mut s, &m[0]);
+        assert!((hi[0] - end).abs() < 1e-6, "gap {gap:?}: {hi:?}");
+        assert!(rel(volume, 2025.0 * end) < MEASURED, "gap {gap:?}: {volume}");
+        let saved = s.model.saved(&s.doc).expect("the model saves");
+        let records = saved.records["features"].as_array().expect("records");
+        let offset = records[records.len() - 1]["results"].get("offset").and_then(Value::as_u64);
+        assert_eq!(offset, gap.filter(|g| *g > 0.0).map(|_| u64::from(version(Family::Offset))), "gap {gap:?}");
+        let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).expect("the design reads back");
+        assert_eq!(solidcraft_doc::Model::adopt(&doc, &saved).expect("taken").last_recomputed, 0, "gap {gap:?}: nothing made again");
+    }
+}
+
+/// A trim to another member offsets nothing, gap or no gap: the end is cut by the plane of the
+/// member's side moved back by the gap. The bar (45 × 45, area 2025, from x = 0) is trimmed with a
+/// 2 mm gap to a post along y through x = 200, whose 45 wide section puts its side facing the bar
+/// at x = 200 − 22.5 = 177.5: the bar ends at x = 175.5. Its tag names no offset, and saved, the
+/// model is taken whole by this build (adopted, and kept whole by `up_to_first_changed`), nothing
+/// made again on opening.
+#[test]
+fn a_member_trimmed_to_a_member_with_a_gap_is_taken_from_its_save() {
+    let mut s = Session::default();
+    let (m, _, _) = bar_along_x(&mut s);
+    let post = members_3d(&mut s, "Post", &[([200.0, -100.0, 0.0], [200.0, 100.0, 0.0])]);
+    run(&mut s, "frame.trim", json!({"members": m, "to": post, "gap": 2}));
+    let (volume, _, hi) = bar_volume_and_box(&mut s, &m[0]);
+    assert!((hi[0] - 175.5).abs() < 1e-6, "{hi:?}");
+    assert!(rel(volume, 2025.0 * 175.5) < MEASURED, "{volume}");
+    let saved = s.model.saved(&s.doc).expect("the model saves");
+    let records = saved.records["features"].as_array().expect("records");
+    let at = records.len() - 1;
+    assert!(records[at]["results"].get("offset").is_none(), "{}", records[at]["results"]);
+    let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).expect("the design reads back");
+    let kept = saved.up_to_first_changed(&doc).expect("kept");
+    assert!(kept.records["features"][at].get("state").is_some(), "the trim's state is kept");
+    assert_eq!(solidcraft_doc::Model::adopt(&doc, &saved).expect("taken").last_recomputed, 0, "nothing made again");
 }
 
 #[test]
