@@ -1549,7 +1549,7 @@ fn project_view_edges(s: &mut Session, refs: &[Value], construction: bool, proje
         }
         Ok(out)
     })?;
-    reply(cmd, ProjectResult { links: out, already_projected: present, created: None, param_warnings: Vec::new() })
+    reply(cmd, ProjectResult { links: out, already_projected: present, projects_to_nothing: Vec::new(), created: None, param_warnings: Vec::new() })
 }
 
 /// A view sketch's reference: an edge its view draws, `{edge: [x, y, z], path?}` (a point on the edge
