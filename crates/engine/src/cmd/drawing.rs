@@ -590,7 +590,7 @@ fn sheet_gdt(d: &Drawing, on: &OnSheet) -> Value {
     let standard = d.gdt_standard_in_use();
     let frames = on.feature_frames.iter().filter_map(|id| d.feature_frame(*id)).map(|frame| {
         let mut entry = json!({"id": ids::encode(frame.id), "view": ids::encode(frame.view)});
-        if let Ok(text) = frame.frame(standard).text() {
+        if let Ok(text) = frame.check(standard).and_then(|()| frame.frame(standard).text().map_err(|e| e.0.to_string())) {
             entry["text"] = json!(text);
         }
         entry
