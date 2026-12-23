@@ -22,5 +22,9 @@
   "zh": {
     "parameters.export.only_dimensions_one": "没有可导出的用户参数。此设计有 1 个尺寸参数（特征或草图），导出不会写入它；请在“参数”窗口中添加用户参数以导出。",
     "parameters.export.only_dimensions_many": "没有可导出的用户参数。此设计有 {count} 个尺寸参数（特征或草图），导出不会写入它们；请在“参数”窗口中添加用户参数以导出。"
+  },
+  "de": {
+    "parameters.export.only_dimensions_many": "Keine Benutzerparameter zum Exportieren vorhanden. Diese Konstruktion enthält {count} Bemaßungsparameter (Merkmal oder Skizze), die der Export nicht schreibt. Fügen Sie im Fenster „Parameter“ Benutzerparameter hinzu, um diese zu exportieren.",
+    "parameters.export.only_dimensions_one": "Keine Benutzerparameter zum Exportieren vorhanden. Diese Konstruktion enthält einen Bemaßungsparameter (Merkmal oder Skizze), den der Export nicht schreibt. Fügen Sie im Fenster „Parameter“ Benutzerparameter hinzu, um diese zu exportieren."
   }
 }
