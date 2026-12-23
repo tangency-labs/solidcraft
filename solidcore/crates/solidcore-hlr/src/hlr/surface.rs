@@ -25,7 +25,7 @@
 
 use super::body::Face;
 use super::curve::{as_circle, frame_axes, v3, C3};
-use super::spline::{project, NurbsSurface};
+use super::spline::{project, segment, Hom, NurbsSurface};
 use super::vec::V3;
 use super::HlrError;
 use crate::eval::form;
@@ -33,6 +33,7 @@ use crate::eval::SurfaceEval;
 use crate::eval::{Curve, Frame, Surface};
 use crate::math::det;
 use crate::math::Vec3;
+use std::sync::OnceLock;
 
 const TAU: f64 = std::f64::consts::TAU;
 
@@ -63,9 +64,29 @@ pub(crate) struct Rev {
 pub(crate) struct Nurbs {
     s: NurbsSurface,
     dom: [[f64; 2]; 2],
-    g: usize,
+    pub(super) g: usize,
     /// `(g+1)²` samples, u fastest.
     grid: Vec<Vec3>,
+    /// Where the patch lies over each cell of the grid, built by the first ray that needs it.
+    cells: OnceLock<Cells>,
+}
+
+/// Where a spline patch lies, cell by cell of its sample grid, so a ray looks for a crossing only
+/// in the cells it can cross.
+///
+/// Over one cell the patch lies in the hull of the control points of its part there, so within
+/// `reach` of the hull of the cell's four corners, `reach` being the farthest of those control
+/// points from a point of that hull. A ray farther than that from the corners' hull does not
+/// cross the patch in the cell.
+#[derive(Clone, Debug)]
+struct Cells {
+    /// Of each cell, u fastest; infinite where the part could not be cut.
+    reach: Vec<f64>,
+    /// Boxes over blocks of two by two cells, then of two by two of those, up to one over all:
+    /// the blocks along each side, and the boxes, u fastest.
+    levels: Vec<(usize, Vec<(Vec3, Vec3)>)>,
+    /// The farthest of the samples from the origin: what the bounds' rounding grows with.
+    far: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -161,7 +182,12 @@ impl S3 {
                     + r.samples.capacity() * size_of::<[f64; 3]>()
             }
             S3::Nurbs(n) => {
-                size_of::<Nurbs>() + n.s.heap_bytes() + n.grid.capacity() * size_of::<Vec3>()
+                size_of::<Nurbs>()
+                    + n.s.heap_bytes()
+                    + n.grid.capacity() * size_of::<Vec3>()
+                    // Its cells' bounds, counted before a ray builds them too: a number a
+                    // cell, and a box for every four cells, every four of those, and so on.
+                    + n.g * n.g * (size_of::<f64>() + size_of::<(Vec3, Vec3)>() / 3)
             }
         }
     }
@@ -1744,6 +1770,21 @@ impl Rev {
     }
 }
 
+/// Whether the origin is farther than `far` from the hull of four points of a plane: a line keeps
+/// them apart, square to a side of the hull or to the way to one of its corners.
+fn apart(pts: [[f64; 2]; 4], far: f64) -> bool {
+    let [a, b, c, d] = pts;
+    let sides = [(a, b), (b, c), (c, d), (d, a), (a, c), (b, d)];
+    let across = sides.map(|(p, q)| [p[1] - q[1], q[0] - p[0]]);
+    across.iter().chain(&pts).any(|n| {
+        let len = (n[0] * n[0] + n[1] * n[1]).sqrt();
+        let along = pts.map(|p| p[0] * n[0] + p[1] * n[1]);
+        let least = along.iter().fold(f64::INFINITY, |m, x| m.min(*x));
+        let most = along.iter().fold(f64::NEG_INFINITY, |m, x| m.max(*x));
+        least > far * len || most < -far * len
+    })
+}
+
 impl Nurbs {
     fn new(u: &[f64], v: &[f64], rows: &[Vec<[f64; 4]>]) -> Result<Nurbs, HlrError> {
         let nu = rows.len();
@@ -1756,6 +1797,7 @@ impl Nurbs {
             dom,
             g,
             grid: Vec::new(),
+            cells: OnceLock::new(),
         };
         let mut grid = Vec::new();
         for j in 0..=g {
@@ -1855,76 +1897,225 @@ impl Nurbs {
         uv[0].is_finite().then_some(uv)
     }
 
+    /// The corners of cell `(i, j)` of the sample grid, in order round it.
+    fn corners(&self, i: usize, j: usize) -> [Vec3; 4] {
+        [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)].map(|(a, b)| {
+            let sample = self.grid.get(b * (self.g + 1) + a).copied();
+            sample.unwrap_or(Vec3::new(f64::NAN, f64::NAN, f64::NAN))
+        })
+    }
+
+    /// How far the patch may lie from the hull of each cell's corners ([`Cells::reach`]).
+    fn reaches(&self) -> Vec<f64> {
+        let g = self.g;
+        let mut reach = vec![f64::INFINITY; g * g];
+        let [pu, pv] = self.s.degree();
+        let [ku, kv] = self.s.knots();
+        let nu = ku.len().saturating_sub(pu + 1).max(1);
+        let rows: Vec<&[Hom]> = self.s.homogeneous().chunks(nu).collect();
+        // A crossing is kept up to 1e-6 of a cell outside it: each part is cut twice that wider.
+        let span = |k: usize, x: usize| {
+            let (a, b) = (self.grid_uv(x, x), self.grid_uv(x + 1, x + 1));
+            let (a, b) = (super::vec::at(a, k), super::vec::at(b, k));
+            let [lo, hi] = super::vec::at(self.dom, k);
+            let more = 2e-6 * (b - a);
+            [(a - more).max(lo), (b + more).min(hi)]
+        };
+        for i in 0..g {
+            let [a, b] = span(0, i);
+            // The strip over the cells `(i, _)`: its control points, v fastest.
+            let cut: Option<Vec<Vec<Hom>>> = rows
+                .iter()
+                .map(|row| segment(pu, ku, row, a, b).map(|(_, c)| c))
+                .collect();
+            let Some(cut) = cut else { continue };
+            let across = cut.first().map_or(0, Vec::len);
+            let lines: Vec<Vec<Hom>> = (0..across)
+                .map(|k| cut.iter().filter_map(|row| row.get(k).copied()).collect())
+                .collect();
+            for j in 0..g {
+                let [a, b] = span(1, j);
+                let [c00, c10, c11, c01] = self.corners(i, j);
+                let mut far = 0f64;
+                for (k, line) in lines.iter().enumerate() {
+                    let s = k as f64 / (across.max(2) - 1) as f64;
+                    let (from, to) = (c00.lerp(c10, s), c01.lerp(c11, s));
+                    let Some((_, part)) = segment(pv, kv, line, a, b) else {
+                        far = f64::INFINITY;
+                        break;
+                    };
+                    for h in &part {
+                        // The nearest point of a segment of the corners' hull.
+                        let d = project(h).map_or(f64::INFINITY, |q| q.dist_to_segment(from, to));
+                        far = if d <= far { far } else { d };
+                    }
+                }
+                if let Some(r) = reach.get_mut(j * g + i).filter(|_| !far.is_nan()) {
+                    *r = far;
+                }
+            }
+        }
+        reach
+    }
+
+    /// The bounds of the grid's cells, built by the first call.
+    fn cells(&self) -> &Cells {
+        self.cells.get_or_init(|| {
+            let g = self.g;
+            let reach = self.reaches();
+            let cell = |i: usize, j: usize| {
+                let r = reach.get(j * g + i).copied().unwrap_or(f64::INFINITY);
+                let c = self.corners(i, j);
+                let lo = c.iter().fold(c[0], |a, p| a.min(*p));
+                let hi = c.iter().fold(c[0], |a, p| a.max(*p));
+                (lo - Vec3::new(r, r, r), hi + Vec3::new(r, r, r))
+            };
+            let mut below: Vec<_> = (0..g * g).map(|k| cell(k % g, k / g)).collect();
+            let (mut n, mut levels) = (g, Vec::new());
+            while n > 1 {
+                let half = n.div_ceil(2);
+                let over = |k: usize| {
+                    let (i, j) = (2 * (k % half), 2 * (k / half));
+                    [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)]
+                        .iter()
+                        .filter(|(a, b)| *a < n && *b < n)
+                        .filter_map(|(a, b)| below.get(b * n + a).copied())
+                        .reduce(|p: (Vec3, Vec3), q| (p.0.min(q.0), p.1.max(q.1)))
+                };
+                let boxes: Vec<_> = (0..half * half).filter_map(over).collect();
+                levels.push((half, boxes.clone()));
+                (below, n) = (boxes, half);
+            }
+            let far = self.grid.iter().fold(0f64, |m, p| m.max(p.len()));
+            Cells { reach, levels, far }
+        })
+    }
+
+    /// The cells, in the grid's order, where the patch may come within `tol` of the line through
+    /// `p0` square to the unit vectors `ep` and `eq`. Every other cell is certain not to.
+    pub(super) fn cells_near(
+        &self,
+        p0: Vec3,
+        [ep, eq]: [Vec3; 2],
+        tol: f64,
+    ) -> Vec<(usize, usize)> {
+        let g = self.g;
+        let cells = self.cells();
+        let tol = tol + 1e-12 * (p0.len() + cells.far);
+        let meets = |(lo, hi): (Vec3, Vec3)| {
+            let (mid, half) = ((lo + hi) * 0.5 - p0, (hi - lo) * 0.5);
+            [ep, eq].iter().all(|e| {
+                let wide = half.x * e.x.abs() + half.y * e.y.abs() + half.z * e.z.abs();
+                // Not "outside", so a box that is not finite is met.
+                !(mid.dot(*e).abs() > wide + tol)
+            })
+        };
+        // Down the blocks from the one over all, to those of two by two cells.
+        let mut blocks = vec![(0usize, 0usize)];
+        for (n, boxes) in cells.levels.iter().rev() {
+            let near = |&(i, j): &(usize, usize)| {
+                i < *n && j < *n && boxes.get(j * n + i).is_some_and(|b| meets(*b))
+            };
+            blocks = blocks
+                .into_iter()
+                .filter(near)
+                .flat_map(|(i, j)| {
+                    let (i, j) = (2 * i, 2 * j);
+                    [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)]
+                })
+                .collect();
+        }
+        blocks.retain(|&(i, j)| {
+            let reach = cells.reach.get(j * g + i).copied().unwrap_or(f64::INFINITY);
+            let on = |p: Vec3| [(p - p0).dot(ep), (p - p0).dot(eq)];
+            i < g && j < g && !apart(self.corners(i, j).map(on), reach + tol)
+        });
+        blocks.sort_unstable_by_key(|&(i, j)| (j, i));
+        blocks
+    }
+
     fn ray(&self, p0: Vec3, d: Vec3, range: [f64; 2], out: &mut Vec<Hit>) {
+        let ep = perp(d);
+        let cells = self.cells_near(p0, [ep, d.cross(ep)], 2. * self.on_ray());
+        self.ray_in(&cells, p0, d, range, out);
+    }
+
+    /// How far from the ray a crossing is accepted, as the sum of its two coordinates across it.
+    fn on_ray(&self) -> f64 {
+        1e-9 * (1. + self.size_hint())
+    }
+
+    /// The hits in `cells` of the sample grid, in their order.
+    pub(super) fn ray_in(
+        &self,
+        cells: &[(usize, usize)],
+        p0: Vec3,
+        d: Vec3,
+        range: [f64; 2],
+        out: &mut Vec<Hit>,
+    ) {
         let ep = perp(d);
         let eq = d.cross(ep);
         let q2 = |p: Vec3| [(p - p0).dot(ep), (p - p0).dot(eq)];
-        let g = self.g;
         let start = out.len();
-        let proj: Vec<[f64; 2]> = self.grid.iter().map(|p| q2(*p)).collect();
-        for j in 0..g {
-            for i in 0..g {
-                let corners = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)];
-                let pts: Vec<[f64; 2]> = corners
-                    .iter()
-                    .filter_map(|(a, b)| proj.get(b * (g + 1) + a).copied())
-                    .collect();
-                let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
-                for p in &pts {
-                    lo = [lo[0].min(p[0]), lo[1].min(p[1])];
-                    hi = [hi[0].max(p[0]), hi[1].max(p[1])];
-                }
-                let pad = 0.25 * ((hi[0] - lo[0]).max(hi[1] - lo[1]));
-                if lo[0] - pad > 0. || hi[0] + pad < 0. || lo[1] - pad > 0. || hi[1] + pad < 0. {
-                    continue;
-                }
-                let (a, b) = (self.grid_uv(i, j), self.grid_uv(i + 1, j + 1));
-                let mut uv = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
-                let mut ok = false;
-                for _ in 0..40 {
-                    let p = self.point(uv);
-                    let f = q2(p);
-                    let (su, sv) = self.partials(uv);
-                    let (j11, j12, j21, j22) = (su.dot(ep), sv.dot(ep), su.dot(eq), sv.dot(eq));
-                    let det = j11 * j22 - j12 * j21;
-                    if det.abs() <= 1e-300 {
-                        break;
-                    }
-                    let du = (f[0] * j22 - f[1] * j12) / det;
-                    let dv = (f[1] * j11 - f[0] * j21) / det;
-                    uv = self.clamp([uv[0] - du, uv[1] - dv]);
-                    if du.abs() + dv.abs() <= 1e-14 * (1. + uv[0].abs() + uv[1].abs()) {
-                        let r = q2(self.point(uv));
-                        ok = r[0].abs() + r[1].abs() <= 1e-9 * (1. + self.size_hint());
-                        break;
-                    }
-                }
-                // Keep roots inside this cell (with slack) so neighbouring cells don't repeat them.
-                let slack = [(b[0] - a[0]) * 1e-6, (b[1] - a[1]) * 1e-6];
-                if !ok
-                    || uv[0] < a[0] - slack[0]
-                    || uv[0] > b[0] + slack[0]
-                    || uv[1] < a[1] - slack[1]
-                    || uv[1] > b[1] + slack[1]
-                {
-                    continue;
-                }
+        let on_ray = self.on_ray();
+        for &(i, j) in cells {
+            let pts = self.corners(i, j).map(q2);
+            let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+            for p in &pts {
+                lo = [lo[0].min(p[0]), lo[1].min(p[1])];
+                hi = [hi[0].max(p[0]), hi[1].max(p[1])];
+            }
+            let pad = 0.25 * ((hi[0] - lo[0]).max(hi[1] - lo[1]));
+            if lo[0] - pad > 0. || hi[0] + pad < 0. || lo[1] - pad > 0. || hi[1] + pad < 0. {
+                continue;
+            }
+            let (a, b) = (self.grid_uv(i, j), self.grid_uv(i + 1, j + 1));
+            let mut uv = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+            let mut ok = false;
+            for _ in 0..40 {
                 let p = self.point(uv);
-                let lam = (p - p0).dot(d);
-                if lam >= range[0]
-                    && lam <= range[1]
-                    && !out
-                        .iter()
-                        .skip(start)
-                        .any(|h| (h.lam - lam).abs() <= 1e-9 * (1. + lam))
-                {
-                    let (su, sv) = self.partials(uv);
-                    let grazing = su
-                        .cross(sv)
-                        .normalized()
-                        .is_none_or(|n| n.dot(d).abs() < 1e-6);
-                    out.push(Hit { lam, uv, grazing });
+                let f = q2(p);
+                let (su, sv) = self.partials(uv);
+                let (j11, j12, j21, j22) = (su.dot(ep), sv.dot(ep), su.dot(eq), sv.dot(eq));
+                let det = j11 * j22 - j12 * j21;
+                if det.abs() <= 1e-300 {
+                    break;
                 }
+                let du = (f[0] * j22 - f[1] * j12) / det;
+                let dv = (f[1] * j11 - f[0] * j21) / det;
+                uv = self.clamp([uv[0] - du, uv[1] - dv]);
+                if du.abs() + dv.abs() <= 1e-14 * (1. + uv[0].abs() + uv[1].abs()) {
+                    let r = q2(self.point(uv));
+                    ok = r[0].abs() + r[1].abs() <= on_ray;
+                    break;
+                }
+            }
+            // Keep roots inside this cell (with slack) so neighbouring cells don't repeat them.
+            let slack = [(b[0] - a[0]) * 1e-6, (b[1] - a[1]) * 1e-6];
+            if !ok
+                || uv[0] < a[0] - slack[0]
+                || uv[0] > b[0] + slack[0]
+                || uv[1] < a[1] - slack[1]
+                || uv[1] > b[1] + slack[1]
+            {
+                continue;
+            }
+            let p = self.point(uv);
+            let lam = (p - p0).dot(d);
+            if lam >= range[0]
+                && lam <= range[1]
+                && !out
+                    .iter()
+                    .skip(start)
+                    .any(|h| (h.lam - lam).abs() <= 1e-9 * (1. + lam))
+            {
+                let (su, sv) = self.partials(uv);
+                let grazing = su
+                    .cross(sv)
+                    .normalized()
+                    .is_none_or(|n| n.dot(d).abs() < 1e-6);
+                out.push(Hit { lam, uv, grazing });
             }
         }
     }
