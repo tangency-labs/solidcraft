@@ -4,8 +4,10 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use cad_values::Vec2;
+use cad_values::{Seg2, Vec2};
 
+use crate::Aabb2;
+use crate::profile::Seg2Geom;
 use crate::rigid::Rigid3;
 use crate::vec_geom::{Vec2Geom, Vec3Geom};
 
@@ -54,6 +56,50 @@ pub fn gap_behind(
     (u.is_finite() && u > 1e-6 && u < reach - 1e-4).then_some(u)
 }
 
+/// Whether the outline side that leaves the bend end at `origin + dir * end` still runs square
+/// to the bend: within about a degree of the bend's perpendicular. `dir` is a unit vector, as a
+/// bend's direction is. `side` is which side of the bend the panel lies on (`dir` turned a
+/// quarter turn, times `side`, points into the panel). A flange is drawn with a square side. A
+/// side that already leans is not. `false` when that end has no straight side.
+#[must_use]
+pub fn side_square_to_bend(segs: &[Seg2], origin: Vec2, dir: Vec2, side: f64, end: f64) -> bool {
+    let n = dir.perp() * side;
+    let offset = |p: Vec2| (p - origin).dot(n);
+    let count = segs.len();
+    if count == 0 {
+        return false;
+    }
+    let mut bounds = Aabb2::EMPTY;
+    for seg in segs {
+        bounds = bounds.union(&seg.bounds());
+    }
+    let tol = (bounds.diagonal().max(1.0) * 1e-9).max(1e-8);
+    let on_anchor = |s: &Seg2| matches!(*s, Seg2::Line { a, b } if offset(a).abs() <= tol && offset(b).abs() <= tol);
+    let corner = origin + dir * end;
+    let Some(k) = (0..count).find(|&k| {
+        let after = (k + 1) % count;
+        segs.get(k).is_some_and(|s| s.end().dist(corner) <= tol)
+            && segs.get(k).is_some_and(on_anchor) != segs.get(after).is_some_and(on_anchor)
+    }) else {
+        return false;
+    };
+    let after = (k + 1) % count;
+    let Some(side_seg) = (if segs.get(k).is_some_and(on_anchor) {
+        segs.get(after)
+    } else {
+        segs.get(k)
+    }) else {
+        return false;
+    };
+    let Seg2::Line { a, b } = *side_seg else {
+        return false;
+    };
+    let Some(u) = (b - a).normalized() else {
+        return false;
+    };
+    u.dot(dir).abs() < 0.02
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,5 +141,37 @@ mod tests {
         .expect("the cut exists");
         assert!((past_inner - gap).abs() < 1e-12, "{past_inner}");
         assert!(gap_behind(&Rigid3::IDENTITY, &cover, Vec2::ZERO, Vec2::Y, 30.0, t, gap).is_none());
+    }
+
+    #[test]
+    fn a_square_side_is_square_to_the_bend_and_a_leaning_side_is_not() {
+        use cad_values::Loop2;
+        let square = Loop2::polygon(&[
+            Vec2::ZERO,
+            Vec2::new(10.0, 0.0),
+            Vec2::new(10.0, 5.0),
+            Vec2::new(0.0, 5.0),
+        ]);
+        assert!(side_square_to_bend(
+            &square.segs,
+            Vec2::ZERO,
+            Vec2::X,
+            1.0,
+            10.0
+        ));
+        let lean = Loop2::polygon(&[
+            Vec2::ZERO,
+            Vec2::new(10.0, 0.0),
+            Vec2::new(12.0, 5.0),
+            Vec2::new(0.0, 5.0),
+        ]);
+        assert!(!side_square_to_bend(
+            &lean.segs,
+            Vec2::ZERO,
+            Vec2::X,
+            1.0,
+            10.0
+        ));
+        assert!(!side_square_to_bend(&[], Vec2::ZERO, Vec2::X, 1.0, 10.0));
     }
 }
