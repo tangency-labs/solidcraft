@@ -179,6 +179,8 @@ fn a_creo_part_imports_and_a_cut_one_is_refused() {
     let sf = crate::step_import_feature_read(TETRA_PRT, "tetra.prt.7", crate::StepNames::default(), crate::StepReader::SolidCraft).unwrap();
     assert_eq!(sf.import.bodies.len(), 1);
     assert_eq!(sf.name, "tetra");
+    // The file states no unit: that is the first thing the import says, before cadmpeg's notes.
+    assert!(sf.warnings[0].contains("taken as millimeters"), "{:?}", sf.warnings);
     let e = native_cad_records(&TETRA_PRT[..TETRA_PRT.len() / 2], "cut.prt").expect_err("cut");
     assert!(e.starts_with("cut.prt"), "{e}");
     // Another program's `.prt` says what it is not.
