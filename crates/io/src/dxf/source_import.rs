@@ -144,7 +144,16 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
     let mut result = Vec::new();
     result.try_reserve(entities.len()).map_err(|_| IoError::Invalid("DXF typed record allocation failed".into()))?;
     let mut iter = entities.into_iter().peekable();
+    // Whether the records before this one are an INSERT and its attributes.
+    let mut in_insert = false;
     while let Some(entity) = iter.next() {
+        // SEQEND closes the attributes of an INSERT, as it does a polyline's vertices: it is a mark,
+        // not an entity, so nothing is left out with it.
+        if in_insert && entity.kind == "SEQEND" {
+            in_insert = false;
+            continue;
+        }
+        in_insert = entity.kind == "INSERT" || (in_insert && entity.kind == "ATTRIB");
         let pt = |x: f64, y: f64| Vec2::new(x * k, y * k);
         let layer_name = entity.text(8).unwrap_or("0");
         budget.charge(layer_name.len(), 1)?;
