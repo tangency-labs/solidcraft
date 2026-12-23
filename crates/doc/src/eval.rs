@@ -35299,6 +35299,49 @@ fn joined_face_targets(doc: &Document, st: &ModelState, f: &Feature, operation: 
     out
 }
 
+/// The walls of a shell grown outward or to both sides: `outer`, the body with its walls moved
+/// out, less `cavity`, the body with its walls moved in (or as it was), open at the faces `open`.
+/// The cavity cut with, too: the body the inner walls' names are read from.
+///
+/// The cavity is cut as it is: its open faces lie on the outer body's own, so the cut ends flush
+/// with the opening. Where the kernel refuses that cut, the open faces are pushed out by `past`
+/// first, so that the cavity reaches through the opening. Both leave the same walls. Pushing comes
+/// second because it stretches the walls round the opening that far past it, which costs another
+/// offset, and which walls that curve or meet in a tangent there may not allow though nothing of
+/// the stretch is left in the shell (#21312: walls of a loft into a circle, no longer tangent past
+/// it). Where both are refused, the first refusal is the answer.
+///
+/// `picked`: whether every pick lies on a face of the body. The flush cut reads no pick, so one on
+/// no face is the push's to refuse, naming it (#29460); the shell would leave it out unsaid.
+///
+/// Pinned by `every_hard_loft_shell_this_pr_builds_keeps_building_with_its_volume`: where only the
+/// pushed cavity is cut, each of its two-sided shells of a loft open at the circle is refused. And
+/// by `an_outward_shell_refuses_a_pick_that_misses_the_body`.
+fn cut_cavity(outer: &Traced, cavity: Traced, open: &[Vec3], past: f64, picked: bool) -> Result<(kernel::Body, Traced)> {
+    let cut = |cavity: &Traced| -> Result<kernel::Body> {
+        kernel::boolean(&outer.body, &cavity.body, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("the shell removed everything".into()))
+    };
+    let pushed = || -> Result<_> {
+        let through = Traced::step(kernel::offset_faces(&cavity.body, open, past)?, &[&cavity]);
+        Ok((cut(&through)?, through))
+    };
+    if !picked {
+        return pushed();
+    }
+    let refused = match cut(&cavity) {
+        Ok(made) => return Ok((made, cavity)),
+        // A stop is the answer, and so is any refusal of a cavity that stays sealed inside.
+        Err(refused) if open.is_empty() || surface::stopped(&refused) => return Err(refused),
+        // (its code read before other kernel calls fail after it)
+        Err(DocError::Kernel(refused)) => {
+            let code = kernel::failure::code_for(&refused);
+            DocError::Kernel(kernel::failure::with_code(refused, code))
+        }
+        Err(refused) => refused,
+    };
+    pushed().map_err(|second| if surface::stopped(&second) { second } else { refused })
+}
+
 /// [`eval_feature`] for one kind of feature. `heal` is the tolerance heal preference the
 /// evaluation read once ([`Model::heals`]): Repair heals first as it says, whatever the
 /// preference became since.
@@ -35833,14 +35876,9 @@ fn eval_feature_kind(
                         // The cavity's faces are the shell's inner walls, named after the faces they offset.
                         let inner = mb.before_as(crate::lineage::Operand::Inner(mb.name.clone()));
                         let cavity = if inn > 0.0 { Traced::step(kernel::offset_faces(&mb.body, &walls, -inn)?, &[&inner]) } else { inner };
-                        // The open faces pushed out of the way (none: the cavity stays sealed inside).
-                        let cavity = if open.is_empty() {
-                            cavity
-                        } else {
-                            Traced::step(kernel::offset_faces(&cavity.body, &open, 2.0 * t + 1.0)?, &[&cavity])
-                        };
-                        let cut = kernel::boolean(&outer.body, &cavity.body, BoolOp::Cut)?
-                            .ok_or_else(|| DocError::Invalid("the shell removed everything".into()))?;
+                        let reach = shell_pick_reach(&mb);
+                        let picked = mb.body.nearest_distances(&crate::plain(faces)).iter().all(|d| *d < reach);
+                        let (cut, cavity) = cut_cavity(&outer, cavity, &open, 2.0 * t + 1.0, picked)?;
                         (cut, vec![outer, cavity], Vec::new())
                     }
                     o => return Err(DocError::Invalid(format!("unknown shell direction `{o}` (inside, outside or both)"))),
