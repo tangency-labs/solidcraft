@@ -677,22 +677,25 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
     reply(cmd, ParamChanged { body, param_warnings: Vec::new(), mate_warnings })
 }
 
-/// A line for each joint that holds no longer after the value edit: one the solve now finds in
-/// conflict that was not in conflict, or not for this reason, before it. The edit is kept (it
-/// is what was asked for); the line names the joint, the occurrences it joins and how far off it
-/// is, in the design's length unit. Nothing for a joint that still holds, or that was already
-/// off by the same amount.
+/// A line for each joint that held before the value edit and does not now: one the solve now
+/// leaves out in error or finds in conflict, that was in neither list before. The edit is kept
+/// (it is what was asked for); the line names the joint, the occurrences it joins and why it
+/// does not hold, a conflict's gap in the design's length unit. Nothing for a joint that still
+/// holds, or that was already broken, for whatever reason.
 fn broken_mates(s: &Session, before: &crate::JointIssues) -> Vec<String> {
     let name_of = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map_or_else(|| id.to_string(), |o| o.name.clone());
+    let now = s.joint_issues();
+    let errors = now.errors.iter().map(|issue| (issue, "error"));
+    let conflicts = now.conflicts.iter().map(|issue| (issue, "conflict"));
     let mut out = Vec::new();
-    for (id, why) in &s.joint_issues().conflicts {
-        if before.conflicts.get(id) == Some(why) {
+    for ((id, why), kind) in errors.chain(conflicts) {
+        if before.errors.contains_key(id) || before.conflicts.contains_key(id) {
             continue;
         }
         let Some(joint) = s.doc.assembly.joints.iter().find(|j| j.id == *id) else { continue };
         let between = format!("{} and {}", name_of(joint.a.occurrence), name_of(joint.b.occurrence));
         out.push(format!(
-            "Mate {} (between {between}) no longer holds: {}. The change was kept; joint.list shows the conflict",
+            "Mate {} (between {between}) no longer holds: {}. The change was kept; joint.list shows the {kind}",
             joint.name,
             gap_in_design_unit(why, &s.doc.units)
         ));
