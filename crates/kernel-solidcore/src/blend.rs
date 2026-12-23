@@ -382,6 +382,29 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     out
 }
 
+/// Two equal rounds on the edges of a step that use up its riser and meet along one edge
+/// ([`solidcore_ops::BlendOptions::paired_riser`]). The pair places a round elsewhere than the
+/// rounds made one at a time do, so it is for a caller that wants exactly this radius and that
+/// [`fillet_removing`] has refused, with `refused`: one that would take a smaller radius searches
+/// for it instead.
+///
+/// # Errors
+/// `refused`, with the code it had, where the picks are no such step; or that the work was stopped.
+pub fn paired_riser_rounds(refused: KernelError, body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+    if cancelled() {
+        return Err(crate::watch::cancelled_error("fillet"));
+    }
+    or_refused(refused, || {
+        // Not traced: a problem report's kernel case is the fillet that was refused, the last call
+        // of the trace that failed, and a replay of the case has no setting for the pair.
+        let made = solidcraft_smlib::trace::scoped(None, || {
+            let _pair = solidcraft_smlib::paired_riser_scope();
+            crate::blend_smlib::fillet_removing(body, edges, radius, turn)
+        });
+        Ok(made.and_then(|(b, gone)| Ok((closed(body, b)?, gone))).ok())
+    })
+}
+
 /// A caller's last try at a refused blend (the blend cut off by an open run of walls square to
 /// its face, [`crate::blend_smlib::fillet_removing_into_square_walls`]) as an answer: `None`
 /// where that is refused too, the refusal before it standing; a stop or a cancel is passed on.

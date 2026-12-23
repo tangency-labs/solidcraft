@@ -438,6 +438,12 @@ pub struct BlendOptions {
     /// changed (a second pass, an end piece), checks its own input. `false` (the default):
     /// the input is checked.
     pub input_checked: bool,
+    /// Build only a pair of equal rounds that consumes the riser between their treads
+    /// (`docs/generic-blend.md`), and refuse anything else with [`Error::NoRoom`]. The pair
+    /// places a round elsewhere than the ordinary blend does, so a caller asks for it only once
+    /// every ordinary way it has, its own retries included, has refused. `false` (the default):
+    /// the ordinary blend.
+    pub paired_riser: bool,
     /// (tangency-labs/solidcore#3466) Build a convex blend refused as running into an open run
     /// of walls all square to its face, that its edge runs into at its end, cut off by those
     /// walls carried on ([`round_into_wall::blend_into_walls`]), as the last answer to the
@@ -3651,6 +3657,18 @@ fn blend_impl_tried(
         input_checked: false,
         ..options
     };
+    if options.paired_riser {
+        let round = one_radius(kind, sizes)
+            && corners == Corners::Filled
+            && setbacks.is_empty()
+            && edge_turns.is_empty()
+            && !any_swept(options.turn, edge_turns);
+        return if round {
+            paired_riser(body, order, edges, sizes, options)
+        } else {
+            Err(Error::NoRoom)
+        };
+    }
     let build = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
         or_with_swept_walls(body, order, edges, || {
             blend_impl_in(
@@ -5212,6 +5230,48 @@ fn blend_routes(
         }
         other => other,
     }
+}
+
+/// The rounds of [`BlendOptions::paired_riser`].
+fn paired_riser(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    radii: &[f64],
+    options: BlendOptions,
+) -> Result<Blended> {
+    with_body("paired_riser", body, |k, b| {
+        with_made_faces(k, b, |k, b| {
+            let Some(picked) = asked_edges_on(b, order, edges) else {
+                return Ok(Err(Error::Argument));
+            };
+            let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
+            {
+                let mut session = FilletSession::new(k, b)?;
+                session.prepare_per_edge_constant_radius(
+                    k,
+                    &picked,
+                    radii,
+                    &[FilletSurfaceGeneratorType::Circular],
+                    1,
+                    0.5,
+                )?;
+                if !session.consume_riser(k)? {
+                    return Ok(Err(Error::NoRoom));
+                }
+            }
+            Ok(
+                finish_under(k, std::mem::take(b), expect, options.contract)?.map(|(made, _)| {
+                    *b = made;
+                    Blended {
+                        dropped: vec![false; edges.len()],
+                        holes: Vec::new(),
+                        made: Vec::new(),
+                    }
+                }),
+            )
+        })
+    })?
 }
 
 /// The asked blends of [`crossing_in_turns`]: the edges at `edges` (through `order`, or the
