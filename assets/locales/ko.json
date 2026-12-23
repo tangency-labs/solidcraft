@@ -8795,6 +8795,7 @@
   "ui.plugin_edit_revalidated": "설계가 변경되었습니다. 필드를 검토한 후 적용을 다시 누르세요.",
   "ui.plugin_edit_unknown": "이 플러그인 명령을 사용할 수 없습니다.",
   "ui.plugin_edit_unset": "값 해제",
+  "ui.plugin_hook_no_answer": "플러그인이 자체 값을 보내지 않았습니다. 표시된 값을 확인한 후 사용하려면 버튼을 다시 누르세요.",
   "ui.plugin_hook_unavailable": "플러그인 필드를 업데이트할 수 없습니다. 선언된 필드를 사용합니다.",
   "ui.plugin_hook_waiting": "플러그인 필드 업데이트 중…",
   "ui.plugin_importer_remember": "이 옵션 기억",

@@ -8835,6 +8835,7 @@
   "ui.plugin_edit_revalidated": "設計が変更されました。各フィールドを確認し、もう一度適用を押してください。",
   "ui.plugin_edit_unknown": "このプラグインコマンドは利用できません。",
   "ui.plugin_edit_unset": "未指定にする",
+  "ui.plugin_hook_no_answer": "プラグインから値が送信されませんでした。表示されている値を確認し、使用する場合はもう一度ボタンを押してください。",
   "ui.plugin_hook_unavailable": "プラグインの項目を更新できません。宣言された項目を使用します。",
   "ui.plugin_hook_waiting": "プラグインの項目を更新中…",
   "ui.plugin_importer_remember": "これらのオプションを記憶",

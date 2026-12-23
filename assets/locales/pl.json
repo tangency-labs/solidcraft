@@ -4158,7 +4158,7 @@
   "render.cpu_opaque_required": "Śledzenie promieni na CPU wymaga nieprzezroczystego tła. Wyłącz opcję Przezroczyste tło, aby kontynuować.",
   "render.cpu_options_pending": "Ten panel CPU nie potrafi jeszcze edytować emisji, efektów powierzchni, szkła ani anizotropii. Wyczyść te opcje API przed jego użyciem.",
   "render.cpu_path_depth": "Głębokość ścieżki",
-  "render.cpu_path_help": "Dodaje odbijanie się światła między nieprzezroczystymi powierzchniami i przez obsługiwane kształty szkła. Wymaga renderowania progresywnego i śledzonych cieni. Głębokość ścieżki liczy cieniowane powierzchnie, granice szkła i zdarzenia rozpraszania, zaczynając od pierwszego trafienia (1–16). Głębokość 1 daje bezpośrednie oświetlenie nieprzezroczystych powierzchni; wyższe wartości pozwalają na więcej odbić lub przejść przez szkło i mogą trwać dłużej. Wyłącz oświetlenie pośrednie, aby użyć własnych odbić lub anizotropii.",
+  "render.cpu_path_help": "Dodaje odbijanie się światła między nieprzezroczystymi powierzchniami i przez obsługiwane kształty szkła. Wymaga renderowania progresywnego i śledzonych cieni. Głębokość ścieżki liczy cieniowane powierzchnie, granice szkła i zdarzenia rozpraszania, zaczynając od pierwszego trafienia (1–64). Głębokość 1 daje bezpośrednie oświetlenie nieprzezroczystych powierzchni; wyższe wartości pozwalają na więcej odbić lub przejść przez szkło i mogą trwać dłużej. Wyłącz oświetlenie pośrednie, aby użyć własnych odbić lub anizotropii.",
   "render.cpu_path_lighting": "Oświetlenie pośrednie",
   "render.cpu_path_optics_reason": "Twoje ustawienia zostają zachowane. Wyłącz oświetlenie pośrednie, aby użyć własnych odbić lub anizotropii.",
   "render.cpu_point": "Światło punktowe",
