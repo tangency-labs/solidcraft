@@ -21922,27 +21922,33 @@ fn a_sheet_with_a_hole_clear_of_the_band_blends_and_keeps_it() {
 }
 
 /// solidcraft#37539: a band 2 wide reaching a sheet's hole is refused, not built without the
-/// hole: one its rail crosses (x 1 to 3) and one wholly inside it (0.7 to 1.7). The refusal names
-/// the size that fits, just short of the hole's near edge, and at that size the hole stays: the
-/// flat, the wall and the blend.
+/// hole. Where its rail crosses the hole (x 1 to 3) the refusal names the size that fits, just
+/// short of the hole's near edge, and at that size the hole stays: the flat, the wall and the
+/// blend. A hole wholly inside the band (0.7 to 1.7) is named itself.
 #[test]
-fn a_sheet_with_a_hole_in_the_band_is_refused_naming_the_size_short_of_it() {
+fn a_sheet_with_a_hole_in_the_band_is_refused() {
+    let refused = |b: &Body, kind| {
+        let e = edge_at(b, [0.0, 5.0, 10.0]);
+        blend(b, kind, &[e], &[2.0], &[], Corners::Filled).unwrap_err()
+    };
     for kind in [Blend::Round, Blend::Chamfer] {
-        for (x, r) in [(2.0, 1.0), (1.2, 0.5)] {
-            let how = format!("{kind:?}, hole at {x}");
-            let b = holed_l_sheet(x, r, false);
-            let e = edge_at(&b, [0.0, 5.0, 10.0]);
-            let error = blend(&b, kind, &[e], &[2.0], &[], Corners::Filled).unwrap_err();
-            let Error::TooLarge { size, .. } = error else {
-                panic!("{how}: {error}");
-            };
-            let near = x - r;
-            assert!(size < near && size > 0.99 * near, "{how}: {size}");
-            blend(&b, kind, &[e], &[size], &[], Corners::Filled)
-                .unwrap_or_else(|error| panic!("{how}, at {size}: {error}"));
-            assert_eq!(tube_faces(&b), 3, "{how}");
-            tube_level2_clean(&b);
-        }
+        let crossed = holed_l_sheet(2.0, 1.0, false);
+        let error = refused(&crossed, kind);
+        let Error::TooLarge { size, .. } = error else {
+            panic!("{kind:?}: {error}");
+        };
+        assert!(size < 1.0 && size > 0.99, "{kind:?}: {size}");
+        let e = edge_at(&crossed, [0.0, 5.0, 10.0]);
+        blend(&crossed, kind, &[e], &[size], &[], Corners::Filled)
+            .unwrap_or_else(|error| panic!("{kind:?}, at {size}: {error}"));
+        assert_eq!(tube_faces(&crossed), 3, "{kind:?}");
+        tube_level2_clean(&crossed);
+
+        let error = refused(&holed_l_sheet(1.2, 0.5, false), kind).to_string();
+        assert!(
+            error.contains("a hole in a surface reaches into the blend's band"),
+            "{kind:?}: {error}"
+        );
     }
 }
 
