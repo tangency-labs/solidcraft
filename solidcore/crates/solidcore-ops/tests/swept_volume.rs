@@ -1728,7 +1728,7 @@ fn screw_from(body: &Body, from: f64, to: f64, per_turn: f64) -> Motion {
 
 /// A torus of radii 3 and 1 slid in its own plane, short of its hole's width, past the width of
 /// the hole at its waist, and clear of itself. Its outer and its hole's walls are each two or
-/// more faces side by side on the one torus, which sweep one prism.
+/// more faces side by side on the one torus.
 ///
 /// At height z the torus is the ring between radii a = 3 − w and b = 3 + w, w = √(1 − z²).
 /// Slid by L, the disc of radius b sweeps πb² + 2bL, and what no copy of the ring covers is what

@@ -120,25 +120,40 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
         let kept: Vec<bool> = sorted.front.iter().map(|f| !f).collect();
         return assemble(&sorted, motion, &kept, false, &sorted.front, false);
     }
-    // otherwise the solid united with the prism of each front face, those side by side on one
-    // surface as one prism where the motion allows it
-    let one_each: Vec<Vec<usize>> = sorted
-        .front
-        .iter()
-        .enumerate()
-        .filter(|&(_, &front)| front)
-        .map(|(fi, _)| vec![fi])
+    // otherwise the solid united with the prism of each front face
+    let front = |f: &usize| sorted.front.get(*f) == Some(&true);
+    let one_each: Vec<Vec<usize>> = (0..sorted.front.len())
+        .filter(front)
+        .map(|f| vec![f])
         .collect();
-    let together = fronts_together(&sorted, motion);
-    if together.len() < one_each.len() {
-        match united_with_prisms(cut, &sorted, motion, &together) {
-            Ok(swept) => return Ok(swept),
-            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-            // each face's own prism may still be built and joined
-            Err(_) => {}
+    for &fi in one_each.iter().flatten() {
+        let face = sorted.record.faces.get(fi).ok_or(Error::Exception)?;
+        let surface = surface_of(&face.surface)?;
+        let edges = face_curves(&sorted.record, face)?;
+        // the prism's certificate holds for faces cut where the closed forms say
+        if let Err(why) = kernel::characteristic(&surface, motion, NO_REACH) {
+            if !kernel::prism_embeds(&surface, motion, &edges) {
+                return Err(Error::Unsupported(ACROSS_ITSELF));
+            }
+            return Err(refused(why));
+        }
+        if !kernel::prism_embeds(&surface, motion, &edges) {
+            return Err(Error::Unsupported(ACROSS_ITSELF));
         }
     }
-    united_with_prisms(cut, &sorted, motion, &one_each)
+    let why = match united_with_prisms(cut, &sorted, motion, &one_each) {
+        Err(why) if !matches!(why, Error::Cancelled | Error::OutOfFuel { .. }) => why,
+        done => return done,
+    };
+    // prisms wall to wall along one surface may not unite where one prism of their faces does
+    let together = fronts_together(&sorted, motion);
+    if together.len() == one_each.len() {
+        return Err(why);
+    }
+    match united_with_prisms(cut, &sorted, motion, &together) {
+        Err(e) if !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) => Err(why),
+        done => done,
+    }
 }
 
 /// The front faces of `s` in groups that each sweep one prism: under a slide, the faces on one
@@ -195,19 +210,6 @@ fn united_with_prisms(
     for group in groups {
         let mut mark = vec![false; sorted.front.len()];
         for &fi in group {
-            let face = sorted.record.faces.get(fi).ok_or(Error::Exception)?;
-            let surface = surface_of(&face.surface)?;
-            let edges = face_curves(&sorted.record, face)?;
-            // the prism's certificate holds for faces cut where the closed forms say
-            if let Err(why) = kernel::characteristic(&surface, motion, NO_REACH) {
-                if !kernel::prism_embeds(&surface, motion, &edges) {
-                    return Err(Error::Unsupported(ACROSS_ITSELF));
-                }
-                return Err(refused(why));
-            }
-            if !kernel::prism_embeds(&surface, motion, &edges) {
-                return Err(Error::Unsupported(ACROSS_ITSELF));
-            }
             if let Some(m) = mark.get_mut(fi) {
                 *m = true;
             }
