@@ -4352,7 +4352,7 @@ mod imp {
         /// Whether the mitre cuts away the piece of wall holding `p`: beyond its plane, and near
         /// enough its corner. Further off, the run may cross the plane again and keeps its walls.
         fn removes(&self, p: Vec3) -> bool {
-            (p - self.at).dot(self.normal) >= 0.0 && p.dist(self.at) <= self.reaches
+            crate::PathSeg::beyond_corner(p, self.at, self.normal, self.reaches)
         }
     }
 

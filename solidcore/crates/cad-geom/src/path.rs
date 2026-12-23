@@ -374,6 +374,14 @@ impl PathSpan {
         Some(walked)
     }
 
+    /// Whether `p` lies on or beyond the plane through `corner` square to `normal`, on the side
+    /// the normal points to, and no further than `reach` from the corner: what a mitre there cuts
+    /// away of a wall, whose path may cross the plane again further off.
+    #[must_use]
+    pub fn beyond_corner(p: Vec3, corner: Vec3, normal: Vec3, reach: f64) -> bool {
+        crate::vector::dot((p - corner).into(), normal.into()) >= 0.0 && p.dist(corner) <= reach
+    }
+
     /// The segment the other way round.
     #[must_use]
     pub fn reversed(&self) -> PathSpan {
@@ -552,6 +560,18 @@ mod tests {
         let back = [line(0.0, 0.5), line(0.5, 0.0)];
         let s = PathSpan::length_until_beyond(back, Vec3::new(0.0, 0.0, 0.0), n, 1.0).unwrap();
         assert!((s - 1.0).abs() < 1e-12, "{s}");
+    }
+
+    /// A mitre at the origin whose normal is x, reaching 2: a point on its plane or beyond it is
+    /// cut away up to 2 from the corner, one before the plane or further off is not.
+    #[test]
+    fn a_mitre_cuts_away_only_what_is_beyond_it_and_near_its_corner() {
+        let corner = Vec3::new(0.0, 0.0, 0.0);
+        let normal = Vec3::new(1.0, 0.0, 0.0);
+        let cut =
+            |x: f64, y: f64| PathSpan::beyond_corner(Vec3::new(x, y, 0.0), corner, normal, 2.0);
+        assert!(cut(1.0, 1.0) && cut(0.0, 2.0));
+        assert!(!cut(-0.1, 0.0) && !cut(3.0, 0.0));
     }
 
     /// #29057: a circle and a line on XY run square to Z; a line that rises does not; nothing
