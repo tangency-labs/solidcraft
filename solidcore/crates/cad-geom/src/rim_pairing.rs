@@ -11,6 +11,9 @@ use crate::vec_geom::Vec3Geom;
 
 /// Cells of mean arclength the pairing is shaped on.
 pub const PAIRING_CELLS: usize = 4096;
+/// How far either side a chain's direction is averaged for the spine, in gaps: a section plane
+/// square to the spine then turns slowly enough to pivot outside the blend.
+pub const SPINE_REACH: f64 = 1.0;
 /// How fast one chain's arclength may run ahead of the other's, per unit of their mean: 1.2 keeps
 /// each chain moving at least a quarter as fast as the other.
 pub const PAIRING_SLOPE: f64 = 1.2;
@@ -83,11 +86,14 @@ fn square_partners(
 /// where one chain runs on past the other, the pairs swing from square to those ends over three
 /// times the overhang. "Square" is to a spine that leans to the chain turning faster
 /// ([`TURN_FLOOR`], turning averaged over [`TURN_REACH`] gaps): opposite a straight chain the
-/// pairs leave a bend square to it and fan out or bunch on the straight one. Near a bend that spine
-/// follows the bent chain, so a chord square to it can reach far along the straight chain: a
-/// partner whose chord leans more than 45 degrees off square to either chain's own direction
-/// ([`PARTNER_LEAN`]) pairs nothing. The pairing is then smoothed over [`PAIRING_SMOOTH`] gaps,
-/// the swings to the ends kept as they are. `None` when the chains do not run side by side.
+/// pairs leave a bend nearly square to it and fan out or bunch on the straight one. Each chain's
+/// direction is averaged over [`SPINE_REACH`] gaps for the spine: a spine that turned with a bend
+/// tighter than the gap would turn the section planes about a line between the chains, and
+/// neighbouring sections would cross there. Near a bend that spine follows the bent chain, so a
+/// chord square to it can reach far along the straight chain: a partner whose chord leans more
+/// than 45 degrees off square to either chain's own direction ([`PARTNER_LEAN`]) pairs nothing.
+/// The pairing is then smoothed over [`PAIRING_SMOOTH`] gaps, the swings to the ends kept as they
+/// are. `None` when the chains do not run side by side.
 #[must_use]
 pub fn square_pairing(a: &[Vec3], b: &[Vec3]) -> Option<Pairing> {
     let along = |p: &[Vec3]| -> Vec<f64> {
@@ -118,9 +124,25 @@ pub fn square_pairing(a: &[Vec3], b: &[Vec3]) -> Option<Pairing> {
         .collect();
     chords.sort_by(f64::total_cmp);
     let gap = *chords.get(chords.len() / 2)?;
+    let smoothed = |d: &[Vec3], at: &[f64]| -> Option<Vec<Vec3>> {
+        let part = |f: fn(&Vec3) -> f64| {
+            averaged(
+                &d.iter().map(f).collect::<Vec<f64>>(),
+                at,
+                SPINE_REACH * gap,
+            )
+        };
+        let (x, y, z) = (part(|v| v.x)?, part(|v| v.y)?, part(|v| v.z)?);
+        x.iter()
+            .zip(&y)
+            .zip(&z)
+            .map(|((x, y), z)| Vec3::new(*x, *y, *z).normalized())
+            .collect()
+    };
     let weighed = |d: &[Vec3], at: &[f64]| -> Option<Vec<Vec3>> {
         let rates = averaged(&turning_rates(d, at)?, at, TURN_REACH * gap)?;
-        d.iter()
+        smoothed(d, at)?
+            .iter()
             .zip(rates)
             .map(|(v, k)| Some(*v * ((k * gap) * (k * gap) + TURN_FLOOR * TURN_FLOOR)))
             .collect()

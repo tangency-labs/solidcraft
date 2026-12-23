@@ -769,18 +769,46 @@ fn a_blend_leaves_each_edge_carrying_its_face_on_past_it() {
 #[test]
 fn a_blend_opposite_a_rounded_jog_meets_both_rims_straight_across_clear_of_it() {
     // The box's rim blended to the jogged block's (#35201). 25 clear of the jog each cross-section
-    // meets both rims straight across; beside it they lean at most 6.5 along x. The blend passes
-    // SMLib's check and stitches to both bodies.
+    // meets both rims straight across; beside it they lean at most 7 along x. The fan beside the
+    // jog's rounds pivots outside the blend, so it does not fold. The blend passes SMLib's check
+    // and stitches to both bodies.
     let (low, step, picks) = box_and_jogged_block();
     let blend =
         |stitch: bool| blend_between(&low, &[Vec3::new(50.0, 0.0, 10.0)], &step, &picks, [Continuity::G1; 2], [0.0; 2], None, None, 41, stitch);
     let (made, gap) = blend(false).unwrap();
     let (worst, (clear, at)) = leans_along_x(&made, 40.0);
     assert!(clear < 0.05, "clear of the jog a cross-section leans {clear} along x at x = {at}");
-    assert!(worst <= 6.5, "the cross-sections lean up to {worst} along x");
+    assert!(worst <= 7.0, "the cross-sections lean up to {worst} along x");
     assert!(gap <= BLEND_FIT, "the boundary lies {gap} off its edges");
+    let turn = worst_neighbour_turn(&made);
+    assert!(turn < 30.0, "neighbouring normals turn by {turn} degrees");
     assert!(crate::validation::failing_check(&made).unwrap().passed(), "SMLib's check of the blend");
     blend(true).unwrap_or_else(|e| panic!("stitched: {e}"));
+}
+
+/// The largest angle (degrees) between the normals of neighbouring points of the blend's face,
+/// on a grid of 2001 along by 41 across: a fold turns them by most of 180.
+fn worst_neighbour_turn(made: &Body) -> f64 {
+    let (surf, [[u0, u1], [v0, v1]]) = the_face(made).unwrap();
+    let (along, across) = (2000, 40);
+    let normal = |i: u32, j: u32| {
+        let (u, v) = (u0 + (u1 - u0) * f64::from(i) / f64::from(along), v0 + (v1 - v0) * f64::from(j) / f64::from(across));
+        let (_, su, sv) = surf.derivs(u, v).unwrap();
+        su.cross(sv).normalized().unwrap()
+    };
+    let mut worst = 0.0f64;
+    for i in 0..=along {
+        for j in 0..=across {
+            let n = normal(i, j);
+            if i < along {
+                worst = worst.max(angle_deg(n, normal(i + 1, j)));
+            }
+            if j < across {
+                worst = worst.max(angle_deg(n, normal(i, j + 1)));
+            }
+        }
+    }
+    worst
 }
 
 /// How far the blend's cross-sections (its face's lines across, from boundary to boundary) lean
@@ -805,8 +833,9 @@ fn leans_along_x(made: &Body, x: f64) -> (f64, (f64, f64)) {
 fn a_blend_opposite_a_rounded_climb_lies_on_both_rims_and_stitches() {
     // A box's top front rim, straight from (0, 0, 10) to (100, 0, 10), blended to the front rim of
     // a block 6 out whose top climbs from z 14 to 24 at x = 40, both corners of the climb rounded
-    // (radius 4), leaving 2 of wall between them (#35201). Paired square, its control net folds,
-    // so it is blended at even stations: it passes SMLib's check, lies on both rims and stitches.
+    // (radius 4), leaving 2 of wall between them (#35201). Paired square, 25 clear of the climb
+    // each cross-section meets both rims straight across, and the fan beside the rounds does not
+    // fold. It passes SMLib's check, lies on both rims and stitches.
     let low = box_solid(Vec3::new(0.0, -20.0, 0.0), Vec3::new(100.0, 0.0, 10.0)).unwrap();
     let block = box_solid(Vec3::new(0.0, 6.0, 0.0), Vec3::new(100.0, 26.0, 24.0)).unwrap();
     let notch = box_solid(Vec3::new(-1.0, 5.0, 14.0), Vec3::new(40.0, 27.0, 25.0)).unwrap();
@@ -822,7 +851,11 @@ fn a_blend_opposite_a_rounded_climb_lies_on_both_rims_and_stitches() {
     let blend =
         |stitch: bool| blend_between(&low, &[Vec3::new(50.0, 0.0, 10.0)], &step, &picks, [Continuity::G1; 2], [0.0; 2], None, None, 41, stitch);
     let (made, gap) = blend(false).unwrap();
+    let (_, (clear, at)) = leans_along_x(&made, 40.0);
+    assert!(clear < 0.05, "clear of the climb a cross-section leans {clear} along x at x = {at}");
     assert!(gap <= BLEND_FIT, "the boundary lies {gap} off its edges");
+    let turn = worst_neighbour_turn(&made);
+    assert!(turn < 30.0, "neighbouring normals turn by {turn} degrees");
     assert!(crate::validation::failing_check(&made).unwrap().passed(), "SMLib's check of the blend");
     blend(true).unwrap_or_else(|e| panic!("stitched: {e}"));
 }
