@@ -1518,7 +1518,7 @@ impl Session {
 mod tests {
     use serde_json::json;
 
-    use super::{MEASURED, PROBES, SOLVES, difference};
+    use super::{PROBES, SOLVES, difference};
     use crate::Session;
     use std::sync::Arc;
 
@@ -1670,6 +1670,7 @@ mod tests {
 
     /// `body` with the faces round its cavity (its second shell) pointing the other way, as 0.69.0
     /// read a cavity a STEP file writes inside out: it adds the cavity to the volume.
+    #[cfg(feature = "solidcore")]
     fn cavity_turned(body: &solidcraft_kernel::Body) -> solidcraft_kernel::Body {
         let mut record = body.record().clone();
         let [_, solidcraft_kernel::api::record::brep::Shell::Faces { faces, .. }] = record.shells.as_mut_slice() else {
@@ -1682,6 +1683,7 @@ mod tests {
     }
 
     /// A 20 mm cube hollowed to a 1 mm wall with nothing open: its cavity is an 18 mm cube.
+    #[cfg(feature = "solidcore")]
     fn hollow_cube() -> Session {
         let mut s = Session::default();
         s.execute("solid.box", &json!({"body_name": "Cube", "length": 20, "width": 20, "height": 20})).unwrap();
@@ -1691,6 +1693,7 @@ mod tests {
 
     /// #37070: a cavity that was filled and is now hollow has every face where it was, pointing
     /// the other way. The saved volume is `20³ + 18³`, the rebuilt one `20³ - 18³`.
+    #[cfg(feature = "solidcore")]
     #[test]
     fn a_cavity_turned_inside_out_is_said_with_both_volumes() {
         let s = hollow_cube();
@@ -1701,14 +1704,15 @@ mod tests {
         let said = |a, b| difference(a, Some(b));
         assert_eq!(said(&saved, rebuilt).as_deref(), Some("volume 13832.000 mm³ saved, 2168.000 mm³ rebuilt"));
         assert_eq!(said(rebuilt, &saved).as_deref(), Some("volume 2168.000 mm³ saved, 13832.000 mm³ rebuilt"));
-        MEASURED.with(|n| n.set(0));
+        super::MEASURED.with(|n| n.set(0));
         assert_eq!((said(rebuilt, rebuilt), said(&saved, &saved)), (None, None));
-        assert_eq!(MEASURED.with(std::cell::Cell::get), 0, "a body that did not change is not measured");
+        assert_eq!(super::MEASURED.with(std::cell::Cell::get), 0, "a body that did not change is not measured");
     }
 
     /// #37070 where the faces come back in another order too, so their normals tell the cavity
     /// turned: a 30 x 30 x 5 mm plate with four holes of radius 2, hollowed to a 1 mm wall. It
     /// holds `4500 - 80 pi` round a cavity of `28 * 28 * 3 - 4 * 9 pi * 3`.
+    #[cfg(feature = "solidcore")]
     #[test]
     fn a_cavity_turned_inside_out_is_said_with_its_faces_in_another_order() {
         let hollow = |reversed: bool| {
@@ -1725,9 +1729,9 @@ mod tests {
             })
             .count();
         assert!(moved > 0, "the faces come back in another order");
-        MEASURED.with(|n| n.set(0));
+        super::MEASURED.with(|n| n.set(0));
         assert_eq!(difference(one, Some(other)), None);
-        assert_eq!(MEASURED.with(std::cell::Cell::get), 0, "faces in another order that point the same way are not measured");
+        assert_eq!(super::MEASURED.with(std::cell::Cell::get), 0, "faces in another order that point the same way are not measured");
         let mut saved = one.clone();
         saved.body = cavity_turned(&one.body);
         let (outer, cavity) = (4500.0 - 80.0 * std::f64::consts::PI, 2352.0 - 108.0 * std::f64::consts::PI);
@@ -1738,6 +1742,7 @@ mod tests {
     /// Opening a design whose saved model has the cavity filled says so. The saved body can't be
     /// kept: a base feature reads its cavity hollow, which the same comparison notices, so the
     /// design shows the rebuilt one.
+    #[cfg(feature = "solidcore")]
     #[test]
     fn opening_a_design_saved_with_its_cavity_filled_says_it_came_out_differently() {
         let mut old = hollow_cube();
