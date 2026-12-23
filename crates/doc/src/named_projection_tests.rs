@@ -1816,12 +1816,28 @@ fn a_deleted_member_saved_in_the_older_name_form_names_the_same_family() {
     assert_eq!(crate::project::omit_name("F2:+x|F3:+z"), "F2:+x|F3:+z", "a name with nothing nested is kept as it is");
 }
 
+/// The edge of `b` at `p`, named by the numbers of its two faces, as a body past the naming depth
+/// limit named it in designs saved before #38339.
+fn numbered_edge_at(b: &crate::ModelBody, p: Vec3) -> String {
+    let topology = b.body.topology();
+    let edge =
+        (0..topology.edge_count()).find(|&i| solidcraft_kernel::edge_distance(&b.body, i, p).ok().flatten().is_some_and(|d| d < 1e-6)).unwrap();
+    let mut faces = topology.edge_face_pair(edge).unwrap().map(|f| format!("{}:face:{f}", b.name));
+    faces.sort();
+    faces.join("|")
+}
+
+/// The face of `b` at `p`, named by its number, as [`numbered_edge_at`] names an edge.
+fn numbered_face_at(b: &crate::ModelBody, p: Vec3) -> String {
+    format!("{}:face:{}", b.name, b.body.face_at_point(p).unwrap().unwrap())
+}
+
 #[test]
 fn a_pick_named_by_position_past_the_depth_limit_survives_deleting_unrelated_features() {
-    // #20956: 400 unrelated boxes put the naming depth past its limit, so the box made after them
-    // names its faces by position (`Cleat:face:k`) and a chamfer picked on it stores that name.
-    // Deleting the first boxes brings the depth back under the limit: the box is named from its
-    // history again, and the stored name must still find the edge picked.
+    // #20956: 400 unrelated boxes put the naming depth past its limit. The box made after them
+    // named its faces by position (`Cleat:face:k`) in the designs saved so far, and a chamfer picked
+    // on it stored that name. It is named from its history now, with those boxes and after the first
+    // of them are deleted (#38339), and the stored name must still find the edge picked.
     let pick = Vec3::new(25., 100., 20.);
     let design = |first: usize, chamfer: Option<&str>| {
         let mut features: Vec<serde_json::Value> = (first..400)
@@ -1850,21 +1866,17 @@ fn a_pick_named_by_position_past_the_depth_limit_survives_deleting_unrelated_fea
     let past = design(0, None);
     let state = past.state();
     let cleat = state.body("Cleat").unwrap();
-    let edge = crate::naming::edge_names(cleat)
-        .into_iter()
-        .enumerate()
-        .find(|(i, _)| solidcraft_kernel::edge_distance(&cleat.body, *i, pick).ok().flatten().is_some_and(|d| d < 1e-6))
-        .map(|(_, n)| n)
-        .unwrap();
-    assert!(edge.starts_with("Cleat:face:"), "past the limit the box is named by position: {edge}");
+    let edge = numbered_edge_at(cleat, pick);
+    assert!(crate::naming::face_names(cleat).iter().all(|n| n.starts_with("F401:")), "{:?}", crate::naming::face_names(cleat));
     // Its top face, saved by position too.
     let top = Vec3::new(25., 110., 20.);
-    let face = crate::naming::face_names(cleat)
-        .iter()
-        .find(|n| crate::name_lookup::locate_face(&state, n, top).is_some_and(|hit| hit.on_point))
-        .cloned()
-        .unwrap();
-    assert!(face.starts_with("Cleat:face:"), "{face}");
+    let face = numbered_face_at(cleat, top);
+    let hit = crate::name_lookup::locate_face(&state, &face, top).unwrap();
+    assert_eq!((state.bodies[hit.body].name.as_str(), hit.on_point, hit.verified), ("Cleat", true, false));
+    assert_eq!(crate::naming::face_names(cleat)[hit.face], "F401:+z");
+    let model = design(0, Some(&edge));
+    assert!(model.result(402).unwrap().error.is_none(), "{:?}", model.result(402).unwrap().error);
+    assert_eq!(model.state().body("Cleat").unwrap().body.face_count(), 7, "one chamfer face added");
 
     let under = design(10, None);
     let state = under.state();
@@ -1887,7 +1899,7 @@ fn a_pick_named_by_position_past_the_depth_limit_survives_deleting_unrelated_fea
 
 #[test]
 fn a_blend_named_by_position_past_the_naming_limit_takes_the_edge_its_pick_lies_on() {
-    // #26833: past the naming depth limit a blend stores its edge by the numbers of its two faces
+    // #26833: past the naming depth limit a blend stored its edge by the numbers of its two faces
     // (`Cleat:face:1|Cleat:face:5`), their places in the kernel's order, and builds have ordered
     // the same body's faces otherwise. A chamfer saved with the name another build gave the top
     // edge finds a bottom edge here, and the saved pick lies on the top edge. On a body that has
@@ -1928,21 +1940,7 @@ fn a_blend_named_by_position_past_the_naming_limit_takes_the_edge_its_pick_lies_
     let plain = design(None);
     let state = plain.state();
     let cleat = state.body("Cleat").unwrap();
-    let edge_at = |p: Vec3| {
-        crate::naming::edge_names(cleat)
-            .into_iter()
-            .enumerate()
-            .find(|(i, _)| solidcraft_kernel::edge_distance(&cleat.body, *i, p).ok().flatten().is_some_and(|d| d < 1e-6))
-            .map(|(_, n)| n)
-            .unwrap()
-    };
-    let face_at = |p: Vec3| {
-        crate::naming::face_names(cleat)
-            .iter()
-            .find(|n| crate::name_lookup::locate_face(&state, n, p).is_some_and(|hit| hit.on_point))
-            .cloned()
-            .unwrap()
-    };
+    let (edge_at, face_at) = (|p: Vec3| numbered_edge_at(cleat, p), |p: Vec3| numbered_face_at(cleat, p));
     let (along_x, box_then) = ([1., 0., 0.], [50., 120., 20.]);
 
     // The name another build gave the picked edge is this build's name for the edge below it.

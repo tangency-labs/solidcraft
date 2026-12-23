@@ -2531,11 +2531,12 @@ fn a_result_shown_before_its_check_refuses_it_is_not_kept() {
     }
 }
 
-/// Boxes with one rounded edge each, past the 400 features a body's names are worked out from
-/// history for: the bodies after that name their faces by place. Deleting a box, or adding one,
-/// moves bodies across that limit, and a round whose edge was named on the other side of it does
-/// what it does in the design opened afresh: it fails there, so what it did before is not kept
-/// (#20956). What stays on its side is kept: an undo evaluates nothing again.
+/// Boxes with one rounded edge each, past the 400 features that bodies are named from geometry
+/// for. Deleting a box, or adding one, moves bodies across that limit, and each round does what it
+/// does in the design opened afresh (#20956): it finds its edge on either side, since a box is
+/// named from its own history wherever it stands (#38339: with one box added first, the round
+/// that came past the limit failed). What stays on its side is kept: an undo evaluates nothing
+/// again.
 #[test]
 fn rounds_past_the_naming_limit_are_as_in_the_design_opened_afresh() {
     let boxes = 205;
@@ -2554,7 +2555,7 @@ fn rounds_past_the_naming_limit_are_as_in_the_design_opened_afresh() {
     let mut added = doc.clone();
     boxed(&mut added, 0, "Added", -20.0, &["Added"]);
     added.features.rotate_right(1);
-    for (what, d, failed) in [("first deleted", without(&[1]), 0), ("middle deleted", without(&[boxes / 2]), 0), ("one added first", added, 1)] {
+    for (what, d, failed) in [("first deleted", without(&[1]), 0), ("middle deleted", without(&[boxes / 2]), 0), ("one added first", added, 0)] {
         m.evaluate(&d);
         assert_eq!(m.results.iter().filter(|r| r.error.is_some()).count(), failed, "{what}");
         same_as_opened(&m, &d, what);
@@ -2562,6 +2563,47 @@ fn rounds_past_the_naming_limit_are_as_in_the_design_opened_afresh() {
         assert_eq!(m.last_recomputed, 0, "{what}, undone");
     }
     same_as_opened(&m, &doc, "all undone");
+}
+
+/// Past the 400 features, the names a design is saved with are the ones it is evaluated with afresh,
+/// and so are those of a feature added after it was opened. A body whose own history is that long
+/// is still named by position, however few features the design has besides.
+#[test]
+fn names_past_the_naming_limit_are_saved_as_they_are_worked_out() {
+    let mut doc = rounded_boxes(205);
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    no_errors(&m);
+    let names = |m: &Model, body: &str| {
+        let state = m.state();
+        let b = state.body(body).unwrap();
+        (crate::naming::face_names(b).to_vec(), crate::naming::edge_names(b), b.names.chain())
+    };
+    let last = names(&m, "Block 205");
+    assert!(last.0.iter().all(|n| n.starts_with("F409:") || n.starts_with("F410:blend(")), "{last:?}");
+    assert_eq!(last.2, 2, "a box and its round");
+
+    let saved = m.saved(&doc).unwrap();
+    let mut opened = Model::adopt(&doc, &saved).unwrap();
+    assert_eq!(names(&opened, "Block 205"), last);
+    add_in(&mut doc, 0, "Shell", serde_json::json!({"type": "shell", "faces": [[4085.0, 5.0, 0.0]], "thickness": "1", "body": "Block 205"}));
+    m.evaluate(&doc);
+    opened.evaluate(&doc);
+    no_errors(&opened);
+    assert_eq!(names(&opened, "Block 205"), names(&m, "Block 205"));
+    assert_eq!(names(&m, "Block 205").2, 3);
+
+    // One body moved over and over.
+    let mut doc = Document::new("a long history");
+    boxed(&mut doc, 0, "Part", 0.0, &["Part"]);
+    for i in 1..crate::naming::MAX_DEPTH + 4 {
+        add_in(&mut doc, 0, &format!("Move {i}"), serde_json::json!({"type": "move", "bodies": ["Part"], "translate": ["0", "0", "1"]}));
+    }
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    no_errors(&m);
+    let part = names(&m, "Part");
+    assert!(part.0.iter().all(|n| n.starts_with("Part:face:")), "{part:?}");
 }
 
 /// splitmix64, so each run makes the same edits.

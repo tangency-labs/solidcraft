@@ -154,6 +154,8 @@ pub struct NameCell {
     /// How deep the chain of features that named it is, for names taken from a saved model
     /// (which has no origin): see [`NameCell::depth`].
     saved_depth: Option<usize>,
+    /// How many bodies in a row the names are worked out through: see [`NameCell::chain`].
+    chain: usize,
     /// Whether the names came from a saved model, with nothing to work them out from again.
     saved: bool,
 }
@@ -164,9 +166,16 @@ impl NameCell {
     }
     /// Names of a body made by `origin`'s feature, following `lineage` where it is known.
     pub(crate) fn traced(origin: Option<Arc<NamingOrigin>>, lineage: Option<Arc<Lineage>>) -> Self {
+        let chain = match (origin.as_deref(), lineage.as_deref()) {
+            (Some(o), Some(lineage)) => chain_through(&o.before, lineage) + 1,
+            // Named from any body before it, or, past the limit, by position.
+            (Some(o), None) if o.depth < MAX_DEPTH => o.depth,
+            _ => 1,
+        };
         NameCell {
             origin,
             cached_construction: None,
+            chain,
             lineage,
             names: Arc::new(OnceLock::new()),
             edge_names: Arc::new(OnceLock::new()),
@@ -186,6 +195,7 @@ impl NameCell {
     /// component, a placed instance) does not name every face of every moved body up front.
     pub fn same(body: &ModelBody) -> Self {
         let mut cell = Self::traced(None, None);
+        cell.chain = body.names.chain + 1;
         cell.copy_of = Some(Arc::new(body.clone()));
         cell
     }
@@ -194,8 +204,20 @@ impl NameCell {
     pub(crate) fn saved(names: Arc<Names>, depth: Option<usize>) -> Self {
         let mut cell = Self::shared(names);
         cell.saved_depth = depth;
+        cell.chain = depth.unwrap_or(1);
         cell.saved = true;
         cell
+    }
+    /// Names a saved model kept, worked out through `chain` bodies ([`NameCell::chain`]).
+    pub(crate) fn with_chain(mut self, chain: usize) -> Self {
+        self.chain = chain;
+        self
+    }
+    /// How many bodies in a row the body's names are worked out through, each made from the one
+    /// before it. Unlike [`NameCell::depth`], which counts every feature before the body, it
+    /// counts only what the body is made from: 1 for a box, however late it is made.
+    pub(crate) fn chain(&self) -> usize {
+        self.chain
     }
     /// How deep the chain of features that named the body is (`None`: not made by a feature).
     pub(crate) fn depth(&self) -> Option<usize> {
@@ -225,13 +247,20 @@ impl NameCell {
         {
             let stem = format!("{old}:face:");
             let faces = names.faces.iter().map(|n| n.strip_prefix(&stem).map_or_else(|| n.clone(), |k| format!("{new}:face:{k}"))).collect();
-            let mut cell = Self::saved(Arc::new(crate::history_names::Names::new(faces, names.info.clone())), self.saved_depth);
+            let mut info = names.info.clone();
+            for synonym in info.iter_mut().flat_map(|i| &mut i.synonyms) {
+                if let Some(k) = synonym.strip_prefix(&stem) {
+                    *synonym = format!("{new}:face:{k}");
+                }
+            }
+            let mut cell = Self::saved(Arc::new(crate::history_names::Names::new(faces, info)), self.saved_depth).with_chain(self.chain);
             cell.lineage = self.lineage.clone();
             return cell;
         }
         let mut cell = Self::traced(self.origin.clone(), self.lineage.clone());
         cell.copy_of = self.copy_of.clone();
         cell.saved_depth = self.saved_depth;
+        cell.chain = self.chain;
         cell
     }
     fn shared(names: Arc<Names>) -> Self {
@@ -246,6 +275,7 @@ impl NameCell {
             vertex_names: Arc::new(OnceLock::new()),
             copy_of: None,
             saved_depth: None,
+            chain: 1,
             saved: false,
         }
     }
@@ -330,15 +360,77 @@ pub use crate::name_lookup::{
 };
 pub use crate::piece_names::parent_piece;
 
-/// Deeper chains than this are named by position only (bounded work and stack).
+/// A body with this many features before it is named from its exact history alone, never from
+/// geometry (which reads every body before it), and one whose own history is this long
+/// ([`NameCell::chain`]) by position only: bounded work and stack.
 pub(crate) const MAX_DEPTH: usize = 400;
+
+/// The longest [`NameCell::chain`] of the bodies in `before` that `lineage` names a body after.
+fn chain_through(before: &ModelState, lineage: &Lineage) -> usize {
+    use crate::lineage::Operand;
+    // Few bodies are looked for in their order, many (a pattern's sources) by name at once.
+    let by_name = (lineage.operands.len() > 8).then(|| before.bodies_by_name());
+    let of = |name: &str| match &by_name {
+        Some(bodies) => bodies.get(name).copied(),
+        None => before.bodies.iter().find(|b| b.name == name),
+    };
+    lineage
+        .operands
+        .iter()
+        .map(|operand| match operand.as_ref() {
+            Operand::Body(name) | Operand::Copy { body: name, .. } | Operand::Inner(name) | Operand::Grown { body: Some(name), .. } => {
+                of(name).map_or(0, |b| b.names.chain)
+            }
+            Operand::Historical(body) => body.names.chain,
+            Operand::Stage(stage) => chain_through(before, &stage.lineage),
+            Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } => 0,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Whether a body named by `cell`, made by `o`'s feature, may take names from its history: past
+/// [`MAX_DEPTH`] only while its own history is short of it.
+fn follows_history(cell: &NameCell, o: &NamingOrigin) -> bool {
+    o.depth < MAX_DEPTH || (cell.lineage.is_some() && cell.chain < MAX_DEPTH)
+}
+
+/// The name of face `k` of a body `body` by its number among the body's faces.
+fn by_number(body: &str, k: usize) -> String {
+    format!("{body}:face:{k}")
+}
+
+/// Whether `name` is a face's number on its body (see [`by_number`]), or on a copy of it.
+pub(crate) fn is_number(name: &str) -> bool {
+    name.contains(":face:")
+        && crate::persistent_name::FaceName::parse(name).is_ok_and(|n| matches!(n.base, crate::persistent_name::Base::BodyFace { .. }))
+}
+
+/// Names of body `b`, made past [`MAX_DEPTH`], from its exact history (`names`): as any body's, and
+/// each face answers to its number too. Every such face was named by its number alone in designs
+/// saved before, so what they picked is found as it was picked. Numbers of the bodies it was made
+/// from say nothing of its own faces. `None` where the history names a face by a number itself (it
+/// starts at a body without one).
+fn numbered_too(b: &ModelBody, names: Names) -> Option<Names> {
+    if names.faces.iter().any(|name| is_number(name)) {
+        return None;
+    }
+    let mut info = names.info;
+    for (k, face) in info.iter_mut().enumerate() {
+        face.synonyms.retain(|name| !is_number(name));
+        face.aliases.retain(|name| !is_number(name));
+        face.synonyms.push(by_number(&b.name, k));
+    }
+    Some(Names::new(Arc::unwrap_or_clone(names.faces), info))
+}
 
 /// How deep the bodies a feature makes on `before` are in the chain of features that named them.
 pub(crate) fn depth_after(before: &ModelState) -> usize {
     before.bodies.iter().filter_map(|b| b.names.depth()).max().unwrap_or(0) + 1
 }
 
-/// Whether the bodies a feature makes on `before` are past [`MAX_DEPTH`], named by position.
+/// Whether the bodies a feature makes on `before` are past [`MAX_DEPTH`]: named from their exact
+/// history alone, or by position.
 pub(crate) fn past_limit(before: &ModelState) -> bool {
     depth_after(before) >= MAX_DEPTH
 }
@@ -763,12 +855,12 @@ const WARM_STEP: usize = 16;
 const MAX_CHAIN: usize = 100_000;
 
 /// The body `b`'s names are worked out from first: the body it is a moved copy of, else the
-/// body of its name before the feature that made it (`None`: none, or past [`MAX_DEPTH`]).
+/// body of its name before the feature that made it (`None`: none, or named by position).
 fn predecessor(b: &ModelBody) -> Option<&ModelBody> {
     if let Some(source) = &b.names.copy_of {
         return Some(source);
     }
-    let o = b.names.origin.as_ref().filter(|o| o.depth < MAX_DEPTH)?;
+    let o = b.names.origin.as_ref().filter(|o| follows_history(&b.names, o))?;
     o.before.body(&b.name)
 }
 
@@ -906,9 +998,15 @@ fn resolve_names_no_mesh(b: &ModelBody, limit: usize) -> Option<Arc<Names>> {
         if b.body.is_mesh() {
             return None;
         }
-        let fallback = Arc::new(Names::unverified((0..b.body.face_count()).map(|k| format!("{}:face:{k}", b.name)).collect(), &[], None));
-        let _ = b.names.names.set(fallback.clone());
-        return Some(fallback);
+        let by_position = || Names::unverified((0..b.body.face_count()).map(|k| by_number(&b.name, k)).collect(), &[], None);
+        let names = match b.names.lineage.as_ref().filter(|_| follows_history(&b.names, o)) {
+            // What this can't work out here, [`names`] may still.
+            Some(lineage) => numbered_too(b, crate::history_names::derive_exact_no_mesh(b, o, lineage)?).unwrap_or_else(by_position),
+            None => by_position(),
+        };
+        let names = Arc::new(names);
+        let _ = b.names.names.set(names.clone());
+        return Some(names);
     }
     let lineage = b.names.lineage.as_ref()?;
     let derived = Arc::new(crate::history_names::derive_exact_no_mesh(b, o, lineage)?);
@@ -954,6 +1052,7 @@ pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
         vertex_names: b.names.vertex_names.clone(),
         copy_of: None,
         saved_depth: b.names.depth(),
+        chain: b.names.chain,
         saved: true,
     })
 }
@@ -984,7 +1083,11 @@ pub(crate) fn names(b: &ModelBody) -> Arc<Names> {
                     let centres = || face_centres(b).unwrap_or_default();
                     Names::unverified(geometric_names(b, o, face_count(b)), &mesh_adjacency(b), crate::history_names::by_place(&o.feature, &centres))
                 }),
-                _ => Names::unverified((0..face_count(b)).map(|k| format!("{}:face:{k}", b.name)).collect(), &[], None),
+                past => past
+                    .filter(|o| follows_history(&b.names, o))
+                    .and_then(|o| crate::history_names::derive(b, o, b.names.lineage.as_ref()?))
+                    .and_then(|names| numbered_too(b, names))
+                    .unwrap_or_else(|| Names::unverified((0..face_count(b)).map(|k| by_number(&b.name, k)).collect(), &[], None)),
             };
             Arc::new(names)
         })
