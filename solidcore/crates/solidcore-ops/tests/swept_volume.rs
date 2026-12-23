@@ -299,6 +299,48 @@ fn a_square_bar_on_its_edge_swung() {
     );
 }
 
+/// A creased bar (brep-bench's convex polyhedron with corners `a u + b v + h n`, `h` in -4, 0, 4,
+/// `a` from `10 + |h| tan 2°` to `13 - |h| tan 2°`, `|b| ≤ 2 - |h| tan 2°`, `u = x`,
+/// `v = (0, cos 20°, -sin 20°)`, `n = (0, sin 20°, cos 20°)`) built as a degree-1 loft of its
+/// three rectangles, turned 280° about z: no corner is on the axis and the turn is short of a
+/// whole one. The bar is convex, so each section square to z is a convex polygon and the swept
+/// solid's section is the area that polygon sweeps; integrated over height that is 1609.881864
+/// (the slice truth of tangency-labs/scx's catalogue, `creased-bar-turned-refused`).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's bar and closed form, not ops computing geometry
+fn a_creased_bar_turned_280_degrees() {
+    let t = det::tan(degrees(2.0));
+    let (s, c) = det::sin_cos(degrees(20.0));
+    let rectangle = |h: f64| {
+        let d = h.abs() * t;
+        let corner = |a: f64, b: f64| [a, b * c + h * s, -b * s + h * c];
+        polygon(&[
+            corner(10.0 + d, -2.0 + d),
+            corner(13.0 - d, -2.0 + d),
+            corner(13.0 - d, 2.0 - d),
+            corner(10.0 + d, 2.0 - d),
+        ])
+    };
+    let bar =
+        solidcore_ops::sweep::loft(&[rectangle(-4.0), rectangle(0.0), rectangle(4.0)], 1, true)
+            .unwrap();
+    let v = bar.volume(1e-10).unwrap();
+    assert!((v - 88.385_868_831).abs() <= 1e-6 * v, "bar volume {v}");
+    let swept = swept_volume(
+        &bar,
+        &Motion::Turn {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: degrees(280.0),
+        },
+    )
+    .unwrap();
+    let report = swept.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let v = swept.volume(1e-10).unwrap();
+    assert!((v - 1_609.881_864).abs() <= 1e-6 * v, "swept volume {v}");
+}
+
 /// swept/drum-swung-partway-into-ring-sector: 80π/3 − (πr²/2 + (π/6)·2Dr)·1.
 #[test]
 fn a_drum_swung_partway_into_a_ring_sector() {

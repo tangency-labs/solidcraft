@@ -742,6 +742,11 @@ fn keep_bodies(s: &mut Session, saved_state: &ModelState, edited: Option<&[(Stri
             ));
             continue;
         }
+        // Its faces have other numbers than the design now uses: a joint on it would go to another face.
+        if before.doc.faces_renumbered {
+            warnings.push(not_kept(&body.name, &why, "faces something else in the design is on have new names"));
+            continue;
+        }
         match freeze(s, body) {
             Ok(frozen) => candidates.push((body, why, still_built, frozen)),
             Err(e) => warnings.push(not_kept(&body.name, &why, &e.to_string())),
