@@ -1337,26 +1337,35 @@ fn named_edge_at(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Ve
 }
 
 /// The free edge of sheet `sk` between the two faces the edge name `name` names, whatever piece of
-/// them it was, that lies nearest `near`. A flange taller than its neighbour steps out past it
-/// (#19758), so an edge saved whole is several edges, of which the ones beside the neighbour lie on
-/// a rip and are not free; without the neighbour a piece is the whole edge again. The step moves
-/// the edge by the gap, so the saved point need not lie on it.
+/// them it was, where the edge at the saved point `near` went. A flange taller than its neighbour
+/// steps out past it (#19758), so an edge saved whole is several edges, of which the ones beside the
+/// neighbour lie on a rip and are not free; without the neighbour a piece is the whole edge again.
+/// The step moves the edge by the gap, so the saved point need not lie on it.
+///
+/// It is the free edge that runs past the saved point. Where the edge that does is on a rip, an edge
+/// saved whole is on its nearest free piece. Where none does, a cut took the edge there, and what is
+/// left of it farther along is another edge: `None`, so the feature asks for a new pick.
 fn free_edge_piece(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Vec3) -> Option<crate::sheet_surface_features::FreeEdge> {
     let body = st.body(&sk.body)?;
     let whole = crate::naming::strip_edge_piece(name);
-    let mut best: Option<(f64, crate::sheet_surface_features::FreeEdge)> = None;
+    let mesh = body.mesh();
+    let (mut past, mut nearest): (bool, Option<(f64, bool, crate::sheet_surface_features::FreeEdge)>) = (false, None);
     for (i, own) in crate::naming::edge_names(body).iter().enumerate() {
         if crate::naming::strip_edge_piece(own) != whole {
             continue;
         }
         let Some(away) = solidcraft_kernel::edge_distance(&body.body, i, near).ok().flatten() else { continue };
+        // It runs past the point where neither of its ends is its nearest point.
+        let ends = mesh.edges.get(i).and_then(|e| Some([*e.first()?, *e.last()?]));
+        let runs_past = ends.is_some_and(|ends| ends.iter().all(|end| away < end.dist(near) - 1e-9));
+        past |= runs_past;
         let middle = solidcraft_kernel::edge_middle(&body.body, i).ok().flatten();
         let Some(edge) = middle.and_then(|mid| sk.free_edge_at(mid).ok().flatten()) else { continue };
-        if best.as_ref().is_none_or(|(d, _)| away < *d) {
-            best = Some((away, edge));
+        if nearest.as_ref().is_none_or(|&(d, was_past, _)| (runs_past, -away) > (was_past, -d)) {
+            nearest = Some((away, runs_past, edge));
         }
     }
-    best.map(|(_, edge)| edge)
+    nearest.filter(|&(_, runs_past, _)| runs_past || (past && whole == name)).map(|(_, _, edge)| edge)
 }
 
 /// Rebuild a sheet body's solid from its model.
