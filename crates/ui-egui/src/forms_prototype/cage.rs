@@ -44,7 +44,11 @@ pub(super) fn follow_choice(app: &mut SolveApp, ctx: &egui::Context, drag: egui:
     }
     app.forms_prototype.cage_shown = on;
     if app.forms_prototype.drag.is_some() || app.forms_prototype.gizmo_drag.is_some() {
+        // Taking the drag back is an undo, which would drop the selection.
+        let picked = app.forms_prototype.elements.clone();
         cancel_transform_gesture(app, ctx, drag);
+        app.forms_prototype.elements = picked;
+        selection::sync(app);
     }
     selection::cancel_region_work(app);
     face_press::cancel(app);
@@ -103,7 +107,15 @@ impl CageEditor for FormCage {
     fn picks(app: &SolveApp) -> Picks {
         let mut picks = Picks::default();
         if let Some(form) = &app.session.forms_prototype {
-            picks.pick(app.forms_prototype.elements.iter().filter_map(|e| part(form, *e)), false, false);
+            let elements = &app.forms_prototype.elements;
+            let any_edge = elements.iter().any(|e| matches!(e, Element::Edge(_)));
+            let boundaries = form.surface.boundaries.iter().enumerate().filter(|_| any_edge);
+            let lines: std::collections::BTreeMap<[usize; 2], usize> = boundaries.map(|(k, (edge, _))| (*edge, k)).collect();
+            let parts = elements.iter().filter_map(|e| match e {
+                Element::Edge(edge) => lines.get(edge).copied().map(Part::Line),
+                other => part(form, *other),
+            });
+            picks.pick(parts, false, false);
         }
         picks
     }
@@ -139,6 +151,12 @@ impl CageEditor for FormCage {
 /// The cage element under `pos`, as the selection filter allows.
 pub(super) fn nearest(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Element> {
     element(app.session.forms_prototype.as_ref()?, cage_edit::hit::<FormCage>(app, proj, pos)?)
+}
+
+/// Whether a press at `pos` with the filter on points or edges is for the cage before the triad on
+/// it. What is behind the Form is behind the triad too, so the triad keeps the press there.
+pub(super) fn before_triad(app: &SolveApp, proj: &Proj, pos: Pos2) -> bool {
+    cage_edit::in_front::<FormCage>(app, proj, pos)
 }
 
 /// What a box or lasso takes of the cage: its points, or with the filter on edges or faces, those.

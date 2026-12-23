@@ -767,8 +767,10 @@ pub(crate) fn view_pre(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect) 
         let press = i.pointer.primary_down().then(|| i.pointer.press_origin()).flatten();
         press.or_else(|| i.pointer.hover_pos())
     });
-    let geometry_first =
-        hit_position.is_some_and(|p| matches!(app.forms_prototype.pick, Pick::Vertex | Pick::Edge) && surface::nearest(app, &before, p).is_some());
+    let geometry_first = hit_position.is_some_and(|p| {
+        matches!(app.forms_prototype.pick, Pick::Vertex | Pick::Edge)
+            && if cage::on(app) { cage::before_triad(app, &before, p) } else { surface::nearest(app, &before, p).is_some() }
+    });
     let insertion_active = tools::active(app);
     let tool_active = insertion_active || tool_panel::active(app);
     let selecting_region = app.forms_prototype.region.is_some() || face_press::pending(app);
@@ -2458,6 +2460,103 @@ mod tests {
         }
         assert_eq!(undo_steps(&app), undo + 1);
     }
+    /// The first face of a thin plate under the pointer, from close up and near its ends, where a face
+    /// behind can have its middle nearer to the eye.
+    #[test]
+    fn a_cage_face_is_picked_where_the_pointers_ray_first_meets_the_cage() {
+        for (dimensions, segments, aim) in [([200, 200, 10], [2, 2, 1], 0.0), ([200, 200, 10], [2, 2, 1], 80.0), ([200, 20, 20], [2, 1, 1], 80.0)] {
+            let mut app = SolveApp::new(Default::default(), Default::default());
+            app.session.execute("form.prototype.create", &json!({"primitive":"box","dimensions":dimensions,"segments":segments,"levels":2})).unwrap();
+            app.ui.forms_cage = true;
+            app.forms_prototype.cage_shown = true;
+            app.forms_prototype.pick = Pick::Face;
+            fit(&mut app);
+            app.cam.distance *= 0.4;
+            app.cam.target.x += aim;
+            let form = app.session.forms_prototype.as_ref().unwrap();
+            let (points, faces) = (form.control_positions(), form.logical.faces.clone());
+            // The cage of a box is that box: its slabs say where a ray enters it.
+            let low = points.iter().fold(points[0], |a, p| Vec3::new(a.x.min(p.x), a.y.min(p.y), a.z.min(p.z)));
+            let high = points.iter().fold(points[0], |a, p| Vec3::new(a.x.max(p.x), a.y.max(p.y), a.z.max(p.z)));
+            let array = |p: Vec3| <[f64; 3]>::from(p);
+            let (low, high) = (array(low), array(high));
+            let mut checked = 0;
+            for (yaw, pitch) in (0..12).flat_map(|k| [0.15, 0.6, 1.2].map(|pitch| (f64::from(k) * 0.5, pitch))) {
+                app.cam.yaw = yaw;
+                app.cam.pitch = pitch;
+                let proj = crate::viewport::projection(&app, Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0)));
+                for at in (0..18).flat_map(|x| (0..14).map(move |y| Pos2::new(x as f32 * 50.0 + 25.0, y as f32 * 50.0 + 25.0))) {
+                    let (origin, direction) = proj.ray(at);
+                    let (o, d) = (array(origin), array(direction));
+                    let span = |k: usize| {
+                        let (a, b) = ((low[k] - o[k]) / d[k], (high[k] - o[k]) / d[k]);
+                        (a.min(b), a.max(b))
+                    };
+                    let enter = (0..3).map(|k| span(k).0).fold(f64::NEG_INFINITY, f64::max);
+                    let leave = (0..3).map(|k| span(k).1).fold(f64::INFINITY, f64::min);
+                    let picked = surface::nearest(&app, &proj, at);
+                    if enter > leave || leave < 0.0 {
+                        assert_eq!(picked, None);
+                        continue;
+                    }
+                    if enter < 0.0 {
+                        continue; // The eye is inside the cage.
+                    }
+                    let first = array(origin + direction * enter);
+                    let Some(Element::Face(face)) = picked else { panic!("no face at {at:?}") };
+                    let corners: Vec<[f64; 3]> = faces[face].iter().map(|&id| array(points[id])).collect();
+                    for k in 0..3 {
+                        let (a, b) = corners.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p[k]), b.max(p[k])));
+                        assert!((a - 1e-6..=b + 1e-6).contains(&first[k]), "face {face} at {at:?} is not where the ray enters, {first:?}");
+                    }
+                    checked += 1;
+                }
+            }
+            assert!(checked > 1000, "only {checked} places on the cage");
+        }
+    }
+    /// With the Edges filter, an arrow drawn over a line of the Form's far side keeps the press.
+    #[test]
+    fn a_cage_line_behind_the_form_leaves_the_press_to_the_triad() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("form.prototype.create", json!({"primitive":"box","dimensions":[40,40,40],"segments":[4,4,4],"levels":2})).unwrap();
+        h.app.ui.forms_cage = true;
+        h.app.cam.fov = 0.0;
+        h.app.forms_prototype.pick = Pick::Edge;
+        settle(&mut h);
+        let count = h.app.session.forms_prototype.as_ref().unwrap().control_positions().len();
+        let mut found = None;
+        for id in 0..count {
+            h.app.forms_prototype.elements = BTreeSet::from([Element::Vertex(id)]);
+            selection::sync(&mut h.app);
+            let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+            let Some(shown) = triad(&h.app) else { continue };
+            let foot = proj.to_screen(shown.center).unwrap();
+            let up = (proj.to_screen(shown.center + Vec3::Z).unwrap() - foot).normalized();
+            // Along the Z arrow, clear of the ball and the other handles.
+            found = (30..70).map(|k| foot + up * k as f32).find(|&at| {
+                crate::gizmo::contains_pointer(&proj, &shown, at)
+                    && matches!(surface::nearest(&h.app, &proj, at), Some(Element::Edge(_)))
+                    && !cage::before_triad(&h.app, &proj, at)
+            });
+            if let Some(at) = found {
+                let undo = undo_steps(&h.app);
+                let was = h.app.session.forms_prototype.as_ref().unwrap().control_positions()[id];
+                settle(&mut h);
+                h.frame_with(vec![egui::Event::PointerMoved(at)]);
+                h.frame_with(crate::test_support::pointer(at, true));
+                h.frame_with(vec![egui::Event::PointerMoved(at + up * 40.0)]);
+                h.frame_with(crate::test_support::pointer(at + up * 40.0, false));
+                settle(&mut h);
+                assert_eq!(h.app.forms_prototype.elements, BTreeSet::from([Element::Vertex(id)]), "the pick stays");
+                let now = h.app.session.forms_prototype.as_ref().unwrap().control_positions()[id];
+                assert!(now.z > was.z + 0.5 && (now.x - was.x).abs() + (now.y - was.y).abs() < 1e-4, "{was:?} went to {now:?}");
+                assert_eq!(undo_steps(&h.app), undo + 1);
+                break;
+            }
+        }
+        assert!(found.is_some(), "no arrow lies over a line behind the Form");
+    }
     #[test]
     fn a_box_takes_cage_points_and_the_filtered_lines_and_faces() {
         let (mut app, proj) = caged_box();
@@ -2514,7 +2613,11 @@ mod tests {
         begin_drag(&mut app, &proj, proj.to_screen(skin).unwrap(), egui::Modifiers::NONE);
         pull(&mut app, proj.to_screen(skin + Vec3::Z * 2.0).unwrap());
         assert!(app.session.forms_prototype.as_ref().unwrap().surface.vertices[id].dist(skin + Vec3::Z * 2.0) < 1e-4);
-        app.session.execute("form.prototype.undo", &json!({})).unwrap();
+        // Switching while it is dragged takes the drag back, and the point stays picked.
+        app.ui.forms_cage = true;
+        cage::follow_choice(&mut app, &ctx, drag);
+        assert!(app.forms_prototype.drag.is_none());
+        assert_eq!((&app.forms_prototype.elements, &app.forms_prototype.selected), (&picked, &BTreeSet::from([id])));
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), source, "the choice is not part of the Form");
     }
     #[test]

@@ -171,6 +171,11 @@ pub(crate) fn hit<E: CageEditor>(app: &SolveApp, proj: &Proj, pos: Pos2) -> Opti
     E::cage(app, |cage| cage.hit(proj, pos))?
 }
 
+/// Whether a point or a line in front of the model is under `pos`.
+pub(crate) fn in_front<E: CageEditor>(app: &SolveApp, proj: &Proj, pos: Pos2) -> bool {
+    E::cage(app, |cage| cage.wire(proj, pos, false)).flatten().is_some()
+}
+
 /// What a box takes, on both sides of the model: the points whose marker it takes; where points
 /// can't be picked the lines, or the squares, that it takes.
 pub(crate) fn boxed<E: CageEditor>(app: &SolveApp, proj: &Proj, region: &crate::selection::BoxSel) -> Vec<Part> {
@@ -307,14 +312,18 @@ impl Cage<'_> {
         line.iter().all(|k| (self.behind)(proj, *k))
     }
 
-    /// The screen maths is the shared one: the viewport's glyph pick, the Forms editor's segment
-    /// hit, the selection's polygon test.
     fn hit(&self, proj: &Proj, pos: Pos2) -> Option<Part> {
+        self.wire(proj, pos, false).or_else(|| self.square(proj, pos).map(Part::Square)).or_else(|| self.wire(proj, pos, true))
+    }
+
+    /// The point, else the line, under `pos`: of those behind the model or of those that are not.
+    /// The screen maths is the shared one: the viewport's glyph pick, the Forms editor's segment hit.
+    fn wire(&self, proj: &Proj, pos: Pos2, behind: bool) -> Option<Part> {
         let from = proj.cam.eye();
         let eye = |p: Vec3| form_maths::distance2(p, from);
         let projection = Projection { matrix: proj.vp.0, origin: [proj.rect.left(), proj.rect.top()], size: [proj.rect.width(), proj.rect.height()] };
         let pixel = [pos.x, pos.y];
-        let point = |behind: bool| {
+        let point = || {
             let shown = self.free().filter(|_| self.pickable.points);
             if !self.closed {
                 let points = shown.filter(|k| (self.behind)(proj, *k) == behind).filter_map(|k| self.at(proj, k).map(|s| (k, s)));
@@ -327,7 +336,7 @@ impl Cage<'_> {
             });
             front(near.collect()).map(Part::Point)
         };
-        let line = |behind: bool| {
+        let line = || {
             let near = self.lines.iter().enumerate().filter(|_| self.pickable.lines).filter_map(|(k, line)| {
                 let [a, b] = *line;
                 let (d2, at) = form_maths::segment_hit(projection, pixel, [*self.points.get(a)?, *self.points.get(b)?])?;
@@ -336,16 +345,29 @@ impl Cage<'_> {
             let found = if self.closed { front(near.collect()) } else { near.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(k, ..)| k) };
             found.map(Part::Line)
         };
-        let square = || {
-            let mut under = self
-                .squares
-                .iter()
-                .enumerate()
-                .filter(|(_, q)| self.pickable.squares && crate::selection::inside_polygon(pos, &self.outline(proj, q)));
-            let found = if self.closed { under.min_by(|(_, a), (_, b)| eye(self.middle(a)).total_cmp(&eye(self.middle(b)))) } else { under.next() };
-            found.map(|(k, _)| Part::Square(k))
-        };
-        point(false).or_else(|| line(false)).or_else(square).or_else(|| point(true)).or_else(|| line(true))
+        point().or_else(line)
+    }
+
+    /// The square under `pos`. Of a closed cage's, the first one the pointer's ray meets: its middle
+    /// can be farther than that of a square behind it. Each is taken as the triangles round its middle.
+    fn square(&self, proj: &Proj, pos: Pos2) -> Option<usize> {
+        if !self.pickable.squares {
+            return None;
+        }
+        if !self.closed {
+            return self.squares.iter().position(|q| crate::selection::inside_polygon(pos, &self.outline(proj, q)));
+        }
+        let (origin, direction) = proj.ray(pos);
+        let ray = cad_geom::ray_frame::RayFrame::new(origin, direction)?;
+        let (mut owners, mut triangles) = (Vec::new(), Vec::new());
+        for (k, square) in self.squares.iter().enumerate() {
+            let middle = self.middle(square);
+            for (a, b) in square.iter().zip(square.iter().cycle().skip(1)) {
+                owners.push(k);
+                triangles.push(self.points.get(*a).zip(self.points.get(*b)).map(|(a, b)| [middle, *a, *b]));
+            }
+        }
+        ray.nearest(triangles.into_iter()).and_then(|(_, k)| owners.get(k).copied())
     }
 
     fn boxed(&self, proj: &Proj, region: &crate::selection::BoxSel) -> Vec<Part> {
