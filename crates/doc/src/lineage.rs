@@ -1688,8 +1688,12 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
             None => families.push((key, vec![i])),
         }
     }
+    let mut families: Vec<Vec<usize>> = families.into_iter().map(|(_, members)| members).collect();
+    if record.is_some() {
+        gather_separated(bodies, origin.feature.id, &mut families);
+    }
     let mut prepared: Vec<Prepared> = Vec::new();
-    for (_, members) in families.into_iter().filter(|(_, m)| m.len() > 1) {
+    for members in families.into_iter().filter(|m| m.len() > 1) {
         let feature = members.first().and_then(|i| bodies.get(*i)).map(|b| b.feature);
         // A cut's pieces past the first belong to the cut itself (#10123), so its family spans
         // two features: the piece that kept the body's name comes from the body's own feature
@@ -1806,6 +1810,25 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
         }
     }
     if face_order { Some(Vec::new()) } else { (!kept_by.is_empty()).then_some(kept_by) }
+}
+
+/// Puts each body that `feature` split off because it only touched the rest
+/// (`ModelBody::separated_from`) into the family of the body it was split off (#37253). A pattern
+/// joins copy by copy: one copy's join splits the piece off, and a later copy that doesn't meet
+/// the piece makes the rest again, so the two no longer come from one stage of the record.
+fn gather_separated(bodies: &[crate::ModelBody], feature: u64, families: &mut Vec<Vec<usize>>) {
+    for (i, b) in bodies.iter().enumerate() {
+        let Some((parent, _)) = b.separated_from.as_ref().filter(|(_, join)| *join == feature) else { continue };
+        let Some(rest) = bodies.iter().position(|b| b.name == *parent).filter(|rest| *rest != i) else { continue };
+        let (mut family, others): (Vec<Vec<usize>>, Vec<Vec<usize>>) =
+            std::mem::take(families).into_iter().partition(|members| members.contains(&i) || members.contains(&rest));
+        family.push(vec![rest, i]);
+        let mut members = family.concat();
+        members.sort_unstable();
+        members.dedup();
+        *families = others;
+        families.push(members);
+    }
 }
 
 /// How much smaller than the largest piece a piece may be and still count as it ([`largest_piece`]):
