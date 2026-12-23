@@ -13,7 +13,7 @@
 //! | [`edge_length`], [`face_area`], [`face_centroid`] | `SmApiEdgeComputeLength`, `SmApiFaceComputeArea`, `SmApiFaceComputeCentroid` |
 //! | [`brep_area`], [`brep_volume`], [`brep_mass_properties`] | `SmApiBrepComputeArea`, `SmApiBrepComputeVolume`, `SmApiBrepComputeMassProperties` |
 //! | [`brep_mass_properties_estimated`], [`MassPropertyRequest`], [`EstimatedMassProperties`], [`sheet_face`], [`brep_area_about`], [`estimate_accuracy`] | not upstream: the same computation with sheets' area, a no-material area centroid and centroidal moments (the SolidCraft fork's `smlib_brep_mass_properties`) |
-//! | [`brep_mass_properties_estimated_prepared`], [`brep_area_about_prepared`], [`face_area_prepared`], [`face_centroid_prepared`], [`missing_uv_trim`] | not upstream: the same computations on a B-rep read only, whose UV trim curves exist |
+//! | [`brep_mass_properties_estimated_prepared`], [`brep_area_about_prepared`], [`face_area_prepared`], [`face_centroid_prepared`], [`face_centroids_prepared`], [`missing_uv_trim`] | not upstream: the same computations on a B-rep read only, whose UV trim curves exist |
 //!
 //! Deviations: arena ids replace pointers, results replace output arguments; attribute
 //! storage and object keys are supplied by the caller; the `_default` B-rep wrappers
@@ -3589,6 +3589,40 @@ pub fn face_centroid_prepared(
     face_centroid_in(k, &mut QueryTopology::Prepared(b), f, accuracy)
 }
 
+/// [`face_centroid_prepared`] of each of `faces`, in their order: the same answers, bit for
+/// bit, and the same errors, each face's own. The faces are worked out on worker threads
+/// beside each other where that is the same work ([`crate::beside::declines`] says where it
+/// is not), as [`brep_properties`] works out a body's faces, else one after another.
+pub fn face_centroids_prepared(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    accuracy: f64,
+) -> Vec<Result<(f64, Point3)>> {
+    let beside = if faces.len() < FACES_BESIDE {
+        None
+    } else {
+        crate::beside::work_beside_nesting(k, faces.len(), |wk, i| {
+            faces
+                .get(i)
+                .map(|&f| face_centroid_prepared(wk, b, f, accuracy))
+        })
+    };
+    match beside {
+        Some(made) => made
+            .into_iter()
+            .filter_map(|(found, counted)| {
+                k.work_counters.add_counted(&counted);
+                found
+            })
+            .collect(),
+        None => faces
+            .iter()
+            .map(|&f| face_centroid_prepared(k, b, f, accuracy))
+            .collect(),
+    }
+}
+
 /// [`face_centroid`] through `b` (one implementation of both forms).
 fn face_centroid_in(
     k: &Kernel,
@@ -5839,6 +5873,16 @@ mod tests {
                 let made = face_centroid(&k, &mut copy, f, 1e-8).unwrap();
                 assert_eq!(format!("{read:?}"), format!("{made:?}"));
             }
+            let all = faces(&b).unwrap();
+            let one_by_one: Vec<_> = all
+                .iter()
+                .map(|&f| face_centroid_prepared(&k, &b, f, 1e-8).unwrap())
+                .collect();
+            let together: Vec<_> = face_centroids_prepared(&k, &b, &all, 1e-8)
+                .into_iter()
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(format!("{together:?}"), format!("{one_by_one:?}"));
             assert_eq!(trims_and_caches(&b), before, "the body is unchanged");
         }
     }
@@ -5877,6 +5921,14 @@ mod tests {
                 }
                 assert!(asks(face_area_prepared(&k, &b, f, 1e-8).map(|_| ())));
                 assert!(asks(face_centroid_prepared(&k, &b, f, 1e-8).map(|_| ())));
+            }
+            // asked together, exactly the faces that miss a trim ask for it
+            let all = faces(&b).unwrap();
+            let together = face_centroids_prepared(&k, &b, &all, 1e-8);
+            assert_eq!(together.len(), all.len());
+            for (&f, found) in all.iter().zip(together) {
+                let misses = missing_uv_trim(&b, Some(f)).unwrap().is_some();
+                assert_eq!(asks(found.map(|_| ())), misses);
             }
             assert_eq!(trims_and_caches(&b), before, "nothing is made");
             // the `&mut` form still makes the trim and measures

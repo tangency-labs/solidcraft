@@ -126,7 +126,9 @@ fn set_shown(s: &mut Session, ids: &[u64], shown: bool) {
 /// The change `p` asks for; the plane made, or null.
 fn change(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.section";
-    if flag(p, "clear", cmd)?.unwrap_or(false) {
+    // Every flag is read before the first return, so a flag that cannot be read is refused whatever else is asked.
+    let (clear, add, flip, hatch) = (flag(p, "clear", cmd)?, flag(p, "add", cmd)?.unwrap_or(false), flag(p, "flip", cmd)?, flag(p, "hatch", cmd)?);
+    if clear.unwrap_or(false) {
         s.section.clear();
         s.section_hidden.clear();
         s.section_slices.clear();
@@ -134,10 +136,6 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(Value::Null);
     }
     let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
-    let add = match p.get("add") {
-        None | Some(Value::Null) => false,
-        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`add` must be true or false"))?,
-    };
     if given("folder") {
         if ["plane", "replace", "remove", "hide", "show"].iter().any(|k| given(k)) || add {
             return Err(bad(cmd, "`folder` is given alone, without `plane`, `add`, `replace`, `remove`, `hide` or `show`"));
@@ -221,7 +219,7 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         (offset, None, _) => offset.unwrap_or(0.0),
     };
     let origin = origin - normal * offset;
-    let normal = if flag(p, "flip", cmd)?.unwrap_or(false) { -normal } else { normal };
+    let normal = if flip.unwrap_or(false) { -normal } else { normal };
     // `+ 0.0` turns a negative zero (a flipped axis, a plane's own cross product) into a plain zero in the reply.
     let normal = Vec3::new(normal.x + 0.0, normal.y + 0.0, normal.z + 0.0);
     let slice = length("slice")?;
@@ -231,7 +229,7 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
     if !origin.is_finite() || !normal.is_finite() || (normal.len() - 1.0).abs() > 1e-6 {
         return Err(bad(cmd, "the plane must be finite"));
     }
-    let hatch = match flag(p, "hatch", cmd)? {
+    let hatch = match hatch {
         Some(h) => h,
         None if add || replace.is_some() => s.section_hatch,
         None => true,
@@ -375,6 +373,11 @@ fn reply(s: &Session, made: Value) -> Value {
     json!({"section": made, "planes": planes, "folder": s.section_folder})
 }
 
+/// What an `{origin, normal}` plane's `origin` and `normal` may be: three numbers, each below 1e9
+/// in size, as every other place and direction (`params::vec3`).
+const PLANE_ORIGIN: &str = "the plane's `origin` must be a point [x, y, z] of numbers (each below 1e9 in size)";
+const PLANE_NORMAL: &str = "the plane's `normal` must be a direction [x, y, z] of numbers (each below 1e9 in size)";
+
 /// The `plane` parameter: a point on it, its unit normal and, for a named plane, the world axis
 /// along its normal.
 fn plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>)> {
@@ -406,13 +409,11 @@ fn plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>
         Some(o @ Value::Object(_)) => {
             let origin = match o.get("origin") {
                 None => Vec3::ZERO,
-                Some(v) => crate::params::vec3(v).ok_or_else(|| bad(cmd, "the plane's `origin` must be [x, y, z]"))?,
+                Some(v) => crate::params::vec3(v).ok_or_else(|| bad(cmd, PLANE_ORIGIN))?,
             };
-            let n = o
-                .get("normal")
-                .and_then(crate::params::vec3)
-                .and_then(|n| n.normalized())
-                .ok_or_else(|| bad(cmd, "the plane needs a non-zero `normal`"))?;
+            // A normal that is not three numbers within the limit is not called zero.
+            let given = o.get("normal").and_then(crate::params::vec3).ok_or_else(|| bad(cmd, PLANE_NORMAL))?;
+            let n = given.normalized().ok_or_else(|| bad(cmd, "the plane needs a non-zero `normal`"))?;
             (origin, n, None)
         }
         _ => return Err(bad(cmd, "`plane` must be XY, XZ, YZ, a construction plane name or id, or {origin, normal}")),
