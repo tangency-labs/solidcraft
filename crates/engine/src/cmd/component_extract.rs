@@ -1752,7 +1752,9 @@ pub(super) fn break_link(s: &mut Session, comp: u64, link: &DesignLink) -> Resul
     }
     let mut stack: Vec<std::path::PathBuf> = s.path.iter().map(|own| absolute(Path::new(own))).collect();
     // A suppressed link shows no bodies to hold the history against: it is brought in with the
-    // link unsuppressed, and then suppressed as the link was.
+    // link unsuppressed, and then suppressed as the link was. Suppressing a link leaves its
+    // meshes, a feature of their own, shown: when they were, the meshes brought in stay shown.
+    let meshes_shown = link_mesh_feature(s, comp, link).and_then(|(id, _)| s.doc.feature(id)).is_some_and(|f| !f.suppressed);
     let shown = s.doc.feature(link.feature).is_some_and(|f| f.suppressed).then(|| {
         let mut t = s.scratch();
         t.path = s.path.clone();
@@ -1767,7 +1769,9 @@ pub(super) fn break_link(s: &mut Session, comp: u64, link: &DesignLink) -> Resul
             if shown.is_some() {
                 let added: Vec<u64> = next.doc.features.iter().map(|f| f.id).filter(|id| s.doc.feature(*id).is_none()).collect();
                 for id in added {
-                    if let Some(f) = next.doc_mut().feature_mut(id) {
+                    if let Some(f) = next.doc_mut().feature_mut(id)
+                        && !(meshes_shown && matches!(f.kind, FeatureKind::MeshImport { .. }))
+                    {
                         f.suppressed = true;
                     }
                 }
@@ -3093,6 +3097,31 @@ mod tests {
         }
         assert_eq!(shapes(&s), shown);
         assert_eq!(s.doc.materials.get("Block").map(String::as_str), Some("Steel"));
+    }
+
+    /// Suppressing a link leaves its meshes shown; Break Link does not hide them.
+    #[test]
+    fn break_link_of_a_suppressed_link_keeps_its_meshes_shown() {
+        let dir = folder("break-suppressed-mesh");
+        let (stl, part) = (dir.join("chip.stl"), dir.join("part.sc"));
+        let mut chip = Session::default();
+        run(&mut chip, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+        run(&mut chip, "file.export", json!({"path": stl}));
+        let mut p = Session::default();
+        run(&mut p, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Block"}));
+        run(&mut p, "file.insert_mesh", json!({"path": stl}));
+        run(&mut p, "file.save", json!({"path": part}));
+        let mut s = Session::default();
+        run(&mut s, "file.save", json!({"path": dir.join("host.sc")}));
+        let inserted = run(&mut s, "component.insert_design", json!({"path": part}));
+        let names = |s: &Session| s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect::<BTreeSet<_>>();
+        run(&mut s, "timeline.suppress", json!({"feature": inserted["feature"], "suppressed": true}));
+        let shown = names(&s);
+        assert_eq!(shown.len(), 1, "the mesh alone stays shown: {shown:?}");
+
+        let r = run(&mut s, "component.break_link", json!({"component": inserted["component"]}));
+        assert_eq!((&r["history"], &r["warnings"]), (&json!(true), &json!([])), "{r}");
+        assert_eq!(names(&s), shown);
     }
 
     #[test]
