@@ -8,6 +8,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 #[cfg(target_arch = "wasm32")]
+mod ahead_worker;
+#[cfg(target_arch = "wasm32")]
 mod api;
 #[cfg(any(target_arch = "wasm32", test))]
 mod channel;
@@ -27,6 +29,8 @@ mod install;
 mod keep;
 #[cfg(target_arch = "wasm32")]
 mod linked;
+#[cfg(target_arch = "wasm32")]
+mod mesh_loader;
 #[cfg(any(target_arch = "wasm32", test))]
 mod mouse_buttons;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -37,6 +41,8 @@ mod pointer_stream;
 mod space_mouse;
 #[cfg(target_arch = "wasm32")]
 mod tickets;
+#[cfg(any(target_arch = "wasm32", test))]
+mod unnamed_keys;
 #[cfg(all(target_arch = "wasm32", feature = "usage-stats"))]
 mod usage;
 #[cfg(target_arch = "wasm32")]
@@ -64,6 +70,12 @@ fn browser_switches_tabs(key: &str, ctrl: bool) -> bool {
 #[cfg(any(target_arch = "wasm32", test))]
 fn browser_owns_key(key: &str, ctrl: bool) -> bool {
     browser_switches_tabs(key, ctrl) || key == "F11"
+}
+
+/// An input event that only moves the pointer: it changes no setting (`store_prefs`).
+#[cfg(any(target_arch = "wasm32", test))]
+fn pointer_motion_only(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_) | egui::Event::PointerGone)
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -114,14 +126,36 @@ impl Launch {
     }
 }
 
-/// A design just opened from a link is a clean copy under the link's name: its saved state is
-/// the loaded state, so the tab shows no unsaved mark and the autosave (kept only while the
-/// design is dirty) records nothing until the first edit (#17519).
 #[cfg(any(target_arch = "wasm32", test))]
-fn adopt_linked_design(session: &mut solidcraft_engine::Session, name: String) {
-    session.path = None;
-    session.doc_mut().name = name;
-    session.mark_saved();
+fn linked_open_error(reply: &serde_json::Value, path: &str) -> Option<String> {
+    let error = reply["error"].as_str().unwrap_or("the file could not be opened");
+    if reply["ok"].as_bool() == Some(true) || error.contains("cancelled") {
+        return None;
+    }
+    let message = if solidcraft_engine::io::is_design_ext(path.rsplit('.').next().unwrap_or_default()) {
+        "the downloaded file is not a valid SolidCraft design"
+    } else {
+        error
+    };
+    Some(format!("Could not open design link: {message}"))
+}
+
+/// Choose the display name and loader extension from the URL path, never its query.
+#[cfg(any(target_arch = "wasm32", test))]
+fn linked_file(url: &url::Url) -> (String, String) {
+    let filename = url.path_segments().and_then(|mut segments| segments.next_back()).filter(|name| !name.is_empty()).unwrap_or("Design");
+    let decoded = percent_encoding::percent_decode_str(filename).decode_utf8_lossy();
+    let (stem, extension) = match decoded.rsplit_once('.') {
+        Some((stem, ext))
+            if !stem.is_empty()
+                && (solidcraft_engine::io::is_design_ext(ext)
+                    || solidcraft_engine::io::formats::open_extensions(true).iter().any(|known| ext.eq_ignore_ascii_case(known))) =>
+        {
+            (stem, ext.to_ascii_lowercase())
+        }
+        _ => (decoded.as_ref(), solidcraft_engine::io::DESIGN_EXT.to_owned()),
+    };
+    (stem.chars().take(255).collect(), extension)
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -255,6 +289,11 @@ fn next_leave_marker(markers: &[Option<LeaveMarker>], owner: &str) -> Option<(us
 #[derive(Default, Debug)]
 struct PrefsWriter {
     written: Option<String>,
+    /// The next frame saves too, whatever its input: the frame after one with input, or after a
+    /// save that changed the settings. Some settings are recorded a frame after the input that
+    /// changed them (recent colours are shared at the start of the next frame), and that frame
+    /// may have only pointer motion.
+    trailing: bool,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -266,7 +305,26 @@ impl PrefsWriter {
             return None;
         }
         self.written = Some(prefs.clone());
+        self.trailing = true;
         Some(prefs)
+    }
+
+    /// Whether this frame compares the settings with those written (`store_prefs`): a frame with
+    /// input does, and so does the one after it or after a changed save ([`Self::trailing`]). A
+    /// frame with nothing but pointer motion otherwise doesn't: writing the settings out to
+    /// compare them took about a tenth of every frame while the pointer moved over the window.
+    fn due(&mut self, motion_only: bool) -> bool {
+        let trailing = std::mem::take(&mut self.trailing);
+        if motion_only {
+            return trailing;
+        }
+        self.trailing = true;
+        true
+    }
+
+    /// The browser's storage refused the settings: write them again at the next chance.
+    fn refused(&mut self) {
+        *self = Self { written: None, trailing: true };
     }
 
     /// The settings the tab holds after loading another tab's: the tab doesn't write them back.
@@ -325,29 +383,42 @@ mod web {
     /// distance from the eye (#1434). egui's own pass has none: the scene is drawn offscreen.
     const DEPTH_BITS: u8 = 32;
 
-    /// The loading animation (assets/styles/web/loading-logo.svg) settles into the finished mark
-    /// about 3.2 s after the page starts; this adds a short hold. The app doesn't land before it.
-    const LOADING_MIN_MS: f64 = 3600.0;
+    /// The tone (`dark` or `light`) the loading screen in index.html opens with: the app's last.
+    const LOADING_TONE_KEY: &str = "solidcraft.loading-tone";
     /// The fade from the loading screen into the app.
     const LOADING_FADE_MS: i32 = 300;
 
-    /// Take the loading screen away once the animation has played to the finished mark: wait out
-    /// what is left of `LOADING_MIN_MS`, fade it, then remove it.
+    /// The latest the loading screen goes after the app has started, when no animation frame comes
+    /// first: a tab in the background gets none until it is shown, and its timers still run.
+    const LOADING_HIDDEN_MS: i32 = 250;
+
+    /// Take the loading screen (index.html: the logo and the download's numbers) away on the next
+    /// animation frame, after the app's first frame has painted under it, or after
+    /// `LOADING_HIDDEN_MS` in a tab that draws no frames: fade it, then remove it.
     fn dismiss_loading(el: web_sys::Element) {
         let Some(window) = web_sys::window() else {
             el.remove();
             return;
         };
-        let now = window.performance().map_or(LOADING_MIN_MS, |p| p.now());
-        let wait = (LOADING_MIN_MS - now).max(0.0) as i32;
-        let fade = wasm_bindgen::closure::Closure::once_into_js(move || {
-            let _ = el.set_attribute("class", "done");
-            let gone = wasm_bindgen::closure::Closure::once_into_js(move || el.remove());
-            if let Some(window) = web_sys::window() {
-                let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(gone.unchecked_ref(), LOADING_FADE_MS);
-            }
-        });
-        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(fade.unchecked_ref(), wait);
+        let on_frame = {
+            let el = el.clone();
+            wasm_bindgen::closure::Closure::once_into_js(move || fade_out_loading(el))
+        };
+        let on_timer = wasm_bindgen::closure::Closure::once_into_js(move || fade_out_loading(el));
+        let _ = window.request_animation_frame(on_frame.unchecked_ref());
+        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(on_timer.unchecked_ref(), LOADING_HIDDEN_MS);
+    }
+
+    /// Fade the loading screen and remove it; the second of [`dismiss_loading`]'s two calls does nothing.
+    fn fade_out_loading(el: web_sys::Element) {
+        if el.get_attribute("class").as_deref() == Some("done") {
+            return;
+        }
+        let _ = el.set_attribute("class", "done");
+        let gone = wasm_bindgen::closure::Closure::once_into_js(move || el.remove());
+        if let Some(window) = web_sys::window() {
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(gone.unchecked_ref(), LOADING_FADE_MS);
+        }
     }
 
     /// Seconds between autosaves of unsaved work.
@@ -518,9 +589,11 @@ mod web {
         app: SolveApp,
         launch: crate::Launch,
         linked: crate::linked::Download,
+        meshes: crate::mesh_loader::Loader,
         full_url: Option<String>,
         api: Api,
         form_check_worker: Rc<crate::form_check_worker::FormCheckWorker>,
+        ahead_worker: Rc<crate::ahead_worker::AheadWorker>,
         files: Rc<Files>,
         /// When the last autosave attempt was made (seconds).
         autosaved_at: f64,
@@ -578,6 +651,8 @@ mod web {
         /// (#10198): the answer to come and what follows it ([`Shell::restored`]).
         restoring: Option<(std::sync::mpsc::Receiver<serde_json::Value>, keep::AfterOpen)>,
         form_restoring: Option<FormRestoring>,
+        /// The tone last kept for the loading screen ([`Shell::store_loading_tone`]).
+        loading_tone: Option<bool>,
     }
 
     impl Shell {
@@ -611,10 +686,13 @@ mod web {
         }
 
         /// A settings change goes to the browser's storage in the frame it is made, and from
-        /// there to the other open tabs (#8644). Input is what changes settings, so a frame
-        /// without any is skipped; eframe's own save still catches anything else.
+        /// there to the other open tabs (#8644). Input is what changes settings, so a frame with
+        /// none, or with only pointer motion, is skipped unless it follows one with input or a
+        /// changed save ([`crate::PrefsWriter::due`]): a setting recorded a frame late is saved in
+        /// that frame. eframe's own save still catches anything else.
         fn store_prefs(&mut self, ctx: &egui::Context) {
-            if !self.launch.persists() || ctx.input(|i| i.events.is_empty()) {
+            let motion_only = ctx.input(|i| i.events.iter().all(crate::pointer_motion_only));
+            if !self.launch.persists() || !self.prefs_writer.due(motion_only) {
                 return;
             }
             let Some(prefs) = self.persisted_prefs(Self::stored_prefs) else { return };
@@ -622,7 +700,7 @@ mod web {
             let stored = web_sys::window().and_then(|w| w.local_storage().ok().flatten()).map(|s| s.set_item(&crate::prefs_key(), &prefs));
             if !matches!(stored, Some(Ok(()))) {
                 log::warn!("settings: the browser's storage did not take them; they are saved again later");
-                self.prefs_writer = crate::PrefsWriter::default();
+                self.prefs_writer.refused();
             }
         }
 
@@ -640,6 +718,19 @@ mod web {
         /// closed, or the page going away ([`keep_when_hidden`], #23271). Other pages of the app
         /// keep theirs in the same entry, so what is stored now is read first and this page's
         /// changes go on top. Changes the storage refuses (full) stay, and go with the next one.
+        /// Keep the theme's tone for the next start's loading screen (index.html reads
+        /// `LOADING_TONE_KEY` before anything else draws), so it opens light or dark as the app will.
+        fn store_loading_tone(&mut self, ctx: &egui::Context) {
+            let dark = ctx.global_style().visuals.dark_mode;
+            if !self.launch.persists() || self.loading_tone == Some(dark) {
+                return;
+            }
+            self.loading_tone = Some(dark);
+            if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+                let _ = storage.set_item(LOADING_TONE_KEY, if dark { "dark" } else { "light" });
+            }
+        }
+
         fn store_view_memory(&mut self) {
             use solidcraft_ui_egui::documents::{view_memory_changed, view_memory_saved, view_memory_to_save};
             if !view_memory_changed(&self.app) {
@@ -730,19 +821,22 @@ mod web {
                 let design = solidcraft_engine::io::is_design_path(&name);
                 let path = if design && intent == Intent::Open {
                     // A design from the computer is kept in the browser (a copy), so Save works.
-                    let path = files::free_name(&name);
-                    if let Err(e) = vfs::write(&path, &bytes) {
+                    // It comes round again once the storage has given it an unused path.
+                    files::keep_arrival(&self.files, name, bytes);
+                    continue;
+                } else if intent == Intent::Kept {
+                    if let Err(e) = vfs::write(&name, &bytes) {
                         self.app.set_status(e.to_string(), true);
                     }
                     files::flush(&self.files);
-                    path
+                    name
                 } else {
                     let path = format!("{}{name}", files::UPLOAD);
                     vfs::insert(&path, bytes);
                     path
                 };
                 match intent {
-                    Intent::Open => self.app.open_path_async(&path),
+                    Intent::Open | Intent::Kept => self.app.open_path_async(&path),
                     Intent::Insert | Intent::Theme => self.app.drop_path(&path),
                 }
                 self.files.panel.set(false);
@@ -750,6 +844,8 @@ mod web {
             if self.files.ready.get() && !self.recents_synced {
                 self.recents_synced = true;
                 self.sync_recents();
+                // The start page may have drawn before the storage loaded, and kept "missing".
+                self.app.home.recheck_recent();
             }
             if !self.files.ready.get() || !self.files.incoming.borrow().is_empty() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -1554,10 +1650,12 @@ mod web {
             self.fetch_drawing_fonts(ctx);
             self.app.logic(ctx);
             self.form_check_worker.poll(ctx);
+            self.ahead_worker.poll();
             self.api.poll();
             self.space_mouse.logic(&mut self.app, ctx);
             self.files_tick(ctx);
             self.store_view_memory();
+            self.store_loading_tone(ctx);
             self.files.suppress_recovery_after_leave.set(crate::suppress_recovery_after_leave(&self.app.preferences));
             UNSAVED.with(|u| u.set(self.asks_before_unload()));
             DESIGN_SHOWN.with(|d| d.set(solidcraft_ui_egui::toolbar::design_shown(&self.app)));
@@ -1588,6 +1686,7 @@ mod web {
         }
         fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
             self.linked.tick(&mut self.app, ui.ctx());
+            self.meshes.tick(&mut self.app, ui.ctx(), self.launch.persists());
             self.restored();
             UNSAVED.with(|u| u.set(self.asks_before_unload()));
             if self.launch.embed {
@@ -1676,6 +1775,7 @@ mod web {
         let drawn = app.set_wgpu_split(rs, DEPTH_BITS, 0, requested);
         // The scene's counts (with its depth buffer), less those WebGL would draw at 1x.
         app.msaa_supported = solidcraft_ui_egui::gpu::scene_sample_choices(backend, supported);
+        app.msaa_at_setup = Some(app.preferences.msaa);
         log::info!("SolidCraft graphics: {backend:?}, MSAA {drawn}x (saved {}x)", app.preferences.msaa);
     }
 
@@ -1735,12 +1835,16 @@ mod web {
                     options,
                     Box::new(move |cc| {
                         solidcraft_ui_egui::install_logic_input_guard(&cc.egui_ctx);
+                        solidcraft_ui_egui::revision_dialog::set_local_offset_source(crate::browser_zone_offset);
                         solidcraft_ui_egui::fonts::setup_fonts(&cc.egui_ctx);
                         let files = Rc::new(Files::default());
                         let (panel, opener, saver, shown) = (files.clone(), files.clone(), files.clone(), files.clone());
                         let (many_panel, many_opener) = (files.clone(), files.clone());
                         let (restorable, restorer, writer) = (files.clone(), files.clone(), files.clone());
+                        // The saving design's own files, which the browser's storage may replace.
+                        let own = std::rc::Rc::<std::cell::RefCell<Vec<String>>>::default();
                         let mut services = if !launch.persists() { Services::default() } else { Services {
+                            save_dialog_own: own.clone(),
                             // Open shows the browser's open dialog for a design where it has one
                             // (the file keeps its handle, so Save writes back to it), else the
                             // browser's files window. A command that reads another kind of file
@@ -1784,7 +1888,11 @@ mod web {
                                     SaveTarget::Disk => Box::pin(disk::pick_save(&saver, name)),
                                     SaveTarget::Browser => {
                                         saver.say("This browser saves designs in browser storage. File > Download design makes a copy on your computer.", false);
-                                        Box::pin(std::future::ready(Some(format!("{}{name}", files::OPFS))))
+                                        let (files, name, own) = (saver.clone(), name.to_string(), own.borrow().clone());
+                                        Box::pin(async move {
+                                            let path = files::unused_save_path(&files, &name, &own).await;
+                                            path.map_err(|e| files.say(format!("save: {e}"), true)).ok()
+                                        })
                                     }
                                     SaveTarget::Download => Box::pin(std::future::ready(Some(format!("{}{name}", files::DOWNLOADS)))),
                                 }
@@ -1812,9 +1920,11 @@ mod web {
                         solidcraft_ui_egui::gpu::install_cpu_picture_renderer();
                         let (sender, receiver) = std::sync::mpsc::channel();
                         let form_check_worker = Rc::new(crate::form_check_worker::FormCheckWorker::default());
+                        let ahead_worker = Rc::new(crate::ahead_worker::AheadWorker::new(&cc.egui_ctx));
                         let mut app = SolveApp::new(Session::default(), services)
                             .with_control(receiver)
-                            .with_browser_form_check(form_check_worker.clone());
+                            .with_browser_form_check(form_check_worker.clone())
+                            .with_browser_ahead(ahead_worker.clone());
                         app.embedded = launch.embed;
                         app.embed_editor = launch.editor;
                         // Listening before reading: settings another tab writes from now on are
@@ -1863,6 +1973,7 @@ mod web {
                         let pointer_stream = crate::pointer_stream::install(&window, &mouse_canvas, &cc.egui_ctx);
                         crate::pen_detection::install(&mut app, &window, &cc.egui_ctx);
                         let wheel_samples = crate::wheel_samples::install(&window);
+                        crate::unnamed_keys::install(&window);
                         let api = Api::install(sender, cc.egui_ctx.clone()).map_err(|e| format!("SolidCraft browser API: {e:?}"))?;
                         let font_language = app.preferences.language.clone();
                         let linked = crate::linked::Download::start(launch.open.as_deref(), &cc.egui_ctx);
@@ -1871,9 +1982,11 @@ mod web {
                             app,
                             launch,
                             linked,
+                            meshes: Default::default(),
                             full_url,
                             api,
                             form_check_worker,
+                            ahead_worker,
                             files,
                             autosaved_at: f64::NEG_INFINITY,
                             autosaved: None,
@@ -1907,6 +2020,7 @@ mod web {
                             all_kept: false,
                             restoring: None,
                             form_restoring: None,
+                            loading_tone: None,
                         }))
                     }),
                 )
@@ -1959,6 +2073,120 @@ mod tests {
     use super::*;
 
     #[test]
+    fn linked_files_choose_the_name_and_loader_from_the_url_path() {
+        for (url, name, extension) in [
+            ("https://x/y/bracket.STEP?raw=1", "bracket", "step"),
+            ("https://x/arm.sc", "arm", "sc"),
+            ("https://x/arm.solidcraft", "arm", "solidcraft"),
+            ("https://x/part.igs#frag", "part", "igs"),
+            ("https://x/part", "part", "sc"),
+            ("https://x/part.unknown?name=part.step", "part.unknown", "sc"),
+        ] {
+            assert_eq!(linked_file(&url::Url::parse(url).unwrap()), (name.into(), extension.into()));
+        }
+    }
+
+    #[test]
+    fn linked_import_errors_reach_the_status() {
+        for path in ["/linked/part.igs", "/linked/part.stl"] {
+            let reply = serde_json::json!({"ok": false, "error": "invalid imported data"});
+            assert_eq!(linked_open_error(&reply, path).as_deref(), Some("Could not open design link: invalid imported data"));
+            assert!(linked_open_error(&serde_json::json!({"ok": false, "error": "cancelled"}), path).is_none());
+            assert!(linked_open_error(&serde_json::json!({"ok": true}), path).is_none());
+        }
+        assert_eq!(
+            linked_open_error(&serde_json::Value::Null, "/linked/part.igs").as_deref(),
+            Some("Could not open design link: the file could not be opened")
+        );
+        assert_eq!(
+            linked_open_error(&serde_json::Value::Null, "/linked/part.sc").as_deref(),
+            Some("Could not open design link: the downloaded file is not a valid SolidCraft design")
+        );
+    }
+
+    #[test]
+    fn linked_synchronous_imports_are_clean_named_copies() {
+        let dir = std::env::temp_dir().join(format!("sc-linked-clean-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_buf = dir.join("a_b.stl");
+        let path = path_buf.to_str().unwrap();
+        let bytes =
+            b"solid triangle\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid triangle\n";
+        solidcraft_engine::io::vfs::write(path, bytes).unwrap();
+        let mut app = solidcraft_ui_egui::SolveApp::new(solidcraft_engine_app::session(), Default::default());
+        app.open_linked_path_with(path, &Default::default(), "a/b".into()).unwrap();
+        assert_eq!(app.session.doc.name, "a/b");
+        assert!(app.session.path.is_none());
+        assert!(!app.session.is_dirty());
+        app.session.doc_mut().name = "edited".into();
+        assert!(app.session.is_dirty());
+        let _ = solidcraft_engine::io::vfs::remove(path);
+    }
+
+    #[test]
+    fn linked_synchronous_reuse_keeps_unsaved_edits() {
+        let dir = std::env::temp_dir().join(format!("sc-linked-reuse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_buf = dir.join("reused.sc");
+        let path = path_buf.to_str().unwrap();
+        solidcraft_engine::io::vfs::write(path, &[]).unwrap();
+        let mut app = solidcraft_ui_egui::SolveApp::new(solidcraft_engine_app::session(), Default::default());
+        app.session.path = Some(path.into());
+        app.session.doc_mut().name = "unsaved edits".into();
+        assert!(app.session.is_dirty());
+        app.open_linked_path_with(path, &Default::default(), "replacement".into()).unwrap();
+        assert_eq!(app.session.doc.name, "unsaved edits");
+        assert!(app.session.is_dirty());
+        assert_eq!(app.session.path.as_deref(), Some(path));
+        let _ = solidcraft_engine::io::vfs::remove(path);
+    }
+
+    /// The frames that compare the settings: those with input, the frame after each, and every
+    /// frame after a save that changed them; not a run of pointer motion. A setting recorded a
+    /// frame after the click that made it (as recent colours are) is still saved in that frame,
+    /// with only pointer motion in it.
+    #[test]
+    fn a_setting_recorded_a_frame_late_is_saved_on_the_next_motion_frame() {
+        let mut writer = PrefsWriter::default();
+        let mut stored = Vec::new();
+        // Each frame: whether it had only pointer motion, and the settings as the app holds them.
+        let frames = [(true, "a"), (false, "a"), (true, "b"), (true, "b"), (true, "b"), (true, "c"), (false, "c"), (true, "c")];
+        let mut compared = Vec::new();
+        for (motion_only, prefs) in frames {
+            let due = writer.due(motion_only);
+            compared.push(due);
+            if due && let Some(written) = writer.take(prefs.to_string()) {
+                stored.push(written);
+            }
+        }
+        // The first frame is motion only and nothing went before it; the click (frame 2) writes
+        // "a"; frame 3 follows it and writes the late "b"; frame 4 follows that changed save and
+        // finds nothing new; frame 5 is skipped. "c", changed with nothing but motion and no
+        // input since, waits for the next frame with input (frame 7), as eframe's save would.
+        assert_eq!(compared, [false, true, true, true, false, false, true, true]);
+        assert_eq!(stored, ["a", "b", "c"]);
+        // A refused write is tried again in the next frame, motion or not.
+        writer.refused();
+        assert!(writer.due(true));
+        assert_eq!(writer.take("c".to_string()).as_deref(), Some("c"));
+    }
+
+    /// Only a frame with nothing but pointer motion (or the pointer leaving) counts as one; a
+    /// button, a key or a zoom doesn't, also among motion in the same frame.
+    #[test]
+    fn only_pointer_motion_skips_the_settings_save() {
+        use egui::{Event, Modifiers, PointerButton, Pos2, Vec2};
+        let motion = [Event::PointerMoved(Pos2::new(1.0, 2.0)), Event::MouseMoved(Vec2::new(3.0, 4.0)), Event::PointerGone];
+        assert!(motion.iter().all(pointer_motion_only));
+        let press = Event::PointerButton { pos: Pos2::ZERO, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+        assert!(!pointer_motion_only(&press), "a drag's release saves");
+        assert!(!pointer_motion_only(&Event::Text("a".into())));
+        assert!(!pointer_motion_only(&Event::Zoom(1.1)));
+        let frame = [Event::PointerMoved(Pos2::ZERO), press];
+        assert!(!frame.iter().all(pointer_motion_only), "motion with a release in the same frame saves");
+    }
+
+    #[test]
     fn link_query_decodes_once_and_embed_disables_persistence() {
         assert!(!query_flag("?open=https://example.org/webgl?sample", "webgl"));
         assert!(!query_flag("?open=https://example.org/webgl?sample", "sample"));
@@ -1993,16 +2221,6 @@ mod tests {
         let viewer = Launch::parse("?embed=viewer&open=https://example.org/a.sc");
         assert!(viewer.embed && !viewer.editor, "any other value is the viewer embed, as before");
         assert!(!Launch::parse("?other=editor").editor);
-    }
-
-    #[test]
-    fn a_design_opened_from_a_link_is_clean_until_edited() {
-        let mut session = solidcraft_engine::Session::default();
-        adopt_linked_design(&mut session, "arm".into());
-        assert_eq!(session.doc.name, "arm");
-        assert!(!session.is_dirty(), "a linked design is not unsaved work, so nothing is autosaved for it");
-        session.doc_mut().name = "arm 2".into();
-        assert!(session.is_dirty(), "an edit makes it unsaved");
     }
 
     #[test]
@@ -2230,4 +2448,13 @@ mod tests {
             assert!(here.join(from).is_file(), "{served}: no {from}");
         }
     }
+}
+
+/// Seconds east of UTC now, from the browser's clock (`Date.getTimezoneOffset` gives minutes west):
+/// the date a new drawing revision gets is the user's own date.
+#[cfg(target_arch = "wasm32")]
+fn browser_zone_offset(_now: i64) -> Option<i64> {
+    let minutes_west = js_sys::Date::new_0().get_timezone_offset();
+    // A real zone is within a day of UTC; anything else is not an offset (the range makes the cast exact).
+    (minutes_west.is_finite() && minutes_west.abs() <= 1440.0).then(|| -(minutes_west.round() as i64) * 60)
 }

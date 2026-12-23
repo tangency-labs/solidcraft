@@ -134,6 +134,20 @@ struct OnPanel {
     countersinks: Vec<(Countersink, Vec<usize>)>,
 }
 
+/// Whether a panel's faces show in `after` what they showed in `before`, to `tol`: the same
+/// regions on each face, the same floors as deep, and as many countersinks.
+fn untouched(before: &OnPanel, after: &OnPanel, tol: f64) -> bool {
+    let floors = |a: &[(f64, Region2)], b: &[(f64, Region2)]| {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(x, y)| (x.0 - y.0).abs() <= tol && same_regions(std::slice::from_ref(&x.1), std::slice::from_ref(&y.1), tol))
+    };
+    same_regions(&before.near, &after.near, tol)
+        && same_regions(&before.far, &after.far, tol)
+        && floors(&before.near_floors, &after.near_floors)
+        && floors(&before.far_floors, &after.far_floors)
+        && before.countersinks.len() == after.countersinks.len()
+}
+
 /// An extrude as it was drawn: its sketch plane and the interval along the plane's normal it ran
 /// over (see `ModelState::cut_extents`).
 pub(crate) type Drawn = (Plane, (f64, f64));
@@ -1823,7 +1837,7 @@ fn outline_edge(body: &str, f: &Feature) -> Option<String> {
 /// What [`absorb`] made of a sheet: the sheet read with its body built again, or why the sheet
 /// can't hold the change.
 pub(crate) enum Absorbed {
-    Read(Box<SurfaceSheet>, Body),
+    Read(Box<(SurfaceSheet, Body)>),
     Refused(String),
 }
 
@@ -1871,7 +1885,7 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
                 if drilled_tip {
                     out.push((i, Absorbed::Refused(format!("`{}`: what {} cut {NOT_SQUARE}: not supported yet (a drill point)", sk.body, f.name))));
                 } else {
-                    out.push((i, Absorbed::Read(Box::new(cut), built)));
+                    out.push((i, Absorbed::Read(Box::new((cut, built)))));
                 }
             }
             Err(e) => {
@@ -2363,6 +2377,13 @@ fn onto_panels(
         let (bands, bored) = lying(now, &qb, frame, t, &here, &panel.name, tol)?;
         let read = |b: &Body, q: &Query| on_panel(b, q, frame, t, std::slice::from_ref(&region), tol, level, drawn).map_err(|e| e.to_string());
         let (before, after) = (read(was, &qa)?, read(now, &qb)?);
+        // A panel the cut left as it was, none of its walls here and each of its faces showing
+        // what it showed before, stays as it is (#32780): whatever its faces show unevenly was
+        // there before the cut (the end of a flange beside it standing in its slab, say), and is
+        // not the cut's to answer for.
+        if strict && here.is_empty() && bands.is_empty() && untouched(&before, &after, tol) {
+            continue;
+        }
         let cs_faces: BTreeSet<usize> = after.countersinks.iter().flat_map(|(_, faces)| faces.iter().copied()).collect();
         let others: Vec<usize> = here.iter().copied().filter(|f| !bored.contains(f) && !cs_faces.contains(f)).collect();
         // A wall that leans by so little that it moves no farther across the thickness than the
@@ -2572,7 +2593,36 @@ fn onto_panels(
             out.sheet.cuts.push(Cut { panel: anchor, region: back.region(region) });
         }
     }
+    if strict {
+        keep_overhangs(sk, &mut out).map_err(|e| e.to_string())?;
+    }
     Ok((out, taken))
+}
+
+/// Marks where the cut that made `out` of `sk` left material past a bend's
+/// end with nothing of the panel beyond the bend's band: the panel keeps it, where the layout
+/// would trim it as a corner the bend itself parts from the panel (#37295). An end whose overhang
+/// was already trimmed before the cut stays trimmed.
+pub(crate) fn keep_overhangs(sk: &SurfaceSheet, out: &mut SurfaceSheet) -> std::result::Result<(), solidcraft_feature_sheet_metal::DevelopError> {
+    let bends = out.sheet.joints.iter().any(|j| matches!(j.kind, JointKind::Bend(_)));
+    if !bends || out.sheet.panels.iter().map(|p| &p.region.outer).eq(sk.sheet.panels.iter().map(|p| &p.region.outer)) {
+        return Ok(());
+    }
+    let left = out.develop()?.overhangs;
+    if left.is_empty() {
+        return Ok(());
+    }
+    let before = sk.develop()?.overhangs;
+    for (joint, side, end) in left {
+        if before.contains(&(joint, side, end)) {
+            continue;
+        }
+        let Some(JointKind::Bend(bend)) = out.sheet.joints.get_mut(joint).map(|j| &mut j.kind) else { continue };
+        if let Some(keeps) = bend.keeps_overhang.get_mut(side).and_then(|ends| ends.get_mut(end)) {
+            *keeps = true;
+        }
+    }
+    Ok(())
 }
 
 /// Panel `p` of `sk` grown by what `now` has of it within its holes, when that is what the

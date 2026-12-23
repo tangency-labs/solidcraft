@@ -847,10 +847,40 @@ impl SurfOfRevolution {
         }
     }
 
+    /// Not upstream: the largest distance from the axis of the generator's control points,
+    /// which bounds the profile's distance from it (a NURB lies in the hull of its control
+    /// points where its weights are positive; a zero weight puts its point at infinity).
+    ///
+    /// # Errors
+    ///
+    /// Those of the generator's control polygon (`SM_ERR` without a NURB).
+    fn widest_control_point_radius(&self) -> Result<f64> {
+        let (o, z) = (self.position.origin(), self.position.z_axis());
+        let (points, _) = gen_base(self.gen()?)?.control_polygon()?;
+        Ok(points.iter().fold(0.0_f64, |widest, &p| {
+            let d = p - o;
+            let r = (d - z * d.dot(z)).length();
+            // a point at infinity (a zero weight) bounds nothing: `max` would drop its NaN
+            if r.is_finite() {
+                widest.max(r)
+            } else {
+                f64::INFINITY
+            }
+        }))
+    }
+
     /// Not upstream: the sweep circle `circle` at the generator's NURB parameter `t` with its
     /// angles measured from the generator's own point there, where that point is not in the
-    /// direction of the placement's X axis; `None` where it is, to the angle and the
-    /// distance [`same_point_angles`] takes for one point.
+    /// direction of the placement's X axis; `None` where it is, to the rounding of the
+    /// coordinates of the surface's widest circle: the chord the angle makes there,
+    /// `SM_EFF_ZERO * (1 + scale)`, the distance [`same_point_angles`] takes for one point.
+    /// A kept circle leaves every circle of the NURB off its formula by that circle's chord,
+    /// so the widest radius counts, bounded by
+    /// [`Self::widest_control_point_radius`], and not the angle alone (a line 1e-6 off the X
+    /// axis's half plane at radius 1 was 1e-6 off with an angle of 1e-4 degrees allowed) nor
+    /// this circle's radius (a profile from 1e-4 off the axis out to 3, its X axis 1e-8 off
+    /// its plane, was 3e-8 off at its far end). Turning by an angle below that is exact too,
+    /// since the circle then starts at the profile's own point.
     ///
     /// The surface turns its generator by `u` ([`Self::evaluate_step`]; ISO 10303-42
     /// `surface_of_revolution`), so `u = 0` is the generator wherever it lies about the
@@ -868,9 +898,17 @@ impl SurfOfRevolution {
         let (x, y) = (self.position.x_axis(), self.position.y_axis());
         let out = self.gen()?.evaluate_point(k, t)? - self.position.origin();
         let turned = det::atan2(out.dot(y), out.dot(x));
-        let scale = circle.position().origin().max_dimension() + circle.radius().abs();
-        if turned.abs() <= EFF_ZERO_DEG * PI / 180.0
-            || circle.radius().abs() * turned.abs() <= EFF_ZERO * (1.0 + scale)
+        // kept where turning moves no circle of the surface by more than the rounding of its
+        // coordinates: a kept circle leaves every circle off by its radius times the angle, so
+        // the widest the profile reaches counts, bounded by its control points' distance from the
+        // axis. Not finite (a zero weight) or unknown (no NURB on the generator): the circle is
+        // turned, which is exact. Not reached as measured: the constructor makes the generator's
+        // NURB, and `make_nurb` refused the zero-weight profile tried
+        let widest = self.widest_control_point_radius().unwrap_or(f64::INFINITY);
+        let widest = widest.max(circle.radius().abs());
+        let scale = circle.position().origin().max_dimension() + widest;
+        if turned == 0.0
+            || (widest.is_finite() && widest * turned.abs() <= EFF_ZERO * (1.0 + scale))
         {
             return Ok(None);
         }
@@ -3283,6 +3321,94 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// A profile a hair off the X axis's half plane is measured from itself too: the line from
+    /// `(1, 1e-6, 0)` to `(1, 1e-6, 1)` about z, the placement's X axis `(1, 0, 0)`, a whole
+    /// turn. Its circle's point is 1e-6 rad round from X, an angle below `EFF_ZERO_DEG` but a
+    /// chord of 1e-6 at radius 1, a million times the rounding of its coordinates. Kept for its
+    /// small angle, the circle left the NURB 1e-6 off the formula and the check refused it.
+    #[test]
+    fn a_profile_a_hair_off_the_x_axis_is_measured_from_itself() {
+        let k = k();
+        let mut l = Line::from_points(Vec3::new(1.0, 1e-6, 0.0), Vec3::new(1.0, 1e-6, 1.0), 3);
+        l.make_nurb().unwrap();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0);
+        let mut s = SurfOfRevolution::new(
+            &k,
+            Curve::from(l),
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            domain,
+            false,
+        )
+        .unwrap();
+        s.make_nurb(&k).unwrap();
+        assert_converts("a line 1e-6 off the X axis's half plane", s);
+    }
+
+    /// A circle kept is judged at the widest circle of the surface, not at its own: a cubic
+    /// in the xz plane from `(1e-4, 0, 0)` out to `(3, 0, 2)` on the knots `[0, 1]`, about z,
+    /// its placement's X axis 1e-8 rad round from the profile. The converter's circle is
+    /// the start's, 1e-4 in radius, where the angle makes a chord of 1e-12, within the
+    /// rounding there; kept, it left the far end 3e-8 off the formula and the check refused it.
+    #[test]
+    fn a_kept_circle_is_judged_at_the_widest_radius() {
+        let k = k();
+        let pts = [
+            [1e-4, 0.0, 0.0],
+            [1.0, 0.0, 0.5],
+            [2.5, 0.0, 1.2],
+            [3.0, 0.0, 2.0],
+        ];
+        let x = Vec3::new(det::cos(1e-8), det::sin(1e-8), 0.0);
+        let domain = Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0);
+        let mut s = SurfOfRevolution::new(
+            &k,
+            cubic(&pts, 0.0, 1.0),
+            Vec3::ZERO,
+            x,
+            Vec3::Z.cross(x),
+            domain,
+            false,
+        )
+        .unwrap();
+        s.make_nurb(&k).unwrap();
+        assert!((polar_radius(&s) - 1e-4).abs() <= 1e-12);
+        assert_converts("a start 1e-4 off the axis, X 1e-8 off the profile", s);
+    }
+
+    /// A circle whose point is off the X axis by no more than the rounding of its coordinates
+    /// is kept bit for bit: a cubic in a plane through the axis, `(1e-13, 0)` to `(3, 2)` in
+    /// radius and height, about the z axis through `(1000, -1000, 1000)`. The direction from
+    /// the axis to the converter's circle point there is that rounding, so turning the circle
+    /// by it moves the converter by noise (the NURB 7.3e-13 off its formula against 5.3e-13).
+    #[test]
+    fn a_circle_off_its_x_axis_by_its_rounding_is_kept() {
+        let k = k();
+        let o = Vec3::new(1000.0, -1000.0, 1000.0);
+        let pts: Vec<[f64; 3]> = [(1e-13, 0.0), (1.0, 0.5), (2.5, 1.2), (3.0, 2.0)]
+            .iter()
+            .map(|&(r, h)| [o.x + r, o.y, o.z + h])
+            .collect();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0);
+        let mut s = SurfOfRevolution::new(
+            &k,
+            cubic(&pts, 0.0, 1.0),
+            o,
+            Vec3::X,
+            Vec3::Y,
+            domain,
+            false,
+        )
+        .unwrap();
+        s.make_nurb(&k).unwrap();
+        let Some(CurveKind::Ellipse(e)) = s.polar_curve.as_ref().map(Curve::kind) else {
+            panic!("the polar curve is a circle");
+        };
+        assert_eq!(e.position().x_axis(), Vec3::X);
+        assert!(off_the_formula(&k, &s) <= 1.0);
     }
 
     /// A trim that leaves the far side of a profile across the axis moves the NURB's start to

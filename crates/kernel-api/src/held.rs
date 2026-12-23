@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use solidcore_record::brep::history::{EdgeOrigin, FaceProv};
 use solidcore_record::brep::{Curve, Surface};
 
+use crate::body_values::Penetration;
 use crate::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit};
 
 /// A held body's triangles ([`HeldBody::tessellate`]): what a viewport draws and picks. A
@@ -258,6 +259,9 @@ pub trait HeldQueries {
     /// Face `face`'s unit normal at its parameters `uv`, out of the material.
     fn face_normal(&self, face: u64, uv: [f64; 2]) -> Option<[f64; 3]>;
 
+    /// Exact point on face `face`'s parameter surface at `uv`.
+    fn face_point(&self, face: u64, uv: [f64; 2]) -> Option<[f64; 3]>;
+
     /// Whether `point` lies on face `face`: within `accept` mm of its surface, and inside its
     /// loops or within `accept` mm of one of them.
     fn face_contains(&self, face: u64, point: [f64; 3], accept: f64) -> bool;
@@ -289,6 +293,22 @@ pub trait HeldQueries {
     /// origin, computed to within `tolerance` mm, with whether every edge met `tolerance`
     /// ([`crate::Queries::query_cylinder_axial_extent`]).
     fn cylinder_axial_extent(&self, face: u64, tolerance: f64) -> Option<crate::query::AxialExtent>;
+
+    /// Nearest point on the body's analytic faces strictly inside the ball about `center` of
+    /// radius `radius`, and the untested non-analytic faces whose enclosing boxes may enter it.
+    fn closest_in_ball_known(&self, center: [f64; 3], radius: f64, accept: f64) -> (Option<(f64, u64, [f64; 3])>, Vec<u64>);
+
+    /// Whether manifold edge `edge` meets its two adjacent faces outward (`Some(true)`, convex) or
+    /// inward (`Some(false)`, concave) by more than `min_angle_rad` radians; `None` when it cannot
+    /// be classified.
+    fn sharp_edge_side(&self, edge: u64, min_angle_rad: f64, accept: f64) -> Option<bool>;
+
+    /// Parameter spans `[t_lo, t_hi]` along manifold edges whose adjacent faces meet convexly by
+    /// more than `min_angle_rad` radians.
+    fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<(u64, [f64; 2])>;
+
+    /// Whether `p` lies within `margin` mm of any edge span `(edge, [t_lo, t_hi])` in `edges`.
+    fn point_near_edges(&self, edges: &[(u64, [f64; 2])], p: [f64; 3], margin: f64) -> bool;
 }
 
 /// What an edge's curve is as a datum ([`HeldBody::edge_datum`]), as the kernel's datum
@@ -563,6 +583,16 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// faces by its own ids ([`HeldBody::topology`]) is not used. `None`: the kernel gives no
     /// plan, and the viewport draws the body's triangles.
     fn display_plan(&self, _chord: f64, _angle: Option<f64>) -> Option<Result<std::sync::Arc<dyn cad_mesh::DisplayPlan>, BackendError>> {
+        None
+    }
+
+    /// One session of queries on the body ([`crate::BodyProbe`]: where rays meet it, a face's
+    /// outward normal, whether a point lies on a face, which side of its material a point is on,
+    /// a mating wall's scan), answered by this kernel on its own form: `f` is called once with
+    /// the session. What `Probes::probe` asks for a body this kernel holds. `None`: this kernel
+    /// gives no probe session, and the probe is refused as not supported by it; the router
+    /// never reads the body back as another kernel's form to probe it.
+    fn probe(&self, _call: &'static str, _f: &mut dyn FnMut(&mut dyn crate::BodyProbe)) -> Option<Result<(), BackendError>> {
         None
     }
 
@@ -857,11 +887,26 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Certified contact between two bodies held by this kernel. They meet if they share
+    /// material or their boundaries come within `tol`, a finite positive length.
+    /// [`BackendError::ContactUndecided`] reports an undecided contact. `None` lets the router
+    /// ask on the exchanged records.
+    fn meets(&self, _other: &dyn HeldBody, _tol: f64) -> Option<Result<bool, BackendError>> {
+        None
+    }
+
     /// Whether this body and `other` (both this kernel's) share no interior volume, certified:
     /// `Some(true)` apart or touching flush with no overlap, `Some(false)` an overlap proved,
     /// `None` undecided. What an interference or clearance check asks of each pair of parts.
     /// `None` (the outer one): the router decides on the records, as for a body of another kernel.
     fn interiors_disjoint(&self, _other: &dyn HeldBody) -> Option<Result<Option<bool>, BackendError>> {
+        None
+    }
+
+    /// Greatest depth that either body's boundary reaches inside the other body.
+    /// Charge the search against `remaining` and name exhaustion in the answer.
+    /// The outer `None` leaves the budget to the router to read the records.
+    fn penetration(&self, _other: &dyn HeldBody, _tol: f64, _remaining: &mut usize) -> Option<Result<Penetration, BackendError>> {
         None
     }
 
@@ -1010,7 +1055,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _body: &dyn HeldBody,
         _edge_at: crate::Vec3,
         _start: crate::Vec3,
-        _law: &RadiusLaw,
+        _law: &crate::op_values::RadiusSpline,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
@@ -1023,7 +1068,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _body: &dyn HeldBody,
         _edges: &[crate::Vec3],
         _start: crate::Vec3,
-        _law: &RadiusLaw,
+        _law: &crate::op_values::RadiusSpline,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
@@ -1038,7 +1083,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _body: &dyn HeldBody,
         _edges: &[crate::Vec3],
         _radius: f64,
-    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, Vec<Option<EdgeTaper>>), BackendError>> {
+    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, Vec<Option<crate::op_values::Taper>>), BackendError>> {
         None
     }
 
@@ -1172,6 +1217,13 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _rails: &[Vec<crate::Vec3>],
         _fit: crate::RailFit,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// `body`'s faces as a surface body (a closed solid a closed surface, no shell bounding a
+    /// region), held by this kernel, with its history over `[body]` (each face and edge the
+    /// body's). `None`: the router runs solidcore's.
+    fn as_surface(&self, _body: &dyn HeldBody) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
 
@@ -1450,6 +1502,20 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _plane: &crate::Plane,
         _section: &crate::Loop2,
         _apex: crate::Vec3,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A loft through two or more closed planar `sections`, in order, closing at `apex` past the
+    /// last, following guide `rails` if any, held by this kernel, with its history over no
+    /// operands. `None`: the router runs solidcore's (#15860).
+    fn loft_sections_to_point(
+        &self,
+        _sections: &[(crate::Plane, crate::Loop2)],
+        _joins: &[bool],
+        _apex: crate::Vec3,
+        _rails: &[Vec<crate::Vec3>],
+        _fit: crate::RailFit,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
@@ -1760,4 +1826,28 @@ pub struct Imported {
     pub faces: Vec<u64>,
     /// Per record edge index, the kernel's id of that edge.
     pub edges: Vec<u64>,
+}
+
+/// Where the record of held bodies was read, and how often.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecordReads {
+    /// Records made from held bodies: one for each body whose record was read.
+    pub conversions: u64,
+    /// Reads of a held body's record, a body's first included.
+    pub reads: u64,
+    /// By the line that read, by file and line.
+    pub sites: Vec<RecordReadSite>,
+}
+
+/// One line that read the record of held bodies ([`RecordReads::sites`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordReadSite {
+    /// The file of the line.
+    pub file: &'static str,
+    /// The line.
+    pub line: u32,
+    /// The reads it made.
+    pub reads: u64,
+    /// The records its reads made.
+    pub conversions: u64,
 }

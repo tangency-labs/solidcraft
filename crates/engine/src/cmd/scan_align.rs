@@ -557,14 +557,14 @@ mod tests {
         Vec3::new(x2 + 80.0, y1 - 40.0, z2 + 25.0)
     }
 
-    fn add_synthetic_cloud(s: &mut Session, pts: &[Vec3]) -> u64 {
+    fn add_synthetic_cloud(s: &mut Session, pts: &[Vec3]) -> solidcraft_doc::ids::ObjectId {
         let mut flat = Vec::with_capacity(pts.len() * 3);
         for p in pts {
             flat.push(p.x as f32);
             flat.push(p.y as f32);
             flat.push(p.z as f32);
         }
-        let id = s.doc_mut().allocate_id().unwrap();
+        let id = s.doc_mut().new_object_id().unwrap();
         s.doc_mut().point_clouds.push(PointCloud {
             id,
             name: "Scan".into(),

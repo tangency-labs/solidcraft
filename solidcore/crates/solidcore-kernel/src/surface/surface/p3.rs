@@ -1277,6 +1277,25 @@ impl Surface {
             None => other.natural_uv_domain_with_nurb(k)?,
         };
 
+        // Not upstream: where this is a plane, cylinder, sphere or torus, the middle drop
+        // below is decided first in closed form. Every surface this cover searches lies on
+        // the whole analytic surface (the domain it grows to only restricts it), so a point
+        // of the other surface farther than `tol` from the whole surface has no foot within
+        // `tol` on any part of it and the cover fails there, as the drop would find. The
+        // drop is a point solve on the surface's NURBS form, and a plane's growth before it
+        // boxes the other surface: on a part's tangent plane/round edges, which a heal
+        // tests one by one, those two were most of the heal. Only a distance far past
+        // `tol` is taken (the label and its form agree to far less), so a point near the
+        // surface is still dropped as before.
+        if analytic_far_from(
+            k,
+            self,
+            other.evaluate_point(k, other_dom.evaluate(0.5, 0.5))?,
+            tol,
+        ) {
+            return Ok(failure);
+        }
+
         // Not upstream (WR-536; the fork's tangency-labs/smlib@67b8a1e): a plane is
         // unbounded and its STEP parameterization affine, so it can grow to cover the other surface however far that lies from
         // this face (two holes 1.5 m apart on a 3 m sheet, each face a few millimetres
@@ -1658,7 +1677,8 @@ impl Surface {
         // Since we created the new domain just by dropping points, as opposed to dropping
         // boundary curves, we should expand it a bit. A pole the drops reached bounds the
         // domain in v exactly: it joins after the expansion.
-        let dropped = with_pole_v(new_domain, &pole_v);
+        let raw_dropped = new_domain;
+        let dropped = with_pole_v(raw_dropped, &pole_v);
         new_domain.expand_relative(0.02);
 
         // But make sure that we didn't expand it to spill outside of sBigDomain.  This
@@ -1710,10 +1730,101 @@ impl Surface {
             && !update_domain.is_contained_by(&orig_domain, 0.0)
         {
             if let Some(fold) = self.continuation_fold(k, &update_domain)? {
-                return Ok(CoverCoincident {
-                    fold: Some(fold),
-                    ..failure
-                });
+                // Only drop the 2% sample-boundary pad on sides where the actual dropped points
+                // stayed inside `orig_domain` (so only the 2% pad pushed that side past
+                // `orig_domain` into a folding continuation, e.g. stacked extrusions sharing a
+                // B-spline generator whose end control leg is short). Sides where dropped points
+                // genuinely extend past `orig_domain` must keep their 2% pad so curved boundary
+                // edges between sample points stay inside the face domain (SmBrep::Test #71/#72).
+                let mut dropped_in_window = with_pole_v(raw_dropped.intersect(&window)?, &pole_v);
+                if crossed_u {
+                    dropped_in_window = Extent2d::from_points(
+                        Point2::new(orig_domain.min().x, dropped_in_window.min().y),
+                        Point2::new(orig_domain.max().x, dropped_in_window.max().y),
+                    );
+                }
+                if crossed_v {
+                    dropped_in_window = Extent2d::from_points(
+                        Point2::new(dropped_in_window.min().x, orig_domain.min().y),
+                        Point2::new(dropped_in_window.max().x, orig_domain.max().y),
+                    );
+                }
+                let clamped = Extent2d::from_bounds(
+                    if dropped_in_window.min().x >= orig_domain.min().x {
+                        orig_domain.min().x
+                    } else {
+                        update_domain.min().x
+                    },
+                    if dropped_in_window.min().y >= orig_domain.min().y {
+                        orig_domain.min().y
+                    } else {
+                        update_domain.min().y
+                    },
+                    if dropped_in_window.max().x <= orig_domain.max().x {
+                        orig_domain.max().x
+                    } else {
+                        update_domain.max().x
+                    },
+                    if dropped_in_window.max().y <= orig_domain.max().y {
+                        orig_domain.max().y
+                    } else {
+                        update_domain.max().y
+                    },
+                );
+                if clamped == update_domain {
+                    return Ok(CoverCoincident {
+                        fold: Some(fold),
+                        ..failure
+                    });
+                }
+                if !clamped.is_contained_by(&orig_domain, 0.0) {
+                    if let Some(clamped_fold) = self.continuation_fold(k, &clamped)? {
+                        return Ok(CoverCoincident {
+                            fold: Some(clamped_fold),
+                            ..failure
+                        });
+                    }
+                }
+                // `clamped` is fold-free and keeps the full 2% pad on every genuinely extended
+                // side. Restore the 2% pad on any non-extended side whose widening stays
+                // fold-free, dropping it only on non-extended sides that push into a fold.
+                let mut chosen = clamped;
+                for side in 0..4_u8 {
+                    let candidate = match side {
+                        0 => Extent2d::from_bounds(
+                            update_domain.min().x,
+                            chosen.min().y,
+                            chosen.max().x,
+                            chosen.max().y,
+                        ),
+                        1 => Extent2d::from_bounds(
+                            chosen.min().x,
+                            chosen.min().y,
+                            update_domain.max().x,
+                            chosen.max().y,
+                        ),
+                        2 => Extent2d::from_bounds(
+                            chosen.min().x,
+                            update_domain.min().y,
+                            chosen.max().x,
+                            chosen.max().y,
+                        ),
+                        _ => Extent2d::from_bounds(
+                            chosen.min().x,
+                            chosen.min().y,
+                            chosen.max().x,
+                            update_domain.max().y,
+                        ),
+                    };
+                    if candidate != chosen
+                        && (candidate.is_contained_by(&orig_domain, 0.0)
+                            || self.continuation_fold(k, &candidate)?.is_none())
+                    {
+                        chosen = candidate;
+                    }
+                }
+                update_domain = chosen;
+                new_domain = new_domain.intersect(&update_domain)?;
             }
         }
 
@@ -1768,6 +1879,38 @@ impl Surface {
     ///
     /// Those of the evaluation.
     fn continuation_fold(&self, k: &Kernel, domain: &Extent2d) -> Result<Option<ContinuationFold>> {
+        // An affine plane with out-of-bounds evaluation enabled has identical constant
+        // derivatives `du = x_axis * uv_scale.x`, `dv = y_axis * uv_scale.y` at every grid
+        // sample, and `certify_no_fold` proves every finite positive-width rectangle.
+        if let SurfaceKind::Plane(plane) = self.kind() {
+            if out_of_bounds_enabled(self) == Some(true) {
+                let (lo, hi) = (domain.min(), domain.max());
+                if lo.x.is_finite()
+                    && lo.y.is_finite()
+                    && hi.x.is_finite()
+                    && hi.y.is_finite()
+                    && crate::geom::certified::above(hi.x, lo.x)
+                    && crate::geom::certified::above(hi.y, lo.y)
+                {
+                    let centre = self.step_uv_domain().evaluate(0.5, 0.5);
+                    let [_, du, dv] = plane.first_partials(centre);
+                    let normal = du.cross(dv);
+                    let length = normal.length();
+                    let noise = 2.0 * crate::nurbs::math::gamma(4) * du.length() * dv.length();
+                    let cutoff = EFF_ZERO_SQRT * length;
+                    if length.is_finite()
+                        && noise.is_finite()
+                        && length.partial_cmp(&cutoff) == Some(core::cmp::Ordering::Greater)
+                        && length > noise
+                    {
+                        let unit = normal / length;
+                        if unit.dot(unit).partial_cmp(&0.0) == Some(core::cmp::Ordering::Greater) {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        }
         // The natural domain and the length of the normal at its centre, the scale of the
         // continuation's vanishing-normal cut-off.
         let natural = self.step_uv_domain();
@@ -2512,6 +2655,35 @@ fn cover_step_inversion_in<O: SolutionObject>(
     uv_guess: Option<Point2>,
     context: &mut Option<(&mut dyn SurfaceSolveContext<O>, Option<O>)>,
 ) -> Result<(Point2, LocationType)> {
+    // A plane's STEP inversion is affine and unbounded (no poles, no seams). Solving directly
+    // over `anal_domain` matches `Plane::drop_point_fast` without testing the point against
+    // the covering face's existing trim loops (points of the adjacent face being covered lie
+    // outside those trims, which otherwise discarded `drop_point_fast` and fell through to an
+    // untrimmed global NURBS solve that re-derived the same foot).
+    if let SurfaceKind::Plane(plane) = surface.kind() {
+        let scale = plane.uv_scale();
+        if tol.is_finite()
+            && tol >= 0.0
+            && scale.x.is_finite()
+            && scale.y.is_finite()
+            && scale.x.abs() > EFF_ZERO
+            && scale.y.abs() > EFF_ZERO
+        {
+            let raw_uv = plane.project_point_to_uv_domain(point);
+            if raw_uv.x.is_finite() && raw_uv.y.is_finite() {
+                let uv = anal_domain.clamp_point(raw_uv);
+                let dist = plane.evaluate_point_fast(uv).distance(point);
+                if uv.x.is_finite()
+                    && uv.y.is_finite()
+                    && dist.is_finite()
+                    && anal_domain.contains_point(uv, 0.0)
+                    && dist <= tol
+                {
+                    return Ok((uv, LocationType::Interior));
+                }
+            }
+        }
+    }
     if !k.caches.cover_across_sweeps.get() || !sweeps_in_closed_form(surface) {
         return step_inversion_in(surface, k, anal_domain, point, tol, uv_guess, context);
     }
@@ -2536,6 +2708,29 @@ fn cover_step_inversion_in<O: SolutionObject>(
         ));
     }
     Ok((uv, location))
+}
+
+/// Whether `point` lies so far from the whole of `surface`, a plane, cylinder, sphere or
+/// torus, that no foot of it on any part of the surface is within `tol`
+/// ([`Surface::cover_coincident_surface_deferring_trims`]'s middle drop decided in closed
+/// form): its distance to the unbounded analytic surface
+/// ([`crate::surface::implicit::Implicit::distance`]) is above a thousand times `tol` and
+/// ten times the kernel's zone tolerance. Any other surface (a cone, whose implicit form
+/// also holds the other nappe, a B-spline) is never far: its drop decides.
+fn analytic_far_from(k: &Kernel, surface: &Surface, point: Point3, tol: f64) -> bool {
+    use crate::surface::implicit::AnalyticSupport;
+    let Some(
+        support @ (AnalyticSupport::Plane { .. }
+        | AnalyticSupport::Cylinder { .. }
+        | AnalyticSupport::Sphere { .. }
+        | AnalyticSupport::Torus { .. }),
+    ) = AnalyticSupport::of(surface)
+    else {
+        return false;
+    };
+    let distance = support.implicit().distance(point);
+    let far = (1.0e3 * tol).max(10.0 * k.tolerances.zone_tol_3d);
+    distance.is_finite() && far.is_finite() && distance > far
 }
 
 /// `this->STEPInversion(..)` of `CoverCoincidentSurface`, under the caller's face
@@ -3074,6 +3269,96 @@ mod tests {
         Ok(())
     }
 
+    /// `analytic_far_from` decides only far points, in closed form: the plane z = 0 is 1 from
+    /// (0, 0, 1) and 1e-9 from (5, 7, 1e-9), the torus about z (major 10, minor 3) is 0.5
+    /// from (13.5, 0, 0) and 0 from (13, 0, 0). At a cover tolerance of 1e-6 the far ones
+    /// (above 1e-3, the larger of 1000 tol and 10 zone tolerances) are far, the near ones
+    /// are not; a cone is never far (its implicit form holds its other nappe too).
+    #[test]
+    fn only_points_far_past_the_tolerance_are_far_from_an_analytic_surface() -> Result<()> {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::surface::cone::Cone;
+        let k = Kernel::default();
+        let plane = Surface::from(Plane::create_canonical(&Axis2Placement::IDENTITY)?);
+        assert!(analytic_far_from(
+            &k,
+            &plane,
+            Point3::new(0.0, 0.0, 1.0),
+            1.0e-6
+        ));
+        assert!(!analytic_far_from(
+            &k,
+            &plane,
+            Point3::new(5.0, 7.0, 1.0e-9),
+            1.0e-6
+        ));
+        let torus = quarter_torus(&k, (0.0, 90.0))?;
+        assert!(analytic_far_from(
+            &k,
+            &torus,
+            Point3::new(13.5, 0.0, 0.0),
+            1.0e-6
+        ));
+        assert!(!analytic_far_from(
+            &k,
+            &torus,
+            Point3::new(13.0, 0.0, 0.0),
+            1.0e-6
+        ));
+        // far at a tolerance of 1e-6, not at one of 1e-3 (0.5 is below 1000 x 1e-3)
+        assert!(!analytic_far_from(
+            &k,
+            &torus,
+            Point3::new(13.5, 0.0, 0.0),
+            1.0e-3
+        ));
+        let cone = Surface::from(Cone::new_bounded(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            1.0,
+            0.5,
+            0.0,
+            90.0,
+            0.5,
+            false,
+            false,
+            false,
+        ));
+        assert!(!analytic_far_from(
+            &k,
+            &cone,
+            Point3::new(0.0, 0.0, 100.0),
+            1.0e-6
+        ));
+        Ok(())
+    }
+
+    /// The plane z = 0 does not cover the torus face (major 10, minor 3) over the tube's
+    /// first quarter, which starts on the plane (the circle at v = 0) and rises to z = 3: the
+    /// face's middle (v = 45 degrees, z = 2.12) is far from the plane, decided in closed form
+    /// before any drop, and the plane keeps its domain. The torus over the whole tube still
+    /// covers its own quarter (the near point goes on to the drops,
+    /// `a_half_tube_across_zero_covers_its_own_face_below_zero`).
+    #[test]
+    fn a_plane_does_not_cover_a_torus_face_that_rises_off_it() -> Result<()> {
+        use crate::geom::axis2_placement::Axis2Placement;
+        let k = Kernel::default();
+        let mut plane = Surface::from(Plane::create_canonical(&Axis2Placement::IDENTITY)?);
+        let before = plane.step_uv_domain();
+        let torus = quarter_torus(&k, (0.0, 90.0))?;
+        let covered = plane.cover_coincident_surface_deferring_trims(&k, &torus, 1.0e-6, None)?;
+        assert!(!covered.success && covered.fold.is_none(), "{covered:?}");
+        assert_eq!(plane.step_uv_domain(), before);
+        let mut whole = quarter_torus(&k, (-180.0, 180.0))?;
+        assert!(
+            whole
+                .cover_coincident_surface_deferring_trims(&k, &torus, 1.0e-6, None)?
+                .success
+        );
+        Ok(())
+    }
+
     /// The bilinear shortcut of `CoverCoincidentSurface` runs the fold rule
     /// (tangency-labs/solidcraft#17453 review): the planar bilinear sheet
     /// `(u, v (1 - u / 2))` on `[0, 1]^2`, covering the bilinear patch that is the same
@@ -3344,6 +3629,142 @@ mod tests {
             matches!(refused, FoldCertificate::NotProved { uv, .. } if uv.x < -0.4),
             "{refused:?}"
         );
+        Ok(())
+    }
+
+    /// Two stacked `SurfOfExtrusion` faces sharing the same cubic B-spline generator with a short
+    /// end control leg: the 2% sample-boundary pad pushes `u` past `1.0` into a folding
+    /// continuation (`continuation_fold` is `Some`), even though the dropped points stay inside
+    /// `orig_domain`'s `u` interval. `cover_coincident_surface_deferring_trims` drops the 2% pad
+    /// on the folding side while keeping the non-folding `v` extension, and still refuses a peer
+    /// whose actual dropped points cross into a fold.
+    #[test]
+    fn cover_drops_spurious_two_percent_pad_fold_without_masking_real_fold() -> Result<()> {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::p1::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::CPoint;
+        use crate::surface::surf_of_extrusion::p1::SurfOfExtrusion;
+
+        let k = Kernel::default();
+        let make_extrusion = |z0: f64, height: f64, pts: &[Vec3]| -> Result<Surface> {
+            let pw: Vec<CPoint> = pts
+                .iter()
+                .map(|p| CPoint::from_point(Vec3::new(p.x, p.y, 0.0)))
+                .collect();
+            let c = BSplineCurve::from_nurb(
+                NlCurve::new(pw, 3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])?,
+                3,
+                false,
+            );
+            let mut x =
+                SurfOfExtrusion::create_canonical(&k, Curve::from(c), Vec3::new(0.0, 0.0, 1.0))?;
+            x.adjust_step_uv_domain(&k, &Extent2d::from_bounds(0.0, z0, 1.0, z0 + height))?;
+            Ok(Surface::from(x))
+        };
+
+        // Short end control leg (0.01 vs 1.0): C'(u) vanishes near u = 1.005, well inside the
+        // 2% widened domain [-0.02, 1.02], while u in [0, 1] is strictly regular.
+        let pts = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.8, 0.0),
+            Vec3::new(2.0, 1.0, 0.0),
+            Vec3::new(2.01, 1.001, 0.0),
+        ];
+        let mut lower = make_extrusion(0.0, 21.0, &pts)?;
+        let upper = make_extrusion(21.0, 40.0, &pts)?;
+
+        // Confirm the 2%-padded domain genuinely folds on the continuation.
+        let padded = Extent2d::from_bounds(-0.02, 0.0, 1.02, 61.8);
+        let mut probe = lower.clone();
+        set_out_of_bounds_enabled(&mut probe, true);
+        assert!(
+            probe.continuation_fold(&k, &padded)?.is_some(),
+            "expected 2%-padded domain to fold past u = 1"
+        );
+
+        let covered = lower.cover_coincident_surface_deferring_trims(&k, &upper, 1e-6, None)?;
+        assert!(covered.success, "expected cover to succeed: {covered:?}");
+        assert_eq!(covered.fold, None);
+        let dom = lower.step_uv_domain();
+        assert!(
+            dom.u_max() <= 1.0 + 1e-9,
+            "u_max should not extrapolate past folding end: {dom:?}"
+        );
+        assert!(
+            dom.v_min() <= 1e-9 && dom.v_max() >= 61.0 - 1e-9,
+            "v domain should cover stacked extrusion [0, 61]: {dom:?}"
+        );
+
+        // Negative control 1: when `other`'s dropped points genuinely extend past `orig_domain`
+        // (cubic `x(u) = 3u - (4/9)u^3` folds at `u = 1.5`; `x = 2.9992` drops at `u ≈ 1.48 > 1.0`,
+        // fold-free unpadded, while its 2% pad reaches `u ≈ 1.51 > 1.5`), the extended side must
+        // keep its 2% sample-boundary pad so curved edges between samples stay inside the face
+        // domain — so cover must still refuse with a ContinuationFold witness instead of returning
+        // an unpadded extrapolated domain.
+        {
+            use crate::nurbs::b_spline_surface::p1::BSplineSurface as Bss;
+            use crate::nurbs::srf_basic::Surface as NlSurface;
+
+            let xs = [0.0, 1.0, 2.0, 2.0 + 5.0 / 9.0];
+            let net = xs
+                .iter()
+                .map(|x| {
+                    vec![
+                        CPoint::from_point(Vec3::new(*x, 0.0, 0.0)),
+                        CPoint::from_point(Vec3::new(*x, 1.0, 0.0)),
+                    ]
+                })
+                .collect();
+            let nl = NlSurface::new(
+                net,
+                3,
+                1,
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+            )?;
+            let mut this = Surface::from(Bss::from_nurb(nl, false));
+            let other_net = vec![
+                vec![
+                    CPoint::from_point(Vec3::new(0.0, 0.0, 0.0)),
+                    CPoint::from_point(Vec3::new(0.0, 1.0, 0.0)),
+                ],
+                vec![
+                    CPoint::from_point(Vec3::new(2.9992, 0.0, 0.0)),
+                    CPoint::from_point(Vec3::new(2.9992, 1.0, 0.0)),
+                ],
+            ];
+            let other = Surface::from(Bss::from_nurb(
+                NlSurface::new(
+                    other_net,
+                    1,
+                    1,
+                    vec![0.0, 0.0, 1.0, 1.0],
+                    vec![0.0, 0.0, 1.0, 1.0],
+                )?,
+                false,
+            ));
+            let extended_refused =
+                this.cover_coincident_surface_deferring_trims(&k, &other, 1e-6, None)?;
+            assert!(
+                !extended_refused.success,
+                "genuinely extended side whose 2% pad folds must still be refused: {extended_refused:?}"
+            );
+            assert!(
+                extended_refused.fold.is_some(),
+                "expected ContinuationFold witness when extended side's 2% pad folds: {extended_refused:?}"
+            );
+        }
+
+        // Negative control 2: when the peer's dropped points themselves cross a real fold, cover
+        // still refuses with a ContinuationFold witness and leaves `u_max` untouched.
+        let (refused, u_max) = issue_434_cover_across_a_fold(&k)?;
+        assert!(!refused.success, "real fold must still be refused");
+        assert!(
+            refused.fold.is_some(),
+            "expected ContinuationFold witness for real fold: {refused:?}"
+        );
+        assert_eq!(u_max, 1.0);
         Ok(())
     }
 
@@ -3834,5 +4255,116 @@ mod tests {
             .unwrap();
         assert_eq!(sing_rat_exact.singular, SS_VMIN | SS_VMAX);
         assert_eq!(sing_rat_exact.approx_singular, sing_rat_exact.singular);
+    }
+
+    #[test]
+    fn plane_cover_step_inversion_and_continuation_fold_match_general_path() {
+        use crate::geom::axis2_placement::Axis2Placement;
+
+        let k = Kernel::default();
+        // Tilted, scaled plane over [0, 1] x [0, 1].
+        let origin = Point3::new(1.5, -2.0, 0.75);
+        let x_axis = Vec3::new(1.0, 1.0, 0.0).unitize().unwrap();
+        let y_axis = Vec3::new(-1.0, 1.0, 1.0).unitize().unwrap();
+        let frame = Axis2Placement::new(origin, x_axis, y_axis);
+        let mut p1 = Plane::new(
+            frame.origin(),
+            frame.x_axis(),
+            frame.y_axis(),
+            crate::math::Vec2::new(2.0, 3.0),
+            &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+        );
+        p1.make_nurb().unwrap();
+        let mut s1 = Surface::from(p1.clone());
+
+        // Adjacent coplanar patch strictly outside s1's original domain [0, 1]^2.
+        let mut p2 = Plane::new(
+            frame.origin(),
+            frame.x_axis(),
+            frame.y_axis(),
+            crate::math::Vec2::new(2.0, 3.0),
+            &Extent2d::from_bounds(2.0, -3.0, 4.0, -1.0),
+        );
+        p2.make_nurb().unwrap();
+        let s2 = Surface::from(p2);
+
+        let big = Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0);
+        let tol = 1e-6;
+        let on_pt = s2.evaluate_point(&k, Point2::new(3.0, -2.0)).unwrap();
+        let (uv_fast, loc_fast) =
+            cover_step_inversion_in::<NoObject>(&s1, &k, &big, on_pt, tol, None, &mut None)
+                .unwrap();
+        let (uv_gen, loc_gen) = s1.step_inversion(&k, &big, on_pt, tol, None).unwrap();
+        assert_eq!(loc_fast, loc_gen);
+        assert!(
+            uv_fast.distance(uv_gen) <= 1e-12,
+            "{uv_fast:?} vs {uv_gen:?}"
+        );
+
+        // Off-plane point is rejected identically.
+        let off_pt = on_pt + frame.z_axis() * 1e-2;
+        assert!(
+            cover_step_inversion_in::<NoObject>(&s1, &k, &big, off_pt, tol, None, &mut None)
+                .is_err()
+        );
+        assert!(s1.step_inversion(&k, &big, off_pt, tol, None).is_err());
+
+        // Covering s2 expands s1's domain cleanly with no continuation fold.
+        let covered = s1
+            .cover_coincident_surface_deferring_trims(&k, &s2, tol, None)
+            .unwrap();
+        assert!(covered.success);
+        assert!(covered.fold.is_none());
+        let dom = s1.step_uv_domain();
+        assert!(dom.min().x <= 0.0 + 1e-9 && dom.max().x >= 4.0 - 1e-9);
+        assert!(dom.min().y <= -3.0 + 1e-9 && dom.max().y >= 1.0 - 1e-9);
+
+        // Degenerate zero-scale plane still falls through in both cover_step_inversion_in
+        // (matching general step_inversion instead of clamping inf to a finite domain edge)
+        // and continuation_fold.
+        let mut degen = Plane::new(
+            frame.origin(),
+            frame.x_axis(),
+            frame.y_axis(),
+            crate::math::Vec2::new(0.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+        );
+        degen.make_nurb().unwrap();
+        let mut s_degen = Surface::from(degen);
+        let degen_pt = frame.origin() + frame.x_axis() * 1e-9 + frame.y_axis() * 0.5;
+        let fast_degen =
+            cover_step_inversion_in::<NoObject>(&s_degen, &k, &big, degen_pt, tol, None, &mut None);
+        let gen_degen = s_degen.step_inversion(&k, &big, degen_pt, tol, None);
+        assert_eq!(fast_degen.is_ok(), gen_degen.is_ok());
+        if let (Ok((uv_f, loc_f)), Ok((uv_g, loc_g))) = (fast_degen, gen_degen) {
+            assert_eq!(loc_f, loc_g);
+            assert!(uv_f.distance(uv_g) <= 1e-12, "{uv_f:?} vs {uv_g:?}");
+        }
+        set_out_of_bounds_enabled(&mut s_degen, true);
+        let fold = s_degen
+            .continuation_fold(&k, &Extent2d::from_bounds(0.0, 0.0, 2.0, 2.0))
+            .unwrap();
+        assert!(fold.is_some());
+
+        // Slightly skewed axes (`|X·Y| = 5e-13 <= EFF_ZERO`) with a distant origin must fall
+        // through to the general solver instead of returning an early PointOffSurface error.
+        let mut skewed = Plane::new(
+            Point3::new(1.0e6, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(5.0e-13, 1.0, 0.0),
+            crate::math::Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-2.0e6, -2.0, 2.0e6, 2.0),
+        );
+        skewed.make_nurb().unwrap();
+        let s_skew = Surface::from(skewed);
+        let skew_dom = s_skew.step_uv_domain();
+        let skew_pt = Point3::new(2.5e-13, 0.5, 0.0);
+        let skew_tol = 1.0e-7;
+        let fast_skew = cover_step_inversion_in::<NoObject>(
+            &s_skew, &k, &skew_dom, skew_pt, skew_tol, None, &mut None,
+        );
+        let gen_skew = s_skew.step_inversion(&k, &skew_dom, skew_pt, skew_tol, None);
+        assert!(gen_skew.is_ok(), "gen_skew={gen_skew:?}");
+        assert!(fast_skew.is_ok(), "fast_skew={fast_skew:?}");
     }
 }

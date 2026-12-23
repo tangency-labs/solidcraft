@@ -82,6 +82,18 @@ thread_local! {
 #[derive(Debug)]
 pub struct OverflowScope {
     before: Overflow,
+    /// [`solidcore_ops::edges_kept`] when the scope was made.
+    kept_at: u64,
+}
+
+impl OverflowScope {
+    /// Whether a blend made on this thread since the scope was made kept edges
+    /// ([`solidcore_ops::edges_kept`]). Where none did, every blend made meanwhile ran as it runs
+    /// with [`Overflow::RollPast`]: [`Overflow::KeepEdges`] changed nothing.
+    #[must_use]
+    pub fn kept_edges(&self) -> bool {
+        solidcore_ops::edges_kept() != self.kept_at
+    }
 }
 
 impl Drop for OverflowScope {
@@ -92,13 +104,59 @@ impl Drop for OverflowScope {
 
 /// This thread's blends take `overflow` until the returned scope is dropped.
 pub fn overflow_scope(overflow: Overflow) -> OverflowScope {
-    OverflowScope { before: OVERFLOW.with(|o| o.replace(overflow)) }
+    OverflowScope { before: OVERFLOW.with(|o| o.replace(overflow)), kept_at: solidcore_ops::edges_kept() }
 }
 
 /// The [`Overflow`] this thread's blends take now.
 #[must_use]
 pub fn overflow() -> Overflow {
     OVERFLOW.with(std::cell::Cell::get)
+}
+
+/// How equal chamfers close a corner where every edge meeting it is chamfered (#14244), for every
+/// chamfer made on this thread while a [`ChamferCornerScope`] is held: with none held,
+/// [`ChamferCorner::Mitre`], as chamfers were built before the choice
+/// (solidcore-ops' `ChamferCorner`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChamferCorner {
+    /// The chamfer faces run on until they meet in a point.
+    #[default]
+    Mitre,
+    /// The corner is cut off by a flat face through the points where the chamfers' edges cross.
+    Facet,
+}
+
+thread_local! {
+    static CHAMFER_CORNER: std::cell::Cell<ChamferCorner> = const { std::cell::Cell::new(ChamferCorner::Mitre) };
+}
+
+/// The [`ChamferCorner`] this thread's chamfers take until it is dropped, when the one before it
+/// is back ([`chamfer_corner_scope`]).
+#[must_use = "the corner type holds only while the scope is kept"]
+#[derive(Debug)]
+pub struct ChamferCornerScope {
+    before: ChamferCorner,
+    // Not `Send`: dropped on another thread, it would restore that thread's corner type and
+    // leave this one's as the scope set it.
+    _this_thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Drop for ChamferCornerScope {
+    fn drop(&mut self) {
+        CHAMFER_CORNER.with(|c| c.set(self.before));
+    }
+}
+
+/// This thread's chamfers close their corners as `corner` says until the returned scope is
+/// dropped.
+pub fn chamfer_corner_scope(corner: ChamferCorner) -> ChamferCornerScope {
+    ChamferCornerScope { before: CHAMFER_CORNER.with(|c| c.replace(corner)), _this_thread: std::marker::PhantomData }
+}
+
+/// The [`ChamferCorner`] this thread's chamfers take now.
+#[must_use]
+pub fn chamfer_corner() -> ChamferCorner {
+    CHAMFER_CORNER.with(std::cell::Cell::get)
 }
 
 /// How two rounds turn where they meet at a sharp side edge on a face they share (the rounds along
@@ -389,6 +447,51 @@ impl Brep {
                 let turns: Vec<(&str, u32)> = edge_turns.iter().map(|t| (t.turn.word(), t.group)).collect();
                 json!({"kind": kind.word(), "turn": turn.word(), "edge_turns": turns, "edges": traced_edge_indices(edges), "sizes": sizes})
             },
+        );
+        r
+    }
+
+    /// [`Brep::blend_dropping`] as a caller's last try (solidcore#3466): a blend refused as running
+    /// into an open run of walls square to its face, that its edge runs into at its end, built
+    /// cut off by those walls carried on (`solidcore_ops::BlendOptions::square_wall_runs`).
+    pub fn blend_dropping_into_square_walls(
+        &self,
+        kind: Blend,
+        turn: Turn,
+        edges: &[[f64; 3]],
+        sizes: &[f64],
+        tolerance: f64,
+    ) -> Result<(Brep, Vec<bool>)> {
+        if edges.len() > MAX_POINTS || edges.is_empty() || sizes.len() != edges.len() {
+            return Err(Error::Argument);
+        }
+        let r =
+            core::blend::blend_dropping_into_square_walls(self.core(), kind, turn, core::blend::Edges::Nearest { points: edges, tolerance }, sizes)
+                .map(|(b, d)| (Brep::made_core(b), d));
+        trace::call(
+            "blend_dropping_into_square_walls",
+            &[self],
+            &r,
+            |(b, _)| vec![b.id],
+            || json!({"kind": kind.word(), "turn": turn.word(), "edges": trace::picks(self, PickKind::Edge, edges, tolerance), "sizes": sizes}),
+        );
+        r
+    }
+
+    /// [`Brep::blend_dropping_into_square_walls`] taking edge indices directly in SMLib's edge
+    /// order instead of picking them by 3D proximity.
+    pub fn blend_dropping_edges_into_square_walls(&self, kind: Blend, turn: Turn, edges: &[usize], sizes: &[f64]) -> Result<(Brep, Vec<bool>)> {
+        if edges.len() > MAX_POINTS || edges.is_empty() || sizes.len() != edges.len() {
+            return Err(Error::Argument);
+        }
+        let r = core::blend::blend_dropping_into_square_walls(self.core(), kind, turn, core::blend::Edges::Native(edges), sizes)
+            .map(|(b, d)| (Brep::made_core(b), d));
+        trace::call(
+            "blend_dropping_into_square_walls",
+            &[self],
+            &r,
+            |(b, _)| vec![b.id],
+            || json!({"kind": kind.word(), "turn": turn.word(), "edges": traced_edge_indices(edges), "sizes": sizes}),
         );
         r
     }
@@ -738,9 +841,19 @@ impl Brep {
     /// Hollow the solid as in [`Brep::shell`], opening the faces at the given indices in this
     /// body's face order. An empty selection gives a closed hollow body.
     pub fn shell_faces(&self, open: &[usize], thickness: f64) -> Result<Brep> {
-        let r = core::offset::shell_faces(self.core(), open, thickness).map(Brep::made_core);
+        self.shell_faces_with_walls(open, thickness).map(|(made, _)| made)
+    }
+
+    /// [`Brep::shell_faces`], with each place where a feature the shell left solid leaves the
+    /// wall thicker than asked (its faces cannot be offset by the wall): none for most shells.
+    pub fn shell_faces_with_walls(&self, open: &[usize], thickness: f64) -> Result<(Brep, Vec<crate::ThickWall>)> {
+        let mut walls = Vec::new();
+        let r = core::offset::shell_faces(self.core(), open, thickness).map(|(made, thick)| {
+            walls = thick;
+            Brep::made_core(made)
+        });
         trace::made("shell", &[self], &r, || json!({"open_faces": traced_face_indices(open), "thickness": thickness}));
-        r
+        r.map(|made| (made, walls))
     }
 
     /// The solid with the faces nearest to `faces` (each within `tolerance`) moved `distance`

@@ -196,6 +196,7 @@ impl ExecutiveAccess<Handle> for Access {
             continued_cliffs: Vec::new(),
             wraps_past_both_ends: false,
             concave_overflow_trim: false,
+            across_cliff_join: false,
         })
     }
     fn solver_end_sections_fit(&mut self, _: &mut Kernel, _: Handle) -> Result<bool> {
@@ -794,6 +795,7 @@ fn state() -> FilletExecutive<Handle> {
             global_merge: false,
             trimming: false,
             classification: false,
+            keep_in_fills: false,
         },
         error: ErrorInfo::default(),
         intersector: TopologyIntersector::new(None, None, 1e-5, 0.5),
@@ -814,8 +816,10 @@ fn state() -> FilletExecutive<Handle> {
         overflow_first: false,
         classify_only: false,
         roll_over_pass: false,
+        seam_split: false,
         concave_overflow_trim: true,
         keep_edges: true,
+        split_ends_at_notches: false,
         took_concave_overflow_trim: false,
         overflow_edges: Vec::new(),
         mitred_edges: Vec::new(),
@@ -828,6 +832,9 @@ fn state() -> FilletExecutive<Handle> {
         fit_open_limit: -1.0,
         fit_setback: -1.0,
         rollover_adjusting: false,
+        rail_retry: None,
+        polygons_at_their_limit: false,
+        polygons_near_their_limit: false,
     }
 }
 
@@ -1840,4 +1847,15 @@ fn the_ease_before_the_setbacks_keeps_its_error() {
         Err(cancelled)
     );
     assert_eq!(executive.error.code, 0);
+}
+
+#[test]
+fn a_geometric_limit_does_not_require_a_working_radius() {
+    let mut executive = state();
+    executive.error.code = FilletErrorType::NoRoom as i32;
+    executive.note_fit_radius(0.0, None, FitKind::Radius);
+    // The support curvature k = 2 gives 1/k = 0.5, independently of any trial build.
+    executive.fit_open_limit = 0.5;
+    assert_eq!(executive.fit_size().map(|fit| fit.size), Some(0.0));
+    assert_eq!(executive.fit_open_limit(), Some(0.5));
 }

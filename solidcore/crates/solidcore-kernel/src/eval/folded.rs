@@ -9,7 +9,7 @@
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests
 
-use super::plan::basis::{basis_derivatives, binomial, Side};
+use super::plan::basis::{basis_derivatives_array, binomial, Side};
 use super::vec::{v3, VecExt};
 use super::{Curve, Curve2, CurveEval, Surface, SurfaceEval};
 use crate::math::det;
@@ -35,12 +35,13 @@ fn curve_derivs(knots: &[f64], points: &[[f64; 4]], t: f64, side: Side) -> Optio
         Side::Left => knots.partition_point(|k| *k < t).min(points.len()),
         Side::Right => points.len(),
     };
-    let (first, ders) = basis_derivatives(knots.get(..count + degree + 1)?, degree, count, t, 3)?;
+    let (first, ders) =
+        basis_derivatives_array::<4>(knots.get(..count + degree + 1)?, degree, count, t, 3)?;
     let (mut a, mut w) = ([Vec3::ZERO; 4], [0.0f64; 4]);
-    for (i, d) in ders.iter().enumerate() {
+    for i in 0..=degree {
         let &[x, y, z, h] = points.get(first + i)?;
         for (k, (ak, wk)) in a.iter_mut().zip(&mut w).enumerate() {
-            let n = d.get(k).copied().unwrap_or(0.0);
+            let n = ders.get(k).and_then(|r| r.get(i)).copied().unwrap_or(0.0);
             *ak += Vec3::new(x, y, z) * n;
             *wk += h * n;
         }
@@ -98,22 +99,23 @@ fn hermite7(p: [[f64; 2]; 4], r: [[f64; 2]; 4], h: f64) -> [[f64; 2]; 8] {
     ]
 }
 
-/// A Bézier curve's point at `f` in `[0, 1]` (de Casteljau, The NURBS Book §1.4); `None` where it
-/// is not finite.
-fn bezier_point(ctrl: &[[f64; 2]], f: f64) -> Option<[f64; 2]> {
-    let mut pts = ctrl.to_vec();
-    while pts.len() > 1 {
-        pts = pts
-            .windows(2)
-            .map(|w| match *w {
-                [[ax, ay], [bx, by]] => [ax * (1.0 - f) + bx * f, ay * (1.0 - f) + by * f],
-                _ => [0.0; 2],
-            })
-            .collect();
+/// A degree-7 Bézier piece's point at `f` in `[0, 1]` (de Casteljau, The NURBS Book §1.4), in
+/// place on a copy of its control points (no allocation: it is read 7 times a piece, every time
+/// the pieces are halved); `None` where it is not finite.
+fn bezier_point(ctrl: &[[f64; 2]; 8], f: f64) -> Option<[f64; 2]> {
+    let mut pts = *ctrl;
+    // Level by level, each point the blend of itself and the next, as the next is still the
+    // level before's.
+    for n in (1..pts.len()).rev() {
+        for i in 0..n {
+            let [bx, by] = *pts.get(i + 1)?;
+            let a = pts.get_mut(i)?;
+            let [ax, ay] = *a;
+            *a = [ax * (1.0 - f) + bx * f, ay * (1.0 - f) + by * f];
+        }
     }
-    pts.first()
-        .copied()
-        .filter(|p| p.iter().all(|c| c.is_finite()))
+    let [x, y] = pts[0];
+    (x.is_finite() && y.is_finite()).then_some([x, y])
 }
 
 /// The pcurve on a cylinder or cone face (`label`) of a B-spline edge with no closed form there:
@@ -279,7 +281,13 @@ pub fn folded_pcurve(
         let mut worst = 0.0f64;
         for w in breaks.windows(2) {
             let (&(a, aa), &(e, ea)) = (w.first()?, w.get(1)?);
-            let q = (0.5 * (aa + ea) / FRAC_PI_2).floor();
+            // The quarter the piece lies in, read from its mean angle: between two breaks no angle
+            // crosses a quarter, but a piece may start and end on one (a hole that only just
+            // crosses the line a bend starts at), where the mean of its ends alone is that quarter
+            // to rounding, on either side of it.
+            let along = ts.iter().zip(&angles).filter(|(t, _)| (a..=e).contains(*t));
+            let (sum, n) = along.fold((aa + ea, 2.0), |(sum, n), (_, x)| (sum + x, n + 1.0));
+            let q = (sum / n / FRAC_PI_2).floor();
             let mut last = aa;
             for k in 0..pieces {
                 let (s0, s1) = (
@@ -440,6 +448,52 @@ mod tests {
                     got[k]
                 );
             }
+        }
+    }
+
+    /// An edge that starts and ends on the line a bend starts at, a quarter of its form, and goes
+    /// `δ` of a turn's radians into the bend between (a hole in the flat that only just crosses the
+    /// line), has its pcurve whichever side of the line rounding puts its ends. The angle is θ(t) =
+    /// 4δt(1 − t), on the cylinder of radius r = 2 about z, rising 1 along it: x = r(1 − θ²/2) and
+    /// y = r(θ − θ³/6), polynomials of degree 4 and 6, off the cylinder by at most
+    /// r(θ⁴/24 + θ⁵/120) < 1.4e-8 at δ = 0.02.
+    #[test]
+    fn an_edge_that_starts_and_ends_on_a_quarter_has_its_pcurve() {
+        let frame = Frame {
+            origin: [0.0; 3],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        };
+        let cylinder = Surface::Cylinder { frame, radius: 2.0 };
+        let (form, _) =
+            super::super::form::surface(&cylinder, [[0.0, FRAC_PI_2], [0.0, 1.0]]).unwrap();
+        let (r, d) = (2.0, 4.0 * 0.02);
+        // The powers of t: θ = d(t − t²), θ² = d²(t² − 2t³ + t⁴), θ³ = d³(t³ − 3t⁴ + 3t⁵ − t⁶).
+        let (d2, d3) = (r * d * d / 2.0, r * d * d * d / 6.0);
+        let x = [r, 0.0, -d2, 2.0 * d2, -d2, 0.0, 0.0];
+        let y = [0.0, r * d, -r * d, -d3, 3.0 * d3, -3.0 * d3, d3];
+        let choose =
+            |n: usize, k: usize| (0..k).fold(1.0, |c, i| c * (n - i) as f64 / (i + 1) as f64);
+        let bezier = |a: [f64; 7], i: usize| {
+            (0..=i)
+                .map(|k| choose(i, k) / choose(6, k) * a[k])
+                .sum::<f64>()
+        };
+        for off in [0.0, 1e-16, -1e-16] {
+            let points = (0..=6)
+                .map(|i| [bezier(x, i), bezier(y, i) + off, i as f64 / 6.0])
+                .collect();
+            let knots = [[0.0; 7], [1.0; 7]].concat();
+            let edge = Curve::Spline { knots, points };
+            let pcurve = folded_pcurve(&cylinder, Some(&form), &edge, [0.0, 1.0]);
+            let Some(Curve2::Spline { points, .. }) = pcurve else {
+                panic!("no pcurve with the ends {off} off the quarter")
+            };
+            // Between its ends it lies in the first quarter, whose parameter runs from 0 to 1.
+            assert!(
+                points.iter().all(|p| (-1e-9..0.1).contains(&p[0])),
+                "{points:?}"
+            );
         }
     }
 }

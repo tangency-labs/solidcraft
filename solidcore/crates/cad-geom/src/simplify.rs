@@ -11,8 +11,9 @@
 //! they keep their place.
 //!
 //! [`levels`] simplifies once, keeping a copy of the mesh each time it reaches the next target
-//! triangle count, with its error measured: how far its vertices and the centres of its triangles
-//! lie from the original surface, at most.
+//! triangle count, with its error measured both ways: how far its vertices and the centres of its
+//! triangles lie from the original surface, and how far the original's lie from it, at most. The
+//! second way counts what a level leaves out, as where a thin plate keeps part of a face (#32627).
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -24,6 +25,8 @@ use cad_values::Vec3;
 use nearest::{Aabb3, Bvh, closest_on_triangle};
 
 mod nearest;
+
+pub use nearest::MeshDistance;
 
 /// An empty `Vec` with room for `n` items, or `None` where that much cannot be reserved (where
 /// `Vec::with_capacity` would panic).
@@ -48,7 +51,8 @@ pub struct Level {
     pub positions: Vec<Vec3>,
     /// The triangles that remain, as indices into `positions`.
     pub triangles: Vec<[u32; 3]>,
-    /// How far (mm) its vertices and triangle centres lie from the original surface, at most.
+    /// How far (mm) its vertices and triangle centres lie from the original surface, and the
+    /// original's from it, at most.
     pub error: f64,
 }
 
@@ -105,14 +109,51 @@ fn make_levels(
             break;
         }
         previous = m.live_triangles;
-        let (mut level, seeds) = m.level();
+        let (mut level, seeds, near) = m.level();
         // Never less than a coarser level's own error.
-        level.error = original
+        let strays = original
             .deviation(&level, &seeds)
             .max(out.last().map_or(0.0, |l| l.error));
+        // What the level leaves out: how far the original lies from it, where that is more. A
+        // level that cannot be measured so (none of its triangles left) is not drawn, nor any
+        // coarser one.
+        let error = Surface::of_level(&level)
+            .map(|drawn| original.farthest_from(&drawn, &near, strays))
+            .filter(|e| e.is_finite());
+        let Some(error) = error else {
+            break;
+        };
+        level.error = error;
         out.push(level);
     }
     out
+}
+
+/// Where each original triangle went in a level: the level's vertex its first corner merged
+/// into (`u32::MAX`: none), and the level's triangles around each vertex.
+struct Fans {
+    vertex: Vec<u32>,
+    /// Where each vertex's triangles start in `around` (one more entry than vertices).
+    start: Vec<u32>,
+    around: Vec<u32>,
+}
+
+impl Fans {
+    /// The level's triangles around where original triangle `t` went (none when unknown).
+    fn of(&self, t: usize) -> &[u32] {
+        let Some(&v) = self.vertex.get(t) else {
+            return &[];
+        };
+        // `v` is u32::MAX when the triangle went nowhere: `v + 1` would overflow a 32-bit usize.
+        let i = v as usize;
+        let (Some(&a), Some(&b)) = (
+            self.start.get(i),
+            i.checked_add(1).and_then(|j| self.start.get(j)),
+        ) else {
+            return &[];
+        };
+        self.around.get(a as usize..b as usize).unwrap_or(&[])
+    }
 }
 
 /// The original surface, for measuring how far a level strays from it.
@@ -149,6 +190,56 @@ impl<'a> Surface<'a> {
         })
     }
 
+    /// `level`'s own surface, to measure how far the original lies from it.
+    fn of_level(level: &'a Level) -> Option<Self> {
+        let mut tris = with_room(level.triangles.len())?;
+        let mut boxes = with_room(level.triangles.len())?;
+        for &tri in &level.triangles {
+            let mut bounds = Aabb3::EMPTY;
+            for i in tri {
+                bounds.add(*level.positions.get(i as usize)?);
+            }
+            tris.push(tri);
+            boxes.push(bounds);
+        }
+        Some(Self {
+            bvh: Bvh::new(&boxes),
+            positions: &level.positions,
+            tris,
+        })
+    }
+
+    /// How far this surface's vertices and triangle centres lie from `other`, at most, or `floor`
+    /// where that is more (a point within `floor` needs no closer search): infinite when `other`
+    /// has no triangles. `near`: where each of this surface's triangles went in `other`, so the
+    /// search starts among the triangles there. Each vertex is measured once, from its first
+    /// triangle.
+    fn farthest_from(&self, other: &Surface, near: &Fans, floor: f64) -> f64 {
+        if other.tris.is_empty() {
+            return f64::INFINITY;
+        }
+        let mut seen = vec![false; self.positions.len()];
+        let mut worst = floor;
+        let mut measure = |p: Vec3, start: &[u32]| {
+            worst = worst.max(other.distance_beyond(p, worst, start));
+        };
+        for (t, &tri) in self.tris.iter().enumerate() {
+            let start = near.of(t);
+            let corners = tri.map(|i| self.positions.get(i as usize).copied());
+            if let [Some(a), Some(b), Some(c)] = corners {
+                measure((a + b + c) * (1.0 / 3.0), start);
+            }
+            for (i, p) in tri.into_iter().zip(corners) {
+                let Some(p) = p else { continue };
+                if let Some(slot) = seen.get_mut(i as usize).filter(|s| !**s) {
+                    *slot = true;
+                    measure(p, start);
+                }
+            }
+        }
+        worst
+    }
+
     fn to_triangle(&self, p: Vec3, t: u32) -> f64 {
         let Some(&[a, b, c]) = self.tris.get(t as usize) else {
             return f64::INFINITY;
@@ -161,21 +252,16 @@ impl<'a> Surface<'a> {
     }
 
     /// How far `p` lies from the surface, when that is more than `beyond`; otherwise
-    /// `beyond` or less (the search stops at the first triangle within `beyond`). `near`: an
-    /// original triangle `p` is likely near (where it came from), so the search starts close.
-    fn distance_beyond(&self, p: Vec3, beyond: f64, near: u32) -> f64 {
-        let best = std::cell::Cell::new(self.to_triangle(p, near));
-        let gap = |b: &Aabb3| {
-            let d = |v: f64, lo: f64, hi: f64| (lo - v).max(v - hi).max(0.0);
-            Vec3::new(
-                d(p.x, b.min.x, b.max.x),
-                d(p.y, b.min.y, b.max.y),
-                d(p.z, b.min.z, b.max.z),
-            )
-            .len()
-        };
+    /// `beyond` or less (the search stops at the first triangle within `beyond`). `near`:
+    /// triangles `p` is likely near (where it came from), so the search starts close.
+    fn distance_beyond(&self, p: Vec3, beyond: f64, near: &[u32]) -> f64 {
+        let first = near
+            .iter()
+            .map(|&t| self.to_triangle(p, t))
+            .fold(f64::INFINITY, f64::min);
+        let best = std::cell::Cell::new(first);
         self.bvh.visit(
-            |b| best.get() > beyond && gap(b) < best.get(),
+            |b| best.get() > beyond && b.gap(p) < best.get(),
             |t| best.set(best.get().min(self.to_triangle(p, t))),
         );
         best.get()
@@ -198,7 +284,7 @@ impl<'a> Surface<'a> {
             ((a + b + c) * (1.0 / 3.0), seed(t[0]))
         });
         let worst = vertices.chain(centres).fold(0.0, |worst: f64, (p, near)| {
-            worst.max(self.distance_beyond(p, worst, near))
+            worst.max(self.distance_beyond(p, worst, std::slice::from_ref(&near)))
         });
         if worst.is_finite() { worst } else { 0.0 }
     }
@@ -361,6 +447,9 @@ struct Collapser {
     around: Vec<Vec<u32>>,
     /// An original triangle at each vertex (where it came from), to start a search near it.
     seed: Vec<u32>,
+    /// The vertex each one merged into (itself while alive), to find where an original vertex
+    /// went.
+    merged: Vec<usize>,
     /// Lists a collapse reuses.
     scratch: Scratch,
     heap: BinaryHeap<Candidate>,
@@ -527,6 +616,7 @@ impl Collapser {
             tris,
             around,
             seed,
+            merged: (0..n).collect(),
             scratch: Scratch::default(),
             live_triangles,
         };
@@ -719,6 +809,9 @@ impl Collapser {
         if let Some(a) = self.alive.get_mut(v as usize) {
             *a = false;
         }
+        if let Some(m) = self.merged.get_mut(v as usize) {
+            *m = u as usize;
+        }
         for i in [u, v] {
             if let Some(stamp) = self.stamp.get_mut(i as usize) {
                 *stamp = stamp.wrapping_add(1);
@@ -738,7 +831,10 @@ impl Collapser {
     }
 
     /// The mesh as it is now, and an original triangle each of its vertices came from.
-    fn level(&self) -> (Level, Vec<u32>) {
+    /// The mesh as it stands, with an original triangle each of its vertices came from, and
+    /// where each original triangle went: its triangles around the vertex the original's first
+    /// corner merged into (searches start there).
+    fn level(&self) -> (Level, Vec<u32>, Fans) {
         let mut index: Vec<Option<u32>> = vec![None; self.pos.len()];
         let mut out = Level::default();
         let mut seeds = Vec::new();
@@ -761,7 +857,48 @@ impl Collapser {
             }
             out.triangles.push(tri);
         }
-        (out, seeds)
+        // The triangles around each of the level's vertices, one list after another.
+        let mut start = vec![0u32; out.positions.len() + 1];
+        for &i in out.triangles.iter().flatten() {
+            if let Some(n) = start.get_mut(i as usize + 1) {
+                *n += 1;
+            }
+        }
+        let mut sum = 0u32;
+        for n in &mut start {
+            sum = sum.saturating_add(*n);
+            *n = sum;
+        }
+        let mut fill = start.clone();
+        let mut around = vec![0u32; start.last().copied().unwrap_or(0) as usize];
+        for (t, tri) in out.triangles.iter().enumerate() {
+            for &i in tri {
+                if let Some(at) = fill.get_mut(i as usize)
+                    && let Some(slot) = around.get_mut(*at as usize)
+                {
+                    *slot = u32::try_from(t).unwrap_or(0);
+                    *at += 1;
+                }
+            }
+        }
+        let mut parent = self.merged.clone();
+        let vertex = self
+            .tris
+            .iter()
+            .map(|t| {
+                let survivor = root(&mut parent, t[0] as usize);
+                index.get(survivor).copied().flatten().unwrap_or(u32::MAX)
+            })
+            .collect();
+        (
+            out,
+            seeds,
+            Fans {
+                vertex,
+                start,
+                around,
+            },
+        )
     }
 }
 

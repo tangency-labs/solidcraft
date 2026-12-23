@@ -2,7 +2,6 @@
 //! surface-kind, curvature-comb and split-face modules, unchanged.
 
 use solidcore_record::Vec3;
-use solidcraft_geom::Mesh;
 use solidcraft_kernel_api::picks::{CylinderFace, EdgeCircle, FacePicks, PieceSides};
 
 use super::Solidcore;
@@ -26,12 +25,20 @@ impl FacePicks for Solidcore {
         crate::topo::cylinder_face_at(body, p)
     }
 
-    fn cylinder_face(&self, body: &Body, mesh: &Mesh, face: usize) -> Option<CylinderFace> {
-        crate::topo::cylinder_face(body, mesh, face)
+    fn cylinder_face(&self, body: &Body, face: usize) -> Option<CylinderFace> {
+        crate::topo::cylinder_face(body, face)
+    }
+
+    fn exact_cylinder_face(&self, body: &Body, face: usize) -> Option<CylinderFace> {
+        crate::topo::exact_cylinder_face(body, face)
     }
 
     fn cone_face(&self, body: &Body, face: usize) -> Option<(CylinderFace, f64)> {
         crate::topo::cone_face(body, face)
+    }
+
+    fn end_opening(&self, body: &Body, centre: Vec3, axis: Vec3, radius: f64, bore: bool) -> Option<solidcraft_kernel_api::EndOpening> {
+        crate::topo::end_opening(body, centre, axis, radius, bore)
     }
 
     fn cylinder_end_at(&self, body: &Body, p: Vec3) -> Option<CylinderFace> {
