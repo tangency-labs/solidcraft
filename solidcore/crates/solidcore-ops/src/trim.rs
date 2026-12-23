@@ -12,6 +12,10 @@
 //! kernel's interior point of its face (`SmApiFaceInternalPoint`). Faces are taken out by the
 //! kernel's `SmBrep::RemoveFaces`, with the edges and vertices only they used.
 //!
+//! Faces are cut again along the edges of an earlier cut ([`split_faces_along_edges`]), as many of
+//! them as an application picks, each edge's curve over its own interval merged into its face: a
+//! cut that split a face along two lines is made along one of them alone, on any surface.
+//!
 //! A sheet is cut by the boolean's imprint of both trimmed boundaries, with its common edge
 //! identities delimiting connected regions. Exact distances to the trimmed faces pick regions
 //! to retain; the remaining faces are removed with the same operation. A split keeps every
@@ -42,6 +46,7 @@ use solidcore::curve::curve::Curve as KCurve;
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::are_same_to_tol;
 use solidcore::kernel::Kernel;
+use solidcore::nurbs::b_spline_curve_n_lib::TrimMode;
 use solidcore::query::api_queries::face_internal_point;
 use solidcore::topology::brep::p1 as brep_p1;
 use solidcore::topology::brep::p10::merge_curves_on_surface;
@@ -269,6 +274,89 @@ pub fn split_face_by_curves(
     }
     regions.sort_by_key(|r| r.face);
     Ok((b, regions))
+}
+
+/// A copy of `body` with faces of it cut along edges of `from`, and the result's history over
+/// `body`, in the copy's record order. Each of `lines` is a record face of `body` (an index into
+/// `order`) and a record edge of `from` (one into `from_order`) that lies on that face's surface,
+/// as where `from` is `body` cut along more lines than these: the face is cut along the edge's
+/// curve over the edge's interval, all of a face's lines merged into it at once as
+/// [`split_face_by_curves`] merges its curves. Each closed run of them, on itself or ending on
+/// the face's boundary, splits a face off. Every other face stays as it is, and so do both
+/// operands.
+///
+/// For an application that drops a line of a cut: Surface Extend up to a target that crosses the
+/// sheet itself as well as its extension keeps the sheet whole, cut only where the extension ends
+/// (tangency-labs/solidcraft#38413).
+///
+/// # Errors
+/// - [`Error::Argument`]: no lines, more than [`MAX_CURVES`], or an index past its record;
+/// - [`Error::CurveDoesNotCut`]: a face whose lines leave a curve hanging in it or split nothing
+///   off it;
+/// - [`Error::Unsupported`]: an edge with no curve (a pole);
+/// - the kernel's errors, and those of [`Body::to_record`].
+pub fn split_faces_along_edges(
+    body: &Body,
+    order: &Order,
+    from: &Body,
+    from_order: &Order,
+    lines: &[(usize, usize)],
+) -> Result<(Body, History)> {
+    const NAME: &str = "split_faces_along_edges";
+    if lines.is_empty() || lines.len() > MAX_CURVES {
+        return Err(Error::Argument);
+    }
+    let mut edges: BTreeMap<usize, Vec<EdgeId>> = BTreeMap::new();
+    for &(face, line) in lines {
+        let line = order::edge(from_order, line)?;
+        let of_face = edges.entry(face).or_default();
+        if !of_face.contains(&line) {
+            of_face.push(line);
+        }
+    }
+    // each face's curves, over their edges' intervals, and the largest tolerance of its edges
+    let mut cuts: Vec<(usize, Vec<KCurve>, f64)> = Vec::new();
+    for (face, edges) in edges {
+        let (curves, tolerance) = read_body(NAME, from, |k, b| {
+            let mut curves = Vec::new();
+            let mut tolerance = 0.0;
+            for e in edges {
+                let Some(held) = edge::curve(b, e)? else {
+                    return Ok(Err(Error::Unsupported(
+                        "cutting a face along an edge that has no curve",
+                    )));
+                };
+                let mut curve = held.copy(k)?;
+                let mut span = edge::interval(b, e)?;
+                if span != curve.natural_interval() {
+                    curve.trim(k, &mut span, TrimMode::Notify)?;
+                }
+                let of_edge = edge::tolerance(b, e)?;
+                if of_edge > tolerance {
+                    tolerance = of_edge;
+                }
+                curves.push(curve);
+            }
+            Ok(Ok((curves, tolerance)))
+        })??;
+        cuts.push((face, curves, tolerance));
+    }
+    let (result, mapped) = body.copy_with_order(order)?;
+    let mut picked: Vec<(FaceId, Vec<KCurve>, f64)> = Vec::new();
+    for (face, curves, tolerance) in cuts {
+        picked.push((order::face(&mapped, face)?, curves, tolerance));
+    }
+    let history = history::recorded(&result, &mapped, Made::Plain, || {
+        with_body(NAME, &result, |k, b| {
+            for (face, curves, tolerance) in &picked {
+                if let Err(e) = merge_on(k, b, *face, curves, *tolerance)? {
+                    return Ok(Err(e));
+                }
+            }
+            Ok(Ok(()))
+        })?
+    })?;
+    Ok((result, history))
 }
 
 /// Whether `b` is one or more sheets, each open or closed: [`is_sheets`], or a body whose edges

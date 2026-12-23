@@ -9,10 +9,12 @@
 use std::f64::consts::PI;
 
 use solidcore::math::det;
+use solidcore_ops::history::FaceOrigin;
 use solidcore_ops::sweep::{extrude, planar_faces, project_curves, Curve, DraftCorner};
 use solidcore_ops::trim::split_sheet;
 use solidcore_ops::trim::{
-    remove_faces, split_face_by_curves, trim_by_dropped_curves, trim_sheet, Region, MAX_PICKS,
+    remove_faces, split_face_by_curves, split_faces_along_edges, trim_by_dropped_curves,
+    trim_sheet, Region, MAX_PICKS,
 };
 use solidcore_ops::{Body, Error, Order};
 
@@ -889,5 +891,54 @@ fn a_cut_that_splits_a_shared_edge_leaves_its_faces_joined() {
         let kept = trim_by_dropped_curves(&b, &across, &[p], TOL).unwrap();
         assert_eq!(kept.counts().unwrap()[0], 3, "{p:?}");
         assert!(rel(area(&kept), 200.0) < 1e-9, "{p:?}: {}", area(&kept));
+    }
+}
+
+/// A cut made again along one of its two lines. The sheet [0, 20]^2 cut at x = 5 and at x = 15 is
+/// three faces, 5 x 20 = 100, 10 x 20 = 200 and 5 x 20 = 100. The whole sheet cut along the edge
+/// at x = 15 of that cut alone is two, 15 x 20 = 300 and 5 x 20 = 100, both from its one face; the
+/// line at x = 5 is gone. No line, a face or an edge past its record is a bad argument.
+#[test]
+fn a_sheet_is_cut_again_along_one_line_of_an_earlier_cut() {
+    let (b, o) = sheet();
+    let across = |x: f64| line([x, -5.0, 5.0], [x, 25.0, 5.0]);
+    let lines = projected(&b, &o, &[across(5.0), across(15.0)]);
+    let (first, regions) = split_face_by_curves(&b, &o, 0, &lines, TOL).unwrap();
+    assert_eq!(regions.len(), 3);
+    let (record, first_order) = first.to_record().unwrap();
+    // the edge whose both ends are at x = 15
+    let at_15: Vec<usize> = (0..record.edges.len())
+        .filter(|&e| {
+            let ends = &record.edges[e].vertices;
+            !ends.is_empty()
+                && ends
+                    .iter()
+                    .all(|&v| (record.vertices[v as usize].point[0] - 15.0).abs() < 1e-9)
+        })
+        .collect();
+    assert_eq!(at_15.len(), 1, "{at_15:?}");
+    let (again, history) =
+        split_faces_along_edges(&b, &o, &first, &first_order, &[(0, at_15[0])]).unwrap();
+    let (_, order) = again.to_record().unwrap();
+    let mut areas: Vec<f64> = (0..order.faces.len())
+        .map(|f| again.face_area(&order, f, 1e-8).unwrap())
+        .collect();
+    areas.sort_by(f64::total_cmp);
+    assert_eq!(areas.len(), 2, "{areas:?}");
+    assert!(
+        rel(areas[0], 100.0) < 1e-9 && rel(areas[1], 300.0) < 1e-9,
+        "{areas:?}"
+    );
+    assert_eq!(history.faces.len(), 2);
+    assert!(history
+        .faces
+        .iter()
+        .all(|f| f.origins == [FaceOrigin::Face(0)]));
+    assert!(rel(area(&b), 400.0) < 1e-9, "the sheet is unchanged");
+    for bad in [&[][..], &[(1, at_15[0])], &[(0, record.edges.len())]] {
+        assert!(matches!(
+            split_faces_along_edges(&b, &o, &first, &first_order, bad),
+            Err(Error::Argument)
+        ));
     }
 }

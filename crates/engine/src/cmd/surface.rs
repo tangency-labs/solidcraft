@@ -7184,6 +7184,44 @@ mod tests {
         assert!((area(&s, "Sheet") - 300.0).abs() < 1e-6, "{}", area(&s, "Sheet"));
     }
 
+    /// The scripts of #38413: a target that crosses the sheet itself never makes it shorter. The
+    /// flat sheet x = 0…20, 20 high, its edge x = 20 extended up to x = 25 is 25 · 20 = 500; up to
+    /// x = 15, which meets the sheet and nothing past its edge, it is refused with that reason and
+    /// stays 20 · 20 = 400. The half cylinder of radius 10 and 20 high, its edge at (0, −10)
+    /// extended up to the plane y = −9, meets the plane in the sheet and again acos 0.9 past the
+    /// edge: 10 · 20 · (π + acos 0.9) = 718.524, the same undone, redone, and reopened.
+    #[test]
+    fn extend_up_to_a_plane_crossing_the_sheet_keeps_it_whole() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "As"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "As", "curves": ["l1"], "distance": 20, "body_name": "A"}));
+        let up_to = |x: f64| json!({"body": "A", "edges": [[20, 0, 10]], "up_to": {"origin": [x, 0, 0], "normal": [1, 0, 0]}});
+        let before = s.doc.features.len();
+        let e = s.execute("surface.extend", &up_to(15.0)).unwrap_err().to_string();
+        assert!(e.contains("the target crosses the sheet itself"), "{e}");
+        assert_eq!(s.doc.features.len(), before);
+        assert!((area(&s, "A") - 400.0).abs() < 1e-6, "{}", area(&s, "A"));
+        run(&mut s, "surface.extend", up_to(25.0));
+        assert!((area(&s, "A") - 500.0).abs() < 1e-6, "{}", area(&s, "A"));
+
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "As"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [0, -10], "sweep": 180}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "As", "curves": ["a1"], "distance": 20, "body_name": "A"}));
+        run(&mut s, "surface.extend", json!({"body": "A", "edges": [[0, -10, 10]], "up_to": {"origin": [0, -9, 0], "normal": [0, 1, 0]}}));
+        let want = 200.0 * (std::f64::consts::PI + 0.9f64.det_acos());
+        assert!((area(&s, "A") - want).abs() < want * 1e-6, "{} vs {want}", area(&s, "A"));
+        assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 1);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.redo", json!({}));
+        assert!((area(&s, "A") - want).abs() < want * 1e-6, "{} vs {want}", area(&s, "A"));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((area(&cold, "A") - want).abs() < want * 1e-6, "{} vs {want}", area(&cold, "A"));
+    }
+
     /// The script of #31077: the sheet 0…20 × 0…20 extended up to the whole box `Stop` (x 30…34,
     /// y 5…11, z −2…2), which stands in front of the middle of its edge x = 20 only: the plane of
     /// the face it meets first, x = 30, is extended across the whole edge, 20 × 30 = 600, as up
