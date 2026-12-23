@@ -532,7 +532,7 @@ fn strict_keeps_todays_errors() {
         ("solid.thread", json!({"face": [3, 0, 5], "steep_flank": "middle"})),
         ("solid.thread", json!({"face": [3, 0, 5], "steep_flank": "end"})),
         ("solid.thread", json!({"face": [3, 0, 5], "tip": "chamfer"})),
-        ("solid.thread", json!({"face": [3, 0, 5], "tip": "end"})),
+        ("solid.thread", json!({"face": [3, 0, 5], "tip": "middle"})),
         ("solid.thread", json!({"face": [3, 0, 5], "chamfer_angle": 30})),
         ("solid.thread", json!({"face": [3, 0, 5], "ease_in": 1})),
         ("solid.thread", json!({"face": [3, 0, 5], "ease_out": true})),
@@ -1351,7 +1351,7 @@ fn converted_primitives_and_body_commands_reply_with_feature_result() {
         run("solid.bounding_solid", json!({})),
         run("solid.bounding_solid", json!({"bodies": "Peg", "body_name": "PegBox"})),
         run("solid.scale", json!({"bodies": ["Cyl"], "factors": [1, 2, "1.5"], "origin": [20, 0, 0]})),
-        run("solid.scale", json!({"bodies": "Cyl", "factors": [1, 1, 2], "factor": 3})),
+        run("solid.scale", json!({"bodies": "Cyl", "factors": [1, 1, 2]})),
         run(
             "solid.scale",
             json!({"bodies": "Peg", "factor": "3 / 2", "origin": {"x": 0, "y": -30, "z": 0}, "name": "Grow", "participants": ["Cyl"]}),
@@ -2337,6 +2337,17 @@ fn mirror_placements_schema_and_contract_agree() {
         let issues = crate::schema::issues("solid.mirror", &p);
         assert_eq!(issues.is_empty(), takes, "{p}: {issues:?}");
         assert_eq!(conforms(schema, schema, &p), takes, "{p}");
+    }
+}
+
+#[test]
+fn thread_end_chamfer_matches_the_input_schema() {
+    let schema = input_schema_for::<ThreadParams>();
+    let schema = schema.as_value();
+    for (tip, valid) in [("end", true), ("middle", false)] {
+        let p = json!({"face": [3, 0, 5], "designation": "M6", "tip": tip, "offset": 2, "from": [3, 0, 10]});
+        assert_eq!(crate::schema::issues("solid.thread", &p).is_empty(), valid, "{p}");
+        assert_eq!(conforms(schema, schema, &p), valid, "{p}");
     }
 }
 
