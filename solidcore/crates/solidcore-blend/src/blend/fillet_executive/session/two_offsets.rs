@@ -31,6 +31,7 @@ use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::math::det;
 use crate::query::api_queries::edge_bounding_box;
+use crate::query::edge::calculate_tight_bounding_box;
 use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
 use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
@@ -776,9 +777,20 @@ fn shares_a_face_with_another(
             let (Some(r), Some(own_r)) = (reach(i)?, reach(own)?) else {
                 return Ok(true);
             };
+            let margin = 2.0 * (r + own_r);
             let other_box = edge_bounding_box(k, b, id, false)?;
-            if !edge_bounding_box(k, b, own_id, false)?.are_disjoint(&other_box, 2.0 * (r + own_r))
-            {
+            if edge_bounding_box(k, b, own_id, false)?.are_disjoint(&other_box, margin) {
+                continue;
+            }
+            // the box of a spline's control points can reach well past the edge: the edges'
+            // own boxes decide, and an edge without one is near
+            let (Some(own_box), Some(other_box)) = (
+                calculate_tight_bounding_box(k, b, own_id)?,
+                calculate_tight_bounding_box(k, b, id)?,
+            ) else {
+                return Ok(true);
+            };
+            if !own_box.are_disjoint(&other_box, margin) {
                 return Ok(true);
             }
         }
