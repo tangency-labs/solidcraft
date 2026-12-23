@@ -272,6 +272,58 @@ fn offset_curve_stays_on_its_side_when_the_curve_moves_past_the_face_point() {
     is_at(&s, &r, 30.0);
 }
 
+/// Reverse Spline Direction moves nothing: offsets on both sides of the spline stay, and so do an
+/// offset from a projected copy of it and an offset from an offset; so does Undo.
+#[test]
+fn offset_curves_stay_when_their_source_spline_is_reversed() {
+    for control in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10, "body_name": "P"}));
+        let top = json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Mark"});
+        run(&mut s, "sketch.create", top.clone());
+        let kind = if control { "sketch.spline.control_point" } else { "sketch.spline.fit_point" };
+        let spline = run(&mut s, kind, json!({"points": [[20, 5], [20, 12], [20, 18], [20, 25]]}))["curves"][0].as_str().unwrap().to_string();
+        run(&mut s, "sketch.finish", json!({}));
+        let mut copy = top;
+        copy["name"] = json!("Copy");
+        run(&mut s, "sketch.create", copy);
+        let copied = run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Mark", "curve": spline}]}))["links"][0]["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Off"}));
+        let from = |sketch: &str, curve: &str, x: f64, d: f64| json!({"face": [x, 15, 10], "body": "P", "from": {"sketch": sketch, "curve": curve}, "distance": d});
+        let right = run(&mut s, "surface.offset_curve", from("Mark", &spline, 23.0, 5.0));
+        let left = run(&mut s, "surface.offset_curve", from("Mark", &spline, 17.0, 5.0));
+        let of_copy = run(&mut s, "surface.offset_curve", from("Copy", &copied, 23.0, 7.0));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Again"}));
+        let again = run(&mut s, "surface.offset_curve", from("Off", right["wires"][0].as_str().unwrap(), 27.0, 4.0));
+        run(&mut s, "sketch.finish", json!({}));
+        let expect = |s: &mut Session, when: &str| {
+            for (sketch, made) in [("Off", vec![(&right, 25.0), (&left, 15.0), (&of_copy, 27.0)]), ("Again", vec![(&again, 29.0)])] {
+                run(s, "sketch.edit", json!({"sketch": sketch}));
+                for (reply, x) in made {
+                    let p = wire_points(s, reply, 4).concat();
+                    assert!(p.iter().all(|q| (q.x - x).abs() < 1e-6), "{sketch}, control {control}, {when}: not at x = {x}: {p:?}");
+                }
+                run(s, "sketch.finish", json!({}));
+            }
+        };
+        expect(&mut s, "as made");
+        let before = s.doc.to_json();
+        run(&mut s, "sketch.spline.reverse", json!({"sketch": "Mark", "curve": spline}));
+        let reversed = s.doc.to_json();
+        assert_ne!(reversed, before);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before, "one undo step takes the spline and the sides back");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.to_json(), reversed);
+        expect(&mut s, "reversed");
+    }
+}
+
 /// `link`: an offset curve changed in place keeps its link and 3D curve ids, in one undo step.
 #[test]
 fn offset_curve_link_changes_an_offset_curve_in_place() {
