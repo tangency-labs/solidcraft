@@ -34,36 +34,40 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("boss")
         .contract(&BOSS_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(
+        .params(concat!(
             "position: [x,y,z] on a face; direction? (default: out of the face); diameter, height; hole_diameter?, hole_depth? (default: to the face); \
              draft? (angle), fillet? (root radius); ribs? (count), rib_thickness?, rib_length? (out from the wall), rib_offset? (below the top); body?",
-        ),
+            feature_common_doc!(),
+        )),
     CommandSpec::new("plastic.lip", "Lip", crate::checked!("plastic.lip", lip)).begins_edit()
         .at("PLASTIC", "CREATE")
         .icon("lip")
         .contract(&LIP_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(
+        .params(concat!(
             "face: [x,y,z] on the rim face of a shelled body; width, height; type?: lip|groove; gap? (groove clearance); side?: inside|outside (which rim edge); body?",
-        ),
+            feature_common_doc!(),
+        )),
     CommandSpec::new("plastic.snap_fit", "Snap Fit", crate::checked!("plastic.snap_fit", snap_fit)).begins_edit()
         .at("PLASTIC", "CREATE")
         .icon("snap_fit")
         .contract(&SNAP_FIT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(
+        .params(concat!(
             "position: [x,y,z] on a face; direction? (default: out of the face); hook: [x,y,z] (the catch's direction); length, thickness, width, catch_depth, catch_length; \
              base_height? (extends the base below the face); new_body?: bool (make a separate body instead of joining); body?",
-        ),
+            feature_common_doc!(),
+        )),
     CommandSpec::new("plastic.rest", "Rest", crate::checked!("plastic.rest", rest)).begins_edit()
         .at("PLASTIC", "CREATE")
         .icon("rest")
         .contract(&REST_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(
+        .params(concat!(
             "position: [x,y,z] on a face (the rest's centre); direction? (default: out of the face); width (round: the diameter); length? (a rectangle, along `along`); along?: [x,y,z]; \
              height; draft? (angle; default: the body's plastic rule); thickness? (wall of a hollow rest); body?",
-        ),
+            feature_common_doc!(),
+        )),
     CommandSpec::new("plastic.manage_rules", "Manage Plastic Rules", crate::checked!("plastic.manage_rules", manage_rules))
         .at("PLASTIC", "SETUP")
         .icon("plastic_rule")

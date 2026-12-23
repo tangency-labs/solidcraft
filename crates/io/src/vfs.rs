@@ -364,6 +364,9 @@ pub struct PathScope {
     /// granted for reading only ([`PathScope::with_read_only`]). A write is allowed only inside a
     /// folder of the scope that is not one of these.
     read_only: Vec<std::path::PathBuf>,
+    /// Whether the scope serves the in-app Assistant ([`PathScope::for_assistant`]): its user
+    /// adds folders in Preferences rather than with `--allow-path`, so a refusal names both (#34299).
+    assistant: bool,
 }
 
 /// A folder named for a [`PathScope`] that could not be used, and why (#16662).
@@ -651,6 +654,14 @@ impl PathScope {
         self.follow_open_design
     }
 
+    /// The same scope, serving the in-app Assistant: a refusal also names Preferences >
+    /// Assistant > Allowed folders, where the Assistant's user adds a folder (#34299). It
+    /// changes nothing about which folders count.
+    pub fn for_assistant(mut self) -> PathScope {
+        self.assistant = true;
+        self
+    }
+
     /// The folders named for this scope that were left out, with the reason.
     pub fn rejected(&self) -> &[RejectedRoot] {
         &self.rejected
@@ -659,7 +670,7 @@ impl PathScope {
     /// Confine access to paths accepted by both scopes, retaining hidden-name restrictions: a
     /// folder of a scope made [`PathScope::without_hidden`] keeps hidden names out of reach.
     pub fn intersect(&self, other: &PathScope) -> PathScope {
-        let mut out = PathScope::default();
+        let mut out = PathScope { assistant: self.assistant || other.assistant, ..PathScope::default() };
         // Whether `s` reaches everything below `root`: a named folder above it, hidden names included.
         let reaches_all = |s: &PathScope, root: &std::path::Path| !s.roots_skip_hidden && s.roots.iter().any(|r| root.starts_with(r));
         for root in self.roots.iter().chain(&self.design_roots).chain(&other.roots).chain(&other.design_roots) {
@@ -803,24 +814,25 @@ impl PathScope {
                 std::path::Path::new(path).starts_with(&r.path)
                     || matches!((&request, std::path::absolute(&r.path).ok()), (Some(q), Some(a)) if q.starts_with(&a))
             };
+            let roots = if roots.is_empty() { "none".into() } else { roots.join(", ") };
             if let Some(r) = self.rejected.iter().find(|r| names_root(r)) {
+                let named =
+                    if self.assistant { "in Preferences > Assistant > Allowed folders (or with `--allow-path`)" } else { "with `--allow-path`" };
                 return Error::new(
                     ErrorKind::PermissionDenied,
                     format!(
-                        "{path}: outside the folders this agent may use ({}); the folder {} was named with `--allow-path` but {}, so it was left out",
-                        if roots.is_empty() { "none".into() } else { roots.join(", ") },
+                        "{path}: outside the folders this agent may use ({roots}); the folder {} was named {named} but {}, so it was left out",
                         r.path.display(),
                         r.reason
                     ),
                 );
             }
-            Error::new(
-                ErrorKind::PermissionDenied,
-                format!(
-                    "{path}: outside the folders this agent may use ({}); allow another folder with `--allow-path DIR`",
-                    if roots.is_empty() { "none".into() } else { roots.join(", ") }
-                ),
-            )
+            let allow = if self.assistant {
+                "add the folder in Preferences > Assistant > Allowed folders, or with `--allow-path DIR` for a server you start yourself"
+            } else {
+                "allow another folder with `--allow-path DIR`"
+            };
+            Error::new(ErrorKind::PermissionDenied, format!("{path}: outside the folders this agent may use ({roots}); {allow}"))
         };
         let windows = |why: &str| Error::new(ErrorKind::PermissionDenied, format!("{path}: not allowed for this agent: {why}"));
         // Judged from the text before any filesystem call: resolving a UNC path would already
@@ -1369,6 +1381,22 @@ pub fn temp_dir() -> std::path::PathBuf {
     long_names(&std::env::temp_dir())
 }
 
+/// The system's temporary folder holding `path`, when an agent's [`PathScope`] is active on this
+/// thread and `path` (an existing file, or one whose folder exists) lies inside that folder. An
+/// agent's design saved there is at risk: the system may empty the folder (Windows' Storage
+/// Sense and Disk Cleanup delete old files in it), and the MCP server's own folder in it
+/// (`solidcraft-mcp-<pid>-<n>`) is a new one each session, so a later session cannot reach it.
+/// `None` without a scope: the user's own saves and the CLI are not judged.
+pub fn agent_path_in_temp_dir(path: &str) -> Option<std::path::PathBuf> {
+    if cfg!(target_arch = "wasm32") || !SCOPE.with(|s| s.borrow().is_some()) {
+        return None;
+    }
+    let temp = canonical(&temp_dir()).filter(|t| t.parent().is_some())?;
+    let p = std::path::Path::new(path);
+    let resolved = canonical(p).or_else(|| Some(canonical(p.parent()?)?.join(p.file_name()?)))?;
+    resolved.starts_with(&temp).then_some(temp)
+}
+
 /// `path` with symlinks and `..` resolved. A file that doesn't exist yet resolves through its
 /// folder, which must exist; a symlink whose target is missing is refused (writing through it
 /// would land wherever it points).
@@ -1559,6 +1587,22 @@ pub fn read_to_string(path: &str, max: usize) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    /// An agent's path in the temporary folder is named, a file outside it is not, and with no
+    /// scope (the user's own saves) nothing is.
+    #[test]
+    fn agent_path_in_temp_dir_needs_a_scope_and_the_temporary_folder() {
+        let dir = super::temp_dir().join(format!("solidcraft-vfs-agent-temp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let new_file = dir.join("new.sc").to_string_lossy().to_string();
+        let outside = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        assert_eq!(super::agent_path_in_temp_dir(&new_file), None, "no scope: not judged");
+        super::scoped(Some(super::PathScope::new([dir.clone()])), || {
+            assert!(super::agent_path_in_temp_dir(&new_file).is_some());
+            assert_eq!(super::agent_path_in_temp_dir(outside), None);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A path refused on a worker thread an evaluation or a link read starts counts for the
     /// caller, so a plugin host sees it (#25682).
     #[test]
@@ -1768,6 +1812,14 @@ mod tests {
         assert!(scope.check(&s(root.join("sub/a.txt"))).is_ok());
         let err = scope.check(&s(missing.join("x.txt"))).unwrap_err().to_string();
         assert!(err.contains("--allow-path") && err.contains("doesn't exist") && err.contains("nonexistent"), "{err}");
+        // #34299: the in-app Assistant's scope also names the Preferences setting, and reaches the same folders.
+        let assistant = scope.clone().for_assistant();
+        assert!(assistant.check(&s(root.join("sub/a.txt"))).is_ok());
+        let err = assistant.check(&s(missing.join("x.txt"))).unwrap_err().to_string();
+        assert!(err.contains("Preferences > Assistant > Allowed folders") && err.contains("--allow-path") && err.contains("doesn't exist"), "{err}");
+        let err = assistant.check(&s(out.join("secret.txt"))).unwrap_err().to_string();
+        assert!(err.contains("Preferences > Assistant > Allowed folders") && err.contains("--allow-path DIR"), "{err}");
+        assert!(!scope.check(&s(out.join("secret.txt"))).unwrap_err().to_string().contains("Preferences"));
         // A relative rejected folder is also named for an absolute request under it.
         let cwd = std::env::current_dir().unwrap();
         let rel = PathScope::new_reporting([std::path::PathBuf::from("no-such-exports-16662")]).0;
@@ -2565,6 +2617,7 @@ mod tests {
             roots_skip_hidden: false,
             follow_open_design: false,
             read_only: Vec::new(),
+            assistant: false,
         };
         let before = scope.clone();
         assert_eq!(scope.retained_heap_bytes().unwrap(), expected);
