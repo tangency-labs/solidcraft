@@ -66,15 +66,16 @@ fn as_the_app(f: impl FnOnce()) {
     solidcraft_kernel::rigor::following_designs(f);
 }
 
-/// A tube lofted through three closed splines, split along its sides by z = `height` and
-/// thickened 3.2 mm.
-fn split_thickened_tube(height: f64) -> Session {
+/// A tube lofted through three closed splines, `tall` times as high as drawn here, split along its
+/// sides by z = `height` and thickened 3.2 mm.
+fn split_thickened_tube(tall: f64, height: f64) -> Session {
     let mut s = Session::default();
     for (y, points) in [
-        (-50, json!([[-30, 0], [0, -20], [30, 0], [0, 20]])),
-        (0, json!([[-36, 2], [0, -26], [38, 0], [2, 24]])),
-        (50, json!([[-25, 0], [0, -22], [28, 4], [0, 18]])),
+        (-50, [[-30.0, 0.0], [0.0, -20.0], [30.0, 0.0], [0.0, 20.0]]),
+        (0, [[-36.0, 2.0], [0.0, -26.0], [38.0, 0.0], [2.0, 24.0]]),
+        (50, [[-25.0, 0.0], [0.0, -22.0], [28.0, 4.0], [0.0, 18.0]]),
     ] {
+        let points = points.map(|[x, z]| [x, tall * z]);
         run(&mut s, "sketch.create", json!({"plane": {"origin": [0, y, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
         run(&mut s, "sketch.spline.fit_point", json!({"points": points, "periodic": true}));
         run(&mut s, "sketch.finish", json!({}));
@@ -93,12 +94,12 @@ fn split_thickened_tube(height: f64) -> Session {
 #[test]
 fn the_rims_of_a_split_thickened_loft_take_a_chamfer_and_a_round() {
     as_the_app(|| {
-        for (height, command, size, pick, want) in [
-            (10.0, "solid.fillet", "radius", [-32.34014469330711, -50.90357015115314, 5.82478882292982], 71194.9328748061),
-            (12.0, "solid.chamfer", "distance", [-30.628451796328797, -50.86517537950814, 8.070931709862721], 61880.187218363244),
-            (15.0, "solid.chamfer", "distance", [0.0011786991940496764, -50.56035857016774, 23.150555213645085], 61880.19101167747),
+        for (tall, height, command, size, pick, want) in [
+            (1.4, 10.0, "solid.fillet", "radius", [-32.34014469330711, -50.90357015115314, 5.82478882292982], 71194.9328748061),
+            (1.0, 12.0, "solid.chamfer", "distance", [-30.628451796328797, -50.86517537950814, 8.070931709862721], 61880.187218363244),
+            (1.0, 15.0, "solid.chamfer", "distance", [0.0011786991940496764, -50.56035857016774, 23.150555213645085], 61880.19101167747),
         ] {
-            let mut s = split_thickened_tube(height);
+            let mut s = split_thickened_tube(tall, height);
             run(&mut s, command, json!({"edges": [pick], size: 0.4, "body": "Body2"}));
             last_body(&mut s, "Body2", "volume_mm3", want, 13);
         }
@@ -106,14 +107,19 @@ fn the_rims_of_a_split_thickened_loft_take_a_chamfer_and_a_round() {
 }
 
 /// The tube split at z = 10 with a chamfer on its rim, saved by 0.69.0: it rebuilds as saved, and
-/// builds again at 0.3 mm, where the chamfer takes 9/16 of what it takes at 0.4 mm.
+/// builds again at 0.3 mm, where the chamfer takes 9/16 of what it takes at 0.4 mm. Turning
+/// "Certify geometry" on and off again builds every feature anew on this thread; the rebuild after
+/// an open runs on one of its own, which certifies in tests.
 #[test]
 fn a_chamfer_on_a_split_thickened_lofts_rim_saved_by_0_69_0_rebuilds() {
     as_the_app(|| {
         let mut s = open("split-thickened-loft-rim-chamfer-0.69.0.sc");
         last_body(&mut s, "Body2", "volume_mm3", TUBE_CHAMFERED, 13);
-        let said = s.settle_recheck(true);
-        assert!(said.is_empty() && !s.is_dirty(), "{said:?}");
+        for on in [true, false] {
+            run(&mut s, "document.certify_geometry", json!({"on": on}));
+            assert_eq!(s.doc.certify_geometry, on);
+        }
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
         last_body(&mut s, "Body2", "volume_mm3", TUBE_CHAMFERED, 13);
         run(&mut s, "parameters.change", json!({"name": "rim", "expression": "0.3 mm"}));
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
