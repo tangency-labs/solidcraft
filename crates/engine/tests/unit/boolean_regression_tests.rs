@@ -8017,12 +8017,50 @@ fn a_hole_across_two_knots_with_a_fast_strip_between_them_is_still_cut() {
 /// #36830: two imported walls crossing where each has two triple knots a hair apart, the tool's pair
 /// 3e-6 mm beside the part's. A trace that has turned on the part's lines has to turn on both of the
 /// tool's: with those passed over, the strip between them was lost and the cut was refused. What is
-/// cut off and what is left add up to the part, 8707 mm³: 1063.1332 mm³ is the integral of the
-/// region under both walls, and 7643.8668 mm³ is the rest. The same with the check after each
-/// step as with the check at the feature's end.
+/// cut off and what is left add up to the part, 8707 mm³.
 #[test]
 fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() {
     let dir = std::env::temp_dir().join(format!("sc-walls-crossing-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (part, tool) = (dir.join("part.step"), dir.join("tool.step"));
+    let text = include_str!("../../../../examples/regressions/spline_walls_crossing_at_their_breaks_part.step");
+    std::fs::write(&part, text).unwrap();
+    let text = include_str!("../../../../examples/regressions/spline_walls_crossing_at_their_breaks_tool.step");
+    std::fs::write(&tool, text).unwrap();
+    let volume = |operation: &str| {
+        let mut s = crate::session();
+        s.execute("doc.open", &json!({"path": part.to_string_lossy()})).unwrap();
+        s.execute("file.insert_step", &json!({"path": tool.to_string_lossy()})).unwrap();
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        let [target, tool] = &names[..] else { panic!("{names:?}") };
+        s.execute(
+            "solid.move",
+            &json!({
+                "bodies": [tool],
+                "axis": [0.9927123834179058, 0.05192531932538789, 0.10874688511262008],
+                "angle": "148.05858093884638 deg",
+                "origin": [20.25, 20.25, 5.0],
+                "translate": [-5.512120440225117e-07, 1.332567921166006e-06, 2.7117897395651046e-06],
+            }),
+        )
+        .unwrap();
+        s.execute("solid.combine", &json!({"target": target, "tools": [tool], "operation": operation})).unwrap();
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume
+    };
+    let (left, off) = (volume("cut"), volume("intersect"));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(left > 0.0 && off > 0.0);
+    assert!((left + off - 8707.0).abs() < 1e-3, "{left} + {off}");
+}
+
+/// #37500: the walls of the test above, with the check after each step and with the check at the
+/// feature's end. 1063.1332 mm³ is the integral of the region under both walls, and 7643.8668 mm³
+/// is the rest of the part's 8707 mm³.
+#[test]
+fn two_imported_walls_crossing_at_their_knots_are_cut_with_the_check_after_each_step_too() {
+    let dir = std::env::temp_dir().join(format!("sc-walls-crossing-each-step-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (part, tool) = (dir.join("part.step"), dir.join("tool.step"));
     let text = include_str!("../../../../examples/regressions/spline_walls_crossing_at_their_breaks_part.step");
