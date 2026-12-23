@@ -113,6 +113,14 @@ fn a_body_of_two_thicknesses_or_none_is_no_sheet_to_recognize() {
         let e = s.execute(id, &json!({"body": "Two"})).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains("2.000 and 3.000 mm thick"), "{id}: {e}");
     }
+    // The same where the thicker wall is short against its thickness (#35291).
+    let mut short = Session::default();
+    run(&mut short, "sketch.create", json!({"plane": "XY", "name": "Short"}));
+    run(&mut short, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 2], [3, 2], [3, 10], [0, 10]], "closed": true}));
+    run(&mut short, "sketch.finish", json!({}));
+    run(&mut short, "solid.extrude", json!({"sketch": "Short", "distance": 10, "body_name": "Short"}));
+    let e = short.execute("sheet.measure_body", &json!({"body": "Short", "face": [30, 0, 5]})).err().map(|e| e.to_string());
+    assert!(e.as_ref().is_some_and(|e| e.contains("2.000 and 3.000 mm thick")), "{e:?}");
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Open"}));
     let made = run(&mut s, "sketch.line", json!({"points": [[200, 40], [200, 0], [260, 0], [260, 30]]}));
     let curves = made["created"]["curves"].clone();
@@ -1060,7 +1068,8 @@ fn a_helical_seam_of_a_rolled_tube_unrolls_to_straight_lines() {
 /// #35291: a 200 x 100 x 8 plate with a 2 mm chamfer on one top edge is recognized with an 8 mm
 /// rule. Its two end faces 100 apart face back at each other, and were read as a second wall
 /// thickness: "walls 8.000 and 100.000 mm thick: not one sheet". A distance that large against
-/// the faces is no thickness.
+/// the faces is no thickness. The chamfer is shadowed through the plate, so the sheet is 98 wide,
+/// where the chamfer starts: 200 x 98 x 8 = 156 800 mm³.
 #[test]
 fn rim_faces_far_apart_are_not_a_second_thickness_of_a_chamfered_plate() {
     let mut s = Session::default();
@@ -1068,4 +1077,6 @@ fn rim_faces_far_apart_are_not_a_second_thickness_of_a_chamfered_plate() {
     run(&mut s, "solid.box", json!({"length": 200, "width": 100, "height": 8}));
     run(&mut s, "solid.chamfer", json!({"edges": [[100, 0, 8]], "distance": 2}));
     run(&mut s, "sheet.recognize", json!({"body": "Body1", "rule": "T8"}));
+    assert!(same_size(flat_size(&mut s), (200.0, 98.0), 1e-6), "{:?}", flat_size(&mut s));
+    assert!((volume(&mut s) - 156_800.0).abs() < 1e-3, "{}", volume(&mut s));
 }

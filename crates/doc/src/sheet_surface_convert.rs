@@ -429,6 +429,35 @@ fn face_chart(b: &Body, q: &Query, shape: &Shape, f: usize, sag: f64, tol: f64) 
     Ok((Region2 { outer: outer.ccw(), holes: holes.iter().map(|h| h.ccw().reversed()).collect() }, uses))
 }
 
+/// Region `r` less `shadow`, where that only takes from its outline: one piece, its holes as they
+/// were. A line of the new outline along an old one keeps that line's source. Else `r` as it was.
+fn trim_outline(r: Region2, source: RegionOrigins, shadow: &Region2, tol: f64) -> (Region2, RegionOrigins) {
+    let cut = solidcraft_kernel::planar_regions_boolean(std::slice::from_ref(&r), std::slice::from_ref(shadow), solidcraft_kernel::BoolOp::Cut, tol);
+    let Some([new]) = cut.as_ref().ok().map(Vec::as_slice) else { return (r, source) };
+    let holes = |r: &Region2| r.holes.iter().map(|h| h.signed_area().abs()).sum::<f64>();
+    let taken = r.outer.signed_area().abs() - new.outer.signed_area().abs();
+    if new.holes.len() != r.holes.len() || (holes(new) - holes(&r)).abs() > tol || taken <= tol {
+        return (r, source);
+    }
+    let along = |old: &Seg2, new: &Seg2| {
+        [0.0, 0.5, 1.0].iter().all(|t| {
+            let p = new.point_at(*t);
+            old.point_at(old.closest_param(p).clamp(0.0, 1.0)).dist(p) <= tol * 100.0
+        })
+    };
+    let mut origins = RegionOrigins::unknown(new);
+    for (tag, seg) in origins.outer.iter_mut().zip(&new.outer.segs) {
+        *tag = r.outer.segs.iter().zip(&source.outer).find(|(old, _)| along(old, seg)).and_then(|x| x.1.clone());
+    }
+    for (tags, hole) in origins.holes.iter_mut().zip(&new.holes) {
+        for (tag, seg) in tags.iter_mut().zip(&hole.segs) {
+            let mut old = r.holes.iter().zip(&source.holes).flat_map(|(h, t)| h.segs.iter().zip(t));
+            *tag = old.find(|(old, _)| along(old, seg)).and_then(|x| x.1.clone());
+        }
+    }
+    (new.clone(), origins)
+}
+
 /// The normal of the plane halfway between panels `x` and `y` through the edge between them,
 /// toward `x`'s side. `e` runs along the edge with `x` on its left seen from outside; normals are
 /// outward.
@@ -1971,14 +2000,8 @@ fn read_surfaces(
     // Recognizing, every face of the side has its other side the sheet's thickness behind it, or
     // none: a body of walls of two thicknesses is no one sheet.
     if let (true, Some(d)) = (recognizing, sheet) {
-        // A distance counts as a thickness only where `thin` would read it: small against the
-        // face, as a sheet's is. Two rim faces of a plate 100 apart are not a second wall (#35291).
-        let mut found: Vec<f64> = side
-            .iter()
-            .filter_map(|g| behind(*g).map(|b| (*g, b)))
-            .filter(|(g, (e, _, back))| *back && e * 6.0 <= extent(*g) && (e - d).abs() > tol * 10.0)
-            .map(|(_, (e, ..))| e)
-            .collect();
+        let mut found: Vec<f64> =
+            side.iter().filter_map(|g| behind(*g)).filter(|(e, _, back)| *back && (e - d).abs() > tol * 10.0).map(|(e, ..)| e).collect();
         if !found.is_empty() {
             found.push(d);
             found.sort_by(f64::total_cmp);
@@ -2547,6 +2570,26 @@ fn read_surfaces(
             let (Some(&a), Some(&z)) = (u.chart.first(), u.chart.last()) else { continue };
             (region, origins) =
                 to_sharp(&region, &origins, (a, z), by, tol).map_err(|e| DocError::Invalid(format!("the face at {} {e}", at(point))))?;
+        }
+        // A bevel on the sheet's outline, across the thickness: the sheet is shadowed through it,
+        // square to the panel, so the blank ends where the chamfer starts (#35291).
+        if recognizing && let (Some(d), Shape::Plane { plane: pf, out: of }) = (sheet, *shape) {
+            let other = behind(f).map(|b| b.1);
+            for g in (0..count).filter(|g| !side.contains(g) && (touches(*g, f) || other.is_some_and(|h| touches(*g, h)))) {
+                // A plane or a chamfer's cone that leans, between the sheet's two sides.
+                let leans = match probe(g) {
+                    Some(Shape::Plane { out: og, .. }) => (1e-6..1.0 - 1e-6).contains(&of.dot(og).abs()),
+                    Some(Shape::Cone { axis, .. }) => of.cross(axis).len() <= 1e-9,
+                    _ => false,
+                };
+                let inside = |p: &Vec3| (-tol * 10.0..=d + tol * 10.0).contains(&(pf.origin - *p).dot(of));
+                let Some(Some((_, on_g))) = charts.get(g) else { continue };
+                if !leans || !on_g.iter().flat_map(|u| &u.points).all(inside) {
+                    continue;
+                }
+                let Ok((shadow, _)) = face_chart(b, &q, shape, g, sag, tol) else { continue };
+                (region, origins) = trim_outline(region, origins, &shadow, tol);
+            }
         }
         // A step's joint on the face past it: that face's own edge to the step, run as the joint's
         // edge runs.
