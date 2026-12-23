@@ -4348,6 +4348,13 @@ impl<'target> FilletSession<'target> {
         self.executive.took_concave_overflow_trim
     }
 
+    /// Whether a rail of this session's blends crosses a gap in its face that the blend ends at,
+    /// or runs on past ([`Self::set_run_on_past_gaps`]), whatever the session's outcome.
+    #[must_use]
+    pub fn crossed_gap(&self) -> bool {
+        self.executive.crossed_gap
+    }
+
     /// How chamfers meeting at a vertex where every edge is chamfered close the corner
     /// (the blend corner's chamfer event, WR-716): the Mitre (the chamfer planes run on to
     /// meet each other) or the Facet (one plane through the rails' crossings), refused
@@ -4631,6 +4638,14 @@ impl<'target> FilletSession<'target> {
     /// after preparing the edges.
     pub fn set_keep_features_in_fills(&mut self, keep: bool) {
         self.executive.options.keep_in_fills = keep;
+    }
+
+    /// Not upstream: whether a round that a gap in one of its faces cuts across (a groove whose
+    /// wall runs on smoothly just below the edge) runs on over the face beyond the gap, instead of
+    /// ending at it. Offset Face puts a round back so where it does not go back otherwise.
+    /// `SetFilletParameters` resets it, so set it after preparing the edges.
+    pub fn set_run_on_past_gaps(&mut self, run_on: bool) {
+        self.executive.options.run_on_past_gaps = run_on;
     }
 
     /// `SmEdge::GetBlendEdgeuse` of a target edge.
@@ -7856,6 +7871,9 @@ impl crate::blend::fillet_solver::p5::RailClassificationContext for SessionRollO
     }
     fn trims_concave_overflow(&self) -> bool {
         self.executive.concave_overflow_trim
+    }
+    fn runs_on_past_gaps(&self) -> bool {
+        self.executive.options.run_on_past_gaps
     }
     fn continued_cliff(&self, vertex: VertexId, edge: EdgeId) -> Option<FaceId> {
         use crate::blend::blend_corner::BlendCornerEvent;
