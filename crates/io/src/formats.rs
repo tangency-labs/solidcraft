@@ -18,6 +18,7 @@ mod freecad;
 mod gltf;
 mod iges;
 mod obj;
+mod osd;
 mod pcd;
 mod ply;
 mod read;
@@ -504,6 +505,7 @@ pub static FORMATS: &[&FormatSpec] = &[
     &threemf::FORMAT,
     &THREEMF_TAGGED,
     &obj::FORMAT,
+    &osd::FORMAT,
     &gltf::FORMAT,
     &GLB,
     &usd::FORMAT,
@@ -864,7 +866,7 @@ mod tests {
         assert_eq!(find("IGES"), vec!["igs", "iges"]);
         assert_eq!(find("FreeCAD and Rhino"), vec!["fcstd", "3dm"]);
         assert_eq!(find("Creo"), vec!["prt", "asm"]);
-        assert_eq!(find("Mesh (3MF, STL, OBJ, glTF)"), vec!["stl", "3mf", "obj", "glb", "gltf"]);
+        assert_eq!(find("Mesh (3MF, STL, OBJ, glTF)"), vec!["stl", "3mf", "obj", "osd", "glb", "gltf"]);
         assert_eq!(find("OpenUSD"), vec!["usd", "usda", "usdc", "usdz"]);
         assert_eq!(find("Point cloud (PLY, PCD, E57, XYZ, PTS, ASC)"), vec!["ply", "pcd", "e57", "xyz", "pts", "asc"]);
         assert_eq!(find("Sketch drawings (DXF, SVG)"), vec!["dxf", "svg"]);
