@@ -74,12 +74,13 @@ use crate::geom::solution_array::{
 use crate::geom::tol::{zone_tol3d, USE_DEFAULT};
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
-use crate::intersect::point_class::PointClassType;
+use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_intersector::p1::SurfaceIntersector;
 use crate::kernel::Kernel;
 use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::query::brep::{BrepFaceServices, CurveFaceObject, CurveFaceServices, FaceCaches};
+use crate::query::face::p1::{point_3d_classify_at, Point3dClassifyOptions};
 use crate::surface::plane::Plane;
 use crate::surface::surface::{Surface, SurfaceIntersection, SurfaceKind, TsectCurveType};
 use crate::surface::surface_cache::face_context::FaceQueries;
@@ -90,6 +91,7 @@ use crate::topology::brep_cache::CacheObject;
 use crate::topology::face::p3::{face_intersect_breps, FaceBreps, FaceIntersectOptions};
 use crate::topology::Brep;
 use crate::topology::FaceId;
+use crate::EntityRef;
 
 const OP: &str = "intersect::api_intersectors::intersect_brep_with_plane";
 const OP_CURVES: &str = "intersect::api_intersectors::intersect_curves";
@@ -1236,6 +1238,186 @@ pub(crate) fn intersect_curve_face_keeping(
     append_curve_surface_hits(k, curve, &solutions, Some((&services, f)), false, &mut hits)?;
     *caches = services.into_caches();
     found(hits, OP_CURVE_FACE)
+}
+
+/// Where a curve meets a face, and how the face classifies the meeting ([`curve_face_contacts`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Contact {
+    /// Inside the face, off its boundary.
+    Inside,
+    /// On an edge of the face's boundary.
+    Edge(crate::topology::EdgeId),
+    /// On a vertex of the face's boundary.
+    Vertex(crate::topology::VertexId),
+    /// On the boundary, the face's classification naming no edge or vertex.
+    Boundary,
+}
+
+/// One meeting of a curve with a face ([`curve_face_contacts`]): the curve's parameters where
+/// it starts and ends (equal for a point), and where it lies against the face (a range by its
+/// UV middle).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FaceContact {
+    /// The curve's parameters, `[start, end]`.
+    pub t: [f64; 2],
+    /// Where it lies against the face.
+    pub contact: Contact,
+}
+
+/// (Not upstream) [`intersect_curve_face_within`]'s solutions, each with the face's own
+/// classification of it: inside the face, or on its boundary at an edge or a vertex. A point is
+/// classified at its (u, v) ([`BrepFaceServices::face_point_classify`] at the default zone
+/// tolerance, as the hits are kept). A range where the curve lies on the face's surface is cut
+/// where the curve meets an edge of the face (crossing a trim, or starting or ending along one),
+/// and each piece is classified at its middle point dropped to the face
+/// ([`point_3d_classify_at`]): a range can cross a hole or a trim between its ends, so no one
+/// point of it speaks for all of it. A solution or piece the face classifies outside is dropped,
+/// as there. Every one is kept, so a caller tells a curve that crosses a face's inside from one
+/// that only meets its rim, which the hits' points alone do not say. In order along the curve.
+///
+/// # Errors
+///
+/// `SM_ERR` for a face without surface; those of the solve, the face classification and the
+/// curve crossings with the face's edges. No solution is an empty list, not an error.
+pub fn curve_face_contacts(
+    k: &Kernel,
+    curve: &Curve,
+    b: &mut Brep,
+    f: FaceId,
+    tolerance: f64,
+) -> Result<Vec<FaceContact>> {
+    let surface = crate::topology::face::p2::surface(b, f)?
+        .ok_or_else(|| {
+            Failure::new(OP_CURVE_FACE, IntersectFailure::FaceWithoutSurface)
+                .with_status(SM_ERR)
+                .into_error()
+        })?
+        .clone_for_evaluation()?;
+    let uv_domain = crate::topology::face::p2::uv_domain(b, f)?;
+    let mut out = Vec::new();
+    let mut ranges = Vec::new();
+    {
+        let services = BrepFaceServices::new(b);
+        let solutions =
+            curve_face_solutions(k, curve, &services, f, &surface, &uv_domain, tolerance)?;
+        for (range, start, end) in solutions {
+            let t0 = start.param(0)?;
+            if range {
+                let t1 = end.param(0)?;
+                ranges.push([t0.min(t1), t0.max(t1)]);
+                continue;
+            }
+            let uv = Point2::new(start.param(1)?, start.param(2)?);
+            let (class, object) = services.face_point_classify(
+                k,
+                CacheObject::Face(f),
+                uv,
+                zone_tol3d(k, USE_DEFAULT),
+            )?;
+            let contact = if class == PointClassType::Face.code() {
+                Contact::Inside
+            } else if class == PointClassType::Edge.code() {
+                match object {
+                    Some(CacheObject::Edge(e) | CacheObject::Curve(e)) => Contact::Edge(e),
+                    _ => Contact::Boundary,
+                }
+            } else if class == PointClassType::Vertex.code() {
+                match object {
+                    Some(CacheObject::Vertex(v)) => Contact::Vertex(v),
+                    _ => Contact::Boundary,
+                }
+            } else {
+                continue;
+            };
+            out.push(FaceContact {
+                t: [t0, t0],
+                contact,
+            });
+        }
+    }
+    for range in ranges {
+        range_contacts(k, curve, b, f, range, tolerance, &mut out)?;
+    }
+    out.sort_by(|x, y| x.t[0].total_cmp(&y.t[0]));
+    Ok(out)
+}
+
+/// [`curve_face_contacts`] of a range `[t0, t1]` where `curve` lies on face `f`'s surface: the
+/// range cut at every parameter where the curve meets an edge of the face within `tolerance`
+/// ([`curve_contacts`]: a crossing, or either end of a stretch along the edge), each piece
+/// classified at its middle point ([`point_3d_classify_at`]) and pushed onto `out`, a piece
+/// outside the face left out.
+fn range_contacts(
+    k: &Kernel,
+    curve: &Curve,
+    b: &mut Brep,
+    f: FaceId,
+    [t0, t1]: [f64; 2],
+    tolerance: f64,
+    out: &mut Vec<FaceContact>,
+) -> Result<()> {
+    let mut cuts = vec![t0, t1];
+    if t1 > t0 {
+        let along = Extent1d::from_min_max(t0, t1);
+        let mut seen = Vec::new();
+        for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
+            if seen.contains(&e) {
+                continue;
+            }
+            seen.push(e);
+            let Some(edge_curve) = crate::topology::edge::curve(b, e)? else {
+                continue;
+            };
+            let edge_curve = edge_curve.copy(k)?;
+            let interval = crate::topology::edge::interval(b, e)?;
+            let met = curve_contacts(k, curve, &along, &edge_curve, &interval, tolerance)?;
+            cuts.extend(met.points.iter().map(|&(t, _)| t));
+            for [(a, _), (z, _)] in met.stretches {
+                cuts.push(a);
+                cuts.push(z);
+            }
+        }
+        cuts.retain(|t| (t0..=t1).contains(t));
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup();
+    }
+    // a range of no length is one point, asked as itself
+    let pieces: Vec<[f64; 2]> = if t1 > t0 {
+        cuts.windows(2)
+            .filter_map(|w| match w {
+                [a, z] if z > a => Some([*a, *z]),
+                _ => None,
+            })
+            .collect()
+    } else {
+        vec![[t0, t0]]
+    };
+    for [a, z] in pieces {
+        let p = curve.evaluate_point(k, 0.5 * (a + z))?;
+        let mut pc = PointClassification::new(zone_tol3d(k, USE_DEFAULT));
+        let at = point_3d_classify_at(
+            k,
+            b,
+            f,
+            p,
+            tolerance,
+            true,
+            &mut pc,
+            Point3dClassifyOptions::default(),
+        )?;
+        if at.is_none() {
+            continue;
+        }
+        let contact = match (pc.point_class(), pc.object()) {
+            (PointClassType::Face, _) => Contact::Inside,
+            (PointClassType::Edge, Some(EntityRef::Edge(e))) => Contact::Edge(e),
+            (PointClassType::Vertex, Some(EntityRef::Vertex(v))) => Contact::Vertex(v),
+            (PointClassType::Edge | PointClassType::Vertex, _) => Contact::Boundary,
+            _ => continue,
+        };
+        out.push(FaceContact { t: [a, z], contact });
+    }
+    Ok(())
 }
 
 /// `SmApiIntersectCurveBrep`: [`intersect_curve_face`] over every face of `b` with a

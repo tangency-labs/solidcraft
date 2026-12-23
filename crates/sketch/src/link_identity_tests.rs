@@ -711,6 +711,7 @@ fn edge_on_face_saved_as_a_line_pair_keeps_the_line_an_offset_follows() {
         outputs: vec![out_id],
         distance: -2.0,
         closed: false,
+        free_ends: false,
         topology: None,
     });
     sk.refresh_offsets().unwrap();
@@ -942,6 +943,7 @@ fn halves_of_a_projected_circle_an_offset_follows_stay_halves() {
         outputs: outputs.clone(),
         distance: 1.0,
         closed: true,
+        free_ends: false,
         topology: None,
     });
     sk.refresh_offsets().unwrap();
@@ -2090,7 +2092,16 @@ fn renewing_a_face_link_refuses_curves_made_construction_or_followed_by_a_text()
             sk.curves.get_mut(first).unwrap().construction = true;
         } else {
             let style = crate::TextStyle { path: Some(sk.curves[first].id.clone()), ..Default::default() };
-            let text = LinkSource::Text { text: "O".into(), at: Vec2::ZERO, height: 1.0, angle: 0.0, font: None, style, exprs: Default::default() };
+            let text = LinkSource::Text {
+                text: "O".into(),
+                at: Vec2::ZERO,
+                height: 1.0,
+                angle: 0.0,
+                font: None,
+                color: None,
+                style,
+                exprs: Default::default(),
+            };
             sk.add_link(LinkKind::Text, text, &[LinkGeom::Circle(Vec2::new(30.0, 0.0), 0.5)]).unwrap();
         }
         let before = sk.clone();
@@ -2314,6 +2325,7 @@ fn partially_named_face_keeps_arc_ids_and_constraints_across_resize_and_rebuild(
         outputs: vec![out_id],
         distance: 1.0,
         closed: false,
+        free_ends: false,
         topology: None,
     });
     osk.refresh_offsets().unwrap();
@@ -2410,4 +2422,46 @@ fn circular_face_repartition_keeps_saved_profile_curve_ids() {
         })
         .collect();
     assert!(sk.saved_circle_partition(&link, &shifted).is_none());
+}
+
+/// A tilted cylinder's Intersect saved as twenty chord lines, then drawn as its one exact
+/// ellipse: the lines go, so a constraint held on one of them goes with them and is reported
+/// (the sketch's warning names it), and the link holds only the ellipse.
+#[test]
+fn intersect_saved_as_chords_redrawn_as_one_ellipse_reports_the_constraint_on_a_chord() {
+    let (c, a, b) = (Vec2::new(10.0, 0.0), 50f64.sqrt(), 5.0);
+    let at = |k: usize| {
+        let t = k as f64 * std::f64::consts::TAU / 20.0;
+        Vec2::new(c.x + a * t.det_cos(), c.y + b * t.det_sin())
+    };
+    let chords: Vec<LinkGeom> = (0..20).map(|k| LinkGeom::Line(at(k), at(k + 1))).collect();
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Intersect, face(), &chords).unwrap();
+    assert_eq!(sk.link_curves(&link).len(), 20);
+    let first = sk.link_curves(&link).into_iter().find(|ci| sk.curve_link_geom(*ci) == Some(chords[0].clone())).unwrap();
+    let mid = Vec2::new((at(0).x + at(1).x) / 2.0, (at(0).y + at(1).y) / 2.0);
+    let on_chord = sk.add_point(mid, None).unwrap();
+    let held = sk.add_constraint(ConstraintKind::PointOnCurve { p: on_chord, c: first }, None).unwrap();
+
+    let CurveKind::Line { a: p, b: q } = sk.curves[first].kind else { panic!("saved chord") };
+    // The dimension measures the chord between two analytically defined ellipse points,
+    // rather than taking a measurement reported by a particular tessellator.
+    let length = at(0).dist(at(1));
+    let dimension = sk.add_constraint(ConstraintKind::Distance { p, q, value: length }, None).unwrap();
+    let saved = serde_json::to_string(&sk).unwrap();
+    let mut sk: Sketch = serde_json::from_str(&saved).unwrap();
+    assert!(sk.constraints.iter().any(|k| k.id == dimension));
+
+    let ellipse = [LinkGeom::Ellipse { c, major: Vec2::new(c.x + a, c.y), minor: b }];
+    let update = sk.update_link_detail(&link, &ellipse).unwrap();
+    assert!(update.rebuilt);
+    assert_eq!(update.dropped.len(), 2, "both chord constraints are reported: {:?}", update.dropped);
+    assert!(update.dropped.contains(&held));
+    assert!(update.dropped.contains(&dimension));
+    assert!(!sk.constraints.iter().any(|k| k.id == held));
+    assert!(!sk.constraints.iter().any(|k| k.id == dimension));
+    let curves = sk.link_curves(&link);
+    assert_eq!(curves.len(), 1);
+    assert!(matches!(sk.curves[curves[0]].kind, CurveKind::Ellipse { .. }));
+    assert!(!sk.link(&link).unwrap().lost);
 }

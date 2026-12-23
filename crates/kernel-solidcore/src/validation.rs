@@ -306,6 +306,12 @@ pub(crate) fn known_now(body: &Body) -> Option<solidcraft_smlib::CheckReport> {
     known_check(body)
 }
 
+/// Whether `body`'s record is valid by construction ([`Known::constructed`]), unless the work is
+/// stopped: a blend takes it as a pass for its input (`crate::blend_smlib`).
+pub(crate) fn constructed_now(body: &Body) -> bool {
+    !solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) && body.known.lock().is_ok_and(|k| k.constructed)
+}
+
 /// SMLib's whole check of `body`'s record as `check` makes it, made once ([`Known::check`]):
 /// what [`failing_check`] or an earlier check of the body (or of a clone) found is taken unless
 /// the work is stopped (a stopped check says so, as it always has), and a check made here is
@@ -832,6 +838,10 @@ pub fn check_kept(body: &Body) -> Result<()> {
     if body.is_mesh() {
         return Ok(());
     }
+    // A body its stitch passed as made (#32959) is kept on the stitch's verdict.
+    if body.unchecked.is_none() && body.known.lock().is_ok_and(|k| k.stitch_passed) {
+        return Ok(());
+    }
     match body.unchecked.as_deref().and_then(|u| u.take(&body.record).map(|o| (u, o))) {
         Some((u, operands)) => {
             // A stitch sets the tolerances of the edges it sewn: its kept body's check holds the
@@ -980,6 +990,18 @@ pub fn failing_check(body: &Body) -> Result<Checked> {
 pub(crate) struct Known {
     /// SMLib's check of the body ([`failing_check`]).
     pub(crate) check: Option<solidcraft_smlib::CheckReport>,
+    /// The stitch that made the body passed its own check of it (`Brep::check_stitched`, at the
+    /// stitch's scope, on the body as the stitch made it, before its export): read only by
+    /// [`check_kept`], the check of a body kept at a feature's end, which takes that verdict.
+    /// Not [`Known::check`]: the body's own record may still fail its whole check (its gaps held
+    /// to the body's tolerance, not to the zones the stitch sewed within), and every other reader
+    /// of a pass (a later blend taking its input as checked) asks that check.
+    pub(crate) stitch_passed: bool,
+    /// The body is valid by construction: a straight prism over a region proven simple, whose
+    /// step skips SMLib's check of it ([`step_certified`]; the rig's each-step mode keeps proving
+    /// the construction). Read by a blend, which takes such an input as checked instead of
+    /// checking it again (`crate::blend_smlib`), as it takes a pass of [`Known::check`].
+    pub(crate) constructed: bool,
     /// Heals tried on this record that kept nothing.
     pub(crate) tried: Tried,
     /// Bad-gap repairs tried on this record that kept nothing: the gap (its bits), the check it
@@ -1217,7 +1239,8 @@ mod tests {
 
     /// A straight extrusion of a region proven simple (lines and whole circles, holes inside)
     /// is valid by construction: an evaluation checking each feature leaves no check for its
-    /// end, and SMLib's full check passes on every such solid all the same, over polygons of 3
+    /// end, the body is known so (a blend takes it as checked), and SMLib's full check passes
+    /// on every such solid all the same, over polygons of 3
     /// to 64 sides, concave ones, ones with collinear runs, discs, and circular and square
     /// holes, small and large. Where every step is checked the extrusion is still checked. A
     /// region with a partial arc is not proven: its solid is checked at the feature's end.
@@ -1289,6 +1312,7 @@ mod tests {
             assert!(!deferred, "region {i}: no check left for the feature's end");
             for b in &bodies {
                 assert!(b.holds_kernel_form(), "region {i}: the SMLib form is made, as the skipped check made it");
+                assert!(constructed_now(b), "region {i}: known valid by construction, for a blend of it");
                 assert_eq!(failing_check(b).unwrap(), Checked::Passed, "region {i}");
             }
             let (checked, _) = validating(Validation::EachStep, || crate::extrude(&Plane::XY, std::slice::from_ref(r), 0.0, 3.0));
@@ -1307,6 +1331,7 @@ mod tests {
         assert!(!cad_geom::simple_region::prism_proven(&r, 3.0));
         let (bodies, deferred) = validating(Validation::EachFeature, || crate::extrude(&Plane::XY, std::slice::from_ref(&r), 0.0, 3.0));
         assert!(bodies.is_ok() && deferred, "the slot's solid is left for the feature's check");
+        assert!(bodies.unwrap().iter().all(|b| !constructed_now(b)), "the slot is not known valid by construction");
     }
 
     /// The check at a feature's end is the record's check ([`Known::check`]): kept for the body

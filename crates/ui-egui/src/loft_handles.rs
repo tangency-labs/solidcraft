@@ -111,6 +111,8 @@ struct Dropped {
 struct Asked {
     command: String,
     params: Value,
+    /// The loft being edited, if one is.
+    edited: Option<String>,
     revision: u64,
     component: u64,
     sketch: Option<u64>,
@@ -356,7 +358,7 @@ fn menu_point(d: &Dialog) -> Option<LoftHandleAt> {
 pub(crate) fn add_from_menu(app: &mut SolveApp) {
     let Some(d) = app.dialog.as_ref().filter(|d| applies(d)) else { return };
     let (Some(at), Some(asked)) = (menu_point(d), d.loft_shape.asked.clone()) else { return };
-    let reply = app.session.loft_handles_at(&asked.command, &asked.params, Some(&at));
+    let reply = app.session.loft_handles_editing(asked.edited.as_deref(), &asked.command, &asked.params, Some(&at));
     let Some(d) = app.dialog.as_mut() else { return };
     d.loft_shape.menu_at = None;
     let count = d.loft_shape.shown.as_ref().map_or(0, |s| s.outlines.len());
@@ -537,11 +539,13 @@ fn set_leave(extra: &mut Map<String, Value>, end: usize, angle: f64, strength: f
 /// The loft command and parameters the dialog would run now (the edited feature's, unwrapped).
 fn loft_params(app: &SolveApp, d: &Dialog) -> Option<Asked> {
     let (cmd, p) = crate::dialogs::preview_commands(app, d).ok()?.into_iter().next()?;
+    let edited = (cmd == "timeline.redefine").then(|| p.get("feature")).flatten().map(|f| f.as_str().map_or_else(|| f.to_string(), str::to_owned));
     let (cmd, p) = if cmd == "timeline.redefine" { (p.get("command")?.as_str()?.to_string(), p.get("params")?.clone()) } else { (cmd, p) };
     let s = &app.session;
     matches!(cmd.as_str(), "solid.loft" | "surface.loft").then_some(Asked {
         command: cmd,
         params: p,
+        edited,
         revision: s.revision,
         component: s.active_component,
         sketch: s.active_sketch,
@@ -557,7 +561,7 @@ fn refresh(app: &SolveApp, d: &mut Dialog, asked: &Asked) -> Option<Arc<Shown>> 
     if state.drag.is_none() && state.asked.as_ref() != Some(asked) {
         // What the last Add Connector could not do belongs to the dialog as it was.
         state.notice = None;
-        match app.session.loft_handles(&asked.command, &asked.params) {
+        match app.session.loft_handles_editing(asked.edited.as_deref(), &asked.command, &asked.params, None) {
             Ok(handles) => {
                 state.shown = Some(Arc::new(Shown::new(handles)));
                 state.fresh = true;
