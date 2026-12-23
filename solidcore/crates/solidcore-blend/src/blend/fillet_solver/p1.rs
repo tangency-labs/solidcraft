@@ -481,15 +481,18 @@ impl FilletSurfaceGenerator {
                 )?;
                 return Ok((Surface::from(s), kept));
             }
-            // A collapsed contact between fitted B-spline supports needs a
-            // certified skin for the extensions used to trim those supports.
-            if solver_type == FilletSolverType::ConstRadius
-                && surfaces.iter().all(|s| {
+            // Refine a collapsed contact for a radius bound on the extension
+            // used to trim a fitted support. At a cusp the first round can be
+            // the only fitted support, opposite an analytic wall (#3750).
+            if solver_type == FilletSolverType::ConstRadius && !ball.square_to_edge() {
+                let has_fitted_support = surfaces.iter().any(|s| {
                     matches!(s.kind(), SurfaceKind::OffsetSurface(offset)
                         if matches!(offset.base_surface().kind(), SurfaceKind::BSpline(_)))
-                })
-            {
-                if let Some([r, _]) = ball.radii.filter(|[a, b]| a == b && *a > approx_tol_3d) {
+                });
+                if let Some([r, _]) = ball
+                    .radii
+                    .filter(|[a, b]| has_fitted_support && a == b && *a > approx_tol_3d)
+                {
                     return g
                         .create_radius_checked_skin(k, approx_tol_3d, r, center, [rail1, rail2])
                         .map(|skin| (Surface::from(skin), None));
@@ -739,6 +742,11 @@ pub struct FilletSolver {
     /// ([`crate::blend::chamfer_section::offsets`]), not the straight section's. A two-distance
     /// round's exact conic between faces that bend in the section is built only from those.
     pub chamfer_on_curves: bool,
+    /// Not upstream (#36730): whether the chamfer keeps its edge's own offset beside a curved face
+    /// where its chain's edges between planes have another. Where that face is flat under the
+    /// chamfer it is then built on the flat's plane, as between two planes: the chain's next
+    /// chamfer meets it at a slight angle, and a shell extends a plane across the gap there.
+    pub chamfer_keeps_own_offset: bool,
     /// Not upstream (T-7073): where the chamfer holds two different setbacks at every station
     /// ([`FilletSolver::station_setbacks`]), rail 1's offset over rail 0's at the station last
     /// solved or read; the solver's radius is rail 0's offset and [`FilletSolver::set_offsets`]
@@ -759,9 +767,17 @@ pub struct FilletSolver {
     /// surface before the trace ([`crate::blend::fillet_tangent_rollover`]); the rails are made
     /// on it.
     pub rolled_faces: [Option<FaceId>; 2],
+    /// Smooth seams, by rail, when a pair of contact stations reversed order.
+    pub(crate) crossed_seams: Option<[EdgeId; 2]>,
     /// The sharp edge each rail rolled onto, where its roll is onto an edge (`rolled_faces`
     /// then names the face beyond it).
     pub rolled_edges: [Option<RolledEdge>; 2],
+    /// Not upstream (solidcore-native): whether the solver's edge is a piece of an edge split
+    /// where its ball's contact crosses a tangent seam ([`crate::blend::contact_crossings`]),
+    /// in the session that builds those pieces (`FilletSession::set_seam_split`). Only there
+    /// do the roll-over and the corners take a piece's end on that seam
+    /// (`session/tangent_rollover.rs`, `fillet_corner::p3`, `fillet_corner::topology::join`).
+    pub seam_split: bool,
     /// Not upstream (solidcore-native, #18411): whether `rolled_faces` is proved after the
     /// trace or was decided in closed form ([`RolloverProof`]).
     pub rollover_proof: RolloverProof,
@@ -903,6 +919,7 @@ impl FilletSolver {
     pub fn new(approx_tol_3d: f64, ang_tol_rad: f64, tangency_tolerance: f64) -> Self {
         Self {
             rolled_edges: [None, None],
+            seam_split: false,
             edgeuses: [None, None],
             executive: None,
             executive_self_intersection_handler: None,
@@ -935,12 +952,14 @@ impl FilletSolver {
             g1_knots: Vec::new(),
             detached: Vec::new(),
             rolled_faces: [None, None],
+            crossed_seams: None,
             rollover_proof: RolloverProof::AfterTrace,
             seam_domain: SeamDomain::Extended,
             rail_end_names: RailEndNames::TrimCurveSide,
             end_plans: [None, None],
             chamfer: None,
             chamfer_on_curves: false,
+            chamfer_keeps_own_offset: false,
             station_ratio: 1.0,
             law_corner_pieces: Vec::new(),
         }
@@ -3699,16 +3718,43 @@ pub fn compute_uv_vectors(tsect: &mut TsectPnt) -> Result<()> {
             .ok_or_else(|| invalid("surface index out of range"))?;
         let du = pv[1][0];
         let dv = pv[0][1];
-        let dropped = drop_vectors(du, dv, &[tsect.curve_pv[1]])?;
-        let v = dropped
-            .first()
-            .copied()
-            .ok_or_else(|| invalid("short drop result"))?;
+        let v = match along_the_only_partial(du, dv, tsect.curve_pv[1]) {
+            Some(v) => v,
+            None => drop_vectors(du, dv, &[tsect.curve_pv[1]])?
+                .first()
+                .copied()
+                .ok_or_else(|| invalid("short drop result"))?,
+        };
         if let Some(uvp) = tsect.uv_curve_pv.get_mut(j) {
             uvp[1] = v;
         }
     }
     Ok(())
+}
+
+/// Not upstream (T-7758): the UV tangent of `t` at a point where one of the surface's
+/// partials vanishes and the other does not, as on a boundary that collapses to a point (the
+/// end of a chamfer that pinches out where its faces meet tangentially, a degenerate corner):
+/// there every UV along the collapsed partial is the same 3D point, and `t` moves along the
+/// other partial alone. `smsurf_DropVectors` gives the zero vector there (its tangents must
+/// both be nonzero), so the trace's finite differences from such a corner step nowhere on
+/// that surface, the stepped-off normals stay parallel and the round is not traced. `None`
+/// where both partials or neither vanish (`smsurf_DropVectors`'s own cases).
+///
+/// A partial counts as vanished where it is zero or below `COLLAPSED` of the other: a boundary
+/// collapsed only to within its spline's fit (|Sv| ~ 1e-10 against |Su| ~ 1 at the pinched end
+/// of a chamfer) reads a rate along it of ~1e10 per unit step, which throws the step off the
+/// domain.
+fn along_the_only_partial(du: Vec3, dv: Vec3, t: Vec3) -> Option<Vec2> {
+    /// The ratio of the partials' lengths below which the shorter one has collapsed.
+    const COLLAPSED: f64 = 1.0e-8;
+    let (lu, lv) = (du.length_squared(), dv.length_squared());
+    let gone = |l: f64, other: f64| l < EFF_ZERO_SQ || l < COLLAPSED * COLLAPSED * other;
+    match (gone(lu, lv), gone(lv, lu)) {
+        (false, true) => Some(Vec2::new(t.dot(du) / lu, 0.0)),
+        (true, false) => Some(Vec2::new(0.0, t.dot(dv) / lv)),
+        _ => None,
+    }
 }
 
 /// `SmTol::GetAngTolRad(const SmFilletSolver*)`: the solver's angle tolerance, the
@@ -3924,6 +3970,7 @@ pub fn test_manifold_tangent_rollover(
     e: EdgeId,
     tangency_tol_rad: f64,
 ) -> Result<(bool, bool)> {
+    k.work_counters.add_tangent_rollover_test();
     let test_param = edge::interval(b, e)?.evaluate(0.34);
     test_manifold_tangent_rollover_at(k, b, e, test_param, tangency_tol_rad)
 }
