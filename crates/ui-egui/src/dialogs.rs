@@ -14471,6 +14471,27 @@ const FIXED_OFFER: &str = "fixed_offer";
 /// refusal that "Use fixed plane" answers.
 const FIXED_PLANE_REMEDY: &str = "\"fixed\": true to the face pick";
 
+/// Whether a command's refusal names a fixed plane as the way out.
+pub(crate) fn names_fixed_plane(error: &str) -> bool {
+    error.contains(FIXED_PLANE_REMEDY)
+}
+
+/// The way out offered under the refusal of a face that can't keep an attachment, the same in
+/// Create Sketch, Offset Plane, Plane at Angle, Canvas, and Decal: what is wrong, what a fixed
+/// plane does there (`explanation`), and "Use fixed plane". Returns whether that was clicked.
+pub(crate) fn fixed_plane_offer(host: &mut impl tool_body::ToolBody, explanation: &str) -> bool {
+    use crate::tool_form::Field;
+    use tool_body::render;
+    render(
+        host,
+        [Field::hint("attachment", tr!("This face cannot provide a durable attachment. Choose another face or explicitly use a fixed plane."))],
+    );
+    render(host, [Field::hint("fixed_plane_explanation", explanation)]);
+    let mut use_fixed = false;
+    render(host, [Field::action("fixed_plane", solidcraft_ui_text::tr_label("Use fixed plane"), true, &mut use_fixed)]);
+    use_fixed
+}
+
 /// The commands whose Plane pick (the first input) can be a face taken as a fixed plane.
 fn takes_fixed_face(kind: &Kind) -> bool {
     matches!(kind, Kind::OffsetPlane { .. } | Kind::AnglePlane { .. })
@@ -14506,15 +14527,14 @@ pub(crate) fn fixed_plane_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl t
     } else {
         tr!("ui.offset_plane_use_fixed_plane_explained")
     };
-    let explained = || Field::hint("fixed_plane_explanation", explanation);
     if plane_face_fixed(d) {
         d.extra.remove(FIXED_OFFER);
-        render(host, [explained()]);
+        render(host, [Field::hint("fixed_plane_explanation", explanation)]);
         return;
     }
     // The Plane pick was cleared or replaced: the choice was for the face it held, and goes with it.
     d.extra.remove(FIXED_FACE);
-    let names_remedy = |error: Option<&String>| error.is_some_and(|error| error.contains(FIXED_PLANE_REMEDY));
+    let names_remedy = |error: Option<&String>| error.is_some_and(|error| names_fixed_plane(error));
     // OK's refusal is for the picks as they are (a new pick clears it).
     let refused_ok = names_remedy(d.error.as_ref());
     let refused = refused_ok || names_remedy(app.preview.error.as_ref());
@@ -14529,14 +14549,7 @@ pub(crate) fn fixed_plane_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl t
         host.request_repaint();
         return;
     }
-    render(
-        host,
-        [Field::hint("attachment", tr!("This face cannot provide a durable attachment. Choose another face or explicitly use a fixed plane."))],
-    );
-    render(host, [explained()]);
-    let mut use_fixed = false;
-    render(host, [Field::action("fixed_plane", solidcraft_ui_text::tr_label("Use fixed plane"), true, &mut use_fixed)]);
-    if use_fixed {
+    if fixed_plane_offer(host, explanation) {
         d.extra.insert(FIXED_FACE.into(), face);
         d.error = None;
     }

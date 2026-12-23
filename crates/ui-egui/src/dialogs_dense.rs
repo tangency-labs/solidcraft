@@ -1095,19 +1095,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 render(host, [crate::tool_form::Field::hint("edge_on", &text)]);
             }
             if d.error.is_some() && matches!(d.inputs.first().and_then(|i| i.items.first()), Some(Sel::Face { .. })) {
-                render(
-                    host,
-                    [crate::tool_form::Field::hint(
-                        "attachment",
-                        tr("This face cannot provide a durable attachment. Choose another face or explicitly use a fixed plane."),
-                    )],
-                );
                 // What the button does, said plainly: the sketch is made on the face's plane as it is
                 // now, and does not follow later edits of the face (#16523).
-                render(host, [crate::tool_form::Field::hint("fixed_plane_explanation", tr!("ui.sketch_use_fixed_plane_explained"))]);
-                let mut use_fixed = false;
-                render(host, [Field::action("fixed_plane", solidcraft_ui_text::tr_label("Use fixed plane"), true, &mut use_fixed)]);
-                if use_fixed {
+                if fixed_plane_offer(host, tr!("ui.sketch_use_fixed_plane_explained")) {
                     d.extra.insert("fixed_plane".into(), json!(true));
                 }
             }
