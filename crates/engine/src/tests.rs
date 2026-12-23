@@ -2257,9 +2257,12 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
     assert!(rel(got, want) < 1e-3, "{got} vs {want}");
 }
 
+mod turned_ball_parts_saved;
+
 mod ball_corner_delete_saved;
 mod barrel_join;
 mod bent_rod_saved;
+mod bent_tube_loop_reversed_saved;
 mod blend_fit;
 mod blend_surface_seam_saved;
 mod boundary_crown_saved;
@@ -2271,6 +2274,7 @@ mod chamfer_two_distance_saved;
 mod chord_g2_band_features;
 mod coil_touches_rod_saved;
 mod component_frames;
+mod convert_mesh_crossing_cavity_saved;
 mod copied_hole_wall_piece_saved;
 mod countersink_seat_saved;
 mod curvature_mitre_saved;
@@ -2281,6 +2285,7 @@ mod dogbone_corner_off_square_saved;
 mod drafted_off_xy_saved;
 mod elliptic_shell_far_out_saved;
 mod fillet_cone_run_out_saved;
+mod fillet_half_pocket_saved;
 mod fillet_inside_out_saved;
 mod fillet_leaves_narrow_round_sharp_saved;
 mod flush_join_loft;
@@ -2295,6 +2300,7 @@ mod import_kept;
 mod import_loose_edge_saved;
 mod imported_band_rims_wind_alike_saved;
 mod imported_face_with_branched_slit_saved;
+mod imported_strips_on_two_rounds_saved;
 mod join_copies_saved;
 mod joined_pattern_names_saved;
 mod kernel_pool;
@@ -2314,6 +2320,7 @@ mod offset_after_curvature_corner_saved;
 mod offset_behind_bend_saved;
 mod offset_blunt_rounds_saved;
 mod offset_face_ring_saved;
+mod offset_flanged_plate;
 mod offset_over_features;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
@@ -2327,6 +2334,7 @@ mod pleat_join;
 mod pocket_corners_saved;
 mod pointed_pin_saved;
 mod primitive_points;
+mod reduced_rim_round_saved;
 mod repair_flat_face_with_a_hole_saved;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
@@ -2335,6 +2343,7 @@ mod round_both_pieces_saved;
 mod round_under_taller_wall_saved;
 mod rounded_loft_face;
 mod seam_point_follows_height_saved;
+mod shell_blind_beside_through_hole_saved;
 mod solid_sweep_saved;
 mod sphere_lens;
 mod spiral_join;
@@ -2343,12 +2352,15 @@ mod split_openings_shelled_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
 mod surface_offset_apart_saved;
+mod surface_offset_far_saved;
 mod sweep_into_itself;
+mod tangent_split_refused_saved;
 mod thickened_loft_steps_saved;
 mod thin_lens_saved;
 mod torus_junction_saved;
 mod torus_round_used_saved;
 mod transform_face_through_saved;
+mod tube_under_a_fillet;
 mod window_round_saved;
 mod xz_plane;
 
@@ -13338,6 +13350,45 @@ fn default_extrude_profiles_keep_even_depth_islands_and_separate_outlines() {
     assert!(rel(actual, expected) < 1e-6, "{actual} vs {expected}");
 }
 
+/// The two step corners in #31336 cover the little triangles twice, not zero times.
+#[test]
+fn default_extrude_profiles_fill_self_crossing_letter_corners() {
+    // We also reverse the outline: nonzero filling must not depend on its direction.
+    for reverse in [false, true] {
+        let mut points = vec![
+            [-2.36266, -1.90039],
+            [-2.36266, 1.90039],
+            [-1.70186, 1.90039],
+            [1.8141, -1.05957],
+            [1.61357, -1.05957],
+            [1.61357, 1.90039],
+            [2.35186, 1.90039],
+            [2.35186, -1.90039],
+            [1.69105, -1.90039],
+            [-1.8249, 1.08464],
+            [-1.62438, 1.08464],
+            [-1.62438, -1.90039],
+        ];
+        if reverse {
+            points.reverse();
+        }
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":12,"width":10,"height":3,"center":[0,0,1.5],"body_name":"Block"}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","offset":2.4,"name":"Letter"}));
+        run(&mut s, "sketch.line", json!({"points":points,"closed":true}));
+        run(&mut s, "sketch.solve", json!({}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch":"Letter","distance":0.9,"operation":"new","body_name":"Tool"}));
+        // Union area of the outline: the no-crossing outline in the report, to its
+        // quoted five decimal places. The tool and pocket have depths 0.9 and 0.6.
+        let tool = solidcraft_kernel::measure(&s.model.state().body("Tool").unwrap().body).unwrap().volume;
+        assert!((tool - 7.76324).abs() < 1e-5, "reverse={reverse}: {tool}");
+        run(&mut s, "solid.combine", json!({"target":"Block","tools":["Tool"],"operation":"cut"}));
+        let actual = volume(&mut s);
+        assert!((actual - 354.82451).abs() < 1e-5, "reverse={reverse}: {actual}");
+    }
+}
+
 /// Four closed strips laid out as a # cross each other and close off a square in the middle that
 /// lies inside none of them. A cut with `profiles` left out takes the strips and keeps the middle
 /// (#19963); four separate cuts give the same block.
@@ -13401,7 +13452,7 @@ fn default_extrude_profiles_on_an_ellipse_follow_a_deleted_hole() {
     let hole = run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}))["curves"].clone();
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "Oval", "distance": 5, "name": "Disc"}));
-    assert_eq!(saved_profiles(&s, "Disc"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    assert_eq!(saved_profiles(&s, "Disc"), solidcraft_doc::ProfileSel::DrawnMaterialFilled);
     assert!(rel(volume(&mut s), PI * (200.0 - 9.0) * 5.0) < 1e-6);
     run(&mut s, "sketch.edit", json!({"sketch": sk}));
     let items: Vec<_> = hole.as_array().unwrap().iter().map(|id| json!({"type": "sketch_curve", "id": id})).collect();
@@ -13436,14 +13487,14 @@ fn timeline_errors(s: &Session) -> Vec<String> {
 }
 
 /// An extrude made with `profiles` left out, from a square with a round hole, saves that default
-/// as a rule worked out again from the sketch (`drawn_material`), not as the square's curve ids.
+/// as a rule worked out again from the sketch (`drawn_material_filled`), not as the square's curve ids.
 /// So it keeps building, hole kept, after the square is deleted and drawn again bigger with new
 /// curves, and so does a cut after it (#33362). Before, the new curves bounded "no profile".
 #[test]
 fn default_extrude_profiles_follow_a_redrawn_outline() {
     let mut s = Session::default();
     let (sk, square) = holed_slab(&mut s);
-    assert_eq!(saved_profiles(&s, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    assert_eq!(saved_profiles(&s, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterialFilled);
     run(&mut s, "solid.cylinder", json!({"base": [5, 5, -1], "radius": 1, "height": 10, "operation": "cut", "name": "Pin"}));
     let hole = std::f64::consts::PI * 25.0;
     let pin = std::f64::consts::PI * 5.0;
@@ -13466,10 +13517,10 @@ fn default_extrude_profiles_follow_a_redrawn_outline() {
     let path = dir.join("slab.json");
     run(&mut s, "file.save", json!({"path": path.to_string_lossy()}));
     let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.contains(r#""drawn_material""#), "the saved design names the rule");
+    assert!(text.contains(r#""drawn_material_filled""#), "the saved design names the rule");
     let mut opened = Session::default();
     run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
-    assert_eq!(saved_profiles(&opened, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    assert_eq!(saved_profiles(&opened, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterialFilled);
     let actual = volume(&mut opened);
     assert!(rel(actual, expected) < 1e-6, "reopened: {actual} vs {expected}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -13542,7 +13593,7 @@ fn drawn_material_is_taken_only_where_it_is_the_default() {
     assert!(refused(s.execute("timeline.edit", &json!({"feature": "Skin", "set": {"profiles": given}}))));
     let wall = json!({"curves": ["l1"], "thickness": "1", "outline": true});
     assert!(refused(s.execute("timeline.edit", &json!({"feature": "Slab", "set": {"thin": wall}}))));
-    assert_eq!(saved_profiles(&s, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    assert_eq!(saved_profiles(&s, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterialFilled);
     // Nor hide it in a mixed list, or in the profiles a thin wall along curves leaves unread.
     let mixed = json!({"type": "mixed", "picks": [given]});
     assert!(refused(s.execute("timeline.edit", &json!({"feature": "Again", "set": {"profiles": mixed}}))));
@@ -13602,7 +13653,7 @@ fn the_default_pick_keeps_its_hole_once_a_projected_edge_cuts_the_plate() {
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 15], "p1": [40, 25]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "Top", "distance": 5, "name": "Slab"}));
-    assert_eq!(saved_profiles(&s, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    assert_eq!(saved_profiles(&s, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterialFilled);
     assert!(rel(volume(&mut s), 60.0 * 40.0 * 20.0 + 600.0 * 5.0) < 1e-6);
     run(&mut s, "timeline.edit", json!({"feature": "Base", "set": {"length": "45"}}));
     assert_eq!(timeline_errors(&s), Vec::<String>::new());
@@ -13705,6 +13756,68 @@ fn default_extrude_profiles_keep_a_cell_another_crossing_loop_holds() {
     assert_eq!(m["total"]["faces"].as_u64(), Some(6), "{m}");
 }
 
+/// A five-pointed star drawn as one closed line, extruded 2 mm with the default pick and one
+/// point filleted, saved by 0.69.0, rebuilds as it was: five points, the pentagon between them,
+/// which the line goes round twice, left out. A star made now fills it, and so does the old one
+/// once its profiles are picked again (#31336).
+///
+/// The points are on a circle of R = 10, so the inner corners are on r = R cos 72 / cos 36 =
+/// 3.819660. The outline holds 5 R r sin 36 = 112.256994 mm² and the pentagon (5/2) r² sin 72 =
+/// 34.689319 mm². The fillet of 0.5 on a point of 36 degrees takes 0.25 (cot 18 - 2 pi / 5) =
+/// 0.455262 mm².
+#[test]
+fn a_saved_star_keeps_its_points_and_a_new_one_is_filled() {
+    const STAR: f64 = 224.513_988;
+    const POINTS: f64 = 155.135_350;
+    const FILLET: f64 = 0.910_523;
+    let measured = |s: &mut Session, bodies: u64, expected: f64| {
+        assert_eq!(timeline_errors(s), Vec::<String>::new());
+        let m = run(s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"].as_u64(), Some(bodies), "{m}");
+        let actual = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(actual, expected) < 1e-5, "{actual} vs {expected}");
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/drawn-material-star-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(saved_profiles(&s, "Points"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    measured(&mut s, 5, POINTS - FILLET);
+    // An edit that leaves the profiles alone adds no mark: 3 mm high, the points and the fillet
+    // are half as large again.
+    run(&mut s, "timeline.edit", json!({"feature": "Points", "set": {"extent": {"distance": "3"}}}));
+    assert_eq!(saved_profiles(&s, "Points"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    measured(&mut s, 5, (POINTS - FILLET) * 1.5);
+    // Picked again, without the point's fillet: the whole star.
+    run(&mut s, "timeline.suppress", json!({"feature": "Tip", "suppressed": true}));
+    run(&mut s, "timeline.redefine", json!({"feature": "Points", "command": "solid.extrude", "params": {"sketch": "Star", "distance": 2}}));
+    measured(&mut s, 1, STAR);
+
+    let line =
+        json!({"points": [[0, 10], [5.877853, -8.090170], [-9.510565, 3.090170], [9.510565, 3.090170], [-5.877853, -8.090170]], "closed": true});
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Star"}));
+    run(&mut s, "sketch.line", line.clone());
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Star", "distance": 2}));
+    measured(&mut s, 1, STAR);
+
+    // With a hole of radius 1 the default is saved as a rule, which carries the mark. The same
+    // rule without it, as 0.69.0 saved it, keeps the pentagon out.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Star"}));
+    run(&mut s, "sketch.line", line);
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Star", "distance": 2, "name": "Holed"}));
+    assert_eq!(saved_profiles(&s, "Holed"), solidcraft_doc::ProfileSel::DrawnMaterialFilled);
+    measured(&mut s, 1, STAR - 2.0 * std::f64::consts::PI);
+    run(&mut s, "timeline.edit", json!({"feature": "Holed", "set": {"profiles": {"type": "drawn_material"}}}));
+    measured(&mut s, 5, POINTS);
+    run(&mut s, "timeline.edit", json!({"feature": "Holed", "set": {"profiles": {"type": "drawn_material_filled"}}}));
+    measured(&mut s, 1, STAR - 2.0 * std::f64::consts::PI);
+}
+
 /// The face of `body` whose normal points along +x, as a plane pick.
 fn side_face_pick(s: &Session, body: &str) -> Value {
     let world = s.world_state().unwrap();
@@ -13782,7 +13895,7 @@ fn the_default_pick_is_what_was_drawn_around_a_projected_rim() {
         run(&mut s, "solid.extrude", json!({"sketch": id, "distance": 5, "operation": "new", "body_name": "Pad", "name": "Pad"}));
         let material = if drawn_hole { 400.0 - 9.0 } else { 400.0 };
         let saved = saved_profiles(&s, "Pad");
-        let expected = if drawn_hole { solidcraft_doc::ProfileSel::DrawnMaterial } else { solidcraft_doc::ProfileSel::All };
+        let expected = if drawn_hole { solidcraft_doc::ProfileSel::DrawnMaterialFilled } else { solidcraft_doc::ProfileSel::All };
         assert_eq!(saved, expected);
         let state = s.model.state();
         let ss = state.sketch(id).unwrap();

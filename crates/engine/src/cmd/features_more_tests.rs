@@ -1066,6 +1066,50 @@ fn rib_runs_its_ends_on_to_a_curved_wall() {
     assert!(long > 1200.0 + 15.0 * 4.0 * 4.0 * 0.98 && long < 1200.0 + 15.0 * 4.0 * 10.0, "{long}");
 }
 
+/// The end probe just inside a diagonal extends beyond the plate when applied to
+/// the corner itself. Check both ends of a chain in each growth mode (#22902).
+#[test]
+fn rib_and_web_stay_inside_the_corner_of_a_plate() {
+    for (command, points) in [("solid.web", [[0, 0], [12, 9]]), ("solid.rib", [[12, 9], [0, 0]])] {
+        for symmetric in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length":24, "width":18, "height":10, "corner":[0,0,0], "body_name":"Base"}));
+            run(&mut s, "solid.cylinder", json!({"radius":4.7, "height":8, "base":[12,9,10], "operation":"join"}));
+            let base = volume(&mut s);
+            run(&mut s, "sketch.create", json!({"plane":"XY", "offset":10, "name":"S"}));
+            run(&mut s, "sketch.line", json!({"points":points, "ids":["a"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, command, json!({"sketch":"S", "curves":["a"], "thickness":2, "symmetric":symmetric}));
+            let added = volume(&mut s) - base;
+            assert!(added > if symmetric { 17.0 } else { 8.0 }, "{command}, {symmetric}: {added}");
+            let state = s.model.state();
+            assert_eq!(state.bodies.len(), 1, "{command}, symmetric={symmetric}");
+            let part = &state.body("Base").unwrap().body;
+            assert!(part.validity().is_empty());
+            let min = part.exact_bounds().unwrap().min;
+            assert!(min.x.abs() < 1e-6 && min.y.abs() < 1e-6, "{command}, {symmetric}: {min:?}");
+        }
+    }
+}
+
+/// SolidCraft 0.69.0 saved the symmetric Web from the plate above with its tip
+/// just past the corner. Keep that shape until Undo shows the rebuilt wall.
+#[test]
+fn a_corner_web_saved_by_0_69_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/web-plate-corner-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let min_x = |s: &Session| s.model.state().body("Base").unwrap().body.exact_bounds().unwrap().min.x;
+    let saved = min_x(&opened);
+    assert!((saved + 0.002).abs() < 1e-6, "as saved by 0.69.0: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Base came out differently"), "{said}");
+    assert!((min_x(&opened) - saved).abs() < 1e-9, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = min_x(&opened);
+    assert!(rebuilt.abs() < 1e-6, "rebuilt at the plate corner: {rebuilt}");
+}
+
 #[test]
 fn rib_ending_flush_with_a_wall_keeps_a_square_end() {
     // A tray 60 x 40 x 20 with 3 mm walls and floor (16788 mm³); a rib on XZ at y = 20 along
@@ -7008,6 +7052,86 @@ fn align_axes_are_world_axes_on_a_placed_component() {
     assert!(near(after.min.z, before.min.z) && near(after.max.z, before.max.z), "z: {after:?}");
 }
 
+/// A post of radius 25 and height 60, and rectangles on `plane`, embossed 1 mm onto its wall,
+/// picked at (0, -25, 30).
+fn post_marks(plane: Value, rects: &[[[f64; 2]; 2]]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 25, "height": 60, "body_name": "Post"}));
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "Marks"}));
+    for [p0, p1] in rects {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The integral of √(r² - x²) from 0 to x.
+fn under_circle(r: f64, x: f64) -> f64 {
+    0.5 * (x * (r * r - x * x).sqrt() + r * r * (x / r).det_asin())
+}
+
+/// #37064: a plane square to the axis has no direction along the wall, so two rectangles apart
+/// along the sketch's y were laid on top of each other. That is refused, with or without an
+/// offset. Profiles level in y keep their places round the wall, and a plane along the axis keeps
+/// both coordinates.
+#[test]
+fn an_emboss_from_across_the_axis_never_stacks_profiles_at_one_height() {
+    let across = json!({"origin": [0, 0, 30], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let upright = json!({"origin": [0, -25, 30], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    let apart = [[[-4.0, 5.0], [4.0, 11.0]], [[-4.0, -15.0], [4.0, -5.0]]];
+    let params = json!({"sketch": "Marks", "depth": 1, "face": [0, -25, 30]});
+    let post = std::f64::consts::PI * 625.0 * 60.0;
+
+    let mut s = post_marks(across.clone(), &apart);
+    for offset in [0, 9] {
+        let mut p = params.clone();
+        p["offset_y"] = json!(offset);
+        let error = s.execute("solid.emboss", &p).unwrap_err().to_string();
+        assert!(error.contains("would all land at one height"), "{error}");
+    }
+    assert!((volume(&mut s) - post).abs() < 1e-3);
+
+    // Wrapped, each 8 wide rectangle spans 8 / 25 rad between r 25 and r 26, 6 and 10 tall:
+    // (0.32 / 2) (26² - 25²) (6 + 10) = 130.56.
+    for offset in [0, 9] {
+        let mut s = post_marks(upright.clone(), &apart);
+        let mut p = params.clone();
+        p["offset_y"] = json!(offset);
+        run(&mut s, "solid.emboss", p);
+        assert!((volume(&mut s) - post - 130.56).abs() < 1e-3, "{}", volume(&mut s) - post);
+    }
+
+    // Across the axis, a rectangle is a flat prism 8 wide, square to the wall at its middle:
+    // the ring under it has the section 2 ∫₀⁴ (√(26² - x²) - √(25² - x²)) dx, and it is 6 tall.
+    let patch = 6.0 * 2.0 * (under_circle(26.0, 4.0) - under_circle(25.0, 4.0));
+    let level = [[[-9.0, 5.0], [-1.0, 11.0]], [[1.0, 5.0], [9.0, 11.0]]];
+    for (rects, count) in [(&level[..], 2.0), (&apart[..1], 1.0)] {
+        let mut s = post_marks(across.clone(), rects);
+        run(&mut s, "solid.emboss", params.clone());
+        assert!((volume(&mut s) - post - count * patch).abs() < 1e-3, "{}", volume(&mut s) - post);
+    }
+}
+
+/// #37064: `emboss-across-axis-stacked-0.69.0.sc`, saved by SolidCraft 0.69.0, holds the two
+/// rectangles above stacked at z = 30: the taller, 10, covers the other, so it added 10 / 6 of one
+/// 6 tall patch. It opens as saved, the rebuild refuses the step and keeps the body, and Undo
+/// shows the plain post.
+#[test]
+fn a_stacked_emboss_saved_by_0_69_0_is_kept_and_said() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/emboss-across-axis-stacked-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let post = std::f64::consts::PI * 625.0 * 60.0;
+    let saved = post + 10.0 * 2.0 * (under_circle(26.0, 4.0) - under_circle(25.0, 4.0));
+    assert!((volume(&mut s) - saved).abs() < 1e-3, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - saved).abs() < 1e-3, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!((volume(&mut s) - post).abs() < 1e-3, "rebuilt: {}", volume(&mut s));
+    assert!(s.model.results.iter().any(|r| r.error.as_deref().is_some_and(|e| e.contains("would all land at one height"))), "{:?}", s.model.results);
+}
+
 /// #10940: an Emboss or Deboss whose tool misses the body was recorded as a success that changed
 /// nothing, with no warning. It now says that it changed nothing; one that works says nothing.
 #[test]
@@ -7028,6 +7152,59 @@ fn an_emboss_that_changes_nothing_says_so() {
     assert!(warning.contains("deboss changed nothing"), "{reply}");
     assert!(reply["changed_bodies"].as_array().is_some_and(Vec::is_empty), "{reply}");
     assert!(rel(volume(&mut s), before) < 1e-9);
+}
+
+/// The XY prism is entirely inside r=100, z=-150..150: union adds no material.
+#[test]
+fn an_emboss_enclosed_by_a_cylinder_warns_without_refusing() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 100, "height": 300, "base": [0, 0, -150]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, -7], [20, -7], [20, 7], [-20, 7]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let reply = run(&mut s, "solid.emboss", json!({"sketch": "Sketch1", "depth": "1 mm"}));
+    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("emboss changed nothing")), "{reply}");
+    let expected = std::f64::consts::PI * 100.0 * 100.0 * 300.0;
+    assert!(rel(volume(&mut s), expected) < 1e-9);
+}
+
+#[test]
+fn an_emboss_plane_crossing_the_cylinder_axis_still_builds_on_a_target_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 100, "height": 300, "base": [0, 0, -150]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, -7], [20, -7], [20, 7], [-20, 7]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = volume(&mut s);
+    let reply = run(&mut s, "solid.emboss", json!({"sketch": "Sketch1", "depth": "1 mm", "face": [100, 0, 0]}));
+    assert!(reply["warning"].is_null(), "{reply}");
+    assert!(volume(&mut s) > before);
+}
+
+#[test]
+fn an_emboss_plane_crossing_the_cylinder_axis_names_the_size_when_too_wide() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 100, "height": 300, "base": [0, 0, -150]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    // Half-width 200 exceeds the radius: the profile cannot land on this wall.
+    run(&mut s, "sketch.line", json!({"points": [[-200, -7], [200, -7], [200, 7], [-200, 7]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let error = s.execute("solid.emboss", &json!({"sketch": "Sketch1", "depth": "1 mm", "face": [100, 0, 0]})).unwrap_err().to_string();
+    assert!(error.contains("Either scale the face up or the sketch down"), "{error}");
+    assert!(!error.contains("sketch plane must face the selected wall"), "{error}");
+}
+
+#[test]
+fn an_emboss_plane_square_to_the_cylinder_axis_names_the_orientation_when_off_the_wall_height() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 100, "height": 300, "base": [0, 0, -150]}));
+    // All points map to z=200, outside the wall's -150..150 height range.
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 200], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, -7], [20, -7], [20, 7], [-20, 7]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let error = s.execute("solid.emboss", &json!({"sketch": "Sketch1", "depth": "1 mm", "face": [100, 0, 0]})).unwrap_err().to_string();
+    assert!(error.contains("sketch plane must face the selected wall") && error.contains("parallel to the axis"), "{error}");
+    assert!(!error.contains("scale"), "{error}");
 }
 
 #[test]
@@ -8106,6 +8283,96 @@ fn a_cylinders_side_drafts_under_its_rounded_top_edge() {
     assert!((want - 64086.644031).abs() < 1e-5, "closed form {want}");
     let got = body_volume(&s, "Part");
     assert!((got - want).abs() < 1e-9 * want, "{got} {want}");
+}
+
+/// Body `name` is one sound shell with these face, edge and vertex counts and these kinds of
+/// surface, pieces of one surface counted once.
+fn assert_sound_shell(s: &Session, name: &str, counts: [usize; 3], kinds: &[(&str, usize)]) {
+    let state = s.model.state();
+    let b = &state.body(name).unwrap().body;
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+    let m = solidcraft_kernel::measure(b).unwrap();
+    assert_eq!(m.shells, 1);
+    assert_eq!([m.merged.faces, m.merged.edges, m.merged.vertices], counts);
+    let got: Vec<(&str, usize)> = m.merged.face_types.iter().map(|(kind, n)| (kind.as_str(), *n)).collect();
+    assert_eq!(got, kinds);
+}
+
+/// #18805, item S1767 of the public stress corpus: a cylinder R 1.5 x 4 with two touching 0.36
+/// square bosses on its top near the rim, one 0.36 high and one 0.36002, its side drafted 3°
+/// about XY, leaning in. The top's radius comes in to r = 1.5 - 4 tan 3° = 1.2904, under both
+/// bosses (x from 1.02 to 1.38), and they stand as they were: V = pi 4 (1.5^2 + 1.5 r + r^2) / 3 +
+/// 0.36^2 (0.36 + 0.36002). Faces: the side, bottom and top, the bosses' four walls (the ones
+/// in line are one face), two tops and the step between them, and one underside past the rim.
+/// Edges: the bottom circle, the seam, the rim in 3 (cut by the two crossings and the seam), the
+/// bosses' foot in 6 (its two sides that cross the rim in 2 each), 4 upright, 6 round the tops
+/// and 4 round the step. Vertices: 2 on the seam, the 2 crossings, 4 on the foot and 8 above. It
+/// was refused: "the body built is not a manifold solid, as its input was".
+#[test]
+fn a_cylinders_side_drafts_under_two_touching_bosses_of_different_heights() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 1.5, "height": 4, "base": [0, 0, 0], "axis": "Z", "operation": "new", "body_name": "Part"}));
+    for (y, height) in [(-0.18, 0.36), (0.18, 0.36002)] {
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 0.36, "width": 0.36, "height": height, "corner": [1.02, y, 4], "operation": "join", "targets": ["Part"]}),
+        );
+    }
+    run(&mut s, "solid.draft", json!({"faces": [[-1.5, 0, 2]], "angle": "3 deg", "neutral": "XY", "body": "Part"}));
+    let r = 1.5 - 4.0 * 3.0_f64.to_radians().det_tan();
+    let want = std::f64::consts::PI * 4.0 * (1.5 * 1.5 + 1.5 * r + r * r) / 3.0 + 0.36 * 0.36 * (0.36 + 0.36002);
+    assert!((want - 24.600272254413).abs() < 1e-11, "closed form {want}");
+    let got = body_volume(&s, "Part");
+    assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
+    assert_sound_shell(&s, "Part", [11, 25, 16], &[("cone", 1), ("plane", 10)]);
+}
+
+/// #18805, item S8075 of the public stress corpus: a cylinder R 600 x 2400 with three blind holes
+/// R 60 x 480 in its top at (-480, -180), (-480, 0) and (-480, 180), its side drafted 3° about
+/// XY, leaning in. The side's radius r(z) = 600 - z tan 3° is 499.4 at the holes' floors and
+/// 474.2 at the top, so it cuts every hole open over its whole depth: V is the frustum less the
+/// integral over z from 1920 to 2400 of the overlap of the disc r(z) with each hole's disc (the
+/// lens of two circles d apart), by Gauss's 5 points on 10 slices (50 and 400 slices give the
+/// same double). Faces: the side, bottom and top, and each hole's wall and floor. Edges: the
+/// bottom circle, the seam, the rim in 4 (three gaps and the seam) and 5 per hole (its wall
+/// against the top, the floor and twice the side, and the floor against the side). Vertices: 2 on
+/// the seam and 4 per hole. A hole's wall no longer closes on itself, so its two pieces count as
+/// one face without a seam. It was refused: "its offset's loops cross".
+#[test]
+fn a_cylinders_side_drafts_through_three_blind_holes_and_opens_them() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 600, "height": 2400, "base": [0, 0, 0], "axis": "Z", "operation": "new", "body_name": "Part"}));
+    for y in [-180, 0, 180] {
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": 60, "height": 480, "base": [-480, y, 1920], "axis": "Z", "operation": "cut", "targets": ["Part"]}),
+        );
+    }
+    run(&mut s, "solid.draft", json!({"faces": [[600, 0, 1200]], "angle": "3 deg", "neutral": "XY", "body": "Part"}));
+    let t = 3.0_f64.to_radians().det_tan();
+    let lens = |r: f64, d: f64| {
+        let kite = ((r + 60.0 - d) * (d + r - 60.0) * (d - r + 60.0) * (d + r + 60.0)).sqrt() / 2.0;
+        let side = r * r * ((d * d + r * r - 3600.0) / (2.0 * d * r)).det_acos();
+        side + 3600.0 * ((d * d + 3600.0 - r * r) / (120.0 * d)).det_acos() - kite
+    };
+    let removed = |z: f64| lens(600.0 - z * t, 480.0) + 2.0 * lens(600.0 - z * t, 480.0_f64.det_hypot(180.0));
+    let half = 24.0;
+    let holes: f64 = (0..10)
+        .map(|i| {
+            let mid = 1920.0 + half * f64::from(2 * i + 1);
+            let pair = |x: f64| removed(mid - half * x) + removed(mid + half * x);
+            let (inner, outer) = (pair(0.538_469_310_105_683_1), pair(0.906_179_845_938_664));
+            half * (0.568_888_888_888_888_9 * removed(mid) + 0.478_628_670_499_366_5 * inner + 0.236_926_885_056_189_1 * outer)
+        })
+        .sum();
+    let r = 600.0 - 2400.0 * t;
+    let want = std::f64::consts::PI * 2400.0 * (360_000.0 + 600.0 * r + r * r) / 3.0 - holes;
+    assert!((want - 2_179_581_419.176_456).abs() < 1e-4, "quadrature {want}");
+    let got = body_volume(&s, "Part");
+    assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
+    assert_sound_shell(&s, "Part", [9, 21, 14], &[("cone", 1), ("cylinder", 3), ("plane", 5)]);
 }
 
 /// #22807: drafting an Ø20 x 100 mm cylinder by 6° about XY closes the cone to a point at
@@ -10291,6 +10558,329 @@ fn connectors_on_3d_sketch_sections_are_refused_where_they_do_not_pair() {
         [{"curve": "w3", "at": 1}, {"curve": "w1", "at": 1}]
     ])));
     assert!(crossing.contains("cross"), "{crossing}");
+}
+
+#[cfg(feature = "solidcore")]
+/// The handles of a surface loft through 3D sketch sections (#34055): the zig-zags A and B with
+/// the connector from A's (10,0,2) (the end of `w1`) to B's (20,20,0) (the end of `w2`). Each
+/// outline is the section's five corners, each a piece of length √104 (10 along, 2 up or down),
+/// so the corners lie at 0, √104, 2√104, ... along it; a corner where two curves meet is the
+/// start of the curve that follows and, as `before`, the end of the one before. The loft shows
+/// the stored connector and the vertex pairs of solidcore's 3D section match, as its walls run
+/// (see the test above), between the sections' starts and ends, which always pair: (5,0,1) (the middle of A's `w1`, halved to meet B's two
+/// curves) to B's (10,20,2), A's (20,0,0) to B's (30,20,2), A's (30,0,2) to (35,20,1) (the middle
+/// of B's `w4`): four. Each end's foot is the middle of its section's first curve, and its end
+/// takes no angle or strength there yet. A new connector through the middle of A's `w3`, half way
+/// from (20,0,0) to (30,0,2), is half way from (30,20,2) to (35,20,1) on B: a quarter of `w4`.
+#[test]
+fn a_surface_loft_through_3d_sketch_sections_shows_its_connectors() {
+    let joined = json!([[{"curve": "w1", "at": 1}, {"curve": "w2", "at": 1}]]);
+    let mut s = zig_zag_surface_loft(joined.clone()).unwrap();
+    let curves = json!(["w1", "w2", "w3", "w4"]);
+    let params = json!({"sections": [{"sketch": "A", "curves": curves}, {"sketch": "B", "curves": curves}], "connectors": joined, "body_name": "M"});
+    let h = run(&mut s, "surface.loft.handles", json!({"params": params}));
+    assert_eq!(h["problems"], json!([]), "{h}");
+    let l = 104f64.sqrt();
+    let close = |a: &Value, b: [f64; 3]| (0..3).all(|i| (a[i].as_f64().unwrap() - b[i]).abs() < 1e-9);
+    let sections = h["sections"].as_array().unwrap();
+    assert_eq!(sections.len(), 2);
+    let a = sections[0]["outline"].as_array().unwrap();
+    assert_eq!(a.len(), 5, "{h}");
+    assert!(close(&a[1]["at"], [10.0, 0.0, 2.0]));
+    assert_eq!((a[1]["curve"].as_str(), a[1]["fraction"].as_f64()), (Some("w2"), Some(0.0)), "{}", a[1]);
+    assert_eq!(a[1]["before"], json!({"curve": "w1", "fraction": 1.0}), "{}", a[1]);
+    assert!(a[0]["before"].is_null() && a[0]["curve"] == "w1", "{}", a[0]);
+    for (k, want) in sections[0]["lengths"].as_array().unwrap().iter().zip([0.0, l, 2.0 * l, 3.0 * l, 4.0 * l]) {
+        assert!((k.as_f64().unwrap() - want).abs() < 1e-9, "{h}");
+    }
+    assert_eq!(sections[0]["closed"], json!(false));
+    // Each connector's points: on A, on B.
+    let connectors = h["connectors"].as_array().unwrap();
+    let ends: Vec<([f64; 3], [f64; 3])> = vec![
+        ([5.0, 0.0, 1.0], [10.0, 20.0, 2.0]),
+        ([10.0, 0.0, 2.0], [20.0, 20.0, 0.0]),
+        ([20.0, 0.0, 0.0], [30.0, 20.0, 2.0]),
+        ([30.0, 0.0, 2.0], [35.0, 20.0, 1.0]),
+    ];
+    assert_eq!(connectors.len(), ends.len(), "{h}");
+    for (c, (pa, pb)) in connectors.iter().zip(&ends) {
+        assert!(close(&c["points"][0]["at"], *pa) && close(&c["points"][1]["at"], *pb), "{c}");
+    }
+    let stored = &connectors[1];
+    assert_eq!(stored["stored"], json!(0), "{stored}");
+    assert_eq!((stored["points"][1]["curve"].as_str(), stored["points"][1]["fraction"].as_f64()), (Some("w3"), Some(0.0)), "{stored}");
+    let places: Vec<f64> = stored["places"].as_array().unwrap().iter().map(|p| p.as_f64().unwrap()).collect();
+    assert!((places[0] - l).abs() < 1e-9 && (places[1] - 2.0 * l).abs() < 1e-9, "{stored}");
+    let halved = &connectors[0];
+    assert!(halved["stored"].is_null(), "{halved}");
+    assert_eq!((halved["points"][0]["curve"].as_str(), halved["points"][0]["fraction"].as_f64()), (Some("w1"), Some(0.5)), "{halved}");
+    assert!((halved["places"][0].as_f64().unwrap() - 0.5 * l).abs() < 1e-9, "{halved}");
+    let ends = h["ends"].as_array().unwrap();
+    assert_eq!(ends.len(), 2, "{h}");
+    for (e, y) in ends.iter().zip([0.0, 20.0]) {
+        assert!(close(&e["foot"]["at"], [5.0, y, 1.0]) && e["foot"]["curve"] == "w1", "{e}");
+        assert!(e["angle_refused"].as_str().unwrap().contains("not supported yet"), "{e}");
+        assert!(e["strength_refused"].is_string() && e["leaving"].is_null(), "{e}");
+    }
+    let asked = run(&mut s, "surface.loft.handles", json!({"params": params, "at": {"section": 0, "curve": "w3", "fraction": 0.5}}));
+    assert_eq!(asked["problems"], json!([]), "{asked}");
+    let (on_a, on_b) = (&asked["proposed"]["points"][0], &asked["proposed"]["points"][1]);
+    assert!(close(&on_a["at"], [25.0, 0.0, 1.0]) && close(&on_b["at"], [32.5, 20.0, 1.5]), "{asked}");
+    assert!(on_a["curve"] == "w3" && on_b["curve"] == "w4", "{asked}");
+    assert!((on_a["fraction"].as_f64().unwrap() - 0.5).abs() < 1e-9 && (on_b["fraction"].as_f64().unwrap() - 0.25).abs() < 1e-9, "{asked}");
+    let missing = run(&mut s, "surface.loft.handles", json!({"params": params, "at": {"section": 0, "curve": "w9", "fraction": 0.5}}));
+    assert!(missing["proposed"].is_null() && missing["problems"][0].as_str().unwrap().contains("w9"), "{missing}");
+}
+
+#[cfg(feature = "solidcore")]
+/// The first connector of a surface loft through 3D sketch sections, made from what the loft shows
+/// without any (#34055). The zig-zags A and B have four lines each, so the loft pairs their three
+/// inner corners, and shows those: x = 10, 20 and 30. Stored as the dialog stores a dragged dot
+/// (each point's curve and fraction, B's moved half way along its `w3`, to (25,20,1)), the first
+/// is a connector the loft builds with; so is one asked for through a point, half way along `w1`
+/// on both.
+#[test]
+fn the_first_connector_of_a_surface_loft_through_3d_sketch_sections() {
+    let mut s = zig_zag_surface_loft(json!([])).unwrap();
+    let curves = json!(["w1", "w2", "w3", "w4"]);
+    let sections = json!([{"sketch": "A", "curves": curves}, {"sketch": "B", "curves": curves}]);
+    let params = json!({"sections": sections, "body_name": "N"});
+    let h = run(&mut s, "surface.loft.handles", json!({"params": params, "at": {"section": 1, "curve": "w1", "fraction": 0.5}}));
+    assert_eq!(h["problems"], json!([]), "{h}");
+    let shown = h["connectors"].as_array().unwrap();
+    assert_eq!(shown.len(), 3, "{h}");
+    for (c, x) in shown.iter().zip([10.0, 20.0, 30.0]) {
+        assert!(c["stored"].is_null(), "{c}");
+        for p in c["points"].as_array().unwrap() {
+            assert!((p["at"][0].as_f64().unwrap() - x).abs() < 1e-9, "{c}");
+        }
+    }
+    let kept = |c: &Value, k: usize| json!({"curve": c["points"][k]["curve"], "at": c["points"][k]["fraction"]});
+    let dragged = json!([[kept(&shown[0], 0), {"curve": "w3", "at": 0.5}]]);
+    let asked = json!([[kept(&h["proposed"], 0), kept(&h["proposed"], 1)]]);
+    assert_eq!(asked, json!([[{"curve": "w1", "at": 0.5}, {"curve": "w1", "at": 0.5}]]), "{h}");
+    for (name, connectors) in [("Dragged", dragged), ("Asked", asked)] {
+        let params = json!({"sections": sections, "connectors": connectors, "body_name": name});
+        let h = run(&mut s, "surface.loft.handles", json!({"params": params}));
+        assert_eq!(h["problems"], json!([]), "{h}");
+        assert_eq!(h["connectors"].as_array().unwrap().iter().filter(|c| c["stored"] == json!(0)).count(), 1, "{h}");
+        run(&mut s, "surface.loft", params);
+    }
+}
+
+#[cfg(feature = "solidcore")]
+/// The handles place every outline point on its own curve, by where it was made (#34055). A is a
+/// quarter circle of radius 20 about the origin in y = 0, from (20,0,0) to (0,0,20), then a line
+/// drawn towards it, from (-10,0,20) to (0,0,20): the section runs against that line, so it meets
+/// the arc at the line's fraction 1 and ends at its 0. An arc's parameter is its angle, so an
+/// outline point at angle t is at the fraction t / 90°. B is one spline through four points, three
+/// spans of an equal share each, so its fit points are at 0, 1/3, 2/3 and 1 whatever their
+/// spacing. A connector from a third of the arc, (10√3, 0, 10), to B's second fit point shows
+/// there, by the same names.
+#[test]
+fn a_surface_loft_through_a_3d_arc_and_a_spline_labels_each_point_on_its_curve() {
+    let mut s = Session::default();
+    let h = 200f64.sqrt();
+    run(&mut s, "sketch.create3d", json!({"name": "A"}));
+    let arc = run(&mut s, "sketch.arc3d", json!({"start": [20, 0, 0], "through": [h, 0, h], "end": [0, 0, 20]}))["curves"][0].clone();
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[-10, 0, 20], [0, 0, 20]]}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    let fit = [[20.0, 20.0, 0.0], [17.0, 20.0, 10.0], [2.0, 20.0, 18.0], [-10.0, 20.0, 20.0]];
+    run(&mut s, "sketch.create3d", json!({"name": "B"}));
+    let spline = run(&mut s, "sketch.spline3d", json!({"points": fit}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    let connectors = json!([[{"curve": arc, "at": 1.0 / 3.0}, {"curve": spline, "at": 1.0 / 3.0}]]);
+    let params = json!({"sections": [{"sketch": "A", "curves": [arc, line]}, {"sketch": "B", "curves": [spline]}], "connectors": connectors, "body_name": "L"});
+    let h = run(&mut s, "surface.loft.handles", json!({"params": params}));
+    assert_eq!(h["problems"], json!([]), "{h}");
+    let at = |p: &Value| [0, 1, 2].map(|i| p["at"][i].as_f64().unwrap());
+    let near = |p: &Value, q: [f64; 3]| at(p).iter().zip(q).all(|(a, b)| (a - b).abs() < 1e-9);
+    let outline = h["sections"][0]["outline"].as_array().unwrap();
+    assert!(outline.len() > 4, "{h}");
+    let (joint, end) = (&outline[outline.len() - 2], &outline[outline.len() - 1]);
+    for p in &outline[..outline.len() - 2] {
+        let [x, _, z] = at(p);
+        assert_eq!(p["curve"], arc, "{p}");
+        assert!((p["fraction"].as_f64().unwrap() - z.det_atan2(x) / std::f64::consts::FRAC_PI_2).abs() < 1e-6, "{p}");
+    }
+    assert!(near(joint, [0.0, 0.0, 20.0]) && joint["curve"] == line && joint["fraction"] == json!(1.0), "{joint}");
+    assert_eq!(joint["before"], json!({"curve": arc, "fraction": 1.0}), "{joint}");
+    assert!(near(end, [-10.0, 0.0, 20.0]) && end["curve"] == line && end["fraction"] == json!(0.0), "{end}");
+    let outline = h["sections"][1]["outline"].as_array().unwrap();
+    for (k, q) in fit.iter().enumerate() {
+        let p = outline.iter().find(|p| near(p, *q)).unwrap();
+        assert!(p["curve"] == spline && (p["fraction"].as_f64().unwrap() - k as f64 / 3.0).abs() < 1e-12, "{p}");
+    }
+    let stored = h["connectors"].as_array().unwrap().iter().find(|c| c["stored"] == json!(0)).unwrap();
+    for (p, (curve, q)) in stored["points"].as_array().unwrap().iter().zip([(&arc, [10.0 * 3f64.sqrt(), 0.0, 10.0]), (&spline, fit[1])]) {
+        assert!(near(p, q) && p["curve"] == *curve && (p["fraction"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-9, "{p}");
+    }
+}
+
+#[cfg(feature = "solidcore")]
+/// A connector can be asked for on 3D sections where one is a spline and the other lines, before
+/// and after one is stored (#34055): the spline is several pieces and still one run. A is the line
+/// (0,0,0) to (14,0,4), then a spline through (22,0,9) to (30,0,-3); B is the lines (0,20,0),
+/// (15,20,4), (30,20,0). Both lie in planes, so the same sections in planar sketches give what to
+/// expect: the same points on the lines, and on the spline and the line it pairs with points less
+/// than 1 mm away (a 3D spline through the same points has its fractions elsewhere along it). What
+/// is asked for is stored, and the loft builds with it.
+#[test]
+fn a_connector_is_offered_on_3d_sections_of_a_spline_and_lines() {
+    let mut s = Session::default();
+    let (line, spline) = ([[0, 0], [14, 4]], [[14, 4], [22, 9], [30, -3]]);
+    let polyline = [[0, 0], [15, 4], [30, 0]];
+    let raised = |points: &[[i32; 2]], y: i32| json!({"points": points.iter().map(|p| [p[0], y, p[1]]).collect::<Vec<_>>()});
+    let made = |v: Value| v["curves"].as_array().unwrap().clone();
+    let mut sections = Vec::new();
+    for space in [true, false] {
+        let mut pair = Vec::new();
+        for (name, y) in [("A", 0), ("B", 20)] {
+            let name = format!("{name}{space}");
+            let mut curves = Vec::new();
+            if space {
+                run(&mut s, "sketch.create3d", json!({"name": name}));
+            } else {
+                run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, y, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+            }
+            let mut draw = |curve: &str, points: &[[i32; 2]]| {
+                let id = if space { format!("sketch.{curve}3d") } else { format!("sketch.{curve}") };
+                let p = if space { raised(points, y) } else { json!({"points": points}) };
+                curves.extend(made(run(&mut s, &id, p)));
+            };
+            if y == 0 {
+                draw("line", &line);
+                draw(if space { "spline" } else { "spline.fit_point" }, &spline);
+            } else {
+                draw("line", &polyline);
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            pair.push(json!({"sketch": name, "curves": curves}));
+        }
+        sections.push(pair);
+    }
+    let points = |c: &Value| -> Vec<[f64; 3]> {
+        c.as_array().unwrap_or_else(|| panic!("nothing offered: {c}")).iter().map(|p| std::array::from_fn(|i| p["at"][i].as_f64().unwrap())).collect()
+    };
+    for (section, curve, fraction, near) in [(0, 0, 0.5, 1e-6), (0, 1, 0.3, 1.0), (1, 0, 0.6, 1e-6), (1, 1, 0.5, 1.0)] {
+        let mut offered = Vec::new();
+        for pair in &sections {
+            let stored = json!([[{"curve": pair[0]["curves"][1], "at": 0.7}, {"curve": pair[1]["curves"][1], "at": 0.75}]]);
+            for connectors in [json!([]), stored] {
+                let mut params = json!({"sections": pair, "connectors": connectors, "body_name": "Asked"});
+                let at = json!({"section": section, "curve": pair[section]["curves"][curve], "fraction": fraction});
+                let h = run(&mut s, "surface.loft.handles", json!({"params": params, "at": at}));
+                assert_eq!(h["problems"], json!([]), "{h}");
+                offered.push(points(&h["proposed"]["points"]));
+                let new: Vec<Value> =
+                    h["proposed"]["points"].as_array().unwrap().iter().map(|p| json!({"curve": p["curve"], "at": p["fraction"]})).collect();
+                params["connectors"].as_array_mut().unwrap().push(json!(new));
+                run(&mut s, "surface.loft", params);
+            }
+        }
+        for k in 0..2 {
+            for (p, q) in offered[k].iter().flatten().zip(offered[k + 2].iter().flatten()) {
+                assert!((p - q).abs() < near, "asked at {fraction} of curve {curve} of section {section}: {:?} vs {:?}", offered[k], offered[k + 2]);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "solidcore")]
+/// Every pair a surface loft shows by itself can be stored as it is shown, also where two curves
+/// of a section meet with a small gap (#34055). A's curves meet 0.0005 mm apart, first at the
+/// start of a line, then of an arc.
+#[test]
+fn every_pair_a_3d_surface_loft_shows_can_be_stored_beside_a_small_gap() {
+    for curved in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create3d", json!({"name": "A"}));
+        run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [10, 0, 2]]}));
+        if curved {
+            run(&mut s, "sketch.arc3d", json!({"start": [10, 0.0005, 2], "through": [16, 1, 4], "end": [20, 0, 0]}));
+        } else {
+            run(&mut s, "sketch.line3d", json!({"points": [[10, 0.0005, 2], [20, 0, 0]]}));
+        }
+        run(&mut s, "sketch.line3d", json!({"points": [[20, 0, 0], [30, 5, 6]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create3d", json!({"name": "B"}));
+        run(&mut s, "sketch.line3d", json!({"points": [[0, 20, 0], [10, 20, 2], [20, 20, 0], [30, 25, 6]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let curves = json!(["w1", "w2", "w3"]);
+        let sections = json!([{"sketch": "A", "curves": curves}, {"sketch": "B", "curves": curves}]);
+        let h = run(&mut s, "surface.loft.handles", json!({"params": {"sections": sections, "body_name": "L"}}));
+        let shown = h["connectors"].as_array().unwrap();
+        assert_eq!(shown.len(), 2, "{h}");
+        for c in shown {
+            let stored: Vec<Value> = c["points"].as_array().unwrap().iter().map(|p| json!({"curve": p["curve"], "at": p["fraction"]})).collect();
+            run(&mut s, "surface.loft", json!({"sections": sections, "connectors": [stored], "body_name": "L"}));
+        }
+    }
+}
+
+#[cfg(feature = "solidcore")]
+/// A planar surface loft without connectors shows the pairs it makes too (#34055). A is the lines
+/// (0,0), (10,5), (20,0), (30,5) at z = 0 and B (0,0), (15,5), (30,0) at z = 20: B's second line is
+/// halved, at (22.5,2.5), so the pairs are (10,5) with (15,5) and (20,0) with (22.5,2.5).
+#[test]
+fn a_planar_surface_loft_without_connectors_shows_its_pairs() {
+    let mut s = Session::default();
+    let mut sections = Vec::new();
+    for (name, z, points) in [("A", 0, json!([[0, 0], [10, 5], [20, 0], [30, 5]])), ("B", 20, json!([[0, 0], [15, 5], [30, 0]]))] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        let curves = run(&mut s, "sketch.line", json!({"points": points}))["curves"].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        sections.push(json!({"sketch": name, "curves": curves}));
+    }
+    let h = run(&mut s, "surface.loft.handles", json!({"params": {"sections": sections, "body_name": "L"}}));
+    let shown = h["connectors"].as_array().unwrap();
+    let wanted = [[[10.0, 5.0, 0.0], [15.0, 5.0, 20.0]], [[20.0, 0.0, 0.0], [22.5, 2.5, 20.0]]];
+    assert_eq!(shown.len(), wanted.len(), "{h}");
+    for (c, want) in shown.iter().zip(wanted) {
+        assert!(c["stored"].is_null(), "{c}");
+        for (p, q) in c["points"].as_array().unwrap().iter().zip(want) {
+            assert!((0..3).all(|i| (p["at"][i].as_f64().unwrap() - q[i]).abs() < 1e-9), "{c}, wanted {want:?}");
+        }
+    }
+}
+
+#[cfg(feature = "solidcore")]
+/// A surface loft without connectors that builds is not warned about connectors (#34055). Through
+/// closed 3D sections, which take none yet, the handles are refused, as before, and the dialog
+/// shows nothing. Through open ones past the exact loft's 4096 pieces a section (nine 500-point
+/// splines, 4491 spans), which the loft blends instead, they are the two outlines, with no
+/// problem and no pairs.
+#[test]
+fn a_3d_surface_loft_without_connectors_reports_no_connector_problem() {
+    let mut s = Session::default();
+    let mut ids: Vec<Value> = Vec::new();
+    for (name, z) in [("Lo", 0.0), ("Hi", 30.0)] {
+        run(&mut s, "sketch.create3d", json!({"name": name}));
+        let ring = json!({"points": [[0.0, 0.0, z], [20.0, 0.0, z + 4.0], [20.0, 20.0, z], [0.0, 20.0, z + 4.0], [0.0, 0.0, z]]});
+        ids.push(run(&mut s, "sketch.line3d", ring)["curves"].clone());
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let sections = json!([{"sketch": "Lo", "curves": ids[0]}, {"sketch": "Hi", "curves": ids[1]}]);
+    let params = json!({"sections": sections, "body_name": "Closed"});
+    run(&mut s, "surface.loft", params.clone());
+    let refused = s.execute("surface.loft.handles", &json!({"params": params})).unwrap_err().to_string();
+    assert!(refused.contains("connectors and end arrows on a surface loft through 3D sketch curves"), "{refused}");
+
+    let mut ids: Vec<Vec<Value>> = Vec::new();
+    for (name, z) in [("LongLo", 0.0), ("LongHi", 30.0)] {
+        run(&mut s, "sketch.create3d", json!({"name": name}));
+        let mut section = Vec::new();
+        for k in 0..9u32 {
+            let pts: Vec<[f64; 3]> = (0..500u32).map(|i| k * 499 + i).map(|g| [f64::from(g), f64::from(g % 2), z]).collect();
+            section.push(run(&mut s, "sketch.spline3d", json!({"points": pts}))["curves"][0].clone());
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        ids.push(section);
+    }
+    let params = json!({"sections": [{"sketch": "LongLo", "curves": ids[0]}, {"sketch": "LongHi", "curves": ids[1]}], "body_name": "Long"});
+    let h = run(&mut s, "surface.loft.handles", json!({"params": params}));
+    assert_eq!((&h["problems"], &h["connectors"]), (&json!([]), &json!([])));
+    assert_eq!(h["sections"].as_array().unwrap().len(), 2);
 }
 
 /// The handles of the square-to-circle loft, worked out from the command's parameters as a

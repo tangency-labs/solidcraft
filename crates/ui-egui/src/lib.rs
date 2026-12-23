@@ -2027,7 +2027,7 @@ impl SolveApp {
         let mut msaa_fallback = false;
         #[cfg(not(target_arch = "wasm32"))]
         if scene.depth.is_some() && window.depth.is_none() && window.samples == 1 {
-            match built.renderer.check_msaa(&rs.device, &rs.queue) {
+            match built.renderer.check_msaa_watching(&rs.device, &rs.queue, &solidcraft_viewport_egui::window_device(rs).lost) {
                 Ok(solidcraft_viewport_gpu::view::MsaaCheck::Passed) => {}
                 Ok(solidcraft_viewport_gpu::view::MsaaCheck::Fallback) => {
                     built.target.samples = 1;
@@ -4239,7 +4239,8 @@ impl SolveApp {
             // Like Insert SVG it asks the host for its own kind of file (on the web a file dialog,
             // not the window that also opens and downloads designs), so the file comes straight
             // back here and nothing has to remember which command asked.
-            self.pick_open_many_for(&["3mf", "stl", "obj", "osd", "ply", "glb", "gltf", "usd", "usda", "usdc", "usdz"], |app, paths| {
+            use solidcraft_engine::io::formats::{ImportTarget, extensions_read_as};
+            self.pick_open_many_for(&extensions_read_as(ImportTarget::Mesh), |app, paths| {
                 mesh_units::insert_chosen(app, paths);
             });
             return;
