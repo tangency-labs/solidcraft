@@ -1770,11 +1770,15 @@ pub(crate) fn placement_open(app: &SolveApp, key: &str) -> bool {
     !app.tree.collapsed.contains(key) && ((app.preferences.browser_components_open && rows_start_open(app)) || app.tree.expanded.contains(key))
 }
 
-/// Is the row with this fold key open? During a search every row is, unless it was closed in
-/// the search; the tree's own folds come back when it ends.
+/// Is the row with this fold key open? While text is searched every row is, unless it was closed
+/// in the search; the tree's own folds come back when the text goes. With only kinds ticked, a row
+/// closed in the tree stays closed and the others are open, to show what is listed (#26338).
 pub(crate) fn is_open(app: &SolveApp, key: &str, default: bool) -> bool {
-    if app.tree.search.on() {
+    if app.tree.search.typed() {
         return !app.tree.search.closed(key);
+    }
+    if app.tree.search.on() {
+        return !app.tree.collapsed.contains(key);
     }
     fold_open(app, key, default)
 }
@@ -1803,14 +1807,17 @@ fn set_open(app: &mut SolveApp, key: &str, default: bool, open: bool) -> bool {
     was != open
 }
 
-/// A row opened or closed by hand: the next Find in Browser leaves it as it is. During a search it
-/// folds in the search only, and the tree's own folds come back when the search ends.
+/// A row opened or closed by hand: the next Find in Browser leaves it as it is. While text is
+/// searched it folds in the search only, and the tree's own folds come back when the text goes.
+/// With only kinds ticked it folds in the tree's own folds, from what the filtered tree shows.
 pub(crate) fn toggle(app: &mut SolveApp, key: &str, default: bool) {
-    if app.tree.search.on() {
+    if app.tree.search.typed() {
         app.tree.search.toggle_closed(key);
         return;
     }
-    toggle_fold(app, key, default);
+    let open = is_open(app, key, default);
+    app.tree.found_rows.retain(|(row, _)| row != key);
+    set_open(app, key, default, !open);
 }
 
 /// A row opened or closed by hand in the tree's own folds, whatever a search shows: the History's
@@ -1831,7 +1838,7 @@ pub fn apply_fold<K: AsRef<str>>(app: &mut SolveApp, open: bool, open_by_default
         let absent = |keys: &[K]| keys.binary_search_by(|key| key.as_ref().cmp(row.as_str())).is_err();
         absent(open_by_default) && absent(closed_by_default) && absent(close)
     });
-    let searching = app.tree.search.on();
+    let searching = app.tree.search.typed();
     for key in open_by_default.iter().chain(closed_by_default) {
         let key = key.as_ref();
         set_open(app, key, false, open);
