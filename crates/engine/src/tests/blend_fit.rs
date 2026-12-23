@@ -2244,3 +2244,55 @@ fn leaning_slot_round_reports_its_curvature_limit_through_commands() {
     let after = volume(&mut s);
     assert!(after > 0.0 && after < want, "{after}, original exact volume {want}");
 }
+
+/// The design of `crossing-chamfers-0.70.0.sc`: a 20 cube with one upright corner cut to (2, 0),
+/// (0.75, 0.75), (0, 2), the two outer edges of the cut chamfered 1.6 and the one between them
+/// not picked.
+fn crossing_chamfers(s: &mut Session) {
+    run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "B"}));
+    run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S"}));
+    run(s, "sketch.line", json!({"points": [[0, 0], [2, 0], [0.75, 0.75], [0, 2]], "closed": true}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "S", "distance": -20, "operation": "cut", "targets": ["B"]}));
+    run(s, "solid.chamfer", json!({"edges": [[2, 0, 10], [0, 2, 10]], "distance": 1.6}));
+}
+
+/// #37449: SolidCraft 0.70.0 saved `crossing-chamfers-0.70.0.sc` from the design above with each
+/// chamfer taken off whole, the overlap of the two counted twice. This build trims them where
+/// they cross, so it is opened as saved, the rebuild says the part came out differently and
+/// keeps it, and Undo shows it rebuilt, as the design built fresh here.
+///
+/// By hand, with d = 1.6, (c, s) = (1.25, 0.75) / sqrt(2.125) the direction of a narrow face:
+/// the two flats meet on x = y at x = (2 + d) s / (1 + s + c), and leave out of the square
+/// section (2 + d) x, so V = 8000 - 20 (2 + d) x = 7943.778273. One chamfer alone takes off the
+/// part's section, 398.5, the quadrilateral (2, 0), (2 + d, 0), (0.75 (1 - u), 0.75 + 1.25 u),
+/// (0.75, 0.75), with k = s / (1 + c) and u = ((1.25 + d) k - 0.75) / (1.25 - 0.75 k), of area
+/// 0.656710; 0.70.0 took both off whole, 20 (398.5 - 2 x 0.656710) = 7943.731609.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn crossing_chamfers_saved_by_0_70_0_say_they_came_out_differently() {
+    let (d, len) = (1.6_f64, 2.125_f64.sqrt());
+    let (c, sn) = (1.25 / len, 0.75 / len);
+    let trimmed = 8000.0 - 20.0 * (2.0 + d) * (2.0 + d) * sn / (1.0 + sn + c);
+    let k = sn / (1.0 + c);
+    let u = ((1.25 + d) * k - 0.75) / (1.25 - 0.75 * k);
+    let (x, y) = (0.75 * (1.0 - u), 0.75 + 1.25 * u);
+    // the shoelace over (2, 0), (2 + d, 0), (x, y), (0.75, 0.75)
+    let one = 0.5 * ((2.0 + d) * y + (x * 0.75 - 0.75 * y) - 1.5);
+    let twice = 20.0 * (398.5 - 2.0 * one);
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-6;
+
+    let mut fresh = Session::default();
+    crossing_chamfers(&mut fresh);
+    assert!(near(volume(&mut fresh), trimmed), "built here: {} vs {trimmed}", volume(&mut fresh));
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/crossing-chamfers-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(near(volume(&mut opened), twice), "shown as 0.70.0 saved it: {} vs {twice}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!(near(volume(&mut opened), twice), "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(near(volume(&mut opened), trimmed), "rebuilt as built here: {} vs {trimmed}", volume(&mut opened));
+}

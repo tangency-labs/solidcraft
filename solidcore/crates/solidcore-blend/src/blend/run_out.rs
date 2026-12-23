@@ -166,6 +166,10 @@ pub struct RunOut {
     /// How far the section reaches from the edge along each face: how far a concave edge's
     /// faces are moved out to back its fill.
     pub reach: f64,
+    /// Whether [`RunOut::from`] and [`RunOut::to`] stop at the edge's own start and end, where a
+    /// face of the edge carries on past the one the edge ends on
+    /// ([`plan_past_swallowed_edges`]): the prism makes a flat face there.
+    pub ends_at_edge: [bool; 2],
     /// How far in from the edge the blend's band runs on each of the edge's faces; `None` for a
     /// face narrower than the band ([`plan_past_narrow_side`]).
     pub bands: [Option<f64>; 2],
@@ -634,12 +638,87 @@ fn blend_faces_cross([a, c]: [&StraightWedge; 2], [pa, pc]: [&RunOut; 2], tolera
     }
 }
 
+/// Ends the prism `p` of `w`, one of two blends that cross over an edge that was not picked, at
+/// each end of its edge where a face of the edge carries on past the face the edge ends on (a
+/// notch that stops the edge and leaves the narrow face beside it standing): run on, it would cut
+/// there too. An end where one of the other `wedges` meets it is left to their mitre. `false`
+/// where such a prism cannot be ended exactly: the face the edge ends on is not flat and square
+/// to the edge.
+///
+/// # Errors
+/// The kernel's errors from the topology walks and the planes.
+fn end_where_faces_carry_on(
+    k: &Kernel,
+    b: &mut Brep,
+    wedges: &[StraightWedge],
+    w: &StraightWedge,
+    p: &mut RunOut,
+) -> Result<bool> {
+    let mut corners = Vec::new();
+    for face in w.faces {
+        for e in face_edges(b, face)? {
+            for v in [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]
+                .into_iter()
+                .flatten()
+            {
+                corners.push(vertex::point(b, v)?);
+            }
+        }
+    }
+    let [first, last] = w.vertices;
+    let ends = [(first, w.start, w.along * -1.0), (last, w.end, w.along)];
+    for (side, (v, at, on)) in ends.into_iter().enumerate() {
+        if wedges
+            .iter()
+            .any(|o| o.edge != w.edge && o.vertices.contains(&v))
+        {
+            continue;
+        }
+        let mut stops_here = false;
+        for f in vertex::faces(b, v)? {
+            if w.faces.contains(&f) {
+                continue;
+            }
+            let Some(n) = plane_normal(k, b, f, p.tolerance)? else {
+                if corners.iter().any(|&q| (q - at).dot(on) > p.tolerance) {
+                    return Ok(false);
+                }
+                continue;
+            };
+            // the end face's normal out of the part: the one the edge leaves it along
+            let out = n.dot(on);
+            if out.abs() <= ONE_PRISM_ANGLE {
+                continue;
+            }
+            let n = if out > 0.0 { n } else { n * -1.0 };
+            if !corners.iter().any(|&q| (q - at).dot(n) > p.tolerance) {
+                continue;
+            }
+            if n.cross(on).length() > ONE_PRISM_ANGLE {
+                return Ok(false);
+            }
+            stops_here = true;
+        }
+        if stops_here {
+            if side == 0 {
+                p.from = 0.0;
+                p.ends_at_edge[0] = true;
+            } else {
+                p.to = (w.end - w.start).length();
+                p.ends_at_edge[1] = true;
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// The run-outs of convex `edges` whose mitred bands swallow one of them, or cross over an edge
 /// not picked, cut together ([`RunOut::cut_together`]); `None` where that is not the case.
 ///
 /// Two chamfers or rounds that cross over an edge that was not picked
 /// ([`cross_over_unpicked_edge`]) are what their prisms take off together too; their bands run
-/// past the faces that meet along that edge.
+/// past the faces that meet along that edge. Where one of those faces carries on past the end of
+/// its edge, the prism ends there ([`RunOut::ends_at_edge`]); where it cannot, there is no plan.
 ///
 /// Where two rounds or chamfers meet at a sharp side edge, the Mitre runs each on until they
 /// cross: what each takes off is its wedge's prism, and the corner is where the prisms overlap.
@@ -753,7 +832,7 @@ pub fn plan_past_swallowed_edges(
             }
         }
     }
-    for ((p, w), &section) in plans.iter_mut().zip(&wedges).zip(each) {
+    for (i, ((p, w), &section)) in plans.iter_mut().zip(&wedges).zip(each).enumerate() {
         // The chain exemption above allows different sections even on
         // one line. Each must leave the other's span for its own cut.
         let group: Vec<_> = wedges
@@ -765,6 +844,15 @@ pub fn plan_past_swallowed_edges(
             })
             .collect();
         bound_run(k, b, &group, w, p)?;
+        if crossed.iter().any(|&(a, c, _)| a == i || c == i) {
+            if !end_where_faces_carry_on(k, b, &wedges, w, p)? {
+                return Ok(None);
+            }
+            // a prism ended at its edge cannot carry another pick on the edge's line
+            if p.ends_at_edge != [false; 2] && group.len() > 1 {
+                return Ok(None);
+            }
+        }
         p.cut_together = true;
     }
     // Two rounds of one radius and nothing else roll off the strip onto
@@ -2229,6 +2317,7 @@ fn one(w: &StraightWedge, kind: RunOutKind, d: f64, size: f64, tolerance: f64) -
         concave: w.concave,
         backs: [mid + i0 * (reach * 0.01), mid + i1 * (reach * 0.01)],
         reach,
+        ends_at_edge: [false; 2],
         bands: [Some(reach); 2],
         tolerance,
         cut_together: false,

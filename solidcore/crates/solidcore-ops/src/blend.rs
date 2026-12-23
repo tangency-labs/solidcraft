@@ -8575,8 +8575,9 @@ impl Prism {
 
     /// The prism as a body, the faces of it that run-out `p`'s blend makes marked
     /// ([`RunOutMade`]): its blend face, and the flat face at each end that stops short of the
-    /// full run (only a stopped end introduces a face of its own). They are found on the prism
-    /// itself, before any boolean, where each holds the plan's point whole.
+    /// full run or at the edge's own end (only such an end introduces a face of its own). They
+    /// are found on the prism itself, before any boolean, where each holds the plan's point
+    /// whole.
     ///
     /// # Errors
     /// The kernel's errors from the extrusion and the face lookups.
@@ -8591,8 +8592,9 @@ impl Prism {
             self.to,
         )?;
         let mut on = vec![p.face_point];
-        for (end, full) in [(self.from, p.from), (self.to, p.to)] {
-            if end != full {
+        let ends = [(self.from, p.from), (self.to, p.to)];
+        for ((end, full), at_edge) in ends.into_iter().zip(p.ends_at_edge) {
+            if end != full || at_edge {
                 on.push(p.end_point(end));
             }
         }

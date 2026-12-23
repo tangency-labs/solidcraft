@@ -1815,3 +1815,68 @@ fn rounds_crossing_over_an_unpicked_edge_are_trimmed_where_they_cross() {
         assert!((v - want).abs() < 1e-6, "{r}: {v} against {want}");
     }
 }
+
+/// SolidCraft #37449: [`notched_cube`] with a notch over x in [-1, 6], y in [1.5, 10.5] from
+/// z = 10 up, which ends the edge at (0, 2) there and leaves the narrow face beside it standing
+/// for y < 1.5. Its chamfer stops at the end of its edge.
+///
+/// Below z = 10 the section left is the square less the quadrilateral of
+/// [`chamfers_crossing_over_an_unpicked_edge_are_trimmed_where_they_cross`], 400 - (2 + d) x.
+/// Above it the notch has 6 x 9 = 54 less the 0.3 x 0.5 / 2 = 0.075 the cut corner had there
+/// already, out of 398.5, and only the chamfer at (2, 0) goes on. Its flat runs from
+/// (2 + d, 0) with slope s / (1 + c) and leaves the part through the far narrow face, at
+/// (0.75 (1 - u), 0.75 + 1.25 u), u = ((1.25 + d) k - 0.75) / (1.25 - 0.75 k), k that slope.
+/// It takes off the quadrilateral (2, 0), (2 + d, 0), that point, (0.75, 0.75).
+#[test]
+fn a_crossing_chamfer_on_a_short_edge_stops_at_its_end() {
+    all_fixes();
+    let corners = [[-1.0, 1.5], [6.0, 1.5], [6.0, 10.5], [-1.0, 10.5]];
+    let notch: Vec<Curve> = (0..4)
+        .map(|i| {
+            let (a, b): ([f64; 2], [f64; 2]) = (corners[i], corners[(i + 1) % 4]);
+            Curve::Line {
+                start: [a[0], a[1], 10.0],
+                end: [b[0], b[1], 10.0],
+            }
+        })
+        .collect();
+    let tool = extrude(
+        &notch,
+        [0.0, 0.0, 1.0],
+        11.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let body = boolean(notched_cube(), tool, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let edges = [[2.0, 0.0, 10.0], [0.0, 2.0, 5.0]].map(|p| edge_at(&body, p));
+    let d = 1.6;
+    blend(&body, Blend::Chamfer, &edges, &[d], &[], Corners::Filled)
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    assert_eq!(body.solid_count().unwrap(), 1);
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+
+    let len = det::sqrt(2.125);
+    let (c, s) = (1.25 / len, 0.75 / len);
+    let x = (2.0 + d) * s / (1.0 + s + c);
+    let k = s / (1.0 + c);
+    let u = ((1.25 + d) * k - 0.75) / (1.25 - 0.75 * k);
+    let taken = [
+        [2.0, 0.0],
+        [2.0 + d, 0.0],
+        [0.75 * (1.0 - u), 0.75 + 1.25 * u],
+        [0.75, 0.75],
+    ];
+    let above: f64 = (0..4)
+        .map(|i| {
+            let (a, b): ([f64; 2], [f64; 2]) = (taken[i], taken[(i + 1) % 4]);
+            0.5 * (a[0] * b[1] - b[0] * a[1])
+        })
+        .sum();
+    let want = 10.0 * (400.0 - (2.0 + d) * x) + 10.0 * (398.5 - 53.925 - above);
+    let v = volume(&body);
+    assert!((v - want).abs() < 1e-6, "{v} against {want}");
+}
