@@ -252,6 +252,27 @@ pub fn cosine_with_gradient(u: Vec2, v: Vec2, min_product: f64) -> Option<(f64, 
 /// The squared length under which a line's direction is taken as no direction.
 const NO_DIRECTION_SQ: f64 = 1.0e-24;
 
+/// A point's distance to a polyline: the nearest of its segments' own distances.
+#[must_use]
+pub fn polyline_distance(point: Vec3, points: &[Vec3]) -> f64 {
+    points
+        .windows(2)
+        .map(|w| {
+            let [a, b] = w else { return f64::INFINITY };
+            point.dist_to_segment(*a, *b)
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// How far a point set has moved from a polyline: the farthest any of its points lies from
+/// the polyline (one way - the moving set's own extent against where it went).
+#[must_use]
+pub fn moved_distance(from: &[Vec3], to: &[Vec3]) -> f64 {
+    from.iter()
+        .map(|p| polyline_distance(*p, to))
+        .fold(0.0, f64::max)
+}
+
 /// The distance of `point` from the line through `line_point` along `line_dir` (not necessarily
 /// a unit vector): its distance from its foot on the line. A direction whose squared length is
 /// below `1e-24` is no direction, and the line's start is the foot. Numbers that are not finite

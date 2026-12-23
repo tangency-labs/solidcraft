@@ -2541,3 +2541,178 @@ fn issue_33620_explicit_end_arc_builds_corner_ball_while_upright_alone_keeps_mit
     assert!(rep.is_valid(), "mitre + shell invalid:\n{}", rep.text);
     assert_eq!(bx_shell.solid_count().unwrap(), 1);
 }
+
+/// SolidCraft #36730: a bar along x, 16 wide, whose top is one spline surface, flat from its side
+/// at y = -8 to y = 0.79 (the spline's first three control points lie on z = 8) and bent up from
+/// there; its end leans `lean` off square, and the end's top edge has a round of 2.
+fn bar_with_a_leaning_rounded_end(lean: f64) -> Body {
+    use solidcore_ops::BooleanOp;
+    let at = |y: f64, z: f64| [-20.0, y, z];
+    let line = |start, end| Curve::Line { start, end };
+    let top = Curve::Nurbs {
+        degree: 2,
+        points: [(-8.0, 8.0), (-3.686, 8.0), (5.271, 8.0), (8.0, 11.0)]
+            .iter()
+            .map(|&(y, z)| [-20.0, y, z, 1.0])
+            .collect(),
+        knots: vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+    };
+    let profile = [
+        top,
+        line(at(8.0, 11.0), at(8.0, 0.0)),
+        line(at(8.0, 0.0), at(-8.0, 0.0)),
+        line(at(-8.0, 0.0), at(-8.0, 8.0)),
+    ];
+    let bar = extrude(
+        &profile,
+        [1.0, 0.0, 0.0],
+        40.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let x = |y: f64| y * det::sin(lean) / det::cos(lean);
+    let foot = |x: f64, y: f64| [x, y, -5.0];
+    let ends = [
+        foot(x(-30.0), -30.0),
+        foot(60.0, -30.0),
+        foot(60.0, 30.0),
+        foot(x(30.0), 30.0),
+    ];
+    let sides: Vec<Curve> = (0..4).map(|i| line(ends[i], ends[(i + 1) % 4])).collect();
+    let past = extrude(
+        &sides,
+        [0.0, 0.0, 1.0],
+        40.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let b = solidcore_ops::boolean::boolean(bar, past, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let e = edge_at(&b, [x(-3.644875), -3.644875, 8.0]);
+    blend(&b, Blend::Round, &[e], &[2.0], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The top edge along the bar's side runs on into the round's end arc and the end's upright edge,
+/// all three one chamfer. Its faces meet square, the upright's at 90 degrees less the lean, so
+/// each needs an offset of its own: the chamfer took the upright's along the whole chain, and was
+/// 0.444 deep along the top for the 0.4 asked at 3 degrees. The size asked holds on both: across
+/// the top edge it takes the triangle d^2 / 2, across the upright d^2 / 2 sin(wedge), by the mm.
+#[test]
+fn a_chamfer_running_on_into_a_leaning_end_keeps_its_size_beside_a_curved_face() {
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let d = 0.4;
+    for lean in [-3.0_f64, -0.5, 0.0, 0.5, 1.0, 3.0].map(f64::to_radians) {
+        let before = bar_with_a_leaning_rounded_end(lean);
+        for by_sides in [true, false] {
+            let after = before.copy().unwrap();
+            let picked = edge_at(&after, [-10.0, -8.0, 8.0]);
+            let chain = solidcore_ops::tangent_chain(&after, None, &[picked], &[], 0.17).unwrap();
+            assert_eq!(chain.members.len(), 3, "{lean}: the chain");
+            if by_sides {
+                let second = ChamferSecond::Distance(d);
+                chamfer_sides_facing(&after, &chain.members, d, second, [0.0, 0.0, 1.0]).unwrap();
+            } else {
+                blend(
+                    &after,
+                    Blend::Chamfer,
+                    &chain.members,
+                    &[d; 3],
+                    &[],
+                    Corners::Filled,
+                )
+                .unwrap();
+            }
+            assert!(after.check(CheckLevel::All).unwrap().is_valid(), "{lean}");
+            let taken = |corner: [f64; 3], size: [f64; 3]| {
+                let within = |b: &Body| {
+                    let slab = make_box(corner, size).unwrap();
+                    let part = solidcore_ops::boolean::boolean(
+                        b.copy().unwrap(),
+                        slab,
+                        BooleanOp::Intersect,
+                    );
+                    part.unwrap().unwrap().volume(1e-12).unwrap()
+                };
+                within(&before) - within(&after)
+            };
+            let what = format!("lean {lean}, by sides {by_sides}");
+            let top = taken([-15.0, -9.0, 6.0], [10.0, 3.0, 3.0]);
+            let want = d * d / 2.0 * 10.0;
+            assert!((top - want).abs() < 1e-6, "{what}: top {top} vs {want}");
+            let upright = taken([-6.0, -9.0, 1.0], [12.0, 3.0, 4.0]);
+            let want = d * d / 2.0 * det::cos(lean) * 4.0;
+            assert!(
+                (upright - want).abs() < 1e-6,
+                "{what}: upright {upright} vs {want}"
+            );
+        }
+    }
+}
+
+/// The chamfer of [`a_chamfer_running_on_into_a_leaning_end_keeps_its_size_beside_a_curved_face`],
+/// then a small round `r` along its upper edge and on round the end's arc. The rail on the bar's
+/// top turns by a fraction of a degree where the edge runs on into the arc, so the two rounds'
+/// shared section is the end of neither: it was refused, "both need adjusting". The round is
+/// tangent to the top and to the chamfer, which meet at 135 degrees: along the top it takes
+/// `r^2 (tan(pi / 8) - pi / 8)` by the mm.
+#[test]
+fn a_small_round_after_the_chamfer_into_a_leaning_end_builds() {
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let d = 0.4;
+    for lean in [-3.0_f64, 0.0, 0.5, 1.0, 3.0].map(f64::to_radians) {
+        let before = bar_with_a_leaning_rounded_end(lean);
+        let top = edge_at(&before, [-10.0, -8.0, 8.0]);
+        let chain = solidcore_ops::tangent_chain(&before, None, &[top], &[], 0.17).unwrap();
+        let second = ChamferSecond::Distance(d);
+        chamfer_sides_facing(&before, &chain.members, d, second, [0.0, 0.0, 1.0]).unwrap();
+        for r in [0.05, 0.1, 0.2] {
+            let what = format!("lean {lean}, round {r}");
+            let after = before.copy().unwrap();
+            let rim = edge_at(&after, [-10.0, d - 8.0, 8.0]);
+            let chain = solidcore_ops::tangent_chain(&after, None, &[rim], &[], 0.17).unwrap();
+            let radii = vec![r; chain.members.len()];
+            blend(
+                &after,
+                Blend::Round,
+                &chain.members,
+                &radii,
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert!(after.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let within = |b: &Body, corner: [f64; 3], size: [f64; 3]| {
+                let slab = make_box(corner, size).unwrap();
+                let part =
+                    solidcore_ops::boolean::boolean(b.copy().unwrap(), slab, BooleanOp::Intersect);
+                part.unwrap().unwrap().volume(1e-12).unwrap()
+            };
+            let taken = |corner, size| within(&before, corner, size) - within(&after, corner, size);
+            let along = taken([-15.0, -9.0, 7.0], [10.0, 3.0, 2.0]);
+            let eighth = std::f64::consts::FRAC_PI_8;
+            let by_mm = r * r * (det::sin(eighth) / det::cos(eighth) - eighth);
+            assert!(
+                (along - 10.0 * by_mm).abs() < 1e-7,
+                "{what}: {along} along the top"
+            );
+            // round the end: about as much by the mm, over the rail's straight part from x = -4,
+            // the arc's quarter turn of radius 2 and 1 of the upright (which meets the chamfer
+            // at up to 1.5 degrees more or less, some 5 percent)
+            let end = taken([-4.0, -9.0, 5.0], [5.0, 3.0, 4.0]);
+            let straight = 2.0 - (8.0 - d) * det::sin(lean) / det::cos(lean);
+            let want = by_mm * (straight + std::f64::consts::PI + 1.0);
+            assert!(
+                (end - want).abs() < 0.08 * want,
+                "{what}: {end} round the end, not about {want}"
+            );
+        }
+    }
+}

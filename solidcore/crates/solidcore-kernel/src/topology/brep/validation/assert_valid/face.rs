@@ -46,12 +46,16 @@ use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
 use crate::query::face::p2::{
     face_vertices, point_classify_indexed, FaceVertexIndex, PointClassifyOptions,
 };
+use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p1::HealLoopHandle;
 use crate::topology::brep::validation::spatial::SpatialIndex;
+use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p1::SeamProblem;
 use crate::topology::face::p2 as fp2;
 use crate::topology::face::p4::{has_seam_problem_in_brep_mut, HasSeamProblemOptions};
-use crate::topology::{vertex as tv, vertexuse as tvu, Brep, FaceId, FaceuseId};
+use crate::topology::{
+    vertex as tv, vertexuse as tvu, Brep, FaceId, FaceuseId, VertexId, VertexuseId, VertexuseOwner,
+};
 
 const C: i64 = class::FACE;
 
@@ -78,6 +82,76 @@ fn surface_face(b: &Brep, cx: &Cx<'_>, f: FaceId) -> Result<Option<FaceId>> {
         .iter()
         .copied()
         .find(|&x| (cx.keys)(EntityRef::Face(x)) == owner))
+}
+
+/// Not upstream (under `Kernel::memoize_curve_caches`): proves Face Test 12 (`v` classifies
+/// onto planar face `f`, `pc.point_class() != Unknown`) in O(1) without calling
+/// `compute_uv_point` (`local_point_solve`) or `point_classify_indexed` when `f`'s surface
+/// is a `Plane` without an active trim cache, `vu`'s incident UV trims already exist (so
+/// `compute_uv_point(..., ok_to_make=true)` has no trim-building side effect), and `v`'s
+/// orthogonal projection onto the plane lies inside `domain` and well within half the
+/// vertex classification tolerance of `v.point`.
+fn planar_vertex_classifies_on_face(
+    b: &Brep,
+    f: FaceId,
+    domain: &Extent2d,
+    face_zone_tol: f64,
+    v: VertexId,
+    vu: VertexuseId,
+) -> Result<bool> {
+    if !(face_zone_tol.is_finite()
+        && face_zone_tol >= 0.0
+        && domain.min().x.is_finite()
+        && domain.min().y.is_finite()
+        && domain.max().x.is_finite()
+        && domain.max().y.is_finite()
+        && domain.min().x <= domain.max().x
+        && domain.min().y <= domain.max().y)
+    {
+        return Ok(false);
+    }
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    let SurfaceKind::Plane(plane) = surface.kind() else {
+        return Ok(false);
+    };
+    if surface.has_trim_cache() {
+        return Ok(false);
+    }
+    let VertexuseOwner::Edgeuse(Some(eu)) = b.vertexuse(vu)?.owner else {
+        return Ok(false);
+    };
+    let Some(prev) = b.edgeuse(eu)?.cw else {
+        return Ok(false);
+    };
+    if eu1::uv_trim_curve(b, eu)?.0.is_none() || eu1::uv_trim_curve(b, prev)?.0.is_none() {
+        return Ok(false);
+    }
+    let vert = b.vertex(v)?;
+    let (v_pt, v_tol) = (vert.point, vert.tolerance);
+    if !(v_pt.x.is_finite()
+        && v_pt.y.is_finite()
+        && v_pt.z.is_finite()
+        && v_tol.is_finite()
+        && v_tol >= 0.0)
+    {
+        return Ok(false);
+    }
+    let uv_raw = plane.project_point_to_uv_domain(v_pt);
+    if !(uv_raw.x.is_finite() && uv_raw.y.is_finite() && domain.contains_point(uv_raw, 0.0)) {
+        return Ok(false);
+    }
+    let surf_pt = plane.evaluate_point_fast(uv_raw);
+    if !(surf_pt.x.is_finite() && surf_pt.y.is_finite() && surf_pt.z.is_finite()) {
+        return Ok(false);
+    }
+    let dist = v_pt.distance(surf_pt);
+    let vert_tol = face_zone_tol.max(v_tol);
+    Ok(dist.is_finite()
+        && dist <= v_tol + face_zone_tol
+        && dist < vert_tol * 0.5
+        && v_pt.closer_than(vert_tol, surf_pt))
 }
 
 /// `SmFace::AssertValid(SM_NO_WALK)`.
@@ -189,8 +263,9 @@ pub(super) fn face(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, f: FaceId) -> 
     // vertices classify onto this face (tests 12-13)
     if gate {
         let vertices = face_vertices(b, f, false, None)?;
-        // (#431) each classification below would list the face's vertices again
-        let vertex_index = FaceVertexIndex::new(b, f);
+        // (#431) each classification below would list the face's vertices again; build
+        // lazily only when a vertex cannot be proved directly on a planar face
+        let mut vertex_index: Option<Option<FaceVertexIndex>> = None;
         for v in vertices {
             let mut connections = 0;
             for vu in tv::vertexuses(b, v)? {
@@ -206,47 +281,57 @@ pub(super) fn face(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, f: FaceId) -> 
                 if !geo {
                     break;
                 }
-                let mut pc = PointClassification::new(face_zone_tol);
-                // Not upstream: a vertex use whose trims meet on a singular side of the surface
-                // (a pole, an apex) is classified at its edge use's trim end, a point of the
-                // face; its foot on the surface may lie outside the face's parameter range
-                // there, where the face cannot classify it (`tvu::uv_on_singular_side`)
-                let on_side = tvu::uv_on_singular_side(k, b, vu)?;
-                // side effect: builds the UV trim curve
-                match on_side.map_or_else(|| tvu::compute_uv_point(k, b, vu, true), Ok) {
-                    Ok(uv) => {
-                        crate::error::ignored(point_classify_indexed(
-                            k,
-                            b,
-                            f,
-                            uv,
-                            &mut pc,
-                            PointClassifyOptions {
-                                src_zone_tol_3d: VERTEXUSE_ZONE_TOL_3D,
-                                do_boundary_intersections: true,
-                                use_uv_classification: true,
-                                ..PointClassifyOptions::default()
-                            },
-                            vertex_index.as_ref(),
-                        ))?;
+                let ok = if k.memoize_curve_caches
+                    && planar_vertex_classifies_on_face(b, f, &domain, face_zone_tol, v, vu)?
+                {
+                    true
+                } else {
+                    let mut pc = PointClassification::new(face_zone_tol);
+                    if vertex_index.is_none() {
+                        vertex_index = Some(FaceVertexIndex::new(b, f));
                     }
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    Err(_) => {
-                        let point = b.vertex(v)?.point;
-                        crate::error::ignored(point_3d_classify(
-                            k,
-                            b,
-                            f,
-                            point,
-                            VERTEXUSE_ZONE_TOL_3D,
-                            true,
-                            &mut pc,
-                            Point3dClassifyOptions::default(),
-                        ))?;
+                    let vi = vertex_index.as_ref().and_then(Option::as_ref);
+                    // Not upstream: a vertex use whose trims meet on a singular side of the surface
+                    // (a pole, an apex) is classified at its edge use's trim end, a point of the
+                    // face; its foot on the surface may lie outside the face's parameter range
+                    // there, where the face cannot classify it (`tvu::uv_on_singular_side`)
+                    let on_side = tvu::uv_on_singular_side(k, b, vu)?;
+                    // side effect: builds the UV trim curve
+                    match on_side.map_or_else(|| tvu::compute_uv_point(k, b, vu, true), Ok) {
+                        Ok(uv) => {
+                            crate::error::ignored(point_classify_indexed(
+                                k,
+                                b,
+                                f,
+                                uv,
+                                &mut pc,
+                                PointClassifyOptions {
+                                    src_zone_tol_3d: VERTEXUSE_ZONE_TOL_3D,
+                                    do_boundary_intersections: true,
+                                    use_uv_classification: true,
+                                    ..PointClassifyOptions::default()
+                                },
+                                vi,
+                            ))?;
+                        }
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        Err(_) => {
+                            let point = b.vertex(v)?.point;
+                            crate::error::ignored(point_3d_classify(
+                                k,
+                                b,
+                                f,
+                                point,
+                                VERTEXUSE_ZONE_TOL_3D,
+                                true,
+                                &mut pc,
+                                Point3dClassifyOptions::default(),
+                            ))?;
+                        }
                     }
-                }
-                // Every face->Vertex must classify back to the face
-                let ok = pc.point_class() != PointClassType::Unknown;
+                    // Every face->Vertex must classify back to the face
+                    pc.point_class() != PointClassType::Unknown
+                };
                 rtn &= cx.rep.this_bool(b, C, this, 12, ok)?;
                 // need to check only one VU of each Vertex that connects to this face
                 break;
@@ -426,6 +511,7 @@ pub(super) fn faceuse(b: &Brep, cx: &mut Cx<'_>, fu: FaceuseId) -> Result<bool> 
 /// `sm_AssertTestFace34`: `false` when two edges of the face are coincident over a
 /// range (`GlobalCoincidenceChecker` within the larger edge tolerance).
 pub(crate) fn assert_test_face34(k: &Kernel, b: &Brep, f: FaceId) -> Result<bool> {
+    const EDGE_INDEX_THRESHOLD: usize = 8;
     let edges = crate::topology::face::p4::edges(b, f, None, false, None)?;
 
     // (#431) GlobalCoincidenceChecker finds nothing for two curves whose boxes over
@@ -460,32 +546,174 @@ pub(crate) fn assert_test_face34(k: &Kernel, b: &Brep, f: FaceId) -> Result<bool
         });
         boxes.push(bbox);
     }
-    let search = SpatialIndex::new(boxes.iter().copied());
+    let search =
+        (edges.len() > EDGE_INDEX_THRESHOLD).then(|| SpatialIndex::new(boxes.iter().copied()));
 
     // Compare each edge with all others
     for (ii, &e1) in edges.iter().enumerate() {
         let c1 = super::super::required(b.edge(e1)?.curve.as_ref())?;
         let i1 = b.edge(e1)?.interval;
         let t1 = b.edge(e1)?.tolerance;
-        let candidates = match boxes.get(ii) {
-            Some(Some(bbox)) if finite_tols => search.boxes_in_box(bbox, max_tol),
-            _ => (0..edges.len()).collect(),
-        };
-        for e2 in candidates
-            .into_iter()
-            .filter(|&jj| jj > ii)
-            .filter_map(|jj| edges.get(jj).copied())
-        {
-            let c2 = super::super::required(b.edge(e2)?.curve.as_ref())?;
-            let i2 = b.edge(e2)?.interval;
-            let t2 = b.edge(e2)?.tolerance;
-            let t = if t1 > t2 { t1 } else { t2 };
-            if partially_coincident(k, c1, &i1, c2, &i2, t)? {
-                return Ok(false);
+        let box1 = boxes.get(ii).copied().flatten();
+        if let (Some(search), Some(bbox)) = (search.as_ref(), box1.filter(|_| finite_tols)) {
+            for e2 in search
+                .boxes_in_box(&bbox, max_tol)
+                .into_iter()
+                .filter(|&jj| jj > ii)
+                .filter_map(|jj| edges.get(jj).copied())
+            {
+                let c2 = super::super::required(b.edge(e2)?.curve.as_ref())?;
+                let i2 = b.edge(e2)?.interval;
+                let t2 = b.edge(e2)?.tolerance;
+                let t = if t1 > t2 { t1 } else { t2 };
+                if partially_coincident(k, c1, &i1, c2, &i2, t)? {
+                    return Ok(false);
+                }
+            }
+        } else {
+            for (jj, &e2) in edges.iter().enumerate().skip(ii + 1) {
+                if let (Some(b1), Some(b2)) = (
+                    box1.filter(|_| finite_tols),
+                    boxes.get(jj).copied().flatten(),
+                ) {
+                    if b1.are_disjoint(&b2, max_tol) {
+                        continue;
+                    }
+                }
+                let c2 = super::super::required(b.edge(e2)?.curve.as_ref())?;
+                let i2 = b.edge(e2)?.interval;
+                let t2 = b.edge(e2)?.tolerance;
+                let t = if t1 > t2 { t1 } else { t2 };
+                if partially_coincident(k, c1, &i1, c2, &i2, t)? {
+                    return Ok(false);
+                }
             }
         }
     }
     Ok(true)
+}
+
+/// Certified O(1), zero-allocation negative proof for `Line × Line` in [`partially_coincident`].
+///
+/// Returns `true` only when `GlobalCoincidenceChecker` (with `snap_to_ends = true`) followed by
+/// `is_one_point_at` is mathematically guaranteed to return `false`:
+/// - Case A: at most 1 of the 4 segment endpoints lies within `2 * limit` of the other segment,
+///   so at most 1 endpoint drop can satisfy `distance < t` and no `RangeOfValues` is emitted.
+/// - Case B: exactly 2 endpoints (one from each line, a shared corner) lie within `2 * limit`
+///   of the other segment, their mutual distance is `<= 0.2 * t`, and both opposite endpoints
+///   lie strictly `> 2 * limit` away; any dropped range between them stays within `0.4 * t`
+///   along each line (tight-box diagonal `<= 0.4 * sqrt(3) * t < t`), so `is_one_point_at`
+///   rejects it on both lines.
+fn lines_not_partially_coincident(
+    c1: &Curve,
+    i1: &Extent1d,
+    c2: &Curve,
+    i2: &Extent1d,
+    t: f64,
+) -> bool {
+    let (CurveKind::Line(l1), CurveKind::Line(l2)) = (c1.kind(), c2.kind()) else {
+        return false;
+    };
+    if !(t.is_finite()
+        && t > 0.0
+        && i1.min().is_finite()
+        && i1.max().is_finite()
+        && i1.min() <= i1.max()
+        && i2.min().is_finite()
+        && i2.max().is_finite()
+        && i2.min() <= i2.max())
+    {
+        return false;
+    }
+    if l1.is_bounded() {
+        let nat = l1.natural_interval();
+        if !(nat.min() <= i1.min() && i1.max() <= nat.max()) {
+            return false;
+        }
+    }
+    if l2.is_bounded() {
+        let nat = l2.natural_interval();
+        if !(nat.min() <= i2.min() && i2.max() <= nat.max()) {
+            return false;
+        }
+    }
+    let a0 = l1.evaluate_point(i1.min());
+    let a1 = l1.evaluate_point(i1.max());
+    let b0 = l2.evaluate_point(i2.min());
+    let b1 = l2.evaluate_point(i2.max());
+    let finite_bounded = |p: crate::math::Point3| {
+        p.x.is_finite()
+            && p.y.is_finite()
+            && p.z.is_finite()
+            && p.x.abs() < 1.0e140
+            && p.y.abs() < 1.0e140
+            && p.z.abs() < 1.0e140
+    };
+    if !(finite_bounded(a0) && finite_bounded(a1) && finite_bounded(b0) && finite_bounded(b1)) {
+        return false;
+    }
+    let max_coord = a0
+        .max_dimension()
+        .max(a1.max_dimension())
+        .max(b0.max_dimension())
+        .max(b1.max_dimension());
+    let limit = t * (1.0 + 1.0e-6) + 1.0e-12 * (1.0 + max_coord);
+    if !limit.is_finite() {
+        return false;
+    }
+    let da = a1 - a0;
+    let db = b1 - b0;
+    let la_sq = da.dot(da);
+    let lb_sq = db.dot(db);
+    let la = la_sq.sqrt();
+    let lb = lb_sq.sqrt();
+    if !(la.is_finite()
+        && lb.is_finite()
+        && la_sq > 0.0
+        && lb_sq > 0.0
+        && la > 4.0 * limit
+        && lb > 4.0 * limit)
+    {
+        return false;
+    }
+    let pt_seg_dist = |p: crate::math::Point3,
+                       s0: crate::math::Point3,
+                       ds: crate::math::Vec3,
+                       len_sq: f64|
+     -> f64 {
+        let raw = (p - s0).dot(ds) / len_sq;
+        #[allow(clippy::manual_clamp)]
+        let u = if raw < 0.0 {
+            0.0
+        } else if raw > 1.0 {
+            1.0
+        } else {
+            raw
+        };
+        p.distance(s0 + ds * u)
+    };
+    let da0 = pt_seg_dist(a0, b0, db, lb_sq);
+    let da1 = pt_seg_dist(a1, b0, db, lb_sq);
+    let db0 = pt_seg_dist(b0, a0, da, la_sq);
+    let db1 = pt_seg_dist(b1, a0, da, la_sq);
+    let thresh = 2.0 * limit;
+    let near_a0 = da0 <= thresh;
+    let near_a1 = da1 <= thresh;
+    let near_b0 = db0 <= thresh;
+    let near_b1 = db1 <= thresh;
+    let count_a = u8::from(near_a0) + u8::from(near_a1);
+    let count_b = u8::from(near_b0) + u8::from(near_b1);
+    if count_a + count_b <= 1 {
+        return true;
+    }
+    if count_a == 1 && count_b == 1 {
+        let a_hit = if near_a0 { a0 } else { a1 };
+        let b_hit = if near_b0 { b0 } else { b1 };
+        if a_hit.distance(b_hit) <= 0.2 * t {
+            return true;
+        }
+    }
+    false
 }
 
 /// Test 34's verdict for one edge pair: whether `GlobalCoincidenceChecker` (with
@@ -500,6 +728,10 @@ pub(super) fn partially_coincident(
     i2: &Extent1d,
     t: f64,
 ) -> Result<bool> {
+    if k.memoize_curve_caches && lines_not_partially_coincident(c1, i1, c2, i2, t) {
+        k.check_cancelled("topology::brep::validation::assert_valid::face::partially_coincident")?;
+        return Ok(false);
+    }
     let Some(found) = crate::error::ignored(
         c1.global_coincidence_checker::<crate::topology::ObjectHandle>(
             k,
@@ -557,7 +789,7 @@ fn assert_test_face39(b: &Brep, f: FaceId) -> Result<bool> {
     }
 
     // any Vertex two Loops both use connects Loops that must be disjoint
-    let mut owner: BTreeMap<crate::topology::VertexId, usize> = BTreeMap::new();
+    let mut owner: BTreeMap<VertexId, usize> = BTreeMap::new();
     for (i, &l) in loops.iter().enumerate() {
         for v in crate::topology::loopuse::loop_vertices(b, l)?
             .into_iter()
@@ -579,10 +811,166 @@ fn assert_test_face39(b: &Brep, f: FaceId) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{edge, AssertArray, CheckLevel, NamingScheme, NetGapCache, Rep};
+    use super::super::{
+        edge, AssertArray, CheckLevel, FaceSurfaceCache, NamingScheme, NetGapCache, Rep,
+    };
     use super::*;
+    use crate::curve::line::Line;
     use crate::math::{Point3, Vec3};
     use crate::primitive::api_primitives::{create_cone, create_sphere};
+
+    fn oracle_partially_coincident(
+        k: &Kernel,
+        c1: &Curve,
+        i1: &Extent1d,
+        c2: &Curve,
+        i2: &Extent1d,
+        t: f64,
+    ) -> bool {
+        let Some(found) = crate::error::ignored(
+            c1.global_coincidence_checker::<crate::topology::ObjectHandle>(
+                k,
+                i1,
+                c2,
+                i2,
+                t,
+                true,
+                [None, None],
+            ),
+        )
+        .unwrap() else {
+            return false;
+        };
+        for s in &found.solutions {
+            if s.solution_type != SolutionType::RangeOfValues {
+                continue;
+            }
+            let point = |c: &Curve, a: f64, b: f64| -> bool {
+                crate::error::ignored(is_one_point_at(k, c, a, b, t))
+                    .unwrap()
+                    .unwrap_or(false)
+            };
+            if !point(c1, s.start.param(0).unwrap(), s.end.param(0).unwrap())
+                && !point(c2, s.start.param(1).unwrap(), s.end.param(1).unwrap())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn line_seg(a: Point3, b: Point3) -> (Curve, Extent1d) {
+        let line = Line::from_points(a, b, 3);
+        let ivl = line.natural_interval();
+        (Curve::from(line), ivl)
+    }
+
+    #[test]
+    fn line_line_fast_path_matches_global_coincidence_checker() {
+        let k = Kernel::default();
+        let tol = 1.0e-5;
+        let cases: &[(&str, Point3, Point3, Point3, Point3, bool, bool)] = &[
+            // (name, a0, a1, b0, b1, expect_fast_proof, expect_coincident)
+            (
+                "orthogonal_corner",
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(0.0, 10.0, 0.0),
+                true,
+                false,
+            ),
+            (
+                "disjoint_parallel",
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(0.0, 1.0, 0.0),
+                Point3::new(10.0, 1.0, 0.0),
+                true,
+                false,
+            ),
+            (
+                "disjoint_skew",
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(5.0, -5.0, 1.0),
+                Point3::new(5.0, 5.0, 1.0),
+                true,
+                false,
+            ),
+            (
+                "collinear_overlapping",
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(5.0, 0.0, 0.0),
+                Point3::new(15.0, 0.0, 0.0),
+                false,
+                true,
+            ),
+            (
+                "collinear_touch_end",
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(20.0, 0.0, 0.0),
+                true,
+                false,
+            ),
+            (
+                "shallow_near_overlap",
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 1.0e-7, 0.0),
+                false,
+                true,
+            ),
+            (
+                "short_segment_fallback",
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0e-6, 0.0, 0.0),
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(0.0, 1.0e-6, 0.0),
+                false,
+                false,
+            ),
+        ];
+        for &(name, a0, a1, b0, b1, expect_fast, expect_coinc) in cases {
+            let (c1, i1) = line_seg(a0, a1);
+            let (c2, i2) = line_seg(b0, b1);
+            let fast = lines_not_partially_coincident(&c1, &i1, &c2, &i2, tol);
+            assert_eq!(fast, expect_fast, "{name}: fast-path expectation");
+            let actual = partially_coincident(&k, &c1, &i1, &c2, &i2, tol).unwrap();
+            let oracle = oracle_partially_coincident(&k, &c1, &i1, &c2, &i2, tol);
+            assert_eq!(
+                actual, oracle,
+                "{name}: parity with global_coincidence_checker"
+            );
+            assert_eq!(actual, expect_coinc, "{name}: expected coincidence");
+        }
+
+        // Full mode (`memoize_curve_caches = false`) bypasses the line shortcut and matches.
+        let k_full = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let (c1, i1) = line_seg(Point3::new(0.0, 0.0, 0.0), Point3::new(10.0, 0.0, 0.0));
+        let (c2, i2) = line_seg(Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 10.0, 0.0));
+        assert!(!partially_coincident(&k_full, &c1, &i1, &c2, &i2, tol).unwrap());
+
+        // Cancellation is propagated even when `lines_not_partially_coincident` holds.
+        let mut k_cancel = Kernel::default();
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        k_cancel.set_cancel_token(token);
+        assert!(matches!(
+            partially_coincident(&k_cancel, &c1, &i1, &c2, &i2, tol),
+            Err(crate::error::SolidError::Cancelled { .. })
+        ));
+
+        // Ensure Vec3 import used cleanly
+        let _ = Vec3::ZERO;
+    }
 
     /// For each pole of `b`'s faces: whether [`pole_at_vertex`] takes it as marked, and the
     /// class [`point_3d_classify`] gives it, as [`face`]'s test 24 asks.
@@ -699,6 +1087,7 @@ mod tests {
             index,
             edge_sets: edge::EdgeSets::default(),
             net_gaps: NetGapCache::default(),
+            face_surfaces: FaceSurfaceCache::default(),
         };
         for f in b.face_list().to_vec() {
             face(k, b, &mut cx, f).unwrap();

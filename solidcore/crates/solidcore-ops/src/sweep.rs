@@ -50,7 +50,7 @@ use solidcore::prism::profile as kp;
 use solidcore::surface::surface::p4::NoObject;
 use solidcore::surface::surface::Surface;
 use solidcore::sweep::api_brep::{
-    create_curve_sweep_with_placements, create_linear_sweep, create_rotational_sweep,
+    create_curve_sweep_with_placements, create_rotational_sweep, CheckedLinearSweepProfile,
     CornerRefusal as KRefusal, OffsetCornerType, TaperExtrude,
 };
 use solidcore::sweep::api_surfaces::{
@@ -1379,7 +1379,9 @@ pub fn sweep_placed(
         let mut doubt: Option<PathDoubt> = None;
         match path::path_as_line(k, &lines, &PATH)? {
             PathShape::Is(l) => {
-                let r = match create_linear_sweep(k, &refs, l.direction, l.length, cap) {
+                let r = match CheckedLinearSweepProfile::check(k, &refs)
+                    .and_then(|checked| checked.sweep(k, &refs, l.direction, l.length, cap))
+                {
                     Ok(r) => r,
                     Err(e) => return Ok(Err(status(e))),
                 };
@@ -2153,6 +2155,32 @@ pub fn match_open_space_loft_sections(
     }
 }
 
+/// The points a loft through open sections in space pairs with `point` on section `section`, one
+/// on every section, through the sections matched with `connectors` (the kernel's
+/// `sweep::loft_sections::open::space_paired_points`). `None` where there is no such point.
+///
+/// # Errors
+/// [`Error::Argument`] for a section or a fraction refused; the kernel's status for connectors it
+/// refuses ([`match_open_space_loft_sections`] names them).
+pub fn space_loft_paired_points(
+    sections: &[LoftSpaceSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<LoftSectionPoint>],
+    section: usize,
+    point: LoftSectionPoint,
+    max_segments: usize,
+) -> Result<Option<Vec<LoftSectionPoint>>> {
+    solidcore::sweep::loft_sections::open::space_paired_points(
+        sections,
+        joins,
+        connectors,
+        section,
+        point,
+        max_segments,
+    )
+    .map_err(argument_or_status)
+}
+
 /// The point of an open loft section in space nearest `point`: its piece and the fraction of
 /// that piece's own parameter (as [`match_open_space_loft_sections`] takes it), and the
 /// distance. `None` for a section with no pieces (the kernel's
@@ -2178,6 +2206,20 @@ pub fn space_loft_curve_point(
     fraction: f64,
 ) -> Option<[f64; 3]> {
     solidcore::sweep::loft_sections::open::space_curve_point(spans, fraction).map(Into::into)
+}
+
+/// The fraction (0 to 1) of a curve drawn as the spans `spans` nearest `point`, each span an
+/// equal share (the inverse of [`space_loft_curve_point`]), and the distance there. `None` for
+/// no spans (the kernel's `sweep::loft_sections::open::space_curve_fraction`).
+///
+/// # Errors
+/// [`Error::Argument`] for a point that is not finite or a span that does not evaluate.
+pub fn space_loft_curve_fraction(
+    spans: &[cad_geom::path::PathSpan],
+    point: [f64; 3],
+) -> Result<Option<(f64, f64)>> {
+    solidcore::sweep::loft_sections::open::space_curve_fraction(spans, point.into())
+        .map_err(argument_or_status)
 }
 
 /// The point of `section` as given nearest `point` (in space): its piece and the fraction of
@@ -5034,6 +5076,58 @@ mod tests {
             .expect_err("the slot's walls cross")
             .to_string();
         assert!(message.contains("walls cross"), "{message}");
+    }
+
+    /// A plate 60 wide from `up` to `up + 30` at `x`, with a V-groove down to `up + floor`:
+    /// its flat floor `width` wide, its mouth 10 wider.
+    fn grooved(x: f64, width: f64, floor: f64, up: f64) -> Vec<Curve> {
+        let (f, top) = (width / 2.0, up + 30.0);
+        outline(
+            x,
+            &[
+                [-30.0, up],
+                [30.0, up],
+                [30.0, top],
+                [f + 5.0, top],
+                [f, up + floor],
+                [-f, up + floor],
+                [-f - 5.0, top],
+                [-30.0, top],
+            ],
+        )
+    }
+
+    /// The quadratic across three sections is one parabola, through the middle section at a
+    /// parameter u that is near 1/2 (the sections are 30 apart and differ by at most a few mm).
+    /// Through the floor widths a, b, b it is b + (a - b)(t - u)(t - 1)/u, least at
+    /// t = (1 + u)/2, where it is b - (a - b)(1 - u)^2/(4u). For 10, 0.5, 0.5 and u = 1/2 that
+    /// is 0.5 - 9.5/8 = -0.69: the floor's ends pass each other, and both sides of the groove
+    /// leave it upwards, so they cross. It stays negative for every u below 0.8. For 10, 5, 5 it
+    /// is 5 - 5/8 = 4.4, and the groove stays open.
+    #[test]
+    fn a_loft_of_a_groove_whose_flat_floor_turns_round_is_refused() {
+        let sections = |widths: [f64; 3], floors: [f64; 3], up: f64| -> Vec<Vec<Curve>> {
+            [0.0, 30.0, 60.0]
+                .into_iter()
+                .zip(widths.into_iter().zip(floors))
+                .map(|(x, (width, floor))| grooved(x, width, floor, up))
+                .collect()
+        };
+        // A floor at one height is a plane; one at 12, 18 and 15 is a curved wall, whose
+        // equal coordinates rounding can part, more or less with where the sections lie.
+        for floors in [[15.0, 15.0, 15.0], [12.0, 18.0, 15.0]] {
+            for up in [0.0, 5.0] {
+                let message = loft(&sections([10.0, 0.5, 0.5], floors, up), 2, true)
+                    .expect_err("the groove's sides cross")
+                    .to_string();
+                assert!(
+                    message.contains("walls cross"),
+                    "{floors:?} {up}: {message}"
+                );
+                let open = loft(&sections([10.0, 5.0, 5.0], floors, up), 2, true);
+                assert!(open.is_ok(), "{floors:?} {up}: {:?}", open.err());
+            }
+        }
     }
 
     /// A spline beside the axis (its plane misses it), revolved a whole turn, is a valid band
