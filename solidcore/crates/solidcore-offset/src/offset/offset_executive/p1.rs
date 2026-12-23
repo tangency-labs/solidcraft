@@ -1210,58 +1210,33 @@ impl OffsetExecutive {
             };
             Ok(face::surface(offset_brep, *offset)?.cloned())
         };
-        let mut seen: BTreeSet<EdgeId> = BTreeSet::new();
         let mut found: Vec<(EdgeId, FaceId, f64)> = Vec::new();
         // the crossings held only by the walls beyond the edge's ends, and the open faces with
         // a crossing not held: such a face's edges are all mated, or all bridged
         let mut cut_off: Vec<(FaceId, (EdgeId, FaceId, f64))> = Vec::new();
         let mut unheld: BTreeSet<FaceId> = BTreeSet::new();
-        for &open in &self.shell_faces {
-            let (primary, mate) = face::faceuses(original, open)?;
-            for faceuse in [primary, mate].into_iter().flatten() {
-                for lu in eu::faceuse_loopuses(original, faceuse, false, None)? {
-                    for open_use in loopuse::edgeuses(original, lu, None, None)? {
-                        let Some(e) = eu::edge(original, open_use)? else {
-                            continue;
-                        };
-                        let wall = match eu::radial(original, open_use)? {
-                            Some(r) if r != open_use => eu::face(original, r)?,
-                            _ => None,
-                        };
-                        let Some(wall) = wall else {
-                            continue;
-                        };
-                        if wall == open || self.shell_faces.contains(&wall) || !seen.insert(e) {
-                            continue;
-                        }
-                        if !eu2::is_tangent_sector(
-                            kernel, original, open_use, tangency, false, true,
-                        )? {
-                            continue;
-                        }
-                        let Some(moved) = inset(original, wall)? else {
-                            continue;
-                        };
-                        // an edge whose decision fails is not decided: it keeps the
-                        // bridge, and the shell is refused for nothing the bridge needs
-                        let met = match super::reach::opening_crossing(
-                            kernel, original, open_use, &moved, &inset,
-                        ) {
-                            Ok(met) => met,
-                            Err(e) if e.is_cancelled() || e.is_unported() => return Err(e),
-                            Err(_) => None,
-                        };
-                        let Some(met) = met else {
-                            continue;
-                        };
-                        match met.held {
-                            Held::Clear => found.push((e, wall, met.reach)),
-                            Held::CutOff => cut_off.push((open, (e, wall, met.reach))),
-                            Held::No => {
-                                unheld.insert(open);
-                            }
-                        }
-                    }
+        for at in super::reach::smooth_openings(kernel, original, &self.shell_faces, tangency)? {
+            let Some(moved) = inset(original, at.wall)? else {
+                continue;
+            };
+            // an edge whose decision fails is not decided: it keeps the
+            // bridge, and the shell is refused for nothing the bridge needs
+            let met =
+                match super::reach::opening_crossing(kernel, original, at.open_use, &moved, &inset)
+                {
+                    Ok(met) => met,
+                    Err(e) if e.is_cancelled() || e.is_unported() => return Err(e),
+                    Err(_) => None,
+                };
+            let Some(met) = met else {
+                continue;
+            };
+            let found_at = (at.edge, at.wall, met.reach);
+            match met.held {
+                Held::Clear => found.push(found_at),
+                Held::CutOff => cut_off.push((at.open, found_at)),
+                Held::No => {
+                    unheld.insert(at.open);
                 }
             }
         }
