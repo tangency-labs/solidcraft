@@ -1050,6 +1050,56 @@ fn run_with<T: Answer>(
     before: bool,
     f: impl FnOnce(&mut Kernel) -> solidcore::Result<T>,
 ) -> Result<T> {
+    let mut work = Once {
+        f: Some(f),
+        answer: None,
+    };
+    run_work(call, inputs, before, &mut work)?;
+    work.answer
+        .ok_or_else(|| Error::Internal(format!("{call}: no answer")))
+}
+
+/// A call's own work, as [`run_work`] sees it: without the types of its closure and its answer,
+/// so that the session's part of a call is compiled once and not again for every operation.
+trait Work {
+    /// Runs the work and holds its answer.
+    fn run(&mut self, k: &mut Kernel) -> solidcore::Result<()>;
+    /// The refusal the held answer carries, if it is one ([`Answer::refusal`]).
+    fn refusal(&self) -> Option<Error>;
+    /// Drops the held answer.
+    fn discard(&mut self);
+}
+
+/// The [`Work`] of a closure, which runs once.
+struct Once<T, F> {
+    f: Option<F>,
+    answer: Option<T>,
+}
+
+impl<T: Answer, F: FnOnce(&mut Kernel) -> solidcore::Result<T>> Work for Once<T, F> {
+    fn run(&mut self, k: &mut Kernel) -> solidcore::Result<()> {
+        if let Some(f) = self.f.take() {
+            self.answer = Some(f(k)?);
+        }
+        Ok(())
+    }
+
+    fn refusal(&self) -> Option<Error> {
+        self.answer.as_ref().and_then(Answer::refusal)
+    }
+
+    fn discard(&mut self) {
+        self.answer = None;
+    }
+}
+
+/// [`run_with`] for work of any type. On `Ok`, `work` holds the answer.
+fn run_work(
+    call: &'static str,
+    inputs: Inputs<'_>,
+    before: bool,
+    work: &mut dyn Work,
+) -> Result<()> {
     /// The call ends on this thread, by its return or a panic.
     struct Depth;
     impl Drop for Depth {
@@ -1123,7 +1173,7 @@ fn run_with<T: Answer>(
     let caught = catch_unwind(AssertUnwindSafe(|| {
         #[cfg(feature = "profile")]
         let _scope = profiling.then(|| k.profiler.scope(call));
-        f(&mut k)
+        work.run(&mut k)
     }));
     // (its scope closed with the closure, a panic's unwinding included)
     #[cfg(feature = "profile")]
@@ -1167,6 +1217,8 @@ fn run_with<T: Answer>(
                 Err(e) if e.is_out_of_fuel() => e.operation(),
                 _ => "OutOfFuel",
             };
+            // it may hold a body the report reads
+            work.discard();
             let e = Error::OutOfFuel {
                 op: call,
                 spent,
@@ -1181,7 +1233,7 @@ fn run_with<T: Answer>(
             });
             (Err(e), false)
         }
-        Ok(Ok(v)) => (Ok(v), true),
+        Ok(Ok(())) => (Ok(()), true),
         Ok(Err(e)) => {
             DETAIL.with(|d| d.replace(Some(e.to_string())));
             kernel_code = Some(e.failure_code(call));
@@ -1201,7 +1253,7 @@ fn run_with<T: Answer>(
     // A cancellation is the application's own: no failure to report.
     let failed = match &r {
         Err(Error::Cancelled) => None,
-        Ok(v) => v.refusal(),
+        Ok(()) => work.refusal(),
         Err(e) => Some(e.clone()),
     };
     // a bare status the call typed from a kernel error itself: the kernel's words it kept, as a
@@ -1467,12 +1519,18 @@ pub(crate) fn with_body_rays<T: Answer>(
 /// call not cancelled part way and not out of fuel (such a call returns no result
 /// ([`run_with`]): its edit goes too).
 fn kept<T: Answer>(r: &solidcore::Result<T>) -> bool {
+    let finished = finished();
+    r.as_ref().is_ok_and(|v| v.refusal().is_none()) && finished
+}
+
+/// Whether the running call is neither cancelled nor out of fuel, noted for its end ([`run_work`]).
+fn finished() -> bool {
     let stopped = crate::cancel::is_cancelled();
     STOPPED.with(|d| d.set(Some(stopped)));
     // out of fuel part way: no result either, so the edit goes
     let empty = TANK.with(|t| t.borrow().as_ref().and_then(CancelToken::out_of_fuel));
     EMPTY.with(|d| d.set(Some(Empty(empty))));
-    r.as_ref().is_ok_and(|v| v.refusal().is_none()) && !stopped && empty.is_none()
+    !stopped && empty.is_none()
 }
 
 /// Runs a measure with a read-only form on the kernel, under one lock of `body`: `read`
