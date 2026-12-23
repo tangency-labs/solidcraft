@@ -1478,25 +1478,27 @@ impl<'s> SurfaceIntersector<'s> {
         }
 
         // Create two parameter space Hermite curves and a 3D Hermite curve.
+        // (not upstream: their end derivatives as `flush_curve` writes them)
+        let speed = span_speed(&tsect, &next_tsp);
         let uv_crv0 = HermiteCurve::from_2d(
             tsect.uv_pos(SrfIndex::First),
-            tsect.uv_deriv(SrfIndex::First) * step_size,
+            tsect.uv_deriv(SrfIndex::First) * speed,
             next_tsp.uv_pos(SrfIndex::First),
-            next_tsp.uv_deriv(SrfIndex::First) * step_size,
+            next_tsp.uv_deriv(SrfIndex::First) * speed,
             2,
         );
         let uv_crv1 = HermiteCurve::from_2d(
             tsect.uv_pos(SrfIndex::Second),
-            tsect.uv_deriv(SrfIndex::Second) * step_size,
+            tsect.uv_deriv(SrfIndex::Second) * speed,
             next_tsp.uv_pos(SrfIndex::Second),
-            next_tsp.uv_deriv(SrfIndex::Second) * step_size,
+            next_tsp.uv_deriv(SrfIndex::Second) * speed,
             2,
         );
         let crv_3d = HermiteCurve::new(
             tsect.crv_pos(),
-            tsect.crv_deriv() * step_size,
+            tsect.crv_deriv() * speed,
             next_tsp.crv_pos(),
-            next_tsp.crv_deriv() * step_size,
+            next_tsp.crv_deriv() * speed,
             3,
         );
 
@@ -1556,7 +1558,7 @@ impl<'s> SurfaceIntersector<'s> {
         // Not upstream (#16669): the samples above are clamped to the domains and see five
         // parameters; a span is accepted only once its UV images are certified within the
         // tolerance of the 3D span over the whole span, or a shorter step is taken.
-        if !self.span_images_certified(k, &tsect, &next_tsp, step_size) {
+        if !self.span_images_certified(k, &tsect, &next_tsp, speed) {
             self.demote_singularity(next)?;
             return Ok(SpanAccuracy {
                 found_good_point: false,
@@ -1592,30 +1594,31 @@ impl<'s> SurfaceIntersector<'s> {
         // a span this short passes the sampled tests; on a sphere it is still certified
         // (#16669: a snapped seam point can be a whole period away in u)
         if step_size <= EFF_ZERO * 100.0 {
-            return Ok(self.span_images_certified(k, a, b, step_size));
+            return Ok(self.span_images_certified(k, a, b, span_speed(a, b)));
         }
         if a.crv_deriv().angle_between(b.crv_deriv())? > self.this_ang_tol_rad {
             return Ok(false);
         }
+        let speed = span_speed(a, b);
         let uv_crv0 = HermiteCurve::from_2d(
             a.uv_pos(SrfIndex::First),
-            a.uv_deriv(SrfIndex::First) * step_size,
+            a.uv_deriv(SrfIndex::First) * speed,
             b.uv_pos(SrfIndex::First),
-            b.uv_deriv(SrfIndex::First) * step_size,
+            b.uv_deriv(SrfIndex::First) * speed,
             2,
         );
         let uv_crv1 = HermiteCurve::from_2d(
             a.uv_pos(SrfIndex::Second),
-            a.uv_deriv(SrfIndex::Second) * step_size,
+            a.uv_deriv(SrfIndex::Second) * speed,
             b.uv_pos(SrfIndex::Second),
-            b.uv_deriv(SrfIndex::Second) * step_size,
+            b.uv_deriv(SrfIndex::Second) * speed,
             2,
         );
         let crv_3d = HermiteCurve::new(
             a.crv_pos(),
-            a.crv_deriv() * step_size,
+            a.crv_deriv() * speed,
             b.crv_pos(),
-            b.crv_deriv() * step_size,
+            b.crv_deriv() * speed,
             3,
         );
         let tol_sq = self.this_approx_tol_3d * self.this_approx_tol_3d;
@@ -1637,7 +1640,7 @@ impl<'s> SurfaceIntersector<'s> {
                 return Ok(false);
             }
         }
-        Ok(self.span_images_certified(k, a, b, step_size))
+        Ok(self.span_images_certified(k, a, b, speed))
     }
 
     /// Not upstream (#16669): whether, on each surface that is an analytic sphere, the UV
@@ -2493,6 +2496,41 @@ fn classify_curve_type(
     Ok(Some(ret))
 }
 
+/// The length of the end derivatives of the Hermite span from `a` to `b` (3D and UV, each
+/// point's curve tangents times it): the span's parameter length, as upstream takes it, but
+/// for a span that would double back.
+///
+/// Not upstream. A span's 3D tangents are unit vectors, so a cubic whose derivatives are as
+/// long as the step runs along its chord. Where the two surfaces are nearly tangent the step
+/// can land far to the side of the tangents: a step of 5e-4 mm down that the refinement moves
+/// 4e-3 mm across. Along an end's tangent `t` the span then advances only `chord · t`, and a
+/// cubic that starts and ends with a derivative of more than three times its advance turns
+/// back in between: it overshoots `b` and returns next to `a`. The two surfaces agree within the
+/// tolerance over the whole swing, so the span test accepts it, and a later operation finds a
+/// second meeting beside the vertex. Such a span keeps its ends' directions and takes a derivative
+/// of one and a half times the smaller advance, the longest whose control points still follow
+/// one another along the tangent. The spans meet C0 (`flush_crv`), so no neighbour changes.
+///
+/// A tangent that points away from the chord (no advance) and tangents of no length are left
+/// as they are: no shorter derivative makes such a span run forward.
+pub(super) fn span_speed(a: &TsectPnt, b: &TsectPnt) -> f64 {
+    let step = b.curve_parameter - a.curve_parameter;
+    let chord = b.crv_pos() - a.crv_pos();
+    let advance = |t: Vec3| {
+        let length = t.length();
+        (length > 0.0).then(|| chord.dot(t) / (length * length))
+    };
+    let (Some(at_a), Some(at_b)) = (advance(a.crv_deriv()), advance(b.crv_deriv())) else {
+        return step;
+    };
+    let least = min2(at_a, at_b);
+    if least > 0.0 && step > 3.0 * least {
+        1.5 * least
+    } else {
+        step
+    }
+}
+
 /// True when `point_to_test` lies on the traced curve span from `prev` to `next`
 /// (`sm_IsPointOnCurve`): the tolerance is widened by `1 / tan(angle / 2)` of the
 /// larger surface angle (at most 1000 times); the point must pass box tests in 3D
@@ -2524,7 +2562,7 @@ pub fn is_point_on_tsect_curve(
     }
 
     // Get xSect Segment domain interval.
-    let delta_t = next.curve_parameter - prev.curve_parameter;
+    let delta_t = span_speed(prev, next);
 
     // Build 3d hermite curve from PrevTSP to NextTSP.
     let p1 = prev.crv_pos();
@@ -2648,7 +2686,7 @@ pub fn is_point_on_tsect_span_3d(
     next: &TsectPnt,
     approx_tol_3d: f64,
 ) -> Result<bool> {
-    let delta_t = next.curve_parameter - prev.curve_parameter;
+    let delta_t = span_speed(prev, next);
     let herm_3d = HermiteCurve::new(
         prev.crv_pos(),
         prev.crv_deriv() * delta_t,
@@ -2813,7 +2851,11 @@ pub(super) fn surface_local_point_solve(
 }
 
 /// `crSurface.GlobalPointSolve(domain, SM_SO_MINIMIZE, point, tol, NULL, SM_SR_ALL,
-/// ..)`: the solutions' start parameters.
+/// ..)` without trim-boundary point testing: the solutions' start parameters.
+/// Only called by [`SurfaceIntersector::step_back_from_singularity_points`] as a
+/// fallback when [`surface_local_point_solve`] misses a Hermite point stepped back
+/// from a surface pole; `SurfaceIntersector` holds no face context and the local
+/// solve does not classify against face trim boundaries either.
 fn surface_global_point_solve(
     k: &Kernel,
     surface: &Surface,
@@ -2821,18 +2863,21 @@ fn surface_global_point_solve(
     point: Point3,
     tol: f64,
 ) -> Result<Vec<[f64; 2]>> {
-    let starts = crate::surface::surface::p4::global_point_solve_starts(
-        k,
-        surface,
-        domain,
-        SolverOperation::Minimize,
-        point,
-        tol,
-        SolutionRequested::All,
-    )?;
-    starts
+    let solutions = surface
+        .global_point_solve_point_test_off::<crate::surface::surface::p4::NoObject>(
+            k,
+            Some(crate::surface::surface::p4::NoObject),
+            domain,
+            SolverOperation::Minimize,
+            point,
+            tol,
+            None,
+            SolutionRequested::All,
+        )?;
+    solutions
+        .as_slice()
         .iter()
-        .map(|s| Ok([s.param(0)?, s.param(1)?]))
+        .map(|s| Ok([s.start.param(0)?, s.start.param(1)?]))
         .collect()
 }
 
@@ -3755,6 +3800,39 @@ mod tests {
                 is_point_on_tsect_curve(&k, &disjoint, &prev, &next, 1.0e-3),
                 Ok(false)
             );
+        }
+    }
+
+    #[test]
+    fn surface_global_point_solve_accepts_face_owned_surface() {
+        use crate::geom::assert_array::labels::FACE_TYPE;
+        use crate::geom::attribute::ObjectKey;
+        use crate::geom::object::ObjectRef;
+        use crate::surface::plane::Plane;
+
+        let dom = Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0);
+        let mut surface = Surface::from(Plane::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &dom,
+        ));
+        surface.set_owner(Some(ObjectRef {
+            type_code: FACE_TYPE,
+            key: ObjectKey(1),
+        }));
+        surface.set_owner_zone_tol_3d(Some(1e-5));
+
+        let point = Vec3::new(1.5, -2.5, 0.0);
+        for doing_boolean in [false, true] {
+            let mut k = Kernel::default();
+            k.context.set_doing_boolean(doing_boolean);
+            let sols = surface_global_point_solve(&k, &surface, &dom, point, 1e-4)
+                .expect("step-back point solve must not require SmFace");
+            assert_eq!(sols.len(), 1);
+            assert!((sols[0][0] - 1.5).abs() < 1e-12);
+            assert!((sols[0][1] + 2.5).abs() < 1e-12);
         }
     }
 }

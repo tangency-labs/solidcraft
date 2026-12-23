@@ -481,6 +481,34 @@ fn present_null_is_refused_but_absent_is_fine() {
     }
 }
 
+/// A type that words its own refusal (a key that must be an id or a name) marks the message with an
+/// invisible control character, for the contract check to tell it from the parser's. Seven commands
+/// read their request themselves and handed the marker on, so the refusal began with it.
+#[test]
+fn a_refusal_in_a_types_own_words_begins_with_no_control_character() {
+    let cases = [
+        ("file.import", json!({"path": 42}), "`path` is required"),
+        ("frame.end_plate.inspect", json!({"feature": true}), "`feature` must be an id or name"),
+        ("frame.end_plate.split", json!({"feature": true, "ends": [10, 10, 10]}), "`feature` must be an id or name"),
+        ("route.check", json!({"from": null}), "a joint value must be a number or an expression"),
+        ("parts.hole_size", json!({"family": 42}), "`family` is required (parts.library)"),
+        ("parameters.group.assign", json!({"name": 42, "group": 10}), "`name` is required"),
+        (
+            "inspect.classify_points",
+            json!({"body": "A", "points": [10, 10, 10], "face": null}),
+            "a face is a point [x, y, z] on it, or its name from model.faces",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (command, params, words) in cases {
+        let message = new_session().execute(command, &params).unwrap_err().to_string();
+        if message != format!("invalid parameters for `{command}`: {words}") {
+            wrong.push(format!("{command} {params}: {message:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "refusals that are not the type's own words, as they are:\n{}", wrong.join("\n"));
+}
+
 fn features(s: &Session) -> usize {
     s.doc.features.len()
 }
@@ -747,6 +775,11 @@ fn the_profiles_schema_matches_the_contract() {
         json!([{"point": [0, 0], "curves": ["l1"]}, {"point": [1, 2]}]),
     ] {
         assert_eq!(conforms(root, node, &v), accepted(&v), "{v}");
+    }
+    for count in [0, 133, 1024, 1025] {
+        let v = json!({"type":"sided_curves", "loops":vec![json!([{"curve":"c1","side":"inside"}]); count]});
+        assert_eq!(accepted(&v), (1..=1024).contains(&count), "{count} sided profiles");
+        assert_eq!(conforms(root, node, &v), accepted(&v), "{count} sided profiles");
     }
     // An index is bounded to what the helper reads as a u64. (`conforms` refuses 2^64 above on
     // type alone, so the bound itself is checked here.)
@@ -1332,12 +1365,18 @@ fn revolve_axes_match_the_axis_reader() {
 /// Revolve's `direction` and `convention` take what the handler reads, and its `to` is a point.
 #[test]
 fn revolve_keywords_match_the_handler() {
-    for (v, accepted) in
-        [(json!("symmetric"), true), (json!("SYMMETRIC"), true), (json!(" symmetric"), false), (json!("negative"), false), (json!(true), false)]
-    {
+    for (v, accepted) in [
+        (json!("symmetric"), true),
+        (json!("SYMMETRIC"), true),
+        (json!("positive"), true),
+        (json!("Positive"), true),
+        (json!(" symmetric"), false),
+        (json!("negative"), false),
+        (json!(true), false),
+    ] {
         assert_eq!(parse::<RevolveDirection>(v.clone()).is_some(), accepted, "{v}");
         let schema = input_schema_for::<RevolveDirection>();
-        assert_eq!(conforms(schema.as_value(), schema.as_value(), &v), accepted && v == json!("symmetric"), "schema {v}");
+        assert_eq!(conforms(schema.as_value(), schema.as_value(), &v), accepted && (v == json!("symmetric") || v == json!("positive")), "schema {v}");
     }
     for (v, accepted) in [
         (json!("sketch_normal"), true),
