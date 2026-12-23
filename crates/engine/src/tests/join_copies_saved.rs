@@ -187,26 +187,70 @@ fn a_wheel_saved_by_0_69_0_without_its_model_names_the_step_to_check() {
 }
 
 /// #37253: `spoked-wheel-19-0.69.0.sc`, the same wheel with 19 spokes. 0.69.0 missed that they touch the
-/// hub, kept hub and rim as one body and moved both; here they are two, so no piece has the shape
-/// `Wheel` was saved with. Nothing is guessed: the body is kept as saved, no name is stored, and the
-/// step to check is said. The spokes' height then changes behind the kept body, which is said too.
+/// hub, and kept hub and rim as one body, which the move takes along whole. The join and the pattern
+/// store that they keep one body, so it opens as it was saved, says so, and follows an edit as 0.69.0
+/// did. Use Rebuilt Body makes them two, as in a new design, in one undo step.
 #[test]
-fn a_wheel_0_69_0_saved_as_one_body_is_kept_and_names_the_step_to_check() {
+fn a_wheel_0_69_0_saved_as_one_body_stays_one_until_it_is_separated() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-19-0.69.0.sc");
     let mut window = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut window, "doc.open", json!({"path": path}));
     let said = window.settle_recheck(true).join(" ");
-    assert!(said.contains("Wheel came out differently") && said.contains("check that Mv, made on one of them"), "{said}");
-    // The cut's empty record is the file's own; the join and the pattern still have none.
-    let (saved, _) = solidcraft_io::read_design_with_stale_model(&std::fs::read(&path).unwrap()).unwrap();
-    for f in &saved.features {
-        assert_eq!(window.doc.feature(f.id).unwrap().name_kept_by, f.name_kept_by, "{}: nothing guessed", f.name);
-    }
-    let wheels: Vec<f64> = window.model.state().bodies.iter().filter(|b| b.name.starts_with("Wheel")).filter_map(|b| b.volume()).collect();
+    assert!(said.contains(&format!("Wheel {}", crate::cmd::KEPT_AS_ONE)) && !said.contains("came out differently"), "{said}");
+    assert!(window.kept_as_saved().is_empty() && !window.document_differs(), "nothing to save");
+    let wheels =
+        |s: &Session| -> Vec<f64> { s.model.state().bodies.iter().filter(|b| b.name.starts_with("Wheel")).filter_map(|b| b.volume()).collect() };
+    let is = |s: &Session, want: &[f64]| {
+        let got = wheels(s);
+        assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| rel(*a, *b) < 1e-6), "{got:?} against {want:?}");
+    };
     // Hub and rim as one: pi 12^2 3 and the rim with its 19 spokes.
-    assert!(wheels.len() == 1 && rel(wheels[0], 9641.257) < 1e-6, "{wheels:?}");
-    let reply = run(&mut window, "timeline.edit", json!({"feature": "SpokeF", "set": {"height": 2.4}}));
-    assert!(reply["warnings"].to_string().contains("Wheel is kept as it was saved"), "{reply}");
+    is(&window, &[9641.257]);
+    // 0.69.0 gives 9447.497 for the same edit of the same file.
+    run(&mut window, "timeline.edit", json!({"feature": "SpokeF", "set": {"height": 2.4}}));
+    is(&window, &[9447.497]);
+    run(&mut window, "edit.undo", json!({}));
+    is(&window, &[9641.257]);
+
+    // Saved and opened again it is one body still, with nothing more to say.
+    let dir = tempfile::tempdir().unwrap();
+    let again = dir.path().join("wheel.sc");
+    run(&mut window, "file.save_as", json!({"path": again}));
+    let mut second = Session::default();
+    let reply = run(&mut second, "doc.open", json!({"path": again}));
+    assert!(!reply.to_string().contains(crate::cmd::KEPT_AS_ONE) && second.settle_recheck(true).is_empty(), "{reply}");
+    is(&second, &[9641.257]);
+
+    // Turned off, the hub is a body of its own: pi 12^2 3 less what the spokes' ends take of it.
+    let steps = second.undo.len();
+    assert_eq!(second.rebuilt_to_use(), ["Wheel"]);
+    let reply = run(&mut second, "timeline.use_rebuilt", json!({"bodies": ["Wheel"]}));
+    assert_eq!((&reply["bodies"], &reply["deleted"]), (&json!(["Wheel"]), &json!([])), "{reply}");
+    is(&second, &[1357.168, 8284.0894]);
+    assert!(second.rebuilt_to_use().is_empty());
+    assert_eq!(second.undo.len(), steps + 1, "one undo step");
+    run(&mut second, "edit.undo", json!({}));
+    is(&second, &[9641.257]);
+}
+
+/// The same wheel is one body as a script reads it. Linked into an assembly, a body of several pieces
+/// is a body for each, as in 0.69.0, and the move has taken both along.
+#[test]
+fn a_wheel_0_69_0_saved_as_one_body_moves_whole_in_a_script_and_in_an_assembly() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-19-0.69.0.sc");
+    let (script, said) = Session::opened_container_at(&std::fs::read(&path).unwrap(), path.to_str().unwrap(), Default::default(), true).unwrap();
+    assert!(said.iter().any(|w| w.contains(crate::cmd::KEPT_AS_ONE)), "{said:?}");
+    let mut assembly = Session::default();
+    let reply = run(&mut assembly, "component.insert_design", json!({"path": path}));
+    assert!(!reply.to_string().contains("Wheel into") && !reply.to_string().contains(crate::cmd::KEPT_AS_ONE), "{reply}");
+    for (read, s, want) in [("script", &script, vec![9641.257]), ("assembly", &assembly, vec![1357.168, 8284.0894])] {
+        let state = s.model.state();
+        let wheels: Vec<(f64, f64)> =
+            state.bodies.iter().filter(|b| b.name.starts_with("Wheel")).map(|b| (b.volume().unwrap(), b.measure().unwrap().bbox.min.y)).collect();
+        assert_eq!(wheels.len(), want.len(), "{read}: {wheels:?}");
+        // Lifted by 10 from y = 0.
+        assert!(wheels.iter().zip(want).all(|((v, y), want)| rel(*v, want) < 1e-6 && (y - 10.0).abs() < 1e-6), "{read}: {wheels:?}");
+    }
 }
 
 /// #37253: a file with no room for the state after the pattern doesn't say which piece had which name

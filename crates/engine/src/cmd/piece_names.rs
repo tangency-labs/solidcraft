@@ -12,7 +12,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use solidcraft_doc::{Document, ModelState, SavedModel, SplitBody};
+use solidcraft_doc::{Document, Feature, ModelState, SavedModel, SplitBody, Touching};
 
 use super::open_saved_model::difference;
 use crate::Session;
@@ -28,6 +28,8 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
     let ids: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
     let splits = |s: &Session| ids.iter().any(|id| s.model.result(*id).is_some_and(|r| !r.state.split_off(*id).is_empty()));
     let mut unsure: Vec<(u64, SplitBody)> = Vec::new();
+    // The bodies that joins keep as one, as they were saved.
+    let mut one: Vec<(u64, String)> = Vec::new();
     if splits(s) {
         // Without the checks a saved state a build marks unfinished needs, nothing is told from it.
         let states = saved.filter(|m| !m.is_unchecked()).and_then(|m| m.states_after().ok()).unwrap_or_default();
@@ -47,12 +49,23 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
             }
             for split in bodies {
                 let body = whole(&split).to_string();
-                if !name_as_saved(s, *id, &split, states.get(at).and_then(Option::as_deref)) {
+                let was = states.get(at).and_then(Option::as_deref);
+                if !name_as_saved(s, *id, &split, was) {
                     unsure.push((*id, split));
                 } else {
                     // Its pieces are as they were saved here, so what was done to it before is too.
                     unsure.retain(|(_, earlier)| whole(earlier) != body);
                 }
+            }
+        }
+        // Those no later step has the pieces of under their names: saved as one body, perhaps.
+        let bodies: BTreeSet<String> = unsure.iter().map(|(_, split)| whole(split).to_string()).collect();
+        for body in bodies {
+            let steps: Vec<u64> = unsure.iter().filter(|(_, split)| whole(split) == body).map(|(id, _)| *id).collect();
+            let saved_after = |id: u64| ids.iter().position(|i| *i == id).and_then(|at| states.get(at)).and_then(Option::as_deref);
+            if one_body_as_saved(s, &steps, &body, &saved_after) {
+                unsure.retain(|(_, split)| whole(split) != body);
+                one.extend(steps.into_iter().map(|id| (id, body.clone())));
             }
         }
     }
@@ -67,8 +80,9 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
         m.final_state()
             .is_ok_and(|was| was.bodies.len() == shown.bodies.len() && was.bodies.iter().all(|b| difference(b, shown.body(&b.name)).is_none()))
     };
+    let kept_one = said_one(s, &one);
     if unsure.is_empty() {
-        return Vec::new();
+        return kept_one;
     }
     if saved.filter(|m| !m.is_unchecked()).is_some_and(same) {
         // So the pieces have the names they were saved with too: stored, a size or a count changes none.
@@ -79,11 +93,12 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
             s.saved = s.doc.clone();
             s.forget_dirty_answer();
         }
-        return Vec::new();
+        return kept_one;
     }
     // One line for each body, however many steps split it.
     let bodies: BTreeSet<&str> = unsure.iter().map(|(_, split)| whole(split)).collect();
-    bodies.iter().filter_map(|body| to_check(s, &unsure.iter().filter(|(_, split)| whole(split) == *body).collect::<Vec<_>>())).collect()
+    let checks = bodies.iter().filter_map(|body| to_check(s, &unsure.iter().filter(|(_, split)| whole(split) == *body).collect::<Vec<_>>()));
+    kept_one.into_iter().chain(checks).collect()
 }
 
 /// The name of the body that was split, which its first piece has.
@@ -142,6 +157,97 @@ fn name_as_saved(s: &mut Session, id: u64, split: &SplitBody, was: Option<&Model
         s.refresh();
     }
     named
+}
+
+/// Have the features `steps`, which split `body` into pieces that only touch, keep it one body, where
+/// the saved states after them (`saved_after`) have it so: SolidCraft 0.69.0 missed that some pieces
+/// touch along a line or at a point, and left them in one body. They store it as `touching: one_body`,
+/// which holds through later edits. `false`, and nothing stored, unless every body they split then is
+/// as it was saved after each of them.
+fn one_body_as_saved<'a>(s: &mut Session, steps: &[u64], body: &str, saved_after: &dyn Fn(u64) -> Option<&'a ModelState>) -> bool {
+    let mut check: Vec<(u64, &ModelState, Vec<String>)> = Vec::new();
+    for id in steps {
+        let (Some(was), Some(now)) = (saved_after(*id), state_after(s, *id)) else { return false };
+        let splits = now.bodies_split_by_join(*id);
+        let mut pieces = splits.iter().filter(|split| whole(split) == body).flat_map(|split| split.pieces.iter().skip(1));
+        if pieces.any(|(name, _)| was.body(name).is_some()) {
+            return false;
+        }
+        check.push((*id, was, splits.iter().map(|split| whole(split).to_string()).collect()));
+    }
+    let before = (s.doc.clone(), s.model.clone());
+    let mut doc = (*s.doc).clone();
+    for f in doc.features.iter_mut().filter(|f| steps.contains(&f.id)) {
+        f.touching = Touching::OneBody;
+    }
+    s.set_doc(doc);
+    s.refresh();
+    let as_saved =
+        check.iter().all(|(id, was, bodies)| state_after(s, *id).is_some_and(|now| bodies.iter().all(|name| difference_free(was, &now, name))));
+    if !as_saved {
+        (s.doc, s.model) = before;
+        s.refresh();
+    }
+    as_saved
+}
+
+/// What the message says of a body kept as one, for the window to offer the separate bodies.
+pub const KEPT_AS_ONE: &str = "stays one body, as it was saved";
+
+/// What to say of the bodies the steps of `one` keep as one body: a line for each.
+fn said_one(s: &Session, one: &[(u64, String)]) -> Vec<String> {
+    let bodies: BTreeSet<&str> = one.iter().map(|(_, body)| body.as_str()).collect();
+    let line = |body: &str| {
+        let by: Vec<&str> = one.iter().filter(|(_, b)| b == body).filter_map(|(id, _)| s.doc.feature(*id)).map(|f| f.name.as_str()).collect();
+        format!(
+            "{body} {KEPT_AS_ONE}, though its pieces only touch along a line or at a point. In a new design {} would keep such pieces as separate bodies; Use Rebuilt Body separates them here too",
+            listed(&by)
+        )
+    };
+    bodies.into_iter().map(line).collect()
+}
+
+/// Whether join `f` keeps pieces that only touch in one body because an older build saved them so
+/// ([`one_body_as_saved`]). A join made now stores which piece keeps the name
+/// ([`solidcraft_doc::Feature::name_kept_by`]), so one asked for one body today is told from it.
+fn is_one_as_saved(f: &Feature) -> bool {
+    f.touching == Touching::OneBody
+        && f.name_kept_by.is_none()
+        && !f.suppressed
+        && solidcraft_doc::records_kept_piece(f)
+        && !solidcraft_doc::names_pieces_by_size(f)
+}
+
+/// The bodies the joins of the design keep as one because they were saved so, each with its joins.
+pub(super) fn kept_as_one(s: &Session) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    for f in s.doc.features.iter().filter(|f| is_one_as_saved(f)) {
+        let Some(state) = state_after(s, f.id) else { continue };
+        for name in state.feature_body_names(f.id) {
+            if state.body(name).is_some_and(|b| !b.body.is_mesh() && b.body.material_region_count() > 1) {
+                out.push((f.id, name.to_string()));
+            }
+        }
+    }
+    out
+}
+
+impl Session {
+    /// The bodies join `id` keeps as one because they were saved so ([`KEPT_AS_ONE`]), which
+    /// `timeline.use_rebuilt` separates.
+    pub fn one_body_as_saved(&self, id: u64) -> Vec<String> {
+        kept_as_one(self).into_iter().filter(|(join, _)| *join == id).map(|(_, body)| body).collect()
+    }
+}
+
+/// Have the joins `ids` make the pieces that only touch bodies of their own, as in a new design.
+pub(super) fn separate(s: &mut Session, ids: &BTreeSet<u64>) {
+    let mut doc = (*s.doc).clone();
+    for f in doc.features.iter_mut().filter(|f| ids.contains(&f.id)) {
+        f.touching = Touching::Separate;
+    }
+    s.set_doc(doc);
+    s.refresh();
 }
 
 /// Store that the pieces of `split`, a body feature `id` split, keep the names they have now, where
@@ -221,10 +327,16 @@ fn on_a_piece(s: &Session, f: &solidcraft_doc::Feature, names: &BTreeSet<&str>) 
 }
 
 /// Take into `doc` the pieces' names stored in `from`, the same design as it was settled beside
-/// the window, for the joins that have none of their own.
+/// the window, for the joins that have none of their own, and which joins keep one body as saved.
 pub(crate) fn take(doc: &mut Document, from: &Document) -> bool {
     let mut taken = false;
     for f in &from.features {
+        if is_one_as_saved(f)
+            && let Some(mine) = doc.feature_mut(f.id).filter(|mine| mine.name_kept_by.is_none() && mine.touching == Touching::Separate)
+        {
+            mine.touching = Touching::OneBody;
+            taken = true;
+        }
         if f.name_kept_by.is_some()
             && !solidcraft_doc::names_pieces_by_size(f)
             && let Some(mine) = doc.feature_mut(f.id).filter(|mine| mine.name_kept_by.is_none() && !solidcraft_doc::names_pieces_by_size(mine))
