@@ -225,6 +225,8 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/ball_screw_flank.step", "15ea1277b7339f02"),
     ("tests/step-regressions/ball_through_hole_and_flat_axes_turned.step", "f7782d6c77101166"),
     ("tests/step-regressions/ball_through_hole_beside_flat_axes_turned.step", "181beb71c36cec65"),
+    ("tests/step-regressions/ball_through_hole_seams_in_two_and_three_edges.step", "8c11e609432bf566"),
+    ("tests/step-regressions/ball_two_flats_seam_runs_on_to_a_pole.step", "8af2bc7e0866eb6c"),
     ("tests/step-regressions/bar_stepped_end_sloped.step", "9321edb557e6fba3"),
     ("tests/step-regressions/bent_strip_micrometre_cuts.step", "8874302889a04b64"),
     ("tests/step-regressions/block_bore_rim_edge_without_curve.step", "7614453f81959c23"),
