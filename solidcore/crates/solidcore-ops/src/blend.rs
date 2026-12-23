@@ -4318,6 +4318,29 @@ fn blend_routes(
                 .unwrap_or(0.0)
         })
         .collect();
+    if in_turn == InTurn::No
+        && corners == Corners::Filled
+        && setbacks.is_empty()
+        && matches!(kind, Blend::Round | Blend::Chamfer)
+        && !any_swept(turn, edge_turns)
+    {
+        let asked = Asked {
+            order,
+            edges,
+            each: &each,
+            edge_turns,
+            split,
+        };
+        match crate::attempts::run_opt("ops.blend.step_ends", || {
+            step_ends_on_original(body, asked, kind, options)
+        }) {
+            Ok(Some(made)) => return Ok(made),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e)
+            }
+            Ok(None) | Err(_) => {}
+        }
+    }
     // (#24060) chamfers whose convex and concave edges meet tangentially, folding back: the
     // convex edges first, then the concave ones on what they left
     if kind == Blend::Chamfer && in_turn == InTurn::No && corners == Corners::Filled {
@@ -10785,6 +10808,162 @@ fn fillet_variable_impl(
             Ok(done(k, b, expect, contract)?.map_err(named))
         })?
     })
+}
+
+/// Build the step's independent Ends on the original supports. Combining their solids
+/// trims the ribs on the separating face as well as the face itself. Nothing is committed
+/// to the input body until every End and the final boolean have passed their contracts.
+fn step_ends_on_original(
+    body: &Body,
+    asked: Asked<'_>,
+    kind: Blend,
+    options: BlendOptions,
+) -> Result<Option<Blended>> {
+    // one snapshot, and how often `body` had been opened to change when it was taken: the
+    // plan, every End and the result's contract read only it, the picks through `order`
+    // mapped onto its own edges, so all of them see one revision of the body
+    let (snapshot, mapped, seen) = if let Some(o) = asked.order {
+        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
+        (copy, Some(mapped), seen)
+    } else {
+        let (copy, seen) = body.copy_counted()?;
+        (copy, None, seen)
+    };
+    let Some(places) = native_places(&snapshot, mapped.as_ref(), asked.edges)? else {
+        return Ok(None);
+    };
+    let plan = measure_body("blend_step_ends", &snapshot, |k, b| {
+        let picked: Option<Vec<EdgeId>> = places
+            .iter()
+            .map(|&i| b.edge_list().get(i).copied())
+            .collect();
+        match picked {
+            Some(picked) => solidcore::blend::blend_corner::step_ends::plan(
+                k,
+                b,
+                &picked,
+                asked.each,
+                if kind == Blend::Chamfer {
+                    SectionKind::Chamfer
+                } else {
+                    SectionKind::Round
+                },
+            ),
+            None => Ok(None),
+        }
+    })?;
+    let Some(plan) = plan else {
+        return Ok(None);
+    };
+    // what the result must be, as the input says: the blend's own contract and judge
+    let expect = with_body("blend_step_ends", &snapshot, |k, b| {
+        Ok(Ok::<_, Error>(
+            blend_expect(k, b, options.contract)?.judged_by(options.judge),
+        ))
+    })??;
+    let mut out = None;
+    let mut dropped = vec![false; asked.edges.len()];
+    for group in plan.groups {
+        let part = snapshot.copy()?;
+        let mut edges = Vec::new();
+        let mut sizes = Vec::new();
+        let mut turns = Vec::new();
+        for &i in &group {
+            edges.push(*places.get(i).ok_or(Error::Argument)?);
+            sizes.push(*asked.each.get(i).ok_or(Error::Argument)?);
+            if let Some(&turn) = asked.edge_turns.get(i) {
+                turns.push(turn);
+            }
+        }
+        let built = blend_impl_in(
+            &part,
+            None,
+            kind,
+            &edges,
+            &sizes,
+            &turns,
+            &[],
+            Corners::Filled,
+            options,
+            InTurn::Yes,
+            asked.split,
+        )?;
+        for (&i, &gone) in group.iter().zip(&built.dropped) {
+            if let Some(slot) = dropped.get_mut(i) {
+                *slot = gone;
+            }
+        }
+        tag_step_end_faces(&part, &built.made)?;
+        out = Some(match out {
+            None => part,
+            Some(previous) => crate::boolean::boolean_with(
+                previous,
+                part,
+                if plan.concave {
+                    crate::BooleanOp::Union
+                } else {
+                    crate::BooleanOp::Intersect
+                },
+                options.contract,
+            )?
+            .ok_or(Error::Empty)?,
+        });
+    }
+    let out = out.ok_or(Error::Empty)?;
+    // the combined solid meets the blend's contract as a single End's does, before its faces
+    // are read and before anything is installed
+    with_body("blend_step_ends", &out, |k, b| {
+        done(k, b, expect, options.contract)
+    })??;
+    let made = take_step_end_faces(&out)?;
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(Blended {
+        dropped,
+        holes: Vec::new(),
+        made,
+    }))
+}
+
+fn tag_step_end_faces(part: &Body, made: &[usize]) -> Result<()> {
+    with_body("blend_step_ends", part, |_, b| {
+        let faces = b.face_list().to_vec();
+        for &i in made {
+            let face = *faces.get(i).ok_or_else(|| {
+                SolidError::invalid_input(
+                    "blend_step_ends",
+                    "an End's face is absent from its result",
+                )
+            })?;
+            b.add_attribute(
+                EntityRef::Face(face),
+                Attribute::application(TURN_MADE_ID, Behavior::Copy, TurnMade),
+            )?;
+        }
+        Ok(Ok::<_, Error>(()))
+    })?
+}
+
+fn take_step_end_faces(out: &Body) -> Result<Vec<usize>> {
+    with_body("blend_step_ends", out, |_, b| {
+        let mut made = Vec::new();
+        for (i, face) in b.face_list().to_vec().into_iter().enumerate() {
+            let marks: Vec<_> = b
+                .entity_attributes(EntityRef::Face(face))
+                .iter()
+                .filter(|(_, a)| a.attribute_id() == TURN_MADE_ID)
+                .map(|&(h, _)| h)
+                .collect();
+            if !marks.is_empty() {
+                made.push(i);
+            }
+            for h in marks {
+                b.remove_attribute(EntityRef::Face(face), h)?;
+            }
+        }
+        Ok(Ok::<_, Error>(made))
+    })?
 }
 
 #[cfg(test)]

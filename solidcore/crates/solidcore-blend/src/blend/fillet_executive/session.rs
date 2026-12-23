@@ -3013,6 +3013,85 @@ impl<'target> FilletSession<'target> {
         self.typed_unblendable(k, prepared)
     }
 
+    /// The run-on step pairs among the loaded corners, classified by the same rails and
+    /// tangency test as the end-face mitre. No corner topology is built here.
+    ///
+    /// # Errors
+    /// Cancellation, missing loaded solvers or topology, and the rail classifier's errors.
+    pub(crate) fn step_end_pairs(&mut self, k: &Kernel) -> Result<Vec<[EdgeId; 2]>> {
+        use crate::blend::blend_corner::end_face_mitre::{classify, end_face_ring};
+        use crate::error::blend::CornerStep;
+        use crate::topology::edgeuse::p1 as eu1;
+
+        let executive = &self.executive;
+        let SessionObjects {
+            target,
+            solvers,
+            corners,
+            ..
+        } = &mut self.objects;
+        let mut pairs = Vec::new();
+        for corner in corners.iter() {
+            k.check_cancelled("blend::session::step_end_pairs")?;
+            // Preserve corners that already have a different construction.
+            if corner.kind != FilletCornerKind::NByTwo
+                || corner.pinch
+                || corner.blend.is_some_and(|b| {
+                    b.is_ball()
+                        || b.is_setback()
+                        || b.is_mixed()
+                        || b.is_join()
+                        || b.is_end()
+                        || b.is_swept()
+                        || b.is_support_ball()
+                })
+            {
+                continue;
+            }
+            let (Some(vertex), Some(blended), Some(all)) = (
+                corner.vertex,
+                corner.solver_eus.as_deref(),
+                corner.all_eus.as_deref(),
+            ) else {
+                continue;
+            };
+            let Some(ring) = end_face_ring(target, blended, all)? else {
+                continue;
+            };
+            let solver = |eu| {
+                let object = FilletObject::Topology(FilletBody::Target, EntityRef::Edgeuse(eu));
+                let Some(FilletObject::Solver(id)) = executive.fillet_solver_of_edgeuse(object)
+                else {
+                    return Err(invalid(
+                        "step corner has no solver for its blended edge use",
+                    ));
+                };
+                solvers
+                    .get(id.0 as usize)
+                    .and_then(Option::as_ref)
+                    .map(SolverObject::base)
+                    .ok_or_else(|| invalid("step corner solver is not live"))
+            };
+            let [a, z] = ring.blended;
+            if classify(
+                k,
+                target,
+                vertex,
+                &ring,
+                [solver(a)?, solver(z)?],
+                crate::math::rad_to_deg(corner.tangency_tol_radians),
+            )? == Some(CornerStep::EndFaceMitreRailsRunOn)
+            {
+                let edge = |eu| {
+                    eu1::edge(target, eu)?
+                        .ok_or_else(|| invalid("step corner edge use has no edge"))
+                };
+                pairs.push([edge(a)?, edge(z)?]);
+            }
+        }
+        Ok(pairs)
+    }
+
     /// Create and retain the actual corners in native executive order.
     ///
     /// # Errors

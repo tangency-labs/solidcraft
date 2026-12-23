@@ -789,8 +789,15 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   second order at the vertex, have no crossing on the shared face beside the vertex ahead of it
   along both edges. Of the last, rounded edges that run on into each other with different
   sections either side of the end face (an outline's edge below and above a pocket's floor)
-  have rails side by side at every size and so no mitre; the right result there is a step,
-  each round ending on the end face as an End of its own, a different event, not built yet.
+  have rails side by side at every size and so no mitre; the result there is a step,
+  each round ending on the end face as an End of its own. The end-face mitre's rail
+  classifier recognises the event, and `blend_corner/step_ends.rs` plans the independent
+  Ends, keeping other selected corners together. Ops builds each group on the original body: convex Ends remove
+  material and their results are intersected; concave Ends add material and their results
+  are united. The exact boolean trims both ribs and the intervening face, including where
+  the ribs cross on that face. This construction also serves equal-distance chamfers.
+  Mixed-convexity selections and selections in which other joint corners reconnect both
+  sides of a step retain their existing joint construction or refusal.
   Rounded edges that leave the vertex along one tangent, within the blend's tangency tolerance
   (the shared face closes to a point there), have rails that run side by side or coincide at
   every size, and are refused saying so. One such vertex is built: two plane faces that only

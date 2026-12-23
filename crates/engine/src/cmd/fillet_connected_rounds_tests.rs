@@ -254,8 +254,8 @@ fn a_tube_to_flange_round_crosses_the_tube_seam_with_the_tangent_chain() {
 /// A 1.5 mm round on the vertical edge of a shallow (about 176°) outline corner where a pocket's
 /// wall starts, so the edge ends on the pocket's floor, runs up to that floor. Without the pocket
 /// it builds. With it the tangent chain takes the pocket wall's edge above the floor too, and the
-/// two rounds meet at the floor in a step, which the kernel does not build yet: it is refused in
-/// words (it failed with "Fillet Corner Error: Unable to Make Topology", status 1001)
+/// two rounds meet at the floor in a step, which now builds (it previously failed with
+/// "Fillet Corner Error: Unable to Make Topology", status 1001)
 /// ([T-103](https://tickets.solidcraft.io/t/103), #17600).
 #[test]
 fn a_round_on_an_outline_edge_ending_at_a_pocket_floor_builds() {
@@ -276,35 +276,73 @@ fn outline_with_pocket() -> Session {
     s
 }
 
-/// The two halves of that vertical edge, below and above the floor, rounded together (picked, or
-/// the lower one with its tangent chain) meet the floor's two edges side by side at
-/// (300, 150, 25). They were refused there as a step; the rounds are now built in turns (#32598),
-/// so both picks give one closed, valid plate with the same volume. A radius r round in a corner
-/// of angle b takes the section r^2 (cot(b/2) - (pi - b)/2) along its length, with no corner
-/// patch at the step. Above the floor (15 mm) the wall x = 300 meets the outline's edge towards
-/// (100, 135) at b = atan2(200, 15) (85.71 deg: 0.574 mm^2); below it (25 mm) the outline's two
-/// edges meet at pi - atan2(15, 200) (175.71 deg: under 0.001 mm^2). The angles are worked out
-/// from the outline, and the volume taken is that sum to 1e-6.
+/// The lower shallow corner and upper pocket-wall corner have different sections.
+/// Their upright rails are parallel; each round ends on the floor at z = 25,
+/// where the exact intersection trims their two end ribs into a closed step.
 #[test]
-fn two_rounds_side_by_side_at_a_pocket_floor_corner_build_in_turns() {
-    let section = |b: f64| 1.5 * 1.5 * (1.0 / (b / 2.0).det_tan() - (std::f64::consts::PI - b) / 2.0);
-    let above = 200.0_f64.det_atan2(15.0);
-    let below = std::f64::consts::PI - 15.0_f64.det_atan2(200.0);
-    let expected = section(above) * 15.0 + section(below) * 25.0;
-    let mut taken = Vec::new();
+fn two_rounds_side_by_side_at_a_pocket_floor_corner_build_a_closed_step() {
+    // Shoelace area of the outline: 500*150 - 100*15 - 200*15/2 = 72000.
+    // The pocket removes 60*28*15 (its last 2 mm extend outside the outline).
+    // For exterior turn t, a circular round removes a tangent triangle less
+    // its circular sector: A(t) = r² (tan(t/2) - t/2).
+    // Below the floor t = atan(15/200), above it t = pi/2 + atan(15/200).
+    // Both sections are constant along Z, for 25 and 15 mm respectively.
+    // The separating plane has zero volume: no extra corner term is needed.
+    let phi = (15.0_f64 / 200.0).det_atan();
+    let area = |turn: f64| 1.5 * 1.5 * ((turn / 2.0).det_tan() - turn / 2.0);
+    let expected = 72000.0 * 40.0 - 60.0 * 28.0 * 15.0 - 25.0 * area(phi) - 15.0 * area(std::f64::consts::FRAC_PI_2 + phi);
+    let mut volumes = Vec::new();
     for tangent_chain in [true, false] {
         let mut s = outline_with_pocket();
-        let before = valid_volume(&mut s, "Plate");
         let edges = if tangent_chain { json!([[300, 150, 10]]) } else { json!([[300, 150, 10], [300, 150, 32]]) };
         run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 1.5, "tangent_chain": tangent_chain}));
-        let value = run(&mut s, "inspect.measure", json!({"bodies": ["Plate"]}));
-        assert_eq!(value["bodies"][0]["closed"], true, "{value}");
-        taken.push(before - valid_volume(&mut s, "Plate"));
+        let actual = valid_volume(&mut s, "Plate");
+        volumes.push(actual);
+        assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
+        let measured = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(measured["body_count"], 1);
+        assert_eq!(measured["bodies"][0]["closed"], true);
+        assert_eq!(measured["bodies"][0]["kernel"]["shells"], 1);
+        assert_eq!(measured["bodies"][0]["notes"], json!([]));
+        let listed = run(&mut s, "model.faces", json!({"body": "Plate"}));
+        let faces = listed["faces"].as_array().unwrap();
+        assert_eq!(faces.iter().filter(|f| f["surface_type"] == "cylinder").count(), 2);
+        // Centres are intersections of the inward support offsets by r.
+        // Below: y = 150-r; above: x = 300-r. The shared sloping
+        // support is y = 0.075*x + 127.5, offset by r*sqrt(1+0.075²).
+        let slope = 15.0_f64 / 200.0;
+        let offset = 1.5 * (1.0 + slope * slope).sqrt();
+        let mut centres: Vec<_> = faces
+            .iter()
+            .filter(|f| f["surface_type"] == "cylinder")
+            .map(|f| {
+                let origin = &f["cylinder"]["origin"];
+                [origin[0].as_f64().unwrap(), origin[1].as_f64().unwrap()]
+            })
+            .collect();
+        centres.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let expected_centres = [[298.5, slope * 298.5 + 127.5 - offset], [(148.5 - 127.5 + offset) / slope, 148.5]];
+        for (actual, expected) in centres.iter().zip(expected_centres) {
+            for i in 0..2 {
+                assert!((actual[i] - expected[i]).abs() < 1e-8, "{actual:?} vs {expected:?}");
+            }
+        }
+        for face in faces {
+            match face["surface_type"].as_str().unwrap() {
+                "plane" => {}
+                "cylinder" => {
+                    let cylinder = &face["cylinder"];
+                    assert!((cylinder["radius"].as_f64().unwrap() - 1.5).abs() < 1e-9);
+                    let axis = cylinder["axis"].as_array().unwrap();
+                    assert!(axis[0].as_f64().unwrap().abs() < 1e-9);
+                    assert!(axis[1].as_f64().unwrap().abs() < 1e-9);
+                    assert!((axis[2].as_f64().unwrap().abs() - 1.0).abs() < 1e-9);
+                }
+                other => panic!("unexpected step face: {other}"),
+            }
+        }
     }
-    for t in &taken {
-        assert!((t - expected).abs() < 1e-6 * expected, "taken {t} mm^3, expected {expected}");
-    }
-    assert!((taken[0] - taken[1]).abs() < 1e-6, "{taken:?}");
+    assert!((volumes[0] - volumes[1]).abs() < 1e-6, "{volumes:?}");
 }
 
 /// A cylinder of diameter `d` and height `h` with a square notch cut into its top rim (4.8 x 4.8
@@ -2097,6 +2135,43 @@ fn a_round_past_a_mitred_slot_end_strip_rolls_onto_the_plane_beyond() {
         );
         let got = valid_volume(&mut s, "Tab");
         assert!((got - expected).abs() < 5e-3, "R{radius}: {got} mm^3, expected {expected}");
+    }
+}
+
+/// #28674: the triangular upper prism changes the turn at each upright
+/// rail's step, so the two ten-millimetre sections remove different areas.
+#[test]
+fn step_corner_rounds_and_chamfers_on_the_reported_triangular_prism() {
+    let (width, depth, height) = (68.0_f64, 28.0_f64, 10.0_f64);
+    let slope = (depth / width).det_atan();
+    let before = width * depth * height + width * depth / 2.0 * height;
+    for (x, y, turn) in [(-33.0, -13.0, std::f64::consts::FRAC_PI_2 + slope), (35.0, 15.0, std::f64::consts::PI - slope)] {
+        for (command, size) in [("solid.fillet", "radius"), ("solid.chamfer", "distance")] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-33, -13], "p1": [35, 15]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": height, "body_name": "Block"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": height}));
+            run(&mut s, "sketch.line", json!({"points": [[-33, -13], [35, 15], [-33, 15]], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": height, "operation": "join", "targets": ["Block"]}));
+            assert!((volume(&mut s) - before).abs() < before * 1e-9);
+            run(&mut s, command, json!({"edges": [[x, y, 5], [x, y, 15]], size: 2, "tangent_chain": true}));
+            // Exterior turns are pi/2 below the step and pi minus the
+            // triangle's interior angle above it. The zero-thickness step
+            // adds no volume: sum the two constant-section removals.
+            let area = |t: f64| {
+                if command == "solid.fillet" { 4.0 * ((t / 2.0).det_tan() - t / 2.0) } else { 4.0 * t.det_sin() / 2.0 }
+            };
+            let expected = before - height * area(std::f64::consts::FRAC_PI_2) - height * area(turn);
+            let actual = volume(&mut s);
+            assert!((actual - expected).abs() < expected * 1e-9, "{command} at ({x}, {y}): {actual} vs {expected}");
+            let measured = run(&mut s, "inspect.measure", json!({}));
+            assert_eq!(measured["body_count"], 1);
+            assert_eq!(measured["bodies"][0]["closed"], true);
+            assert_eq!(measured["bodies"][0]["kernel"]["shells"], 1);
+        }
     }
 }
 
