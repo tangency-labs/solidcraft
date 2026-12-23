@@ -8600,9 +8600,15 @@ fn vertices_shared_by_raised_boundary_edges_hold_the_larger_tolerance() {
 fn the_note_on_edges_off_their_faces_gives_the_gap_and_says_what_to_change() {
     let relative = "Edge tolerance relative to brep tolerance";
     let advice = "rebuild the faces there so that they meet, then export it again";
-    for (off, usable, held) in
-        [(5e-6, true, true), (7.5e-5, true, true), (0.00249, true, true), (0.00251, false, true), (0.0033, false, true), (0.00337, false, false), (0.02, false, false)]
-    {
+    for (off, usable, held) in [
+        (5e-6, true, true),
+        (7.5e-5, true, true),
+        (0.00249, true, true),
+        (0.00251, false, true),
+        (0.0033, false, true),
+        (0.00337, false, false),
+        (0.02, false, false),
+    ] {
         let s = one_solid(&block_with_a_wall_at(10.0 + off, [0.0; 4], [false; 4], false));
         let note = s.notes.iter().find(|n| n.contains("edges lie off their faces' surfaces")).unwrap_or_else(|| panic!("{off}: {:?}", s.notes));
         assert!(note.starts_with("4 edges lie off their faces' surfaces (up to "), "{note}");
