@@ -688,7 +688,9 @@ fn joined(k: &Kernel, c: &Corner<'_>, end: &End, tol: f64) -> Result<Vec<(NewCur
 
 /// Whether a new curve of the loop `curves` (each with whether it is new) crosses another. Two
 /// that adjoin cross where they meet again after parting ([`meet_again`]): at a tangent corner
-/// the intersector, to a thousandth, can also meet them beside the corner. ([`super::curved`]'s
+/// the intersector, to a thousandth, can also meet them beside the corner. Two that do
+/// not adjoin cross where they come within the tolerance of each other ([`held`]).
+/// ([`super::curved`]'s
 /// own check counts any point but the corner.)
 fn crosses(k: &Kernel, curves: &[(NewCurve, bool)], tol: f64) -> Result<bool> {
     let n = curves.len();
@@ -713,17 +715,69 @@ fn crosses(k: &Kernel, curves: &[(NewCurve, bool)], tol: f64) -> Result<bool> {
                 }
                 Err(e) => return searched(Err(e)),
             };
-            if apart > 1 && apart + 1 != n {
+            let adjoin = apart == 1 || apart + 1 == n;
+            // met, but at no parameters: along a stretch of both
+            if !adjoin && found.params1.is_empty() {
                 return Ok(true);
             }
             for (&on_a, &on_b) in found.params1.iter().zip(&found.params2) {
-                if meet_again(k, &a.curve, &b.curve, on_a, on_b, tol)? {
+                let again = if adjoin {
+                    meet_again(k, &a.curve, &b.curve, on_a, on_b, tol)?
+                } else {
+                    let p = a.curve.evaluate_point(k, on_a)?;
+                    held(k, &a.curve, &b.curve, (p, on_b, on_a), tol)?.is_some()
+                };
+                if again {
                     return Ok(true);
                 }
             }
         }
     }
     Ok(false)
+}
+
+/// Steps that settle where two curves meet ([`held`]).
+const HOLD_STEPS: u32 = 16;
+
+/// The meeting `met` of `line` and `target` the intersector found (the point, its parameter on
+/// `target` and on `line`), within the tolerance of both: the intersector takes two curves a
+/// thousandth apart for meeting (one that passes just beyond the other's end), so one not within
+/// it is settled on both curves, and `None` where they do not come that near.
+pub(super) fn held(
+    k: &Kernel,
+    line: &Curve,
+    target: &Curve,
+    met: (Point3, f64, f64),
+    tol: f64,
+) -> Result<Option<(Point3, f64, f64)>> {
+    let (p, mut t, mut along) = met;
+    if (target.evaluate_point(k, t)? - p).length() <= tol {
+        return Ok(Some(met));
+    }
+    let (on_target, on_line) = (target.natural_interval(), line.natural_interval());
+    for _ in 0..HOLD_STEPS {
+        let a = line.evaluate(k, along, 1, along >= on_line.max(), true)?;
+        let b = target.evaluate(k, t, 1, t >= on_target.max(), true)?;
+        let (Some(&p), Some(&u), Some(&q), Some(&v)) = (a.first(), a.get(1), b.first(), b.get(1))
+        else {
+            return Ok(None);
+        };
+        // the least squares step to where the two tangents come nearest
+        let gap = q - p;
+        let (uu, uv, vv) = (u.dot(u), u.dot(v), v.dot(v));
+        let den = uu * vv - uv * uv;
+        #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
+        if !(den > 0.0) {
+            return Ok(None);
+        }
+        let on_u = (gap.dot(u) * vv - gap.dot(v) * uv) / den;
+        let on_v = (gap.dot(u) * uv - gap.dot(v) * uu) / den;
+        along = on_line.clamp_value(along + on_u);
+        t = on_target.clamp_value(t + on_v);
+    }
+    let p = line.evaluate_point(k, along)?;
+    let near = (target.evaluate_point(k, t)? - p).length() <= tol;
+    Ok(near.then_some((p, t, along)))
 }
 
 /// Whether `a` and `b`, which share a corner, meet away from it at their parameters `on_a` and
