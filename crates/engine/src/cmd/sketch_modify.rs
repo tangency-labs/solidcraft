@@ -3697,20 +3697,56 @@ fn what_meets(sk: &Sketch, q: usize, at: &[usize], what: &str) -> String {
         return out;
     }
     let &[only] = at else { return String::new() };
-    let tied =
-        |e: usize| sk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::Coincident { p, q: r } if (p, r) == (e, q) || (p, r) == (q, e)));
-    let touches =
-        |i: usize| {
-            sk.curves.get(i).filter(|c| !c.construction).and_then(|c| c.kind.ends()).is_some_and(|(a, b)| {
-                a != q && b != q && [a, b].into_iter().any(|e| sk.point(e).is_some_and(|pe| pe.dist(pq) <= END_TOL) && !tied(e))
-            })
-        };
-    let untied: Vec<usize> = (0..sk.curves.len()).filter(|i| !sk.is_linked_curve(*i) && !sk.is_ellipse_axis(*i) && touches(*i)).collect();
-    if untied.is_empty() {
+    // The points tied to the corner, one through another, as Tie Loose Ends counts them: ends drawn
+    // from the origin are each tied to it, and so to each other.
+    let ties: Vec<(usize, usize)> = sk
+        .constraints
+        .iter()
+        .filter_map(|k| match k.kind {
+            ConstraintKind::Coincident { p, q } => Some((p, q)),
+            _ => None,
+        })
+        .collect();
+    let beside = |e: usize| ties.iter().filter_map(move |&(p, r)| if p == e { Some(r) } else { (r == e).then_some(p) });
+    let mut place = std::collections::BTreeSet::from([q]);
+    let mut next = vec![q];
+    while let Some(e) = next.pop() {
+        next.extend(beside(e).filter(|r| place.insert(*r)));
+    }
+    // The curves with an end at the corner's place that isn't its point, by whether that end is
+    // tied to it.
+    let (mut tied, mut untied, mut ends) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, c) in sk.curves.iter().enumerate() {
+        let Some((a, b)) = c.kind.ends().filter(|(a, b)| !c.construction && *a != q && *b != q) else { continue };
+        if sk.is_linked_curve(i) || sk.is_ellipse_axis(i) {
+            continue;
+        }
+        let near = |e: &usize| sk.point(*e).is_some_and(|pe| pe.dist(pq) <= END_TOL);
+        match [a, b].into_iter().find(near) {
+            Some(e) if place.contains(&e) => {
+                tied.push(i);
+                ends.push(e);
+            }
+            Some(_) => untied.push(i),
+            None => {}
+        }
+    }
+    let mut meets = Vec::new();
+    if !tied.is_empty() {
+        let end = if tied.len() == 1 { "ends" } else { "end" };
+        // The point that ties them, when it is none of their ends.
+        let via = beside(q).find(|p| !ends.contains(p)).and_then(|p| sk.points.get(p));
+        let how = via.map_or("tied to it".to_string(), |p| format!("tied through `{}`", p.id));
+        meets.push(format!("{} {end} at the same place, {how} (give the two {what} as `a` and `b`)", names(&tied)));
+    }
+    if !untied.is_empty() {
+        let (end, be) = if untied.len() == 1 { ("ends", "isn't") } else { ("end", "aren't") };
+        meets.push(format!("{} {end} at the same place but {be} tied to it (use Tie Loose Ends first)", names(&untied)));
+    }
+    if meets.is_empty() {
         return String::new();
     }
-    let (end, be) = if untied.len() == 1 { ("ends", "isn't") } else { ("end", "aren't") };
-    format!("; only {} ends at `{corner}`: {} {end} at the same place but {be} tied to it (use Tie Loose Ends first)", id(only), names(&untied))
+    format!("; only {} ends at `{corner}`: {}", id(only), meets.join("; "))
 }
 
 /// A corner of two lines: (line a, line b, corner point, far end of a, far end of b). A fillet

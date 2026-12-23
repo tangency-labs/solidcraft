@@ -4815,6 +4815,39 @@ fn a_fillet_refusal_names_the_end_that_is_not_tied_to_the_corner() {
     run(&mut s, "sketch.fillet", json!({"points": ["l2.start"], "radius": 2}));
 }
 
+/// Lines drawn from the origin are tied to each other through it: there is nothing for Tie Loose
+/// Ends to tie, so the refusal says what does round the corner, and it does.
+#[test]
+fn a_fillet_refusal_at_the_origin_says_to_give_the_two_lines() {
+    let refused = |s: &mut Session, cmd: &str, p: Value| s.execute(cmd, &p).unwrap_err().to_string();
+    // A closed triangle from the origin.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 20], [0, 0]], "ids": ["l1", "l2", "l3"]}));
+    let k = sketch(&s);
+    let corner = k.points[k.resolve_point("l1.start").unwrap()].id.clone();
+    assert_ne!(corner, "origin", "the line has a start of its own, tied to the origin");
+    let e = refused(&mut s, "sketch.fillet", json!({"points": ["l1.start"], "radius": 2}));
+    let says = format!("only `l1` ends at `{corner}`: `l3` ends at the same place, tied through `origin` (give the two lines as `a` and `b`)");
+    assert!(e.contains(&says) && !e.contains("Tie Loose Ends"), "{e}");
+    let e = refused(&mut s, "sketch.chamfer.equal_distance", json!({"points": ["l1.start"], "distance": 2}));
+    assert!(e.contains(&says), "{e}");
+    run(&mut s, "sketch.fillet", json!({"a": "l1", "b": "l3", "radius": 2}));
+
+    // Three lines of their own from the origin, and one that only touches them there.
+    let mut s = new_sketch();
+    for (id, to) in [("l1", [20, 0]), ("l2", [0, 20]), ("l3", [-20, -5])] {
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], to], "ids": [id]}));
+    }
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [5, -20]], "ids": ["l4"], "infer": false}));
+    let k = sketch(&s);
+    let e = refused(&mut s, "sketch.fillet", json!({"points": ["l1.start"], "radius": 2}));
+    assert!(e.contains("`l2`, `l3`") && e.contains("tied through `origin` (give the two lines as `a` and `b`)"), "{e}");
+    let start = k.resolve_point("l4.start").unwrap();
+    let loose = solidcraft_sketch::loose_ends(&k).untied.iter().any(|u| u.point == start);
+    assert_eq!(e.contains("`l4` ends at the same place but isn't tied to it (use Tie Loose Ends first)"), loose, "{e}");
+    run(&mut s, "sketch.fillet", json!({"a": "l1", "b": "l2", "radius": 2}));
+}
+
 #[test]
 fn fillet_circle_and_radial_line() {
     let mut s = new_sketch();
