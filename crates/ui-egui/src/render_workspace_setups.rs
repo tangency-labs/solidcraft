@@ -521,6 +521,8 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 container_generator: _,
                 kernel: _,
                 deleted_feature_names: _,
+                // Which rebuilt face a kept body's face is: only Use Rebuilt Body reads it.
+                kept_faces: _,
                 user_parameter_groups: _,
                 weld_symbol_look: _,
                 next_id,

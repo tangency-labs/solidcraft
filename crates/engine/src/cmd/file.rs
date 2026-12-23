@@ -4345,6 +4345,12 @@ impl Session {
         if !self.keep_print_faces && !design.print_faces.is_empty() {
             design.to_mut().print_faces.clear();
         }
+        // The body behind a kept one, as it was before this session's edits, is in no file: what
+        // is on the saved faces is noted against it here.
+        let kept_faces = self.kept_faces_to_save();
+        if !kept_faces.is_empty() {
+            design.to_mut().kept_faces.extend(kept_faces);
+        }
         // A sketch edited with the timeline rolled to it: the file holds the position the edit
         // returns to, not the temporary rollback (#14010).
         if let Some(marker) = self.sketch_restore_marker() {

@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
+use solidcraft_doc::face_anchor::KeptFace;
 use solidcraft_doc::{BodyName, Document, Feature, FeatureKind, ModelBody};
 
 use super::CommandSpec;
@@ -128,6 +129,34 @@ impl Watch {
                 }
             }
         }
+    }
+}
+
+impl Session {
+    /// What a save writes into [`Document::kept_faces`]: once an edit has changed the body behind
+    /// a kept one, only this session still has that body as it was, where the saved faces lie. For
+    /// each saved face something is on, and not written already, the face of that body it is.
+    pub(crate) fn kept_faces_to_save(&self) -> Vec<(String, KeptFace)> {
+        let mut out = Vec::new();
+        for k in kept_as_saved(&self.doc) {
+            let (Some(remove), Some(first)) = (k.remove, self.kept_watch.first.get(&k.base)) else { continue };
+            let Some(base) = self.model.result(k.base).filter(|r| !r.skipped && !r.stale) else { continue };
+            let before = self.model.state_before(remove);
+            let (Some(saved), Some(now)) = (base.state.body(&k.body), before.body(&k.rebuilt)) else { continue };
+            let Ok(Some(named)) = named_faces_of(&self.doc, k.base) else { continue };
+            let faces = solidcraft_doc::naming::face_names(saved);
+            let wanted: Vec<bool> =
+                faces.iter().map(|name| !name.is_empty() && named.has(k.base, name) && !self.doc.kept_faces.contains_key(name)).collect();
+            if !wanted.contains(&true) || difference(first, now).is_none() {
+                continue;
+            }
+            for (old, new) in faces.iter().zip(rebuilt_names(saved, None, first, &wanted)) {
+                if let Some(face) = new.and_then(|new| self.doc.kept_face(first, &new)) {
+                    out.push((old.clone(), face));
+                }
+            }
+        }
+        out
     }
 }
 
@@ -424,6 +453,8 @@ fn named_faces_of(doc: &Document, base: u64) -> Result<Option<NamedFaces>> {
     let at = doc.feature_index(base).unwrap_or(usize::MAX);
     let mut rest = doc.clone();
     rest.features = doc.features.iter().skip(at.saturating_add(1)).cloned().collect();
+    // What a save noted of the faces is nothing put on them.
+    rest.kept_faces.clear();
     let text = serde_json::to_string(&rest).map_err(|e| bad(CMD, e.to_string()))?;
     if !text.contains(&format!("F{base}:face")) {
         return Ok(None);
@@ -557,6 +588,8 @@ fn use_rebuilt(s: &mut Session, p: &Value) -> Result<Value> {
         let mut map: BTreeMap<String, Option<String>> = BTreeMap::new();
         let names = rebuilt_names(saved, s.kept_watch.first.get(&k.base), rebuilt, &wanted);
         for (old, new) in faces.iter().zip(names) {
+            // A face a save noted is that one: by place, an edit since may give another.
+            let new = doc.kept_faces.get(old).map(|face| face.name.clone()).or(new);
             if !old.is_empty() && new.is_some() {
                 map.entry(old.clone()).and_modify(|previous| *previous = None).or_insert(new);
             }
@@ -609,6 +642,7 @@ fn use_rebuilt(s: &mut Session, p: &Value) -> Result<Value> {
         super::remove_history::move_faces(&mut doc, k.base, &k.body, &map)?;
     }
     drop(probe);
+    doc.kept_faces.retain(|name, _| !gone.iter().any(|base| name.starts_with(&format!("F{base}:face:"))));
     let mut deleted = Vec::new();
     for id in &gone {
         if doc.feature(*id).is_some() {

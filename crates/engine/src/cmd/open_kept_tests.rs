@@ -877,3 +877,35 @@ fn a_look_is_lost_only_with_its_face() {
     assert_eq!(said(&boxed(0., 1)), None, "the same faces, found by their place");
     assert_eq!(said(&boxed(500., 1)).as_deref(), Some("the appearance of 2 faces could not be kept"));
 }
+
+/// The same after a save and an open, when only the file is left of the edit (issue 36930). The
+/// fixture is the 40 x 40 x 10 plate with a boss of radius 3 and height 5 on its top face, saved by
+/// 0.69.0, which keeps the plate as it was saved. Made 14 thick, the plate's top moves from z = 0 to
+/// 4, and the boss goes with it: it reaches z = 9. The extra 4 mm of plate is the 40 x 40 square
+/// less the bore of radius 5 at 30 degrees to its axis (an ellipse of area 25 pi / cos 30).
+#[test]
+fn a_boss_on_a_moved_face_follows_to_the_rebuilt_body_after_a_save_and_an_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plate.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/plate-boss-kept-0.69.0.sc")).unwrap();
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    assert_eq!(s.kept_as_saved().len(), 1);
+    s.execute("parameters.change", &json!({"name": "d3", "expression": "14 mm"})).unwrap();
+    let edited = dir.path().join("edited.sc");
+    s.execute("file.save_as", &json!({"path": edited})).unwrap();
+
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": edited})).unwrap();
+    let reply = s.execute("timeline.use_rebuilt", &json!({})).unwrap();
+    assert!(reply.get("failing").is_none(), "{reply}");
+    let pi = std::f64::consts::PI;
+    let slab = 4.0 * (40.0 * 40.0 - 25.0 * pi / (3.0_f64.sqrt() / 2.0));
+    let boss = pi * 9.0 * 5.0;
+    // 15079.545: the rebuilt plate 10 thick, as above.
+    assert!((volume(&s, "Body1") - (15079.545 + slab + boss)).abs() < 1e-2, "{:?}", volumes(&s));
+    let top = s.model.state().body("Body1").unwrap().measure().unwrap().bbox.max;
+    assert!((top.z - 9.0).abs() < 1e-6, "{top:?}");
+    assert!(s.doc.kept_faces.is_empty());
+    crate::wait_for_kept_designs();
+}
