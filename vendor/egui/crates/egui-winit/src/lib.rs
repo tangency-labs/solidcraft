@@ -102,6 +102,8 @@ pub struct State {
     modifiers: egui::Modifiers,
 
     pointer_pos_in_points: Option<egui::Pos2>,
+    /// SolidCraft: where the pointer was when it last left the window, see [`button_event_pos`].
+    left_pos_in_points: Option<egui::Pos2>,
     any_pointer_button_down: bool,
     current_cursor_icon: Option<egui::CursorIcon>,
 
@@ -185,6 +187,7 @@ impl State {
             egui_input,
             modifiers: egui::Modifiers::default(),
             pointer_pos_in_points: None,
+            left_pos_in_points: None,
             any_pointer_button_down: false,
             current_cursor_icon: None,
             current_custom_cursor: None,
@@ -417,6 +420,8 @@ impl State {
                 }
             }
             WindowEvent::CursorLeft { .. } => {
+                // SolidCraft: a leave repeated with no motion between keeps the first one's place.
+                self.left_pos_in_points = self.pointer_pos_in_points.or(self.left_pos_in_points);
                 self.pointer_pos_in_points = None;
                 self.egui_input.events.push(egui::Event::PointerGone);
                 EventResponse {
@@ -885,10 +890,12 @@ impl State {
         state: winit::event::ElementState,
         button: winit::event::MouseButton,
     ) {
-        if let Some(pos) = self.pointer_pos_in_points
+        let pressed = state == winit::event::ElementState::Pressed;
+        // SolidCraft: a release after the pointer left is not dropped.
+        if let Some(pos) =
+            button_event_pos(pressed, self.pointer_pos_in_points, self.left_pos_in_points)
             && let Some(button) = translate_mouse_button(button)
         {
-            let pressed = state == winit::event::ElementState::Pressed;
 
             self.egui_input.events.push(egui::Event::PointerButton {
                 pos,
@@ -1603,6 +1610,18 @@ fn translate_mouse_button(button: winit::event::MouseButton) -> Option<egui::Poi
             other_button_number(code).and_then(egui::PointerButton::from_number)
         }
     }
+}
+
+/// SolidCraft: where a button event happened: at the pointer, or for a release once the pointer
+/// has left the window, where it was when it left. The window that took the press is told of its
+/// release wherever that happens, and without it the button would stay down in egui. A press
+/// with no pointer in the window has no place and is dropped.
+fn button_event_pos(
+    pressed: bool,
+    pointer: Option<egui::Pos2>,
+    left: Option<egui::Pos2>,
+) -> Option<egui::Pos2> {
+    pointer.or(if pressed { None } else { left })
 }
 
 /// SolidCraft: the number of a button winit reports as `MouseButton::Other(code)`, counted as
@@ -2773,6 +2792,20 @@ pub fn short_window_event_description(event: &winit::event::WindowEvent) -> &'st
 
 #[cfg(test)]
 mod tests {
+    /// SolidCraft: a release after the pointer left the window is reported where it left; a press
+    /// there is not reported.
+    #[test]
+    fn a_release_outside_the_window_is_reported_where_the_pointer_left() {
+        use super::button_event_pos;
+        let (here, left) = (egui::pos2(10.0, 20.0), egui::pos2(450.0, 290.0));
+        assert_eq!(button_event_pos(false, None, Some(left)), Some(left));
+        assert_eq!(button_event_pos(true, None, Some(left)), None);
+        assert_eq!(button_event_pos(false, None, None), None);
+        for pressed in [true, false] {
+            assert_eq!(button_event_pos(pressed, Some(here), Some(left)), Some(here));
+        }
+    }
+
     /// SolidCraft: a button past Back and Forward reaches egui as button 6 and up, by the code
     /// this platform's winit backend reports for it; codes for the first five buttons give none.
     #[test]

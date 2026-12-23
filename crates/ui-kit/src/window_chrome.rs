@@ -1624,6 +1624,29 @@ mod tests {
         }
     }
 
+    /// The same way out, but the button is let go outside after the repeated leave: the release is
+    /// reported where the pointer left, ends the drag there, and nothing is held on the way back.
+    #[test]
+    fn a_widgets_drag_released_outside_after_a_repeated_leave_ends_there() {
+        let (at, out) = (pos2(50.0, 290.0), pos2(450.0, 290.0));
+        let mut h = Hooked::new();
+        let stopped = std::cell::Cell::new(false);
+        let widget = |ui: &mut egui::Ui| {
+            let response = ui.interact(Rect::from_center_size(at, vec2(20.0, 16.0)), egui::Id::unique("edge-drag"), egui::Sense::drag());
+            stopped.set(response.drag_stopped());
+        };
+        h.frame(vec![Event::PointerMoved(at)], true, widget);
+        h.frame(h.press(at, Default::default()), true, widget);
+        h.frame(vec![Event::PointerGone, Event::PointerMoved(out)], true, widget);
+        h.frame(vec![Event::PointerGone], true, widget);
+        assert!(!stopped.get());
+        let up = Event::PointerButton { pos: out, button: PointerButton::Primary, pressed: false, modifiers: Default::default() };
+        h.frame(vec![up], true, widget);
+        assert!(stopped.get(), "the release ends it");
+        h.frame(vec![Event::PointerMoved(pos2(200.0, 290.0))], true, widget);
+        assert!(!h.ctx.input(|i| i.pointer.primary_down()));
+    }
+
     #[test]
     fn a_mirrored_stylus_touch_start_keeps_its_pointer_press() {
         let ctx = crate::test_support::context();
