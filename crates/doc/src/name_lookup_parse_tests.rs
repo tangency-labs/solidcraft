@@ -30,7 +30,13 @@ fn locate_in_old<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clon
         Some(FaceHit { body, face, point, verified: naming::names(b).verified(face), on_point: distance <= (b.body.size() * 1e-3).max(1e-3) })
     };
     let Some((level, faces)) = best else {
-        return resuffixed_face(&stem, name, pick, found).map_or_else(|| recover_numbered_sphere_face(bodies, name, pick), Ok);
+        return resuffixed_face(&stem, name, pick, found).map_or_else(
+            || match recover_numbered_sphere_face(bodies.clone(), name, pick) {
+                Err(Miss::Gone) => whole_round_at_pick(bodies, name, pick).ok_or(Miss::Gone),
+                other => other,
+            },
+            Ok,
+        );
     };
     if let [one] = faces.as_slice() {
         return found(*one).ok_or(Miss::Gone);

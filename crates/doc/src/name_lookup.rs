@@ -2279,6 +2279,38 @@ fn recover_numbered_sphere_face<'a>(bodies: impl Iterator<Item = (usize, &'a Mod
     found.ok_or(Miss::Gone)
 }
 
+/// The fillet or chamfer face a stored name gives as the blend of a piece of a face
+/// (`F5:blend(F1:side#2|F1:top)`), once that face is whole: a cut that no longer leaves a strip
+/// beside a cone's seam makes one wall of two, and its round is `F5:blend(F1:side|F1:top)` (#13802).
+/// The name alone can't tell it from the round of another piece, gone since, so it is taken only
+/// when it is the one face that blend still has between the two faces and `pick` lies on it. A
+/// piece of the round itself (`F5:blend(F1:side|F1:top)#1`) was less than the round, and stays lost.
+fn whole_round_at_pick<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)>, name: &str, pick: Option<Vec3>) -> Option<FaceHit> {
+    let p = pick.filter(|p| p.is_finite())?;
+    let name = crate::persistent_name::written_now(name);
+    let (core, at) = crate::history_names::instance_suffix(&name);
+    if strip_piece(core) != core {
+        return None;
+    }
+    let whole = naming::blend_stem(core).filter(|whole| whole != core)?;
+    let mut only: Option<(usize, &ModelBody, usize, bool)> = None;
+    for (bi, b) in bodies.filter(|(_, b)| !b.body.is_mesh()) {
+        for (face, own) in naming::names(b).faces.iter().enumerate().filter(|(_, own)| own.contains(":blend")) {
+            let own = crate::persistent_name::written_now(own);
+            let (own, here) = crate::history_names::instance_suffix(&own);
+            if here == at && naming::blend_stem(own).as_deref() == Some(whole.as_str()) {
+                if only.is_some() {
+                    return None;
+                }
+                only = Some((bi, b, face, own == whole));
+            }
+        }
+    }
+    let (body, b, face, _) = only.filter(|(.., is_whole)| *is_whole)?;
+    let (_, point) = on_face(b, face, p)?;
+    Some(FaceHit { body, face, point, verified: naming::names(b).verified(face), on_point: true })
+}
+
 /// An edge touching a sphere face saved by its old boolean result index. If the name has such
 /// a side, both sides and the saved point must match; a different edge of the other face is unsafe.
 fn recover_numbered_sphere_edge(b: &ModelBody, names: &Names, wanted: &str, near: Vec3) -> Option<Result<EdgeHit, String>> {
@@ -3359,7 +3391,13 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
         Some(FaceHit { body, face, point, verified: naming::names(b).verified(face), on_point: distance <= (b.body.size() * 1e-3).max(1e-3) })
     };
     let Some((level, faces)) = best else {
-        return resuffixed_face(&stem, name, pick, found).map_or_else(|| recover_numbered_sphere_face(bodies, name, pick), Ok);
+        return resuffixed_face(&stem, name, pick, found).map_or_else(
+            || match recover_numbered_sphere_face(bodies.clone(), name, pick) {
+                Err(Miss::Gone) => whole_round_at_pick(bodies, name, pick).ok_or(Miss::Gone),
+                other => other,
+            },
+            Ok,
+        );
     };
     if let [one] = faces.as_slice() {
         return found(*one).ok_or(Miss::Gone);
@@ -4457,6 +4495,38 @@ mod tests {
         let faces = vec![blend.into(), "F2:side:l1".into(), "F2:side:l2".into(), "F2:side:l3".into(), "F2:side:l4".into(), "F2:top".into()];
         body.names = NameCell::known(Arc::new(faces));
         body
+    }
+
+    /// A round saved as the blend of a piece of a face, once that face is whole: found where it was
+    /// picked, when it is the only one its fillet has between those two faces (#13802).
+    #[test]
+    fn a_round_of_a_piece_is_found_where_it_was_picked_once_the_face_is_whole() {
+        let body = blend_named_box(false);
+        let centre = |face: usize| body.body.faces(0.01).unwrap().iter().find(|f| f.index == face).unwrap().centroid;
+        let locate = |body: &ModelBody, name: &str, p: Option<Vec3>| locate_in(std::iter::once((0, body)), name, p).ok().map(|hit| hit.face);
+        for saved in ["F5:blend(F2:side:l1#2|F2:top)", "F5:blend(F2:side:l1#[F2:side:l9]|F2:top)"] {
+            assert_eq!(locate(&body, saved, Some(centre(0))), Some(0), "{saved}");
+            // All the other faces: the round of another piece, gone since, was picked there.
+            for face in 1..6 {
+                assert_eq!(locate(&body, saved, Some(centre(face))), None, "{saved} at face {face}");
+            }
+            assert_eq!(locate(&body, saved, None), None, "{saved}: no point saved");
+            assert_eq!(locate(&body, &format!("{saved}@F9.1"), Some(centre(0))), None, "{saved}: a copy's round");
+        }
+        for piece in ["F5:blend(F2:side:l1|F2:top)#1", "F5:blend(F2:side:l1#2|F2:top)#1"] {
+            assert_eq!(locate(&body, piece, Some(centre(0))), None, "{piece}: only a part of the round");
+        }
+        assert_eq!(locate(&body, "F6:blend(F2:side:l1#2|F2:top)", Some(centre(0))), None, "another fillet");
+        assert_eq!(locate(&body, "F5:blend(F2:side:l2#2|F2:top)", Some(centre(0))), None, "another edge");
+
+        // Two rounds between the same two faces: neither is chosen.
+        for second in ["F5:blend(F2:side:l1|F2:top)", "F5:blend(F2:side:l1#[F2:side:l4]|F2:top)"] {
+            let mut two = blend_named_box(false);
+            let mut faces = vec!["F5:blend(F2:side:l1|F2:top)".to_string(), second.to_string()];
+            faces.extend((1..5).map(|i| format!("F2:side:l{i}")));
+            two.names = NameCell::known(Arc::new(faces));
+            assert_eq!(locate(&two, "F5:blend(F2:side:l1#2|F2:top)", Some(centre(0))), None, "beside {second}");
+        }
     }
 
     #[test]
