@@ -162,149 +162,34 @@ fn shallow_band_a_rod_a_hair_into_a_thin_tube_joins_it() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// tangency-labs/solidcraft#31835: holes in a row, and six round a ring, that overlap their
-/// neighbours by a hair, a long way from the origin, where the strip proof took the rounding of
-/// the coordinates for a wall off its cylinder. Neighbours share a lens (`lens_area`) and no
-/// three holes a point, so n holes with m pairs of neighbours take n π r² − m L off the plate's
-/// section. The row leaves one solid; the ring, whose neighbours are one ring radius apart (a
-/// regular hexagon), cuts the middle free and leaves two. A rod's seam stays an edge once its
-/// wall is cut in two, so it counts one face more. The row's faces after its first hole: six of
-/// the plate and one wall. After hole `i`, counted from 0: six of the plate, two walls for each
-/// end hole and three for each between, `7 + 3i`. The ring's: the disc's wall, an outer and an
-/// inner wall for each hole, one more for each hole's seam, and a top and a bottom for each
-/// solid. The row's gaps stop short of the intersection tolerance itself, 2e-5: there the
-/// rounding of the coordinates puts an overlap on either side of it, and a row this far off is
-/// not closed yet.
-#[test]
-#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
-fn shallow_band_overlapping_holes_far_from_the_origin_open_into_one() {
-    all_fixes();
-    let far = [100000.0, -200000.0, 50000.0];
-    let mut wrong = Vec::new();
-    for (r, height) in [(4.0, 10.0), (0.04, 0.1), (0.04, 10.0)] {
-        for gap in [1.1e-5, 1.3e-5, 1.5e-5, 1.8e-5] {
-            let base = [far[0] - 11.0 * r, far[1] - 5.0 * r, far[2]];
-            let mut plate = make_box(base, [30.0 * r, 10.0 * r, height]).unwrap();
-            for i in 0..5_u8 {
-                let x = far[0] + f64::from(i) * (2.0 * r - gap);
-                let hole = rod([x, far[1], far[2]], r, height);
-                let what = format!("row, r {r}, height {height}, gap {gap}, hole {i}");
-                let holes = f64::from(i) + 1.0;
-                let want = height
-                    * (300.0 * r * r - holes * PI * r * r
-                        + f64::from(i) * lens_area(r, 2.0 * r - gap));
-                let faces = 7 + 3 * usize::from(i);
-                let made = boolean(
-                    round_tripped(&plate),
-                    round_tripped(&hole),
-                    BooleanOp::Subtract,
-                );
-                let Some(cut) = shallow_band_judge(&what, made, (1, faces), want, &mut wrong)
-                else {
-                    wrong.push(shallow_band_trace(&plate, &hole, [x - r, far[1], far[2]]));
-                    break;
-                };
-                plate = cut;
-            }
-        }
-    }
-    let (radius, r, ring, height) = (0.4, 0.05, 0.09998, 0.1);
-    let hole = |i: u8| {
-        let (s, c) = det::sin_cos(f64::from(i) * TAU / 6.0);
-        rod([far[0] + ring * c, far[1] + ring * s, far[2]], r, height)
-    };
-    let mut tools = hole(0);
-    for i in 1..6 {
-        tools = match boolean(
-            round_tripped(&tools),
-            round_tripped(&hole(i)),
-            BooleanOp::Union,
-        ) {
-            Ok(Some(tools)) => tools,
-            other => {
-                wrong.push(format!("ring, joining hole {i}: {other:?}"));
-                break;
-            }
-        };
-    }
-    let made = boolean(
-        round_tripped(&rod(far, radius, height)),
-        round_tripped(&tools),
-        BooleanOp::Subtract,
-    );
-    let want = height * (PI * radius * radius - 6.0 * PI * r * r + 6.0 * lens_area(r, ring));
-    shallow_band_judge("ring", made, (2, 23), want, &mut wrong);
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
-
 /// Adds what is wrong with `made` to `wrong`: a refusal, a body the check fails, other than
 /// `solids` solids and `faces` faces, or a volume off `want` by over 1e-8 of it (the volume's
-/// own tolerance). The body where nothing is.
+/// own tolerance).
 fn shallow_band_judge(
     what: &str,
     made: Result<Option<Body>, Error>,
     (solids, faces): (usize, usize),
     want: f64,
     wrong: &mut Vec<String>,
-) -> Option<Body> {
+) {
     let body = match made {
         Ok(Some(body)) => body,
         other => {
             wrong.push(format!("{what}: {other:?}"));
-            return None;
+            return;
         }
     };
     let report = body.check(CheckLevel::All).unwrap();
     let found = (body.solid_count().unwrap(), body.counts().unwrap()[0]);
     let measured = volume(&body);
     if report.is_valid() && found == (solids, faces) && (measured - want).abs() <= 1e-8 * want {
-        return Some(body);
+        return;
     }
     wrong.push(format!(
         "{what}: {found:?} solids and faces of {measured}, want {:?} of {want}: {}",
         (solids, faces),
         report.text
     ));
-    None
-}
-
-/// What the check says of each of two operands as they are, and the edges within 0.1 of `at`
-/// that each has once the other is imprinted on it: their ends from `at`, tolerance and faces.
-fn shallow_band_trace(a: &Body, b: &Body, at: [f64; 3]) -> String {
-    use std::fmt::Write as _;
-
-    let mut out = String::new();
-    for (name, body, tool) in [("body", a, b), ("tool", b, a)] {
-        let report = round_tripped(body).check(CheckLevel::All).unwrap();
-        if !report.is_valid() {
-            writeln!(out, "  {name} alone: {}", report.text).unwrap();
-        }
-        let imprinted = match imprint_edges(round_tripped(body), round_tripped(tool)) {
-            Ok((imprinted, _)) => imprinted,
-            Err(e) => {
-                writeln!(out, "  {name}: {e:?}").unwrap();
-                continue;
-            }
-        };
-        let (record, _) = imprinted.to_record().unwrap();
-        for (i, e) in record.edges.iter().enumerate() {
-            let ends = e.vertices.map(|v| {
-                let p = record.vertices[v as usize].point;
-                [p[0] - at[0], p[1] - at[1], p[2] - at[2]]
-            });
-            if ends.iter().any(|p| p[0].abs().max(p[1].abs()) > 0.1) {
-                continue;
-            }
-            let faces: Vec<_> = e.uses.iter().map(|u| u.face).collect();
-            writeln!(
-                out,
-                "  {name} edge {i}: {ends:?} tolerance {:e} faces {faces:?}",
-                e.tolerance
-            )
-            .unwrap();
-        }
-    }
-    out
 }
 
 /// The roofs touch at x = 0. For a positive gap they share only the

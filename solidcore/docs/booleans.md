@@ -1047,10 +1047,7 @@ What the port does today:
   off it) still fails in the intersection before the strips are classified for most of the
   band (status 1001, or a body the check fails), as it did before #24065; and the strips of
   cones, and of one cylinder inside another, are not merged, except the bands all round of a
-  ball centred on a cone's or a cylinder's axis. An edge's point is on the strip's cylinder, and
-  a ruling along its axis, to the rounding of the coordinates as well as to 1e-9 of the radius or
-  the length: for a wall of radius 0.04 at 200000 from the origin the latter alone is of the size
-  of the rounding, and the strips there were not merged.
+  ball centred on a cone's or a cylinder's axis.
   Two cylinders whose axes run at an angle and pass each other δ nearer than touching cross in
   one small loop, and each wall's patch inside the loop takes the class of the point a hundred
   intersection tolerances inside the other wall on the axes' common perpendicular (

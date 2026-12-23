@@ -119,7 +119,6 @@ use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::p2::TANGENT_FIELD_TYPE;
 use crate::curve::curve::p7::PropertyAnalysisOptions;
 use crate::curve::curve::{Curve, CurveKind, CurvePropertyType};
-use crate::curve::ellipse::Ellipse;
 use crate::error::nurbs::NurbsFailure;
 use crate::error::{ignore_status, Result, SolidError};
 use crate::geom::a_object;
@@ -139,8 +138,8 @@ use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::{OperandObject, SolutionType};
 use crate::geom::tol::{
-    approx_tol3d, approx_tol_3d, are_same, are_same_to_tol, contact_reach, is_degenerate_curve,
-    is_zero, is_zero_to_tol, tol3d, xsect_tol_3d_from_zones, zone_tol_3d_of_curve, SmallTopoType,
+    approx_tol3d, approx_tol_3d, are_same, are_same_to_tol, is_degenerate_curve, is_zero,
+    is_zero_to_tol, tol3d, xsect_tol_3d_from_zones, zone_tol_3d_of_curve, SmallTopoType,
     ANG_TOL_DEG, ZONE_TOL_3D,
 };
 use crate::geom::vector3d::asin as sm_asin;
@@ -1789,8 +1788,7 @@ fn curve_step_interval(c: &Curve) -> Result<Extent1d> {
 
 /// `SmBSplineSurface::HasSameParameterization(eAnalyticDirection, eNurbDirection,
 /// cpOtherCurve)` of the curve with STEP interval `curve_anal` and unique knots and
-/// multiplicities `curve_knots`. The intervals may differ by `rounding` more than upstream
-/// allows, in their own units (not upstream: [`angle_rounding_deg`]).
+/// multiplicities `curve_knots`.
 fn has_same_parameterization(
     k: &Kernel,
     s: &Surface,
@@ -1798,7 +1796,6 @@ fn has_same_parameterization(
     nurb_dir: SurfParamType,
     curve_anal: Extent1d,
     curve_knots: &(Vec<f64>, Vec<usize>),
-    rounding: f64,
 ) -> Result<bool> {
     // surface and Curve analytic parameterization locals
     let step = s.step_uv_domain();
@@ -1813,8 +1810,7 @@ fn has_same_parameterization(
     let (curve_knots, curve_mults) = curve_knots;
 
     // The surface and genCurve analytic domains must be compatible
-    let tol = EFF_ZERO * (1.0 + max2(surface_anal.max_dimension(), curve_anal.max_dimension()))
-        + rounding;
+    let tol = EFF_ZERO * (1.0 + max2(surface_anal.max_dimension(), curve_anal.max_dimension()));
     let mut rtn = surface_anal.is_contained_by(&curve_anal, tol)
         && curve_anal.is_contained_by(&surface_anal, tol);
 
@@ -1855,21 +1851,7 @@ fn has_same_parameterization_curve(
 ) -> Result<bool> {
     let anal = curve_step_interval(curve)?;
     let knots = curve_b_spline(k, curve)?.knots(None)?;
-    has_same_parameterization(k, s, analytic_dir, nurb_dir, anal, &knots, 0.0)
-}
-
-/// Not upstream (#31835): the angle, in degrees, that the rounding of its coordinates leaves
-/// open on a sweep circle: an angle measured from a point of the circle is off by that rounding
-/// over the radius, so a small circle far from the origin can measure its ends farther from the
-/// sweep's than the zero of an angle. 0 for a circle of no positive radius.
-fn angle_rounding_deg(circle: &Ellipse) -> f64 {
-    let radius = circle.x_radius();
-    if radius > 0.0 {
-        let size = circle.position().origin().max_dimension() + radius;
-        rad_to_deg(contact_reach(0.0, size) / radius)
-    } else {
-        0.0
-    }
+    has_same_parameterization(k, s, analytic_dir, nurb_dir, anal, &knots)
 }
 
 // ---- SmAxis2Placement ---------------------------------------------------------------
@@ -2301,7 +2283,6 @@ fn surf_of_revolution_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>
                 nurb_dir,
                 polar_curve.step_interval(),
                 &knots,
-                angle_rounding_deg(polar_curve),
             )?;
             rtn &= r.report(CLASS, 7, 0, same, EFF_ZERO, UNDEF)?;
 

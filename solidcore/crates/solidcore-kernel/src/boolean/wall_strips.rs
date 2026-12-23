@@ -116,12 +116,6 @@
 //! way to the nearest other face of that operand, and where that is under the intersection
 //! tolerance the patch is left to the radial sector ([`step_short_of_other_faces`]).
 //!
-//! **Rounding.** An edge's point is read as on `f`'s cylinder, and a line as along its axis, to
-//! [`PARALLEL`] of the radius or the length and the rounding of the coordinates
-//! ([`within_contact_tol`]). [`PARALLEL`] alone is no more than the rounding of the coordinates
-//! for a small wall far from the origin: 4e-11 for a radius of 0.04, where neighbouring numbers
-//! at 200000 are 2.9e-11 apart. A strip there was refused as one (#31835).
-//!
 //! | Rust | What |
 //! |------|------|
 //! | [`strip_witness`] | where a face is such a strip or band of a wall of the other operand, the point whose class it takes |
@@ -804,8 +798,6 @@ fn boundary(k: &Kernel, b: &Brep, f: FaceId, own: &Cylinder) -> Result<Option<Bo
         points: Vec::new(),
         rulings: Vec::new(),
     };
-    // the largest coordinate read, for the rounding of a point or a direction
-    let size = |p: Point3| p.max_dimension().max(own.origin.max_dimension()) + own.radius;
     for e in face4::edges(b, f, None, false, None)? {
         let (Some(s), Some(z)) = edge::start_end_vertices(b, e)? else {
             return Ok(None);
@@ -822,11 +814,7 @@ fn boundary(k: &Kernel, b: &Brep, f: FaceId, own: &Cylinder) -> Result<Option<Bo
                 let length = along.length();
                 if length.is_nan()
                     || length <= 0.0
-                    || !within_contact_tol(
-                        along.cross(own.axis).length(),
-                        PARALLEL * length,
-                        size(s).max(size(z)),
-                    )
+                    || along.cross(own.axis).length() > PARALLEL * length
                 {
                     return Ok(None);
                 }
@@ -834,10 +822,7 @@ fn boundary(k: &Kernel, b: &Brep, f: FaceId, own: &Cylinder) -> Result<Option<Bo
             }
             CurveKind::Ellipse(ellipse) if ellipse.is_circle() => {
                 // a circle on the cylinder is a cross section of it
-                let on = |p: Point3| {
-                    let off = (own.off_axis(p) - own.radius).abs();
-                    within_contact_tol(off, PARALLEL * own.radius, size(p))
-                };
+                let on = |p: Point3| (own.off_axis(p) - own.radius).abs() <= PARALLEL * own.radius;
                 if !(on(s) && on(z) && on(middle)) {
                     return Ok(None);
                 }

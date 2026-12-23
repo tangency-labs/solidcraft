@@ -1,1 +1,1 @@
-boolean: two holes crossing a hair into each other, and small overlapping holes far from the origin, give a closed solid instead of a refusal (#31835)
+boolean: two holes crossing at an angle a hair into each other give a closed solid instead of a refusal (#31835)
