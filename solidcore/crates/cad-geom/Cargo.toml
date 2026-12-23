@@ -19,10 +19,10 @@ categories = ["mathematics"]
 cad-mesh = { version = "0.1.0", path = "../cad-mesh" }
 solidcore-numerics = { version = "0.1.0", path = "../solidcore-numerics" }
 cad-values = { version = "0.1.0", path = "../cad-values" }
-serde = { version = "1", features = ["derive"] }
+serde = { workspace = true, features = ["derive"] }
 # det's transcendental functions (#13866): a pure-Rust libm, the same bits on every platform, where
 # std's methods call the platform's C library.
-libm = "0.2.16"
+libm = { workspace = true }
 
 [dev-dependencies]
 # The expected measures' written form (`expected_measure`), as the kernel cases write it.
