@@ -14,6 +14,20 @@ use super::body::{Body, SplitTool, refused};
 use super::unanswered;
 use crate::{PathSeg, PointPath, PointPiece, RegionWithHistory, Result, SweepOptions};
 
+/// Fit tools outside the supports and unite them.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn trim_and_union<T, S, E: From<crate::KernelError>>(
+    _tools: Vec<T>,
+    _supports: &[S],
+    _cut: impl FnMut(&T, &S) -> std::result::Result<Option<T>, E>,
+    _consumed: impl FnOnce(usize, &S) -> E,
+    _unite: impl FnOnce(&[&T]) -> std::result::Result<T, E>,
+) -> std::result::Result<Option<T>, E> {
+    refused("trim and union").map_err(E::from)
+}
+
 /// `body` with the corner at each vertex of `vertices` cut off by the plane through the points
 /// `distances` along its three straight edges.
 ///
@@ -30,6 +44,14 @@ pub fn chamfer_vertices(_body: &Body, _vertices: &[Vec3], _distances: [f64; 3]) 
 /// Always, in the stub build.
 pub fn fillet_chord(_body: &Body, _edges: &[Vec3], _chord: f64) -> Result<Body> {
     refused("fillet chord")
+}
+
+/// Curvature-continuous (G2) fillets of the edges nearest `edges`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_g2(_body: &Body, _edges: &[Vec3], _radius: f64) -> Result<Body> {
+    refused("fillet g2")
 }
 
 /// `crate::fillet` whose corners where three or more rounded edges meet are G2 patches, set
@@ -377,6 +399,14 @@ pub fn swept_volume(_b: &Body, _motion: &solidcraft_kernel_api::sweep::SolidMoti
     refused("swept volume")
 }
 
+/// [`swept_volume`] where the kernel joins it directly.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn swept_volume_direct(_b: &Body, _motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
+    refused("swept volume")
+}
+
 /// Bodies that together are [`swept_volume`], not joined.
 ///
 /// # Errors
@@ -582,6 +612,14 @@ pub fn as_surface(_body: &Body) -> Result<Body> {
     refused("as surface")
 }
 
+/// The closed shells of a surface body round material again.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fill_closed_shells(_body: &Body) -> Result<Body> {
+    refused("fill closed shells")
+}
+
 /// Faces of a body, picked by points on them, copied out as a surface body.
 ///
 /// # Errors
@@ -676,6 +714,21 @@ pub fn blend_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> {
 /// Always, in the stub build.
 pub fn fillet_max_each(_body: &Body, _edges: &[Vec3], _radius: f64, _turn: FilletTurn, _hint: Option<f64>) -> Result<Option<(Vec<f64>, Body)>> {
     refused("fillet max each")
+}
+
+/// Two equal rounds on the edges of a step that use up its riser, built as a pair where
+/// [`fillet_removing`] refuses them.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn paired_riser_rounds(
+    _refused: crate::KernelError,
+    _body: &Body,
+    _edges: &[Vec3],
+    _radius: f64,
+    _turn: FilletTurn,
+) -> Result<(Body, Vec<Vec3>)> {
+    refused("paired riser rounds")
 }
 
 /// Whether each pick takes a smooth edge, as a blend takes it (`blend_edges`): its faces meet

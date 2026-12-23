@@ -18,6 +18,7 @@
 //! | [`distance_to_surface`]      | `sm_DistanceToSurface`       |
 //! | [`edge_on_surface`]          | `sm_EdgeOnSurface`           |
 //! | [`creases`]                  | `sm_Creases`                 |
+//! | [`shallow_bore_creases`]     | none (#32233)                |
 //! | [`pieces_in_face`]           | `sm_PiecesInFace`            |
 //! | [`pieces_along_edges`]       | none (WR-717)                |
 //! | [`in_material`]              | `sm_InMaterial`              |
@@ -47,6 +48,10 @@
 //!   stops when none joins; the way round the face keeps the fork's bound (its edge
 //!   count). There is no recursion.
 //! - **Refusals.** `rcWhy` is the returned [`ExtendOutcome::Refused`] comment.
+
+mod shallow_bore;
+
+pub use shallow_bore::shallow_bore_creases;
 
 use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, CliffInput, OverflowDrop, OverflowInput};

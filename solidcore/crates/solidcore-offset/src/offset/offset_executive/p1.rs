@@ -693,21 +693,13 @@ impl OffsetExecutive {
         if self.operation != OffsetOperation::LocalOperation {
             return Ok(());
         }
-        let local_faces = &self.local_faces;
-        let moved_faces = &self.moved_faces;
-        // (solidcraft#19904) a band the move closes keeps nothing: its faces' neighbours
-        // are mated across it
-        let collapsed = &self.collapsed_faces;
-        let keeps_surface = |f: &FaceId| {
-            local_faces.contains(f) && !moved_faces.contains(f) && !collapsed.contains(f)
-        };
         for e in bp1::edges(original, None)? {
             let mut faces = edge::faces(original, e, None)?;
             let (start, end) = vertex::edge_vertex_pair(original, e)?;
             for v in [start, end].into_iter().flatten() {
                 faces.extend(vertex::faces(original, v)?);
             }
-            if faces.is_empty() || !faces.iter().all(keeps_surface) {
+            if faces.is_empty() || !faces.iter().all(|&f| self.keeps_surface(f)) {
                 continue;
             }
             self.kept_edges.insert(e);
@@ -715,7 +707,7 @@ impl OffsetExecutive {
                 .extend(edge::edgeuses(original, e, None, None)?);
         }
         for f in bp1::faces(original, None)? {
-            if !keeps_surface(&f) {
+            if !self.keeps_surface(f) {
                 continue;
             }
             if !face_edges(original, f)?
@@ -726,7 +718,7 @@ impl OffsetExecutive {
             }
             let mut all_vertices_kept = true;
             for v in face_vertices(original, f)? {
-                if !vertex::faces(original, v)?.iter().all(keeps_surface) {
+                if !self.keeps_vertex(original, v)? {
                     all_vertices_kept = false;
                     break;
                 }
@@ -739,6 +731,30 @@ impl OffsetExecutive {
                 .extend([primary, mate].into_iter().flatten());
         }
         Ok(())
+    }
+
+    /// Not upstream: whether every face at vertex `v` of `original` keeps its surface in a local
+    /// operation, as [`Self::keep_unmoved_edges`] reads it: the vertex stays where it is.
+    /// `false` for any other operation, and for a vertex with no face.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::NotFound`] for a dangling id.
+    pub(super) fn keeps_vertex(&self, original: &Brep, v: VertexId) -> Result<bool> {
+        if self.operation != OffsetOperation::LocalOperation {
+            return Ok(false);
+        }
+        let faces = vertex::faces(original, v)?;
+        Ok(!faces.is_empty() && faces.iter().all(|&f| self.keeps_surface(f)))
+    }
+
+    /// Not upstream: whether original face `f` is given a copy of its own surface by
+    /// [`Self::set_local_surfaces`], neither moved nor collapsed. (solidcraft#19904) A band the
+    /// move closes keeps nothing: its faces' neighbours are mated across it.
+    fn keeps_surface(&self, f: FaceId) -> bool {
+        self.local_faces.contains(&f)
+            && !self.moved_faces.contains(&f)
+            && !self.collapsed_faces.contains(&f)
     }
 
     /// Not upstream (solidcraft#18252): whether offset face `face` of a local operation came
@@ -4563,7 +4579,10 @@ pub fn offset_fit_tolerance(asked: f64, distance: f64, body: f64) -> f64 {
 /// ([`crate::offset::construction::sheets::offset_fit_runs_away`]) needs more knots than its
 /// budget. Then the whole offset is built to [`offset_fit_tolerance`] (a ten-thousandth of
 /// the distance, up to 250 of the body's tolerances), its result stating that tolerance; `None`
-/// for any other body, which keeps its own.
+/// for any other body, which keeps its own. A face whose offset is a sheet proved to fold
+/// (`offset_proved_to_fold`) refuses the whole offset, so no net is fitted for it: a wall far
+/// thicker than a dense face curves was refused only after its net was fitted, most of the time
+/// the refusal took (#36794). `extended`: convex edges are extended.
 ///
 /// # Errors
 ///
@@ -4572,6 +4591,7 @@ pub fn runaway_fit_tolerance(
     kernel: &Kernel,
     original: &Brep,
     distance: f64,
+    extended: bool,
     open: &[FaceId],
 ) -> Result<Option<f64>> {
     let body = original.tolerance();
@@ -4595,6 +4615,9 @@ pub fn runaway_fit_tolerance(
         let Some(base) = nurb.gw_nurb() else {
             continue;
         };
+        if super::p2::offset_proved_to_fold(kernel, original, f, distance, extended)? {
+            continue;
+        }
         // at the body's tolerance, the one the build fits the same net to: it takes this one
         // again ([`crate::offset::construction::sheets::SampledNetMemo`])
         if crate::offset::construction::sheets::offset_fit_runs_away(kernel, base, distance, body)?
@@ -9119,6 +9142,58 @@ mod tests {
             !rim_vertex_move_fits(&k, &cyl, side, seam, v, p_far).unwrap(),
             "B-spline neighbour outside tolerance must be refused"
         );
+    }
+
+    /// (#36794) No net is fitted for a face whose offset is proved to fold: the parabola
+    /// `(-10, 0), (0, 10), (10, 0)`, its apex radius 10, offset by 11 towards its centre. Away
+    /// from it the same distance does not fold, and its net is fitted and kept.
+    #[test]
+    fn a_folding_face_is_not_fitted_before_it_is_refused() {
+        use crate::nurbs::b_spline_surface::p1::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as Nurb;
+        use crate::offset::construction::sheets::sampled_net_memo_stats;
+        use crate::offset::offset_executive::p2::{offset_brep_simple, OffsetOptions};
+        let rows = [(-10.0, 0.0), (0.0, 10.0), (10.0, 0.0)]
+            .map(|(x, y)| [0.0, 20.0].map(|z| CPoint::new(x, y, z, 1.0)).to_vec())
+            .to_vec();
+        let net = Nurb::new(
+            rows,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+        // a sheet has no outside: which way a distance's sign goes is the offset's to say, so the
+        // offset itself is asked whether it folds
+        let mut folding = 0;
+        for distance in [11.0, -11.0, 9.0, -9.0] {
+            let mut k = Kernel::default();
+            let (mut sheet, _) =
+                crate::topology::brep::sheet::sheet_of(&mut k, surface.clone(), &[], &[], 1e-6)
+                    .unwrap();
+            let coarse = runaway_fit_tolerance(&k, &sheet, distance, true, &[]).unwrap();
+            assert_eq!(coarse, None);
+            let fitted = sampled_net_memo_stats(&k).0;
+            let options = OffsetOptions {
+                distance,
+                extend_convex_edges: true,
+                merge_results: true,
+            };
+            let made = offset_brep_simple(&mut k, &mut sheet, options);
+            let folds = made.is_err_and(|e| {
+                matches!(
+                    e.root_cause().failure().map(|f| &f.reason),
+                    Some(crate::error::Reason::Offset(OffsetFailure::Folds { largest, .. }))
+                        if (largest - 10.0).abs() < 1e-9
+                )
+            });
+            assert_eq!(fitted, usize::from(!folds), "an offset by {distance}");
+            folding += usize::from(folds);
+        }
+        assert_eq!(folding, 1, "only 11 towards the centre passes the radius");
     }
 
     /// "Certify geometry" off, the net standing in for an implicit offset is sampled, as a
