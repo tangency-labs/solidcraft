@@ -698,6 +698,64 @@ nothing. Like a pipe, the cage
 follows all its sections until it is sculpted, and regenerating replaces the
 sculpted cage.
 
+**Rails** shape a loft between its sections, as the side outline and the top
+outline of a fuselage do between its formers. A rail is one open run of sketch
+curves or CAD edges that touches every section: it passes each section's plane
+within 0.01 mm of the section's outline. Curves are read as chords that lie
+within 0.00025 mm of them, which the 0.01 mm takes in. It may be drawn from
+the first section to the last or the other way, and may run on beyond both.
+Form Loft follows up to 8 rails. Where a rail touches a section is its place around that
+section; between two sections its place moves evenly from the one to the
+other, the shorter way round. The sections stay as they are, and so do closed
+ends. With rails every two sections have a ring of the cage between them:
+**Along** then gives each stretch between two sections two segments at the
+least, and the rest by how far apart the sections lie, as without rails. Eight
+sections at 0, 50, 150, 300, 450, 550, 620 and 650 mm with 16 segments along
+take 1, 2, 4, 4, 2, 2 and 1 without rails and 2, 2, 3, 3, 2, 2 and 2 with
+them, so adding the first rail to a loft moves its rings.
+Each ring of the cage between two sections is moved: across the loft, in
+the plane that turns by even angles from the one section's plane to the
+other's, the rail passes in one point, and the ring is moved so that the
+surface passes through that point. Between two neighbouring rails that open no
+more than a third of a turn at the ring's middle, the ring is carried as one
+flat figure: its middle stays, and its points at the two rails go with the
+rails. Rails at the top, the bottom and both sides of a round fuselage so
+stretch each quarter of a circle into the quarter of an ellipse through its
+two rails: four rails that each lie 2 mm outside a circle of radius 10 mm
+give the circle of radius 12 mm, and rails 2 mm outside it at one side and
+5 mm above it at the top give the quarter of the ellipse 12 by 15 mm between
+them. Where two neighbouring rails open wider, as two that lie opposite, or
+there is one rail only, a rail's move is full at the rail and eases out to
+nothing at the next rail on that side, or half-way round the ring where the
+next rail is further off or there is none. One rail so leaves the far side of
+the loft where it was, and two rails that lie opposite share the ring between
+them. A corner beside a rail moves with the ring and stays sharp. A rail that
+lies on the loft as it is moves no ring, and a loft without rails is the
+loft it was.
+At every ring between the sections the surface passes through each rail.
+Between two rings it follows the curve through the rail's points on the rings
+and not the rail itself, so a bent rail is followed as closely as the segments
+along the loft allow, least closely beside the sections. Measured on two
+circles of radius 10, 30 apart, with an arc for a rail that bulges 2 at
+mid-height: with 4 segments along the loft the surface lies 0.049 off the arc
+at the middle of the segment beside a section and 0.010 at the middle of the
+next; with 16 segments 0.0034 and 0.0009, and less than 0.0003 further in.
+A single rail that touches a section between two of its points moves the
+points on both sides of it, so the far side of the loft does not stay exactly
+where it was: on those circles with 16 segments around, the arc half-way
+between two points moves the far side by 0.001. A section that curves inward
+between two rails is carried with the rest, and its points there can take a
+move against a rail's.
+In the panel **Add rail** adds a row **Rail 1**, **Rail 2** and so on below
+the sections, chosen as a section's is: a whole sketch, or a body with its
+edges. A sketch whose curves make several separate runs, such as the top and
+the bottom outline in one side view, gives one rail for each run, saved with
+its own curves. **Remove last rail** takes the last row away. The command
+takes `rails` as it takes `sections`; without the list the open Form keeps
+the rails it has, and an empty list removes them. The Form follows its rails
+as it follows its sections, and frozen points are kept through a regeneration
+only while the sections and the rails stay the same.
+
 Form Loft refuses a section that Form Extrude refuses as a profile, sections
 with different numbers of sharp corners, two neighbouring sections whose
 middles lie at one place or a section between two whose middles do, and a
@@ -725,6 +783,22 @@ less different. An arch through level sections, of which one faces up and the
 next down, would be flat between those two and is refused the same way: turn
 each section square to the loft.
 Form Loft does not look for sections that cross each other elsewhere.
+Of rails it refuses more than 8, a rail that closes on itself or at which
+three curves meet in one point, a rail that does not reach a section's plane
+or crosses it more than 8 times, and one
+that passes it further than 0.01 mm from the section's outline, with that
+distance in the message. It refuses a rail that does not touch the sections
+one after another in the order of the loft, a rail that runs back along the
+loft between two sections, so that it passes the plane of a ring more than
+once or not at all, and two rails that lie less than one segment apart around
+the loft at any ring: take more segments around the sections, or one rail
+there. With rails it refuses fewer segments along the loft than two for each
+stretch between two sections, 14 for eight sections, and names that number.
+The rings that rails have moved are checked as the loft's own are, so a rail that
+pulls the loft back along itself, or neighbouring points of a ring past one
+another, is refused with those words and a pointer to the rails. Whether a
+rail pulls one side of a ring through the other side is not looked for on its
+own.
 Closed ends are refused for an end section with a sharp corner that turns
 inward, as for Form Extrude. The cage's 1875 faces are Form Extrude's: with
 open ends 125 segments around the sections take 15 along the loft.

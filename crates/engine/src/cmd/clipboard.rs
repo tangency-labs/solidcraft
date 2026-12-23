@@ -1692,6 +1692,61 @@ mod tests {
         assert!(there.min.dist(first.min + moved) < 1e-6 && there.max.dist(first.max + moved) < 1e-6, "{first:?} {there:?}");
     }
 
+    /// A Form Loft of two circles of radius 10 at heights 0 and 30 follows the rail "bow" in
+    /// "Side" on YZ, an arc from (0, 10, 0) by (0, 12, 15) to (0, 10, 30): it spans y in -10..12.
+    /// Pasted 50 mm along X with its sketches, the copy names the pasted "Side" as its rail and
+    /// stands 50 mm beside the first. Pasted alone 5 mm up, it reads the first sketches, rail
+    /// included, and is moved once. Pasted with its sections and without "Side", it reads the
+    /// first sketches as well: its sections moved 7 mm along Y would leave the rail behind.
+    #[test]
+    fn a_pasted_form_loft_names_its_rail_on_the_pasted_sketch() {
+        use solidcraft_kernel::api::Vec3;
+        let cases: [(&[&str], [f64; 3], bool); 3] = [
+            (&["Low", "High", "Side", "Form"], [50.0, 0.0, 0.0], true),
+            (&["Form"], [0.0, 0.0, 5.0], false),
+            (&["Low", "High", "Form"], [0.0, 7.0, 0.0], false),
+        ];
+        for (copied, shift, with_rail) in cases {
+            let what = format!("{copied:?} pasted by {shift:?}");
+            let mut s = Session::default();
+            for (name, offset) in [("Low", 0), ("High", 30)] {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "offset": offset, "name": name}));
+                run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "rim"}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Side"}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": [10, 0], "end": [10, 30], "through": [12, 15], "id": "bow"}));
+            run(&mut s, "sketch.finish", json!({}));
+            let id = |s: &Session, name: &str| s.doc.find_feature(name).unwrap().id;
+            let (low, high, side) = (id(&s, "Low"), id(&s, "High"), id(&s, "Side"));
+            run(&mut s, "form.loft", json!({"sections": [{"sketch": low}, {"sketch": high}], "rails": [{"sketch": side}]}));
+            let form = run(&mut s, "form.prototype.commit", json!({"name": "Form", "tolerance": 0.01}))["feature"].as_u64().unwrap();
+            run(&mut s, "timeline.copy", json!({"features": copied}));
+            let r = run(&mut s, "timeline.paste", json!({"translate": shift}));
+            assert_eq!(r["errors"].as_array().map(Vec::len), Some(0), "{what}: {r}");
+            let pasted_ids: Vec<u64> = r["pasted"].as_array().unwrap().iter().map(|p| p["id"].as_u64().unwrap()).collect();
+            let pasted = *pasted_ids.last().unwrap();
+            let state = s.world_state().unwrap();
+            let bounds = |feature: u64| state.bodies.iter().find(|b| b.feature == feature).unwrap().body.exact_bounds().unwrap();
+            let (first, there) = (bounds(form), bounds(pasted));
+            assert!(first.min.dist(Vec3::new(-10.0, -10.0, 0.0)) < 0.05 && first.max.dist(Vec3::new(10.0, 12.0, 30.0)) < 0.05, "{what}: {first:?}");
+            let moved = Vec3::new(shift[0], shift[1], shift[2]);
+            assert!(there.min.dist(first.min + moved) < 1e-6 && there.max.dist(first.max + moved) < 1e-6, "{what}: {first:?} {there:?}");
+            let loft = |s: &mut Session, feature: u64| {
+                let inspected = run(s, "timeline.inspect", json!({"feature": feature}));
+                inspected["definition"]["definition"]["pipe"]["generator"]["loft"].clone()
+            };
+            let rail = loft(&mut s, pasted)["rails"][0]["sketch"].as_u64().unwrap();
+            if with_rail {
+                // The sketches were pasted in the order they were copied: the third is "Side".
+                assert_eq!(rail, pasted_ids[2], "{what}");
+                assert_ne!(rail, side, "{what}");
+            } else {
+                assert_eq!(loft(&mut s, pasted), loft(&mut s, form), "{what}");
+            }
+        }
+    }
+
     /// A paste that moves nothing moves nothing twice: a Form pasted in place with its section,
     /// the cube its axis is on left behind, reads the pasted section as any pasted feature
     /// reads what was copied with it, and its ring is where the first one is (the rectangle

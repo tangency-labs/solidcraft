@@ -1,0 +1,82 @@
+{
+  "en": {
+    "forms.loft.add_rail": "Add rail",
+    "forms.loft.rail": "Rail {index}",
+    "forms.loft.rail_edges_count": "{count} rail edges selected",
+    "forms.loft.rail_pick_edges": "Pick rail edges in view",
+    "forms.loft.rails_help": "A rail is an open curve that touches every section, within 0.01 mm. Between the sections the loft is shaped to pass through its rails; the sections stay as they are. A sketch whose curves make several separate runs gives one rail for each run.",
+    "forms.loft.rails_required": "Choose a sketch or CAD edges for every rail, or remove the rail.",
+    "forms.loft.rails_summary": "Rails: {count}",
+    "forms.loft.remove_rail": "Remove last rail"
+  },
+  "de": {
+    "forms.loft.add_rail": "Leitkurve hinzufügen",
+    "forms.loft.rail": "Leitkurve {index}",
+    "forms.loft.rail_edges_count": "{count} Leitkurvenkanten ausgewählt",
+    "forms.loft.rail_pick_edges": "Leitkurvenkanten in der Ansicht wählen",
+    "forms.loft.rails_help": "Eine Leitkurve ist eine offene Kurve, die jeden Querschnitt berührt, auf 0,01 mm genau. Zwischen den Querschnitten wird die Erhebung so geformt, dass sie durch ihre Leitkurven verläuft; die Querschnitte bleiben, wie sie sind. Eine Skizze, deren Kurven mehrere getrennte Züge bilden, ergibt je Zug eine Leitkurve.",
+    "forms.loft.rails_required": "Für jede Leitkurve eine Skizze oder CAD-Kanten wählen oder die Leitkurve entfernen.",
+    "forms.loft.rails_summary": "Leitkurven: {count}",
+    "forms.loft.remove_rail": "Letzte Leitkurve entfernen"
+  },
+  "ar": {
+    "forms.loft.add_rail": "إضافة دليل",
+    "forms.loft.rail": "الدليل {index}",
+    "forms.loft.rail_edges_count": "تم تحديد {count} من حواف الدليل",
+    "forms.loft.rail_pick_edges": "اختيار حواف الدليل في المنظر",
+    "forms.loft.rails_help": "الدليل منحنى مفتوح يلامس كل مقطع، ضمن 0.01 مم. بين المقاطع يُشكَّل التشكيل الانتقالي ليمر عبر أدلته، وتبقى المقاطع كما هي. الرسم الذي تكوّن منحنياته عدة مسارات منفصلة يعطي دليلًا لكل مسار.",
+    "forms.loft.rails_required": "اختر رسمًا أو حواف CAD لكل دليل، أو أزل الدليل.",
+    "forms.loft.rails_summary": "الأدلة: {count}",
+    "forms.loft.remove_rail": "إزالة الدليل الأخير"
+  },
+  "he": {
+    "forms.loft.add_rail": "הוספת מסילה",
+    "forms.loft.rail": "מסילה {index}",
+    "forms.loft.rail_edges_count": "נבחרו {count} קצוות במסילה",
+    "forms.loft.rail_pick_edges": "בחירת קצות המסילה בתצוגה",
+    "forms.loft.rails_help": "מסילה היא עקומה פתוחה שנוגעת בכל חתך, בדיוק של 0.01 מ\"מ. בין החתכים הלופט מעוצב כך שיעבור דרך המסילות שלו, והחתכים נשארים כפי שהם. סקיצה שהעקומות שלה יוצרות כמה רצפים נפרדים נותנת מסילה לכל רצף.",
+    "forms.loft.rails_required": "יש לבחור סקיצה או קצוות CAD לכל מסילה, או להסיר את המסילה.",
+    "forms.loft.rails_summary": "מסילות: {count}",
+    "forms.loft.remove_rail": "הסרת המסילה האחרונה"
+  },
+  "ja": {
+    "forms.loft.add_rail": "レールを追加",
+    "forms.loft.rail": "レール {index}",
+    "forms.loft.rail_edges_count": "レールのエッジを {count} 本選択中",
+    "forms.loft.rail_pick_edges": "ビューでレールのエッジを選択",
+    "forms.loft.rails_help": "レールは、すべての断面に 0.01 mm 以内で接する開いた曲線です。断面の間では、ロフトはレールを通るように形づくられ、断面はそのまま保たれます。曲線が複数の離れた連なりになるスケッチは、連なりごとに 1 本のレールになります。",
+    "forms.loft.rails_required": "すべてのレールにスケッチまたは CAD エッジを選択するか、レールを削除してください。",
+    "forms.loft.rails_summary": "レール: {count}",
+    "forms.loft.remove_rail": "最後のレールを削除"
+  },
+  "ko": {
+    "forms.loft.add_rail": "레일 추가",
+    "forms.loft.rail": "레일 {index}",
+    "forms.loft.rail_edges_count": "레일 모서리 {count}개 선택됨",
+    "forms.loft.rail_pick_edges": "뷰에서 레일 모서리 선택",
+    "forms.loft.rails_help": "레일은 모든 단면에 0.01 mm 이내로 닿는 열린 곡선입니다. 단면 사이에서 로프트는 레일을 지나도록 형상이 잡히며, 단면은 그대로 유지됩니다. 곡선이 여러 개의 떨어진 줄을 이루는 스케치는 줄마다 레일 하나가 됩니다.",
+    "forms.loft.rails_required": "모든 레일에 스케치 또는 CAD 모서리를 선택하거나 레일을 제거하십시오.",
+    "forms.loft.rails_summary": "레일: {count}",
+    "forms.loft.remove_rail": "마지막 레일 제거"
+  },
+  "vi": {
+    "forms.loft.add_rail": "Thêm đường ray dẫn hướng",
+    "forms.loft.rail": "Đường ray dẫn hướng {index}",
+    "forms.loft.rail_edges_count": "Đã chọn {count} cạnh đường ray dẫn hướng",
+    "forms.loft.rail_pick_edges": "Chọn cạnh đường ray dẫn hướng trong khung nhìn",
+    "forms.loft.rails_help": "Đường ray dẫn hướng là một đường cong hở chạm vào mọi mặt cắt, trong phạm vi 0,01 mm. Giữa các mặt cắt, hình vuốt nối được tạo dáng để đi qua các đường ray dẫn hướng của nó; các mặt cắt giữ nguyên. Một phác thảo có các đường cong tạo thành nhiều đoạn tách rời cho mỗi đoạn một đường ray dẫn hướng.",
+    "forms.loft.rails_required": "Chọn một phác thảo hoặc các cạnh CAD cho mọi đường ray dẫn hướng, hoặc bỏ đường ray đó.",
+    "forms.loft.rails_summary": "Đường ray dẫn hướng: {count}",
+    "forms.loft.remove_rail": "Bỏ đường ray dẫn hướng cuối"
+  },
+  "zh": {
+    "forms.loft.add_rail": "添加导轨",
+    "forms.loft.rail": "导轨 {index}",
+    "forms.loft.rail_edges_count": "已选择 {count} 条导轨边",
+    "forms.loft.rail_pick_edges": "在视图中选择导轨边",
+    "forms.loft.rails_help": "导轨是一条开放曲线，与每个截面相接，误差在 0.01 mm 以内。在截面之间，放样被调整为通过其导轨；截面保持不变。若草图中的曲线构成多段互不相连的线，则每段各成一条导轨。",
+    "forms.loft.rails_required": "请为每条导轨选择草图或 CAD 边，或移除该导轨。",
+    "forms.loft.rails_summary": "导轨：{count}",
+    "forms.loft.remove_rail": "移除最后一条导轨"
+  }
+}

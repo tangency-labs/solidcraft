@@ -3,11 +3,11 @@
 use super::tests::{open_edges, volume};
 use super::*;
 
-fn v(x: f64, y: f64, z: f64) -> Vec3 {
+pub(super) fn v(x: f64, y: f64, z: f64) -> Vec3 {
     Vec3::new(x, y, z)
 }
 
-fn near(a: Vec3, b: Vec3) -> bool {
+pub(super) fn near(a: Vec3, b: Vec3) -> bool {
     a.dist(b) < 1e-9
 }
 
@@ -26,13 +26,13 @@ fn rectangle(width: f64, depth: f64, z: f64) -> Vec<Vec<Vec3>> {
     sides(&[v(-x, -y, z), v(x, -y, z), v(x, y, z), v(-x, y, z)])
 }
 
-fn square(side: f64, z: f64) -> Vec<Vec<Vec3>> {
+pub(super) fn square(side: f64, z: f64) -> Vec<Vec<Vec3>> {
     rectangle(side, side, z)
 }
 
 /// The circle of radius `radius` about the Z axis at height `z` as one closed polyline of 256
 /// equal chords, from its point at `start` degrees, anticlockwise about +Z.
-fn circle(radius: f64, z: f64, start: f64) -> Vec<Vec<Vec3>> {
+pub(super) fn circle(radius: f64, z: f64, start: f64) -> Vec<Vec<Vec3>> {
     let point = |step: u32| {
         let angle = start + f64::from(step % 256) * 360.0 / 256.0;
         let (sin, cos) = det::sin_cos(angle.to_radians());
@@ -42,7 +42,7 @@ fn circle(radius: f64, z: f64, start: f64) -> Vec<Vec<Vec3>> {
 }
 
 /// Each section's paths as polylines the chain runs along forward.
-fn paths(sections: &[Vec<Vec<Vec3>>]) -> Vec<Vec<Path<'_>>> {
+pub(super) fn paths(sections: &[Vec<Vec<Vec3>>]) -> Vec<Vec<Path<'_>>> {
     fn polyline(points: &[Vec3]) -> Path<'_> {
         Path {
             points,
@@ -59,7 +59,7 @@ fn paths(sections: &[Vec<Vec<Vec3>>]) -> Vec<Vec<Path<'_>>> {
 }
 
 /// A loft with corners above 30 degrees.
-fn loft(segments: usize, layers: usize, caps: bool) -> Loft {
+pub(super) fn loft(segments: usize, layers: usize, caps: bool) -> Loft {
     Loft {
         segments,
         layers,
@@ -74,7 +74,7 @@ fn through(sections: &[Vec<Vec<Vec3>>], loft: &Loft) -> Result<ProfileCage, Loft
 
 /// The point on the surface of every vertex of `cage`, weighed from the cage's own quads and
 /// sharp edges.
-fn limit_points(cage: &ProfileCage) -> Vec<Vec3> {
+pub(super) fn limit_points(cage: &ProfileCage) -> Vec<Vec3> {
     let count = cage.points.len();
     let stencils = limit::stencils(count, &cage.faces, &cage.creases, &cage.corners);
     limit::limits(&cage.points, &stencils.unwrap())

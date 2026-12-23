@@ -551,13 +551,14 @@ order.
 The Form's surface passes through points set on every section, as a Form Extrude's passes through
 points set on its profile, so more segments around follow a curved section more closely. Every
 section has as many sharp corners, and the corners of one pair with those of the next. The
-Form's cage follows its sections until it is sculpted, as a Form Pipe follows its path. Compare
-Loft, which makes an exact solid through profiles; a Form Loft makes a cage to sculpt.
+Form's cage follows its sections until it is sculpted, as a Form Pipe follows its path. Rails
+shape it between the sections. Compare Loft, which makes an exact solid through profiles; a Form
+Loft makes a cage to sculpt.
 
 - **In SolidCraft:** `form.loft` with `sections` (2 to 32, each `{sketch, curves?}` or `{body,
-  edges?}`), `segments`, `layers`, `corner_angle` and `caps`; a Form's saved `pipe` record keeps
-  the first section as its source and carries `generator: {loft: {sections, settings}}` with the
-  others.
+  edges?}`), `rails` (up to 8, named as sections are), `segments`, `layers`, `corner_angle` and
+  `caps`; a Form's saved `pipe` record keeps the first section as its source and carries
+  `generator: {loft: {sections, rails, settings}}` with the others, `rails` only when it has any.
 - **Don't use:** Form blend, Form skin, cage loft (for this command).
 - **Elsewhere:** loft in a freeform or subdivision workspace.
 - **For translators:** not Loft and not Surface Loft.
@@ -1160,6 +1161,30 @@ design's parameters.
 - **Don't use:** amount, count (for a quantity).
 - **Elsewhere:** quantity, BOM quantity, base quantity.
 - **For translators:** not a count of placements (`count`).
+
+### rail (of a Form Loft)
+
+An open curve that touches every section of a Form Loft and that the Form's surface follows
+between the sections.
+
+A rail is one open run of sketch curves or CAD edges, such as the side outline of a fuselage
+drawn across its formers. It touches a section where it passes the section's plane within 0.01 mm
+of the section's outline. The sections stay as they are; each ring of the cage between two
+sections is moved so that the surface passes through the rail there. Between two neighbouring
+rails up to a third of a turn apart the ring is carried as one figure about its middle, so rails
+at the top, the bottom and the sides of a round fuselage give elliptic sections between them.
+One rail's pull, and that of rails further apart, is full at the rail and eases out to nothing at
+the next rail on that side, or half-way round the loft.
+The surface passes through a rail at the rings of the cage and runs smoothly between them, so
+more segments along the loft follow a bent rail more closely. A loft with rails takes at least
+two segments along the loft between each two sections.
+
+- **In SolidCraft:** the `rails` of `form.loft` and of the `loft` generator in a Form's saved
+  `pipe` record; the **Rail 1**, **Rail 2**, … rows of the Form Loft panel with **Add rail** and
+  **Remove last rail**.
+- **Don't use:** guide, guide curve, spine, path (for a rail of a Form Loft).
+- **Elsewhere:** guide curve, guide rail, rail.
+- **For translators:** the catalog's word for a rail (`ui.rail`), not a railing or a track.
 
 ### reference edge
 

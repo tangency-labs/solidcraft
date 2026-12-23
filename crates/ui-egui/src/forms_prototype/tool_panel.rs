@@ -2384,6 +2384,77 @@ mod tests {
         cancel(&mut app);
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), saved);
     }
+    /// Circles of radius 10 in "Low" on XY and in "High" 30 mm above it, and in "Side" on YZ the
+    /// arc "bow" from (0, 10, 0) by (0, 12, 15) to (0, 10, 30) and a line from (0, -10, 0) to
+    /// (0, -10, 30): two rails that touch both circles.
+    #[test]
+    fn loft_rail_rows_send_the_rails_only_when_they_change_and_reopen_as_the_form_has_them() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let mut circle = |name: &str, offset: f64| {
+            let sketch =
+                app.session.execute("sketch.create", &json!({"plane":"XY","offset":offset,"name":name})).unwrap()["sketch"].as_u64().unwrap();
+            app.session.execute("sketch.circle.center", &json!({"center":[0,0],"radius":10,"id":"rim"})).unwrap();
+            app.session.execute("sketch.finish", &json!({})).unwrap();
+            sketch
+        };
+        let (low, high) = (circle("Low", 0.0), circle("High", 30.0));
+        let side = app.session.execute("sketch.create", &json!({"plane":"YZ","name":"Side"})).unwrap()["sketch"].as_u64().unwrap();
+        app.session.execute("sketch.arc.three_point", &json!({"start":[10,0],"end":[10,30],"through":[12,15],"id":"bow"})).unwrap();
+        app.session.execute("sketch.line", &json!({"points":[[-10,0],[-10,30]]})).unwrap();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        let line = app.session.doc.sketch(side).unwrap().curves[1].id.clone();
+        app.start("form.loft");
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        // A new loft has no rail rows and sends no rails.
+        assert_eq!(pipe_panel::loft_rows_for_test(&state), [Some(low), Some(high)]);
+        assert!(pipe_panel::loft_rails_for_test(&state).is_empty());
+        assert!(params(&app, &state).unwrap()["loft"].get("rails").is_none());
+        // Add rail: a row with nothing chosen is refused before it is sent. With "Side" chosen
+        // the sketch is sent whole, beside the sections.
+        pipe_panel::add_or_remove_loft_rail_for_test(&mut state, true);
+        assert_eq!(pipe_panel::loft_rails_for_test(&state), [None]);
+        assert_eq!(params(&app, &state).unwrap_err(), tr!(app, "forms.loft.rails_required"));
+        pipe_panel::choose_loft_rail_sketch_for_test(&mut state, 0, side);
+        let given = params(&app, &state).unwrap();
+        assert_eq!(given["loft"]["rails"], json!([{"sketch":side}]));
+        assert_eq!(given["loft"]["sections"], json!([{"sketch":low},{"sketch":high}]));
+        app.forms_prototype.tool_panel = Some(state);
+        // The engine makes a rail of each of its two runs.
+        let form = preview(&mut app, given);
+        assert!(app.forms_prototype.tool_panel.as_ref().unwrap().error.is_none());
+        assert_eq!(form.pipe.as_ref().unwrap().rails().len(), 2);
+        cancel(&mut app);
+
+        // Reopened, the rail rows read the Form's two rails, each with its curve, and while they
+        // do neither rails nor sections are sent: the command keeps the Form's.
+        app.session.execute("form.loft", &json!({"sections":[{"sketch":low},{"sketch":high}],"rails":[{"sketch":side}]})).unwrap();
+        let saved = app.session.forms_prototype.as_ref().unwrap().definition();
+        start(&mut app, Mode::Loft);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        assert_eq!(pipe_panel::loft_rails_for_test(&state), [Some((side, vec!["bow".to_owned()])), Some((side, vec![line]))]);
+        let given = params(&app, &state).unwrap();
+        assert!(given["loft"].get("rails").is_none() && given["loft"].get("sections").is_none(), "{given}");
+        // Remove last rail: the one that stays is sent as it is saved, with its curve.
+        pipe_panel::add_or_remove_loft_rail_for_test(&mut state, false);
+        let given = params(&app, &state).unwrap();
+        assert_eq!(given["loft"]["rails"], json!([{"sketch":side,"curves":["bow"]}]));
+        assert!(given["loft"].get("sections").is_none(), "{given}");
+        // Without rows an empty list is sent, which takes the Form's rails away.
+        pipe_panel::add_or_remove_loft_rail_for_test(&mut state, false);
+        let given = params(&app, &state).unwrap();
+        assert_eq!(given["loft"]["rails"], json!([]));
+        // There are at most 8 rail rows.
+        for _ in 0..10 {
+            pipe_panel::add_or_remove_loft_rail_for_test(&mut state, true);
+        }
+        assert_eq!(pipe_panel::loft_rails_for_test(&state).len(), 8);
+        app.forms_prototype.tool_panel = Some(state);
+        let form = preview(&mut app, given);
+        assert!(app.forms_prototype.tool_panel.as_ref().unwrap().error.is_none());
+        assert!(form.pipe.as_ref().unwrap().rails().is_empty());
+        cancel(&mut app);
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), saved);
+    }
     #[test]
     fn pipe_panel_requires_reselection_for_missing_saved_sketches_and_edges() {
         use solidcraft_engine::doc::forms::{NamedEdge, Pipe, PipeSource};

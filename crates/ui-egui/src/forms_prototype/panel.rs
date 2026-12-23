@@ -432,7 +432,7 @@ fn pipe_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
                 .unwrap_or_else(|| tr!(app, "forms.prototype.pipe_source_required").to_owned()),
             solidcraft_engine::doc::forms::PipeSource::Edges { body, .. } => body.0.clone(),
         };
-        let sections = pipe.sources().count();
+        let (sections, rails) = (pipe.sections().count(), pipe.rails().len());
         ui.label(if extrude {
             tr!("forms.extrude.summary", source = &source)
         } else if loft {
@@ -442,6 +442,9 @@ fn pipe_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
         } else {
             tr!("forms.prototype.pipe_summary", source = &source)
         });
+        if rails > 0 {
+            ui.label(tr!("forms.loft.rails_summary", count = &rails.to_string()));
+        }
         let status = match (pipe.follow_path, generator) {
             (true, Some(tool_panel::Mode::Extrude)) => tr!(app, "forms.extrude.parametric"),
             (true, Some(tool_panel::Mode::Revolve)) => tr!(app, "forms.revolve.parametric"),

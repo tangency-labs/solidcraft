@@ -1,12 +1,15 @@
 //! Form Loft: two to 32 closed sections of sketch curves or CAD edges become an editable cage
 //! that passes through points set on each of them. The Form keeps its first section as its source the way a
-//! Form Pipe does, and the further sections with the loft as its generator.
+//! Form Pipe does, and the further sections with the loft as its generator. Rails, open curves
+//! that touch every section, are saved beside the sections, and the cage follows them between
+//! the sections.
 use super::pipe::{Wording, authoring, install, pick_source, sculpted};
 use super::*;
 use crate::doc::forms::{Generator, Loft, Pipe, PipeSource};
 use solidcraft_feature_forms::{pipe_network::PipeSettings, profile_loft};
 
 const WORDING: Wording = Wording { tool: "Form Loft", made: "a loft", noun: "section", source: "section", purpose: "loft" };
+const RAIL_WORDING: Wording = Wording { tool: "Form Loft", made: "a loft", noun: "rail", source: "rail", purpose: "loft" };
 
 fn error(message: impl ToString) -> EngineError {
     EngineError::Other(message.to_string())
@@ -23,12 +26,35 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let old = existing.and_then(|pipe| {
         let mut saved = pipe.clone();
         saved.transform_picks(&to_author);
-        let sources: Vec<PipeSource> = saved.sources().cloned().collect();
+        let sources: Vec<PipeSource> = saved.sections().cloned().collect();
         match saved.generator {
-            Some(Generator::Loft(loft)) => Some((sources, loft.settings)),
+            Some(Generator::Loft(loft)) => Some((sources, loft.settings, loft.rails)),
             _ => None,
         }
     });
+    // The rails: each entry names its own sketch or body as a section does, and every separate
+    // run of its curves is a rail. Without the list, the open loft keeps the rails it has.
+    let rails = match args.rails {
+        Some(entries) => {
+            profile_loft::check_rails(entries.len()).map_err(error)?;
+            let mut rails = Vec::new();
+            for (index, entry) in entries.into_iter().enumerate() {
+                let number = index + 1;
+                let sketch = entry.sketch.is_some() || entry.curves.is_some();
+                let body = entry.body.is_some() || entry.edges.is_some();
+                if sketch == body || entry.sketch.is_none() && entry.body.is_none() {
+                    return Err(error(format!("rail {number}: select one sketch or one body's edges")));
+                }
+                let rail = pick_source(&authoring, &RAIL_WORDING, entry.sketch, entry.curves, entry.body, entry.edges)
+                    .and_then(|rail| Ok(rail.rail_runs(&authoring.state)?))
+                    .map_err(|e| error(format!("rail {number}: {e}")))?;
+                rails.extend(rail);
+            }
+            profile_loft::check_rails(rails.len()).map_err(error)?;
+            rails
+        }
+        None => old.as_ref().map(|(_, _, rails)| rails.clone()).unwrap_or_default(),
+    };
     let sections = match args.sections {
         Some(entries) => {
             profile_loft::check_sections(entries.len()).map_err(error)?;
@@ -48,9 +74,11 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
             }
             sections
         }
-        None => old.as_ref().map(|(sources, _)| sources.clone()).ok_or_else(|| error("select 2 to 32 sketch or CAD edge sections for the loft"))?,
+        None => {
+            old.as_ref().map(|(sources, _, _)| sources.clone()).ok_or_else(|| error("select 2 to 32 sketch or CAD edge sections for the loft"))?
+        }
     };
-    let mut settings = old.as_ref().map(|(_, settings)| settings.clone()).unwrap_or_default();
+    let mut settings = old.as_ref().map(|(_, settings, _)| settings.clone()).unwrap_or_default();
     settings.segments = args.segments.unwrap_or(settings.segments);
     settings.layers = args.layers.unwrap_or(settings.layers);
     settings.corner_angle = args.corner_angle.unwrap_or(settings.corner_angle);
@@ -60,7 +88,7 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
         && !existing.follow_path
         && !args.regenerate
     {
-        let unchanged = old.as_ref().is_some_and(|(sources, old)| *old == settings && *sources == sections);
+        let unchanged = old.as_ref().is_some_and(|(sources, old, along)| *old == settings && *sources == sections && *along == rails);
         if unchanged {
             return Ok(current.map_or_else(|| json!({"active":false}), |f| f.inspect()));
         }
@@ -68,7 +96,7 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut sections = sections.into_iter();
     let source = sections.next().ok_or_else(|| error("select 2 to 32 sketch or CAD edge sections for the loft"))?;
-    let loft = Loft { sections: sections.collect(), settings };
+    let loft = Loft { sections: sections.collect(), rails, settings };
     let pipe = Pipe { source, settings: PipeSettings::default(), follow_path: true, generator: Some(Generator::Loft(loft)) };
     let built = pipe.rebuild(&authoring.model(s))?;
     // The nominal size of the Form: the largest extent of its controls.
@@ -279,6 +307,188 @@ mod tests {
         assert_eq!(prism["closed"], true, "{prism}");
         let volume = prism["volume_mm3"].as_f64().unwrap();
         assert!((volume - 12_000.0).abs() < 0.01 * 3200.0, "{volume}");
+    }
+
+    #[test]
+    fn form_loft_takes_the_edges_of_a_body_as_rails() {
+        // A post of 20 x 20 x 30 mm from the origin, and 20 mm squares on its bottom and on its
+        // top as the sections. Its four upright edges lie on the loft's own corners: as rails
+        // they leave the loft as it is.
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":20,"width":20,"height":30,"body_name":"Post","operation":"new"})).unwrap();
+        let mesh = s.model.state().body("Post").unwrap().mesh();
+        let upright = |edge: &Vec<Vec3>| edge.first().zip(edge.last()).is_some_and(|(a, b)| (a.z - b.z).abs() > 29.0);
+        let posts: Vec<usize> = mesh.edges.iter().enumerate().filter(|(_, edge)| upright(edge)).map(|(index, _)| index).collect();
+        assert_eq!(posts.len(), 4);
+        let square = [("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,20]}))];
+        let (low, high) = (sketched(&mut s, json!(0), "Low", &square), sketched(&mut s, json!(30), "High", &square));
+        s.execute("form.loft", &json!({"sections":[{"sketch":low},{"sketch":high}],"segments":8,"layers":2,"caps":false})).unwrap();
+        let plain = open_form(&s);
+        assert_eq!(plain.cage.points.len(), 3 * 8);
+        let near = |a: &Vec3, b: &Vec3| (a.x - b.x).abs().max((a.y - b.y).abs()).max((a.z - b.z).abs()) < 1e-9;
+        let same = |s: &Session| open_form(s).cage.points.iter().zip(&plain.cage.points).all(|(a, b)| near(a, b));
+        // One edge is one rail, saved as the body's edge.
+        let reply = s.execute("form.loft", &json!({"rails":[{"body":"Post","edges":[posts[0]]}]})).unwrap();
+        let rails = reply["pipe"]["generator"]["loft"]["rails"].as_array().unwrap().clone();
+        assert_eq!(rails.len(), 1, "{reply}");
+        assert_eq!((&rails[0]["kind"], &rails[0]["body"]), (&json!("edges"), &json!("Post")), "{reply}");
+        assert_eq!(rails[0]["edges"].as_array().unwrap().len(), 1, "{reply}");
+        assert!(same(&s));
+        // The four edges in one entry are four separate runs: four rails of one edge each.
+        let reply = s.execute("form.loft", &json!({"rails":[{"body":"Post","edges":posts}]})).unwrap();
+        let rails = reply["pipe"]["generator"]["loft"]["rails"].as_array().unwrap().clone();
+        assert_eq!(rails.len(), 4, "{reply}");
+        assert!(rails.iter().all(|rail| rail["kind"] == "edges" && rail["edges"].as_array().unwrap().len() == 1), "{reply}");
+        assert!(same(&s));
+        // All the body's edges are no rail: three of them meet in every corner. The loft keeps
+        // its four rails.
+        let before = open_form(&s);
+        let error = s.execute("form.loft", &json!({"rails":[{"body":"Post"}]})).unwrap_err().to_string();
+        assert!(error.contains("rail 1: a Form Loft rail is one open curve, and 3 ends of these curves meet in one point"), "{error}");
+        assert_eq!(open_form(&s), before);
+    }
+
+    /// Circles of radius 10 about the origin in "Low" on XY and in "High" 30 mm above it, and
+    /// "Side" on YZ, whose x is Y and whose y is Z: the arc "bow" from (0, 10, 0) by (0, 12, 15)
+    /// to (0, 10, 30), then the line "back" from (0, -10, 0) to (0, -10, 30).
+    fn tube_and_side(s: &mut Session) -> (u64, u64, u64) {
+        let circle = [("sketch.circle.center", json!({"center":[0,0],"radius":10,"id":"rim"}))];
+        let (low, high) = (sketched(s, json!(0), "Low", &circle), sketched(s, json!(30), "High", &circle));
+        s.execute("sketch.create", &json!({"plane":"YZ","name":"Side"})).unwrap();
+        s.execute("sketch.arc.three_point", &json!({"start":[10,0],"end":[10,30],"through":[12,15],"id":"bow"})).unwrap();
+        s.execute("sketch.line", &json!({"points":[[-10,0],[-10,30]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        (low, high, s.doc.find_feature("Side").unwrap().id)
+    }
+    /// How far along Y the surface of the open tube `cage` of 16 columns reaches at the controls
+    /// of its ring `ring`: the least and the most. The surface at a control of a regular grid is
+    /// 16 of the control, 4 of each of the four beside it and 1 of each of the four across its
+    /// faces, over 36.
+    fn reach_y(cage: &solidcraft_feature_forms::Cage, ring: usize) -> [f64; 2] {
+        let at = |ring: usize, station: usize| cage.points[ring * 16 + station % 16];
+        let on = |station: usize| {
+            let (r, s) = (ring, station + 16);
+            let beside = at(r, s - 1) + at(r, s + 1) + at(r - 1, s) + at(r + 1, s);
+            let across = at(r - 1, s - 1) + at(r - 1, s + 1) + at(r + 1, s - 1) + at(r + 1, s + 1);
+            (at(r, s) * 16.0 + beside * 4.0 + across) * (1.0 / 36.0)
+        };
+        (0..16).map(|station| on(station).y).fold([f64::MAX, f64::MIN], |[low, high], y| [low.min(y), high.max(y)])
+    }
+
+    #[test]
+    fn form_loft_follows_its_rails_between_the_sections_and_keeps_them_through_undo_and_reopen() {
+        let mut s = Session::default();
+        let (low, high, side) = tube_and_side(&mut s);
+        // Without rails the tube reaches 10 to both sides half-way up, at its ring 8 of 16.
+        let reply = s.execute("form.loft", &json!({"sections":[{"sketch":low},{"sketch":high}],"caps":false})).unwrap();
+        assert!(reply["pipe"]["generator"]["loft"].get("rails").is_none(), "{reply}");
+        let plain = open_form(&s);
+        assert_eq!(plain.cage.points.len(), 17 * 16);
+        // A sketch gives its circles and arcs as chords, so the reaches are held to a thousandth.
+        let [least, most] = reach_y(&plain.cage, 8);
+        assert!((least + 10.0).abs() < 1e-3 && (most - 10.0).abs() < 1e-3, "{least} {most}");
+        // The whole side sketch as rails: its two runs are two rails, in the order they were
+        // drawn. The surface passes through the bow at (0, 12, 15) and stays on the back line.
+        let reply = s.execute("form.loft", &json!({"rails":[{"sketch":side}]})).unwrap();
+        let line = s.doc.sketch(side).unwrap().curves[1].id.clone();
+        let rails = json!([{"kind":"sketch","sketch":side,"curves":["bow"]},{"kind":"sketch","sketch":side,"curves":[line]}]);
+        assert_eq!(reply["pipe"]["generator"]["loft"]["rails"], rails, "{reply}");
+        assert_eq!(reply["pipe"]["generator"]["loft"]["sections"][0]["sketch"], high, "{reply}");
+        let [least, most] = reach_y(&open_form(&s).cage, 8);
+        assert!((least + 10.0).abs() < 1e-3 && (most - 12.0).abs() < 1e-3, "{least} {most}");
+        // Settings alone keep the rails: with eight segments along, the ring half-way up is the
+        // fourth.
+        let reply = s.execute("form.loft", &json!({"layers":8})).unwrap();
+        assert_eq!(reply["pipe"]["generator"]["loft"]["rails"], rails, "{reply}");
+        let [least, most] = reach_y(&open_form(&s).cage, 4);
+        assert!((least + 10.0).abs() < 1e-3 && (most - 12.0).abs() < 1e-3, "{least} {most}");
+        // An empty list takes them away, and the loft is the one without rails, to the bit.
+        let reply = s.execute("form.loft", &json!({"rails":[],"layers":16})).unwrap();
+        assert!(reply["pipe"]["generator"]["loft"].get("rails").is_none(), "{reply}");
+        assert_eq!(open_form(&s), plain);
+        // What a rail is refused for leaves the open loft as it is.
+        let refused = |s: &mut Session, rails: Value| {
+            let error = s.execute("form.loft", &json!({"rails":rails})).unwrap_err().to_string();
+            assert_eq!(open_form(s), plain, "{rails}");
+            error
+        };
+        let both = refused(&mut s, json!([{"sketch":side,"body":"Body 1"}]));
+        assert!(both.contains("rail 1: select one sketch or one body's edges"), "{both}");
+        let neither = refused(&mut s, json!([{"sketch":side,"curves":["bow"]},{"curves":["bow"]}]));
+        assert!(neither.contains("rail 2: select one sketch or one body's edges"), "{neither}");
+        let missing = refused(&mut s, json!([{"sketch":999}]));
+        assert!(missing.contains("rail 1: the rail source sketch is missing"), "{missing}");
+        let nine = refused(&mut s, json!(vec![json!({"sketch":side,"curves":["bow"]}); 9]));
+        assert!(nine.contains("Form Loft follows at most 8 rails, and 9 were given"), "{nine}");
+        // Five entries of two runs each are ten rails.
+        let ten = refused(&mut s, json!(vec![json!({"sketch":side}); 5]));
+        assert!(ten.contains("Form Loft follows at most 8 rails, and 10 were given"), "{ten}");
+        // A section is a closed loop and no rail, and the same rail twice lies on itself.
+        let closed = refused(&mut s, json!([{"sketch":low}]));
+        assert!(closed.contains("rail 1 closes on itself"), "{closed}");
+        let twice = refused(&mut s, json!([{"sketch":side,"curves":["bow"]},{"sketch":side,"curves":["bow"]}]));
+        assert!(twice.contains("rails 1 and 2 lie less than one segment apart around the loft"), "{twice}");
+        // A line 1 mm outside both circles misses them by that, or a thousandth more where the
+        // circle's chord lies inside it.
+        s.execute("sketch.create", &json!({"plane":"YZ","name":"Off"})).unwrap();
+        s.execute("sketch.line", &json!({"points":[[11,0],[11,30]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let off = s.doc.find_feature("Off").unwrap().id;
+        let misses = refused(&mut s, json!([{"sketch":off}]));
+        assert!(
+            misses.contains("rail 1 passes section 1 at 1.00")
+                && misses.contains(" mm from its outline: a rail touches every section, within 0.01 mm"),
+            "{misses}"
+        );
+        // The bow alone, by its curve, on a loft with closed ends: finished, the body reaches 12
+        // along +Y where the bow is and 10 along -Y, within the fit of 0.01.
+        let bow = json!([{"sketch":side,"curves":["bow"]}]);
+        s.execute("form.loft", &json!({"rails":bow,"caps":true})).unwrap();
+        let feature = s.execute("form.prototype.commit", &json!({"name":"Hull","tolerance":0.01})).unwrap()["feature"].as_u64().unwrap();
+        assert!(s.model.result(feature).unwrap().error.is_none());
+        let bounds = |s: &Session| s.model.state().bodies[0].body.exact_bounds().unwrap();
+        let reach = bounds(&s);
+        assert!((reach.max.y - 12.0).abs() < 0.02 && (reach.min.y + 10.0).abs() < 0.02, "{reach:?}");
+        assert!(reach.min.z.abs() < 0.02 && (reach.max.z - 30.0).abs() < 0.02, "{reach:?}");
+        // Undo takes the finished Form away and redo brings it back with its rail.
+        let finished = s.doc.feature(feature).unwrap().clone();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.model.state().bodies.is_empty());
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc.feature(feature).unwrap(), &finished);
+        assert!((bounds(&s).max.y - 12.0).abs() < 0.02);
+        // The design saves the rail beside the sections and reads it back.
+        let saved = serde_json::to_value(s.doc.as_ref()).unwrap();
+        let record = saved["features"].as_array().unwrap().iter().find(|f| f["id"] == feature).unwrap();
+        let loft = &record["definition"]["pipe"]["generator"]["loft"];
+        assert_eq!(loft["rails"], json!([{"kind":"sketch","sketch":side,"curves":["bow"]}]), "{loft}");
+        assert_eq!(loft["sections"], json!([{"kind":"sketch","sketch":high,"curves":["rim"]}]), "{loft}");
+        let restored: crate::doc::Document = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.feature(feature).unwrap(), s.doc.feature(feature).unwrap());
+        // Edit Form reopens the loft with its rail, still following its sketches.
+        s.execute("form.edit", &json!({"feature":feature})).unwrap();
+        assert!(follows(&s));
+        assert_eq!(s.forms_prototype.as_ref().unwrap().pipe.as_ref().unwrap().rails().len(), 1);
+        // Sculpted, it keeps its cage against other rails until it is regenerated on request; the
+        // rails it has are no change.
+        let p = s.forms_prototype.as_ref().unwrap().control_positions()[0] + Vec3::Z * -1.0;
+        s.execute("form.prototype.set_vertices", &json!({"vertices":[0],"positions":[[p.x,p.y,p.z]]})).unwrap();
+        assert!(!follows(&s));
+        let sculpted = open_form(&s);
+        let error = s.execute("form.loft", &json!({"rails":[]})).unwrap_err().to_string();
+        assert!(error.contains("changing a sculpted loft requires explicit regeneration from its sections"), "{error}");
+        s.execute("form.loft", &json!({"rails":bow})).unwrap();
+        assert_eq!(open_form(&s), sculpted);
+        // Frozen points go with the rails the loft was frozen on: regenerated along the same
+        // rail it keeps the point and does not follow, without the rail it follows again.
+        s.execute("form.loft", &json!({"regenerate":true})).unwrap();
+        s.execute("form.prototype.freeze", &json!({"vertices":[0]})).unwrap();
+        s.execute("form.loft", &json!({"rails":bow,"regenerate":true})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().frozen.iter().copied().collect::<Vec<_>>(), [0]);
+        assert!(!follows(&s));
+        s.execute("form.loft", &json!({"rails":[],"regenerate":true})).unwrap();
+        assert!(s.forms_prototype.as_ref().unwrap().frozen.is_empty());
+        assert!(follows(&s));
     }
 
     #[test]

@@ -1292,6 +1292,7 @@ mod tests {
             follow_path: true,
             generator: Some(Generator::Loft(Loft {
                 sections: vec![PipeSource::from_sketch(&high, &[]).unwrap()],
+                rails: Vec::new(),
                 settings: LoftSettings::default(),
             })),
         };
@@ -1373,8 +1374,10 @@ mod tests {
         assert_eq!(names(&definition), [107, 108]);
         // A section of CAD edges has its picks walked and carried as the source's are.
         let edges = PipeSource::Edges { body: "Body 1".into(), edges: vec![NamedEdge { name: "f3:e1".into(), pick: Vec3::new(1.0, 2.0, 3.0) }] };
-        let mut on_body =
-            Pipe { generator: Some(Generator::Loft(Loft { sections: vec![edges], settings: LoftSettings::default() })), ..pipe.clone() };
+        let mut on_body = Pipe {
+            generator: Some(Generator::Loft(Loft { sections: vec![edges], rails: Vec::new(), settings: LoftSettings::default() })),
+            ..pipe.clone()
+        };
         let mut picks = Vec::new();
         on_body.walk_geometry(&mut |item| {
             if let Geo::Pos(pick) = item {
@@ -1413,7 +1416,7 @@ mod tests {
         // or with a key it does not know, is not read.
         let section = PipeSource::Sketch { sketch: crate::SketchId(8), curves: vec!["rim".into()] };
         let lofted = |sections: usize, settings: LoftSettings| Pipe {
-            generator: Some(Generator::Loft(Loft { sections: vec![section.clone(); sections], settings })),
+            generator: Some(Generator::Loft(Loft { sections: vec![section.clone(); sections], rails: Vec::new(), settings })),
             ..pipe.clone()
         };
         assert!(lofted(31, LoftSettings::default()).validate().is_ok());
@@ -1434,7 +1437,170 @@ mod tests {
             |generator: serde_json::Value| serde_json::from_value::<Pipe>(json!({"source": source, "follow_path": true, "generator": generator}));
         assert!(record(json!({"loft": {"sections": [source], "settings": {}}})).is_ok());
         assert!(record(json!({"loft": {"settings": {}}})).unwrap_err().to_string().contains("missing field `sections`"));
-        assert!(record(json!({"loft": {"sections": [], "settings": {}, "rails": []}})).unwrap_err().to_string().contains("unknown field `rails`"));
+        assert!(record(json!({"loft": {"sections": [], "settings": {}, "guides": []}})).unwrap_err().to_string().contains("unknown field `guides`"));
+        // A record with rails is read, and one without them has none.
+        let railed = record(json!({"loft": {"sections": [source], "rails": [source], "settings": {}}})).unwrap();
+        assert_eq!(railed.rails().len(), 1);
+        assert!(record(json!({"loft": {"sections": [source], "settings": {}}})).unwrap().rails().is_empty());
+    }
+    /// A loft of two circles of radius 10 about the Z axis, at heights 0 and 30, passes
+    /// (10, 0, 15) half-way up. The rail "bow" leaves the first circle at (10, 0, 0), lies 2
+    /// further out at height 15 and comes back onto the second: the arc about (-45.25, 15) in
+    /// the upright plane, of radius 57.25 (55.25 and 15 are its legs at both ends). With it the
+    /// loft passes (12, 0, 15), and (-10, 0, 15) on the far side as before.
+    #[test]
+    fn a_loft_generator_follows_its_rails_and_saves_them_beside_the_sections() {
+        use crate::walk::{Ref, Walk};
+        use serde_json::json;
+        use solidcraft_feature_forms::{pipe_network::PipeSettings, profile_loft::LoftSettings};
+        use solidcraft_kernel::api::{Plane, Vec2, Vec3};
+        use solidcraft_sketch::Sketch;
+        let solved = |feature: u64, plane: Plane, mut sketch: Sketch| {
+            let report = solidcraft_sketch::solve(&mut sketch);
+            std::sync::Arc::new(crate::SolvedSketch {
+                feature,
+                name: format!("Sketch {feature}"),
+                plane,
+                sketch,
+                report,
+                profiles: Vec::new(),
+                profiles_3d: Vec::new(),
+                ends: Default::default(),
+            })
+        };
+        let circle = |feature: u64, z: f64| {
+            let mut sketch = Sketch::new();
+            sketch.add_circle(Vec2::new(0.0, 0.0), 10.0, None, Some("rim")).unwrap();
+            solved(feature, Plane { origin: Vec3::new(0.0, 0.0, z), ..Plane::XY }, sketch)
+        };
+        // Sketch 9 stands upright through the Z axis: its x is X and its y is Z. It has the
+        // lower half of a straight line up the far side at x = -10, the bow, and the upper half
+        // of that line, in this order.
+        let mut side = Sketch::new();
+        side.add_line(Vec2::new(-10.0, 0.0), Vec2::new(-10.0, 15.0), None, None, Some("back")).unwrap();
+        side.add_arc(Vec2::new(-45.25, 15.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 30.0), [None; 3], Some("bow")).unwrap();
+        side.add_line(Vec2::new(-10.0, 15.0), Vec2::new(-10.0, 30.0), None, None, Some("top")).unwrap();
+        let side = solved(9, Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z }, side);
+        let mut state = crate::ModelState::default();
+        state.sketches.extend([circle(7, 0.0), circle(8, 30.0), side.clone()]);
+        let sketch = |feature: u64, curves: &[&str]| PipeSource::Sketch {
+            sketch: crate::SketchId(feature),
+            curves: curves.iter().map(|id| (*id).to_string()).collect(),
+        };
+        let lofted = |rails: Vec<PipeSource>| Pipe {
+            source: sketch(7, &["rim"]),
+            settings: PipeSettings::default(),
+            follow_path: true,
+            generator: Some(Generator::Loft(Loft {
+                sections: vec![sketch(8, &["rim"])],
+                rails,
+                settings: LoftSettings { caps: false, ..LoftSettings::default() },
+            })),
+        };
+        let doc = crate::Document::default();
+        let model = SourceModel::new(&doc, 0, &state);
+        // The surface at the control `station` of the ring `ring` of an open tube of 16
+        // columns, as a subdivision surface has it over a regular grid: 16 of the control, 4 of
+        // each of the four beside it and 1 of each of the four across its faces, over 36.
+        let on = |cage: &Cage, ring: usize, station: usize| {
+            let at = |ring: usize, station: usize| cage.points[ring * 16 + station % 16];
+            let (r, s) = (ring, station + 16);
+            let beside = at(r, s - 1) + at(r, s + 1) + at(r - 1, s) + at(r + 1, s);
+            let across = at(r - 1, s - 1) + at(r - 1, s + 1) + at(r + 1, s - 1) + at(r + 1, s + 1);
+            (at(r, s) * 16.0 + beside * 4.0 + across) * (1.0 / 36.0)
+        };
+        let plain = lofted(Vec::new()).rebuild(&model).unwrap().cage;
+        assert_eq!(plain.points.len(), 17 * 16);
+        assert!(on(&plain, 8, 0).dist(Vec3::new(10.0, 0.0, 15.0)) < 1e-9, "{:?}", on(&plain, 8, 0));
+        let bowed = lofted(vec![sketch(9, &["bow"])]);
+        let cage = bowed.rebuild(&model).unwrap().cage;
+        assert!(on(&cage, 8, 0).dist(Vec3::new(12.0, 0.0, 15.0)) < 1e-6, "{:?}", on(&cage, 8, 0));
+        // The far side stays where it was: on the circle as the sketch draws it, in chords
+        // that lie within a thousandth of it.
+        assert!(on(&plain, 8, 8).dist(Vec3::new(-10.0, 0.0, 15.0)) < 1e-3, "{:?}", on(&plain, 8, 8));
+        assert!(on(&cage, 8, 8).dist(on(&plain, 8, 8)) < 1e-9, "{:?}", on(&cage, 8, 8));
+        assert_eq!(cage.faces, plain.faces);
+        // The whole sketch as rails is one rail for each run of its curves, in the order of the
+        // first curve of each: the two halves of the line, then the bow.
+        let whole = PipeSource::from_sketch(&side, &[]).unwrap();
+        assert_eq!(whole, sketch(9, &["back", "bow", "top"]));
+        let runs = whole.rail_runs(&state).unwrap();
+        assert_eq!(runs, [sketch(9, &["back", "top"]), sketch(9, &["bow"])]);
+        assert_eq!(sketch(9, &["bow"]).rail_runs(&state).unwrap(), [sketch(9, &["bow"])]);
+        // With both, the far side is held on its line and the bow is followed as before.
+        let both = lofted(runs).rebuild(&model).unwrap().cage;
+        assert!(on(&both, 8, 0).dist(Vec3::new(12.0, 0.0, 15.0)) < 1e-6 && on(&both, 8, 8).dist(Vec3::new(-10.0, 0.0, 15.0)) < 1e-6);
+        // The sections are followed as before: with both circles 1 larger, the bow's ends lie 1
+        // inside them, and the loft is refused with that distance.
+        let mut wider = state.clone();
+        for feature in [0, 1] {
+            let solved = std::sync::Arc::make_mut(&mut wider.sketches[feature]);
+            let solidcraft_sketch::CurveKind::Circle { r, .. } = &mut solved.sketch.curves[0].kind else { panic!("circle") };
+            *r = 11.0;
+        }
+        let error = bowed.rebuild(&SourceModel::new(&doc, 0, &wider)).err().unwrap().to_string();
+        assert!(error.contains("rail 1 passes section 1 at 1.000 mm from its outline: a rail touches every section, within 0.01 mm"), "{error}");
+        // A rail that stops half-way, a rail whose sketch is gone, and two runs as one rail.
+        let error = lofted(vec![sketch(9, &["back"])]).rebuild(&model).err().unwrap().to_string();
+        assert!(error.contains("rail 1 does not reach section 2"), "{error}");
+        let mut gone = state.clone();
+        gone.sketches.truncate(2);
+        let error = bowed.rebuild(&SourceModel::new(&doc, 0, &gone)).err().unwrap().to_string();
+        assert!(error.contains("rail 1: the rail's sketch is missing"), "{error}");
+        let error = lofted(vec![sketch(9, &["back", "bow"])]).rebuild(&model).err().unwrap().to_string();
+        assert!(error.contains("rail 1 of a Form Loft is one open curve, and these curves make 2 separate runs"), "{error}");
+        // At most 8 rails, each checked as a source is.
+        assert!(lofted(vec![sketch(9, &["bow"]); 8]).validate().is_ok());
+        let error = lofted(vec![sketch(9, &["bow"]); 9]).validate().unwrap_err().to_string();
+        assert!(error.contains("follows at most 8 rails, and 9 were given"), "{error}");
+        let error = lofted(vec![sketch(9, &[])]).validate().unwrap_err().to_string();
+        assert!(error.contains("1..128 distinct bounded curve identities"), "{error}");
+        // The same sources are the same sections and the same rails: a rail is no section.
+        assert!(bowed.same_sources(&bowed.clone()));
+        assert!(!bowed.same_sources(&lofted(Vec::new())) && !lofted(Vec::new()).same_sources(&bowed));
+        assert!(!bowed.same_sources(&lofted(vec![sketch(9, &["top"])])));
+        let mut as_section = lofted(Vec::new());
+        let Some(Generator::Loft(loft)) = &mut as_section.generator else { panic!("a loft") };
+        loft.sections.push(sketch(9, &["bow"]));
+        assert_eq!(as_section.sources().count(), bowed.sources().count());
+        assert!(!bowed.same_sources(&as_section) && !as_section.same_sources(&bowed));
+        assert_eq!(bowed.sections().count(), 2);
+        assert_eq!(bowed.rails(), [sketch(9, &["bow"])]);
+        // The rail's sketch is named with the sections', and a rename reaches it.
+        let mut renamed = bowed.clone();
+        let names = |pipe: &Pipe| {
+            let mut named = Vec::new();
+            pipe.walk_refs(&mut |item| {
+                if let Ref::Sketch(sketch) = item {
+                    named.push(sketch.0);
+                }
+            });
+            named
+        };
+        assert_eq!(names(&renamed), [7, 8, 9]);
+        renamed.walk_refs_mut(&mut |item| {
+            if let Ref::Sketch(sketch) = item {
+                sketch.0 += 100;
+            }
+        });
+        assert_eq!(names(&renamed), [107, 108, 109]);
+        // A paste that copies the sections and not the rail's sketch does not copy every input.
+        let ids = |copied: &[u64]| copied.iter().map(|id| (*id, id + 100)).collect::<std::collections::BTreeMap<u64, u64>>();
+        let bodies = std::collections::BTreeMap::new();
+        assert!(bowed.inputs_copied(&ids(&[7, 8, 9]), &bodies) && !bowed.inputs_copied(&ids(&[7, 8]), &bodies));
+        // The rails are saved beside the sections.
+        let saved = serde_json::to_value(&bowed).unwrap();
+        let expected = json!({
+            "source": {"kind": "sketch", "sketch": 7, "curves": ["rim"]},
+            "follow_path": true,
+            "generator": {"loft": {
+                "sections": [{"kind": "sketch", "sketch": 8, "curves": ["rim"]}],
+                "rails": [{"kind": "sketch", "sketch": 9, "curves": ["bow"]}],
+                "settings": {"segments": 16, "layers": 16, "corner_angle": 30.0, "caps": false}
+            }}
+        });
+        assert_eq!(saved, expected);
+        assert_eq!(serde_json::from_value::<Pipe>(saved).unwrap(), bowed);
     }
     #[test]
     fn network_pipe_build_covers_the_prepared_chains_once_in_requested_order() {

@@ -18,7 +18,8 @@
 //!
 //! The same rings turned about an axis are the cage of a revolved profile ([`revolved`]), which
 //! may be open as well: [`revolve`]. Rings of several profiles, one after another, are the cage
-//! of a loft through them ([`lofted`]): [`loft`].
+//! of a loft through them ([`lofted`]): [`loft`]. Open curves that touch every profile shape the
+//! rings between them ([`lofted_along`]): [`rails`].
 //!
 //! Plain maths on points, with no kernel.
 use crate::bezier::HPoint;
@@ -33,6 +34,9 @@ mod limit;
 mod loft;
 #[cfg(test)]
 mod loft_tests;
+mod rails;
+#[cfg(test)]
+mod rails_tests;
 mod revolve;
 #[cfg(test)]
 mod revolve_tests;
@@ -40,7 +44,8 @@ mod stack;
 #[cfg(test)]
 mod tests;
 
-pub use loft::{Loft, LoftRefused, MAX_SECTIONS, largest_extent, lofted};
+pub use loft::{Loft, LoftRefused, MAX_SECTIONS, largest_extent, lofted, lofted_along};
+pub use rails::{MAX_RAIL_CROSSINGS, MAX_RAILS, RAIL_REACH};
 pub use revolve::{
     LEAN_PER_CELL, MAX_AROUND, MIN_ANGLE, TIP_RINGS, TipCells, Turn, on_axis, reach_from_axis,
     revolved,
@@ -1037,8 +1042,14 @@ fn chord(pair: &[Vec3]) -> Vec3 {
 /// span whose segments are longest takes the next. Among equals the longer span goes first, then
 /// the earlier one, so the equal sides of a symmetric profile take equal numbers.
 fn shares(lengths: &[f64], segments: usize) -> Vec<usize> {
-    let mut counts = vec![1usize; lengths.len()];
-    for _ in lengths.len()..segments {
+    shares_from(lengths, segments, 1)
+}
+
+/// [`shares`] with `least` segments for each span to begin with. Where [`shares`] gives every
+/// span that many, both give the same.
+fn shares_from(lengths: &[f64], segments: usize, least: usize) -> Vec<usize> {
+    let mut counts = vec![least; lengths.len()];
+    for _ in lengths.len() * least..segments {
         let mut widest: Option<(usize, f64, f64)> = None;
         for (span, (&length, &count)) in lengths.iter().zip(&counts).enumerate() {
             let width = length / count as f64;

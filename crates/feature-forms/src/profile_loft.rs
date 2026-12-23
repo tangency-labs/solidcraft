@@ -1,11 +1,11 @@
 //! Form Loft: two to 32 closed, flat sections of sketch curves or CAD edges, one after another,
 //! lofted into an editable cage that passes through every section. The cage is cad-geom's
-//! (`cad_geom::cage_profile::lofted`); here are the settings a design saves and the words of a
-//! refusal.
+//! (`cad_geom::cage_profile::lofted_along`); here are the settings a design saves and the words
+//! of a refusal.
 use super::pipe_network::{Chain, PathEdge};
 use super::profile_cage::{self, MAX_CAGE_FACES};
 use super::{Cage, Result, SubdivisionError, bad};
-use cad_geom::cage_profile::{self, Loft, LoftRefused, MAX_SECTIONS, Piece, Refused};
+use cad_geom::cage_profile::{self, Loft, LoftRefused, MAX_RAIL_CROSSINGS, MAX_RAILS, MAX_SECTIONS, Piece, RAIL_REACH, Refused};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -15,9 +15,9 @@ use std::collections::BTreeMap;
 pub struct LoftSettings {
     /// Segments around every section, 3 to 256. Closed ends raise an odd number by one.
     pub segments: usize,
-    /// Segments along the loft, 1 to 64 and at least one between two sections, shared out by
-    /// how far apart the sections lie. The cage has at most [`MAX_CAGE_FACES`] faces, those of
-    /// closed ends among them.
+    /// Segments along the loft, 1 to 64 and at least one between two sections, with rails two,
+    /// shared out by how far apart the sections lie. The cage has at most [`MAX_CAGE_FACES`]
+    /// faces, those of closed ends among them.
     pub layers: usize,
     /// The change of direction in degrees, 1 to 180, above which a section has a sharp corner.
     /// Every section has as many.
@@ -59,7 +59,14 @@ impl LoftSettings {
     /// The cage of the loft through `sections` in their order. Each is one closed loop in a
     /// plane of its own; the loft runs from the middle of one to the middle of the next.
     pub fn build(&self, sections: &[Section<'_>]) -> Result<Cage> {
+        self.build_along(sections, &[])
+    }
+
+    /// [`Self::build`], with the rings of the cage between the sections shaped by `rails`: each
+    /// one open curve that touches every section, read as a section is. Up to [`MAX_RAILS`].
+    pub fn build_along(&self, sections: &[Section<'_>], rails: &[Section<'_>]) -> Result<Cage> {
         self.validate()?;
+        check_rails(rails.len())?;
         let mut paths = Vec::new();
         for (index, section) in sections.iter().enumerate() {
             let number = index + 1;
@@ -71,16 +78,84 @@ impl LoftSettings {
                 .map_err(|_| bad(&format!("section {number} of the loft lost a source curve")))?;
             paths.push(read);
         }
-        let built = cage_profile::lofted(&paths, &self.loft()).map_err(|refused| self.refusal(refused))?;
+        let mut along = Vec::new();
+        for (index, rail) in rails.iter().enumerate() {
+            let number = index + 1;
+            let [chain] = rail.chains else {
+                let runs = rail.chains.len();
+                return Err(bad(&format!("rail {number} of a Form Loft is one open curve, and these curves make {runs} separate runs")));
+            };
+            let read = profile_cage::paths(rail.edges, chain, rail.pieces, rail.tolerance)
+                .map_err(|_| bad(&format!("rail {number} of the loft lost a source curve")))?;
+            along.push(read);
+        }
+        let built = cage_profile::lofted_along(&paths, &along, &self.loft()).map_err(|refused| {
+            let words = self.refusal(refused);
+            // What the sections alone are refused for, a rail can bring about as well.
+            let shaped = matches!(refused, LoftRefused::Touching(_) | LoftRefused::Folded(_) | LoftRefused::Uneven);
+            if shaped && !rails.is_empty() {
+                bad(&format!("{}. A rail that pulls the loft across itself does this too: check where the rails run", words.0))
+            } else {
+                words
+            }
+        })?;
         if built.faces.len() > MAX_CAGE_FACES {
             return Err(too_many("this loft has", built.faces.len()));
         }
         profile_cage::cage(built)
     }
 
-    /// The words of `refused`. Sections are numbered from 1, as a list shows them.
+    /// The words of `refused`. Sections and rails are numbered from 1, as a list shows them.
     fn refusal(&self, refused: LoftRefused) -> SubdivisionError {
         match refused {
+            LoftRefused::Rails(count) => too_many_rails(count),
+            LoftRefused::RailLayers(least) => bad(&format!(
+                "rails need at least two segments along the loft between each two sections: use at least {least} segments along the loft"
+            )),
+            LoftRefused::RailsTurn(section) => bad(&format!(
+                "between sections {} and {} the loft turns right round and faces back the way it came, and rails cannot be followed through that: \
+                 add a section between the two",
+                section + 1,
+                section + 2
+            )),
+            LoftRefused::Rail(index, Refused::Source) => {
+                bad(&format!("rail {} has too many points for Form Loft, or a point that is not finite or lies beyond 100000 mm", index + 1))
+            }
+            LoftRefused::Rail(index, _) => bad(&format!("the curves of rail {} do not join into one open curve", index + 1)),
+            LoftRefused::RailClosed(index) => {
+                bad(&format!("rail {} closes on itself, and a rail is an open curve that runs from the first section to the last", index + 1))
+            }
+            LoftRefused::RailShort { rail, section } => bad(&format!(
+                "rail {} does not reach section {}, or crosses its plane more than {MAX_RAIL_CROSSINGS} times: \
+                 a rail touches every section, from the first to the last",
+                rail + 1,
+                section + 1
+            )),
+            LoftRefused::RailMisses { rail, section, thousandths } => bad(&format!(
+                "rail {} passes section {} at {}.{:03} mm from its outline: a rail touches every section, within {RAIL_REACH} mm. \
+                 Draw the rail through a point of each section's outline",
+                rail + 1,
+                section + 1,
+                thousandths / 1000,
+                thousandths % 1000
+            )),
+            LoftRefused::RailOrder { rail, section } => bad(&format!(
+                "rail {} does not touch section {} after section {}: a rail passes the sections one after another, in the order of the loft",
+                rail + 1,
+                section + 1,
+                section
+            )),
+            LoftRefused::RailTurnsBack { rail, section } => bad(&format!(
+                "rail {} runs back along the loft between sections {} and {}: a rail passes each ring of the cage once on its way from one section to the next",
+                rail + 1,
+                section + 1,
+                section + 2
+            )),
+            LoftRefused::RailsClose(first, second) => bad(&format!(
+                "rails {} and {} lie less than one segment apart around the loft: use more segments around the sections, or one rail there",
+                first + 1,
+                second + 1
+            )),
             LoftRefused::Settings => {
                 bad("Form Loft takes 3 to 256 segments around the sections, 1 to 64 along the loft and a corner angle of 1 to 180 degrees")
             }
@@ -138,6 +213,15 @@ pub fn check_sections(count: usize) -> Result<()> {
 
 fn too_few_or_many(count: usize) -> SubdivisionError {
     bad(&format!("Form Loft joins 2 to {MAX_SECTIONS} sections, and {count} were given"))
+}
+
+/// Refuses `count` rails when they are more than [`MAX_RAILS`], before any is read.
+pub fn check_rails(count: usize) -> Result<()> {
+    if count <= MAX_RAILS { Ok(()) } else { Err(too_many_rails(count)) }
+}
+
+fn too_many_rails(count: usize) -> SubdivisionError {
+    bad(&format!("Form Loft follows at most {MAX_RAILS} rails, and {count} were given"))
 }
 
 /// The words of a section that an extrusion would refuse too: section `number`, from 1.
@@ -332,6 +416,126 @@ mod tests {
         assert!(message(LoftRefused::Touching(1)).contains("sections 2 and 3 meet"));
         assert!(message(LoftRefused::Uneven).contains("too unevenly for 5 segments along the loft"));
         assert!(message(LoftRefused::Folded(2)).contains("the loft would fold through itself between sections 3 and 4"));
+    }
+
+    /// A rail as a prepared source has it: one edge through `points`, and the open chain of it.
+    fn rail(points: &[[f64; 3]]) -> (Vec<PathEdge>, Vec<Chain>) {
+        let points = points.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect();
+        (vec![PathEdge { key: "rail".into(), points }], vec![chain(&[(0, true)], false)])
+    }
+
+    #[test]
+    fn a_rail_carries_the_ring_between_two_rectangles_onto_itself() {
+        // Rectangles 40 by 30 at heights 0 and 30 with eight segments around, two a side: the
+        // corners and the middles of the sides, from the corner at (-20, -15). Two segments along
+        // put one ring between them, at height 15.
+        let (low, high) = (rectangle(40.0, 30.0, 0.0), rectangle(40.0, 30.0, 30.0));
+        let settings = LoftSettings { segments: 8, layers: 2, caps: false, ..Default::default() };
+        let plain = settings.build(&[section(&low), section(&high)]).unwrap();
+        assert_eq!(settings.build_along(&[section(&low), section(&high)], &[]).unwrap(), plain);
+        // The rail leaves the middle of the first side at (0, -15, 0), lies 3 further out at
+        // height 15 and comes back onto the second rectangle.
+        let bulged = rail(&[[0.0, -15.0, 0.0], [0.0, -18.0, 15.0], [0.0, -15.0, 30.0]]);
+        let cage = settings.build_along(&[section(&low), section(&high)], &[section(&bulged)]).unwrap();
+        assert_eq!((&cage.faces, &cage.edge_creases), (&plain.faces, &plain.edge_creases));
+        assert_eq!(cage.points.len(), 3 * 8);
+        // The rings on the sections stay.
+        for index in (0..8).chain(16..24) {
+            assert_eq!(cage.points[index], plain.points[index], "{index}");
+        }
+        let near = |a: Vec3, b: Vec3| (a.x - b.x).abs().max((a.y - b.y).abs()).max((a.z - b.z).abs()) < 1e-9;
+        // Where the rail is, between two sharp columns, the surface is 16 of the control, 4 of
+        // each of the four beside it and 1 of each of the four across its faces, over 36: it
+        // passed (0, -15, 15) and now passes the rail's point.
+        let on = |cage: &Cage| {
+            let at = |ring: usize, station: usize| cage.points[ring * 8 + station];
+            let beside = at(1, 0) + at(1, 2) + at(0, 1) + at(2, 1);
+            let across = at(0, 0) + at(0, 2) + at(2, 0) + at(2, 2);
+            (at(1, 1) * 16.0 + beside * 4.0 + across) * (1.0 / 36.0)
+        };
+        assert!(near(on(&plain), Vec3::new(0.0, -15.0, 15.0)), "{:?}", on(&plain));
+        assert!(near(on(&cage), Vec3::new(0.0, -18.0, 15.0)), "{:?}", on(&cage));
+        // Along a sharp column the surface is 4 of the control and 1 of each of the two beside
+        // it along the column, over 6. One rail's pull eases out to nothing half-way round, four
+        // stations off: the corners one station from it take 1 - (3 / 16 - 2 / 64) = 0.84375 of
+        // the 3, 2.53125, and the far corners 0.15625 of it, 0.46875.
+        let corner = |station: usize| (cage.points[station] + cage.points[8 + station] * 4.0 + cage.points[16 + station]) * (1.0 / 6.0);
+        for (station, x, y) in [(0, -20.0, -17.531_25), (2, 20.0, -17.531_25), (4, 20.0, 14.531_25), (6, -20.0, 14.531_25)] {
+            assert!(near(corner(station), Vec3::new(x, y, 15.0)), "corner {station}: {:?}", corner(station));
+        }
+    }
+
+    #[test]
+    fn refusals_name_the_rail_and_what_it_lacks() {
+        let (low, high) = (rectangle(40.0, 30.0, 0.0), rectangle(40.0, 30.0, 30.0));
+        let settings = LoftSettings { segments: 8, layers: 2, caps: false, ..Default::default() };
+        let sections = [section(&low), section(&high)];
+        let straight = rail(&[[0.0, -15.0, 0.0], [0.0, -15.0, 30.0]]);
+        assert!(settings.build_along(&sections, &[section(&straight)]).is_ok());
+        // A rail of no chain and of two, one whose chain names an edge it does not have, and nine.
+        let none = (straight.0.clone(), Vec::new());
+        let refused = message(settings.build_along(&sections, &[section(&straight), section(&none)]));
+        assert!(refused.contains("rail 2 of a Form Loft is one open curve, and these curves make 0 separate runs"), "{refused}");
+        let twice = (straight.0.clone(), vec![straight.1[0].clone(), straight.1[0].clone()]);
+        let refused = message(settings.build_along(&sections, &[section(&twice)]));
+        assert!(refused.contains("rail 1 of a Form Loft is one open curve, and these curves make 2 separate runs"), "{refused}");
+        let lost = (straight.0.clone(), vec![chain(&[(0, true), (9, true)], false)]);
+        assert!(message(settings.build_along(&sections, &[section(&lost)])).contains("rail 1 of the loft lost a source curve"));
+        let nine = vec![section(&straight); 9];
+        assert!(message(settings.build_along(&sections, &nine)).contains("Form Loft follows at most 8 rails, and 9 were given"));
+        assert!(check_rails(8).is_ok());
+        assert!(check_rails(9).unwrap_err().to_string().contains("at most 8 rails, and 9 were given"));
+        // Half a millimetre outside the first rectangle, and stopping at height 20.
+        let outside = rail(&[[0.0, -15.5, 0.0], [0.0, -15.0, 30.0]]);
+        let refused = message(settings.build_along(&sections, &[section(&outside)]));
+        assert!(refused.contains("rail 1 passes section 1 at 0.500 mm from its outline: a rail touches every section, within 0.01 mm"), "{refused}");
+        let short = rail(&[[0.0, -15.0, 0.0], [0.0, -15.0, 20.0]]);
+        let refused = message(settings.build_along(&sections, &[section(&straight), section(&short)]));
+        let words =
+            "rail 2 does not reach section 2, or crosses its plane more than 8 times: a rail touches every section, from the first to the last";
+        assert!(refused.contains(words), "{refused}");
+        // One segment along the loft leaves no ring between the two sections for a rail to
+        // shape: two sections have one gap, which takes two. Without rails one is enough.
+        let one = LoftSettings { layers: 1, ..settings.clone() };
+        let refused = message(one.build_along(&sections, &[section(&straight)]));
+        let words = "rails need at least two segments along the loft between each two sections: use at least 2 segments along the loft";
+        assert!(refused.contains(words), "{refused}");
+        assert!(one.build_along(&sections, &[]).is_ok());
+        // A rail that crosses the loft to 25 beyond its far side half-way up pulls the middle of
+        // the near side 55 along y. The corner beside it takes 0.84375 of that, 46.4, and the
+        // middle of the next side a half, 27.5: the corner, which lay 15 before that middle,
+        // comes to lie 3.9 past it. The loft's own check refuses the fold, and the words point
+        // at the rails; without rails they do not.
+        let across = rail(&[[0.0, -15.0, 0.0], [0.0, 40.0, 15.0], [0.0, -15.0, 30.0]]);
+        let refused = message(settings.build_along(&sections, &[section(&across)]));
+        assert!(refused.contains("the loft would fold through itself between sections 1 and 2"), "{refused}");
+        assert!(refused.contains("A rail that pulls the loft across itself does this too: check where the rails run"), "{refused}");
+        let own = settings.refusal(LoftRefused::Folded(0)).to_string();
+        assert!(own.contains("the loft would fold through itself between sections 1 and 2") && !own.contains("rail"), "{own}");
+    }
+
+    #[test]
+    fn every_rail_refusal_reads_in_the_words_of_the_loft() {
+        let settings = LoftSettings { layers: 5, ..Default::default() };
+        let message = |refused| settings.refusal(refused).to_string();
+        let layers = "rails need at least two segments along the loft between each two sections: use at least 14 segments along the loft";
+        let turn = "between sections 2 and 3 the loft turns right round and faces back the way it came, and rails cannot be followed";
+        for (refused, words) in [
+            (LoftRefused::Rails(9), "Form Loft follows at most 8 rails, and 9 were given"),
+            (LoftRefused::RailLayers(14), layers),
+            (LoftRefused::RailsTurn(1), turn),
+            (LoftRefused::Rail(1, Refused::Source), "rail 2 has too many points for Form Loft"),
+            (LoftRefused::Rail(1, Refused::MeetsItself), "the curves of rail 2 do not join into one open curve"),
+            (LoftRefused::RailClosed(0), "rail 1 closes on itself, and a rail is an open curve"),
+            (LoftRefused::RailShort { rail: 0, section: 2 }, "rail 1 does not reach section 3"),
+            (LoftRefused::RailMisses { rail: 2, section: 1, thousandths: 12_034 }, "rail 3 passes section 2 at 12.034 mm from its outline"),
+            (LoftRefused::RailMisses { rail: 0, section: 0, thousandths: 11 }, "rail 1 passes section 1 at 0.011 mm from its outline"),
+            (LoftRefused::RailOrder { rail: 0, section: 2 }, "rail 1 does not touch section 3 after section 2"),
+            (LoftRefused::RailTurnsBack { rail: 1, section: 0 }, "rail 2 runs back along the loft between sections 1 and 2"),
+            (LoftRefused::RailsClose(0, 2), "rails 1 and 3 lie less than one segment apart around the loft"),
+        ] {
+            assert!(message(refused).contains(words), "{refused:?}: {}", message(refused));
+        }
     }
 
     #[test]

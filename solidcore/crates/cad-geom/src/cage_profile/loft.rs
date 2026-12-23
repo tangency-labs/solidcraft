@@ -20,10 +20,15 @@
 //! ([`stack::stacked`]), and the surface passes through every ring's curve: through each
 //! section at its own ring.
 //!
+//! Rails, open curves that touch every section, shape the rings between the sections before
+//! they are solved along the loft ([`lofted_along`]): [`rails`]. A loft with rails takes two
+//! segments at the least from each section to the next, so that a ring lies between them.
+//!
 //! Plain maths on points, with no kernel.
 use super::{
     Chain, JOIN_TOLERANCE, MAX_LAYERS, MAX_SEGMENTS, Path, ProfileCage, REPEAT, Refused, Search,
-    Section, closed_chain, length, outlined, revolve::dips, shares, spans, stack,
+    Section, closed_chain, length, outlined, rails, revolve::dips, shares, shares_from, spans,
+    stack,
 };
 use crate::Aabb3;
 use crate::polyline::Measured;
@@ -49,8 +54,8 @@ pub struct Loft {
     /// Segments around every section, 3 to [`MAX_SEGMENTS`]. Closed ends take an even number:
     /// an odd one is raised by one.
     pub segments: usize,
-    /// Segments along the loft, 1 to [`MAX_LAYERS`], and at least one between two sections.
-    /// They are shared out by how far apart the sections lie.
+    /// Segments along the loft, 1 to [`MAX_LAYERS`], and at least one between two sections:
+    /// two where the loft has rails. They are shared out by how far apart the sections lie.
     pub layers: usize,
     /// The change of direction, in degrees from 1 to 180, above which a section has a sharp
     /// corner.
@@ -110,18 +115,68 @@ pub enum LoftRefused {
     /// cage come together or pass one another between two of its rings, as where the spline
     /// through the sections swings past a narrow one and comes out inside out.
     Folded(usize),
+    /// More rails than [`rails::MAX_RAILS`]: how many. Rails are numbered from 0.
+    Rails(usize),
+    /// Too few segments along the loft for its rails, which shape a ring between each two
+    /// sections: how many segments the sections need at the least, two for each gap.
+    RailLayers(usize),
+    /// Between this section and the next the loft turns half round, so that no plane across
+    /// it lies between theirs for a rail to pass.
+    RailsTurn(usize),
+    /// The curves of this rail join into no chain: why.
+    Rail(usize, Refused),
+    /// This rail closes on itself.
+    RailClosed(usize),
+    /// A rail does not reach the plane of a section, or crosses it more than
+    /// [`rails::MAX_RAIL_CROSSINGS`] times.
+    RailShort {
+        /// The rail.
+        rail: usize,
+        /// The section whose plane it does not reach.
+        section: usize,
+    },
+    /// Where a rail crosses the plane of a section, it lies further than
+    /// [`rails::RAIL_REACH`] from the section's outline.
+    RailMisses {
+        /// The rail.
+        rail: usize,
+        /// The section it misses.
+        section: usize,
+        /// By how much, in thousandths of the unit of the points, rounded up: `u32::MAX` for
+        /// more than that counts.
+        thousandths: u32,
+    },
+    /// A rail does not touch the sections one after another in their order: it touches this
+    /// section no further along than the one before it.
+    RailOrder {
+        /// The rail.
+        rail: usize,
+        /// The section it touches out of turn.
+        section: usize,
+    },
+    /// Between this section and the next a rail does not pass the plane of a ring exactly
+    /// once: it runs back along the loft, or the two sections lean against each other.
+    RailTurnsBack {
+        /// The rail.
+        rail: usize,
+        /// The section before the ring.
+        section: usize,
+    },
+    /// These two rails lie less than one segment apart around the loft at some ring: the
+    /// lower number first.
+    RailsClose(usize, usize),
 }
 
 /// A section as it is read: running anticlockwise about its normal, which points along the
 /// loft.
-struct Outline {
+pub(super) struct Outline {
     /// Its stretches from one sharp corner to the next, each ending on the point the next one
     /// starts on. A section without corners is one stretch, once round and back onto its start.
-    spans: Vec<Vec<Vec3>>,
+    pub(super) spans: Vec<Vec<Vec3>>,
     /// It has no sharp corner.
     smooth: bool,
     /// The unit normal of its plane.
-    normal: Vec3,
+    pub(super) normal: Vec3,
 }
 
 impl Outline {
@@ -161,7 +216,7 @@ impl Outline {
 /// The middle of the closed chain `points`, the mean of the middles of its sides, each weighed
 /// by its length, and how far the chain reaches from there. Summed about the first point, so
 /// that a small chain far from the origin keeps its digits.
-fn middle(points: &[Vec3]) -> (Vec3, f64) {
+pub(super) fn middle(points: &[Vec3]) -> (Vec3, f64) {
     let origin = points.first().copied().unwrap_or(Vec3::ZERO);
     let ring = Ring::new(points.to_vec());
     let (mut sum, mut total) = (Vec3::ZERO, 0.0);
@@ -405,12 +460,26 @@ pub(super) fn folds(controls: &[Vec3], around: usize, counts: &[usize]) -> Optio
 /// The cage of the loft through `sections` in their order. Each is one closed chain of paths,
 /// as [`super::extruded`] takes one, in a plane of its own that the loft passes through.
 pub fn lofted(sections: &[Vec<Path>], loft: &Loft) -> Result<ProfileCage, LoftRefused> {
+    lofted_along(sections, &[], loft)
+}
+
+/// [`lofted`], with the rings between the sections shaped by `rails`: each one open chain of
+/// paths that touches every section ([`rails`]). Without rails it is [`lofted`].
+pub fn lofted_along(
+    sections: &[Vec<Path>],
+    rails: &[Vec<Path>],
+    loft: &Loft,
+) -> Result<ProfileCage, LoftRefused> {
     let count = sections.len();
     if !loft.in_range() {
         return Err(LoftRefused::Settings);
     }
     if !(2..=MAX_SECTIONS).contains(&count) {
         return Err(LoftRefused::Sections(count));
+    }
+    // A rail shapes rings, and a ring lies between two sections only where two segments do.
+    if !rails.is_empty() && loft.layers < 2 * (count - 1) {
+        return Err(LoftRefused::RailLayers(2 * (count - 1)));
     }
     if loft.layers + 1 < count {
         return Err(LoftRefused::Layers(count));
@@ -493,12 +562,18 @@ pub fn lofted(sections: &[Vec<Path>], loft: &Loft) -> Result<ProfileCage, LoftRe
             *part += long / whole;
         }
     }
-    let counts = shares(&parts, segments);
+    let parts = shares(&parts, segments);
     let read = outlines.iter().enumerate().map(|(section, outline)| {
-        Section::from_spans(&outline.spans, &counts, outline.smooth, true).map_err(of(section))
+        Section::from_spans(&outline.spans, &parts, outline.smooth, true).map_err(of(section))
     });
     let read: Vec<Section> = read.collect::<Result<_, _>>()?;
-    let counts = shares(&gaps, loft.layers);
+    // Without rails one segment at the least from each section to the next, as ever; with
+    // rails two, so that every rail has a ring to shape between each two sections.
+    let counts = if rails.is_empty() {
+        shares(&gaps, loft.layers)
+    } else {
+        shares_from(&gaps, loft.layers, 2)
+    };
     let weights = ring_weights(&gaps, &counts);
     // Every ring weighs the sections' stations or controls alike. The sections are solved
     // around alike, so each ring's controls make a curve through its stations.
@@ -514,8 +589,18 @@ pub fn lofted(sections: &[Vec<Path>], loft: &Loft) -> Result<ProfileCage, LoftRe
         };
         weights.iter().map(ring).collect()
     };
-    let through = blend(|section| section.controls.as_slice());
-    let stations = blend(|section| section.stations.as_slice());
+    let mut through = blend(|section| section.controls.as_slice());
+    let mut stations = blend(|section| section.stations.as_slice());
+    let sharp = read.first().map_or(&[][..], |section| &section.sharp);
+    if !rails.is_empty() {
+        let rings = rails::Rings {
+            outlines: &outlines,
+            parts: &parts,
+            sharp,
+            counts: &counts,
+        };
+        rails::follow(rails, &rings, &mut through, &mut stations)?;
+    }
     // From each point to the one of its column in the next ring.
     let steps = |points: &[Vec3]| -> Vec<Vec3> {
         let next = points.iter().skip(segments);
@@ -535,7 +620,6 @@ pub fn lofted(sections: &[Vec<Path>], loft: &Loft) -> Result<ProfileCage, LoftRe
         });
         return Err(LoftRefused::Touching(gap.unwrap_or(0)));
     }
-    let sharp = read.first().map_or(&[][..], |section| &section.sharp);
     // Seen against the loft every ring runs anticlockwise, and the next ring lies further
     // along: a side quad faces outward as it is.
     let mut cage = stack::stacked(stack::Stack {

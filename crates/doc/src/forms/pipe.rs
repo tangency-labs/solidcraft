@@ -51,6 +51,11 @@ pub struct Loft {
     /// The second to the last section in loft order; the first is the Form's source. Each is
     /// one closed flat loop, referenced and followed as the source is.
     pub sections: Vec<PipeSource>,
+    /// The rails, at most 8: each one open run of curves that touches every section, and that
+    /// the loft follows between the sections. Referenced and followed as the sections are. A
+    /// loft without rails saves none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rails: Vec<PipeSource>,
     pub settings: LoftSettings,
 }
 /// A turn of the profile and the axis it turns about.
@@ -95,6 +100,7 @@ struct ProfileWords {
 const EXTRUDED: ProfileWords = ProfileWords { tool: "Form Extrude", part: "profile", one: "one closed loop" };
 const REVOLVED: ProfileWords = ProfileWords { tool: "Form Revolve", part: "profile", one: "one chain of curves" };
 const LOFTED: ProfileWords = ProfileWords { tool: "Form Loft", part: "section", one: "one closed loop" };
+const RAILED: ProfileWords = ProfileWords { tool: "Form Loft", part: "rail", one: "one open curve" };
 /// The source of a Form generated from sketch curves or CAD edges. Saved by hand (its
 /// `Serialize`): a Form with a generator saves no pipe settings. Read through `PipeRecord`.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -162,32 +168,52 @@ impl Pipe {
                 for section in &loft.sections {
                     section.validate()?;
                 }
+                profile_loft::check_rails(loft.rails.len()).map_err(|e| invalid(e.to_string()))?;
+                for rail in &loft.rails {
+                    rail.validate()?;
+                }
                 loft.settings.validate().map_err(|e| invalid(e.to_string()))
             }
             None => self.settings.validate().map_err(|e| invalid(e.to_string())),
         }
     }
-    /// The curves the Form is made from: its source and, for a loft, the further sections in
-    /// loft order.
-    pub fn sources(&self) -> impl Iterator<Item = &PipeSource> {
+    /// The Form's source and, for a loft, the further sections in loft order: every section of
+    /// a loft, and the one source of any other Form.
+    pub fn sections(&self) -> impl Iterator<Item = &PipeSource> {
         let sections = match &self.generator {
             Some(Generator::Loft(loft)) => loft.sections.as_slice(),
             _ => &[],
         };
         std::iter::once(&self.source).chain(sections)
     }
+    /// The rails of a loft, in their order: none for any other Form.
+    pub fn rails(&self) -> &[PipeSource] {
+        match &self.generator {
+            Some(Generator::Loft(loft)) => loft.rails.as_slice(),
+            _ => &[],
+        }
+    }
+    /// The curves the Form is made from: its source and, for a loft, the further sections in
+    /// loft order ([`Self::sections`]) and then its rails ([`Self::rails`]).
+    pub fn sources(&self) -> impl Iterator<Item = &PipeSource> {
+        self.sections().chain(self.rails())
+    }
     /// Whether both are made from the same sources in the same order ([`PipeSource::same`]):
-    /// for a loft, every section.
+    /// for a loft, every section and every rail.
     pub fn same_sources(&self, other: &Self) -> bool {
-        self.sources().count() == other.sources().count() && self.sources().zip(other.sources()).all(|(a, b)| a.same(b))
+        let same = |a: &PipeSource, b: &PipeSource| a.same(b);
+        self.sections().count() == other.sections().count()
+            && self.sections().zip(other.sections()).all(|(a, b)| same(a, b))
+            && self.rails().len() == other.rails().len()
+            && self.rails().iter().zip(other.rails()).all(|(a, b)| same(a, b))
     }
     /// [`Self::sources`], to change.
     pub fn sources_mut(&mut self) -> impl Iterator<Item = &mut PipeSource> {
-        let sections = match &mut self.generator {
-            Some(Generator::Loft(loft)) => loft.sections.as_mut_slice(),
-            _ => &mut [],
+        let (sections, rails) = match &mut self.generator {
+            Some(Generator::Loft(loft)) => (loft.sections.as_mut_slice(), loft.rails.as_mut_slice()),
+            _ => (&mut [][..], &mut [][..]),
         };
-        std::iter::once(&mut self.source).chain(sections)
+        std::iter::once(&mut self.source).chain(sections).chain(rails)
     }
     pub fn rebuild(&self, model: &SourceModel<'_>) -> Result<BuiltPipe> {
         Ok(self.rebuild_about(model)?.0)
@@ -216,20 +242,23 @@ impl Pipe {
                 // Each section is read as an extrusion reads its profile; the loft, not a sketch
                 // plane, says which way round each one runs.
                 let mut read = Vec::new();
-                for (index, source) in self.sources().enumerate() {
+                for (index, source) in self.sections().enumerate() {
                     let section = source.profile_as(state, &LOFTED).map_err(|e| invalid(format!("section {}: {e}", index + 1)))?;
                     read.push(section);
                 }
-                let sections: Vec<profile_loft::Section<'_>> = read
-                    .iter()
-                    .map(|(network, pieces, tolerance)| profile_loft::Section {
-                        edges: network.edges(),
-                        chains: network.chains(),
-                        pieces,
-                        tolerance: *tolerance,
-                    })
-                    .collect();
-                let cage = loft.settings.build(&sections).map_err(|e| invalid(e.to_string()))?;
+                // A rail is read the same way, and is one open run of curves.
+                let mut along = Vec::new();
+                for (index, source) in loft.rails.iter().enumerate() {
+                    let rail = source.profile_as(state, &RAILED).map_err(|e| invalid(format!("rail {}: {e}", index + 1)))?;
+                    along.push(rail);
+                }
+                type Read = (Network, BTreeMap<String, Vec<Piece>>, f64);
+                fn prepared((network, pieces, tolerance): &Read) -> profile_loft::Section<'_> {
+                    profile_loft::Section { edges: network.edges(), chains: network.chains(), pieces, tolerance: *tolerance }
+                }
+                let sections: Vec<profile_loft::Section<'_>> = read.iter().map(prepared).collect();
+                let rails: Vec<profile_loft::Section<'_>> = along.iter().map(prepared).collect();
+                let cage = loft.settings.build_along(&sections, &rails).map_err(|e| invalid(e.to_string()))?;
                 Ok((BuiltPipe { cage, segments: Vec::new() }, None))
             }
             None => Ok((self.source.network(state)?.build(&self.settings).map_err(|e| invalid(e.to_string()))?, None)),
@@ -262,7 +291,7 @@ impl Pipe {
     }
     /// Whether a paste that copies the features `ids` (by their ids) and the bodies `bodies` (by
     /// the names the model shows) copies everything the record is rebuilt from: its sources
-    /// ([`Self::sources`], every section of a loft), and the sketch, construction axis or body a
+    /// ([`Self::sources`], every section and rail of a loft), and the sketch, construction axis or body a
     /// revolve's axis is on. A line stated in numbers, X, Y or Z and a line or axis of the
     /// profile's own sketch belong to the Form's component. An edge or face picked without a
     /// name is not known to be on a copy.
@@ -532,6 +561,46 @@ impl PipeSource {
         let network = Network::new(source).map_err(|e| invalid(format!("the {part}'s curves do not join into a path: {e}")))?;
         Ok((network, pieces, tolerance))
     }
+    /// The source as rails of a Form Loft: one source for each separate run that its curves or
+    /// edges join into, in the order in which the source names the first curve of each. A source
+    /// of one run is itself. `state` is in the Form author's component frame.
+    pub fn rail_runs(&self, state: &ModelState) -> Result<Vec<Self>> {
+        let (network, _, _) = self.profile_as(state, &RAILED)?;
+        if network.chains().len() < 2 {
+            return Ok(vec![self.clone()]);
+        }
+        // Where the source names the curve or edge with a network key: a sketch curve's key is
+        // `s<sketch>:<curve>`, an edge's its name.
+        let keys: Vec<String> = match self {
+            Self::Sketch { sketch, curves } => curves.iter().map(|id| format!("s{}:{id}", sketch.0)).collect(),
+            Self::Edges { edges, .. } => edges.iter().map(|edge| edge.name.clone()).collect(),
+        };
+        let mut runs = Vec::new();
+        for chain in network.chains() {
+            let mut named: Vec<usize> = chain
+                .edges
+                .iter()
+                .filter_map(|&(edge, _)| network.edges().get(edge))
+                .filter_map(|edge| keys.iter().position(|key| *key == edge.key))
+                .collect();
+            named.sort_unstable();
+            runs.push(named);
+        }
+        runs.sort();
+        let of = |named: Vec<usize>| match self {
+            Self::Sketch { sketch, curves } => {
+                Self::Sketch { sketch: *sketch, curves: named.into_iter().filter_map(|at| curves.get(at).cloned()).collect() }
+            }
+            Self::Edges { body, edges } => {
+                Self::Edges { body: body.clone(), edges: named.into_iter().filter_map(|at| edges.get(at).cloned()).collect() }
+            }
+        };
+        let runs: Vec<Self> = runs.into_iter().map(of).collect();
+        for run in &runs {
+            run.validate()?;
+        }
+        Ok(runs)
+    }
     pub(crate) fn remap_names(&mut self, features: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) {
         if let Self::Edges { edges, .. } = self {
             for edge in edges {
@@ -609,7 +678,7 @@ impl crate::walk::Walk for Pipe {
         self.source.walk_refs_mut(f);
         match &mut self.generator {
             Some(Generator::Revolve(revolve)) => revolve.axis.walk_refs_mut(f),
-            Some(Generator::Loft(loft)) => loft.sections.iter_mut().for_each(|section| section.walk_refs_mut(f)),
+            Some(Generator::Loft(loft)) => loft.sections.iter_mut().chain(&mut loft.rails).for_each(|source| source.walk_refs_mut(f)),
             Some(Generator::Extrude(_)) | None => {}
         }
     }
@@ -625,7 +694,7 @@ impl crate::walk::Walk for Pipe {
         self.source.walk_geometry_mut(f);
         match &mut self.generator {
             Some(Generator::Revolve(revolve)) => revolve.axis.walk_geometry_mut(f),
-            Some(Generator::Loft(loft)) => loft.sections.iter_mut().for_each(|section| section.walk_geometry_mut(f)),
+            Some(Generator::Loft(loft)) => loft.sections.iter_mut().chain(&mut loft.rails).for_each(|source| source.walk_geometry_mut(f)),
             Some(Generator::Extrude(_)) | None => {}
         }
     }

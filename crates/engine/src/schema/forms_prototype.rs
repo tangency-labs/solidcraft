@@ -223,17 +223,25 @@ pub struct Revolve {
 /// Two to 32 closed, flat sections of sketch curves or CAD edges, one after another, lofted into
 /// a Form that passes through each of them. Every section has as many sharp corners as the
 /// first, and corners pair with corners; a section without corners starts where it lies nearest
-/// to the one before it.
+/// to the one before it. Rails shape the loft between the sections: each is an open curve that
+/// touches every section within 0.01 mm, and each ring of the cage between two sections is
+/// moved so that the surface passes through the rail there. The sections stay as they are.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Loft {
     /// The sections in loft order, 2..32. Without them, the open Form keeps the ones it has.
     pub sections: Option<Vec<LoftSection>>,
+    /// The rails, at most 8, named as sections are: open curves of a sketch or open CAD edges.
+    /// An entry whose curves make several separate runs gives one rail for each run. Every rail
+    /// touches every section, in loft order or the other way, and two rails keep at least one
+    /// segment around the sections between them. Without the list, the open Form keeps the
+    /// rails it has; an empty list removes them.
+    pub rails: Option<Vec<LoftSection>>,
     /// Segments around every section, 3..256 (16). Closed ends raise an odd number by one.
     pub segments: Option<usize>,
-    /// Segments along the loft, 1..64 (16) and at least one between two sections, shared out by
-    /// how far apart the sections lie. The cage has at most 1875 faces, those of closed ends
-    /// included: with open ends, `segments` times `layers`.
+    /// Segments along the loft, 1..64 (16) and at least one between two sections, with rails
+    /// two, shared out by how far apart the sections lie. The cage has at most 1875 faces, those
+    /// of closed ends included: with open ends, `segments` times `layers`.
     pub layers: Option<usize>,
     /// The change of direction in degrees above which a section has a sharp corner, 1..180 (30).
     pub corner_angle: Option<f64>,
@@ -242,7 +250,7 @@ pub struct Loft {
     #[serde(default)]
     pub regenerate: bool,
 }
-/// One section of a loft: a sketch with optional curves, or a body with optional edges.
+/// One section or rail of a loft: a sketch with optional curves, or a body with optional edges.
 #[derive(Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LoftSection {
