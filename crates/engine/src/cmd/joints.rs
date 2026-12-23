@@ -244,7 +244,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("interference")
         .noundo()
         .params(
-        "bodies?: [names] (default: all, in world placement, but those in `against`; a name that is no body is refused); against?: [names] | \"*\" (only pairs with one body in `bodies` and the other here; a body named in both pairs with either, never with itself; a name that is no body is refused; \"*\": every body, so `bodies` against the rest of the design); skip_within?: \"occurrence\" (pairs of bodies of one occurrence) | \"component\" (pairs of bodies inside one placed component, its subcomponents included) | null (every pair, as in inspect.clearance); budget_s?: seconds (default 240, at most 86400: pairs not finished by then are listed in unchecked as \"not checked: the time budget … ran out\" and the call returns); exclude_pairs?: [[a, b] | [a, b, reason]] (pairs left out, such as a pin in its hole: each side a body's world name or an occurrence id|name, matching every body under it; pairs_excluded counts them; with a reason the overlap is also declared intended for the rest of the session, and later checks list it with intent \"intended: declared (reason)\"; assembly.intended_contact.add saves such a pair in the design instead, for every session and inspect.clearance too); envelopes?: bool (default false: component envelopes, solid.bounding_solid with `component`, are left out unless named; true: each is checked instead of the bodies inside it, and a body named inside one means it; an envelope and a body inside it are never paired, counted in pairs_excluded); ignore_thread_engagement?: bool (default false: a threaded part of the library seated in a tapped hole of its own thread, same size and pitch on the same axis, is listed in thread_engagements: [{a: the screw, b: the tapped body, designation, engagement_length_mm}] and also stays in interferences; true: it is left out of interferences and count; a screw on the axis of a tapped hole of its size and pitch but of the other hand, such as one in a hole of a mirrored body (a body mirror makes a right-hand thread left-hand), stays in interferences either way and is listed in thread_hand_mismatches: [{a: the screw, b: the tapped body, designation, screw_hand, hole_hand, overlap_length_mm}]) → interferences: pairs that overlap with the overlap volume, area, bounding box and centre, intent (\"unintended\": a mistake to fix by moving, resizing or combining the bodies, or to declare with exclude_pairs [a, b, reason]; or \"intended: \" and why: \"declared (reason)\", \"combined by <feature>\" when a Combine takes both bodies anywhere in the timeline, \"thread engagement (M6)\"), and a_part, b_part: {component, path: [occurrence names], path_ids} where each body sits (also on unchecked pairs); unchecked: [{a, b, reason}], the pairs that could not be checked, with the reason, and each mesh body (STL, 3MF or OBJ import: not intersected) as {a: name, b: null, reason: \"mesh body: not checked\"}, and each pair with an open body (surface body or open shell) that touches or lies inside the other with reason \"open body: not checked ...\", so count: 0 is not read as no overlap (checked counts the solid bodies; with against, those of bodies). Bodies are pruned by bounding box first, then by their display meshes (pairs whose meshes stay apart by more than their chord tolerances, neither inside the other, are clear without a boolean), so any number of bodies is fine; the pairs left are intersected exactly, in parallel on desktop, the slowest first; at most 20000 pairs whose boxes overlap are intersected per call (truncated: true and skipped_pairs: n say when more were left out). Also: pairs_candidate (the pairs in scope, by bodies, against and skip_within, whose boxes overlap), pairs_cleared (by the meshes), pairs_intersected, pairs_below_threshold (pairs sharing a positive volume at or below 1e-9 × max(size, 1 mm)³, left out of count and interferences; size is the first body's bounding box diagonal; envelope pairs use the smaller diagonal and go in unchecked instead), pairs_not_checked, pairs_excluded, budget_exceeded, threads (worker threads; 0: on the calling thread), boolean_ms and tessellate_ms (kernel time summed over the pairs), slowest: [{a, b, ms, boolean_ms, tessellate_ms}], ms, limit?: whole number of 0 or more (list only the largest this many overlaps in interferences, largest volume first; 0 lists none; count stays the number of all of them, and total_volume_mm3, what they all share, and omitted, how many the list leaves out, are added; without limit nothing changes), and note?: string (when the call makes no pair of solid bodies, such as one body in `bodies` and no `against`: nothing was checked, count: 0 is not \"clear\")",
+        "bodies?: [names] (default: all, in world placement, but those in `against`; a name that is no body is refused); against?: [names] | \"*\" (only pairs with one body in `bodies` and the other here; a body named in both pairs with either, never with itself; a name that is no body is refused; \"*\": every body, so `bodies` against the rest of the design); skip_within?: \"occurrence\" (pairs of bodies of one occurrence) | \"component\" (pairs of bodies inside one placed component, its subcomponents included) | null (every pair, as in inspect.clearance); budget_s?: seconds (default 240, at most 86400: pairs not finished by then are listed in unchecked as \"not checked: the time budget … ran out\" and the call returns); exclude_pairs?: [[a, b] | [a, b, reason]] (pairs left out, such as a pin in its hole: each side a body's world name or an occurrence id|name, matching every body under it; pairs_excluded counts them; with a reason the overlap is also declared intended for the rest of the session, and later checks list it with intent \"intended: declared (reason)\"; assembly.intended_contact.add saves such a pair in the design instead, for every session and inspect.clearance too); envelopes?: bool (default false: component envelopes, solid.bounding_solid with `component`, are left out unless named; true: each is checked instead of the bodies inside it, and a body named inside one means it; an envelope and a body inside it are never paired, counted in pairs_excluded); ignore_thread_engagement?: bool (default false: a threaded part of the library seated in a tapped hole of its own thread, same size and pitch on the same axis, is listed in thread_engagements: [{a: the screw, b: the tapped body, designation, engagement_length_mm}] and also stays in interferences; true: it is left out of interferences and count; a screw on the axis of a tapped hole of its size and pitch but of the other hand, such as one in a hole of a mirrored body (a body mirror makes a right-hand thread left-hand), stays in interferences either way and is listed in thread_hand_mismatches: [{a: the screw, b: the tapped body, designation, screw_hand, hole_hand, overlap_length_mm}]); thread_from_drill?: bool (default false, and the reply is then as without it: true reads a threaded part of the library in a plain hole of another body, on its axis, whose diameter is from the thread's minor diameter to its tap drill (0.1 mm over) as seated in a tapped hole drawn as a drilled one, no thread being declared on it: the pair leaves interferences and count and is listed in assumed_thread_engagements: [{a: the screw, b: the body with the hole, assumed_thread, hole_diameter_mm, engagement_length_mm, volume_mm3, assumption}], a guess to check; it needs no thread declared on that axis, and a volume no more than the thread's ring over the length the bore and thread overlap; a hole smaller than the minor diameter, or more volume than the ring (a sunk head, a short hole), stays in interferences) → interferences: pairs that overlap with the overlap volume, area, bounding box and centre, intent (\"unintended\": a mistake to fix by moving, resizing or combining the bodies, or to declare with exclude_pairs [a, b, reason]; or \"intended: \" and why: \"declared (reason)\", \"combined by <feature>\" when a Combine takes both bodies anywhere in the timeline, \"thread engagement (M6)\"), and a_part, b_part: {component, path: [occurrence names], path_ids} where each body sits (also on unchecked pairs); unchecked: [{a, b, reason}], the pairs that could not be checked, with the reason, and each mesh body (STL, 3MF or OBJ import: not intersected) as {a: name, b: null, reason: \"mesh body: not checked\"}, and each pair with an open body (surface body or open shell) that touches or lies inside the other with reason \"open body: not checked ...\", so count: 0 is not read as no overlap (checked counts the solid bodies; with against, those of bodies). Bodies are pruned by bounding box first, then by their display meshes (pairs whose meshes stay apart by more than their chord tolerances, neither inside the other, are clear without a boolean), so any number of bodies is fine; the pairs left are intersected exactly, in parallel on desktop, the slowest first; at most 20000 pairs whose boxes overlap are intersected per call (truncated: true and skipped_pairs: n say when more were left out). Also: pairs_candidate (the pairs in scope, by bodies, against and skip_within, whose boxes overlap), pairs_cleared (by the meshes), pairs_intersected, pairs_below_threshold (pairs sharing a positive volume at or below 1e-9 × max(size, 1 mm)³, left out of count and interferences; size is the first body's bounding box diagonal; envelope pairs use the smaller diagonal and go in unchecked instead), pairs_not_checked, pairs_excluded, budget_exceeded, threads (worker threads; 0: on the calling thread), boolean_ms and tessellate_ms (kernel time summed over the pairs), slowest: [{a, b, ms, boolean_ms, tessellate_ms}], ms, limit?: whole number of 0 or more (list only the largest this many overlaps in interferences, largest volume first; 0 lists none; count stays the number of all of them, and total_volume_mm3, what they all share, and omitted, how many the list leaves out, are added; without limit nothing changes), and note?: string (when the call makes no pair of solid bodies, such as one body in `bodies` and no `against`: nothing was checked, count: 0 is not \"clear\")",
     ),
 ];
 
@@ -904,6 +904,179 @@ fn occurrence_on_path(s: &Session, key: &str, cmd: &str) -> Result<Option<u64>> 
         ));
     }
     Ok(Some(id))
+}
+
+/// Parent-scoped active occurrence lookup for path resolution (`Frame:1/Stop:1`).
+struct PathLookup<'a> {
+    by_id: HashMap<(u64, u64), (usize, &'a solidcraft_doc::Occurrence)>,
+    by_name: HashMap<(u64, &'a str), (usize, &'a solidcraft_doc::Occurrence)>,
+}
+
+/// Indexed occurrence resolver matching [`occurrence_id`] for batch commands such as
+/// `joint.rigid_group`, avoiding a linear scan of occurrences and components per entry.
+struct OccurrenceLookup<'a> {
+    session: &'a Session,
+    doc: &'a Document,
+    inactive: BTreeSet<u64>,
+    active_by_id: HashMap<u64, (usize, u64)>,
+    active_by_name: HashMap<&'a str, (usize, u64)>,
+    comp_ids: std::collections::HashSet<u64>,
+    comp_by_name: HashMap<&'a str, Vec<u64>>,
+    first_occ_of_comp: HashMap<u64, &'a solidcraft_doc::Occurrence>,
+    all_by_id: HashMap<u64, &'a solidcraft_doc::Occurrence>,
+    path_lookup: std::cell::OnceCell<PathLookup<'a>>,
+}
+
+impl<'a> OccurrenceLookup<'a> {
+    fn of(session: &'a Session) -> Self {
+        let doc = &session.doc;
+        let inactive = doc.inactive_pattern_occurrences();
+        let mut active_by_id = HashMap::new();
+        let mut active_by_name = HashMap::new();
+        let mut first_occ_of_comp = HashMap::new();
+        let mut all_by_id = HashMap::new();
+        for (idx, o) in doc.occurrences.iter().enumerate() {
+            all_by_id.entry(o.id).or_insert(o);
+            first_occ_of_comp.entry(o.component).or_insert(o);
+            if !inactive.contains(&o.id) {
+                active_by_id.entry(o.id).or_insert((idx, o.id));
+                active_by_name.entry(o.name.as_str()).or_insert((idx, o.id));
+            }
+        }
+        let mut comp_ids = std::collections::HashSet::with_capacity(doc.components.len());
+        let mut comp_by_name: HashMap<&'a str, Vec<u64>> = HashMap::new();
+        for c in &doc.components {
+            comp_ids.insert(c.id);
+            comp_by_name.entry(c.name.as_str()).or_default().push(c.id);
+        }
+        Self {
+            session,
+            doc,
+            inactive,
+            active_by_id,
+            active_by_name,
+            comp_ids,
+            comp_by_name,
+            first_occ_of_comp,
+            all_by_id,
+            path_lookup: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn resolve_value(&self, v: &Value, cmd: &str) -> Result<u64> {
+        let key = match v {
+            Value::Number(n) => n.to_string(),
+            Value::String(x) => x.clone(),
+            _ => return Err(bad(cmd, "an occurrence must be an id or a name")),
+        };
+        self.resolve_key(&key, cmd)
+    }
+
+    fn resolve_u64(&self, id: u64, cmd: &str) -> Result<u64> {
+        if id == 0 {
+            return Ok(0);
+        }
+        let key = id.to_string();
+        let by_name = self.active_by_name.get(key.as_str()).copied();
+        let by_id = self.active_by_id.get(&id).copied();
+        if let Some((_, found)) = match (by_name, by_id) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (a, b) => a.or(b),
+        } {
+            return Ok(found);
+        }
+        self.resolve_key(&key, cmd)
+    }
+
+    fn resolve_key(&self, key: &str, cmd: &str) -> Result<u64> {
+        if key == "0" || key.eq_ignore_ascii_case("root") {
+            return Ok(0);
+        }
+        let parsed_id = key.parse::<u64>().ok().filter(|id| id.to_string() == key);
+        let by_name = self.active_by_name.get(key).copied();
+        let by_id = parsed_id.and_then(|id| self.active_by_id.get(&id).copied());
+        if let Some((_, id)) = match (by_name, by_id) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (a, b) => a.or(b),
+        } {
+            return Ok(id);
+        }
+        let comp = if let Some(id) = parsed_id.filter(|id| self.comp_ids.contains(id)) {
+            Some(id)
+        } else if let Some(ids) = self.comp_by_name.get(key) {
+            if ids.len() > 1 {
+                let mut sorted = ids.clone();
+                sorted.sort_unstable();
+                let list = sorted.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                return Err(bad(cmd, format!("ambiguous component `{key}`; matching IDs: {list}; use a numeric component ID")));
+            }
+            ids.first().copied()
+        } else {
+            (key == self.doc.name).then_some(0)
+        };
+        if let Some(id) = comp.and_then(|c| self.first_occ_of_comp.get(&c).map(|o| o.id)) {
+            return Ok(id);
+        }
+        self.occurrence_on_path(key, cmd)?.ok_or_else(|| bad(cmd, no_occurrence(self.session, key)))
+    }
+
+    fn occurrence_on_path(&self, key: &str, cmd: &str) -> Result<Option<u64>> {
+        if !key.contains('/') {
+            return Ok(None);
+        }
+        let table = self.path_lookup.get_or_init(|| {
+            let mut by_id = HashMap::new();
+            let mut by_name = HashMap::new();
+            for (idx, o) in self.doc.occurrences.iter().enumerate() {
+                if !self.inactive.contains(&o.id) {
+                    by_id.entry((o.parent, o.id)).or_insert((idx, o));
+                    by_name.entry((o.parent, o.name.as_str())).or_insert((idx, o));
+                }
+            }
+            PathLookup { by_id, by_name }
+        });
+        let (mut component, mut path) = (0, Vec::new());
+        for step in key.split('/').map(str::trim) {
+            if path.len() >= solidcraft_doc::MAX_PLACEMENT_DEPTH {
+                return Ok(None);
+            }
+            let by_name = table.by_name.get(&(component, step)).copied();
+            let by_id = step.parse::<u64>().ok().filter(|id| id.to_string() == step).and_then(|id| table.by_id.get(&(component, id)).copied());
+            let Some((_, o)) = (match (by_name, by_id) {
+                (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+                (a, b) => a.or(b),
+            }) else {
+                return Ok(None);
+            };
+            component = o.component;
+            path.push(o.id);
+        }
+        let Some(&id) = path.last() else { return Ok(None) };
+        if self.occurrence_path(id).as_ref() != Some(&path) {
+            return Err(bad(
+                cmd,
+                format!("`{key}` is inside another copy of its sub-assembly: name the part by its first placement, or the copy itself"),
+            ));
+        }
+        Ok(Some(id))
+    }
+
+    fn occurrence_path(&self, occurrence: u64) -> Option<Vec<u64>> {
+        let mut path = Vec::new();
+        let mut cur = occurrence;
+        while let Some(o) = self.all_by_id.get(&cur).copied() {
+            if path.len() >= 64 {
+                return None;
+            }
+            path.push(o.id);
+            if o.parent == 0 {
+                path.reverse();
+                return Some(path);
+            }
+            cur = self.first_occ_of_comp.get(&o.parent)?.id;
+        }
+        None
+    }
 }
 
 /// The occurrence whose bodies are nearest a world point (0 = root bodies).
@@ -2309,10 +2482,15 @@ fn not_placed_by_mirror(s: &Session, side: &JointOrigin, cmd: &str) -> Result<()
 /// bodies of one component (a multi-body STEP import, #1239) say how to get two components.
 fn check_sides(s: &Session, a: &JointOrigin, b: &JointOrigin, cmd: &str) -> Result<()> {
     use joints::Inside;
-    let named = |occurrence: u64| s.doc.occurrences.iter().find(|o| o.id == occurrence).map(|o| o.name.clone()).unwrap_or_default();
     // Where each side is in a linked subassembly, as the solver takes it.
     let inside = if s.doc.links.is_empty() { Vec::new() } else { s.doc.sides_inside(&[a, b]) };
     let (on_a, on_b) = (inside.first().copied().unwrap_or(Inside::Outside), inside.get(1).copied().unwrap_or(Inside::Outside));
+    check_sides_inside(&s.doc, a, b, on_a, on_b, cmd)
+}
+
+fn check_sides_inside(doc: &Document, a: &JointOrigin, b: &JointOrigin, on_a: joints::Inside, on_b: joints::Inside, cmd: &str) -> Result<()> {
+    use joints::Inside;
+    let named = |occurrence: u64| doc.occurrences.iter().find(|o| o.id == occurrence).map(|o| o.name.clone()).unwrap_or_default();
     if let Some(top) = [on_a, on_b].into_iter().find_map(|on| match on {
         Inside::Elsewhere { top } => Some(top),
         _ => None,
@@ -2339,7 +2517,7 @@ fn check_sides(s: &Session, a: &JointOrigin, b: &JointOrigin, cmd: &str) -> Resu
                 ));
             }
             (Inside::With { top }, Inside::With { .. }) => {
-                let flexible = s.doc.links.values().filter_map(|link| link.tree.as_ref()).any(|tree| tree.flexible.contains_key(&top));
+                let flexible = doc.links.values().filter_map(|link| link.tree.as_ref()).any(|tree| tree.flexible.contains_key(&top));
                 return Err(bad(
                     cmd,
                     if flexible {
@@ -2817,6 +2995,7 @@ fn new_joint(s: &mut Session, p: &Value, kind: JointKind, a: JointOrigin, b: Joi
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     // No angle given: B keeps its turn about the joint's axis where a half turn would otherwise
@@ -2890,6 +3069,7 @@ fn as_built(s: &mut Session, p: &Value) -> Result<Value> {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     add_joint(s, j, p, cmd)
@@ -2932,12 +3112,124 @@ fn rigid_group(s: &mut Session, p: &Value) -> Result<Value> {
     if list.len() < 2 || list.len() > 1000 {
         return Err(bad(cmd, "`occurrences` must list 2…1000 occurrences"));
     }
-    let ids: Vec<u64> = list.iter().map(|v| occurrence_id(s, Some(v), cmd)).collect::<Result<_>>()?;
+    let lookup = OccurrenceLookup::of(s);
+    let ids: Vec<u64> = list.iter().map(|v| lookup.resolve_value(v, cmd)).collect::<Result<_>>()?;
     let first = ids.first().copied().unwrap_or(0);
-    let mut made = Vec::new();
-    for other in ids.iter().skip(1) {
-        let r = as_built(s, &json!({"type": "rigid", "a": first, "b": other, "name": format!("Rigid Group {first}:{other}")}))?;
-        made.push(r["joint"].as_u64().ok_or_else(|| bad(cmd, "the joint made has no id"))?);
+
+    // Precompute every occurrence's world transform once so building the N - 1 as-built rigid
+    // joints stays linear in the assembly size instead of scanning occurrences and solving per pair.
+    let mut worlds = HashMap::with_capacity(s.doc.occurrences.len());
+    for (o, world) in s.doc.occurrences.iter().zip(joints::occurrence_worlds(&s.doc)) {
+        worlds.entry(o.id).or_insert(world);
+    }
+    let world_of = |occ: u64| if occ == 0 { solidcraft_doc::IDENTITY } else { worlds.get(&occ).copied().unwrap_or(solidcraft_doc::IDENTITY) };
+
+    let count = ids.len().saturating_sub(1);
+    let mut names: Vec<String> = Vec::with_capacity(count);
+    let mut sides: Vec<JointOrigin> = Vec::with_capacity(count * 2);
+    let mut inv_a_cached: Option<(u64, solidcraft_doc::Mat)> = None;
+    for &other in ids.iter().skip(1) {
+        let oa = lookup.resolve_u64(first, "joint.as_built")?;
+        let ob = lookup.resolve_u64(other, "joint.as_built")?;
+        let w = world_of(ob);
+        let inv_a = match inv_a_cached {
+            Some((id, inv)) if id == oa => inv,
+            _ => {
+                let ta = world_of(oa);
+                let inv = solidcraft_doc::mat_inverse(&ta).ok_or_else(|| bad("joint.as_built", "occurrence transform"))?;
+                inv_a_cached = Some((oa, inv));
+                inv
+            }
+        };
+        let inv_b = solidcraft_doc::mat_inverse(&w).ok_or_else(|| bad("joint.as_built", "occurrence transform"))?;
+        let a = JointOrigin::new(oa, joints::frame_snap(&solidcraft_doc::mat_mul(&inv_a, &w)));
+        let b = JointOrigin::new(ob, joints::frame_snap(&solidcraft_doc::mat_mul(&inv_b, &w)));
+        names.push(format!("Rigid Group {first}:{other}"));
+        sides.push(a);
+        sides.push(b);
+    }
+    drop(lookup);
+
+    s.doc.through_subassemblies(&mut sides);
+    let inside = if s.doc.links.is_empty() {
+        Vec::new()
+    } else {
+        let refs: Vec<&JointOrigin> = sides.iter().collect();
+        s.doc.sides_inside(&refs)
+    };
+    let mirrored: std::collections::HashSet<u64> = s.doc.assembly.mirrors.iter().map(|m| m.occurrence).collect();
+    let existing = s.doc.assembly.joints.len();
+    for (k, [a, b]) in sides.as_chunks::<2>().0.iter().enumerate() {
+        if existing + k >= 10_000 {
+            return Err(EngineError::Other("too many joints".into()));
+        }
+        let on_a = inside.get(2 * k).copied().unwrap_or(joints::Inside::Outside);
+        let on_b = inside.get(2 * k + 1).copied().unwrap_or(joints::Inside::Outside);
+        check_sides_inside(&s.doc, a, b, on_a, on_b, "joint.create")?;
+        if !mirrored.is_empty() {
+            for side in [a, b] {
+                for id in std::iter::once(side.occurrence).chain(side.inside.iter().copied()) {
+                    if mirrored.contains(&id) {
+                        super::component::mirror::placed_by_mirror(s, id, "joint.create")?;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut made = Vec::with_capacity(count);
+    {
+        let doc = s.doc_mut();
+        let first_id = doc.allocate_ids(count)?;
+        doc.assembly.joints.reserve(count);
+        let mut side_iter = sides.into_iter();
+        for (k, name) in names.into_iter().enumerate() {
+            let Some(a) = side_iter.next() else { break };
+            let Some(b) = side_iter.next() else { break };
+            let id = first_id + k as u64;
+            made.push(id);
+            doc.assembly.joints.push(Joint {
+                id,
+                name,
+                kind: JointKind::Rigid,
+                a,
+                b,
+                values: Vec::new(),
+                limits: Vec::new(),
+                flip: true,
+                offset: 0.0,
+                angle: 0.0,
+                suppressed: false,
+                exprs: JointExprs::default(),
+                offset_xy: [0.0; 2],
+                captured: None,
+                base_values: None,
+                base_exprs: Vec::new(),
+                starts_at: None,
+                constraint: None,
+                center_faces: false,
+                dynamics: Vec::new(),
+            });
+        }
+    }
+    if !s.visibility.hidden_joints.is_empty() {
+        let made_set: std::collections::HashSet<u64> = made.iter().copied().collect();
+        s.visibility.hidden_joints.retain(|h| !made_set.contains(h));
+    }
+
+    reexpress(s);
+    recouple(s);
+    let rev = s.revision;
+    let mut sol = resolve_with_analysis(s, &BTreeMap::new(), joints::Analysis::Placement, true);
+    if !sol.conflicts.is_empty() {
+        for &id in &made {
+            if sol.conflicts.iter().any(|(c, ..)| *c == id) && close_by_half_turn(s, id, &sol) {
+                sol = resolve_with_analysis(s, &BTreeMap::new(), joints::Analysis::Placement, true);
+            }
+        }
+    }
+    if s.revision == rev {
+        s.record_joints_placed(&sol);
     }
     reply(cmd, RigidGroupResult { joints: made, param_warnings: Vec::new() })
 }
@@ -4923,6 +5215,11 @@ pub(super) fn delete_joints(doc: &mut solidcraft_doc::Document, ids: &[u64]) {
     }
     doc.assembly.joints.retain(|joint| !ids_set.contains(&joint.id));
     doc.assembly.links.retain(|link| !ids_set.contains(&link.a) && !ids_set.contains(&link.b));
+    // A motion study keeps no key on a joint the design no longer has: listed, it would show the
+    // joint's number for its name and read its angles as millimetres.
+    for study in &mut doc.assembly.studies {
+        study.keys.retain(|key| !ids_set.contains(&key.joint));
+    }
     for group in &mut doc.timeline_groups {
         group.joints.retain(|id| !ids_set.contains(id));
     }
@@ -4973,6 +5270,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, why));
     }
     delete_joints(s.doc_mut(), &[id]);
+    s.visibility.hidden_joints.retain(|hidden| *hidden != id);
     let sol = resolve(s);
     reply(cmd, DeleteJointResult { deleted: JointDeleted::Joint { solved: solve_report(&sol, p), deleted: id }, param_warnings: Vec::new() })
 }
