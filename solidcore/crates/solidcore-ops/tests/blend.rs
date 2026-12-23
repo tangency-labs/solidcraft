@@ -7831,6 +7831,68 @@ fn collinear_chamfers_either_side_of_a_groove_run_out_together() {
     );
 }
 
+/// A 40 x 30 x 20 box whose top edge at x = 0 is interrupted by round notches 8 deep from the
+/// top, shallower than the blend is wide: all pieces of the edge blended together take off what
+/// the blend of the whole edge does, less what the notches had taken there. The pieces lie on one
+/// line and their bands meet behind a notch, so one cut takes them all; this was refused naming
+/// a size below the notch's depth. A notch deeper than the blend is wide (radius 3) parts the
+/// bands, and each is cut.
+///
+/// With `u` the distance from the side, the blend is `h(u)` deep below the top: `2 - u` for the
+/// chamfer, `2 - sqrt(4 - (2 - u)^2)` for the round. A notch of radius `c` is `2 sqrt(c^2 - u^2)`
+/// wide there. The round and one notch of 1.5 leave 23948.31145, the chamfer 23916.54425.
+#[test]
+fn pieces_of_an_edge_whose_bands_meet_behind_a_round_notch_blend_together() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let size = 2.0_f64;
+    // the midpoint rule in the angle of the notch's circle, u = c sin(t), smooth over the range
+    let overlap = |c: f64, h: &dyn Fn(f64) -> f64| {
+        let n = 20_000;
+        let end = (size / c).min(1.0).asin();
+        let step = end / f64::from(n);
+        (0..n)
+            .map(|i| {
+                let t = step * (f64::from(i) + 0.5);
+                h(c * t.sin()) * 2.0 * (c * t.cos()).powi(2)
+            })
+            .sum::<f64>()
+            * step
+    };
+    let round = |u: f64| size - (size * size - (size - u).powi(2)).max(0.0).sqrt();
+    let chamfer = |u: f64| size - u;
+    let one: (&[(f64, f64)], &[f64]) = (&[(15.0, 1.5)], &[7.0, 23.0]);
+    let two: (&[(f64, f64)], &[f64]) = (&[(9.0, 1.2), (21.0, 1.5)], &[3.0, 15.0, 27.0]);
+    let parted: (&[(f64, f64)], &[f64]) = (&[(9.0, 3.0), (21.0, 1.5)], &[3.0, 15.0, 27.0]);
+    for (notches, pieces) in [one, two, parted] {
+        for kind in [Blend::Round, Blend::Chamfer] {
+            let case = format!("{kind:?}, notches {notches:?}");
+            let mut b = make_box([0.0; 3], [40.0, 30.0, 20.0]).unwrap();
+            let (h, section): (&dyn Fn(f64) -> f64, f64) = match kind {
+                Blend::Round => (&round, (1.0 - PI / 4.0) * size * size),
+                _ => (&chamfer, size * size / 2.0),
+            };
+            let mut want = 24_000.0 - 30.0 * section;
+            for &(y, c) in notches {
+                let drill = make_cylinder([0.0, y, 12.0], c, 10.0).unwrap();
+                b = boolean(b, drill, BooleanOp::Subtract).unwrap().unwrap();
+                want += overlap(c, h) - PI * c * c / 2.0 * 8.0;
+            }
+            let picked: Vec<usize> = pieces
+                .iter()
+                .map(|&y| edge_at(&b, [0.0, y, 20.0]))
+                .collect();
+            blend(&b, kind, &picked, &[size], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {report}");
+            let left = volume(&b);
+            assert!((left - want).abs() <= 1e-4, "{case}: {left}, not {want}");
+        }
+    }
+}
+
 /// The run-out plan of the groove's top front edges: one prism for the two at one size; none
 /// for two sizes, or where the front face right of the groove's middle is tilted 30 degrees
 /// about their line (the two prisms would cut into each other's band), though each alone has one.
