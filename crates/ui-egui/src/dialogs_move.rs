@@ -120,8 +120,17 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
         (FREE, Kind::Move { mode: TRANSLATE, x, y, z, .. }) => Some([x.clone(), y.clone(), z.clone()]),
         _ => None,
     };
+    // An edited move switched to Point to Point or Point to Position starts again from the
+    // bodies' original place (#32161): its From point is picked where they stood before the move,
+    // so the move made so far is dropped instead of kept. Every such switch does this, so a step
+    // picked earlier in the same edit goes too. A new Move window keeps the move made so far.
+    let restart = d.editing.is_some() && matches!(m, POINT_TO_POINT | POINT_TO_POSITION);
+    if restart {
+        d.extra.remove("chain");
+    }
     // A type whose picks are missing or whose values don't evaluate adds nothing.
     if carried.is_none()
+        && !restart
         && let Ok(Step::Made(p)) = step(app, d)
         && let Ok(made) = transform(app, &p)
     {

@@ -113,6 +113,36 @@ pub fn overflow() -> Overflow {
     OVERFLOW.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    static PAIRED_RISER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This thread's blends build only a pair of rounds that consumes a riser
+/// ([`solidcore_ops::BlendOptions::paired_riser`]) until it is dropped ([`paired_riser_scope`]).
+#[must_use = "only a paired riser is built while the scope is kept"]
+#[derive(Debug)]
+pub struct PairedRiserScope {
+    before: bool,
+}
+
+impl Drop for PairedRiserScope {
+    fn drop(&mut self) {
+        PAIRED_RISER.with(|p| p.set(self.before));
+    }
+}
+
+/// This thread's blends build only a pair of rounds that consumes a riser until the returned
+/// scope is dropped.
+pub fn paired_riser_scope() -> PairedRiserScope {
+    PairedRiserScope { before: PAIRED_RISER.with(|p| p.replace(true)) }
+}
+
+/// Whether a [`PairedRiserScope`] is held on this thread.
+#[must_use]
+pub fn paired_riser() -> bool {
+    PAIRED_RISER.with(std::cell::Cell::get)
+}
+
 /// How equal chamfers close a corner where every edge meeting it is chamfered (#14244), for every
 /// chamfer made on this thread while a [`ChamferCornerScope`] is held: with none held,
 /// [`ChamferCorner::Mitre`], as chamfers were built before the choice

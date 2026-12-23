@@ -84,7 +84,12 @@ and help is welcome: see [CONTRIBUTING.md](../CONTRIBUTING.md).
   files beside it, in the desktop app and the CLI) import the same way through
   [cadmpeg](https://github.com/cadmpeg/cadmpeg) in the desktop app, the browser app and the CLI,
   and a FreeCAD file's sketches, pads, pockets, revolutions, grooves, patterns, fillets, chamfers
-  and primitives come in as editable features when every one can be rebuilt.
+  and primitives come in as editable features when every one can be rebuilt. A SprutCAM `.osd`
+  file opens as mesh bodies, one for each colour of each drawing in it. Above 256 colours in
+  one drawing, that drawing becomes one mesh. If the file would produce more than 2,048 bodies,
+  SolidCraft keeps one mesh per drawing or, if that still exceeds the limit, one mesh for the
+  whole file. SolidCraft warns when it drops colours or combines drawings.
+  An export writes each body as a drawing of its own.
 - **Render:** opaque surfaces can use metal fraction, roughness and dielectric IOR in the
   integrated product viewport and CPU preview PNGs. Existing simple colors remain supported.
   Fixed direct lighting is a preview; HDRI, refraction and texture maps are not implemented.

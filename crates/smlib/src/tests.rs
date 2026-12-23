@@ -136,7 +136,7 @@ fn in_own_process(test: &str, f: impl FnOnce()) {
 }
 
 /// Entry points that ask no kernel, so have nothing to say here.
-const NO_KERNEL: [&str; 23] = [
+const NO_KERNEL: [&str; 25] = [
     "inertia_tensor",
     "is_valid",
     "failed_tests",
@@ -157,6 +157,9 @@ const NO_KERNEL: [&str; 23] = [
     // a thread's blend overflow (#30466): a setting the next blend reads, no kernel call
     "overflow_scope",
     "overflow",
+    // a thread's paired rounds on a step's riser: a setting the next blend reads, no kernel call
+    "paired_riser_scope",
+    "paired_riser",
     // a thread's chamfer corner type: a setting the next chamfer reads, no kernel call
     "chamfer_corner_scope",
     "chamfer_corner",
@@ -244,6 +247,7 @@ const ANSWERING: &[&str] = &[
     "classify_point",
     "classify_points",
     "mass_properties",
+    "clearly_encloses_volume",
     "bounds",
     "edge_face_distance",
     "curve_face_gap_bound",
@@ -448,6 +452,7 @@ fn every_entry_point_answers() {
     says("classify_point", a.classify_point([1.0; 3]));
     says("classify_points", a.classify_points(&[[1.0; 3], [f64::NAN; 3]]));
     says("mass_properties", a.mass_properties(1e-6));
+    says("clearly_encloses_volume", a.clearly_encloses_volume());
     says("bounds", a.bounds());
     says("edge_face_distance", a.edge_face_distance(0, 0));
     let spline = solidcore_record::brep::Curve::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0; 3], [1.0; 3]] };

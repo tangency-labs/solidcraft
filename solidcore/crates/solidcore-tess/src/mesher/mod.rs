@@ -53,6 +53,7 @@ pub(crate) mod division;
 pub(crate) mod edges;
 pub(crate) mod grid;
 pub(crate) mod guided;
+mod knots;
 pub(crate) mod motorcycle;
 pub(crate) mod pieces;
 pub(crate) mod poles;
@@ -4564,6 +4565,7 @@ fn plan_face_split(
             h,
             turn: rules.turn,
             scale: speed,
+            strays: None,
         };
         let fill = cdt::Fill {
             seeds: &seeds,
@@ -4751,12 +4753,19 @@ fn plan_face_split(
             s.derivs(u, v).map(crate::vec::k3)
                 .map(|(p, su, sv)| (p, su.cross(sv).normalized()))
         };
+        // A ball has nothing between its points that their middle does not show.
+        let knot_lines = ball.is_none().then(|| knots::KnotLines::of(s));
+        let strays = |side: [[f64; 2]; 2], ends: [Vec3; 2]| {
+            let at = |q: [f64; 2]| s.derivs(q[0], q[1]).map(crate::vec::k3).map(|d| d.0);
+            knot_lines.as_ref()?.strays(at, side, ends, tol)
+        };
         let sag = cdt::Sag {
             eval: &eval,
             tol,
             h,
             turn: rules.turn,
             scale: fast,
+            strays: Some(&strays),
         };
         let meshed = cdt::mesh(&muv, &mranges, &seeds, &sag, shape.size_at, refine)
             .ok_or_else(|| fail("boundary crosses itself"))?;
@@ -4847,6 +4856,7 @@ fn plan_face_split(
             project: &project,
             off: &off,
             middle_off: &middle_off,
+            strays: &strays,
         };
         // Shaped whole: the fans kept as they are, the rings split in the face where they must,
         // the face's own boundary sides on their edges.
@@ -5363,6 +5373,7 @@ fn plan_pieces(f: &Region) -> Option<(Vec<[f64; 2]>, Vec<[u32; 3]>)> {
                     h: f.h,
                     turn: f.rules.turn,
                     scale: f.speed,
+                    strays: None,
                 };
                 cdt::triangulate(
                     &luv,

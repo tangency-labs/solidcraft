@@ -9,7 +9,9 @@
 //! side continued (owner 2026-12-06: overflow builds), and past a leaning round wall's rim, by that
 //! wall continued (SolidCraft #31899); a concave chamfer at least as wide as
 //! the floor it runs along, built flush with the continued outer wall (#24779); a chamfer or
-//! round at a flush tab's foot built beside a rounded boss with chamfered feet (solidcore#3741).
+//! round at a flush tab's foot built beside a rounded boss with chamfered feet (solidcore#3741);
+//! a blend that leaves a flat ring a hair wide beside a hole's rim or another blend, whichever
+//! way round the seams stand (SolidCraft #32350, #32351).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
 
 mod common;
@@ -662,6 +664,142 @@ fn a_boss_foot_round_past_the_blocks_rim_is_trimmed_by_its_sides() {
     }
 }
 
+/// SolidCraft #32172: a boss of radius 5 hangs 0.5 over one side of a plate and stands 0.5 from
+/// the side beside it, which its foot's blend runs past. Where the boss's seam (at +x) splits
+/// what is left of the foot, the blend was refused; over +x, where the seam is off the plate, it
+/// was built. The blend is cut off at both sides: what it adds is the integral, over the distance
+/// rho from the boss's axis, of the section's height times rho and the angle of the circle of
+/// radius rho over the plate, by midpoints. The two sides' parts of that circle do not meet
+/// below rho = 7.1. The boss flush with the side (`over` 0) is refused in pieces only at +x,
+/// where its seam ends on that side.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_boss_foot_blend_past_two_sides_builds_whichever_side_the_boss_hangs_over() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    const N: u32 = 100_000;
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let past = |side: f64, rho: f64| {
+        if rho > side {
+            2.0 * det::acos(side / rho)
+        } else {
+            0.0
+        }
+    };
+    // how far the blend reaches along the plate and up the boss
+    for (kind, size, up) in [
+        (Blend::Round, 1.0, 1.0),
+        (Blend::Round, 2.0, 2.0),
+        (Blend::Round, 0.8, 0.8),
+        (Blend::Round, 1.5, 1.5),
+        (Blend::Chamfer, 0.8, 0.8),
+        (Blend::Chamfer, 1.5, 1.5),
+        (Blend::Chamfer, 1.0, 1.5),
+    ] {
+        for over in [0.5, 0.0] {
+            let step = size / f64::from(N);
+            let want: f64 = (0..N)
+                .map(|i| {
+                    let d = (f64::from(i) + 0.5) * step;
+                    let height = if kind == Blend::Round {
+                        size - det::sqrt(size * size - (size - d) * (size - d))
+                    } else {
+                        up * (1.0 - d / size)
+                    };
+                    let rho = 5.0 + d;
+                    height * rho * (2.0 * pi - past(5.0 - over, rho) - past(5.5, rho)) * step
+                })
+                .sum();
+            let out = 25.0 + over;
+            for (x, y) in [(out, -24.5), (-out, -24.5), (24.5, out), (24.5, -out)] {
+                let plate = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 20.0]).unwrap();
+                let boss = make_cylinder([x, y, 20.0], 5.0, 10.0).unwrap();
+                let b = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+                // the foot over the plate: one edge, or the seam's two pieces
+                let mut foot: Vec<usize> = [(0.8, 0.6), (-0.8, 0.6), (0.8, -0.6), (-0.8, -0.6)]
+                    .into_iter()
+                    .map(|(c, s)| [x + 5.0 * c, y + 5.0 * s, 20.0])
+                    .filter(|p| p[0].abs() < 30.0 && p[1].abs() < 30.0)
+                    .map(|p| edge_at(&b, p))
+                    .collect();
+                foot.sort_unstable();
+                foot.dedup();
+                let before = volume(&b);
+                let case = format!("{kind:?} {size} x {up} at {x}, {y}");
+                if size == up {
+                    let sizes = vec![size; foot.len()];
+                    blend(&b, kind, &foot, &sizes, &[], Corners::Filled).map(|_| ())
+                } else {
+                    let up = ChamferSecond::Distance(up);
+                    chamfer_sides_facing(&b, &foot, size, up, [0.0, 0.0, 1.0])
+                }
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                let added = volume(&b) - before;
+                assert!((added - want).abs() < 1e-5, "{case}: {added} vs {want}");
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            }
+        }
+    }
+}
+
+/// SolidCraft #32172's cone boss: radius 5 at its foot to 3 at its top, 10 high, in the same four
+/// places, its foot rounded at 1.5. The wall leans in by `lean` = 0.2 per unit of height, so the
+/// round's centre is r (sqrt(1 + lean^2) - lean) out from the foot and it leaves the wall inside
+/// the foot's circle, r / sqrt(1 + lean^2) in from its centre. What it adds is the same integral
+/// with the section's height taken between the round and the wall or the plate, whichever is
+/// higher. The section starts 4.76 from the axis and ends 6.23 from it, so it is past the near
+/// side (4.5) throughout and the two sides' parts of the circle do not meet (below 7.1).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_cone_boss_foot_round_past_two_sides_builds_whichever_side_the_boss_hangs_over() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    const N: u32 = 100_000;
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let past = |side: f64, rho: f64| {
+        if rho > side {
+            2.0 * det::acos(side / rho)
+        } else {
+            0.0
+        }
+    };
+    let (r, lean) = (1.5, (5.0 - 3.0) / 10.0);
+    let slant = det::sqrt(1.0 + lean * lean);
+    let centre = 5.0 + r * (slant - lean);
+    let start = centre - r / slant;
+    let step = (centre - start) / f64::from(N);
+    let want: f64 = (0..N)
+        .map(|i| {
+            let rho = start + (f64::from(i) + 0.5) * step;
+            let round = r - det::sqrt(r * r - (centre - rho) * (centre - rho));
+            let height = round - ((5.0 - rho) / lean).max(0.0);
+            height * rho * (2.0 * pi - past(4.5, rho) - past(5.5, rho)) * step
+        })
+        .sum();
+    for (x, y) in [(25.5, -24.5), (-25.5, -24.5), (24.5, 25.5), (24.5, -25.5)] {
+        let plate = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 20.0]).unwrap();
+        let boss = make_cone([x, y, 20.0], 5.0, 3.0, 10.0).unwrap();
+        let b = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+        // the foot over the plate: one edge, or the seam's two pieces
+        let mut foot: Vec<usize> = [(0.8, 0.6), (-0.8, 0.6), (0.8, -0.6), (-0.8, -0.6)]
+            .into_iter()
+            .map(|(c, s)| [x + 5.0 * c, y + 5.0 * s, 20.0])
+            .filter(|p| p[0].abs() < 30.0 && p[1].abs() < 30.0)
+            .map(|p| edge_at(&b, p))
+            .collect();
+        foot.sort_unstable();
+        foot.dedup();
+        let before = volume(&b);
+        let case = format!("cone boss, round {r} at {x}, {y}");
+        let sizes = vec![r; foot.len()];
+        blend(&b, Blend::Round, &foot, &sizes, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let added = volume(&b) - before;
+        assert!((added - want).abs() < 1e-5, "{case}: {added} vs {want}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+    }
+}
+
 /// The area two circles of radii `a` and `b`, their centres `d` apart, have in common, the
 /// first not round the second.
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
@@ -1045,6 +1183,7 @@ fn an_oversize_round_rolled_onto_a_sharp_rim_is_refused_with_few_polls() {
                 &picked_ids,
                 &sizes,
                 &[],
+                solidcore::blend::seam_pieces::PieceLength::Short,
             )
             .unwrap();
             seam_tok.polls().unwrap()
@@ -3038,5 +3177,455 @@ fn a_chamfer_keeping_a_low_step_s_foot_stops_at_a_notch() {
             (got - want).abs() < 1e-9 * before,
             "pick {pick} removed {got} vs {want}"
         );
+    }
+}
+
+/// The cylinder of radius `r` about the z axis from height `z` along `up` for `h`, its seam
+/// at the angle `seam`.
+#[allow(clippy::disallowed_methods)] // the test's shape, not ops computing geometry
+fn seamed_cylinder(r: f64, z: f64, up: f64, h: f64, seam: f64) -> Body {
+    let arc = sweep::Curve::Arc {
+        center: [0.0, 0.0, z],
+        axis: [0.0, 0.0, up],
+        reference: [det::cos(seam), det::sin(seam), 0.0],
+        radius: r,
+        start: 0.0,
+        end: std::f64::consts::TAU,
+    };
+    sweep::extrude(
+        &[arc],
+        [0.0, 0.0, up],
+        h,
+        0.0,
+        sweep::DraftCorner::default(),
+        true,
+    )
+    .unwrap()
+}
+
+/// Issue #32350: a bored boss on a plate, its top rounded outside and chamfered inside so that
+/// a flat ring `gap` wide is left between the two blends. The blend cut second ran along the
+/// first one's edge up to 8e-5 off it, but met that edge's vertex only within 2e-5, so a ring
+/// between those widths was refused (the trim leaks) in either order wherever the bore's seam
+/// was not in line with the boss's. Now a ring wider than the two edges' own tolerance (4e-5)
+/// is kept, a circle on each side of it; a narrower one closes up onto one circle, which has a
+/// vertex at each seam. With the seams in line both blends start at one point, and there the
+/// ring closes up below 8e-5.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn issue_32350_a_round_and_a_chamfer_leave_a_ring_a_hair_wide() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    // (the scale, the bore's seam from the boss's, the ring's width, the faces, edges and
+    // vertices); a ring that closes up takes seconds to check, so each width has few seams
+    let (kept, closed) = ([9, 15, 9], [8, 15, 9]);
+    let cases = [
+        (1.0, 0.7, 2e-5, closed),
+        (1.0, 1e-4, 3e-5, closed),
+        (1.0, 0.7, 4.1e-5, kept),
+        (1.0, 2.5, 7.9e-5, kept),
+        // at the two tolerances' sum rounding breaks the run along the rim up, and with these
+        // seams no piece of it ends at the rim's vertex
+        (1.0, 0.5, 8e-5, kept),
+        (1.0, 4.7, 8e-5, kept),
+        (1.0, 0.0, 3e-5, [8, 14, 8]),
+        (1000.0, 1e-4, 2e-5, closed),
+        (1000.0, 0.7, 7.9e-5, kept),
+        (1000.0, 3.1, 8e-5, kept),
+    ];
+    for (s, seam, gap, counts) in cases {
+        for bore_first in [true, false] {
+            let label = format!("scale {s} seam {seam} gap {gap} bore first {bore_first}");
+            let (plate_r, plate_h, boss_r, boss_h) = (30.0 * s, 8.0 * s, 14.0 * s, 20.0 * s);
+            let (chamfer, round, foot) = (s, 3.0 * s, 4.0 * s);
+            let bore_r = boss_r - round - gap - chamfer;
+            let top = plate_h + boss_h;
+            let plate = seamed_cylinder(plate_r, 0.0, 1.0, plate_h, 0.6131);
+            let boss = seamed_cylinder(boss_r, plate_h, 1.0, boss_h, 0.6131);
+            let mut b = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+            let blended = |b: &Body, kind, r: f64, z: f64, size: f64| {
+                let e = edge_at(b, [0.6 * r, 0.8 * r, z]);
+                blend(b, kind, &[e], &[size], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{label}: {kind:?} {size}: {e:?}"));
+            };
+            for bore in [bore_first, !bore_first] {
+                if bore {
+                    let tool = seamed_cylinder(bore_r, top + s, -1.0, top + 2.0 * s, 0.6131 + seam);
+                    b = boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap();
+                    blended(&b, Blend::Chamfer, bore_r, top, chamfer);
+                } else {
+                    blended(&b, Blend::Round, boss_r, top, round);
+                    blended(&b, Blend::Round, boss_r, plate_h, foot);
+                }
+            }
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {report}");
+            assert_eq!(b.counts().unwrap(), counts, "{label}: counts");
+            // the plate, the boss and the bore; the chamfer's triangle and the two
+            // rounds' spandrels by Pappus, a spandrel of radius r having the area
+            // (1 - pi / 4) r^2 and its centroid (10 - 3 pi) / (3 (4 - pi)) r from the
+            // corner's two sides
+            let area = 1.0 - pi / 4.0;
+            let centroid = (10.0 - 3.0 * pi) / (3.0 * (4.0 - pi));
+            let want = pi * plate_r * plate_r * plate_h + pi * boss_r * boss_r * boss_h
+                - pi * bore_r * bore_r * top
+                - pi * (bore_r + chamfer / 3.0) * chamfer * chamfer
+                - 2.0 * pi * (boss_r - centroid * round) * area * round * round
+                + 2.0 * pi * (boss_r + centroid * foot) * area * foot * foot;
+            let got = b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() < 1e-12 * want,
+                "{label}: volume {got} vs {want}"
+            );
+        }
+    }
+}
+
+/// Issue #32351: a tapered boss bored so that the bore's rim lies `gap` inside the edge the
+/// boss's top round leaves on the top. Rounded after the bore, the round's edge ran along the
+/// rim up to 5e-5 off it but met the rim's vertex only within 2e-5, and a ring between those
+/// widths was refused. Now it builds whichever way round the bore's seam stands.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn issue_32351_a_top_round_ends_a_hair_from_a_bores_rim() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let (base_r, top_r, h, round) = (20.0, 14.6, 24.0, 3.0);
+    // The round's circle touches the top and the flank, which leans in by 9 / 40: with the
+    // flank's unit normal (40, 9) / 41 its centre is at the height h - round and at the radius
+    // where its distance to the flank is `round`, which is 12.2; its edge on the top is there.
+    let center = 12.2;
+    let volume = |bore_r: f64| {
+        // the frustum less what the round takes off it, by Pappus: the quadrilateral of the
+        // corner, the two contact points and the centre, less the circle's sector
+        let frustum = pi * h * (base_r * base_r + base_r * top_r + top_r * top_r) / 3.0;
+        let flank = (center + round * 40.0 / 41.0, h - round + round * 9.0 / 41.0);
+        let (corner, top, mid) = ((top_r, h), (center, h), (center, h - round));
+        let triangle = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| {
+            let area = 0.5 * ((b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)).abs();
+            2.0 * pi * area * (a.0 + b.0 + c.0) / 3.0
+        };
+        // the sector from the flank's normal, at atan(9 / 40), up to the top's, at pi / 2: its
+        // area times its centroid's radius
+        let from = det::atan2(9.0, 40.0);
+        let sector = 0.5 * round * round * (pi / 2.0 - from) * center
+            + round.powi(3) / 3.0 * (1.0 - det::sin(from));
+        let removed = triangle(corner, top, mid) + triangle(corner, mid, flank) - 2.0 * pi * sector;
+        frustum - removed - pi * bore_r * bore_r * h
+    };
+    for (seam, gap) in [
+        (1e-4, 2e-5),
+        (2.4, 2e-5),
+        (0.7, 3e-5),
+        (0.7, 4.1e-5),
+        (2.4, 4.9e-5),
+        (0.7, 5.1e-5),
+    ] {
+        for bore_first in [true, false] {
+            let label = format!("seam {seam} gap {gap} bore first {bore_first}");
+            let mut b = make_cone([0.0; 3], base_r, top_r, h).unwrap();
+            let (s, c) = (det::sin(0.6131), det::cos(0.6131));
+            b.transform(&[
+                [c, -s, 0.0, 0.0],
+                [s, c, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+            let bore_r = center - gap;
+            for bore in [bore_first, !bore_first] {
+                if bore {
+                    let tool = seamed_cylinder(bore_r, h + 1.0, -1.0, h + 2.0, 0.6131 + seam);
+                    b = boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap();
+                } else {
+                    let e = edge_at(&b, [0.6 * top_r, 0.8 * top_r, h]);
+                    blend(&b, Blend::Round, &[e], &[round], &[], Corners::Filled)
+                        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+                }
+            }
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {report}");
+            let (got, want) = (b.volume(1e-12).unwrap(), volume(bore_r));
+            assert!(
+                (got - want).abs() < 1e-12 * want,
+                "{label}: volume {got} vs {want}"
+            );
+        }
+    }
+}
+
+/// Issue #32350, a rim with corners: a boss with a D-shaped bore, its top round ending `gap`
+/// outside the bore's arc. Where the round's edge passes the arc's corners within the two
+/// tolerances' larger (4e-5) it meets them, farther than the body's own 2e-5; the full check
+/// holds the corners to their faces there. A round's edge that starts at one of the corners
+/// (the boss's seam) and passes the other is read as before, and still builds.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn issue_32350_a_round_passes_the_corners_of_a_d_shaped_bore() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let (boss_r, h, round, seam) = (14.0, 20.0, 3.0, 0.6131);
+    // (half the angle the flat side spans, the direction it faces, the ring's width)
+    let cases = [
+        (0.6, 0.3, 2.1e-5),
+        (0.6, 0.3, 3e-5),
+        (0.6, 0.3, 3.9e-5),
+        (0.6, 0.3, 4.5e-5),
+        (1.3, 2.0, 4.9e-5),
+        (2.4, seam - 2.4, 3e-5),
+        (2.4, seam - 2.4, 4.5e-5),
+        (2.4, seam - 2.4, 4.9e-5),
+    ];
+    for (half, facing, gap) in cases {
+        for bore_first in [true, false] {
+            let label = format!("half {half} facing {facing} gap {gap} bore first {bore_first}");
+            let r = boss_r - round - gap;
+            let (from, to) = (facing + half, facing + 2.0 * pi - half);
+            let at = |a: f64| [r * det::cos(a), r * det::sin(a), -1.0];
+            let mut b = seamed_cylinder(boss_r, 0.0, 1.0, h, seam);
+            for bore in [bore_first, !bore_first] {
+                if bore {
+                    let arc = sweep::Curve::Arc {
+                        center: [0.0, 0.0, -1.0],
+                        axis: [0.0, 0.0, 1.0],
+                        reference: [det::cos(from), det::sin(from), 0.0],
+                        radius: r,
+                        start: 0.0,
+                        end: to - from,
+                    };
+                    let flat = sweep::Curve::Line {
+                        start: at(to),
+                        end: at(from),
+                    };
+                    let up = [0.0, 0.0, 1.0];
+                    let corner = sweep::DraftCorner::default();
+                    let tool = sweep::extrude(&[arc, flat], up, h + 2.0, 0.0, corner, true);
+                    b = boolean(b, tool.unwrap(), BooleanOp::Subtract)
+                        .unwrap()
+                        .unwrap();
+                } else {
+                    let a = facing + pi + 0.1;
+                    let e = edge_at(&b, [boss_r * det::cos(a), boss_r * det::sin(a), h]);
+                    blend(&b, Blend::Round, &[e], &[round], &[], Corners::Filled)
+                        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+                }
+            }
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {report}");
+            // the boss, less the round's spandrel (as in the test above), less the bore: the
+            // arc's sector and the triangle on the flat side
+            let area = 1.0 - pi / 4.0;
+            let centroid = (10.0 - 3.0 * pi) / (3.0 * (4.0 - pi));
+            let bore = r * r * (pi - half + det::sin(half) * det::cos(half));
+            let want = pi * boss_r * boss_r * h
+                - 2.0 * pi * (boss_r - centroid * round) * area * round * round
+                - bore * h;
+            let got = b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() < 1e-12 * want,
+                "{label}: volume {got} vs {want}"
+            );
+        }
+    }
+}
+
+/// The volume a blend of a whole circular rim of radius `rim` takes off, past a face `h` wide
+/// beside it (Pappus: `2 pi` times the section's first moment about the axis, `int rho dA`).
+/// In the rim's half plane the faces are lines and the section is the straight edge's of
+/// [`step_round_taken`] and its chamfer's, mirrored to put the kept face along the radius
+/// (`out`: the kept face runs outward from the rim, a counterbore's top; otherwise inward, a
+/// boss's top). With `s = sqrt(r^2 - (r - h)^2)`, `S` the area under a circle of radius r and
+/// `M = r s^2 / 2 - (r^3 - (r - h)^3) / 3` (`int_0^s u (r - sqrt(r^2 - u^2)) du`):
+///
+/// - a round keeping the far edge: its contact on the kept face `s` from the rim, the area
+///   `A = r s - S(s)` at distance `u` in from the contact, `rho = c -+ u`, c the contact's radius:
+///   `int rho dA = c A -+ M`;
+/// - a round rolled past: the contact `r` from the rim, the same corner piece and the strip `h`
+///   high between `s` from the contact and the rim;
+/// - a chamfer keeping the far edge: the triangle `d h / 2` at its centroid's radius, a third of
+///   the way from the rim to the contact;
+/// - a chamfer rolled past: the trapezoid between the rim, the kept face, the chamfer's line and
+///   the floor's, `h` from the kept face: at depth y below the kept face it runs `d - y` in.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn rim_taken(rim: f64, h: f64, size: f64, round: bool, keep: bool, out: bool) -> f64 {
+    let sign = if out { 1.0 } else { -1.0 };
+    let tau = 2.0 * std::f64::consts::PI;
+    if !round {
+        let d = size;
+        if keep {
+            return tau * (rim + sign * d / 3.0) * d * h / 2.0;
+        }
+        // int_0^h int over rho from the rim to rim +- (d - y) of rho, both ways an antiderivative
+        let moment = if out {
+            (((rim + d) * (rim + d) * (rim + d) - (rim + d - h) * (rim + d - h) * (rim + d - h))
+                / 3.0
+                - rim * rim * h)
+                / 2.0
+        } else {
+            (rim * rim * h
+                - ((rim - d + h) * (rim - d + h) * (rim - d + h)
+                    - (rim - d) * (rim - d) * (rim - d))
+                    / 3.0)
+                / 2.0
+        };
+        return tau * moment;
+    }
+    let r = size;
+    let s = (r * r - (r - h) * (r - h)).sqrt();
+    let area = |u: f64| 0.5 * (u * (r * r - u * u).sqrt() + r * r * (u / r).asin());
+    let corner = r * s - area(s);
+    let m = r * s * s / 2.0 - (r * r * r - (r - h) * (r - h) * (r - h)) / 3.0;
+    if keep {
+        let c = rim + sign * s;
+        return tau * (c * corner - sign * m);
+    }
+    let c = rim + sign * r;
+    let edge = rim + sign * (r - s);
+    let strip = sign * h * (edge * edge - rim * rim) / 2.0;
+    tau * (c * corner - sign * m + strip)
+}
+
+/// A whole circular rim blended wider than a short face beside it, the far side of which is a
+/// concave circle: a disc boss 5 in radius and `h` high on a block, its top rim; a counterbore 5
+/// in radius and `h` deep in the block's top, its rim. Refused before as running off the face
+/// into the material (rounds) or failing to sew (chamfers). Built as the straight edge's
+/// sections past a narrow side turned about the rim's axis: kept at the far edge, or rolled
+/// past it and trimmed by the floor. The volume taken is [`rim_taken`] to 1e-9. The short face
+/// is swallowed either way and the blend's face takes its place (8 faces). Kept at the far
+/// edge, the blend's two rims are the rail on the kept face and the far circle, which stays
+/// (16 edges, 11 vertices); rolled past, the blend meets the floor carried on in a circle of
+/// its own, and the far circle, where the floor and the swallowed face met, goes with that
+/// face (15 edges, 10 vertices).
+#[test]
+fn a_rim_blended_wider_than_a_short_face_beside_it_keeps_or_rolls_past_its_far_edge() {
+    all_fixes();
+    for (h, size) in [(0.2, 1.0), (0.5, 2.0)] {
+        for kind in [Blend::Round, Blend::Chamfer] {
+            for overflow in [EdgeOverflow::KeepEdges, EdgeOverflow::RollPast] {
+                let options = BlendOptions {
+                    edge_overflow: overflow,
+                    ..BlendOptions::default()
+                };
+                let keep = overflow == EdgeOverflow::KeepEdges;
+                for out in [false, true] {
+                    let block = make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 10.0]).unwrap();
+                    let (b, pick) = if out {
+                        let bore = make_cylinder([0.0, 0.0, 10.0 - h], 5.0, h + 1.0).unwrap();
+                        let b = boolean::boolean(block, bore, BooleanOp::Subtract)
+                            .unwrap()
+                            .unwrap();
+                        (b, [0.0, 5.0, 10.0])
+                    } else {
+                        let boss = make_cylinder([0.0, 0.0, 10.0], 5.0, h).unwrap();
+                        let b = boolean::boolean(block, boss, BooleanOp::Union)
+                            .unwrap()
+                            .unwrap();
+                        (b, [0.0, 5.0, 10.0 + h])
+                    };
+                    let before = b.volume(1e-12).unwrap();
+                    let e = edge_at(&b, pick);
+                    let label = format!(
+                        "{kind:?} {size} h {h} {overflow:?} {}",
+                        if out { "counterbore" } else { "boss" }
+                    );
+                    blend_with(&b, kind, &[e], &[size], &[], Corners::Filled, options)
+                        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+                    let report = b.check(CheckLevel::All).unwrap();
+                    assert!(report.is_valid(), "{label}: {report}");
+                    let want = before - rim_taken(5.0, h, size, kind == Blend::Round, keep, out);
+                    let got = b.volume(1e-12).unwrap();
+                    let counts = if keep { [8, 16, 11] } else { [8, 15, 10] };
+                    assert_eq!(b.counts().unwrap(), counts, "{label}");
+                    assert!(
+                        (got - want).abs() < 1e-9 * want,
+                        "{label}: volume {got} vs {want}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A rim's chamfer either side of the height of the short face beside it, keeping edges (the
+/// default) or rolled past: the executives' chamfer where it fits on that face, the rim's plan
+/// only where they refuse it. The rim's plan is tried for a lone chamfer keeping edges only
+/// after the executives (before them it is a straight edge's alone), so a chamfer of `d` at 0.99
+/// of the boss's height or the counterbore's depth `h` is the executives' ordinary one: the
+/// triangle `d^2 / 2` turned about the axis at its centroid's radius, `5 -+ d / 3` (Pappus), a
+/// new face for the chamfer beside the short face (9 faces, 17 edges, 11 vertices). At 1.01 `h`
+/// the executives refuse it, and the rim's plan takes off [`rim_taken`] (8 faces), as in
+/// [`a_rim_blended_wider_than_a_short_face_beside_it_keeps_or_rolls_past_its_far_edge`].
+#[test]
+fn a_rim_chamfer_near_the_short_face_s_height_is_the_executives_until_they_refuse_it() {
+    all_fixes();
+    let tau = 2.0 * std::f64::consts::PI;
+    for h in [0.2, 1.0] {
+        for (f, executives) in [(0.99, true), (1.01, false)] {
+            let d = f * h;
+            for overflow in [EdgeOverflow::KeepEdges, EdgeOverflow::RollPast] {
+                let options = BlendOptions {
+                    edge_overflow: overflow,
+                    ..BlendOptions::default()
+                };
+                let keep = overflow == EdgeOverflow::KeepEdges;
+                for out in [false, true] {
+                    let block = make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 10.0]).unwrap();
+                    let (b, pick) = if out {
+                        let bore = make_cylinder([0.0, 0.0, 10.0 - h], 5.0, h + 1.0).unwrap();
+                        let b = boolean::boolean(block, bore, BooleanOp::Subtract)
+                            .unwrap()
+                            .unwrap();
+                        (b, [0.0, 5.0, 10.0])
+                    } else {
+                        let boss = make_cylinder([0.0, 0.0, 10.0], 5.0, h).unwrap();
+                        let b = boolean::boolean(block, boss, BooleanOp::Union)
+                            .unwrap()
+                            .unwrap();
+                        (b, [0.0, 5.0, 10.0 + h])
+                    };
+                    let before = b.volume(1e-12).unwrap();
+                    let e = edge_at(&b, pick);
+                    let label = format!(
+                        "chamfer {d} h {h} {overflow:?} {}",
+                        if out { "counterbore" } else { "boss" }
+                    );
+                    blend_with(
+                        &b,
+                        Blend::Chamfer,
+                        &[e],
+                        &[d],
+                        &[],
+                        Corners::Filled,
+                        options,
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+                    let report = b.check(CheckLevel::All).unwrap();
+                    assert!(report.is_valid(), "{label}: {report}");
+                    let sign = if out { 1.0 } else { -1.0 };
+                    let (want, counts) = if executives {
+                        (
+                            before - tau * (5.0 + sign * d / 3.0) * d * d / 2.0,
+                            [9, 17, 11],
+                        )
+                    } else if keep {
+                        (before - rim_taken(5.0, h, d, false, true, out), [8, 16, 11])
+                    } else {
+                        (
+                            before - rim_taken(5.0, h, d, false, false, out),
+                            [8, 15, 10],
+                        )
+                    };
+                    let got = b.volume(1e-12).unwrap();
+                    assert_eq!(b.counts().unwrap(), counts, "{label}");
+                    assert!(
+                        (got - want).abs() < 1e-9 * want,
+                        "{label}: volume {got} vs {want}"
+                    );
+                }
+            }
+        }
     }
 }
