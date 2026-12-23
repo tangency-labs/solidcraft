@@ -2961,15 +2961,16 @@ fn a_copied_import_that_needs_repair_is_the_same_body() {
     let name = body_names(&s).remove(0);
     let part = run(&mut s, "component.create", json!({"name":"Part","grounded":false,"activate":false}));
     let (component, occurrence) = (part["component"].as_u64().unwrap(), part["occurrence"].as_u64().unwrap());
-    // The component stands elsewhere, so its body has an offset in it, which the copy's does not.
-    run(&mut s, "occurrence.move", json!({"occurrence":occurrence,"translate":[7,-3,11],"capture":true}));
-    run(&mut s, "component.move_bodies", json!({"component":component,"bodies":[name]}));
+    // The body is held by the component with an offset, as the parts of an imported assembly are.
+    let offset = [[0.6, -0.8, 0.0, 7.0], [0.8, 0.6, 0.0, -3.0], [0.0, 0.0, 1.0, 11.0], [0.0, 0.0, 0.0, 1.0]];
+    s.doc_mut().body_components.insert(name.clone(), component);
+    s.doc_mut().body_offsets.insert(name.clone(), offset);
+    s.refresh();
     let placed = |s: &Session, body: &solidcraft_doc::ModelBody| {
-        let offset = s.doc.model_body_offset(body).copied().unwrap_or(solidcraft_doc::IDENTITY);
-        solidcraft_kernel::transform_matrix(&body.body, offset).unwrap()
+        s.doc.model_body_offset(body).map_or_else(|| body.body.clone(), |offset| solidcraft_kernel::transform_matrix(&body.body, *offset).unwrap())
     };
     let body = s.model.state().body(&name).unwrap().clone();
-    assert!(s.doc.model_body_offset(&body).is_some_and(|m| *m != solidcraft_doc::IDENTITY), "the source body has an offset");
+    assert_eq!(s.doc.model_body_offset(&body), Some(&offset), "the source body has an offset");
     let source = placed(&s, &body);
     let needs_repair = |s: &mut Session, body: &str| {
         let defects = run(s, "document.inspect", json!({"bodies":"names"}))["defects"].clone();
