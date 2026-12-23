@@ -1482,7 +1482,8 @@ struct Made {
 /// the body it was given; otherwise the pass runs as below on `b` as it was.
 ///
 /// And before that (solidcraft#36945), a sphere whose seam is one more edge at a pole the chain
-/// reaches is turned so its seam runs along an edge there
+/// reaches, or runs along an unrounded edge there, is turned so its seam runs along an edge of
+/// the chain there
 /// ([`sphere_seam_turns_onto_pole_edges`]), and the rest of this ladder runs on the turned body,
 /// kept on the same terms.
 fn pass(

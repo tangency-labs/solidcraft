@@ -226,7 +226,8 @@ fn corner_rounded_about(spin: f64, picks: &[[f64; 3]], r: f64) -> Body {
 /// turned about its axis is the same solid turned, so each volume and area is that of the corner
 /// on the equator, off the seam and the poles. Where neither of the box's sides lay on the seam,
 /// the seam was one more edge at the pole: the two arcs came out 1.08 mm^3 short at r 4 and the
-/// three edges were refused.
+/// three edges were refused. One arc alone, the seam along the other side's arc, was not a closed
+/// solid (the first arc turned 270 degrees, the other one as built).
 #[test]
 fn a_corner_on_the_spheres_pole_rounds_the_same_whichever_way_it_points() {
     let [arc, other_arc, upright] = AT_CORNER;
@@ -235,10 +236,11 @@ fn a_corner_on_the_spheres_pole_rounds_the_same_whichever_way_it_points() {
             vec![arc],
             vec![arc, other_arc],
             vec![arc, other_arc, upright],
+            vec![other_arc],
         ] {
             let equator = corner_rounded(-90.0, &picks, r);
             let (w, c) = (volume(&equator), area(&equator));
-            for spin in [37.0, 90.0, 180.0, 270.0] {
+            for spin in [0.0, 37.0, 90.0, 180.0, 270.0] {
                 let turned = corner_rounded_about(spin, &picks, r);
                 let (v, a) = (volume(&turned), area(&turned));
                 assert!(
