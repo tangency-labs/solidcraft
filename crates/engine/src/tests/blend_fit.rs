@@ -194,7 +194,8 @@ fn a_fast_g2_round_keeps_its_faces_names_as_its_radius_changes() {
                 let what = format!("radius {radius}, certified: {certify}");
                 for s in [&mut threaded, &mut healed] {
                     run(s, "timeline.edit", json!({"feature": "Foot", "set": {"radius": radius}}));
-                    assert_eq!(errors(s), [], "{what}");
+                    let failed = errors(s);
+                    assert!(failed.is_empty(), "{what}: {failed:?}");
                 }
                 let names = names(&mut threaded);
                 assert_eq!(names.iter().filter(|n| *n == "F3:side").count(), 1, "{what}: {names:?}");
