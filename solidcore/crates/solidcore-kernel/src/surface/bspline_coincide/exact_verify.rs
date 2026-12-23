@@ -1810,6 +1810,7 @@ fn pieces_univalent_exact_proj(
     pieces_b: &[ExactBezCell],
     dir: &[ExactRat; 3],
     dom_k: usize,
+    work: &ExactWork<'_>,
 ) -> bool {
     let (dir_k, dir_a, dir_b) = match dom_k {
         0 => (&dir[0], &dir[1], &dir[2]),
@@ -1823,7 +1824,7 @@ fn pieces_univalent_exact_proj(
     ) else {
         return false;
     };
-    let proj = |v: [(f64, f64); 3]| -> [(f64, f64); 2] {
+    let proj = |v: [(f64, f64); 3]| -> DirectionBox {
         let (vk, va, vb) = match dom_k {
             0 => (v[0], v[1], v[2]),
             1 => (v[1], v[0], v[2]),
@@ -1834,8 +1835,8 @@ fn pieces_univalent_exact_proj(
             ivl_sub(ivl_mul(dk, vb), ivl_mul(db, vk)),
         ]
     };
-    let mut u_vecs: Vec<[(f64, f64); 2]> = Vec::new();
-    let mut v_vecs: Vec<[(f64, f64); 2]> = Vec::new();
+    let mut u_vecs: Vec<DirectionBox> = Vec::new();
+    let mut v_vecs: Vec<DirectionBox> = Vec::new();
     for piece in pieces_a.iter().chain(pieces_b.iter()) {
         let (Some(gu), Some(gv)) = (
             outward_derivative_hull_exact(piece, 0),
@@ -1853,29 +1854,147 @@ fn pieces_univalent_exact_proj(
     if u_vecs.is_empty() || v_vecs.is_empty() {
         return false;
     }
+    all_pairs_turn_one_way(&u_vecs, &v_vecs, work)
+}
+
+/// A direction of the plane, each coordinate an outward interval.
+type DirectionBox = [(f64, f64); 2];
+
+/// The interval enclosing `a x b`.
+fn direction_cross(a: &DirectionBox, b: &DirectionBox) -> (f64, f64) {
+    ivl_sub(ivl_mul(a[0], b[1]), ivl_mul(a[1], b[0]))
+}
+
+/// Whether `u x v` has one strict sign over every `u` of `u_vecs` and every `v` of `v_vecs`,
+/// proved without testing every pair (#38058: two nets of 5,254 bicubic pieces together have
+/// 63,048 directions either way, 4.0e9 pairs).
+///
+/// `u x v` is linear in each argument, so where it is positive for the two extreme rays of a
+/// cone narrower than a half turn it is positive for every direction in the cone, a sum of
+/// them with coefficients not negative and not all 0. So the four pairs of the two cones'
+/// extreme rays ([`extreme_boxes`]) decide every pair. Each is tested as the box it is a corner
+/// of, so a set all of whose pairs pass that interval test passes here: directions that do not
+/// lie in such a cone have, for every `v`, a pair that is not of the one sign.
+fn all_pairs_turn_one_way(
+    u_vecs: &[DirectionBox],
+    v_vecs: &[DirectionBox],
+    work: &ExactWork<'_>,
+) -> bool {
+    let (Some(u_ends), Some(v_ends)) = (extreme_boxes(u_vecs, work), extreme_boxes(v_vecs, work))
+    else {
+        return false;
+    };
     let mut sign: i8 = 0;
-    for u in &u_vecs {
-        for v in &v_vecs {
-            let det = ivl_sub(ivl_mul(u[0], v[1]), ivl_mul(u[1], v[0]));
+    for u in &u_ends {
+        for v in &v_ends {
+            work.count_direction_tests(1);
+            let det = direction_cross(u, v);
             if !(det.0.is_finite() && det.1.is_finite()) {
                 return false;
             }
-            if det.0 > 0.0 {
-                if sign < 0 {
-                    return false;
-                }
-                sign = 1;
+            let turn = if det.0 > 0.0 {
+                1
             } else if det.1 < 0.0 {
-                if sign > 0 {
-                    return false;
-                }
-                sign = -1;
+                -1
             } else {
                 return false;
+            };
+            if sign != 0 && sign != turn {
+                return false;
             }
+            sign = turn;
         }
     }
     sign != 0
+}
+
+/// An extreme ray of a cone of directions, and the box it is a corner of.
+#[derive(Clone, Copy)]
+struct ExtremeRay {
+    ray: [f64; 2],
+    of: DirectionBox,
+}
+
+/// The boxes that hold the two extreme rays (clockwise, counterclockwise) of the cone spanned by
+/// every corner of `boxes`, so by every direction in them. `None` where that cone is not
+/// narrower than a half turn (a box about 0 included), a coordinate is not finite, or there are
+/// no boxes. One pass; a corner is placed by the exact sign of its cross products
+/// ([`exact_turn`]), so no rounding leaves a direction outside the cone.
+fn extreme_boxes(boxes: &[DirectionBox], work: &ExactWork<'_>) -> Option<[DirectionBox; 2]> {
+    let point = |r: [f64; 2]| [(r[0], r[0]), (r[1], r[1])];
+    let mut ends: Option<[ExtremeRay; 2]> = None;
+    for b in boxes {
+        let [(x0, x1), (y0, y1)] = *b;
+        if ![x0, x1, y0, y1].iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        if let Some([cw, ccw]) = &ends {
+            // strictly between the rays, the whole box: nothing to widen
+            work.count_direction_tests(2);
+            if direction_cross(&point(cw.ray), b).0 > 0.0
+                && direction_cross(b, &point(ccw.ray)).0 > 0.0
+            {
+                continue;
+            }
+        }
+        for ray in [[x0, y0], [x1, y0], [x0, y1], [x1, y1]] {
+            ends = Some(widened_cone(ends, ExtremeRay { ray, of: *b }, work)?);
+        }
+    }
+    ends.map(|[cw, ccw]| [cw.of, ccw.of])
+}
+
+/// The cone between the rays `ends` (clockwise, counterclockwise; less than a half turn apart)
+/// widened to hold `w`: `None` where it would reach a half turn, or `w` is 0.
+fn widened_cone(
+    ends: Option<[ExtremeRay; 2]>,
+    w: ExtremeRay,
+    work: &ExactWork<'_>,
+) -> Option<[ExtremeRay; 2]> {
+    if w.ray == [0.0, 0.0] {
+        return None;
+    }
+    let Some([cw, ccw]) = ends else {
+        return Some([w, w]);
+    };
+    if w.ray == cw.ray || w.ray == ccw.ray {
+        return Some([cw, ccw]);
+    }
+    work.count_direction_tests(2);
+    match (exact_turn(cw.ray, w.ray)?, exact_turn(w.ray, ccw.ray)?) {
+        // along both rays, which are then one: the same way, not the opposite
+        (Ordering::Equal, Ordering::Equal) => {
+            let same = |i: usize| -> Option<bool> {
+                let (a, b) = (*cw.ray.get(i)?, *w.ray.get(i)?);
+                Some((a > 0.0 && b > 0.0) || (a < 0.0 && b < 0.0))
+            };
+            (same(0)? || same(1)?).then_some([cw, ccw])
+        }
+        // past the counterclockwise ray, less than a half turn from the clockwise one
+        (Ordering::Greater, Ordering::Less) => Some([cw, w]),
+        // past the clockwise ray, less than a half turn from the counterclockwise one
+        (Ordering::Less, Ordering::Greater) => Some([w, ccw]),
+        // opposite a ray or the cone: a half turn or more
+        (Ordering::Less, _) | (_, Ordering::Less) => None,
+        // between them, or on one
+        _ => Some([cw, ccw]),
+    }
+}
+
+/// The exact sign of `a x b`: `Greater` where `b` lies counterclockwise of `a`. In rationals
+/// only where the rounded interval holds 0; `None` for a coordinate not finite.
+fn exact_turn(a: [f64; 2], b: [f64; 2]) -> Option<Ordering> {
+    let point = |r: [f64; 2]| [(r[0], r[0]), (r[1], r[1])];
+    let (lo, hi) = direction_cross(&point(a), &point(b));
+    if lo > 0.0 {
+        return Some(Ordering::Greater);
+    }
+    if hi < 0.0 {
+        return Some(Ordering::Less);
+    }
+    let [ax, ay] = a.map(ExactRat::from_f64);
+    let [bx, by] = b.map(ExactRat::from_f64);
+    ax?.mul(&by?)?.cmp_val(&ay?.mul(&bx?)?)
 }
 
 fn union_univalent_default_normal(
@@ -1883,6 +2002,7 @@ fn union_univalent_default_normal(
     b_ex: &ExactNet,
     pieces_a_fp: &[BezCell],
     pieces_b_ex: &[ExactBezCell],
+    work: &ExactWork<'_>,
 ) -> bool {
     if is_c0_continuous_exact(
         &a_ex.u_knots,
@@ -1932,7 +2052,7 @@ fn union_univalent_default_normal(
         } else {
             2
         };
-        pieces_univalent_exact_proj(&a_ex.pieces, pieces_b_ex, &[dx, dy, dz], dom_k)
+        pieces_univalent_exact_proj(&a_ex.pieces, pieces_b_ex, &[dx, dy, dz], dom_k, work)
     };
 
     // 1. Average aligned unit normal across all cells of `A` (optimal for curved heightfields
@@ -1969,7 +2089,7 @@ fn union_univalent_default_normal(
         ([ExactRat::one(), ExactRat::zero(), ExactRat::zero()], 0),
     ];
     for (dir_ex, dom_k) in axes {
-        if pieces_univalent_exact_proj(&a_ex.pieces, pieces_b_ex, &dir_ex, dom_k) {
+        if pieces_univalent_exact_proj(&a_ex.pieces, pieces_b_ex, &dir_ex, dom_k, work) {
             return true;
         }
     }
@@ -2364,7 +2484,7 @@ pub(super) fn exact_certify_with_map(
                 }
             }
             if all_collinear
-                && pieces_univalent_exact_proj(&a_ex.pieces, &b_remapped_ex, &dir_ex, dom_k)
+                && pieces_univalent_exact_proj(&a_ex.pieces, &b_remapped_ex, &dir_ex, dom_k, work)
             {
                 has_global_projection = true;
                 for i in 0..mu {
@@ -2409,7 +2529,7 @@ pub(super) fn exact_certify_with_map(
     let overhangs_disjoint = if (covers_all_a && covers_all_b) || has_global_projection {
         true
     } else if all_identical {
-        union_univalent_default_normal(a_ex, b_ex, &a_fp.pieces, &b_remapped_ex)
+        union_univalent_default_normal(a_ex, b_ex, &a_fp.pieces, &b_remapped_ex, work)
             || overhangs_disjoint_from_all_exact(&a_ex.pieces, &b_remapped_ex, &overlap_ex)
     } else {
         false
@@ -3254,6 +3374,76 @@ impl ExactCertData {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// The extreme rays decide what testing every pair decides (#38058). Directions with
+    /// coordinates in -1, 0, 1, so every cross product is an integer the intervals tell from 0
+    /// exactly: over every set of a box and a direction against every two directions, in every
+    /// order, the answer is that of the test of every pair written out here. The sets that span
+    /// a half turn or more, hold 0 or an opposite direction are among them, and are refused.
+    #[test]
+    fn the_extreme_rays_decide_every_pair_of_directions() {
+        let every_pair = |us: &[DirectionBox], vs: &[DirectionBox]| {
+            let turns = |one: bool| {
+                us.iter().all(|u| {
+                    vs.iter().all(|v| {
+                        let (lo, hi) = direction_cross(u, v);
+                        if one {
+                            lo > 0.0
+                        } else {
+                            hi < 0.0
+                        }
+                    })
+                })
+            };
+            turns(true) || turns(false)
+        };
+        let work = ExactWork {
+            left: core::cell::Cell::new(0),
+            cancelled: &|| false,
+            direction_tests: &|_| {},
+        };
+        let units = [-1.0_f64, 0.0, 1.0];
+        let rays: Vec<[f64; 2]> = units
+            .iter()
+            .flat_map(|&x| units.iter().map(move |&y| [x, y]))
+            .collect();
+        let spanned = |a: [f64; 2], b: [f64; 2]| -> DirectionBox {
+            [
+                (a[0].min(b[0]), a[0].max(b[0])),
+                (a[1].min(b[1]), a[1].max(b[1])),
+            ]
+        };
+        let (mut proved, mut refused) = (0, 0);
+        for &a in &rays {
+            for &b in &rays {
+                for &c in &rays {
+                    let us = [spanned(a, b), spanned(c, c)];
+                    for &d in &rays {
+                        for &e in &rays {
+                            let vs = [spanned(d, d), spanned(e, e)];
+                            let want = every_pair(&us, &vs);
+                            assert_eq!(
+                                all_pairs_turn_one_way(&us, &vs, &work),
+                                want,
+                                "{us:?} against {vs:?}"
+                            );
+                            assert_eq!(
+                                all_pairs_turn_one_way(&vs, &us, &work),
+                                want,
+                                "{vs:?} against {us:?}"
+                            );
+                            if want {
+                                proved += 1;
+                            } else {
+                                refused += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(proved > 0 && refused > 0);
+    }
 
     fn raw_probe_graph(du: usize, knots: &[f64], rows: &[(f64, f64)], w: f64) -> RawBSplineNet {
         RawBSplineNet {

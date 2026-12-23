@@ -1123,6 +1123,7 @@ impl Surface {
                         nb,
                         whole_surface,
                         &|| k.is_cancelled(),
+                        &|n| k.work_counters.add_coincidence_direction_tests(n),
                     ) == Some(true)
                     {
                         res.are_coincident = true;
