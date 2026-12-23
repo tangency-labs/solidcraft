@@ -40,7 +40,7 @@ impl Placement {
     }
 
     pub(super) fn for_edit(&self) -> Box<Self> {
-        Box::new(Self { normal: self.normal, last: self.last, point_types: self.point_types.clone(), ..Self::default() })
+        Box::new(Self { follow: self.follow.clone(), normal: self.normal, last: self.last, point_types: self.point_types.clone(), ..Self::default() })
     }
 }
 
@@ -189,19 +189,25 @@ pub(super) fn base(s: &Session, d: &Dialog, preview: bool) -> Result<Plane, Stri
     }
 }
 
-pub(super) fn remove(d: &mut Dialog, row: usize) {
+pub(super) fn remove(s: &Session, d: &mut Dialog, row: usize) {
     let Kind::Section { placement, .. } = &mut d.kind else { return };
     if let Some(input) = d.inputs.first_mut()
         && row < input.items.len()
     {
         input.items.remove(row);
         placement.point_types.retain(|(sel, _)| input.items.contains(sel));
+        let following = placement.follow.is_some();
+        placement.frame = None;
         placement.replace = Some(row);
         placement.target = 0;
         placement.xy = None;
         d.error = None;
         d.extra.remove("pivot");
+        d.extra.remove("plane");
         sync_list(d);
+        if following {
+            follow::follow(s, d);
+        }
     }
 }
 
@@ -268,6 +274,9 @@ pub(super) fn accept(s: &Session, d: &mut Dialog, items: Vec<Sel>) {
         return;
     }
     let following = placement.follow.is_some();
+    let previous = sels(d, 0);
+    let removed =
+        if items.len() < previous.len() { previous.iter().position(|old| !items.iter().any(|item| selection::same_item(old, item))) } else { None };
     let frame = match resolve(s, &items, placement) {
         Ok(frame) => frame,
         Err(e) => {
@@ -280,7 +289,7 @@ pub(super) fn accept(s: &Session, d: &mut Dialog, items: Vec<Sel>) {
         placement.frame = None;
         placement.last = frame.or(placement.last);
         placement.xy = None;
-        placement.replace = None;
+        placement.replace = removed;
         if items.is_empty() {
             **placement = Placement::default();
         }

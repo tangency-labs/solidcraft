@@ -573,7 +573,8 @@ fn keep(s: &mut Session, name: String, planes: Vec<SavedSectionPlane>) -> Result
     s.section_sources.retain(|_, (saved, _)| *saved != id);
     for p in &planes {
         if p.attachment.is_some() {
-            s.section_sources.insert(p.id, (id, p.id));
+            // Save As copies the binding without taking the original's live slot.
+            s.section_sources.entry(p.id).or_insert((id, p.id));
         }
     }
     let saved = SavedSection { id, name, planes, hatch: s.section_hatch };
@@ -768,16 +769,17 @@ fn attachment(s: &Session, p: &mut Value) -> Result<Box<SectionAttachment>> {
     let (support, frame) = s.section_support(&pick).ok_or_else(invalid)?;
     let base = if p.get("plane").is_some_and(Value::is_object) {
         let (origin, normal, _) = plane(s, p, cmd)?;
-        if let Some(v) = p.get("x_direction") {
-            let x = crate::params::vec3(v).ok_or_else(invalid)?;
-            let [x, y, _] = cad_geom::frame::z_frame(normal.into(), Some(x.into())).map_err(|_| invalid())?;
-            Plane { origin, x: x.into(), y: y.into() }
-        } else {
-            Plane::from_normal(origin, normal).ok_or_else(invalid)?
-        }
+        Plane::from_normal(origin, normal).ok_or_else(invalid)?
     } else {
         let base = solidcraft_doc::map_plane(&frame, &Plane::named("XY").ok_or_else(invalid)?).ok_or_else(invalid)?;
         p["plane"] = json!({"origin":arr(base.origin),"normal":arr(base.normal())});
+        base
+    };
+    let base = if let Some(v) = p.get("x_direction") {
+        let x = crate::params::vec3(v).ok_or_else(invalid)?;
+        let [x, y, _] = cad_geom::frame::z_frame(base.normal().into(), Some(x.into())).map_err(|_| invalid())?;
+        Plane { x: x.into(), y: y.into(), ..base }
+    } else {
         base
     };
     let inverse = solidcraft_doc::mat_inverse(&frame).ok_or_else(invalid)?;

@@ -8879,6 +8879,13 @@ impl Document {
             set.extend(moved);
         }
 
+        for plane in self.saved_sections.iter_mut().flat_map(|section| &mut section.planes) {
+            if let Some(key) = plane.attachment.as_mut().and_then(|a| a.support.output.as_mut())
+                && let Some((_, name)) = pairs.iter().find(|(old, _)| *old == key.as_str())
+            {
+                *key = (*name).to_owned();
+            }
+        }
         for drawing in &mut self.drawings {
             // An untouched drawing keeps its `Arc`: history tells changes by it.
             if let Some(renamed) = crate::drawing::with_bodies_renamed(drawing, pairs) {

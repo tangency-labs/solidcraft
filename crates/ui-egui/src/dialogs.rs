@@ -4250,7 +4250,7 @@ impl Dialog {
     /// chain holds it. In Frame Member's path only row `row`'s entries go: a line, or a pair's two points.
     pub(crate) fn remove_listed(&mut self, s: &Session, i: usize, row: usize, item: &Sel) {
         if matches!(self.kind, Kind::Section { .. }) {
-            section::remove(self, row);
+            section::remove(s, self, row);
             return;
         }
         let shell_chain = i == 0 && self.shell_faces(s).is_some();
@@ -10844,6 +10844,8 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
         && let Some(p) = app.session.saved_section_plane(saved, id)
     {
         section::follow::restore(d, saved, p);
+    } else {
+        section::follow::detach(d);
     }
     // A slice opens as one, with its thickness.
     if let Some(&t) = app.session.section_slices.get(&plane.id) {

@@ -138,8 +138,9 @@ pub struct SectionSaveParams {
 pub struct SectionShowParams {
     /// The saved section, by name.
     pub section: String,
-    /// Add its planes to the section on show (a plane already there stays as it is) instead of
-    /// replacing the section.
+    /// Add instead of replacing. Coincident fixed cuts share a slot. An attached cut shares
+    /// a slot only with the same saved plane, since different supports can move apart.
+    /// Each distinct cut counts towards the limit, even when the planes coincide.
     pub add: Option<bool>,
 }
 

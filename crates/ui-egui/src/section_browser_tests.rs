@@ -1757,6 +1757,66 @@ fn section_pivot_fields_move_the_handle_in_cut_coordinates_without_clipping_agai
 }
 
 #[test]
+fn section_follow_keeps_draft_angles_and_refuses_a_moved_support() {
+    use crate::dialogs;
+    use solidcraft_engine::Sel;
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":60,"width":36,"height":30})).unwrap();
+    h.app.run("parameters.add", json!({"name":"station","expression":"10 mm"})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base":"XY","name":"Datum","offset":"station"})).unwrap();
+    let datum = h.app.session.doc.find_feature("Datum").unwrap().id;
+    h.app.session.selection = vec![Sel::Plane { name: "Datum".into(), feature: Some(datum) }];
+    h.app.start("inspect.section");
+    h.frames(3);
+    click(&mut h, "section:follow");
+    if let dialogs::Kind::Section { rx, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *rx = "30 deg".into();
+    }
+    ok(&mut h);
+    dialogs::edit_section(&mut h.app);
+    h.frames(3);
+    assert_eq!(section_angles(&h).0, "30 deg");
+    let d = h.app.dialog.take().unwrap();
+    assert!(dialogs::apply_commands(&h.app, &d).is_ok());
+    h.app.run("parameters.change", json!({"name":"station","expression":"20 mm"})).unwrap();
+    assert!(dialogs::apply_commands(&h.app, &d).is_err());
+}
+
+#[test]
+fn section_toggle_keeps_an_incomplete_cut_visible_but_cannot_save_it() {
+    let mut h = bore_block();
+    h.app.start("inspect.section");
+    let mut d = h.app.dialog.take().unwrap();
+    let point = section_point(0., 26., 20.);
+    for pick in [section_point(0., 10., 10.), section_point(60., 10., 10.), point.clone()] {
+        d.pick(&h.app.session, pick);
+    }
+    let before = crate::viewport::section_preview(&h.app, &d);
+    assert_eq!(before.len(), 1);
+    d.pick(&h.app.session, point);
+    assert!(crate::dialogs::apply_commands(&h.app, &d).is_err());
+    assert_eq!(crate::viewport::section_preview(&h.app, &d), before);
+}
+
+#[test]
+fn section_removing_the_leading_bore_changes_the_follow_reference() {
+    use crate::dialogs;
+    use cad_values::Vec3;
+    let mut h = bore_block();
+    let first = dialogs::face_sel(&h.app.session, Vec3::new(30., 10., 14.)).unwrap();
+    let second = dialogs::edge_sel(&h.app.session, Vec3::new(60., 26., 24.)).unwrap();
+    h.app.session.selection = vec![first.clone(), second];
+    h.app.start("inspect.section");
+    h.frames(3);
+    click(&mut h, "section:follow");
+    let mut d = h.app.dialog.take().unwrap();
+    d.remove_listed(&h.app.session, 0, 0, &first);
+    d.pick(&h.app.session, section_point(60., 10., 10.));
+    let commands = dialogs::apply_commands(&h.app, &d).unwrap();
+    assert!(commands[0].1["follow"]["edge"].is_number());
+}
+
+#[test]
 fn section_reattach_previews_local_settings_cancels_and_can_keep_world_position() {
     use crate::dialogs::{self, section};
     use solidcraft_engine::Sel;

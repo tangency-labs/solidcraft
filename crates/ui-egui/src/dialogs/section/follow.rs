@@ -58,6 +58,16 @@ fn set_frame(d: &mut Dialog, frame: Plane, pivot: Option<Vec3>, source: Binding)
 
 pub(in crate::dialogs) fn restore(d: &mut Dialog, saved: u64, plane: &SavedSectionPlane) {
     let Some(a) = &plane.attachment else { return };
+    let pick = Pick::Saved { saved, plane: plane.id };
+    let source = Binding { pick, support: a.support.clone(), frame: a.last_support, lost_offset: a.stale.then(|| a.offset.clone()) };
+    // A matching draft still has the unturned frame and the editable angle expressions.
+    if !a.stale
+        && let Kind::Section { placement, .. } = &mut d.kind
+        && placement.follow.as_ref().is_some_and(|old| old.support == a.support && old.frame == a.last_support)
+    {
+        placement.follow = Some(source);
+        return;
+    }
     let Some((frame, pivot)) = a.placed(&a.last_support) else { return };
     let Kind::Section { offset, flip, rx, ry, .. } = &mut d.kind else { return };
     // If the support vanished, even a changed (or now invalid) parameter must
@@ -71,8 +81,7 @@ pub(in crate::dialogs) fn restore(d: &mut Dialog, saved: u64, plane: &SavedSecti
     *flip = a.flip;
     *rx = "0 deg".into();
     *ry = "0 deg".into();
-    let pick = Pick::Saved { saved, plane: plane.id };
-    set_frame(d, frame, pivot, Binding { pick, support: a.support.clone(), frame: a.last_support, lost_offset: a.stale.then(|| a.offset.clone()) });
+    set_frame(d, frame, pivot, source);
 }
 
 fn replacement(s: &Session, d: &Dialog, next: &Binding) -> Option<(Plane, Option<Vec3>)> {
@@ -133,7 +142,9 @@ pub(in crate::dialogs) fn params(app: &super::SolveApp, d: &Dialog, cut: Plane, 
     if let Some(source) = &placement.follow {
         // The model may have changed since the pick. Refuse an index which
         // now denotes a different face, edge or copy before saving the draft.
-        if source.lost_offset.is_some() || !app.session.section_support(&source.pick).is_some_and(|(current, _)| current == source.support) {
+        if source.lost_offset.is_some()
+            || !app.session.section_support(&source.pick).is_some_and(|(current, frame)| current == source.support && frame == source.frame)
+        {
             return Err(tr!("section.stale").into());
         }
         p["follow"] = json!(source.pick);
@@ -154,7 +165,7 @@ pub(super) fn follow(s: &Session, d: &mut Dialog) {
     d.error = None;
 }
 
-fn detach(d: &mut Dialog) {
+pub(in crate::dialogs) fn detach(d: &mut Dialog) {
     let Kind::Section { placement, .. } = &mut d.kind else { return };
     placement.follow = None;
     placement.reattach = false;

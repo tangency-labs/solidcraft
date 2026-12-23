@@ -66,7 +66,7 @@ impl Session {
                     construct::ConstructGeom::Axis { .. } => Geometry::Axis,
                     _ => return None,
                 };
-                SectionSupport { feature: *feature, component: f.component, path: path.clone(), geometry, label: f.name.clone() }
+                SectionSupport { feature: *feature, component: f.component, path: path.clone(), output: None, geometry, label: f.name.clone() }
             }
             SectionReference::Face { body, .. } | SectionReference::Edge { body, .. } => {
                 let (_, own, component, path, _) =
@@ -80,7 +80,7 @@ impl Session {
                 } else {
                     return None;
                 };
-                SectionSupport { feature: b.feature, component, path, geometry, label: body.clone() }
+                SectionSupport { feature: b.feature, component, path, output: Some(own), geometry, label: body.clone() }
             }
         };
         let frame = self.section_support_frame(&support)?;
@@ -106,7 +106,11 @@ impl Session {
                 map_plane(&placement, &local)?
             }
             geometry => {
-                let body = unique(st.bodies.iter().filter(|b| b.feature == support.feature && doc.model_body_component(b) == support.component))?;
+                let body = unique(st.bodies.iter().filter(|b| {
+                    b.feature == support.feature
+                        && doc.model_body_component(b) == support.component
+                        && support.output.as_ref().is_none_or(|key| key == &b.name)
+                }))?;
                 map_plane(&doc.placed_body_frame(body, &placement), &topology(body, geometry)?)?
             }
         };

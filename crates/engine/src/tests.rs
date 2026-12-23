@@ -5432,6 +5432,46 @@ fn saved_sections_far_from_the_origin_are_told_apart() {
 }
 
 #[test]
+fn attached_section_retains_direction_owner_and_position_across_views() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"station","expression":"10 mm"}));
+    run(&mut s, "construct.plane.offset", json!({"name":"Datum","base":"XY","offset":"station"}));
+    let datum = s.doc.find_feature("Datum").unwrap().id;
+    run(&mut s, "inspect.section", json!({"follow":{"feature":datum,"path":[]},"x_direction":[0,1,0],"save":"Original"}));
+    let section = &s.doc.saved_sections[0];
+    let id = section.id;
+    let a = section.planes[0].attachment.as_ref().unwrap();
+    assert_eq!(a.placed(&a.last_support).unwrap().0.x, cad_values::Vec3::Y);
+    let record = serde_json::to_value(section).unwrap();
+    assert!(record.get("id").is_none(), "older writers must match a saved section by name");
+    assert_eq!(record["section_id"], id);
+    run(&mut s, "inspect.section.save", json!({"name":"Copy"}));
+    assert_eq!(s.section_sources[&1], (id, 1));
+    run(&mut s, "inspect.section.delete", json!({"section":"Copy"}));
+    assert_eq!(s.section[0].origin.z, 10.);
+    let view = s.inspect();
+    run(&mut s, "parameters.change", json!({"name":"station","expression":"20 mm"}));
+    s.set_inspect(view);
+    assert_eq!(s.section[0].origin.z, 20.);
+    run(&mut s, "inspect.section", json!({"plane":"Datum"}));
+    run(&mut s, "inspect.section.show", json!({"section":"Original","add":true}));
+    run(&mut s, "inspect.section.show", json!({"section":"Original","add":true}));
+    assert_eq!(s.section.len(), 2);
+}
+
+#[test]
+fn attached_section_picks_one_of_two_outputs_of_the_same_pattern() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":5,"width":6,"height":7,"body_name":"Block"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies":["Block"],"dir1":[1,0,0],"count1":3,"spacing1":20}));
+    let name = s.model.state().bodies[2].name.clone();
+    run(&mut s, "inspect.section", json!({"save":"End","follow":{"body":name,"face":0}}));
+    let a = s.doc.saved_sections[0].planes[0].attachment.as_ref().unwrap();
+    assert_eq!(a.support.output.as_ref(), Some(&name));
+    assert!(!a.stale);
+}
+
+#[test]
 fn saved_section_follows_the_station_survives_reopen_and_marks_a_lost_support() {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name":"station","expression":"10 mm"}));

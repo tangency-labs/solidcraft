@@ -39,7 +39,9 @@ pub struct SavedSectionPlane {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedSection {
     /// Document identity. Legacy sections acquire one the next time they are saved.
-    #[serde(default)]
+    // Older readers match these records by name. A numeric "id" would override
+    // that anchor even though their typed records have no id to match it.
+    #[serde(default, rename = "section_id", alias = "id")]
     pub id: u64,
     pub name: String,
     /// The planes, shown and hidden, by id.
@@ -63,6 +65,9 @@ pub struct SectionSupport {
     pub component: u64,
     pub path: Vec<u64>,
     pub feature: u64,
+    /// Definition-space body key, independent of the displayed occurrence name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
     pub geometry: SectionGeometry,
     /// Last known display label, for repair after a deletion.
     pub label: String,
