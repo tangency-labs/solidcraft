@@ -5542,8 +5542,8 @@ fn relink_names_a_motion_link_whose_gear_circle_was_found_again() {
 /// and undo brings the old name back.
 #[test]
 fn update_links_keeps_features_on_a_body_its_design_renamed() {
-    for (edited, local) in [(false, false), (true, false), (false, true)] {
-        let dir = folder(&format!("renamed-body-{edited}-{local}"));
+    for (edited, local) in [(false, None), (true, None), (false, Some("Mine")), (false, Some("part (left)"))] {
+        let dir = folder(&format!("renamed-body-{edited}-{}", local.map_or(0, str::len)));
         let file = dir.join("part.sc");
         let mut source = Session::default();
         run(&mut source, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0]}));
@@ -5552,10 +5552,10 @@ fn update_links_keeps_features_on_a_body_its_design_renamed() {
         let mut s = Session::default();
         run(&mut s, "component.insert_design", json!({"path": file}));
         run(&mut s, "component.move_bodies", json!({"bodies": ["part"], "component": "root"}));
-        if local {
-            run(&mut s, "body.rename", json!({"body": "part", "name": "Mine"}));
+        if let Some(name) = local {
+            run(&mut s, "body.rename", json!({"body": "part", "name": name}));
         }
-        let was = if local { "Mine" } else { "part" };
+        let was = local.unwrap_or("part");
         run(&mut s, "solid.move", json!({"bodies": [was], "translate": [0, 0, 30]}));
         run(&mut s, "material.assign", json!({"bodies": [was], "material": "Brass"}));
         run(&mut s, "browser.visibility", json!({"items": [was], "visible": false}));
@@ -5570,11 +5570,11 @@ fn update_links_keeps_features_on_a_body_its_design_renamed() {
         run(&mut source, "file.save", json!({}));
         let updated = run(&mut s, "component.update_links", json!({}));
 
-        let case = format!("edited {edited}, local {local}");
+        let case = format!("edited {edited}, local {local:?}");
         assert_eq!(updated["warnings"], json!([]), "{case}");
         let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
         assert!(errors.is_empty(), "{case}: {errors:?}");
-        let now = if local { "Mine" } else { "rail profile" };
+        let now = local.unwrap_or("rail profile");
         let state = s.model.state();
         let names = if edited { vec![now, "Extra"] } else { vec![now] };
         assert_eq!(state.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), names, "{case}");
@@ -5589,6 +5589,38 @@ fn update_links_keeps_features_on_a_body_its_design_renamed() {
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{case}");
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// A body the linked design renamed doesn't take the name that a body the design lost had here:
+/// a feature that moved the lost body fails, and doesn't move the renamed one instead.
+#[test]
+fn update_links_gives_no_renamed_body_the_name_of_a_lost_one() {
+    let dir = folder("renamed-to-lost");
+    let file = dir.join("part.sc");
+    let mut source = Session::default();
+    for (x, name) in [(0, "P"), (100, "Q")] {
+        run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name}));
+    }
+    run(&mut source, "file.save", json!({"path": file}));
+
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": file}));
+    run(&mut s, "body.rename", json!({"body": "P", "name": "Keep"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Keep"], "translate": [0, 0, 30]}));
+
+    let lost = source.doc.features[0].id;
+    run(&mut source, "timeline.delete", json!({"feature": lost}));
+    run(&mut source, "body.rename", json!({"body": "Q", "name": "Keep"}));
+    run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "body_name": "R"}));
+    run(&mut source, "file.save", json!({}));
+    run(&mut s, "component.update_links", json!({}));
+
+    let state = s.model.state();
+    assert_eq!(state.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Keep (2)", "R"]);
+    let at = solidcraft_kernel::measure(&state.bodies[0].body).unwrap();
+    assert!((at.centroid.z - 5.0).abs() < 1e-6, "the renamed body stays where its design has it, z {}", at.centroid.z);
+    assert_eq!(s.model.results.iter().filter(|r| r.error.is_some()).count(), 1, "only the move of the lost body fails");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A body the design at another path calls otherwise is another body to the link, as is a renamed

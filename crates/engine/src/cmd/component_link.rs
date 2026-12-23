@@ -5912,9 +5912,18 @@ fn apply_evaluated_link(
                     &eval.faces,
                     link.step_names.is_none().then_some(&same_place),
                 );
+                // A name the body was given here stays, also one that only adds to the design's
+                // (`Pin (left)` for `Pin`).
+                let sources = renamed_source.as_deref().unwrap_or(&link.source_names);
+                let mut renamed = out.renamed;
+                renamed.retain(|(at, _)| {
+                    let here = out.body_names.get(*at);
+                    let source = out.old_slots.get(*at).copied().flatten().and_then(|k| sources.get(k));
+                    here == source || !here.is_some_and(|here| f.requested_body_names.contains(here))
+                });
                 f.body_names = out.body_names;
-                if !out.renamed.is_empty() {
-                    ctx.rename_queue.push((slot, link.feature, out.renamed));
+                if !renamed.is_empty() {
+                    ctx.rename_queue.push((slot, link.feature, renamed));
                 }
                 realigned = Some((out.inherited, out.removed));
             }
@@ -7234,9 +7243,10 @@ struct RealignedBodies {
     old_slots: Vec<Option<usize>>,
     /// Number of new slots matched to surviving old slots (`0` means no body survived by name).
     matched_count: usize,
-    /// The bodies the linked design renamed, as (slot, new source name). `body_names` still has
-    /// the names they have here, for the caller to rename with all that refers to them. A body
-    /// renamed here is not listed: it keeps that name. Only with `same_place`.
+    /// The bodies the linked design renamed, as (slot, new source name, numbered when a body that
+    /// went had it here). `body_names` still has the names they have here, for the caller to
+    /// rename with all that refers to them. A body with a name of its own here is not listed: it
+    /// keeps that name. Only with `same_place`.
     renamed: Vec<(usize, String)>,
 }
 
@@ -7303,10 +7313,7 @@ fn built_link_bodies(s: &Session, feature: u64) -> Option<(std::sync::Arc<solidc
 /// Whether the exact boxes of two versions of a linked body overlap: a body edited in its design
 /// is still about where it was. No, when either has no exact box.
 fn same_place(was: &solidcraft_kernel::Body, now: &solidcraft_kernel::Body) -> bool {
-    let (Ok(a), Ok(b)) = (was.exact_bounds(), now.exact_bounds()) else { return false };
-    [(a.min.x, a.max.x, b.min.x, b.max.x), (a.min.y, a.max.y, b.min.y, b.max.y), (a.min.z, a.max.z, b.min.z, b.max.z)]
-        .iter()
-        .all(|(a_min, a_max, b_min, b_max)| a_min <= b_max && b_min <= a_max)
+    matches!((was.exact_bounds(), now.exact_bounds()), (Ok(a), Ok(b)) if a.meets(&b))
 }
 
 /// For each body of `new_faces`, the body of `old_faces` it shares the most face names with, when
@@ -7648,7 +7655,7 @@ fn realign_linked_bodies_with_records(
     // them (e.g. a legacy design saved without `source_names` or linked bodies), a surviving body
     // stored under a renamed/disambiguated assembly name would appear unmatched and must keep its
     // local overrides.
-    let removed = if old_source.is_some() {
+    let removed: Vec<String> = if old_source.is_some() {
         old_names
             .iter()
             .enumerate()
@@ -7658,6 +7665,13 @@ fn realign_linked_bodies_with_records(
     } else {
         Vec::new()
     };
+
+    // A feature here can still name a body that went: a renamed one doesn't take that name.
+    for (_, name) in &mut renamed {
+        if removed.contains(name) {
+            *name = disambiguate(name, &mut reserved);
+        }
+    }
 
     RealignedBodies { body_names: next_names, inherited: next_inherited, removed, old_slots: old_slot_map, matched_count: claimed.len(), renamed }
 }
