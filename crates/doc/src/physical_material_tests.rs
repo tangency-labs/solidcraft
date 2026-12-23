@@ -492,9 +492,34 @@ fn a_value_repeats_for_a_thickness_apart_or_another_test_method() {
     let gauge = |method: &str| elongation(0.06, json!({"method":method}));
     let card = card_of(4, vec![gauge("Gauge length 2 in."), gauge("Gauge length 1 in.")]);
     assert!(validate_card(&card).is_ok());
-    assert_eq!(admit_card(&card).unwrap().labels()[1], "elongation_break:minimum:Gauge length 1 in.");
+    assert_eq!(admit_card(&card).unwrap().labels()[1], "elongation_break:minimum:method_Gauge length 1 in.");
     assert!(validate_card(&card_of(4, vec![gauge("ISO 6892-1"), gauge("ISO 6892-1")])).is_err());
     assert!(validate_card(&card_of(4, vec![gauge("ISO 6892-1"), elongation(0.06, json!({}))])).is_err());
+    // One exact thickness twice is no repeat apart, unless the test methods differ.
+    let exact = |ratio: f64, method: Option<&str>| {
+        let mut conditions = json!({"thickness_min_m":0.001,"thickness_max_m":0.001});
+        if let Some(method) = method {
+            conditions["method"] = json!(method);
+        }
+        elongation(ratio, conditions)
+    };
+    for version in [3, 4] {
+        let extra = (version == 4).then(|| property(json!({"kind":"poisson_ratio","ratio":0.34}), None, None));
+        let card = card_of(version, [exact(0.08, None), exact(0.12, None)].into_iter().chain(extra).collect());
+        assert!(refusal(&card).contains("two elongation_break:minimum values"), "{version}: {}", refusal(&card));
+    }
+    let methods = card_of(4, vec![exact(0.08, Some("Gauge length 2 in.")), exact(0.12, Some("Gauge length 1 in."))]);
+    assert_eq!(validate_card(&methods).unwrap().missing_condition_fields.len(), 2, "each has a label of its own");
+    // Two exact thicknesses, and an exact one at the end of a range, are apart.
+    let at = |min: f64, max: f64| elongation(0.1, json!({"thickness_min_m":min,"thickness_max_m":max}));
+    assert!(validate_card(&card_of(4, vec![at(0.001, 0.001), at(0.002, 0.002), at(0.002, 0.003)])).is_ok());
+    // A method whose text reads like a thickness still gets another label.
+    let mut thick = gauge("ISO 6892-1");
+    thick["conditions"]["thickness_min_m"] = json!(0.001);
+    thick["conditions"]["thickness_max_m"] = json!(0.002);
+    let alike = card_of(4, vec![thick, gauge("t_0.001-0.002:method_ISO 6892-1")]);
+    assert_eq!(validate_card(&alike).unwrap().missing_condition_fields.len(), 2);
+
     // A kind a card holds once stays single, whatever its conditions.
     let mut density = property(json!({"kind":"density","kg_m3":2700.0}), None, None);
     density["conditions"] = json!({"thickness_max_m":0.001});

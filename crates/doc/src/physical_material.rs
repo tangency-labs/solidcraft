@@ -156,10 +156,12 @@ impl Conditions {
         (self.thickness_min_m.unwrap_or(0.), self.thickness_max_m.unwrap_or(f64::INFINITY))
     }
     /// Schema 4 lets a value repeat when no stock has both thicknesses, or when the test methods
-    /// differ, such as two gauge lengths. Ranges may share an end, as "to 0.5" and "over 0.5" do.
+    /// differ, such as two gauge lengths. Ranges may share an end, as "to 0.5" and "over 0.5" do; one
+    /// exact thickness given twice is the same thickness, not two that meet.
     fn apart_from(&self, other: &Self) -> bool {
         let ((min, max), (other_min, other_max)) = (self.thickness(), other.thickness());
-        max <= other_min || other_max <= min || (self.method.is_some() && other.method.is_some() && self.method != other.method)
+        let thicknesses_apart = (max <= other_min || other_max <= min) && (min, max) != (other_min, other_max);
+        thicknesses_apart || (self.method.is_some() && other.method.is_some() && self.method != other.method)
     }
 }
 
@@ -614,7 +616,7 @@ impl MaterialCard {
                     let end = |t: Option<f64>| t.map(|t| t.to_string()).unwrap_or_default();
                     parts.push(format!("t_{}-{}", end(c.thickness_min_m), end(c.thickness_max_m)));
                 }
-                parts.extend(c.method.clone());
+                parts.extend(c.method.as_ref().map(|method| format!("method_{method}")));
             }
             parts.join(":")
         };

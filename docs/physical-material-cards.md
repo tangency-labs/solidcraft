@@ -312,9 +312,10 @@ stays the complete stiffness. Clad sheet has a secondary, lower modulus once its
 cladding has yielded; `elasticity` and `compression_modulus` hold the primary one.
 
 A value may also repeat when no stock has both thicknesses, or when each repeat names
-another `method`, such as another gauge length. Two ranges may share an end. The label
-of such a repeat ends with its thickness in metres and its method, such as
-`elongation_break:minimum:t_0.0002-0.0005`. The kinds a card holds once stay single.
+another `method`, such as another gauge length. Two ranges may share an end, but one exact
+thickness can't repeat. The label of such a repeat ends with its thickness in metres and its
+method, such as `elongation_break:minimum:t_0.0002-0.0005` or
+`elongation_break:minimum:method_Gauge length 2 in.`. The kinds a card holds once stay single.
 
 Schema 4 needs the `material-card-v4` pending format change, and the last release
 treats it as it treats schema 2.
