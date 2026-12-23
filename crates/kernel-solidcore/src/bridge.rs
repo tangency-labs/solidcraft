@@ -357,8 +357,8 @@ impl ChainLine {
         Ok(sum * (1.0 / weight.max(1e-300)))
     }
 
-    /// The line the chain runs along at `station`: its edge curve's first derivative there, either
-    /// way round and of any length.
+    /// The way the edge `station` is on runs there, of any length: its curve's first derivative,
+    /// from the edge's start to its end whichever way the chain runs along it.
     fn tangent(&self, station: &Station) -> Result<Vec3> {
         self.curves
             .get(station.edge)

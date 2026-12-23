@@ -395,8 +395,9 @@ impl Nurbs {
     }
 
     /// The knot of direction `d` that `t` (on its range) is at, to rounding
-    /// ([`BOUNDARY_ROUNDING`]): an interior knot, or where the spline closes along `d` the end of
-    /// the range that a step `into` runs into the range from. `None` at no knot and at an open end.
+    /// ([`BOUNDARY_ROUNDING`]): an interior knot (of several, the last one the step `into` passes),
+    /// or where the spline closes along `d` the end of the range that a step `into` runs into the
+    /// range from. `None` at no knot and at an open end.
     fn knot_at(&self, d: usize, t: f64, into: f64) -> Option<f64> {
         let knots = self.knots.get(d)?;
         let lo = *knots.get(*self.degree.get(d)?)?;
@@ -407,11 +408,13 @@ impl Nurbs {
             let closed = *self.closed.get(d)?;
             return closed.then_some(if into < 0.0 { hi } else { lo });
         }
-        knots
-            .iter()
-            .copied()
-            .filter(|k| at(*k))
-            .min_by(|a, b| (t - a).abs().total_cmp(&(t - b).abs()))
+        // Knots closer together than the slack bound slivers: the span past all of them is meant.
+        let near = knots.iter().copied().filter(|k| at(*k));
+        if into < 0.0 {
+            near.min_by(f64::total_cmp)
+        } else {
+            near.max_by(f64::total_cmp)
+        }
     }
 
     /// NLib's surface on the net as it is (a non-rational net carries no weights), `None` when

@@ -2709,6 +2709,18 @@ fn partials_kept_at_a_knot_are_those_of_the_faces_side() {
     for u in [-1.0, -0.5, 0.5, 1.0] {
         assert_eq!(su(&open, u, up), None, "{u}");
     }
+    // Of two knots within rounding of each other, neither side reads the sliver between them,
+    // where `x` runs 5 a unit: 1 a unit below both and (2 - 5e-10) / (1 - 1e-10) above.
+    let sliver = sheet(
+        vec![-1.0, -1.0, 0.0, 1e-10, 1.0, 1.0],
+        &[[-1.0, 0.0], [0.0, 0.0], [5e-10, 0.0], [2.0, 0.0]],
+    );
+    for u in [0.0, 5e-11, 1e-10] {
+        for (run, speed) in [(up, 1.0), (-up, 2.0)] {
+            let d = su(&sliver, u, run).unwrap();
+            assert!(d.dist(Vec3::new(speed, 0.0, 0.0)) < 1e-9, "{u}: {d:?}");
+        }
+    }
     // A boundary that crosses the knot has the face on both sides of it.
     let x = Vec3::new(1.0, 0.0, 0.0);
     for run in [x, x + up] {
