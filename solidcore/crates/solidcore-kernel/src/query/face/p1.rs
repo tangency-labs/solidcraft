@@ -250,9 +250,7 @@ pub(crate) fn leaves_plane_towards(
         if at_end {
             pieces = pieces.into_iter().rev().map(GapPiece::reversed).collect();
         }
-        let flush = pieces
-            .first()
-            .is_none_or(|first| first.hull_within(EFF_ZERO + first.d_err));
+        let flush = pieces.first().is_none_or(GapPiece::on_plane);
         if flush {
             return Ok(None);
         }
@@ -696,6 +694,16 @@ impl GapPiece {
             .iter()
             .zip(&self.w)
             .all(|(&d, &w)| PlaneLevel::upper(d, self.d_err, w, self.w_err) <= band)
+    }
+
+    /// Whether the piece lies on the plane to rounding: no control point's gap is proved
+    /// past [`EFF_ZERO`]. Each is read with its own weight, so weights scaled alike, which
+    /// keep the curve, keep the answer.
+    fn on_plane(&self) -> bool {
+        self.d
+            .iter()
+            .zip(&self.w)
+            .all(|(&d, &w)| !above(PlaneLevel::lower(d, self.d_err, w, self.w_err), EFF_ZERO))
     }
 
     /// The piece run the other way.
@@ -2288,6 +2296,54 @@ mod tests {
             assert!((actual[1] - tangent).length() <= 1e-12 * tangent.length().max(1.0));
             let point_only = lifted.evaluate_point(&k, t).unwrap();
             assert!((point_only - point).length() <= 1e-12);
+        }
+    }
+
+    /// Whether an edge on the plane's side by `gap` starts flush with it does not depend on the
+    /// scale of its weights, which leaves the curve as it is, and an edge on a tilted plane
+    /// 1e5 from the origin is flush though its points round off the plane. The points are
+    /// o + t u + s v + gap n with u, v in the plane and n = u x v its unit normal.
+    #[test]
+    fn a_flush_edge_is_told_alike_at_any_weight_and_far_from_the_origin() {
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let flush = |o: [f64; 3], u: [f64; 3], n: [f64; 3], weight: f64, gap: f64| {
+            let plane = Plane::new(
+                Point3::new(o[0], o[1], o[2]),
+                Vec3::new(u[0], u[1], u[2]),
+                Vec3::Y,
+                Vec2::new(1.0, 1.0),
+                &domain,
+            );
+            let points = [(0.0, 0.0), (1.0, 1.0), (2.0, 3.0)]
+                .into_iter()
+                .map(|(t, s)| {
+                    CPoint::new(
+                        weight * (o[0] + t * u[0] + gap * n[0]),
+                        weight * (o[1] + s + gap * n[1]),
+                        weight * (o[2] + t * u[2] + gap * n[2]),
+                        weight,
+                    )
+                })
+                .collect();
+            let raw = NurbCurve::new(points, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+            let curve = Curve::from(BSplineCurve::from_nurb(raw, 3, false));
+            let level = PlaneLevel::of_plane(&plane).unwrap();
+            let pieces = gap_pieces(&curve, &Extent1d::from_min_max(0.0, 1.0), &level)
+                .unwrap()
+                .unwrap();
+            pieces.first().unwrap().on_plane()
+        };
+        let (along, tilted) = ([1.0, 0.0, 0.0], [0.8, 0.0, -0.6]);
+        let (up, normal) = ([0.0, 0.0, 1.0], [0.6, 0.0, 0.8]);
+        for weight in [1.0, 1e4] {
+            assert!(flush([0.0; 3], along, up, weight, 0.0), "weight {weight}");
+            assert!(
+                !flush([0.0; 3], along, up, weight, 5e-11),
+                "weight {weight}"
+            );
+            let far = [1e5, 0.0, 1e5];
+            assert!(flush(far, tilted, normal, weight, 0.0), "weight {weight}");
+            assert!(!flush(far, tilted, normal, weight, 1e-2), "weight {weight}");
         }
     }
 

@@ -18677,6 +18677,22 @@ fn plate_with_a_flush_side(a: f64, m: u32, p: Option<f64>) -> Body {
     plate
 }
 
+/// `at`, a point of the exact side, lies on a face of `body`.
+fn assert_on(body: &Body, at: [f64; 3], what: &str) {
+    let (_, order) = body.to_record().unwrap();
+    let faces: Vec<usize> = (0..body.counts().unwrap()[0]).collect();
+    let closest = body
+        .closest_to_point(&order, &faces, &[], at)
+        .unwrap()
+        .unwrap();
+    // written to accept: a NaN distance fails
+    assert!(
+        closest.distance <= 1e-6,
+        "{what}: {at:?} is {} off the result",
+        closest.distance
+    );
+}
+
 /// A plate whose side leaves the tool's flat side flush, dips (or bulges) by a few µm and
 /// crosses it at p = 5 is cut, joined and overlapped along the whole of that dip. The side
 /// y = a xᵐ (x − p) has the integral F(x) = a (xᵐ⁺² / (m + 2) − p xᵐ⁺¹ / (m + 1)); from 0 to p
@@ -18708,6 +18724,19 @@ fn a_shallow_dip_or_bulge_that_starts_flush_is_on_its_own_side() {
         let plate_volume = 3.0 * (9.0 * 4.0 - first - second);
         let tool_volume = 11.0 * 2.0 * 5.0;
         let overlap = 3.0 * below;
+        let side = |x: f64| a * (power(x, m + 1) - p * power(x, m));
+        // The profiles' corners give the counts: a prism over n corners has n + 2 faces,
+        // 3 n edges and 2 n vertices. The cut keeps five corners; the intersection is the dip
+        // (two corners) or what follows the bulge (three). The join of the dipping plate is
+        // the box's six faces, one with a rectangular hole (four edges), the plate's four
+        // sides above y = 0 and two caps; the bulging plate only touches the box along x = 0
+        // there, so its join's counts are left open.
+        let counts = |op| match op {
+            BooleanOp::Subtract => Some([7, 15, 10]),
+            BooleanOp::Intersect if a > 0.0 => Some([4, 6, 4]),
+            BooleanOp::Intersect => Some([5, 9, 6]),
+            BooleanOp::Union => (a > 0.0).then_some([12, 27, 18]),
+        };
         let made = |op| {
             let plate = plate_with_a_flush_side(a, m, Some(p));
             assert!((volume(&plate) - plate_volume).abs() < 1e-7, "{name}");
@@ -18717,6 +18746,18 @@ fn a_shallow_dip_or_bulge_that_starts_flush_is_on_its_own_side() {
                 .unwrap();
             let report = b.check(CheckLevel::All).unwrap();
             assert!(report.is_valid(), "{name}, {op:?}: {}", report.text);
+            if let Some(want) = counts(op) {
+                assert_eq!(b.counts().unwrap(), want, "{name}, {op:?}");
+            }
+            // the exact side's points that stay on the result: the intersection keeps those
+            // below y = 0, the cut and the join those above
+            let kept = (0..=18).map(|i| f64::from(i) / 2.0).filter(|&x| match op {
+                BooleanOp::Intersect => side(x) <= 0.0,
+                BooleanOp::Subtract | BooleanOp::Union => side(x) >= 0.0,
+            });
+            for x in kept {
+                assert_on(&b, [x, side(x), 1.5], &format!("{name}, {op:?}"));
+            }
             volume(&b)
         };
         let cut = made(BooleanOp::Subtract);
@@ -18746,6 +18787,11 @@ fn a_side_that_only_touches_the_tool_stays_whole() {
         let tool = make_box([-1.0, -2.0, -1.0], [11.0, 2.0, 5.0]).unwrap();
         let cut = boolean(plate, tool, BooleanOp::Subtract).unwrap().unwrap();
         assert!(cut.check(CheckLevel::All).unwrap().is_valid());
+        // the plate as it was: a prism over four corners
+        assert_eq!(cut.counts().unwrap(), [6, 12, 8], "{a}");
+        for x in (0..=18).map(|i| f64::from(i) / 2.0) {
+            assert_on(&cut, [x, a * x * x * x * x, 1.5], &format!("{a}"));
+        }
         let want = 3.0 * (36.0 - a * 59049.0 / 5.0);
         assert!(
             (volume(&cut) - want).abs() < 1e-7,
