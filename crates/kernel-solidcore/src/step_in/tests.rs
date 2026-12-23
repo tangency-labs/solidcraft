@@ -6518,7 +6518,7 @@ fn spline_wall_with_pocket_step(start: f64) -> String {
     let point = |p: [f64; 3]| format!("CARTESIAN_POINT('',({:.16},{:.16},{:.16}))", p[0], p[1], p[2]);
     let direction = |d: [f64; 3]| format!("DIRECTION('',({:.16},{:.16},{:.16}))", d[0], d[1], d[2]);
     let ids = |v: &[usize]| v.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(",");
-    let at = |radius: f64, angle: f64, z: f64| [radius * angle.cos(), radius * angle.sin(), z];
+    let at = |radius: f64, angle: f64, z: f64| [radius * angle.det_cos(), radius * angle.det_sin(), z];
     let mut vertex = |p: [f64; 3]| {
         let p = add(point(p));
         add(format!("VERTEX_POINT('',#{p})"))
@@ -6585,8 +6585,8 @@ fn spline_wall_with_pocket_step(start: f64) -> String {
     let planes = [level(0.0), level(z1), level(z2), level(h)].map(|(o, n, x)| plane(o, n, x));
     // The pocket's two sides, each facing into the pocket: at +half towards lower angles, at
     // −half towards higher ones.
-    let side_right = plane(at(r_in, half, z1), [half.sin(), -half.cos(), 0.0], at(1.0, half, 0.0));
-    let side_left = plane(at(r_in, -half, z1), [half.sin(), half.cos(), 0.0], up);
+    let side_right = plane(at(r_in, half, z1), [half.det_sin(), -half.det_cos(), 0.0], at(1.0, half, 0.0));
+    let side_left = plane(at(r_in, -half, z1), [half.det_sin(), half.det_cos(), 0.0], up);
 
     let mut face = |bounds: &[&[(usize, bool)]], surface: usize, sense: bool| {
         let bs: Vec<usize> = bounds
