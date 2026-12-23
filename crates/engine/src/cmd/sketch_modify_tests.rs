@@ -4253,7 +4253,8 @@ fn a_letter_the_kernel_takes_as_drawn_gets_no_corners() {
     }
 }
 
-/// At 3 and 5 mm the kernel refuses M as drawn. The diagonal dips past the foot of the letter and
+/// At 3 and 5 mm the kernel refused M as drawn before it cut curves that turn sharply beside an
+/// end (#15301). The diagonal dips past the foot of the letter and
 /// hooks back across the foot's own line, with its tightest spot past the crossing: a corner
 /// there leaves the crossing in, so the cut has to start before it. The letter is one body.
 #[test]
