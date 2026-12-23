@@ -291,7 +291,8 @@ fn branch_end(
 }
 
 /// One end of a crossing curve as traced: the curve, which end (`start`: its first), its point
-/// and its unit direction out of the curve (`None` where its derivative is zero there).
+/// and its unit direction out of the curve (`None` where its derivative is zero there or does not
+/// evaluate).
 struct End {
     curve: usize,
     start: bool,
@@ -304,13 +305,15 @@ impl End {
     fn of(k: &Kernel, c: &Curve, curve: usize, start: bool) -> Result<Self> {
         let ivl = c.natural_interval();
         let t = if start { ivl.min() } else { ivl.max() };
-        let (point, d) = point_and_tangent(k, c, t, start)?;
-        let out = if start { -d } else { d };
+        let point = c.evaluate_point(k, t)?;
+        let outward = soft(point_and_tangent(k, c, t, start))?
+            .and_then(|(_, d)| if start { -d } else { d }.length_and_unit())
+            .map(|(_, unit)| unit);
         Ok(Self {
             curve,
             start,
             point,
-            outward: out.length_and_unit().map(|(_, unit)| unit),
+            outward,
         })
     }
 
