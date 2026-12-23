@@ -1567,7 +1567,8 @@ fn clear_of_the_wall(prof: &Profile, cut: &[ProfilePiece], r: f64, tol: f64) -> 
         #[allow(clippy::cast_precision_loss)]
         let degree = c.cps.len().saturating_sub(1) as f64;
         let fastest = c.cps.windows(2).fold(0.0_f64, |most, w| {
-            let d = along2(w[1], w[0], -1.0);
+            let [from, to] = *w else { return most };
+            let d = along2(to, from, -1.0);
             most.max(degree * dot2(d, d).sqrt())
         });
         sampled.push((c, at, fastest / f64::from(2 * SAMPLES)));
