@@ -634,6 +634,7 @@ fn a_round_that_runs_on_into_an_arc_rounds_it_too_where_that_builds() {
 /// tangency-labs/solidcraft#38050: a 60 x 30 x 10 block with a slot cut through it along y, leaning
 /// `deg` degrees up from x (`sin`, `cos` its direction), `w` wide, the centres of its two round ends
 /// at `low` and `high` in the front plane. The slot cuts the top front edge in two.
+#[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
 fn block_with_a_leaning_slot(
     [low, high]: [[f64; 2]; 2],
     [sin, cos]: [f64; 2],
@@ -695,6 +696,7 @@ fn block_with_a_leaning_slot(
 /// share nothing, so what both rounds take is the sum: 17282.009097 for the 45 degree block,
 /// less 5.997736 and 5.667802, is 17270.343559.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
 fn both_pieces_of_an_edge_a_leaning_slot_cuts_are_rounded_together() {
     session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
     let left = [2.0, 0.0, 10.0];

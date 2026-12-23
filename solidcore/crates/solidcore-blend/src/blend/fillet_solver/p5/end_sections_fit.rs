@@ -621,9 +621,11 @@ fn fold_factors_beyond(
 /// (each end along the side's `run`) and off the face there into the air: a run off the face
 /// that leaves it across the face's boundary at such an end (that vertex, or an edge from it)
 /// and whose middle lies outside the body's material. A run off the face elsewhere (the rail
-/// continued past the part's far side) is none of this end's. Nor is one past a far end where
-/// the end face `g` runs on smoothly ([`runs_on_smoothly_at`]): the wall beyond ends the blend
-/// there, whether or not the rail meets `g`'s own surface (#38050).
+/// continued past the part's far side) is none of this end's. Nor is a round's (`round`) past a
+/// far end where the end face `g` runs on smoothly ([`runs_on_smoothly_at`]): the wall beyond ends
+/// the round there, whether or not the rail meets `g`'s own surface (#38050). A chamfer's is: the
+/// corner's End does not close a chamfer across that smooth edge (its result is an open body), and
+/// the overflow, trimmed at the creases, does.
 fn rail_leaves_face_into_air_past(
     k: &Kernel,
     target: &mut Brep,
@@ -631,6 +633,7 @@ fn rail_leaves_face_into_air_past(
     intervals: &[CurveInterval<FilletClassObject>],
     run: &[(EdgeId, VertexId)],
     g: FaceId,
+    round: bool,
     tangency_tol: f64,
 ) -> Result<bool> {
     for ivl in intervals {
@@ -668,7 +671,7 @@ fn rail_leaves_face_into_air_past(
             continue;
         }
         for far in far_ends {
-            if !runs_on_smoothly_at(k, target, run, far, g, tangency_tol)? {
+            if !(round && runs_on_smoothly_at(k, target, run, far, g, tangency_tol)?) {
                 return Ok(true);
             }
         }
@@ -1159,7 +1162,7 @@ impl FilletSolver {
                             // has no end section for the End to cap: it overflows its face as a
                             // run off it between the edge's ends does, and is built as a cliff
                             // overflow, trimmed at its creases. Where the end face runs on
-                            // smoothly past the side's end, the End is capped by the face
+                            // smoothly past the side's end, a round's End is capped by the face
                             // beyond too, and nothing overflows (#38050).
                             if crossing.is_none()
                                 && !concave
@@ -1170,6 +1173,7 @@ impl FilletSolver {
                                     &intervals,
                                     &run,
                                     g,
+                                    solver.solver().chamfer.is_none(),
                                     tangency_tol,
                                 )?
                             {
