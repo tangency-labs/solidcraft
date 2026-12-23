@@ -46,6 +46,14 @@ pub fn fillet_chord(_body: &Body, _edges: &[Vec3], _chord: f64) -> Result<Body> 
     refused("fillet chord")
 }
 
+/// [`fillet_chord`], with the picks whose edges a larger round removed whole.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_chord_removing(_body: &Body, _edges: &[Vec3], _chord: f64) -> Result<(Body, Vec<Vec3>)> {
+    refused("fillet chord")
+}
+
 /// Curvature-continuous (G2) fillets of the edges nearest `edges`.
 ///
 /// # Errors
@@ -63,12 +71,21 @@ pub fn fillet_g2_corners(_body: &Body, _edges: &[Vec3], _radius: f64, _setbacks:
     refused("fillet g2 corners")
 }
 
-/// `fillet_g2` (curvature-continuous sections) whose corners where three or more rounded edges
-/// meet are G2 patches, as `fillet_g2_corners` builds them.
+/// [`fillet_g2_corners`], with the picks whose edges a larger round removed whole.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn fillet_g2_with_g2_corners(_body: &Body, _edges: &[Vec3], _radius: f64, _setbacks: &[(Vec3, f64)]) -> Result<Body> {
+pub fn fillet_g2_corners_removing(_body: &Body, _edges: &[Vec3], _radius: f64, _setbacks: &[(Vec3, f64)]) -> Result<(Body, Vec<Vec3>)> {
+    refused("fillet g2 corners")
+}
+
+/// `fillet_g2` (curvature-continuous sections) whose corners where three or more rounded edges
+/// meet are G2 patches, as `fillet_g2_corners` builds them, with the picks whose edges a larger
+/// round removed whole.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_g2_with_g2_corners_removing(_body: &Body, _edges: &[Vec3], _radius: f64, _setbacks: &[(Vec3, f64)]) -> Result<(Body, Vec<Vec3>)> {
     refused("fillet g2 with g2 corners")
 }
 
