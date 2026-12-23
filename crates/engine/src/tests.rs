@@ -14795,13 +14795,22 @@ fn fillet_fit_taper_follows_the_room_along_the_edge() {
 
 #[test]
 fn fillet_fit_taper_closes_to_a_point() {
-    // #293: a wedge against a wall, its top closing to a point at x = 40: no constant radius
-    // fits there, and taper comes down to 0 at the point.
+    // #293: a wedge against a wall, its top 20 wide closing to a point at x = 40. A constant 20
+    // takes the whole top and does not fit; taper comes down to 0 at the point.
     let mut s = tapering_plate(0.0, true);
-    assert!(s.execute("solid.fillet", &json!({"edges": [[20, 0, 15]], "radius": 16})).is_err());
-    let out = run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 15]], "radius": 16, "fit": "taper"}));
+    assert!(s.execute("solid.fillet", &json!({"edges": [[20, 0, 15]], "radius": 20})).is_err());
+    let out = run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 15]], "radius": 20, "fit": "taper"}));
     let w = out["feature"].as_u64().and_then(|id| s.model.result(id)).and_then(|r| r.warning.clone()).unwrap_or_default();
     assert!(w.contains("on 1 of 1 edges, down to 0 mm"), "{w}");
+
+    // 16 is wider than the plate is thick (15) but fits: the round runs out against the wall,
+    // so taper keeps it constant. It takes 1804.42 off, integrated over the depth y behind the
+    // front: (40 - 2y) (15 - max(0, sqrt(256 - (16 - y)^2) - 1)) from 0 to 16.
+    let mut s = tapering_plate(0.0, true);
+    let out = run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 15]], "radius": 16, "fit": "taper"}));
+    let w = out["feature"].as_u64().and_then(|id| s.model.result(id)).and_then(|r| r.warning.clone());
+    assert_eq!(w, None);
+    assert!(rel(volume(&mut s), tapering_plate_volume(0.0, true) - 1_804.421_179_132) < 1e-6);
 }
 
 #[test]

@@ -1349,6 +1349,68 @@ fn classify_clear_of_piece_edges(
     }
 }
 
+/// Whether piece `p` of a round's flat end lies on the outside of the target where the round
+/// takes nothing off, so that it goes like a piece outside the material.
+///
+/// The end of a round that runs out against a wall lies in the wall's plane and reaches as far
+/// down as the round's contact line. Where the round is wider than the plate it rounds, that is
+/// past the plate, and there the end lies on the wall itself: void on the round's side of it,
+/// material on the other. `blended` is the round's edge, whose side of the end's plane is the
+/// round's. False when any of this does not show clearly: every sample of the piece clear of
+/// its edges must lie on the boundary, and one must have the void and the material either side.
+fn end_lies_on_the_outside(
+    k: &Kernel,
+    sheet: &mut Brep,
+    p: FaceId,
+    target: &mut Brep,
+    blended: &Curve,
+) -> Result<bool> {
+    let Some(surface) = face::p2::surface(sheet, p)? else {
+        return Ok(false);
+    };
+    let Some((origin, normal)) = plane_of(k, surface)? else {
+        return Ok(false);
+    };
+    // how far off the plane the void and the material are looked for: clear of the zone the
+    // boundary is found within
+    let off = 4.0 * brep_zone_tol_3d(k, target, SmallTopoType::NormalSize);
+    let mut side = 0.0;
+    let ivl = blended.natural_interval();
+    for at in [0.1, 0.5, 0.9] {
+        let d = (blended.evaluate_point(k, ivl.evaluate(at))? - origin).dot(normal);
+        if d.abs() <= off || d * side < 0.0 {
+            return Ok(false);
+        }
+        side = d;
+    }
+    let toward = normal * off.copysign(side);
+    let edges = face::p4::edges(sheet, p, None, false, None)?;
+    let mut widest: Option<(f64, Point3)> = None;
+    for q in face::p2::interior_line_samples(k, sheet, p, 0.5)? {
+        let mut gap = f64::INFINITY;
+        for &e in &edges {
+            let Some(c) = crate::query::edge::closest_point(k, sheet, e, q)? else {
+                return Ok(false);
+            };
+            gap = gap.min(c.distance);
+        }
+        if gap <= off {
+            continue;
+        }
+        if !in_material(k, target, q)?.1 {
+            return Ok(false);
+        }
+        if widest.is_none_or(|(g, _)| gap > g) {
+            widest = Some((gap, q));
+        }
+    }
+    let Some((_, q)) = widest else {
+        return Ok(false);
+    };
+    Ok(in_material(k, target, q + toward)? == (false, false)
+        && in_material(k, target, q - toward)? == (true, false))
+}
+
 /// Whether `q`, the crossing of `edge_curve` with the face, is the meet this crease stops
 /// short of. The classification ends the piece where it is still `tol` from the edge, and
 /// a shallow crossing (angle `theta` between the two tangents) is up to `2 tol / sin(theta)`
@@ -3247,6 +3309,22 @@ impl FilletSession<'_> {
             }
         }
         let mut cap_cliff_walls: BTreeMap<FaceId, Vec<FaceId>> = BTreeMap::new();
+        // the round each flat end closes: a sheet face of no round beside just one
+        let mut end_of: BTreeMap<FaceId, usize> = BTreeMap::new();
+        for s in crate::topology::brep::p1::faces(&sheet, None)? {
+            if round_of.contains_key(&s) {
+                continue;
+            }
+            let mut beside = BTreeSet::new();
+            for e in face::p4::edges(&sheet, s, None, false, None)? {
+                for nb in edge::faces(&sheet, e, None)? {
+                    beside.extend(round_of.get(&nb).copied());
+                }
+            }
+            if let (1, Some(&i)) = (beside.len(), beside.first()) {
+                end_of.insert(s, i);
+            }
+        }
 
         // each round's side of the body (the fork's ce748fa): a
         // convex blend's sheet lies in the material it takes off, a concave blend's (an open
@@ -3610,6 +3688,18 @@ impl FilletSession<'_> {
                         clearance,
                     )? {
                         (inside, on_boundary) = class;
+                    }
+                }
+                if on_boundary && !any_adds {
+                    if let Some(blended) = end_of.get(&s).and_then(|&i| blended_curves.get(i)) {
+                        // left out below as a piece outside the material
+                        on_boundary = !end_lies_on_the_outside(
+                            k,
+                            &mut sheet,
+                            p,
+                            self.objects.target,
+                            blended,
+                        )?;
                     }
                 }
                 if on_boundary {
