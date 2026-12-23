@@ -33,3 +33,40 @@ fn two_trimmed_sheets_left_loose_by_0_70_0_are_stitched() {
     let stitched = m["total"]["area_mm2"].as_f64().unwrap();
     assert!((stitched - area).abs() < 0.02, "{stitched} against {area}");
 }
+
+/// (#37170) A box of six flat sheets, 20 × 6 × 100, its side x = 20 with an extra edge 0.01 long
+/// from the corner (20, 0, 0). Stitched, then cut off from x = 19.975 on, 0.025 from that corner:
+/// what is left is 19.975 × 6 × 100 = 11985. The corner's tolerance, two lengths of the edge
+/// (0.02), stays inside the 0.025 the cut leaves; a third length would reach past it.
+#[test]
+fn a_box_stitched_over_a_tiny_edge_takes_a_cut_close_to_that_corner() {
+    let mut s = Session::default();
+    let mut sheet = |name: &str, origin: [f64; 3], x: [f64; 3], y: [f64; 3], points: &[[f64; 2]]| {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": origin, "x_dir": x, "y_dir": y}}));
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": name, "body_name": name}));
+    };
+    let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let level = [[0.0, 0.0], [20.0, 0.0], [20.0, 6.0], [0.0, 6.0]];
+    let front = [[0.0, 0.0], [20.0, 0.0], [20.0, 100.0], [0.0, 100.0]];
+    let left = [[0.0, 0.0], [6.0, 0.0], [6.0, 100.0], [0.0, 100.0]];
+    let right = [[0.0, 0.0], [0.01, 0.0], [6.0, 0.0], [6.0, 100.0], [0.0, 100.0]];
+    sheet("Bottom", [0.0, 0.0, 0.0], x, y, &level);
+    sheet("Top", [0.0, 0.0, 100.0], x, y, &level);
+    sheet("Front", [0.0, 0.0, 0.0], x, z, &front);
+    sheet("Back", [0.0, 6.0, 0.0], x, z, &front);
+    sheet("Left", [0.0, 0.0, 0.0], y, z, &left);
+    sheet("Right", [20.0, 0.0, 0.0], y, z, &right);
+    let sheets = ["Bottom", "Right", "Front", "Back", "Left", "Top"];
+    run(&mut s, "surface.stitch", json!({"bodies": sheets, "name": "Stitch", "body_name": "Box", "tolerance": 0.1}));
+
+    run(&mut s, "sketch.create", json!({"name": "Slab", "plane": {"origin": [19.975, -1.0, -1.0], "x_dir": x, "y_dir": y}}));
+    run(&mut s, "sketch.line", json!({"points": [[0.0, 0.0], [2.0, 0.0], [2.0, 8.0], [0.0, 8.0]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Slab", "distance": 102.0, "operation": "new", "body_name": "Tool"}));
+    run(&mut s, "solid.combine", json!({"target": "Box", "tools": ["Tool"], "operation": "cut"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let left_over = volume(&mut s);
+    assert!(rel(left_over, 11_985.0) < 1e-9, "{left_over}");
+}

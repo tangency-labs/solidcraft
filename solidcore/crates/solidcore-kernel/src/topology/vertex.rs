@@ -1529,7 +1529,7 @@ pub(crate) fn cover_merged_ends(k: &Kernel, b: &mut Brep, v: VertexId) -> Result
 /// Not upstream (#37170): after a squeeze moved another vertex's edge ends onto `v`, grows
 /// `v` to twice [`edge_end_reach`] (`AssertValid`'s test of an edge end), so the vertex
 /// states the gap the squeeze left. `moved` bounds the ends that came: the squeezed
-/// vertex's distance plus its tolerance. A reach past both `moved` and `v`'s tolerance is
+/// vertex's distance plus its tolerance, and the distances of the glues since. A reach past both `moved` and `v`'s tolerance is
 /// not the squeeze's and is left for the check to report. Grow-only.
 ///
 /// # Errors

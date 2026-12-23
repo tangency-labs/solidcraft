@@ -565,6 +565,8 @@ impl Stitch<'_> {
         // (not upstream, #18166: the joins' covers, on the final trims and faces, while
         // editing is still enabled)
         let r = self.finish_joins(k, b, r);
+        // (not upstream, #37170: after the joins, which raise vertices themselves)
+        let r = self.state_squeezed(k, b, r);
         k.context.set_doing_boolean(old_doing_boolean);
         b.set_editing_enabled(old_editing);
         r.map(|()| out)
@@ -2441,6 +2443,7 @@ mod tests {
                 s.state_squeezed_gaps = true;
                 s.edit_squeeze_edge(&mut k, &mut b, Some(short), keep)
                     .unwrap();
+                s.state_squeezed(&k, &mut b, Ok(())).unwrap();
                 assert_ends_stated(&k, &b, &case);
                 assert!(vertex::tolerance(&b, keep).unwrap() >= 2.0 * gap, "{case}");
             }
@@ -2474,6 +2477,64 @@ mod tests {
             assert_eq!(bp1::vertices(&b, None).unwrap().len(), expected, "{case}");
             assert_ends_stated(&k, &b, &case);
         }
+    }
+
+    /// (#37170) A box of six loose sheets, the side x = 20 with an extra edge 0.01 long from
+    /// the corner (20, 0, 0). The three vertices there are glued into one, so the corner's
+    /// tolerance is two such lengths (the sliver's gap, twice, as the check asks), and the
+    /// vertex's own small tolerance. Any more would narrow how close to the corner a cut may come.
+    #[test]
+    fn a_stitched_boxs_sliver_corner_has_two_lengths_of_tolerance() {
+        use crate::math::Point3;
+
+        let p = Point3::new;
+        let gap = 0.01;
+        let mut k = Kernel::default();
+        let mut b = sliver_brep(&mut k);
+        let (x, y, z) = (20.0, 6.0, 100.0);
+        let sheets: [&[Point3]; 6] = [
+            &[
+                p(0.0, 0.0, 0.0),
+                p(x, 0.0, 0.0),
+                p(x, y, 0.0),
+                p(0.0, y, 0.0),
+            ],
+            &[
+                p(x, 0.0, 0.0),
+                p(x, gap, 0.0),
+                p(x, y, 0.0),
+                p(x, y, z),
+                p(x, 0.0, z),
+            ],
+            &[
+                p(0.0, 0.0, 0.0),
+                p(x, 0.0, 0.0),
+                p(x, 0.0, z),
+                p(0.0, 0.0, z),
+            ],
+            &[p(0.0, y, 0.0), p(x, y, 0.0), p(x, y, z), p(0.0, y, z)],
+            &[
+                p(0.0, 0.0, 0.0),
+                p(0.0, y, 0.0),
+                p(0.0, y, z),
+                p(0.0, 0.0, z),
+            ],
+            &[p(0.0, 0.0, z), p(x, 0.0, z), p(x, y, z), p(0.0, y, z)],
+        ];
+        for sheet in sheets {
+            add_planar_face(&mut k, &mut b, &polygon(sheet));
+        }
+        crate::topology::brep::p4::stitch_faces_at_requested_tolerance(&mut k, &mut b, 0.1, false)
+            .unwrap();
+        let corners = bp1::vertices(&b, None).unwrap();
+        assert_eq!(corners.len(), 8);
+        let corner = corners
+            .into_iter()
+            .find(|&v| vertex::point(&b, v).unwrap().distance(p(x, 0.0, 0.0)) < 2.0 * gap)
+            .unwrap();
+        let tol = vertex::tolerance(&b, corner).unwrap();
+        assert!(tol >= 2.0 * gap - 1e-9 && tol < 2.0 * gap + 1e-4, "{tol}");
+        assert_ends_stated(&k, &b, "box");
     }
 
     /// The faces of the cube `[lo, hi]^3` as loose planar faces of `b`, each loop
