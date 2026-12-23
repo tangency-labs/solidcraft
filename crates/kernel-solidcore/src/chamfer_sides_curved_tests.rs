@@ -270,7 +270,7 @@ fn cone_rim() {
 /// `t = sin a / sin(w + a) = sin a / (0.8 cos a - 0.6 sin a)` along the other.
 fn steep_frustum() -> Body {
     let region = Region2 { outer: Loop2::circle_from(Vec2::ZERO, 6.0, 0.0), holes: vec![] };
-    extrude_tapered(&Plane::XY, &region, 4.0, 1.0, -0.75f64.det_atan(), crate::DraftCorner::default()).unwrap()
+    extrude_tapered(&Plane::XY, &region, 4.0, 1.0, (-0.75f64).det_atan(), crate::DraftCorner::default()).unwrap()
 }
 
 /// The second setback of a chamfer 1 along one face of a wedge `w` (above) at `a` from it.
@@ -306,7 +306,7 @@ fn a_cone_s_foot_keeps_a_small_angle() {
     let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 5.0)).unwrap();
     let region = Region2 { outer: Loop2::circle_from(Vec2::new(20.0, 20.0), 6.0, 0.0), holes: vec![] };
     let up = Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..Plane::XY };
-    let boss = extrude_tapered(&up, &region, 4.0, 1.0, -0.75f64.det_atan(), crate::DraftCorner::default()).unwrap();
+    let boss = extrude_tapered(&up, &region, 4.0, 1.0, (-0.75f64).det_atan(), crate::DraftCorner::default()).unwrap();
     let b = boolean(&plate, &boss, BoolOp::Union).unwrap().unwrap();
     let base = volume(&b);
     let a = 0.1f64.to_radians();
