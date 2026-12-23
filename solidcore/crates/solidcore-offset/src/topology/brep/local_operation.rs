@@ -2193,11 +2193,7 @@ type MeasuredResult = (Brep, validation::Standing, Vec<(FailureClass, usize)>);
 /// # Errors
 ///
 /// Those of the copy and the measurements.
-fn measure_result(
-    k: &mut Kernel,
-    b: &Brep,
-    input: &mut InputStanding,
-) -> Result<MeasuredResult> {
+fn measure_result(k: &mut Kernel, b: &Brep, input: &mut InputStanding) -> Result<MeasuredResult> {
     let mut copy = b.clone_standing_for_self()?;
     let found = validation::standing(k, &mut copy)?;
     // (not upstream) a check that finds nothing adds nothing, whatever the input's: the
