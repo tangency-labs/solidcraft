@@ -80,6 +80,10 @@ or a law r(t).
   at each pair of support feet. The local tangent planes give the radius from their wedge and
   the requested distance. As the normals approach those of an adjacent planar strip, both
   constructions give the same radius and the same end chord.
+  A distance and an angle hold the same way (`HeldAngle`): the distance d along one support and
+  the angle a from it. With q the dot product of the normals towards the centre and
+  s = sqrt(1 - q^2), D = s cos a - q sin a, the offsets are d (s sin a + q cos a) / D on that
+  support and d cos a / D on the other. All of them are positive where the angle fits the wedge.
   A second chamfer kind, setbacks held at every station (each foot a straight line of its size
   from the edge, in the plane square to it), is defined but not built: its record
   (`ChamferKindRecord::Setbacks`, its radius `RadiusRecord::Edge`, the edge as its leader) is
