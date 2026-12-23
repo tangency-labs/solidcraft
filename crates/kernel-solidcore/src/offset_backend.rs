@@ -395,27 +395,25 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     let (sb, order) = smlib_operand_ordered(b)?;
     let opened = picked_faces("shell", b, &sb, order.as_ref(), open, true)?.smlib;
     let tagged = sb.tagged(0).map_err(|e| failed("shell", "tag", e))?;
-    let seen = std::cell::RefCell::new(None);
     // Each wall tried is checked as it is built, whatever the evaluation checks: a wall that
     // builds is one SMLib's check accepts, so the first wall stands or falls by it and a thinner
     // wall the refusal names does build. The kernel's shell gives its result by the topology test
     // alone (the plain call's contract), so this check is the one the result gets.
+    // A refusal comes with the kernel's own, where the shell itself was refused.
     let once = |t: f64| {
-        let mut failure = None;
-        let done = crate::validation::validating(crate::Validation::EachStep, || {
-            let (result, walls) = tagged.shell_faces_with_walls(&opened, -t).map_err(|e| {
-                failure = Some(e.clone());
-                refused("shell", Some(t), e)
-            })?;
-            finish_run("shell", b, &sb, order.clone(), result).map(|made| (made, walls))
+        crate::validation::validating(crate::Validation::EachStep, || {
+            let (result, walls) =
+                tagged.shell_faces_with_walls(&opened, -t).map_err(|e| Box::new((refused("shell", Some(t), e.clone()), Some(e))))?;
+            finish_run("shell", b, &sb, order.clone(), result).map(|made| (made, walls)).map_err(|e| Box::new((e, None)))
         })
-        .0;
-        (done, failure)
+        .0
     };
     // A refused wall whose intersections could be drawn otherwise where two faces touch is tried
     // with that drawing (#36869); the refusal shown is the first.
     let settled = |t: f64| {
-        let stands = |(done, _): &(Result<_>, _)| done.as_ref().err().is_none_or(crate::smlib_boolean::stopped);
+        let stands = |done: &std::result::Result<_, Box<(KernelError, Option<SmError>)>>| {
+            done.as_ref().err().is_none_or(|refusal| crate::smlib_boolean::stopped(&refusal.0))
+        };
         solidcore_ops::session::settling_node_ends(|| once(t), stands)
     };
     // (#34749) A wall whose edges the stitch left wider than the B-rep allows (SMLib's tests #59
@@ -425,34 +423,31 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // refused for anything else stands as upstream's construction makes it. A body with no
     // such edge offsets the same way twice, only where the first wall was refused.
     let attempt = |t: f64| {
-        let (done, failure) = settled(t);
-        // (what this wall's own offset said, not an earlier wall's: `seen` keeps the last one
-        // said, as the refusal's words read it)
-        let open_walls = failure.as_ref().is_some_and(|f| shell_refusal_cause(f) == NOT_SOLID);
-        if failure.is_some() {
-            *seen.borrow_mut() = failure;
-        }
-        let first = match done {
-            Err(e) if edges_too_wide(&e) || open_walls => e,
+        let first = match settled(t) {
+            Err(first) if edges_too_wide(&first.0) || first.1.as_ref().is_some_and(|f| shell_refusal_cause(f) == NOT_SOLID) => first,
             stands => return stands,
         };
-        let code = crate::failure::code_for(&first);
-        match solidcore_ops::session::mating_parted_tangent_edges(true, || settled(t)).0 {
+        let code = crate::failure::code_for(&first.0);
+        match solidcore_ops::session::mating_parted_tangent_edges(true, || settled(t)) {
             // a stop or an internal failure of the second try is the answer (#34749 review)
-            Err(stop @ (KernelError::Stopped(_) | KernelError::Internal(_))) => Err(stop),
-            // a second refusal leaves the first one's words, its SMLib error (`seen`) and its
-            // failure code as they were
-            Err(_) => Err(crate::failure::remember(first, code)),
+            Err(end) if ends_the_search(&end.0) => Err(end),
+            // a second refusal leaves the first one's words, its SMLib error and its failure code
+            // as they were
+            Err(_) => {
+                let (error, failure) = *first;
+                Err(Box::new((crate::failure::remember(error, code), failure)))
+            }
             made => made,
         }
     };
     let ((r, h), walls) = match attempt(thickness) {
         Ok(done) => done,
         // a stopped or internally failed run tries no thinner wall: that is the answer
-        Err(stop @ (crate::KernelError::Stopped(_) | crate::KernelError::Internal(_))) => return Err(stop),
-        Err(first) => {
+        Err(refusal) if ends_the_search(&refusal.0) => return Err(refusal.0),
+        Err(refusal) => {
+            let (first, failure) = *refusal;
             let code = crate::failure::code_for(&first);
-            let failure = seen.borrow().clone().map(|f| naming_the_body_s_face(f, order.as_ref()));
+            let failure = failure.map(|f| naming_the_body_s_face(f, order.as_ref()));
             // A fast run's refusal that the evaluation drops for a certified run of the same
             // shell needs no hint: each wall tried is a whole shell, and the certified run's
             // refusal, the one shown, tries them itself. A fast run says its hint depends on its
@@ -472,19 +467,16 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
                     if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
                         crate::rigor::worded_by_rigor();
                     }
-                    // a stop during a thinner wall's try ends the search (taken as found) and
-                    // is the answer, not one more wall tried (#34749 review)
-                    let mut stopped = None;
+                    // a stop or an internal failure of a thinner wall's try ends the search
+                    // there (taken as found) and is the answer (#34749 review)
+                    let found = FirstFound::default();
                     let hint = thinner_shell_hint(thickness, &f, first, |t| match attempt(t) {
-                        Ok(_) => true,
-                        Err(stop @ (KernelError::Stopped(_) | KernelError::Internal(_))) => {
-                            stopped = Some(stop);
-                            true
-                        }
+                        Ok(_) => found.ends_at(t, None),
+                        Err(refusal) if ends_the_search(&refusal.0) => found.ends_at(t, Some(refusal.0)),
                         Err(_) => false,
                     });
-                    if let Some(stop) = stopped {
-                        return Err(stop);
+                    if let Some(end) = found.end() {
+                        return Err(end);
                     }
                     hint
                 }
@@ -532,6 +524,58 @@ pub(crate) fn thinner_walls(thickness: f64, largest: Option<f64>) -> Vec<f64> {
     steps.iter().map(|k| (base * k * 1e6).round() / 1e6).filter(|w| *w > 1e-6 && *w < thickness).collect()
 }
 
+/// Whether `e` is no refusal of the wall: the run was stopped, or failed inside. No other wall is
+/// tried after it, and it is the answer.
+fn ends_the_search(e: &KernelError) -> bool {
+    matches!(e, KernelError::Stopped(_) | KernelError::Internal(_))
+}
+
+/// Which of the thinner walls ended the search ([`first_that_builds`]), and with what: `None` for
+/// a wall that builds. The walls are tried beside each other, the thickest first in turn, so the
+/// thickest that ended it is the one the search names. A thinner one that the search itself
+/// stopped answers for nothing.
+#[derive(Default)]
+struct FirstFound(std::sync::Mutex<Option<(f64, Option<KernelError>)>>);
+
+impl FirstFound {
+    /// The try of `wall` ended the search, with `end` where it did not build. Always `true`, the
+    /// search's "found".
+    fn ends_at(&self, wall: f64, end: Option<KernelError>) -> bool {
+        let mut found = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if found.as_ref().is_none_or(|(thickest, _)| wall > *thickest) {
+            *found = Some((wall, end));
+        }
+        true
+    }
+
+    /// The stop or internal failure that ended the search, if one did.
+    fn end(self) -> Option<KernelError> {
+        self.0.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).and_then(|(_, end)| end)
+    }
+}
+
+/// The first of `walls` that `builds`. Each is a whole shell, so they are built beside each other
+/// ([`crate::par::map_on_threads`]), and one that builds stops those after it: the answer is the
+/// one of trying them in turn. In turn where the kernel counts its work
+/// ([`solidcraft_smlib::stop::within_polls`]), so that the count stays the same.
+pub(crate) fn first_that_builds(walls: &[f64], builds: impl Fn(f64) -> bool + Sync) -> Option<f64> {
+    use solidcraft_smlib::stop::{Stop, token};
+    if token().is_some_and(|t| t.counts_polls()) {
+        return walls.iter().copied().find(|w| builds(*w));
+    }
+    let tries: Vec<(f64, Stop)> = walls.iter().map(|w| (*w, Stop::new())).collect();
+    let places: Vec<usize> = (0..tries.len()).collect();
+    let built = crate::par::map_on_threads(&places, places.len(), |&i| {
+        let Some((wall, stop)) = tries.get(i) else { return false };
+        let built = !stop.is_stopped() && stop.within(|| builds(*wall));
+        if built {
+            tries.iter().skip(i + 1).for_each(|(_, later)| later.stop());
+        }
+        built
+    });
+    tries.iter().zip(built).find(|(_, built)| *built == Some(true)).map(|((wall, _), _)| *wall)
+}
+
 /// The refusal of a shell of `thickness` with a hint that has been tried: the first of the
 /// thinner walls that `builds` is the one named, so the wall the message offers does work. Where
 /// none builds and the kernel refused the wall for folding, a face curving tighter than the wall
@@ -539,14 +583,14 @@ pub(crate) fn thinner_walls(thickness: f64, largest: Option<f64>) -> Vec<f64> {
 /// refusal, `first`, kept as it is, but for a face it could not settle ([`not_settled`]), said in
 /// plain words with what to do: a result that is not a solid at every wall is not a property
 /// of the wall or of how the faces curve, and saying it is would blame valid input.
-pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: KernelError, mut builds: impl FnMut(f64) -> bool) -> KernelError {
+pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: KernelError, builds: impl Fn(f64) -> bool + Sync) -> KernelError {
     let largest = match failure {
         SmError::WallFolds { largest, .. } => *largest,
         _ => None,
     };
     let walls = thinner_walls(thickness, largest);
     let t = crate::blend::trimmed_mm(thickness);
-    if let Some(w) = walls.into_iter().find(|w| builds(*w)) {
+    if let Some(w) = first_that_builds(&walls, builds) {
         let w = crate::blend::trimmed_mm(w);
         let why = shell_refusal_cause(failure);
         return KernelError::Invalid(format!("shell: the kernel refused a wall of {t} mm: {why}; a wall of {w} mm builds"));

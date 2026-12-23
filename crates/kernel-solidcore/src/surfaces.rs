@@ -4002,7 +4002,7 @@ fn space_match_input(sections: &[SpaceLoftSection], joins: &[Vec<bool>], connect
 
 /// The open sections of a loft through 3D sketch curves as solidcore's 3D section matcher takes
 /// them, and its match with `connectors` (each a point in space on every section, in order):
-/// what [`loft_sheet_space_connected`] lofts.
+/// what [`loft_sheet_space_connected`] lofts and [`loft_space_shown`] shows.
 ///
 /// # Errors
 /// As [`loft_sheet_space_connected`].
@@ -4049,6 +4049,73 @@ fn space_span_point(places: &[(usize, usize, usize)], piece: usize, fraction: f6
     let along = fraction.clamp(0.0, 1.0) * *count as f64;
     let i = (along.floor() as usize).min(count.saturating_sub(1));
     Some(solidcore_ops::sweep::LoftSectionPoint { piece: first + i, fraction: (along - i as f64).clamp(0.0, 1.0) })
+}
+
+/// solidcore's `points`, one on every section, in space and as pieces of the sections' paths.
+fn space_loft_points(
+    points: &[solidcore_ops::sweep::LoftSectionPoint],
+    given: &[solidcore_ops::sweep::LoftSpaceSection],
+    places: &[Vec<(usize, usize, usize)>],
+) -> Result<Vec<SpaceLoftPoint>> {
+    points
+        .iter()
+        .zip(given.iter().zip(places))
+        .map(|(p, (sec, places))| {
+            let no_piece = || failed("a shown loft connector lies on no piece of its section");
+            let span = sec.spans.get(p.piece).ok_or_else(no_piece)?;
+            let (piece, i, n) = places.get(p.piece).copied().ok_or_else(no_piece)?;
+            let at = solidcore_ops::sweep::space_loft_curve_point(std::slice::from_ref(span), p.fraction)
+                .map(Vec3::from)
+                .ok_or_else(|| failed("a shown loft connector's point does not evaluate"))?;
+            Ok(SpaceLoftPoint { at, piece, fraction: (i as f64 + p.fraction) / n as f64 })
+        })
+        .collect()
+}
+
+/// The connectors a surface loft through open 3D sketch sections shows (#34055), as the loft
+/// with `connectors` (one point on every section in order) pairs its sections: each
+/// given one (its place in `connectors`) and each pair of vertices between the sections' ends the
+/// match finds by itself (`None`), with its point on every section in loft order: in space, and as
+/// the piece of the section's path (of a planar section, the segment) and the fraction of it. The
+/// sections' starts and ends pair as always and are left out, as [`open_shown`] leaves them out.
+///
+/// # Errors
+/// As [`loft_sheet_space_connected`] for sections and connectors it refuses.
+pub fn loft_space_shown(
+    sections: &[SpaceLoftSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<SpaceLoftPoint>],
+) -> Result<Vec<(Option<usize>, Vec<SpaceLoftPoint>)>> {
+    let (given, matched) = space_connected_match(sections, joins, connectors)?;
+    let places = space_span_places(sections, &given)?;
+    let ends = matched.shown.iter().map(|c| c.vertex).max().unwrap_or(0);
+    matched
+        .shown
+        .iter()
+        .filter(|c| c.connector.is_some() || (c.vertex != 0 && c.vertex != ends))
+        .map(|c| Ok((c.connector, space_loft_points(&c.points, &given, &places)?)))
+        .collect()
+}
+
+/// The points the loft [`loft_space_shown`] shows pairs with the one at the fraction `fraction` of
+/// piece `piece` of section `section`: one on every section, as [`loft_space_shown`] gives them
+/// (solidcore's `space_loft_paired_points`). `None` where there is no such point.
+///
+/// # Errors
+/// As [`loft_space_shown`].
+pub fn loft_space_paired(
+    sections: &[SpaceLoftSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<SpaceLoftPoint>],
+    (section, piece, fraction): (usize, usize, f64),
+) -> Result<Option<Vec<SpaceLoftPoint>>> {
+    let SpaceMatchInput { given, flags, points } = space_match_input(sections, joins, connectors)?;
+    let places = space_span_places(sections, &given)?;
+    let Some(at) = places.get(section).and_then(|places| space_span_point(places, piece, fraction)) else { return Ok(None) };
+    solidcore_ops::sweep::space_loft_paired_points(&given, &flags, &points, section, at, crate::build::MAX_SEGS)
+        .map_err(|e| crate::body::ops_failure("loft pairing", e))?
+        .map(|pair| space_loft_points(&pair, &given, &places))
+        .transpose()
 }
 
 /// [`loft_sheet_space_with_rails_joined`] without rails, with `connectors` (#34055): each a point
