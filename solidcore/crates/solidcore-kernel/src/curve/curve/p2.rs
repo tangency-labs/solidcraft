@@ -1122,12 +1122,12 @@ impl Curve {
         }
     }
 
-    /// Not upstream: the points whose convex hull holds this curve over `interval`, whose
-    /// first and last are the curve's points at `interval`'s ends, each with the error bound
-    /// of its coordinates: a line's two ends, the control points of the piece over
-    /// `interval` of a B-spline or of the B-spline an ellipse, hyperbola or parabola
-    /// evaluates ([`CrvPieces::hull_points`](crate::nurbs::nurbs_crv::CrvPieces::hull_points)). `None` for the other kinds and when
-    /// no such piece is certain.
+    /// Not upstream: the points whose convex hull holds this curve over `interval`, whose first
+    /// and last are the curve's points at `interval`'s ends, each with the error bound of its
+    /// coordinates: a line's two ends, the control points of the piece over `interval` of a
+    /// B-spline or of the B-spline an ellipse, hyperbola or parabola evaluates
+    /// ([`CrvPieces::hull_points`](crate::nurbs::nurbs_crv::CrvPieces::hull_points)). `None`
+    /// for the other kinds and when no such piece is certain.
     #[must_use]
     pub fn piece_hull_points(&self, interval: &Extent1d) -> Option<Vec<(Point3, f64)>> {
         self.pieces()?.hull_points(interval)
