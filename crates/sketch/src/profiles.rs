@@ -2245,7 +2245,7 @@ fn chord_crossings(p: &[Vec2], q: &[Vec2], tol: f64) -> Vec<Vec2> {
     };
     let mut other = boxed(q);
     other.sort_by(|a, b| a.1.min.x.total_cmp(&b.1.min.x));
-    let widest = other.iter().map(|(_, b)| b.max.x - b.min.x).fold(0.0, f64::max);
+    let widest = other.iter().map(|(_, b)| b.size().x).fold(0.0, f64::max);
     let mut found: Vec<Vec2> = Vec::new();
     for (x, bx) in boxed(p) {
         let from = other.partition_point(|(_, b)| b.min.x < bx.min.x - widest);
