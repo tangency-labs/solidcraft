@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath as _;
 use solidcraft_derive::json;
 
 /// A block with a wall that leans over its floor, and a tube on the floor beside the wall's foot
@@ -33,7 +34,7 @@ fn a_fillet_over_a_tube_leaves_nothing_in_its_bores() {
 fn a_chamfer_over_a_hole_that_nicks_the_wall_is_built() {
     let mut s = Session::default();
     let lean = 50_f64.to_radians();
-    let top = [-10.0 * lean.cos(), 10.0 * lean.sin()];
+    let top = [-10.0 * lean.det_cos(), 10.0 * lean.det_sin()];
     run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
     run(&mut s, "sketch.line", json!({"points": [[-25, -12], [25, -12], [25, top[1]], top, [0, 0], [-25, 0]], "closed": true}));
     run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 30, "body_name": "B"}));
@@ -47,12 +48,12 @@ fn a_chamfer_over_a_hole_that_nicks_the_wall_is_built() {
         .map(|i| {
             let across = (f64::from(i) + 0.5) / f64::from(strips) - 0.5;
             let y = 1.25 - across;
-            let height = (y * lean.tan()).min((2.0 - y) * lean.sin() / (1.0 - lean.cos()));
+            let height = (y * lean.det_tan()).min((2.0 - y) * lean.det_sin() / (1.0 - lean.det_cos()));
             2.0 * (0.25 - across * across).sqrt() * height / f64::from(strips)
         })
         .sum();
     let added = volume(&mut s) - before;
-    let expected = 0.5 * 2.0 * 2.0 * lean.sin() * 30.0 - column;
+    let expected = 0.5 * 2.0 * 2.0 * lean.det_sin() * 30.0 - column;
     assert!((added - expected).abs() < 1e-4, "{added} against {expected}");
 }
 
