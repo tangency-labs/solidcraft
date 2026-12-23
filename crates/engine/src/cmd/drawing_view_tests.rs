@@ -1801,6 +1801,60 @@ fn a_mirrored_body_is_drawn_exact() {
     );
 }
 
+/// A quarter bend (a circle of diameter 24 whose centre is 40 from the Z axis, revolved a quarter
+/// turn about it) and its mirror image in the plane x = -30 are both drawn by exact hidden lines:
+/// the copy's tube is a torus as the bend's is, not a face only the mesh can draw (#26246). Asked
+/// to certify, the view draws nothing from the mesh.
+#[test]
+fn a_mirrored_bend_is_drawn_exact() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Tube"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 12}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Tube", "axis": "Z", "angle": "90 deg", "operation": "new", "body_name": "Bend"}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Bend"], "plane": {"origin": [-30, 0, 0], "normal": [1, 0, 0]}, "combine": false}));
+    let v = snap(&mut s, json!({"view": "front", "scale": "1:1", "visual_style": "visible_hidden"}));
+    assert_eq!(v["source"]["bodies"], 2, "{v}");
+    assert_eq!((&v["status"]["lines"], &v["status"]["provenance"]), (&json!("exact"), &json!("hidden_lines")), "{v}");
+    snap(&mut s, json!({"view": "front", "scale": "1:1", "visual_style": "visible_hidden", "max_error_mm": 1e-7}));
+}
+
+/// `mirrored-bend-0.64.0.sc` was saved by the released SolidCraft 0.64.0 (`solidcraft-cli run`,
+/// headless) from the design of the test above: the bend's mirror was then a surface of
+/// revolution, not a torus, and the file keeps that result (0.64.0 itself draws it approximate).
+/// Opened now, it is evaluated again and the view is drawn exact (#26246). This does not need the
+/// Mirror's torus salt: the model cache of a build with another evaluation source (any change
+/// under `solidcore/` or the evaluation crates) is `CacheStanding::Stale`, never adopted as the
+/// model, so the whole design is evaluated; `native_cache.rs` `standing`.
+#[test]
+fn a_mirrored_bend_saved_by_0_64_0_is_drawn_exact_once_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirrored-bend-0.64.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(s.model.state().bodies.len(), 2);
+    let v = snap(&mut s, json!({"view": "front", "scale": "1:1", "visual_style": "visible_hidden"}));
+    assert_eq!(v["source"]["bodies"], 2, "{v}");
+    assert_eq!((&v["status"]["lines"], &v["status"]["provenance"]), (&json!("exact"), &json!("hidden_lines")), "{v}");
+    snap(&mut s, json!({"view": "front", "scale": "1:1", "visual_style": "visible_hidden", "max_error_mm": 1e-7}));
+}
+
+/// `bent-arms-hidden-lines-26246.sc` is the design #26246 was reported on (a swept pipe along a
+/// line and an arc, mirrored and joined, then shelled; saved by 0.54.1): its front and top views
+/// with hidden lines are drawn by hidden lines alone, none from the mesh projection that printed
+/// the hidden edges along the bends solid. The lines are still `approximate` (the shell's
+/// extents come from the display mesh, and some pieces are sampled), so only the provenance is
+/// asserted.
+#[test]
+fn the_reported_bent_arms_draw_no_hidden_edge_from_the_mesh() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/bent-arms-hidden-lines-26246.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    for view in ["front", "top"] {
+        let v = snap(&mut s, json!({"view": view, "scale": "1:1", "visual_style": "visible_hidden"}));
+        assert_eq!(v["status"]["provenance"], "hidden_lines", "{view}: {}", v["status"]);
+    }
+}
+
 /// A cylinder split round its middle keeps its exact lines and draws only the split from the mesh,
 /// as the viewport does: `hlr` draws no edge between two faces of one surface yet (#2455). From the
 /// front at 1:1 its outline (two 30 mm sides and two 20 mm rims seen edge on) is analytic, and the
@@ -6988,6 +7042,44 @@ fn a_full_section_through_a_stepped_bore_hatches_both_walls() {
     assert_eq!(sides, BTreeSet::from([false, true]), "both walls carry strokes: {bore:?}");
 }
 
+/// A tube 60 outside, 30 inside and 40 long, with a 5 x 45 degree chamfer on its bore, cut through
+/// its axis from a top view at 1:1 (#33116). One hatch line runs along the chamfer of one wall,
+/// within the rounding of its corners. Both walls are hatched whichever way the arrows point.
+///
+/// By hand, with the part's middle at the origin and `d = 1.5 sqrt(2) k` for the line x + y = d (or
+/// its mirror image): the wall whose chamfer lies across the lines holds k = -2 to 23, from the bore,
+/// the chamfer (where x = y) or the end to the outside or the other end. The other wall holds
+/// k = 1 to 23, as k = 0 runs along its chamfer. That line may show along the chamfer itself.
+#[test]
+fn a_full_section_through_a_chamfered_bore_is_hatched_whichever_way_its_arrows_point() {
+    let d = |k: i32| 1.5 * 2.0_f64.sqrt() * f64::from(k);
+    let across = (-2..=23).map(d).map(|d| (20.0 + d).min(30.0) - 15.0_f64.max(d / 2.0).max(d - 20.0));
+    let along = (1..=23).map(d).map(|d| (20.0 + d).min(30.0) - (d.max(35.0) - 20.0));
+    let wanted = 2.0_f64.sqrt() * across.chain(along).sum::<f64>();
+    // The chamfered end is at the top of the view with the arrows to the left, else at the bottom.
+    for (arrows, up) in [("left", 1.0), ("right", -1.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"diameter": 60, "height": 40}));
+        run(&mut s, "solid.cylinder", json!({"diameter": 30, "height": 40, "operation": "cut"}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[-15, 0, 40]], "distance": 5}));
+        run(&mut s, "drawing.create", json!({}));
+        let base = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [100, 120]}));
+        let line = json!({"kind": "full", "points": [[-40, 0], [40, 0]], "arrows": arrows});
+        let made = run(&mut s, "drawing.view.section", json!({"parent": base["view"], "line": line}));
+        let cut = ids::decode(made["view"].as_str().unwrap()).unwrap();
+        let (set, hatches) = drawn_hatches(&s, cut);
+        let tube = hatch_of(&set, &hatches, "Body1");
+        assert_eq!((tube.angle, tube.spacing_mm), (3.0 * std::f64::consts::FRAC_PI_4, 1.5), "the hatch worked out by hand");
+        assert_eq!(tube.regions.len(), 2, "{arrows}: two walls");
+        assert_hatching_inside(tube);
+        let on_chamfer = |p: Vec2| (p.x.abs() - p.y * up).abs() < EPS && p.x.abs() > 15.0 - EPS && p.x.abs() < 20.0 + EPS;
+        let strokes: Vec<_> = tube.strokes.iter().map(stroke_ends).filter(|(p, q)| !(on_chamfer(*p) && on_chamfer(*q))).collect();
+        assert_eq!(strokes.len(), 26 + 23, "{arrows}");
+        let length: f64 = strokes.iter().map(|(p, q)| p.dist(*q)).sum();
+        assert!((length - wanted).abs() < EPS * 100.0, "{arrows}: {length} of {wanted} mm");
+    }
+}
+
 /// A 100 x 60 x 10 plate cut through a centred 10 mm bore and a 30 x 20 x 5 pocket.
 /// The bore removes -30 < x < -20 throughout the centred section; the pocket removes
 /// 5 < x < 35 above y = 0. Every complete stroke must stay out of both open rectangles.
@@ -7129,7 +7221,7 @@ fn a_cut_along_a_mating_face_hatches_no_uncut_face() {
 /// `s`'s bodies written to STEP and read back as the one feature of a new design, as an imported
 /// part arrives: no modelling history of its own.
 fn imported(s: &Session) -> Session {
-    let step = solidcraft_io::export(&s.model.state(), &[], solidcraft_io::Format::Step, "Parts").unwrap();
+    let step = solidcraft_io::export(&s.model.state(), &[], solidcraft_io::Format::STEP, "Parts").unwrap();
     let imported = solidcraft_io::step_import_feature(&step, "parts.step").unwrap();
     let mut doc = solidcraft_doc::Document::new("Imported parts");
     let import = doc.add_feature(imported.kind, None).unwrap();
@@ -7401,6 +7493,22 @@ fn a_detail_view_and_a_turned_view_are_kept_apart() {
     let why = edit_refused(&mut s, detail, json!({"rotation": 30}));
     assert!(why.contains("not supported yet: a turned detail view"), "{why}");
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
+/// #33774: a detail view with no scale is twice its parent's, as an exact pair: 4:3 of a 2:3 view
+/// and 3:2 of a 3:4 one, not 1.3333333333333333:1 and 1.5:1; 2:1 of a 1:1 view as before. The
+/// text is the view's saved scale too.
+#[test]
+fn a_detail_view_doubles_its_parents_scale_as_a_pair() {
+    let (mut s, [_, _, top]) = three_views();
+    for (parent, expected) in [("2:3", "4:3"), ("3:4", "3:2"), ("1:1", "2:1")] {
+        run(&mut s, EDIT, json!({"view": ids::encode(top), "set": {"scale": parent}}));
+        let p = json!({"parent": ids::encode(top), "boundary": {"circle": {"centre": [0.0, 0.0], "radius": 10.0}}, "place": {"at": [60.0, 60.0]}});
+        let made = run(&mut s, "drawing.view.detail", p);
+        assert_eq!(made["scale"]["text"].as_str(), Some(expected), "{parent}: {made}");
+        let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
+        assert_eq!(saved(&s, detail).settings.scale.map(|v| v.to_string()).as_deref(), Some(expected), "{parent}");
+    }
 }
 
 /// #20733: a section the mesh projection draws (a modelled thread) shows its cut body: the bore's
@@ -7786,4 +7894,133 @@ fn a_projected_view_placed_on_the_wrong_side_of_its_parent_warns() {
     }
     let (made, _) = create(&mut s, "drawing.view.projected", json!({"parent": parent, "side": "above"}));
     assert!(made.get("warnings").is_none() && made["boundary_mm"]["min"][1].as_f64().unwrap() > 148.5, "{made}");
+}
+
+#[test]
+fn drawing_view_labels_resolve_and_ids_keep_priority() {
+    let (mut s, [front, right, _]) = three_views();
+    let by_label = run(&mut s, INSPECT, json!({"view": "Front"}));
+    let by_id = inspect_view(&mut s, front);
+    assert_eq!(by_label, by_id);
+    // Duplicated labels require ids, which still identify the original view.
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let kind = d.view(front).unwrap().kind.clone();
+    let other = Arc::make_mut(d.views.iter_mut().find(|v| v.id == right).unwrap());
+    other.kind = kind;
+    other.place = ViewPlace::At([300.0, 150.0]);
+    s.doc_mut().put_drawing(Arc::new(d));
+    assert_eq!(inspect_view(&mut s, front)["view"], json!(ids::encode(front)));
+    let why = s.execute(INSPECT, &json!({"view": "Front"})).unwrap_err().to_string();
+    assert!(why.contains("ambiguous") && why.contains("Front"), "{why}");
+    assert!(why.contains(&ids::encode(front)) && why.contains(&ids::encode(right)), "{why}");
+}
+
+#[test]
+fn unknown_drawing_view_label_lists_at_most_eight_candidates() {
+    let (mut s, [front, _, _]) = three_views();
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let original = d.view(front).unwrap().clone();
+    let mut ids_source = solidcraft_doc::ids::IdSource::seeded(35864);
+    for _ in 0..10 {
+        let mut copy = original.clone();
+        copy.id = d.allocate_id(&mut ids_source).unwrap();
+        d.add_views([Arc::new(copy)]);
+    }
+    s.doc_mut().put_drawing(Arc::new(d));
+    let why = s.execute(INSPECT, &json!({"view": "Missing"})).unwrap_err().to_string();
+    assert!(why.contains("the drawing has no view Missing") && why.contains("Front"), "{why}");
+    assert_eq!(why.matches("Front (").count(), 8, "{why}");
+}
+
+#[test]
+fn drawing_command_families_accept_view_labels() {
+    let (mut s, [front, _, _]) = three_views();
+    let section = run(
+        &mut s,
+        SECTION,
+        json!({
+            "parent": "Front",
+            "line": {"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"},
+            "place": {"at": [150.0, 60.0]}
+        }),
+    );
+    assert_eq!(run(&mut s, INSPECT, json!({"view": section["view"]}))["parent"], json!(ids::encode(front)));
+    let detail = run(
+        &mut s,
+        DETAIL,
+        json!({
+            "parent": "Front", "boundary": {"circle": {"centre": [0.0, 0.0], "radius": 10.0}},
+            "place": {"at": [60.0, 60.0]}
+        }),
+    );
+    assert_eq!(run(&mut s, INSPECT, json!({"view": detail["view"]}))["parent"], json!(ids::encode(front)));
+    let dimension = run(
+        &mut s,
+        "drawing.dimension.add",
+        json!({
+            "view": "Front", "kind": {"overall": {"body": "Block", "direction": "horizontal"}}
+        }),
+    );
+    assert_eq!(dimension["view"], json!(ids::encode(front)));
+    let mut same = s.scratch();
+    let by_label = run(&mut s, "drawing.dimension.from_model", json!({"view": "Front"}));
+    let by_id = run(&mut same, "drawing.dimension.from_model", json!({"view": ids::encode(front)}));
+    assert_eq!(by_label, by_id);
+}
+
+#[test]
+fn drawing_view_printed_and_saved_names_resolve_with_structural_labels() {
+    let (mut s, [front, _, _]) = three_views();
+    let section = run(
+        &mut s,
+        SECTION,
+        json!({
+            "parent": ids::encode(front),
+            "line": {"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"},
+            "place": {"at": [150.0, 60.0]}
+        }),
+    );
+    let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let view = Arc::make_mut(d.views.iter_mut().find(|v| v.id == id).unwrap());
+    view.label.as_mut().unwrap().letter = "B".into();
+    view.name = "Cut through block".into();
+    assert_eq!(view.called().as_deref(), Some("B-B"));
+    s.doc_mut().put_drawing(Arc::new(d));
+    for text in ["B-B", " Cut through block ", "Section of Front"] {
+        assert_eq!(run(&mut s, INSPECT, json!({"view": text}))["view"], section["view"]);
+    }
+    assert!(s.execute(INSPECT, &json!({"view": "b-b"})).is_err());
+}
+
+#[test]
+fn drawing_view_duplicate_printed_labels_and_cross_form_names_are_ambiguous() {
+    let (mut s, [front, right, _]) = three_views();
+    let section = run(
+        &mut s,
+        SECTION,
+        json!({
+            "parent": ids::encode(front),
+            "line": {"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"},
+            "place": {"at": [150.0, 60.0]}
+        }),
+    );
+    let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let view = Arc::make_mut(d.views.iter_mut().find(|v| v.id == id).unwrap());
+    view.label.as_mut().unwrap().letter = "B".into();
+    let mut copy = view.clone();
+    copy.id = right;
+    copy.name = "Second cut".into();
+    *d.views.iter_mut().find(|v| v.id == right).unwrap() = Arc::new(copy);
+    s.doc_mut().put_drawing(Arc::new(d));
+    let why = s.execute(INSPECT, &json!({"view": "B-B"})).unwrap_err().to_string();
+    assert!(why.contains("ambiguous") && why.contains(&ids::encode(id)) && why.contains(&ids::encode(right)), "{why}");
+    // A saved name must not shadow a different view's structural label.
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    Arc::make_mut(d.views.iter_mut().find(|v| v.id == right).unwrap()).name = "Front".into();
+    s.doc_mut().put_drawing(Arc::new(d));
+    let why = s.execute(INSPECT, &json!({"view": "Front"})).unwrap_err().to_string();
+    assert!(why.contains("ambiguous") && why.contains(&ids::encode(front)) && why.contains(&ids::encode(right)), "{why}");
+    assert_eq!(inspect_view(&mut s, front)["view"], json!(ids::encode(front)));
 }

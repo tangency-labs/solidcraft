@@ -10,6 +10,7 @@
 //! Deviations: typed arena ids replace pointers; each part documents its dependency boundaries.
 
 pub(in crate::offset) mod attributes;
+mod breakthrough;
 pub mod by_shell;
 mod cancel;
 mod cavity;
@@ -28,6 +29,8 @@ mod isolated;
 mod meeting_index;
 mod merge;
 mod open_lens;
+mod open_splits;
+mod open_step;
 mod overhang;
 pub mod p1;
 pub mod p2;
@@ -35,6 +38,7 @@ pub mod past_axis;
 mod past_opening;
 mod periodic_boundary;
 pub mod reach;
+mod short_wall;
 mod spline_seams;
 mod spurs;
 mod step_gaps;

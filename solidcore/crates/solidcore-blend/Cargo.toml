@@ -13,10 +13,11 @@ profile = ["solidcore-kernel/profile", "solidcore-sweep/profile"]
 [dependencies]
 solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel" }
 solidcore-sweep = { version = "1.0.1", path = "../solidcore-sweep" }
+solidcore-weld-values = { version = "0.1.0", path = "../solidcore-weld-values" }
 
 [dev-dependencies]
 solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel", features = ["test-support"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 
 [lints]
 workspace = true

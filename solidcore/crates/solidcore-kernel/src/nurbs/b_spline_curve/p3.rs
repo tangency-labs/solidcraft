@@ -148,7 +148,7 @@ use crate::geom::solution_array::{ObjectKind, SolutionEnd, SolutionObject, Solut
 use crate::geom::tol::{
     is_zero_to_tol, tol3d, xsect_tol_3d_from_zones, zone_tol_3d, SmallTopoType, ZONE_TOL_3D,
 };
-use crate::geom::vector2d::Point2;
+use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -1035,13 +1035,8 @@ fn trim_metric(
 }
 
 /// Not upstream: the cosine of the angle the image on `surface` of the UV trim `trim`
-/// turns through at its parameter `param`: the trim's first derivative from each side,
-/// mapped by the surface's first derivatives at the trim's point there, each taken on the
-/// side its piece of the trim lies on (the arriving piece behind its tangent, the leaving
-/// piece ahead of it). The sides differ only at a knot of the surface, where its
-/// parameterisation may be only `C0`. `None` where the trim or the surface cannot be
-/// evaluated, an image tangent vanishes or the image is not finite (the caller keeps the
-/// trim's own turn).
+/// turns through at its parameter `param` ([`turn_on_surface`]). `None` where the trim cannot be
+/// evaluated too.
 ///
 /// # Errors
 ///
@@ -1052,25 +1047,47 @@ fn trim_turn_on_surface(
     trim: &BSplineCurve,
     param: f64,
 ) -> Result<Option<f64>> {
-    let image = |leaving: bool| -> Result<Option<Vec3>> {
-        let Some(eval) = ignored(trim.evaluate(param, 1, leaving, false))? else {
-            return Ok(None);
-        };
-        let (Some(point), Some(tangent)) = (eval.first(), eval.get(1)) else {
-            return Ok(None);
-        };
+    let side = |leaving: bool| -> Result<Option<[Vec3; 2]>> {
+        let eval = ignored(trim.evaluate(param, 1, leaving, false))?;
+        Ok(eval.and_then(|e| Some([*e.first()?, *e.get(1)?])))
+    };
+    let (Some(arriving), Some(leaving)) = (side(false)?, side(true)?) else {
+        return Ok(None);
+    };
+    let uv = |v: Vec3| Vec2::new(v.x, v.y);
+    turn_on_surface(
+        k,
+        surface,
+        Point2::new(arriving[0].x, arriving[0].y),
+        [uv(arriving[1]), uv(leaving[1])],
+    )
+}
+
+/// Not upstream: the cosine of the angle between the images on `surface` of the UV tangents
+/// `[arriving, leaving]` of a trim at `point`: each mapped by the surface's first derivatives
+/// there, taken on the side its piece of the trim lies on (the arriving piece behind its tangent,
+/// the leaving piece ahead of it). The sides differ only at a knot of the surface, where its
+/// parameterisation may be only `C0`. `None` where the surface cannot be evaluated, an image
+/// tangent vanishes or the image is not finite (the caller keeps the trim's own turn).
+///
+/// # Errors
+///
+/// [`SolidError::Unported`] and cancellation.
+pub(crate) fn turn_on_surface(
+    k: &Kernel,
+    surface: &Surface,
+    point: Point2,
+    [arriving, leaving]: [Vec2; 2],
+) -> Result<Option<f64>> {
+    let image = |tangent: Vec2, ahead: bool| -> Result<Option<Vec3>> {
         // the span starting at the knot is ahead of a rising parameter
-        let rising = |rate: f64| if leaving { rate >= 0.0 } else { rate < 0.0 };
-        let derivatives = surface.evaluate_1st_derivatives(
-            k,
-            Point2::new(point.x, point.y),
-            rising(tangent.x),
-            rising(tangent.y),
-        );
+        let rising = |rate: f64| if ahead { rate >= 0.0 } else { rate < 0.0 };
+        let derivatives =
+            surface.evaluate_1st_derivatives(k, point, rising(tangent.x), rising(tangent.y));
         Ok(ignored(derivatives)?
             .and_then(|(_, du, dv)| (du * tangent.x + dv * tangent.y).unitize().ok()))
     };
-    let (Some(arriving), Some(leaving)) = (image(false)?, image(true)?) else {
+    let (Some(arriving), Some(leaving)) = (image(arriving, false)?, image(leaving, true)?) else {
         return Ok(None);
     };
     // a non-finite image (a surface with a non-finite pole) decides nothing: the caller
@@ -2568,18 +2585,16 @@ impl BSplineCurve {
             let euclid = cpt(i_n)?.to_euclid();
             let end_scaled_zero = EFF_ZERO * (1.0 + euclid.max_dimension());
             let end_cpt_dist = dist_cpt_cpt(cpt(i_n.wrapping_sub(1))?, cpt(i_n)?);
-            if is_zero_to_tol(end_cpt_dist, end_scaled_zero) {
-                // (upstream tests and reports the start pair's values here)
-                let ok = !is_zero_to_tol(start_cpt_dist, start_scaled_zero);
-                rtn &= report(
-                    &mut list,
-                    key,
-                    4,
-                    ok,
-                    start_scaled_zero,
-                    start_cpt_dist,
-                    |_| {},
-                )?;
+            // not upstream (SCX catalogue 139): the end pair is tested and reported as the
+            // start pair is, with the same zero-speed tangent end exemption. Upstream tested
+            // and reported the start pair's values here, so coincident last control points
+            // passed whenever the first two did not coincide.
+            if is_zero_to_tol(end_cpt_dist, end_scaled_zero)
+                && !is_zero_speed_tangent_end(self, 1, end_scaled_zero, ovr.edge_ends)?
+            {
+                /*  4 */
+                let ok = !is_zero_to_tol(end_cpt_dist, end_scaled_zero);
+                rtn &= report(&mut list, key, 4, ok, end_scaled_zero, end_cpt_dist, |_| {})?;
             }
         }
 
@@ -5022,10 +5037,15 @@ mod tests {
             let k = Kernel::default();
             assert!(edge_failed_tests(&k, &c, Some(&tangent)).is_empty());
             assert!(edge_failed_tests(&k, &c, Some(&tangent)).is_empty());
-            // on no edge, or on an edge that ends past the curve's end, it still fails
-            assert_eq!(edge_failed_tests(&k, &c, None), vec![radius_test]);
+            // on no edge, or on an edge that ends past the curve's end, it still fails: its
+            // coincident end pair (test 4, as test 3 at a start; SCX catalogue 139) and the
+            // radius there
+            assert_eq!(edge_failed_tests(&k, &c, None), vec![4, radius_test]);
             let longer = ends((0.0, 1.25), true);
-            assert_eq!(edge_failed_tests(&k, &c, Some(&longer)), vec![radius_test]);
+            assert_eq!(
+                edge_failed_tests(&k, &c, Some(&longer)),
+                vec![4, radius_test]
+            );
         }
     }
 
@@ -5060,6 +5080,56 @@ mod tests {
         };
         assert!(!is_zero_speed_tangent_end(&c, 0, EFF_ZERO, Some(&planar)).unwrap());
         assert_eq!(edge_failed_tests(&k, &c, Some(&planar)), on_edge);
+    }
+
+    /// SCX catalogue 139: the WR-668 fault curve reversed, `(1,1) (1,0) (0,0) (0,0) (0,0)`,
+    /// has its coincident control points (and vanishing second derivative) at its end, and
+    /// fails test 4 there as the forward curve fails test 3 at its start; it passed with no
+    /// failed test. A zero-speed tangent end at the end still passes, as at the start.
+    #[test]
+    fn coincident_end_control_points_fail_at_the_end_as_at_the_start() {
+        let k = Kernel::default();
+        let kn = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let mut pts = [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ];
+        assert!(edge_failed_tests(&k, &curve(4, &pts, &kn), None).contains(&3));
+        pts.reverse();
+        let failed = edge_failed_tests(&k, &curve(4, &pts, &kn), None);
+        assert!(failed.contains(&4), "{failed:?}");
+
+        let a = 5e-5;
+        let p = [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0 / 3.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ];
+        let lerp = |x: [f64; 3], y: [f64; 3]| {
+            [
+                (1.0 - a) * x[0] + a * y[0],
+                (1.0 - a) * x[1] + a * y[1],
+                0.0,
+            ]
+        };
+        let mut z = [
+            p[0],
+            lerp(p[0], p[1]),
+            lerp(p[1], p[2]),
+            lerp(p[2], p[3]),
+            p[3],
+        ];
+        z.reverse();
+        let reversed = curve(3, &z, &[0.0, 0.0, 0.0, 0.0, 1.0 - a, 1.0, 1.0, 1.0, 1.0]);
+        let tangent = ends((0.0, 1.0), true);
+        assert_eq!(
+            edge_failed_tests(&k, &reversed, Some(&tangent)),
+            Vec::<u64>::new()
+        );
     }
 
     /// tangency-labs/solidcraft#26442: a zero-speed end at a vertex of an edge bounding a
@@ -5190,7 +5260,10 @@ mod tests {
                 bounds_plane: true,
                 ..ends((0.0, 1.25), false)
             };
-            assert_eq!(edge_failed_tests(&k, &c, Some(&longer)), vec![radius_test]);
+            assert_eq!(
+                edge_failed_tests(&k, &c, Some(&longer)),
+                vec![4, radius_test]
+            );
         }
     }
 

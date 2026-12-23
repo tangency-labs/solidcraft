@@ -68,8 +68,22 @@ pub(crate) fn contents_format(bytes: &[u8]) -> Option<Format> {
 
 /// Decode `bytes` (a file called `name`, extension `ext`) with the codec cadmpeg detects from the
 /// bytes, else the one the extension names, if it is one of `accepted` (cadmpeg codec ids), under
-/// the caps for `limit`. Returns the codec id and the decoded model, the whole of it.
+/// the caps for `limit`. Returns the codec id and the decoded model.
 pub(crate) fn decode(name: &str, ext: &str, bytes: &[u8], accepted: &[&str], limit: u64) -> Result<(String, DecodeResult), ExchangeError> {
+    // Both the records and STEP routes validate the model they receive. A FreeCAD
+    // file's saved solids must stand on their own if its history cannot rebuild
+    // (for example a hole whose profile is a face rather than a sketch).
+    decode_with_fcstd_depth(name, ext, bytes, accepted, limit, DecodeDepth::Geometry)
+}
+
+pub(crate) fn decode_with_fcstd_depth(
+    name: &str,
+    ext: &str,
+    bytes: &[u8],
+    accepted: &[&str],
+    limit: u64,
+    fcstd_depth: DecodeDepth,
+) -> Result<(String, DecodeResult), ExchangeError> {
     let policy = policy(limit);
     let catalog = InputCatalog::with_builtins();
     let codec = detect(&catalog, &policy, ext, bytes)
@@ -80,10 +94,8 @@ pub(crate) fn decode(name: &str, ext: &str, bytes: &[u8], accepted: &[&str], lim
         return Err(ExchangeError::WrongFormat(format!("{name}: {id} files are not supported here")));
     }
 
-    // Decode in memory under the caps, the whole model: the records read the bodies, and a
-    // FreeCAD history rebuild reads the design too. No loss refuses the decode: what was lost is
-    // reported, and the import says so.
-    let options = DecodeOptions { demand: DecodeDepth::Design.into(), policy, strictness: Default::default() };
+    let depth = if id == "fcstd" { fcstd_depth } else { DecodeDepth::Design };
+    let options = DecodeOptions { demand: depth.into(), policy, strictness: Default::default() };
     let decoded = codec.decode(&mut Cursor::new(bytes), &options).map_err(|e| {
         ExchangeError::Unreadable(match e {
             DecodeFailure::Codec(e) => format!("{name}: could not read this {id} file: {e}"),
@@ -214,6 +226,7 @@ pub(crate) fn validated(name: &str, format: &str, ir: &mut CadIr, bytes: &[u8], 
         ctx.finish_session().map_err(|e| e.to_string())?;
         Ok(validation)
     };
+    relink_unread_entries(ir);
     let left_out = drop_loose_shells(ir);
     if !left_out.is_empty() {
         let shells: std::collections::HashSet<&str> = ir.geometry.shells.iter().map(|s| s.id.as_str()).collect();
@@ -240,6 +253,27 @@ pub(crate) fn validated(name: &str, format: &str, ir: &mut CadIr, bytes: &[u8], 
         return Err(format!("{name}: the {format} model is invalid ({} errors: {})", validation.error_count(), errors.join("; ")));
     }
     Ok(())
+}
+
+/// Link each archive entry of a FreeCAD file that could not be read to the document. cadmpeg 0.7.12
+/// links such an entry to its span of the archive, which it lists at `DecodeDepth::Design` only, so
+/// at `DecodeDepth::Geometry` the check would refuse the whole file for a damaged preview picture.
+/// What could not be read stays among the decode's warnings.
+fn relink_unread_entries(ir: &mut CadIr) {
+    let Some(arenas) = ir.native.namespace("fcstd").map(|n| n.arenas()) else { return };
+    let Some(document) = arenas.get("document").and_then(|d| d.first()).map(|d| d.id().to_string()) else { return };
+    let spans: std::collections::HashSet<&str> = arenas.get("physical_ledger").into_iter().flatten().map(|s| s.id()).collect();
+    let unlinked = |links: serde_json::Value| {
+        links.as_array().into_iter().flatten().filter_map(|l| l.as_str()).any(|l| l.starts_with("fcstd:native:archive-span#") && !spans.contains(l))
+    };
+    let unread: Vec<String> =
+        arenas.get("unknowns").into_iter().flatten().filter(|r| r.field("links").is_some_and(unlinked)).map(|r| r.id().to_string()).collect();
+    for id in unread {
+        if let Ok(document) = cadmpeg_ir::ids::Identity::new(document.clone()) {
+            // An entry that cannot be linked is left for the check to name.
+            let _ = cadmpeg_ir::unknown::part::link_committed(ir, "fcstd", &id, document);
+        }
+    }
 }
 
 /// cadmpeg's loss for an edge of a wire shell that a face's boundary owns as well.
