@@ -3337,6 +3337,62 @@ fn a_screwed_disc_a_hair_wider_than_its_groove_cuts_its_end_or_is_refused() {
     }
 }
 
+/// Issue #38044: right cuts of the same family stay built. A screwed disc along the top wall of a
+/// screwed groove, narrower than the groove by 1e-5 and by 1e-7 on each side, so its wall runs
+/// along the groove's walls.
+///
+/// By hand: a 60° sector of radius `ri` to `ro` and half height `hh`, less a groove of radius
+/// `gi` to `go` and half height `h` that runs through it, holds
+/// `π / 6 ((ro² - ri²) 2 hh - (go² - gi²) 2 h)`. In the screw's own coordinates the disc is
+/// centred on the groove's top wall, so its half above that wall is taken. At radius `r` it rises
+/// `pitch / 2π` times its angle there, and the integral of that angle times `r` over the radius
+/// is half the disc's area, so the sector loses `π/3 · pitch / 2π · π rho² / 2`, which is
+/// `π pitch rho² / 12`.
+#[test]
+fn a_screwed_disc_along_a_groove_wall_cuts_its_half_above_the_groove() {
+    let rect = |x0: f64, x1: f64, y0: f64, y1: f64| Region2 {
+        outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
+        holes: Vec::new(),
+    };
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    // sector [ri, ro, hh], start direction [x, y], groove [gi, go, h, height], disc
+    // [centre radius, rho, height], pitch, turns
+    for ([ri, ro, hh], [x, y], [gi, go, h, zg], [c, rho, zd], pitch, turns) in [
+        (
+            [2.997313881534504, 7.36876770906642, 1.298635443023604],
+            [-0.758878968916432, -0.6512316872944167],
+            [3.775987319836456, 5.476012680163544, 0.33090370668406166, -0.8071583452782691],
+            [4.626, 0.8500026801635442, -0.47625463859420747],
+            2.085,
+            0.768,
+        ),
+        (
+            [11.462671258159865, 16.60492834615828, 1.650370028179826],
+            [0.6325688521722475, -0.7745041299189342],
+            [12.59250221928192, 14.71349778071808, 0.4956520749500177, -0.45825087471270926],
+            [13.653, 1.0604976807180808, 0.037401100237308416],
+            3.25,
+            0.406,
+        ),
+    ] {
+        let sector = revolve(&xz, &[rect(ri, ro, -hh, hh)], Vec2::ZERO, Vec2::new(0.0, 1.0), PI / 3.0).unwrap().pop().unwrap();
+        let sector = crate::transform(&sector, Vec3::ZERO, Vec3::ZERO, Vec3::Z, PI / 6.0).unwrap();
+        let section = Plane { origin: Vec3::new(0.0, 0.0, zg), x: Vec3::new(x, y, 0.0), y: Vec3::Z };
+        let groove = sweep_helix(&section, &rect(gi, go, -h, h), Vec3::ZERO, Vec3::Z, pitch, turns).unwrap();
+        let grooved = boolean(&sector, &groove, BoolOp::Cut).unwrap().unwrap();
+        let before = PI / 6.0 * ((ro * ro - ri * ri) * 2.0 * hh - (go * go - gi * gi) * 2.0 * h);
+        assert!(rel(measure(&grooved).unwrap().volume, before) < 5e-5, "pitch {pitch}");
+
+        let at = Plane { origin: Vec3::new(0.0, 0.0, zd), x: Vec3::new(x, y, 0.0), y: Vec3::new(-y, x, 0.0) };
+        let disc = Region2 { outer: Loop2::circle(Vec2::new(c, 0.0), rho), holes: Vec::new() };
+        let tool = sweep_helix(&at, &disc, Vec3::ZERO, Vec3::Z, pitch, turns).unwrap();
+        let cut = boolean(&grooved, &tool, BoolOp::Cut).unwrap().unwrap();
+        let want = before - PI * pitch * rho * rho / 12.0;
+        let got = measure(&cut).unwrap().volume;
+        assert!(rel(got, want) < 1e-4, "pitch {pitch}: {got}, want {want}");
+    }
+}
+
 /// Issue #23809: a coil whose section has an edge on the axis (a 4 x 2 rectangle from the axis
 /// out, pitch 8, 3 turns) was refused with "SMLib failed (status 1001)". It builds, its walls
 /// meeting along the axis, with Pappus' volume `2 pi * 3 * 8 * 2 = 96 pi` (the geometry is

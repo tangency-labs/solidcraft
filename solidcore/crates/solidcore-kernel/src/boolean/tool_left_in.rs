@@ -1,16 +1,21 @@
 //! Not upstream (tangency-labs/solidcraft#38044): the check that a difference left none of its
 //! tool's screw-swept walls inside itself.
 //!
-//! No point of the tool's boundary lies strictly inside the material of `A - B`: every
-//! neighbourhood of such a point holds points of `B`, which the difference does not hold. A
-//! point of a tool's face found well inside the result therefore shows that the two met and the
-//! merge did not take what the tool holds: a ring sector with a screwed groove, cut by a disc
-//! screwed along the groove's wall a hair wider than the groove, came back with the groove's
-//! face kept inside the disc and its volume unchanged. A right difference has no such point, so
-//! the check refuses none.
+//! No point inside `B` lies in `A - B`. A point found inside `A`, inside `B` and inside the
+//! result therefore shows that the two met and the merge did not take what the tool holds: a
+//! ring sector with a screwed groove, cut by a disc screwed along the groove's wall a hair wider
+//! than the groove, came back with the groove's face kept inside the disc and its volume
+//! unchanged.
 //!
-//! Only the tool's screw-swept walls are asked, where the fault was measured. Their points are a
-//! grid over each wall, so an overlap that lies between the grid's points is not found.
+//! Each point is proved inside `A` and inside `B` before the Boolean, clear of every face of both
+//! by `MARGIN` zone tolerances, so in a right difference it lies as far from every face of the
+//! result and is never a point on its boundary. A point on the tool's own wall is not asked: in
+//! a right difference it can lie on a face of the result, where the answer rests on that face
+//! being found, and right cuts were refused so. A point that cannot be placed is passed over.
+//!
+//! The points lie just off the tool's screw-swept walls, where the fault was measured, over a
+//! grid of each wall. An overlap that lies between them, or is thinner than three margins, is
+//! not found.
 
 use crate::error::Result;
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
@@ -18,36 +23,42 @@ use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
 use crate::mass::integrator::properties::region_material;
 use crate::math::{Point2, Point3};
+use crate::nurbs::knots::Side;
 use crate::query::brep::BrepClassifier;
-use crate::query::face::p1::point_inside_face;
 use crate::surface::procedural_sweep::ProceduralSweep;
 use crate::topology::face::p2 as face;
-use crate::topology::{Brep, FaceId};
+use crate::topology::Brep;
 use crate::EntityRef;
 
 /// The points asked along each direction of a wall.
 const GRID: u32 = 8;
 
-/// How far inside the result a point must lie, in the result's zone tolerances: walls the merge
-/// takes for one surface lie within a few tolerances of each other.
+/// How far a point must lie from every face, in zone tolerances: walls the merge takes for one
+/// surface lie within a few tolerances of each other.
 const MARGIN: f64 = 100.0;
 
-/// The points of a difference's tool that its result is asked about.
+/// The points inside both a difference's operands that its result is asked about.
 pub struct ToolSkin {
-    /// A copy of the tool, which the Boolean consumes.
-    tool: Brep,
-    /// Each point, with the face whose surface it was read from.
-    points: Vec<(FaceId, Point3)>,
+    points: Vec<Point3>,
 }
 
 impl ToolSkin {
-    /// The points of `tool`'s screw-swept walls; `None` for a tool with no such wall, which pays
-    /// nothing more.
+    /// Points just inside `tool`'s screw-swept walls that lie inside `body` too, each clear of
+    /// every face of both; `None` where there is none. A tool with no such wall pays nothing
+    /// more.
     ///
     /// # Errors
     ///
-    /// A stale id, a cancelled evaluation, or those of copying `tool`.
-    pub fn of(k: &Kernel, tool: &Brep) -> Result<Option<Self>> {
+    /// A stale id or a cancelled evaluation or classification.
+    pub fn of(k: &Kernel, body: &Brep, tool: &Brep) -> Result<Option<Self>> {
+        let clear = MARGIN
+            * brep_zone_tol_3d(k, body, SmallTopoType::NormalSize).max(brep_zone_tol_3d(
+                k,
+                tool,
+                SmallTopoType::NormalSize,
+            ));
+        let mut in_tool = BrepClassifier::of_brep(tool);
+        let mut in_body = BrepClassifier::of_brep(body);
         let mut points = Vec::new();
         for f in tool.faces().ids() {
             let Some(surface) = face::surface(tool, f)? else {
@@ -68,53 +79,65 @@ impl ToolSkin {
                         domain.u_min() + at(i) * (domain.u_max() - domain.u_min()),
                         domain.v_min() + at(j) * (domain.v_max() - domain.v_min()),
                     );
-                    match surface.evaluate_point(k, uv) {
-                        Ok(p) => points.push((f, p)),
+                    let on_wall = surface.evaluate_point(k, uv).and_then(|p| {
+                        let normal = surface.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+                        Ok((p, normal.unitize()?))
+                    });
+                    let (p, normal) = match on_wall {
+                        Ok(found) => found,
                         Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                        Err(_) => {}
+                        Err(_) => continue,
+                    };
+                    // one side of the wall or the other is the tool's inside
+                    for depth in [2.0 * clear, -2.0 * clear] {
+                        let q = p + normal * depth;
+                        if well_inside(k, &mut in_tool, q, clear)? {
+                            if well_inside(k, &mut in_body, q, clear)? {
+                                points.push(q);
+                            }
+                            break;
+                        }
                     }
                 }
             }
         }
-        if points.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(Self {
-            tool: tool.clone_for_trial_keeping_definitions()?,
-            points,
-        }))
+        Ok((!points.is_empty()).then_some(Self { points }))
     }
 
-    /// A point of the tool's walls, on its face, strictly inside the material of `result`; `None`
-    /// where no point of the grid is. A point the classification cannot place is passed over.
+    /// One of the points that lies strictly inside the material of `result`; `None` where none
+    /// does.
     ///
     /// # Errors
     ///
     /// A cancelled classification.
-    pub fn left_inside(&mut self, k: &Kernel, result: &Brep) -> Result<Option<Point3>> {
-        let margin = MARGIN * brep_zone_tol_3d(k, result, SmallTopoType::NormalSize);
-        let on_face = brep_zone_tol_3d(k, &self.tool, SmallTopoType::NormalSize);
+    pub fn left_inside(&self, k: &Kernel, result: &Brep) -> Result<Option<Point3>> {
+        let clear = MARGIN * brep_zone_tol_3d(k, result, SmallTopoType::NormalSize);
         let mut classifier = BrepClassifier::of_brep(result);
-        for &(f, p) in &self.points {
-            let pc = match classifier.point_3d_classify(k, p, margin, true) {
-                Ok(pc) => pc,
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => continue,
-            };
-            let (PointClassType::Region, Some(EntityRef::Region(r))) =
-                (pc.point_class(), pc.object())
-            else {
-                continue;
-            };
-            // (a point past the face's trim is no point of the tool's boundary)
-            if matches!(region_material(classifier.brep(), r), Ok(true)) {
-                match point_inside_face(k, &mut self.tool, f, p, on_face) {
-                    Ok(true) => return Ok(Some(p)),
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    Ok(false) | Err(_) => {}
-                }
+        for &p in &self.points {
+            if well_inside(k, &mut classifier, p, clear)? {
+                return Ok(Some(p));
             }
         }
         Ok(None)
     }
+}
+
+/// Whether `p` is in a material region of the classifier's body and farther than `clear` from
+/// its boundary; `false` where the classification cannot tell.
+fn well_inside(
+    k: &Kernel,
+    classifier: &mut BrepClassifier<'_, '_>,
+    p: Point3,
+    clear: f64,
+) -> Result<bool> {
+    let pc = match classifier.point_3d_classify(k, p, clear, true) {
+        Ok(pc) => pc,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(false),
+    };
+    let (PointClassType::Region, Some(EntityRef::Region(r))) = (pc.point_class(), pc.object())
+    else {
+        return Ok(false);
+    };
+    Ok(matches!(region_material(classifier.brep(), r), Ok(true)))
 }

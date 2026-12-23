@@ -221,7 +221,7 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
             Held::default()
         };
         let skin = if op == BooleanOp::Subtract && expect.solid() {
-            ToolSkin::of(k, &cb)?
+            ToolSkin::of(k, &ca, &cb)?
         } else {
             None
         };
@@ -255,10 +255,10 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
     result(d, Ok(None))
 }
 
-/// `done` as it is, or the refusal of a difference that holds a point of its tool's walls inside
+/// `done` as it is, or the refusal of a difference that holds a point of its tool inside
 /// itself ([`solidcore::boolean::tool_left_in`]).
 fn refute_tool_left_in(k: &Kernel, skin: Option<ToolSkin>, done: Done) -> KernelResult<Done> {
-    let Some(mut skin) = skin else {
+    let Some(skin) = skin else {
         return Ok(done);
     };
     let Done::Body(result, outward) = done else {
