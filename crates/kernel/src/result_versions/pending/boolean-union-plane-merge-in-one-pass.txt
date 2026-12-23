@@ -1,1 +1,0 @@
-boolean: a union's cleanup merges the pieces of a plane in one pass, so a few joined bodies come out with their planar faces merged differently (#35138)

@@ -758,8 +758,7 @@ fn local_point_solve(
 /// SM_SR_ALL, ..)` on `surface` (the surface the B-spline part belongs to): the start
 /// parameters of every solution.
 /// [`global_point_solve`] under the caller's face context (the context and the
-/// surface's handle in it). With `point_test_off` the face's trims are not tested
-/// (`m_bPointTestEnabled` FALSE for the call).
+/// surface's handle in it).
 fn global_point_solve_with_context<O: SolutionObject>(
     k: &Kernel,
     surface: &crate::surface::surface::Surface,
@@ -767,39 +766,22 @@ fn global_point_solve_with_context<O: SolutionObject>(
     point: Point3,
     tol_3d: f64,
     context: (&mut dyn SurfaceSolveContext<O>, Option<O>),
-    point_test_off: bool,
 ) -> Result<Vec<Point2>> {
     let (context, handle) = context;
     let mut solutions = crate::geom::solution_array::SolutionArray::<O>::new();
-    if point_test_off {
-        surface.global_point_solve_into_with_context_point_test_off(
-            k,
-            handle,
-            None,
-            context,
-            domain,
-            SolverOperation::Intersect,
-            point,
-            tol_3d,
-            None,
-            SolutionRequested::All,
-            &mut solutions,
-        )?;
-    } else {
-        surface.global_point_solve_into_with_context(
-            k,
-            handle,
-            None,
-            context,
-            domain,
-            SolverOperation::Intersect,
-            point,
-            tol_3d,
-            None,
-            SolutionRequested::All,
-            &mut solutions,
-        )?;
-    }
+    surface.global_point_solve_into_with_context(
+        k,
+        handle,
+        None,
+        context,
+        domain,
+        SolverOperation::Intersect,
+        point,
+        tol_3d,
+        None,
+        SolutionRequested::All,
+        &mut solutions,
+    )?;
     Ok(solutions
         .as_slice()
         .iter()
@@ -1852,7 +1834,9 @@ impl BSplineSurface {
     /// `InvalidInput` for a degree outside 1..=32, a weight count other than the point
     /// count, a point count other than the product of the counts the knots and degrees
     /// give, fewer multiplicities than knots or no control points; `SM_ERR` when NLib
-    /// fails.
+    /// fails, with NLib's failure as the cause:
+    /// [`NurbsFailure::Weight`](crate::error::nurbs::NurbsFailure::Weight) for a weight
+    /// outside `[WEIGHT_MIN, WEIGHT_MAX]` or NaN, among others.
     pub fn create_canonical(data: &CanonicalSurfaceData<'_>) -> Result<Self> {
         let u_degree = data.u_degree;
         let v_degree = data.v_degree;
@@ -1903,10 +1887,13 @@ impl BSplineSurface {
         }
 
         // when weights are all 1.0 within tolerance, make BSpline non-rational.
+        // A NaN weight counts as not 1.0 (upstream's `> EFF_ZERO` test alone is false
+        // for NaN and swapped NaN weights for 1.0): the weights then reach
+        // `iges_128_surface`, which refuses them.
         let mut non1_weight = false;
         if let Some(w) = data.weights {
             for &wi in w {
-                if (wi - 1.0).abs() > EFF_ZERO {
+                if wi.is_nan() || (wi - 1.0).abs() > EFF_ZERO {
                     non1_weight = true;
                 }
             }
@@ -2270,7 +2257,6 @@ impl BSplineSurface {
             tol_3d,
             uv_guess,
             None,
-            false,
         )
     }
 
@@ -2301,19 +2287,11 @@ impl BSplineSurface {
             tol_3d,
             uv_guess,
             Some(context),
-            false,
         )
     }
 
-    /// The step inversion behind [`BSplineSurface::step_inversion_on_with_context`];
-    /// with `point_test_off` its `GlobalPointSolve` keeps every solution, the face's
-    /// trims not tested (as `SmSurface::DropCurve` sets point testing off for its call).
-    ///
-    /// # Errors
-    ///
-    /// As [`BSplineSurface::step_inversion_on_with_context`].
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn step_inversion_on_in<O: SolutionObject>(
+    fn step_inversion_on_in<O: SolutionObject>(
         &self,
         k: &Kernel,
         surface: &crate::surface::surface::Surface,
@@ -2322,7 +2300,6 @@ impl BSplineSurface {
         tol_3d: f64,
         uv_guess: Option<Point2>,
         context: Option<(&mut dyn SurfaceSolveContext<O>, Option<O>)>,
-        point_test_off: bool,
     ) -> Result<(Point2, LocationType)> {
         // init output
         let mut location = LocationType::Interior;
@@ -2349,7 +2326,6 @@ impl BSplineSurface {
                     point_on_surf,
                     tol_3d,
                     context,
-                    point_test_off,
                 )?,
                 None => global_point_solve(k, surface, anal_domain, point_on_surf, tol_3d)?,
             });
@@ -2936,6 +2912,46 @@ mod tests {
             BSplineSurface::create_canonical(&bad),
             Err(SolidError::InvalidInput { .. })
         ));
+    }
+
+    /// NaN weights are refused, not replaced by 1.0 (#35667). The all-ones test
+    /// `(w - 1).abs() > EFF_ZERO` is false for NaN, so weights of 1.0 and NaN used to
+    /// build a non-rational surface as if every weight were 1.0. The refusal is the
+    /// NLib routine's failure with the weight check as its cause.
+    #[test]
+    fn canonical_refuses_nan_weights() {
+        let pts: Vec<Point3> = (0..4)
+            .map(|k| Point3::new(f64::from(k / 2), f64::from(k % 2), 0.0))
+            .collect();
+        let data = |weights: &'static [f64]| CanonicalSurfaceData {
+            u_degree: 1,
+            v_degree: 1,
+            control_points: &pts,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[2, 2],
+            v_multiplicities: &[2, 2],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(weights),
+            uv_domain: None,
+        };
+        let ones = BSplineSurface::create_canonical(&data(&[1.0; 4])).unwrap();
+        assert!(!ones.is_rational());
+        for weights in [&[1.0, f64::NAN, 1.0, 1.0][..], &[f64::NAN; 4][..]] {
+            let e = BSplineSurface::create_canonical(&data(weights)).unwrap_err();
+            assert_eq!(
+                e.nurbs_failure(),
+                Some(&NurbsFailure::BSpline(BSplineFailure::RoutineFailed)),
+                "{weights:?}: {e:?}"
+            );
+            assert_eq!(e.operation(), OP_CANON, "{e:?}");
+            assert_eq!(
+                e.cause().and_then(SolidError::nurbs_failure),
+                Some(&NurbsFailure::Weight),
+                "{weights:?}: {e:?}"
+            );
+        }
     }
 
     #[test]

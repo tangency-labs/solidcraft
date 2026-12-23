@@ -227,6 +227,9 @@ fn fillet_corner_tip(levels: solidcraft_ui_intent::continuity::Levels) -> String
 /// radius and narrow it only where the faces run out.
 const FILLET_FITS: [(&str, &str); 3] = [("ui.fillet_fit_exact", "exact"), ("ui.fillet_fit_reduce", "reduce"), ("ui.fillet_fit_taper", "taper")];
 
+/// A chamfer's Corners choices, the default first: (label, `solid.chamfer`'s `corner`).
+const CHAMFER_CORNERS: [(&str, &str); 2] = [("ui.chamfer_corner_mitre", "mitre"), ("ui.chamfer_corner_chamfer", "chamfer")];
+
 /// How two rounds turn where they meet at a sharp corner edge (`turn`): mitred, swept round the
 /// edge only where the mitre is not built (the default, `auto`, not sent), in a mitre, or swept
 /// round the edge where the rolling ball can pass it and mitred elsewhere.
@@ -388,6 +391,47 @@ fn fillet_choice(
     selected
 }
 
+/// A chamfer's Corners row (`corner`, #14244): how the chamfers close a corner where every edge
+/// meeting it is chamfered, the default Mitre or a chamfered corner. Shown, as a fillet's Corners
+/// row is, only while the edges have a corner where three or more chamfered edges meet, or the
+/// chamfer already has a chamfered corner. Greyed for a chamfer of two distances or an angle
+/// (`equal` false), which `solid.chamfer` mitres: the choice is kept in `extra` but not sent
+/// ([`chamfer_corner_param`]).
+fn chamfer_corner_row(
+    host: &mut impl ToolBody,
+    s: &solidcraft_engine::Session,
+    extra: &mut serde_json::Map<String, Value>,
+    inputs: &[selection::SelInput],
+    equal: bool,
+) {
+    let previous = extra.get("corner").and_then(Value::as_str).and_then(|v| CHAMFER_CORNERS.iter().position(|(_, k)| *k == v)).unwrap_or(0);
+    if previous == 0 && fillet_corners(s, selection::items(inputs, 0)).is_empty() {
+        return;
+    }
+    let mut selected = previous;
+    let labels: Vec<_> = CHAMFER_CORNERS.iter().map(|(label, _)| *label).collect();
+    let help = if equal { tr!("ui.chamfer_corner_tip") } else { tr!("ui.chamfer_corner_equal_only") };
+    render(host, [Field::choice("ch_corner", "ui.corners", &mut selected, &labels).enabled(equal).with_help(help)]);
+    if selected != previous {
+        match CHAMFER_CORNERS.get(selected).filter(|_| selected != 0) {
+            Some((_, value)) => {
+                extra.insert("corner".into(), json!(value));
+            }
+            None => {
+                extra.remove("corner");
+            }
+        }
+    }
+}
+
+/// The `corner` a chamfer dialog's `extra` sends to `solid.chamfer`: its Corners choice for an
+/// equal-distance chamfer (`equal`), none for the default Mitre or a chamfer of two distances or
+/// an angle.
+pub(super) fn chamfer_corner_param(extra: &serde_json::Map<String, Value>, equal: bool) -> Option<&'static str> {
+    let word = extra.get("corner").and_then(Value::as_str)?;
+    CHAMFER_CORNERS.iter().skip(1).find(|(_, k)| *k == word).map(|(_, k)| *k).filter(|_| equal)
+}
+
 /// A Constant radius fillet's Turns row (`turn`): how two rounds turn where they meet at a sharp
 /// corner edge.
 fn fillet_turn_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<String, Value>) {
@@ -458,7 +502,7 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
         let mut enter = false;
         picks_range(host, d, &app.session, index + 1..index + 2, PickLayout::Inline);
         let distance = pattern_distance(&d.extra, index);
-        let references = !d.pattern_uses_components();
+        let references = !d.pattern_uses_components() && !d.pattern_uses_faces();
         let had_reference = d.pattern_reference_input(index).is_some();
         let reference_choice = SOLID_PATTERN_DISTANCES.len();
         let mut chosen = if references && had_reference {
@@ -1188,7 +1232,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             // Join, Cut and Intersect take their bodies in Target Bodies. A body picked there is a
             // choice by hand, so Extrude's automatic operation stops changing it.
-            super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, *operation);
+            super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, *operation, true);
             if super::targets::picked_by_hand(&d.inputs, &d.auto_targets) {
                 *auto_op = false;
             }
@@ -1365,12 +1409,20 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if *chamfer && *ctype > 0 {
                 render(host, [Field::toggle("flip", "Flip", flip)]);
             }
+            if *chamfer {
+                chamfer_corner_row(host, &app.session, &mut d.extra, &d.inputs, *ctype == 0);
+            }
             // A round bigger than a face beside its edge keeps that face's far edge (#30466), the
             // default for a new fillet; off, it rolls past it, as a fillet saved before the
             // option does. Kept in `extra` as solid.fillet's `overflow`.
             let kept_edges = d.extra.get("overflow").and_then(Value::as_str) != Some("roll_past");
             let mut keep_edges = kept_edges;
+            let mut sheet_corners = d.sheet_corners;
             let mut options = vec![Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip"))];
+            if cfg!(feature = "solidcore") && !app.session.model.state().surface_sheets.is_empty() {
+                options
+                    .push(Field::toggle("sheet_corners", "ui.sheet_panel_corners", &mut sheet_corners).with_help(tr!("ui.sheet_panel_corners_tip")));
+            }
             if !*chamfer {
                 // Greyed where it has no effect yet: a fillet other than a constant round of the
                 // radius asked, or several edges picked at once, rolls past (#30612, #30568). It
@@ -1394,6 +1446,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if !*chamfer && matches!(rtype, 2 | 4) {
                 enter |= variable_fillet_rows(host, &app.session, &mut d.extra, rtype, radius, &mut d.mode_drafts.fillet_stations);
             }
+            d.set_sheet_corners(&app.session, sheet_corners);
         }
         Kind::PatternRect { .. } => {
             enter |= pattern_direction_group(app, d, host, 0);
@@ -1487,6 +1540,13 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             if opts.tapped {
                 enter |= crate::dialogs_thread::hole_rows(host, &app.session.doc, opts);
+                // A recalled size takes its own drill, as a size typed in the rows does.
+                let before = opts.thread.clone();
+                if let Some(r) = opts.custom_rows.as_deref_mut()
+                    && crate::thread_sizes::rows(host, &app.session.doc, &mut app.preferences.thread_sizes, r, &mut opts.thread)
+                {
+                    crate::dialogs_thread::switch_drill(opts, before);
+                }
                 crate::dialogs_thread::hole_hand_row(host, &mut opts.hand);
                 render(
                     host,
@@ -1678,7 +1738,7 @@ fn extra_segments(host: &mut impl ToolBody, label: &str, extra: &mut serde_json:
 /// A pattern of bodies or features: Join bodies if possible, which joins the copies with what they
 /// copy where they touch (#21625). A pattern of components places occurrences, which never join.
 fn pattern_join_option(host: &mut impl ToolBody, d: &mut Dialog) {
-    if d.inputs.first().is_some_and(|i| i.items.iter().any(|x| matches!(x, Sel::Occurrence { .. }))) {
+    if d.pattern_uses_faces() || d.inputs.first().is_some_and(|i| i.items.iter().any(|x| matches!(x, Sel::Occurrence { .. }))) {
         d.extra.remove("join");
         return;
     }
@@ -2006,6 +2066,11 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         return false;
     }
     let mut enter = false;
+    if super::shows_other_side(app, d)
+        && let Kind::Construct { other_side: Some(other_side), .. } = &mut d.kind
+    {
+        return render(host, [Field::toggle("other_side", "Other side", other_side)]);
+    }
     let scale_was_per_axis = matches!(d.kind, Kind::Scale { per_axis: true, .. });
     if let Some(fields) = super::tool_definitions::fields(d) {
         let mut enter = render(host, fields);
@@ -2029,6 +2094,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     // Move/Copy of a component without Create Copy moves its placement (`dialogs_move::placements`).
     let placing = !crate::dialogs_move::placements(d).is_empty();
     let move_constraint = if placing { crate::dialogs_move::constraint(app, d) } else { crate::dialogs_move::MoveConstraint::Free };
+    let offers_handles = crate::dialogs_move::offers_handles(d, &move_constraint);
+    let mut handles = false;
     let shared = placing && crate::dialogs_move::moves_shared(app, d);
     // A component just pasted is placed, not copied.
     let pasted = crate::dialogs_move::pasted(d);
@@ -2124,6 +2191,11 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 if picked {
                     d.extra.insert("combine".into(), json!(selected == 1));
                     crate::preview::mirror_operation_picked(app, d);
+                }
+                // OK set the operation the row now shows (#34433): say why before the next OK, in
+                // view even when the form scrolls in a short window.
+                if let Some(note) = crate::preview::mirror_ok_note(app, d) {
+                    host.note([Field::hint("mirror_operation_set", note).target("dialog:mirror_operation_set")]);
                 }
             }
         }
@@ -2295,6 +2367,11 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             let mut modeled = d.extra.get("modeled").and_then(Value::as_bool).unwrap_or(false);
             let before = modeled;
             let (submitted, reset) = crate::dialogs_thread::rows(host, &app.session.doc, designation, suggested, length, options, &mut modeled, side);
+            if let Some(r) = options.custom.as_deref_mut()
+                && crate::thread_sizes::rows(host, &app.session.doc, &mut app.preferences.thread_sizes, r, designation)
+            {
+                *suggested = None;
+            }
             if modeled != before {
                 d.extra.insert("modeled".into(), json!(modeled));
             }
@@ -2332,7 +2409,11 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
         }
         k @ Kind::Move { .. } => {
-            enter |= crate::dialogs_move::rows(host, k, &move_constraint);
+            enter |= crate::dialogs_move::rows(host, k, &move_constraint, offers_handles.then_some(&mut handles));
+            if handles {
+                crate::dialogs_move::ask_handles(d);
+            }
+            enter |= crate::dialogs_move::pivot_rows(host, &d.kind, &d.inputs, &mut d.extra);
             crate::dialogs_move::kept_axis_note(host, &d.inputs, &d.extra);
             crate::dialogs_move::welded_note(host, app, d);
             if shared {
@@ -2554,6 +2635,16 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, host, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, host, k, &mut d.inputs, &mut d.active),
         Kind::Measure { result, show, dual_units, spacing, labels, .. } => {
+            let mut quick = app.preferences.quick_measure;
+            render(
+                host,
+                [Field::toggle("quick_measure", tr!("measure.quick_on_selection"), &mut quick)
+                    .with_help(tr!("help.view.quick_measure"))
+                    .target("measure:quick_measure")],
+            );
+            if quick != app.preferences.quick_measure {
+                let _ = app.run("view.quick_measure", json!({"on":quick}));
+            }
             let drawn = labels.hovered_axis;
             measure_rows(app, host, result.as_ref(), show, dual_units, spacing, &mut labels.hovered_axis);
             // The view was painted before these rows: paint it again for the new hover.
@@ -2898,6 +2989,7 @@ fn measure_rows(
             copy_text: copy_text.clone(),
             selected: choice.map(|candidate| Some(candidate) == current),
             copy: *copy,
+            flagged: false,
         })
         .collect();
     let (mut chosen, mut hovered) = (None, None);
@@ -2908,6 +3000,7 @@ fn measure_rows(
             crate::tool_form::Accessory::Readouts {
                 namespace: "measure",
                 secondary_label,
+                wrapped: false,
                 rows: readouts,
                 chosen: &mut chosen,
                 hovered: &mut hovered,
@@ -4078,6 +4171,36 @@ mod tests {
         h.frames(3);
     }
 
+    /// #35866: a Chamfer whose picks stand for more edges than one feature takes (two faces of a
+    /// plate with many slots, 1368 edges) says so before OK, the count and the limit in the words,
+    /// and OK waits; 1001 points along one edge reach the same refusal cheaply.
+    #[test]
+    fn a_chamfer_of_more_edges_than_one_feature_takes_says_how_many_before_ok() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1400,"height":1000}));
+        sample(&mut h);
+        let Some(Sel::Edge { body, index, .. }) = edge_sel(&h.app.session, Vec3::new(5.0, 0.0, 5.0)) else { panic!("no edge") };
+        h.app.session.selection = vec![Sel::Edge { body: body.clone(), index, point: Vec3::new(5.0, 0.0, 5.0) }];
+        h.step(&json!({"start":"solid.chamfer"})).unwrap();
+        h.frames(4);
+        assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Fillet { chamfer: true, .. })), "the Chamfer window");
+        let limit = solidcraft_engine::schema::MAX_EDGE_PICKS;
+        let picks: Vec<Sel> = (0..=limit)
+            .map(|i| Sel::Edge { body: body.clone(), index, point: Vec3::new(0.005 + 9.99 * i as f64 / limit as f64, 0.0, 5.0) })
+            .collect();
+        h.app.dialog.as_mut().unwrap().inputs.first_mut().unwrap().items = picks;
+        h.frames(3);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.app.preview.busy {
+            assert!(std::time::Instant::now() < deadline, "the preview did not finish");
+            h.frames(1);
+        }
+        h.frames(2);
+        let shown = h.app.dialog.as_ref().and_then(|d| d.error.clone()).or_else(|| h.app.preview.error.clone()).unwrap_or_default();
+        assert!(shown.contains("1001 edges") && shown.contains("at most 1000"), "the count and the limit before OK: {shown:?}");
+        assert!(!h.app.viewport.corner_ok, "OK waits for fewer edges");
+    }
+
     /// Corners shows only once three rounded edges meet at a corner; Curvature (a smooth patch) writes
     /// `corner: g2`, its Setback (untouched: the command's 1.5 × radius) goes to that corner as
     /// `setbacks`, and Tangent (a rolling ball) writes neither.
@@ -4114,6 +4237,70 @@ mod tests {
         let p = parameters(&h);
         assert!(p.get("corner").is_none() && p.get("setbacks").is_none(), "{p}");
         assert!(scenario::handle_at("dialog:ui.corners").is_none());
+    }
+
+    /// #14244: a chamfer's Corners row shows once three chamfered edges meet at a corner. Chamfer
+    /// sends `corner: chamfer` and Mitre, the default, nothing; a chamfer of two distances greys
+    /// the row and sends none, keeping the choice for when it is equal again; editing a chamfer
+    /// keeps its corner.
+    #[test]
+    fn a_chamfers_corners_row_maps_to_corner() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1400,"height":1000}));
+        sample(&mut h);
+        let edge = edge_sel(&h.app.session, Vec3::new(5.0, 0.0, 5.0)).unwrap();
+        h.app.session.selection = vec![edge];
+        h.step(&json!({"start":"solid.chamfer"})).unwrap();
+        h.frames(4);
+        let chamfer = |h: &Harness| {
+            let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            assert_eq!(commands.first().unwrap().0, "solid.chamfer");
+            commands.first().unwrap().1.clone()
+        };
+        let set_type = |h: &mut Harness, to: usize| {
+            if let Some(Dialog { kind: Kind::Fillet { ctype, .. }, .. }) = h.app.dialog.as_mut() {
+                *ctype = to;
+            }
+            h.frames(2);
+        };
+        for count in [1, 2] {
+            set_edges(&mut h, count);
+            assert!(scenario::handle_at("dialog:ui.corners").is_none(), "{count} edges: no corner where three chamfered edges meet");
+        }
+        set_edges(&mut h, 3);
+        assert!(scenario::handle_at("dialog:ui.corners").is_some(), "three chamfered edges meet at (10, 0, 5)");
+        assert!(chamfer(&h).get("corner").is_none(), "Mitre is the default and writes nothing");
+        choose(&mut h, "ui.corners", "ui.chamfer_corner_chamfer");
+        assert_eq!(chamfer(&h)["corner"], json!("chamfer"));
+        set_type(&mut h, 1);
+        let p = chamfer(&h);
+        assert!(p.get("corner").is_none() && p.get("distance2").is_some(), "two distances are mitred: {p}");
+        assert_eq!(h.app.dialog.as_ref().unwrap().extra["corner"], "chamfer", "the choice is kept");
+        set_type(&mut h, 0);
+        assert_eq!(chamfer(&h)["corner"], json!("chamfer"), "equal again, it is sent again");
+        choose(&mut h, "ui.corners", "ui.chamfer_corner_mitre");
+        assert!(chamfer(&h).get("corner").is_none());
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+        h.frames(2);
+        // Editing keeps the chamfer's own corner.
+        let edges: Vec<[f64; 3]> = vec![[5.0, 0.0, 5.0], [10.0, 5.0, 5.0], [10.0, 0.0, 2.5]];
+        for (corner, sent) in [(None, None), (Some("chamfer"), Some("chamfer"))] {
+            let mut p = json!({"edges": edges, "distance": "1", "tangent_chain": false});
+            if let Some(c) = corner {
+                p["corner"] = json!(c);
+            }
+            h.app.run("solid.chamfer", p).unwrap();
+            let saved = h.app.session.doc.features.last().unwrap().id;
+            h.app.edit_feature(saved);
+            h.frames(4);
+            let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            let (cmd, p) = commands.first().unwrap();
+            assert_eq!((cmd.as_str(), &p["command"]), ("timeline.redefine", &json!("solid.chamfer")), "{p}");
+            assert_eq!(p["params"].get("corner").and_then(Value::as_str), sent, "{corner:?}: {p}");
+            h.step(&json!({"widget":"Cancel"})).unwrap();
+            h.frames(2);
+            h.app.run("timeline.delete", json!({"features": [saved]})).unwrap();
+        }
     }
 
     /// Setback shows the command's default as an editable length that follows the radius until
