@@ -387,7 +387,7 @@ fn bezier_pieces(net: &[Vec3], width: usize, kn: &[f64], deg: usize) -> Option<V
     }
     let size = (deg + 1) * width;
     let mut piece = net.get(..size)?.to_vec();
-    let mut pieces = Vec::with_capacity(kn.len());
+    let mut pieces = Vec::new();
     let (mut from, mut to) = (deg, deg + 1);
     let mut shares = vec![(0.0, 0.0); deg];
     while to < last {
@@ -416,7 +416,7 @@ fn bezier_pieces(net: &[Vec3], width: usize, kn: &[f64], deg: usize) -> Option<V
                 let least = times + i;
                 for j in (least..=deg).rev() {
                     let &(share, rest) = shares.get(j - least)?;
-                    let (before, here) = piece.split_at_mut(j * width);
+                    let (before, here) = piece.split_at_mut_checked(j * width)?;
                     let before = before.get((j - 1) * width..)?;
                     for (a, &b) in here.iter_mut().take(width).zip(before) {
                         *a = *a * share + b * rest;
@@ -424,8 +424,10 @@ fn bezier_pieces(net: &[Vec3], width: usize, kn: &[f64], deg: usize) -> Option<V
                 }
                 if to < last {
                     let at = (missing - i) * width;
-                    next.get_mut(at..at + width)?
-                        .copy_from_slice(piece.get(deg * width..)?);
+                    let ends = piece.get(deg * width..)?;
+                    for (a, &b) in next.get_mut(at..at + width)?.iter_mut().zip(ends) {
+                        *a = b;
+                    }
                 }
             }
         }
@@ -455,7 +457,7 @@ impl<'a> PatchRows<'a> {
         if s.is_rational() {
             return Ok(None);
         }
-        let mut net = Vec::with_capacity((s.n() + 1) * (s.m() + 1));
+        let mut net = Vec::new();
         for i in 0..=s.n() {
             for j in 0..=s.m() {
                 net.push(coordinates(s.cpt(i, j)?, false)?.0);
@@ -481,7 +483,7 @@ impl<'a> PatchRows<'a> {
         let (strip, width) = (self.strips.get(iu)?, self.s.m() + 1);
         let (p, q) = self.s.degrees();
         let across: Vec<Vec3> = (0..width)
-            .flat_map(|j| strip.iter().skip(j).step_by(width).copied())
+            .flat_map(|j| (0..=p).filter_map(move |i| strip.get(i * width + j).copied()))
             .collect();
         bezier_pieces(&across, p + 1, self.s.v_knots(), q)
             .filter(|pieces| pieces.len() + 1 == self.vb.len())
@@ -495,15 +497,15 @@ impl<'a> PatchRows<'a> {
         else {
             return Err(invalid("Bezier patches do not match the breakpoints"));
         };
-        let mut row = Vec::with_capacity(pieces.len());
+        let mut row = Vec::new();
         for (piece, vs) in pieces.iter().zip(self.vb.windows(2)) {
             let &[v0, v1] = vs else {
                 return Err(invalid("v breakpoint"));
             };
             let form = |of: fn(&Vec3) -> f64| {
-                let mut c = Vec::with_capacity(piece.len());
+                let mut c = Vec::new();
                 for i in 0..=p {
-                    c.extend(piece.iter().skip(i).step_by(p + 1).map(of));
+                    c.extend((0..=q).filter_map(|j| piece.get(j * (p + 1) + i)).map(of));
                 }
                 Bernstein2::new(p, q, c)
             };
@@ -2610,7 +2612,7 @@ fn interpolate(
         Collocation::of(DEGREE, ku, gu, &[])?,
         Collocation::of(DEGREE, kv, gv, &[])?,
     );
-    let mut cols: Vec<Vec<Vec3>> = Vec::with_capacity(m);
+    let mut cols: Vec<Vec<Vec3>> = Vec::new();
     for j in 0..m {
         let column: Vec<Vec3> = grid
             .iter()
