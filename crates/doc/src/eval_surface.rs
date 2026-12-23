@@ -458,13 +458,19 @@ pub(super) fn eval(
             } else {
                 std::borrow::Cow::Borrowed(&*st)
             };
+            // What the trimmed faces are pieces of: the body, or its closed surface emptied for the cut.
+            let mut source = mb.traced();
             let trimmed = match (tool_body, tool, curves) {
                 (Some(name), None, None) => {
                     if name == body {
                         return Err(DocError::Invalid("the cutting sheet must be another body".into()));
                     }
                     let tb = tst.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
-                    kernel::trim_sheet_keep(sheet, &tb.body, keeps)?
+                    let emptied = emptied_where_closed(&mb, sheet)?;
+                    if let Some(empty) = &emptied {
+                        source = Traced::step(empty.clone(), &[&source]);
+                    }
+                    kernel::trim_sheet_keep(emptied.as_ref().unwrap_or(sheet), &tb.body, keeps)?
                 }
                 (Some(_), _, _) => return Err(DocError::Invalid("give a cutting sheet, a tool face or curves, not several tools".into())),
                 (None, Some(t), _) => {
@@ -502,7 +508,8 @@ pub(super) fn eval(
                     kernel::trim_keep(sheet, &kernel::SplitTool::Plane(doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?), keeps)?
                 }
             };
-            let made = Traced::step(trimmed, &[&mb.traced()]);
+            let made = Traced::step(trimmed, &[&source]);
+            let made = if tool_body.is_some() { filled_where_still_closed(&mb, made)? } else { made };
             // The move back is a step of its own: it records the faces against the trim's, not
             // against the sheet's.
             let made = match placed {
@@ -2575,6 +2582,40 @@ fn round_to_faces(
     Ok(true)
 }
 
+/// `shown` (the body `b`, or a copy of it placed elsewhere) with nothing inside
+/// ([`kernel::as_surface`]) where `b` is a surface with a shell that closes on itself, alone or
+/// beside open ones, as a trim by a whole surface needs it; `None` where every shell is open or
+/// empty already, or it is a mesh, which the kernel answers for itself. A surface feature's closed
+/// result is a surface body by the model's word alone ([`ModelBody::sheet`]): the kernel holds it
+/// as a solid. A body that is a solid to the model too is refused: Trim makes no open shell of it.
+fn emptied_where_closed(b: &ModelBody, shown: &kernel::Body) -> Result<Option<kernel::Body>> {
+    if shown.is_mesh() || shown.material_region_count() == 0 {
+        return Ok(None);
+    }
+    if !b.is_surface() {
+        return Err(DocError::Invalid(format!("`{}` is a solid: Trim takes a surface body (Split Body cuts a solid)", b.name)));
+    }
+    Ok(Some(kernel::as_surface(shown)?))
+}
+
+/// `shown`, `b` as a mutual trim cuts it, as [`emptied_where_closed`] gives it.
+fn trimmed_as_a_surface(b: &ModelBody, shown: Traced) -> Result<Traced> {
+    Ok(match emptied_where_closed(b, &shown.body)? {
+        Some(empty) => Traced::step(empty, &[&shown]),
+        None => shown,
+    })
+}
+
+/// `made`, what a trim kept of `b`, where `b` was emptied for it ([`emptied_where_closed`]): the
+/// shells of it that still close (one the cut missed, or one with every piece kept) held round
+/// material again, as `b`'s were.
+fn filled_where_still_closed(b: &ModelBody, made: Traced) -> Result<Traced> {
+    if b.body.is_mesh() || b.body.material_region_count() == 0 || made.body.topology().open_face_shells().len() == made.body.shell_count() {
+        return Ok(made);
+    }
+    Ok(Traced::step(kernel::fill_closed_shells(&made.body)?, &[&made]))
+}
+
 /// Mutual Trim: the body at `i` and `other` trimmed by each other (each keeping its picks), the
 /// kept pieces sewn into the first when `stitch`; their faces named after the faces they are
 /// pieces of. One that stops short is extended (`extend`) at `sides`, which is told what came of
@@ -2607,9 +2648,10 @@ fn mutual_trim(
         Some(m) => Traced::step(kernel::transform_matrix(&b.body, m)?, &[&b.traced()]),
         None => b.traced(),
     };
-    let (ta, tb, further) = kernel::mutual_trim_noted(&a.body, &shown.body, keeps, keeps_with, extend, sides.take)?;
+    let (first, shown) = (trimmed_as_a_surface(&a, a.traced())?, trimmed_as_a_surface(&b, shown)?);
+    let (ta, tb, further) = kernel::mutual_trim_noted(&first.body, &shown.body, keeps, keeps_with, extend, sides.take)?;
     sides.told(further);
-    let (ta, tb) = (Traced::step(ta, &[&a.traced()]), Traced::step(tb, &[&shown]));
+    let (ta, tb) = (filled_where_still_closed(&a, Traced::step(ta, &[&first]))?, filled_where_still_closed(&b, Traced::step(tb, &[&shown]))?);
     if stitch {
         let sewn = kernel::stitch(&[&ta.body, &tb.body], 0.0)?;
         // Sewn is an edge between a face of one and a face of the other. Counting edges misses
@@ -2637,10 +2679,10 @@ fn mutual_trim(
             None => tb,
         };
         if let Some(slot) = st.bodies.get_mut(i) {
-            *slot = ModelBody::traced_new(a.name, ta, a.feature);
+            *slot = ModelBody { sheet: a.sheet, ..ModelBody::traced_new(a.name, ta, a.feature) };
         }
         if let Some(slot) = st.bodies.get_mut(j) {
-            *slot = ModelBody::traced_new(b.name, tb, b.feature);
+            *slot = ModelBody { sheet: b.sheet, ..ModelBody::traced_new(b.name, tb, b.feature) };
         }
     }
     Ok(())
@@ -2676,7 +2718,7 @@ fn several_trim(
     let Some(a) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     // Every surface: its slot, the body, where it is shown from the first (none: in place), the
     // body as shown, and its points to keep.
-    let mut members = vec![(i, a.clone(), None, a.traced(), keep)];
+    let mut members = vec![(i, a.clone(), None, trimmed_as_a_surface(&a, a.traced())?, keep)];
     for (name, picks) in others {
         let j = st.bodies.iter().position(|b| b.name == *name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
         if members.iter().any(|m| m.0 == j) {
@@ -2691,6 +2733,7 @@ fn several_trim(
             Some(m) => Traced::step(kernel::transform_matrix(&b.body, m)?, &[&b.traced()]),
             None => b.traced(),
         };
+        let shown = trimmed_as_a_surface(&b, shown)?;
         members.push((j, b, placed, shown, *picks));
     }
     let mut trimmed = Vec::with_capacity(members.len());
@@ -2714,6 +2757,7 @@ fn several_trim(
         return Ok(());
     }
     for ((j, b, placed, _, _), cut) in members.into_iter().zip(trimmed) {
+        let cut = filled_where_still_closed(&b, cut)?;
         let cut = match placed {
             Some(m) => {
                 let back = crate::mat_inverse(&m).ok_or_else(|| DocError::Invalid(format!("body `{}`'s placement cannot be inverted", b.name)))?;
@@ -2722,7 +2766,7 @@ fn several_trim(
             None => cut,
         };
         if let Some(slot) = st.bodies.get_mut(j) {
-            *slot = ModelBody::traced_new(b.name, cut, b.feature);
+            *slot = ModelBody { sheet: b.sheet, ..ModelBody::traced_new(b.name, cut, b.feature) };
         }
     }
     Ok(())

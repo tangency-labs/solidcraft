@@ -547,6 +547,10 @@ struct SessionObjects<'target> {
     /// face beside a blended edge closing to a point
     /// ([`crate::blend::fillet_corner::p3::face_closes_to_a_point`]).
     narrowing_vertex: Option<crate::math::Point3>,
+    /// Not upstream (T-5710): where the face closing at [`Self::narrowing_vertex`] lies between
+    /// two walls that touch along a line through it, the widest that face is beside the blend
+    /// ([`crate::blend::fillet_corner::p3::walls_touch_beside_closing_face`]).
+    narrowing_walls_gap: Option<f64>,
     /// Not upstream (T-5606): the corners step asked the blend corner for a swept Turn where
     /// the choice was Auto ([`FilletSession::auto_turn_asked`]).
     auto_turn_asked: bool,
@@ -2360,6 +2364,7 @@ impl<'target> FilletSession<'target> {
                 roll_over_ends: Vec::new(),
                 rolled_ends_unbuilt: Vec::new(),
                 narrowing_vertex: None,
+                narrowing_walls_gap: None,
                 auto_turn_asked: false,
                 met_a_turn: false,
                 set_back_vertices: Vec::new(),
@@ -3131,6 +3136,7 @@ impl<'target> FilletSession<'target> {
             roll_overs,
             roll_over_ends,
             narrowing_vertex,
+            narrowing_walls_gap,
             auto_turn_asked,
             met_a_turn,
             ..
@@ -3360,6 +3366,21 @@ impl<'target> FilletSession<'target> {
                         };
                     if closes {
                         *narrowing_vertex = crate::topology::vertex::point(target, vertex).ok();
+                        // two walls touching along a line pinch that face: how wide it gets
+                        // beside the blend, for the refusal's remedy (a walk the test cannot
+                        // make notes nothing)
+                        *narrowing_walls_gap =
+                            match crate::blend::fillet_corner::p3::walls_touch_beside_closing_face(
+                                k,
+                                target,
+                                vertex,
+                                &edgeuses,
+                                tangency_tol_radians,
+                            ) {
+                                Ok(gap) => gap,
+                                Err(e) if e.is_cancelled() => return Err(e),
+                                Err(_) => None,
+                            };
                         if every_edge_blended {
                             made = None;
                             let step = crate::error::blend::CornerStep::EndFaceMitreEdgesTurnBack;
@@ -4167,6 +4188,14 @@ impl<'target> FilletSession<'target> {
     #[must_use]
     pub fn narrowing_vertex(&self) -> Option<crate::math::Point3> {
         self.objects.narrowing_vertex
+    }
+
+    /// Not upstream (T-5710): where the face closing to a point at [`Self::narrowing_vertex`]
+    /// lies between two walls that touch along a line through that vertex, the widest that face
+    /// is beside the blend (the far ends of its two edges from the other edge); `None` otherwise.
+    #[must_use]
+    pub fn narrowing_walls_gap(&self) -> Option<f64> {
+        self.objects.narrowing_walls_gap
     }
 
     /// Not upstream (T-5606): whether the corners step built a Turn corner whose choice was

@@ -789,6 +789,22 @@ intervals beside them with each curve bounded over its certified hull. To declar
 proto vertices exist, `intersect_topology` first intersects every face pair, then makes their proto
 topology in the same order (shell vertices and wire edges before them, as upstream).
 
+A crossing beside a corner both operands have can be that corner whatever its distance. Let edge
+`e1` of one operand be coincident with edge `e3` of the other, end for end, and let `e3` and `e2`
+be two line edges of that other operand that meet at a vertex `v`. The result has one edge for `e1`
+and `e3`, and two lines meet once, so `e2` meets that edge at `v` only. The computed crossing of
+`e2` with `e1` is off `v` because `e1` lies a gap g within the tolerance off `e3`: it lies about
+g / sin θ from it, 2.2e-5 for 3.5e-6 at 9°. The two are one proto vertex by their regions, and
+their definitions are combined although they lie farther apart than the two tolerances' sum
+(`crossing_at_shared_corner`, `proto_topology/p2.rs`): kept, the crossing split `e1` and `e2` beside
+the corner and not `e3`, and the union was refused
+(`a_wedge_whose_side_leaves_a_shared_corner_at_a_shallow_angle_joins_its_plate`,
+`solidcore/tests/boolean_api.rs`). With no such `e3` the crossing stays: two walls that leave a
+corner at a shallow angle and cross beyond it are one up to the crossing and two past it. It
+stays too where a face of `e1` and a face of `e2` are flush, in one plane and facing one way, as
+the caps of two bodies of one height are (`flush_faces`): there the merge can refuse, without
+the crossing, a cut, an intersection or a union that it builds with it.
+
 **What a vertex stands for.** The points a proto vertex takes for one become one vertex in each
 body, placed at one of them, and that vertex stands for all of them: a curve that fixed another of
 the points still ends at that point, not at the vertex's. An edge's end has to lie within half its
