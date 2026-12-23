@@ -19,6 +19,7 @@ use solidcore_record::brep::Brep;
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::NurbsSurface;
 use solidcraft_geom::prelude::*;
+use solidcraft_smlib::flat::MAX_TOLERANCE;
 
 use crate::body::Body;
 use crate::continuity_order::{Construction, Continuity};
@@ -448,6 +449,7 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
                 if placed.closed {
                     within_crossing(&c.label, gap)?;
                 }
+                within_tolerance_limit(&c.label, 2.0 * gap)?;
                 inputs.push((ends, 2.0 * gap));
             }
         }
@@ -760,6 +762,19 @@ fn within_crossing(label: &str, gap: f64) -> Result<()> {
         return Ok(());
     }
     Err(unproved(label, &format!("the bound found, {gap:.3} mm, is past the {CROSS_TOLERANCE} mm the curves may miss each other by")))
+}
+
+/// The side `label`, whose edge needs the tolerance `needed` (mm), refused where that is past
+/// the largest a body takes ([`MAX_TOLERANCE`]): the body could be made, but not measured,
+/// thickened or listed by its faces afterwards. The sides of [`boundary_surface`] are the only
+/// edges its face gives more than the default tolerance.
+fn within_tolerance_limit(label: &str, needed: f64) -> Result<()> {
+    if needed <= MAX_TOLERANCE {
+        return Ok(());
+    }
+    Err(KernelError::Invalid(format!(
+        "boundary surface: {label}: the surface can't be built closely enough along it (its edge would need a tolerance of {needed:.3} mm, past the kernel's limit of {MAX_TOLERANCE} mm). Try another continuity on a side (Position, Tangent or Curvature)"
+    )))
 }
 
 /// The refusal of a non-point side whose distance from the surface is not proved.
