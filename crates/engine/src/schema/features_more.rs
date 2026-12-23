@@ -21,7 +21,7 @@ use super::motion::require;
 use super::types::{
     AngleExpr, AxisDir, CoilAxis, CoilEndCutParam, CoilHeightMeasureParam, CoilSectionParam, CoilSectionPositionParam, DomeShapeParam,
     EmbossFacePoint, EmbossModeParam, FaceRef, FeatureCommon, IdOrName, LengthExpr, NumberExpr, OperationParam, PlaneParam, Point3, PointExpr3,
-    ProfilesParam, RibDirectionParam, SketchRef, StringList, TouchingParam, feature_common, present,
+    ProfilesParam, RibDirectionParam, RibOperationParam, SketchRef, StringList, TouchingParam, feature_common, present,
 };
 use crate::params::{self, MAX_STRING_LIST};
 
@@ -78,10 +78,12 @@ fn rib_pull<'de, D: Deserializer<'de>>(d: D) -> Result<Option<AxisDir>, D::Error
 
 /// Add a rib or a web, thin walls from open sketch curves grown until they meet the part. A rib
 /// (`solid.rib`) is one wall along a chain of curves, in order; a web (`solid.web`) is one wall
-/// along each curve. It joins the part. One undo step.
+/// along each curve. It joins the part by default. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = curves_required)]
 pub struct RibParams {
+    #[serde(default, deserialize_with = "present")]
+    pub operation: Option<RibOperationParam>,
     /// The sketch, by id or name. Default: the active sketch, else the last one.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "IdOrName")]

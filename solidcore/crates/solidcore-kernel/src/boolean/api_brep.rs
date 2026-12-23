@@ -1312,6 +1312,7 @@ fn merge_boolean_with_driver_in(
     // SmMerge sMerge(*pContext, pBrep1, pBrep2) (or 0, 0, &sOptions): tolerance and
     // angle 0, both computed by the constructor.
     use crate::boolean::merge::p3::BooleanDriver;
+    use crate::boolean::merge::p4::ManifoldIntersector;
     // (not upstream) counted, for tests of how many booleans an operation runs
     k.work_counters.add_boolean();
     // (not upstream: WR-754) the operands' self-touch edge copies glued first
@@ -1654,18 +1655,7 @@ fn solid_result_holds(
             BooleanFailure::ResultBoundsNoMaterial,
         ));
     }
-    let mut crowded = Vec::new();
-    for e in brep_p1::edges(result, None)? {
-        if crate::topology::edge::faces(result, e, None)?.len() > 2 {
-            crowded.push(e);
-        }
-    }
-    if crowded.is_empty() {
-        return Ok(());
-    }
-    // the radial order alone, read from the geometry: it needs no naming scheme, which a
-    // result of B-reps recording none lacks though it is valid
-    if !crate::topology::brep::validation::edges_read_in_radial_order(k, result, &crowded)? {
+    if !crate::boolean::merge::p4::crowded_edges_in_radial_order(k, result)? {
         return Err(SolidError::boolean_defect(
             OP_BOOLEAN,
             BooleanStage::Merge,
@@ -1683,9 +1673,12 @@ fn solid_result_holds(
 /// crossing, the intersection takes their pieces there for one coincident pair and makes no
 /// curve, edge or vertex for the crossing. The merge's rule for a coincident pair
 /// (`merge::p4::coincident_keep`) keeps it as one face or deletes it whole: a pair leaves at most
-/// one face. `normals` are the z axes of the two planes of each declared pair
-/// (`TopologyIntersector::coincident_strip_normals`), which the faces cut from them carry bit for
-/// bit.
+/// one face, and the merge deletes a piece of the result that the two faces of a pair close by
+/// themselves (`merge::p4::drop_coincident_pair_lenses`). What is left for this check is a
+/// sliver that is part of a body (one of its two faces lies between it and the body), and a
+/// result that is nothing else. `normals` are the z axes of the two planes of each declared
+/// pair (`TopologyIntersector::coincident_strip_normals`), which the faces cut from them carry
+/// bit for bit.
 ///
 /// The result is refused when it keeps a face on each plane of a declared pair and the two are
 /// bounded by exactly the same edges. Two faces with one boundary are one piece of the pair kept

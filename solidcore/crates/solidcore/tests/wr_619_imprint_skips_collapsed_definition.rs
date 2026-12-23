@@ -309,7 +309,6 @@ mod issue_35136_corner_grazing_the_face_the_cut_ends_in {
     use solidcore::boolean::api_brep::boolean_difference;
     use solidcore::curve::curve::Curve;
     use solidcore::curve::ellipse::Ellipse;
-    use solidcore::error::boolean::BooleanFailure;
     use solidcore::error::SolidError;
     use solidcore::geom::attribute::{AttributeStore, ObjectKey};
     use solidcore::geom::axis2_placement::Axis2Placement;
@@ -516,29 +515,22 @@ mod issue_35136_corner_grazing_the_face_the_cut_ends_in {
     /// 5.48e-6 below P on one side, P at most 1.75e-5 off W at y = `PART_Y` on the other). So the
     /// intersection takes their pieces there for one coincident pair and makes no edge where they
     /// cross. The merge kept a strip of each, bounded by the same four edges, which close a
-    /// bow-tie sliver thinner than the tolerance between them: two solids, not manifold, returned
-    /// as success. A coincident pair leaves at most one face, so the result is refused, naming
-    /// the cause; building it right needs the merge to treat the pair as the intersection
-    /// declared it.
+    /// bow-tie sliver thinner than the tolerance between them, and returned it as a second solid
+    /// that touches the first along two edges. A coincident pair bounds nothing between its two
+    /// faces: the piece goes, and the cut is one solid of its closed-form volume.
     #[test]
-    fn a_cut_whose_coincident_pair_the_merge_keeps_twice_is_refused() {
-        let got = cut_with(None, 5.48e-6, TOOL_X1, true);
-        let e = match got {
-            Ok(r) => panic!("the cut returned a body (solids, manifold, failures, volume) {r:?}"),
-            Err(e) => e,
-        };
-        assert!(
-            matches!(
-                e.boolean_failure(),
-                Some(BooleanFailure::CoincidentPairKeptTwice { .. })
-            ),
-            "{e:?}"
-        );
-        assert!(
-            e.to_string()
-                .ends_with(BooleanFailure::COINCIDENT_PAIR_KEPT_TWICE),
-            "{e}"
-        );
+    fn a_cut_whose_coincident_pair_closes_a_piece_of_its_own_is_one_solid() {
+        for (what, x1) in [("the cut", TOOL_X1), ("the tool through the part", 20.0)] {
+            let (solids, manifold, failures, v) = cut_with(None, 5.48e-6, x1, true)
+                .unwrap_or_else(|e| panic!("{what}: refused: {e}"));
+            assert_eq!((solids, manifold, failures), (1, true, 0), "{what}");
+            let want = expected_volume(5.48e-6, x1, true);
+            let b = bound(x1.min(PART_X));
+            assert!(
+                (v - want).abs() <= b,
+                "{what}: volume {v}, closed form {want} +- {b}"
+            );
+        }
     }
 
     /// The cuts beside it at the default tolerance build one solid of the closed-form volume:
@@ -572,23 +564,6 @@ mod issue_35136_corner_grazing_the_face_the_cut_ends_in {
         }
     }
 
-    /// The tool run through the part at the default tolerance with C 5.48e-6 above P keeps the
-    /// pair twice the same way (it returned two solids, not manifold): refused alike.
-    #[test]
-    fn the_tool_through_the_part_keeping_the_pair_twice_is_refused() {
-        let e = match cut_with(None, 5.48e-6, 20.0, true) {
-            Ok(r) => panic!("the cut returned a body (solids, manifold, failures, volume) {r:?}"),
-            Err(e) => e,
-        };
-        assert!(
-            matches!(
-                e.boolean_failure(),
-                Some(BooleanFailure::CoincidentPairKeptTwice { .. })
-            ),
-            "{e:?}"
-        );
-    }
-
     /// tangency-labs/solidcraft#35742: the 5.48e-6 case above with A a plane, at the default
     /// tolerance. A crosses P at y = `YC - h / A_SLOPE`, about 0.159; the strip rule takes no
     /// pair of them (P lies 7.9e-5 off A's plane at y = 0), and W and P are one pair as above.
@@ -619,5 +594,295 @@ mod issue_35136_corner_grazing_the_face_the_cut_ends_in {
                 "{what}: volume {v}, closed form {want} +- {b}"
             );
         }
+    }
+}
+
+/// tangency-labs/solidcraft#35697: a cut whose main part is right and which leaves, beside it, a
+/// crumb the two faces of one coincident pair close by themselves. The block is x in [0, 14.4],
+/// y in [0, 2], z in [-3, 0]; each tool is a prism along x from -13.6 whose (y, z) section ends
+/// in planes over the block's top P that cross it at 1e-6 to 1e-4. (The reported cut, with
+/// SolidCraft's own bodies, is `a_cut_leaves_no_crumb_beside_the_block` in `solidcore-ops`.)
+mod issue_35697_a_crumb_beside_the_body {
+    use super::{boolean_difference, boolean_intersection, boolean_union, strip_cubes};
+    use solidcore::curve::curve::Curve;
+    use solidcore::error::boolean::BooleanFailure;
+    use solidcore::error::SolidError;
+    use solidcore::geom::attribute::{AttributeStore, ObjectKey};
+    use solidcore::kernel::UpstreamFixes;
+    use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::primitive::api_curves::create_line_segment;
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::sweep::api_brep::create_linear_sweep;
+    use solidcore::topology::brep::p1;
+    use solidcore::topology::brep::p2::{is_manifold_solid, set_tolerance};
+    use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+    use solidcore::{Brep, Kernel};
+
+    const X: f64 = 14.4;
+    const Y: f64 = 2.0;
+    const Z: f64 = 3.0;
+    const TOOL_X0: f64 = -13.6;
+    /// The tolerance SolidCraft's bodies carry into a cut.
+    const TOL: f64 = 2e-5;
+
+    /// Where a tool ends along x, and its (y, z) corners over the block's top from high y to
+    /// low.
+    type Tool = (f64, &'static [(f64, f64)]);
+
+    /// Cuts whose merge keeps both faces of a coincident pair, which close a piece of their own.
+    const LEAVE_A_CRUMB: [Tool; 7] = [
+        ONE,
+        (
+            6.639199475445384,
+            &[
+                (2.6, -1.89424291633408e-5),
+                (0.9544083494564504, -1.4015626932558223e-5),
+                (-0.6000000000000001, 2.4902945248344332e-5),
+            ],
+        ),
+        (
+            8.931644357451031,
+            &[
+                (2.6, 5.422002864654319e-5),
+                (1.028580202957629, -2.7643987373285115e-5),
+                (-0.6000000000000001, -5.71450710094238e-5),
+            ],
+        ),
+        (
+            0.7898922523920924,
+            &[
+                (2.6, -1.8706885619961264e-5),
+                (0.8178512124051335, -1.882087141715567e-5),
+                (-0.6000000000000001, 1.594676310394832e-5),
+            ],
+        ),
+        (
+            6.2874605274340585,
+            &[
+                (2.6, -2.627297424165783e-5),
+                (1.6855386448205665, -2.6046521071533233e-5),
+                (0.4807379639112329, 1.5013739705325228e-5),
+                (-0.6000000000000001, 1.9019793561901465e-5),
+            ],
+        ),
+        (
+            8.136373234046241,
+            &[
+                (2.6, 2.758630946207671e-5),
+                (1.2894799125461092, -1.4935594805271645e-5),
+                (0.6636486955617826, -5.267213832561844e-5),
+                (-0.6000000000000001, -5.262411388589287e-5),
+            ],
+        ),
+        (
+            5.682520272394959,
+            &[
+                (2.6, 6.116412589358424e-5),
+                (1.513289301999067, -2.0285580155954337e-5),
+                (1.0719900070391817, -6.071914343105869e-5),
+                (-0.07246250080112748, 6.620442131937085e-5),
+                (-0.6000000000000001, 2.521212057892925e-5),
+            ],
+        ),
+    ];
+    const ONE: Tool = (
+        3.5262533672698546,
+        &[
+            (2.6, -1.7799065969371123e-5),
+            (0.8471965652717691, -1.490972468777188e-5),
+            (-0.6000000000000001, 1.4567352706334985e-5),
+        ],
+    );
+
+    fn kernel() -> Kernel {
+        Kernel {
+            fixes: UpstreamFixes::all(),
+            ..Default::default()
+        }
+    }
+
+    fn prism(k: &mut Kernel, section: &[(f64, f64)], x0: f64, x1: f64) -> Brep {
+        let at = |i: usize| {
+            let (y, z) = section[i % section.len()];
+            Point3::new(x0, y, z)
+        };
+        let cs: Vec<Curve> = (0..section.len())
+            .map(|i| Curve::from(create_line_segment(at(i), at(i + 1)).unwrap()))
+            .collect();
+        let refs: Vec<Option<&Curve>> = cs.iter().map(Some).collect();
+        create_linear_sweep(k, &refs, Vec3::new(1.0, 0.0, 0.0), x1 - x0, true).unwrap()
+    }
+
+    fn block(k: &mut Kernel) -> Brep {
+        prism(k, &[(0.0, -Z), (Y, -Z), (Y, 0.0), (0.0, 0.0)], 0.0, X)
+    }
+
+    /// The tool under the corners `top`, flat at z = -3.5.
+    fn tool(k: &mut Kernel, (x1, top): Tool) -> Brep {
+        let mut s = vec![(top[top.len() - 1].0, -3.5), (top[0].0, -3.5)];
+        s.extend_from_slice(top);
+        prism(k, &s, TOOL_X0, x1)
+    }
+
+    /// `a` less `b`, both at [`TOL`].
+    fn cut(k: &mut Kernel, mut a: Brep, mut b: Brep) -> Brep {
+        set_tolerance(k, &mut a, TOL, false, true).unwrap();
+        set_tolerance(k, &mut b, TOL, false, true).unwrap();
+        boolean_difference(k, a, b).unwrap_or_else(|e| panic!("refused: {e:?}"))
+    }
+
+    fn volume(k: &Kernel, b: &mut Brep) -> f64 {
+        let store = AttributeStore::default();
+        let attrs = PropertyAttributes {
+            store: &store,
+            key_of: &|_| ObjectKey(0),
+        };
+        brep_volume(k, b, 1e-9, &attrs).unwrap()
+    }
+
+    /// The regions other than the infinite one, whether manifold, and the level-2 check's
+    /// failures.
+    fn shape(k: &mut Kernel, b: &mut Brep) -> (usize, bool, usize) {
+        let regions = p1::regions(b, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&r| Some(r) != b.infinite_region())
+            .count();
+        let manifold = is_manifold_solid(b).unwrap();
+        let failures = check_brep(k, b, CheckLevel::Level2)
+            .unwrap()
+            .failure_count();
+        (regions, manifold, failures)
+    }
+
+    /// The area between the block's top and the polyline `top` where it runs below it, over the
+    /// block's width: what the cut leaves there of each unit of its length.
+    fn left_above(top: &[(f64, f64)]) -> f64 {
+        let mut area = 0.0;
+        for w in top.windows(2) {
+            let ((y1, z1), (y0, z0)) = (w[0], w[1]);
+            let z = |y: f64| z0 + (z1 - z0) * (y - y0) / (y1 - y0);
+            let (a, b) = (y0.max(0.0), y1.min(Y));
+            if a >= b {
+                continue;
+            }
+            let (za, zb) = (z(a), z(b));
+            let depth = (-za).max(-zb).max(0.0);
+            area += if za * zb >= 0.0 {
+                ((-za).max(0.0) + (-zb).max(0.0)) / 2.0 * (b - a)
+            } else {
+                // a triangle up to where it crosses the top
+                depth * (b - a) * depth / (za - zb).abs() / 2.0
+            };
+        }
+        area
+    }
+
+    /// `v` against the block less the tool's length of it, with what the tool leaves above
+    /// itself: each face lies on its exact plane and an edge up to the intersection tolerance,
+    /// the two bodies' 2e-5 together, off a face it bounds, so a sliver kept or merged away
+    /// changes the volume by at most twice that over the cut's part of P.
+    fn assert_volume(what: &str, v: f64, (x1, top): Tool) {
+        let want = X * Y * Z - x1 * (Y * Z - left_above(top));
+        let bound = 2.0 * (2.0 * TOL) * Y * x1;
+        assert!(
+            (v - want).abs() <= bound,
+            "{what}: volume {v}, closed form {want} +- {bound}"
+        );
+    }
+
+    /// The crumb goes and the block stays, one solid of the closed-form volume. Main returned
+    /// the block and the crumb as two solids touching along edges.
+    #[test]
+    fn a_cut_that_leaves_a_crumb_is_one_solid() {
+        for (i, t) in LEAVE_A_CRUMB.into_iter().enumerate() {
+            let mut k = kernel();
+            let a = block(&mut k);
+            let b = tool(&mut k, t);
+            let mut r = cut(&mut k, a, b);
+            assert_eq!(shape(&mut k, &mut r), (1, true, 0), "cut {i}");
+            let v = volume(&k, &mut r);
+            assert_volume(&format!("cut {i}"), v, t);
+        }
+    }
+
+    /// A sound part is kept however small: the block has a second lump, a cube of side 0.01,
+    /// whose 1e-6 mm³ are less than the crumb's 2e-5. The crumb goes, the cube stays.
+    #[test]
+    fn a_sound_part_smaller_than_the_crumb_stays() {
+        let mut k = kernel();
+        let a = block(&mut k);
+        let cube = create_box(&mut k, Point3::new(5.0, 5.0, 5.0), 0.01, 0.01, 0.01).unwrap();
+        let a = boolean_union(&mut k, a, cube).unwrap();
+        let b = tool(&mut k, ONE);
+        let mut r = cut(&mut k, a, b);
+        assert_eq!(shape(&mut k, &mut r), (2, true, 0));
+        assert_eq!(p1::faces(&r, None).unwrap().len(), 12);
+        let of_the_cube = p1::vertices(&r, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&v| r.vertex(v).unwrap().point.z > 1.0)
+            .count();
+        assert_eq!(of_the_cube, 8);
+    }
+
+    /// The tool's underside leans off the block's bottom too: a crumb on each side, and both go.
+    #[test]
+    fn two_crumbs_beside_one_body_both_go() {
+        let (x1, top) = ONE;
+        let bottom = [(2.5, -3e-5), (1.4, 2e-6), (-0.6, -6e-6)];
+        let mut section = top.to_vec();
+        section.extend(bottom.iter().rev().map(|&(y, z)| (y, -Z - z)));
+        let mut k = kernel();
+        let a = block(&mut k);
+        let b = prism(&mut k, &section, TOOL_X0, x1);
+        let mut r = cut(&mut k, a, b);
+        assert_eq!(shape(&mut k, &mut r), (1, true, 0));
+        let v = volume(&k, &mut r);
+        let want = X * Y * Z - x1 * (Y * Z - left_above(top) - left_above(&bottom));
+        assert!((v - want).abs() <= 8.0 * TOL * Y * x1, "{v}, want {want}");
+    }
+
+    fn kept_twice(e: &SolidError) -> bool {
+        matches!(
+            e.boolean_failure(),
+            Some(BooleanFailure::CoincidentPairKeptTwice { .. })
+        )
+    }
+
+    /// The sliver is part of the body where it lies on a face of it, here in the join of the
+    /// block and a tool whose ridge at y = 1.8087 runs 4.6e-5 above P: one face of the pair
+    /// lies between the sliver and the outside, the other between it and the rest of the body.
+    /// Refused by its cause, as before the crumbs went.
+    #[test]
+    fn a_sliver_on_a_face_of_the_body_is_refused() {
+        let mut k = kernel();
+        let a = block(&mut k);
+        let b = tool(
+            &mut k,
+            (
+                4.338406989639693,
+                &[
+                    (2.6, -5.474184533004175e-6),
+                    (1.8086615584312773, 4.6199883049968023e-5),
+                    (0.41104689950028017, 6.169916455596241e-6),
+                    (-0.6000000000000001, -3.419515637348e-5),
+                ],
+            ),
+        );
+        let e = boolean_union(&mut k, a, b).unwrap_err();
+        assert!(kept_twice(&e), "{e:?}");
+    }
+
+    /// Where the pair's two faces are all there is, nothing is left without them, and the
+    /// result is refused by its cause: the two cubes of `strip_cubes` 1.5e-5 deep in each other
+    /// share a wedge of 4.5e-9 mm³.
+    #[test]
+    fn a_result_that_is_only_the_crumb_is_refused() {
+        let mut k = Kernel::default();
+        let (a, b) = strip_cubes(&mut k, 1.5e-5);
+        let e = boolean_intersection(&mut k, a, b).unwrap_err();
+        assert!(kept_twice(&e), "{e:?}");
     }
 }
