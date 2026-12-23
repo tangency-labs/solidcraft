@@ -118,7 +118,6 @@ pub mod net_sheet;
 pub mod network;
 pub mod offset;
 pub mod offset_wall;
-pub mod opposite_rounds;
 pub mod order;
 pub mod ordered_solve;
 pub mod outline;

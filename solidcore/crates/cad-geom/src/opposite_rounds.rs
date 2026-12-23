@@ -6,7 +6,7 @@
 //! on its own, with no crease between their cylinders, so where they remove a common point its
 //! faces run through each other.
 
-use cad_geom::vector::{cross, dot, length};
+use crate::vector::{cross, dot, length};
 
 /// A flat face of the solid: its outward unit normal and a point of it.
 #[derive(Clone, Copy, Debug)]
