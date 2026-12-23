@@ -609,23 +609,29 @@ impl PathScope {
     pub fn new_reporting(roots: impl IntoIterator<Item = std::path::PathBuf>) -> (PathScope, Vec<RejectedRoot>) {
         let mut out = PathScope::default();
         for r in roots {
-            match std::fs::canonicalize(&r) {
-                Ok(c) => {
-                    if !out.roots.contains(&c) {
-                        out.roots.push(c);
-                    }
-                }
-                Err(e) => {
-                    let reason = if e.kind() == ErrorKind::NotFound { "it doesn't exist".to_string() } else { format!("it can't be resolved ({e})") };
-                    let rej = RejectedRoot { path: r, reason };
-                    if !out.rejected.contains(&rej) {
-                        out.rejected.push(rej);
-                    }
-                }
-            }
+            out.add_root(r);
         }
         let rejected = out.rejected.clone();
         (out, rejected)
+    }
+
+    /// Resolve one additional folder without re-resolving any earlier paths, including
+    /// rejected paths that may have become links since the scope was built.
+    pub fn add_root(&mut self, r: std::path::PathBuf) {
+        match std::fs::canonicalize(&r) {
+            Ok(c) => {
+                if !self.roots.contains(&c) {
+                    self.roots.push(c);
+                }
+            }
+            Err(e) => {
+                let reason = if e.kind() == ErrorKind::NotFound { "it doesn't exist".to_string() } else { format!("it can't be resolved ({e})") };
+                let rej = RejectedRoot { path: r, reason };
+                if !self.rejected.contains(&rej) {
+                    self.rejected.push(rej);
+                }
+            }
+        }
     }
 
     /// Like [`PathScope::new_reporting`], failing when `roots` is not empty and none of it could
@@ -1891,6 +1897,21 @@ mod tests {
             assert!(read_in_library(&a, &libraries, &["wrl"], 2).unwrap().is_err());
         });
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn adding_a_scratch_folder_does_not_admit_a_previously_missing_folder() {
+        let base = std::env::temp_dir().join(format!("solidcraft-vfs-add-root-{}", std::process::id()));
+        let missing = base.join("missing");
+        let scratch = base.join("scratch");
+        let mut scope = super::PathScope::new([missing.clone()]);
+        std::fs::create_dir_all(&missing).unwrap();
+        std::fs::create_dir(&scratch).unwrap();
+        scope.add_root(scratch.clone());
+        assert_eq!(scope.roots(), &[std::fs::canonicalize(scratch).unwrap()]);
+        assert_eq!(scope.rejected()[0].path, missing);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     /// Review of #205: a root is a folder, not a string prefix (`a` doesn't admit `ab`); a new

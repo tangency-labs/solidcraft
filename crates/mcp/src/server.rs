@@ -621,6 +621,7 @@ enum WatchMode {
 struct Agent {
     backend: Box<dyn Backend>,
     scope: Option<PathScope>,
+    pending_scratch: bool,
     /// The options from the command line and environment.
     options: Options,
     /// The options the app's Preferences ask for, once it has answered (`None`: not yet).
@@ -873,6 +874,17 @@ impl Tools for Agent {
         // save-as or open moves the design elsewhere (#7181).
         let open = self.backend.design_path();
         self.scope = self.scope.take().map(|s| s.with_design(open.as_deref()));
+        // Clients often list tools and terminate the process without closing stdin. Only
+        // create the private directory if a call actually needs a temporary picture.
+        let temporary_picture = name == "compare_picture" || (name == "screenshot" && args["path"].as_str().is_none_or(|p| p.trim().is_empty()));
+        if self.pending_scratch && temporary_picture {
+            self.pending_scratch = false;
+            if let Some(scope) = &mut self.scope
+                && let Some(dir) = crate::scratch_dir()
+            {
+                scope.add_root(dir);
+            }
+        }
         let scope = self.scope.clone();
         // Bridged, a call that names no `document` acts on this client's own tab (#27584). A batch
         // from a file is judged by the file's steps, read once, as the batch reads them: the batch
@@ -1251,6 +1263,7 @@ impl Server {
         let agent = Agent {
             backend,
             scope: None,
+            pending_scratch: false,
             options: Options::default(),
             app_options: None,
             listed: Options::default(),
@@ -1283,10 +1296,18 @@ impl Server {
         self.inner = self.inner.with_notifier(emit);
         self
     }
-    /// Confine the files tool calls may reach to `scope` (`None`: anywhere). `solidcraft-cli mcp`
-    /// always sets one unless started with `--allow-any-path` (docs/mcp.md).
+    /// Confine the files tool calls may reach to exactly `scope` (`None`: anywhere).
     pub fn with_path_scope(mut self, scope: Option<PathScope>) -> Self {
-        self.inner.tools().scope = scope;
+        let agent = self.inner.tools();
+        agent.scope = scope;
+        agent.pending_scratch = false;
+        self
+    }
+    /// Use the CLI's [`crate::agent_scope`] and allow a private scratch folder on demand.
+    pub fn with_agent_scope(mut self, scope: Option<PathScope>) -> Self {
+        let agent = self.inner.tools();
+        agent.pending_scratch = scope.is_some();
+        agent.scope = scope;
         self
     }
     /// Shape tool output with `options` (default: as always; `solidcraft-cli mcp --compact` or

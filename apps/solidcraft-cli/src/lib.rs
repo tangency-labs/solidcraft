@@ -2615,7 +2615,7 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
             solidcraft_mcp::Server::serve_http_sessions(listener, config.with_max_sessions(8), std::time::Duration::from_secs(3600), || {
                 let backend = fresh().map_err(std::io::Error::other)?;
                 Ok(solidcraft_mcp::Server::new(Box::new(backend))
-                    .with_path_scope(scope.clone())
+                    .with_agent_scope(scope.clone())
                     .with_options(options)
                     .with_step_log(step_log.clone()))
             })
@@ -2667,7 +2667,7 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
     match http {
         Some(http) => serve_mcp_http(http, |listener, config| {
             solidcraft_mcp::Server::new(backend)
-                .with_path_scope(scope)
+                .with_agent_scope(scope)
                 .with_options(options)
                 .with_step_log(step_log)
                 .serve_http_listener(listener, config)
@@ -2686,7 +2686,7 @@ fn serve_mcp(
     let stdin = std::io::BufReader::new(std::io::stdin());
     let stdout = std::io::stdout();
     solidcraft_mcp::Server::new(backend)
-        .with_path_scope(scope)
+        .with_agent_scope(scope)
         .with_options(options)
         .with_step_log(step_log)
         .serve_stdio(stdin, stdout)

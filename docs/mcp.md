@@ -303,7 +303,8 @@ Tool calls read, write and delete files only inside the server's folders:
 - SolidCraft's own recovery folder, so `doc.recovery_list`, `doc.recover` and
   `doc.recovery_discard` work out of the box (discarding deletes only real recovery entries);
 - the server's own scratch folder (a new private `solidcraft-mcp-*` folder in the temporary
-  folder), where `screenshot` without a `path` goes;
+  folder), created on the first `screenshot` without a `path` or `compare_picture` call.
+  Clients that only initialize the server or list tools leave no scratch folder;
 - every `--allow-path DIR` (repeat it for more). A folder named here is reached in full,
   hidden files included. A folder that does not exist (or can't be resolved) is left out and
   stderr says so (`allow-path DIR ignored: it doesn't exist`); the server still starts. In a
