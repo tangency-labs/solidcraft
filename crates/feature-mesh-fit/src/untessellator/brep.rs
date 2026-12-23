@@ -492,9 +492,11 @@ fn lay_out(
 /// goes, and both corners' other edges end at the one of the two nearer all the surfaces.
 ///
 /// Only where nothing of the shape goes with it: the corners are within the tolerance, the edge encloses nothing
-/// between them, every face there is on a surface, and all those surfaces hold the point far closer than the corners
-/// are apart (surfaces that cross tell two corners apart as far as they are). Each of the edge's faces keeps three
-/// edges or more, and no other face has both corners (it would touch itself there).
+/// between them, every face there is on a surface, and one of the corners is on all those surfaces far closer than the
+/// corners are apart (surfaces that cross tell two corners apart as far as they are). The corner is judged where it
+/// is: where the surfaces are tangent, a solve for their common point slides along the band where they are within
+/// the tolerance of each other, farther than the corners are apart. Each of the edge's faces keeps three edges or
+/// more, and no other face has both corners (it would touch itself there).
 fn join_corners(
     chains: &mut Vec<Vec<usize>>,
     sides: &mut Vec<(usize, usize)>,
@@ -541,9 +543,9 @@ fn join_corners(
         if on.len() != faces.len() {
             continue;
         }
-        // how far the surfaces' common point is from a corner, where they have one that near
+        // how far off the surfaces a corner is, where it is that near all of them
         let near = (0.01 * gap).max(1e-3 * tol);
-        let off = |v: usize| snap(pos[v], &on, near, near).map(|x| norm(sub(x, pos[v])));
+        let off = |v: usize| Some(on.iter().map(|s| s.distance(pos[v]).abs()).fold(0.0, f64::max)).filter(|&d| d <= near);
         let (keep, other) = match (off(va), off(vb)) {
             (Some(a), Some(b)) if b < a => (vb, va),
             (Some(_), _) => (va, vb),
