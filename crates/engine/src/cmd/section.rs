@@ -126,7 +126,7 @@ fn set_shown(s: &mut Session, ids: &[u64], shown: bool) {
 /// The change `p` asks for; the plane made, or null.
 fn change(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.section";
-    if bool_(p, "clear").unwrap_or(false) {
+    if flag(p, "clear", cmd)?.unwrap_or(false) {
         s.section.clear();
         s.section_hidden.clear();
         s.section_slices.clear();
@@ -221,7 +221,7 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         (offset, None, _) => offset.unwrap_or(0.0),
     };
     let origin = origin - normal * offset;
-    let normal = if bool_(p, "flip").unwrap_or(false) { -normal } else { normal };
+    let normal = if flag(p, "flip", cmd)?.unwrap_or(false) { -normal } else { normal };
     // `+ 0.0` turns a negative zero (a flipped axis, a plane's own cross product) into a plain zero in the reply.
     let normal = Vec3::new(normal.x + 0.0, normal.y + 0.0, normal.z + 0.0);
     let slice = length("slice")?;
@@ -231,7 +231,7 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
     if !origin.is_finite() || !normal.is_finite() || (normal.len() - 1.0).abs() > 1e-6 {
         return Err(bad(cmd, "the plane must be finite"));
     }
-    let hatch = match bool_(p, "hatch") {
+    let hatch = match flag(p, "hatch", cmd)? {
         Some(h) => h,
         None if add || replace.is_some() => s.section_hatch,
         None => true,
@@ -247,7 +247,7 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         set_shown(s, &[twin.id], true);
         s.section_hatch = hatch;
         s.refresh_display();
-        let mut made = json!({"id": twin.id, "origin": twin.origin, "normal": twin.normal, "hatch": hatch});
+        let mut made = json!({"id": twin.id, "origin": twin.origin, "normal": arr(twin.normal), "hatch": hatch});
         if let Some(t) = s.section_slices.get(&twin.id) {
             made["slice"] = json!(t);
         }
@@ -321,6 +321,15 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(made)
 }
 
+/// A true-or-false parameter: left out or null is `None`; anything but a boolean is refused, not
+/// read as left out.
+fn flag(p: &Value, key: &str, cmd: &str) -> Result<Option<bool>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_bool().map(Some).ok_or_else(|| bad(cmd, format!("`{key}` must be true or false"))),
+    }
+}
+
 /// Forget the slices of planes the section no longer has.
 fn prune_slices(s: &mut Session) {
     let known: Vec<u64> = s.section.iter().chain(&s.section_hidden).map(|c| c.id).collect();
@@ -355,7 +364,7 @@ fn reply(s: &Session, made: Value) -> Value {
     let planes: Vec<Value> = all
         .iter()
         .map(|(c, hidden)| {
-            let mut v = json!({"id": c.id, "origin": c.origin, "normal": c.normal, "hidden": hidden});
+            let mut v = json!({"id": c.id, "origin": c.origin, "normal": arr(c.normal), "hidden": hidden});
             if let Some(t) = s.section_slices.get(&c.id) {
                 v["slice"] = json!(t);
             }
@@ -418,8 +427,10 @@ fn axis_component(v: Vec3, i: usize) -> f64 {
     }
 }
 
+/// A vector as the replies give it, with plain zeros: `+ 0.0` turns a negative zero (one a plane
+/// of an older version kept) into 0.
 fn arr(v: Vec3) -> [f64; 3] {
-    [v.x, v.y, v.z]
+    [v.x + 0.0, v.y + 0.0, v.z + 0.0]
 }
 
 /// Every plane of the section by id, hidden ones included.
@@ -543,7 +554,7 @@ fn show(s: &mut Session, p: &Value) -> Result<Value> {
     let i = saved_index(s, p, cmd)?;
     let saved = s.doc.saved_sections.get(i).cloned().ok_or_else(|| bad(cmd, "no such saved section"))?;
     let state = state_of(&saved).map_err(|m| bad(cmd, m))?;
-    if bool_(p, "add").unwrap_or(false) {
+    if flag(p, "add", cmd)?.unwrap_or(false) {
         add_planes(s, &state, cmd)?;
         s.section_hatch = saved.hatch;
         s.refresh_display();
