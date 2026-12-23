@@ -2704,6 +2704,32 @@ fn a_cut_within_a_roll_laid_flat_is_kept() {
     }
 }
 
+/// Text cut through a sheet laid flat stays lettering in the flat DXF on a roll, wholly (x from
+/// about 49 to 55) or across the tangent line at x = 40 (from about 38 to 44). An H has 12
+/// straight edges, all on layer TEXT and none on CUT.
+#[test]
+fn text_cut_on_a_roll_laid_flat_stays_lettering() {
+    for x in [48, 37] {
+        let mut s = rolled_end_laid_flat();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": T, "name": "Mark"}));
+        run(&mut s, "sketch.text", json!({"text": "H", "at": [x, 25], "height": 8}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Mark", "distance": T, "operation": "cut", "direction": "negative"}));
+        let out = run(&mut s, "sheet.export_dxf", json!({}));
+        let codes: Vec<&str> = out["dxf"].as_str().unwrap_or_default().lines().map(str::trim).collect();
+        let (mut entity, mut text, mut cut) = ("", 0, 0);
+        for pair in codes.chunks(2) {
+            match pair {
+                ["0", kind] => entity = kind,
+                ["8", "TEXT"] if entity == "LINE" => text += 1,
+                ["8", "CUT"] if entity == "LINE" => cut += 1,
+                _ => {}
+            }
+        }
+        assert_eq!((text, cut), (12, 0), "at {x}");
+    }
+}
+
 /// A pocket on the roll of a sheet laid flat has nowhere in the sheet: still refused, and the
 /// sheet stays as it was.
 #[test]

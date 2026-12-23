@@ -5296,8 +5296,20 @@ impl SurfaceSheet {
     /// `regions` of a plane parallel to a flat panel, seen through it along the plane's normal,
     /// in the flat: through the panel nearest the plane of those that hold the first region's
     /// inner point (of two as near, the one with more material, then the first by name: never by
-    /// the panels' order). None where no panel does.
+    /// the panels' order). None where no panel does. Laid flat, the plane is read straight onto
+    /// the flat, whatever the regions lie on: a panel, a bend or a roll.
     pub fn flat_of(&self, plane: &Plane, regions: &[Region2]) -> Option<Vec<Region2>> {
+        if self.unfolded {
+            if self.flat.z.cross(plane.normal()).len() > 1e-6 {
+                return None;
+            }
+            let inv = self.flat.inverse();
+            let map = |p: Vec2| {
+                let q = inv.point(plane.to_world(p));
+                Vec2::new(q.x, q.y)
+            };
+            return Some(regions.iter().map(|r| rigid_region(r, map)).collect());
+        }
         let dev = self.develop().ok()?;
         let frames = crate::sheet_surface_cuts::frames(self, &dev).ok()?;
         let first = regions.first()?.interior_point();
