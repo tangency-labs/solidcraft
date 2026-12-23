@@ -6,8 +6,9 @@
 //!   no record of the cut is kept. Where it reaches an edge a rip cut the panel back to (the gap
 //!   that closes a corner), it runs on across the rip's lap to the rip's line: the panel's
 //!   outline runs to that line, past its material, and the rip cuts back what is left of it;
-//! - where it gives a panel material back within a cut-out, through the sheet with square walls
-//!   (a round in an inside corner of the cut-out), the panel's outline holds it;
+//! - where it gives a panel material back, through the sheet with square walls (a round or a
+//!   chamfer in an inside corner of a cut-out or of the outline), the panel's outline holds it, and
+//!   a cut across a joint that took it before loses it;
 //! - where it stops inside the thickness on a floor parallel to the panel, the panel keeps a
 //!   recess, from its own face or the face one thickness into the material, to the floor's depth;
 //!   a later cut through a recess takes it with the material;
@@ -1916,7 +1917,11 @@ pub(crate) fn cut(
         return Err("can't be kept in the sheet yet: it reaches a bend or a seam".into());
     }
     let built = out.build().map_err(|e| e.to_string())?;
-    if weigh {
+    // A change that gave material back, or that left the sheet as it was though it made walls, is
+    // weighed always: it must never be dropped without a word (#37307).
+    let unread =
+        !walls.is_empty() && out.sheet == sk.sheet && out.loose == sk.loose && out.recesses == sk.recesses && out.countersinks == sk.countersinks;
+    if weigh || read.gave_back || unread {
         weighed(sk, &out, &built, now, read.shadowed)?;
     }
     Ok((out, built))
@@ -2039,6 +2044,8 @@ fn names(sk: &SurfaceSheet, pieces: &[(Piece, Region2)], reach: &BTreeSet<usize>
 #[derive(Default)]
 struct Read {
     shadowed: bool,
+    /// Whether the feature gave a panel material back (see [`given_back`]).
+    gave_back: bool,
     claimed: BTreeSet<usize>,
 }
 
@@ -2338,19 +2345,19 @@ fn onto_panels(
             .transpose()
             .map_err(|e| e.to_string())?
             .unwrap_or_default();
-        // What the feature gave back to the panel within its holes (a round in an inside corner
-        // of a cut-out) is the panel's own: its region grows by it, and its walls are read there.
+        // What the feature gave back to the panel (a round or a chamfer in an inside corner of a
+        // cut-out or of its outline) is the panel's own: its region grows by it, the sheet's cuts
+        // that took it before lose it, and its walls are read there.
         let (region, origins, here) = match rest.as_deref() {
-            Some(w) if plane => {
-                let others: Vec<usize> = w.iter().copied().filter(|f| !here.contains(f)).collect();
-                match given_back(sk, p, now, &qb, &slab, frame, &others, tol, sag)? {
-                    Some((grown, origins)) => {
-                        let here = within(&qb, &slab, &grown, w, tol * 100.0, sag).map_err(|e| e.to_string())?;
-                        (grown, origins, here)
-                    }
-                    None => (panel.region.clone(), sk.panel_origins(p), here),
+            Some(w) if plane => match given_back(sk, &dev, p, (was, &qa), (now, &qb), &slab, frame, w, &here, tol, sag)? {
+                Some(given) => {
+                    let here = within(&qb, &slab, &given.region, w, tol * 100.0, sag).map_err(|e| e.to_string())?;
+                    fill_cuts(&mut out.sheet.cuts, &dev, p, &given.material, tol)?;
+                    taken.gave_back = true;
+                    (given.region, given.origins, here)
                 }
-            }
+                None => (panel.region.clone(), sk.panel_origins(p), here),
+            },
             _ => (panel.region.clone(), sk.panel_origins(p), here),
         };
         taken.claimed.extend(here.iter().copied());
@@ -2625,58 +2632,167 @@ pub(crate) fn keep_overhangs(sk: &SurfaceSheet, out: &mut SurfaceSheet) -> std::
     Ok(())
 }
 
-/// Panel `p` of `sk` grown by what `now` has of it within its holes, when that is what the
-/// feature's walls `others` (the ones not read in the panel's region, in its `slab`) lie on:
-/// material through the panel with square walls, joined to the panel (a round in an inside corner
-/// of a cut-out). None where the walls lie elsewhere, or what the holes hold is anything else
-/// (a recess, a piece apart from the panel): that is read, or refused, as before. A loose piece
-/// of the panel in a hole (see [`Loose`]) is its own, not the panel's.
+/// What a feature gave back to a panel (see [`given_back`]): the panel's region grown by it, where
+/// its edges come from, and the material itself, in the panel's chart.
+struct Given {
+    region: Region2,
+    origins: crate::sheet_surface::RegionOrigins,
+    material: Vec<Region2>,
+}
+
+/// Panel `p` of `sk` (laid out as `dev`) grown by the material `now` has in its slab that `was` had
+/// not, when the feature's `walls` bound such: material through the panel with square walls, joined
+/// to the panel, in one of its holes, in a corner of its outline, or where a cut of the sheet's
+/// across a joint took it (a round or a chamfer in an inside corner). `here` are the walls read in
+/// the panel's region as it is. None where no wall lies in what the panel lacks, or where what is
+/// there is anything else (a recess, a piece apart from the panel, material on another piece of the
+/// flat or beside a bend past its tangent line): that is read, or refused, as before.
 #[allow(clippy::too_many_arguments)]
 fn given_back(
     sk: &SurfaceSheet,
+    dev: &Development,
     p: usize,
-    now: &Body,
-    qb: &Query,
+    (was, qa): (&Body, &Query),
+    (now, qb): (&Body, &Query),
     slab: &Slab,
     frame: &Rigid3,
-    others: &[usize],
+    walls: &[usize],
+    here: &[usize],
     tol: f64,
     sag: f64,
-) -> std::result::Result<Option<(Region2, crate::sheet_surface::RegionOrigins)>, String> {
-    let Some(panel) = sk.sheet.panels.get(p) else { return Ok(None) };
-    if others.is_empty() || panel.region.holes.is_empty() {
+) -> std::result::Result<Option<Given>, String> {
+    let (Some(panel), Some(at)) = (sk.sheet.panels.get(p), dev.placements.get(p).copied().flatten()) else { return Ok(None) };
+    // An inside corner lies in the box of the panel's outline, and so does what fills it.
+    let bounds = loop_box(&panel.region.outer);
+    let (lo, hi) = (bounds.min, bounds.max);
+    let space = Region2 { outer: Loop2::polygon(&[lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]).ccw(), holes: Vec::new() };
+    let near = tol * 100.0;
+    let others: Vec<usize> = walls.iter().copied().filter(|f| !here.contains(f)).collect();
+    let beyond = !others.is_empty() && !within(qb, slab, &space, &others, near, sag).map_err(|e| e.to_string())?.is_empty();
+    // A wall in the panel's region lies in what the panel lacks only where a cut of the sheet's
+    // took it.
+    let in_a_cut = || {
+        !here.is_empty()
+            && sk.sheet.cuts.iter().any(|c| {
+                dev.placements.get(c.panel).copied().flatten().is_some_and(|from| {
+                    let region = from.region(&c.region);
+                    here.iter().any(|f| {
+                        wall_middles(qb, *f, frame).iter().any(|m| region_holds(&region, at.point(*m)) && outline_gap(&region, at.point(*m)) > near)
+                    })
+                })
+            })
+    };
+    if !beyond && !in_a_cut() {
         return Ok(None);
     }
-    let outline = Region2 { outer: panel.region.outer.clone(), holes: Vec::new() };
-    if within(qb, slab, &outline, others, tol * 100.0, sag).map_err(|e| e.to_string())?.is_empty() {
-        return Ok(None);
-    }
-    let holes: Vec<Region2> = panel.region.holes.iter().map(|h| Region2 { outer: h.ccw(), holes: Vec::new() }).collect();
-    let loose: Vec<Region2> = sk.loose.iter().filter(|l| l.panel == p).map(|l| l.region.clone()).collect();
-    let holes = if loose.is_empty() { holes } else { planar_regions_boolean(&holes, &loose, BoolOp::Cut, tol).map_err(|e| e.to_string())? };
     let t = sk.sheet.thickness;
-    let o = on_panel(now, qb, frame, t, &holes, tol, tol, None).map_err(|e| e.to_string())?;
-    if o.near.is_empty() || !o.near_floors.is_empty() || !o.far_floors.is_empty() || !o.countersinks.is_empty() {
+    let read = |b: &Body, q: &Query| on_panel(b, q, frame, t, std::slice::from_ref(&space), tol, tol, None).map_err(|e| e.to_string());
+    let (before, after) = (read(was, qa)?, read(now, qb)?);
+    let cut = |a: &[Region2], b: &[Region2]| planar_regions_boolean(a, b, BoolOp::Cut, tol).map_err(|e| e.to_string());
+    // Slivers the booleans leave along shared edges are no material.
+    let solid = |list: Vec<Region2>| -> Vec<Region2> {
+        list.into_iter().filter(|r| area(std::slice::from_ref(r)) > tol * 10.0 * perimeter(std::slice::from_ref(r)).max(1.0)).collect()
+    };
+    let had = |own: &[Region2], floors: &[(f64, Region2)]| own.iter().cloned().chain(floors.iter().map(|x| x.1.clone())).collect::<Vec<_>>();
+    let gained = solid(cut(&after.near, &had(&before.near, &before.near_floors))?);
+    let far = solid(cut(&after.far, &had(&before.far, &before.far_floors))?);
+    if gained.is_empty() {
         return Ok(None);
     }
-    // Square walls: each face sees the material wherever the other does.
-    let slack = tol * 10.0 * perimeter(&o.near).max(1.0);
-    let off = |a: &[Region2], b: &[Region2]| planar_regions_boolean(a, b, BoolOp::Cut, tol).map(|r| area(&r)).map_err(|e| e.to_string());
-    if off(&o.near, &o.far)? > slack || off(&o.far, &o.near)? > slack {
+    // Square walls: each face sees the new material wherever the other does.
+    let slack = tol * 10.0 * perimeter(&gained).max(1.0);
+    if area(&cut(&gained, &far)?) > slack || area(&cut(&far, &gained)?) > slack {
         return Ok(None);
     }
-    // Not [`union`]: what was given back lies in a hole's box, which that reads as apart.
+    // The flat must have room for it, and it must fold with the panel alone.
+    let flat: Vec<Region2> = gained.iter().map(|r| at.region(r)).collect();
+    let pieces = crate::sheet_surface::pieces(dev, &[], &[], &mut FlatWork::new()).map_err(|e| e.to_string())?.geometry;
+    for (piece, region) in &pieces {
+        if *piece == Piece::Panel(p) || !flat.iter().any(|g| loop_box(&g.outer).inflated(near).meets(&loop_box(&region.outer))) {
+            continue;
+        }
+        let one = std::slice::from_ref(region);
+        if area(&planar_regions_boolean(&flat, one, BoolOp::Intersect, tol).map_err(|e| e.to_string())?) > slack {
+            return Ok(None);
+        }
+        let (Piece::Zone(z) | Piece::Tab(z, _)) = *piece else { continue };
+        let Some(zone) = dev.zones.get(z) else { continue };
+        let joined = planar_regions_boolean(&flat, one, BoolOp::Union, tol).map_err(|e| e.to_string())?;
+        let shared = (perimeter(&flat) + perimeter(one) - perimeter(&joined)) / 2.0;
+        if shared <= tol * 10.0 {
+            continue;
+        }
+        // Beside the bend, it may run along the panel's tangent line, never along the bend's end.
+        let line = if zone.panels.first() == Some(&p) {
+            Some((zone.near, zone.far))
+        } else {
+            (zone.panels.get(1) == Some(&p)).then_some((zone.far, zone.near))
+        };
+        let Some(([a, b], [c, _])) = line else { return Ok(None) };
+        let Some(d) = (b - a).normalized() else { return Ok(None) };
+        let toward = if (c - a).dot(d.perp()) > 0.0 { d.perp() } else { -d.perp() };
+        if flat.iter().flat_map(|g| &g.outer.segs).flat_map(|s| extremes(s, &[toward])).any(|x| (x - a).dot(toward) > near) {
+            return Ok(None);
+        }
+    }
+    // Not [`union`]: what was given back in a hole lies in the hole's box, which that reads as apart.
     let grown = crate::sheet_surface::compose_regions(
-        solidcraft_kernel::planar_regions_boolean_with_history(std::slice::from_ref(&panel.region), &o.near, BoolOp::Union, tol)
+        solidcraft_kernel::planar_regions_boolean_with_history(std::slice::from_ref(&panel.region), &gained, BoolOp::Union, tol)
             .map_err(|e| e.to_string())?,
         &[sk.panel_origins(p)],
         &[],
         &mut crate::sheet::FlatWork::new(),
     );
     Ok(match <[(Region2, crate::sheet_surface::RegionOrigins); 1]>::try_from(grown.geometry.into_iter().zip(grown.origins).collect::<Vec<_>>()) {
-        Ok([one]) => Some(one),
+        Ok([(region, origins)]) => Some(Given { region, origins, material: gained }),
         Err(_) => None,
     })
+}
+
+/// The middles of the edges of `q`'s face `f`, in the chart of `frame`.
+fn wall_middles(q: &Query, f: usize, frame: &Rigid3) -> Vec<Vec2> {
+    let from = frame.inverse();
+    q.face_loops(f)
+        .into_iter()
+        .flatten()
+        .filter_map(|l| match l {
+            TopoLoop::Edges(edges) => Some(edges),
+            TopoLoop::Vertex(_) => None,
+        })
+        .flatten()
+        .filter_map(|(edge, _)| {
+            let e = edge as usize;
+            let [t0, t1] = q.edge_interval(e)?;
+            let (p, _) = q.edge_at(e, 0.5 * (t0 + t1))?;
+            let c = from.point(p);
+            Some(Vec2::new(c.x, c.y))
+        })
+        .collect()
+}
+
+/// Takes `material` (in panel `p`'s chart), given back to the panel, out of the sheet's `cuts` that
+/// took it before; a cut left with nothing goes.
+fn fill_cuts(cuts: &mut Vec<Cut>, dev: &Development, p: usize, material: &[Region2], tol: f64) -> std::result::Result<(), String> {
+    let Some(at) = dev.placements.get(p).copied().flatten() else { return Ok(()) };
+    let flat: Vec<Region2> = material.iter().map(|r| at.region(r)).collect();
+    let mut kept = Vec::with_capacity(cuts.len());
+    for c in cuts.drain(..) {
+        let Some(from) = dev.placements.get(c.panel).copied().flatten() else {
+            kept.push(c);
+            continue;
+        };
+        let (place, back) = (loop_box(&from.region(&c.region).outer), from.inverse());
+        let mine: Vec<Region2> = flat.iter().filter(|g| loop_box(&g.outer).meets(&place)).map(|g| back.region(g)).collect();
+        let one = std::slice::from_ref(&c.region);
+        if mine.is_empty() || area(&planar_regions_boolean(one, &mine, BoolOp::Intersect, tol).map_err(|e| e.to_string())?) <= tol * 10.0 {
+            kept.push(c);
+            continue;
+        }
+        let left = planar_regions_boolean(one, &mine, BoolOp::Cut, tol).map_err(|e| e.to_string())?;
+        kept.extend(left.into_iter().map(|region| Cut { panel: c.panel, region }));
+    }
+    *cuts = kept;
+    Ok(())
 }
 
 /// Whether the panel on side `k` of a bend's `zone` (0 its `a` panel, 1 its `b` one) still holds
@@ -2841,24 +2957,7 @@ fn outline_gap(g: &Region2, p: Vec2) -> f64 {
 /// Those of `gone` (regions in the chart of `frame`, the flat's) that the walls `group` of `q`'s
 /// body run round: the middle of an edge of theirs lies on its outline, within `near`.
 fn bounded(q: &Query, frame: &Rigid3, group: &[usize], gone: &[Region2], near: f64) -> Vec<usize> {
-    let from = frame.inverse();
-    let middles: Vec<Vec2> = group
-        .iter()
-        .filter_map(|f| q.face_loops(*f))
-        .flatten()
-        .filter_map(|l| match l {
-            TopoLoop::Edges(edges) => Some(edges),
-            TopoLoop::Vertex(_) => None,
-        })
-        .flatten()
-        .filter_map(|(edge, _)| {
-            let e = edge as usize;
-            let [t0, t1] = q.edge_interval(e)?;
-            let (p, _) = q.edge_at(e, 0.5 * (t0 + t1))?;
-            let c = from.point(p);
-            Some(Vec2::new(c.x, c.y))
-        })
-        .collect();
+    let middles: Vec<Vec2> = group.iter().flat_map(|f| wall_middles(q, *f, frame)).collect();
     (0..gone.len()).filter(|k| gone.get(*k).is_some_and(|g| middles.iter().any(|m| outline_gap(g, *m) <= near))).collect()
 }
 

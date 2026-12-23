@@ -977,7 +977,7 @@ pub(crate) fn around(region: &Region2) -> f64 {
     ys.iter().sum::<f64>() / ys.len().max(1) as f64
 }
 
-/// Those of `walls` that lie in the panel `region` of `slab`: every point of their edges within
+/// Those of `walls` that lie in the panel `region` of `slab`: every point read of their edges within
 /// the thickness and on the region, or on its outline within `near`. A wall that isn't a face of
 /// `q`'s record is [`crate::DocError::Missing`].
 pub(crate) fn within(q: &Query, slab: &Slab, region: &Region2, walls: &[usize], near: f64, sag: f64) -> DocResult<Vec<usize>> {
@@ -991,7 +991,13 @@ pub(crate) fn within(q: &Query, slab: &Slab, region: &Region2, walls: &[usize], 
     let mut out = Vec::new();
     for &f in walls {
         let inside = face_loops(q, f)?.iter().all(|l| match l {
-            TopoLoop::Edges(edges) => edges.iter().all(|oe| q.edge_points(oe.0 as usize, sag).is_some_and(|pts| pts.iter().all(|(_, p)| on(*p)))),
+            // A straight edge's points are its ends: its middle says whether it runs across a
+            // corner outside the region (#37307).
+            TopoLoop::Edges(edges) => edges.iter().all(|oe| {
+                let e = oe.0 as usize;
+                let middle = q.edge_interval(e).and_then(|[a, b]| q.edge_at(e, 0.5 * (a + b)));
+                middle.is_none_or(|(p, _)| on(p)) && q.edge_points(e, sag).is_some_and(|pts| pts.iter().all(|(_, p)| on(*p)))
+            }),
             TopoLoop::Vertex(_) => true,
         });
         if inside {

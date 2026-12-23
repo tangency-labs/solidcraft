@@ -390,6 +390,51 @@ fn a_round_in_an_inside_corner_of_a_cut_out_is_an_arc_of_the_cut_out() {
     }
 }
 
+/// A chamfer or a round in an inside corner of a notch open to the sheet's edge, or of a cut-out,
+/// gives the panel material back (#37307). A 5 mm chamfer adds the corner's triangle, 5 · 5 / 2 · T,
+/// and a 5 mm round the part of a 5 mm square outside its quarter circle, (1 − π/4) · 25 · T. The
+/// chamfer was reported done and dropped, and the round refused as reaching a bend, though the bend
+/// is 40 mm away. Read whether each step is checked or not, folded and with the sheet shown flat.
+#[test]
+fn a_chamfer_or_round_in_an_inside_corner_of_a_notch_adds_its_material() {
+    let (chamfer, round) = (12.5 * T, (1.0 - PI / 4.0) * 25.0 * T);
+    // The cut, its inside corner, and whether it is a notch across the bend, cut in the flat.
+    let notch = ([40.0, -10.0], [60.0, 20.0], [60, 20, 1], false);
+    let cut_out = ([40.0, 10.0], [60.0, 30.0], [60, 30, 1], false);
+    let across = ([40.0, 40.0], [60.0, 100.0], [60, 40, 1], true);
+    for (p0, p1, corner, crosses) in [notch, cut_out, across] {
+        for (command, size, more) in [("solid.chamfer", "distance", chamfer), ("solid.fillet", "radius", round)] {
+            for (flat, checked) in [(false, true), (false, false), (true, true)] {
+                let case = format!("{command} at {corner:?}, flat {flat}, checked {checked}");
+                let mut s = plate();
+                if !checked {
+                    s.set_validation(solidcraft_kernel::Validation::default());
+                }
+                run(&mut s, "sheet.flange", json!({"edges": [[50, 60, T]], "height": 20}));
+                if flat || crosses {
+                    run(&mut s, "sheet.unfold", json!({}));
+                }
+                engrave(&mut s, "Notch", T, p0, p1, T, true);
+                if crosses && !flat {
+                    run(&mut s, "sheet.refold", json!({}));
+                }
+                let before = exact_volume(&s);
+                run(&mut s, command, json!({"edges": [corner], size: 5, "tangent_chain": false}));
+                let want = before + more;
+                assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{case}: {} vs {want}", exact_volume(&s));
+                // The sheet folds and unfolds with it.
+                let turns = if flat { ["sheet.refold", "sheet.unfold"] } else { ["sheet.unfold", "sheet.refold"] };
+                let mut volumes = Vec::new();
+                for turn in turns {
+                    run(&mut s, turn, json!({}));
+                    volumes.push(exact_volume(&s));
+                }
+                assert!((volumes[1] - want).abs() < 1e-6 * want, "{case}, turned: {} vs {want}", volumes[1]);
+            }
+        }
+    }
+}
+
 /// Through-thickness rounds in a cutout ending on the bend's tangent line stay in the flat
 /// panel. Each round puts back the part of a square outside a quarter circle (#27298).
 #[test]
