@@ -1267,7 +1267,7 @@ fn build_to(
             .assembly
             .mirrors
             .iter()
-            .filter(|m| occurrences.contains_key(&m.occurrence) && occurrences.contains_key(&m.source))
+            .filter(|m| occurrences.contains_key(&m.occurrence) && occurrences.contains_key(&m.source) && components.contains_key(&m.frame))
             .flat_map(|m| solidcraft_doc::plane_expressions(&m.plane));
         // So do the quantities and built part numbers of the components that come along.
         // A component copied into keeps its own, so the source root's are not read (Break Link).
@@ -1744,6 +1744,17 @@ fn build_to(
             copy.occurrence = occurrence;
             copy.source = *occurrences.get(&mirror.source).ok_or_else(outside)?;
             copy.frame = *components.get(&mirror.frame).ok_or_else(outside)?;
+            // A plane may name a placement, or a generated parameter, that the copy does not have:
+            // either would leave the copy's mirror following the original.
+            if super::component::reparent::reads_placements(&mirror.plane, |path| {
+                !path.is_empty() && !path.iter().any(|id| source_roots.contains(id) || occurrences.contains_key(id))
+            }) || solidcraft_doc::plane_expressions(&mirror.plane)
+                .iter()
+                .flat_map(|e| solidcraft_doc::expr::references(e))
+                .any(|name| generated_parameters.contains(name.as_str()) && !parameters.contains_key(&name))
+            {
+                return Err(outside());
+            }
             // Offsets typed in another design's units keep them.
             if let Some((units, values)) = &other_units {
                 let mut kind = FeatureKind::Sketch { plane: copy.plane, sketch: Default::default() };

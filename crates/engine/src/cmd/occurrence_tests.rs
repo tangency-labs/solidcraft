@@ -2699,6 +2699,26 @@ fn a_pasted_subassembly_keeps_its_mirrored_part_following_the_copy() {
     assert_eq!(s.doc.assembly.mirrors.len(), 1);
     let notices = pasted["notices"].to_string();
     assert!(notices.contains("no longer follows its mirror"), "{notices}");
+
+    // Nor is another part's origin plane, though the mirror's frame is Rig's.
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (_, other) = created(&mut s, "Other");
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+    s.doc_mut().assembly.mirrors.clear();
+    run(&mut s, "component.activate", json!({"component": rig}));
+    run(&mut s, "solid.mirror", json!({"components": ["Plate"], "plane": format!("o:{other}/origin/YZ"), "as": "instance"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let pasted = run(&mut s, "component.paste_new", json!({"component": rig, "translate": [0, 600, 0]}));
+    assert_eq!(s.doc.assembly.mirrors.len(), 1, "{pasted}");
+    assert!(pasted["notices"].to_string().contains("no longer follows its mirror"), "{pasted}");
+
+    // Nor is an offset by a dimension of the other part's box.
+    let outside = s.doc.features.iter().rev().find_map(|f| f.param_names.first().cloned()).unwrap();
+    let base = Box::new(solidcraft_doc::PlaneRef::Origin { name: "YZ".into() });
+    s.doc_mut().assembly.mirrors[0].plane = solidcraft_doc::PlaneRef::Offset { base, distance: outside.as_str().into() };
+    let pasted = run(&mut s, "component.paste_new", json!({"component": rig, "translate": [0, 800, 0]}));
+    assert_eq!(s.doc.assembly.mirrors.len(), 1, "{pasted}");
+    assert!(pasted["notices"].to_string().contains("no longer follows its mirror"), "{pasted}");
 }
 
 /// The Mirror window sends a picked face as the plane: a component is mirrored across it as a
