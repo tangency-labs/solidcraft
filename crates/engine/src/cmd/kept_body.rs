@@ -147,7 +147,7 @@ impl Session {
             let faces = solidcraft_doc::naming::face_names(saved);
             let wanted: Vec<bool> =
                 faces.iter().map(|name| !name.is_empty() && named.has(k.base, name) && !self.doc.kept_faces.contains_key(name)).collect();
-            if !wanted.contains(&true) || difference(first, now).is_none() {
+            if !wanted.contains(&true) || difference(first, Some(now)).is_none() {
                 continue;
             }
             for (old, new) in faces.iter().zip(rebuilt_names(saved, None, first, &wanted)) {
