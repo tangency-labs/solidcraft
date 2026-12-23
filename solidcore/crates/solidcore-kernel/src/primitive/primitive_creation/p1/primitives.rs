@@ -1907,10 +1907,10 @@ impl PrimitiveCreation {
                     match stitched {
                         Err(e) if !at_tolerance || e.is_unported_or_cancelled() => return Err(e),
                         Err(_) => return Err(too_small()),
-                        Ok(_) if at_tolerance && brep.face_list().len() < built => {
+                        Ok(()) if at_tolerance && brep.face_list().len() < built => {
                             return Err(too_small());
                         }
-                        Ok(_) => {}
+                        Ok(()) => {}
                     }
                 }
             } else {
