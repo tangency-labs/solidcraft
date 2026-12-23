@@ -757,7 +757,7 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   (strips side by side, a strip a notch splits) is cut together too, each blend no further than
   the flat faces its own pick ends on (`plan_past_overlapping_strips`, `RunOut::pick_span`), as a
   plain notched edge's blend ends at the notch.
-  A chamfer whose edge ends at the wall of a round hole runs on to that wall, where every corner it
+  A blend whose edge ends at the wall of a round hole runs on to that wall, where every corner it
   has past the edge's end is on the wall (`PickEnd`). Where its bar would get past the hole to a part
   of the edge that was not picked, it stops at the edge's end and that part stays sharp. Chamfers that take
   all that a boss on an end face stands on are refused (`Error::ChamferUnderBoss`, ops
@@ -777,9 +777,9 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   `a_strip_with_something_beside_it_is_not_cut_through_that`,
   `a_strip_with_something_on_it_is_still_refused`,
   `a_strip_s_edges_that_end_at_a_side_hole_are_chamfered_to_its_wall`,
+  `a_strip_s_edges_picked_above_a_side_hole_are_rounded_to_its_wall_and_not_below_it`,
   `a_strip_s_chamfer_wider_than_the_side_hole_it_ends_at_stops_at_the_edge_s_end`,
   `a_strip_s_chamfers_under_a_whole_boss_are_refused_and_say_so`,
-  `a_boss_whose_whole_foot_a_strip_s_chamfers_take_goes_with_it`,
   `both_edges_of_an_uneven_strip_are_rounded_and_with_a_boss_on_it_refused`,
   `a_strip_with_a_pocket_under_its_round_s_contact_is_refused_not_left_sharp`,
   `strips_side_by_side_are_blended_past_a_notch_in_an_outer_edge`,
@@ -792,7 +792,8 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   the cube's top edges) is built as the blend of the part with that face taken out and its
   neighbours extended to meet (Delete Face's heal): the picked edges kept and the new edges
   between faces across picked edges of it are blended, and the result is taken only where it lies
-  within the part as it was, so the heal's fill is all taken off again. Every face is the kernel's
+  within the part as it was, so the heal's fill is all taken off again. It is not taken either where an edge
+  nobody picked, in line with a picked one past an opening, went with it. Every face is the kernel's
   own. A chamfer cuts back from each picked edge, not from where the neighbours would meet, so its
   refusal stands. (`blend::consume`, ops `blend::consume::blend_consuming_faces`.) Test: `blend_room.rs`
   `a_corner_of_rounds_swallows_a_small_cut_of_its_upright_edge`.

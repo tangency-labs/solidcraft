@@ -32,6 +32,10 @@ pub struct Consume {
     /// A point on each picked edge not on a swallowed face, its middle: found again on the part
     /// with the faces taken out.
     pub kept: Vec<Point3>,
+    /// The middles of the edges nobody picked that lie on the line of a picked edge of a swallowed
+    /// face, past an opening that cuts that line: the healed part's edge has no edge on its own
+    /// line there to stop its round, so these must still be edges of the result.
+    pub sharp: Vec<Point3>,
     /// The distance points are found within: a billionth of the part's size.
     pub tolerance: f64,
     /// The volume of the blend outside the part as it was below which it lies within it: a
@@ -69,9 +73,11 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Op
     let mut beyond = BTreeSet::new();
     let mut answer = BTreeSet::new();
     let mut kept = Vec::new();
+    let mut lines = Vec::new();
     for &e in picked {
         let faces = edge::faces(b, e, None)?;
         if faces.iter().any(|f| swallowed.contains(f)) {
+            lines.extend(points_on(k, b, e)?);
             for f in faces.into_iter().filter(|f| !swallowed.contains(f)) {
                 beyond.insert(f);
                 if !runs_on(b, e, f, picked, &swallowed)? {
@@ -92,14 +98,46 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Op
     if !(part > 0.0 && part.is_finite()) {
         return Ok(None);
     }
+    let tolerance = (part * 1e-9).max(1e-9);
+    let mut sharp = Vec::new();
+    for e in b.edge_list().to_vec() {
+        if picked.contains(&e) || lines.is_empty() {
+            continue;
+        }
+        let Some(on) = points_on(k, b, e)? else {
+            continue;
+        };
+        let along = |&[start, _, end]: &[Point3; 3]| {
+            (end - start).length_and_unit().is_some_and(|(_, u)| {
+                on.iter()
+                    .all(|&p| (p - start).cross(u).length() <= tolerance)
+            })
+        };
+        if lines.iter().any(along) {
+            sharp.push(on[1]);
+        }
+    }
     Ok(Some(Consume {
         swallowed: swallowed.into_iter().collect(),
         beyond: beyond.into_iter().collect(),
         answer: answer.into_iter().collect(),
         kept,
-        tolerance: (part * 1e-9).max(1e-9),
+        sharp,
+        tolerance,
         outside: part * part * part * 1e-12,
     }))
+}
+
+/// Where `e` starts, its middle and where it ends; `None` without a curve or an end vertex.
+fn points_on(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<Option<[Point3; 3]>> {
+    let (Some(s), Some(t)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
+        return Ok(None);
+    };
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None);
+    };
+    let middle = curve.evaluate_point(k, edge::interval(b, e)?.evaluate(0.5))?;
+    Ok(Some([vertex::point(b, s)?, middle, vertex::point(b, t)?]))
 }
 
 /// Whether at each end of `e` another of `picked`, on no swallowed face, bounds `face` too.

@@ -38,7 +38,7 @@ use crate::{Body, BooleanOp, Error, Result};
 /// module says. `body` takes the result; the faces the blend made, by index in its face list.
 /// `None`, `body` untouched, where a pick would go unanswered (a strip's end edge picked besides
 /// its sides), `kind` is not a round of circular section, no face has two picked edges, the heal or the blend gives
-/// nothing, or the blend does not lie within the part.
+/// nothing, the blend runs on past an opening on to edges nobody picked, or the blend does not lie within the part.
 ///
 /// # Errors
 /// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
@@ -84,6 +84,7 @@ pub(super) fn blend_consuming_faces(
         beyond,
         answer,
         kept,
+        sharp,
         tolerance,
         outside: within,
     }) = planned
@@ -189,6 +190,18 @@ pub(super) fn blend_consuming_faces(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Err(_) => return Ok(None),
     };
+    // past an opening the edges in line with a picked one were not picked: they are still there
+    let still_sharp = with_body("blend_consuming_faces", &healed, |k, b| {
+        for &m in &sharp {
+            if edges_through(k, b, m, tolerance)?.is_empty() {
+                return Ok(Ok::<_, Error>(false));
+            }
+        }
+        Ok(Ok(true))
+    })??;
+    if !still_sharp {
+        return Ok(None);
+    }
     // the blend within the part as it was: what the heal added all taken off again
     let outside =
         match crate::boolean::boolean(healed.copy()?, snapshot.copy()?, BooleanOp::Subtract) {

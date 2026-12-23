@@ -3630,6 +3630,97 @@ fn a_strip_s_edges_that_end_at_a_side_hole_are_chamfered_to_its_wall() {
     }
 }
 
+/// A 20 cube with the corner cut (`a`, 0) to (0, `b`) off its upright edge at the origin, drilled
+/// along Y with radius `r` at (`x`, `z`) through both edges of that strip.
+fn strip_drilled_across([a, b]: [f64; 2], [r, x, z]: [f64; 3], drilled: bool) -> Body {
+    let cut = [(a, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0), (0.0, b)];
+    let part = prism(&cut, 20.0);
+    if !drilled {
+        return part;
+    }
+    let hole = make_cylinder([0.0; 3], r, 24.0).unwrap();
+    with_tool(
+        part,
+        placed(hole, [x, -2.0, z], [0.0, 1.0, 0.0]),
+        BooleanOp::Subtract,
+    )
+}
+
+/// Both edges of a strip rounded only above a side hole that cuts through them
+/// (tangency-labs/solidcraft#36568): the one ball of the corner beyond runs on to the hole's wall,
+/// and the pieces below the hole, which nobody picked, stay sharp. So the part is, above the
+/// hole's middle, the strip rounded whole and then drilled, and below it the strip only drilled.
+/// The last hole is narrower than the round: its band passes beside the hole, so it stops at the
+/// height the longer picked edge ends at, and only the pieces below are checked there.
+#[test]
+fn a_strip_s_edges_picked_above_a_side_hole_are_rounded_to_its_wall_and_not_below_it() {
+    all_fixes();
+    let half = |from: f64| make_box([-5.0, -5.0, from], [40.0, 40.0, 30.0]).unwrap();
+    for (strip, hole, radius, exact) in [
+        ([2.26, 1.61], [4.85, 3.98, 6.28], 3.633, true),
+        ([2.9, 1.06], [4.31, 4.15, 10.58], 4.056, true),
+        ([0.7, 1.83], [4.55, 1.62, 11.01], 3.122, true),
+        ([1.85, 2.93], [2.77, 1.27, 6.44], 4.445, false),
+    ] {
+        let label = format!("strip {strip:?}, hole {hole:?}, round {radius}");
+        let ([a, b], z) = (strip, hole[2]);
+        let part = strip_drilled_across(strip, hole, true);
+        let low = [[a, 0.0, 0.5], [0.0, b, 0.5]];
+        let edges = [
+            edge_at(&part, [a, 0.0, 18.0]),
+            edge_at(&part, [0.0, b, 18.0]),
+        ];
+        blend(
+            &part,
+            Blend::Round,
+            &edges,
+            &[radius; 2],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert!(part.check(CheckLevel::All).unwrap().is_valid(), "{label}");
+        // still there, both of them
+        for p in low {
+            edge_at(&part, p);
+        }
+        let below = |b: Body| with_tool(b, half(z - 30.0), BooleanOp::Intersect);
+        let volume = |b: &Body| b.volume(1e-12).unwrap();
+        if !exact {
+            // from under the hole down nothing is taken
+            let foot = |b: Body| with_tool(b, half(z - hole[0] - 30.0), BooleanOp::Intersect);
+            let want = volume(&foot(strip_drilled_across(strip, hole, true)));
+            let got = volume(&foot(part));
+            assert!((got - want).abs() < 1e-9 * want, "{label}: {got} vs {want}");
+            continue;
+        }
+        let whole = strip_drilled_across(strip, hole, false);
+        let edges = [
+            edge_at(&whole, [a, 0.0, 10.0]),
+            edge_at(&whole, [0.0, b, 10.0]),
+        ];
+        blend(
+            &whole,
+            Blend::Round,
+            &edges,
+            &[radius; 2],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let bore = make_cylinder([0.0; 3], hole[0], 24.0).unwrap();
+        let bore = placed(bore, [hole[1], -2.0, z], [0.0, 1.0, 0.0]);
+        let above = with_tool(
+            with_tool(whole, bore, BooleanOp::Subtract),
+            half(z),
+            BooleanOp::Intersect,
+        );
+        let want = volume(&above) + volume(&below(strip_drilled_across(strip, hole, true)));
+        let got = volume(&part);
+        assert!((got - want).abs() < 1e-9 * want, "{label}: {got} vs {want}");
+    }
+}
+
 /// A side hole narrower than the chamfer that ends at it (tangency-labs/solidcraft#36568): the
 /// flat's bar would get past the hole to the part of the edge that was not picked, so the flat
 /// stops at the picked edge's end and that part stays sharp. Above that height the part is the

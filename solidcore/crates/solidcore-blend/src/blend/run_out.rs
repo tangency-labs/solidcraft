@@ -835,8 +835,8 @@ fn plan_swallowed(
 /// round a prism, or one that a notch splits. Two rounds of one radius that roll off their strip onto
 /// the faces beyond it as one ([`rolls_off_one`]) are not left meeting in a crease. Each run-out knows the faces its picks end on,
 /// which its pieces may not reach past ([`RunOut::within_picks`]). `None` where there is no such
-/// strip or plan, or a pick does not end on one flat face at each end, or for a chamfer on the
-/// wall of a round hole ([`pick_end`]).
+/// strip or plan, or a pick does not end on one flat face or the wall of
+/// a round hole at each end ([`pick_end`]).
 ///
 /// # Errors
 /// The kernel's errors from the wedges, the topology walks and the bounding box.
@@ -865,8 +865,8 @@ pub fn plan_past_overlapping_strips(
             return Ok(None);
         };
         let (Some(start), Some(end)) = (
-            pick_end(k, b, kind, (f0, w.start, -w.along), tolerance)?,
-            pick_end(k, b, kind, (f1, w.end, w.along), tolerance)?,
+            pick_end(k, b, (f0, w.start, -w.along), tolerance)?,
+            pick_end(k, b, (f1, w.end, w.along), tolerance)?,
         ) else {
             return Ok(None);
         };
@@ -1679,23 +1679,19 @@ impl PickEnd {
     }
 }
 
-/// What a pick that leaves the part at `at` along the unit `out` through `face` ends on. A
-/// chamfer may end on a round hole's wall; a round there is the executives'. `None` for any other
+/// What a pick that leaves the part at `at` along the unit `out` through `face` ends on: a flat
+/// face or a round hole's wall. `None` for any other
 /// face. A boss's wall is none: the edge there is concave, so the pick has no wedge
 /// ([`straight_wedge`]).
 fn pick_end(
     k: &Kernel,
     b: &Brep,
-    kind: RunOutKind,
     (face, at, out): (FaceId, Point3, Vec3),
     tolerance: f64,
 ) -> Result<Option<PickEnd>> {
     if let Some(n) = plane_normal(k, b, face, tolerance)? {
         let n = if n.dot(out) < 0.0 { -n } else { n };
         return Ok(Some(PickEnd::Flat((at, n))));
-    }
-    if kind != RunOutKind::Chamfer {
-        return Ok(None);
     }
     let Some(Implicit::Cone {
         origin,
