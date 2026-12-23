@@ -1733,3 +1733,85 @@ fn a_round_builds_at_the_crossing_of_spherical_valleys() {
     }
     assert_eq!(corner_faces, 2);
 }
+
+/// Two rounds that meet where the edge turns by a fraction of a degree, just where the flat top runs
+/// on into the round (radius 2) of the bar's end: the side wall turns there, to run
+/// `rise` out or in over the last 2 (0.0035 is a tenth of a degree, 0.105 three). The two
+/// rounds are tangent to the top, and so to each other, where their shared edge starts, and two
+/// curves of their intersection cross at that point: the trace left along the top, and the round
+/// was refused ("failure to calculate intersection of two fillet surfaces"). Along the straight
+/// top the round takes `(1 - pi / 4) r^2` by the mm, and about that over the corner. Larger rounds at
+/// the larger turns reach the seam of the side's two walls further apart than the tolerance, and are
+/// refused for that.
+#[test]
+fn rounds_meet_at_a_slight_turn_where_the_top_bends_into_a_round() {
+    all_fixes();
+    let (all, small) = ([0.02, 0.1, 0.3, 1.0], [0.02, 0.1]);
+    for (rise, rounds) in [
+        (-0.035, &small[..]),
+        (-0.0105, &all[..]),
+        (0.0, &all[..]),
+        (0.0035, &all[..]),
+        (0.0105, &all[..]),
+        (0.035, &small[..]),
+        (0.105, &small[..1]),
+    ] {
+        let p = [
+            [-20.0, 0.0],
+            [-2.0, 0.0],
+            [0.0, rise],
+            [0.0, 15.0],
+            [-20.0, 15.0],
+        ];
+        let sides: Vec<Curve> = (0..5)
+            .map(|i| {
+                let ([ax, ay], [bx, by]) = (p[i], p[(i + 1) % 5]);
+                Curve::Line {
+                    start: [ax, ay, 0.0],
+                    end: [bx, by, 0.0],
+                }
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        let before = extrude(&sides, up, 8.0, 0.0, DraftCorner::Curvature, true).unwrap();
+        let end = edge_at(&before, [0.0, 10.0, 8.0]);
+        blend(&before, Blend::Round, &[end], &[2.0], &[], Corners::Filled).unwrap();
+        for &r in rounds {
+            let what = format!("rise {rise}, round {r}");
+            let after = before.copy().unwrap();
+            let top = edge_at(&after, [-10.0, 0.0, 8.0]);
+            let chain = tangent_chain(&after, None, &[top], &[], 0.17).unwrap();
+            assert_eq!(chain.members.len(), 3, "{what}: the chain");
+            let radii = [r; 3];
+            blend(
+                &after,
+                Blend::Round,
+                &chain.members,
+                &radii,
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert!(after.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let within = |b: &Body, x: f64, length: f64| {
+                let slab = make_box([x, -2.0, 4.0], [length, 8.0, 5.0]).unwrap();
+                let b = b.copy().unwrap();
+                let part = boolean(b, slab, BooleanOp::Intersect);
+                part.unwrap().unwrap().volume(1e-12).unwrap()
+            };
+            let by_mm = (1.0 - std::f64::consts::FRAC_PI_4) * r * r;
+            let taken = |x, length| within(&before, x, length) - within(&after, x, length);
+            let along = taken(-15.0, 10.0);
+            assert!(
+                (along - 10.0 * by_mm).abs() < 1e-7,
+                "{what}: {along} along the top"
+            );
+            let corner = taken(-2.25, 0.5);
+            let want = 0.5 * by_mm;
+            assert!(
+                (corner - want).abs() < 0.06 * want,
+                "{what}: {corner}, not about {want}"
+            );
+        }
+    }
+}
