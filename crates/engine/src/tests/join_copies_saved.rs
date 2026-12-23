@@ -359,3 +359,46 @@ fn a_pattern_that_splits_two_bodies_keeps_the_name_each_record_says() {
         assert_eq!(high(&s), [of("A"), of("B")], "{pick:?}");
     }
 }
+
+/// #37253: a wheel of this build whose hub is taller than its rim: `Wheel` is the hub once the first
+/// spoke is joined, and the rim, the larger piece, once the spokes are patterned. The pattern stores
+/// that, so `Wheel` and the Move on it stay on the rim when only the count changes, up or down, in the
+/// session and once saved, with and without its built model, and opened again.
+#[test]
+fn a_wheel_with_a_tall_hub_keeps_its_name_when_only_the_count_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    for (count, to) in [(5, 8), (5, 6), (24, 23)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 66, "height": 3, "axis": "Y", "body_name": "Wheel"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 63, "height": 3, "axis": "Y", "operation": "cut", "targets": ["Wheel"]}));
+        run(&mut s, "solid.cylinder", json!({"radius": 12, "height": 10, "axis": "Y", "operation": "join", "targets": ["Wheel"]}));
+        let spoke = json!({"corner": [12, 0.5, -1.2], "length": 52, "width": 2, "height": 2.4, "body_name": "Spoke", "name": "SpokeF"});
+        run(&mut s, "solid.box", spoke);
+        let edges = json!([[42, 0.5, -1.2], [42, 0.5, 1.2], [42, 2.5, -1.2], [42, 2.5, 1.2]]);
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 0.5}));
+        run(&mut s, "solid.combine", json!({"target": "Wheel", "tools": ["Spoke"], "operation": "join", "name": "J"}));
+        let turn = json!({"features": ["SpokeF", "J"], "axis": "Y", "count": count, "angle": "360 deg", "name": "Pat"});
+        run(&mut s, "solid.pattern.circular", turn);
+        run(&mut s, "solid.move", json!({"bodies": ["Wheel"], "translate": [0, 10, 0]}));
+        let on_the_rim = |s: &Session, when: &str| {
+            let [(hub, low), (rim, up)] = hub_and_rim(s);
+            let right = rim == "Wheel" && (up - 10.0).abs() < 1e-6 && hub == "Wheel (1)" && low.abs() < 1e-6;
+            assert!(right, "{count} spokes, {when}: hub {hub} at {low}, rim {rim} at {up}");
+        };
+        on_the_rim(&s, "made");
+        let files = ["sc", "json"].map(|kind| dir.path().join(format!("wheel-{count}-{to}.{kind}")));
+        for file in &files {
+            run(&mut s, "file.save_as", json!({"path": file}));
+        }
+        let fewer_or_more = json!({"feature": "Pat", "set": {"pattern.count": to}});
+        run(&mut s, "timeline.edit", fewer_or_more.clone());
+        on_the_rim(&s, &format!("{to} in the session"));
+        for file in &files {
+            let mut opened = Session::default();
+            run(&mut opened, "doc.open", json!({"path": file}));
+            on_the_rim(&opened, "opened");
+            run(&mut opened, "timeline.edit", fewer_or_more.clone());
+            on_the_rim(&opened, &format!("{to} once {} is opened", file.display()));
+        }
+    }
+}
