@@ -466,12 +466,8 @@ fn turns(edges: &[IsoEdge], corner_turn: f64) -> Vec<bool> {
 /// length, the lowest corner by x, then y, then z. Empty for any other loop, whose layout has no
 /// pole.
 pub fn pole_starts(edges: &[IsoEdge], corner_turn: f64) -> Vec<usize> {
-    let corners: Vec<(usize, Vec3)> = turns(edges, corner_turn)
-        .into_iter()
-        .zip(edges)
-        .enumerate()
-        .filter_map(|(k, (turn, e))| Some((k, *e.points.first()?)).filter(|_| turn))
-        .collect();
+    let corners: Vec<(usize, Vec3)> =
+        turns(edges, corner_turn).into_iter().zip(edges).enumerate().filter_map(|(k, (turn, e))| turn.then_some((k, *e.points.first()?))).collect();
     let [(_, a), (_, b), (_, c)] = corners.as_slice() else { return Vec::new() };
     let opposite = [b.dist(*c), c.dist(*a), a.dist(*b)];
     // Lengths this near are one length: rounding must not choose between equal sides.
