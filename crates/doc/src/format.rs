@@ -691,6 +691,7 @@ pub fn read(s: &str) -> Result<Document> {
         };
         stream::validate_raw_streaming(s)?;
         let mut d = typed(s)?;
+        d.pieces_named_before = DESIGN.predates_change(header.version, header.applied.as_deref(), PIECES_NAMED);
         let [renumbered, kept] = marked(s);
         Told { faces_renumbered: renumbered && !own[0], edges_kept: kept && !own[1] }.tell(&mut d);
         return finish_decode(d, drawings, Vec::new(), &[], &[]);
@@ -701,7 +702,9 @@ pub fn read(s: &str) -> Result<Document> {
         return Err(DocError::Invalid("not a SolidCraft design".into()));
     }
     let (version, applied) = DESIGN.take_version(&mut v)?;
-    decode(v, version, applied.as_deref(), raw_drawings)
+    let mut d = decode(v, version, applied.as_deref(), raw_drawings)?;
+    d.pieces_named_before = DESIGN.predates_change(version, applied.as_deref(), PIECES_NAMED);
+    Ok(d)
 }
 
 /// A design's text as the document it holds, with nothing checked yet.
@@ -1002,6 +1005,10 @@ fn legacy_wire_spaces(value: &Value, version: u32) -> Vec<(usize, usize)> {
     }
     legacy
 }
+
+/// The change since which a join saves which piece keeps the body's name: see
+/// [`Document::pieces_named_before`].
+const PIECES_NAMED: &str = "join-largest-piece-keeps-name";
 
 /// Told by an upgrade step as the first field of the design it rewrote, never saved: see
 /// [`Document::faces_renumbered`].
@@ -4275,6 +4282,21 @@ mod tests {
         assert_eq!(serde_json::to_value(&k).unwrap(), new);
         let parallel: SweepOrientation = serde_json::from_value(serde_json::json!("parallel")).unwrap();
         assert_eq!(parallel, SweepOrientation::Parallel);
+    }
+
+    /// #37253: the open finds the pieces' names in the saved bodies of a design from before joins
+    /// saved them, whichever way it is upgraded, and leaves this build's own designs alone.
+    #[test]
+    fn a_design_says_whether_its_joins_saved_which_piece_keeps_the_name() {
+        let named_before = |tag: &str| {
+            let saved = format!(r#"{{"format":"solidcraft/{tag},"name":"A","units":"mm","params":[],"features":[],"next_id":1}}"#);
+            read(&saved).unwrap().pieces_named_before
+        };
+        assert!(named_before("22\""), "a design held whole to be upgraded");
+        assert!(named_before("98\""), "0.69.0");
+        assert!(named_before("99\""), "0.70.0");
+        let d = Document::from_json(&Document::default().to_json()).unwrap();
+        assert!(!d.pieces_named_before, "saved by this build");
     }
 
     /// A design 0.69.0 saved opens however large it is: 18 sketches of 5,000 lines, as that

@@ -1641,6 +1641,127 @@ fn a_copied_component_gives_its_cut_bodys_name_to_the_largest_piece() {
     }
 }
 
+/// #37253, the issue's wheel: a rim (a ring of radius 66 and 63, 3 high), a hub (radius 12), and
+/// filleted spokes from the hub to the rim, which touch the hub only along a line, patterned
+/// around the axis, then a Move on `Wheel`.
+fn spoked_wheel(s: &mut Session, count: u32) {
+    wheel_with_one_spoke(s, 3);
+    pattern_the_spoke(s, count);
+}
+
+/// [`spoked_wheel`] up to the join of its first spoke, `J`, with a hub `hub_height` high.
+fn wheel_with_one_spoke(s: &mut Session, hub_height: u32) {
+    run(s, "solid.cylinder", json!({"radius": 66, "height": 3, "axis": "Y", "body_name": "Wheel"}));
+    run(s, "solid.cylinder", json!({"radius": 63, "height": 3, "axis": "Y", "operation": "cut", "targets": ["Wheel"]}));
+    run(s, "solid.cylinder", json!({"radius": 12, "height": hub_height, "axis": "Y", "operation": "join", "targets": ["Wheel"]}));
+    run(s, "solid.box", json!({"corner": [12.0, 0.5, -1.25], "length": 52, "width": 2, "height": 2.5, "body_name": "Spoke", "name": "SpokeF"}));
+    let edges = json!([[42.0, 0.5, -1.25], [42.0, 2.5, -1.25], [42.0, 0.5, 1.25], [42.0, 2.5, 1.25]]);
+    run(s, "solid.fillet", json!({"edges": edges, "radius": 0.5}));
+    run(s, "solid.combine", json!({"target": "Wheel", "tools": ["Spoke"], "operation": "join", "name": "J"}));
+}
+
+/// The rest of [`spoked_wheel`]: the pattern `Spokes` and the Move.
+fn pattern_the_spoke(s: &mut Session, count: u32) {
+    run(s, "solid.pattern.circular", json!({"features": ["SpokeF", "J"], "axis": "Y", "count": count, "angle": "360 deg", "name": "Spokes"}));
+    run(s, "solid.move", json!({"bodies": ["Wheel"], "translate": [0, 10, 0], "name": "Lift"}));
+}
+
+fn named_body_volume(s: &mut Session, name: &str) -> f64 {
+    run(s, "inspect.measure", json!({"bodies": [name]}))["total"]["volume_mm3"].as_f64().unwrap()
+}
+
+/// What feature `name` saves of the piece that kept a body's name.
+fn kept_record(s: &Session, name: &str) -> Option<Vec<(u64, String)>> {
+    s.doc.features.iter().find(|f| f.name == name).and_then(|f| f.name_kept_by.clone())
+}
+
+/// The hub is π · 12² · 3. The ring is π (66² − 63²) · 3 = 1161π. A spoke adds, from the hub
+/// (x = 12) to the ring's inner face (x = √(63² − z²)), its section of area A = 2h − (4 − π)/4
+/// (2 by h with four corners of radius 0.5): 51 A less ∫z² dA / 126. For h = 2.5 that is
+/// 4.785398 · 51 − 0.018 = 244.037, for h = 2.4 4.585398 · 51 − 0.016 = 233.839. 31 spokes
+/// overlap each other near the hub, so their piece is only bounded: more than 19 spokes' 8284.
+const HUB: f64 = 144.0 * 3.0 * PI;
+const RING: f64 = 1161.0 * PI;
+
+/// #37253: the rim, the larger piece, keeps the name at every count, and the Move is on it.
+#[test]
+fn the_largest_piece_a_join_keeps_apart_keeps_the_name() {
+    for (count, spokes) in [(2, Some(2.0)), (4, Some(4.0)), (9, Some(9.0)), (16, Some(16.0)), (17, Some(17.0)), (19, Some(19.0)), (31, None)] {
+        let mut s = Session::default();
+        wheel_with_one_spoke(&mut s, 3);
+        let (wheel, hub) = (named_body_volume(&mut s, "Wheel"), named_body_volume(&mut s, "Wheel (1)"));
+        let record = kept_record(&s, "J");
+        assert!(
+            (wheel - (RING + 244.037)).abs() < 0.05 && (hub - HUB).abs() < 1e-3 && record.as_ref().map(Vec::len) == Some(1),
+            "after J: Wheel {wheel}, Wheel (1) {hub}, J keeps {record:?}"
+        );
+        pattern_the_spoke(&mut s, count);
+        let (wheel, hub) = (named_body_volume(&mut s, "Wheel"), named_body_volume(&mut s, "Wheel (1)"));
+        let record = kept_record(&s, "Spokes");
+        // `None` here: the pattern split nothing off, so it has no piece to record.
+        let pattern = s.doc.features.iter().find(|f| f.name == "Spokes").map(|f| f.id);
+        let apart = pattern.and_then(|id| s.model.state().kept_separate(id));
+        let said = format!("{count} spokes: Wheel {wheel}, Wheel (1) {hub}, Spokes keeps {record:?}, split off {apart:?}");
+        // The rim's least face name before the pattern, whatever the pattern calls its faces now:
+        // with 9 spokes, all of them are named as copy 7's (`F1:bottom@F7.7`).
+        assert!((hub - HUB).abs() < 1e-3 && record == Some(vec![(1, "F1:bottom".to_string())]), "{said}");
+        match spokes {
+            Some(n) => assert!((wheel - (RING + n * 244.037)).abs() < 0.05, "{said}"),
+            None => assert!(wheel > 8285.0, "{said}"),
+        }
+    }
+}
+
+/// #37253: it is the size that decides, not the order of the faces' names, which puts the rim first.
+/// A hub 30 high, 13571.68 mm³, is larger than the rim with 9 spokes (5843.72) or 16 (7551.98), so
+/// the hub is `Wheel` and the rim `Wheel (1)`.
+#[test]
+fn a_hub_larger_than_the_rim_keeps_the_name() {
+    for count in [9, 16] {
+        let mut s = Session::default();
+        wheel_with_one_spoke(&mut s, 30);
+        pattern_the_spoke(&mut s, count);
+        let (hub, rim) = (named_body_volume(&mut s, "Wheel"), named_body_volume(&mut s, "Wheel (1)"));
+        let record = kept_record(&s, "Spokes");
+        let said = format!("{count} spokes: Wheel {hub}, Wheel (1) {rim}, Spokes keeps {record:?}");
+        assert!((hub - 10.0 * HUB).abs() < 1e-3 && (rim - (RING + f64::from(count) * 244.037)).abs() < 0.05, "{said}");
+        assert_eq!(record, Some(vec![(1, "F3:bottom".to_string())]), "{said}");
+    }
+}
+
+/// #37253: the pattern saves which piece it gave the name to, and the name stays on the rim when
+/// the count and then the spoke's height change.
+#[test]
+fn a_joins_kept_name_stays_on_its_piece_when_count_and_size_change() {
+    let mut s = Session::default();
+    spoked_wheel(&mut s, 31);
+    let saved = kept_record(&s, "Spokes");
+    assert_eq!(saved.map(|k| k.len()), Some(1), "the pattern saves the piece that kept the name");
+    run(&mut s, "timeline.edit", json!({"feature": "Spokes", "set": {"pattern.count": 9}}));
+    let (wheel, hub) = (named_body_volume(&mut s, "Wheel"), named_body_volume(&mut s, "Wheel (1)"));
+    assert!((wheel - (RING + 9.0 * 244.037)).abs() < 0.05 && (hub - HUB).abs() < 1e-3, "9 spokes: {wheel} {hub}");
+    run(&mut s, "timeline.edit", json!({"feature": "SpokeF", "set": {"corner": [12.0, 0.5, -1.2], "height": 2.4}}));
+    let (wheel, hub) = (named_body_volume(&mut s, "Wheel"), named_body_volume(&mut s, "Wheel (1)"));
+    assert!((wheel - (RING + 9.0 * 233.839)).abs() < 0.05 && (hub - HUB).abs() < 1e-3, "2.4 high: {wheel} {hub}");
+}
+
+/// #37253: SolidCraft 0.69.0 saved `spoked-wheel-31-0.69.0.sc` from the wheel above with 31
+/// spokes, with the hub as `Wheel` and moved. It has no record of the piece, so its pieces are
+/// still named by their faces: after `J` the hub, which `J` left as it was, sorts before the piece
+/// with `J`'s faces and keeps `Wheel`; the pattern splits the body so named, so the hub holds its
+/// faces and keeps `Wheel` again, as saved. Nothing came out differently.
+#[test]
+fn a_spoked_wheel_saved_by_0_69_0_keeps_the_names_it_was_saved_with() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-31-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((named_body_volume(&mut opened, "Wheel") - HUB).abs() < 1e-3, "shown as 0.69.0 saved it");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    let (wheel, hub) = (named_body_volume(&mut opened, "Wheel"), named_body_volume(&mut opened, "Wheel (1)"));
+    assert!((wheel - HUB).abs() < 1e-3 && hub > 8285.0, "rebuilt: Wheel {wheel}, Wheel (1) {hub}");
+}
+
 /// #29393: an Extrude cut with `keep_removed` keeps the material it takes from the body as a new
 /// body, named by `body_name`: the part of the target inside the tool, not the whole tool. A
 /// 40 × 20 × 10 plate, a 10 × 10 square half over its end cut 10 deep: 5 × 10 × 10 = 500 mm³ is
@@ -2344,6 +2465,7 @@ mod round_under_taller_wall_saved;
 mod rounded_loft_face;
 mod seam_point_follows_height_saved;
 mod shell_blind_beside_through_hole_saved;
+mod shell_lost_pocket_saved;
 mod solid_sweep_saved;
 mod sphere_lens;
 mod spiral_join;
