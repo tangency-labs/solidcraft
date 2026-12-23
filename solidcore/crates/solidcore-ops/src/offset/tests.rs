@@ -1836,6 +1836,59 @@ fn a_hole_that_comes_back_out_past_a_round_side_is_refused() {
     assert!(rel(volume(&b), before) < 1e-12, "changed");
 }
 
+/// solidcraft#37123, the hole through two neighbouring sides: a 60 x 50 x 15 plate with a
+/// rectangular hole, x 20 to 40 and y 15 to 35, and a round one of radius 6 about (25, 30), which
+/// crosses the sides x = 20 and y = 35 and leaves the corner between them standing. Its wall is in
+/// two faces that do not meet, one past each side. Shelled t with the top open, the cavity is
+/// 15 - t high on the plate's section inset by t, (60 - 2t) x (50 - 2t), less the square of side
+/// 20 + 2t and the parts of the disc of radius 6 + t past its left and top: the centre stays
+/// 5 + t from both, and the two parts do not overlap, the corner being further than 6 + t from
+/// the centre. Before the shell the same two parts, 5 from the centre of radius 6, are off the
+/// plate's section. So the volume is 15 (2600 - 2 s(6, 5)) - (15 - t) ((60 - 2t)(50 - 2t)
+/// - (20 + 2t)^2 - 2 s(6 + t, 5 + t)), with s(r, h) the part of a disc past a line h from its
+/// centre: 3_476.105, 6_801.609, 13_000.990 and 18_598.432 for walls of 0.5, 1, 2 and 3.
+///
+/// With the round hole of radius 4.1 about (18.5, 31) instead, it crosses the side x = 20 and
+/// reaches y = 35.1, but left of x = 19.4, off the side y = 35: no edge leads to the piece of its
+/// wall past that side, and a wall of 4 is refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_hole_through_two_neighbouring_sides_is_shelled() {
+    all_fixes();
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let part = |at: [f64; 2], r: f64| {
+        let plate = make_box([0.0; 3], [60.0, 50.0, 15.0]).unwrap();
+        let slot = make_box([20.0, 15.0, -1.0], [20.0, 20.0, 17.0]).unwrap();
+        let hole = make_cylinder([at[0], at[1], -1.0], r, 17.0).unwrap();
+        cut(cut(plate, slot), hole)
+    };
+    let open = |b: &Body| {
+        face(b, &order(b), |x| {
+            (x.min.z - 15.0).abs() < 1e-6 && (x.max.z - 15.0).abs() < 1e-6
+        })
+    };
+
+    for t in [0.5, 1.0, 2.0, 3.0] {
+        let b = part([25.0, 30.0], 6.0);
+        let section = (60.0 - 2.0 * t) * (50.0 - 2.0 * t)
+            - (20.0 + 2.0 * t) * (20.0 + 2.0 * t)
+            - 2.0 * disc_segment(6.0 + t, 5.0 + t);
+        let want = 15.0 * (2600.0 - 2.0 * disc_segment(6.0, 5.0)) - (15.0 - t) * section;
+        shells_to(&b, &[open(&b)], t, want, "a hole through two sides");
+    }
+
+    let b = part([18.5, 31.0], 4.1);
+    let before = volume(&b);
+    let made = shell(&b, &order(&b), &[open(&b)], -4.0);
+    let said = format!("{made:?}");
+    assert!(said.contains("ComesApartAroundHole"), "{said}");
+    assert!(rel(volume(&b), before) < 1e-12, "changed");
+}
+
 /// solidcraft#31827: the pointed cone grown by t, its rim kept sharp, ends at its apex on the
 /// sphere of radius t about it. From 100 high the body was built without that rounding and
 /// too small by its volume (6.95 on the 50 x 110 cone). Closed form: the sharp cone with its

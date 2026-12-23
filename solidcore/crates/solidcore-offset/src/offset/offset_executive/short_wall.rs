@@ -26,9 +26,11 @@
 //!
 //! **A hole that comes back out** (solidcraft#37123). With some of P' left, the hole's wall,
 //! moved in, can still cross the line or circle of the side beyond P's reentrant corner twice
-//! past that corner: a second piece of the hole's wall belongs to the outline there. No edge of
-//! the body leads to it, as the hole and that side do not meet, so it is not made and the offset
-//! is refused.
+//! past that corner: a second piece of the hole's wall belongs to the outline there. Where the hole
+//! and that side do not meet, no edge of the body leads to it, so it is not made and the offset is
+//! refused. Where the side meets the hole's cylinder, if only with a piece of the hole's wall apart
+//! from the one across P (a hole through two neighbouring sides, the corner between them left
+//! standing), that edge leads to it.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
@@ -454,7 +456,8 @@ fn across(
 
 /// The side beyond the reentrant corner of wall `p` that the hole across `p` comes back out
 /// past, some of `p` left at the inset `d` (the module notes); `None` where there is none. A
-/// hole that already meets that side has an edge with it, and its wall is trimmed there.
+/// hole that already meets that side has an edge with it, and its wall is trimmed there: an edge
+/// of the piece of its wall across `p`, or of another piece on the same cylinder.
 ///
 /// # Errors
 ///
@@ -468,12 +471,12 @@ pub(super) fn cut_open(
     parallel: f64,
 ) -> Result<Option<FaceId>> {
     let Some(Across {
+        edges: [e1, e2],
         faces: [f1, f2],
         wall,
         axes,
         origin,
         slack,
-        ..
     }) = across(k, b, p, uses, parallel)?
     else {
         return Ok(None);
@@ -483,10 +486,10 @@ pub(super) fn cut_open(
         return Ok(None);
     }
     let [first, second] = wall.beside;
-    let (side, next, hole_face, hole) = if wall.reentrant == 0 {
-        (f1, first, f2, second)
+    let (side, next, hole_edge, hole_face, hole) = if wall.reentrant == 0 {
+        (f1, first, e2, f2, second)
     } else {
-        (f2, second, f1, first)
+        (f2, second, e1, f1, first)
     };
     let of = |f| section(k, b, f, axes, origin, slack);
     let [_, _, v] = axes;
@@ -495,7 +498,55 @@ pub(super) fn cut_open(
             return Ok(None);
         }
     }
-    Ok(Some(side))
+    let met = meets_along(b, side, hole, &of, hole_edge, v, slack)?;
+    Ok((!met).then_some(side))
+}
+
+/// Whether face `f` has edges with faces of section `wall`, connected to each other or not, that
+/// together reach over the whole length of edge `over` along `v`. A separate hole on the same
+/// cylinder, further along `v`, does not.
+fn meets_along(
+    b: &Brep,
+    f: FaceId,
+    wall: Section,
+    of: &impl Fn(FaceId) -> Result<Option<Section>>,
+    over: EdgeId,
+    v: Vec3,
+    slack: f64,
+) -> Result<bool> {
+    let tol = b.tolerance();
+    let Some((base, _, _)) = ruling(b, over)? else {
+        return Ok(false);
+    };
+    // where an edge along `v` starts and ends, measured along it from `base`
+    let heights = |e: EdgeId| -> Result<Option<[f64; 2]>> {
+        Ok(ruling(b, e)?.map(|(from, along, length)| {
+            let start = (from - base).dot(v);
+            let end = start + along.dot(v) * length;
+            [start.min(end), start.max(end)]
+        }))
+    };
+    let Some([low, high]) = heights(over)? else {
+        return Ok(false);
+    };
+    let mut met = Vec::new();
+    for e in face_edges(b, f)? {
+        let Some((_, other)) = beyond(b, f, e, v, slack)? else {
+            continue;
+        };
+        if of(other)?.is_some_and(|s| s.same(wall, tol, slack)) {
+            met.extend(heights(e)?);
+        }
+    }
+    met.sort_by(|a, c| a[0].total_cmp(&c[0]));
+    let reached = met.into_iter().fold(low, |reached, [from, to]| {
+        if from <= reached + tol {
+            reached.max(to)
+        } else {
+            reached
+        }
+    });
+    Ok(reached >= high - tol)
 }
 
 /// Whether the inset by `d` of wall `p` is empty between the neighbours beyond its opposite
