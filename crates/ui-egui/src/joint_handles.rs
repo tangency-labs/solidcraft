@@ -1034,7 +1034,7 @@ mod tests {
                 if live {
                     h.app.run("contact.enable_sets", json!({"enabled":true})).unwrap();
                 }
-                h.app.start("occurrence.move");
+                move_with_handles(&mut h);
                 h.frames(3);
                 let mode = h.app.viewport.joint_handles.as_ref().unwrap();
                 let occurrence = mode.occurrence;
@@ -1085,7 +1085,7 @@ mod tests {
                     }
                 }
                 h.app.session.selection = selection;
-                h.app.start("occurrence.move");
+                move_with_handles(&mut h);
                 h.frames(3);
                 let axis = h.app.viewport.joint_handles.as_ref().unwrap().axes.iter().find(|a| a.angular).unwrap().clone();
                 assert!((axis.origin - expected).len() < 1e-3);
@@ -1107,7 +1107,7 @@ mod tests {
         let (mut h, joint) = assembly("planar", Vec3::Z, true);
         h.app.run("joint.drive", json!({"joint":joint,"index":0,"value":25})).unwrap();
         h.app.run("joint.limits", json!({"joint":joint,"index":2,"min":-5,"max":12})).unwrap();
-        h.app.start("occurrence.move");
+        move_with_handles(&mut h);
         h.frames(3);
         let axis = h.app.viewport.joint_handles.as_ref().unwrap().axes.iter().find(|a| a.angular).unwrap().clone();
         let r = radius(&projection(&h), &axis).unwrap();
@@ -1138,7 +1138,7 @@ mod tests {
             let (mut h, joint) = assembly("planar", Vec3::Z, false);
             h.app.run("joint.drive", json!({"joint":joint,"index":0,"value":25})).unwrap();
             h.app.run("contact.enable_sets", json!({"enabled":true})).unwrap();
-            h.app.start("occurrence.move");
+            move_with_handles(&mut h);
             h.frames(3);
             let axis = h.app.viewport.joint_handles.as_ref().unwrap().axes.iter().find(|a| a.angular).unwrap().clone();
             let r = radius(&projection(&h), &axis).unwrap();
