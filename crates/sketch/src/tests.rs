@@ -6453,3 +6453,31 @@ fn crossing_loops_of_a_large_simple_polygon_search_for_no_curve() {
     assert_eq!(crossing_loops(&sk), Vec::new());
     assert_eq!(ID_SEARCHES.with(std::cell::Cell::get), 0, "id searches in the crossing check");
 }
+
+/// #36009: an ellipse as wide and high as the rectangle around it touches the four sides. Its axis a
+/// little off square, it rises a few 1e-9 mm above a side for about 1e-3 mm, which the search does
+/// not cut, and the regions at that side were all lost: one of 0.02 mm2 was left of 14300. They are
+/// the ellipse and the four corners.
+#[test]
+fn an_ellipse_touching_a_rectangle_keeps_every_region_when_its_axis_is_a_little_off() {
+    let (w, h) = (55.0, 65.0);
+    for off in [0.0, 1e-6, 1e-4, 5e-4, 9e-4, 2e-3, 5e-3, 1e-2] {
+        for off in [off, -off] {
+            let mut sk = Sketch::new();
+            let corners = [v(-w, -h), v(w, -h), v(w, h), v(-w, h)].map(|p| sk.add_point(p, None).unwrap());
+            for i in 0..4 {
+                sk.add_line_pts(corners[i], corners[(i + 1) % 4], None).unwrap();
+            }
+            let c = sk.add_point(v(0.0, 0.0), None).unwrap();
+            let m = sk.add_point(v(off, h), None).unwrap();
+            sk.add_curve(CurveKind::Ellipse { c, m, r: w }, None).unwrap();
+            let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+            areas.sort_by(f64::total_cmp);
+            assert_eq!(areas.len(), 5, "axis off by {off}: {areas:?}");
+            // The ellipse sticks out of the rectangle by less than 1e-6 mm.
+            let (ellipse, corner) = (PI * w * h, (4.0 - PI) * w * h / 4.0);
+            assert!((areas[4] - ellipse).abs() < 0.05, "axis off by {off}: {areas:?}, the ellipse is {ellipse}");
+            assert!(areas[..4].iter().all(|a| (a - corner).abs() < 0.05), "axis off by {off}: {areas:?}, a corner is {corner}");
+        }
+    }
+}

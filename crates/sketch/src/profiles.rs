@@ -42,12 +42,22 @@ pub const TANGENT_ANGLE_TOL: f64 = 1e-6;
 
 /// Whether two pieces leaving one corner `angle` radians apart, with curvatures `dk` apart and
 /// the shorter `reach` mm long, leave it the same way, so that curvature orders them: their
-/// tangents are within [`TANGENT_ANGLE_TOL`], or the bend crosses them back within
-/// [`TANGENT_JOIN_TOL`] of the corner and within both pieces. An end joined that far along a
-/// tangent tilts an arc's tangent by about that over its radius (7e-6 rad for 1e-4 mm on a
-/// radius of 15).
+/// tangents are within [`TANGENT_ANGLE_TOL`], or the bend crosses them back within both pieces,
+/// either within [`TANGENT_JOIN_TOL`] of the corner or before they are [`SAMPLE_TOL`] apart. An
+/// end joined that far along a tangent tilts an arc's tangent by about that over its radius
+/// (7e-6 rad for 1e-4 mm on a radius of 15). Chords stray from their curve by up to
+/// [`SAMPLE_TOL`], so a crossing back nearer than that is not cut and the pieces run past it: an
+/// ellipse touching a side of a rectangle, its axis 9e-4 mm off square, rises 2e-9 mm above the
+/// side for 1e-3 mm. Its tangent there says it goes on above, and every region at that corner
+/// was lost (#36009).
 fn leave_same_way(angle: f64, dk: f64, reach: f64) -> bool {
-    angle.abs() <= TANGENT_ANGLE_TOL.max(dk.abs() * reach.clamp(0.0, TANGENT_JOIN_TOL) * 0.5)
+    let (angle, dk) = (angle.abs(), dk.abs());
+    // The bend takes back `angle` over a length of `angle / dk`, crosses back at twice that, and
+    // is `angle^2 / (2 dk)` away at most in between.
+    let crosses_back = |within: f64| angle <= dk * within * 0.5;
+    angle <= TANGENT_ANGLE_TOL
+        || crosses_back(reach.clamp(0.0, TANGENT_JOIN_TOL))
+        || (crosses_back(reach.max(0.0)) && angle * angle <= 2.0 * dk * SAMPLE_TOL)
 }
 
 /// A piece's chord, the length [`leave_same_way`] gives the bend to cross back within.

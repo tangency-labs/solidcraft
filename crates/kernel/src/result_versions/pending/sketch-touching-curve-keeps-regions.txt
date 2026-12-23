@@ -1,0 +1,1 @@
+sketch: an ellipse or spline that touches a line a hair off its tangent keeps the regions on both sides, where they were lost before (#36009)
