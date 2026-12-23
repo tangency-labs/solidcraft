@@ -848,6 +848,25 @@ impl Bounded {
         Self { f, err }
     }
 
+    /// The polynomial on `[u0, u1] x [v0, v1]` (inside the square), reparametrised to the
+    /// unit square ([`Bernstein2::restrict`]): at most two de Casteljau splits in each
+    /// parameter, `2 (du + dv)` levels in all, each a convex combination `(1 - t) a + t b`
+    /// rounded three times (`1 - t`, the products, the sum; `gamma(3)` of the coefficients'
+    /// size) that carries the error with weights summing to within `gamma(1)` of one. The
+    /// split points are rounded, so the polynomial is that on a box within a few ulps of the
+    /// one asked for; a caller that must cover a box widens it by that much.
+    #[must_use]
+    pub fn restrict(&self, u0: f64, u1: f64, v0: f64, v1: f64) -> Self {
+        let f = self.f.restrict(u0, u1, v0, v1);
+        let (du, dv) = f.degrees();
+        let levels = 2 * (du + dv);
+        let err = rounded_up(
+            self.err * (1.0 + gamma(levels))
+                + gamma(3 * levels) * self.f.max_abs_coefficient().max(f.max_abs_coefficient()),
+        );
+        Self { f, err }
+    }
+
     /// `self(v, u)` with the same error bound.
     #[must_use]
     pub fn transpose_uv(&self) -> Self {
