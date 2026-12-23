@@ -1443,8 +1443,14 @@ fn add_zone(
         // Material in the band past an end (and its bend relief slot) only stays attached to the
         // panel if the post-rip panel also reaches past it beyond the full relief footprint (both
         // width and depth); otherwise keeping it and cutting the slot severs a loose triangular
-        // corner (#34871). What a later cut left there is not the bend's to trim (#37295).
+        // corner (#34871). A strip with an end of its own, or what a later cut left there, is not the
+        // bend's to trim (#37295).
         let far_outside = band_extent(region, region_place, frame, line + depth + sign * 2.0 * EDGE_TOL, 0.0);
+        let origins = out.panels.get(panel).and_then(Option::as_ref).and_then(|flat| flat.origins.first()).map(Vec::as_slice).unwrap_or_default();
+        let overhang = |u: f64, out_dir: f64, slot_depth: f64| {
+            let inner = line - sign * (slot_depth + 2.0 * EDGE_TOL);
+            Overhang::of(region, origins, region_place, frame, (inner, line + depth), u, out_dir)
+        };
         let supported = |r: &Relief, u: f64, out_dir: f64| {
             let (w, slot_depth) = match *r {
                 Relief::Slot { width, depth: d } | Relief::Obround { width, depth: d } if width > 0.0 => (width, d.max(0.0)),
@@ -1457,6 +1463,7 @@ fn add_zone(
                 (None, None) => None,
             };
             (if out_dir < 0.0 { keeps[0] } else { keeps[1] })
+                || overhang(u, out_dir, slot_depth).strip
                 || outside.is_some_and(|(klo, khi)| if out_dir < 0.0 { klo < u - w - EDGE_TOL } else { khi > u + w + EDGE_TOL })
         };
         // At an end that follows the panels' outlines, the panel's side there bounds what the
@@ -1473,11 +1480,15 @@ fn add_zone(
             let trimmed = |relief: &Relief, run_on: f64, u: f64, out_dir: f64| {
                 run_on > EDGE_TOL && !relieved(relief) && !narrow(relief, run_on) && !supported(relief, u, out_dir)
             };
-            if trimmed(&bend.relief.0, u0 - lo, u0, -1.0) {
-                out.overhangs.push((j, side_no, 0));
-            }
-            if trimmed(&bend.relief.1, hi - u1, u1, 1.0) {
-                out.overhangs.push((j, side_no, 1));
+            let (at_start, at_end) = (trimmed(&bend.relief.0, u0 - lo, u0, -1.0), trimmed(&bend.relief.1, hi - u1, u1, 1.0));
+            for (end, at, u, out_dir) in [(0, at_start, u0, -1.0), (1, at_end, u1, 1.0)] {
+                if !at {
+                    continue;
+                }
+                if !overhang(u, out_dir, 0.0).by_rip {
+                    out.trimmed_corners.push((j, panel, u));
+                }
+                out.overhangs.push((j, side_no, end));
             }
         }
         let (s0, s1) = match (tail, extent) {
@@ -2410,6 +2421,40 @@ fn gap_span(a: &Zone, b: &Zone, c: Vec2, r: f64) -> Option<[f64; 2]> {
     let tb = ta + (tb - ta + PI).rem_euclid(TAU) - PI;
     let (lo, hi) = ((ta - wa).max(tb - wb), (ta + wa).min(tb + wb));
     (hi > lo).then_some([lo, hi])
+}
+
+/// What bounds a panel's material past a bend's end, in the band the bend takes there.
+struct Overhang {
+    /// It is a strip with an end of its own: an edge of the panel's own outline runs across it with
+    /// both ends in the band, as beside a cut-out next to the bend (#37295). A corner that widens
+    /// towards the bend has none: its side runs on into the panel.
+    strip: bool,
+    /// An edge that a rip gave the panel bounds it: a corner closed against another flange.
+    by_rip: bool,
+}
+
+impl Overhang {
+    /// Of `region` (its outer loop's edges from `origins`) past `u` the way of `out_dir`, between
+    /// the two lines `band` across the bend.
+    fn of(region: &Region2, origins: &[EdgeFrom], place: &Rigid2, frame: &JointFrame, band: (f64, f64), u: f64, out_dir: f64) -> Self {
+        let (lo, hi) = (band.0.min(band.1) - EDGE_TOL, band.0.max(band.1) + EDGE_TOL);
+        let mut found = Self { strip: false, by_rip: false };
+        for (k, s) in region.outer.segs.iter().enumerate() {
+            let s = place.seg(s);
+            let ((ua, va), (ub, vb)) = (frame.coords(s.start()), frame.coords(s.end()));
+            let past = |x: f64| (x - u) * out_dir > EDGE_TOL;
+            let across = (va - vb).abs() > EDGE_TOL && va.max(vb) >= lo && va.min(vb) <= hi;
+            if !across || !(past(ua) || past(ub)) {
+                continue;
+            }
+            if matches!(origins.get(k), Some(EdgeFrom::Rip(_))) {
+                found.by_rip = true;
+            } else if (lo..=hi).contains(&va) && (lo..=hi).contains(&vb) {
+                found.strip = true;
+            }
+        }
+        found
+    }
 }
 
 /// Where along a bend a panel's outline lies inside the band from `line` to `line + depth`
