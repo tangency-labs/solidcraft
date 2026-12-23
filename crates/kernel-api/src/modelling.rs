@@ -282,8 +282,8 @@ pub struct SharpInside {
     /// The round's face, by index in the face order of the body shelled; none where the body does not
     /// say which.
     pub face: Option<usize>,
-    /// A point of the round.
-    pub at: Vec3,
+    /// A point of the round; none where the kernel found none.
+    pub at: Option<Vec3>,
     /// The radius left for the inside round (mm): the outer round's less the wall.
     pub radius: f64,
     /// The least radius the kernel builds a round with on the body (mm).
@@ -787,7 +787,7 @@ mod tests {
     #[test]
     fn the_note_of_sharp_inside_corners_tells_the_radius_from_the_limit() {
         let under = |least: f64, corners: &[(f64, Option<usize>)]| {
-            let sharp_inside = corners.iter().map(|&(radius, face)| SharpInside { face, at: Vec3::new(0.0, 0.0, 0.0), radius, least });
+            let sharp_inside = corners.iter().map(|&(radius, face)| SharpInside { face, at: None, radius, least });
             ShellNotes { walls: Vec::new(), sharp_inside: sharp_inside.collect() }.said()
         };
         let said = |corners: &[(f64, Option<usize>)]| under(0.00008, corners);

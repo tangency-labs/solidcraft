@@ -17903,8 +17903,7 @@ fn shell_with_both_upright_and_top_rounds_thinner_than_the_wall() {
     }
 }
 
-/// `body` (an order of its own) shelled `wall` in with the face at `open` open: the shell, checked,
-/// with its notes and its faces, edges and vertices.
+/// `body` shelled `wall` in with the face at `open` open: the shell, checked, and its notes.
 fn noted_shell(body: &Body, open: [f64; 3], wall: f64, case: &str) -> (Body, super::ShellNotes) {
     let (shelled, o) = body.copy_with_order(&order(body)).unwrap();
     let face = shelled.face_at(&o, open, 1e-3).unwrap().unwrap();
@@ -17923,8 +17922,9 @@ fn noted_shell(body: &Body, open: [f64; 3], wall: f64, case: &str) -> (Body, sup
 /// `3 + d`, both shelled 3. The points are on the rounds: 3 + d from the upright's axis, and from
 /// the circle of radius 17 - d at height 3 + d.
 ///
-/// Sharp inside, the block has 15 faces (4 sides, 4 rounds, the bottom, the rim, 5 planes) and the
-/// cylinder 6. The least radius builds as the round it is (19 and 7), with nothing said, and a
+/// Sharp inside, the block has 15 faces (4 sides, 4 rounds, the bottom, the rim, 5 planes) with 36
+/// edges and 24 vertices, and the cylinder 6 with 5 circles and 3 seams. The least radius builds as
+/// the round it is (4 faces, 12 edges and 8 vertices more, and 1, 2 and 1), with nothing said, and a
 /// round equal to the wall, or to its rounding (3 and the next number up), has nothing left.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
@@ -17951,19 +17951,20 @@ fn a_shell_names_the_rounds_whose_inside_corner_it_left_sharp() {
         (3.000_01, true),
         (3.000_02, true),
         (3.000_05, true),
+        (3.000_07, true),
         (3.000_1, false),
     ] {
         let kept = r > 3.000_09;
         let tray = rounded(&block, &uprights, r);
         let (shelled, notes) = noted_shell(&tray, [30.0, 20.0, 25.0], 3.0, &format!("tray {r}"));
-        let faces = shelled.counts().unwrap()[0];
-        assert_eq!(faces, if kept { 19 } else { 15 }, "tray {r}");
+        let want = if kept { [19, 48, 32] } else { [15, 36, 24] };
+        assert_eq!(shelled.counts().unwrap(), want, "tray {r}");
         assert!(notes.walls.is_empty(), "tray {r}: {notes:?}");
         let mut corners = [0; 4];
         for c in &notes.sharp_inside {
             assert!((c.radius - (r - 3.0)).abs() < 1e-14, "tray {r}: {c:?}");
             assert!((c.least - 8e-5).abs() < 1e-15, "tray {r}: {c:?}");
-            let [x, y, z] = c.at;
+            let [x, y, z] = c.at.unwrap();
             let i = usize::from(x > 30.0) + 2 * usize::from(y > 20.0);
             let (dx, dy) = (x.min(60.0 - x) - r, y.min(40.0 - y) - r);
             assert!(
@@ -17977,12 +17978,13 @@ fn a_shell_names_the_rounds_whose_inside_corner_it_left_sharp() {
 
         let cup = rounded(&drum, &[[12.0, 16.0, 0.0]], r);
         let (shelled, notes) = noted_shell(&cup, [0.0, 0.0, 30.0], 3.0, &format!("cup {r}"));
-        let faces = shelled.counts().unwrap()[0];
-        assert_eq!(faces, if kept { 7 } else { 6 }, "cup {r}");
+        let want = if kept { [7, 10, 6] } else { [6, 8, 5] };
+        assert_eq!(shelled.counts().unwrap(), want, "cup {r}");
         assert_eq!(notes.sharp_inside.len(), usize::from(left), "cup {r}");
         for c in &notes.sharp_inside {
             assert!((c.radius - (r - 3.0)).abs() < 1e-14, "cup {r}: {c:?}");
-            let [x, y, z] = c.at;
+            assert!((c.least - 8e-5).abs() < 1e-15, "cup {r}: {c:?}");
+            let [x, y, z] = c.at.unwrap();
             let (out, down) = (det::hypot(x, y) - (20.0 - r), z - r);
             assert!(out > 0.0 && down < 0.0, "cup {r}: {c:?}");
             assert!((det::hypot(out, down) - r).abs() < 1e-9, "cup {r}: {c:?}");
@@ -18018,10 +18020,15 @@ fn a_shell_made_on_a_retry_names_its_sharp_inside_corner_once() {
             let (shelled, notes) = noted_shell(&body, [0.0, 0.0, 50.0], 1.0, &case);
             assert_eq!(notes.sharp_inside.len(), named, "{case}: {notes:?}");
             for c in &notes.sharp_inside {
-                assert!(c.at[0] > 28.9 && c.at[1] > 18.9, "{case}: {c:?}");
+                let [x, y, _] = c.at.unwrap();
+                assert!(x > 28.9 && y > 18.9, "{case}: {c:?}");
             }
-            let faces = shelled.counts().unwrap()[0];
-            assert_eq!(faces, if inner > 0.0 { 21 } else { 20 }, "{case}");
+            let want = if inner > 0.0 {
+                [21, 48, 32]
+            } else {
+                [20, 45, 30]
+            };
+            assert_eq!(shelled.counts().unwrap(), want, "{case}");
             let outside =
                 24_000.0 + PI * 5_000.0 - 10.0 * discs_overlap(10.0, 1.2, 10.0) - 10.0 * corner(r);
             let cavity = 58.0 * 38.0 * 8.0 + PI * 81.0 * 51.0
@@ -18050,11 +18057,44 @@ fn a_shell_names_only_the_round_it_left_something_of() {
         blend(&b, Blend::Round, &[edge], &[r], &[], Corners::Filled).unwrap();
     }
     let (shelled, notes) = noted_shell(&b, [30.0, 20.0, 25.0], 3.0, "mixed rounds");
-    assert_eq!(shelled.counts().unwrap()[0], 15);
+    assert_eq!(shelled.counts().unwrap(), [15, 36, 24]);
     let [corner] = notes.sharp_inside.as_slice() else {
         panic!("{notes:?}");
     };
-    assert!(corner.at[0] > 57.0 && corner.at[1] > 37.0, "{corner:?}");
+    assert!((corner.radius - 2e-5).abs() < 1e-14, "{corner:?}");
+    let [x, y, _] = corner.at.unwrap();
+    assert!(x > 57.0 && y > 37.0, "{corner:?}");
+}
+
+/// solidcraft#30027: a body with a closed cavity is shelled shell by shell (#32524), and its outer
+/// shell's sharp corner is named with it. The block 40 x 40 x 20 with the cavity 30 x 30 x 10 from
+/// z = 5, one upright rounded 3.00002, open at its top and shelled 3: the hollow is 34 x 34 from
+/// z = 18 up, as the cavity's skin fills the rest, so the part is 23000 less 34 x 34 x 2 and the
+/// round's (1 - pi/4) r^2 x 20. Its faces are 7 outside with the rim, 5 of the hollow and the
+/// cavity's 6.
+#[test]
+fn a_shell_of_a_body_with_a_cavity_names_the_sharp_corner_of_its_outer_shell() {
+    crate::test_corpus::rig_fixes();
+    let b = crate::boolean::boolean(
+        make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap(),
+        make_box([-15.0, -15.0, 5.0], [30.0, 30.0, 10.0]).unwrap(),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let r = 3.000_02;
+    let upright = edge_at(&b, [20.0, 20.0, 10.0]);
+    blend(&b, Blend::Round, &[upright], &[r], &[], Corners::Filled).unwrap();
+    let (shelled, notes) = noted_shell(&b, [0.0, 0.0, 20.0], 3.0, "a cavity");
+    assert_eq!(shelled.counts().unwrap(), [18, 39, 26]);
+    let [corner] = notes.sharp_inside.as_slice() else {
+        panic!("{notes:?}");
+    };
+    let [x, y, _] = corner.at.unwrap();
+    assert!(x > 17.0 && y > 17.0, "{corner:?}");
+    let want = 23_000.0 - 34.0 * 34.0 * 2.0 - (1.0 - PI / 4.0) * r * r * 20.0;
+    let got = volume(&shelled);
+    assert!(rel(got, want) < 1e-12, "{got:.13} want {want:.13}");
 }
 
 /// #29848: a 60 m × 40 m × 25 m tray whose four vertical edges are rounded to 3000.01 mm

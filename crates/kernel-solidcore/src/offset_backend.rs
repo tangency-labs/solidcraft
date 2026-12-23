@@ -378,8 +378,8 @@ pub(crate) fn shell_noted(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Bo
         asked: thickness,
     });
     let sharp_inside = notes.sharp_inside.into_iter().map(|c| solidcraft_kernel_api::SharpInside {
-        face: face_at(c.at),
-        at: point(c.at),
+        face: c.at.and_then(face_at),
+        at: c.at.map(point),
         radius: c.radius,
         least: c.least,
     });

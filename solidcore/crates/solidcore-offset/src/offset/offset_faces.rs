@@ -2653,8 +2653,8 @@ fn outward_normal(
 /// a rest too small for a fillet ([`is_radius_supported`], solidcraft#30027).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SharpInside {
-    /// A point of the outer round.
-    pub at: crate::math::Point3,
+    /// A point of the outer round, inside its face; `None` where none was found.
+    pub at: Option<crate::math::Point3>,
     /// The radius left for the inside round: the outer round's less the wall.
     pub radius: f64,
     /// The least radius a fillet builds on the body.
@@ -2766,15 +2766,26 @@ pub(super) fn sharpen_inside_rounds(
 /// The [`SharpInside`] of each of `rounds` (a face of `b` and its radius) under a wall of `wall`.
 /// A radius that differs from the wall by no more than the rounding of the two numbers
 /// ([`EFF_ZERO`](crate::math::EFF_ZERO) of it: 0.1 + 0.2 beside 0.3) is the wall's own, and leaves
-/// none. The points are read off a copy, as the classifications may make UV trims on the body
-/// they read and the cavity is made from `b`; one that cannot be read refuses no shell.
+/// none.
+///
+/// The points only say where: finding them spends none of the shell's work budget, and one that
+/// is not found is left out. They are read off a copy, as the classifications may make UV trims
+/// on the body they read and the cavity is made from `b`.
+///
+/// # Errors
+/// A cancellation.
 fn sharp_corners(
     k: &Kernel,
     b: &Brep,
     rounds: &[(FaceId, f64)],
     wall: f64,
 ) -> Result<Vec<SharpInside>> {
-    use crate::error::ignored;
+    fn found<T>(r: Result<T>) -> Result<Option<T>> {
+        match r {
+            Err(e) if e.is_cancelled() => Err(e),
+            r => Ok(r.ok()),
+        }
+    }
 
     let left: Vec<_> = rounds
         .iter()
@@ -2785,22 +2796,19 @@ fn sharp_corners(
         return Ok(Vec::new());
     }
     let least = SUPPORTED_TOLERANCES * b.tolerance();
-    let mut probe = b.clone_standing_for_self_keeping_definitions()?;
-    let mut corners = Vec::new();
-    for (f, _, radius) in left {
-        k.check_cancelled(OP)?;
-        let at = match ignored(super::wall_room::point_inside(k, &mut probe, f))?.flatten() {
-            Some(at) => Some(at),
-            // the middle of the round's own chart
-            None => ignored(outward_normal(k, b, f))?
-                .flatten()
-                .map(|(at, _)| at),
-        };
-        if let Some(at) = at {
+    k.with_diagnostic_query(|k| {
+        let mut probe = found(b.clone_standing_for_self_keeping_definitions())?;
+        let mut corners = Vec::new();
+        for (f, _, radius) in left {
+            k.check_cancelled(OP)?;
+            let at = match &mut probe {
+                Some(probe) => found(super::wall_room::point_inside(k, probe, f))?.flatten(),
+                None => None,
+            };
             corners.push(SharpInside { at, radius, least });
         }
-    }
-    Ok(corners)
+        Ok(corners)
+    })
 }
 
 fn remove_cavity_rounds(

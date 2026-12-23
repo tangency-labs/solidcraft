@@ -590,7 +590,7 @@ fn shell_brep_full_noted(
         thickness: w.thickness,
     });
     let sharp_inside = notes.sharp_inside.into_iter().map(|c| SharpInside {
-        at: [c.at.x, c.at.y, c.at.z],
+        at: c.at.map(|at| [at.x, at.y, at.z]),
         radius: c.radius,
         least: c.least,
     });
@@ -615,8 +615,8 @@ pub struct ShellNotes {
 /// left inside is smaller than any the kernel builds ([`shell_noted`], solidcraft#30027).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SharpInside {
-    /// A point of the round, on a face of the body shelled.
-    pub at: [f64; 3],
+    /// A point of the round, on a face of the body shelled; `None` where none was found.
+    pub at: Option<[f64; 3]>,
     /// The radius left for the inside round: the outer round's less the wall.
     pub radius: f64,
     /// The least radius the kernel builds a round with on the body.

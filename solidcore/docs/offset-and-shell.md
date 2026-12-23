@@ -912,10 +912,10 @@ round of radius r between two walls inset by t leaves an inside radius r − t. 
 is positive but below the fillet builder's minimum (`is_radius_supported`, eight body
 tolerances), `sharpen_inside_rounds` in `offset/offset_faces.rs` can meet the walls at a
 sharp edge. This changes the inside shape. The outer round keeps its original radius.
-The shell says so: `SimpleShell::sharp_inside` names each such outer round by a point on it,
-with r − t and the minimum, for the attempt whose body is returned (`ShellNotes` carries it to
-the caller). A round with r ≤ t, to the rounding of the two numbers, is not named: its inside
-corner is sharp in any shell
+The shell says so: `SimpleShell::sharp_inside` gives each such outer round a point on it (none
+where none is found), r − t and the minimum, for the attempt whose body is returned
+(`ShellNotes` carries it to the caller). A round with r ≤ t, to the rounding of the two
+numbers, is not named: its inside corner is sharp in any shell
 (`a_shell_names_the_rounds_whose_inside_corner_it_left_sharp`,
 `a_shell_made_on_a_retry_names_its_sharp_inside_corner_once`, `solidcore-ops/src/offset/tests.rs`).
 
