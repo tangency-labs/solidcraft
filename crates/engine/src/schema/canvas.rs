@@ -163,9 +163,13 @@ pub struct CanvasEditParams {
     /// The image's new centre on its plane, in mm.
     #[serde(default)]
     pub center: Option<Point2>,
-    /// Its new width, in mm (above 0, below 1e7); its height follows the image.
+    /// Its new width, in mm (above 0, below 1e7); its height follows the image unless `height` is set.
     #[serde(default)]
     pub width: Option<CanvasWidth>,
+    /// Its new explicit height, in mm (above 0, below 1e7), for non-uniform stretching; or `null`
+    /// to clear it so the height follows the image's aspect again.
+    #[serde(default)]
+    pub height: Option<CanvasWidth>,
     /// Its new rotation on the plane, in degrees (a number of 1e9 or more is ignored).
     #[serde(default)]
     pub angle: Option<f64>,
@@ -438,6 +442,12 @@ fn canvas_or_absent(_: &mut SchemaGenerator) -> Schema {
     })
 }
 
+/// Why an image width is refused. A width of 0 or less is not positive; a positive one is refused
+/// only for lying outside 1e-6 to 1e7 mm. The handlers put the key before it.
+pub(crate) fn width_problem(width: f64) -> &'static str {
+    if width.is_finite() && width > 0.0 { "must be between 1e-6 and 1e7 (more than 1e-6, less than 1e7)" } else { "must be positive" }
+}
+
 /// An image width in mm: above 0 and below 1e7, as `cmd/sketch_canvas.rs` requires.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CanvasWidth(pub f64);
@@ -447,7 +457,8 @@ impl<'de> Deserialize<'de> for CanvasWidth {
         match Value::deserialize(d)? {
             Value::Number(n) => match n.as_f64() {
                 Some(w) if w > 1e-6 && w < 1e7 => Ok(CanvasWidth(w)),
-                _ => Err(D::Error::custom("must be positive")),
+                Some(w) => Err(D::Error::custom(width_problem(w))),
+                None => Err(D::Error::custom("must be positive")),
             },
             _ => Err(D::Error::custom("must be a number of mm")),
         }

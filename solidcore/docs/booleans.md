@@ -246,7 +246,15 @@ interval in turn for A's faces, 0.456789 for B's) and classifies it against the 
   ray that grazes the curved edge it hits (`ray_grazes_edge`), and one that reaches the edge it hits
   in the surface of one of the edge's faces (`QueryFailure::RayAlongFace`): stepping back from the
   hit then runs on the boundary between two of the edge's sectors, and the edge's sectoring without
-  the force finds that face coincident instead of taking a side by rounding.
+  the force finds that face coincident instead of taking a side by rounding. A vertex hit is
+  classified by a vote of the edges and faces round the vertex, each reading the ray against its
+  own faces alone; when the votes name more than one region (`QueryFailure::VertexSectorsDisagree`)
+  the ray fails too. An edge's two faces bound the space round the vertex only near that edge: a
+  ray leaving the vertex across the end of a seam between tangent faces, under the face that ends
+  the seam, is on the far side of the seam's faces and still in the material. Every ray failing
+  leaves the point unclassified (`QueryFailure::RegionNotFound`). The split vote is refused only
+  where the region is read (the classification, region nesting): the body's ray fire
+  (`ray_fire_kept`), which answers what the ray meets, returns the vertex hit with no region.
 
 **What reads S.** The hits are roots on the surfaces themselves: a procedural blend is evaluated as
 its net only for the solve's rough guess, and the local solve meets its tolerance on S
@@ -393,7 +401,22 @@ the line to rounding is its own drop and stays with upstream's vertex/edge class
 their intersection tolerance of each other, end for end, are one coincident interval (points at the
 same fraction along both are an affine distance apart, so the ends bound it), and a point where the
 two cross gets no vertex definition (`coincident_line_edges`;
-`ProtoTopologyManager::set_coincident_edges`). An interval of a straight intersection curve whose
+`ProtoTopologyManager::set_coincident_edges`). That holds for the crossing of the two edges and for
+the end of a curve that runs along them: a curve at an angle φ to the pair is placed along it only to
+tol / sin φ. The end of a face pair's curve that crosses both edges at a clear angle is an event of
+its own (`crosses_edges_clear`): `Curve::crossing_reach` encloses a stretch about the end on which
+every tangent of the curve makes at least 10° with each edge, so a curve that bends to run along the
+pair near its end is not taken. A face that holds one edge of the pair and passes through the other
+edge's face plane along that curve (a twisted face above a cut whose edge lies on the body's edge) is
+then split along it, and the curve's end gets its vertex on both edges. The rule reads the curve the
+surface intersection gave. Two such faces touch at that point, so with the faces a little apart
+within the tolerance their curve turns before the pair and has no end on it; the rule does not see
+that curve. Measured on the twisted-leg case of `solidcore-ops/tests/boolean.rs`: the cut moved back
+by up to five times the tolerance, or down by up to the same, is built with the closed-form volume;
+moved up by 5e-7 to 1e-4 mm it is refused (the leg's remnant below the cut is thinner than the
+tolerance); moved forward into the body by 5e-7 to 1.5e-5 mm it removes nothing, which is wrong, and
+moved down by 5e-6 mm the result fails the check with a slow point on one 2D curve. The last three
+are open. An interval of a straight intersection curve whose
 ends lie on one straight face edge is classified on that edge when both ends lie within the
 intersection tolerance of its line (`CurveClassification::classify_edge_interval`). Such a certified
 run is coincident, not "maybe": upstream's `AreCoincidentMaybe` would remove it as mislabelled when
@@ -1136,6 +1159,19 @@ What the port does today:
   (`solidcore-ops` `boolean.rs`, `parallel_holes_a_hair_less_than_tangent_cut_as_touching`).
   Parallel cones overlapping past the tolerance (drill points) are still met by the marching
   intersection, and so are coplanar faces bounded by such circles.
+  Two cylinders whose axes cross and whose walls overlap past touching by no more than the
+  contact tolerance, where both bound faces, touch at one point (`crossed_walls_in_contact`,
+  `surface/cone/p3.rs`): on the common perpendicular of the axes, the walls are nearest there,
+  and the point is taken midway between them, which must lie within that tolerance of both
+  walls and on both faces' domains; elsewhere they cross nowhere. A hole along a pocket wall
+  that ends in an exact round, the round's start a hair inside the hole's wall, had the
+  marching intersection trace a loop about ten micrometres long across the round, which the
+  wall's line of contact with the hole did not meet, and the merge put a face in the wrong
+  sector (`kernel-solidcore` `tests.rs`,
+  `a_hole_along_a_pocket_wall_leaning_a_hair_into_it_at_an_exact_round_cuts`, and
+  `solidcore-ops` `boolean.rs`,
+  `a_hole_whose_wall_dips_a_hair_into_a_crossing_hole_cuts_as_touching`). Walls overlapping
+  past the tolerance are still met by the marching intersection.
 - **A contact at the tolerance.** Each site decides the contact from its own copy of the two
   curves (an edge's circle, a face pair's intersection curve, an osculating circle), the same
   curves by different constructions, a few roundings of their coordinates apart. A boss placed
@@ -1201,6 +1237,18 @@ What the port does today:
   them had no vertex to end on (a plate cut by notches whose entry arcs are tangent to its
   side). The touch is taken only along an end that the requested part of the wall holds and
   where its line meets the plane's own patch; else the crossing stays.
+  A plane that leans a hair off a cylinder's axis direction, past the parallel test's angle
+  (3.6e-8 rad), is read as a cone's generator is: where a face's wall and the plane meet and
+  both ends of the wall's generator under the normal lie within the zone tolerance of the
+  plane (by `within_contact_tol`), the plane touches the wall along that generator. The
+  plane's distance is affine along the generator, so the whole of it lies within that
+  tolerance. The exact section is an ellipse of major radius r / θ (1.5e7 mm at r = 7.55 and
+  θ = 5e-7): trimmed to the face, a hairpin round the generator whose tip has a radius of
+  curvature θ r, a few millionths of a millimetre, about a sliver no deeper than the
+  tolerance, which the check refused as a cusp (a hole whose side runs along a pocket wall
+  drawn 1e-6 off parallel, `solidcore-ops` `boolean.rs`,
+  `a_cylinder_cut_along_a_pocket_wall_leaning_a_hair_into_it_at_a_fillet_is_valid`). Bare
+  surfaces keep the ellipse.
 - **A cusp swept onto a face.** A profile whose arc runs tangentially into its line at a
   corner (a cusp) has two edges there that stay within the tolerance of each other for
   `√(2rτ)` past the corner, about 0.02 mm at r = 30, and swept, two faces as close.

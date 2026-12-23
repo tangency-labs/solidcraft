@@ -122,7 +122,9 @@ use crate::surface::surface::p1::SurfaceSolveContext;
 use crate::surface::surface::p2::{surface_cache, SurfaceIntersection, TsectCurveType};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_cache::face_context::FaceQueries;
-use crate::surface::surface_cache::p1::{PatchBoundaryBoundingPlanes, SolveModes, SurfaceCache};
+use crate::surface::surface_cache::p1::{
+    CacheReader, PatchBoundaryBoundingPlanes, SolveModes, SurfaceCache,
+};
 
 use super::p1::{IntersectionPointType, SrfIndex, SurfaceIntersector, TsectPnt};
 use super::p2::{BoundaryPlaneTestResult, TsectCurves};
@@ -974,13 +976,23 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
         }
 
         // get StartPoints = Surf1->NaturalBoundaryCurve/Surf2 Intersections and
-        // Surf1/Surf2->NaturalBoundaryCurve Intersections (on copies of the caches:
-        // exact ones, since upstream searches its own caches)
+        // Surf1/Surf2->NaturalBoundaryCurve Intersections (what exact copies of the
+        // caches give, since upstream searches its own caches)
         if !self.base.doing_self_intersection {
-            let mut boundary_caches = core::iter::once(first)
-                .chain(rest)
-                .map(SurfaceCache::clone_for_evaluation)
-                .collect::<Result<Vec<_>>>()?;
+            // (the caches themselves where a read leaves them as they are: a dense
+            // surface's copy is hundreds of megabytes)
+            let caches = || core::iter::once(first).chain(rest);
+            let copies;
+            let readers = caches().map(CacheReader::in_place_of_a_copy);
+            let mut boundary_caches: Vec<_> =
+                if let Some(readers) = readers.collect::<Result<Option<Vec<_>>>>()? {
+                    readers
+                } else {
+                    copies = caches()
+                        .map(SurfaceCache::clone_for_evaluation)
+                        .collect::<Result<Vec<_>>>()?;
+                    copies.iter().map(CacheReader::of).collect()
+                };
             // Point testing off so GlobalPointSolve() keeps all point solutions;
             // boundary curve processing on so LocalSolve looks for drop points on
             // boundary curves (upstream sets both on its caches before the first
@@ -1193,6 +1205,22 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
                 &mut surface1_uv_curves,
                 &mut surface2_uv_curves,
                 &mut curve_types,
+                &mut deviations,
+            )?;
+        }
+
+        // not upstream (solidcore#3774): a crossing curve ending where crossing curves meet
+        // ends on one span from its last station clear of that node, not the marcher's crawl
+        if !self.base.doing_self_intersection {
+            super::node_ends::end_at_nodes(
+                k,
+                self.base.surface(SrfIndex::First),
+                self.base.surface(SrfIndex::Second),
+                self.base.this_approx_tol_3d,
+                &mut curves_3d,
+                &mut surface1_uv_curves,
+                &mut surface2_uv_curves,
+                &curve_types,
                 &mut deviations,
             )?;
         }

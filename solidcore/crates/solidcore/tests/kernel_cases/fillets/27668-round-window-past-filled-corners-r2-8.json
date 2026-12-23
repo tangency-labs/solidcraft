@@ -1,0 +1,261 @@
+{
+ "area": "fillets",
+ "bodies": {},
+ "calls": [
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 60.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        3.0,
+        -30.0,
+        0.0
+       ],
+       "start": [
+        0.0,
+        -30.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        3.0,
+        30.0,
+        0.0
+       ],
+       "start": [
+        3.0,
+        -30.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        0.0,
+        30.0,
+        0.0
+       ],
+       "start": [
+        3.0,
+        30.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        0.0,
+        -30.0,
+        0.0
+       ],
+       "start": [
+        0.0,
+        30.0,
+        0.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b2"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 30.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "line": {
+       "end": [
+        2.6,
+        -15.52,
+        15.0
+       ],
+       "start": [
+        -1.0,
+        -14.8,
+        15.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        3.5,
+        -14.575,
+        15.0
+       ],
+       "start": [
+        2.6,
+        -15.52,
+        15.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        3.5,
+        14.575,
+        15.0
+       ],
+       "start": [
+        3.5,
+        -14.575,
+        15.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        2.6,
+        15.52,
+        15.0
+       ],
+       "start": [
+        3.5,
+        14.575,
+        15.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -1.0,
+        14.8,
+        15.0
+       ],
+       "start": [
+        2.6,
+        15.52,
+        15.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        -1.0,
+        -14.8,
+        15.0
+       ],
+       "start": [
+        -1.0,
+        14.8,
+        15.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b1",
+    "b2"
+   ],
+   "op": "boolean",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "op": "subtract"
+   }
+  },
+  {
+   "error": "too large: it builds at a Radius of 2.59",
+   "inputs": [
+    "b3"
+   ],
+   "op": "blend_dropping",
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [
+        [
+         0.0,
+         -15.0,
+         45.0
+        ],
+        [
+         0.0,
+         15.0,
+         45.0
+        ]
+       ],
+       "index": 9
+      }
+     ],
+     "points": [
+      [
+       0.0,
+       0.0,
+       45.0
+      ]
+     ],
+     "tolerance": 0.01
+    },
+    "kind": "round",
+    "sizes": [
+     2.8
+    ],
+    "turn": "auto"
+   },
+   "refused_as": "too large: it builds at a Radius of 2.59"
+  }
+ ],
+ "case": "27668-round-window-past-filled-corners-r2-8",
+ "expected": {
+  "method": "The rail of a round r of the edge (x = 0, z = 45) on the ceiling z = 45 is the line x = r. The ceiling is bounded at x = 2.6 by the top edges of the two small walls, whose planes meet the line x = 2.6 at |y| = 15.52, past the edge's ends (|y| = 15) and inside the material: the rail stays on the ceiling for r <= 2.6. Open bound less the fit margin, 1000 x the edge's tolerance 1e-5: 2.59.",
+  "outcome": "refused",
+  "refusal": "too large",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#27668"
+  ]
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "result": [],
+ "sources": [
+  "tangency-labs/solidcraft#27668"
+ ],
+ "ungraded": [],
+ "what": "a wall 3 thick (x 0..3, y -30..30, z 0..60) with a window through it (z 15..45) whose sides are the planes |y| = 15 + 0.2 x down to x = 2.6, past which the window narrows by 1.05 per unit of x, so across each inner corner a small wall hangs from the window's ceiling (z = 45) and the ceiling stops short of the window's sides there; a round R2.8 of the window's outer top edge. Past 2.6 its rail on the ceiling reaches the small walls past the ends of the rounded edge, and built on the ceiling continued its face would meet the shelf tangentially: refused as running into the material, naming the radius at which its rail reaches the small walls, 2.6, less the fit margin (a thousand of the edge's tolerances, 0.01): 2.59, which builds. It failed with \"Unable to Process Rollover\", naming no size.",
+ "why_not": []
+}
