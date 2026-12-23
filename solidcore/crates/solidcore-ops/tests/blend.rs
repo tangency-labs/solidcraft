@@ -35126,3 +35126,179 @@ fn variable_round_along_a_notched_cylinder_rim_is_symmetric_and_seam_independent
         "volume should match analytic rolling-ball sum ~75113.065: got {v_right:.11}"
     );
 }
+
+/// #36260: a variable round over a line-arc-line tangent chain (a D-shaped plate and a box
+/// with one rounded upright edge) retries with the speed-matched parameter split when the
+/// arc-length split does not close, rounding all three edges instead of falling back to the
+/// picked edge alone; cancellation stops the work on both attempts.
+#[test]
+fn variable_round_line_arc_line_tangent_chains_round_all_three_edges_and_honor_cancel() {
+    use solidcore_ops::cancel::{within, CancelToken};
+    use solidcore_ops::fillet_variable_chain_from;
+    all_fixes();
+
+    // 1. D-shaped plate: semicircle of radius 15 on top of a 30 x 20 rectangle, extruded 20,
+    //    variable linear round 1 -> 2 mm along the 3-edge top chain from [15, -20, 20].
+    let make_d_plate = || {
+        extrude(
+            &[
+                Curve::Arc {
+                    center: [0.0, 0.0, 0.0],
+                    axis: [0.0, 0.0, 1.0],
+                    reference: [1.0, 0.0, 0.0],
+                    radius: 15.0,
+                    start: 0.0,
+                    end: PI,
+                },
+                Curve::Line {
+                    start: [-15.0, 0.0, 0.0],
+                    end: [-15.0, -20.0, 0.0],
+                },
+                Curve::Line {
+                    start: [-15.0, -20.0, 0.0],
+                    end: [15.0, -20.0, 0.0],
+                },
+                Curve::Line {
+                    start: [15.0, -20.0, 0.0],
+                    end: [15.0, 0.0, 0.0],
+                },
+            ],
+            [0.0, 0.0, 1.0],
+            20.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let d_plate = make_d_plate();
+    let d_seed = edge_at(&d_plate, [0.0, 15.0, 20.0]);
+    let d_chain = tangent_chain(&d_plate, None, &[d_seed], &[], 1.0e-3).unwrap();
+    assert_eq!(d_chain.members.len(), 3, "line-arc-line tangent chain");
+    fillet_variable_chain_from(
+        &d_plate,
+        &d_chain.members,
+        [15.0, -20.0, 20.0],
+        1,
+        &[0.0, 0.0, 1.0, 1.0],
+        &[1.0, 2.0],
+    )
+    .unwrap();
+    assert!(d_plate.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(d_plate.solid_count().unwrap(), 1);
+    assert_eq!(d_plate.to_record().unwrap().0.faces.len(), 9);
+    let d_vol = volume(&d_plate);
+    assert!(
+        (d_vol - 19025.544).abs() < 0.005,
+        "D-plate variable chain volume should match 0.69.0/main (19025.544 mm^3, not 19045.555): got {d_vol:.6}"
+    );
+
+    // 2. 50 x 30 x 20 box with upright edge [50, 0, 10] rounded by 3, then top 3-edge chain
+    //    at [20, 0, 20] variable linear round 2 -> 1 mm from [0, 0, 20].
+    let box3 = make_box([0.0, 0.0, 0.0], [50.0, 30.0, 20.0]).unwrap();
+    let upright = edge_at(&box3, [50.0, 0.0, 10.0]);
+    blend(
+        &box3,
+        Blend::Round,
+        &[upright],
+        &[3.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let top_seed = edge_at(&box3, [20.0, 0.0, 20.0]);
+    let top_chain = tangent_chain(&box3, None, &[top_seed], &[], 1.0e-3).unwrap();
+    assert_eq!(top_chain.members.len(), 3, "line-arc-line top chain");
+    fillet_variable_chain_from(
+        &box3,
+        &top_chain.members,
+        [0.0, 0.0, 20.0],
+        1,
+        &[0.0, 0.0, 1.0, 1.0],
+        &[2.0, 1.0],
+    )
+    .unwrap();
+    assert!(box3.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(box3.solid_count().unwrap(), 1);
+    let box3_vol = volume(&box3);
+    assert!(
+        (box3_vol - 29922.200).abs() < 0.005,
+        "box R3 variable chain volume should match main (29922.200 mm^3, not 29937.631): got {box3_vol:.6}"
+    );
+
+    // 2b. Same 50 x 30 x 20 box with upright edge rounded by 5 and top chain 0.5 -> 2.5
+    //     from [0, 0, 20]: rounds all three edges directly via the arc-length split.
+    let box5 = make_box([0.0, 0.0, 0.0], [50.0, 30.0, 20.0]).unwrap();
+    let upright5 = edge_at(&box5, [50.0, 0.0, 10.0]);
+    blend(
+        &box5,
+        Blend::Round,
+        &[upright5],
+        &[5.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let top_seed5 = edge_at(&box5, [20.0, 0.0, 20.0]);
+    let top_chain5 = tangent_chain(&box5, None, &[top_seed5], &[], 1.0e-3).unwrap();
+    assert_eq!(top_chain5.members.len(), 3, "line-arc-line top chain");
+    fillet_variable_chain_from(
+        &box5,
+        &top_chain5.members,
+        [0.0, 0.0, 20.0],
+        1,
+        &[0.0, 0.0, 1.0, 1.0],
+        &[0.5, 2.5],
+    )
+    .unwrap();
+    assert!(box5.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(box5.solid_count().unwrap(), 1);
+
+    // 3. Cancellation stops the D-plate chain (which takes the parameter-split retry) without
+    //    retrying past the cancel or mutating the body.
+    let probe = make_d_plate();
+    let probe_seed = edge_at(&probe, [0.0, 15.0, 20.0]);
+    let probe_chain = tangent_chain(&probe, None, &[probe_seed], &[], 1.0e-3).unwrap();
+    let count_token = CancelToken::after_polls(u64::MAX);
+    within(&count_token, || {
+        fillet_variable_chain_from(
+            &probe,
+            &probe_chain.members,
+            [15.0, -20.0, 20.0],
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+            &[1.0, 2.0],
+        )
+    })
+    .unwrap();
+    let total_polls = count_token.polls().unwrap();
+    assert!(
+        total_polls > 8,
+        "expected polls during chain blend: {total_polls}"
+    );
+    for m in [1, total_polls / 4, total_polls / 2, (3 * total_polls) / 4] {
+        let body = make_d_plate();
+        let before = volume(&body);
+        let seed = edge_at(&body, [0.0, 15.0, 20.0]);
+        let chain = tangent_chain(&body, None, &[seed], &[], 1.0e-3).unwrap();
+        let token = CancelToken::after_polls(m);
+        let r = within(&token, || {
+            fillet_variable_chain_from(
+                &body,
+                &chain.members,
+                [15.0, -20.0, 20.0],
+                1,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[1.0, 2.0],
+            )
+        });
+        assert_eq!(r, Err(Error::Cancelled), "cancel at poll {m}/{total_polls}");
+        let want_polls = if m <= 1 { 1 } else { m + 1 };
+        assert_eq!(
+            token.polls(),
+            Some(want_polls),
+            "polled after cancel at {m}/{total_polls}"
+        );
+        assert_eq!(volume(&body), before, "cancelled at {m}, yet body changed");
+    }
+}

@@ -9741,59 +9741,117 @@ pub fn fillet_variable_chain_from_section(
     if start.iter().any(|x| !x.is_finite()) {
         return Err(Error::Argument);
     }
-    ConcaveTrim::run_or_retry(|trim| {
-        with_body("fillet_variable_chain", body, |k, b| {
-            let list = b.edge_list();
-            let mut ids = Vec::new();
-            for &i in edges {
-                let Some(&e) = list.get(i) else {
-                    return Ok(Err(Error::Argument));
-                };
-                if ids.contains(&e) {
-                    return Ok(Err(Error::Argument));
+    let run = |by_parameter: bool,
+               primary_maps: Option<&[solidcore::geom::extent1d::Extent1d]>,
+               out_maps: Option<&std::cell::Cell<Vec<solidcore::geom::extent1d::Extent1d>>>|
+     -> Result<()> {
+        ConcaveTrim::run_or_retry(|trim| {
+            with_body("fillet_variable_chain", body, |k, b| {
+                let list = b.edge_list();
+                let mut ids = Vec::new();
+                for &i in edges {
+                    let Some(&e) = list.get(i) else {
+                        return Ok(Err(Error::Argument));
+                    };
+                    if ids.contains(&e) {
+                        return Ok(Err(Error::Argument));
+                    }
+                    ids.push(e);
                 }
-                ids.push(e);
-            }
-            let [x, y, z] = start;
-            let Some(laws) =
-                FilletLaw::chain_of_radii(k, b, &ids, Vec3::new(x, y, z), degree, knots, radii)?
-            else {
-                return Ok(Err(Error::Unsupported(
-                    "a radius law along edges that are not one open tangent chain",
-                )));
-            };
-            let laws = laws
-                .into_iter()
-                .map(|law| law.with_section(section))
-                .collect();
-            let expect = blend_expect(k, b, contract)?;
-            let (r0, r1) = (
-                radii.first().copied().unwrap_or(0.0),
-                radii.last().copied().unwrap_or(0.0),
-            );
-            let p = Pass {
-                edges: &ids,
-                section: Section::Variable(if r0 > r1 { r0 } else { r1 }),
-                laws,
-                setbacks: &[],
-                earlier: &[],
-                patches: false,
-                overflow: None,
-                // one chain: its rounds run on into each other, none turns at a side edge
-                turn: Turn::Mitre,
-                edge_turns: &[],
-                chamfer_corner: ChamferCorner::Mitre,
-                roll_over: RollOverStep::No,
-                contract,
-                trim,
-                seam_split: false,
-            };
-            if let Err(e) = pass_or_refuse(k, b, p)? {
-                return Ok(Err(e));
-            }
-            done(k, b, expect, contract)
-        })?
-    })
+                let [x, y, z] = start;
+                let laws = if by_parameter {
+                    FilletLaw::chain_of_radii_by_parameter(
+                        k,
+                        b,
+                        &ids,
+                        Vec3::new(x, y, z),
+                        degree,
+                        knots,
+                        radii,
+                    )?
+                } else {
+                    FilletLaw::chain_of_radii(k, b, &ids, Vec3::new(x, y, z), degree, knots, radii)?
+                };
+                let Some(laws) = laws else {
+                    return Ok(Err(Error::Unsupported(
+                        "a radius law along edges that are not one open tangent chain",
+                    )));
+                };
+                if let Some(prev) = primary_maps {
+                    let same = prev.len() == laws.len()
+                        && prev
+                            .iter()
+                            .zip(&laws)
+                            .all(|(&map, law)| law.same_edge_map(map));
+                    if same {
+                        return Ok(Err(Error::NoEffect));
+                    }
+                } else if let Some(slot) = out_maps {
+                    let mut saved = slot.take();
+                    if saved.is_empty() {
+                        saved.extend(laws.iter().map(|law| law.edge_map));
+                    }
+                    slot.set(saved);
+                }
+                let laws = laws
+                    .into_iter()
+                    .map(|law| law.with_section(section))
+                    .collect();
+                let expect = blend_expect(k, b, contract)?;
+                let (r0, r1) = (
+                    radii.first().copied().unwrap_or(0.0),
+                    radii.last().copied().unwrap_or(0.0),
+                );
+                let p = Pass {
+                    edges: &ids,
+                    section: Section::Variable(if r0 > r1 { r0 } else { r1 }),
+                    laws,
+                    setbacks: &[],
+                    earlier: &[],
+                    patches: false,
+                    overflow: None,
+                    // one chain: its rounds run on into each other, none turns at a side edge
+                    turn: Turn::Mitre,
+                    edge_turns: &[],
+                    chamfer_corner: ChamferCorner::Mitre,
+                    roll_over: RollOverStep::No,
+                    contract,
+                    trim,
+                    seam_split: false,
+                };
+                if let Err(e) = pass_or_refuse(k, b, p)? {
+                    return Ok(Err(e));
+                }
+                done(k, b, expect, contract)
+            })?
+        })
+    };
+    let primary_maps = std::cell::Cell::new(Vec::new());
+    let Err(first) = run(false, None, Some(&primary_maps)) else {
+        return Ok(());
+    };
+    if edges.len() <= 1
+        || matches!(
+            first,
+            Error::Cancelled
+                | Error::OutOfFuel { .. }
+                | Error::Argument
+                | Error::Unsupported(_)
+                | Error::ChangedMeanwhile
+                | Error::Internal(_)
+        )
+    {
+        return Err(first);
+    }
+    if crate::cancel::is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let primary_maps = primary_maps.into_inner();
+    match run(true, Some(&primary_maps), None) {
+        Ok(()) => Ok(()),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(_) => Err(first),
+    }
 }
 
 #[derive(Clone, Copy)]

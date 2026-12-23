@@ -109,15 +109,56 @@ impl FilletLaw {
         knots: &[f64],
         radii: &[f64],
     ) -> Result<Option<Vec<Self>>> {
+        Self::chain_of_radii_split(k, b, edges, start, degree, knots, radii, true)
+    }
+
+    /// [`FilletLaw::chain_of_radii`] splitting the chain by each edge's parameter interval
+    /// stretched so the joined curve's speed agrees where two edges meet, rather than by arc
+    /// length.
+    ///
+    /// # Errors
+    /// As [`FilletLaw::chain_of_radii`].
+    pub fn chain_of_radii_by_parameter(
+        k: &Kernel,
+        b: &Brep,
+        edges: &[EdgeId],
+        start: Vec3,
+        degree: usize,
+        knots: &[f64],
+        radii: &[f64],
+    ) -> Result<Option<Vec<Self>>> {
+        Self::chain_of_radii_split(k, b, edges, start, degree, knots, radii, false)
+    }
+
+    /// Whether `self`'s edge map agrees with `other` within parameter tolerance.
+    #[must_use]
+    pub fn same_edge_map(&self, other: Extent1d) -> bool {
+        (self.edge_map.min() - other.min()).abs() <= 1.0e-12
+            && (self.edge_map.max() - other.max()).abs() <= 1.0e-12
+    }
+
+    #[allow(clippy::too_many_arguments)] // public chain_of_radii's inputs plus the split mode
+    fn chain_of_radii_split(
+        k: &Kernel,
+        b: &Brep,
+        edges: &[EdgeId],
+        start: Vec3,
+        degree: usize,
+        knots: &[f64],
+        radii: &[f64],
+        prefer_arc_length: bool,
+    ) -> Result<Option<Vec<Self>>> {
         let Some(path) = chain_path(b, edges, start)? else {
             return Ok(None);
         };
-        let has_corners = !Self::of_radii(degree, knots, radii, false)?
-            .corner_parameters(&Extent1d::from_raw(0.0, 1.0), false)?
-            .is_empty();
+        let use_arc_length = prefer_arc_length
+            && Self::of_radii(degree, knots, radii, false)?
+                .corner_parameters(&Extent1d::from_raw(0.0, 1.0), false)?
+                .is_empty();
         // each edge's share of the chain, in the chain's order: arc length for smooth laws
         // (matching `FilletLaw::along_arc_length` on each edge), or speed-matched parameter
-        // width for laws with corners (which `along_arc_length` leaves in curve parameter)
+        // width for laws with corners (which `along_arc_length` leaves in curve parameter) or
+        // when retrying after an arc-length-split chain fails to close
         let mut shares = Vec::new();
         let (mut stretch, mut exit_speed) = (1.0, None);
         for &(i, reversed) in &path {
@@ -135,7 +176,7 @@ impl FilletLaw {
             }
             let speed = |t: f64| -> Result<f64> {
                 Ok(curve
-                    .evaluate(k, t, 1, false, true)?
+                    .evaluate(k, t, 1, false, false)?
                     .get(1)
                     .copied()
                     .map_or(0.0, Vec3::length))
@@ -145,14 +186,14 @@ impl FilletLaw {
             if !(entry.is_finite() && exit.is_finite() && entry > EFF_ZERO && exit > EFF_ZERO) {
                 return Ok(None);
             }
-            let share = if has_corners {
+            let share = if use_arc_length {
+                length
+            } else {
                 if let Some(before) = exit_speed {
                     stretch *= entry / before;
                 }
                 exit_speed = Some(exit);
                 interval.length() * stretch
-            } else {
-                length
             };
             if !(share.is_finite() && share > 0.0) {
                 return Ok(None);
