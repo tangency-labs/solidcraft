@@ -6525,7 +6525,8 @@ fn a_constraint_a_rebuilt_link_drops_is_said_and_comes_back_with_undo() {
 /// Two bars, 15 and 10 mm, join the linked edge's top end to a fixed point 20 mm from it. At `Len` 90
 /// the ends are 30 mm apart, which the bars can't span: the sketch stays as it last solved, and the
 /// reply, the link's reading and Check Drawing each say so. The next model command doesn't say it again,
-/// and back at 80 the link is well.
+/// and back at 80 the link is well. A block 90 long moved back 10 has its edge at 80 too: rolled back
+/// to before the move, nothing is said of an edge that isn't where the finished design has it.
 #[test]
 fn a_view_sketch_that_cant_be_solved_on_its_moved_edges_says_so() {
     use solidcraft_sketch::ConstraintKind;
@@ -6564,6 +6565,19 @@ fn a_view_sketch_that_cant_be_solved_on_its_moved_edges_says_so() {
     });
     assert_eq!(linked_line(&s, sketch, &link), at);
     assert_eq!(first_link(&mut s, sketch)["status"], "ok");
+
+    with_the_model(&mut s, |s| {
+        run(s, "parameters.change", json!({"name": "Len", "expression": "90 mm"}));
+        run(s, "solid.move", json!({"bodies": ["Box"], "translate": [-10, 0, 0]}));
+    });
+    assert_eq!((linked_line(&s, sketch, &link), &first_link(&mut s, sketch)["status"]), (at, &json!("ok")), "moved back");
+    with_the_model(&mut s, |s| {
+        run(s, "timeline.roll_to", json!({"position": 2}));
+    });
+    assert!(s.doc.rolled_back());
+    assert_eq!((linked_line(&s, sketch, &link), &first_link(&mut s, sketch)["status"]), (at, &json!("ok")), "before the move");
+    let checked = run(&mut s, "drawing.check", json!({}));
+    assert!(!checked["findings"].as_array().unwrap().iter().any(found), "{checked}");
 }
 
 /// A notch cut through the box's top front edge splits it in two: its link reads ambiguous, lists both
