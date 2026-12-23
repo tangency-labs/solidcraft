@@ -475,11 +475,52 @@ fn event(panel: &PanelSnapshot, kind: model::EventKind, path: &str, row: Option<
 }
 pub(super) type Actions = Vec<(String, model::UiEvent)>;
 
+/// The edits of a field a [`Draft`] waits for.
+const MAX_PENDING_EDITS: usize = 64;
+
+/// What a form field shows while the plugin has yet to answer its newest edit. The next edit goes on
+/// from this, not from the older value still in the panel's data.
 #[derive(Clone)]
-struct TextDraft {
-    observed_source: String,
-    value: String,
-    submitted: Option<String>,
+struct Draft<T> {
+    observed_source: T,
+    value: T,
+    /// The source values that will acknowledge the edits not answered yet, oldest first.
+    submitted: Vec<T>,
+}
+
+impl<T: Clone + PartialEq + Send + Sync + 'static> Draft<T> {
+    /// The field's draft, brought up to date with the panel's `source` value.
+    fn load(ui: &egui::Ui, id: egui::Id, source: T) -> Self {
+        let Some(mut draft) = ui.ctx().data_mut(|data| data.get_temp::<Self>(id)) else {
+            return Self { observed_source: source.clone(), value: source, submitted: Vec::new() };
+        };
+        if draft.observed_source != source {
+            // Only an observed acknowledgement of the latest edit ends its pending state: one of an
+            // older edit, also an equal one (up, up, down), leaves the newer ones pending. It keeps
+            // the value as it was typed: one converted between units may differ in its last bit.
+            if let Some(at) = draft.submitted.iter().position(|submitted| *submitted == source) {
+                draft.submitted.drain(..=at);
+            } else if draft.submitted.is_empty() {
+                draft.value.clone_from(&source);
+            }
+            draft.observed_source = source;
+        }
+        draft
+    }
+
+    /// Keep the draft after its control drew. `submitted` is the source value that will
+    /// acknowledge an edit made in this frame; a `finished` edit goes back to following the panel.
+    fn store(mut self, ui: &egui::Ui, id: egui::Id, submitted: Option<T>, finished: bool) {
+        self.submitted.extend(submitted);
+        // The plugin may answer only some of the edits: the oldest are forgotten.
+        let forgotten = self.submitted.len().saturating_sub(MAX_PENDING_EDITS);
+        self.submitted.drain(..forgotten);
+        if finished {
+            self.submitted.clear();
+            self.value.clone_from(&self.observed_source);
+        }
+        ui.ctx().data_mut(|data| data.insert_temp(id, self));
+    }
 }
 
 fn panel_selection_id(panel: &PanelSnapshot) -> egui::Id {
@@ -865,26 +906,33 @@ fn form(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::FormSpec, action
                 }
             }
             model::FieldKind::Number | model::FieldKind::Length | model::FieldKind::Angle => {
-                let mut value = match current {
+                let source = match current {
                     Some(model::UiValue::Number(value)) => *value,
                     Some(model::UiValue::Integer(value)) => *value as f64,
                     _ => 0.0,
                 };
                 let (scale, unit) = crate::prefs::unit_scale(units);
                 let scale = if field.kind == model::FieldKind::Length { scale } else { 1.0 };
-                value *= scale;
                 let suffix = match field.kind {
                     model::FieldKind::Length => format!(" {unit}"),
                     model::FieldKind::Angle => "°".into(),
                     _ => String::new(),
                 };
-                if crate::ui_kit::row(ui, &field.label, |ui| {
-                    crate::ui_kit::number_field(ui, &mut value, f64::NEG_INFINITY..=f64::INFINITY, 0.1, &suffix)
-                })
-                .changed()
-                {
-                    changed = Some(model::UiValue::Number(value / scale));
+                // A draft is in the unit it was typed in: any change of units, a switch back too,
+                // starts again from the panel's value.
+                let id = ui.scope_id().with(&path);
+                let unit = id.with("unit");
+                if ui.ctx().data_mut(|data| data.get_temp::<String>(unit)).is_some_and(|was| was != suffix) {
+                    ui.ctx().data_mut(|data| data.remove::<Draft<f64>>(id));
                 }
+                ui.ctx().data_mut(|data| data.insert_temp(unit, suffix.clone()));
+                let mut draft = Draft::load(ui, id, source * scale);
+                let response = crate::ui_kit::row(ui, &field.label, |ui| {
+                    crate::ui_kit::number_field(ui, &mut draft.value, f64::NEG_INFINITY..=f64::INFINITY, 0.1, &suffix)
+                });
+                let sent = response.changed().then(|| draft.value / scale);
+                changed = sent.map(model::UiValue::Number);
+                draft.store(ui, id, sent.map(|sent| sent * scale), !response.has_focus() && !response.dragged());
             }
             model::FieldKind::Selection => {
                 let text = value_text(current, None, units);
@@ -900,30 +948,11 @@ fn form(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::FormSpec, action
             model::FieldKind::Text => {
                 let id = ui.scope_id().with(&path);
                 let source = value_text(current, None, units);
-                let mut draft = ui.ctx().data_mut(|data| data.get_temp::<TextDraft>(id)).unwrap_or_else(|| TextDraft {
-                    observed_source: source.clone(),
-                    value: source.clone(),
-                    submitted: None,
-                });
-                if draft.observed_source != source {
-                    // Only an observed acknowledgement of the latest edit ends its pending state.
-                    if draft.submitted.as_ref() == Some(&source) {
-                        draft.submitted = None;
-                    }
-                    draft.observed_source.clone_from(&source);
-                }
-                if draft.submitted.is_none() {
-                    draft.value.clone_from(&source);
-                }
+                let mut draft = Draft::load(ui, id, source);
                 let (_, response) = crate::ui_kit::row(ui, &field.label, |ui| crate::ui_kit::text_field_reserving(ui, &mut draft.value, "", 0.0));
-                if response.changed() {
-                    draft.submitted = Some(draft.value.clone());
-                    changed = Some(model::UiValue::Text(draft.value.clone()));
-                }
-                if response.lost_focus() {
-                    draft.submitted = None;
-                }
-                ui.ctx().data_mut(|data| data.insert_temp(id, draft));
+                let sent = response.changed().then(|| draft.value.clone());
+                changed = sent.clone().map(model::UiValue::Text);
+                draft.store(ui, id, sent, response.lost_focus());
             }
         });
         if let (Some(value), Some(entry)) = (changed, &field.on_change) {

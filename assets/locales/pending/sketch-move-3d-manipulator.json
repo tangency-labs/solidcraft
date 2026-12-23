@@ -32,17 +32,17 @@
     "ui.sketch_move_tz": "Z-Abstand"
   },
   "ar": {
-    "ui.sketch_move_3d": "معالج ثلاثي الأبعاد",
+    "ui.sketch_move_3d": "أداة التحريك ثلاثية الأبعاد",
     "ui.sketch_move_3d_note": "تصبح الهندسة خارج المستوى منحنيات ثلاثية الأبعاد. لا تنطبق الأبعاد المستوية والمقاطع المملوءة على هذه المنحنيات.",
     "ui.sketch_move_anchor": "تحريك نقطة الارتكاز",
     "ui.sketch_move_ax": "نقطة الارتكاز X",
     "ui.sketch_move_ay": "نقطة الارتكاز Y",
     "ui.sketch_move_az": "نقطة الارتكاز Z",
-    "ui.sketch_move_finite": "يجب أن تكون قيم التحويل محدودة.",
+    "ui.sketch_move_finite": "يجب أن تكون قيم التحريك/النسخ أعدادًا محدودة.",
     "ui.sketch_move_rx": "دوران X",
     "ui.sketch_move_ry": "دوران Y",
     "ui.sketch_move_rz": "دوران Z",
-    "ui.sketch_move_select": "حدد أولاً منحنيات الرسم أو النقاط المراد تحريكها",
+    "ui.sketch_move_select": "حدد أولًا منحنيات الرسم أو النقاط المراد تحريكها",
     "ui.sketch_move_tx": "مسافة X",
     "ui.sketch_move_ty": "مسافة Y",
     "ui.sketch_move_tz": "مسافة Z"

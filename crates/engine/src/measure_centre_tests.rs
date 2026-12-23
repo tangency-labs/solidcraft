@@ -643,6 +643,75 @@ fn two_bodies_measure_the_distance_between_the_bodies() {
     assert!(r.get("closest_exact").is_none(), "{r}");
 }
 
+/// A point and a whole body measure to the body's exact faces, not to its display mesh (#34560).
+/// The point (20, 10, 20) is 30 from the centre of a ball of radius 10, so 20 from the ball at a
+/// third of the way out; the mesh puts it at 20.0139. It is (30, 40) across from the axis of a post
+/// of radius 10, so 50 - 10 = 40 from its side. A corner inside the ball, 5 from its centre, is 5
+/// from its surface. Each reads the same from either end, for a construction point and a vertex.
+#[test]
+fn a_point_measures_to_the_exact_faces_of_a_whole_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "new", "body_name": "Ball"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "base": [50, 50, 0], "operation": "new", "body_name": "Post"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 10, 20], "length": 1, "width": 1, "height": 1, "operation": "new", "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 3, 4], "length": 1, "width": 1, "height": 1, "operation": "new", "body_name": "Inner"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 20, "name": "PX"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 10, "name": "PY"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "PZ"}));
+    run(&mut s, "construct.point.three_planes", json!({"a": "PX", "b": "PY", "c": "PZ", "name": "Q"}));
+    let body = |name: &str| json!({"type": "body", "name": name});
+    let construction = json!({"type": "construction_point", "name": "Q"});
+    let vertex = json!({"type": "vertex", "body": "Block", "point": [20, 10, 20]});
+    let inner = json!({"type": "vertex", "body": "Inner", "point": [0, 3, 4]});
+    let ball_face = json!({"type": "face", "body": "Ball", "point": [0, 0, 10]});
+    let q = Vec3::new(20.0, 10.0, 20.0);
+    let on_post = Vec3::new(44.0, 42.0, 20.0);
+    for (point, at, other, want, nearest) in [
+        (&construction, q, body("Ball"), 20.0, q * (1.0 / 3.0)),
+        (&vertex, q, body("Ball"), 20.0, q * (1.0 / 3.0)),
+        (&construction, q, body("Post"), 40.0, on_post),
+        (&vertex, q, body("Post"), 40.0, on_post),
+        (&inner, Vec3::new(0.0, 3.0, 4.0), body("Ball"), 5.0, Vec3::new(0.0, 6.0, 8.0)),
+        // A construction point reads one face exactly too, as a vertex does.
+        (&construction, q, ball_face, 20.0, q * (1.0 / 3.0)),
+    ] {
+        for (items, from, to) in [(vec![point.clone(), other.clone()], at, nearest), (vec![other.clone(), point.clone()], nearest, at)] {
+            let r = measure(&mut s, items);
+            assert!(close(&r["distance_mm"], want, 1e-9) && close(&r["min"], want, 1e-9), "{r}");
+            assert!(r.get("closest_exact").is_none(), "{r}");
+            let end = |key: &str| serde_json::from_value::<Vec3>(r[key].clone()).unwrap();
+            assert!(end("from").dist(from) < 1e-6 && end("to").dist(to) < 1e-6, "{r}");
+        }
+    }
+    // Where the kernel's solve can't answer, the mesh does, and the reply says so.
+    let r = {
+        let _failing = crate::cmd::measure_sel::forced::fail();
+        measure(&mut s, vec![construction.clone(), body("Ball")])
+    };
+    assert!(close(&r["distance_mm"], 20.0, 0.05) && r["closest_exact"] == false, "{r}");
+}
+
+/// A mesh body's triangles are its geometry, so a point measures to them: the corner (20, 10, 20)
+/// comes nearest a 10 mm cube inserted from an STL at its corner (10, 10, 10), √(10² + 10²) away
+/// (#34560).
+#[test]
+fn a_point_measures_to_a_mesh_bodys_triangles() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-measure-point-mesh-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stl = dir.join("cube.stl");
+    let mut cube = Session::default();
+    run(&mut cube, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0]}));
+    run(&mut cube, "file.export", json!({"path": stl.to_string_lossy()}));
+    let mut s = Session::default();
+    run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    run(&mut s, "solid.box", json!({"corner": [20, 10, 20], "length": 1, "width": 1, "height": 1, "operation": "new", "body_name": "Block"}));
+    let name = s.model.state().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).unwrap();
+    let vertex = json!({"type": "vertex", "body": "Block", "point": [20, 10, 20]});
+    let r = measure(&mut s, vec![vertex, json!({"type": "body", "name": name})]);
+    assert!(close(&r["distance_mm"], 200f64.sqrt(), 1e-5) && r.get("closest_exact").is_none(), "{r}");
+}
+
 /// A cylinder's top circle is as long as its circumference, in the same reply: the length
 /// comes from the exact circle, not from the polyline drawn for it, which runs inside it
 /// (#9086, the report's own cylinder).
@@ -914,6 +983,52 @@ fn volume_totals_skip_open_surfaces_and_keep_closed_box_properties() {
     }
 }
 
+/// #35999: a closed surface body in a part is still a surface once the part is moved: no
+/// volume, no mass, the same area (the can's 600π: its bottom 100π, its side 400π, its top 100π).
+/// A solid in a moved part still measures as a solid (2000π).
+#[test]
+fn a_closed_surface_in_a_moved_part_stays_a_surface() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 20], [0, 20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.revolve", json!({"sketch": "S", "axis": "Z", "curves": ["l1", "l2", "l3"], "body_name": "Can"}));
+    run(&mut s, "solid.cylinder", json!({"base": [50, 0, 0], "radius": 10, "height": 20, "body_name": "Rod"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let check = |s: &mut Session| {
+        let r = run(s, "inspect.measure", json!({"bodies": ["Can"]}));
+        let can = &r["bodies"][0];
+        assert_eq!(can["closed"], false, "{r}");
+        for key in ["volume_mm3", "mass_g", "center_of_mass"] {
+            assert!(can[key].is_null(), "{key}: {r}");
+        }
+        assert!(close(&can["area_mm2"], 600.0 * PI, 1e-6), "{r}");
+        assert_eq!(r["total"]["open_bodies_skipped"], 1, "{r}");
+        assert_eq!(r["total"]["mass_g"], 0.0, "{r}");
+        let rod = run(s, "inspect.measure", json!({"bodies": ["Rod"]}));
+        assert_eq!(rod["bodies"][0]["closed"], true, "{rod}");
+        assert!(close(&rod["bodies"][0]["volume_mm3"], 2000.0 * PI, 1e-6), "{rod}");
+        assert!(rod["bodies"][0]["mass_g"].as_f64().is_some_and(|m| m > 0.0), "{rod}");
+        let props = run(s, "component.properties", json!({"component": "root"}));
+        assert_eq!(props["total"]["open_bodies_skipped"], 1, "{props}");
+        assert!(close(&props["total"]["volume_mm3"], 2000.0 * PI, 1e-6), "{props}");
+    };
+    check(&mut s);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [40, 0, 0]}));
+    check(&mut s);
+    // Interference reads the same placed body: a block through the moved can's wall (x = 50) is
+    // an open-body pair, not checked, as for a can that was never moved; no volume is counted.
+    run(&mut s, "solid.box", json!({"corner": [45, -5, -15], "length": 10, "width": 10, "height": 5, "body_name": "Block"}));
+    let i = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(i["count"], 0, "{i}");
+    let unchecked = i["unchecked"].as_array().cloned().unwrap_or_default();
+    assert!(
+        unchecked.iter().any(|u| u["reason"].as_str().is_some_and(|r| r.starts_with("open body")) && (u["a"] == "Can" || u["b"] == "Can")),
+        "{i}"
+    );
+}
+
 /// #6173: Center of Mass reports the volume and centre Measure does. It measured the display
 /// mesh, whose flat facets cut curved faces short: a sphere of radius 10 came out 0.13 % small.
 #[test]
@@ -1164,6 +1279,54 @@ fn a_sketch_spline_is_refused_by_name() {
     assert!(!id.is_empty(), "{spline}");
     let err = s.execute("inspect.measure", &json!({"items": [{"type": "sketch_curve", "id": id}]})).unwrap_err().to_string();
     assert!(err.contains("a sketch spline can't be measured yet"), "{err}");
+}
+
+/// Two sketches with a point `corner5` each, a `corner1` in the first only and a `corner9` in the
+/// second only.
+pub(crate) fn two_sketches_sharing_a_point_id(s: &mut Session) -> (u64, u64) {
+    let first = run(s, "sketch.create", json!({"plane": "XY", "name": "First"}))["sketch"].as_u64().unwrap();
+    run(s, "sketch.point", json!({"point": [10, 20], "id": "corner1", "connect": false}));
+    run(s, "sketch.point", json!({"point": [30, 40], "id": "corner5", "connect": false}));
+    run(s, "sketch.finish", json!({}));
+    let second = run(s, "sketch.create", json!({"plane": "XY", "offset": 50, "name": "Second"}))["sketch"].as_u64().unwrap();
+    run(s, "sketch.point", json!({"point": [70, 80], "id": "corner5", "connect": false}));
+    run(s, "sketch.point", json!({"point": [90, 10], "id": "corner9", "connect": false}));
+    run(s, "sketch.finish", json!({}));
+    (first, second)
+}
+
+/// A sketch point measured with its `sketch` is that sketch's point: never the point of the same
+/// id in another sketch, and a point the sketch doesn't have is refused, naming the sketch.
+#[test]
+fn a_sketch_point_measured_with_its_sketch_is_that_sketchs_point() {
+    let mut s = Session::default();
+    let (first, second) = two_sketches_sharing_a_point_id(&mut s);
+    let point = |sketch: Value, id: &str| json!({"type": "sketch_point", "sketch": sketch, "id": id});
+    let at = |s: &mut Session, item: Value| measure(s, vec![item])["items"][0]["position"].clone();
+    let near = |v: &Value, want: [f64; 3]| v.as_array().is_some_and(|a| a.len() == 3 && a.iter().zip(want).all(|(x, w)| close(x, w, 1e-9)));
+
+    let own = at(&mut s, point(json!(first), "corner5"));
+    assert!(near(&own, [30.0, 40.0, 0.0]), "the first sketch's corner5, not the second's: {own}");
+    let other = at(&mut s, point(json!(second), "corner5"));
+    assert!(near(&other, [70.0, 80.0, 50.0]), "{other}");
+    // An id that already names the same sketch is taken as it is.
+    let named = at(&mut s, point(json!(first), &format!("{first}:corner5")));
+    assert!(near(&named, [30.0, 40.0, 0.0]), "{named}");
+    // Without a sketch, the point is found as before: the latest sketch that has it.
+    let found = at(&mut s, json!({"type": "sketch_point", "id": "corner5"}));
+    assert!(near(&found, [70.0, 80.0, 50.0]), "{found}");
+
+    // A sketch without that point refuses it; the first sketch's corner1 does not stand in.
+    let measure_err = |s: &mut Session, item: Value| s.execute("inspect.measure", &json!({"items": [item]})).unwrap_err().to_string();
+    let err = measure_err(&mut s, point(json!(second), "corner1"));
+    assert!(err.contains(&format!("sketch {second} has no point `corner1`")), "{err}");
+    let err = measure_err(&mut s, point(json!(999_999), "corner1"));
+    assert!(err.contains("no sketch 999999"), "{err}");
+    let err = measure_err(&mut s, point(json!("first"), "corner1"));
+    assert!(err.contains("`sketch` must be a sketch id"), "{err}");
+    // An id naming another sketch than `sketch` is refused, not read as a point of `sketch`.
+    let err = measure_err(&mut s, point(json!(first), &format!("{second}:corner5")));
+    assert!(err.contains(&format!("`sketch` {first} and id `{second}:corner5` name different sketches")), "{err}");
 }
 
 /// A circle against a datum plane is measured along its drawn polyline, and says so: a sketch
