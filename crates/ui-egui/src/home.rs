@@ -138,6 +138,22 @@ impl HomeState {
         self.section = Section::Start;
         // Returning from another document cancels an earlier, unfinished sample selection.
         self.wanted = None;
+        self.recheck_missing();
+    }
+
+    /// Ask again about the recent designs found missing: a drive may be plugged in since, or a
+    /// file moved back. The mark stays until the new answer arrives.
+    fn recheck_missing(&mut self) {
+        for path in &self.recent {
+            // Only an answered "not there" (its `signed` entry says it was answered), so a check
+            // still under way is not started twice.
+            if self.present.get(path) == Some(&false) && self.signed.remove(path).is_some() {
+                self.thumbs.remove(path);
+                self.failed.remove(path);
+                #[cfg(not(target_arch = "wasm32"))]
+                self.present_asked.remove(path);
+            }
+        }
     }
 
     /// Put a design at the top of the recent list.
@@ -834,6 +850,10 @@ enum FileAction {
 
 /// File view replaces the workspace while keeping the open design and its history intact.
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
+    // Coming back to the window: the file may have been put back meanwhile.
+    if ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {
+        app.home.recheck_missing();
+    }
     poll(app, ui.ctx());
     let file_menu_open = ui.ctx().data(|data| data.get_temp::<bool>(egui::Id::unique("sc_file_menu"))).unwrap_or(false);
     let interactive = !app.file_picker_busy() && !app.file_load_holds() && !file_menu_open;
@@ -1564,6 +1584,36 @@ mod tests {
         h.app.home.wait_for_existence_checks();
         assert!(available(&h.app, &key), "asked again, the file is found");
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// A design that was away (a drive not plugged in, a moved file) is looked for again when the
+    /// user comes back: to the Start page, or to the window.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_recent_design_that_is_back_is_no_longer_marked_missing() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("solidcraft-back-{}-{nonce}.solidcraft", std::process::id()));
+        let key = path.to_string_lossy().into_owned();
+        for by_window in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.recent = vec![key.clone()];
+            h.app.home.open = true;
+            h.frames(2);
+            h.app.home.wait_for_existence_checks();
+            h.frames(2);
+            assert!(!available(&h.app, &key), "the file is not there yet");
+            std::fs::write(&path, b"not a design").unwrap();
+            if by_window {
+                h.frame_with(vec![egui::Event::WindowFocused(true)]);
+            } else {
+                h.app.home.show(h.app.session.revision);
+                h.frames(1);
+            }
+            h.app.home.wait_for_existence_checks();
+            h.frames(2);
+            assert!(available(&h.app, &key), "the file is back (by window: {by_window})");
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 
     /// Rebuild the shipped pictures from the authoritative sample command scripts.
