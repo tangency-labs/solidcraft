@@ -16032,6 +16032,23 @@ fn a_tab_lying_on_a_wall_is_joined_to_it() {
     }
 }
 
+/// A hem closed to a few millionths of a millimetre builds, though its leg lies on the plate and the
+/// two can't be joined there. The plate is 80 deep and 1.5 thick; the bend is half a ring from
+/// r = gap / 2 to r + 1.5; and the leg is what is left of the hem's 20: 15128.43 mm3 over its 100.
+#[test]
+fn a_hem_closed_almost_flat_builds() {
+    for gap in [1e-6, 5e-6] {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "Thin", "thickness": "1.5 mm", "bend_radius": "1.5 mm", "active": true}));
+        base(&mut s, 100.0, 80.0);
+        run(&mut s, "sheet.hem", json!({"edges": [[50, 0, 1.5]], "length": 20, "gap": gap}));
+        let (t, r) = (1.5, gap / 2.0);
+        let want = 100.0 * (80.0 * t + PI / 2.0 * t * (t + 2.0 * r) + (20.0 - r - t) * t);
+        let got = exact_volume(&s);
+        assert!((got - want).abs() < 1e-3, "gap {gap}: {got} vs {want}");
+    }
+}
+
 /// SolidCraft 0.69.0 saved `sheet-tab-on-a-wall-0.69.0.sc` from the box above with no gap and the
 /// hole away from the lap, which there also took the 7.5 x 32.5 x 2.5 mm of wall behind the tab
 /// (45990.335931458656 mm3). Opened, it is shown as saved, the rebuild says the body came out

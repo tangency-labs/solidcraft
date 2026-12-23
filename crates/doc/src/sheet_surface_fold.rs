@@ -366,7 +366,9 @@ fn reach(sheet: &Sheet, cut: &[bool], start: usize) -> Vec<Option<(usize, usize)
 
 /// [`solid`] of a whole `sheet`, as its body. Where one flat panel lies face to face on another,
 /// as a lap's tab on its wall, the two are sewn apart and joined by the boolean that joins two
-/// bodies, which merges the faces they share (see [`lying_apart`]).
+/// bodies, which merges the faces they share (see [`lying_apart`]). Where that boolean refuses them,
+/// as a hem closed to a few millionths of a millimetre, the sheet is sewn whole, as one with no
+/// panel on another.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lapped_solid(
     sheet: &Sheet,
@@ -401,15 +403,15 @@ pub(crate) fn lapped_solid(
             continue;
         }
         let mine = |panel: usize| panel_of.get(panel) == Some(&group);
-        let forms: Vec<_> = forms.iter().filter(|f| mine(f.panel)).cloned().collect();
+        let pressed: Vec<_> = forms.iter().filter(|f| mine(f.panel)).cloned().collect();
         let holes: Vec<_> = perforations.iter().filter(|h| mine(h.panel)).cloned().collect();
-        let (body, names) = solid_of(&folded, PieceSource { geometry: &geometry, origins: &origins }, &forms, &holes, work, name)?;
+        let (body, names) = solid_of(&folded, PieceSource { geometry: &geometry, origins: &origins }, &pressed, &holes, work, name)?;
         joined = Some(match joined {
             None => (body, names),
             Some((before, had)) => {
-                let one = kernel::boolean(&before, &body, kernel::BoolOp::Union)
-                    .map_err(|e| DocError::Invalid(format!("a tab of the sheet lies on a wall of it, and the two could not be joined: {e}")))?
-                    .ok_or_else(|| DocError::Invalid("a tab of the sheet lies on a wall of it, and the two could not be joined".into()))?;
+                let Ok(Some(one)) = kernel::boolean(&before, &body, kernel::BoolOp::Union) else {
+                    return solid_of(&folded, pieces, forms, perforations, work, name);
+                };
                 let names = crate::sheet::carried_from(&had, &names, &one);
                 (one, names)
             }
