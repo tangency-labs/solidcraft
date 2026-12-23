@@ -3629,10 +3629,37 @@ fn unknown_commands_suggest_the_closest_ids() {
     // #31963: an MCP tool that is no command says so, with the commands a script uses in its place.
     assert_eq!(
         msg("body_topology"),
-        "unknown command `body_topology` (`body_topology` is an MCP tool, not a command: use `model.edges` {body} and `model.faces` {body})"
+        "unknown command `body_topology` (`body_topology` is an MCP tool, not a command: call the tool itself, or use `model.edges` {body} and `model.faces` {body} in a script)"
     );
-    assert_eq!(msg("screenshot"), "unknown command `screenshot` (`screenshot` is an MCP tool, not a command)");
+    // #38024: every such tool says what to do next, not only that it is no command.
+    assert_eq!(
+        msg("check_parameters"),
+        "unknown command `check_parameters` (`check_parameters` is an MCP tool, not a command: call the tool itself, or use `inspect.parameter_variants` {variants: [{name, set}]} in a script)"
+    );
+    assert_eq!(msg("screenshot"), "unknown command `screenshot` (`screenshot` is an MCP tool, not a command: call the tool itself)");
     assert!(msg("set_parameter").contains("`parameters.change`"), "a tool that is one command still names it");
+}
+
+/// #38024: a script can call the commands named in place of an MCP tool, and check_parameters' own takes the
+/// parameters it is named with: it tries the values on a copy and leaves the design as it was.
+#[test]
+fn the_commands_named_in_place_of_a_tool_run() {
+    let callable = crate::script_api::script_commands();
+    for tool in crate::agent_tools::MESSAGE_TOOLS {
+        let named = crate::agent_tools::commands_instead(tool).unwrap_or_default();
+        for id in named.split('`').skip(1).step_by(2) {
+            assert!(callable.contains(&id), "{tool} names `{id}`, which no script can call");
+        }
+    }
+    let mut s = Session::default();
+    s.execute("parameters.add", &solidcraft_derive::json!({"name": "len", "expression": "40 mm"})).unwrap();
+    s.execute("solid.box", &solidcraft_derive::json!({"length": "len", "width": 20, "height": 5})).unwrap();
+    let before = s.revision;
+    let reply =
+        s.execute("inspect.parameter_variants", &solidcraft_derive::json!({"variants": [{"name": "longer", "set": {"len": "50 mm"}}]})).unwrap();
+    let volume = reply["results"][0]["metrics"]["volume_mm3"].as_f64().unwrap_or_else(|| panic!("{reply}"));
+    assert!((volume - 5000.0).abs() < 1e-6, "50 x 20 x 5 mm: {reply}");
+    assert_eq!(s.revision, before, "the design is as it was");
 }
 
 /// #31963: a command that takes an occurrence, given a body's name, says it is a body and how it
