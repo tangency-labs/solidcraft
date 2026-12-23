@@ -476,8 +476,12 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
             (Some(i), s.doc.configs.rows.get(i).map(|r| r.name.clone()).unwrap_or_default())
         }
         _ => {
-            let name =
-                str_(p, "name").map(str::trim).filter(|n| !n.is_empty() && n.len() <= 128).ok_or_else(|| bad(cmd, "`name` is required"))?.to_string();
+            let given = str_(p, "name");
+            let name = given
+                .map(str::trim)
+                .filter(|n| !n.is_empty() && n.len() <= 128)
+                .ok_or_else(|| bad(cmd, crate::schema::config::row_name_refusal(given)))?
+                .to_string();
             (s.doc.configs.rows.iter().position(|r| r.name == name), name)
         }
     };
@@ -1472,6 +1476,7 @@ mod tests {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            center_faces: false,
             dynamics: Vec::new(),
         });
         s.refresh();
@@ -2221,6 +2226,37 @@ mod tests {
         assert_eq!(run(&mut s, "config.table", json!({}))["active"], Value::Null);
         let t = run(&mut s, "config.row", json!({"name": "Again"}));
         assert!(id_of(&t, "Again").unwrap() > long, "{t}");
+    }
+
+    /// A row's name is 1 to 128 bytes once spaces at either end are dropped. A name over that says
+    /// how long it is and what the limit is.
+    #[test]
+    fn a_row_name_over_the_limit_says_how_long_it_is() {
+        let mut s = Session::default();
+        for (name, bytes) in [("n".repeat(129), 129), ("é".repeat(65), 130), (format!("  {}  ", "n".repeat(200)), 200)] {
+            let error = s.execute("config.row", &json!({"name": name})).unwrap_err().to_string();
+            assert!(error.contains(&format!("is {bytes} bytes")) && error.contains("at most 128"), "{bytes} bytes: {error}");
+        }
+    }
+
+    /// A name that is empty, only spaces, or not text is still a name that was not given.
+    #[test]
+    fn an_empty_or_untextual_row_name_is_still_required() {
+        let mut s = Session::default();
+        for name in [json!(""), json!("   "), json!(null), json!(true)] {
+            let error = s.execute("config.row", &json!({"name": name})).unwrap_err().to_string();
+            assert!(error.contains("`name` is required"), "{name}: {error}");
+        }
+    }
+
+    /// 128 bytes are taken, as 128 letters or as 64 letters of two bytes each.
+    #[test]
+    fn a_row_name_of_128_bytes_is_taken() {
+        let mut s = Session::default();
+        for name in ["n".repeat(128), "é".repeat(64)] {
+            run(&mut s, "config.row", json!({"name": name}));
+            assert!(run(&mut s, "config.table", json!({}))["rows"].as_array().is_some_and(|rows| rows.iter().any(|r| r["name"] == name)));
+        }
     }
 
     /// A row put on a copy of the session ([`super::put_row`]) is what activating it makes: a row that
@@ -3790,6 +3826,7 @@ mod tests {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            center_faces: false,
             dynamics: Vec::new(),
         };
 
