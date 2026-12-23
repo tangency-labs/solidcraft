@@ -111,6 +111,9 @@ pub const CURVES: Accept = 256;
 pub const POINTS: Accept = 512;
 /// Timeline features (pattern objects), picked in the timeline.
 pub const FEATURES: Accept = 1024;
+/// Bodies (viewport or browser) and/or upstream timeline features whose live created bodies are
+/// resolved dynamically on rebuild.
+pub const BODY_OR_FEATURE: Accept = BODIES | FEATURES;
 /// Points of the sketch being modified; unlike POINTS these never enable cross-sketch picking.
 pub const SKETCH_POINTS: Accept = 2048;
 /// The origin point, picked as a vertex of no body (in the viewport or the browser's Origin).
@@ -158,10 +161,10 @@ pub struct SelInput {
     /// outward normal and the edge. A joint origin there lies on the face and follows it by name.
     pub from_face: Vec<(Sel, solidcraft_engine::snap::SnapKind, solidcraft_engine::snap::SnapSource)>,
     /// Whether the input offers Tangent Chain, and whether it is on: `None` for no switch. On,
-    /// an edge picked into it brings every edge that continues it smoothly as a curve (a path,
+    /// a picked edge or sketch curve brings its smooth continuations (a path,
     /// rail or boundary to run along: [`crate::dialogs::Dialog::sync_input_chains`]).
     pub chain: Option<bool>,
-    /// While Tangent Chain is on: each pick, with the edges its chain brought in. `None` for a
+    /// While Tangent Chain is on: each pick, with the items its chain brought in. `None` for a
     /// pick that lies in an earlier pick's chain: its own chain lies in that one too, so it is
     /// walked only when that earlier pick goes ([`crate::dialogs::Dialog::sync_input_chains`]).
     pub(crate) chain_seeds: Vec<(Sel, Option<Vec<Sel>>)>,
@@ -176,6 +179,10 @@ pub struct SelInput {
     /// that control draws it right under itself, not the pick list at the top of the dialog
     /// ([`crate::dialogs::PickSlots`]).
     pub follows_control: bool,
+    /// Points are taken as vertices only: a component's origin, which an input with snap points
+    /// otherwise takes as a construction point, is not taken. A plugin's `vertex` field, whose
+    /// plugin receives a vertex or nothing.
+    pub vertices_only: bool,
 }
 
 impl SelInput {
@@ -194,6 +201,7 @@ impl SelInput {
             chain_written: Vec::new(),
             other_sketches: false,
             follows_control: false,
+            vertices_only: false,
         }
     }
 
@@ -275,7 +283,9 @@ impl SelInput {
                 Some(Sel::ConstructionPoint { name: name.clone(), feature: *feature })
             }
             Hit::ConstructionPoint { name, feature }
-                if solidcraft_engine::origins::item(name).is_some_and(|(_, item)| item == "O") && a & (ORIGIN | SNAP_POINTS) != 0 =>
+                if solidcraft_engine::origins::item(name).is_some_and(|(_, item)| item == "O")
+                    && a & (ORIGIN | SNAP_POINTS) != 0
+                    && !self.vertices_only =>
             {
                 Some(Sel::ConstructionPoint { name: name.clone(), feature: *feature })
             }
@@ -346,6 +356,15 @@ pub(crate) fn same_pick(places: bool, a: &Sel, b: &Sel) -> bool {
 /// point or a construction point.
 pub(crate) fn is_point(sel: &Sel) -> bool {
     matches!(sel, Sel::Vertex { .. } | Sel::SketchPoint { .. } | Sel::ConstructionPoint { .. })
+}
+
+/// Only visible curve geometry belongs in a path. A 3D point and a brush stroke are also
+/// stored as wires. Included curves follow the sketch's Show Projected and link visibility.
+pub(crate) fn path_wire(sk: &solidcraft_engine::sketch::Sketch, w: &solidcraft_engine::sketch::Wire) -> bool {
+    w.pts.len() >= 2
+        && w.ink_diameter.is_none()
+        && (!w.fit.is_empty() || !sk.view.hide_projected)
+        && !w.link.as_deref().and_then(|id| sk.link(id)).is_some_and(|link| link.hidden)
 }
 
 /// A sketch curve as a dialog's pick. A curve of another sketch than the `active` one names its

@@ -253,6 +253,22 @@ fn every_kind_is_counted_whatever_is_listed() {
 }
 
 #[test]
+fn joint_origin_search_distinguishes_a_joint_with_the_same_name() {
+    let mut s = assembly();
+    run(&mut s, "joint.origin", json!({"name":"Washer seat","occurrence":0,"point":[2,3,4]}));
+    let results = run(&mut s, "browser.find", json!({"text":"seat","kinds":["joint"]}));
+    assert_eq!(results["total"], 2);
+    let joint = &results["found"][0];
+    assert_eq!(joint["key"], s.doc.assembly.joints[0].id.to_string());
+    assert!(joint.get("item").is_none());
+    let origin = &results["found"][1];
+    assert_eq!(origin["key"], "joint-origin:Washer seat");
+    assert_eq!(origin["item"], json!({"type":"joint_origin","name":"Washer seat"}));
+    run(&mut s, "select.set", json!({"items":[origin["item"]]}));
+    assert_eq!(s.selection, [Sel::JointOrigin { name: "Washer seat".into() }]);
+}
+
+#[test]
 fn what_it_finds_selects() {
     let mut s = assembly();
     let found = run(&mut s, "browser.find", json!({"text": "m20:1"}));
@@ -489,6 +505,15 @@ fn groups_are_searchable_by_name_and_kind_across_folders_and_placements() {
     assert!(found.iter().all(|row| row["kind"] == "group" && row["key"].as_str() == Some(hardware_key.as_str())));
     assert_eq!(found[0]["path"], json!([occ1]));
     assert_eq!(found[1]["path"], json!([occ2]));
+
+    // #28059: `"components"` groups are searchable by name and kind too.
+    let comp_group = run(&mut s, "browser.group", json!({"folder": "components", "name": "Mounted Brackets", "items": [occ1.to_string()]}))["group"]
+        .as_u64()
+        .unwrap();
+    let comp_found = run(&mut s, "browser.find", json!({"text": "Mounted", "kinds": ["group"]}));
+    assert_eq!(comp_found["total"], 1, "{comp_found}");
+    assert_eq!(comp_found["found"][0]["key"], comp_group.to_string());
+    assert_eq!(comp_found["found"][0]["path"], json!([]));
 }
 
 /// #28547: a grouped item says which groups hold it, and a key that names nothing in the

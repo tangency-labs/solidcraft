@@ -1,5 +1,5 @@
 //! Contextual environments: places you enter from a feature or a command, work in with their own
-//! tools in the header, and leave with Finish or Cancel. Sketch and Assemble are the ones today.
+//! tools in the header, and leave with Finish or Cancel: Sketch, Assemble and Form.
 //!
 //! An environment has two halves. The engine half is its row in the mode table
 //! (`solidcraft_engine::cmd::mode`): the commands that enter it, Finish and Cancel, what each
@@ -7,7 +7,7 @@
 //! as it was entered, for Cancel, and the undo steps taken in it, which Finish folds into one.
 //! The UI half is [`ContextualEnvironment`] here: the contextual tab it opens in the header, the
 //! Finish and Cancel group pinned at that tab's right, the ribbon context it holds while open,
-//! which document features it opens for editing, and how much of the design stays drawn.
+//! and which document features it opens for editing.
 //!
 //! Every place that used to name SKETCH or ASSEMBLE MODE (the tab row, the contextual tab look,
 //! the Exit group, going back to the tab a mode was started from, a double-click on a feature)
@@ -63,6 +63,38 @@ pub(crate) trait ContextualEnvironment: Sync {
 
     /// Open feature `id` in this environment (only called for a feature [`Self::edits`] takes).
     fn enter_feature(&self, _app: &mut SolveApp, _id: u64) {}
+
+    /// The title of its card, the shared options card at the right ([`show_card`]): the feature
+    /// or mode being edited. `None` for an environment that fills the card itself (Sketch's
+    /// palette).
+    fn card_title(&self, _app: &SolveApp) -> Option<String> {
+        None
+    }
+
+    /// The icon in its card's header.
+    fn card_icon(&self) -> &'static str {
+        "edit"
+    }
+
+    /// Its card's rows, between the header and Cancel and Finish: standard kit rows, with
+    /// anything advanced folded under More.
+    fn card_rows(&self, _app: &mut SolveApp, _ui: &mut egui::Ui) {}
+
+    /// The labels of the Cancel and Finish pair at the foot of its card.
+    fn card_actions(&self, _app: &SolveApp) -> (String, String) {
+        (String::new(), String::new())
+    }
+
+    /// The scenario handles its card's Cancel and Finish are published under.
+    fn card_handles(&self) -> (&'static str, &'static str) {
+        ("environment_card:cancel", "environment_card:finish")
+    }
+
+    /// Cancel from its card: leave, discarding what was done in it.
+    fn cancel(&self, _app: &mut SolveApp) {}
+
+    /// Finish from its card: leave, keeping what was done in it.
+    fn finish(&self, _app: &mut SolveApp, _ctx: &egui::Context) {}
 }
 
 /// Sketch: a 2D or 3D sketch, on the model or on a drawing sheet.
@@ -134,11 +166,109 @@ impl ContextualEnvironment for Assemble {
         let open = mode::open(&app.session).is_some_and(|row| row.mode == self.mode());
         (open && crate::workspace::focused_sketch(app).is_none()).then(|| self.context_key().to_string())
     }
+
+    fn card_title(&self, app: &SolveApp) -> Option<String> {
+        crate::assemble_snap::bar_shown(app).then(|| {
+            let label = solidcraft_engine::find_command("assemble.begin").map_or("", |spec| spec.label);
+            app.tr_command("assemble.begin", label).to_owned()
+        })
+    }
+
+    fn card_icon(&self) -> &'static str {
+        solidcraft_engine::find_command("assemble.begin").map_or("component", |spec| spec.icon)
+    }
+
+    fn card_rows(&self, app: &mut SolveApp, ui: &mut egui::Ui) {
+        crate::assemble_snap::rows(app, ui);
+    }
+
+    fn card_actions(&self, app: &SolveApp) -> (String, String) {
+        // The ribbon's short labels: the card is too narrow for "Cancel Assemble".
+        (app.tr_label("Cancel").to_owned(), app.tr_label("Finish").to_owned())
+    }
+
+    fn cancel(&self, app: &mut SolveApp) {
+        if let Err(error) = app.run("assemble.cancel", serde_json::json!({})) {
+            app.set_status(error, true);
+        }
+    }
+
+    fn finish(&self, app: &mut SolveApp, _ctx: &egui::Context) {
+        if let Err(error) = app.run("assemble.finish", serde_json::json!({})) {
+            app.set_status(error, true);
+        }
+    }
+}
+
+/// Form: a T-spline or subdivision cage, created from SURFACE › FORMS or opened from a Form
+/// feature. Finish fits it: a closed cage becomes a solid and an open one a surface. Cancel drops
+/// it; the design was not changed while it was open.
+pub(crate) struct Form;
+
+/// The contextual tab Form opens while a Form is edited.
+pub(crate) const FORM_TAB: &str = solidcraft_engine::ribbon::FORM_TAB;
+
+impl ContextualEnvironment for Form {
+    fn mode(&self) -> Mode {
+        Mode::Form
+    }
+
+    fn tab(&self) -> &'static str {
+        FORM_TAB
+    }
+
+    fn finish_panel(&self) -> &'static str {
+        "FINISH FORM"
+    }
+
+    fn context_key(&self) -> &'static str {
+        "form"
+    }
+
+    fn context(&self, app: &SolveApp) -> Option<String> {
+        app.session.forms_prototype.is_some().then(|| self.context_key().to_string())
+    }
+
+    fn edits(&self, kind: &FeatureKind) -> bool {
+        matches!(kind, FeatureKind::Form { .. })
+    }
+
+    fn enter_feature(&self, app: &mut SolveApp, id: u64) {
+        crate::forms_prototype::enter(app, id);
+    }
+
+    fn card_title(&self, app: &SolveApp) -> Option<String> {
+        crate::forms_prototype::card_shown(app).then(|| crate::forms_prototype::card_title(app))
+    }
+
+    fn card_icon(&self) -> &'static str {
+        solidcraft_engine::find_command("form.prototype.create").map_or("edit", |spec| spec.icon)
+    }
+
+    fn card_rows(&self, app: &mut SolveApp, ui: &mut egui::Ui) {
+        crate::forms_prototype::card_rows(app, ui);
+    }
+
+    fn card_actions(&self, app: &SolveApp) -> (String, String) {
+        (tr!(app, "cmd.form.prototype.close").to_owned(), tr!(app, "forms.prototype.finish").to_owned())
+    }
+
+    fn card_handles(&self) -> (&'static str, &'static str) {
+        ("forms_cancel", "forms_finish")
+    }
+
+    fn cancel(&self, app: &mut SolveApp) {
+        crate::forms_prototype::cancel_from_card(app);
+    }
+
+    fn finish(&self, app: &mut SolveApp, ctx: &egui::Context) {
+        crate::forms_prototype::finish_from_card(app, ctx);
+    }
 }
 
 /// Every environment, in the order the open one is looked for: a sketch opened inside Assemble
 /// mode shows SKETCH.
-pub(crate) static ENVIRONMENTS: &[&dyn ContextualEnvironment] = &[&Sketch, &Assemble];
+pub(crate) static ENVIRONMENTS: &[&dyn ContextualEnvironment] = &[&Sketch, &Assemble, &Form];
 
 /// The environment open in the design and view shown, if any.
 pub(crate) fn open(app: &SolveApp) -> Option<&'static dyn ContextualEnvironment> {
@@ -149,6 +279,49 @@ pub(crate) fn open(app: &SolveApp) -> Option<&'static dyn ContextualEnvironment>
 pub(crate) fn of_context(context: &str) -> Option<&'static dyn ContextualEnvironment> {
     let key = context.split(':').next().unwrap_or_default();
     ENVIRONMENTS.iter().copied().find(|env| env.context_key() == key)
+}
+
+/// The environment whose rows fill the shared options card now (Assemble, Form), if any.
+pub(crate) fn card_env(app: &SolveApp) -> Option<&'static dyn ContextualEnvironment> {
+    ENVIRONMENTS.iter().copied().find(|env| env.card_title(app).is_some())
+}
+
+/// The shared options card's heading for [`card_env`]: its title and icon.
+pub(crate) fn card_presentation(app: &SolveApp) -> Option<crate::panel_runtime::PanelPresentation> {
+    let env = card_env(app)?;
+    Some(crate::panel_runtime::PanelPresentation {
+        title: env.card_title(app)?,
+        icon: env.card_icon().into(),
+        status: None,
+        attention: false,
+        actions: Vec::new(),
+        menu_heading: None,
+    })
+}
+
+/// Draw [`card_env`]'s card body: its rows, and Cancel and Finish at the foot, the one layout
+/// every environment's card shares (`ui_kit::Panel::environment_card`). `false` when no
+/// environment fills the card.
+pub(crate) fn show_card(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
+    let Some(env) = card_env(app) else { return false };
+    let (cancel, finish) = env.card_actions(app);
+    let ctx = ui.ctx().clone();
+    let (cancelled, finished) = crate::ui_kit::scope(ui, |ui| {
+        let top = ui.cursor().top();
+        let (cancel, finish, height) =
+            crate::ui_kit::Panel::environment_card(ui, "environment_card_footer", &cancel, &finish, |ui| env.card_rows(app, ui));
+        crate::panel_runtime::report_content_extent(ui, top, height, false);
+        let (cancel_handle, finish_handle) = env.card_handles();
+        crate::scenario::publish_handle(cancel_handle, cancel.rect.center());
+        crate::scenario::publish_handle(finish_handle, finish.rect.center());
+        (cancel.clicked(), finish.clicked())
+    });
+    if finished {
+        env.finish(app, &ctx);
+    } else if cancelled {
+        env.cancel(app);
+    }
+    true
 }
 
 /// Whether `tab` is an environment's contextual tab (SKETCH, ASSEMBLE MODE).
