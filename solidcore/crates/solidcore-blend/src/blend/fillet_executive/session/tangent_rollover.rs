@@ -1674,6 +1674,7 @@ fn sides_wholly_off(
     // the ball's own sections, solved one at a time while a side with candidates may still
     // have its contact off its face at every one
     let mut wholly_off = candidates.each_ref().map(|found| !found.is_empty());
+    let mut first_section: Option<TsectPnt> = None;
     let mut previous: Option<TsectPnt> = None;
     let last = ts.len().saturating_sub(1);
     for (index, &t) in ts.iter().enumerate() {
@@ -1729,7 +1730,28 @@ fn sides_wholly_off(
         if wholly_off.iter().all(|&w| !w) {
             return Ok(None);
         }
+        if index == 0 {
+            first_section = Some(section.clone());
+        }
         previous = Some(section);
+    }
+    clear_rails_entering_face_past_ends(
+        k,
+        target,
+        &mut copy,
+        solver,
+        inputs,
+        &curve,
+        ivl,
+        onto,
+        over_smooth,
+        tolerance,
+        first_section.as_ref(),
+        previous.as_ref(),
+        &mut wholly_off,
+    )?;
+    if wholly_off.iter().all(|&w| !w) {
+        return Ok(None);
     }
     Ok(Some(Sides {
         curve,
@@ -1739,6 +1761,110 @@ fn sides_wholly_off(
         onto_edge_only,
         onto,
     }))
+}
+
+/// Clears `wholly_off[rail]` for sharp-edge rollover candidates (`onto[rail] == true`, i.e.
+/// concave rounds whose far edge is sharp) when a straight filleted edge's rail actually enters
+/// its own face past an end vertex along the edge's line continuation (e.g. a concave fillet
+/// ending on curved or oblique side edges whose rail span lies strictly past an end of `ivl`).
+/// Smooth-edge rollovers (`!onto[rail]`) are never touched.
+///
+/// Probing stops at half of `trace_reach_along` (`max_along + 0.5 * radius`) so it covers
+/// the side edges' actual backward excursion without overshooting into unrelated parts of a
+/// face far beyond them.
+///
+/// # Errors
+/// Those of the trace-reach setup, section solves, and point classifications.
+fn clear_rails_entering_face_past_ends(
+    k: &Kernel,
+    target: &mut Brep,
+    copy: &mut Option<Brep>,
+    solver: &mut SolverObject,
+    inputs: &Inputs,
+    curve: &Curve,
+    ivl: crate::geom::extent1d::Extent1d,
+    onto: [bool; 2],
+    over_smooth: bool,
+    tolerance: f64,
+    first_section: Option<&TsectPnt>,
+    last_section: Option<&TsectPnt>,
+    wholly_off: &mut [bool; 2],
+) -> Result<()> {
+    const EXT_SAMPLES: u32 = SAMPLES * 2;
+    let has_onto_off = |wo: &[bool; 2]| onto.iter().zip(wo.iter()).any(|(&o, &w)| o && w);
+    if !has_onto_off(wholly_off) {
+        return Ok(());
+    }
+    if solver.base().trace_reach_along <= 0.0 && k.fixes.fillet_trace_reaches_rails {
+        let on = copy_of(copy, target)?;
+        super::trace_reach::extend_trace_to_its_rails(k, on, solver)?;
+    }
+    let reach_along = solver.base().trace_reach_along;
+    if !reach_along.is_finite() || reach_along <= 0.0 {
+        return Ok(());
+    }
+    let p0 = curve.evaluate_point(k, ivl.min())?;
+    let p1 = curve.evaluate_point(k, ivl.max())?;
+    let chord = p1 - p0;
+    let len = chord.length();
+    if len <= tolerance
+        || probe(curve.is_line(k, LINE_SAMPLES, CURVE_TOL))?
+            .flatten()
+            .is_none()
+    {
+        return Ok(());
+    }
+    let Ok(dir) = chord.unitize() else {
+        return Ok(());
+    };
+    let line = Curve::from(crate::curve::line::Line::infinite(p0, dir, 3, false));
+    let past = read_past(solver, inputs, onto)?;
+    let probe_reach = 0.5 * reach_along;
+    for (backward, seed) in [(true, first_section), (false, last_section)] {
+        if !has_onto_off(wholly_off) {
+            break;
+        }
+        let mut prev_ext = seed.cloned();
+        for step in 1..=EXT_SAMPLES {
+            k.check_cancelled(OP)?;
+            let dist = probe_reach * (f64::from(step) / f64::from(EXT_SAMPLES));
+            let s = if backward { -dist } else { len + dist };
+            let on: &mut Brep = if over_smooth {
+                &mut *target
+            } else {
+                copy_of(copy, target)?
+            };
+            let Some(section) = ball_section_at(
+                k,
+                on,
+                solver,
+                &line,
+                s,
+                prev_ext.as_ref(),
+                SeamDomain::Extended,
+            )?
+            else {
+                break;
+            };
+            if !is_ball_at(k, on, solver, &inputs.offsets, past, &line, s, &section)? {
+                break;
+            }
+            for (rail, (off_face, &face)) in wholly_off.iter_mut().zip(&inputs.faces).enumerate() {
+                if *off_face && onto.get(rail) == Some(&true) {
+                    let on = copy_of(copy, target)?;
+                    let cl = classify(k, on, face, section.uv_pos(side_of(rail)), tolerance)?;
+                    if !off(cl) {
+                        *off_face = false;
+                    }
+                }
+            }
+            prev_ext = Some(section);
+            if !has_onto_off(wholly_off) {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether an end section's contact `uv` on rail `rail`, classified on its face, lies by its
@@ -2206,7 +2332,30 @@ fn offset_proved_regular(
     let d = if facing > 0.0 { offset } else { -offset };
     let domain = crate::topology::face::p2::uv_domain(target, face)?;
     let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
-    nurb_offset_unfolded(k, nurb, d, uv_box)
+    nurb_offset_unfolded_once(k, nurb, d, uv_box)
+}
+
+/// [`nurb_offset_unfolded`], answered from the kernel's certificates where it was asked of the
+/// same net, distance and box before (`Proof::OffsetUnfolded`): its answer is a fact about those
+/// numbers, read by no setting of the kernel's, so it is kept as proved.
+///
+/// # Errors
+/// A cancellation, which keeps nothing.
+fn nurb_offset_unfolded_once(
+    k: &Kernel,
+    nurb: &crate::nurbs::srf_basic::Surface,
+    d: f64,
+    uv_box: [f64; 4],
+) -> Result<bool> {
+    use crate::geom::certificates::{key_of_content, proved_once, Proof, Rigor};
+    let [u0, u1, v0, v1] = uv_box;
+    let key = key_of_content(k, Proof::OffsetUnfolded, &[nurb], &[d, u0, u1, v0, v1]);
+    let verdict = proved_once(k, key, Rigor::Proved, || {
+        Ok(f64::from(u8::from(nurb_offset_unfolded(
+            k, nurb, d, uv_box,
+        )?)))
+    })?;
+    Ok(verdict > 0.5)
 }
 
 /// Whether the offset of the NURB surface `nurb` by `d` along its normal `Su x Sv` is proved
@@ -2225,6 +2374,11 @@ fn offset_proved_regular(
 /// enclosed, each halved at most [`FOLD_DEPTH`] times, on an explicit stack; past either, or
 /// for a non-finite value anywhere in the net, its knots or `d`, nothing is proved.
 ///
+/// Past [`FOLD_ALONE`] halved boxes the open ones are halved a batch at a time on the kernel's
+/// workers ([`solidcore_kernel::work_out_beside`]). The answer is the same in any order: which
+/// boxes are enclosed follows from each box alone, and it is `true` only where every one of them
+/// is proved within both limits.
+///
 /// # Errors
 /// A cancellation.
 fn nurb_offset_unfolded(
@@ -2233,8 +2387,20 @@ fn nurb_offset_unfolded(
     d: f64,
     uv_box: [f64; 4],
 ) -> Result<bool> {
+    Ok(nurb_offset_unfolded_counted(k, nurb, d, uv_box, FOLD_ALONE)?.is_some())
+}
+
+/// [`nurb_offset_unfolded`], its first `alone` halvings one by one: how many boxes it enclosed
+/// where every one of them is proved, else `None`.
+fn nurb_offset_unfolded_counted(
+    k: &Kernel,
+    nurb: &crate::nurbs::srf_basic::Surface,
+    d: f64,
+    uv_box: [f64; 4],
+    alone: usize,
+) -> Result<Option<usize>> {
     if !d.is_finite() {
-        return Ok(false);
+        return Ok(None);
     }
     // the enclosures' min and max folds drop a NaN: none may reach them
     let finite_knots = nurb
@@ -2248,7 +2414,7 @@ fn nurb_offset_unfolded(
         .flatten()
         .all(|c| c.x.is_finite() && c.y.is_finite() && c.z.is_finite() && c.w.is_finite());
     if !finite_knots || !finite_net {
-        return Ok(false);
+        return Ok(None);
     }
     let [u0, u1, v0, v1] = uv_box;
     let (Some(&ku0), Some(&ku1), Some(&kv0), Some(&kv1)) = (
@@ -2257,14 +2423,14 @@ fn nurb_offset_unfolded(
         nurb.v_knots().first(),
         nurb.v_knots().last(),
     ) else {
-        return Ok(false);
+        return Ok(None);
     };
     let within = ku0 <= u0 && u0 < u1 && u1 <= ku1 && kv0 <= v0 && v0 < v1 && v1 <= kv1;
     if !within {
-        return Ok(false);
+        return Ok(None);
     }
     let Ok(net) = crate::offset::construction::sheets::witness_net(nurb) else {
-        return Ok(false);
+        return Ok(None);
     };
     // the box cut at the knot lines inside it: each cell on one polynomial piece
     let cuts = |knots: &[f64], lo: f64, hi: f64| {
@@ -2279,67 +2445,129 @@ fn nurb_offset_unfolded(
     };
     let (us, vs) = (cuts(nurb.u_knots(), u0, u1), cuts(nurb.v_knots(), v0, v1));
     let mut examined = 0usize;
-    let mut stack: Vec<([f64; 4], u32, Open)> = Vec::new();
+    let mut stack: Vec<OpenBox> = Vec::new();
     for (&a, &b) in us.iter().zip(us.iter().skip(1)) {
         for (&c, &e) in vs.iter().zip(vs.iter().skip(1)) {
             k.check_cancelled(OP)?;
             examined += 1;
             if examined > FOLD_BOXES {
-                return Ok(false);
+                return Ok(None);
             }
             let cell = [a, b, c, e];
             match unfolded_on(&net, d, cell) {
                 Unfolded::Proved => {}
-                Unfolded::Refused => return Ok(false),
+                Unfolded::Refused => return Ok(None),
                 Unfolded::Open(open) => stack.push((cell, 0, open)),
             }
         }
     }
-    // an open box is halved across `u` or across `v`, whichever leaves its halves the nearer
-    // to proved (the larger of the two halvings' least lower bound; on a tie, across its larger
-    // extent); a half refused anywhere refuses
-    while let Some((cell, depth, open)) = stack.pop() {
+    let mut halved = 0usize;
+    while !stack.is_empty() {
         k.check_cancelled(OP)?;
-        if depth >= FOLD_DEPTH {
-            return Ok(false);
+        let batch = if halved < alone || solidcore_kernel::works_alone(k) {
+            1
+        } else {
+            FOLD_BATCH
+        };
+        let mut shares: Vec<Vec<OpenBox>> = Vec::new();
+        let mut taken = 0usize;
+        while taken < batch {
+            let most = FOLD_SHARE.min(batch - taken);
+            let share: Vec<OpenBox> = std::iter::from_fn(|| stack.pop()).take(most).collect();
+            if share.is_empty() {
+                break;
+            }
+            taken += share.len();
+            shares.push(share);
         }
-        let [a, b, c, e] = cell;
-        let (mu, mv) = (0.5 * (a + b), 0.5 * (c + e));
-        let mut best: Option<((f64, f64), Halving)> = None;
-        let across = [
-            ([[a, mu, c, e], [mu, b, c, e]], open.u_extent),
-            ([[a, b, c, mv], [a, b, mv, e]], open.v_extent),
-        ];
-        for (halves, extent) in across {
-            examined += 2;
-            if examined > FOLD_BOXES {
-                return Ok(false);
-            }
-            let judged = halves.map(|half| (half, unfolded_on(&net, d, half)));
-            let mut least = f64::INFINITY;
-            for (_, verdict) in &judged {
-                match verdict {
-                    Unfolded::Proved => {}
-                    Unfolded::Refused => return Ok(false),
-                    Unfolded::Open(o) => least = least.min(o.score),
-                }
-            }
-            let better = best.as_ref().is_none_or(|((score, longest), _)| {
-                least > *score || (least == *score && extent > *longest)
-            });
-            if better {
-                best = Some(((least, extent), judged));
-            }
+        halved += taken;
+        examined += 4 * taken;
+        let too_deep = |&(_, depth, _): &OpenBox| depth >= FOLD_DEPTH;
+        if examined > FOLD_BOXES || shares.iter().flatten().any(too_deep) {
+            return Ok(None);
         }
-        if let Some((_, judged)) = best {
-            for (half, verdict) in judged {
-                if let Unfolded::Open(o) = verdict {
-                    stack.push((half, depth + 1, o));
-                }
+        let halve_all = |share: &[OpenBox]| -> Option<Vec<OpenBox>> {
+            let mut left = Vec::new();
+            for &item in share {
+                left.extend(halve_open(&net, d, item)?);
+            }
+            Some(left)
+        };
+        let beside = if shares.len() > 1 {
+            solidcore_kernel::work_out_beside(k, shares.len(), |wk, i| {
+                wk.check_cancelled(OP)?;
+                Ok(shares.get(i).and_then(|share| halve_all(share)))
+            })
+        } else {
+            None
+        };
+        let answers: Vec<Result<Option<Vec<OpenBox>>>> = match beside {
+            Some(made) => made.into_iter().map(|answer| answer.take(k)).collect(),
+            None => shares.iter().map(|share| Ok(halve_all(share))).collect(),
+        };
+        for answer in answers {
+            match answer? {
+                Some(left) => stack.extend(left),
+                None => return Ok(None),
             }
         }
     }
-    Ok(true)
+    Ok(Some(examined))
+}
+
+/// How many boxes [`nurb_offset_unfolded`] halves one by one before it hands batches of them to
+/// the kernel's workers: most faces are proved, or refused, within a few.
+const FOLD_ALONE: usize = 128;
+
+/// The most open boxes of one batch.
+const FOLD_BATCH: usize = 256;
+
+/// The boxes of a batch one worker takes at a time (some tenths of a millisecond).
+const FOLD_SHARE: usize = 16;
+
+/// A box [`nurb_offset_unfolded`] has yet to prove: its sides, how often it was halved, and what
+/// chooses how to halve it.
+type OpenBox = ([f64; 4], u32, Open);
+
+/// The halves of the open box `(cell, depth, open)` still open: it is halved across `u` or across
+/// `v`, whichever leaves its halves the nearer to proved (the larger of the two halvings' least
+/// lower bound; on a tie, across its larger extent). `None` where a half is refused, either way.
+fn halve_open(
+    net: &crate::blend::fillet_section::station::Nurbs,
+    d: f64,
+    (cell, depth, open): OpenBox,
+) -> Option<Vec<OpenBox>> {
+    let [a, b, c, e] = cell;
+    let (mu, mv) = (0.5 * (a + b), 0.5 * (c + e));
+    let mut best: Option<((f64, f64), Halving)> = None;
+    let across = [
+        ([[a, mu, c, e], [mu, b, c, e]], open.u_extent),
+        ([[a, b, c, mv], [a, b, mv, e]], open.v_extent),
+    ];
+    for (halves, extent) in across {
+        let judged = halves.map(|half| (half, unfolded_on(net, d, half)));
+        let mut least = f64::INFINITY;
+        for (_, verdict) in &judged {
+            match verdict {
+                Unfolded::Proved => {}
+                Unfolded::Refused => return None,
+                Unfolded::Open(o) => least = least.min(o.score),
+            }
+        }
+        let better = best.as_ref().is_none_or(|((score, longest), _)| {
+            least > *score || (least == *score && extent > *longest)
+        });
+        if better {
+            best = Some(((least, extent), judged));
+        }
+    }
+    let mut left = Vec::new();
+    for (half, verdict) in best.map(|(_, judged)| judged).into_iter().flatten() {
+        if let Unfolded::Open(o) = verdict {
+            left.push((half, depth + 1, o));
+        }
+    }
+    Some(left)
 }
 
 /// A box halved, each half with [`unfolded_on`]'s answer.
@@ -3607,6 +3835,36 @@ mod tests {
         assert!(nurb_offset_unfolded(&k, &nurb, 2.0 * inward, uv_box).unwrap());
         assert!(nurb_offset_unfolded(&k, &nurb, -12.0 * inward, uv_box).unwrap());
         assert!(!nurb_offset_unfolded(&k, &nurb, 12.0 * inward, uv_box).unwrap());
+    }
+
+    /// The fold bound's boxes halved one by one and by batches on the kernel's workers are the
+    /// same boxes, and give the same answer: for offsets toward the centre of a radius 5 sphere
+    /// (the nearer to it, the more boxes, until the bound no longer closes), at it and past it,
+    /// where the offset folds and nothing may be proved. An answer asked again is read from the
+    /// kernel's certificates, not proved again.
+    #[test]
+    fn the_fold_bound_is_the_same_in_batches_and_is_proved_once() {
+        let mut k = Kernel::default();
+        let (nurb, uv_box, inward) = sphere_net(&mut k);
+        let mut most = 0;
+        for depth in [2.0, 3.0, 3.5, 4.0, 4.5, 4.9, 5.0, 5.5] {
+            let d = depth * inward;
+            let one = nurb_offset_unfolded_counted(&k, &nurb, d, uv_box, usize::MAX).unwrap();
+            let batches = nurb_offset_unfolded_counted(&k, &nurb, d, uv_box, 0).unwrap();
+            assert_eq!(one, batches, "{d}");
+            let unfolded = one.is_some();
+            assert!(unfolded || depth > 2.0, "{d}");
+            assert!(!unfolded || depth < 5.0, "{d}");
+            most = most.max(one.unwrap_or(0));
+            let proofs = |k: &Kernel| k.certificates.lock().unwrap().counts();
+            let (hits, proved) = proofs(&k);
+            for _ in 0..3 {
+                let once = nurb_offset_unfolded_once(&k, &nurb, d, uv_box).unwrap();
+                assert_eq!(once, unfolded, "{d}");
+            }
+            assert_eq!(proofs(&k), (hits + 2, proved + 1), "{d}");
+        }
+        assert!(most > 4 * FOLD_BATCH, "{most} boxes: no batch was full");
     }
 
     /// A non-finite offset, control point or knot is not proved (the enclosures' folds would
