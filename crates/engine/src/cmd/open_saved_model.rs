@@ -121,6 +121,7 @@ pub(crate) fn divided_otherwise(a: &solidcraft_kernel::Body, b: &solidcraft_kern
     }
     let (fine, coarse) = if b.face_count() > a.face_count() { (b, a) } else { (a, b) };
     let edges = face_edges(fine);
+    let fine_query = solidcraft_kernel::query::Query::of(fine);
     let rims = Target::edges(coarse);
     let boxes = coarse.face_boxes().filter(|boxes| boxes.len() == coarse.face_count());
     let reach = tol + BASE_TOL;
@@ -145,7 +146,9 @@ pub(crate) fn divided_otherwise(a: &solidcraft_kernel::Body, b: &solidcraft_kern
     let mut covered = vec![0.0_f64; coarse.face_count()];
     for i in 0..fine.face_count() {
         // The inside points first: they are on one face only, where a rim point is on two.
-        let mut points = inside_points(fine, i, &edges, tol);
+        // Asked of one query kept for the body: `point_lies_on_face` copies the whole body each time.
+        let on_it = |p: &[f64; 3]| fine_query.face_contains(i, solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]), tol);
+        let mut points: Vec<[f64; 3]> = on_surface(fine, i, &edges, true).into_iter().filter(on_it).collect();
         if points.is_empty() {
             // the points spread over a thin or bent face (an L, say) can all miss it
             let Ok(p) = fine.point_inside_face(i) else {
