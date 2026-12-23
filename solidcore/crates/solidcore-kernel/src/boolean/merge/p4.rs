@@ -2164,13 +2164,19 @@ fn clear_sector_class(
 /// Not upstream (solidcraft#37439): `error` of the merge, by the name of its cause. With the
 /// intersection loop open and a stepped sector overruled, the two sectors disagreed across the
 /// cut; where the faces so classified do not join into a body, that is the open loop, not the
-/// step of the merge that met it.
-fn open_loop_failure(error: SolidError, state: &ManifoldState) -> SolidError {
-    let unnamed = !error.is_unported_or_cancelled()
+/// step of the merge that met it. A union keeps its error, which its retries read
+/// (`union_copies` in solidcore-ops).
+fn open_loop_failure(
+    error: SolidError,
+    state: &ManifoldState,
+    operation: BooleanOperation,
+) -> SolidError {
+    let unnamed = operation != BooleanOperation::Union
+        && !error.is_unported_or_cancelled()
         && error.sm_status() == Some(crate::error::SM_ERR)
         && matches!(
             error.boolean_failure(),
-            None | Some(BooleanFailure::StageFailed { .. })
+            None | Some(BooleanFailure::StageFailed { .. } | BooleanFailure::NoRadialEdgeUse)
         );
     match state.overruled {
         Some(SectorConflict {
@@ -5030,7 +5036,7 @@ fn manifold_boolean_translated(
     a.set_editing_enabled(edit_a);
     b.set_editing_enabled(edit_b);
     released?;
-    result.map_err(|error| open_loop_failure(error, state))?;
+    result.map_err(|error| open_loop_failure(error, state, operation))?;
     if operation == BooleanOperation::ExtractSeparate {
         for (source, reverse, sets, components) in [
             (

@@ -17,6 +17,7 @@ fn part(s: &mut Session) -> f64 {
 /// On open the body shows as saved. The rebuild gives another one, so the saved body is kept and
 /// the message says so; undoing that takes the rebuilt body, with the wedge gone.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
 fn a_cut_a_hair_inside_a_twisted_legs_foot_0_69_0_saved_whole_takes_the_wedge() {
     let whole = 1947.25 * 50.0 + 47.0 * 21.0 * 30.0 * (2.0 + 5f64.to_radians().cos()) / 3.0;
     let cut = whole - 67.584_604;
