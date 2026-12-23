@@ -12,13 +12,14 @@ use solidcraft_doc::motion::MotionStudy;
 use solidcraft_doc::{Document, FeatureKind, apply_point};
 
 use super::contact_sweep::{ContactGeometry, Exclude, MemberKey, TOO_FINELY_MESHED};
-use super::{drive_with_contact, joint_id, keyed, occurrences_with_root, path_world, study_index, traced_point, values_at};
+use super::{drive_with_contact, joint_id, keyed, occurrences_with_root, path_world, study_index, traced_point, unmoved_joints, values_at};
 use crate::cmd::joints::{active_joint_values, occurrence_id};
 use crate::params::{bad, bool_, num};
 use crate::schema::motion::PartPlace;
 use crate::schema::motion_analysis::{
     CollidingPair, DeclaredPair, MotionInterference, MotionPlot, PlotSeries, PlottedPoint, StudyStop, UnbuiltCable,
 };
+use crate::schema::motion_play::UnmovedJoint;
 use crate::{EngineError, Result, Session};
 
 pub const PLOT_DOC: &str = "study: id|name; joints?: [id|name] (default: every joint that moves); occurrence? and point? (a point \
@@ -27,7 +28,8 @@ pub const PLOT_DOC: &str = "study: id|name; joints?: [id|name] (default: every j
      time?: [s], joints: [{joint, name, index, dof, unit, value, velocity, acceleration, velocity_unit, acceleration_unit}] \
      (degrees for angles, mm for distances; angles unwrapped), point?: {occurrence, position: [[x,y,z]…], velocity, \
      acceleration (vectors), speed, acceleration_norm, unit, velocity_unit, acceleration_unit}, samples (taken), stopped_at, \
-     stopped_by_loop, stopped_by_contact. The study plays as motion.play plays it, each sample driven from the one before, on \
+     stopped_by_loop, stopped_by_contact, unmoved?: [{joint, name, reason}] (keyed joints that can move nothing, as motion.play \
+     names them). The study plays as motion.play plays it, each sample driven from the one before, on \
      a copy (the design is not changed); velocities and accelerations are finite differences between samples (central, \
      one-sided at the ends)";
 
@@ -118,6 +120,7 @@ pub(in crate::cmd) fn play_rebuilding(
     let mut applier = super::StudyModelApplier::new(&t);
     let mut m = if raw.has_model_keys() { raw.clone() } else { super::resolve_study(&t, raw, cmd)? };
     let given = keyed(raw);
+    let mut unmoved = Vec::new();
     for k in 0..n {
         let step = step_of(raw, k, n);
         let rebuilt = applier.apply(&mut t, raw, step, cmd)?;
@@ -128,20 +131,33 @@ pub(in crate::cmd) fn play_rebuilding(
             m = super::resolve_study(&t, raw, cmd)?;
         }
         let want = values_at(&t, &m, step, cmd)?;
-        let r = if want.is_empty() { Value::Null } else { drive_with_contact(&mut t, &want, &given)?.0 };
+        let r = if want.is_empty() {
+            Value::Null
+        } else {
+            let (r, sol) = drive_with_contact(&mut t, &want, &given)?;
+            // The keyed joints that can move nothing, as `motion.play` names them.
+            if k == 0 {
+                unmoved = unmoved_joints(&t, &sol, &given);
+            }
+            r
+        };
         if rebuild {
             t.evaluate_in_place();
         }
         let go = each(&t, k, rebuilt)?;
         let (by_loop, by_contact) = (r["stopped_by_loop"].as_object(), r["stopped_by_contact"].as_object());
         if by_loop.is_some() || by_contact.is_some() {
-            return Ok(Stopped { stop: StudyStop { stopped_at: Some(k), stopped_by_loop: by_loop.cloned() }, by_contact: by_contact.cloned() });
+            return Ok(Stopped {
+                stop: StudyStop { stopped_at: Some(k), stopped_by_loop: by_loop.cloned() },
+                by_contact: by_contact.cloned(),
+                unmoved,
+            });
         }
         if !go {
             break;
         }
     }
-    Ok(Stopped { stop: StudyStop { stopped_at: None, stopped_by_loop: None }, by_contact: None })
+    Ok(Stopped { stop: StudyStop { stopped_at: None, stopped_by_loop: None }, by_contact: None, unmoved })
 }
 
 /// Where [`play`] stopped short: the replies' `stopped_at` and `stopped_by_loop`, and the
@@ -149,6 +165,8 @@ pub(in crate::cmd) fn play_rebuilding(
 pub(in crate::cmd) struct Stopped {
     pub(in crate::cmd) stop: StudyStop,
     pub(in crate::cmd) by_contact: Option<Map<String, Value>>,
+    /// The keyed joints that can move nothing, from the first sample.
+    pub(in crate::cmd) unmoved: Vec<UnmovedJoint>,
 }
 
 /// The derivative of samples `v` spaced `h` apart: central differences inside, second-order
@@ -322,6 +340,7 @@ pub(super) fn plot(s: &mut Session, p: &Value) -> Result<Value> {
         point: followed,
         stop: stop.stop,
         stopped_by_contact: stop.by_contact,
+        unmoved: stop.unmoved,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))

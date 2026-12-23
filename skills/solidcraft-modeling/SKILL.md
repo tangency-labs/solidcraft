@@ -70,7 +70,7 @@ With only the MCP tools, a part with many steps, computed positions or loops goe
 - **Profiles:** extrude takes every region by default, and a region inside another is a hole in it: two concentric circles give a ring. A third circle inside the ring gives a separate disc body. Pass `profiles` to choose regions.
 - **Order:** fillet the outside edges before you shell, so the shell follows the fillets. There are two exceptions:
   - An edge of the face the shell removes, such as the rim of an open box: round it after the shell, because the shell can fail on it.
-  - A fillet between two curved faces, such as a sphere joined to a cylinder: the shell then fails with `offset: only bodies with planes, cylinders, cones, spheres and tori`. Shell first. The inside corner then stays sharp, so the wall there is thinner than `thickness`.
+  - A fillet between two curved faces, such as a sphere joined to a cylinder: older builds failed the shell on it with `offset: only bodies with planes, cylinders, cones, spheres and tori`, a message no build gives now (0.67.1 builds the shell after the fillet). Shell first, if you still want to. The inside corner then stays sharp, so the wall there is thinner than `thickness`.
 
 ## Verify
 - **Each stage:** read the batch's `report` (`report: true`): which bodies each step added, removed or changed, and which features newly fail. A cut or hole that changed no body has missed, even though it reported success. Then run the stage's checks: `measure {}` (about 0.9 KB per body; `{"summary":true}` keeps name, bbox, face count and `closed`) for extents, and the commands of "The check loop" in `solidcraft-checking` for the rest.
@@ -96,7 +96,7 @@ With only the MCP tools, a part with many steps, computed positions or loops goe
 **3D printing.** A body is exported as it lies in the model, so a part modelled standing up reaches the slicer standing up. For each body to print:
 1. Mark the flat face it prints on: `body.print_face {"body":"Body1","point":[x,y,z]}`, a point on that face.
 2. Check the marks: `body.print_faces` returns `all_set: true` when every body has one, and `lost` for a mark whose face a change removed.
-3. Export through `call_command`, since the `export` tool (listed only with `--all-tools`) does not pass the option: `call_command {"id":"file.export","params":{"path":"part.3mf","lay_on_print_faces":true}}` (STL and 3MF only). `file.send_to_slicer` lays the bodies on their print faces without it.
+3. Export with `call_command {"id":"file.export","params":{"path":"part.3mf","lay_on_print_faces":true}}` (STL and 3MF only); the `export` tool (listed only with `--all-tools`) takes `lay_on_print_faces` too. `file.send_to_slicer` lays the bodies on their print faces without it.
 
 Each body is then written lying on its print face at Z = 0, also after later design changes. The export's `print_faces` lists the bodies it laid, and its `warnings` name each body that was written as it lies.
 

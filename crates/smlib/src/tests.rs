@@ -136,7 +136,7 @@ fn in_own_process(test: &str, f: impl FnOnce()) {
 }
 
 /// Entry points that ask no kernel, so have nothing to say here.
-const NO_KERNEL: [&str; 21] = [
+const NO_KERNEL: [&str; 23] = [
     "inertia_tensor",
     "is_valid",
     "failed_tests",
@@ -157,6 +157,9 @@ const NO_KERNEL: [&str; 21] = [
     // a thread's blend overflow (#30466): a setting the next blend reads, no kernel call
     "overflow_scope",
     "overflow",
+    // a thread's chamfer corner type: a setting the next chamfer reads, no kernel call
+    "chamfer_corner_scope",
+    "chamfer_corner",
     // whether a blend since the scope kept edges: a thread-local count, no kernel call
     "kept_edges",
     // the body told checked for the next blend of it (its stamp read under its lock), no kernel call
@@ -206,6 +209,7 @@ const ANSWERING: &[&str] = &[
     "fillet_two_distances",
     "shell",
     "shell_faces",
+    "shell_faces_with_walls",
     "offset_faces_by_index",
     "offset_faces",
     "transform_face",
@@ -265,6 +269,7 @@ const ANSWERING: &[&str] = &[
     "project_curves",
     "face_section",
     "loft",
+    "loft_with",
     "sweep_stations",
     "loft_to_point",
     "loft_to_point_tangent",
@@ -389,6 +394,7 @@ fn every_entry_point_answers() {
     says("fillet_two_distances", a.fillet_two_distances(&edge, 0.1, [1.0, 2.0], false));
     says("shell", a.shell(&top, 0.1, 1.0));
     says("shell_faces", a.shell_faces(&[0], 1.0));
+    says("shell_faces_with_walls", a.shell_faces_with_walls(&[0], 1.0).map(|(made, _)| made));
     assert!(a.shell_faces(&[usize::MAX], 1.0).is_err());
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
     says("offset_faces_by_index", a.offset_faces_by_index(&[0], 1.0));
@@ -464,7 +470,8 @@ fn every_entry_point_answers() {
     let lifted: Vec<Curve> = (0..4)
         .map(|i| Curve::Line { start: [square[i][0], square[i][1], 9.0], end: [square[(i + 1) % 4][0], square[(i + 1) % 4][1], 9.0] })
         .collect();
-    says("loft", Brep::loft(&[lines.clone(), lifted], 1, true));
+    says("loft", Brep::loft(&[lines.clone(), lifted.clone()], 1, true));
+    says("loft_with", Brep::loft_with(&[lines.clone(), lifted], 1, true, Default::default()));
     let i3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     says("sweep_stations", Brep::sweep_stations(&lines, &[Affine { m: i3, t: [0.0; 3] }, Affine { m: i3, t: [0.0, 0.0, 2.0] }], Ends::Capped));
     says("loft_to_point", Brep::loft_to_point(&lines, p(5.0, 5.0, 12.0)));
