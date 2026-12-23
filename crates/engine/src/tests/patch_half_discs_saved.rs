@@ -93,6 +93,21 @@ fn a_blend_on_a_side_of_a_slot_saved_by_0_69_0_stays_on_that_side() {
     assert!(rel(got, want) < 1e-6, "{got} against {want}");
 }
 
+/// `patch-slot-end-0.69.0.sc`: a slot of two sides 30 long and two half circles of radius 5, patched and thickened by 2,
+/// with a round of 0.5 on the top edge of its left end. 0.69.0 rounded that end alone. It saved the end as edge 1, and
+/// the exact end is edge 1 too: the round still has to be kept from running on along the sides.
+///
+/// Volume: 2·(300 + 25π) less the round along a half circle, π·(5·`ROUND` − 0.125·(5/6 − π/4)) by Pappus.
+#[test]
+fn a_round_on_an_end_whose_number_does_not_change_stays_on_that_end() {
+    let got = rebuilt("patch-slot-end-0.69.0.sc");
+    let pi = std::f64::consts::PI;
+    let want = 2.0 * (300.0 + 25.0 * pi) - pi * (5.0 * ROUND - 0.125 * (5.0 / 6.0 - pi / 4.0));
+    assert!(rel(got, want) < 1e-6, "{got} against {want}");
+    let doc = solidcraft_doc::format::read(&fixture_text("patch-slot-end-0.69.0.sc")).unwrap();
+    assert_eq!(picks(&serde_json::to_string(&doc).unwrap()), picks(&fixture_text("patch-slot-end-0.69.0.sc")), "the same number");
+}
+
 /// `patch-two-loops-0.69.0.sc`: a 40 mm square and the circle of radius 5 inside it, patched in one step as a plate
 /// with a hole and a disc; the plate thickened by 2 and one side of its top rounded by 0.5. Both sheets have an edge
 /// of the saved number, and the one Thicken was given is meant.
@@ -263,7 +278,7 @@ fn a_saved_patch_upgraded_feature_by_feature_is_the_one_upgraded_whole() {
     use solidcraft_doc::format::{DESIGN, read};
     let current: serde_json::Value = serde_json::from_str(&solidcraft_doc::Document::new("Now").to_json()).unwrap();
     let patches = saved_patches();
-    assert!(patches.len() >= 13, "{}", patches.len());
+    assert!(patches.len() >= 14, "{}", patches.len());
     for (name, text) in patches {
         let mut whole: serde_json::Value = serde_json::from_str(&text).unwrap();
         let (version, applied) = DESIGN.take_version(&mut whole).unwrap();
