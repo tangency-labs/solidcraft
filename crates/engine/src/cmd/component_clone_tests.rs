@@ -2929,3 +2929,32 @@ fn a_copy_of_an_assembly_follows_the_parameters_its_parts_were_moved_by() {
     assert!(moved.iter().any(|d| d.abs() > 1e-9), "the source's part follows the parameter");
     assert_eq!(shift(&made.transform, &made_after.transform), moved, "the copy's part follows it by as much");
 }
+
+/// A copy that is its original's own shape is not measured against it (#35940).
+#[test]
+fn a_pasted_component_equals_the_original_and_is_not_measured() {
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    box2(&mut s);
+    super::MEASURED.set(0);
+    let new = copy(&mut s, part)["component"].as_u64().unwrap();
+    assert_eq!(super::MEASURED.get(), 0, "an exact copy is not measured");
+    // A 2 mm cube: 2 * 2 * 2.
+    near(volume(&mut s, part), 8.0);
+    near(volume(&mut s, new), 8.0);
+}
+
+/// What still has to be measured: another shape, and the same shape somewhere else.
+#[test]
+fn only_the_same_shape_in_the_same_place_is_an_exact_copy() {
+    let mut s = Session::default();
+    box2(&mut s);
+    run(&mut s, "solid.box", json!({"length":3,"width":2,"height":2,"operation":"new_body","body_name":"Longer"}));
+    let state = s.model.state();
+    let (cube, longer) = (&state.body("Cube").unwrap().body, &state.body("Longer").unwrap().body);
+    let mut moved = solidcraft_doc::IDENTITY;
+    moved[3][0] = 5.0;
+    assert!(super::copied_exactly(cube, None, cube, Some(&solidcraft_doc::IDENTITY)));
+    assert!(!super::copied_exactly(cube, None, longer, None));
+    assert!(!super::copied_exactly(cube, None, cube, Some(&moved)));
+}

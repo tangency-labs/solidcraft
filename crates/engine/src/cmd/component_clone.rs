@@ -29,6 +29,21 @@ fn proof_work(triangles_a: usize, triangles_b: usize) -> Result<()> {
     Ok(())
 }
 
+/// Whether the copy's body is the original's own shape where the original's was: the same record
+/// (and, for a mesh body, the same mesh) under the same body offset. Nothing was rebuilt, so there
+/// is nothing to measure. A body made again (from STEP, or by features that came out differently)
+/// is not, and is measured.
+fn copied_exactly(original: &solidcraft_kernel::Body, from: Option<&Mat>, copy: &solidcraft_kernel::Body, to: Option<&Mat>) -> bool {
+    from.unwrap_or(&solidcraft_doc::IDENTITY) == to.unwrap_or(&solidcraft_doc::IDENTITY)
+        && (original.same_shape(copy) || (!original.is_mesh() && !copy.is_mesh() && original.same_content(copy)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Copied bodies this thread has measured against their originals.
+    static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn mesh_distance(mesh: &solidcraft_geom::Mesh, point: cad_values::Vec3) -> f64 {
     mesh.triangles
         .iter()
@@ -2088,8 +2103,15 @@ fn build_to(
     for body in state.bodies.iter().filter(|b| selected.contains(&source.model_body_component(b))) {
         let new = bodies.get(&body.name).ok_or_else(|| bad(CMD, format!("body {} has no clone identity", body.name)))?;
         let cloned = copied_bodies.get(new.as_str()).ok_or_else(|| bad(CMD, format!("copy did not reproduce body {}", body.name)))?;
-        let a = solidcraft_kernel::transform_matrix(&body.body, *source.model_body_offset(body).unwrap_or(&solidcraft_doc::IDENTITY))?;
-        let b = solidcraft_kernel::transform_matrix(&cloned.body, *scratch.doc.model_body_offset(cloned).unwrap_or(&solidcraft_doc::IDENTITY))?;
+        let (from, to) = (source.model_body_offset(body), scratch.doc.model_body_offset(cloned));
+        // Measuring and meshing both bodies takes most of a large paste (#35940).
+        if copied_exactly(&body.body, from, &cloned.body, to) {
+            continue;
+        }
+        #[cfg(test)]
+        MEASURED.set(MEASURED.get() + 1);
+        let a = solidcraft_kernel::transform_matrix(&body.body, *from.unwrap_or(&solidcraft_doc::IDENTITY))?;
+        let b = solidcraft_kernel::transform_matrix(&cloned.body, *to.unwrap_or(&solidcraft_doc::IDENTITY))?;
         let ma = solidcraft_kernel::measure(&a)?;
         let mb = solidcraft_kernel::measure(&b)?;
         let tolerance = 1e-5 * (1.0 + (ma.bbox.max - ma.bbox.min).len()) + 64.0 * f64::EPSILON * (ma.bbox.min.len() + ma.bbox.max.len());
