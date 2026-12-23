@@ -237,7 +237,7 @@ fn a_near_miss_is_no_meeting() {
         let line = line.expect("a line").curve;
         let span = line.natural_interval();
         let near = (foot, ivl.max(), span.evaluate(0.5));
-        let met = held(&k, &line, &arc, near, 1e-6).expect("read");
+        let met = ends::held(&k, &line, &arc, near, 1e-6).expect("read");
         assert_eq!(met.is_some(), meets, "{off}");
         if let Some((p, _, _)) = met {
             // the chord's 5e-4 along the tangent: the arc is (5e-4)^2 / 40 below it
