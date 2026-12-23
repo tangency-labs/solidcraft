@@ -201,6 +201,9 @@ pub enum Warning {
     Width,
     /// A value that doesn't fit its box even at the smallest size: clipped to it, with an ellipsis.
     Clipped,
+    /// A title block's text that doesn't fit its cell on any rows of the smallest letters: whole, in letters
+    /// smaller than those.
+    TooLong,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

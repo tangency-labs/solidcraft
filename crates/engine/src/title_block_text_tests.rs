@@ -402,8 +402,8 @@ fn a_logo_cell_keeps_its_label_and_draws_no_value() {
 
 /// A value that wraps breaks between words to its box's width, its lines running down a pitch apart
 /// from the box's top: a part's tolerances note on a new drawing. A line break always breaks. What
-/// doesn't fit is noted by `drawing.inspect`: too many characters, shown whole; too many lines, or a word
-/// or line too wide, cut to the cell.
+/// doesn't fit is noted by `drawing.inspect`, and shown whole: too many characters; too many lines, or a word
+/// or line too wide, in letters smaller than the smallest a sheet should have.
 #[test]
 fn a_wrapped_value_breaks_to_its_box_and_what_doesnt_fit_is_noted() {
     let (mut s, sheet) = drawing();
@@ -426,58 +426,53 @@ fn a_wrapped_value_breaks_to_its_box_and_what_doesnt_fit_is_noted() {
             "general_tolerances": "Supercalifragilistic".repeat(4),
         }),
     );
-    assert_eq!(notes(&mut s, "legal_owner"), json!([{"fit": "height"}, {"fit": "clipped"}]));
+    let too_long = json!([{"fit": "width"}, {"fit": "too_long"}]);
+    assert_eq!(notes(&mut s, "legal_owner"), too_long);
     assert_eq!(notes(&mut s, "title"), json!([{"fit": "chars", "count": 26, "max": 25}]));
-    // A word too wide even at the least size (2.5 mm) is clipped, never set smaller (#25953).
-    assert_eq!(notes(&mut s, "reference"), json!([{"fit": "width"}, {"fit": "clipped"}]));
-    assert_eq!(notes(&mut s, "general_tolerances"), json!([{"fit": "width"}, {"fit": "clipped"}]));
+    assert_eq!(notes(&mut s, "reference"), too_long);
+    assert_eq!(notes(&mut s, "general_tolerances"), too_long);
     let drawn = runs(&s, sheet);
-    for text in ["One", "Two...", &"i".repeat(26)] {
+    for text in ["One", "Two", "Three", "Four", &"i".repeat(26), &"W".repeat(40), &"Supercalifragilistic".repeat(4)] {
         find(&drawn, text);
     }
     assert!(drawn.iter().all(|r| !["Three", "Four"].contains(&r.text.as_str())), "the lines past the cell aren't drawn");
 }
 
-/// A general tolerances note with more lines than its cell holds (#22084) never prints over the row
-/// below: one a little too long is set smaller, whole, never under 1.8 mm; a longer one is cut at 1.8 mm
-/// with an ellipsis, which Check Drawing names by its cell. In each block, and the legal owner's too.
+/// A text of any length is there whole in its cell (#22084), in the largest letters that fit it, on one row or
+/// more: never cut, never over the line below. From where not even 1.8 mm letters fit, its notes say that it is
+/// too long, and Check Drawing names its cell. In each block; the title's row is a low one, the notes' a tall one.
 #[test]
-fn a_note_too_long_for_its_cell_is_set_smaller_then_cut_and_checked() {
+fn a_text_of_any_length_is_whole_in_its_cell_and_too_long_is_said() {
     for block in ["built-in", "iso-7200", "compact"] {
         let (mut s, sheet) = drawing();
         run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block}));
         let words = "Unless stated: linear ±0.2 mm, angles ±0.5°. Break sharp edges 0.2 mm. ";
-        // Longer and longer, until it is cut.
-        let mut smaller = 0;
-        let mut cut = None;
-        for count in 8..80 {
-            let note: String = words.repeat(4).split_whitespace().take(count).collect::<Vec<_>>().join(" ");
-            for name in ["general_tolerances", "legal_owner"] {
+        for name in ["general_tolerances", "legal_owner", "title", "finish"] {
+            let (mut smaller, mut too_long, mut last) = (0, 0, f64::INFINITY);
+            for count in [2, 4, 6, 8, 10, 12, 16, 20, 28, 40, 60, 90] {
+                let note: String = words.repeat(8).split_whitespace().take(count).collect::<Vec<_>>().join(" ");
                 typed(&mut s, json!({name: note}));
                 let value_box = placed(&s, name).value_box;
                 let set = value_caps(&s, sheet, name);
                 let text = set.iter().map(|(r, _)| r.text.as_str()).collect::<Vec<_>>().join(" ");
+                assert_eq!(text, note, "{block} {name}: whole");
+                let cap = set.iter().map(|(_, cap)| *cap).fold(f64::INFINITY, f64::min);
+                assert!(cap <= last + 0.02, "{block} {name}: more words are never in larger letters: {cap} after {last}");
+                last = cap;
+                for (r, _) in &set {
+                    let end = r.glyphs.last().map_or(r.origin.x, |g| r.origin.x + g.x + g.advance);
+                    assert!(end <= value_box.max.x + 1e-6 && r.origin.y >= value_box.min.y - 1e-6, "{block} {name}: `{}` in its cell", r.text);
+                }
                 let said = notes(&mut s, name).to_string();
-                for (r, cap) in &set {
-                    assert!(*cap >= 1.8 - 1e-9, "{block} {name}: `{}` is {cap} mm high", r.text);
-                    assert!(r.origin.y >= value_box.min.y - 1e-6, "{block} {name}: `{}` is below its cell", r.text);
-                }
-                if said.contains("clipped") {
-                    assert!(text.ends_with(ELLIPSIS) && note.starts_with(text.trim_end_matches(ELLIPSIS)), "{block} {name}: {text}");
-                    cut = Some(name);
-                } else {
-                    assert_eq!(text, note, "{block} {name}: whole");
-                    smaller += usize::from(said.contains("height"));
-                }
+                assert_eq!(said.contains("too_long"), cap < 1.8 - 1e-6, "{block} {name}, {count} words at {cap} mm: {said}");
+                smaller += usize::from(said.contains("width"));
+                too_long += usize::from(said.contains("too_long"));
                 let check = run(&mut s, "drawing.check", json!({}));
-                let named = check["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "text_cut" && f["cell"] == name);
-                assert_eq!(named, said.contains("clipped"), "{block} {name}: {check}");
+                let named = check["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "text_too_long" && f["cell"] == name);
+                assert_eq!(named, said.contains("too_long"), "{block} {name}: {check}");
             }
-            if count > 40 && cut.is_some() {
-                break;
-            }
+            assert!(smaller > too_long && too_long > 0, "{block} {name}: {smaller} set smaller, {too_long} too long");
         }
-        assert!(smaller > 0 && cut.is_some(), "{block}: {smaller} set smaller, cut: {cut:?}");
     }
 }
 
@@ -1251,14 +1246,14 @@ fn mass_cell_auto_switches_at_one_kilogram() {
 }
 
 /// A mass cell asking for "both" on a 12.4 g PLA part reads "12.4 g (0.0124 kg)" in
-/// `drawing.inspect`, while material remains "PLA". On paper the built-in 30 mm cell holds it only
-/// below 2.5 mm, so it is clipped there (#25953).
+/// `drawing.inspect`, while material remains "PLA". On paper it is whole, in the built-in
+/// 30 mm cell too.
 #[test]
 fn mass_cell_both_shows_grams_and_kilograms() {
     let (mut s, _sheet) = mass_drawing(100.0, 10.0, 10.0, Some("PLA"));
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block_with_mass_unit(Some("both"))}));
     assert_eq!(inspect_cell_on(&mut s, 0, "mass"), "12.4 g (0.0124 kg)");
-    assert_eq!(paper_cell_runs_on(&s, 0, "mass"), "12.4 g (0.0124...");
+    assert_eq!(paper_cell_runs_on(&s, 0, "mass"), "12.4 g (0.0124 kg)");
     assert_eq!(inspect_cell_on(&mut s, 0, "material"), "PLA");
 }
 
@@ -1402,12 +1397,12 @@ fn mass_cell_unit_choice_survives_save_and_reopen() {
     assert_eq!(paper_cell_runs_on(&reopened, 0, "mass"), "12.4 g");
     assert_eq!(inspect_cell_on(&mut reopened, 0, "material"), "PLA");
     assert_eq!(inspect_cell_on(&mut reopened, 1, "mass"), "12.4 g (0.0124 kg)");
-    assert_eq!(paper_cell_runs_on(&reopened, 1, "mass"), "12.4 g (0.0124...");
+    assert_eq!(paper_cell_runs_on(&reopened, 1, "mass"), "12.4 g (0.0124 kg)");
     assert_eq!(inspect_cell_on(&mut reopened, 1, "material"), "PLA");
 }
 
-/// A 128-character material name never reaches past its cell: a value too wide
-/// for its box is set smaller, and clipped with an ellipsis past the least size, with a note of each.
+/// A 128-character material name never reaches past its cell: a word too wide for it is set smaller, and its
+/// notes say that it is too long.
 #[test]
 fn a_128_character_material_designation_stays_inside_its_cell() {
     let (mut s, sheet) = mass_drawing(100.0, 10.0, 10.0, None);
@@ -1422,13 +1417,13 @@ fn a_128_character_material_designation_stays_inside_its_cell() {
         assert!(end <= cell.max.x + 1e-6, "`{}` ends at {end}, past its cell's {}", r.text, cell.max.x);
     }
     let said = notes(&mut s, "material");
-    assert!(said.as_array().unwrap().contains(&json!({"fit": "clipped"})), "{said}");
+    assert!(said.as_array().unwrap().contains(&json!({"fit": "too_long"})), "{said}");
 }
 
-/// A value box narrower than the ellipsis at the least size draws nothing for the value, and the
-/// notes say it was too wide and clipped; the title block still builds (valid input is never refused).
+/// A value box a fifth of a millimetre wide has its value too, whole, and the notes say that it is too long;
+/// the title block still builds (valid input is never refused). So has a cell with the longest text one takes.
 #[test]
-fn a_box_narrower_than_the_ellipsis_draws_nothing_and_notes_it() {
+fn the_narrowest_box_and_the_longest_text_are_whole_and_noted() {
     let (s, _) = mass_drawing(100.0, 10.0, 10.0, None);
     let d = s.drawing("test").unwrap();
     let fonts = solidcraft_sketch::PaperFonts::new("", "en", true);
@@ -1438,9 +1433,14 @@ fn a_box_narrower_than_the_ellipsis_draws_nothing_and_notes_it() {
     };
     let value_box = Aabb2 { min: Vec2::new(10.0, 10.0), max: Vec2::new(10.2, 14.0) };
     let mut notes = Vec::new();
-    let (lines, _) = value_lines(text, value_box, &fonts, "WWWWW", false, &mut notes).unwrap();
-    assert!(lines.lines.iter().all(|(t, _)| t.is_empty()), "{:?}", lines.lines);
-    assert!(notes.contains(&Note::Fit(Warning::Width)) && notes.contains(&Note::Fit(Warning::Clipped)), "{notes:?}");
+    let (lines, _) = value_lines(text, value_box, &fonts, "WWWWW", false, false, &mut notes).unwrap();
+    assert_eq!(lines.lines.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["WWWWW"]);
+    assert!(notes.contains(&Note::Fit(Warning::Width)) && notes.contains(&Note::Fit(Warning::TooLong)), "{notes:?}");
+    let longest = "Wm ".repeat(MAX_TEXT_BYTES / 3);
+    let (value_box, mut notes) = (Aabb2 { min: Vec2::ZERO, max: Vec2::new(3.0, 1.8) }, Vec::new());
+    let (lines, at) = value_lines(text, value_box, &fonts, longest.trim(), false, false, &mut notes).unwrap();
+    assert_eq!(lines.lines.iter().map(|(t, _)| t.split_whitespace().count()).sum::<usize>(), MAX_TEXT_BYTES / 3);
+    assert!(widest(&lines) <= 3.0 + 1e-6 && at.y - lines.pitch * (lines.lines.len() - 1) as f64 >= -1e-6, "{} rows", lines.lines.len());
 }
 
 /// The cap heights of the runs set in cell `name`'s value box, by their scale against the
@@ -1460,9 +1460,8 @@ fn value_caps(s: &Session, sheet: u64, name: &str) -> Vec<(TextRun, f64)> {
         .collect()
 }
 
-/// A part name too long for the Title cell on one line at 2.5 mm (#25953) isn't set any smaller:
-/// it breaks between words onto lines that fit the cell, each at least 2.5 mm high, the largest
-/// size that fits. Nothing is clipped; `drawing.inspect` still notes the name's length.
+/// A part name too long for the ISO 7200 block's Title cell on one line at 2.5 mm (#25953) breaks between words
+/// onto lines that fit the cell, in the largest letters that do, 2.5 mm or more there. Nothing is clipped; `drawing.inspect` still notes the name's length.
 #[test]
 fn a_long_part_name_breaks_onto_lines_no_smaller_than_2_5_mm() {
     let (mut s, sheet) = iso_7200_drawing();
@@ -1482,7 +1481,7 @@ fn a_long_part_name_breaks_onto_lines_no_smaller_than_2_5_mm() {
     let said = notes(&mut s, "title");
     let said = said.as_array().unwrap();
     assert_eq!(said[0], json!({"fit": "chars", "count": name.chars().count(), "max": 25}));
-    assert!(!said.contains(&json!({"fit": "clipped"})) && !said.contains(&json!({"fit": "height"})), "{said:?}");
+    assert!(!said.contains(&json!({"fit": "too_long"})), "{said:?}");
 }
 
 /// A name a little too wide still shrinks on one line as before, while it stays at 2.5 mm or more
@@ -1500,10 +1499,10 @@ fn a_name_a_little_too_wide_shrinks_on_one_line() {
     assert_eq!(notes(&mut s, "title"), json!([{"fit": "chars", "count": 40, "max": 25}, {"fit": "width"}]));
 }
 
-/// One word too wide for the Title cell even at 2.5 mm can't break between words, so it is
-/// clipped with an ellipsis at 2.5 mm, never set smaller (#25953).
+/// One word too wide for the Title cell even at 1.8 mm can't break between words, so it is whole in smaller
+/// letters, and too long (#22084).
 #[test]
-fn a_word_too_wide_at_2_5_mm_is_clipped_not_shrunk_further() {
+fn a_word_too_wide_at_the_least_size_is_whole_and_too_long() {
     let (mut s, sheet) = iso_7200_drawing();
     let word = "W".repeat(60);
     typed(&mut s, json!({"title": word}));
@@ -1511,14 +1510,28 @@ fn a_word_too_wide_at_2_5_mm_is_clipped_not_shrunk_further() {
     let set = value_caps(&s, sheet, "title");
     assert_eq!(set.len(), 1);
     let (run, cap) = &set[0];
-    assert!((cap - 2.5).abs() < 1e-6, "set {cap} mm high");
-    assert!(run.text.ends_with(ELLIPSIS), "{}", run.text);
+    assert!(run.text == word && *cap < 1.8, "`{}` {cap} mm high", run.text);
     let end = run.glyphs.last().map_or(run.origin.x, |g| run.origin.x + g.x + g.advance);
     assert!(end <= value_box.max.x + 1e-6);
-    assert_eq!(notes(&mut s, "title"), json!([{"fit": "chars", "count": 60, "max": 25}, {"fit": "width"}, {"fit": "clipped"}]));
+    assert_eq!(notes(&mut s, "title"), json!([{"fit": "chars", "count": 60, "max": 25}, {"fit": "width"}, {"fit": "too_long"}]));
 }
 
-/// The least size a value shrinks to: 2.5 mm, or the cell's own size when smaller, and never under
+/// A drawing saved by 0.69.0 prints a text too long for its cell cut with an ellipsis, as that release did,
+/// until its language is set (#22084); then it is whole.
+#[test]
+fn a_drawing_saved_by_0_69_0_cuts_a_long_text_until_its_language_is_set() {
+    let word = "W".repeat(60);
+    let (mut s, sheet, _) = saved_by_0_69_0(|design| design["drawings"][0]["sheets"][0]["title_block_overrides"]["title"] = json!(word));
+    let title = |s: &Session| value_caps(s, sheet, "title").into_iter().map(|(r, cap)| (r.text, cap)).collect::<Vec<_>>();
+    let set = title(&s);
+    assert!(set.len() == 1 && set[0].0.ends_with(ELLIPSIS) && (set[0].1 - 2.5).abs() < 1e-6, "{set:?}");
+    assert!(notes(&mut s, "title").to_string().contains("clipped"));
+    run(&mut s, "drawing.set", json!({"language": "en"}));
+    assert_eq!(title(&s).iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(), [word.as_str()]);
+    assert!(!notes(&mut s, "title").to_string().contains("clipped"));
+}
+
+/// The least size a value shrinks to in a drawing that prints as saved: 2.5 mm, or the cell's own size when smaller, and never under
 /// 40% of it (#25953).
 #[test]
 fn the_least_size_is_2_5_mm_or_the_cells_own() {
@@ -1582,9 +1595,8 @@ fn every_built_in_word_fits_its_cell() {
     assert!(over.is_empty(), "{over:#?}");
 }
 
-/// A label too wide for its cell (#24621) is set as a value's line is: smaller to fit the width a
-/// value has below it, though never under 2.5 mm (#25953), then clipped with an ellipsis, never
-/// past the cell; `drawing.inspect` notes each.
+/// A label too wide for its cell (#24621) is set smaller on its row, down to 1.8 mm (#22084), and past that
+/// goes on two, its value under the second: whole, never past the cell; `drawing.inspect` notes each.
 #[test]
 fn a_label_too_wide_for_its_cell_stays_inside_it() {
     let (mut s, sheet) = drawing();
@@ -1594,24 +1606,29 @@ fn a_label_too_wide_for_its_cell_stays_inside_it() {
         let cell = block_cells.iter_mut().find(|c| c["name"] == name).unwrap();
         cell["label"] = json!({"text": text, "cap_mm": cap_mm});
     };
-    // A 3.5 mm label has room to shrink; the built-in 2.5 mm is the least there is, so it clips.
     relabel("department", "Department", 3.5);
     relabel("language", "Language code", 2.5);
+    relabel("revision", "Revision of the drawing", 2.5);
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block}));
+    typed(&mut s, json!({"revision": "B"}));
     let drawn = runs(&s, sheet);
-    for (name, whole, said) in
-        [("department", Some("Department"), json!([{"fit": "width"}])), ("language", None, json!([{"fit": "width"}, {"fit": "clipped"}]))]
-    {
+    for (name, rows) in [("department", vec!["Department"]), ("language", vec!["Language code"]), ("revision", vec!["Revision of", "the drawing"])] {
         let cell = placed(&s, name);
-        let label = drawn.iter().find(|r| r.origin.dist(cell.label_at.unwrap()) < 1e-9).unwrap_or_else(|| panic!("{name}'s label is drawn"));
-        let end = label.glyphs.last().map_or(label.origin.x, |g| label.origin.x + g.x + g.advance);
-        assert!(end <= cell.value_box.max.x + 1e-6, "{name}'s label `{}` ends at {end}, past {}", label.text, cell.value_box.max.x);
-        match whole {
-            Some(text) => assert_eq!(label.text, text),
-            None => assert!(label.text.starts_with("Lang") && label.text.ends_with(ELLIPSIS), "{}", label.text),
+        let first = drawn.iter().position(|r| r.text == rows[0]).unwrap_or_else(|| panic!("{name}'s label is drawn"));
+        let label = &drawn[first..first + rows.len()];
+        // One row stands where a label does; the first of two has its capitals' top where that has.
+        assert!((label[0].origin.x - cell.label_at.unwrap().x).abs() < 1e-9 && label[0].origin.y >= cell.label_at.unwrap().y - 1e-9, "{name}");
+        assert_eq!(label.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), rows, "{name}");
+        for row in label {
+            let end = row.glyphs.last().map_or(row.origin.x, |g| row.origin.x + g.x + g.advance);
+            assert!(end <= cell.value_box.max.x + 1e-6, "{name}'s label `{}` ends at {end}, past {}", row.text, cell.value_box.max.x);
         }
-        assert_eq!(notes(&mut s, name), said, "{name}");
+        assert!(notes(&mut s, name).to_string().contains("width") && !notes(&mut s, name).to_string().contains("too_long"), "{name}");
     }
+    // The value stands clear under the label's second row.
+    let (label, value) = (find(&drawn, "the drawing"), find(&drawn, "B"));
+    let cap = value.scale * 1409.0;
+    assert!(value.origin.y + cap < label.origin.y - 0.5, "B, {cap} mm high at {}, under {}", value.origin.y, label.origin.y);
 }
 
 /// Where the run `text` ends: its origin plus its width at `cap_mm`.
@@ -1808,9 +1825,9 @@ fn a_twenty_letter_name_stays_whole_in_the_name_cells() {
         ] {
             assert_eq!(person.chars().count(), 20);
             let mut notes = Vec::new();
-            let (lines, _) = value_lines(text, placed(&s, name).value_box, &fonts, person, false, &mut notes).unwrap();
+            let (lines, _) = value_lines(text, placed(&s, name).value_box, &fonts, person, false, false, &mut notes).unwrap();
             assert_eq!(lines.lines.len(), 1, "{person} in {name}: on one line");
-            assert!(!notes.iter().any(|note| matches!(note, Note::Fit(Warning::Clipped))), "{person} in {name}: {notes:?}");
+            assert!(!notes.iter().any(|note| matches!(note, Note::Fit(Warning::Clipped | Warning::TooLong))), "{person} in {name}: {notes:?}");
         }
     }
 }

@@ -9,8 +9,8 @@
 //! - [`lay`] measures each label as one line at its place (a built-in one in the drawing's
 //!   language, [`crate::paper_words`]), and each value's lines in its value box,
 //!   broken between words to the box's width when its fit wraps. A label or a line too wide is set
-//!   smaller, then clipped, and so are lines too many for the box ([`fitted_height`]), so no value prints
-//!   over the cell below it, and a value whose letters reach its label or the line under it (Devanagari's
+//!   smaller, on one row or two, and never cut ([`fitted`]), so no text prints over the cell below it or
+//!   reads as whole when it isn't; and a value whose letters reach its label or the line under it (Devanagari's
 //!   and Arabic's marks) is moved, then set smaller, to clear both ([`clear_of_edges`]); what else doesn't
 //!   fit is shown whole. Each is noted ([`Warning`]). A text the drawing's font can't set is left off the sheet and noted
 //!   with why, so one name in a script no font has never fails the sheet or its export. The window's
@@ -321,7 +321,18 @@ fn format_mass(grams: f64, unit: MassUnit) -> String {
 /// cells' values as `shown` gives them, measured in the drawing's lettering (`fonts`) where `layout`
 /// places them. A label or a value at its start or end side sits by the language's direction
 /// (#22084): at the right in Arabic or Hebrew.
-pub fn lay(block: &TitleBlock, layout: &TitleBlockLayout, fonts: &PaperFonts, shown: &[CellText], language: &str, dates: DateFormat) -> Laid {
+///
+/// Every text is there whole ([`fitted`]). In a drawing that prints `as_saved` a text that doesn't fit is what
+/// it was in the release that saved it, cut with an ellipsis or over the cell below ([`value_as_saved`]).
+pub fn lay(
+    block: &TitleBlock,
+    layout: &TitleBlockLayout,
+    fonts: &PaperFonts,
+    shown: &[CellText],
+    language: &str,
+    dates: DateFormat,
+    as_saved: bool,
+) -> Laid {
     let mut out = Laid::default();
     let right_to_left = right_to_left(language);
     let shown_in = |name: &str| shown.iter().find(|shown| shown.name == name).map(|shown| shown.text.as_str());
@@ -332,6 +343,8 @@ pub fn lay(block: &TitleBlock, layout: &TitleBlockLayout, fonts: &PaperFonts, sh
         let width = placed.value_box.size().x;
         let label =
             label.map(|(label, at)| (crate::paper_words::resolve(language, &label.text), label.cap_mm, label.align.on_paper(right_to_left), at));
+        // Where the value goes: under the label's second row, when it has one.
+        let mut value_box = placed.value_box;
         let label = label.map(|(words, cap_mm, side, at)| {
             // The layout's place is a left label's start: a centred or a right one is across that width.
             let across = match side {
@@ -339,10 +352,19 @@ pub fn lay(block: &TitleBlock, layout: &TitleBlockLayout, fonts: &PaperFonts, sh
                 HAlign::Centre => width / 2.0,
                 HAlign::Right => width,
             };
-            label_lines(&words, cap_mm, width, side, fonts, &mut notes).map(|lines| (lines, at + Vec2::new(across, 0.0)))
+            let at = at + Vec2::new(across, 0.0);
+            if as_saved {
+                return label_as_saved(&words, cap_mm, width, side, fonts, &mut notes).map(|lines| (lines, at));
+            }
+            // The room for a second row is the value's, down to one row of its smallest letters.
+            let below = if matches!(cell.kind, CellKind::Text(_)) { value_box.size().y - LEAST_CAP_MM } else { 0.0 };
+            let (lines, up) = label_rows(&words, cap_mm, Vec2::new(width, below), side, fonts, &mut notes)?;
+            let at = at + Vec2::new(0.0, up);
+            value_box.max.y -= (lines.pitch * lines.lines.len().saturating_sub(1) as f64 - up).max(0.0);
+            Ok((lines, at))
         });
         let mut value = match (&cell.kind, shown_in(&cell.name)) {
-            (CellKind::Text(text), Some(value)) => Some(value_lines(text, placed.value_box, fonts, value, right_to_left, &mut notes)),
+            (CellKind::Text(text), Some(value)) => Some(value_lines(text, value_box, fonts, value, right_to_left, as_saved, &mut notes)),
             _ => None,
         };
         if let (CellKind::Text(text), Some(shown), Some(Ok((lines, at)))) = (&cell.kind, shown_in(&cell.name), &mut value)
@@ -350,18 +372,20 @@ pub fn lay(block: &TitleBlock, layout: &TitleBlockLayout, fonts: &PaperFonts, sh
             && shows_a_date(&text.content)
             && dates.stands_by(shown)
             && lines.lines.len() <= 1
-            && let Some((hint, date_y)) = date_hint(dates, text, placed.value_box, *at, right_to_left, fonts)
+            && let Some((hint, date_y)) = date_hint(dates, text, value_box, *at, right_to_left, fonts)
         {
             at.y = date_y;
             out.hints.push(hint);
-        } else if let (CellKind::Text(text), Some(Ok(set))) = (&cell.kind, &mut value) {
+        } else if let (false, CellKind::Text(text), Some(Ok(set))) = (as_saved, &cell.kind, &mut value) {
             let label = label.as_ref().and_then(|label| label.as_ref().ok()).zip(cell.label.as_ref()).map(|((lines, at), label)| {
                 // Its own marks count; a g's or a y's tail, for which the padding allows, doesn't.
-                at.y + ink(lines).map_or(0.0, |(low, _)| (low + label.cap_mm * DESCENDER_OF_CAP * 1.1).min(0.0))
+                // From its last row's baseline.
+                let last = lines.pitch * lines.lines.len().saturating_sub(1) as f64;
+                at.y - last + ink(lines).map_or(0.0, |(low, _)| (low + last + label.cap_mm * DESCENDER_OF_CAP * 1.1).min(0.0))
             });
             // Without a label the value has the cell up to its own padding.
-            let above = label.unwrap_or(placed.value_box.max.y + PADDING_MM);
-            clear_of_edges(set, text, [placed.value_box.min.y - PADDING_MM, above], right_to_left, fonts);
+            let above = label.unwrap_or(value_box.max.y + PADDING_MM);
+            clear_of_edges(set, text, [value_box.min.y - PADDING_MM, above], right_to_left, fonts);
         }
         for text in [label, value].into_iter().flatten() {
             match Outcome::from(text) {
@@ -432,36 +456,167 @@ fn least_cap(cap_mm: f64) -> f64 {
     cap_mm.min(MIN_CAP_MM).max(cap_mm * MIN_SHRINK)
 }
 
-/// `value`'s lines in `value_box`, as `fonts` sets them, by the cell text rule, and where the
-/// first starts. A line wider than the box is set smaller, down to [`least_cap`] of the cell's cap
-/// height. Past that, a value that stays on one line breaks between words onto more lines when
-/// they fit the box ([`broken_to_fit`]); otherwise it is clipped to the box with [`ELLIPSIS`], so
-/// no ink reaches past the box (its first baseline stays where the cell's own size puts it). A
-/// value set smaller or clipped is added to `notes` as [`Warning::Width`], and a clipped one as
-/// [`Warning::Clipped`] too. A wrapped value with more lines than the box holds is fitted to its height
-/// ([`fitted_height`]) and noted as [`Warning::Height`], one cut there as [`Warning::Clipped`] too. A
-/// value at its start or end side sits by the drawing's direction, `right_to_left`.
+/// The smallest letters a title block's text is set in before it is too long for its cell, in millimetres:
+/// ISO 3098-0's smallest lettering, the built-in block's labels.
+const LEAST_CAP_MM: f64 = 1.8;
+
+/// The smallest letters of all: the longest text a cell takes, 4096 characters, still fits the smallest cell.
+const FLOOR_CAP_MM: f64 = 0.02;
+
+/// `value`'s lines in `value_box`, as `fonts` sets them, by the cell text rule, and where the first starts: at
+/// the cell's own size where that fits, else as [`fitted`] sets it. A value at its start or end side sits by
+/// the drawing's direction, `right_to_left`. A drawing that prints `as_saved` has [`value_as_saved`]'s.
 pub(crate) fn value_lines(
     text: &TextCell,
     value_box: Aabb2,
     fonts: &PaperFonts,
     value: &str,
     right_to_left: bool,
+    as_saved: bool,
+    notes: &mut Vec<Note>,
+) -> Result<(PaperLines, Vec2), SketchError> {
+    let side = text.align.on_paper(right_to_left);
+    let style = TextStyle { align: text_align(side), ..TextStyle::default() };
+    if as_saved {
+        return value_as_saved(text, value_box, fonts, value, side, &style, notes);
+    }
+    notes.extend(text.fit.warn_chars(value).map(Note::Fit));
+    fitted(value_box, fonts, value, text.cap_mm, text.fit.wrap, side, &style, notes)
+}
+
+/// `value` whole in `value_box` (#22084), as any text of a title block that is too large for its cell: in the
+/// largest letters that fit, at most `cap_mm` high, on one row, or broken between words on as many as the box
+/// is high for, which in a row of the built-in block is two. `wrap`: its rows run down from the box's top
+/// however few they are; else a single one stands in the middle. Smaller than `cap_mm`, `notes` says so
+/// ([`Warning::Width`]). Where it doesn't fit at [`LEAST_CAP_MM`] either, the letters get smaller until it
+/// does, as a text cut short could be read as all there is, and `notes` says that it is too long
+/// ([`Warning::TooLong`]).
+#[expect(clippy::too_many_arguments, reason = "a text's cell and its style, from its two callers")]
+fn fitted(
+    value_box: Aabb2,
+    fonts: &PaperFonts,
+    value: &str,
+    cap_mm: f64,
+    wrap: bool,
+    side: HAlign,
+    style: &TextStyle,
     notes: &mut Vec<Note>,
 ) -> Result<(PaperLines, Vec2), SketchError> {
     let width = value_box.size().x;
-    let side = text.align.on_paper(right_to_left);
+    let place = |lines: &PaperLines, cap: f64, wrap: bool| {
+        place_lines(value_box, lines.lines.len(), cap, lines.pitch, side, wrap).map_err(|e| SketchError::Invalid(e.to_string()))
+    };
+    // As typed, on its own rows alone: none when that is too wide or too high.
+    let on_its_rows = |cap: f64| -> Result<Option<(PaperLines, Vec2)>, SketchError> {
+        let lines = fonts.lines(value, cap, None, style)?;
+        let (at, height) = place(&lines, cap, wrap)?;
+        Ok((widest(&lines) <= width + EPS && height.is_none()).then_some((lines, at)))
+    };
+    let broken = |cap: f64| -> Result<Option<(PaperLines, Vec2)>, SketchError> {
+        let lines = fonts.lines(value, cap, Some(width), style)?;
+        let (at, height) = place(&lines, cap, wrap || lines.lines.len() > 1)?;
+        Ok((widest(&lines) <= width + EPS && height.is_none()).then_some((lines, at)))
+    };
+    let whole = if wrap { broken(cap_mm)? } else { on_its_rows(cap_mm)? };
+    if let Some(set) = whole {
+        return Ok(set);
+    }
+    // One row, in letters as large as its width lets them be.
+    let own = fonts.lines(value, cap_mm, None, style)?;
+    let one = (cap_mm * width / widest(&own).max(EPS) * (1.0 - 1e-9)).min(cap_mm);
+    let least = LEAST_CAP_MM.min(cap_mm);
+    // The largest between `low`, which may not fit itself, and `high`, which doesn't, with its rows.
+    let largest = |mut low: f64, mut high: f64| -> Result<Option<(f64, (PaperLines, Vec2))>, SketchError> {
+        let Some(set) = broken(low)? else { return Ok(None) };
+        let mut best = (low, set);
+        for _ in 0..FIT_TRIES {
+            let middle = (low + high) / 2.0;
+            match broken(middle)? {
+                Some(set) => (low, best) = (middle, (middle, set)),
+                None => high = middle,
+            }
+        }
+        Ok(Some(best))
+    };
+    let rows = largest(least, cap_mm)?;
+    let one_row = if one >= least { on_its_rows(one)? } else { None };
+    notes.push(Note::Fit(Warning::Width));
+    match (one_row, rows) {
+        // On one row unless two let the letters be larger.
+        (Some(set), Some((cap, _))) if one >= cap => return Ok(set),
+        (Some(set), None) | (None, Some((_, set))) | (Some(_), Some((_, set))) => return Ok(set),
+        (None, None) => {}
+    }
+    notes.push(Note::Fit(Warning::TooLong));
+    let rows = largest(FLOOR_CAP_MM, least)?;
+    match (on_its_rows(one.min(least))?, rows) {
+        (Some(set), Some((cap, _))) if one >= cap => Ok(set),
+        (_, Some((_, set))) | (Some(set), None) => Ok(set),
+        // Nothing sets it that small: it stands as it is, and is too long.
+        (None, None) => {
+            let lines = fonts.lines(value, FLOOR_CAP_MM, Some(width), style)?;
+            let (at, _) = place(&lines, FLOOR_CAP_MM, true)?;
+            Ok((lines, at))
+        }
+    }
+}
+
+/// How many sizes [`fitted`] tries between the largest that fits and the smallest that doesn't: the last is
+/// less than 0.01 mm from it.
+const FIT_TRIES: u32 = 9;
+
+/// A label's rows at `cap_mm`, by the rule a value's text has ([`fitted`]), in `room`: its cell's width, and what
+/// a second row may take under the first. Also how much higher than a label's the first row stands: two rows of
+/// smaller letters start where the label's capitals would.
+fn label_rows(
+    text: &str,
+    cap_mm: f64,
+    room: Vec2,
+    side: HAlign,
+    fonts: &PaperFonts,
+    notes: &mut Vec<Note>,
+) -> Result<(PaperLines, f64), SketchError> {
     let style = TextStyle { align: text_align(side), ..TextStyle::default() };
+    // The box its rows fill, down from the top of its capitals. A second row takes the value's room, so it is
+    // there only when one of the smallest letters doesn't do.
+    let rows = |high: f64| Aabb2 { min: Vec2::ZERO, max: Vec2::new(room.x, cap_mm + high) };
+    let mut said = Vec::new();
+    let mut set = (fitted(rows(0.0), fonts, text, cap_mm, true, side, &style, &mut said)?.0, 0.0);
+    if said.contains(&Note::Fit(Warning::TooLong)) && room.y > 0.0 {
+        said.clear();
+        let (lines, at) = fitted(rows(room.y), fonts, text, cap_mm, true, side, &style, &mut said)?;
+        let up = if lines.lines.len() > 1 { at.y - room.y } else { 0.0 };
+        set = (lines, up);
+    }
+    notes.append(&mut said);
+    Ok(set)
+}
+
+/// `value` as a release before #22084 set it, for a drawing that prints as it was saved. A line wider than the
+/// box is set smaller, down to [`least_cap`] of the cell's cap height. Past that, a value that stays on one line
+/// breaks between words onto more lines when they fit the box ([`broken_to_fit`]); otherwise it is clipped to the
+/// box with [`ELLIPSIS`] (its first baseline stays where the cell's own size puts it). A value set smaller or
+/// clipped is added to `notes` as [`Warning::Width`], and a clipped one as [`Warning::Clipped`] too. What else
+/// doesn't fit is shown whole and added to `notes`.
+fn value_as_saved(
+    text: &TextCell,
+    value_box: Aabb2,
+    fonts: &PaperFonts,
+    value: &str,
+    side: HAlign,
+    style: &TextStyle,
+    notes: &mut Vec<Note>,
+) -> Result<(PaperLines, Vec2), SketchError> {
+    let width = value_box.size().x;
     let wrap = text.fit.wrap.then_some(width);
-    let mut cap = text.cap_mm;
-    let mut lines = fonts.lines(value, cap, wrap, &style)?;
+    let mut lines = fonts.lines(value, text.cap_mm, wrap, style)?;
     notes.extend(text.fit.warn_chars(value).map(Note::Fit));
     if widest(&lines) > width + EPS {
-        cap = (cap * width / widest(&lines) * (1.0 - 1e-9)).max(least_cap(cap));
-        lines = fonts.lines(value, cap, wrap, &style)?;
+        let cap = (text.cap_mm * width / widest(&lines) * (1.0 - 1e-9)).max(least_cap(text.cap_mm));
+        lines = fonts.lines(value, cap, wrap, style)?;
         if widest(&lines) > width + EPS
             && !text.fit.wrap
-            && let Some((broken, broken_cap, at)) = broken_to_fit(text, value_box, fonts, value, side, &style)?
+            && let Some((broken, broken_cap, at)) = broken_to_fit(text, value_box, fonts, value, side, style)?
         {
             if broken_cap < text.cap_mm - EPS {
                 notes.push(Note::Fit(Warning::Width));
@@ -470,72 +625,14 @@ pub(crate) fn value_lines(
         }
         notes.push(Note::Fit(Warning::Width));
         if widest(&lines) > width + EPS {
-            lines = clipped(value, cap, wrap, width, fonts, &style)?;
+            lines = clipped(value, cap, wrap, width, fonts, style)?;
             notes.push(Note::Fit(Warning::Clipped));
         }
     }
     let (at, height) =
         place_lines(value_box, lines.lines.len(), text.cap_mm, lines.pitch, side, text.fit.wrap).map_err(|e| SketchError::Invalid(e.to_string()))?;
-    let Some(height) = height else { return Ok((lines, at)) };
-    notes.push(Note::Fit(height));
-    if !text.fit.wrap {
-        return Ok((lines, at));
-    }
-    let (lines, at, whole) = fitted_height(value_box, fonts, value, cap, side, &style)?;
-    if !whole && !notes.contains(&Note::Fit(Warning::Clipped)) {
-        notes.push(Note::Fit(Warning::Clipped));
-    }
+    notes.extend(height.map(Note::Fit));
     Ok((lines, at))
-}
-
-/// The least cap height a wrapped value is set at to fit its box's height, in millimetres: ISO 3098-0's
-/// smallest lettering.
-const MIN_WRAPPED_CAP_MM: f64 = 1.8;
-
-/// `value`, whose lines at `cap_mm` are too many for `value_box`, set to fit it (#22084), so it never
-/// prints over the cell below: at the largest cap height that fits, down to [`MIN_WRAPPED_CAP_MM`], and
-/// past that the most of its characters that fit, then [`ELLIPSIS`]. Its lines, where the first starts
-/// and whether all of it is there.
-fn fitted_height(
-    value_box: Aabb2,
-    fonts: &PaperFonts,
-    value: &str,
-    cap_mm: f64,
-    side: HAlign,
-    style: &TextStyle,
-) -> Result<(PaperLines, Vec2, bool), SketchError> {
-    let width = value_box.size().x;
-    let set = |text: &str, cap: f64| -> Result<(PaperLines, Vec2, bool), SketchError> {
-        let lines = fonts.lines(text, cap, Some(width), style)?;
-        let (at, height) =
-            place_lines(value_box, lines.lines.len(), cap, lines.pitch, side, true).map_err(|e| SketchError::Invalid(e.to_string()))?;
-        let fits = height.is_none() && widest(&lines) <= width + EPS;
-        Ok((lines, at, fits))
-    };
-    let least = cap_mm.min(MIN_WRAPPED_CAP_MM);
-    let step = ((cap_mm - least) / BREAK_TRIES).max(0.1);
-    let mut cap = cap_mm;
-    while cap > least {
-        cap = (cap - step).max(least);
-        let tried = set(value, cap)?;
-        if tried.2 {
-            return Ok(tried);
-        }
-    }
-    let chars: Vec<char> = value.chars().collect();
-    let with = |kept: usize| chars.iter().take(kept).collect::<String>().trim_end().to_string() + ELLIPSIS;
-    // Nothing but the ellipsis when no more fits: a cell always has room for one line.
-    let (mut low, mut over, mut kept) = (0, chars.len(), set(ELLIPSIS, least)?);
-    while low < over {
-        let mid = low + (over - low).div_ceil(2);
-        let tried = set(&with(mid), least)?;
-        if tried.2 {
-            (low, kept) = (mid, tried);
-        } else {
-            over = mid - 1;
-        }
-    }
-    Ok((kept.0, kept.1, false))
 }
 
 /// The room given to a value's letters that would touch its label or the line under its cell, in millimetres.
@@ -578,7 +675,7 @@ fn clear_of_edges((lines, at): &mut (PaperLines, Vec2), text: &TextCell, edges: 
         // The size they are set at now, which their pitch follows.
         let Ok(own) = fonts.lines("", text.cap_mm, None, &style) else { return };
         let run_cap = text.cap_mm * lines.pitch / own.pitch;
-        let least = if text.fit.wrap { run_cap.min(MIN_WRAPPED_CAP_MM) } else { least_cap(run_cap) };
+        let least = run_cap.min(LEAST_CAP_MM);
         let cap = (run_cap * (above - below) / (high - low) * (1.0 - 1e-9)).max(least);
         let whole: Vec<&str> = lines.lines.iter().map(|(line, _)| line.as_str()).collect();
         // The words were set a moment ago: should a smaller size of them not be, they stay as they are.
@@ -633,11 +730,12 @@ fn clipped(text: &str, cap: f64, wrap: Option<f64>, width: f64, fonts: &PaperFon
     Ok(lines)
 }
 
-/// A label's one line at `cap_mm`, no wider than `width` (#24621), by the rule a value's line has:
+/// A label's one line at `cap_mm`, no wider than `width` (#24621), in a drawing that prints as it was saved, by
+/// the rule a value's line has there:
 /// set smaller down to [`least_cap`], and past that clipped with [`ELLIPSIS`], so no ink reaches
 /// past the cell. Either is added to `notes` as [`Warning::Width`], a clipped one as
 /// [`Warning::Clipped`] too.
-fn label_lines(text: &str, cap_mm: f64, width: f64, side: HAlign, fonts: &PaperFonts, notes: &mut Vec<Note>) -> Result<PaperLines, SketchError> {
+fn label_as_saved(text: &str, cap_mm: f64, width: f64, side: HAlign, fonts: &PaperFonts, notes: &mut Vec<Note>) -> Result<PaperLines, SketchError> {
     let style = TextStyle { align: text_align(side), ..TextStyle::default() };
     let mut lines = fonts.lines(text, cap_mm, None, &style)?;
     if widest(&lines) > width + EPS {

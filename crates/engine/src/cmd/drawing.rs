@@ -711,7 +711,7 @@ fn title_block_cells(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize) -
     };
     let notes = block
         .map(|(block, placed)| {
-            title_block_text::lay(block, &placed, &PaperFonts::new(&d.font, &d.language, true), &shown, &d.language, d.dates).notes
+            title_block_text::lay(block, &placed, &PaperFonts::new(&d.font, &d.language, true), &shown, &d.language, d.dates, d.prints_as_saved).notes
         })
         .unwrap_or_default();
     let note = |note: &Note| match note {
@@ -719,6 +719,7 @@ fn title_block_cells(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize) -
         Note::Fit(Warning::Height) => json!({"fit": "height"}),
         Note::Fit(Warning::Width) => json!({"fit": "width"}),
         Note::Fit(Warning::Clipped) => json!({"fit": "clipped"}),
+        Note::Fit(Warning::TooLong) => json!({"fit": "too_long"}),
         Note::Refused(why) => json!({"refused": why}),
     };
     let cell = |shown: &CellText| {

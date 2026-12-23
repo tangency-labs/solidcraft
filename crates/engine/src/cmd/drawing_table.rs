@@ -316,6 +316,7 @@ fn warning_word(warning: Warning) -> &'static str {
         Warning::Height => "height",
         Warning::Width => "width",
         Warning::Clipped => "clipped",
+        Warning::TooLong => "too_long",
     }
 }
 

@@ -37,8 +37,9 @@ pub enum FindingKind {
     NothingShown,
     /// A title block's field with no value, or a placed symbol's.
     EmptyField,
-    /// A title block cell whose text doesn't fit it even at its smallest, and is cut.
-    TextCut,
+    /// A title block cell whose text is too long for it, even in the smallest letters: it prints smaller than
+    /// those, or cut in a drawing an older release saved.
+    TextTooLong,
     /// A parts list row no balloon points at.
     NotBallooned,
     /// A view outside its sheet's drawing space or over its title block, or another object off the
@@ -66,7 +67,7 @@ impl FindingKind {
         FindingKind::OutOfDate,
         FindingKind::NothingShown,
         FindingKind::EmptyField,
-        FindingKind::TextCut,
+        FindingKind::TextTooLong,
         FindingKind::NotBallooned,
         FindingKind::OutsideSheet,
         FindingKind::OverlappingViews,
