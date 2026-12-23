@@ -2,11 +2,11 @@
 //! repair (`solidcraft_kernel::mesh_fit`), which convert at the record boundary.
 //!
 //! The calls need the `mesh-convert` feature (on by default); without it only the
-//! representation kinds and the face order version are here, which designs' names keep using.
+//! representation kinds are here, which designs' names keep using.
 
 #[cfg(feature = "mesh-convert")]
 use solidcraft_kernel::api::record::Vec3;
-pub use solidcraft_kernel::mesh_fit::{FACE_ORDER_VERSION, ReconstructionKind};
+pub use solidcraft_kernel::mesh_fit::ReconstructionKind;
 #[cfg(feature = "mesh-convert")]
 pub use solidcraft_kernel::mesh_fit::{MeshFitError, MeshReconstruction, MeshRepair, MeshRepairReport as RepairReport};
 

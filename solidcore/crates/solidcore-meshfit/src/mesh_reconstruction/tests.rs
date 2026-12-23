@@ -768,7 +768,7 @@ fn subdivided_coplanar_rims_keep_every_shared_edge() {
     }
     let mut k = Kernel::default();
     let welded = weld(&mesh.positions, &mesh.triangles, 0.05).unwrap();
-    let mut body = faceted::build(&mut k, &welded).unwrap();
+    let mut body = faceted::build(&mut k, &welded).unwrap().body;
     assert_eq!(body.face_list().len(), 6);
     assert_eq!(body.edge_list().len(), 24);
     assert_volume(&mut k, &mut body, 800., 1e-7);
@@ -963,6 +963,7 @@ fn a_fold_in_a_flat_face_cancels_to_the_area_that_is_left() {
             assert_eq!(result.kind, ReconstructionKind::Faceted, "{name}");
             assert_eq!(topology_counts(&result.body), [5, 8, 5, 5], "{name}");
             assert_eq!(regions_and_shells(&mut k, &result.body), (2, 2), "{name}");
+            assert_eq!(result.face_order, FOLDED_FACE_ORDER_VERSION, "{name}");
             assert_volume(&mut k, &mut { result.body }, 10. * (8. - corner), 1e-7);
         }
     }
@@ -1037,6 +1038,13 @@ fn a_flat_fan_about_a_point_outside_its_face_is_that_face() {
                 assert_eq!(result.kind, ReconstructionKind::Faceted, "{name}");
                 assert_eq!(topology_counts(&result.body), [5, 8, 5, 5], "{name}");
                 assert_eq!(regions_and_shells(&mut k, &result.body), (2, 2), "{name}");
+                // About the point inside the square nothing folds, so its names stay.
+                let numbered = if (x, y) == (3., 4.) {
+                    FACE_ORDER_VERSION
+                } else {
+                    FOLDED_FACE_ORDER_VERSION
+                };
+                assert_eq!(result.face_order, numbered, "{name}");
                 assert_volume(&mut k, &mut { result.body }, 200., 1e-7);
             }
         }
@@ -1140,7 +1148,7 @@ fn a_face_thinner_than_the_kernel_tolerance_keeps_a_valid_plane() {
     let mesh = polyhedron(&faces, p(5., 5., 5.));
     let mut k = Kernel::default();
     let welded = weld(&mesh.positions, &mesh.triangles, 0.05).unwrap();
-    let mut body = faceted::build(&mut k, &welded).unwrap();
+    let mut body = faceted::build(&mut k, &welded).unwrap().body;
     assert_eq!(body.face_list().len(), 7);
     // The cube less a prism 10 mm long on a right triangle with legs w.
     assert_volume(&mut k, &mut body, 1000. - 5. * w * w, 1e-9);
@@ -2715,7 +2723,9 @@ fn the_faceted_path_builds_flat_needles_and_refuses_lifted_ones() {
                 let detail = detail.unwrap_or_default();
                 assert!(detail.starts_with(text), "{name}: {detail}");
             }
-            Ok(mut body) if refused.is_none() => assert_volume(&mut k, &mut body, 1000., 1e-6),
+            Ok(mut made) if refused.is_none() => {
+                assert_volume(&mut k, &mut made.body, 1000., 1e-6);
+            }
             other => panic!("{name}: {other:?}"),
         }
         let result = reconstruct(&mut k, &positions, &triangles, 0.05)
@@ -2734,7 +2744,9 @@ fn the_faceted_flat_diamond_takes_a_boolean() {
         let (positions, triangles) = cube_with_needle_diamond(h);
         let welded = weld(&positions, &triangles, 0.05).unwrap();
         let mut k = Kernel::default();
-        let body = faceted::build(&mut k, &welded).unwrap_or_else(|e| panic!("h {h}: {e:?}"));
+        let body = faceted::build(&mut k, &welded)
+            .unwrap_or_else(|e| panic!("h {h}: {e:?}"))
+            .body;
         let (corners, sides) = cube_with(&[], &[], &[[4, 5, 6], [4, 6, 7]]);
         let box_ = corners
             .iter()
@@ -2765,7 +2777,9 @@ fn a_needle_folded_onto_its_neighbours_side_cancels() {
     for (name, triangles) in [("[a, d, c]", triangles), ("[a, c, d]", turned)] {
         let mut k = Kernel::default();
         let welded = weld(&positions, &triangles, 0.05).unwrap();
-        let mut body = faceted::build(&mut k, &welded).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let mut body = faceted::build(&mut k, &welded)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"))
+            .body;
         assert_eq!(topology_counts(&body), [6, 12, 8, 6], "{name}");
         assert_volume(&mut k, &mut body, 1000., 1e-6);
         let result = reconstruct(&mut k, &positions, &triangles, 0.05)
@@ -3133,7 +3147,8 @@ fn faceted_rebuilt_planar_face_splits_loops_sharing_a_vertex() {
         let welded = weld(&positions, &triangles, 0.05).unwrap();
         let mut k = Kernel::default();
         let mut body = faceted::build(&mut k, &welded)
-            .unwrap_or_else(|e| panic!("{name}: faceted::build failed: {e:?}"));
+            .unwrap_or_else(|e| panic!("{name}: faceted::build failed: {e:?}"))
+            .body;
         assert_volume(&mut k, &mut body, want_vol, 1e-6);
         let result = reconstruct(&mut k, &positions, &triangles, 0.05)
             .unwrap_or_else(|e| panic!("{name}: reconstruct failed: {e:?}"));

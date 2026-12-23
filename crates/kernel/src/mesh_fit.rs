@@ -10,7 +10,7 @@ use solidcraft_kernel_api::MeshFit;
 use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::record::Vec3;
 
-pub use solidcraft_kernel_api::mesh_fit::{FACE_ORDER_VERSION, MeshFitError, MeshReconstruction, MeshRepair, MeshRepairReport, ReconstructionKind};
+pub use solidcraft_kernel_api::mesh_fit::{MeshFitError, MeshReconstruction, MeshRepair, MeshRepairReport, ReconstructionKind};
 
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::NO_KERNEL;

@@ -36189,7 +36189,7 @@ fn repaired_mesh(_: &[Vec3], _: &[[u32; 3]]) -> Result<(Vec<Vec3>, Vec<[u32; 3]>
 /// A build without `mesh-convert` (the kernel stub build) has no Standard method; Reconstruct
 /// stays.
 #[cfg(not(feature = "mesh-convert"))]
-fn reconstruct_mesh(_: &[Vec3], _: &[[u32; 3]], _: f64) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind)> {
+fn reconstruct_mesh(_: &[Vec3], _: &[[u32; 3]], _: f64) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, u32)> {
     Err(DocError::Invalid("Convert Mesh's Standard method is not available in this build; the Reconstruct method is".into()))
 }
 
@@ -36198,10 +36198,10 @@ fn reconstruct_mesh(
     positions: &[Vec3],
     triangles: &[[u32; 3]],
     tolerance: f64,
-) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind)> {
+) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, u32)> {
     let result = solidcraft_feature_mesh_fit::ops::mesh::reconstruct_mesh(positions, triangles, tolerance)
         .map_err(|error| DocError::Invalid(error.to_string()))?;
-    Ok((converted_body(result.body)?, result.kind))
+    Ok((converted_body(result.body)?, result.kind, result.face_order))
 }
 
 /// The body of the record Convert Mesh built: checked as the kernel checks a record it built,
@@ -39056,9 +39056,9 @@ fn eval_feature_kind(
             };
             let converted = match method {
                 crate::MeshConvertMethod::Standard => {
-                    let (converted, kind) = reconstruct_mesh(positions, triangles, tolerance).map_err(open_hint)?;
+                    let (converted, kind, face_order) = reconstruct_mesh(positions, triangles, tolerance).map_err(open_hint)?;
                     let converted = converted.with_color(source.body.color());
-                    crate::lineage::reconstructed_tool(converted, positions, triangles, tolerance, kind)
+                    crate::lineage::reconstructed_tool(converted, positions, triangles, tolerance, kind, face_order)
                 }
                 crate::MeshConvertMethod::Reconstruct => {
                     let made = crate::mesh_reconstruct::reconstruct(positions, triangles, tolerance).map_err(DocError::from).map_err(open_hint)?;

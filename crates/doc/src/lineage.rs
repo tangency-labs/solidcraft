@@ -13,7 +13,7 @@ use solidcraft_geom::prelude::*;
 use std::sync::{Arc, OnceLock};
 
 use cad_values::{Region2, Vec3};
-use solidcraft_feature_mesh_fit::ops::mesh::{FACE_ORDER_VERSION, ReconstructionKind};
+use solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind;
 use solidcraft_kernel::Body;
 use solidcraft_kernel::history::{BodyHistory, Change, EdgeProv, FaceOrigin, FaceProv, History};
 
@@ -848,13 +848,21 @@ pub(crate) fn part_role(origins: &[FaceOrigin], part: &str) -> Option<String> {
 /// normals, split vertices and serde fields. The v6 encoding is little-endian: reconstruction
 /// kind (0 analytic, 1 faceted), the producer's u32 face-order version, tolerance bits, u64 vertex
 /// count, xyz f64 bit patterns, u64 triangle count, then each triangle's u32 indices.
-/// The producer versions face ordering; bump this domain when the input encoding changes.
-pub(crate) fn reconstructed_tool(body: Body, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64, kind: ReconstructionKind) -> Traced {
+/// The producer versions face ordering and names the version of each result (`face_order`); bump
+/// this domain when the input encoding changes.
+pub(crate) fn reconstructed_tool(
+    body: Body,
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    tolerance: f64,
+    kind: ReconstructionKind,
+    face_order: u32,
+) -> Traced {
     let kind = match kind {
         ReconstructionKind::Analytic => 0,
         ReconstructionKind::Faceted => 1,
     };
-    mesh_faces_named(body, b"solidcraft-mesh-reconstruction-v6", FACE_ORDER_VERSION, kind, positions, triangles, tolerance)
+    mesh_faces_named(body, b"solidcraft-mesh-reconstruction-v6", face_order, kind, positions, triangles, tolerance)
 }
 
 /// A mesh rebuilt by Convert Mesh's Reconstruct method (crates/feature-mesh-fit/src/untessellator), its faces named

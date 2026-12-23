@@ -7,7 +7,9 @@
 use solidcore::mesh_reconstruction::{
     reconstruct_with_diagnostics, ReconstructionError, MAX_TRIANGLES,
 };
-pub use solidcore::mesh_reconstruction::{ReconstructionKind, FACE_ORDER_VERSION};
+pub use solidcore::mesh_reconstruction::{
+    ReconstructionKind, FACE_ORDER_VERSION, FOLDED_FACE_ORDER_VERSION,
+};
 use solidcore::SolidError;
 use solidcore_convert::vec3;
 use solidcore_record::{brep::Brep, Vec3};
@@ -25,6 +27,9 @@ pub struct MeshReconstruction {
     pub body: Brep,
     /// The representation certified by the kernel.
     pub kind: ReconstructionKind,
+    /// The version of the order the solid's faces are in ([`FACE_ORDER_VERSION`], or
+    /// [`FOLDED_FACE_ORDER_VERSION`] where the sides of a fold were joined into one face).
+    pub face_order: u32,
 }
 
 /// Convert a source triangle mesh within the length tolerance, retaining its facets when
@@ -74,9 +79,13 @@ pub fn reconstruct_mesh(
             Ok(body) => Ok(Ok(body)),
         }
     })??;
-    let kind = body.kind;
+    let (kind, face_order) = (body.kind, body.face_order);
     let (body, _) = Body::new(body.body).to_record()?;
-    Ok(MeshReconstruction { body, kind })
+    Ok(MeshReconstruction {
+        body,
+        kind,
+        face_order,
+    })
 }
 
 /// A source mesh repaired toward the closed boundary of a solid, with what was done to it.

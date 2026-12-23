@@ -91,8 +91,13 @@ fn invalid(message: &'static str) -> SolidError {
 
 /// Version of this producer's face, edge and vertex construction order.
 /// Bump this when either representation changes that order; applications include the
-/// version in source-bound geometry identities rather than assuming an unstated order.
+/// version a result names ([`MeshReconstruction::face_order`]) in source-bound geometry
+/// identities rather than assuming an unstated order.
 pub const FACE_ORDER_VERSION: u32 = 1;
+
+/// The order of a faceted solid in which the sides of a fold were joined into one face: the faces
+/// after it have lower numbers than in [`FACE_ORDER_VERSION`]'s order, which kept the sides apart.
+pub const FOLDED_FACE_ORDER_VERSION: u32 = 2;
 
 /// How the converter represented the source mesh.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +115,9 @@ pub struct MeshReconstruction {
     pub body: Brep,
     /// Whether analytic reconstruction was certified or the source facets were retained.
     pub kind: ReconstructionKind,
+    /// The version of the order the solid's faces are in: [`FACE_ORDER_VERSION`] or
+    /// [`FOLDED_FACE_ORDER_VERSION`].
+    pub face_order: u32,
 }
 
 /// Why [`reconstruct_with_diagnostics`] gave no solid: a kernel failure, or the faceted
@@ -199,10 +207,7 @@ pub fn reconstruct_with_diagnostics(
     }
     check_edge_uses(&mesh, &edges)?;
     if mesh.triangles.len() > MAX_ANALYTIC_TRIANGLES {
-        return Ok(MeshReconstruction {
-            body: faceted::build(k, &mesh)?,
-            kind: ReconstructionKind::Faceted,
-        });
+        return faceted::build(k, &mesh);
     }
     let mut axes: Vec<_> = axes.into_values().collect();
     axes.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -211,6 +216,7 @@ pub fn reconstruct_with_diagnostics(
             return Ok(MeshReconstruction {
                 body: result,
                 kind: ReconstructionKind::Analytic,
+                face_order: FACE_ORDER_VERSION,
             });
         }
     }
@@ -218,18 +224,17 @@ pub fn reconstruct_with_diagnostics(
         return Ok(MeshReconstruction {
             body,
             kind: ReconstructionKind::Analytic,
+            face_order: FACE_ORDER_VERSION,
         });
     }
     if let Ok(body) = crossed::reconstruct(k, &mesh, tolerance)? {
         return Ok(MeshReconstruction {
             body,
             kind: ReconstructionKind::Analytic,
+            face_order: FACE_ORDER_VERSION,
         });
     }
-    Ok(MeshReconstruction {
-        body: faceted::build(k, &mesh)?,
-        kind: ReconstructionKind::Faceted,
-    })
+    faceted::build(k, &mesh)
 }
 
 /// Count every invalid edge use and give one deterministic example in mesh coordinates.

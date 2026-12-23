@@ -24,7 +24,10 @@ use solidcore_kernel::{Brep, Result};
 
 use super::geometry::{MeshPlane, normalize};
 use super::topology::{self, Face, Region, Side};
-use super::{MAX_WALL_WORK, ReconstructionError, TriMesh, invalid, mesh_size, native};
+use super::{
+    FACE_ORDER_VERSION, FOLDED_FACE_ORDER_VERSION, MAX_WALL_WORK, MeshReconstruction,
+    ReconstructionError, ReconstructionKind, TriMesh, invalid, mesh_size, native,
+};
 
 const COPLANAR: f64 = 1e-7;
 const INVALID_GEOMETRY: &str = "faceted solid failed geometry validation";
@@ -49,11 +52,12 @@ fn sides([a, b, c]: [u32; 3]) -> [(u32, u32); 3] {
     [(a, b), (b, c), (c, a)]
 }
 
-/// Retain the original triangle shell, sharing the source's exact edge topology.
+/// Retain the original triangle shell, sharing the source's exact edge topology. The faces are
+/// numbered in [`FOLDED_FACE_ORDER_VERSION`]'s order when a fold was joined.
 pub(super) fn build(
     k: &mut Kernel,
     mesh: &TriMesh,
-) -> std::result::Result<Brep, ReconstructionError> {
+) -> std::result::Result<MeshReconstruction, ReconstructionError> {
     let mut touching = BTreeMap::<(u32, u32), Vec<usize>>::new();
     let mut owner = Owners::new();
     for (i, &t) in mesh.triangles.iter().enumerate() {
@@ -97,7 +101,11 @@ pub(super) fn build(
             }
         }
     }
-    cancel_folds(k, mesh, &touching, &mut groups, &mut planes)?;
+    let face_order = if cancel_folds(k, mesh, &touching, &mut groups, &mut planes)? {
+        FOLDED_FACE_ORDER_VERSION
+    } else {
+        FACE_ORDER_VERSION
+    };
     split_touching_loop_groups(k, mesh, &mut groups, &mut planes)?;
     let mut uses = BTreeMap::<(usize, (u32, u32)), Vec<(u32, u32)>>::new();
     for (i, &t) in mesh.triangles.iter().enumerate() {
@@ -205,7 +213,11 @@ pub(super) fn build(
     {
         return Err(invalid("faceted volume differs from the source mesh").into());
     }
-    Ok(body)
+    Ok(MeshReconstruction {
+        body,
+        kind: ReconstructionKind::Faceted,
+        face_order,
+    })
 }
 
 /// How far a text file with three decimals (in millimetres) moves a coordinate: half a unit in
@@ -687,9 +699,7 @@ fn face_loops(
         lp.iter()
             .zip(lp.iter().cycle().skip(1))
             .take(lp.len())
-            .fold(Vec3::ZERO, |v, (&a, &b)| {
-                v + (a - origin).cross(b - origin)
-            })
+            .fold(Vec3::ZERO, |v, (&a, &b)| v + (a - origin).cross(b - origin))
             .dot(normal)
     };
     let outer = loops
@@ -727,13 +737,14 @@ fn coplanar_area(mesh: &TriMesh, (n, distance): (Vec3, f64), t: usize) -> Result
 /// ([`net_region`]) the sum covers the region once and everything else zero times, so the region
 /// is the face. Without that proof all the groups that meet at the folds stay as they are: the
 /// boundary crosses or touches itself, encloses two regions apart, or has a part too thin.
+/// Returns whether any groups were joined, which moves the numbers of the groups after them.
 fn cancel_folds(
     k: &Kernel,
     mesh: &TriMesh,
     touching: &BTreeMap<(u32, u32), Vec<usize>>,
     groups: &mut [Option<usize>],
     planes: &mut Vec<(Vec3, f64)>,
-) -> Result<()> {
+) -> Result<bool> {
     let group = |t: usize| {
         groups
             .get(t)
@@ -765,7 +776,7 @@ fn cancel_folds(
         }
     }
     if folds.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let mut members = BTreeMap::<usize, Vec<usize>>::new();
     for t in 0..mesh.triangles.len() {
@@ -817,6 +828,9 @@ fn cancel_folds(
             into.extend(cluster.into_iter().skip(1).map(|g| (g, first)));
         }
     }
+    if into.is_empty() {
+        return Ok(false);
+    }
     // Close the gaps the joined groups leave in the numbering. The first group of a fold has the
     // lowest number of it, so its place is known when the others are read.
     let mut places = Vec::new();
@@ -836,7 +850,7 @@ fn cancel_folds(
         *slot = slot.and_then(|g| places.get(g).copied());
     }
     *planes = kept;
-    Ok(())
+    Ok(true)
 }
 
 /// `plane`, turned to the side the triangles' signed areas add up on, when all of them lie on it
