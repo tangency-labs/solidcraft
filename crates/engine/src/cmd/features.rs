@@ -618,7 +618,8 @@ fn extrude_base(s: &Session, p: &Value) -> Option<(Vec3, Vec3)> {
         | ProfileSel::WholeBoundaries { .. }
         | ProfileSel::TextRegions { .. }
         | ProfileSel::LinkedFaces { .. }
-        | ProfileSel::DrawnMaterial) => {
+        | ProfileSel::DrawnMaterial
+        | ProfileSel::DrawnMaterialFilled) => {
             let indices = solidcraft_doc::profile_selection_indices(ss, &selection).ok()?;
             ps.get(*indices.first()?)?.region.interior_point()
         }
@@ -1053,7 +1054,8 @@ fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: 
         | ProfileSel::TextRegions { .. }
         | ProfileSel::LinkedFaces { .. }
         | ProfileSel::SidedCurves { .. }
-        | ProfileSel::DrawnMaterial => {
+        | ProfileSel::DrawnMaterial
+        | ProfileSel::DrawnMaterialFilled => {
             // Explicit identities retain the caller's semantics. Validate through the
             // same resolver as recomputation, including reserved-role precedence.
             solidcraft_doc::profile_selection_indices(ss, sel)?;
@@ -1184,7 +1186,7 @@ pub(super) fn exact_regions(p: &Value) -> bool {
     bool_(p, "exact_regions").unwrap_or(false)
 }
 
-/// A feature holds the default pick ([`ProfileSel::DrawnMaterial`], #33362) only where it is
+/// A feature holds the default pick ([`ProfileSel::is_drawn_material`], #33362) only where it is
 /// the default, saved when `profiles` is left out ([`default_extrude_profiles`]): a solid extrude,
 /// a revolve, a sweep, a loft's sections, a cell grid, a living hinge or a base flange. Their
 /// editors keep it while the picks are unchanged; another feature's editor (a patch, a frame
@@ -1213,7 +1215,7 @@ pub(super) fn check_drawn_material(kind: &FeatureKind, cmd: &str) -> Result<()> 
             | FeatureKind::SheetBase { .. }
     );
     // Each must be a whole selection of the feature's own, as the walker finds them.
-    let whole = kind.profile_sels().iter().filter(|(_, sel)| **sel == ProfileSel::DrawnMaterial).count();
+    let whole = kind.profile_sels().iter().filter(|(_, sel)| sel.is_drawn_material()).count();
     if !eligible || whole != anywhere {
         return Err(bad(
             cmd,
@@ -1223,14 +1225,14 @@ pub(super) fn check_drawn_material(kind: &FeatureKind, cmd: &str) -> Result<()> 
     Ok(())
 }
 
-/// How many `{"type": "drawn_material"}` selections a saved feature holds, at any depth.
+/// How many default picks (with or without the mark) a saved feature holds, at any depth.
 fn drawn_material_count(v: &Value) -> usize {
     let mut count = 0;
     let mut stack = vec![v];
     while let Some(v) = stack.pop() {
         match v {
             Value::Object(fields) => {
-                if fields.get("type").and_then(Value::as_str) == Some("drawn_material") {
+                if matches!(fields.get("type").and_then(Value::as_str), Some("drawn_material" | "drawn_material_filled")) {
                     count += 1;
                 }
                 stack.extend(fields.values());
@@ -1260,12 +1262,13 @@ pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
             }
             // The saved form of "what an extrude takes when `profiles` is left out" (#33362), as
             // Timeline Edit sends a stored selection back.
-            if fields.get("type").and_then(Value::as_str) == Some("drawn_material") {
+            // It is kept as sent: an edit that leaves the profiles alone adds no mark.
+            if let Some(tag @ ("drawn_material" | "drawn_material_filled")) = fields.get("type").and_then(Value::as_str) {
                 if fields.len() != 1 {
-                    return Err(bad(cmd, r#"`{"type": "drawn_material"}` takes no other fields"#));
+                    return Err(bad(cmd, format!(r#"`{{"type": "{tag}"}}` takes no other fields"#)));
                 }
                 // Which features may hold it is checked on the feature ([`check_drawn_material`]).
-                return Ok(ProfileSel::DrawnMaterial);
+                return Ok(if tag == "drawn_material" { ProfileSel::DrawnMaterial } else { ProfileSel::DrawnMaterialFilled });
             }
             if !fields.contains_key("offset_boundaries") && fields.get("type").and_then(Value::as_str) != Some("offset_boundaries") {
                 return Err(bad(
@@ -2527,7 +2530,7 @@ fn profiles_or_default(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result
 
 /// The profiles an extrude takes when `profiles` is omitted
 /// ([`solidcraft_doc::default_profile_selection`]): `All` where that is every drawn profile,
-/// otherwise [`ProfileSel::DrawnMaterial`], which the feature works out again from the sketch on
+/// otherwise [`ProfileSel::DrawnMaterialFilled`], which the feature works out again from the sketch on
 /// every evaluation, so it follows an outline drawn again with new curves (#33362).
 pub(super) fn default_extrude_profiles(s: &Session, sketch: u64) -> ProfileSel {
     let st = s.model.state();
@@ -2544,7 +2547,7 @@ pub(super) fn default_extrude_profiles(s: &Session, sketch: u64) -> ProfileSel {
     let picked = saved.clone();
     match stable_one(s, sketch, ss, &mut saved, false) {
         Ok(()) if matches!(saved, ProfileSel::LinkedFaces { .. }) => saved,
-        Ok(()) => ProfileSel::DrawnMaterial,
+        Ok(()) => ProfileSel::DrawnMaterialFilled,
         Err(_) => picked,
     }
 }
@@ -9099,6 +9102,10 @@ fn body_with_face_at(
         .filter(|b| !b.body.is_mesh() && keep(b))
         .filter_map(|b| {
             let tolerance = solidcraft_doc::appearance::pick_tolerance(b);
+            // Its exact box is asked first: it holds every face, and needs no display mesh made.
+            if b.body.exact_bounds().is_ok_and(|bounds| out_of_pick_reach(&bounds, p, tolerance)) {
+                return None;
+            }
             // A body whose display mesh lies out of reach has no face within the tolerance: the
             // scan of its triangles would drop it, so it is dropped without one (#28134).
             if out_of_pick_reach(&b.mesh_bounds(), p, tolerance) {
@@ -10566,6 +10573,41 @@ mod optional_value_tests {
     fn run(s: &mut Session, id: &str, p: Value) {
         if let Err(e) = s.execute(id, &p) {
             panic!("{id} {p}: {e}");
+        }
+    }
+
+    /// Body Scale accepts factors between 1e-9 and 1e6. A positive factor outside them was told it
+    /// "must be positive"; it is told the limits, as Sketch Scale tells it.
+    #[test]
+    fn a_body_scale_factor_out_of_range_is_named_as_out_of_range() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", solidcraft_derive::json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+        let made = s.doc.features.len();
+        let mut refusal = |mut p: Value| {
+            p["bodies"] = solidcraft_derive::json!(["A"]);
+            let err = s.execute("solid.scale", &p).expect_err("refused").to_string();
+            assert_eq!(s.doc.features.len(), made, "{p}: a refused Scale left a feature");
+            err
+        };
+        for p in [
+            solidcraft_derive::json!({"factor": 1e6}),
+            solidcraft_derive::json!({"factor": 1e7}),
+            solidcraft_derive::json!({"factor": 1e-10}),
+            solidcraft_derive::json!({"factor": "1000 * 10000"}),
+            solidcraft_derive::json!({"factors": [1, 1e8, 1]}),
+        ] {
+            let err = refusal(p.clone());
+            assert!(err.contains("between 1e-9 and 1e6"), "{p}: {err}");
+        }
+        // Not a size problem: zero and a negative are still "positive", also beside a huge one.
+        for p in [
+            solidcraft_derive::json!({"factor": 0}),
+            solidcraft_derive::json!({"factor": -2}),
+            solidcraft_derive::json!({"factors": [1, 0, 1]}),
+            solidcraft_derive::json!({"factors": [1e8, -1, 1]}),
+        ] {
+            let err = refusal(p.clone());
+            assert!(err.contains("must be positive"), "{p}: {err}");
         }
     }
 

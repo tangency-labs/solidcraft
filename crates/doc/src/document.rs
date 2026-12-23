@@ -293,7 +293,13 @@ pub enum ProfileSel {
     /// to it nor cutting it (as for `All`). Worked out again from the sketch on
     /// every evaluation, so it follows an outline drawn again with new curves (#33362). Saved as
     /// `{"type": "drawn_material"}`; older designs saved the curves of the profiles it took.
+    /// A gap is told apart from material by even-odd containment in each drawn loop, so what a
+    /// self-crossing loop covers twice stays out, as 0.69.0 built it.
     DrawnMaterial,
+    /// [`Self::DrawnMaterial`] that keeps what a self-crossing loop covers twice (nonzero
+    /// winding, #31336): what a feature made or picked now saves. Saved as
+    /// `{"type": "drawn_material_filled"}`.
+    DrawnMaterialFilled,
     /// Profiles by index in the solved sketch's profile list.
     Indices { indices: Vec<usize> },
     /// Profiles whose outer loop is made of exactly these curves, or pieces of them where other
@@ -336,6 +342,13 @@ pub enum ProfileSel {
     /// finds its region and a curve pick its curves after a parameter change. An entry is a
     /// selection of one profile and never a mixed list itself; the profiles come in entry order.
     Mixed { picks: Vec<ProfileSel> },
+}
+
+impl ProfileSel {
+    /// Whether this is the default pick, with or without its twice-covered regions.
+    pub fn is_drawn_material(&self) -> bool {
+        matches!(self, Self::DrawnMaterial | Self::DrawnMaterialFilled)
+    }
 }
 
 /// The side of a sketch curve a region lies on: inside or outside a circle or arc (toward its
@@ -4427,8 +4440,8 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         orders: Vec<Continuity>,
         /// How full the middle is: 0 the plain construction, up to 3 fuller, down to -0.9 flatter.
-        /// On a loop of three or four curves it is Patch's crown: the middle raised along the
-        /// loop plane's normal by `crown` times the loop's size, the edges kept (#34060). That
+        /// On a loop of three or four curves it makes a smooth dome, its highest point `crown`
+        /// times the loop's size along the loop plane's normal, the edges kept (#34060). That
         /// normal is turned so its largest component is positive, as Patch's: on a sketch facing
         /// -z a positive crown still bulges towards +z.
         #[serde(default)]
