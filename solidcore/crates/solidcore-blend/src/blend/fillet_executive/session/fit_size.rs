@@ -1544,8 +1544,8 @@ fn meets_surface_of(
     other: FaceId,
     tolerance: f64,
 ) -> Result<bool> {
-    use crate::surface::implicit::{AnalyticSupport, Implicit};
-    let implicit = |f: FaceId| -> Result<Option<Implicit>> {
+    use crate::surface::implicit::AnalyticSupport;
+    let implicit = |f: FaceId| -> Result<Option<_>> {
         Ok(crate::topology::face::p2::surface(target, f)?
             .and_then(AnalyticSupport::of)
             .map(|a| a.implicit()))
@@ -1559,10 +1559,7 @@ fn meets_surface_of(
             return Ok(true);
         }
         let same = match (implicit(g)?, theirs) {
-            (
-                Some(a @ (Implicit::Sphere { .. } | Implicit::Plane { .. })),
-                Some(b @ (Implicit::Sphere { .. } | Implicit::Plane { .. })),
-            ) => same_surface(a, b, tolerance),
+            (Some(a), Some(b)) => same_surface(a, b, tolerance),
             _ => false,
         };
         if same {
