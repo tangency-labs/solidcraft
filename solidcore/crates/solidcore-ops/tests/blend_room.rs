@@ -4220,3 +4220,42 @@ fn three_uprights_in_a_row_are_chamfered_wider_than_the_faces_between_them() {
         assert!((got - want).abs() < 1e-9 * want, "{d}: {got} vs {want}");
     }
 }
+
+/// Two strips side by side, the three edges rounded as far up as a gap across the corner and one
+/// of them past it too (tangency-labs/solidcraft#36478): below the gap one ball rolls off both strips onto the
+/// block's sides, above it the one edge has its own round. The executives refuse this for its size,
+/// and the refusal has to stay that one for the construction that builds it to be tried.
+#[test]
+fn a_ball_rolls_off_two_strips_below_a_gap_and_one_edge_is_rounded_above_it() {
+    all_fixes();
+    let q = [0.30254803928044516, 0.26398788185197364];
+    let ring = [
+        [1.0, 0.0],
+        [20.0, 0.0],
+        [20.0, 20.0],
+        [0.0, 20.0],
+        [0.0, 1.0],
+        q,
+    ];
+    let gap = make_box([-1.0, -1.0, 12.26], [5.0, 5.0, 2.23]).unwrap();
+    let part = with_tool(
+        prism(&ring.map(|c| (c[0], c[1])), 20.0),
+        gap,
+        BooleanOp::Subtract,
+    );
+    let r = 1.845;
+    let picks = [
+        [0.0, 1.0, 6.13],
+        [1.0, 0.0, 6.13],
+        [q[0], q[1], 6.13],
+        [1.0, 0.0, 17.245],
+    ];
+    let below = 400.0 - (1.0 - std::f64::consts::FRAC_PI_4) * r * r;
+    let above = area_of(&corner_blended(&ring, 0, r, false));
+    let want = 12.26 * below + 2.23 * (400.0 - 16.0) + 5.51 * above;
+    let edges = picks.map(|at| edge_at(&part, at));
+    blend(&part, Blend::Round, &edges, &[r; 4], &[], Corners::Filled).unwrap();
+    assert!(part.check(CheckLevel::All).unwrap().is_valid());
+    let got = part.volume(1e-12).unwrap();
+    assert!((got - want).abs() < 5e-5, "{got} vs {want}");
+}

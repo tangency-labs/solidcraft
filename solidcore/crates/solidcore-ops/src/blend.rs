@@ -2761,13 +2761,6 @@ fn overflow_first(
             }
         }
     }
-    if dropped.contains(&true)
-        && solidcore::blend::run_out::leaves_sharp(k, b, edges, sizes, dropped)?
-    {
-        return Ok(Err(Error::Unsupported(
-            "one edge of a narrow strip would be left sharp beside the round of the other",
-        )));
-    }
     if !rest_edges.is_empty() {
         // the second pass meets the first rounds as one blend: it is handed their faces
         let second = together(
@@ -2782,6 +2775,15 @@ fn overflow_first(
         if let Err(e) = pass_or_refuse(k, &mut fresh, second)? {
             return Ok(Err(e));
         }
+    }
+    // only of rounds that are built: a refusal above keeps its own reason, which other
+    // constructions of the blend are tried for
+    if dropped.contains(&true)
+        && solidcore::blend::run_out::leaves_sharp(k, b, edges, sizes, dropped)?
+    {
+        return Ok(Err(Error::Unsupported(
+            "one edge of a narrow strip would be left sharp beside the round of the other",
+        )));
     }
     untagged(&mut fresh)?;
     Ok(Ok(fresh))
