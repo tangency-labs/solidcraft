@@ -958,7 +958,8 @@ persistence, thumbnail jobs and recovery decisions.
 
 - `page`, `content` and `rail` own the page background, responsive insets and
   full-height rail fill/clip. `navigation` also supports the narrow navigation menu.
-  Callers supply layout rectangles, scrolling and entry order.
+  Callers supply layout rectangles and entry order. `content` scrolls as a whole; its
+  bar runs in the margin at the window's edge, clear of the cards.
 - `nav_row` accepts a stable id, label, shortcut, selection and enabled state.
   `back_to` accepts a translated `{name}` template, paints the document name
   semibold and reuses the mirrored chevron and outlined keycap. `separator`

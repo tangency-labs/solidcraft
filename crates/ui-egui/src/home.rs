@@ -79,6 +79,10 @@ pub struct HomeState {
     queued: Vec<String>,
     #[cfg(not(target_arch = "wasm32"))]
     rx: Option<std::sync::mpsc::Receiver<Made>>,
+    /// Designs opened or saved since the jobs behind `rx` began: what those still send for them shows
+    /// the design as it was before, so it is dropped, even when the newer picture is gone again.
+    #[cfg(not(target_arch = "wasm32"))]
+    outdated: std::collections::HashSet<String>,
     /// Building a selected sample must not wait for a cold recent file.
     #[cfg(not(target_arch = "wasm32"))]
     sample_rx: Option<std::sync::mpsc::Receiver<Made>>,
@@ -159,6 +163,10 @@ impl HomeState {
         self.opened_at.insert(path.to_string(), web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
         self.opened_at.retain(|p, _| self.recent.contains(p));
         self.thumbs.remove(path);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.rx.is_some() {
+            self.outdated.insert(path.to_string());
+        }
         // A save can change what it says and whether it is there: ask again.
         self.signed.remove(path);
         *self.generation.entry(path.to_string()).or_default() += 1;
@@ -647,13 +655,14 @@ fn poll(app: &mut SolveApp, ctx: &egui::Context) {
                     Ok(m) => {
                         // Only a picture still waited for: a cold job started before a save/open cannot
                         // overwrite its fresh picture, nor stand in for it once that is dropped unseen.
-                        if m.0.starts_with("sample:") || matches!(app.home.thumbs.get(&m.0), Some(None)) {
+                        if m.0.starts_with("sample:") || (!app.home.outdated.contains(&m.0) && matches!(app.home.thumbs.get(&m.0), Some(None))) {
                             done.push(m);
                         }
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         app.home.rx = None;
+                        app.home.outdated.clear();
                         break;
                     }
                 }
@@ -821,7 +830,7 @@ fn ask_for_seen(app: &mut SolveApp, ctx: &egui::Context, seen: &[usize]) {
     asked.extend(seen.iter().filter(|path| !asked.contains(path)).cloned().collect::<Vec<_>>());
     let h = &mut app.home;
     #[cfg(not(target_arch = "wasm32"))]
-    for path in seen.iter().filter(|path| !h.present_asked.contains(*path)) {
+    for path in asked.iter().filter(|path| !h.present_asked.contains(*path)) {
         // The Mac App Store build reads a file only through its bookmark. A no-op elsewhere.
         solidcraft_bookmarks::restore(std::path::Path::new(path));
     }
@@ -2082,6 +2091,29 @@ mod tests {
         assert!(!app.session.is_dirty());
     }
 
+    /// A job that read a design before it was saved can finish after the newer picture was dropped
+    /// out of sight and asked for again: what it made is not taken for the new one.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_picture_begun_before_a_save_is_not_taken_afterwards() {
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let ctx = egui::Context::default();
+        let (pictures, rx) = std::sync::mpsc::channel();
+        app.home.rx = Some(rx);
+        app.home.add_recent("/d/saved.sc");
+        want(&mut app.home, "/d/saved.sc");
+        want(&mut app.home, "/d/other.sc");
+        for path in ["/d/saved.sc", "/d/other.sc"] {
+            pictures.send((path.into(), sample_picture(0), None)).unwrap();
+        }
+        poll(&mut app, &ctx);
+        assert!(app.home.thumbs["/d/saved.sc"].is_none(), "still waiting for the picture of the saved design");
+        assert!(app.home.thumbs["/d/other.sc"].is_some());
+        drop(pictures);
+        poll(&mut app, &ctx);
+        assert!(app.home.outdated.is_empty(), "the next job reads the design as it is now");
+    }
+
     /// The shipped picture of the sample being opened can arrive after it was asked for: that is
     /// not its build failing, and the sample still opens (#4349 fixed it; it had made the
     /// `s15_start_page_sample_save_reopen` scenario fail depending on timing).
@@ -2135,7 +2167,7 @@ mod tests {
     #[test]
     fn a_long_recent_list_asks_only_for_what_is_in_sight_and_switches_to_a_grid() {
         let mut h = crate::scenario::Harness::new();
-        h.call("ui.resize", serde_json::json!({"width":1600,"height":1100}));
+        h.call("ui.resize", serde_json::json!({"width":1600,"height":1500}));
         h.app.home.recent = (0..80).map(|i| h.dir.join(format!("{i}.sc")).to_string_lossy().into_owned()).collect();
         // Whether a file is there is found out on a thread: say so here, for every one.
         h.app.home.present = h.app.home.recent.iter().map(|path| (path.clone(), true)).collect();

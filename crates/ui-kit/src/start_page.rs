@@ -265,26 +265,21 @@ fn content<A>(ui: &mut egui::Ui, id: &str, heading: (&str, &str, Option<&str>), 
     let t = Tokens::get();
     let (title, hint, error) = heading;
     let mut body = Some(body);
-    FileView::content(ui, narrow, |ui| {
-        let page_height = ui.available_height();
-        egui::ScrollArea::vertical().id_salt(format!("{id}_content")).auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            // The start section ends as far from the window's bottom edge as from its right one.
-            let page_bottom = ui.cursor().top() + page_height - (t.file_content_inset_x - t.file_content_inset_y).max(0.0);
-            FileView::title(ui, title);
-            ui.add_space(t.space_6);
-            FileView::subtitle(ui, hint);
-            ui.add_space(t.file_section_gap);
-            if let Some(message) = error {
-                crate::text(ui, message, crate::Text::Error(&format!("{id}_status")));
-            }
-            match body.take() {
-                Some(Body::Start(start)) => start_content(ui, id, *start, page_bottom, chosen),
-                Some(Body::Tiles(tiles)) => tile_grid(ui, tiles, chosen),
-                Some(Body::Reviews(reviews)) => review_list(ui, id, reviews, chosen),
-                None => {}
-            }
-        });
+    FileView::content(ui, &format!("{id}_content"), narrow, |ui, page_bottom| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        FileView::title(ui, title);
+        ui.add_space(t.space_6);
+        FileView::subtitle(ui, hint);
+        ui.add_space(t.file_section_gap);
+        if let Some(message) = error {
+            crate::text(ui, message, crate::Text::Error(&format!("{id}_status")));
+        }
+        match body.take() {
+            Some(Body::Start(start)) => start_content(ui, id, *start, page_bottom, chosen),
+            Some(Body::Tiles(tiles)) => tile_grid(ui, tiles, chosen),
+            Some(Body::Reviews(reviews)) => review_list(ui, id, reviews, chosen),
+            None => {}
+        }
     });
 }
 
@@ -414,7 +409,7 @@ fn recent_files<'a, A>(
             thumbnail_failed: row.thumbnail_failed,
             security: row.security.as_deref(),
         };
-        let response = if grid { FileView::recent_card(ui, &row_id, size, shown) } else { FileView::recent_row_tall(ui, &row_id, size.y, shown) };
+        let response = if grid { FileView::recent_card(ui, &row_id, size, shown) } else { FileView::recent_row_sized(ui, &row_id, size, shown) };
         publish(&row_id, &response);
         if crate::Menu::context_active(&response) {
             let mut menu = row.menu.into_iter().map(Some).collect::<Vec<_>>();
@@ -768,7 +763,7 @@ mod tests {
     fn start_page_recent_files_that_do_not_scroll_fill_the_window_with_whole_rows() {
         for grid in [false, true] {
             let mut counts = Vec::new();
-            for height in [1000.0, 1300.0, 2000.0] {
+            for height in [1200.0, 1500.0, 2000.0] {
                 let mut drive = Drive::new(egui::vec2(1400.0, height), 200);
                 (drive.grid, drive.scroll) = (grid, None);
                 drive.frame(Vec::new());
@@ -787,19 +782,80 @@ mod tests {
         }
     }
 
-    /// A list that doesn't scroll shrinks to a few rows in a short window too, and the wheel over it
-    /// moves the page.
+    /// A list that doesn't scroll shrinks to 12 files in a short window, or to all there are, and the
+    /// wheel over it moves the page.
     #[test]
     fn start_page_recent_files_that_do_not_scroll_shrink_in_a_short_window() {
+        for (width, grid) in [(900.0, false), (1400.0, false), (900.0, true), (1400.0, true), (2600.0, true)] {
+            for files in [5, 200] {
+                let mut drive = Drive::new(egui::vec2(width, 600.0), files);
+                (drive.grid, drive.scroll) = (grid, None);
+                drive.frame(Vec::new());
+                let shown = drawn();
+                assert!(shown >= files.min(12), "{width}, grid {grid}: {shown} of {files} files");
+                assert!(grid || shown == files.min(12), "{width}: {shown} of {files} files");
+            }
+        }
         let mut drive = Drive::new(egui::vec2(1400.0, 600.0), 200);
         drive.scroll = None;
         drive.frame(Vec::new());
         let list = rect("start:recent");
-        assert_eq!(drawn(), 3);
         for _ in 0..4 {
             drive.frame(wheel(list.left_top() + egui::vec2(60.0, 60.0)));
         }
         assert!(rect("start:recent").top() < list.top(), "the page moves");
+    }
+
+    /// Turning scrolling on adds the bar and moves no file: they sit in the middle of the box either way.
+    #[test]
+    fn start_page_recent_files_lie_the_same_with_and_without_scrolling() {
+        for grid in [false, true] {
+            let spans = [None, Some(200)].map(|scroll| {
+                let mut drive = Drive::new(egui::vec2(1400.0, 900.0), 200);
+                (drive.grid, drive.scroll) = (grid, scroll);
+                drive.frame(Vec::new());
+                let list = rect("start:recent");
+                let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
+                for file in (0..12).filter_map(|i| solidcraft_ui_registry::rect_of(&format!("start:recent:{i}"))) {
+                    (left, right) = (left.min(file.left()), right.max(file.right()));
+                }
+                assert!((left - list.left() - (list.right() - right)).abs() < 0.5, "grid {grid}, scroll {scroll:?}: in the middle");
+                (left, right)
+            });
+            assert_eq!(spans[0], spans[1], "grid {grid}");
+        }
+    }
+
+    /// The page's bar runs in the margin at the window's edge, and the list's inside its box: each
+    /// is dragged by itself, and neither lies on a card.
+    #[test]
+    fn start_page_scroll_bars_of_the_page_and_the_list_lie_apart() {
+        let size = egui::vec2(1400.0, 600.0);
+        for of_page in [true, false] {
+            let mut drive = Drive::new(size, 200);
+            for _ in 0..30 {
+                drive.frame(Vec::new());
+            }
+            let (list, first) = (rect("start:recent"), rect("start:recent:0"));
+            let bar = if of_page { egui::pos2(size.x - 9.0, 12.0) } else { egui::pos2(list.right() - 10.0, list.top() + 10.0) };
+            assert!(!of_page || bar.x - 5.0 > list.right(), "the page's bar is beside the boxes");
+            assert!(first.right() <= list.right() - 14.0, "the list's own bar covers no file");
+            assert!((first.left() - list.left() - (list.right() - first.right())).abs() < 0.5, "a row sits in the middle of its box");
+            let button =
+                |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            drive.frame(vec![egui::Event::PointerMoved(bar)]);
+            drive.frame(vec![button(bar, true)]);
+            let to = bar + egui::vec2(0.0, 40.0);
+            drive.frame(vec![egui::Event::PointerMoved(to)]);
+            drive.frame(vec![button(to, false)]);
+            drive.frame(Vec::new());
+            let page_moved = rect("start:recent").top() < list.top() - 1.0;
+            assert_eq!(page_moved, of_page, "the page moves by its own bar only");
+            let row = solidcraft_ui_registry::rect_of("start:recent:0").map(|row| row.top() - rect("start:recent").top());
+            let list_moved = row.is_none_or(|top| top < first.top() - list.top() - 1.0);
+            assert_eq!(list_moved, !of_page, "the list moves by its own bar only");
+            assert!(drive.chosen.is_empty(), "a drag on a bar opens nothing");
+        }
     }
 
     /// Shift+Tab goes back through the files that are scrolled out of sight, as Tab goes on.

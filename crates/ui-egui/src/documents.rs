@@ -4264,7 +4264,12 @@ pub fn designs_to_reopen(app: &SolveApp) -> Vec<String> {
     if !app.preferences.reopen_designs {
         return Vec::new();
     }
-    app.preferences.open_designs.iter().filter(|p| std::path::Path::new(p.as_str()).is_file()).take(MAX_OPEN).cloned().collect()
+    let there = |path: &std::path::Path| {
+        // The Mac App Store build reaches a file only through its bookmark. A no-op elsewhere.
+        solidcraft_bookmarks::restore(path);
+        path.is_file()
+    };
+    app.preferences.open_designs.iter().filter(|p| there(std::path::Path::new(p.as_str()))).take(MAX_OPEN).cloned().collect()
 }
 
 /// What this launch reopens (#5542), with the crash guard applied (#5064): when the recovery

@@ -2306,7 +2306,8 @@ impl SolveApp {
         self.home.forgotten = keys("recent_forgotten");
         // The Mac App Store build starts access to the recent files through their bookmarks
         // before anything reads them (thumbnails, Open Recent, reopening). A no-op elsewhere.
-        // Those the File menu lists: an older one gets its access when it comes into sight on Home.
+        // Those the File menu lists: an older one gets its access when it comes into sight on Home,
+        // or when it is reopened (`documents::designs_to_reopen`).
         for path in self.home.recent.iter().take(home::MENU_RECENT) {
             solidcraft_bookmarks::restore(std::path::Path::new(path));
         }

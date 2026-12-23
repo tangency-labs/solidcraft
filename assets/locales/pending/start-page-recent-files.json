@@ -1,7 +1,7 @@
 {
   "en": {
     "prefs.recent_files_scroll": "Scroll the recent files on the start page",
-    "prefs.recent_files_scroll_tip": "Off: the start page lists the recent files that fit in the window",
+    "prefs.recent_files_scroll_tip": "Off: the start page lists the recent files that fit in the window, and at least 12",
     "prefs.recent_files": "Recent files",
     "prefs.recent_files_tip": "How many recently opened files the list scrolls to. It shows more where more fit",
     "prefs.recent_files_same": "Same number in the grid",
@@ -11,7 +11,7 @@
   },
   "de": {
     "prefs.recent_files_scroll": "Zuletzt verwendete Dateien auf der Startseite scrollen",
-    "prefs.recent_files_scroll_tip": "Aus: Die Startseite zeigt so viele zuletzt verwendete Dateien, wie ins Fenster passen",
+    "prefs.recent_files_scroll_tip": "Aus: Die Startseite zeigt so viele zuletzt verwendete Dateien, wie ins Fenster passen, mindestens aber 12",
     "prefs.recent_files": "Zuletzt verwendet",
     "prefs.recent_files_tip": "Bis zu wie vielen zuletzt geöffneten Dateien die Liste scrollt. Passen mehr hinein, zeigt sie mehr",
     "prefs.recent_files_same": "Gleiche Anzahl im Raster",
@@ -21,7 +21,7 @@
   },
   "ar": {
     "prefs.recent_files_scroll": "تمرير الملفات الأخيرة في صفحة البداية",
-    "prefs.recent_files_scroll_tip": "عند الإيقاف: تعرض صفحة البداية الملفات الأخيرة التي تتسع لها النافذة",
+    "prefs.recent_files_scroll_tip": "عند الإيقاف: تعرض صفحة البداية الملفات الأخيرة التي تتسع لها النافذة، و12 ملفًا على الأقل",
     "prefs.recent_files": "الملفات الأخيرة",
     "prefs.recent_files_tip": "عدد الملفات المفتوحة مؤخرًا التي تمتد إليها القائمة عند التمرير. وتعرض أكثر إذا اتسع المكان",
     "prefs.recent_files_same": "العدد نفسه في الشبكة",
@@ -31,7 +31,7 @@
   },
   "he": {
     "prefs.recent_files_scroll": "גלילת הקבצים האחרונים בדף ההתחלה",
-    "prefs.recent_files_scroll_tip": "כבוי: דף ההתחלה מציג את הקבצים האחרונים שנכנסים בחלון",
+    "prefs.recent_files_scroll_tip": "כבוי: דף ההתחלה מציג את הקבצים האחרונים שנכנסים בחלון, ולפחות 12",
     "prefs.recent_files": "קבצים אחרונים",
     "prefs.recent_files_tip": "עד כמה קבצים שנפתחו לאחרונה הרשימה נגללת. אם יש מקום ליותר, יוצגו יותר",
     "prefs.recent_files_same": "אותו מספר ברשת",
@@ -41,7 +41,7 @@
   },
   "ja": {
     "prefs.recent_files_scroll": "スタートページの最近使ったファイルをスクロール",
-    "prefs.recent_files_scroll_tip": "オフ: ウィンドウに収まる分だけ最近使ったファイルを表示します",
+    "prefs.recent_files_scroll_tip": "オフ: ウィンドウに収まる分だけ、少なくとも 12 個の最近使ったファイルを表示します",
     "prefs.recent_files": "最近使ったファイル",
     "prefs.recent_files_tip": "リストでスクロールできる最近開いたファイルの数。収まる場合はそれより多く表示します",
     "prefs.recent_files_same": "グリッドも同じ数にする",
@@ -51,7 +51,7 @@
   },
   "vi": {
     "prefs.recent_files_scroll": "Cuộn các tệp gần đây trên trang bắt đầu",
-    "prefs.recent_files_scroll_tip": "Tắt: trang bắt đầu liệt kê các tệp gần đây vừa với cửa sổ",
+    "prefs.recent_files_scroll_tip": "Tắt: trang bắt đầu liệt kê các tệp gần đây vừa với cửa sổ, ít nhất 12 tệp",
     "prefs.recent_files": "Tệp gần đây",
     "prefs.recent_files_tip": "Danh sách cuộn đến bao nhiêu tệp mở gần đây. Nếu còn chỗ thì hiện nhiều hơn",
     "prefs.recent_files_same": "Cùng số lượng trong lưới",
@@ -61,7 +61,7 @@
   },
   "zh": {
     "prefs.recent_files_scroll": "滚动起始页上的最近文件",
-    "prefs.recent_files_scroll_tip": "关闭：起始页列出窗口放得下的最近文件",
+    "prefs.recent_files_scroll_tip": "关闭：起始页列出窗口放得下的最近文件，至少 12 个",
     "prefs.recent_files": "最近的文件",
     "prefs.recent_files_tip": "列表可滚动到的最近打开的文件数量。放得下时会显示更多",
     "prefs.recent_files_same": "网格使用相同数量",
@@ -71,7 +71,7 @@
   },
   "ko": {
     "prefs.recent_files_scroll": "시작 페이지의 최근 파일 스크롤",
-    "prefs.recent_files_scroll_tip": "끄면 시작 페이지가 창에 들어가는 만큼 최근 파일을 표시합니다",
+    "prefs.recent_files_scroll_tip": "끄면 시작 페이지가 창에 들어가는 만큼, 최소 12개의 최근 파일을 표시합니다",
     "prefs.recent_files": "최근 파일",
     "prefs.recent_files_tip": "목록이 스크롤되는 최근에 연 파일 수입니다. 자리가 있으면 더 많이 표시합니다",
     "prefs.recent_files_same": "격자에도 같은 수 사용",

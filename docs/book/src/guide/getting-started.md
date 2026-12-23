@@ -21,7 +21,7 @@ SolidCraft opens on the start page; the house at the top left brings it back.
 **3** Import a STEP, IGES or mesh file as a new design · **4** Designs you opened recently ·
 **5** Samples to explore · **6** The File menu: save, export, preferences, shortcuts
 
-The list of recent designs fills the window. The two buttons at its top right switch between rows and
+The list of recent designs fills the window and shows at least 12. The two buttons at its top right switch between rows and
 a grid of pictures. To reach older designs, turn on **Preferences › General › Scroll the recent files
 on the start page**: the list then scrolls, to 50 designs unless you choose another number.
 

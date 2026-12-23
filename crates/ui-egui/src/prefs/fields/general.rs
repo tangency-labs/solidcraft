@@ -79,7 +79,7 @@ macro_rules! general_preferences {
             /// The grid scrolls to as many files as the rows do.
             recent_files_same: bool = true, PAGE_GENERAL => check_id_help("prefs.recent_files_same", "prefs.recent_files_same_tip");
             /// The start page's recent list scrolls by itself. Off: it shows the files that fit in the
-            /// window.
+            /// window, and at least 12.
             recent_files_scroll: bool = false, PAGE_GENERAL => check_id_help("prefs.recent_files_scroll", "prefs.recent_files_scroll_tip");
             /// Keep offering the single autosave after browser departure; disabling it also affects exits without a prompt.
             recover_after_browser_leave: bool = true, PAGE_GENERAL => check_id_help("prefs.recover_after_browser_leave", "prefs.recover_after_browser_leave_tip");

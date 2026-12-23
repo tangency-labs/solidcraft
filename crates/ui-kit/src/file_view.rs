@@ -102,12 +102,17 @@ impl RecentLayout {
     /// `count` files as rows, or with `grid` as cards, in `room` points of the page's height. As many
     /// whole rows as fit are always shown, a little taller where that uses up the room.
     ///
-    /// With `scroll` the box scrolls on to that many files. In a short window it shrinks to
-    /// [`RECENT_MIN_ROWS`] rows, and the page scrolls where even they are more than the room.
+    /// With `scroll` the box scrolls on to that many files, and in a short window it shrinks to
+    /// [`RECENT_MIN_ROWS`] rows. Without it the box keeps room for [`RECENT_MIN_FILES`] files, because
+    /// nothing else on the page leads to them. The page scrolls where that is more than the room.
     pub fn new(ui: &Ui, room: f32, count: usize, grid: bool, scroll: Option<usize>) -> Self {
         let t = Tokens::get();
         let (columns, natural) = if grid { (recent_columns(ui.available_width()), recent_card_height()) } else { (1, t.file_recent_height) };
-        let least = (natural * count.div_ceil(columns) as f32).min(t.file_recent_height * RECENT_MIN_ROWS);
+        let tall = |files: usize| natural * files.min(count).div_ceil(columns) as f32;
+        let mut least = tall(count).min(t.file_recent_height * RECENT_MIN_ROWS);
+        if scroll.is_none() {
+            least = least.max(tall(RECENT_MIN_FILES));
+        }
         let height = (room - t.tertiary_border(t.file_border).width * 2.0).max(least);
         // A hair over, so that a box made for whole rows holds them all.
         let fitting = ((height / natural + 0.01).floor() as usize).max(1);
@@ -130,10 +135,29 @@ impl FileView {
         super::Container::show_central(ui, panel, frame, add)
     }
 
-    pub fn content<R>(ui: &mut Ui, narrow: bool, add: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
+    /// The page beside the rail. It scrolls as a whole, up to the window's edges, and its bar runs in
+    /// the margin at the window's edge: clear of the cards and of a list that scrolls by itself.
+    /// `add` gets the lowest point of the first screenful, as far from the window's bottom edge as the
+    /// cards are from its right one.
+    pub fn content<R>(ui: &mut Ui, id: &str, narrow: bool, add: impl FnOnce(&mut Ui, f32) -> R) -> R {
         let t = Tokens::get();
-        let inset = if narrow { t.space_16 } else { t.file_content_inset_x };
-        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(inset as i8, t.file_content_inset_y as i8)).show(ui, add)
+        let (x, y) = (if narrow { t.space_16 } else { t.file_content_inset_x }, t.file_content_inset_y);
+        let page = ui.available_rect_before_wrap();
+        ui.scope(|ui| {
+            // Nested lists keep the same gap between their bar and their border.
+            ui.spacing_mut().scroll.bar_outer_margin = t.space_4;
+            egui::ScrollArea::vertical()
+                .id_salt(id)
+                .auto_shrink([false, false])
+                .content_margin(egui::Margin::symmetric(x as i8, y as i8))
+                .scroll_bar_rect(page.shrink2(vec2(0.0, t.space_4)))
+                .show(ui, |ui| {
+                    let bottom = ui.cursor().top() - y + page.height() - t.file_content_inset_x.max(y);
+                    add(ui, bottom)
+                })
+                .inner
+        })
+        .inner
     }
 
     pub fn subtitle(ui: &mut Ui, text: &str) {
@@ -212,7 +236,14 @@ impl FileView {
             let index_key = ui.scope_id().with("file_recent_index");
             // Each view keeps its own place: an offset in rows means nothing among cards. The height
             // holds on a page that scrolls too, where less than that may be left.
-            let area = egui::ScrollArea::vertical().id_salt((id, grid)).max_height(height).min_scrolled_height(height).auto_shrink([false, false]);
+            // The bar keeps clear of the box's round corners.
+            let bar = Rect::from_min_size(ui.cursor().min, vec2(dimension(ui.available_width()), height)).shrink2(vec2(0.0, Tokens::get().space_4));
+            let area = egui::ScrollArea::vertical()
+                .id_salt((id, grid))
+                .max_height(height)
+                .min_scrolled_height(height)
+                .auto_shrink([false, false])
+                .scroll_bar_rect(bar);
             area.show_viewport(ui, |ui, viewport| {
                 let total = count.div_ceil(columns);
                 ui.set_height(row_height * total as f32);
@@ -225,10 +256,16 @@ impl FileView {
                 if !grid {
                     ui.ctx().data_mut(|data| data.insert_temp(index_key, rows.start));
                 }
-                let size = vec2(dimension(ui.available_width()) / columns as f32, row_height);
+                // The files keep a lane free on either side: the bar of a list that scrolls covers no file,
+                // and they sit in the middle of the box and stay in place when scrolling is turned on.
+                let scroll = &ui.spacing().scroll;
+                let lane =
+                    if scroll.floating { (scroll.bar_width + scroll.bar_outer_margin - scroll.floating_allocated_width).max(0.0) } else { 0.0 };
+                let size = vec2(dimension(ui.available_width() - lane * 2.0) / columns as f32, row_height);
                 for row in rows {
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space(lane);
                         for index in (row * columns..(row + 1) * columns).take_while(|index| *index < count) {
                             entry(ui, index, size);
                         }
@@ -415,13 +452,14 @@ impl FileView {
     }
 
     pub fn recent_row(ui: &mut Ui, id: &str, row: RecentRow<'_>) -> Response {
-        Self::recent_row_tall(ui, id, Tokens::get().file_recent_height, row)
+        let size = vec2(ui.available_width(), Tokens::get().file_recent_height);
+        Self::recent_row_sized(ui, id, size, row)
     }
 
-    /// [`Self::recent_row`] at the height its list gives it.
-    pub fn recent_row_tall(ui: &mut Ui, id: &str, height: f32, row: RecentRow<'_>) -> Response {
+    /// [`Self::recent_row`] at the size its list gives it.
+    pub fn recent_row_sized(ui: &mut Ui, id: &str, size: Vec2, row: RecentRow<'_>) -> Response {
         let t = Tokens::get();
-        let (rect, response) = allocate(ui, id, ui.available_width(), height, row.title);
+        let (rect, response) = allocate(ui, id, size.x, size.y, row.title);
         if response.hovered() || response.has_focus() {
             ui.painter().rect_filled(rect, t.radius_lg, t.hover);
         }
@@ -734,8 +772,10 @@ fn grid_geometry(available: f32, min_width: f32, count: usize) -> (usize, f32) {
     (columns, width)
 }
 
-/// The fewest rows of recent files the list shrinks to in a short window ([`RecentLayout::new`]).
+/// The fewest rows of recent files a list that scrolls by itself shrinks to ([`RecentLayout::new`]).
 const RECENT_MIN_ROWS: f32 = 3.0;
+/// The recent files a list that doesn't scroll always shows, if there are as many.
+const RECENT_MIN_FILES: usize = 12;
 
 /// The columns of the recent files' grid. Unlike [`grid_geometry`]'s they don't widen for a few
 /// files: a card is a small picture with a name, however many there are.
