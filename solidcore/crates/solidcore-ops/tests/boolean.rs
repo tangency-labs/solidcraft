@@ -12708,9 +12708,10 @@ fn a_boss_overhanging_a_block_edge_resolves_its_bottom_sliver() {
 
 /// Stress corpus S1558/S1746 and S0321/S0583/S1100: a notch beside the seam
 /// of a half torus, at both scales and on both sides of the seam. Every one builds. Where
-/// the first try is refused (the large torus, the notch 1e-5 on the -Y side), the second
-/// keeps the whole meridian on the face boundary; where the first try builds, its answer
-/// stands. Then three cuts and bosses the first try builds, which the seam rules refuse.
+/// the first try's body fails the check (the large torus, the notch 1e-5 on the -Y side),
+/// the second keeps the whole meridian on the face boundary; where the first try's body
+/// passes, it stands. Then three cuts and bosses the first try builds, which the seam rules
+/// refuse.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's operands and independent measures
 fn a_notch_beside_a_half_torus_seam_keeps_its_boundary_on_the_seam() {
@@ -12853,7 +12854,7 @@ fn a_notch_beside_a_half_torus_seam_keeps_its_boundary_on_the_seam() {
                     volume(&result),
                     want - prior_removed
                 );
-                // Only these are refused on the first try, and built by the seam rules.
+                // Only these fail the check on the first try, and are built by the seam rules.
                 if !(major > 100.0 && side < 0.0 && d < 1.5e-5) {
                     continue;
                 }

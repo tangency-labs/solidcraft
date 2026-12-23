@@ -43,7 +43,9 @@ use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::Result as KernelResult;
 use solidcore::{Brep, EntityRef, SolidError};
 
-use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
+use crate::body::{
+    finish_under, finish_under_or_keep, level2, Body, Contract, Expect, Outward, Proof,
+};
 use crate::measure::{locate_points_with_tolerances, Located};
 use crate::session::{read_locked, run_on, run_taking};
 use crate::{Error, Order, Result};
@@ -280,11 +282,30 @@ fn untouched(b: &Brep) -> KernelResult<Option<Brep>> {
     }
 }
 
+/// Whether `b` passes the level 2 check an application runs on the bodies it keeps, run on a
+/// copy, so `b` stays as the boolean made it. `true` where the check cannot run: that is no
+/// ground to drop a body.
+///
+/// # Errors
+/// A cancellation or work out of fuel.
+fn passes_full_check(k: &mut Kernel, b: &Brep) -> KernelResult<bool> {
+    let checked = b
+        .clone_standing_for_self_keeping_definitions()
+        .and_then(|mut copy| level2(k, &mut copy));
+    match checked {
+        Ok(c) => Ok(c.is_none_or(|c| c.is_valid())),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(true),
+    }
+}
+
 /// Not upstream (#20537): `run` on `operands` with the kernel's two seam rules off
-/// ([`SeamRules`]), the way every boolean takes. Where that is refused, a rule would have
-/// answered differently and there are untouched operands to take it `again` with (an operand
-/// has a torus face), `run` once more on them with the rules on. Only a body that passes the
-/// same tests replaces the refusal; a cancellation or work out of fuel passes up.
+/// ([`SeamRules`]), the way every boolean takes. Where that is refused, or gives a body that
+/// fails the level 2 check (the topology tests of [`Contract::Closed`] let one through), a rule
+/// would have answered differently and there are untouched operands to take it `again` with
+/// (an operand has a torus face), `run` once more on them with the rules on. Only a body
+/// replaces the first answer, and a body that failed the check only by one that passes it; a
+/// cancellation or work out of fuel passes up.
 fn with_seam_retry<T>(
     k: &mut Kernel,
     operands: T,
@@ -297,19 +318,30 @@ fn with_seam_retry<T>(
     let rules = SeamRules::default();
     k.set_seam_rules(rules.clone());
     let first = run(k, operands);
-    let refused = match &first {
-        Ok(Done::Refused(_)) => true,
-        Err(e) => !e.is_cancelled() && !e.root_cause().is_cancelled(),
-        Ok(Done::Body(..) | Done::Empty) => false,
-    };
-    if !(refused && rules.missed()) {
+    if !rules.missed() {
         return first;
     }
+    // `Some` where a second try is due, holding whether the first gave a body that failed
+    let retry = match &first {
+        Ok(Done::Body(b, _)) => (!passes_full_check(k, b)?).then_some(true),
+        Ok(Done::Empty) => None,
+        Ok(Done::Refused(_)) => Some(false),
+        Err(e) => (!e.is_cancelled() && !e.root_cause().is_cancelled()).then_some(false),
+    };
+    let Some(unsound) = retry else {
+        return first;
+    };
     k.set_seam_rules(SeamRules::on());
     let second = run(k, again);
     k.set_seam_rules(SeamRules::default());
     match second {
-        done @ Ok(Done::Body(..)) => done,
+        Ok(Done::Body(b, outward)) => {
+            if unsound && !passes_full_check(k, &b)? {
+                first
+            } else {
+                Ok(Done::Body(b, outward))
+            }
+        }
         Err(stop) if stop.is_cancelled() => Err(stop),
         _ => first,
     }

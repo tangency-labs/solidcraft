@@ -938,11 +938,13 @@ known to its tolerance, not a crossing of the seam (`runs_along_seam`,
 vertex on the seam was left open there (tangency-labs/solidcore#3339).
 
 Two rules keep a trim beside a torus's seam on one side of it. A boolean asks them only on a
-second try (`SeamRules`): the first runs without them, and its answer stands wherever it builds.
-Where it is refused, an operand has a torus face and one of the rules would have answered
-differently, the boolean runs once more with them on, on untouched copies of the operands, and
-only a body that passes the same tests replaces the refusal. A cancellation and work out of fuel
-pass up. Splits, fillets and offsets trace without the rules.
+second try (`SeamRules`): the first runs without them, and its answer stands wherever it builds
+a body that passes the level 2 check. Where it is refused or its body fails that check
+(`Contract::Closed` does not run it), an operand has a torus face and one of the rules would
+have answered differently, the boolean runs once more with them on, on untouched copies of the
+operands. Only a body replaces the first answer, and a body that failed the check only by one
+that passes it. A cancellation and work out of fuel pass up. Splits, fillets and offsets trace
+without the rules.
 
 For an analytic seam curve, the intersection's other defining surface can prove that its
 exact curve never reaches the seam, even inside the intersection search band
