@@ -2692,6 +2692,33 @@ mod tests {
         assert!(g2 > 2.0 * pi * 11.0 * 2.0 * r2 * 0.95 && g2 < want * 1.2, "{g2}");
     }
 
+    /// Curvature-continuous rounds (#36217) outside a seam that turns by thousandths of a degree,
+    /// where they lie almost on each other: the wall mirrors in x = 0, so its two rounds have one
+    /// area, or there is no round. As the app builds it, turns of 0.003, 0.004 and 0.006 degrees
+    /// gave a second round half as long again, 94.35 against 62.90 at radius 2.
+    #[test]
+    fn surface_fillet_curvature_rounds_meet_or_are_refused_where_a_seam_hardly_turns() {
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut built = 0;
+            for degrees in [0.001f64, 0.003, 0.004, 0.006, 0.009, 0.05] {
+                let y = 20.0 * (degrees / 2.0).to_radians().det_tan();
+                let mut s = Session::default();
+                polyline_wall(&mut s, "W", &[[-20.0, -y], [0.0, 0.0], [20.0, -y]], 0.0, 10.0);
+                sheet(&mut s, "XY", "F", [-20.0, -60.0], [20.0, 15.0]);
+                let params = json!({
+                    "a": {"body": "W", "point": [-10, -y / 2.0, 8]}, "b": {"body": "F", "point": [0, 10, 0]}, "radius": 2, "type": "curvature"
+                });
+                if s.execute("surface.fillet", &params).is_err() {
+                    continue;
+                }
+                let [_, rounds] = flats_and_rounds(&mut s, "W");
+                assert!(rounds.len() == 2 && (rounds[0] - rounds[1]).abs() < 1e-3 * rounds[0], "{degrees} degrees: {rounds:?}");
+                built += 1;
+            }
+            assert!(built >= 3, "{built} of 6 built");
+        });
+    }
+
     /// Surface Fillet between a surface and a solid's face (#769): the sheet standing on the box's
     /// top, radius 2, rolling on the +x side. The round is a quarter cylinder of radius 2 along the
     /// seam (length L = 10): area (pi/2) * 2 * 10 = 10 pi. The sheet is cut back by the radius (z
