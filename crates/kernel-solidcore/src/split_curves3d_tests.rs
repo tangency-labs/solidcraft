@@ -253,3 +253,48 @@ fn a_sweep_along_the_face_and_a_curve_that_misses_are_refused() {
     let quarter = vec![PathSeg::Arc { a: Vec3::new(-20.0, 15.0, 0.0), center: Vec3::new(0.0, 15.0, -21.0), axis: Vec3::Y, angle: FRAC_PI_2 * 5.0 }];
     assert!(split_by(&s, &[0], vec![quarter], None).is_err(), "more than a turn");
 }
+
+/// The sheet's cross-section at y = 15 as a 3D arc that stops 0.005 mm short of each straight
+/// edge (#37174): lengthened to the edges, the cut is one edge. The sheet's two straight edges are
+/// each cut in two, its two end arcs stay, and the cut is one: 7 edges. An arc stopping 1 mm short
+/// on purpose is carried on by a line as before, so its cut is three edges: 9. Both halve the sheet.
+#[test]
+fn an_arc_stopping_just_short_of_the_edges_cuts_as_one_edge() {
+    let s = sheet();
+    for (short, edges) in [(0.005, 7), (1.0, 9)] {
+        let t = half() - short / R;
+        let a = Vec3::new(-R * t.det_sin(), 15.0, R * t.det_cos() - 21.0);
+        let arc = vec![PathSeg::Arc { a, center: Vec3::new(0.0, 15.0, -21.0), axis: Vec3::Y, angle: 2.0 * t }];
+        let split = split_by(&s, &[0], vec![arc], None).unwrap();
+        assert_eq!(split.face_count(), 2, "{short} mm short");
+        assert_eq!(split.edge_count(), edges, "{short} mm short");
+        let a = areas(&split);
+        assert!(rel(a[0], whole() / 2.0) < 1e-6 && rel(a[1], whole() / 2.0) < 1e-6, "{a:?}");
+    }
+}
+
+/// A 3D quadratic span on a box's 40 × 30 top from x = 0.005 to 39.995, short of both side edges
+/// (#37174). Its x runs evenly and y = 5 + 20 t (1 − t), so its own extension reaches the edges:
+/// the box's 12 edges, the two side edges each cut in two, and one cut make 15. Under it lie
+/// 39.99 · (5 + 20 / 6) = 333.25 mm² and 0.005 · 5 at each end: 333.30 mm².
+#[test]
+fn a_spline_stopping_just_short_of_the_edges_cuts_as_one_edge() {
+    let b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+    let top = b.face_within(Vec3::new(20.0, 15.0, 20.0), 1e-6).unwrap().unwrap();
+    let ctrl = [
+        HPoint::weighted(Vec3::new(0.005, 5.0, 20.0), 1.0),
+        HPoint::weighted(Vec3::new(20.0, 15.0, 20.0), 1.0),
+        HPoint::weighted(Vec3::new(39.995, 5.0, 20.0), 1.0),
+    ];
+    let spline = vec![PathSeg::Bezier(SpaceBezier::new(&ctrl).unwrap())];
+    let tool = curves3d_tool(&b, &[top], vec![spline], None).unwrap();
+    let (split, from) = split_faces_with_map(&b, &[top], &tool).unwrap();
+    assert_eq!(split.face_count(), 7);
+    assert_eq!(split.edge_count(), 15);
+    let form = split.ops_body().unwrap();
+    let mut a: Vec<f64> =
+        (0..split.face_count()).filter(|f| from.get(*f) == Some(&top)).map(|f| form.0.face_area(&form.1, f, 1e-9).unwrap()).collect();
+    a.sort_by(f64::total_cmp);
+    assert_eq!(a.len(), 2, "{a:?}");
+    assert!(rel(a[0], 333.3) < 1e-5 && rel(a[1], 1200.0 - 333.3) < 1e-5, "{a:?}");
+}
