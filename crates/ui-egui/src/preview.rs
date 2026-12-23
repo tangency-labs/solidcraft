@@ -379,6 +379,8 @@ pub struct PreviewState {
     align_pose: Option<solidcraft_engine::doc::Mat>,
     pub interaction: Option<JointInteraction>,
     retain_joint_pose: bool,
+    frame_picks: Option<Box<crate::dialogs_align::frames::Picks>>,
+    shown_frame_picks: Option<Box<crate::dialogs_align::frames::Picks>>,
     /// Key of the commands whose result (or error) is shown.
     shown_key: Option<u64>,
     running: Option<(u64, Receiver<WorkerResult>)>,
@@ -713,6 +715,8 @@ impl PreviewState {
         self.align_ease = None;
         self.align_pose = None;
         self.retain_joint_pose = false;
+        self.frame_picks = None;
+        self.shown_frame_picks = None;
         self.straight.clear();
         self.moving.clear();
         self.detach();
@@ -842,12 +846,18 @@ impl PreviewState {
         (self.align_ease.is_some(), self.align_pose)
     }
 
+    fn keep_pose(&self) -> bool {
+        (self.retain_joint_pose && self.interaction.is_some())
+            || (self.active && self.frame_picks.is_some() && self.frame_picks == self.shown_frame_picks)
+    }
+
     fn show(&mut self, key: u64, job: Job) {
         self.shown_key = Some(key);
         self.dropped_refusal = None;
         self.ms = crate::now_ms() - self.started;
         match job {
             Ok(b) => {
+                self.shown_frame_picks = self.frame_picks.clone();
                 self.evaluated = b.evaluated;
                 self.interaction = b.interaction;
                 self.routes = b.routes;
@@ -907,7 +917,7 @@ impl PreviewState {
             // them (a 1 mm extrusion still drawn at 0 mm), so nothing is drawn.
             Err(e) => {
                 self.evaluated = None;
-                if !self.retain_joint_pose || self.interaction.is_none() {
+                if !self.keep_pose() {
                     self.hide_scene();
                 }
                 self.plugin_view = None;
@@ -1273,6 +1283,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     crate::dialogs_assembly::update_alignment_order(app);
+    app.preview.frame_picks = crate::dialogs_align::frames::preview_picks(app);
     app.preview.retain_joint_pose = app.dialog.as_ref().is_some_and(|d| d.preview_enabled && crate::dialogs_assembly::alignment_dialog(d));
     // A Mirror's operation follows whether a copy meets the body it was made from: Join when one
     // overlaps or touches its body, New Body when none does. It is set once for each pick of
@@ -1307,7 +1318,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         // No dialog, or inputs still missing: nothing to preview, and a pick waiting for one is
         // not checked (`settle_pick` drops it).
         _ => {
-            if app.preview.retain_joint_pose && app.preview.interaction.is_some() {
+            if app.preview.keep_pose() {
                 app.preview.detach();
                 app.preview.running_stream_key = None;
                 app.preview.shown_key = None;

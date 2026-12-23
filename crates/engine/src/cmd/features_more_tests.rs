@@ -11494,3 +11494,75 @@ fn a_combine_join_of_a_shown_tool_into_a_hidden_target_shows_the_result() {
     run(&mut s, "solid.combine", json!({"target": "bottom_plate", "tools": ["post"], "operation": "join"}));
     assert_eq!(shown_bodies(&s), [("bottom_plate".to_string(), true), ("top_plate".to_string(), false)]);
 }
+
+#[test]
+fn align_frame_match_keeps_the_key_and_saved_local_choices() {
+    // At the target, X follows +Y. The long side runs from y=10 to y=20,
+    // the short side from x=30 to x=26. The older normal-only match keeps X.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10,"width":4,"height":2,"body_name":"Tab"}));
+    let mut p = json!({"bodies":["Tab"], "flip":true, "from_frame":{"occurrence":0,"frame":{"origin":[0,0,0],"x":[1,0,0],"z":[0,0,1]}},
+                       "to_frame":{"occurrence":0,"frame":{"origin":[30,10,5],"x":[0,1,0],"z":[0,0,1]}}});
+    let mut plain = s.scratch();
+    run(&mut plain, "solid.align", p.clone());
+    assert_bounds(&mut plain, "Tab", [30., 10., 5.], [40., 14., 7.]);
+    p["match_axes"] = json!([true, true, true, true, true, true]);
+    let mut full = s.scratch();
+    run(&mut full, "solid.align", p.clone());
+    assert_bounds(&mut full, "Tab", [26., 10., 5.], [30., 20., 7.]);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&full.doc.to_json()).unwrap());
+    assert_bounds(&mut reopened, "Tab", [26., 10., 5.], [30., 20., 7.]);
+
+    // Source X along +Y. X travel alone changes just world Y.
+    p["from_frame"]["frame"]["x"] = json!([0, 1, 0]);
+    p["to_frame"]["frame"]["x"] = json!([-1, 0, 0]);
+    p["match_axes"] = json!([true, false, false, false, false, false]);
+    let mut slide = s.scratch();
+    run(&mut slide, "solid.align", p.clone());
+    assert_bounds(&mut slide, "Tab", [0., 10., 0.], [10., 14., 2.]);
+    p["match_axes"] = json!([false, false, false, false, false, true]);
+    let mut turn = s.scratch();
+    run(&mut turn, "solid.align", p.clone());
+    assert_bounds(&mut turn, "Tab", [-4., 0., 0.], [0., 10., 2.]);
+    // Put local U along world Z, then turn on U alone. This is the same
+    // quarter turn as above even though the two frame normals now lie in XY.
+    p["from_frame"]["frame"] = json!({"origin":[0,0,0],"x":[0,0,1],"z":[1,0,0]});
+    p["to_frame"]["frame"] = json!({"origin":[30,10,5],"x":[0,0,1],"z":[0,1,0]});
+    p["match_axes"] = json!([false, false, false, true, false, false]);
+    let mut rolled = s.scratch();
+    run(&mut rolled, "solid.align", p.clone());
+    assert_bounds(&mut rolled, "Tab", [-4., 0., 0.], [0., 10., 2.]);
+    for bad in [json!([false, false, false, false, false, false]), json!([true]), json!("x")] {
+        p["match_axes"] = bad;
+        assert!(s.execute("solid.align", &p).is_err());
+    }
+    assert_bounds(&mut s, "Tab", [0., 0., 0.], [10., 4., 2.]);
+}
+
+#[test]
+fn align_frame_match_recomputes_a_linked_turn_and_rejects_parallel_axes() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"run","expression":"10 mm"}));
+    run(&mut s, "sketch.create", json!({"name":"Guide","plane":"XY"}));
+    let sketch = s.active_sketch.unwrap();
+    run(&mut s, "sketch.line", json!({"points":[[0,0],["run","10 mm - run"]],"ids":["direction"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"length":10,"width":4,"height":2,"body_name":"Tab"}));
+    run(&mut s, "solid.box", json!({"length":6,"width":12,"height":2,"corner":[17,-4,0],"body_name":"Pad"}));
+    let p = json!({"bodies":["Tab"],
+        "from_frame":{"occurrence":0,"face":[5,2,2],"x":[1,0,0]},
+        "to_frame":{"occurrence":0,"face":[20,2,2],"x":{"reference":{"type":"sketch_line","sketch":sketch,"curve":"direction"}}},
+        "match_axes":[true,true,true,true,true,true]});
+    for bad in [json!({"occurrence":0,"frame":{"origin":[20,2,2],"x":[0,0,1],"z":[0,0,1]}}), json!({"occurrence":0,"face":[20,2,2],"x":[0,0,1]})] {
+        let mut attempt = p.clone();
+        attempt["to_frame"] = bad;
+        let error = s.execute("solid.align", &attempt).unwrap_err().to_string();
+        assert!(error.contains("direction"), "{error}");
+        assert_bounds(&mut s, "Tab", [0., 0., 0.], [10., 4., 2.]);
+    }
+    run(&mut s, "solid.align", p);
+    assert_bounds(&mut s, "Tab", [15., 0., 2.], [25., 4., 4.]);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut reopened, "parameters.change", json!({"name":"run","expression":"0 mm"}));
+    assert_bounds(&mut reopened, "Tab", [18., -3., 2.], [22., 7., 4.]);
+}

@@ -664,6 +664,79 @@ fn turn_axes([w, x, y, z]: [f64; 4]) -> [[f64; 3]; 3] {
     ]
 }
 
+/// A rigid placement between two right-handed frames, limited to selected
+/// translations and turns in the initial source axes. The first three entries
+/// enable travel, the last three enable components of the rotation axis.
+/// With `same_z` false the frames meet face to face, keeping X aligned.
+/// `angle` adds a turn about the original target Z before applying the limits.
+///
+/// # Errors
+/// Invalid frames, non-finite motion, or a half turn whose axis is entirely
+/// locked. In that case there is no unique closest allowed turn.
+pub fn match_frames(
+    from: &Matrix,
+    to: &Matrix,
+    same_z: bool,
+    angle: f64,
+    enabled: [bool; 6],
+) -> Result<Matrix, Refused> {
+    let [x, y, z, p] = rows(from);
+    let [u, v, w, q] = rows(to);
+    if !crate::frame::proper_axes([x, y, z], 1e-10)
+        || !crate::frame::proper_axes([u, v, w], 1e-10)
+        || !angle.is_finite()
+        || !enabled.contains(&true)
+    {
+        return Err(Refused);
+    }
+    let [tx, ty, tz, rx, ry, rz] = enabled;
+    let offset = vector::sub(q, p);
+    let mut travel = [0.0; 3];
+    for (basis, keep) in [(x, tx), (y, ty), (z, tz)] {
+        if keep {
+            travel = vector::add(travel, vector::scaled(basis, vector::dot(offset, basis)));
+        }
+    }
+    if !(rx || ry || rz) {
+        return translation(travel);
+    }
+
+    // Work in the source basis with its pivot at zero. Conjugate the allowed
+    // turn back to world coordinates only once, after all restrictions.
+    let origin = [0.0; 3];
+    let basis = about(origin, x, y, z);
+    let back = about(
+        origin,
+        [x[0], y[0], z[0]],
+        [x[1], y[1], z[1]],
+        [x[2], y[2], z[2]],
+    );
+    let side = if same_z { 1.0 } else { -1.0 };
+    let target = about(origin, u, vector::scaled(v, side), vector::scaled(w, side));
+    let extra = rotation(origin, w, angle).map_err(|_| Refused)?;
+    let target = concat(&target, &extra);
+    let turn = if rx && ry && rz {
+        concat(&back, &target)
+    } else {
+        // Among unit quaternions with locked coordinates zero, the normalised
+        // projection maximises |dot| with the requested turn (Cauchy-Schwarz).
+        // This minimises angular error without choosing an Euler order.
+        let mut allowed = turn_of(&concat(&target, &back));
+        for (c, keep) in allowed.iter_mut().skip(1).zip([rx, ry, rz]) {
+            if !keep {
+                *c = 0.0;
+            }
+        }
+        if quat_dot(allowed, allowed) <= vector::EFF_ZERO_SQ {
+            return Err(Refused);
+        }
+        let [a, b, c] = turn_axes(quat_unit(allowed));
+        concat(&concat(&back, &about(origin, a, b, c)), &basis)
+    };
+    let [a, b, c, _] = rows(&turn);
+    then(&about(p, a, b, c), &translation(travel)?)
+}
+
 /// The part of the way from the rigid map `from` to the rigid map `to` that an eased move shows
 /// at `t` (0 to 1 of its time), eased out (`1 - (1 - t)^3`): the turn by the shortest arc, and
 /// `centre` (the moved bodies' middle) along a straight line. At `t >= 1`, `to` itself; before 0,
@@ -758,6 +831,46 @@ mod eased_pose_tests {
             [0.0, 0.0, 1.0, 0.0],
             [5.0, 0.0, 0.0, 1.0],
         ]
+    }
+
+    #[test]
+    fn frame_match_projects_about_the_source_not_the_world_origin() {
+        let source = translation_of([9., -3., 2.]);
+        let mut target = quarter_turn_about_z();
+        target[3] = [70., 15., -3., 1.];
+        let turn = match_frames(
+            &source,
+            &target,
+            true,
+            0.,
+            [false, false, false, false, false, true],
+        )
+        .unwrap();
+        let image = apply_point(&turn, [10., -3., 2.]);
+        assert!(vector::length_squared(vector::sub(image, [9., -2., 2.])) < 1e-22);
+
+        // A face-to-face match needs a half turn about X. Only Z is available.
+        assert!(
+            match_frames(
+                &source,
+                &source,
+                false,
+                0.,
+                [false, false, false, false, false, true]
+            )
+            .is_err()
+        );
+        assert!(match_frames(&source, &source, true, f64::NAN, [true; 6]).is_err());
+        let aligned = match_frames(
+            &source,
+            &target,
+            false,
+            -std::f64::consts::FRAC_PI_2,
+            [true; 6],
+        )
+        .unwrap();
+        let image = apply_point(&aligned, [10., -2., 3.]);
+        assert!(vector::length_squared(vector::sub(image, [71., 14., -4.])) < 1e-22);
     }
 
     #[test]
