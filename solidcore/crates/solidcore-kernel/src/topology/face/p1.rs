@@ -3707,11 +3707,13 @@ fn split_at_seam_merges<O: LoopObject>(
             seam_vertex(o, resolve)
         })?;
         this_new = merge_intervals(k, crv_class_u, Sp::U, b, env.as_deref_mut(), f, resolve)?;
-        if !merge_v {
-            out.faces.extend_from_slice(&this_new.faces);
-            out.edges.extend_from_slice(&this_new.edges);
-            out.vertices.extend_from_slice(&this_new.vertices);
-        }
+        // Not upstream, which leaves out what the U seam made where V is merged after it and
+        // the U seam divided the face: its edges and vertices, and a new face with no seam
+        // problem of its own. A caller that stores each new seam edge's exact curve then left
+        // that seam as a curve on the surface, which no record can hold (#38249).
+        out.faces.extend_from_slice(&this_new.faces);
+        out.edges.extend_from_slice(&this_new.edges);
+        out.vertices.extend_from_slice(&this_new.vertices);
     }
 
     if merge_u && merge_v && !this_new.faces.is_empty() {
@@ -3754,9 +3756,6 @@ fn split_at_seam_merges<O: LoopObject>(
                     depth + 1,
                 )?;
                 out.faces.extend_from_slice(&s.faces);
-                if tgt != f && !out.faces.contains(&tgt) {
-                    out.faces.push(tgt);
-                }
                 out.edges.extend_from_slice(&s.edges);
                 out.vertices.extend_from_slice(&s.vertices);
             }
@@ -3790,10 +3789,6 @@ fn split_at_seam_merges<O: LoopObject>(
                     }
                 }
             }
-        }
-        if merge_u {
-            out.edges.extend_from_slice(&this_new.edges);
-            out.vertices.extend_from_slice(&this_new.vertices);
         }
         fp2::remove_suspect_split_at_seam_uv_trim_curves(b, crv_class_v, |o| {
             seam_vertex(o, resolve)

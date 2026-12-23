@@ -12031,6 +12031,152 @@ fn a_stretched_torus_turned_off_its_seam_keeps_its_volume_and_area() {
     }
 }
 
+/// A ring of an elliptic tube, written as faces on one closed rational spline surface.
+struct SplineRing {
+    /// From the ring's axis (z) to the middle of its tube, in mm.
+    major: f64,
+    /// The tube's half-axes, away from the axis and along it, in mm.
+    tube: [f64; 2],
+    /// How much the whole ring is stretched along x.
+    stretch: f64,
+    /// Where the spline starts, in degrees round the axis and round the tube.
+    start: [f64; 2],
+    /// Where the faces' seam runs, in degrees round the tube.
+    seam: f64,
+    /// Where the faces meet, in degrees round the axis: each face goes from one to the next.
+    cuts: &'static [f64],
+}
+
+impl SplineRing {
+    /// By Pappus the elliptic tube has 2π · R · π · a · b, and a stretch multiplies that.
+    fn volume(&self) -> f64 {
+        2.0 * std::f64::consts::PI.det_powi(2) * self.major * self.tube[0] * self.tube[1] * self.stretch
+    }
+
+    /// The control points `(cos, sin, weight)` of an arc of `sweep` degrees from `from` on the
+    /// unit circle, in `pieces` rational quadratics: the ends of each piece on the circle, and
+    /// where their tangents meet between them, at 1 / cos(half the piece) from the centre with
+    /// the weight cos(half the piece).
+    fn arc(from: f64, sweep: f64, pieces: usize) -> Vec<[f64; 3]> {
+        let half = (sweep / (2.0 * pieces as f64)).to_radians();
+        (0..=2 * pieces)
+            .map(|i| {
+                let at = from.to_radians() + half * i as f64;
+                let w = if i % 2 == 0 { 1.0 } else { half.det_cos() };
+                [at.det_cos() / w, at.det_sin() / w, w]
+            })
+            .collect()
+    }
+
+    /// The point of the ring's net at `round` the axis and `tube` round the tube.
+    fn point(&self, round: [f64; 3], tube: [f64; 3]) -> String {
+        let r = self.major + self.tube[0] * tube[0];
+        format!("CARTESIAN_POINT('',({:?},{:?},{:?}))", self.stretch * r * round[0], r * round[1], self.tube[1] * tube[1])
+    }
+
+    /// The knots of `pieces` rational quadratics, one apart: their multiplicities and values.
+    fn knots(pieces: usize) -> (String, String) {
+        let mults: Vec<&str> = (0..=pieces).map(|i| if i == 0 || i == pieces { "3" } else { "2" }).collect();
+        let values: Vec<String> = (0..=pieces).map(|i| format!("{i}.")).collect();
+        (format!("({})", mults.join(",")), format!("({})", values.join(",")))
+    }
+
+    /// An edge from `from` to `to` along the net's points `round` the axis and `tube` round the
+    /// tube, one of them a single point.
+    fn edge(&self, w: &mut Entities, [from, to]: [usize; 2], round: &[[f64; 3]], tube: &[[f64; 3]]) -> usize {
+        let (mut points, mut weights) = (Vec::new(), Vec::new());
+        for r in round {
+            for t in tube {
+                points.push(format!("#{}", w.add(self.point(*r, *t))));
+                weights.push(format!("{:?}", r[2] * t[2]));
+            }
+        }
+        let (mults, knots) = Self::knots(points.len() / 2);
+        let curve = w.add(format!(
+            "(BOUNDED_CURVE()B_SPLINE_CURVE(2,({}),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS({mults},{knots},.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({}))REPRESENTATION_ITEM(''))",
+            points.join(","),
+            weights.join(",")
+        ));
+        w.add(format!("EDGE_CURVE('',#{from},#{to},#{curve},.T.)"))
+    }
+
+    /// The file: each face goes once round the tube, from the ellipse at one cut to the one at
+    /// the next, and uses its seam between them twice.
+    fn file(&self) -> String {
+        let mut w = Entities::default();
+        let (round, tube) = (Self::arc(self.start[0], 360.0, 4), Self::arc(self.start[1], 360.0, 4));
+        let (mut rows, mut weights) = (Vec::new(), Vec::new());
+        for r in &round {
+            let row: Vec<String> = tube.iter().map(|t| format!("#{}", w.add(self.point(*r, *t)))).collect();
+            let row_weights: Vec<String> = tube.iter().map(|t| format!("{:?}", r[2] * t[2])).collect();
+            rows.push(format!("({})", row.join(",")));
+            weights.push(format!("({})", row_weights.join(",")));
+        }
+        let (mults, knots) = Self::knots(4);
+        let surface = w.add(format!(
+            "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,.T.,.T.,.F.)B_SPLINE_SURFACE_WITH_KNOTS({mults},{mults},{knots},{knots},.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
+            rows.join(","),
+            weights.join(",")
+        ));
+        let on_seam = Self::arc(self.seam, 0.0, 1)[0];
+        let (mut vertices, mut ellipses) = (Vec::new(), Vec::new());
+        for cut in self.cuts {
+            let at = Self::arc(*cut, 0.0, 1)[0];
+            let point = w.add(self.point(at, on_seam));
+            let vertex = w.add(format!("VERTEX_POINT('',#{point})"));
+            vertices.push(vertex);
+            ellipses.push(self.edge(&mut w, [vertex, vertex], &[at], &Self::arc(self.seam, 360.0, 4)));
+        }
+        let mut faces = Vec::new();
+        for (i, cut) in self.cuts.iter().enumerate() {
+            let next = (i + 1) % self.cuts.len();
+            let sweep = (self.cuts[next] - cut).rem_euclid(360.0);
+            let seam = self.edge(&mut w, [vertices[i], vertices[next]], &Self::arc(*cut, sweep, 2), &[on_seam]);
+            faces.push(w.face(&[(seam, true), (ellipses[next], true), (seam, false), (ellipses[i], false)], surface));
+        }
+        w.solid(&faces).replace("LENGTH_MEASURE(1.E-3)", "LENGTH_MEASURE(1.E-5)")
+    }
+
+    /// Brings the ring in and checks that it is one closed solid, its seams completed, with its
+    /// volume.
+    fn assert_comes_in_whole(&self) {
+        let what = format!("stretch {}, start {:?}, seam {}, cuts {:?}", self.stretch, self.start, self.seam, self.cuts);
+        let imp = step_import(&self.file()).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{what}: {:?}", imp.warnings);
+        let body = &imp.bodies[0];
+        assert!(body.closed && body.refused.is_none(), "{what}: {:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|w| w.contains("were not completed")), "{what}: {:?}", imp.warnings);
+        let (volume, want) = (measure(&body.body).unwrap().volume, self.volume());
+        assert!(rel(volume, want) < 1e-5, "{what}: volume {volume} against {want}");
+    }
+}
+
+/// #38249: a ring of two or three faces on one closed spline surface, stretched along x so that
+/// it is no surface of revolution. One face runs across the line where the spline starts round
+/// the axis, and each face's seam runs off the line where it starts round the tube, so that face
+/// is cut along the first line and then every piece along the second. The cut along the first was
+/// left without a curve of its own, and the whole ring came in open. With R = 6 and a tube of
+/// 1.5 x 0.8, stretched 1.4 times: 2π · 6 · π · 1.5 · 0.8 · 1.4 = 20.16π², about 198.97 mm³.
+#[test]
+fn a_stretched_ring_cut_along_both_its_seams_comes_in_whole() {
+    let ring = SplineRing { major: 6.0, tube: [1.5, 0.8], stretch: 1.4, start: [0.0, 0.0], seam: 60.0, cuts: &[40.0, 220.0] };
+    ring.assert_comes_in_whole();
+    SplineRing { start: [-21.5, -90.0], seam: 90.0, cuts: &[-50.0, 70.0, 190.0], ..ring }.assert_comes_in_whole();
+}
+
+/// #38249: a ring whose last face ends on the line where its surface starts round the axis. Each
+/// ellipse between two faces is split where the other line crosses it, and the piece on that
+/// last face was put at the start of the turn while the face is at its end, a whole turn away.
+/// First a plain ring of revolution, 2π · 6 · π · 1.5 · 0.8 = 14.4π², about 142.12 mm³, then
+/// one stretched 1.4 times, 20.16π², about 198.97 mm³, with four faces that meet on the lines
+/// at 0, 90, 180, and 270 degrees.
+#[test]
+fn a_ring_with_a_face_ending_where_its_surface_starts_comes_in_whole() {
+    let ring = SplineRing { major: 6.0, tube: [1.5, 0.8], stretch: 1.0, start: [-21.5, -90.0], seam: 90.0, cuts: &[40.0, 220.0] };
+    ring.assert_comes_in_whole();
+    SplineRing { stretch: 1.4, start: [0.0, 0.0], seam: 60.0, cuts: &[0.0, 90.0, 180.0, 270.0], ..ring }.assert_comes_in_whole();
+}
+
 /// A ball of radius `r` stretched 1.25 times along z, turned by `turn` (rows) and moved by
 /// `shift`, as SolidCraft writes it: one closed rational B-spline face (9 × 5 net, u round
 /// the axis from the meridian through +x, v from the south pole to the north), one vertex at

@@ -1,0 +1,1 @@
+exchange: a ring or other face on a closed spline surface that crosses both of its seams comes in with both completed, so its body is a closed solid instead of open (#38249)

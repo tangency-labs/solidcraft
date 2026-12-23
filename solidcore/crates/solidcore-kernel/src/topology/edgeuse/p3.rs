@@ -2342,6 +2342,89 @@ fn end_on_last_sample(
     Ok(())
 }
 
+/// Puts [`brute_force`]'s samples of an edge that runs along the line where a closed surface
+/// meets itself on the side of that line the edge use's face lies on (not upstream, #38249).
+///
+/// Every point of such an edge has two places on the surface, one at each end of the period,
+/// and the solve's first answer is the same end whichever face asks. A face that reaches the
+/// line from below then had this trim at the start of the period and its neighbours in the
+/// loop at the end of it, a whole period apart. The side is told as [`pick_seam_curve`] tells
+/// it for two dropped curves: the binormal points into the face, and the surface's derivative
+/// across the line points into the face at the period's start and out of it at its end.
+///
+/// `params` are the samples' edge parameters, and `on_surface` moves a lifted point into the
+/// `natural` domain. Samples off the line, and an edge use whose side is not told, are left as
+/// they are.
+///
+/// # Errors
+/// Those of the surface's evaluation; of the binormal's only a cancellation or an unported
+/// surface.
+#[allow(clippy::too_many_arguments)]
+fn put_samples_on_seam_side(
+    k: &Kernel,
+    b: &mut Brep,
+    eu: EdgeuseId,
+    surface: &Surface,
+    natural: &crate::geom::extent2d::Extent2d,
+    (u_period, v_period): (Option<f64>, Option<f64>),
+    on_surface: impl Fn(Point3) -> Point2,
+    params: &[f64],
+    points: &mut [Point3],
+) -> Result<()> {
+    for (dir, range, period) in [
+        (SurfParamType::U, natural.u_interval(), u_period),
+        (SurfParamType::V, natural.v_interval(), v_period),
+    ] {
+        let Some(period) = period else {
+            continue;
+        };
+        let is_u = dir == SurfParamType::U;
+        let (low, high) = (range.min(), range.max());
+        // the period's rounding, far below any distance between two places
+        let round = 1e-9 * period;
+        let along = |line: f64| {
+            points
+                .iter()
+                .all(|p| ((if is_u { p.x } else { p.y }) - line).abs() <= round)
+        };
+        if !along(low) && !along(high) {
+            continue;
+        }
+        let middle = points.len() / 2;
+        let (Some(&point), Some(&param)) = (points.get(middle), params.get(middle)) else {
+            continue;
+        };
+        let options = BinormalOptions::default();
+        let Some(at) = ignored(evaluate_binormal(k, b, eu, param, true, &options))? else {
+            continue;
+        };
+        let across = |line: f64| -> Result<f64> {
+            let place = on_surface(point);
+            let uv = if is_u {
+                Point2::new(line, place.y)
+            } else {
+                Point2::new(place.x, line)
+            };
+            let (_, du, dv) = surface.evaluate_1st_derivatives(k, uv, true, true)?;
+            Ok((if is_u { du } else { dv }).dot(at.binormal))
+        };
+        let above_low = across(low)? > 0.0;
+        let below_high = across(high)? < 0.0;
+        if above_low == below_high {
+            continue;
+        }
+        let line = if above_low { low } else { high };
+        for p in points.iter_mut() {
+            if is_u {
+                p.x = line;
+            } else {
+                p.y = line;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The last attempt of `CreateUVTrimCurve`: drops 101 points of the edge curve to the
 /// surface and interpolates the sample points that are far enough apart.
 #[allow(clippy::too_many_arguments)]
@@ -2531,6 +2614,18 @@ fn brute_force(
             max_deviation: dv,
         });
     }
+
+    put_samples_on_seam_side(
+        k,
+        b,
+        eu,
+        surface,
+        &natural,
+        (u_period, v_period),
+        on_surface,
+        &params,
+        &mut points,
+    )?;
 
     // else have several sample points - construct UVTrimCurve to interpolate sample
     // points

@@ -1,0 +1,1 @@
+exchange: a face on a closed spline surface that ends on the line where the surface starts comes in with its edge there on its own side, so a ring keeps its faces, closes, and has its own volume (#38249)
