@@ -9748,6 +9748,62 @@ fn a_hole_drills_its_picked_body_and_an_edit_keeps_its_scope() {
     assert!(vol(&s, "Upper") < small - 1.0);
 }
 
+/// #36994: `body` is the body a hole drills when `targets` names none, in two components or one.
+/// Two 20 x 30 x 10 mm blocks lie on each other, and a 5 mm hole goes through 10 mm: the drilled
+/// block is 20 * 30 * 10 - pi * 2.5^2 * 10 = 6000 - 196.35 = 5803.65 mm^3, the other stays 6000.
+#[test]
+fn a_hole_drills_only_the_body_it_names() {
+    let blocks = |components: bool| {
+        let mut s = Session::default();
+        for name in ["A", "B"] {
+            if components {
+                run(&mut s, "component.create", json!({"name": name, "parent": "root", "grounded": false}));
+                run(&mut s, "component.activate", json!({"component": name}));
+            }
+            run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 10, "operation": "new", "body_name": name}));
+        }
+        s
+    };
+    let vol = |s: &Session, name: &str| solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().volume;
+    let (full, drilled) = (6000.0, 6000.0 - PI * 2.5 * 2.5 * 10.0);
+    let hole = |key: &str, value: Value| {
+        let mut p = json!({"position": [10, 15, 10], "direction": [0, 0, -1], "diameter": 5, "name": "H"});
+        p[key] = value;
+        p
+    };
+    for components in [true, false] {
+        for (name, other) in [("A", "B"), ("B", "A")] {
+            for p in [hole("body", json!(name)), hole("targets", json!([name]))] {
+                let mut s = blocks(components);
+                run(&mut s, "solid.hole", p);
+                assert!(rel(vol(&s, name), drilled) < 1e-9, "{components} {name}: {}", vol(&s, name));
+                assert!(rel(vol(&s, other), full) < 1e-9, "{components} {other}: {}", vol(&s, other));
+            }
+        }
+        // A name no body has, and `targets` that leave `body` out.
+        let mut s = blocks(components);
+        let before = s.doc.to_json();
+        let e = s.execute("solid.hole", &hole("body", json!("Nowhere"))).unwrap_err().to_string();
+        assert!(e.contains("Nowhere"), "{e}");
+        let mut both = hole("body", json!("A"));
+        both["targets"] = json!(["B"]);
+        let e = s.execute("solid.hole", &both).unwrap_err().to_string();
+        assert!(e.contains("leaves out"), "{e}");
+        assert_eq!(s.doc.to_json(), before);
+        // `targets` that hold `body` drill what they name.
+        both["targets"] = json!(["A", "B"]);
+        run(&mut s, "solid.hole", both);
+        assert!(rel(vol(&s, "A"), drilled) < 1e-9 && rel(vol(&s, "B"), drilled) < 1e-9);
+    }
+    // A hole through both, redefined with `body`, drills that one alone.
+    let mut s = blocks(false);
+    run(&mut s, "solid.hole", hole("type", json!("simple")));
+    assert!(rel(vol(&s, "A"), drilled) < 1e-9 && rel(vol(&s, "B"), drilled) < 1e-9);
+    run(&mut s, "timeline.redefine", json!({"feature": "H", "command": "solid.hole", "params": hole("body", json!("B"))}));
+    assert!(rel(vol(&s, "A"), full) < 1e-9, "{}", vol(&s, "A"));
+    assert!(rel(vol(&s, "B"), drilled) < 1e-9, "{}", vol(&s, "B"));
+}
+
 /// #7520 (history): a hole made with a body hidden stores the bodies it drills, so it replays
 /// the same way: volumes match exactly after a save and reopen, a rebuild from scratch, undo and
 /// redo, showing the hidden body, renaming bodies and editing an earlier feature.
