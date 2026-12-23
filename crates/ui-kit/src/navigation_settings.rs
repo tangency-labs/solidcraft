@@ -226,7 +226,7 @@ pub fn navigation_tile(ui: &mut Ui, id: &str, label: &str, icon: &str, dragging:
     if icon.is_empty() {
         painter.vline(icon_rect.center().x, icon_rect.y_range(), egui::Stroke::new(NAV_BORDER, t.form_dim));
     } else {
-        icons::paint_ink(&painter, icon_rect, icon, t.form_dim);
+        icons::paint_option(&painter, icon_rect, icon, t.form_dim);
     }
     painter
         .with_clip_rect(rect.intersect(ui.clip_rect()).intersect(Rect::from_min_max(rect.min, pos2(add_rect.left() - NAV_TILE_GAP, rect.bottom()))))

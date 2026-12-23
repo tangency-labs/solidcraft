@@ -592,6 +592,11 @@ and three-colour pale/medium/strong ramps for Solid, Surface, Mesh, Form, Sketch
 constraints and construction. These settings colour the existing command artwork
 without changing its shapes. Omitted roles keep the default light/dark palette.
 
+Icons also mark their decisive part with a cue colour: orange for movement,
+edge changes and welds, green for added material, red for removed material and
+violet for reference geometry. A theme can override these with the roles
+`cue-orange-1` to `cue-violet-3`.
+
 - **Import…** adds a theme file and turns it on. Importing a file with the same name again updates
   that theme. A file with an unknown colour name or a malformed colour is refused, and the message
   names every problem. A theme shared as text imports the same way without a file: with the

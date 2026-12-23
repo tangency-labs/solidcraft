@@ -197,6 +197,12 @@ fn default_name(locale: Locale, text: &str) -> Option<String> {
             return Some(locale.format(id, &[("number", number)]));
         }
     }
+    feature_default_name(locale, text)
+}
+
+/// A feature's default name is its kind's prefix and a number (`Fillet2`), translated where the
+/// catalog has a `feature_name.<Prefix>` entry or the feature's own label.
+fn feature_default_name(locale: Locale, text: &str) -> Option<String> {
     if matches!(locale.catalog().id, "en" | "en-GB") {
         return None;
     }
@@ -226,6 +232,13 @@ fn default_name(locale: Locale, text: &str) -> Option<String> {
 fn translated_detail(locale: Locale, text: &str, id: &str) -> Option<String> {
     let (before, after) = text.split_once(Locale::new(&ENGLISH).text(id))?;
     Some(format!("{before}{}{after}", locale.text(id)))
+}
+
+/// The text a design's rename starts with: its name as shown, except that a name which reads
+/// like a feature's default (`Box2`) is edited as stored, so that confirming it unchanged does
+/// not save the translation.
+pub(crate) fn rename_text(locale: Locale, name: &str) -> String {
+    if feature_default_name(locale, name).is_some() { solidcraft_ui_text::bidi::visual(name).into_owned() } else { locale.given_name(name) }
 }
 
 /// A revolve can report the same axis hint in a command error or a timeline diagnostic.
@@ -664,6 +677,11 @@ pub fn tr_dyn(text: &str) -> String {
 }
 pub fn tr_name(text: &str) -> String {
     solidcraft_ui_text::locale().given_name(text)
+}
+/// A default name translated, any other name exactly as stored (not reordered for display), for
+/// text that can also be copied.
+pub fn tr_default_name(text: &str) -> String {
+    default_name(solidcraft_ui_text::locale(), text).unwrap_or_else(|| text.to_string())
 }
 pub fn tr_diagnostic(text: &str) -> String {
     solidcraft_ui_text::locale().diagnostic(text)
@@ -2501,6 +2519,69 @@ mod tests {
     }
 
     #[test]
+    fn default_feature_names_are_translated_and_given_names_are_not() {
+        install();
+        let de = Locale::for_language("de");
+        assert_eq!(de.given_name("Extrude1"), "Extrusion1");
+        assert_eq!(de.given_name("Fillet12"), "Verrundung12");
+        assert_eq!(de.given_name("RectangularPattern2"), "Rechteckmuster2");
+        assert_eq!(de.dynamic("Hole3"), "Bohrung3");
+        for name in ["Extrude", "Extrude 1", "MyExtrude1", "42", "Fillet1a"] {
+            assert_eq!(de.given_name(name), name);
+        }
+        assert_eq!(Locale::for_language("en").given_name("Extrude1"), "Extrude1");
+        assert_eq!(Locale::for_language("es").given_name("Extrude1"), "Extruir1", "no entry: the feature's own label");
+        assert_eq!(super::rename_text(de, "Box2"), "Box2", "a rename never starts with a translation");
+        // Every name the engine can give has its entry.
+        let missing: Vec<&str> = [
+            "Extrude",
+            "Revolve",
+            "Fillet",
+            "Chamfer",
+            "Hole",
+            "Shell",
+            "Box",
+            "Plane",
+            "Shaft Spline",
+            "CapturePosition",
+            "TransformFace",
+            "Morph",
+            "SurfaceFillet",
+            "SurfaceChamfer",
+        ]
+        .into_iter()
+        .filter(|base| !ENGLISH.messages().contains_key(&format!("feature_name.{base}")))
+        .collect();
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    #[test]
+    fn the_edge_fillet_is_not_named_like_the_fillet_weld() {
+        install();
+        let de = Locale::for_language("de");
+        assert_eq!(de.command("solid.fillet", "Fillet"), "Verrunden");
+        assert_eq!(de.command("sketch.fillet", "Fillet"), "Verrunden");
+        assert_eq!(de.label("FILLET"), "VERRUNDEN");
+        assert_eq!(de.text("ui.weld.type.fillet"), "Kehlnaht");
+    }
+
+    /// These languages have a translation for each of these labels under a message id, which an
+    /// entry under the English text itself would hide.
+    #[test]
+    fn labels_the_german_gaps_name_keep_their_translation_in_other_languages() {
+        install();
+        for id in ["ar", "he", "ja", "vi", "zh"] {
+            let locale = Locale::for_language(id);
+            assert_eq!(locale.catalog().id, id);
+            for label in ["Vertex", "Part"] {
+                assert_ne!(locale.label(label), label, "{id}");
+            }
+            assert_eq!(locale.label("Arc"), locale.text("ui.arc"), "{id}");
+        }
+        assert_eq!(Locale::for_language("zh").label("Projection"), "投影法");
+    }
+
+    #[test]
     fn spanish_catalog_is_registered_and_translates_cad_labels() {
         install();
         let es = Locale::for_language("es");
@@ -2628,13 +2709,14 @@ mod tests {
         for custom in ["CustomBox", "Boss", "Fillet", "Extrude 1", "Chamfer_top", "Sketch of bracket"] {
             assert_eq!(fr.given_name(custom), custom, "fr custom: {custom}");
         }
-        // German separates default numbers with a space, matching `browser.sketch_name`.
+        // German names come from its `feature_name.<Prefix>` messages.
         let de = Locale::for_language("de");
-        assert_eq!(de.given_name("Extrude1"), "Extrudieren 1");
-        assert_eq!(de.given_name("Chamfer2"), "Fase 2");
+        assert_eq!(de.given_name("Extrude1"), "Extrusion1");
+        assert_eq!(de.given_name("Chamfer2"), "Fase2");
         // Japanese and RTL locales format default feature names cleanly.
         assert_eq!(Locale::for_language("ja").given_name("Extrude1"), "押し出し1");
-        assert_eq!(Locale::for_language("ar").given_name("Extrude1"), "1 بثق");
+        // Right to left: the message in display order, put there once.
+        assert_eq!(Locale::for_language("ar").given_name("Extrude1"), "1بثق");
         assert_eq!(Locale::for_language("he").given_name("Extrude1"), "1שליפה");
         // A Cable body's default name (`feature_name.Cable`) keeps its number, so Cable1 and Cable2
         // read apart, and a right-to-left one is put in display order once, as Extrude1 is.

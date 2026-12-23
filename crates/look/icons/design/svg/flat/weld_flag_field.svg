@@ -2,5 +2,5 @@
   <title>Flag: field weld</title>
   <path d="M8 50L56 50" fill="none" stroke="currentColor" stroke-width="5.6" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M22 50L22 14" fill="none" stroke="currentColor" stroke-width="5.6" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M22 14L46 22L22 30Z" fill="currentColor" stroke="currentColor" stroke-width="5.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M22 14L46 22L22 30Z" fill="#c66a00" stroke="#c66a00" stroke-width="5.6" stroke-linejoin="round" stroke-linecap="round"/>
 </svg>

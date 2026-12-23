@@ -186,7 +186,9 @@ pub fn panel_host_control_label_opacity(
                 // The timeline view switch keeps its blue chips, so it reads as timeline steps, not as the menu's dots.
                 crate::icons::paint_icon(&painter, icon_rect, icon, if chrome.enabled { 1.0 } else { 0.5 });
             } else {
-                crate::icons::paint_ink(&painter, icon_rect, icon, ink);
+                // Coloured artwork ignores the ink's colour: only its alpha shows it disabled.
+                let ink = if chrome.enabled { ink } else { ink.gamma_multiply(0.5) };
+                crate::icons::paint_option(&painter, icon_rect, icon, ink);
             }
         } else {
             crate::icons::paint_icon(&painter, icon_rect, icon, if chrome.enabled { 1.0 } else { 0.5 });

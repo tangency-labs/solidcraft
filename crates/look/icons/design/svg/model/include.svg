@@ -10,6 +10,6 @@
   <circle cx="11.22" cy="24" r="4.27" fill="#ffffff"/>
   <circle cx="52.78" cy="24" r="4.27" fill="#ffffff"/>
   <path d="M11.22 24L32 36L52.78 24" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
-  <circle cx="11.22" cy="24" r="3.07" fill="#236ead"/>
-  <circle cx="52.78" cy="24" r="3.07" fill="#236ead"/>
+  <circle cx="11.22" cy="24" r="3.07" fill="#c66a00"/>
+  <circle cx="52.78" cy="24" r="3.07" fill="#c66a00"/>
 </svg>

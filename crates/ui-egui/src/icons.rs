@@ -8,7 +8,7 @@
 //! glyphs (`solidcraft_look::glyphs`) are installed with its look.
 pub use crate::ui_kit::icons::{
     clear_texture_cache, paint_accented, paint_app_bar, paint_danger, paint_greyscale, paint_icon, paint_ink, paint_ink_flipped, paint_ink_mirrored,
-    paint_on,
+    paint_on, paint_option,
 };
 
 pub(crate) mod markers;
@@ -109,7 +109,11 @@ mod tests {
                 for icon in
                     ["line", "c_parallel", "normal", "construction", "centerline", "infinite", "surface_extrude", "mesh_export", "contact_new"]
                 {
-                    let expected = icon_svg::primary(icon, dark, vision);
+                    // A new contact set's plus is a cue: green for something added.
+                    let expected = match icon {
+                        "contact_new" => icon_svg::role_colour("cue-green-3", Look::themed(dark, None, vision)),
+                        _ => icon_svg::primary(icon, dark, vision),
+                    };
                     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                         let r = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
                         paint_on(ui.painter(), r, icon, Some(dark), 1.0);

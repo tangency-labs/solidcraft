@@ -2,7 +2,7 @@
   <title>Line</title>
   <path d="M15 49L49 15" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
   <circle cx="15" cy="49" r="5.8" fill="#ffffff"/>
-  <circle cx="15" cy="49" r="3.4" fill="#236ead"/>
+  <circle cx="15" cy="49" r="3.4" fill="#c66a00"/>
   <circle cx="49" cy="15" r="5.8" fill="#ffffff"/>
-  <circle cx="49" cy="15" r="3.4" fill="#236ead"/>
+  <circle cx="49" cy="15" r="3.4" fill="#c66a00"/>
 </svg>

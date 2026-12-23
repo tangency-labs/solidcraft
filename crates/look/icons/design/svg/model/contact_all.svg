@@ -1,13 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <title>Enable all contact</title>
   <path d="M3.99 32.00L16.72 39.35L16.72 54.05L3.99 46.70Z" fill="#b8c3cf"/>
-  <path d="M29.45 32.00L16.72 39.35L16.72 54.05L29.45 46.70Z" fill="#328bd3"/>
-  <path d="M16.72 24.65L29.45 32.00L16.72 39.35L3.99 32.00Z" fill="#b9ddf8"/>
+  <path d="M29.45 32.00L16.72 39.35L16.72 54.05L29.45 46.70Z" fill="#ee8b1a"/>
+  <path d="M16.72 24.65L29.45 32.00L16.72 39.35L3.99 32.00Z" fill="#ffdcae"/>
   <path d="M16.72 24.65L29.45 32.00L29.45 46.70L16.72 54.05L3.99 46.70L3.99 32.00Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M3.99 32.00L16.72 39.35L29.45 32.00M16.72 39.35L16.72 54.05" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M34.55 32.00L47.28 39.35L47.28 54.05L34.55 46.70Z" fill="#328bd3"/>
+  <path d="M34.55 32.00L47.28 39.35L47.28 54.05L34.55 46.70Z" fill="#ee8b1a"/>
   <path d="M60.01 32.00L47.28 39.35L47.28 54.05L60.01 46.70Z" fill="#8e9faf"/>
-  <path d="M47.28 24.65L60.01 32.00L47.28 39.35L34.55 32.00Z" fill="#b9ddf8"/>
+  <path d="M47.28 24.65L60.01 32.00L47.28 39.35L34.55 32.00Z" fill="#ffdcae"/>
   <path d="M47.28 24.65L60.01 32.00L60.01 46.70L47.28 54.05L34.55 46.70L34.55 32.00Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M34.55 32.00L47.28 39.35L60.01 32.00M47.28 39.35L47.28 54.05" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M19.27 17.30L32.00 24.65L32.00 39.35L19.27 32.00Z" fill="#b8c3cf"/>

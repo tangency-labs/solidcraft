@@ -19,8 +19,8 @@
   <path d="M33.54 25.88L43.18 31.44L43.18 42.58L23.89 53.71L14.25 48.14L14.25 37.01Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M14.25 37.01L23.89 42.58L43.18 31.44" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M23.89 42.58L23.89 53.71" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M33.54 25.88L43.18 31.44L43.18 42.58" fill="none" stroke="#236ead" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M33.54 25.88L43.18 31.44L43.18 42.58" fill="none" stroke="#bb2f26" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M21.64 43.87L12.9 48.92" fill="none" stroke="#ffffff" stroke-width="4.4" stroke-linejoin="round" stroke-linecap="round"/>
-  <path d="M21.64 43.87L12.9 48.92" fill="none" stroke="#236ead" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
-  <circle cx="12.9" cy="48.92" r="3" fill="#236ead"/>
+  <path d="M21.64 43.87L12.9 48.92" fill="none" stroke="#bb2f26" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="12.9" cy="48.92" r="3" fill="#bb2f26"/>
 </svg>

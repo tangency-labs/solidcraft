@@ -4,5 +4,5 @@
   <path d="M10 12L54 12L54 23L10 23Z" fill="#b8c3cf"/>
   <path d="M8 24L56 24M8 39L56 39M23 24L23 54" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M25 26L54 26L54 37L25 37Z" fill="#b9ddf8"/>
-  <path d="M32 32L47 32M42 27L47 32L42 37" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M32 32L47 32M42 27L47 32L42 37" fill="none" stroke="#c66a00" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
 </svg>

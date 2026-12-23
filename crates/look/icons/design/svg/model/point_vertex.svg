@@ -6,5 +6,5 @@
   <path d="M32.00 5.00L55.38 18.50L55.38 45.50L32.00 59.00L8.62 45.50L8.62 18.50Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
   <path d="M8.62 18.50L32.00 32.00L55.38 18.50M32.00 32.00L32.00 59.00" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
   <circle cx="32.00" cy="32.00" r="8.6" fill="#ffffff"/>
-  <circle cx="32.00" cy="32.00" r="6.6" fill="#236ead"/>
+  <circle cx="32.00" cy="32.00" r="6.6" fill="#7c3db3"/>
 </svg>

@@ -6015,7 +6015,7 @@ fn entry_row(
             fold: pattern_key.map(|_| patterns_open).or(built_key.as_ref().map(|_| built_open)),
             eye: Some(visible),
             eye_note: eye_note.as_deref(),
-            icon: e.icon,
+            icon: sketch_state.map_or(e.icon, |state| state.icon(e.icon)),
             kind_tip: e.tip,
             label: marked.as_deref().unwrap_or(&e.label),
             handle: marked.is_some().then_some(e.label.as_str()),

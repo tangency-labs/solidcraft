@@ -1237,7 +1237,7 @@ fn feature_row_body(
     // With marks on (Preferences › Sketch), a sketch's name follows its state's mark: (-) or (+).
     let display_name = matches!(kind, TimelineKind::Sketch).then(|| rows.sketch_states.marked(id, &display_name)).flatten().unwrap_or(display_name);
     crate::ui_kit::HistoryChip {
-        icon,
+        icon: sketch_state.map_or(*icon, |state| state.icon(icon)),
         name: &display_name,
         icon_accent: crate::workspace::feature_icon_accent(ty, icon),
         selected,
