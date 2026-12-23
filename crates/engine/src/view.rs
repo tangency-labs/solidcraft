@@ -1465,7 +1465,7 @@ pub fn selection_scene(s: &Session, cam: &mut Camera, bodies: &[String], palette
         return Err(crate::params::bad("tab.view.preview_selection", "nothing to frame"));
     }
     let guides = Guides { grid: false, axes: false, ..Default::default() };
-    build_scene(s, cam, &[], guides, world_curve_parts, palette, false, SceneScope::Preview { names, bounds })
+    build_scene(s, cam, &[], guides, world_curve_parts, palette, true, SceneScope::Preview { names, bounds })
 }
 
 enum SceneScope<'a> {
