@@ -1765,6 +1765,22 @@ fn a_ball_cut_flat_whose_flat_has_no_pcurves_is_left_as_read() {
     assert_eq!((asm.faces[ball].surface.clone(), asm.faces[ball].loops.clone()), before, "the sphere face is kept as read");
 }
 
+/// A void the reader leaves out (a flat sheet written on both sides, [`Assembly::drop_flat_voids`])
+/// keeps its faces in the assembly, out of every shell, and they settle nothing (#34575). On the
+/// ball cut flat, such a face on the cut's circle that runs it the same way as the sphere face
+/// does not stop the flat in the ball's shell from settling the loop; and the flat, left out of
+/// the shell, does not settle it alone.
+#[test]
+fn faces_left_out_of_the_shells_neither_confirm_nor_stop_a_completion() {
+    let plane = BSurface::Plane { origin: [6.0, 0.0, 0.0], u_axis: [0.0, 1.0, 0.0], v_axis: [0.0, 0.0, 1.0] };
+    let (mut asm, ball) = ball_cut_flat(4);
+    let rim = asm.faces[ball].loops.clone();
+    asm.add_face(3, plane, rim, Some(0), true).unwrap();
+    assert_eq!(asm.complete_outsides(&[vec![(0, true), (1, true)]]), Ok(1), "a face out of the shells runs the rim the same way");
+    let (mut asm, _) = ball_cut_flat(4);
+    assert_eq!(asm.complete_outsides(&[vec![(0, true)]]), Ok(0), "the flat is out of the shells");
+}
+
 /// A ball of radius 10.5 about the origin (axis +z, seam towards +x) as OpenCASCADE writes its
 /// sphere when holes miss the seam (#7075): one face bounded by `pole` as a vertex loop and by
 /// one circle of radius 3 for each of `rims`, about the unit direction it is given (`true`:
@@ -2314,6 +2330,30 @@ fn a_three_band_cylinder_with_inner_window_assigns_window_to_its_band() {
     assert_eq!(solid.brep.faces.len(), 3, "three bands split into three faces");
     let loop_counts: Vec<usize> = solid.brep.faces.iter().map(|face| face.loops.len()).collect();
     assert_eq!(loop_counts, vec![1, 2, 1], "middle band carries the window hole, outer bands have 1 loop each");
+}
+
+/// Faces with one circle each around a cylinder, which has no pole to close them at: one refusal
+/// names all of them, and a band between two circles is not among them. One such face alone is
+/// named as before.
+#[test]
+fn every_face_with_one_bound_around_an_open_surface_is_named_in_one_refusal() {
+    let refusal = |faces: u64| {
+        let mut asm = Assembly::new(1e-6, None);
+        let cylinder = BSurface::Cylinder { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 3.0 };
+        let (low, l) = add_circle_edge(&mut asm, 101, 3.0, -2.0, 0.0);
+        let (high, h) = add_circle_edge(&mut asm, 102, 3.0, -1.0, 0.0);
+        let band = vec![Bound::Edges(vec![(low, l)]), Bound::Edges(vec![(high, !h)])];
+        let mut shell = vec![(asm.add_face(100, cylinder.clone(), band, None, true).unwrap(), true)];
+        for k in 1..=faces {
+            let (e, forward) = add_circle_edge(&mut asm, k, 3.0, k as f64, 0.0);
+            shell.push((asm.add_face(k, cylinder.clone(), vec![Bound::Edges(vec![(e, forward)])], None, true).unwrap(), true));
+        }
+        asm.add_seams(&mut [shell]).unwrap_err()
+    };
+    assert_eq!(refusal(1), "face #1: a face around an open surface of revolution with one bound");
+    let named = refusal(3);
+    assert!(named.starts_with("face #1: a face around an open surface of revolution with one bound"), "{named}");
+    assert!(named.ends_with("(3 such faces: face #1, face #2, face #3)"), "{named}");
 }
 
 /// The rim's winding and height range also come from its whole spline, even though it has no
