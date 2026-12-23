@@ -174,33 +174,101 @@ pub fn curves3d_on_faces(body: &Body, faces: &[usize], tool: &SplitTool<'static>
     Ok(changed.then_some(SplitTool::Curves3d { wires }))
 }
 
+/// What the kernel answered, `None` where it could not; work that stopped is passed on.
+fn unless_stopped<T>(answer: Result<T>) -> Result<Option<T>> {
+    match answer {
+        Err(e @ KernelError::Stopped(_)) => Err(e),
+        other => Ok(other.ok()),
+    }
+}
+
+/// Times a line is halved to find the face each part of it lies on.
+const MAX_FACE_HALVINGS: usize = 12;
+
+/// Whether the whole of the line from `a` to `b`, not only its ends, is proved to lie within
+/// `lies` of the faces `faces` of `body` ([`solidcore_ops::Body::curve_face_gap_bound`]): a chord
+/// across a cylinder ends on it and does not. A line over an edge is halved, each part on its own
+/// face.
+fn line_lies_on_faces(body: &Body, faces: &[usize], [a, b]: [Vec3; 2], lies: f64) -> Result<bool> {
+    let Some(form) = body.ops_body() else { return Ok(false) };
+    let (ops, order) = &*form;
+    let line = brep::Curve::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![a3(a), a3(b)] };
+    let Some(line) = solidcore_ops::curve_gap::GapCurve::new(&line) else { return Ok(false) };
+    let mut parts = vec![([0.0, 1.0], 0)];
+    while let Some((part, halvings)) = parts.pop() {
+        let mut on = false;
+        for f in faces {
+            match ops.curve_face_gap_bound(order, *f, &line, part, 0.01 * lies) {
+                Ok(gap) => on = gap.is_some_and(|gap| gap <= lies),
+                Err(e) if crate::body::ops_stopped(&e) => return Err(crate::body::ops_failure("line on a face", e)),
+                Err(_) => {}
+            }
+            if on {
+                break;
+            }
+        }
+        if !on && halvings == MAX_FACE_HALVINGS {
+            return Ok(false);
+        }
+        if !on {
+            let [from, to] = part;
+            let mid = 0.5 * (from + to);
+            parts.extend([([mid, to], halvings + 1), ([from, mid], halvings + 1)]);
+        }
+    }
+    Ok(true)
+}
+
 /// The span of the sheet of `w` that meets the faces `faces` of `body` along the curve alone
 /// ([`curves3d_on_faces`]); `None` where it keeps its whole sweep, also where the kernel can't
-/// say what the sweep meets.
+/// say what the sweep meets. Work that stopped is an error.
 fn span_on_faces(body: &Body, faces: &[usize], w: &SweptCurve) -> Result<Option<[f64; 2]>> {
     use solidcore_ops::curve_sweep as cs;
-    let pts = chain_points(&path_segs(w)?, (body.size() * 1e-3).max(1e-6));
+    let segs = path_segs(w)?;
+    let pts = chain_points(&segs, (body.size() * 1e-3).max(1e-6));
     let (Some(first), Some(last)) = (pts.first(), pts.last()) else { return Ok(None) };
     if !cs::closes(a3(*first), a3(*last)) {
         return Ok(None);
     }
     let lies = (body.size() * 1e-4).max(1e-6);
     let step = pts.len().div_ceil(MAX_SPAN_SAMPLES).max(1);
-    let hits = |p: Vec3, d: Vec3| -> Option<Vec<f64>> {
-        let hits = body.face_hits_by_ray(a3(p), a3(d)).ok()?;
-        Some(hits.iter().filter(|h| faces.contains(&h.face)).map(|h| h.distance).collect())
+    let hits = |p: Vec3, d: Vec3| -> Result<Option<Vec<f64>>> {
+        let hits = unless_stopped(body.face_hits_by_ray(a3(p), a3(d)))?;
+        Ok(hits.map(|hits| hits.iter().filter(|h| faces.contains(&h.face)).map(|h| h.distance).collect()))
     };
-    let crossing = |p: &Vec3| -> Option<cs::Crossing> {
+    let mut samples = Vec::new();
+    for (i, p) in pts.iter().enumerate() {
         // The nearest of the faces there, and how the sweep leans to it.
-        let (off, face, foot) = faces
-            .iter()
-            .filter_map(|f| body.point_lies_on_face(*f, *p, lies).ok().flatten().map(|foot| ((foot - *p).len(), *f, foot)))
-            .min_by(|a, b| a.0.total_cmp(&b.0))?;
-        let slant = body.face_normal_at(face, foot).ok().flatten()?.dot(w.along).abs();
-        Some(cs::Crossing { off, slant, ahead: hits(*p, w.along)?, behind: hits(*p, -w.along)? })
-    };
-    let samples: Option<Vec<cs::Crossing>> = pts.iter().step_by(step).map(crossing).collect();
-    Ok(samples.and_then(|s| cs::span_on_faces(&s, lies)))
+        let mut near: Option<(f64, usize, Vec3)> = None;
+        for f in faces {
+            let Some(foot) = unless_stopped(body.point_lies_on_face(*f, *p, lies))?.flatten() else { continue };
+            let off = (foot - *p).len();
+            if near.is_none_or(|(least, ..)| off < least) {
+                near = Some((off, *f, foot));
+            }
+        }
+        let Some((off, face, foot)) = near else { return Ok(None) };
+        // Every point of the curve is on the faces; what its sweep meets is asked at some of them.
+        if i % step != 0 {
+            continue;
+        }
+        let Some(normal) = unless_stopped(body.face_normal_at(face, foot))?.flatten() else { return Ok(None) };
+        let (Some(ahead), Some(behind)) = (hits(*p, w.along)?, hits(*p, -w.along)?) else { return Ok(None) };
+        samples.push(cs::Crossing { off, slant: cs::slant(a3(normal), a3(w.along)), ahead, behind });
+    }
+    let span = cs::span_on_faces(&samples, lies);
+    if span.is_none() {
+        return Ok(None);
+    }
+    // The points of a line are its ends alone: the rest of it is on the faces too.
+    for s in &segs {
+        if let PathSeg::Line { a, b } = s
+            && !line_lies_on_faces(body, faces, [*a, *b], lies)?
+        {
+            return Ok(None);
+        }
+    }
+    Ok(span)
 }
 
 /// The points of a chain of segments in order, from its start, each segment within `tol` of
@@ -281,8 +349,7 @@ fn wire_patches(w: &SweptCurve, reach: &Aabb3) -> Result<Vec<Patch>> {
                 Some(c) => {
                     let surface = Surface::Cylinder { frame: Frame { origin: c.origin, x_axis: c.x, y_axis: c.y }, radius: c.radius };
                     // Heights along the cylinder's own axis, which may run against the sweep.
-                    let up = v3(c.x).cross(v3(c.y)).dot(w.along) >= 0.0;
-                    let heights = w.span.map_or(ALL, |[lo, hi]| if up { [lo, hi] } else { [-hi, -lo] });
+                    let heights = w.span.map_or(ALL, |span| cs::span_on_axis(c.x, c.y, dir, span));
                     out.push(Patch { surface, domain: [c.angles, heights], flip: c.left_inside });
                 }
                 None => {
@@ -808,8 +875,8 @@ pub use solidcraft_kernel_api::picks::{FieldKind, PieceSides};
 
 /// The heights a closed 3D curve's sheet spans about it ([`SweptCurve::span`]).
 struct Span {
-    points: Vec<Vec3>,
-    along: Vec3,
+    points: Vec<[f64; 3]>,
+    along: [f64; 3],
     heights: [f64; 2],
 }
 
@@ -817,19 +884,12 @@ impl Span {
     fn of(w: &SweptCurve, size: f64) -> Option<Span> {
         let heights = w.span?;
         let points = chain_points(&path_segs(w).ok()?, (size * 1e-3).max(1e-6));
-        Some(Span { points, along: w.along, heights })
+        Some(Span { points: points.into_iter().map(a3).collect(), along: a3(w.along), heights })
     }
 
-    /// Whether `p` is above or below the sheet: its height over the curve's point nearest it as
-    /// seen along the sweep.
+    /// Whether `p` is above or below the sheet.
     fn passed_by(&self, p: Vec3) -> bool {
-        let seen = |q: &Vec3| {
-            let d = p - *q;
-            let h = d.dot(self.along);
-            ((d - self.along * h).len(), h)
-        };
-        let [lo, hi] = self.heights;
-        self.points.iter().map(seen).min_by(|a, b| a.0.total_cmp(&b.0)).is_some_and(|(_, h)| h < lo || h > hi)
+        solidcore_ops::curve_sweep::past_span(&self.points, self.along, self.heights, a3(p))
     }
 }
 

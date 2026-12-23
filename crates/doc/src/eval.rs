@@ -36719,7 +36719,12 @@ fn eval_feature_kind(
                 // A picked face the tool misses is left whole, with a warning, as long as the tool
                 // crosses one of them (#15583).
                 // Where that divides nothing the curve is swept through, so no split that worked is refused.
-                let near = on_faces.and_then(|t| kernel::split_faces_where_crossed(&mb.body, &picked, &t).ok().map(|r| (t, r)));
+                let near = match on_faces.map(|t| (kernel::split_faces_where_crossed(&mb.body, &picked, &t), t)) {
+                    Some((Ok(split), t)) => Some((t, split)),
+                    // Stopped work is no answer: it is passed on, not started again.
+                    Some((Err(e @ kernel::KernelError::Stopped(_)), _)) => return Err(e.into()),
+                    Some((Err(_), _)) | None => None,
+                };
                 let (split_tool, (nb, from, missed)) = match near {
                     Some(near) => near,
                     None => {

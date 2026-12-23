@@ -889,4 +889,18 @@ fn a_projected_circle_splits_only_the_side_of_a_cylinder_it_lies_on() {
     doc["features"].as_array_mut().unwrap().iter_mut().rev().find(|f| f["type"] == "split_face").unwrap()["swept_through"] = Value::Bool(true);
     let mut old = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
     assert_eq!(patches(&mut old).len(), 2, "a split saved before keeps both patches");
+    // Edited it still does, until the edit gives it a direction and takes that away again.
+    let redefine = |s: &mut Session, direction: Value| {
+        let f = s.doc.features.iter().rev().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SplitFace { .. })).unwrap().id;
+        let params = json!({"faces": [[-40, 0, 50]], "body": "Cyl", "sketch": "P", "direction": direction});
+        run(s, "timeline.redefine", json!({"feature": f, "command": "solid.split_face", "params": params}));
+    };
+    redefine(&mut old, Value::Null);
+    assert_eq!(patches(&mut old).len(), 2, "an edited old split keeps both patches");
+    redefine(&mut old, json!([1, 0, 0]));
+    assert_eq!(patches(&mut old).len(), 2);
+    redefine(&mut old, Value::Null);
+    assert_eq!(patches(&mut old).len(), 1);
+    redefine(&mut s, Value::Null);
+    assert_eq!(patches(&mut s).len(), 1, "a new split stays on its side");
 }

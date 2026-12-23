@@ -316,6 +316,22 @@ fn a_curve_that_needs_no_span_keeps_its_whole_sweep() {
     assert!(!spanned(&c, side, line));
     let off = vec![PathSeg::Arc { a: Vec3::new(45.0, 20.0, 50.0), center: Vec3::new(45.0, 0.0, 50.0), axis: Vec3::X, angle: TAU }];
     assert!(!spanned(&c, side, off));
+    // Corners on the cylinder, chords through it: no curve on the face, though its ends are.
+    let x = 79.0f64.sqrt();
+    let corners = [[40.0, 0.0, 20.0], [x, 39.0, 20.0], [x, 39.0, 80.0], [x, -39.0, 80.0], [x, -39.0, 20.0]].map(|[x, y, z]| Vec3::new(x, y, z));
+    let chords = (0..5).map(|i| PathSeg::Line { a: corners[i], b: corners[(i + 1) % 5] }).collect();
+    assert!(!spanned(&c, side, chords));
+    // Two rulings joined by arcs lie on it all the way round.
+    let arc = |a: [f64; 3], z: f64, axis: Vec3| PathSeg::Arc {
+        a: Vec3::new(a[0], a[1], a[2]),
+        center: Vec3::new(0.0, 0.0, z),
+        axis,
+        angle: 2.0 * 0.6f64.asin(),
+    };
+    let ruling = |y: f64, a: f64, b: f64| PathSeg::Line { a: Vec3::new(32.0, y, a), b: Vec3::new(32.0, y, b) };
+    let strip =
+        vec![arc([32.0, -24.0, 20.0], 20.0, Vec3::Z), ruling(24.0, 20.0, 80.0), arc([32.0, 24.0, 80.0], 80.0, -Vec3::Z), ruling(-24.0, 80.0, 20.0)];
+    assert!(spanned(&c, side, strip));
 }
 
 /// The circle along the top of a ring (major radius 30, minor 10) goes round it: cut only where it

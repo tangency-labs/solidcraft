@@ -144,6 +144,25 @@ pub fn extruded_rows_within(
     k::extruded_rows_within(ctrl, vec(dir), vec(box_min), vec(box_max), span)
 }
 
+/// How a sweep leans to a face ([`k::slant`]).
+#[must_use]
+pub fn slant(normal: [f64; 3], dir: [f64; 3]) -> f64 {
+    k::slant(vec(normal), vec(dir))
+}
+
+/// The heights of a sheet along its cylinder's own axis ([`k::span_on_axis`]).
+#[must_use]
+pub fn span_on_axis(x: [f64; 3], y: [f64; 3], dir: [f64; 3], span: [f64; 2]) -> [f64; 2] {
+    k::span_on_axis(vec(x), vec(y), vec(dir), span)
+}
+
+/// Whether a point is past the ends of a curve's sheet ([`k::past_span`]).
+#[must_use]
+pub fn past_span(points: &[[f64; 3]], dir: [f64; 3], span: [f64; 2], p: [f64; 3]) -> bool {
+    let points: Vec<Vec3> = points.iter().copied().map(vec).collect();
+    k::past_span(&points, vec(dir), span, vec(p))
+}
+
 /// How far an open curve's end at `from` must run on to pass the box ([`k::reach_past`]).
 #[must_use]
 pub fn reach_past(box_min: [f64; 3], box_max: [f64; 3], from: [f64; 3]) -> f64 {
