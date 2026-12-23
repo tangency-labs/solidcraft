@@ -2498,7 +2498,7 @@ fn round_to_faces(
     };
     let keeps = [kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0)];
     let (ts, tf, further) = kernel::mutual_trim_noted(&sb.body, &faces.body, keeps[0], keeps[1], extend, sides.take)?;
-    let left_short = further.iter().find_map(|side| side.left_short.clone());
+    let left_short = further.iter().find_map(kernel::FurtherSide::note);
     sides.told(further);
     if let Some(why) = left_short.filter(|_| faces.body.face_count() > 1) {
         return Err(DocError::Invalid(why));
