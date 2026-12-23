@@ -2057,6 +2057,9 @@ fn pass_on(
             Ok(Ok(set_back)) => match s.do_filleting(k, None) {
                 Ok(()) => s.corner_patch_faces().map(|marked| Ok((set_back, marked))),
                 Err(e) => {
+                    solidcore::probe38168::say_error(|| {
+                        format!("pass: filleting RAW {e:?} INFO {:?}", s.error_info())
+                    });
                     if p.overflow.is_some()
                         && s.error_info().code == FilletErrorType::OverflowFirst as i32
                     {
@@ -2087,6 +2090,9 @@ fn pass_on(
             },
             Ok(Err(refusal)) => Ok(Err(refusal)),
             Err(e) => {
+                solidcore::probe38168::say_error(|| {
+                    format!("pass: corners RAW {e:?} INFO {:?}", s.error_info())
+                });
                 if let Some(why) = refused_turn {
                     Ok(Err(Refused::Error(crate::session::noted(&e, why))))
                 } else {
@@ -10227,7 +10233,17 @@ fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result
     let edits = body.edits_now();
     let again =
         || crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(&attempt));
+    solidcore::probe38168::say(|| "HELD attempt starts".to_owned());
     let made = attempt();
+    solidcore::probe38168::say_error(|| {
+        format!(
+            "HELD attempt gave {:?}, chains held {}, one offset leaves too {}",
+            made.as_ref().map(|_| ()).err(),
+            open_chains_held_stationwise() != before,
+            open_chains_one_offset_leaves_too() != leaving
+        )
+    });
+    solidcore::probe38168::flush(if made.is_ok() { 3 } else { 10 });
     match made {
         Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile) | Ok(_) => made,
         Err(_) if open_chains_held_stationwise() == before => made,

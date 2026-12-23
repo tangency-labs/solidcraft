@@ -1932,7 +1932,15 @@ impl GnSectionFsg {
                 Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
                     return Err(e)
                 }
-                Err(_) if feet_check => return Ok(None),
+                Err(e) if feet_check => {
+                    crate::probe38168::say(|| {
+                        format!(
+                            "build: NONE, station {j} of {} at s {s:?} does not solve: {e:?}, seed {seed:?} r {r:?} side {side:?}",
+                            ss.len()
+                        )
+                    });
+                    return Ok(None);
+                }
                 Err(e) => return Err(e),
             };
             for (f, &rf) in r.iter().enumerate() {
@@ -1952,7 +1960,14 @@ impl GnSectionFsg {
                         s
                     };
                     let rail: &BSplineCurve = if f == 0 { rail1 } else { rail2 };
-                    if rail.evaluate_point(at)?.distance(rho) > tol {
+                    let gap = rail.evaluate_point(at)?.distance(rho);
+                    crate::probe38168::say_if(gap > 0.1 * tol, || {
+                        format!(
+                            "build: station {j} of {} at s {s:?} rail {f} is {gap:e} off its foot (tol {tol:e}, over it: NONE), seed {seed:?}",
+                            ss.len()
+                        )
+                    });
+                    if gap > tol {
                         return Ok(None);
                     }
                     continue;
@@ -1967,6 +1982,12 @@ impl GnSectionFsg {
             stations.push(st);
         }
 
+        crate::probe38168::say(|| {
+            format!(
+                "build: order {n} {} stations solved, s {c_min:?}..{c_max:?}, tol {tol:e} r {r:?} side {side:?}; certify next",
+                stations.len()
+            )
+        });
         // the certificate
         let (mut stations, bound, spans, [certifications, halvings]) = self.certify(
             k,
@@ -2802,6 +2823,12 @@ impl GnSectionFsg {
                         };
                         *count = if stalled_here { *count + 1 } else { 0 };
                         if *bj > target && *count >= MAX_STALLED_HALVINGS {
+                            crate::probe38168::say(|| {
+                                format!(
+                                    "certify: STALLED at span {j} s {:?}..{:?} bound {:e} parent {parent:?} target {target:e} round {rounds}",
+                                    a.s, b.s, *bj
+                                )
+                            });
                             // the halving did not converge: a typed failure, the rounds it took
                             return Err(SolidError::NotConverged {
                                 operation: OP_CERTIFY,
@@ -2821,6 +2848,26 @@ impl GnSectionFsg {
                     all = false;
                 }
             }
+            crate::probe38168::say(|| {
+                let worst = bounds
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(j, bound)| {
+                        (
+                            j,
+                            *bound,
+                            stations.get(j).map(|st| st.s),
+                            stations.get(j + 1).map(|st| st.s),
+                        )
+                    });
+                format!(
+                    "certify: round {rounds} spans {} over {} target {target:e} budget {budget} halvings {halvings} worst (span, bound, s, s) {worst:?} stalled {:?}",
+                    bounds.len(),
+                    bounds.iter().filter(|b| **b > target).count(),
+                    stalled.iter().max()
+                )
+            });
             if all {
                 break;
             }
