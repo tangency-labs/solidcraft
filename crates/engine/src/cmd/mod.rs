@@ -272,6 +272,8 @@ pub use joints::reach_preview;
 #[doc(hidden)]
 pub use motion::drives_solved;
 pub use parameters::{completion_catalog, completion_rank, completion_word, parameter_completions};
+pub use parameters_link::LinkedState;
+pub use parameters_link::linked_design_states;
 pub use parts::part_length_label;
 pub use shaft_spline::SplineArc;
 pub use shaft_spline::SplineCircle;
@@ -403,6 +405,7 @@ mod package_flatten;
 mod panels;
 mod parameter_sweep;
 mod parameters;
+mod parameters_link;
 mod plastic;
 mod print_face;
 mod remove_history;
@@ -1073,6 +1076,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(script::COMMANDS.iter());
     v.extend(parameters::COMMANDS.iter());
     v.extend(parameter_sweep::COMMANDS.iter());
+    v.extend(parameters_link::COMMANDS.iter());
     v.extend(file::COMMANDS.iter());
     v.extend(file_library::COMMANDS.iter());
     v.extend(file_locks::COMMANDS.iter());

@@ -113,6 +113,7 @@ for action in out.actions { if let ui_kit::ribbon::Action::Run { id, .. } = acti
             size,
             enabled: true,
             planned: false,
+            attention: false,
             pressed: false,
             exit: false,
             split: None,

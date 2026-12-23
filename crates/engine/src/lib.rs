@@ -99,6 +99,7 @@ pub use cmd::CommandSpec;
 pub use cmd::FromSelection;
 pub use cmd::LinkProblem;
 pub use cmd::LinkState;
+pub use cmd::LinkedState;
 pub use cmd::OpenSteps;
 pub use cmd::PlaneNow as AnnotationPlaneNow;
 pub use cmd::ThicknessJob;
@@ -115,6 +116,7 @@ pub use cmd::extrude_reach;
 pub use cmd::feature_to_object_target;
 pub use cmd::find_command;
 pub use cmd::joinable_body;
+pub use cmd::linked_design_states;
 pub use cmd::marked_body;
 pub use cmd::motion::AutomaticExplode;
 pub use cmd::motion::shown_exploded_view;
@@ -9054,6 +9056,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         parts,
         gears,
         links,
+        linked_designs,
         configs,
         favorites,
         canvases,
@@ -9130,6 +9133,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *parts == b.parts
         && *gears == b.gears
         && *links == b.links
+        && *linked_designs == b.linked_designs
         && *configs == b.configs
         && *favorites == b.favorites
         && *canvases == b.canvases

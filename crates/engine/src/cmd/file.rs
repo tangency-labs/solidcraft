@@ -3095,6 +3095,8 @@ fn opened_design(
         app: lock.app,
         opened: lock.opened,
     });
+    // Linked designs whose file can't be found or read, and names a merged file holds twice.
+    let linked_designs = super::parameters_link::open_warnings(s);
     reply(OpenResult::Design(OpenedDesign {
         path: path.to_string(),
         features: s.doc.features.len(),
@@ -3120,6 +3122,7 @@ fn opened_design(
                 .chain(s.doc.plugin_data.warnings())
                 .chain(linked)
                 .chain(lost_imported_bodies(s, s.doc.links.values().map(|link| link.feature)))
+                .chain(linked_designs)
                 .chain(kept)
                 .chain(kernel)
                 .collect(),
@@ -5168,7 +5171,7 @@ fn export_to_stamped(
         if !bodies.is_empty() {
             return Err(bad(cmd, "design JSON exports the complete document; omit bodies"));
         }
-        solidcraft_io::write_design(&s.design()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
+        solidcraft_io::write_design(&s.design_at(Some(path))).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
     } else {
         // Bodies carry the colour they are shown in (appearance, material or imported), and the
         // file the design's properties where the format has a place for them.
