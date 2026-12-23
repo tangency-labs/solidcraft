@@ -1661,17 +1661,36 @@ fn a_reduced_round_saved_by_0_69_0_grows_with_its_part() {
 }
 
 /// `reduced-round-narrow-end-0.69.0.sc` and the same with a 1 mm shell, saved by SolidCraft 0.69.0:
-/// two edges asked for 8 beside a narrow slanted end and rounded 5.018. The volumes are 0.69.0's.
+/// a 20 thick tab, 60 x 20, then two 45 degree bevels 3 long down to a 2 x 14 end, 25580 mm³. Its
+/// two long bottom edges asked for 8 and were rounded r = 5.018. A round takes
+/// `A(t) = r q - (q sqrt(r² - q²) + r² asin(q / r)) / 2`, `q = r - t`, of the section at a depth `t`
+/// into the bevel. 0.69.0 let the bevel's plane run on into the narrow end, `t` from 0 to r, 0.28
+/// too much in all; the round stops where the bevel does (#33634), `t` from 0 to 3:
+/// 25580 - 2 (60 A(0) + ∫ A) = 24919.717129. So the size is kept, the body opens as saved and
+/// says that it came out differently, and Undo takes the right one.
+///
+/// The 1 mm wall is exactly half the 2 mm end, which the shell refuses on any such step, so Undo
+/// shows its error; at 0.9 it builds, the same closed form with the cavity's round of r - 0.9.
 #[test]
-fn a_reduced_round_at_a_narrow_end_saved_by_0_69_0_keeps_its_size_and_its_shell() {
-    for (file, want) in [("reduced-round-narrow-end", 24919.4371), ("reduced-round-narrow-end-shell", 4117.9317)] {
+fn a_reduced_round_at_a_narrow_end_saved_by_0_69_0_keeps_its_size_and_ends_at_the_bevel() {
+    let round = 24_919.717_128_6;
+    for (file, saved, shelled) in
+        [("reduced-round-narrow-end", 24_919.437_062_87, None), ("reduced-round-narrow-end-shell", 4_117.931_706_4, Some(3_725.0640575))]
+    {
         let (mut s, said) = opened_as_saved(&format!("{file}-0.69.0.sc"));
-        assert!(!said.contains("differently"), "{file}: {said}");
-        let mut again = read_again(&s);
-        for s in [&mut s, &mut again] {
-            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file}");
-            assert!((volume(s) - want).abs() < 1e-3, "{file}: {}", volume(s));
-        }
+        assert!(said.contains("came out differently"), "{file}: {said}");
+        assert!((volume(&mut s) - saved).abs() < 1e-6, "{file} is kept as saved: {}", volume(&mut s));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(radii(&s, "Fillet1"), Some(vec![5.018, 5.018]), "{file}");
+        let want = if let Some(want) = shelled {
+            run(&mut s, "timeline.edit", json!({"feature": "Shell1", "set": {"thickness": "0.9"}}));
+            want
+        } else {
+            round
+        };
+        let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(failed.is_empty(), "{file}: {failed:?}");
+        assert!((volume(&mut s) - want).abs() < 1e-6, "{file} rebuilt: {} vs {want}", volume(&mut s));
     }
 }
 
@@ -2174,4 +2193,54 @@ fn uneven_curvature_rounds_saved_by_0_69_0_are_said_and_rebuild_even() {
     let rebuilt = rounds(&mut opened);
     assert!((rebuilt[0] - rebuilt[1]).abs() < 1e-6 * rebuilt[1], "mirror images: {rebuilt:?}");
     assert!((rebuilt[0] - saved[0]).abs() < 1e-3, "the even one was right: {rebuilt:?}");
+}
+
+/// #12030: exercise the leaning-slot curvature limit through commands, rather than
+/// mistaking an old preview for a successful round. In a section normal to the
+/// rulings, the end wall is an ellipse with axes R and R sin(alpha); its minimum
+/// curvature radius is R sin²(alpha), alpha = atan(height / lean).
+#[test]
+fn leaning_slot_round_reports_its_curvature_limit_through_commands() {
+    let lean = 98.67;
+    let height = 40.0;
+    let tip = 4.5 * height * height / (height * height + lean * lean);
+    assert!(0.63 < tip && tip < 0.65);
+    let make = || {
+        let mut s = Session::default();
+        for (name, x, z) in [("Bottom", 0.0, 0.0), ("Top", lean, height)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+            run(&mut s, "sketch.slot.center_to_center", json!({"p0": [x, -10], "p1": [x, 10], "width": 9}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Bottom"}, {"sketch": "Top"}], "operation": "new"}));
+        s
+    };
+    // Translation of a constant section: V = h (20 * 9 + pi * 4.5²).
+    let want = height * (180.0 + PI * 4.5 * 4.5);
+    // Select only the end arc, as in the kernel regression: expanding the tangent
+    // chain also rounds the straight sides and the other end, a different operation
+    // that may build by removing those edges. Its success must remain a success.
+    for radius in [2.0, 0.65] {
+        let mut s = make();
+        assert!((volume(&mut s) - want).abs() < want * 1e-6);
+        let error = s.execute("solid.fillet", &json!({"edges": [[lean, 14.5, height]], "radius": radius, "tangent_chain": false})).unwrap_err();
+        // The curvature bound is geometric; the named buildable size may include
+        // the kernel's fit margin, so do not demand a radius above that margin.
+        let Some(solidcraft_kernel::BlendFit::Radius(fit)) = error.largest_fit() else {
+            panic!("no radius that fits: {error}");
+        };
+        assert!(fit > 0.0 && fit <= tip * (1.0 + 1e-6), "{fit}, bound {tip}");
+        let error = error.to_string();
+        assert!(error.contains("larger than the faces beside its edges allow"), "{error}");
+        assert!(error.contains("radius"), "{error}");
+        assert!(error.contains("fits") || error.contains("builds at"), "{error}");
+    }
+    let mut s = make();
+    run(&mut s, "solid.fillet", json!({"edges": [[lean, 14.5, height]], "radius": 0.63, "tangent_chain": false}));
+    let state = s.model.state();
+    let body = &state.bodies.first().unwrap().body;
+    assert_eq!(body.shell_count(), 1);
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    let after = volume(&mut s);
+    assert!(after > 0.0 && after < want, "{after}, original exact volume {want}");
 }

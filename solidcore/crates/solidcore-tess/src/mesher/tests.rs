@@ -1590,6 +1590,81 @@ fn inverted_pinch_cycles_detects_inside_out_lobe_and_ignores_valid_pinches() {
     assert_ne!(winding_number(&recess, pt), 0, "witness {pt:?} fell outside polygon");
 }
 
+/// #35050: a long helical pipe (disc of radius 1 swept along a helix of radius 10 and pitch 5,
+/// 40 turns) meshed at a fine chord (2.5e-4 mm) must stay closed and hold the body's volume to
+/// 1e-3, without depth-first bisection starving the later turns of edge nodes or grid lines.
+#[test]
+fn issue_35050_forty_turn_helical_pipe_holds_volume_at_fine_chord() {
+    use std::collections::{HashMap, HashSet};
+    use solidcore_ops::sweep::{Curve, screw_sweep};
+
+    let tangent = Vec3::new(0.0, std::f64::consts::TAU * 10.0, 5.0).normalized().unwrap();
+    let circle = Curve::Arc {
+        center: [10.0, 0.0, 0.0],
+        axis: [tangent.x, tangent.y, tangent.z],
+        reference: [1.0, 0.0, 0.0],
+        radius: 1.0,
+        start: 0.0,
+        end: std::f64::consts::TAU,
+    };
+    for turns in [3.0, 40.0] {
+        let pipe = screw_sweep(std::slice::from_ref(&circle), [0.0; 3], [0.0, 0.0, 1.0], 5.0, turns, None, 5e-4).unwrap();
+        let exact_vol = pipe.volume(1e-6).unwrap();
+        let (rec, _) = pipe.to_record().unwrap();
+        let mut lo = [f64::MAX; 3];
+        let mut hi = [f64::MIN; 3];
+        for v in &rec.vertices {
+            for k in 0..3 {
+                lo[k] = lo[k].min(v.point[k]);
+                hi[k] = hi[k].max(v.point[k]);
+            }
+        }
+        let d = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+        let diag = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(200.0);
+        let tol = (diag * 5e-5).clamp(1e-5, 2.5e-4);
+        let (p, stats) = plan(&rec, &crate::MeshTolerance::chord(tol), diag).unwrap();
+        assert!(stats.unmeshed.is_empty(), "{turns} turns: unmeshed {:?}", stats.unmeshed);
+        let (m, refused) = p.evaluate();
+        assert!(refused.is_empty(), "{turns} turns: refused {refused:?}");
+
+        let mut id: HashMap<[u64; 3], usize> = HashMap::new();
+        let ids: Vec<usize> = m
+            .positions
+            .iter()
+            .map(|q| {
+                let n = id.len();
+                *id.entry([q.x.to_bits(), q.y.to_bits(), q.z.to_bits()]).or_insert(n)
+            })
+            .collect();
+        let mut uses: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut seen: HashSet<[usize; 3]> = HashSet::new();
+        let mut degenerate = 0usize;
+        let mut vol = 0.0;
+        let o = m.positions.first().copied().unwrap_or(solidcore_record::Vec3::ZERO);
+        for t in &m.triangles {
+            let [a, b, c] = t.map(|i| ids[i as usize]);
+            let mut sorted = [a, b, c];
+            sorted.sort_unstable();
+            if a == b || b == c || a == c || !seen.insert(sorted) {
+                degenerate += 1;
+                continue;
+            }
+            for e in [(a, b), (b, c), (c, a)] {
+                *uses.entry(e).or_default() += 1;
+            }
+            let [pa, pb, pc] = t.map(|i| m.positions[i as usize] - o);
+            vol += (pa.x * (pb.y * pc.z - pb.z * pc.y) - pa.y * (pb.x * pc.z - pb.z * pc.x) + pa.z * (pb.x * pc.y - pb.y * pc.x)) / 6.0;
+        }
+        let open = uses.iter().filter(|&(&(i, j), &n)| n != 1 || uses.get(&(j, i)).copied() != Some(1)).count();
+        let rel = (vol - exact_vol).abs() / exact_vol;
+        assert_eq!((open, degenerate), (0, 0), "{turns} turns: mesh not closed (open={open}, degenerate={degenerate})");
+        assert!(rel <= 1e-3, "{turns} turns: mesh volume {vol:.2} vs exact {exact_vol:.2} (rel {rel:.4})");
+        for edge in &stats.edges_capped {
+            assert!(edge.sag <= 1e-2, "{turns} turns: capped edge {} sag {}", edge.edge, edge.sag);
+        }
+    }
+}
+
 /// The chord index finds every chord near a point, also one too long to file in each cell it
 /// crosses: a 10 km chord among 50,000 short ones (so its cells are about 200 m and it would need
 /// 100,000 of them, past the 4,096 filed) answers a point 0.5 off its middle with 0.5, as the

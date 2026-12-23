@@ -1727,7 +1727,7 @@ fn a_cylinders_diameter_is_read_between_its_silhouettes() {
         (cylinder(json!(on_fillet)), "isn't a whole cylinder in this view"),
         (cylinder(json!([23, 20, 15])), "the cylinder is seen end-on in this view"),
         (cylinder(json!([200, 200, 200])), "no face at [200, 200, 200]"),
-        (cylinder(json!({"body": "Box", "index": 9999})), "body `Box` has no face 9999"),
+        (cylinder(json!({"body": "Box", "index": 9999})), "body `Box` has no face 10000 (index 9999)"),
         (cylinder(json!({"body": "Box"})), "a face is a point on it"),
         (cylinder(json!({"body": 7, "index": 0})), "a face's `body` is its name"),
     ];
