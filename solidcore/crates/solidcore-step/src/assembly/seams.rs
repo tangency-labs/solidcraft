@@ -482,9 +482,9 @@ impl Assembly<'_> {
     /// face's own seam where it goes once round bounded by one: the face's pcurves then run inside
     /// the surface's knots, as a kernel's trims have to (one crossing the start had its pcurve
     /// clamped there, mm off its edge). A face that winds round it is started anew only where one
-    /// of its other loops lies across the start, in the middle of the widest stretch those loops
-    /// leave free: the seam it is given runs along the start (`band_seam`), and would run through
-    /// that loop. Exact ([`restarted`]). Returns how many surfaces were started anew.
+    /// of its other loops lies across the start or touches it, in the middle of the widest stretch
+    /// those loops leave free: the seam it is given runs along the start (`band_seam`), and would
+    /// meet that loop. Exact ([`restarted`]). Returns how many surfaces were started anew.
     pub(crate) fn start_splines_clear_of_faces(&mut self) -> R<usize> {
         let mut turned = 0;
         for fi in 0..self.faces.len() {
@@ -534,13 +534,15 @@ impl Assembly<'_> {
             // Across the start: a whole number of periods from it lies inside the reach, clear of
             // its ends (a face that only meets the start there runs inside the knots already), or
             // a near-miss boundary sits just clear of `u0` while a wide free gap remains. In a
-            // face that winds round, it is a hole that lies across the start.
+            // face that winds round, it is a hole that the start's line runs through or touches:
+            // the seam runs all along that line, and may not meet a hole's boundary anywhere.
             let clear = 1e-9 * period;
             let across = |lo: f64, hi: f64| {
                 let start = u0 + ((hi - u0) / period).floor() * period;
                 hi - start > clear && start - lo > clear
             };
-            let crossing = if winds { holes.iter().any(|&[lo, hi]| across(lo, hi)) } else { across(lo, hi) };
+            let met = |lo: f64, hi: f64| u0 + ((hi + clear - u0) / period).floor() * period >= lo - clear;
+            let crossing = if winds { holes.iter().any(|&[lo, hi]| met(lo, hi)) } else { across(lo, hi) };
             let near = 0.02 * period;
             let near_miss = !crossing
                 && (period - (hi - lo)) > 4.0 * near
@@ -554,8 +556,8 @@ impl Assembly<'_> {
                 // start, the one place a spline has for it. A hole of the face across the start
                 // would be cut in two by that seam (its edges ran over the seam, no trim of
                 // theirs fitted the knots, and the face was left out), so the surface starts in
-                // the middle of the widest stretch the holes leave free. Where no hole lies
-                // across the start, or the holes leave no stretch free, it stays as written.
+                // the middle of the widest stretch the holes leave free. Where no hole meets
+                // the start, or the holes leave no stretch free, it stays as written.
                 if !crossing {
                     continue;
                 }
