@@ -710,6 +710,115 @@ fn fillet_window_rounds_the_corner_between_two_picked_lines() {
     assert_eq!(sk.curves.iter().filter(|c| matches!(c.kind, CurveKind::Arc { .. })).count(), 1, "{:?}", h.app.status);
 }
 
+/// #35963: a radius that needs the whole of a 5 mm wall removes the wall, and the status line names
+/// it and what was held on it, with an Undo button. A radius that leaves a part of it says nothing.
+#[test]
+fn fillet_window_says_which_line_its_radius_used_up() {
+    for (radius, used_up) in [("4.9 mm", false), ("5 mm", true)] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[30,0]],"ids":["floor"]})).unwrap();
+        h.app.run("sketch.line", json!({"points":["floor.end",[30,5]],"ids":["wall"]})).unwrap();
+        h.app.run("sketch.point", json!({"point":"on:wall:30,2"})).unwrap();
+        h.settle();
+        h.step(&json!({"start":"sketch.fillet"})).unwrap();
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.inputs[0].items = vec![curve_sel("floor"), curve_sel("wall")];
+            let mut k = corner_mod(false, 0, false);
+            if let crate::sketch_modify_ui::Mod::Corner { size, .. } = &mut k {
+                *size = radius.into();
+            }
+            d.kind = crate::dialogs::Kind::SketchModify(k);
+        }
+        h.frames(2);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+        assert_eq!(sketch_curves(&h).iter().any(|(id, _)| id == "wall"), !used_up, "{radius}");
+        assert_eq!(h.app.status_undo, used_up, "{radius}: {:?}", h.app.status);
+        if used_up {
+            let (msg, _, error) = h.app.status.clone().expect("the fillet says what it removed");
+            assert!(!error && msg.contains("line wall") && msg.contains("Coincident"), "{msg}");
+        }
+    }
+}
+
+/// The status notice's text and whether it offers Undo, as the app describes it now.
+#[track_caller]
+fn status_notice(h: &mut crate::scenario::Harness) -> (String, bool) {
+    let r = h.call("ui.describe", json!({}));
+    let feeds = r["result"]["modules"].as_array().unwrap().iter().filter(|m| m["role"] == "notices");
+    let entry = feeds
+        .flat_map(|m| m["root"]["kind"]["feed"]["entries"].as_array().unwrap())
+        .find(|n| n["id"].as_str().is_some_and(|id| id.contains("/status:")))
+        .unwrap_or_else(|| panic!("no status notice: {r}"));
+    let notice = &entry["kind"]["notice"];
+    let undo = notice["actions"].as_array().unwrap().iter().any(|a| a["kind"]["action"]["action"]["command"]["id"] == "edit.undo");
+    (notice["text"]["user"].as_str().unwrap().to_string(), undo)
+}
+
+/// #35963: Undo takes back the last step of the drawing (or the model) that is open, so the
+/// fillet's notice offers it only while the drawing of its fillet is. With another drawing open, or
+/// another design's tab shown, the button would undo a step of that one.
+#[test]
+fn a_fillets_undo_is_offered_only_in_the_drawing_it_was_made_in() {
+    let mut h = crate::scenario::Harness::new();
+    let other_tab = h.app.docs.current_tab();
+    h.app.run("file.new", json!({"new_tab": true})).unwrap();
+    let tab = h.app.docs.current_tab();
+    assert_ne!(tab, other_tab);
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 5})).unwrap();
+    h.app.run("drawing.create", json!({"name": "B"})).unwrap();
+    let b = h.app.session.open_drawing.unwrap();
+    h.app.run("drawing.set", json!({"name": "B2"})).unwrap();
+    let made = h.app.run("drawing.create", json!({"name": "A"})).unwrap();
+    let a = h.app.session.open_drawing.unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    h.frames(2);
+    h.app.run("drawing.sketch.create", json!({"owner": made["sheets"][0]["id"]})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[20, 20], [50, 20], [50, 25]], "ids": ["floor", "wall"]})).unwrap();
+    h.app.run("sketch.fillet", json!({"a": "floor", "b": "wall", "radius": 5})).unwrap();
+    let (text, undo) = status_notice(&mut h);
+    assert!(text.contains("line wall") && undo, "{text}");
+    let of = |id: u64| json!({"drawing": solidcraft_engine::doc::ids::encode(id)});
+    h.app.run("drawing.open", of(b)).unwrap();
+    assert_eq!(h.app.session.history_part(), Some(b));
+    let (other, undo) = status_notice(&mut h);
+    assert_eq!(other, text, "what the notice says still holds");
+    assert!(!undo, "Undo would take back a step of the other drawing");
+    h.app.run("drawing.open", of(a)).unwrap();
+    assert!(status_notice(&mut h).1, "back in its drawing, the step it names is the last again");
+    // Another design's tab has a history of its own, and showing it is no command either.
+    assert!(crate::documents::select_tab(&mut h.app, other_tab));
+    h.app.home.open = false;
+    h.frame();
+    let (shown, undo) = status_notice(&mut h);
+    assert_eq!(shown, text);
+    assert!(!undo, "Undo would act on the other design");
+    assert!(crate::documents::select_tab(&mut h.app, tab));
+    h.app.home.open = false;
+    h.frame();
+    assert!(status_notice(&mut h).1);
+}
+
+/// #35963: an id can be a whole sentence. One that reads like an engine message the app translates
+/// is still named as it is, in German too.
+#[test]
+fn a_fillets_notice_keeps_a_line_id_that_reads_like_an_engine_message() {
+    let id = "there is no body to cut or intersect in component 'A'; the tool may overlap 'B' in component 'C' — activate that component or pick the body as a target";
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.language = "de".into();
+    let _language = solidcraft_ui_text::scope("de");
+    assert_ne!(crate::i18n::tr_diagnostic(id), id, "German translates this sentence");
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[30,0],[30,5]],"ids":["floor", id]})).unwrap();
+    h.app.run("sketch.fillet", json!({"a":"floor","b":id,"radius":5})).unwrap();
+    let (msg, ..) = h.app.status.clone().unwrap();
+    assert!(msg.contains(id), "{msg}");
+}
+
 /// #1824 (review): the Chamfer window takes a corner's two lines the same way.
 #[test]
 fn chamfer_window_cuts_the_corner_between_two_picked_lines() {

@@ -50,6 +50,7 @@ mod envelope;
 mod eval;
 pub mod expr;
 pub mod face_anchor;
+pub mod face_numbers;
 mod feature_geometry;
 mod feature_refs;
 mod flush_join;
@@ -67,6 +68,7 @@ pub mod frame_corners;
 pub mod frame_layout;
 mod frame_multi_trim;
 mod frame_plate;
+mod frame_source;
 pub mod gpu_plan;
 pub mod gusset;
 pub mod hardware_catalog;
@@ -79,6 +81,8 @@ pub use format_offsets::linked_faces_selection_from_value;
 pub use format_offsets::sided_curves_selection_from_value;
 pub use format_offsets::text_regions_selection_from_value;
 pub use format_offsets::whole_profile_selection_from_value;
+pub use frame_source::FrameSource;
+pub use frame_source::{fill_frame_after_edit, fill_frame_after_move, fill_tools, frame_source};
 pub use inline_params::Defined;
 pub mod joint_plate;
 pub mod joints;
@@ -96,6 +100,7 @@ pub use metadata::Metadata;
 pub mod motion;
 pub mod notes;
 pub use notes::Note;
+pub mod bump_note;
 mod name_lookup;
 mod names;
 pub mod naming;
@@ -103,6 +108,8 @@ pub mod occurrence_mirror;
 mod occurrence_tree;
 mod params;
 pub mod parting_draft;
+mod pattern_pieces;
+pub use pattern_pieces::{PatternPieces, names_follow_copies, pattern_pieces, pattern_with_names_followed};
 pub mod persistent_name;
 pub mod physical_material;
 mod piece_names;
@@ -114,6 +121,7 @@ mod point_expr;
 mod points;
 mod profile_refs;
 pub mod progress;
+mod refused_faces;
 pub mod routes;
 pub mod worker_scope;
 pub use thread_forms::ScrewThread;
@@ -122,6 +130,7 @@ pub use thread_forms::series_sizes;
 pub use thread_forms::tapped_thread;
 pub use thread_forms::thread_series;
 mod walk;
+pub use profile_refs::MAX_SIDED_PROFILES;
 pub use profile_refs::WHOLE_PROFILE_TOO_MANY_CURVES;
 pub use profile_refs::crossing_loop_notes;
 pub use profile_refs::profile_fallback_notes;
@@ -129,6 +138,7 @@ pub use profile_refs::profile_selection_indices;
 pub use profile_refs::profile_selection_indices_lenient;
 pub use profile_refs::{capture_profile_selection, picked_sides};
 pub use profile_refs::{default_profile_selection, material_profiles};
+pub use saved_radii::SavedRadii;
 pub mod plastic;
 mod plugin_screen;
 pub use plugin_screen::PluginScreen;
@@ -144,6 +154,7 @@ pub mod render_resources;
 pub mod render_settings;
 pub mod render_surface;
 pub mod render_texture_resources;
+pub mod saved_radii;
 pub mod saved_sections;
 pub use saved_sections::{SavedSection, SavedSectionPlane};
 pub mod shaft_spline;
@@ -193,6 +204,7 @@ pub mod thread_forms;
 pub mod tolerance;
 pub mod tspline_surface;
 pub mod weld_beads;
+pub mod weld_copy;
 pub mod weld_follow;
 // The weld builders live in solidcraft-feature-weld; doc keeps the paths they always had.
 pub use solidcraft_feature_weld::{
@@ -291,7 +303,6 @@ pub use eval::from_slope_height;
 pub use eval::hole_direction_at;
 pub use eval::hole_on_surface;
 pub use eval::hole_start;
-pub use eval::hole_through_recess_check;
 pub use eval::import_body_names;
 pub use eval::join_pieces_added;
 pub use eval::keep_one_sided_direction;
@@ -328,6 +339,7 @@ pub use eval::state_in_frame;
 pub use eval::state_in_frame_at;
 pub use eval::suggested_thread;
 pub use eval::suggested_thread_in;
+pub use eval::surface_edge_names;
 pub use eval::swept_cable_body;
 pub use eval::tab_slot::TabSlotJoint;
 pub use eval::tab_slot::TabSlotLeftOut;
@@ -350,7 +362,9 @@ pub use eval::world_state_reusing;
 pub use eval::{BlendPick, blend_picks};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
 #[doc(hidden)]
-pub use eval::{edge_flange_cut_salt, mirror_torus_salt};
+pub use eval::{SpoiledImports, with_spoiled_imports};
+#[doc(hidden)]
+pub use eval::{edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size};
 pub use eval::{installation_now, solved_shape};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
@@ -420,6 +434,93 @@ pub enum DocError {
     /// 0; `what` is the curve or edge, as the user sees it.
     #[error("loft connector {} has no point on section {}: {what} is not on the section any more; move the connector or remove it", .connector + 1, .section + 1)]
     LoftConnectorLost { connector: usize, section: usize, what: String },
+    /// A feature refused some faces of its body: `message` says why in words, as the feature's
+    /// error always reads; `faces` lists them, grouped by why, for a dialog to list and light;
+    /// `code`, the failure code of the kernel call that refused them, where one did.
+    #[error("{message}")]
+    RefusedFaces { message: String, faces: Box<RefusedFaces>, code: Option<solidcraft_kernel::ErrorCode> },
+}
+
+/// Faces a feature refused ([`DocError::RefusedFaces`]), as faces of the body before the feature.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefusedFaces {
+    /// The body the faces are on.
+    pub body: String,
+    /// What the feature was asked to do, for the short line a dialog shows above the list
+    /// ("Can't draft one face at 20°."); the error's own words stay its message.
+    pub head: RefusedHead,
+    pub groups: Vec<RefusedGroup>,
+}
+
+/// What a feature that refused faces was asked to do ([`RefusedFaces`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum RefusedHead {
+    /// Draft faces by `degrees`.
+    Draft { degrees: f64 },
+}
+
+/// The faces refused for one reason ([`RefusedFaces`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefusedGroup {
+    /// Why: a dialog says it, and what to do, in its own words.
+    pub why: RefusedWhy,
+    pub faces: Vec<RefusedFace>,
+}
+
+/// Why faces were refused ([`RefusedGroup`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RefusedWhy {
+    /// The face closes to nothing between the faces beside it as they move.
+    Closes,
+    /// An edge of the face closes to nothing as the faces move.
+    EdgeVanishes,
+    /// The moved faces' outlines cross.
+    LoopsCross,
+    /// A gap in the moved faces' outlines can't be bridged.
+    LoopGap,
+    /// The body built fails the kernel's check.
+    FailsCheck,
+    /// The body built isn't one solid.
+    NotManifold,
+    /// The kernel refused the face for a reason it doesn't name.
+    Other,
+}
+
+/// What kind of face a refused face is ([`RefusedFace`]), in the words a dialog lists it by:
+/// from its surface and how it lies against the pull, as the kernel reports them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RefusedKind {
+    /// A plane along the pull.
+    Wall,
+    /// A plane at a slant to the pull (one already tilted).
+    TaperedWall,
+    /// A plane across the pull, or a surface with no analytic form.
+    Face,
+    /// A cylinder across the pull with the material outside it: a hole or an inside round.
+    HoleWall,
+    /// A cylinder or cone along the pull: a hole's wall or a boss's (the kernel doesn't say
+    /// which side its material is on yet).
+    RoundWall,
+    /// A fillet or edge round, a torus, or any other cylinder.
+    Round,
+    /// A sphere: where three rounds meet.
+    CornerRound,
+}
+
+/// One refused face ([`RefusedGroup`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefusedFace {
+    /// The face, in the body's face order.
+    pub face: usize,
+    /// Its name in the design (`F15:side`), for hover text and copied details.
+    pub name: String,
+    /// The feature that made it, when the design has it.
+    pub feature: Option<String>,
+    /// What kind of face it is.
+    pub kind: RefusedKind,
 }
 
 /// A projection of a sketch whose named face or edge is gone ([`DocError::LostProjections`]).
@@ -483,9 +584,18 @@ impl DocError {
     }
 }
 
+/// How the edge a round or chamfer beside a patch asks for is named in an upgraded design, before the
+/// patches' names and a `)` (`format/v99/patch-3d-loop-arc-names.rs`).
+pub(crate) const LOST_CHAIN: &str = "lost-tangent-chain(";
+
 /// What a feature that lost a reference says ([`DocError::Reselect`]).
 fn reselect_message(feature: &str, reference: &str) -> String {
     let feature = if feature.is_empty() { "this feature" } else { feature };
+    if let Some(patches) = reference.split_once(LOST_CHAIN).and_then(|(_, rest)| rest.strip_suffix(')')) {
+        return format!(
+            "{feature}: it was saved with a side of `{patches}` and with other edges it followed round their outlines, and can't keep both; edit it and select the rest of those outlines"
+        );
+    }
     format!("{feature}: the reference `{reference}` no longer exists as it was picked; reselect it")
 }
 

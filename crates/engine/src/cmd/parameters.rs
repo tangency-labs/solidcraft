@@ -46,7 +46,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CHANGE_CONTRACT)
         .output(output_schema_for::<ParamChanged>)
         .params(
-        "name, expression (number or text), unit?: a unit expressions know (mm, in, deg, kg, mm³, m²…; every one is listed in \
+        "name, expression (number or text), value?: another name for expression (read when expression is not given as a number or text), \
+         unit?: a unit expressions know (mm, in, deg, kg, mm³, m²…; every one is listed in \
          docs/book/src/guide/parameters.md), \"\" or text (new parameters default to their value's kind's unit, a length the design's units; a text \
          parameter's expression is its text, quotes round it optional, or a words expression it is built from, which it follows: \
          'STRIP-' + number(k, 0); sketch texts' words are built from it), comment?, \
@@ -73,7 +74,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("new")
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<ParamAdded>)
-        .params("name, expression, unit?: as parameters.change (text: a text parameter, its expression the text), comment?, favorite?: bool"),
+        .params(
+            "name, expression, value?: another name for expression (read when expression is not given as a number or text), unit?: as \
+             parameters.change (text: a text parameter, its expression the text), comment?, favorite?: bool",
+        ),
     CommandSpec::new("parameters.rename", "Rename Parameter", crate::checked!("parameters.rename", rename))
         .icon("rename")
         .contract(&RENAME_CONTRACT)
@@ -723,7 +727,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn group_input<T: serde::de::DeserializeOwned>(cmd: &str, p: &Value) -> Result<T> {
-    serde_json::from_value(p.clone()).map_err(|why| bad(cmd, why.to_string()))
+    crate::schema::read(cmd, p)
 }
 
 fn create_group(s: &mut Session, p: &Value) -> Result<Value> {
