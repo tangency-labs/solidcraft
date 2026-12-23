@@ -28,8 +28,8 @@
 //! other: a point of each boundary is classified in the other body, `Yes` when one is
 //! inside its material, `No` when both are outside. A classification on the other's boundary
 //! or not decided is no answer. If the bracket still straddles `tol` after the first
-//! [`FIRST_CONTACT_PAIRS`], a radial gap between the entire solids can prove separation (a pin
-//! in a through bore). Where it does not, the bracket is refined up to [`MAX_CONTACT_PAIRS`];
+//! [`FIRST_CONTACT_PAIRS`], a radial gap between the entire bodies, solids or open surfaces,
+//! can prove separation (a pin in a through bore). Where it does not, the bracket is refined up to [`MAX_CONTACT_PAIRS`];
 //! still straddling there, the answer is [`Verdict::Undecided`] with the bracket.
 //!
 //! Deviations: none (no upstream counterpart). No recursion: the pairs wait on a heap.
@@ -61,6 +61,7 @@ use crate::surface::implicit::AnalyticSupport;
 use crate::surface::plane::Plane;
 use crate::surface::procedural_blend::NetScope;
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::brep::p1::regions;
 use crate::topology::brep::p2::{is_manifold_solid, ArenaNotifyState};
 use crate::topology::brep::p3::brep_copy;
 use crate::topology::brep::p5::transform_with_notifications;
@@ -2852,8 +2853,9 @@ fn planar_trim_certifies(
 }
 
 /// Whether every face of `brep` is certified to lie outside the open cylinder
-/// `r < cyl.radius - cyl.eps`. Since `{r < R}` is connected and unbounded while `brep` is a
-/// bounded closed manifold solid, this certifies that the entire solid lies in `r >= R`.
+/// `r < cyl.radius - cyl.eps`. Since `{r < R}` is connected and unbounded while the material
+/// of `brep` is bounded by its faces, this certifies that the entire body lies in `r >= R`:
+/// a solid cannot hold the cylinder in its material, and an open surface is only its faces.
 fn body_outside_cylinder(
     k: &Kernel,
     brep: &mut Brep,
@@ -2980,10 +2982,24 @@ fn usable_radial_gap(clearance: Result<Option<f64>>, upper: f64) -> Result<Optio
     }
 }
 
+/// Whether the faces of `b` bound all its material: a manifold solid, or a body with no
+/// material (an open surface). A region the kernel is unsure of is an error.
+fn faces_bound_the_material(b: &Brep) -> Result<bool> {
+    let mut material = false;
+    for r in regions(b, None)? {
+        material |= region_material(b, r)?;
+    }
+    Ok(!material || is_manifold_solid(b)?)
+}
+
 /// A hole in a planar trim can keep the patch boxes overlapping. Try two cylinders
 /// about the *same* axis instead. Distance to the axis is 1-Lipschitz, so if every
-/// point of one solid has radius at most r and every point of the other at least R,
+/// point of one body has radius at most r and every point of the other at least R,
 /// their distance is at least R - r. A single separating cylinder would allow touch.
+///
+/// Neither body has to be closed: the two tests bound each face with its edges, and the
+/// space inside r and the space outside R each reach past both bodies without crossing
+/// the other's faces, so neither lies in the other's material.
 fn radial_clearance(
     k: &Kernel,
     a: &mut Brep,
@@ -2992,11 +3008,7 @@ fn radial_clearance(
     pb: &Prepared,
     tol: f64,
 ) -> Result<Option<f64>> {
-    if !is_manifold_solid(a)?
-        || !is_manifold_solid(b)?
-        || no_unsure_region(a).is_err()
-        || no_unsure_region(b).is_err()
-    {
+    if !faces_bound_the_material(a)? || !faces_bound_the_material(b)? {
         return Ok(None);
     }
     let Some(scale) = box_union_scale(body_box(k, a)?, body_box(k, b)?) else {
