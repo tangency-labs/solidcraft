@@ -8558,7 +8558,9 @@ fn a_round_edges_near_and_far_sides_are_dimensioned_to() {
     let (mut s, front) = doorstop();
     let up = Vec2::new(0.0, 1.0);
     let from_top_centre = |p: Vec3, radius: f64| (p.dist(Vec3::new(20.0, 0.0, 30.0)) - radius).abs() < 1e-6;
-    let arc = stop_edge(&s, |p| from_top_centre(p, 20.0) && p.z > 30.0 - 1e-9);
+    // The half-round top is two edges, met where the cylinder's halves join, at (3.6, 41.5) from
+    // the front: the one to the right of there is the one that reaches the top, x = 20.
+    let arc = stop_edge(&s, |p| from_top_centre(p, 20.0) && p.z > 30.0 - 1e-9 && p.x > 3.0);
     let hole = stop_edge(&s, |p| from_top_centre(p, 5.0));
     let bottom = stop_edge(&s, |p| p.z.abs() < 1e-9);
     let side = |s: &Session, edge: usize, high: bool| picked_extreme(s, front, "Stop", edge, &[], up, high);

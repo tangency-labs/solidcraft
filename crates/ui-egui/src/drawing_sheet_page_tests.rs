@@ -2532,11 +2532,12 @@ fn dimension_tool_reads_a_torus_outline_as_its_tube_radius() {
     assert_eq!(dims(&h), before);
 }
 
-/// A cone's or a sphere's outline picked after an edge makes no dimension with it: the second pick
-/// is refused with the reason, and the edge stays picked. Part of a cone (cut along its axis, one
-/// outline left) is refused by the engine as not a whole cone.
+/// A cone's outline picked after an edge makes no dimension with it: the second pick is refused
+/// with the reason, and the edge stays picked. A sphere's outline after a straight edge is taken
+/// (#35223): the dimension runs from the flat face beside the edge to the sphere's far side. Part
+/// of a cone (cut along its axis, one outline left) is refused by the engine as not a whole cone.
 #[test]
-fn dimension_tool_refuses_a_cone_or_sphere_outline_after_an_edge_and_part_of_a_cone() {
+fn dimension_tool_takes_a_sphere_outline_after_an_edge_but_refuses_a_cone_and_part_of_one() {
     use crate::drawing_workspace::dimension::{picked_shapes, refusal};
     let cone =
         ("solid.cone", json!({"radius": 6, "top_radius": 3, "height": 100, "base": [0, 0, 0], "axis": "X", "body_name": "Cone", "operation": "new"}));
@@ -2554,10 +2555,17 @@ fn dimension_tool_refuses_a_cone_or_sphere_outline_after_an_edge_and_part_of_a_c
     let mut h = side_on_dimensioning(&[block, ball], &[]);
     let edge = first_line(&mut h, (100.0, 180.0), (0.05, 0.0), 600, |s| s["kind"] == "edge");
     let outline = first_line(&mut h, (150.0, 180.0), (-0.05, 0.0), 600, |s| s["kind"] == "silhouette");
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
     click_paper(&mut h, edge.0, edge.1);
     click_paper(&mut h, outline.0, outline.1);
-    assert_eq!(picked_shapes(&h.app).len(), 1, "the edge stays picked, the sphere's outline is refused");
-    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(tr!("ui.drawing_dimension_tool.measures_nothing")));
+    let status = h.app.status.as_ref().map(|s| s.0.clone());
+    assert_eq!(picked_shapes(&h.app).len(), 2, "the sphere's outline is taken after the edge: {status:?}");
+    click_paper(&mut h, 140.0, 200.0);
+    assert_eq!(refusal(&h.app), None);
+    // The block's left face is at x = -40 and the ball of radius 10 at x = 0 reaches x = 10.
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["faces"].is_object(), "{read}");
+    assert!((read["value"].as_f64().unwrap() - 50.0).abs() < 1e-9, "{read}");
     // Half a cone: cut along its axis, its upper outline left.
     let cut = ("solid.box", json!({"corner": [-5, -10, -10], "length": 110, "width": 20, "height": 10, "operation": "cut"}));
     let mut h = side_on_dimensioning(&[cone, cut], &[(140.0, 180.75)]);
