@@ -7,7 +7,9 @@
 //! (`crate::native::smlib_shared_operand_ordered`); where that fails, the operation is done again
 //! with the operands as the record keeps them, as before.
 
-pub(crate) use smlib::{boolean as smlib_boolean, union_all as smlib_union_all};
+#[cfg(test)]
+pub(crate) use smlib::tries;
+pub(crate) use smlib::{boolean as smlib_boolean, stopped, union_all as smlib_union_all};
 
 mod smlib {
     use solidcraft_smlib::{BooleanOp, CheckLevel};
@@ -20,6 +22,18 @@ mod smlib {
     use crate::ops::BoolOp;
     use crate::validation::Step;
     use crate::{KernelError, Result, record};
+
+    #[cfg(test)]
+    thread_local! {
+        /// For tests: how often this thread ran a boolean of two bodies, second tries counted.
+        static TRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// For tests: the count of [`TRIES`].
+    #[cfg(test)]
+    pub(crate) fn tries() -> usize {
+        TRIES.get()
+    }
 
     fn failed(what: &str, e: impl crate::Cause) -> KernelError {
         crate::smlib_error(format!("SMLib boolean: {what}"), e)
@@ -37,9 +51,47 @@ mod smlib {
     /// `a` and `b` combined by `op` in SMLib, with the history SMLib's tags give (none where a
     /// body's face and edge order cannot be matched to SMLib's). `None`: the result is empty.
     /// Where it fails and a contact of the two could be read otherwise, it is tried again with
-    /// that reading ([`solidcore_ops::session::settling_contacts`], #36480).
+    /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), and where a body with
+    /// a spherical face still fails, once more with the latitudes on it found the other way
+    /// ([`settled`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
-        solidcore_ops::session::settling_contacts(|| boolean_as_read(a, b, op), |r| stands(r.as_ref().map(Option::as_ref)))
+        let contacts = || solidcore_ops::session::settling_contacts(|| boolean_as_read(a, b, op), |r| stands(r.as_ref().map(Option::as_ref)));
+        settled(&[a, b], contacts, |r| passes(r.as_ref().map(Option::as_ref), &[a, b]))
+    }
+
+    /// `attempt`, tried again with every latitude taken from the distance to the axis where one of
+    /// `operands` has a spherical face and the first answer fails `passes`
+    /// ([`solidcore_ops::session::settling_latitudes`], #37283).
+    fn settled<T>(operands: &[&Body], attempt: impl FnMut() -> T, passes: impl Fn(&T) -> bool) -> T {
+        let mut attempt = attempt;
+        let ball =
+            |b: &&Body| !b.is_mesh() && b.kernel_record().faces.iter().any(|f| matches!(f.surface, solidcore_record::brep::Surface::Sphere { .. }));
+        if operands.iter().any(ball) { solidcore_ops::session::settling_latitudes(attempt, passes) } else { attempt() }
+    }
+
+    /// Whether the feature takes the answer of a boolean of `operands`: a body the full check
+    /// accepts or that fails only what `operands` already fail
+    /// ([`would_keep`](crate::validation::would_keep)), an empty result, or stopped work. The
+    /// check of a step that leaves it to the end of the feature is made here and kept with the
+    /// body, so the feature's end does not check the body again. A solid turned inside out can
+    /// pass the check, so the body is to measure as well ([`measures`]).
+    fn passes(r: std::result::Result<Option<&Body>, &KernelError>, operands: &[&Body]) -> bool {
+        match r {
+            Ok(Some(body)) => {
+                let kept = crate::validation::step() != Step::Defer
+                    || crate::validation::would_keep("SMLib boolean", body, operands).unwrap_or_else(|e| stopped(&e));
+                kept && measures(body)
+            }
+            Ok(None) => true,
+            Err(e) => stopped(e),
+        }
+    }
+
+    /// Whether `body` has a measure: a solid of positive volume, or a sheet, which has none and
+    /// measures 0. Its volume is integrated, and kept with the body, only where the cheap answer
+    /// does not settle it. `true` for stopped work, which is not to be tried again.
+    fn measures(body: &Body) -> bool {
+        crate::blend::clearly_encloses_volume(body) || body.measured_volume().map_or_else(|e| stopped(&e), |_| true)
     }
 
     /// Whether the answer of a boolean stands, asked where a contact in it was in doubt: a body
@@ -58,12 +110,14 @@ mod smlib {
     }
 
     /// Whether `e` is work that was stopped, not an answer about the bodies.
-    fn stopped(e: &KernelError) -> bool {
+    pub(crate) fn stopped(e: &KernelError) -> bool {
         matches!(e, KernelError::Stopped(_)) || crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
     }
 
     /// [`boolean`] with the contacts read as this thread's calls read them.
     fn boolean_as_read(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+        #[cfg(test)]
+        TRIES.set(TRIES.get() + 1);
         a.require_brep("a boolean")?;
         b.require_brep("a boolean")?;
         let shaft = if op == BoolOp::Cut
@@ -190,7 +244,8 @@ mod smlib {
     /// the result's history is over `bodies` in order. At least one body. Tried again as
     /// [`boolean`] is.
     pub(crate) fn union_all(bodies: &[&Body]) -> Result<Body> {
-        solidcore_ops::session::settling_contacts(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)))
+        let contacts = || solidcore_ops::session::settling_contacts(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)));
+        settled(bodies, contacts, |r| passes(r.as_ref().map(Some), bodies))
     }
 
     /// [`union_all`] with the contacts read as this thread's calls read them.
