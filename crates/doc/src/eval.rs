@@ -241,6 +241,8 @@ pub struct ModelBody {
     /// Unresolved repair defect on a body produced by [`FeatureKind::Repair`] while SMLib still
     /// refuses it or its check still fails (`FaceSource::Imported` is cleared by repair).
     pub(crate) repair_issue: Option<Arc<kernel::ImportIssue>>,
+    /// For a mesh Reduce Mesh made: what it was made from.
+    pub(crate) mesh_inputs: Option<Arc<crate::lineage::MeshInputs>>,
     /// Counts `ModelBody::clone` calls in evaluation-cost tests.
     #[cfg(test)]
     _clone_counter: cost_tests::CountedBodyClone,
@@ -616,6 +618,7 @@ impl ModelBody {
             cuts: Default::default(),
             sections: Default::default(),
             repair_issue: None,
+            mesh_inputs: None,
             #[cfg(test)]
             _clone_counter: Default::default(),
         }
@@ -38086,7 +38089,7 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::MeshConvert { body, tolerance, method, repair } => {
+        FeatureKind::MeshConvert { body, tolerance, method, repair, named_by_inputs } => {
             let tolerance = val(vals, tolerance, Kind::Length)?;
             let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let source = st.bodies.get(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -38094,6 +38097,7 @@ fn eval_feature_kind(
                 return Err(DocError::Invalid("activate the mesh body's component before converting it".into()));
             }
             let (positions, triangles) = source.body.triangle_mesh().ok_or_else(|| DocError::Invalid("select a mesh body".into()))?;
+            let inputs = crate::lineage::MeshInputs::of_conversion(source, tolerance, *method, *repair);
             // Repair first, when asked, then convert the repaired mesh by either method.
             let repaired = if *repair { Some(repaired_mesh(positions, triangles)?) } else { None };
             let (positions, triangles) = match &repaired {
@@ -38147,7 +38151,7 @@ fn eval_feature_kind(
                 Some(stored) if !stored.is_empty() && stored != source.name => unique_body_name(st, stored),
                 _ => source.name.clone(),
             };
-            let result = ModelBody::traced_new(name, converted, f.id);
+            let result = ModelBody::traced_new(name, converted.with_mesh_inputs(inputs.as_deref(), *named_by_inputs), f.id);
             let target = st.bodies.get_mut(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             *target = result;
             Ok(())
@@ -38187,11 +38191,15 @@ fn eval_feature_kind(
             let name = copy_body_name(st, f, 0, &format!("{body} Reduced"));
             // A stored placement for the new body takes precedence. Otherwise materialize the
             // source offset in its geometry: no new document placement is needed.
-            let result = match source_offset.filter(|_| !doc.body_offsets.contains_key(&name)) {
+            let offset = source_offset.filter(|_| !doc.body_offsets.contains_key(&name));
+            let result = match offset {
                 Some(offset) => kernel::transform_matrix(&result, offset)?,
                 None => result,
             };
-            st.bodies.push(ModelBody::new(name, result, f.id));
+            let inputs = crate::lineage::MeshInputs::of_reduction(source, target, offset.as_ref(), &result);
+            let mut reduced = ModelBody::new(name, result, f.id);
+            reduced.mesh_inputs = inputs.map(Arc::new);
+            st.bodies.push(reduced);
             Ok(())
         }
         FeatureKind::Repair { body, gap, patch_holes } => {

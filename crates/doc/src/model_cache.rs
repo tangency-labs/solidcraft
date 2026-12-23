@@ -670,6 +670,9 @@ impl Writer {
         if let Some(issue) = &b.repair_issue {
             r["repair_issue"] = serde_json::to_value(issue.as_ref()).ok()?;
         }
+        if let Some(inputs) = &b.mesh_inputs {
+            r["mesh_inputs"] = serde_json::to_value(inputs.as_ref()).ok()?;
+        }
         // The kernel body's own encoding keeps no colour names: the file's names for its paint.
         if let Some(paint) = b.body.paint() {
             let faces: Vec<Json> = paint.faces.iter().filter_map(|f| Some(json!([f.face, f.name.as_ref()?]))).collect();
@@ -1352,6 +1355,10 @@ impl SavedModel {
             if let Some(issue) = r.get("repair_issue") {
                 let issue: kernel::ImportIssue = decode(issue).map_err(|_| bad("saved model: repair issue"))?;
                 b.repair_issue = Some(Arc::new(issue));
+            }
+            if let Some(inputs) = r.get("mesh_inputs") {
+                let inputs: crate::lineage::MeshInputs = decode(inputs).map_err(|_| bad("saved model: mesh inputs"))?;
+                b.mesh_inputs = Some(Arc::new(inputs));
             }
             if let Some(names) = r.get("paint_names")
                 && let Some(paint) = b.body.paint()

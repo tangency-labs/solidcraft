@@ -343,6 +343,29 @@ impl Traced {
         }
     }
 
+    /// This converted mesh, its faces also known by the digest of the conversion's inputs
+    /// (`mesh:<digest>:from:<inputs>:face:<k>`, see [`MeshInputs`]). That is their name when
+    /// `named`. In a design saved before, the name stays the one without it, which the names of
+    /// later faces are made from (a fillet's, a piece's), and this one is a synonym.
+    pub fn with_mesh_inputs(mut self, inputs: Option<&str>, named: bool) -> Traced {
+        if let (Some(inputs), Some(lineage)) = (inputs, self.lineage.as_mut()) {
+            for operand in &mut lineage.operands {
+                if let Operand::Made(roles) = operand.as_ref() {
+                    let named = |role: &String| match role.split_once(":face:") {
+                        Some((mesh, face)) => {
+                            let from = format!("{mesh}:from:{inputs}:face:{face}");
+                            if named { vec![from, role.clone()] } else { vec![role.clone(), from] }
+                        }
+                        None => vec![role.clone()],
+                    };
+                    let roles = roles.iter().map(|names| names.iter().flat_map(named).collect()).collect();
+                    *operand = Arc::new(Operand::Made(roles));
+                }
+            }
+        }
+        self
+    }
+
     /// Label this instance of a tool. A cached or moved tool can have the same geometry but
     /// belong to a different sketch point.
     pub fn with_part_prefix(mut self, prefix: Option<&str>) -> Traced {
@@ -887,6 +910,86 @@ fn mesh_faces_named(body: Body, prefix: &[u8], order: u32, kind: u8, positions: 
     let digest = format!("{:x}", hash.finalize());
     let roles = (0..body.face_count()).map(|face| vec![format!("mesh:{digest}:face:{face}")]).collect();
     Traced::made(body, Some(roles))
+}
+
+/// What a mesh the kernel worked out was made from: the mesh and options the user gave. Reduce
+/// Mesh and Convert Mesh's repair can give other triangles in a later build for the same inputs,
+/// and a converted face's name holds a digest of the triangles. This tells such a change from an
+/// edit of the design (#37134).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct MeshInputs {
+    /// Digest of the mesh as made. A body whose mesh was changed since is not what this describes.
+    mesh: String,
+    /// Digest of the inputs.
+    inputs: String,
+}
+
+impl MeshInputs {
+    /// The inputs of `reduced`, a reduction of `source` to `target` triangles, placed by `offset`.
+    pub(crate) fn of_reduction(source: &crate::ModelBody, target: usize, offset: Option<&crate::Mat>, reduced: &Body) -> Option<MeshInputs> {
+        use sha2::{Digest, Sha256};
+        let (_, source) = MeshInputs::of_body(source)?;
+        let mut hash = Sha256::new();
+        hash.update(b"solidcraft-mesh-reduction-inputs-v1");
+        hash.update(source.as_bytes());
+        hash.update((target as u64).to_le_bytes());
+        for value in offset.into_iter().flatten().flatten() {
+            hash.update(value.to_bits().to_le_bytes());
+        }
+        let (positions, triangles) = reduced.triangle_mesh()?;
+        Some(MeshInputs { mesh: mesh_digest(positions, triangles), inputs: format!("{:x}", hash.finalize()) })
+    }
+
+    /// Whether the kernel worked out the mesh of `body`, and the digest of what it came from: the
+    /// mesh itself where nothing did.
+    fn of_body(body: &crate::ModelBody) -> Option<(bool, String)> {
+        let (positions, triangles) = body.body.triangle_mesh()?;
+        let mesh = mesh_digest(positions, triangles);
+        Some(match body.mesh_inputs.as_deref().filter(|made| made.mesh == mesh) {
+            Some(made) => (true, made.inputs.clone()),
+            None => (false, mesh),
+        })
+    }
+
+    /// The digest of a conversion's inputs that its face names carry: `None` when nothing the
+    /// kernel worked out lies between them and the converted mesh, whose own digest says it all.
+    pub(crate) fn of_conversion(source: &crate::ModelBody, tolerance: f64, method: crate::MeshConvertMethod, repair: bool) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        if source.mesh_inputs.is_none() && !repair {
+            return None;
+        }
+        let (derived, source) = MeshInputs::of_body(source)?;
+        if !derived && !repair {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"solidcraft-mesh-conversion-inputs-v1");
+        hash.update(source.as_bytes());
+        hash.update(tolerance.to_le_bytes());
+        let method = match method {
+            crate::MeshConvertMethod::Standard => 0,
+            crate::MeshConvertMethod::Reconstruct => 1,
+        };
+        hash.update([method, u8::from(repair)]);
+        // 64 bits of it: a piece's name lists the faces around it in a bounded length.
+        Some(format!("{:x}", hash.finalize()).chars().take(16).collect())
+    }
+}
+
+/// Digest of a mesh's positions, by their exact bits, and triangles.
+fn mesh_digest(positions: &[Vec3], triangles: &[[u32; 3]]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update((positions.len() as u64).to_le_bytes());
+    for p in positions {
+        for coordinate in [p.x, p.y, p.z] {
+            hash.update(coordinate.to_bits().to_le_bytes());
+        }
+    }
+    for index in triangles.iter().flatten() {
+        hash.update(index.to_le_bytes());
+    }
+    format!("{:x}", hash.finalize())
 }
 
 /// Faces named by their place in a body built as a whole (an imported part's faces in the

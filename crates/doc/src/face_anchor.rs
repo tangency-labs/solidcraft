@@ -1164,6 +1164,13 @@ impl Document {
             Ok(indices) => return Ok((indices, None)),
             Err(error) => error,
         };
+        // A converted mesh's face that another build named: the one its saved point lies on.
+        if matches!(target.certificate, Some(crate::config::FaceCertificate::Lineage))
+            && body.definition_name() == target.body
+            && let Some(face) = crate::name_lookup::reconverted_face_on(body, &target.name, target.point)
+        {
+            return Ok((vec![face], None));
+        }
         let Some(crate::config::FaceCertificate::ExtrudeCap { sketch, high, outer, holes }) = &target.certificate else { return Err(error) };
         let exact = |source: &Option<solidcraft_kernel::FaceSource>| {
             matches!(source, Some(solidcraft_kernel::FaceSource::CertifiedExtrudeCap { producer, sketch: from, high: end, outer: around, holes: inside, .. })
