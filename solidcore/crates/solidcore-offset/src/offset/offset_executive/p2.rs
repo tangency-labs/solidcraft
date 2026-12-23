@@ -3283,8 +3283,14 @@ impl OffsetExecutive {
             // the open face's copy comes out with a wrong outline, the pocket stays solid and
             // nothing else says so. Points that every correct shell hollows are tried against
             // the regions kept (`cavity::solid_where_hollow`); where one is solid, the body is
-            // refused, as it was before such a face was rebuilt.
-            if self.rebuilt_with_seam
+            // refused, as it was before such a face was rebuilt. (solidcraft#38155) So is a face
+            // of several loops rebuilt beside its seam, one of whose loops can still cross
+            // itself: the one region the merge closed could then be a sliver outside the body,
+            // and the difference gave the body back unhollowed. Refused, the shell is tried
+            // again with the seam turned clear of the holes (`shell_trying_clearances`).
+            // `merge::leaves_doubled_edge` is not asked there: it reads the merge before
+            // `make_manifold` drops the loose pieces, and could refuse a sound cavity.
+            if (self.rebuilt_with_seam || (self.rebuilt_beside_seam && self.inset()))
                 && manifold_ok
                 && self.operation() == OffsetOperation::SolidOffset
                 && brep_is_manifold_solid(original)?
