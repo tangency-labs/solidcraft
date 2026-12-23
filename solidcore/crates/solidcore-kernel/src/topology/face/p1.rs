@@ -1671,11 +1671,51 @@ fn remove_uv_trim_curves_notifying(
         .with_status(SM_ERR_NULL_POINTER)
         .into_error()
     })?;
-    for eu in eu1::faceuse_edgeuses(b, fu, false, None)? {
+    let max_eu_steps = b.edgeuses().len();
+    let mut to_clear: Vec<(EdgeuseId, Option<EdgeuseId>)> = Vec::new();
+    for &lu in &b.faceuse(fu)?.loopuses {
+        let Some(start) = eu1::loopuse_start_edgeuse(b, lu)? else {
+            continue;
+        };
+        let mut cur = Some(start);
+        let mut steps = 0usize;
+        while let Some(eu) = cur {
+            if steps > max_eu_steps {
+                return Err(SolidError::invalid_input(
+                    "topology::loopuse",
+                    "loop use CCW chain does not close",
+                ));
+            }
+            steps += 1;
+            let eu_rec = b.edgeuse(eu)?;
+            let next = eu_rec.ccw;
+            let eu_has_trim = eu_rec.uv_trim_curve.is_some();
+            match eu1::mate(b, eu) {
+                Ok(mate_eu) => {
+                    let mate_has_trim = match mate_eu {
+                        Some(m) => b.edgeuse(m)?.uv_trim_curve.is_some(),
+                        None => false,
+                    };
+                    if eu_has_trim || mate_has_trim {
+                        to_clear.push((eu, mate_eu));
+                    }
+                }
+                Err(e) => {
+                    ignore_status(Err::<(), _>(e))?;
+                }
+            }
+            if next == Some(start) {
+                break;
+            }
+            cur = next;
+        }
+    }
+    for (eu, mate_eu) in to_clear {
         // status ignored upstream
-        ignore_status(eu1::set_uv_trim_curve(
+        ignore_status(eu1::set_uv_trim_curve_with_mate(
             b,
             eu,
+            mate_eu,
             eu1::UvTrimCurveArg::Null,
             0.0,
             true,
@@ -5164,6 +5204,37 @@ mod seam_completion_fault_tests {
                 (sep - u_period).abs() < 1e-6,
                 "seam edge {e:?} uses lie on the same side: {p0:?} vs {p1:?}"
             );
+        }
+    }
+
+    #[test]
+    fn remove_uv_trim_curves_clears_present_and_noop_when_absent() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 10.0, 20.0, 30.0)
+                .unwrap();
+        let f0 = b.face_list()[0];
+        let fu = fp2::upward_faceuse(&b, f0).unwrap().unwrap();
+        let eus = eu1::faceuse_edgeuses(&b, fu, false, None).unwrap();
+        assert_eq!(eus.len(), 4);
+
+        // Safe no-op when trims are absent.
+        remove_uv_trim_curves(&mut b, f0).unwrap();
+        for &eu in &eus {
+            assert!(eu1::uv_trim_curve(&b, eu).unwrap().0.is_none());
+        }
+
+        // Install trims on every edgeuse of `f0`, then remove them.
+        for &eu in &eus {
+            let _ = get_or_create_uv_trim_curve(&k, &mut b, eu).unwrap();
+        }
+        assert!(eus
+            .iter()
+            .all(|&eu| eu1::uv_trim_curve(&b, eu).unwrap().0.is_some()));
+
+        remove_uv_trim_curves(&mut b, f0).unwrap();
+        for &eu in &eus {
+            assert!(eu1::uv_trim_curve(&b, eu).unwrap().0.is_none());
         }
     }
 }

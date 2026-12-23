@@ -1148,6 +1148,31 @@ fn a_round_ending_on_an_earlier_round_meshes_every_face_at_ultra() {
     });
 }
 
+/// A 20 mm cube with all twelve edges filleted at 10.001 mm, reduced to fit. SolidCraft 0.69.0
+/// saved it as `reduced-cube-half-side-0.69.0.sc` with the radius 9.99, the size its refusal
+/// named: the cube rounded so has the volume a^3 + 6 a^2 r + 3 pi a r^2 + 4/3 pi r^3, a = 20 - 2 r
+/// (its core, six slabs, twelve quarter rounds and eight corners of a ball). The search for the
+/// largest radius that fits now goes on to 10, half the side, where a = 0 and only the ball is left:
+/// it was refused, and builds (the blend family's pending result version,
+/// `blend-ball-filled-part.txt`). The saved rounds keep their size until they are given another.
+#[test]
+fn a_cube_reduced_to_fit_saved_by_0_69_0_keeps_its_size() {
+    let rounded = |r: f64| {
+        let a = 20.0 - 2.0 * r;
+        a * a * a + 6.0 * a * a * r + 3.0 * PI * a * r * r + 4.0 / 3.0 * PI * r * r * r
+    };
+    let mut fresh = Session::default();
+    run(&mut fresh, "solid.box", json!({"length": 20, "width": 20, "height": 20, "center": [0, 0, 0], "body_name": "Cube"}));
+    let mut edges = Vec::new();
+    for (a, b) in [(10, 10), (10, -10), (-10, 10), (-10, -10)] {
+        edges.extend([json!([0, a, b]), json!([a, 0, b]), json!([a, b, 0])]);
+    }
+    run(&mut fresh, "solid.fillet", json!({"edges": edges, "radius": 10.001, "fit": "reduce"}));
+    assert!((volume(&mut fresh) - rounded(10.0)).abs() < 1e-6, "built here: {}", volume(&mut fresh));
+
+    stays_as_saved_until_its_size_changes("reduced-cube-half-side-0.69.0.sc", "Round", 9.99, rounded(9.99), rounded(10.0));
+}
+
 /// The design of `rounded-rim-over-a-hole-0.67.1.sc` (#33635): a disc of radius 20, 10 thick,
 /// a hole of radius 0.5 at (18.5, 0) cut 2 down from the top, and the top rim rounded 3. The
 /// hole stands inside the round's band (the round's face reaches 17 from the axis), and its
@@ -2119,6 +2144,22 @@ fn a_tapered_round_beside_a_cavity_saved_by_0_69_0_stays_clear_of_it() {
     }
 }
 
+/// A design saved by the 0.69.0 release (#36654): a loft from a circle of 10 to a hexagon, joined to a
+/// plate, its whole foot rounded 1. The volume is held against the round's sections in solidcore-ops
+/// `a_circle_to_hexagon_loft_s_foot_is_rounded`. It opens and rebuilds as saved.
+#[test]
+fn a_round_of_a_lofted_foot_saved_by_0_69_0_rebuilds_as_saved() {
+    let saved = 48672.627963041676;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/hexagon-foot-round-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-3, "shown as saved: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("differently"), "{said}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()));
+    assert!((volume(&mut opened) - saved).abs() < 1e-3, "rebuilt as saved: {}", volume(&mut opened));
+}
+
 /// A design saved by the 0.69.0 release (#36573): a sphere of 50 joined with a 20 x 20 x 75 box from
 /// its centre, one upright edge leaving the sphere at its pole, the three edges there rounded 4. The
 /// same corner on the sphere's equator has the same volume (solidcore-ops
@@ -2532,6 +2573,88 @@ fn after_the_chamfer() -> [(&'static str, &'static str, serde_json::Value); 2] {
     ]
 }
 
+/// The tube of #37905, bore 35 and outer radius 45, 40 tall about Y, with `count` equal lugs in
+/// its bore: 20 degrees each, their top meeting the bore at y = 37.5, turned about Y from
+/// the +X side (the tube's own start) or, `aside`, from the Z axis.
+fn tube_with_lugs(count: u32, aside: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[35, 0], [45, 0], [45, 40], [35, 40]], "closed": true}));
+    run(&mut s, "solid.revolve", json!({"axis": "Y", "body_name": "Tube"}));
+    let lug = [[35.0, 37.5], [32.6, 36.0], [32.6, 32.7], [35.0, 30.3]];
+    let (plane, lug) = if aside { ("YZ", lug.map(|[x, y]| [y, x])) } else { ("XY", lug) };
+    run(&mut s, "sketch.create", json!({"plane": plane}));
+    run(&mut s, "sketch.line", json!({"points": lug, "closed": true}));
+    run(&mut s, "solid.revolve", json!({"axis": "Y", "angle": "20", "operation": "join", "name": "Lug"}));
+    if count > 1 {
+        run(&mut s, "solid.pattern.circular", json!({"features": ["Lug"], "axis": "Y", "count": count}));
+    }
+    s
+}
+
+/// The volume of [`tube_with_lugs`] with its bore's rim sharp: the tube, 40 pi (45^2 - 35^2), and
+/// each lug, a trapezium 7.2 tall on the bore and 3.3 tall at radius 32.6, turned through 20
+/// degrees: 2.4 / 6 (35 x 7.2 + 4 x 33.8 x 5.25 + 32.6 x 3.3) x pi / 9 (Simpson's rule, exact for r
+/// times a height linear in r).
+fn sharp_tube_with_lugs(count: u32) -> f64 {
+    let lug = 0.4 * (35.0 * 7.2 + 4.0 * 33.8 * 5.25 + 32.6 * 3.3) * PI / 9.0;
+    40.0 * PI * (45.0 * 45.0 - 35.0 * 35.0) + f64::from(count) * lug
+}
+
+/// What a chamfer `d` of the bore's rim takes: a triangle of area d^2 / 2, its centroid d / 3
+/// outside the bore, once round (Pappus).
+fn mouth_chamfer(d: f64) -> f64 {
+    2.0 * PI * (35.0 + d / 3.0) * d * d / 2.0
+}
+
+/// #37905: a 2.5 mm chamfer of the bore's rim ends just where the lugs' tops meet the bore. It was
+/// refused, naming 2.499 mm, for every lug clear of the bore's seam (a pattern's copies, or one lug
+/// turned aside), and built for the one lug on it. Three lugs: 32000 pi - 703.586 + 447.941 =
+/// 100275.320, the volume of the part chamfered before its lugs are joined.
+#[test]
+fn a_chamfer_that_ends_on_the_tops_of_lugs_in_its_bore_builds() {
+    let want3 = sharp_tube_with_lugs(3) - mouth_chamfer(2.5);
+    assert!((want3 - 100275.320).abs() < 1e-3, "{want3}");
+    let rim = json!([[-35, 40, 0]]);
+    for (count, aside) in [(1, false), (1, true), (2, false), (3, false)] {
+        // 2.4 stops short of the lugs, 2.5 touches them
+        for d in [2.4, 2.5] {
+            let mut s = tube_with_lugs(count, aside);
+            run(&mut s, "solid.chamfer", json!({"edges": rim, "distance": d}));
+            let want = sharp_tube_with_lugs(count) - mouth_chamfer(d);
+            let v = volume(&mut s);
+            assert!((v - want).abs() < 1e-3, "{count} lugs, aside {aside}, {d}: {v}, want {want}");
+            let bad = s.model.state().bodies[0].body.validity();
+            assert!(bad.is_empty(), "{count} lugs, aside {aside}, {d}: {bad:?}");
+        }
+        // a chamfer that runs in under the lugs is refused as before
+        let mut s = tube_with_lugs(count, aside);
+        let e = s.execute("solid.chamfer", &json!({"edges": rim, "distance": 2.6})).unwrap_err().to_string();
+        assert!(e.contains("the chamfer is larger than the faces beside its edges allow"), "{count} lugs, aside {aside}: {e}");
+    }
+}
+
+/// `chamfer-touching-lugs-refused-0.69.0.sc`, saved by 0.69.0: [`tube_with_lugs`] with three lugs, its
+/// rim's chamfer set by a parameter to 2.4 and the parameter then changed to 2.5, which 0.69.0
+/// refused, so the tube was saved with its rim sharp. This build makes the chamfer
+/// (`blend-chamfer-touching-a-lug.txt`). Opened, the tube is shown as saved, the rebuild says it came
+/// out differently and keeps it, and Undo shows it chamfered.
+#[test]
+fn a_chamfer_touching_lugs_refused_by_0_69_0_builds_when_opened() {
+    let sharp = sharp_tube_with_lugs(3);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-touching-lugs-refused-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - sharp).abs() < 1e-3, "as 0.69.0 saved it: {} against {sharp}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Tube came out differently") && said.contains("Undo"), "{said}");
+    assert!((volume(&mut opened) - sharp).abs() < 1e-3, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    let want = sharp - mouth_chamfer(2.5);
+    assert!((volume(&mut opened) - want).abs() < 1e-3, "chamfered: {} against {want}", volume(&mut opened));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+}
+
 /// What follows the chamfer of #36730 builds, on the bar whose top is one spline as on the one
 /// whose top is a line and a spline, the same shape: the same volume. Not
 /// the shell at 1 degree: its corners at the joint of the chamfer's two faces lie 0.007 apart, and
@@ -2672,84 +2795,82 @@ fn leaning_slot_round_reports_its_curvature_limit_through_commands() {
     assert!(after > 0.0 && after < want, "{after}, original exact volume {want}");
 }
 
-/// The tube of #37905, bore 35 and outer radius 45, 40 tall about Y, with `count` equal lugs in
-/// its bore: 20 degrees each, their top meeting the bore at y = 37.5, turned about Y from
-/// the +X side (the tube's own start) or, `aside`, from the Z axis.
-fn tube_with_lugs(count: u32, aside: bool) -> Session {
-    let mut s = Session::default();
-    run(&mut s, "sketch.create", json!({"plane": "XY"}));
-    run(&mut s, "sketch.line", json!({"points": [[35, 0], [45, 0], [45, 40], [35, 40]], "closed": true}));
-    run(&mut s, "solid.revolve", json!({"axis": "Y", "body_name": "Tube"}));
-    let lug = [[35.0, 37.5], [32.6, 36.0], [32.6, 32.7], [35.0, 30.3]];
-    let (plane, lug) = if aside { ("YZ", lug.map(|[x, y]| [y, x])) } else { ("XY", lug) };
-    run(&mut s, "sketch.create", json!({"plane": plane}));
-    run(&mut s, "sketch.line", json!({"points": lug, "closed": true}));
-    run(&mut s, "solid.revolve", json!({"axis": "Y", "angle": "20", "operation": "join", "name": "Lug"}));
-    if count > 1 {
-        run(&mut s, "solid.pattern.circular", json!({"features": ["Lug"], "axis": "Y", "count": count}));
-    }
-    s
-}
-
-/// The volume of [`tube_with_lugs`] with its bore's rim sharp: the tube, 40 pi (45^2 - 35^2), and
-/// each lug, a trapezium 7.2 tall on the bore and 3.3 tall at radius 32.6, turned through 20
-/// degrees: 2.4 / 6 (35 x 7.2 + 4 x 33.8 x 5.25 + 32.6 x 3.3) x pi / 9 (Simpson's rule, exact for r
-/// times a height linear in r).
-fn sharp_tube_with_lugs(count: u32) -> f64 {
-    let lug = 0.4 * (35.0 * 7.2 + 4.0 * 33.8 * 5.25 + 32.6 * 3.3) * PI / 9.0;
-    40.0 * PI * (45.0 * 45.0 - 35.0 * 35.0) + f64::from(count) * lug
-}
-
-/// What a chamfer `d` of the bore's rim takes: a triangle of area d^2 / 2, its centroid d / 3
-/// outside the bore, once round (Pappus).
-fn mouth_chamfer(d: f64) -> f64 {
-    2.0 * PI * (35.0 + d / 3.0) * d * d / 2.0
-}
-
-/// #37905: a 2.5 mm chamfer of the bore's rim ends just where the lugs' tops meet the bore. It was
-/// refused, naming 2.499 mm, for every lug clear of the bore's seam (a pattern's copies, or one lug
-/// turned aside), and built for the one lug on it. Three lugs: 32000 pi - 703.586 + 447.941 =
-/// 100275.320, the volume of the part chamfered before its lugs are joined.
-#[test]
-fn a_chamfer_that_ends_on_the_tops_of_lugs_in_its_bore_builds() {
-    let want3 = sharp_tube_with_lugs(3) - mouth_chamfer(2.5);
-    assert!((want3 - 100275.320).abs() < 1e-3, "{want3}");
-    let rim = json!([[-35, 40, 0]]);
-    for (count, aside) in [(1, false), (1, true), (2, false), (3, false)] {
-        // 2.4 stops short of the lugs, 2.5 touches them
-        for d in [2.4, 2.5] {
-            let mut s = tube_with_lugs(count, aside);
-            run(&mut s, "solid.chamfer", json!({"edges": rim, "distance": d}));
-            let want = sharp_tube_with_lugs(count) - mouth_chamfer(d);
-            let v = volume(&mut s);
-            assert!((v - want).abs() < 1e-3, "{count} lugs, aside {aside}, {d}: {v}, want {want}");
-            let bad = s.model.state().bodies[0].body.validity();
-            assert!(bad.is_empty(), "{count} lugs, aside {aside}, {d}: {bad:?}");
+/// The volume of a 60 x 30 x 10 block with a slot of `width` round the line `p0` to `p1` (x, z)
+/// cut through along y, its top front edge rounded or chamfered by `size` beside the slot. At
+/// height z the part is as long as the block less the slot's chord there, and as deep as the
+/// block less what the blend takes at the depth 10 - z: `size - sqrt(size² - (size - d)²)` for a
+/// round, `size - d` for a chamfer. Summed over z by the midpoint rule.
+fn slotted_block_volume(p0: [f64; 2], p1: [f64; 2], width: f64, size: f64, round: bool) -> f64 {
+    let half = width / 2.0;
+    let (dx, dz) = (p1[0] - p0[0], p1[1] - p0[1]);
+    let len = (dx * dx + dz * dz).sqrt();
+    let (nx, nz) = (-dz / len * half, dx / len * half);
+    let corners = [[p0[0] + nx, p0[1] + nz], [p1[0] + nx, p1[1] + nz], [p1[0] - nx, p1[1] - nz], [p0[0] - nx, p0[1] - nz]];
+    // the slot is its two round ends and the rectangle between them: a convex shape, so its chord
+    // runs from the least x to the greatest of the three at that height
+    let chord = |z: f64| {
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for c in [p0, p1] {
+            let h2 = half * half - (z - c[1]) * (z - c[1]);
+            if h2 >= 0.0 {
+                lo = lo.min(c[0] - h2.sqrt());
+                hi = hi.max(c[0] + h2.sqrt());
+            }
         }
-        // a chamfer that runs in under the lugs is refused as before
-        let mut s = tube_with_lugs(count, aside);
-        let e = s.execute("solid.chamfer", &json!({"edges": rim, "distance": 2.6})).unwrap_err().to_string();
-        assert!(e.contains("the chamfer is larger than the faces beside its edges allow"), "{count} lugs, aside {aside}: {e}");
-    }
+        for (a, b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+            if (a[1] - z) * (b[1] - z) <= 0.0 && a[1] != b[1] {
+                let x = a[0] + (z - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
+                lo = lo.min(x);
+                hi = hi.max(x);
+            }
+        }
+        (hi - lo).max(0.0)
+    };
+    let taken = |d: f64| match (d < size, round) {
+        (false, _) => 0.0,
+        (true, true) => size - (size * size - (size - d) * (size - d)).sqrt(),
+        (true, false) => size - d,
+    };
+    let steps = 400_000;
+    let h = 10.0 / f64::from(steps);
+    (0..steps)
+        .map(|i| {
+            let z = (f64::from(i) + 0.5) * h;
+            (60.0 - chord(z)) * (30.0 - taken(10.0 - z)) * h
+        })
+        .sum()
 }
 
-/// `chamfer-touching-lugs-refused-0.69.0.sc`, saved by 0.69.0: [`tube_with_lugs`] with three lugs, its
-/// rim's chamfer set by a parameter to 2.4 and the parameter then changed to 2.5, which 0.69.0
-/// refused, so the tube was saved with its rim sharp. This build makes the chamfer
-/// (`blend-chamfer-touching-a-lug.txt`). Opened, the tube is shown as saved, the rebuild says it came
-/// out differently and keeps it, and Undo shows it chamfered.
+/// #38050: a slanted slot cuts a block's top edge in two, and the edge's far piece ends on the
+/// slot's round end just above where that runs smoothly into its flat side. The blend's edge on the
+/// front face passes that point and leaves the face into the slot, whose round end, carried on,
+/// it never meets. The end check took that for a round overflowing its end face and refused both
+/// pieces picked together ("larger than the faces beside its edges allow"); an end face that goes
+/// on smoothly is the corner's to end the round on. A chamfer there is built as that overflow
+/// (0.70.0 refused it), and must stay so.
 #[test]
-fn a_chamfer_touching_lugs_refused_by_0_69_0_builds_when_opened() {
-    let sharp = sharp_tube_with_lugs(3);
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-touching-lugs-refused-0.69.0.sc");
-    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut opened, "doc.open", json!({"path": path}));
-    assert!((volume(&mut opened) - sharp).abs() < 1e-3, "as 0.69.0 saved it: {} against {sharp}", volume(&mut opened));
-    let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Tube came out differently") && said.contains("Undo"), "{said}");
-    assert!((volume(&mut opened) - sharp).abs() < 1e-3, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
-    let want = sharp - mouth_chamfer(2.5);
-    assert!((volume(&mut opened) - want).abs() < 1e-3, "chamfered: {} against {want}", volume(&mut opened));
-    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+fn both_pieces_of_an_edge_cut_by_a_slanted_slot_are_blended() {
+    for (p0, p1, width, size) in
+        [([27.879, 6.879], [32.121, 11.121], 4.0, 1.0), ([26.17, 4.786], [33.83, 11.214], 4.0, 2.0), ([26.17, 4.786], [33.83, 11.214], 6.0, 2.0)]
+    {
+        for (command, key) in [("solid.fillet", "radius"), ("solid.chamfer", "distance")] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 30, "height": 10, "operation": "new", "body_name": "P"}));
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 40, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "H"}));
+            run(&mut s, "sketch.slot.center_to_center", json!({"p0": p0, "p1": p1, "width": width}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "H", "distance": 50, "operation": "cut", "targets": ["P"]}));
+            let mut blend = json!({"edges": [[2, 0, 10], [58, 0, 10]]});
+            blend[key] = json!(size);
+            run(&mut s, command, blend);
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command} {size}: {:?}", s.model.results);
+            let state = s.model.state();
+            let body = &state.bodies.first().unwrap().body;
+            assert_eq!(body.shell_count(), 1, "{command} {size}");
+            assert!(body.validity().is_empty(), "{command} {size}: {:?}", body.validity());
+            let want = slotted_block_volume(p0, p1, width, size, command == "solid.fillet");
+            let got = volume(&mut s);
+            assert!(rel(got, want) < 1e-7, "{command} {size} beside a slot {width} wide: {got}, expected {want}");
+        }
+    }
 }
