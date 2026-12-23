@@ -122,6 +122,7 @@ pub(super) fn process(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                     options,
                     custom: None,
                     pending: None,
+                    font_preview: None,
                     chosen: &mut chosen,
                 },
             )
@@ -348,6 +349,7 @@ pub(super) fn symbol(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                 options: fonts,
                 custom: None,
                 pending: families.is_none().then(|| tr!("sketch_text.loading_fonts")),
+                font_preview: Some(solidcraft_ui_intent::form::FontPreview::Weld),
                 chosen: &mut chosen_font,
             },
         ),

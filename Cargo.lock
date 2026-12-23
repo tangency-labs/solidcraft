@@ -7576,6 +7576,7 @@ dependencies = [
  "flate2",
  "fontdb",
  "getrandom 0.2.17",
+ "harfrust 0.12.0",
  "image",
  "log",
  "minisign-verify",
