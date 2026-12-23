@@ -319,7 +319,7 @@ impl CjkLead {
         }
         let has =
             |font: &egui::FontData, c| ttf_parser::Face::parse((*font.font).as_ref(), font.index).is_ok_and(|face| face.glyph_index(c).is_some());
-        ideographs.iter().fold(false, |any, &c| *self.chinese_only.entry(c).or_insert_with(|| has(chinese, c) && !has(japanese, c)) || any)
+        ideographs.iter().any(|&c| *self.chinese_only.entry(c).or_insert_with(|| has(chinese, c) && !has(japanese, c)))
     }
 }
 
