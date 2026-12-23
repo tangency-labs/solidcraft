@@ -413,16 +413,18 @@ fn compatible(curves: &[&Curve], extra: &[f64], q: usize) -> SplineResult<(Space
 
 /// `c` with its breaks within [`NEAR_BREAK`] of one of `onto`'s moved onto it, and where each
 /// of `c`'s interior breaks went, `[from, to]` (none when no break moved). Only a break of full
-/// multiplicity moves: the curve is Bezier pieces either side of it, so its control points and
-/// shape stay and only the pieces' share of `[0, 1]` changes. A break with another of `c`'s own
-/// within [`NEAR_BREAK`] of where it is or would go stays.
+/// multiplicity is moved onto one: the curve is separate splines either side of it, so its control
+/// points and shape stay and only the pieces' share of `[0, 1]` changes. The simpler knots inside
+/// such a piece go along in proportion; left where they are, they would bend it. A break with
+/// another of `c`'s own within [`NEAR_BREAK`] of where it is or would go stays.
 fn aligned(onto: &Curve, c: &Curve) -> SplineResult<(Curve, Vec<[f64; 2]>)> {
     let p = c.space.degree();
     let (own, theirs, full) = (breaks(&c.space), breaks(&onto.space), interior_knots(&c.space));
+    let is_full = |x: f64| full.iter().any(|&(k, m)| k == x && m >= p);
     let mut to = own.clone();
     for (w, moved) in own.windows(3).zip(to.iter_mut().skip(1)) {
         let &[before, x, after] = w else { continue };
-        if !full.iter().any(|&(k, m)| k == x && m >= p) {
+        if !is_full(x) {
             continue;
         }
         let Some(y) = theirs.iter().copied().filter(|y| (y - x).abs() <= NEAR_BREAK).min_by(|a, b| (a - x).abs().total_cmp(&(b - x).abs())) else {
@@ -434,6 +436,10 @@ fn aligned(onto: &Curve, c: &Curve) -> SplineResult<(Curve, Vec<[f64; 2]>)> {
     }
     if to == own {
         return Ok((c.clone(), Vec::new()));
+    }
+    let ends: Vec<[f64; 2]> = own.iter().zip(&to).filter(|(x, _)| is_full(**x)).map(|(x, y)| [*x, *y]).collect();
+    for (x, y) in own.iter().zip(to.iter_mut()).filter(|(x, _)| !is_full(**x)) {
+        *y = mapped(&ends, *x);
     }
     let knots = c.space.knots().iter().map(|k| own.iter().zip(&to).find(|(x, _)| *x == k).map_or(*k, |(_, y)| *y)).collect();
     let interior = own.len().saturating_sub(2);
@@ -450,6 +456,9 @@ fn mapped(map: &[[f64; 2]], g: f64) -> f64 {
             return hi[1];
         }
         if g < hi[0] {
+            if lo[0] == lo[1] && hi[0] == hi[1] {
+                return g;
+            }
             return lo[1] + (hi[1] - lo[1]) * (g - lo[0]) / (hi[0] - lo[0]);
         }
         lo = hi;

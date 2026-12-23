@@ -62,5 +62,37 @@ fn round_holes_in_a_curved_sheet_are_filled_tangent_to_it() {
         let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
         let off = mesh.positions.iter().map(|p| (p.x.det_hypot(p.z - radius) - radius).abs()).fold(0.0, f64::max);
         assert!(off < 0.2, "{name}: {off} mm from the sheet");
+        // The fill faces along the sheet's normal at every point of the mesh: a small steep spot
+        // would not show in the distance. Its normals lean at most 0.45 degrees, 0.70.0's 9.7.
+        assert_eq!(mesh.normals.len(), mesh.positions.len());
+        let lean = mesh.positions.iter().zip(&mesh.normals).map(|(p, n)| {
+            let out = Vec3::new(p.x, 0.0, p.z - radius).normalized().unwrap();
+            n.normalized().unwrap().dot(out).abs()
+        });
+        let least = lean.fold(1.0, f64::min);
+        assert!(least > 0.5f64.to_radians().det_cos(), "{name}: the fill leans, cosine {least}");
     }
+}
+
+/// `patch-round-hole-0.70.0.sc`, saved by SolidCraft 0.70.0: the last hole above, its sheet `d` =
+/// 100 mm long. 0.70.0's fill is another surface than this build's, so the design opens as saved
+/// and says so; Undo shows this build's, and so does an edit of `d`, which the hole doesn't
+/// depend on. The area is the calculated one, 660.264463 mm^2: a cylinder's piece over a circle.
+#[test]
+fn a_round_hole_filled_by_0_70_0_opens_as_saved_and_says_it_came_out_differently() {
+    let area = |s: &mut Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("Fill").unwrap().body).unwrap().area;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/patch-round-hole-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = area(&mut s);
+    assert!((saved - 660.272716).abs() < 1e-5, "0.70.0's own fill: {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Fill") && said.contains("came out differently"), "{said}");
+    assert!((area(&mut s) - saved).abs() < 1e-9, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    let rebuilt = area(&mut s);
+    assert!((rebuilt - 660.264463).abs() < 0.005, "rebuilt: {rebuilt}");
+    run(&mut s, "parameters.change", json!({"name": "d", "expression": "102 mm"}));
+    let longer = area(&mut s);
+    assert!((longer - 660.264463).abs() < 0.005, "on a longer sheet: {longer}");
 }

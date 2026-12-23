@@ -831,6 +831,21 @@ fn a_near_break_of_the_opposite_side_moves_onto_it_without_changing_the_points()
     // Half way along the first piece is half way along it still.
     assert!((mapped(&map, 0.50002 / 2.0) - 0.25).abs() < 1e-15);
     assert_eq!(mapped(&map, 1.0), 1.0);
+    // With a simple knot in each piece as well (0.25 and 0.8), those go along in proportion, and
+    // the curve is the same one all along: at every parameter the point it had before the move.
+    let knots = vec![0.0, 0.0, 0.0, 0.25, 0.5009, 0.5009, 0.8, 1.0, 1.0, 1.0];
+    let points = (0..7).map(|i| HPoint::weighted(Vec3::new(10.0 * f64::from(i), f64::from(i * i % 5), 0.0), 1.0)).collect();
+    let whole = super::Curve { space: Space::new(2, knots).unwrap(), points };
+    let (moved, map) = aligned(&curve(0.5, 2), &whole).unwrap();
+    assert_eq!(map.len(), 3);
+    assert!((moved.space.knots()[3] - 0.25 * 0.5 / 0.5009).abs() < 1e-15 && moved.space.knots()[4] == 0.5);
+    assert!((moved.space.knots()[6] - (0.5 + 0.5 * (0.8 - 0.5009) / 0.4991)).abs() < 1e-15);
+    for i in 0..=200 {
+        let t = f64::from(i) / 200.0;
+        let at = |c: &super::Curve, t: f64| c.space.eval(&c.points, t, 0).unwrap();
+        let (a, b) = (at(&whole, t), at(&moved, mapped(&map, t)));
+        assert!((a.x - b.x).abs() < 1e-12 && (a.y - b.y).abs() < 1e-12, "at {t}: {a:?} against {b:?}");
+    }
     for (other, own) in [(curve(0.5, 2), curve(0.50002, 1)), (curve(0.5, 2), curve(0.502, 2))] {
         let (kept, map) = aligned(&other, &own).unwrap();
         assert_eq!(kept.space.knots(), own.space.knots());
