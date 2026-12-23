@@ -337,10 +337,13 @@ pub(crate) fn then_at_end_rims<T>(build: impl Fn() -> Result<T>) -> Result<T> {
     let coded = || {
         build().map_err(|e| {
             let code = crate::failure::code_for(&e);
-            (e, code)
+            Box::new((e, code))
         })
     };
-    solidcore_ops::then_at_end_rims(coded, |_| cancelled()).map_err(|(e, code)| crate::failure::remember(e, code))
+    solidcore_ops::then_at_end_rims(coded, |_| cancelled()).map_err(|refused| {
+        let (e, code) = *refused;
+        crate::failure::remember(e, code)
+    })
 }
 
 /// [`fillet_removing`] in one go: SMLib's rounds of `edges`, or where it refuses them, the round
