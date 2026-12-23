@@ -15775,8 +15775,19 @@ fn an_edge_flange_picked_on_a_closed_part_of_an_end_a_cut_uncovers_is_refused() 
     }
 }
 
-/// The edges beside a closed corner that are free build as 0.69.1 built them: its volumes and the
-/// places of its flanges' far faces.
+/// The design of `s` with its edge flanges' edges read as designs saved before #34762 have them.
+fn without_open_picks(s: &Session) -> Session {
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let features = saved["features"].as_array_mut().unwrap();
+    let marked = features.iter_mut().filter(|f| f.as_object_mut().unwrap().remove("open_picks").is_some()).count();
+    assert!(marked > 0, "no new pick is marked");
+    Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap())
+}
+
+/// The edges beside a closed corner that are free build as they do without the check for closed
+/// corners: the flanges' far faces stand where 0.69.1 has them, and so does the covered wall's
+/// volume. The covering wall's far edge ends at a mitred corner, where a bend cuts no relief into
+/// the wall since #34871, so that body holds 0.914 mm³ more than 0.69.1's.
 #[test]
 fn an_edge_flange_picked_beside_a_closed_corner_builds_as_before() {
     // The covered wall's own end.
@@ -15788,7 +15799,9 @@ fn an_edge_flange_picked_beside_a_closed_corner_builds_as_before() {
     // The covering wall's far edge.
     let mut s = walled_box_overlapped(SHORT_WALL, LONG_WALL);
     run(&mut s, "sheet.flange", end_flange([-302.0, 0.0, 21.0]));
-    assert!((volume(&mut s) - 288_130.666_268).abs() < 1e-3, "{}", volume(&mut s));
+    assert!((volume(&mut s) - 288_131.580_482).abs() < 1e-3, "{}", volume(&mut s));
+    let mut read_as_before = without_open_picks(&s);
+    assert!((volume(&mut s) - volume(&mut read_as_before)).abs() < 1e-6, "{} vs {}", volume(&mut s), volume(&mut read_as_before));
     assert_at(face_centroid(&mut s, "Body1", "F6:far:"), [-316.0, 0.0, 20.5]);
 }
 
@@ -15864,7 +15877,8 @@ fn an_edge_picked_while_editing_such_a_flange_is_a_new_pick() {
     }
     // With the short wall's far edge as well.
     run(&mut s, "timeline.redefine", params(json!([[-302, 202, 11.5], [-302, 0, 21]])));
-    on_the_long_wall(&mut s, 15.0, 288_384.433_963);
+    // 0.914 mm³ more than 0.69.1's: no relief at the far edge's mitred corner since #34871.
+    on_the_long_wall(&mut s, 15.0, 288_385.348_177);
 }
 
 /// The corner of `notched_corner` without its notch, its front wall `front` high and its side
