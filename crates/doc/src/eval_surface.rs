@@ -358,7 +358,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // mitre, which carries that edge on through them: the edge is not rounded.
             let round =
                 |body: &kernel::Body, seams: &[Vec<Vec3>]| Ok(kernel::fillet_removing(body, &seams.concat(), r, kernel::FilletTurn::Mitre)?.0);
-            round_seam(doc, st, f, [a, b], *trim, *extend, &round, warning)
+            round_seam(doc, st, f, [a, b], *trim, *extend, &round, kernel::SeamSize::Round(r), warning)
         }
         FeatureKind::SurfaceChamfer { a, b, distance, distance2, angle, flip, trim, extend } => {
             let d = val(vals, distance, Kind::Length)?;
@@ -366,13 +366,14 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 return Err(DocError::Invalid("Surface Chamfer: the distance must be positive".into()));
             }
             let two_sided = distance2.is_some() || angle.is_some();
+            let size = kernel::SeamSize::Bevel { distance: d, side: super::chamfer_side(vals, distance2, angle)?, flip: *flip };
             let bevel = |body: &kernel::Body, seams: &[Vec<Vec3>]| {
                 if two_sided {
                     one_reference_along_each_seam(body, seams, *flip)?;
                 }
                 super::chamfer_with(vals, body, &seams.concat(), d, distance2, angle, *flip)
             };
-            round_seam(doc, st, f, [a, b], *trim, *extend, &bevel, warning)
+            round_seam(doc, st, f, [a, b], *trim, *extend, &bevel, size, warning)
         }
         FeatureKind::SurfaceTrim {
             body,
@@ -404,7 +405,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         .collect();
                     return several_trim(doc, st, i, &picks, &others, *stitch, *extend, warning);
                 }
-                return mutual_trim(doc, st, i, other, keeps, &crate::plain(keep_with), *stitch, *extend, warning);
+                return mutual_trim(doc, st, i, other, keeps, &crate::plain(keep_with), *stitch, *extend, None, warning);
             }
             // A tool face, a cutting sheet and curves are read where they are shown from this
             // feature's component, so the sheet is cut there too (with its points to keep), and
@@ -563,9 +564,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     let (out, notes) = kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::Distance(d)))?;
                     // Never silent: an edge whose distance is met at its side's middle only, an
                     // extension that could not be checked for running back through its face.
-                    for said in notes.iter().filter_map(|n| middle_only(n, d).or_else(|| self_crossing_unchecked(n))) {
-                        super::append_warning(warning, said);
-                    }
+                    say_distance_notes(&notes, d, &f.name, warning);
                     (out, notes)
                 }
                 Some(crate::ExtendTo::Bounds) => (kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::Bounds))?, Vec::new()),
@@ -2021,7 +2020,8 @@ fn boundary_frames(
 /// `first`, `a`'s body is the cut-back `a` sewn to every round and `b`'s is as it was; with
 /// `none`, both are as they were and each round alone is a new surface body. When one of the two is a solid, its face at the point stands in
 /// for the second surface and the solid is left as it was ([`round_to_solid_face`]); two solids
-/// are refused.
+/// are refused. `size` is `round`'s, by which the trim tells which sides of a surface that is
+/// extended (`extend`) have room for it ([`kernel::mutual_trim_to_blend`]).
 fn round_seam(
     doc: &Document,
     st: &mut ModelState,
@@ -2030,6 +2030,7 @@ fn round_seam(
     trim: FilletTrim,
     extend: bool,
     round: SeamBlend<'_>,
+    size: kernel::SeamSize,
     warning: &mut Option<String>,
 ) -> Result<()> {
     let solid = |x: &FaceAt| st.bodies.iter().find(|m| m.name == x.body.0).is_some_and(|m| !m.body.is_surface());
@@ -2039,13 +2040,13 @@ fn round_seam(
                 "Surface Fillet and Chamfer: both bodies are solids: one of the two must be a surface body (use Fillet for a solid's edges)".into(),
             ));
         }
-        (true, false) => return round_to_solid_face(doc, st, f, b, a, trim, extend, round, warning),
-        (false, true) => return round_to_solid_face(doc, st, f, a, b, trim, extend, round, warning),
+        (true, false) => return round_to_solid_face(doc, st, f, b, a, trim, extend, round, size, warning),
+        (false, true) => return round_to_solid_face(doc, st, f, a, b, trim, extend, round, size, warning),
         (false, false) => {}
     }
     let i = st.bodies.iter().position(|x| x.name == a.body.0).ok_or_else(|| DocError::Unknown(format!("body `{}`", a.body)))?;
     let before = (trim != FilletTrim::Both).then(|| st.clone());
-    mutual_trim(doc, st, i, &b.body.0, kernel::TrimKeep::Side(a.point.0), &[b.point.0], true, extend, warning)?;
+    mutual_trim(doc, st, i, &b.body.0, kernel::TrimKeep::Side(a.point.0), &[b.point.0], true, extend, Some(size), warning)?;
     // The second body is gone now, so the sewn one may have moved down: find it again by its name.
     let sewn_at = st.bodies.iter().position(|x| x.name == a.body.0).ok_or_else(|| DocError::Invalid("the sewn body is missing".into()))?;
     let Some(sewn) = st.bodies.get(sewn_at).cloned() else { return Err(DocError::Invalid("body".into())) };
@@ -2300,6 +2301,7 @@ fn round_to_solid_face(
     trim: FilletTrim,
     extend: bool,
     round: SeamBlend<'_>,
+    size: kernel::SeamSize,
     warning: &mut Option<String>,
 ) -> Result<()> {
     let i = st.bodies.iter().position(|x| x.name == sheet.body.0).ok_or_else(|| DocError::Unknown(format!("body `{}`", sheet.body)))?;
@@ -2321,9 +2323,62 @@ fn round_to_solid_face(
         kernel::copy_faces(&solid_shown.body, &[solid.point.0])?
     };
     let face = Traced::step(face, &[&solid_shown]);
-    let one_face = match round_to_faces(st, f, i, &sb, sheet, solid, &face, trim, extend, false, round, warning) {
-        Ok(true) => return Ok(()),
-        Ok(false) => None,
+    let at = SolidFace { i, sb: &sb, sheet, solid, solid_shown: &solid_shown, face: &face };
+    match round_across_faces(st, f, &at, trim, extend, round, size, kernel::ShortSides::Every, warning)? {
+        Rounded::LeftShort(note) => {
+            // The faces the seams of every side cross are not those of the nearest side's alone.
+            round_across_faces(st, f, &at, trim, extend, round, size, kernel::ShortSides::Nearest, warning)?;
+            note_once(warning, Some(note));
+        }
+        Rounded::Done | Rounded::Partway => {}
+    }
+    Ok(())
+}
+
+/// The surface and the solid's face [`round_to_solid_face`] rounds between.
+struct SolidFace<'a> {
+    /// The surface body's place in the state, and the body.
+    i: usize,
+    sb: &'a ModelBody,
+    /// The picks on the surface and on the solid.
+    sheet: &'a FaceAt,
+    solid: &'a FaceAt,
+    /// The solid as shown from the surface, and its picked face, copied out.
+    solid_shown: &'a Traced,
+    face: &'a Traced,
+}
+
+/// What a try of [`round_to_faces`] came to.
+enum Rounded {
+    /// Rounded, and written.
+    Done,
+    /// Nothing written: the two are not sewn along whole edges.
+    Partway,
+    /// Nothing written: a further side of the surface can't be taken with the others, as the note
+    /// says, on faces taken for them all.
+    LeftShort(String),
+}
+
+/// [`round_to_solid_face`] with a surface that stops short extended at `sides`: to the picked face
+/// alone, else to the faces the seams run across, or partway along them. With every side, and one
+/// that can't be taken along with the rest on those faces, [`Rounded::LeftShort`], told before
+/// anything is rounded: the caller takes the nearest side alone, on the faces under it.
+fn round_across_faces(
+    st: &mut ModelState,
+    f: &Feature,
+    at: &SolidFace<'_>,
+    trim: FilletTrim,
+    extend: bool,
+    round: SeamBlend<'_>,
+    size: kernel::SeamSize,
+    sides: kernel::ShortSides,
+    warning: &mut Option<String>,
+) -> Result<Rounded> {
+    let SolidFace { sb, sheet, solid, solid_shown, face, .. } = *at;
+    let blend = |ends: bool| kernel::SeamsToBlend { size, ends, sides };
+    let one_face = match round_to_faces(st, f, at, face, trim, extend, blend(false), round, warning) {
+        Ok(Rounded::Partway) => None,
+        Ok(done) => return Ok(done),
         Err(e) if stopped(&e) => return Err(e),
         Err(e) => Some(e),
     };
@@ -2334,7 +2389,11 @@ fn round_to_solid_face(
     let crossed = if solid_shown.body.face_count() < 2 {
         None
     } else {
-        match kernel::faces_crossed_from(&solid_shown.body, &sb.body, solid.point.0, sheet.point.0, extend).map_err(DocError::from) {
+        let crossed = match sides {
+            kernel::ShortSides::Every => kernel::faces_crossed_from,
+            kernel::ShortSides::Nearest => kernel::faces_crossed_from_nearest,
+        };
+        match crossed(&solid_shown.body, &sb.body, solid.point.0, sheet.point.0, extend).map_err(DocError::from) {
             Ok(faces) => faces,
             Err(e) if stopped(&e) => return Err(e),
             Err(_) => None,
@@ -2350,34 +2409,33 @@ fn round_to_solid_face(
             ))
         }));
     }
-    let faces = match (crossed, one_face) {
-        (Some(faces), _) => Traced::step(faces, &[&solid_shown]),
+    let crossed = crossed.map(|faces| Traced::step(faces, &[solid_shown]));
+    let faces = match (&crossed, one_face) {
+        (Some(faces), _) => faces,
         (None, Some(e)) => return Err(e),
         (None, None) => face,
     };
-    round_to_faces(st, f, i, &sb, sheet, solid, &faces, trim, extend, true, round, warning).map(|_| ())
+    round_to_faces(st, f, at, faces, trim, extend, blend(true), round, warning)
 }
 
 /// [`round_to_solid_face`] with `faces` (copied out of the solid, the face at `solid`'s point
-/// among them) as the second surface: the surface body at `i` (`sb`, picked at `sheet`) and the
-/// faces cut each other, are sewn and rounded, and the result is written to `st` (nothing is
-/// written where it is refused). `false`, and nothing written, where they are not sewn along whole
-/// edges and `partway` does not let the round end there.
-/// The trim's note ([`kernel::mutual_trim_noted`]) goes into `warning` only once the round builds.
+/// among them) as the second surface: the surface and the faces cut each other, are sewn and
+/// rounded, and the result is written to `st` (nothing is written where it is refused).
+/// [`Rounded::Partway`], and nothing written, where they are not sewn along whole edges and `blend`
+/// does not let the round end there.
+/// The trim's note ([`kernel::mutual_trim_to_blend`]) goes into `warning` only once the round builds.
 fn round_to_faces(
     st: &mut ModelState,
     f: &Feature,
-    i: usize,
-    sb: &ModelBody,
-    sheet: &FaceAt,
-    solid: &FaceAt,
+    at: &SolidFace<'_>,
     faces: &Traced,
     trim: FilletTrim,
     extend: bool,
-    partway: bool,
+    blend: kernel::SeamsToBlend,
     round: SeamBlend<'_>,
     warning: &mut Option<String>,
-) -> Result<bool> {
+) -> Result<Rounded> {
+    let SolidFace { i, sb, sheet, solid, .. } = *at;
     let refused = |why: &str| {
         DocError::Invalid(format!(
             "Surface Fillet and Chamfer: `{}` doesn't meet the face of `{}` along whole edges{why}: the surface must reach across the \
@@ -2385,8 +2443,11 @@ fn round_to_faces(
             sheet.body, solid.body
         ))
     };
-    let (ts, tf, note) =
-        kernel::mutual_trim_noted(&sb.body, &faces.body, kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0), extend)?;
+    let keeps = [kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0)];
+    let (ts, tf, note) = kernel::mutual_trim_to_blend(&sb.body, &faces.body, keeps[0], keeps[1], extend, blend)?;
+    if let Some(said) = note.as_ref().filter(|_| blend.sides == kernel::ShortSides::Every && faces.body.face_count() > 1) {
+        return Ok(Rounded::LeftShort(said.clone()));
+    }
     let (ts, tf) = (Traced::step(ts, &[&sb.traced()]), Traced::step(tf, &[faces]));
     // Sewn along whole edges, every cut edge is sewn to the other's along all its length. A
     // surface narrower or wider than the faces leaves part of the longer cut edge free (the
@@ -2396,8 +2457,8 @@ fn round_to_faces(
         return Err(refused(""));
     }
     let whole = kernel::sewn_along_whole_edges(&sewn)?;
-    if !whole && !partway {
-        return Ok(false);
+    if !whole && !blend.ends {
+        return Ok(Rounded::Partway);
     }
     let sewn = Traced::step(sewn, &[&ts, &tf]);
     // Where the surface or the faces run on past the other, the round ends partway along the seam,
@@ -2413,7 +2474,7 @@ fn round_to_faces(
     if trim == FilletTrim::None {
         push_rounds(st, f, &rounded, blends);
         note_once(warning, note);
-        return Ok(true);
+        return Ok(Rounded::Done);
     }
     let blends: Vec<Traced> = blends.into_iter().map(|b| rounded.then(b)).collect();
     let joined = sewn_to_rounds(&piece, &blends)?;
@@ -2421,12 +2482,12 @@ fn round_to_faces(
         *slot = ModelBody::traced_new(sb.name.clone(), joined, sb.feature);
     }
     note_once(warning, note);
-    Ok(true)
+    Ok(Rounded::Done)
 }
 
 /// Mutual Trim: the body at `i` and `other` trimmed by each other (each keeping its picks), the
 /// kept pieces sewn into the first when `stitch`; their faces named after the faces they are
-/// pieces of.
+/// pieces of. `blend` is the size of the blend their seams are to take, where they are.
 fn mutual_trim(
     doc: &Document,
     st: &mut ModelState,
@@ -2436,6 +2497,7 @@ fn mutual_trim(
     keep_with: &[Vec3],
     stitch: bool,
     extend: bool,
+    blend: Option<kernel::SeamSize>,
     warning: &mut Option<String>,
 ) -> Result<()> {
     let j = st.bodies.iter().position(|b| b.name == other).ok_or_else(|| DocError::Unknown(format!("body `{other}`")))?;
@@ -2455,7 +2517,13 @@ fn mutual_trim(
         Some(m) => Traced::step(kernel::transform_matrix(&b.body, m)?, &[&b.traced()]),
         None => b.traced(),
     };
-    let (ta, tb, note) = kernel::mutual_trim_noted(&a.body, &shown.body, keeps, keeps_with, extend)?;
+    let (ta, tb, note) = match blend {
+        Some(size) => {
+            let blend = kernel::SeamsToBlend { size, ends: true, sides: kernel::ShortSides::Every };
+            kernel::mutual_trim_to_blend(&a.body, &shown.body, keeps, keeps_with, extend, blend)?
+        }
+        None => kernel::mutual_trim_noted(&a.body, &shown.body, keeps, keeps_with, extend)?,
+    };
     note_once(warning, note);
     let (ta, tb) = (Traced::step(ta, &[&a.traced()]), Traced::step(tb, &[&shown]));
     if stitch {
@@ -3073,15 +3141,38 @@ fn middle_only(n: &kernel::ExtendNote, d: f64) -> Option<String> {
 
 /// What Surface Extend says about an extension that could not be checked for running back
 /// through the face it extends ([`kernel::ExtendNote::SelfCrossingUnchecked`], #34464): it is
-/// built as asked, and the user is told it was not checked, in their terms: the kernel's reason
-/// (an SMLib check's text) is for the log, not the warning. Nothing for another note.
+/// built as asked, and the user is told it was not checked and what to do. The kernel's reason
+/// (an SMLib check's text) is not the user's: it goes to the log ([`say_distance_notes`],
+/// #35352, #35483). Nothing for another note.
 fn self_crossing_unchecked(n: &kernel::ExtendNote) -> Option<String> {
     match n {
-        kernel::ExtendNote::SelfCrossingUnchecked { why } => {
-            log::debug!("Surface Extend: self-crossing check not made: {why}");
-            Some("the extension could not be checked for running back through the face it extends, so it is built unchecked: look it over".into())
-        }
+        kernel::ExtendNote::SelfCrossingUnchecked { .. } => Some(
+            "the extension was not checked for running back through the face it extends (the check could not be made on this surface): \
+             look it over, and if it does run back through the face, extend it a shorter distance, or in another mode"
+                .to_string(),
+        ),
         _ => None,
+    }
+}
+
+/// Adds to `warning` what the notes of the Surface Extend `feature`, extended a distance `d`,
+/// say: each edge met at its side's middle only ([`middle_only`]), and once, however many faces
+/// it was missed on, that the self-crossing check could not be made ([`self_crossing_unchecked`]).
+/// The kernel's reason for each check not made goes to the log, under the feature's name.
+fn say_distance_notes(notes: &[kernel::ExtendNote], d: f64, feature: &str, warning: &mut Option<String>) {
+    let mut unchecked_said = false;
+    for n in notes {
+        if let kernel::ExtendNote::SelfCrossingUnchecked { why } = n {
+            log::warn!("Surface Extend `{feature}`: the check for running back through the extended face could not be made: {why}");
+        }
+        let said = match middle_only(n, d) {
+            Some(said) => Some(said),
+            None if unchecked_said => None,
+            None => self_crossing_unchecked(n).inspect(|_| unchecked_said = true),
+        };
+        if let Some(said) = said {
+            super::append_warning(warning, said);
+        }
     }
 }
 
@@ -3089,23 +3180,28 @@ fn self_crossing_unchecked(n: &kernel::ExtendNote) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// #34464: an extension the self-crossing check could not be made on is built and said,
-    /// without the kernel's reason, after a warning already said; the other note is not taken for it.
+    /// #34464, #35352: an extension the self-crossing check could not be made on is built and
+    /// said after a warning already said, in a plain sentence with none of the kernel's reason
+    /// (SMLib's check output, here with its `SmTrimmingTools` test name), which goes to the log;
+    /// said once however many faces it was missed on; the other note is not taken for it.
     #[test]
     fn an_extension_not_checked_against_its_own_face_says_so() {
-        let n = kernel::ExtendNote::SelfCrossingUnchecked { why: "a classification found 0 nearest points".into() };
-        assert_eq!(
-            self_crossing_unchecked(&n).as_deref(),
-            Some("the extension could not be checked for running back through the face it extends, so it is built unchecked: look it over")
-        );
+        let why = "SMLib split face: SMLib's check refuses the result: 2 failed tests: SmTrimmingTools::Test #1 UVEdge/UVEdge Gap";
+        let n = kernel::ExtendNote::SelfCrossingUnchecked { why: why.into() };
+        let mut warning = Some("earlier".to_string());
+        say_distance_notes(&[n.clone(), n.clone()], 20.0, "Extend1", &mut warning);
+        let said = warning.unwrap_or_default();
+        assert!(!said.contains("SmTrimmingTools") && !said.contains("SMLib"), "the kernel's reason is shown: {said}");
+        let sentence = "the extension was not checked for running back through the face it extends (the check could not be made on this surface): \
+                        look it over, and if it does run back through the face, extend it a shorter distance, or in another mode";
+        assert_eq!(self_crossing_unchecked(&n).as_deref(), Some(sentence));
+        assert_eq!(said, format!("earlier; {sentence}"));
         assert_eq!(middle_only(&n, 20.0), None);
         let other = kernel::ExtendNote::MiddleOnly { at: Vec3::new(0.0, 0.0, 0.0), uniform_up_to: None, why: String::new() };
         assert_eq!(self_crossing_unchecked(&other), None);
-        let mut warning = Some("earlier".to_string());
-        for said in [n].iter().filter_map(|n| middle_only(n, 20.0).or_else(|| self_crossing_unchecked(n))) {
-            super::super::append_warning(&mut warning, said);
-        }
-        assert!(warning.as_deref().is_some_and(|w| w.starts_with("earlier; the extension could not be checked")), "{warning:?}");
+        let mut alone = None;
+        say_distance_notes(&[other.clone(), n], 20.0, "Extend1", &mut alone);
+        assert_eq!(alone, Some(format!("{}; {sentence}", middle_only(&other, 20.0).unwrap_or_default())));
     }
 
     /// #32916: an edge whose distance is met at its side's middle only is said, with how far

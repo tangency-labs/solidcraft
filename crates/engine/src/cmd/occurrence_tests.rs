@@ -2190,6 +2190,27 @@ fn reparent_carries_a_sketch_on_a_face_inside_the_moved_part() {
     assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "and after reopening");
 }
 
+/// A projection's link names its source placement by path; moving that placement one level down
+/// rewrites the path, so the link is not lost (#34741).
+#[test]
+fn reparent_carries_a_projection_link_to_the_moved_placement() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Sub"}));
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 1.5, "height": 10, "body_name": "pin"}));
+    run(&mut s, "component.activate.parent", json!({}));
+    run(&mut s, "occurrence.copy", json!({"occurrence": 4, "translate": [10, 0, 0]}));
+    run(&mut s, "component.activate.parent", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"edge": [11.5, 0, 10], "body": "pin", "path": [2, 6]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.create", json!({"name": "Group", "activate": false}));
+    run(&mut s, "browser.reparent", json!({"occurrences": [2], "component": "Group"}));
+    let lost =
+        s.doc.features.iter().any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Sketch { sketch, .. } if sketch.links.iter().any(|l| l.lost)));
+    assert!(!lost, "the projection follows the moved placement");
+}
+
 /// A parent placed twice is one definition: a sketch on the child's face made through the
 /// second placement moves along when the child is moved out through the first one, to the
 /// child's one new place.

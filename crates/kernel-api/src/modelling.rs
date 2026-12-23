@@ -76,6 +76,43 @@ pub enum ChamferSide {
     Angle(f64),
 }
 
+/// The round or bevel a trim's seams are to be blended by: Surface Fillet's or Surface Chamfer's
+/// size, one for every seam.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SeamSize {
+    /// A round of this radius, in millimetres.
+    Round(f64),
+    /// A bevel, as a chamfer of an edge reads its sizes: `distance` back along both faces, or
+    /// along the first face (the one facing up most, the other with `flip`) with `side` for the
+    /// other.
+    Bevel {
+        /// The setback, in millimetres.
+        distance: f64,
+        /// The second side of an unequal bevel.
+        side: Option<ChamferSide>,
+        /// The first face is the one facing down most.
+        flip: bool,
+    },
+}
+
+/// Which sides of a surface that stops short of another it is extended at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortSides {
+    /// Every one the other is cut along.
+    Every,
+    /// The one nearest the other alone.
+    Nearest,
+}
+
+/// What a trim is told of the blend its seams are to take.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeamsToBlend {
+    pub size: SeamSize,
+    /// Whether a seam may end partway along an edge, as the blend then ends there too.
+    pub ends: bool,
+    pub sides: ShortSides,
+}
+
 /// The chamfer of a thread's end, as the thread knows it: the cone through the circle
 /// `distance` in from the crest's circle on the end's flat face (out from it in a `bore`) and the
 /// circle `depth` down the crest's wall. Millimetres.
@@ -240,6 +277,39 @@ pub enum OffsetCorners {
     /// Each face moves on its own: across the edge the offsets come apart (or cross). Designs
     /// saved before the choice existed build this way.
     Apart,
+}
+
+/// A wall Shell left thicker than asked: a feature of the body whose faces cannot be offset by
+/// the wall stays solid, and is wider than two walls (tangency-labs/solidcraft#36479). Said with
+/// the result, never silently.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThickWall {
+    /// The feature's face over the place measured, by index in the body's face order; none where
+    /// the body does not say which.
+    pub face: Option<usize>,
+    /// The point of the hollow's wall where the wall was measured.
+    pub at: Vec3,
+    /// How thick the wall is there: the distance from `at` to the outside of the body.
+    pub thickness: f64,
+    /// The wall asked for.
+    pub asked: f64,
+}
+
+impl std::fmt::Display for ThickWall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // to a hundredth: a place to look at, not a number to model with
+        let place = |v: f64| crate::fit::trimmed_mm((v * 100.0).round() / 100.0 + 0.0);
+        let asked = crate::fit::trimmed_mm(self.asked);
+        let face = self.face.map_or_else(|| "a face".to_owned(), |i| format!("face {i}"));
+        write!(
+            f,
+            "the wall under {face} is {:.2} mm thick at ({}, {}, {}), not {asked} mm: that face cannot be moved in by {asked} mm, so the body stays solid under it",
+            self.thickness,
+            place(self.at.x),
+            place(self.at.y),
+            place(self.at.z)
+        )
+    }
 }
 
 /// Picked faces Surface Offset moved apart though [`OffsetCorners::Extended`] asked them
@@ -593,6 +663,11 @@ pub trait Modelling: Backend {
     ) -> Result<Self::Form, Self::Error>;
     /// The body hollowed to `thickness`, open at the faces nearest `open`.
     fn shell(&self, body: &Self::Form, open: &[Vec3], thickness: f64) -> Result<Self::Form, Self::Error>;
+    /// [`Modelling::shell`], with each place where it left the wall thicker than asked. A kernel
+    /// that does not say gives none.
+    fn shell_with_walls(&self, body: &Self::Form, open: &[Vec3], thickness: f64) -> Result<(Self::Form, Vec<ThickWall>), Self::Error> {
+        self.shell(body, open, thickness).map(|made| (made, Vec::new()))
+    }
     /// A sheet thickened to `thickness`, to both sides when `symmetric`.
     fn thicken(&self, sheet: &Self::Form, thickness: f64, symmetric: bool) -> Result<Self::Form, Self::Error>;
     /// The faces nearest `at` moved `distance` along their normals.

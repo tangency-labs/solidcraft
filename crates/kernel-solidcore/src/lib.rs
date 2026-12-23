@@ -234,6 +234,7 @@ mod seam_ends;
 mod seam_ends_tests;
 #[cfg(test)]
 mod seam_faces_tests;
+mod seam_room;
 pub mod services;
 mod sew;
 mod smlib_boolean;
@@ -680,6 +681,8 @@ pub use rigor::with_rigor;
 pub use seam_ends::{SeamEndsSetApart, seam_ends_rejoined, seam_ends_set_apart};
 pub use solidcraft_kernel_api::OffsetCorners;
 pub use solidcraft_kernel_api::OffsetKeptApart;
+pub use solidcraft_kernel_api::SeamSize;
+pub use solidcraft_kernel_api::{SeamsToBlend, ShortSides};
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
 /// (feature `solidcore-profile`).
 #[cfg(feature = "solidcore-profile")]
@@ -733,6 +736,7 @@ pub use step_in::records::RecordMesh;
 pub use step_in::records::RecordsDigest;
 pub use step_in::records::SharedRecords;
 pub use step_in::records::import_trims;
+pub use step_in::records::record_note;
 pub use step_in::records::records_digest;
 pub use step_in::records::records_from_bodies;
 pub use step_in::records::records_import;
@@ -836,6 +840,7 @@ pub use surface_trim::TrimKeep;
 pub use surface_trim::extrude_to_next;
 pub use surface_trim::mutual_trim;
 pub use surface_trim::mutual_trim_noted;
+pub use surface_trim::mutual_trim_to_blend;
 pub use surface_trim::split_sheet_where_it_cuts;
 pub use surface_trim::stop_at_bodies;
 pub use surface_trim::trim;
@@ -882,7 +887,7 @@ pub use surfaces::sweep_sheet_whole_curves;
 pub use surfaces::sweep_sheet_with;
 pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
-pub use surfaces::{check_round_picks, faces_crossed_from, rounded_parts, sewn_along_whole_edges, sewn_seams};
+pub use surfaces::{check_round_picks, faces_crossed_from, faces_crossed_from_nearest, rounded_parts, sewn_along_whole_edges, sewn_seams};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepOptions;
 pub use sweep_path::SweepOrientation;
@@ -950,16 +955,17 @@ pub use solidcraft_kernel_api::error::{KernelError, Result};
 
 /// A failed call of the solidcore wrapper as the interface keeps it ([`KernelError::Wrapper`]):
 /// its words, and the status it stands for: SMLib's own ([`solidcraft_smlib::Error::Status`]), or
-/// solidcore-ops' (its `Status`, and the status a `BlendFailed` stands for) that a refusal
-/// carries; `None` where it names none.
-#[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
+/// solidcore-ops' (the status a generic kernel failure stands for, `generic_status`, and the one
+/// a `BlendFailed` stands for) that a refusal carries; `None` where it names none.
 pub(crate) fn call_error(error: &solidcraft_smlib::Error) -> solidcraft_kernel_api::CallError {
     use solidcore_ops::Error as Ops;
     use solidcraft_smlib::Error as SmError;
     let status = match error {
-        SmError::Status(s)
-        | SmError::Refused(Ops::Status(s) | Ops::BlendFailed { status: s, .. })
-        | SmError::RefusedWithDiagnostic { refusal: Ops::Status(s) | Ops::BlendFailed { status: s, .. }, .. } => Some(*s),
+        SmError::Status(s) => Some(*s),
+        SmError::Refused(ops) | SmError::RefusedWithDiagnostic { refusal: ops, .. } => match ops {
+            Ops::BlendFailed { status, .. } => Some(*status),
+            ops => ops.generic_status(),
+        },
         _ => None,
     };
     let offset = match error {

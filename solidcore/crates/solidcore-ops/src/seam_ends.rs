@@ -19,6 +19,8 @@ const RUNS_BACK: f64 = -1e-6;
 pub struct RunsOn {
     /// The face's index in the record.
     pub face: usize,
+    /// The seam edge that ends there, by its index in the record.
+    pub edge: usize,
     /// The plane through the seam's end, square to the seam there.
     pub square: Plane,
 }
@@ -98,6 +100,7 @@ pub fn faces_running_on(r: &Brep, seams: &BTreeSet<usize>) -> Vec<RunsOn> {
                 if let Some(square) = Plane::from_normal(end, along) {
                     found.push(RunsOn {
                         face: f as usize,
+                        edge: e,
                         square,
                     });
                 }
@@ -105,6 +108,32 @@ pub fn faces_running_on(r: &Brep, seams: &BTreeSet<usize>) -> Vec<RunsOn> {
         }
     }
     found
+}
+
+/// Whether a face joined to one beside a seam, not beside it itself, runs on past the seam's end:
+/// where the edge two faces of one surface share ends exactly at the seam's end, the free edge
+/// that goes on along the seam there is the next face's. [`faces_running_on`] names no such face,
+/// as it has no part along the seam that a square cut would leave.
+pub fn runs_on_across_a_join(r: &Brep, seams: &BTreeSet<usize>) -> bool {
+    seams.iter().any(|&e| {
+        let Some(edge) = r.edges.get(e).filter(|x| x.vertices[0] != x.vertices[1]) else {
+            return false;
+        };
+        edge.vertices.iter().any(|&v| {
+            let at_v = |x: &solidcore_record::brep::Edge| x.vertices.contains(&v);
+            let last = !seams
+                .iter()
+                .any(|&s| s != e && r.edges.get(s).is_some_and(at_v));
+            let Some(along) = leaving(r, e, v).filter(|_| last) else {
+                return false;
+            };
+            r.edges.iter().enumerate().any(|(g, x)| {
+                at_v(x)
+                    && matches!(x.uses.as_slice(), [u] if edge.uses.iter().all(|w| w.face != u.face))
+                    && leaving(r, g, v).is_some_and(|d| d.dot(along) < RUNS_BACK)
+            })
+        })
+    })
 }
 
 #[cfg(test)]
@@ -184,11 +213,22 @@ mod tests {
         };
         let found = faces_running_on(&r, &BTreeSet::from([0]));
         assert_eq!(found.len(), 1, "{found:?}");
-        assert_eq!(found[0].face, 1);
+        assert_eq!((found[0].face, found[0].edge), (1, 0));
         let (o, n) = (found[0].square.origin, found[0].square.normal());
         assert!((o - Vec3::new(20.0, 0.0, 0.0)).len() < 1e-12, "{o:?}");
         assert!(n.cross(Vec3::X).len() < 1e-12, "{n:?}");
+        assert!(!runs_on_across_a_join(&r, &BTreeSet::from([0])));
         // With the cut edge a seam too, the seam ends at x = 30, where nothing runs on.
         assert!(faces_running_on(&r, &BTreeSet::from([0, 1])).is_empty());
+        // The floor split at x = 20: the cut edge that runs on is the next face's (2), joined to
+        // the floor along the split.
+        let mut split = r.clone();
+        split.edges[1].uses[0].face = 2;
+        split.edges.push(Edge {
+            uses: vec![split.edges[0].uses[1], split.edges[1].uses[0]],
+            ..edge(1, 3, &[])
+        });
+        assert!(faces_running_on(&split, &BTreeSet::from([0])).is_empty());
+        assert!(runs_on_across_a_join(&split, &BTreeSet::from([0])));
     }
 }

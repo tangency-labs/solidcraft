@@ -3916,7 +3916,8 @@ fn offset_net(
         let gv = greville(&kv);
         let (nu_g, nv_g) = (gu.len(), gv.len());
         // the exact offset at the net's Greville points, a row of them per item
-        let grid: Vec<Vec<Vec3>> = each_beside(k, nu_g, |_, i| -> Result<Vec<Vec3>> {
+        let grid: Vec<Vec<Vec3>> = each_beside(k, nu_g, |wk, i| -> Result<Vec<Vec3>> {
+            wk.check_cancelled(OP)?;
             let &u = gu
                 .get(i)
                 .ok_or_else(|| invalid("offset u Greville point"))?;
@@ -5285,6 +5286,26 @@ pub fn certify_regular_on(
     certify_regular_counted(k, s, d, uv_box, face, least, &mut 0)
 }
 
+/// [`certify_regular_on`] (over the whole box where `face` is `None`) with its whole budget
+/// spent before it gives up: it goes on past a point where the normal vanishes (#3767), so it
+/// names a fold elsewhere on the face that [`certify_regular_on`] leaves unnamed there. Seconds,
+/// not milliseconds, on such a face: for a caller whose answer turns on whether the face folds
+/// (solidcraft#36479).
+///
+/// # Errors
+///
+/// Those of [`certify_regular`].
+pub fn certify_regular_in_full(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    uv_box: Option<[f64; 4]>,
+    face: Option<&dyn FaceRegion>,
+) -> Result<Regularity> {
+    let face = face.unwrap_or(&WholeBox);
+    certify_regular_giving_up(k, s, d, uv_box, face, None, &mut 0, usize::MAX)
+}
+
 /// [`certify_regular_on`], adding to `examined` each box it searches: the tests bound with it
 /// the work spent next to a point the parameters cannot split.
 fn certify_regular_counted(
@@ -5295,6 +5316,25 @@ fn certify_regular_counted(
     face: &dyn FaceRegion,
     least: Option<LeastWall>,
     examined: &mut usize,
+) -> Result<Regularity> {
+    certify_regular_giving_up(k, s, d, uv_box, face, least, examined, MAX_FEW_STEP_BOXES)
+}
+
+/// [`certify_regular_counted`], giving up after `few_step_boxes` boxes a few steps of the
+/// parameters across once a box is left uncertified.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "certify_regular_on's six, the count and the cap"
+)]
+fn certify_regular_giving_up(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    uv_box: Option<[f64; 4]>,
+    face: &dyn FaceRegion,
+    least: Option<LeastWall>,
+    examined: &mut usize,
+    few_step_boxes: usize,
 ) -> Result<Regularity> {
     let b = Binomials::new();
     let keep = face.needs_reach();
@@ -5432,12 +5472,12 @@ fn certify_regular_counted(
         // the normal vanishes, every box for thousands of steps of the parameters about it is too
         // small for its forms to part the normal's length from zero, and none proves a fold: split
         // down to single steps they spent the whole budget, 2-7 s a proof. Once a narrow patch's
-        // worth of boxes a few steps across ([`MAX_FEW_STEP_BOXES`]) has been searched with
+        // worth of boxes a few steps across (`few_step_boxes`) has been searched with
         // nothing found, the search is making no progress, and its answer is the one a spent
         // budget gives.
         if unsplittable && within_few_steps(range) {
             few_steps_searched += 1;
-            if few_steps_searched > MAX_FEW_STEP_BOXES {
+            if few_steps_searched > few_step_boxes {
                 return Ok(Regularity::NotCertified);
             }
         }
@@ -8148,6 +8188,63 @@ mod tests {
         }
     }
 
+    /// solidcraft#36479: the plane patch above with a strip bent up along its far side, whose
+    /// offset past its bend folds. The patch is searched first, and the short search gives up at
+    /// its corner, where the normal vanishes; the search in full goes on and names the strip's
+    /// fold, where the parameters are coarse enough beside the corner for its budget. It never
+    /// answers less than the short one.
+    #[test]
+    fn a_fold_past_a_vanishing_normal_is_named_by_the_search_in_full() {
+        let square = [0.0, 0.0, 1.0];
+        let linear = [0.0, 0.5, 1.0];
+        let at = |i: usize, j: usize| [square[i] - square[j], 2.0 * linear[i] * linear[j]];
+        let k = Kernel::default();
+        let folds = |r: &Regularity| matches!(r, Regularity::Folds { .. });
+        let mut only_in_full = Vec::new();
+        // of 0 to 44 halvings the two differ at the last only, towards the bend
+        for halvings in [0, 44] {
+            let w = det::powi(0.5, halvings);
+            // the strip's two rows, then the patch's from its far side to the corner's
+            let net: Vec<Vec<CPoint>> = (0..5)
+                .map(|row| {
+                    (0..3)
+                        .map(|j| {
+                            let [x, y] = at(4_usize.saturating_sub(row).min(2), j);
+                            let (out, up) = match row {
+                                0 => (0.3, 0.5),
+                                1 => (0.3, 0.0),
+                                _ => (0.0, 0.0),
+                            };
+                            CPoint::new(x + out, y + 0.5 * out, up, 1.0)
+                        })
+                        .collect()
+                })
+                .collect();
+            let (m, e) = (1.0 + w, 1.0 + 2.0 * w);
+            let us = vec![1.0, 1.0, 1.0, m, m, e, e, e];
+            let vs = vec![1.0, 1.0, 1.0, m, m, m];
+            let surface = Nurb::new(net, 2, 2, us, vs).unwrap();
+            for d in [3.0, -3.0] {
+                let started = std::time::Instant::now();
+                let short = certify_regular(&k, &surface, d, None).unwrap();
+                let full = certify_regular_in_full(&k, &surface, d, None, None).unwrap();
+                println!(
+                    "2^-{halvings} d {d}: {short:?}, in full {full:?}, {:?}",
+                    started.elapsed()
+                );
+                match short {
+                    Regularity::NotCertified if folds(&full) => only_in_full.push((halvings, d)),
+                    Regularity::NotCertified => {}
+                    Regularity::Folds { .. } => {
+                        assert!(folds(&full), "2^-{halvings} d {d}: {full:?}");
+                    }
+                    Regularity::Regular => assert_eq!(full, Regularity::Regular),
+                }
+            }
+        }
+        assert_eq!(only_in_full, [(44, -3.0)]);
+    }
+
     /// #3447 review (bherbruck): a patch one parameter step wide in v whose offset is regular
     /// still proves `Regular`, as on `main`. Its forms prove positive only once split in u,
     /// while its middle in v rounds to an end; its quarters keep its range in v, and their
@@ -9719,5 +9816,51 @@ mod tests {
                 "{label}: expected inward Folds, got {inward:?}"
             );
         }
+    }
+
+    #[test]
+    fn offset_net_polls_cancel_per_v_patch_and_grid_row() {
+        use crate::kernel::CancelToken;
+        // 1 u-span x 6 v-spans cubic-linear curved surface: only 1 outer u row (`gp.len() == 1`),
+        // so polling only once per u row would miss all 6 inner v patches and the Greville grid.
+        let ku = vec![0.0, 0.0, 1.0, 1.0];
+        let kv = vec![
+            0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 6.0, 6.0, 6.0,
+        ];
+        let v_pts: [(f64, f64); 9] = [
+            (0.0, 0.0),
+            (1.0, 0.6),
+            (2.0, 1.4),
+            (3.0, 1.8),
+            (4.0, 1.5),
+            (5.0, 0.9),
+            (6.0, 0.3),
+            (7.0, 0.1),
+            (8.0, 0.0),
+        ];
+        let row = |x: f64| -> Vec<CPoint> {
+            v_pts
+                .iter()
+                .map(|&(y, z)| CPoint::new(x, y, z, 1.0))
+                .collect()
+        };
+        let s = Nurb::new(vec![row(0.0), row(10.0)], 1, 3, ku, kv).unwrap();
+
+        let probe = CancelToken::after_polls(u64::MAX);
+        let mut k = Kernel::default();
+        k.set_cancel_token(probe.clone());
+        let built = certified_offset(&k, &s, 0.25, 1e-3).unwrap();
+        assert!(built.bound <= 1e-3);
+        let total_polls = probe.polls().unwrap();
+        // Round 0 alone has 1 round poll + >=4 Greville u-rows + >=6 v-patches = >=11 polls.
+        assert!(
+            total_polls >= 11,
+            "expected per-row and per-v-patch cancel polling, saw only {total_polls} polls"
+        );
+
+        let cut = CancelToken::after_polls(4);
+        k.set_cancel_token(cut);
+        let err = certified_offset(&k, &s, 0.25, 1e-3).unwrap_err();
+        assert!(err.is_cancelled(), "expected Cancelled, got {err:?}");
     }
 }
