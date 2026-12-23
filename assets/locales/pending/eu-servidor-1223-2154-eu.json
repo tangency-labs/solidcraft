@@ -8,6 +8,7 @@
     "diagnostic.emboss_across_axis": "zirriborro-plano hau zilindroaren ardatzarekiko perpendikularra da, beraz profil guztiak altuera berean geratuko lirateke; marraztu ardatzarekiko paraleloa den plano batean",
     "dialog.targets_hidden_joined": "Ezkutuko gorputzak ere elkartzen ditu: {bodies}",
     "error.emboss_plane_orientation": "zirriborro-planoak hautatutako hormari begira egon behar du: ardatzarekiko paraleloa eta haren kanpoaldean",
+    "file_menu.step_options": "STEP aukerak…",
     "import_options.pmi_help": "Fitxategiko datumak eta tolerantzia geometrikoak oharpen gisa ekartzen ditu eredura, SolidCraft-en irakurgailu propioarekin. Kotak ezin dira oraindik irakurri: kanpoan uzten den bakoitza Mezuak atalean zerrendatzen da.",
     "import_options.pmi_split": "Ez dago erabilgarri Gorde fitxategi bereizietan aukerarekin.",
     "motion.no_moving_joint": "Diseinu honek ez du mugi daitekeen loturarik. Sortu lehenengo lotura bat.",
