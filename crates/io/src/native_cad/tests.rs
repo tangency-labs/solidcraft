@@ -510,7 +510,9 @@ fn a_freecad_file_with_a_drawing_of_its_body_opens() {
             .collect();
         let depends: String = views.iter().map(|(_, n)| format!(r#"<ObjectDeps Name="{n}" Count="1"><Dep Name="Bracket"/></ObjectDeps>"#)).collect();
         let xml = xml
-            .replace(r#"<Objects Count="14" Dependencies="1">"#, &format!(r#"<Objects Count="16" Dependencies="1">{depends}"#))
+            .replace(r#"<Objects Count="14" Dependencies="1">"#, r#"<Objects Count="16" Dependencies="1">"#)
+            // The dependencies are listed in the objects' order, before the first of them.
+            .replacen("<Object type=", &format!("{depends}<Object type="), 1)
             .replace("</Objects>", &format!("{declared}</Objects>"))
             .replace(r#"<ObjectData Count="14">"#, r#"<ObjectData Count="16">"#)
             .replace("</ObjectData>", &format!("{data}</ObjectData>"));
