@@ -269,6 +269,40 @@ pub(crate) fn prepare_offset(
     Ok(Some(replacements))
 }
 
+/// Whether the faces `moved` hold a screw flank and a cone, no cylinder, that share an edge: a
+/// thread ending on a conical chamfer. A cone away from every moved flank is no thread's end.
+pub(super) fn moves_a_conical_end(k: &Kernel, body: &Brep, moved: &[FaceId]) -> Result<bool> {
+    let mut flank_edges = BTreeSet::new();
+    let mut others = Vec::new();
+    for &id in moved {
+        let Some(surface) = body.face(id)?.surface.as_ref() else {
+            continue;
+        };
+        if surface
+            .kept_sweep()
+            .and_then(ProceduralSweep::screw)
+            .is_some()
+        {
+            flank_edges.extend(face_edges(body, id)?);
+        } else {
+            others.push((id, surface));
+        }
+    }
+    if flank_edges.is_empty() {
+        return Ok(false);
+    }
+    for (id, surface) in others {
+        if matches!(surface.kind_with_nurb(k)?, SurfaceKind::Cone(c) if !c.is_cylinder())
+            && face_edges(body, id)?
+                .iter()
+                .any(|edge| flank_edges.contains(edge))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Convert the requested solid-normal distance to the stored surface normal.
 fn outward_distance(body: &Brep, id: FaceId, distance: f64) -> Result<Option<f64>> {
     let Some(fu) = crate::topology::face::p2::outer_faceuse(body, id)? else {

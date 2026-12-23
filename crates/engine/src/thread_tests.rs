@@ -3889,6 +3889,22 @@ fn a_chamfered_threaded_hole_offset_past_its_groove_names_the_largest_distance()
     assert!((exact_volume(&s, "Sleeve") - before).abs() <= 1e-9 * before, "a refused offset leaves the sleeve as it was");
 }
 
+/// A chamfered hole without a thread, its axis 5 from two sides of the plate. Moving the chamfer
+/// out by d takes its rim, of radius 4, to 4 + sqrt(2) d. At d = 0.7071 that is 1e-5 short of 5,
+/// too thin a wall to build: the refusal says that the walls would meet, nothing about a thread.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_plain_chamfered_hole_is_never_refused_as_a_thread() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 10, "corner": [-15, -15, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"base": [10, 10, -1], "radius": 3, "height": 12, "operation": "cut"}));
+    run(&mut s, "solid.chamfer", json!({"body": "Plate", "edges": [[13, 10, 10]], "distance": 1}));
+    let chamfer = json!({"body": "Plate", "faces": [[13.5, 10, 9.5]], "distance": "-0.7071"});
+    let error = s.execute("solid.offset_face", &chamfer).unwrap_err().to_string();
+    assert!(error.contains("walls would meet along a line"), "{error}");
+    assert!(!error.contains("screw") && !error.contains("thread"), "{error}");
+}
+
 #[cfg(feature = "solidcore")]
 /// Offset Face moves a modelled thread's flank where the pieces of the thread's root cylinder have
 /// axes a few roundings apart, instead of refusing it for "no certified bound" (#30105): on an M16

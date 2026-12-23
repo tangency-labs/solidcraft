@@ -1103,7 +1103,7 @@ impl OldWall {
         b: &Brep,
         g: FaceId,
         wall_edges: &[EdgeId],
-        wall_vertices: &[crate::topology::VertexId],
+        wall_vertices: &[VertexId],
     ) -> Result<bool> {
         let Some(surface) = face_ops::surface(b, g)? else {
             return Ok(false);
@@ -1175,7 +1175,7 @@ impl OldWall {
         k: &Kernel,
         b: &Brep,
         e: EdgeId,
-        wall_vertices: &[crate::topology::VertexId],
+        wall_vertices: &[VertexId],
     ) -> Result<bool> {
         use crate::curve::curve::CurveKind;
         let Some(curve) = crate::topology::edge::curve(b, e)? else {
@@ -2126,7 +2126,8 @@ fn refuse_unsound(k: &mut Kernel, b: &Brep, input: &mut InputStanding) -> Result
     };
     let what = if let Some(&(class, _)) = added.first() {
         Unsoundness::Check {
-            at: finding(&copy, &found.check, class)?,
+            // what the report is about only adds to the words: failing to find it is no refusal
+            at: crate::error::ignored(finding(&copy, &found.check, class))?.flatten(),
             failures: added.iter().fold(0, |n, &(_, more)| n.saturating_add(more)),
             first: match class {
                 FailureClass::Report {

@@ -3164,18 +3164,6 @@ fn first_closing(
     Ok(first.filter(|x| stays.is_none_or(|s| x.abs() < s)))
 }
 
-/// Whether one of the faces `moved` is a cone that is no cylinder.
-fn moves_a_cone(k: &Kernel, b: &Brep, moved: &[FaceId]) -> Result<bool> {
-    for &f in moved {
-        if let Some(surface) = b.face(f)?.surface.as_ref() {
-            if matches!(surface.kind_with_nurb(k)?, SurfaceKind::Cone(c) if !c.is_cylinder()) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
 /// The surface of a moved face as a family of levels, each the surface moved by a distance
 /// along the face's outward normal: a plane ([`consumed::Plane`]), or (#26099) a cylinder,
 /// its axis through `origin` along the unit `axis`, of radius `radius`, whose outward
@@ -3586,8 +3574,11 @@ impl OffsetFacesExecutive {
         }
         // A thread ending on a cone is the screw offset's to move: where the general move
         // fails too, the screw offset's reason says why, not the general move's.
+        // Without a moved thread that meets a moved cone the general move's reason stands.
         let screw_refusal = match screw_refusal {
-            Some(refusal) if moves_a_cone(k, b, &moved)? => Some(refusal),
+            Some(refusal) if super::screw_reach::moves_a_conical_end(k, b, &moved)? => {
+                Some(refusal)
+            }
             _ => None,
         };
         self.move_generally(k, b, &make, moved, distance, tol)
