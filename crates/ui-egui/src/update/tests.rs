@@ -1696,7 +1696,7 @@ fn an_installer_completing_during_graphics_restart_owns_the_pending_launch() {
     poll_install(&mut h.app);
     assert!(!take_graphics_restart(&mut h.app), "the installer must not receive graphics restart options or design paths");
     #[cfg(windows)]
-    let expected = install::relaunch_after(&installer, &arguments, &program);
+    let expected = install::relaunch_after(&installer, &arguments, &program, &install::install_result_file(&program));
     #[cfg(not(windows))]
     let expected = (installer, arguments);
     assert_eq!(take_launch(&mut h.app), Some(expected));
@@ -1846,6 +1846,151 @@ fn every_other_build_keeps_the_updater() {
     let ctx = h.ctx.clone();
     check_now(&mut h.app, &ctx);
     assert!(h.app.updater.open, "Check now shows the update window");
+}
+
+// ---- release notes in the interface language (#7575) ------------------------------------------
+
+const NOTES_BASE: &str = "https://github.com/tangency-labs/solidcraft/releases/download/v999.0.0/";
+
+/// A release whose notes are English, with translated notes for the languages in `translated`.
+fn release_with_translated_notes(translated: &[&str]) -> Release {
+    let assets: Vec<Value> = translated
+        .iter()
+        .map(|language| {
+            let name = format!("release-notes.{language}.md");
+            json!({"name": name, "size": 40, "browser_download_url": format!("{NOTES_BASE}{name}")})
+        })
+        .collect();
+    let body = json!({"tag_name": "v999.0.0", "body": "- Faster rebuilds.", "assets": assets});
+    Release::parse(body.to_string().as_bytes()).unwrap()
+}
+
+/// A network that serves each `release-notes.<lang>.md` as `Notes in <lang>.` and records what it was asked.
+fn notes_server(asked: Arc<std::sync::Mutex<Vec<String>>>) -> HttpGet {
+    Arc::new(move |url: &str| {
+        asked.lock().unwrap().push(url.to_string());
+        let language = url.strip_prefix(NOTES_BASE).and_then(|n| n.strip_prefix("release-notes.")).and_then(|n| n.strip_suffix(".md"));
+        match language {
+            Some(language) => Ok(format!("- Notes in {language}.").into_bytes()),
+            None => Err(FetchError::Failed(format!("unexpected {url}"))),
+        }
+    })
+}
+
+#[test]
+fn translated_notes_are_looked_for_in_the_language_then_its_base_language_and_never_for_english() {
+    assert_eq!(translated_notes_assets("de"), ["release-notes.de.md"]);
+    assert_eq!(translated_notes_assets("pt-BR"), ["release-notes.pt-BR.md", "release-notes.pt.md"]);
+    assert_eq!(translated_notes_assets("zh-TW"), ["release-notes.zh-TW.md", "release-notes.zh.md"]);
+    for none in ["en", "en-GB", "", "../x", "de/../../y", "de-", "a b"] {
+        assert!(translated_notes_assets(none).is_empty(), "{none:?} looks for no asset");
+    }
+}
+
+#[test]
+fn a_check_fetches_the_notes_in_the_interface_language_only_when_the_release_has_them() {
+    for (language, translated, asked_for, notes) in [
+        ("de", &["de", "fr"][..], Some("de"), Some("- Notes in de.")),
+        ("pt-BR", &["pt"][..], Some("pt"), Some("- Notes in pt.")),
+        ("pt-BR", &["pt", "pt-BR"][..], Some("pt-BR"), Some("- Notes in pt-BR.")),
+        ("ja", &["de"][..], None, None),
+        ("en", &["de", "en"][..], None, None),
+    ] {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut release = release_with_translated_notes(translated);
+        release.fetch_translated_notes(language, &notes_server(asked.clone()));
+        let expected: Vec<String> = asked_for.iter().map(|l| format!("{NOTES_BASE}release-notes.{l}.md")).collect();
+        assert_eq!(*asked.lock().unwrap(), expected, "{language} with {translated:?}: one request, only for a listed asset");
+        assert_eq!(release.translated_notes.as_ref().map(|t| t.notes.as_str()), notes, "{language} with {translated:?}");
+        let (shown, english_only) = release.notes_in(language);
+        assert_eq!(shown, notes.unwrap_or("- Faster rebuilds."), "{language}");
+        assert_eq!(english_only, notes.is_none() && language != "en", "{language}: the English-only line");
+    }
+}
+
+#[test]
+fn notes_that_fail_to_download_or_are_empty_leave_the_english_notes() {
+    for answer in [Err(FetchError::Failed("HTTP 404".into())), Ok(Vec::new()), Ok(b"  \n".to_vec()), Ok(vec![0xff, 0xfe])] {
+        let mut release = release_with_translated_notes(&["de"]);
+        let get: HttpGet = Arc::new(move |_| answer.clone());
+        release.fetch_translated_notes("de", &get);
+        assert!(release.translated_notes.is_none());
+        assert_eq!(release.notes_in("de"), ("- Faster rebuilds.", true));
+    }
+}
+
+#[test]
+fn a_rate_limited_notes_download_keeps_the_release_and_holds_the_next_request() {
+    let mut release = release_with_translated_notes(&["de"]);
+    let get: HttpGet = Arc::new(|_| Err(FetchError::RateLimited { retry_after_s: 1800 }));
+    release.fetch_translated_notes("de", &get);
+    assert_eq!(release.notes_retry_after_s, Some(1800));
+    assert_eq!(release.notes_in("de"), ("- Faster rebuilds.", true), "the English notes, said so");
+    let mut memo = Memo::default();
+    memo.checked_every(1000.0, &Ok(release.clone()), CHECK_INTERVAL_S);
+    assert_eq!(memo.rate_limited_until, 1000.0 + 1800.0, "no request before GitHub's wait is over");
+    assert_eq!(memo.next_check, 1000.0 + CHECK_INTERVAL_S);
+    // A policy interval shorter than the wait still waits.
+    memo.checked_every(1000.0, &Ok(release), 600.0);
+    assert_eq!(memo.next_check, 1000.0 + 1800.0);
+    // Without a rate limit nothing is held, as before.
+    let mut memo = Memo::default();
+    memo.checked_every(1000.0, &Ok(release_with_translated_notes(&[])), CHECK_INTERVAL_S);
+    assert_eq!(memo.rate_limited_until, 0.0);
+}
+
+#[test]
+fn translated_notes_show_only_in_the_language_they_were_fetched_for() {
+    let mut release = release_with_translated_notes(&["de"]);
+    release.fetch_translated_notes("de", &notes_server(Arc::default()));
+    assert_eq!(release.notes_in("de"), ("- Notes in de.", false));
+    assert_eq!(release.notes_in("fr"), ("- Faster rebuilds.", true), "switched to French after the check: English, said so");
+    assert_eq!(release.notes_in("en"), ("- Faster rebuilds.", false));
+    assert_eq!(release.notes_in("en-GB"), ("- Faster rebuilds.", false));
+    // A release without notes says so (update.no_notes), not that its notes are English.
+    let empty = Release::parse(br#"{"tag_name":"v999.0.0","body":"","assets":[]}"#).unwrap();
+    assert_eq!(empty.notes_in("de"), ("", false));
+}
+
+#[test]
+fn the_update_window_says_when_its_notes_are_only_in_english() {
+    let english_only = "Die Hinweise zu diesem Release gibt es nur auf Englisch.";
+    let mut h = windows_update_offer("- Faster rebuilds.");
+    h.call("ui.prefs", json!({"language": "de"}));
+    h.frames(3);
+    assert!(h.widget(english_only).is_some(), "a German window says the notes are English");
+    assert!(h.widget("Faster rebuilds.").is_some(), "and still shows them");
+    h.call("ui.prefs", json!({"language": "en"}));
+    h.frames(3);
+    assert!(h.widget("These release notes are only available in English.").is_none(), "English needs no such line");
+    assert!(h.widget("Faster rebuilds.").is_some());
+}
+
+#[test]
+fn the_update_window_shows_notes_in_the_interface_language_from_the_check() {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let latest = json!({
+        "tag_name": "v999.0.0", "body": "- Faster rebuilds.",
+        "assets": [{"name": "release-notes.de.md", "size": 40, "browser_download_url": format!("{NOTES_BASE}release-notes.de.md")}],
+    });
+    let notes = notes_server(asked.clone());
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    // Only the check this test starts, no automatic one beside it.
+    h.app.preferences.check_updates = false;
+    h.app.updater.kind = Some(InstallKind::WindowsMsi);
+    h.app.updater.managed = Some(None);
+    h.app.services.http_get = Some(Arc::new(move |url: &str| if url == LATEST_API { Ok(latest.to_string().into_bytes()) } else { notes(url) }));
+    h.call("ui.prefs", json!({"language": "de"}));
+    let ctx = h.ctx.clone();
+    start(&mut h.app, &ctx, true);
+    wait_for_check(&mut h);
+    assert_eq!(*asked.lock().unwrap(), [format!("{NOTES_BASE}release-notes.de.md")]);
+    h.app.updater.open = true;
+    h.frames(3);
+    assert!(h.widget("Notes in de.").is_some(), "the German notes show");
+    assert!(h.widget("Faster rebuilds.").is_none(), "instead of the English ones");
+    assert!(h.widget("Die Hinweise zu diesem Release gibt es nur auf Englisch.").is_none());
 }
 
 #[test]
@@ -2166,9 +2311,21 @@ fn on_unix_a_window_is_never_signalled_and_the_update_waits_for_the_user_to_clos
 #[test]
 fn a_running_mcp_server_holding_the_installation_is_closed_and_a_window_is_left_alone() {
     let install = scratch();
-    let sleep = ["/bin/sleep", "/usr/bin/sleep"].into_iter().find(|p| Path::new(p).exists()).unwrap();
+    let build = scratch();
+    let sleep = if cfg!(target_os = "macos") {
+        // macOS kills a copy of one of its own programs at launch, whatever it is signed with, so
+        // there a program of our own that only sleeps is built (a Mac that runs this has rustc).
+        let source = build.0.join("sleeper.rs");
+        std::fs::write(&source, "fn main() { let s = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(0); std::thread::sleep(std::time::Duration::from_secs(s)); }").unwrap();
+        let built = build.0.join("sleeper");
+        let out = std::process::Command::new("rustc").arg("-o").arg(&built).arg(&source).output().unwrap();
+        assert!(out.status.success(), "rustc: {}", String::from_utf8_lossy(&out.stderr));
+        built
+    } else {
+        PathBuf::from(["/bin/sleep", "/usr/bin/sleep"].into_iter().find(|p| Path::new(p).exists()).unwrap())
+    };
     for name in ["solidcraft-cli", "solidcraft"] {
-        std::fs::copy(sleep, install.0.join(name)).unwrap();
+        std::fs::copy(&sleep, install.0.join(name)).unwrap();
     }
     struct Kill(std::process::Child);
     impl Drop for Kill {

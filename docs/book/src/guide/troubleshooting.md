@@ -107,6 +107,11 @@ a design with hundreds of bodies.
 - **From 0.61.0, the app usually lets you work while it rebuilds.** It opens the model the
   other version saved and rebuilds it in the background once the app is idle. If a body comes
   out differently, SolidCraft keeps the saved one and tells you; Undo shows the rebuilt one.
+  A body you changed before the rebuild ended isn't kept: you see your edit, and SolidCraft
+  says so. To see it as it was saved, open the file again before you save over it. Later edits
+  of earlier features don't change a kept body, and SolidCraft says so. To see them, click
+  **Use Rebuilt Body** in the message,
+  or right-click the feature named after the body (**Body1 Saved Model**) in the History.
   If it can't keep a body's saved shape, it shows that body as rebuilt and warns you.
   When it can't work from the saved model, it shows it view only until the rebuild is done.
   If there is no saved model it can read, you have to wait for the rebuild.
@@ -148,6 +153,11 @@ Linux. Without a graphics driver it falls back to the system's software renderer
 Windows, llvmpipe or lavapipe on Linux), which is slow but works. From 0.10.2, if no window can
 be opened at all, SolidCraft tries the software renderer once and otherwise shows a message
 saying what failed (earlier versions closed without a word).
+
+The 32-bit Windows app can't draw with Direct3D 12 on current Windows, so it starts on OpenGL
+instead. It runs the start-up test in safe mode and with the software renderer too. If OpenGL
+doesn't work either, a message says so and, on 64-bit Windows, links the 64-bit download, which
+is the one to install there.
 
 On Windows, if the graphics API cannot create the window's renderer, SolidCraft tries the
 remaining APIs in order: Vulkan → Direct3D 12 → OpenGL, then software rendering. The status

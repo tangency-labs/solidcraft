@@ -271,6 +271,19 @@ pub enum BooleanFailure {
     NoSurfacesToMerge,
     /// The two entities whose relation is to be removed are not related to each other.
     NotRelatedPair,
+    /// An operand of the Boolean self-intersects: two non-adjacent faces of that operand
+    /// (`face_a`, `face_b`) cross transversely in their interiors at `at`. The crossing is
+    /// evidence attached to a Boolean refusal. Class `invalid_input`, status `SM_ERR`.
+    OperandSelfIntersects {
+        /// The first crossing face (lower index) of the self-intersecting operand.
+        face_a: FaceId,
+        /// The second crossing face (higher index) of the self-intersecting operand.
+        face_b: FaceId,
+        /// Whether the self-intersecting operand is the second (`other`) operand.
+        in_other: bool,
+        /// A point on the transverse crossing of the two faces in model space.
+        at: Point3,
+    },
     /// An operand of the planar Boolean has no faces, so the Boolean made no result (class
     /// `invalid_input`).
     OperandWithoutFaces,
@@ -472,6 +485,7 @@ impl BooleanFailure {
             | Self::MergeWithoutOperands
             | Self::TreeOperatorWithoutOperands
             | Self::UnknownTreeOperator { .. }
+            | Self::OperandSelfIntersects { .. }
             | Self::OperandWithoutFaces
             | Self::NoSurfacesToMerge
             | Self::SliceNeedsSheet
@@ -534,6 +548,7 @@ impl BooleanFailure {
             | Self::NoRadialEdgeUse
             | Self::NoSurfacesToMerge
             | Self::NotRelatedPair
+            | Self::OperandSelfIntersects { .. }
             | Self::IntervalEdgeNotMade
             | Self::IntersectionNotImprinted
             | Self::OverlapGroupNotReplaced
@@ -601,6 +616,7 @@ impl BooleanFailure {
             Self::DegenerateCurveOnEdges
             | Self::EdgeListLimit { .. }
             | Self::FaceListLimit { .. }
+            | Self::CoincidentFacesNotSettled { .. }
             | Self::IntersectionCurveNotCopyable
             | Self::FaceLoopsTouch
             | Self::ScrewWallEdgeRun { .. } => ErrorKind::Unsupported,
@@ -608,14 +624,13 @@ impl BooleanFailure {
             | Self::FaceWithoutSurface
             | Self::MergeWithoutOperands
             | Self::NoSurfacesToMerge
+            | Self::OperandSelfIntersects { .. }
             | Self::OperandWithoutFaces
             | Self::SliceNeedsSheet
             | Self::TreeOperatorWithoutOperands
             | Self::UnknownTreeOperator { .. } => ErrorKind::InvalidInput,
             Self::EntityMissing { .. } => ErrorKind::Missing,
-            Self::VertexPairNotDropped { .. } | Self::CoincidentFacesNotSettled { .. } => {
-                ErrorKind::NotConverged
-            }
+            Self::VertexPairNotDropped { .. } => ErrorKind::NotConverged,
         }
     }
 }
@@ -729,6 +744,25 @@ impl core::fmt::Display for BooleanFailure {
             ),
             Self::NoSurfacesToMerge => f.write_str("no surfaces were given to merge"),
             Self::NotRelatedPair => f.write_str("the two entities are not related to each other"),
+            Self::OperandSelfIntersects {
+                face_a,
+                face_b,
+                in_other,
+                at,
+            } => write!(
+                f,
+                "an operand self-intersects: faces {} and {} of {} cross at ({:.4}, {:.4}, {:.4})",
+                face_a.index(),
+                face_b.index(),
+                if *in_other {
+                    "the second operand"
+                } else {
+                    "the first operand"
+                },
+                at.x,
+                at.y,
+                at.z,
+            ),
             Self::OperandWithoutFaces => f.write_str(
                 "an operand of the planar Boolean has no faces, so it made no result B-rep",
             ),
@@ -1010,7 +1044,7 @@ mod tests {
             (
                 F::CoincidentFacesNotSettled { passes: 4 },
                 SM_ERR,
-                K::NotConverged,
+                K::Unsupported,
             ),
         ];
         for (failure, status, kind) in cases {
@@ -1049,6 +1083,24 @@ mod tests {
             assert_eq!(e.sm_status(), Some(status), "{e:?}");
             assert!(e.to_string().ends_with(why), "{e}");
         }
+        // named self-intersecting operand refusal: keeps SM_ERR and InvalidInput
+        let self_xsect = SolidError::boolean(
+            "boolean::op",
+            F::OperandSelfIntersects {
+                face_a: FaceId::from_index(24),
+                face_b: FaceId::from_index(35),
+                in_other: false,
+                at: Point3::new(15.1415, -2.5903, 2.0),
+            },
+        );
+        assert!(!self_xsect.is_defect(), "{self_xsect:?}");
+        assert_eq!(self_xsect.sm_status(), Some(SM_ERR));
+        assert_eq!(self_xsect.kind(), K::InvalidInput);
+        assert_eq!(self_xsect.entity(), None);
+        assert!(
+            self_xsect.to_string().contains("faces 24 and 35"),
+            "{self_xsect}"
+        );
         // named defect cause (#31708): keeps SM_ERR and StageFailed (is_defect)
         let void_result = SolidError::boolean("boolean::op", F::ResultBoundsNoMaterial);
         assert!(void_result.is_defect(), "{void_result:?}");
