@@ -4427,8 +4427,8 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         orders: Vec<Continuity>,
         /// How full the middle is: 0 the plain construction, up to 3 fuller, down to -0.9 flatter.
-        /// On a loop of three or four curves it is Patch's crown: the middle raised along the
-        /// loop plane's normal by `crown` times the loop's size, the edges kept (#34060). That
+        /// On a loop of three or four curves it makes a smooth dome, its highest point `crown`
+        /// times the loop's size along the loop plane's normal, the edges kept (#34060). That
         /// normal is turned so its largest component is positive, as Patch's: on a sketch facing
         /// -z a positive crown still bulges towards +z.
         #[serde(default)]

@@ -1862,12 +1862,13 @@ pub fn boundary_patch(_boundaries: &[Boundary], _crown: f64, _samples: usize) ->
     refused("boundary patch")
 }
 
-/// The one-face sheet of a planar loop with its middle raised by `crown` times the loop's size
-/// along the loop plane's normal, the sheet's edges kept.
+/// The one-face sheet of a planar loop raised to a smooth dome, `crown` times the loop's size high
+/// along the loop plane's normal, the sheet's edges kept and the plane kept along them to the
+/// highest of `orders`.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn crown_loop_sheet(_sheet: &Body, _crown: f64) -> Result<Body> {
+pub fn crown_loop_sheet(_sheet: &Body, _crown: f64, _orders: &[Continuity]) -> Result<Body> {
     refused("crown loop sheet")
 }
 
