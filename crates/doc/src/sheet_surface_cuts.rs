@@ -1834,8 +1834,8 @@ fn outline_edge(body: &str, f: &Feature) -> Option<String> {
     ))
 }
 
-/// What [`absorb`] made of a sheet: the sheet read with its body built again, or why the sheet
-/// can't hold the change.
+/// What [`absorb`] made of a sheet: the sheet read with its body (built again, or as the feature
+/// left it where [`SurfaceSheet::own_faces`] is set), or why the sheet can't hold the change.
 pub(crate) enum Absorbed {
     Read(Box<(SurfaceSheet, Body)>),
     Refused(String),
@@ -1875,14 +1875,21 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
         if sk.altered_by.is_some() {
             continue;
         }
-        // An end face moved across a bend stays on the body, one face as it was picked: built again
-        // from the sheet, the end is in pieces, one per panel and bend, and later picks of it are lost.
-        if solidcraft_kernel::extended_a_round(&now.body) {
-            out.push((i, Absorbed::Refused(format!("`{}`: {} moved the end of a bend", sk.body, f.name))));
-            continue;
-        }
-        match cut(sk, &was.body, &now.body, weigh, drawn) {
-            Ok((cut, built)) => {
+        // An end face moved across a bend stays one face, as it was picked: built again from the
+        // sheet, the end is in pieces, one per panel and bend, and later picks of it are lost. The
+        // sheet takes the change in, and the body keeps its faces, through later cuts too. Always
+        // weighed: nothing else ties that body to its sheet.
+        let own_faces = sk.own_faces || solidcraft_kernel::extended_a_round(&now.body);
+        match cut(sk, &was.body, &now.body, weigh || own_faces, drawn) {
+            Ok((mut cut, built)) => {
+                let built = if own_faces {
+                    cut.own_faces = true;
+                    cut.parts.clear();
+                    cut.frames.clear();
+                    now.body.clone()
+                } else {
+                    built
+                };
                 let drilled_tip = matches!(
                     &f.kind,
                     FeatureKind::Hole { hole: crate::HoleKind::Drilled { .. } | crate::HoleKind::Counterbore { tip_angle: Some(_), .. }, .. }

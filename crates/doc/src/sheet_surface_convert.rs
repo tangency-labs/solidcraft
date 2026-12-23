@@ -4304,6 +4304,11 @@ pub struct SurfaceSheet {
     /// feature builds the body from the sheet again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub altered_by: Option<String>,
+    /// The body keeps the faces a feature gave it, while the sheet holds that change too: an end
+    /// face moved across a bend is one face there, and one per panel and bend as the sheet builds
+    /// it. Off again once the body is built from the sheet ([`SurfaceSheet::build`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_faces: bool,
     /// What Scale did to the body while the sheet could not follow it (see `altered_by`): a map
     /// in the body's frame, column-major. The perforation holes, which are not in the body, are
     /// scaled by it (see [`crate::sheet_surface_perforation`]).
@@ -4835,6 +4840,7 @@ impl SurfaceSheet {
             labels: Vec::new(),
             bores: Vec::new(),
             altered_by: None,
+            own_faces: false,
             scaled: None,
             frames: Vec::new(),
             perforations: Vec::new(),
@@ -5073,6 +5079,7 @@ impl SurfaceSheet {
             labels: Vec::new(),
             bores: Vec::new(),
             altered_by: None,
+            own_faces: false,
             scaled: None,
             frames: Vec::new(),
             perforations: Vec::new(),
@@ -5520,6 +5527,7 @@ impl SurfaceSheet {
         let (body, names) = self.bored(body, names, &frames)?;
         self.parts = crate::sheet::ranked(names.iter().map(|n| n.as_ref().and_then(|n| n.0.clone())).collect());
         self.frames = names.into_iter().map(|n| n.and_then(|n| n.1)).collect();
+        self.own_faces = false;
         Ok(body)
     }
 

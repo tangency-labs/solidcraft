@@ -15298,6 +15298,9 @@ fn absorb_sheet_cuts(
     // is caught there.
     let drawn = after.cut_extents.get(&f.id).copied();
     for (i, absorbed) in crate::sheet_surface_cuts::absorb(before, after, f, weigh || !cuts, drawn.as_ref())? {
+        // A body with faces of its own keeps a cut its sheet can't hold, as designs saved while
+        // such a sheet took no cuts at all rely on (a fillet around the moved end of a bend).
+        let cuts = cuts && !after.surface_sheets.get(i).is_some_and(|sk| sk.own_faces);
         let (mut sk, built) = match absorbed {
             crate::sheet_surface_cuts::Absorbed::Read(read) => *read,
             // An intersect keeps what lies in its tool and takes the rest: refused, it says what
@@ -15336,12 +15339,15 @@ fn absorb_sheet_cuts(
         }
         // Its faces named from what the sheet says each was made for, and what it said of the body
         // the feature found (see `lineage::sheet_lineage`).
-        let lineage = match (before.body(&sk.body), before.surface_sheets.iter().find(|s| s.body == sk.body)) {
-            (Some(mb), Some(old)) => crate::lineage::sheet_lineage(Some(crate::lineage::SheetBefore::found(mb, &old.parts)), &sk, &built),
-            _ => None,
-        };
-        if let Some(b) = after.bodies.iter_mut().find(|b| b.name == sk.body) {
-            more::replace_traced_sheet_body(b, built, lineage, &sk.frames);
+        // A body that keeps its own faces keeps their names too.
+        if !sk.own_faces {
+            let lineage = match (before.body(&sk.body), before.surface_sheets.iter().find(|s| s.body == sk.body)) {
+                (Some(mb), Some(old)) => crate::lineage::sheet_lineage(Some(crate::lineage::SheetBefore::found(mb, &old.parts)), &sk, &built),
+                _ => None,
+            };
+            if let Some(b) = after.bodies.iter_mut().find(|b| b.name == sk.body) {
+                more::replace_traced_sheet_body(b, built, lineage, &sk.frames);
+            }
         }
         after.surface_sheets.set(i, sk);
     }

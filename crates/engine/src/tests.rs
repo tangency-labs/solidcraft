@@ -2320,6 +2320,7 @@ mod robustness;
 mod round_both_pieces_saved;
 mod rounded_loft_face;
 mod seam_point_follows_height_saved;
+mod sheet_takes_moved_end;
 mod solid_sweep_saved;
 mod sphere_lens;
 mod spiral_join;

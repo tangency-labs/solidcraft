@@ -1,0 +1,1 @@
+offset: the end of a bent sheet moved in by Offset Face is in the flat pattern, and in a sheet metal feature after it (#37519)
