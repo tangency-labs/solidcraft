@@ -885,12 +885,13 @@ fn region_depths(b: &Brep) -> Result<Option<BTreeMap<RegionId, usize>>> {
 /// - the winding cannot be read (a face `sides`, from [`void_sides`], does not know);
 /// - a skin is turned inside out: a piece's bounds void on its inside now, or a hollow's material;
 /// - two skins cross, or lie on each other where neither can be shown to be whole on one side of
-///   the other ([`skins_touching`], [`touching_skins_are_nested`]);
+///   the other ([`skins_touching`], [`skins_are_nested`]), or leave a bare wall between them
+///   ([`leaves_bare_wall`]);
 /// - a face is gone, as where the stitching made one face of two that lie on each other.
 ///
 /// # Errors
 /// Those of the face, face use and shell queries, of [`skins_touching`] and of
-/// [`touching_skins_are_nested`].
+/// [`skins_are_nested`].
 pub(super) fn material_past_swallowed_skins(
     kernel: &mut Kernel,
     result: &mut Brep,
@@ -936,10 +937,16 @@ pub(super) fn material_past_swallowed_skins(
     let Some(touching) = skins_touching(kernel, result, sides)? else {
         return Ok(None);
     };
-    if !touching.is_empty()
-        && !touching_skins_are_nested(kernel, result, sides, &depth, &winding, &touching)?
-    {
-        return Ok(None);
+    if !touching.is_empty() {
+        let Some(skins) = body_skins(kernel, result, sides, &depth)? else {
+            return Ok(None);
+        };
+        let pairs = skins.pairs_of(&touching);
+        if !skins_are_nested(kernel, result, &skins, &pairs)?
+            || leaves_bare_wall(kernel, result, &skins, &winding, &touching)?
+        {
+            return Ok(None);
+        }
     }
     Ok(Some(material(winding)))
 }
@@ -949,8 +956,13 @@ pub(super) fn material_past_swallowed_skins(
 /// face is made, before the skins inside it are. Whether every skin is in its region now; where
 /// that cannot be told, or a skin to be moved could cross another, nothing is moved.
 ///
+/// One point of a skin tells where it lies, and that point can be on another skin where the two lie
+/// on each other. Then the skins stay, and are where they belong if points clear of each other say
+/// so ([`skins_are_nested`]).
+///
 /// # Errors
-/// Those of the region query and of [`skins_touching`], cancellation and unported dependencies.
+/// Those of the region query, of [`skins_touching`] and of [`skins_are_nested`], cancellation and
+/// unported dependencies.
 fn nest_loose_skins(
     kernel: &mut Kernel,
     result: &mut Brep,
@@ -960,15 +972,37 @@ fn nest_loose_skins(
         return Ok(false);
     };
     let moves = ignored(p6::misplaced_skins(kernel, result, &depth))?.flatten();
+    if moves.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(true);
+    }
+    let Some(touching) = skins_touching(kernel, result, sides)? else {
+        return Ok(false);
+    };
+    if !touching.is_empty() {
+        let Some(skins) = body_skins(kernel, result, sides, &depth)? else {
+            return Ok(false);
+        };
+        let doubted = |i: &usize| {
+            moves.as_ref().is_none_or(|moves| {
+                let outer = skins.list.get(*i).map(|s| s.2);
+                moves.iter().any(|m| Some(m.0) == outer)
+            })
+        };
+        let all = 0..skins.list.len();
+        let pairs = all
+            .clone()
+            .filter(doubted)
+            .flat_map(|a| {
+                all.clone()
+                    .filter(move |&b| a != b)
+                    .map(move |b| (a.min(b), a.max(b)))
+            })
+            .collect();
+        return skins_are_nested(kernel, result, &skins, &pairs);
+    }
     let Some(moves) = moves else {
         return Ok(false);
     };
-    if moves.is_empty() {
-        return Ok(true);
-    }
-    if skins_touching(kernel, result, sides)?.is_none_or(|on| !on.is_empty()) {
-        return Ok(false);
-    }
     p6::place_skins(kernel, result, &moves)?;
     Ok(true)
 }
@@ -997,7 +1031,7 @@ fn skins_touching(
     let tol = built.tolerance();
     // each face with the skin of the body it is of (two skins that lie on each other are
     // stitched into one here), its surface and its box
-    let mut faces: Vec<(ShellId, FaceId, Surface, Extent3d)> = Vec::new();
+    let mut faces: Vec<(ShellId, FaceId, Surface, Extent3d, Option<Vec3>)> = Vec::new();
     for f in bp1::faces(built, None)? {
         kernel.check_cancelled(OP_WINDING)?;
         let Some(skin) = sides.get(&f).map(|s| s.skin) else {
@@ -1008,11 +1042,13 @@ fn skins_touching(
         let (Some(surface), Some(bounds)) = (surface, bounds) else {
             return Ok(None);
         };
-        faces.push((skin, f, surface, bounds));
+        // the normal of a flat face, a plane or a net that is one
+        let flat = ignored(surface.is_planar(kernel, tol))?.filter(|flat| flat.is_planar);
+        faces.push((skin, f, surface, bounds, flat.map(|flat| flat.normal)));
     }
     let mut touching = Vec::new();
-    for (i, (skin, m, s1, bm)) in faces.iter().enumerate() {
-        for (other, u, s2, bu) in faces.iter().skip(i + 1) {
+    for (i, (skin, m, s1, bm, n1)) in faces.iter().enumerate() {
+        for (other, u, s2, bu, n2) in faces.iter().skip(i + 1) {
             kernel.check_cancelled(OP_WINDING)?;
             if skin == other
                 || !boxes_overlap(bm, bu, tol)
@@ -1021,13 +1057,15 @@ fn skins_touching(
             {
                 continue;
             }
+            if let (Some(n1), Some(n2)) = (n1, n2) {
+                if n1.cross(*n2).length() <= 1.0e-3 {
+                    touching.push([*m, *u]);
+                    continue;
+                }
+            }
             if !surfaces_can_cross_transversally(s1, s2, tol) {
                 if on_one_surface(s1, s2, tol) {
-                    let flat = |s: &Surface| matches!(s.kind(), SurfaceKind::Plane(_));
-                    if !flat(s1) || !flat(s2) {
-                        return Ok(None);
-                    }
-                    touching.push([*m, *u]);
+                    return Ok(None);
                 }
                 continue;
             }
@@ -1047,38 +1085,54 @@ fn skins_touching(
 /// A face of a closed skin with its surface and its box.
 type SkinFace = (FaceId, Surface, Extent3d);
 
-/// Whether every two skins of `built` with faces on one plane (`touching`, from [`skins_touching`])
-/// are one inside the other or apart, as the regions of `built` have them, no part of either going
-/// into the other. No face of one crosses a face of the other inside both, so a part that did would
-/// be bounded by edges of the other lying on the face: [`clear_points`] looks at both sides of
-/// those and all over each face.
-///
-/// Not so either, for the body to be refused or kept as it is, where the two leave a wall of no
-/// thickness between them: material with nothing on both sides.
+/// The closed skins of a body with the faces of each.
+struct BodySkins {
+    /// As [`p6::closed_skins`] gives them: the region inside, the shell there, the shell outside.
+    list: Vec<(RegionId, ShellId, ShellId)>,
+    /// The faces of each skin of `list`.
+    faces: Vec<Vec<SkinFace>>,
+}
+
+impl BodySkins {
+    /// The place of face `f`'s skin.
+    fn of(&self, f: FaceId) -> Option<usize> {
+        let has = |list: &Vec<SkinFace>| list.iter().any(|g| g.0 == f);
+        self.faces.iter().position(has)
+    }
+
+    /// The pairs of skins `faces` are of, the lower place first.
+    fn pairs_of(&self, faces: &[[FaceId; 2]]) -> BTreeSet<(usize, usize)> {
+        faces
+            .iter()
+            .filter_map(|&[m, u]| Some((self.of(m)?, self.of(u)?)))
+            .map(|(a, b)| (a.min(b), a.max(b)))
+            .collect()
+    }
+}
+
+/// The closed skins of `built` with their faces. `None` where a skin is not closed, or its faces are
+/// not those of one skin of the body moved (two that share an edge are stitched into one).
 ///
 /// # Errors
 /// Cancellation, unported dependencies, and those of the topology queries.
-fn touching_skins_are_nested(
+fn body_skins(
     kernel: &mut Kernel,
     built: &mut Brep,
     sides: &BTreeMap<FaceId, VoidSide>,
     depth: &BTreeMap<RegionId, usize>,
-    winding: &BTreeMap<RegionId, i32>,
-    touching: &[[FaceId; 2]],
-) -> Result<bool> {
-    let Some(skins) = p6::closed_skins(kernel, built, depth)? else {
-        return Ok(false);
+) -> Result<Option<BodySkins>> {
+    let Some(list) = p6::closed_skins(kernel, built, depth)? else {
+        return Ok(None);
     };
-    // each skin's faces, all of them of one skin of the body, and that skin of no other
-    let mut faces: Vec<Vec<SkinFace>> = vec![Vec::new(); skins.len()];
+    let mut faces: Vec<Vec<SkinFace>> = vec![Vec::new(); list.len()];
     let mut skin_of: BTreeMap<ShellId, usize> = BTreeMap::new();
     let mut source_of: BTreeMap<usize, ShellId> = BTreeMap::new();
     for f in bp1::faces(built, None)? {
         let (Some(one), _) = face_p2::faceuses(built, f)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let shell = built.faceuse(one)?.shell;
-        let at = skins
+        let at = list
             .iter()
             .position(|&(_, inner, outer)| shell == Some(inner) || shell == Some(outer));
         let surface = built.face(f)?.surface.clone();
@@ -1086,33 +1140,76 @@ fn touching_skins_are_nested(
         let (Some(at), Some(source), Some(surface), Some(bounds)) =
             (at, sides.get(&f).map(|s| s.skin), surface, bounds)
         else {
-            return Ok(false);
+            return Ok(None);
         };
         if *skin_of.entry(source).or_insert(at) != at
             || *source_of.entry(at).or_insert(source) != source
         {
-            return Ok(false);
+            return Ok(None);
         }
-        if let Some(list) = faces.get_mut(at) {
-            list.push((f, surface, bounds));
+        if let Some(of) = faces.get_mut(at) {
+            of.push((f, surface, bounds));
         }
     }
+    Ok(Some(BodySkins { list, faces }))
+}
+
+/// Whether the two skins of each of `pairs` are one inside the other or apart, as the regions of
+/// `built` have them, no part of either going into the other. It is asked where no face of one
+/// crosses a face of the other inside both ([`skins_touching`]), so a part that did would be bounded
+/// by edges of the other lying on the face: [`clear_points`] looks at both sides of those and all
+/// over each face. Not so where a point cannot be told, or one skin lies all over the other.
+///
+/// # Errors
+/// Cancellation, unported dependencies, and those of the topology queries.
+fn skins_are_nested(
+    kernel: &mut Kernel,
+    built: &mut Brep,
+    skins: &BodySkins,
+    pairs: &BTreeSet<(usize, usize)>,
+) -> Result<bool> {
+    for &(a, b) in pairs {
+        for (what, against) in [(a, b), (b, a)] {
+            let (Some(of), Some(other), Some(&(region, inner, _)), Some(within)) = (
+                skins.faces.get(what),
+                skins.faces.get(against),
+                skins.list.get(against),
+                nested_in(built, &skins.list, what, against)?,
+            ) else {
+                return Ok(false);
+            };
+            let points = clear_points(kernel, built, of, other)?;
+            let found = p6::points_in_skin(kernel, built, (region, inner), &points)?;
+            if found.is_empty() || found.iter().any(|&p| p != Some(within)) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether two faces of `touching` that lie on each other would be left with material between them
+/// and nothing beyond either: a wall of no thickness. So too where that cannot be told.
+///
+/// # Errors
+/// Cancellation, unported dependencies, and those of the topology queries.
+fn leaves_bare_wall(
+    kernel: &Kernel,
+    built: &mut Brep,
+    skins: &BodySkins,
+    winding: &BTreeMap<RegionId, i32>,
+    touching: &[[FaceId; 2]],
+) -> Result<bool> {
+    let tol = built.tolerance();
     let holds = |r: &RegionId| winding.get(r).is_some_and(|&w| w > 0);
-    let mut pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let surface = |f: FaceId| {
+        let mut all = skins.faces.iter().flatten();
+        all.find(|g| g.0 == f).map(|g| &g.1)
+    };
     for &[m, u] in touching {
-        let skin = |f: FaceId| faces.iter().position(|list| list.iter().any(|g| g.0 == f));
-        let (Some(a), Some(b)) = (skin(m), skin(u)) else {
-            return Ok(false);
+        let (Some(on_m), Some(on_u)) = (surface(m), surface(u)) else {
+            return Ok(true);
         };
-        pairs.insert((a.min(b), a.max(b)));
-        let surface = |s: usize, f: FaceId| {
-            let list = faces.get(s)?;
-            list.iter().find(|g| g.0 == f).map(|g| &g.1)
-        };
-        let (Some(on_m), Some(on_u)) = (surface(a, m), surface(b, u)) else {
-            return Ok(false);
-        };
-        let tol = built.tolerance();
         if !lies_on(kernel, built, (m, on_m), (u, on_u), tol)?
             && !lies_on(kernel, built, (u, on_u), (m, on_m), tol)?
         {
@@ -1122,38 +1219,17 @@ fn touching_skins_are_nested(
             regions_across(built, m, OrientType::Same)?,
             regions_across(built, u, OrientType::Same)?,
         ) else {
-            return Ok(false);
+            return Ok(true);
         };
         let Some(between) = by_m.iter().find(|r| by_u.contains(r)) else {
-            return Ok(false);
+            return Ok(true);
         };
         let beyond = |by: &[RegionId; 2]| by.iter().any(|r| r != between && holds(r));
         if holds(between) && !beyond(&by_m) && !beyond(&by_u) {
-            return Ok(false);
+            return Ok(true);
         }
     }
-    for (a, b) in pairs {
-        let (Some(of_a), Some(of_b)) = (faces.get(a), faces.get(b)) else {
-            return Ok(false);
-        };
-        let (Some(a_in_b), Some(b_in_a)) = (
-            nested_in(built, &skins, a, b)?,
-            nested_in(built, &skins, b, a)?,
-        ) else {
-            return Ok(false);
-        };
-        for (what, against, s, within) in [(of_a, of_b, b, a_in_b), (of_b, of_a, a, b_in_a)] {
-            let Some(&(region, inner, _)) = skins.get(s) else {
-                return Ok(false);
-            };
-            let points = clear_points(kernel, built, what, against)?;
-            let found = p6::points_in_skin(kernel, built, (region, inner), &points)?;
-            if found.is_empty() || found.iter().any(|&p| p != Some(within)) {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
+    Ok(false)
 }
 
 /// Whether skin `a` of `skins` ([`p6::closed_skins`]) lies inside skin `b` as the regions of `built`
