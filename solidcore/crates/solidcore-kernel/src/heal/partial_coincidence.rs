@@ -804,6 +804,8 @@ fn bounded_curve_distance_within(
             // farther than `tol` from the whole other side refuses them, where the bounds below
             // take thousands of cells to find how far apart they are, which no caller reads.
             if let Ok(true) = bounds::proved_apart(&sc1, [0.0, 1.0], &sc2, [0.0, 1.0], tol) {
+                // The proof polls nothing itself: a stop must not read as a refused pair.
+                k.check_cancelled(OP)?;
                 return Ok(None);
             }
             if let Ok(d) = bounds::curves(&sc1, [0.0, 1.0], &sc2, [0.0, 1.0]) {
@@ -3295,6 +3297,28 @@ mod tests {
         assert!(
             (rise * (1.0 - 1e-9)..=2.0 * rise).contains(&bound),
             "{bound} against a rise of {rise}"
+        );
+    }
+
+    /// A repair stopped while the two sides of a thin face are proved apart says that it was
+    /// stopped, not that the face was refused.
+    #[test]
+    fn a_stop_while_two_sides_are_proved_apart_is_not_a_refusal() {
+        let (arc, chord, _) = arc_and_chord();
+        let iv = chord.natural_interval();
+        let token = crate::kernel::CancelToken::new();
+        let mut k = Kernel::default();
+        k.set_cancel_token(token.clone());
+        let distance = |k: &Kernel| {
+            let along = [iv.min(), iv.max()];
+            bounded_curve_distance_within(k, &arc, [0.0, 1.0], &chord, along, 1e-5)
+        };
+        assert_eq!(distance(&k).expect("ok"), None);
+        token.cancel();
+        let stopped = distance(&k);
+        assert!(
+            matches!(stopped, Err(crate::SolidError::Cancelled { .. })),
+            "{stopped:?}"
         );
     }
 
