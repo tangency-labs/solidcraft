@@ -937,8 +937,8 @@ pub fn button(k: &SaveMesh) -> &'static str {
 
 /// Remember a Send's choices for the next Send window, each through
 /// [`crate::prefs::remember_send_choice`] (the slicer through
-/// [`crate::prefs::remember_send_slicer`], which also marks it as the person's choice for a
-/// policy), so a Send while Preferences is open keeps them through its Cancel (#36109 review).
+/// [`crate::prefs::remember_send_slicer`], which also marks one the person picked as their choice
+/// for a policy), so a Send while Preferences is open keeps them through its Cancel (#36109 review).
 pub(crate) fn remember_choices(app: &mut SolveApp, k: &SaveMesh) {
     if k.app.on {
         crate::prefs::remember_send_choice(app, |p| p.send_app.clone_from(&k.slicer));
@@ -2028,13 +2028,12 @@ mod tests {
         assert_eq!(saved(&h.app), json!("orca"), "and so does the save after Cancel");
     }
 
-    /// #36109 review: a Send's slicer is the person's choice in the policy's bookkeeping, live and
-    /// in what Preferences' Cancel puts back. With a recommended slicer untouched and Preferences
-    /// open, a Send to another slicer leaves Apply off; with Preferences closed, a Send to the
-    /// recommended slicer itself is saved, so a later recommendation does not replace it. Before,
-    /// the next frame marked only the live slicer as chosen, which turned Apply on with nothing to
-    /// apply, and a Send to the recommended slicer was left out of the saved settings. Marking
-    /// only the live bookkeeping fails the first half, marking only the snapshot the second.
+    /// #36109 review: another slicer than the recommended one is the person's choice in the policy's
+    /// bookkeeping, live and in what Preferences' Cancel puts back. With a recommended slicer
+    /// untouched and Preferences open, a Send to another slicer leaves Apply off. Before, the next
+    /// frame marked only the live slicer as chosen, which turned Apply on with nothing to apply.
+    /// Sent with Preferences closed it is saved, and so is the recommended one the person goes back
+    /// to after it: from then on no recommendation replaces their choice.
     #[test]
     fn a_send_marks_its_slicer_chosen_live_and_in_what_cancel_puts_back() {
         use serde_json::json;
@@ -2067,13 +2066,59 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         let mut k = send_window(&mut h);
         recommended(&mut h);
-        assert_eq!(saved(&h.app), serde_json::Value::Null, "the untouched recommendation is not saved");
         k.app.on = false;
-        k.slicer = "prusa".into();
-        confirm_send(&mut h.app, &k);
-        crate::policy::enforce(&mut h.app);
-        assert_eq!(h.app.preferences.send_slicer, "prusa");
-        assert_eq!(saved(&h.app), json!("prusa"), "a Send to the recommended slicer is saved as the person's choice");
+        for slicer in ["orca", "prusa"] {
+            k.slicer = slicer.into();
+            confirm_send(&mut h.app, &k);
+            crate::policy::enforce(&mut h.app);
+            assert_eq!(saved(&h.app), json!(slicer), "a slicer the person picked is saved as their choice");
+        }
+    }
+
+    /// Someone who never picked a slicer keeps following the organization's recommendation, however
+    /// often they send with it: the window opens with it filled in, so a Send with it is no choice.
+    /// With Preferences closed, and with it open and then cancelled, a Send to the untouched
+    /// recommended slicer stays out of the saved settings and leaves Apply off, and the next start
+    /// with another slicer recommended uses that one. Before (#36109 review) the first Send marked
+    /// the recommendation as the person's own and pinned it for good.
+    #[test]
+    fn a_send_with_the_untouched_recommended_slicer_is_no_choice_and_the_next_recommendation_applies() {
+        use serde_json::json;
+        crate::i18n::install();
+        for preferences_open in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            let mut k = send_window(&mut h);
+            h.app.policy = crate::policy::Policy::from_json(r#"{"Recommended":{"Slicer":"prusa"}}"#);
+            crate::policy::enforce(&mut h.app);
+            if preferences_open {
+                h.call("ui.prefs", json!({"open": "Layout"}));
+                h.frames(2);
+            }
+            k.app.on = false;
+            k.slicer = "prusa".into();
+            for _ in 0..2 {
+                confirm_send(&mut h.app, &k);
+                crate::policy::enforce(&mut h.app);
+                h.frames(1);
+            }
+            if preferences_open {
+                let apply = h.call("ui.prefs", json!({}))["result"]["apply_enabled"].clone();
+                assert_eq!(apply, json!(false), "a Send is no Preferences edit, so Apply stays off");
+                h.call("ui.prefs", json!({"button": "cancel"}));
+            }
+            assert_eq!(h.app.preferences.send_slicer, "prusa", "Preferences open: {preferences_open}");
+            let file = h.app.prefs();
+            let saved: serde_json::Value = serde_json::from_str(&file).unwrap();
+            assert_eq!(
+                saved["preferences"].get("send_slicer"),
+                None,
+                "the recommendation is saved as a choice, Preferences open: {preferences_open}"
+            );
+            let mut next = crate::scenario::Harness::new();
+            next.app.policy = crate::policy::Policy::from_json(r#"{"Recommended":{"Slicer":"orca"}}"#);
+            next.app.load_prefs(&file);
+            assert_eq!(next.app.preferences.send_slicer, "orca", "the new recommendation applies, Preferences open: {preferences_open}");
+        }
     }
 
     /// #35939: "Each body as its own object" sends `objects: "body"` with a 3MF, and nothing with

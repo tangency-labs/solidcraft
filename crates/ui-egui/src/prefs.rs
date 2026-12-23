@@ -2346,13 +2346,20 @@ pub(crate) fn remember_send_choice(app: &mut SolveApp, set: impl Fn(&mut Prefs))
     }
 }
 
-/// The Send's slicer, stored as [`remember_send_choice`] stores a choice, and also marked as the
-/// person's own in the policy's bookkeeping, live and in what Preferences' Cancel puts back: a
-/// recommended slicer then no longer replaces it on the next start, and the open dialog's
-/// snapshot still matches the live settings, so Apply stays off (#36109 review). Only this key
-/// is marked: an edit made in Preferences and never applied is still reverted.
+/// The Send's slicer, stored as [`remember_send_choice`] stores a choice. One the person picked is
+/// also marked as their own in the policy's bookkeeping, live and in what Preferences' Cancel puts
+/// back: a recommended slicer then no longer replaces it on the next start, and the open dialog's
+/// snapshot still matches the live settings, so Apply stays off. The organization's recommended
+/// slicer, which the window opens with, is not a pick: while it is untouched the bookkeeping stays
+/// as it is, so it is left out of the saved settings and a later recommendation still applies
+/// (#36109 review). Only this key is marked: an edit made in Preferences and never applied is
+/// still reverted.
 pub(crate) fn remember_send_slicer(app: &mut SolveApp, slicer: &str) {
+    let recommended = matches!(app.policy.untouched.get("send_slicer"), Some(crate::policy::Setting::Text(t)) if t == slicer);
     remember_send_choice(app, |p| slicer.clone_into(&mut p.send_slicer));
+    if recommended {
+        return;
+    }
     app.policy.chosen.insert("send_slicer");
     app.policy.untouched.remove("send_slicer");
     if let Some(snapshot) = app.prefs_window.shell.snapshot_mut() {
