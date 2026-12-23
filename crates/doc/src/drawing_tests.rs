@@ -1195,7 +1195,7 @@ fn a_title_block_keeps_its_space_with_the_tighter_zone_strip() {
     let sheet = Arc::make_mut(&mut drawing.sheets[0]);
     sheet.sheet = drawing_sheet::Sheet { size: SheetSize::Custom { sides_mm: [205.0, 90.0] }, orientation: Orientation::Landscape };
     sheet.border = Some(DrawingBorderProfile::iso());
-    sheet.title_block = Some(solidcraft_geom::title_block::default_block());
+    sheet.title_block = Some(solidcraft_geom::title_block::iso_7200_block());
     let original = sheet.border.unwrap().layout(&sheet.sheet).unwrap();
     let sheet = &drawing.sheets[0];
     let tight = drawing.sheet_border_layout(sheet).unwrap().unwrap();
