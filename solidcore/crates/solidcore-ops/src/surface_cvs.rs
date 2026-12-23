@@ -1484,14 +1484,13 @@ pub fn vertices_in_order(mut b: Brep) -> Result<Brep> {
     let mut put = |v: &mut u32| -> Result<()> {
         let old = usize::try_from(*v).map_err(|_| Error::Argument)?;
         let at = place.get_mut(old).ok_or(Error::Argument)?;
-        *v = match *at {
-            Some(new) => new,
-            None => {
-                let new = u32::try_from(listed.len()).map_err(|_| Error::Argument)?;
-                listed.push(b.vertices.get(old).ok_or(Error::Argument)?.clone());
-                *at = Some(new);
-                new
-            }
+        *v = if let Some(new) = *at {
+            new
+        } else {
+            let new = u32::try_from(listed.len()).map_err(|_| Error::Argument)?;
+            listed.push(b.vertices.get(old).ok_or(Error::Argument)?.clone());
+            *at = Some(new);
+            new
         };
         Ok(())
     };

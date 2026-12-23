@@ -65,7 +65,7 @@ use solidcore::nurbs::srf_rebuild::{
     certificate_points, held_row, knots_match, knots_onto, refit, refit_budget, refit_knots,
     HeldRow,
 };
-use solidcore::nurbs::srf_tool::p1::insert_knot;
+use solidcore::nurbs::srf_tool::p1::{insert_knot, nearest_inner_knot};
 use solidcore::nurbs::srf_tool::p2::remove_knot_conditional;
 use solidcore::nurbs::srf_tool::p3::remove_all_knots;
 use solidcore::topology::edgeuse::p3::trim_deviation_bound;
@@ -891,16 +891,6 @@ fn inner_multiplicity(face: usize, knots: &[f64], asked: KnotTimes) -> Result<us
     Ok(knots.iter().filter(|&&k| k == asked.value).count())
 }
 
-/// The knot strictly inside `knots` nearest `value`, the smaller of two as near.
-fn nearest_inner(knots: &[f64], value: f64) -> Option<f64> {
-    let (&first, &last) = (knots.first()?, knots.last()?);
-    knots
-        .iter()
-        .copied()
-        .filter(|&k| first < k && k < last)
-        .min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs()))
-}
-
 /// `original` with `knots` inserted in order (the kernel's [`insert_knot`]), each strictly inside
 /// its knot vector and in it at most its degree often after, the net at most
 /// [`KNOT_MAX_POINTS`] each way.
@@ -960,7 +950,7 @@ fn removed(
             return Err(EditRefusal::NotAKnot {
                 face,
                 knot: *k,
-                nearest: nearest_inner(vector, k.value),
+                nearest: nearest_inner_knot(vector, k.value),
             });
         }
         if k.times > have {

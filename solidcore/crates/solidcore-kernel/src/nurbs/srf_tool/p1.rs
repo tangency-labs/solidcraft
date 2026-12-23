@@ -238,6 +238,18 @@ pub(super) fn check_interior(knots: &[f64], t: f64, op: &'static str) -> Result<
     Ok(())
 }
 
+/// The knot strictly inside `knots` nearest `value`, the smaller of two as near; `None` where
+/// there is none.
+#[must_use]
+pub fn nearest_inner_knot(knots: &[f64], value: f64) -> Option<f64> {
+    let (&first, &last) = (knots.first()?, knots.last()?);
+    knots
+        .iter()
+        .copied()
+        .filter(|&k| first < k && k < last)
+        .min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs()))
+}
+
 /// Inserts the knot `t` `mt` times into the u or v knot vector of `sur`
 /// (`N_SrfInsertKnot`). `t` must be an interior parameter and the sum of its old and
 /// new multiplicities must not exceed the degree in that direction.
@@ -1826,5 +1838,20 @@ mod tests {
             assert_eq!(borrowed_copies, 0);
             assert!(copied_copies >= 20, "{copied_copies}");
         }
+    }
+
+    /// Between 1 and 2 the nearer wins, 1.5 is as near to both and the smaller is taken; the
+    /// ends 0 and 3 are never the answer, and a vector with no inner knot has none.
+    #[test]
+    fn the_nearest_inner_knot_is_never_an_end() {
+        let knots = [0.0, 0.0, 1.0, 2.0, 3.0, 3.0];
+        for (value, want) in [(1.75, 2.0), (1.5, 1.0), (0.1, 1.0), (2.9, 2.0)] {
+            assert_eq!(
+                super::nearest_inner_knot(&knots, value),
+                Some(want),
+                "{value}"
+            );
+        }
+        assert_eq!(super::nearest_inner_knot(&[0.0, 0.0, 3.0, 3.0], 1.0), None);
     }
 }
