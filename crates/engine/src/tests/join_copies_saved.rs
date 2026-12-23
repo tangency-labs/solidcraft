@@ -173,6 +173,19 @@ fn joined_turns_with_a_slot_between_them_saved_by_0_70_0_offset_the_wall_that_wa
     }
 }
 
+/// The same body with the outer edge at `z = 0` rounded by 0.5 on one side of the slot
+/// (`thirds-joined-slot-round-0.70.0.sc`): that edge's name finds the piece of the rim it was picked on.
+/// 0.70.0 measured 3020.1331 for it, 2.1272 less than the body without the round.
+#[test]
+fn joined_turns_with_a_slot_between_them_saved_by_0_70_0_round_the_edge_that_was_picked() {
+    let mut opened = opened_and_rebuilt("thirds-joined-slot-round-0.70.0.sc", |s, what| {
+        let v = volumes(s);
+        assert!(v.len() == 1 && (v[0] - 3020.1331).abs() < 1e-3, "{what}: {v:?}");
+    });
+    let rebuilt = volume(&mut opened);
+    assert!((rebuilt - 3020.1331).abs() < 1e-3, "rebuilt: {rebuilt}");
+}
+
 /// The same body made here: a pick on one wall moves that one, and picks on both move both.
 #[test]
 fn a_joined_wall_cut_in_two_offsets_the_picked_pieces() {

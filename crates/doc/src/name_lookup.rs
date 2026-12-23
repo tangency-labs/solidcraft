@@ -159,12 +159,17 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
         let point = if on { Some(near) } else { lookup.middle(i) };
         point.map(|point| EdgeHit { edge: i, point, verified: verified(i), on_point: on }).ok_or_else(|| "edge".into())
     };
+    let wanted = strip_edge_number(name);
+    let read = WantedEdge::read(wanted);
+    if faces.info.iter().any(|info| !info.parts.is_empty())
+        && let Some((i, on)) = edge_of_turn_part(b, lookup.faces(), &faces, &read, near)
+    {
+        return exact(i, on);
+    }
     if let Some(i) = edges.find_exact(name) {
         return exact(i, on_edge(i)?);
     }
     // By the faces it separates: the best way any edge matches.
-    let wanted = strip_edge_number(name);
-    let read = WantedEdge::read(wanted);
     let (mut best, mut loose): (Option<(Match, Vec<usize>)>, bool) = (None, false);
     for (i, fs) in lookup.faces().iter().enumerate() {
         let [fa, fb] = fs.as_slice() else { continue };
@@ -210,6 +215,44 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
             .or_else(|| numbered.then(|| retied_piece(b, &faces, &edges.names, &cands, wanted, near)).flatten().map(|i| Ok(at_pick(i))))
             .unwrap_or_else(|| Err(format!("edge `{name}` is no longer one edge"))),
     }
+}
+
+/// The edge a stored edge name (`read`) meant when one of its faces is named as a part of one turn (one
+/// half of a ring joined from two, [`crate::history_names::FaceInfo::parts`]) and several edges answer
+/// to it, as the joined wall has been cut in pieces: that part's edge, told by the reference's point as
+/// [`nearest_clearly`] does, and whether the point lies on it. `None` where that is not clear, where one
+/// edge at most answers, and for every other name.
+fn edge_of_turn_part(b: &ModelBody, edge_faces: &[Vec<u32>], faces: &Names, read: &WantedEdge, near: Vec3) -> Option<(usize, bool)> {
+    if b.body.is_mesh() || !near.is_finite() {
+        return None;
+    }
+    let is_part = |f: usize, name: &str| faces.info.get(f).is_some_and(|info| info.part_of_turn(name));
+    let mut cands: Vec<usize> = Vec::new();
+    let mut of_part = false;
+    for (i, fs) in edge_faces.iter().enumerate() {
+        let [fa, fb] = fs.as_slice() else { continue };
+        let (fa, fb) = (*fa as usize, *fb as usize);
+        if read.matches(faces, fa, fb).is_some_and(exactly) {
+            cands.push(i);
+            of_part = of_part || read.splits.iter().any(|[(x, _), (y, _)]| [fa, fb].iter().any(|&f| is_part(f, x) || is_part(f, y)));
+        }
+    }
+    if !of_part || cands.len() < 2 {
+        return None;
+    }
+    let distances: Option<Vec<(f64, usize)>> =
+        cands.into_iter().map(|i| Some((solidcraft_kernel::edge_distance(&b.body, i, near).ok().flatten()?, i))).collect();
+    nearest_clearly(distances?, pick_reach(b))
+}
+
+/// Of `by_distance` (each a distance from a saved pick and what is there), the one the pick was made on,
+/// and whether it is within `reach` of it: the nearest, when every other one is out of reach and more than
+/// twice as far. An edit that moved the whole of what was picked leaves the pick nearest the same one.
+fn nearest_clearly<T>(mut by_distance: Vec<(f64, T)>, reach: f64) -> Option<(T, bool)> {
+    by_distance.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let next = by_distance.get(1).map(|(next, _)| *next);
+    let (distance, one) = by_distance.into_iter().next()?;
+    next.is_none_or(|next| next > reach && next > 2.0 * distance).then_some((one, distance <= reach))
 }
 
 /// The piece a numbered edge name (`~k`) meant when its number finds no edge, but several edges
@@ -3065,20 +3108,13 @@ fn piece_for_point(b: &ModelBody, pieces: Vec<usize>, p: Vec3) -> Option<(usize,
     }
 }
 
-/// Of `pieces` (faces of `b`), the one a saved pick `p` was made on, with the point of it nearest `p`
-/// and whether `p` lies on it: the nearest, when every other one is more than twice as far. An edit
-/// that moved the whole wall leaves its pick nearest the same piece. `None` where that is not clear.
+/// Of `pieces` (faces of `b`), the one a saved pick `p` was made on ([`nearest_clearly`]), with the point
+/// of it nearest `p` and whether `p` lies on it.
 fn piece_picked(b: &ModelBody, pieces: &[usize], p: Vec3) -> Option<(usize, Vec3, bool)> {
-    let reach = (b.body.size() * 1e-3).max(1e-3);
-    let mut by_distance: Vec<(f64, usize, Vec3)> = Vec::with_capacity(pieces.len());
-    for &face in pieces {
-        let near = b.body.closest_to_point(&[face], &[], p.into()).ok().flatten()?;
-        by_distance.push((near.distance, face, near.to.into()));
-    }
-    by_distance.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let &(distance, face, point) = by_distance.first()?;
-    let clear = by_distance.get(1).is_none_or(|(next, ..)| *next > reach && *next > 2.0 * distance);
-    clear.then_some((face, point, distance <= reach))
+    let near = |&face: &usize| b.body.closest_to_point(&[face], &[], p.into()).ok().flatten().map(|at| (at.distance, (face, at.to.into())));
+    let by_distance: Option<Vec<(f64, (usize, Vec3))>> = pieces.iter().map(near).collect();
+    let ((face, point), on) = nearest_clearly(by_distance?, (b.body.size() * 1e-3).max(1e-3))?;
+    Some((face, point, on))
 }
 
 /// Of `pieces` (faces of `b`), the one nearest `p` on the exact face as trimmed; a piece the solve
