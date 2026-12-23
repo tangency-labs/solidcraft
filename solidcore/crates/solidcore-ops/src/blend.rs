@@ -8445,7 +8445,7 @@ fn cross_over_unpicked_edge(
             let edge_order = copied_order
                 .as_ref()
                 .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
-            let mut picked = Vec::with_capacity(edges.len());
+            let mut picked = Vec::new();
             for &i in edges {
                 match edge_order.get(i) {
                     Some(&e) if b.edge_list().contains(&e) => picked.push(e),
