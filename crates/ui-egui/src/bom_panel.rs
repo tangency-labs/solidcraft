@@ -381,11 +381,7 @@ fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value]) {
     let available = ui.available_width();
     let (mut item_width, mut part_width, mut qty_width) = (0.0_f32, 0.0_f32, 0.0_f32);
     let children_of: Vec<Vec<(String, &Value)>> = rows.iter().enumerate().map(|(i, row)| flattened_children(row, &i.to_string())).collect();
-    for (row, picker) in rows
-        .iter()
-        .map(|row| (row, true))
-        .chain(children_of.iter().flat_map(|list| list.iter().map(|(_, child)| (*child, false))))
-    {
+    for (row, picker) in rows.iter().map(|row| (row, true)).chain(children_of.iter().flat_map(|list| list.iter().map(|(_, child)| (*child, false)))) {
         item_width =
             item_width.max(ui_kit::ContentWidth::monospace(ui, &text(row, "item")) + if picker { ui.spacing().button_padding.x * 2.0 } else { 0.0 });
         part_width = part_width.max(ui_kit::ContentWidth::label(ui, &text(row, "part_number")));
