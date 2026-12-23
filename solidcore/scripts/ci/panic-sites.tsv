@@ -639,8 +639,6 @@ crates/solidcore-kernel/src/heal/gap.rs	samples_per_interval	int-rem	1	proven	pe
 crates/solidcore-kernel/src/heal/gap.rs	trimmed_span_values	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/heal/heal_data/p1.rs	brep_regions_from_infinite	rotate	1	proven	rotate_left(at)	at is position() in the same regions Vec
 crates/solidcore-kernel/src/heal/heal_data/p2.rs	HealData::cache_coin_vertices	copy_from_slice	1	proven	copy_from_slice(&hist)	hist is [u64; GAPSIZE_BUCKET_CNT] and destination length checked equal to GAPSIZE_BUCKET_CNT
-crates/solidcore-kernel/src/heal/heal_data/p2.rs	PairProbArray::remove	Vec::drain	1	proven	drain(ii..ii + 2)	both get(ii) and get(ii + 1) pass through flag()?, which returns Err for None
-crates/solidcore-kernel/src/heal/heal_data/p2.rs	PairProbArray::remove	Vec::remove	1	proven	remove(ii)	guarded by ii < prob_array.len() of the same Vec
 crates/solidcore-kernel/src/heal/heal_data/p2.rs	remove_first	Vec::remove	1	proven	remove(i)	i is position() in the same Vec
 crates/solidcore-kernel/src/heal/heal_data/p3.rs	HealData::fix_coin_vertices	int-div	1	proven	pairs.len() / 2	constant non-zero divisor
 crates/solidcore-kernel/src/heal/stitch/p1.rs	sort_by_param	Vec::insert	1	proven	insert(0, ii)	index 0 is never past the end
