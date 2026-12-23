@@ -88,24 +88,29 @@ fn a_variable_round_that_runs_on_past_its_edges_end_still_builds() {
     }
 }
 
-/// A variable round of a pocket's rim that a hole cuts open, on both arcs, which meet at two
-/// corners. Before #29650 it was refused: its round ran on over the hole. It builds, 0.5 mm growing
-/// to 0.75 mm, and takes off more than the constant round of 0.5 and less than that of 0.75.
+/// A variable round of a pocket's rim that a hole cuts open, picked on both arcs, which meet at
+/// two corners. Before #29650 it was refused: its round ran on over the hole. It builds, 0.5 mm
+/// growing to 0.75 mm, and takes off more than the constant round of 0.5 and less than that of
+/// 0.75. The hole's arc is two edges, split at its seam, and the round cannot run along both: it
+/// takes the picked one, up to the seam. The short edge from there to the corner, 0.17 mm long
+/// once the pocket's arc is round, stays sharp, and the feature's warning says so.
 #[test]
-fn a_variable_round_of_a_pocket_s_rim_cut_open_by_a_hole_builds() {
+fn a_variable_round_of_a_pocket_s_rim_cut_open_by_a_hole_builds_on_the_picked_edges() {
     let edges = json!([[10, 10, 10], [21, 10, 10]]);
     let rounded = |fillet: serde_json::Value| {
-        built(&[
-            ("solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 10, "operation": "new", "body_name": "Part"})),
-            ("solid.cylinder", json!({"radius": 5, "height": 6, "base": [15, 10, 6], "operation": "cut"})),
-            ("solid.cylinder", json!({"radius": 1, "height": 6, "base": [20, 10, 6], "operation": "cut"})),
-            ("solid.fillet", fillet),
-        ])
-        .unwrap()
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 10, "operation": "new", "body_name": "Part"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 6, "base": [15, 10, 6], "operation": "cut"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 1, "height": 6, "base": [20, 10, 6], "operation": "cut"}));
+        run(&mut s, "solid.fillet", fillet);
+        let said = s.model.results.iter().filter_map(|r| r.warning.clone()).collect::<Vec<_>>().join("; ");
+        (volume(&mut s), said)
     };
-    let v = rounded(json!({"edges": edges, "radius": 0.5, "radius2": 0.75, "type": "variable", "start": [10, 10, 10], "tangent_chain": true}));
+    let (v, said) =
+        rounded(json!({"edges": edges, "radius": 0.5, "radius2": 0.75, "type": "variable", "start": [10, 10, 10], "tangent_chain": true}));
     assert!(rel(v, 5676.530268227065) < 1e-8, "{v}");
-    let (most, less) = (rounded(json!({"edges": edges, "radius": 0.5})), rounded(json!({"edges": edges, "radius": 0.75})));
+    assert!(said.contains("1 edge that the picked edges run on into smoothly is still sharp"), "{said:?}");
+    let (most, less) = (rounded(json!({"edges": edges, "radius": 0.5})).0, rounded(json!({"edges": edges, "radius": 0.75})).0);
     assert!(less < v && v < most, "{v} not between {less} and {most}");
 }
 

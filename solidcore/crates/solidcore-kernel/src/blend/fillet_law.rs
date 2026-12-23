@@ -71,15 +71,19 @@ pub enum RoundSection {
     SquareToEdge,
 }
 
-/// Which end's station a point takes when its foot is past one end of an edge that nearly closes
-/// on itself, on the edge's extension there, and the edge's other end is nearer (not upstream,
-/// #29650).
+/// How far past its ends a round of an edge that nearly closes on itself runs, and which end's
+/// station a point takes when its foot is past one end, on the edge's extension there, and the
+/// edge's other end is nearer (not upstream, #29650). Edges that don't nearly close take all three
+/// the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PastEnd {
-    /// The extension's, as everywhere else.
+    /// As far as any other edge's round, a point's station the extension's: as upstream.
     #[default]
     Extension,
-    /// The one past the nearer end.
+    /// The trace and the edge's extension stop half of the way to where the two ends meet, a
+    /// point's station the extension's.
+    ShortExtension,
+    /// As short, a point's station the one past the nearer end.
     NearerEnd,
 }
 

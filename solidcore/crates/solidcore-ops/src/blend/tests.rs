@@ -487,3 +487,75 @@ fn a_paired_riser_is_built_only_where_it_is_asked_for() {
     );
     assert!(coupled.is_ok(), "{coupled:?}");
 }
+
+/// Another try at a round, made because the first was refused, runs with a limit on its fuel
+/// (#29650) and is refused by name where that runs out: [`past_either_end`] then goes straight to
+/// upstream's way, which has no limit. A caller's own smaller limit stands, and running out of it
+/// is the stop it is without this.
+#[test]
+fn another_try_at_a_round_has_a_limit_of_its_own() {
+    use crate::fuel::{self, Fuel};
+    use std::cell::Cell;
+    let spent = |limit| Error::OutOfFuel {
+        op: "fillet_variable_chain",
+        spent: limit + 1,
+        limit,
+    };
+    let seen = Cell::new(Fuel::Default);
+    let out = |limit| {
+        move |seen: &Cell<Fuel>| -> Result<()> {
+            seen.set(fuel::current());
+            Err(spent(limit))
+        }
+    };
+    let too_much = Err(Error::Unsupported(TOO_MUCH_WORK));
+    assert_eq!(another_try(10, || out(10)(&seen)), too_much);
+    assert_eq!(seen.get(), Fuel::Limit(10));
+    let within = |own| fuel::within(Fuel::Limit(own), || another_try(10, || out(own)(&seen)));
+    assert_eq!(within(100), too_much);
+    assert_eq!(seen.get(), Fuel::Limit(10));
+    assert_eq!(within(5), Err(spent(5)));
+    assert_eq!(seen.get(), Fuel::Limit(5));
+
+    // the ways past the ends, in the order they are tried; every one refused, upstream's says why
+    let plain = Error::Unsupported("the short way's");
+    let last = Error::Unsupported("upstream's");
+    let not_closing = [PastEnd::Extension].as_slice();
+    let all = [
+        PastEnd::ShortExtension,
+        PastEnd::NearerEnd,
+        PastEnd::Extension,
+    ];
+    let straight = [PastEnd::ShortExtension, PastEnd::Extension];
+    let ran_out = spent(MOST_FUEL_OF_ANOTHER_TRY);
+    for (nearly_closes, short, ways) in [
+        (false, &plain, not_closing),
+        (true, &plain, all.as_slice()),
+        (true, &ran_out, straight.as_slice()),
+    ] {
+        let tried = std::cell::RefCell::new(Vec::new());
+        let refused = past_either_end(nearly_closes, |past| -> Result<()> {
+            tried.borrow_mut().push((past, fuel::current()));
+            Err(if past == PastEnd::Extension {
+                &last
+            } else {
+                short
+            }
+            .clone())
+        });
+        assert_eq!(refused, Err(last.clone()));
+        let limited = |&past: &PastEnd| match past {
+            PastEnd::Extension => (past, Fuel::Default),
+            _ => (past, Fuel::Limit(MOST_FUEL_OF_ANOTHER_TRY)),
+        };
+        assert_eq!(
+            tried.into_inner(),
+            ways.iter().map(limited).collect::<Vec<_>>()
+        );
+    }
+    let cancelled = past_either_end(true, |past| match past {
+        PastEnd::ShortExtension => Err(Error::Cancelled),
+        _ => Ok(()),
+    });
+    assert_eq!(cancelled, Err(Error::Cancelled));
+}

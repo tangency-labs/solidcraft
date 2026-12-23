@@ -10799,53 +10799,69 @@ pub fn fillet_variable_chains_from(
     fillet_variable_chains_impl(body, &chains, start, degree, knots, radii, section)
 }
 
-/// How one attempt at a variable round takes the stations past an edge's end ([`PastEnd`]), and
-/// what it found out about its edges.
-struct Ends {
-    past: PastEnd,
-    /// Whether one of its edges nearly closes on itself.
-    nearly_close: std::cell::Cell<bool>,
-}
-
-impl Ends {
-    fn new(past: PastEnd) -> Self {
-        Self {
-            past,
-            nearly_close: std::cell::Cell::new(false),
-        }
-    }
-
-    /// Notes whether one of the round's `edges` nearly closes on itself.
-    fn note(&self, k: &Kernel, b: &Brep, edges: &[EdgeId]) -> solidcore::Result<()> {
-        for &e in edges {
+/// Whether one of the edges of `body` that `edges` gives, a variable round's, nearly closes on
+/// itself, so that the round has more than one way past its ends ([`PastEnd`]). `false` where
+/// that can't be read: the round then says why.
+fn an_edge_nearly_closes(
+    body: &Body,
+    edges: impl FnOnce(&Kernel, &Brep) -> solidcore::Result<Vec<EdgeId>>,
+) -> bool {
+    let read = read_body("fillet_variable", body, |k, b| {
+        for e in edges(k, b)? {
             if let Some(curve) = &b.edge(e)?.curve {
                 if curve_nearly_closes(k, curve, edge::tolerance(b, e)?)? {
-                    self.nearly_close.set(true);
+                    return Ok(true);
                 }
             }
         }
-        Ok(())
-    }
+        Ok(false)
+    });
+    read.unwrap_or(false)
 }
 
-/// Runs `f`, a variable round, with the stations past an edge's end on the edge's extension; where
-/// that is refused and one of its edges nearly closes on itself, runs it again on the untouched
-/// body with them past the nearer end ([`PastEnd`], #29650). A round refused both ways gives the
-/// first refusal. A stop is passed on, and a round refused for the work its certificate takes is
-/// not tried again.
-fn past_either_end<T>(f: impl Fn(&Ends) -> Result<T>) -> Result<T> {
-    let stopped = |e: &Error| matches!(e, Error::Cancelled | Error::OutOfFuel { .. });
-    let ends = Ends::new(PastEnd::Extension);
-    match f(&ends) {
-        Err(first)
-            if ends.nearly_close.get()
-                && !stopped(&first)
-                && !matches!(first, Error::Argument | Error::BlendNotCertified { .. }) =>
-        {
-            f(&Ends::new(PastEnd::NearerEnd)).map_err(|e| if stopped(&e) { e } else { first })
-        }
-        other => other,
+/// The most fuel ([`crate::fuel`]) a try at a variable round may spend where upstream's way is
+/// tried too, or was refused before (#29650): 2.4 times the most that a round that built spent, of
+/// 200 rounds of rims cut open by a wedge, each with "Certify geometry" on and off. Where such a
+/// try can't build, it is to say so soon.
+const MOST_FUEL_OF_ANOTHER_TRY: u64 = 250_000;
+
+/// What a try that ran out of that fuel is refused as.
+const TOO_MUCH_WORK: &str = "a variable radius that takes too much work along these edges";
+
+/// Runs `f`, another try at a round, with at most `most` fuel, and refuses it by name where that
+/// runs out. A limit of the caller's own that is no more than that stands, and running out of it
+/// is passed on as the stop it is.
+fn another_try<T>(most: u64, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    use crate::fuel::{self, Fuel};
+    if fuel::limit("fillet_variable_chain").is_some_and(|own| own <= most) {
+        return f();
     }
+    fuel::within(Fuel::Limit(most), f).map_err(|e| match e {
+        Error::OutOfFuel { .. } => Error::Unsupported(TOO_MUCH_WORK),
+        other => other,
+    })
+}
+
+/// Runs `f`, a variable round, the ways its edges can take past their ends ([`PastEnd`], #29650),
+/// each on the untouched body, until one builds. Where one of them nearly closes on itself
+/// (`nearly_closes`) that is first the two that stop short of the other end, each as
+/// [`another_try`]; and upstream's way always last, or alone, so that a round that builds there
+/// still does and a round refused every way is refused in its words. A stop is passed on, and a
+/// round refused for the work it or its certificate takes goes straight to upstream's way.
+fn past_either_end<T>(nearly_closes: bool, f: impl Fn(PastEnd) -> Result<T>) -> Result<T> {
+    let short: &[PastEnd] = if nearly_closes {
+        &[PastEnd::ShortExtension, PastEnd::NearerEnd]
+    } else {
+        &[]
+    };
+    for &past in short {
+        match another_try(MOST_FUEL_OF_ANOTHER_TRY, || f(past)) {
+            Err(Error::Unsupported(TOO_MUCH_WORK) | Error::BlendNotCertified { .. }) => break,
+            Err(e) if !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) => {}
+            made_or_stopped => return made_or_stopped,
+        }
+    }
+    f(PastEnd::Extension)
 }
 
 /// [`fillet_variable_chain_from_section`] of each of `chains`, in one pass.
@@ -10858,12 +10874,25 @@ fn fillet_variable_chains_impl(
     radii: &[f64],
     section: RoundSection,
 ) -> Result<()> {
-    past_either_end(|ends| {
-        fillet_variable_chains_once(body, chains, start, degree, knots, radii, section, ends)
+    let nearly_closes = an_edge_nearly_closes(body, |_, b| {
+        let list = b.edge_list();
+        let picked = chains.iter().flat_map(|chain| chain.iter());
+        Ok(picked.filter_map(|&i| list.get(i).copied()).collect())
+    });
+    past_either_end(nearly_closes, |past| {
+        let round = || {
+            fillet_variable_chains_once(body, chains, start, degree, knots, radii, section, past)
+        };
+        // several chains in one pass are asked for where one after the other was refused
+        if chains.len() > 1 {
+            another_try(MOST_FUEL_OF_ANOTHER_TRY, round)
+        } else {
+            round()
+        }
     })
 }
 
-/// [`fillet_variable_chains_impl`], the stations past an edge's end as `ends` says.
+/// [`fillet_variable_chains_impl`], past its edges' ends as `past` says.
 #[allow(clippy::too_many_arguments)] // the plain call's, the section and the ends
 fn fillet_variable_chains_once(
     body: &Body,
@@ -10873,7 +10902,7 @@ fn fillet_variable_chains_once(
     knots: &[f64],
     radii: &[f64],
     section: RoundSection,
-    ends: &Ends,
+    past: PastEnd,
 ) -> Result<()> {
     let contract = Contract::Closed;
     if !law_ok(degree, knots, radii) || chains.is_empty() || chains.iter().any(|c| c.is_empty()) {
@@ -10916,10 +10945,9 @@ fn fillet_variable_chains_once(
                 laws.extend(
                     along
                         .into_iter()
-                        .map(|law| law.with_section(section).with_past_end(ends.past)),
+                        .map(|law| law.with_section(section).with_past_end(past)),
                 );
             }
-            ends.note(k, b, &ids)?;
             let expect = blend_expect(k, b, contract)?;
             let (r0, r1) = (
                 radii.first().copied().unwrap_or(0.0),
@@ -10968,14 +10996,20 @@ fn fillet_variable_impl(
     contract: Contract,
     section: RoundSection,
 ) -> Result<()> {
-    past_either_end(|ends| {
+    let nearly_closes = an_edge_nearly_closes(body, |k, b| {
+        let mut chain = asked_edges_on(b, order, &[edge]).unwrap_or_default();
+        let on = runs_on_across_seams(k, &mut b.clone_standing_for_self()?, &chain, 10.0)?;
+        chain.extend(on.into_iter().map(|piece| piece.edge));
+        Ok(chain)
+    });
+    past_either_end(nearly_closes, |past| {
         fillet_variable_once(
-            body, order, edge, start, degree, knots, radii, contract, section, ends,
+            body, order, edge, start, degree, knots, radii, contract, section, past,
         )
     })
 }
 
-/// [`fillet_variable_impl`], the stations past an edge's end as `ends` says.
+/// [`fillet_variable_impl`], past its edges' ends as `past` says.
 #[allow(clippy::too_many_arguments)] // as above, and the ends
 fn fillet_variable_once(
     body: &Body,
@@ -10987,7 +11021,7 @@ fn fillet_variable_once(
     radii: &[f64],
     contract: Contract,
     section: RoundSection,
-    ends: &Ends,
+    past: PastEnd,
 ) -> Result<()> {
     if !law_ok(degree, knots, radii) {
         return Err(Error::Argument);
@@ -11035,7 +11069,7 @@ fn fillet_variable_once(
             // checks refuse what does not build (§3.3 to §3.5)
             let law = FilletLaw::of_radii(degree, knots, radii, reversed)?
                 .with_section(section)
-                .with_past_end(ends.past);
+                .with_past_end(past);
             // A seam splits the representation, not the requested round. Give every
             // continuation its share of one law, rather than ending a variable round
             // at the seam or repeating the whole law on each piece.
@@ -11045,7 +11079,6 @@ fn fillet_variable_once(
                     .into_iter()
                     .map(|piece| piece.edge),
             );
-            ends.note(k, b, &chain)?;
             let laws = if chain.len() == 1 {
                 vec![law.clone()]
             } else {
@@ -11090,7 +11123,7 @@ fn fillet_variable_once(
                 let cornered = !law.corner_parameters(&edge.interval, false)?.is_empty();
                 laws.into_iter()
                     .map(|law| {
-                        let law = law.with_section(section).with_past_end(ends.past);
+                        let law = law.with_section(section).with_past_end(past);
                         if cornered {
                             law.keeping_parameter()
                         } else {

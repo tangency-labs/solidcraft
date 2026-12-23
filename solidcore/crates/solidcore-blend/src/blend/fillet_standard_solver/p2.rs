@@ -1907,6 +1907,7 @@ impl VariableRadiusFs {
             ang_tol_rad,
             tangency_tolerance,
         )?;
+        curve_based.past_end = law.past_end;
         curve_based.solver.edgeuses = [Some(edgeuse), edgeuse::radial(brep, edgeuse)?];
         let e = edgeuse::edge(brep, edgeuse)?
             .ok_or_else(|| SolidError::invalid_input(OP, "edge use without edge"))?;
@@ -2675,7 +2676,7 @@ impl VariableRadiusFs {
     /// end stops it, which can lose a round the extension builds. So this is only the second
     /// attempt at a round (`solidcore_ops`'s variable fillets).
     fn nearer_other_end(&self, k: &Kernel, t: f64, pnt: Point3) -> Result<Option<f64>> {
-        if self.law.past_end == PastEnd::Extension {
+        if self.law.past_end != PastEnd::NearerEnd {
             return Ok(None);
         }
         let (Some(_), Some(original)) = (&self.curve_based.extended, &self.curve_based.original)
@@ -4035,7 +4036,12 @@ impl CircularCrossSectionFsg {
                 // its t unwrapped to the loop's end)
                 let unwrapped = closed_loop_ts(&leader, points, approx_tol_3d)?;
                 let points = unwrapped.as_deref().unwrap_or(points);
-                let own_end = stations_of_own_end(&leader, &lb.interval, points);
+                let own_end = match lb.law.past_end {
+                    PastEnd::Extension => None,
+                    PastEnd::ShortExtension | PastEnd::NearerEnd => {
+                        stations_of_own_end(&leader, &lb.interval, points)
+                    }
+                };
                 let points = own_end.as_deref().unwrap_or(points);
                 // The edge's curve cut to where the stations are: an unbounded line is held as a
                 // NURB a million times the part's size, whose control points round at about

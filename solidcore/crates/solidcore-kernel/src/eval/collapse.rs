@@ -1065,54 +1065,70 @@ fn radius(
 // the homogeneous ones by Leibniz's rule, `A_ij = Σ C(i,k) C(j,l) w_kl S_(i−k)(j−l)`, the bounds
 // carried through each product, sum and the division by the weight.
 
-/// The derivative's control points and knots of the homogeneous B-spline of degree `p` on
-/// `knots` over `pts`, each point with its rounding: the difference, the knot span and the
-/// scale by `p / Δ` (`γ_4` of the result), on the inputs' own errors. A span of zero length
-/// carries no basis function: its point is zero.
-fn derive(p: usize, knots: &[f64], pts: &[Hom]) -> Option<(Vec<Hom>, Vec<f64>)> {
-    let n = pts.len();
-    if p == 0 || n < 2 {
-        return None;
+/// The control point `m` of the derivative of the homogeneous B-spline of degree `p`, from its
+/// control points `a` (`m`) and `b` (`m + 1`), each with its rounding, and the knot span
+/// `u_(m+p+1) − u_(m+1)`: the difference, the knot span and the scale by `p / Δ` (`γ_4` of the
+/// result), on the inputs' own errors. A span of zero length carries no basis function: its
+/// point is zero.
+fn difference(p: usize, a: Hom, b: Hom, span: f64) -> Hom {
+    if span == 0.0 {
+        return Hom::default();
     }
-    let mut out = Vec::new();
-    for i in 0..n - 1 {
-        let (a, b) = (pts.get(i)?, pts.get(i + 1)?);
-        let span = knots.get(i + p + 1)? - knots.get(i + 1)?;
-        if span == 0.0 {
-            out.push(Hom::default());
-            continue;
-        }
-        let f = p as f64 / span;
-        let mut h = [0.0; 4];
-        for ((x, bk), ak) in h.iter_mut().zip(b.h).zip(a.h) {
-            *x = f * (bk - ak);
-        }
-        let g = gamma(4);
-        let sx = h[0].abs().max(h[1].abs()).max(h[2].abs());
-        out.push(Hom {
-            h,
-            ex: f.abs() * (a.ex + b.ex) * (1.0 + g) + g * sx,
-            ew: f.abs() * (a.ew + b.ew) * (1.0 + g) + g * h[3].abs(),
-        });
+    let f = p as f64 / span;
+    let mut h = [0.0; 4];
+    for ((x, bk), ak) in h.iter_mut().zip(b.h).zip(a.h) {
+        *x = f * (bk - ak);
     }
-    let inner = knots.get(1..knots.len().checked_sub(1)?)?.to_vec();
-    Some((out, inner))
+    let g = gamma(4);
+    let sx = h[0].abs().max(h[1].abs()).max(h[2].abs());
+    Hom {
+        h,
+        ex: f.abs() * (a.ex + b.ex) * (1.0 + g) + g * sx,
+        ew: f.abs() * (a.ew + b.ew) * (1.0 + g) + g * h[3].abs(),
+    }
 }
 
-/// The `i`-th derivative at `t` of the homogeneous B-spline of degree `p` on `knots` over
-/// `pts`, with its rounding: zero past its degree.
-fn derivative_at(p: usize, knots: &[f64], pts: &[Hom], i: usize, t: f64) -> Result<Hom, Off> {
+/// The `i`-th derivative at `t` of the homogeneous B-spline of degree `p` on `knots` over the
+/// `n` control points `at` gives, with its rounding: zero past its degree. Only the `p + 1`
+/// control points of the knot span that holds `t` are read and differenced (#29650), the same
+/// ones for every `i`: a derivative's inner knots leave out as many at the start as its degree
+/// is lower.
+fn derivative_at(
+    p: usize,
+    knots: &[f64],
+    n: usize,
+    at: impl Fn(usize) -> Option<Hom>,
+    i: usize,
+    t: f64,
+) -> Result<Hom, Off> {
     if i > p {
         return Ok(Hom::default());
     }
-    let (mut pts, mut knots) = (pts.to_vec(), knots.to_vec());
-    for r in 0..i {
-        let (q, k) = derive(p - r, &knots, &pts).ok_or(Off::Malformed)?;
-        pts = q;
-        knots = k;
+    if i > 0 && (n <= i || knots.len() < n + p) {
+        return Err(Off::Malformed);
     }
-    let n = pts.len();
-    de_boor(p - i, &knots, n, |j| pts.get(j).copied(), t)
+    let inner = knots
+        .len()
+        .checked_sub(i)
+        .and_then(|end| knots.get(i..end))
+        .ok_or(Off::Malformed)?;
+    let plan = DeBoorPlan::new(p - i, inner, n - i, t)?;
+    let first = plan.first;
+    let mut pts: Vec<Hom> = (first..=first + p)
+        .map(|m| at(m).ok_or(Off::Malformed))
+        .collect::<Result<_, _>>()?;
+    for r in 1..=i {
+        pts = pts
+            .iter()
+            .zip(pts.iter().skip(1))
+            .enumerate()
+            .map(|(j, (&a, &b))| {
+                let knot = |m: usize| knots.get(first + j + m).copied().ok_or(Off::Malformed);
+                Ok(difference(p + 1 - r, a, b, knot(p + 1)? - knot(r)?))
+            })
+            .collect::<Result<_, Off>>()?;
+    }
+    plan.eval(|m| m.checked_sub(first).and_then(|j| pts.get(j)).copied())
 }
 
 /// A vector and a certified bound on its error's length.
@@ -1221,24 +1237,20 @@ pub fn certified_partials(
             let ctrl = n.ctrl();
             let off = |o: Off| off_message(o, uv);
             let mut a = [[Hom::default(); MAX_PARTIAL_ORDER + 1]; MAX_PARTIAL_ORDER + 1];
+            // The v-columns whose control points the knot span at v takes, in every order.
+            let first = DeBoorPlan::new(pv, kv, nv, v).map_err(off)?.first;
             for i in 0..=MAX_PARTIAL_ORDER {
-                // Each v-column's i-th u-derivative at u: a homogeneous curve in v.
-                let line: Vec<Hom> = (0..nv)
+                // Each of those columns' i-th u-derivative at u: a homogeneous curve in v.
+                let line: Vec<Hom> = (first..=first + pv)
                     .map(|l| {
-                        let col: Vec<Hom> = (0..nu)
-                            .map(|k| {
-                                ctrl.get(l * nu + k)
-                                    .copied()
-                                    .map(Hom::exact)
-                                    .ok_or(Off::Malformed)
-                            })
-                            .collect::<Result<_, _>>()?;
-                        derivative_at(pu, ku, &col, i, u)
+                        let at = |k: usize| ctrl.get(l * nu + k).copied().map(Hom::exact);
+                        derivative_at(pu, ku, nu, at, i, u)
                     })
                     .collect::<Result<_, _>>()
                     .map_err(off)?;
+                let at = |l: usize| l.checked_sub(first).and_then(|c| line.get(c)).copied();
                 for j in 0..=MAX_PARTIAL_ORDER - i {
-                    let h = derivative_at(pv, kv, &line, j, v).map_err(off)?;
+                    let h = derivative_at(pv, kv, nv, at, j, v).map_err(off)?;
                     if let Some(x) = a.get_mut(i).and_then(|r| r.get_mut(j)) {
                         *x = h;
                     }
@@ -1262,12 +1274,13 @@ pub fn certified_partials(
         } => {
             let [a0, b0] = s.wrap(uv);
             let (t, angle) = if *swap { (b0, a0) } else { (a0, b0) };
-            let pts: Vec<Hom> = profile.ctrl().iter().copied().map(Hom::exact).collect();
+            let pts = profile.ctrl();
+            let at = |k: usize| pts.get(k).copied().map(Hom::exact);
             let off = |o: Off| off_message(o, uv);
             let mut a = [[Hom::default(); MAX_PARTIAL_ORDER + 1]; MAX_PARTIAL_ORDER + 1];
             for i in 0..=MAX_PARTIAL_ORDER {
-                let h =
-                    derivative_at(profile.degree(), profile.knots(), &pts, i, t).map_err(off)?;
+                let h = derivative_at(profile.degree(), profile.knots(), pts.len(), at, i, t)
+                    .map_err(off)?;
                 if let Some(x) = a.get_mut(i).and_then(|r| r.get_mut(0)) {
                     *x = h;
                 }

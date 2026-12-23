@@ -277,8 +277,8 @@ fn singularity_status(
 /// How a fillet surface is trimmed (`SmBoundaryTrimmingType`): the enum co-ported by
 /// `blend.fillet_geom_p1` (PR #147), re-exported here.
 pub use crate::blend::fillet_geom::p1::BoundaryTrimmingType;
-use crate::blend::fillet_law::ONE_DERIVATIVE;
 pub use crate::blend::fillet_law::{FilletLaw, FilletLawKind};
+use crate::blend::fillet_law::{PastEnd, ONE_DERIVATIVE};
 
 // ---- the SmFilletSolver base --------------------------------------------------------------
 
@@ -1933,6 +1933,8 @@ pub struct CurveBasedFs {
     pub original: Option<Curve>,
     /// `m_pExtended`: the extended edge curve, when one was made.
     pub extended: Option<BSplineCurve>,
+    /// Not upstream (#29650): the attempt at the round this solver is part of ([`PastEnd`]).
+    pub past_end: PastEnd,
 }
 
 /// The `SmBSplineCurve` part of a curve that is one (`IsKindOf(SmBSplineCurve_TYPE)`:
@@ -1963,6 +1965,7 @@ impl CurveBasedFs {
             solver: FilletSolver::new(approx_tol_3d, ang_tol_rad, tangency_tolerance),
             original: None,
             extended: None,
+            past_end: PastEnd::default(),
         }
     }
 
@@ -1992,6 +1995,7 @@ impl CurveBasedFs {
             )?,
             original: None,
             extended: None,
+            past_end: PastEnd::default(),
         })
     }
 
@@ -2141,7 +2145,13 @@ impl CurveBasedFs {
                     (parameter - own.max(), extend_param - own.max())
                 };
                 let tol = self.solver.approx_tol_3d;
-                if let Some(room) = super::p2::curve_room_to_run_on(k, original, tol)? {
+                let room = match self.past_end {
+                    PastEnd::Extension => None,
+                    PastEnd::ShortExtension | PastEnd::NearerEnd => {
+                        super::p2::curve_room_to_run_on(k, original, tol)?
+                    }
+                };
+                if let Some(room) = room {
                     let most = room * own.length();
                     if past <= 2.0 * most && slack > 2.0 * most {
                         let run = if past > most { past } else { most };
@@ -4724,6 +4734,7 @@ mod tests {
             for past in [1e-4, 0.015] {
                 for end in [true, false] {
                     let mut fs = CurveBasedFs::new(1e-6, 0.5, 0.03);
+                    fs.past_end = PastEnd::NearerEnd;
                     fs.set_original_curve(Some(Curve::from(arc.clone())));
                     let t = if end {
                         ivl.max() + past * len
