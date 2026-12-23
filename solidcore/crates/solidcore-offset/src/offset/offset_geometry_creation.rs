@@ -248,6 +248,8 @@
 //!
 
 mod net_cells;
+mod seam_crossing;
+use seam_crossing::{seam_intersection, strays, Stray};
 mod thread_cap_rail;
 mod thread_corner;
 use thread_corner::ThreadCornerEnd;
@@ -9747,7 +9749,7 @@ impl OffsetGeometryCreation {
     /// where a curve was refused for it); `SER` of the geometry calls
     /// (`GetCreateExtendedSurface` included); [`SolidError::Unported`] for the callees
     /// of `TrimExtendedEdge` / `ReplaceEdgeCurves`.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub fn mate_edges<O: ClassObject + SolutionObject>(
         &self,
         k: &Kernel,
@@ -9758,6 +9760,40 @@ impl OffsetGeometryCreation {
         offset_edgeuse: Option<O>,
         other_offset_edgeuse: Option<O>,
         mark: MarkType,
+    ) -> Result<()> {
+        self.mate_edges_along(
+            k,
+            brep,
+            executive,
+            edgeuse,
+            other_edgeuse,
+            offset_edgeuse,
+            other_offset_edgeuse,
+            mark,
+            None,
+        )
+    }
+
+    /// [`Self::mate_edges`]; with `seam`, along that intersection of the two extended surfaces
+    /// alone, and only where at most its count of the trim points come from no neighbour
+    /// (solidcraft#37881: the crossing beside the edge, [`seam_crossing`], where the chosen curve
+    /// of the surfaces' intersection is another one).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::mate_edges`].
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn mate_edges_along<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        edgeuse: Option<O>,
+        other_edgeuse: Option<O>,
+        offset_edgeuse: Option<O>,
+        other_offset_edgeuse: Option<O>,
+        mark: MarkType,
+        seam: Option<(SurfaceIntersection, usize)>,
     ) -> Result<()> {
         // These can't be Null (the caller's arguments: `edgeuse_offset` mates no edge without
         // them, and the executive passes all four):
@@ -9932,88 +9968,97 @@ impl OffsetGeometryCreation {
         let s2 = extension2.clone_for_evaluation()?;
         let same = ext_surface1 == ext_surface2;
         let other = if same { &s1 } else { &s2 };
-        // The exact section uses the live wall definition. An evaluation copy of
-        // a screw carries only its label, which cannot certify a normal offset.
-        let section = if executive.refines_thread_corners() && ssi_tol == march_tol {
-            if extension1.kept_sweep().is_some() {
-                executive.thread_cylinder_section(
-                    k,
-                    (surf1, extension1, &domain1),
-                    (surface_of(brep, surf2)?, other, &domain2),
-                    ssi_tol,
-                    true,
-                )?
-            } else {
-                executive.thread_cylinder_section(
-                    k,
-                    (surf2, extension2, &domain2),
-                    (surface_of(brep, surf1)?, &s1, &domain1),
-                    ssi_tol,
-                    false,
-                )?
-            }
+        let along_seam = seam.is_some();
+        let most_dropped = seam.as_ref().map_or(usize::MAX, |(_, dropped)| *dropped);
+        let ssi = if let Some((ssi, _)) = seam {
+            ssi
         } else {
-            None
-        };
-        // Not upstream: the executive may have worked this intersection out ahead, on a
-        // worker, from these faces' extended surfaces as they were then
-        // ([`MateSsiAhead`]); it is taken only where the mate's own inputs read exactly
-        // as those it was worked out from, else it is worked out here as always.
-        let mut ahead = executive.take_mate_ssi_ahead(surf1, surf2);
-        let made = match ahead.as_mut() {
-            Some(a) if section.is_none() => a.take_intersection(
-                k,
-                [
-                    surface_of(brep, ext_surface1)?,
-                    surface_of(brep, ext_surface2)?,
-                ],
-                same,
-                [&domain1, &domain2],
-                [march_tol, ssi_tol],
-            ),
-            _ => None,
-        };
-        let from_ahead = made.is_some();
-        let mut ssi = match made {
-            Some(ssi) => ssi,
-            None => mate_intersection(
-                k,
-                &mut OffsetSurfaceSolveContext(brep),
-                [Some(ext_surface1), Some(ext_surface2)],
-                [&s1, other],
-                [&domain1, &domain2],
-                [march_tol, ssi_tol],
-                section,
-            )?,
-        };
+            // The exact section uses the live wall definition. An evaluation copy of
+            // a screw carries only its label, which cannot certify a normal offset.
+            let section = if executive.refines_thread_corners() && ssi_tol == march_tol {
+                if extension1.kept_sweep().is_some() {
+                    executive.thread_cylinder_section(
+                        k,
+                        (surf1, extension1, &domain1),
+                        (surface_of(brep, surf2)?, other, &domain2),
+                        ssi_tol,
+                        true,
+                    )?
+                } else {
+                    executive.thread_cylinder_section(
+                        k,
+                        (surf2, extension2, &domain2),
+                        (surface_of(brep, surf1)?, &s1, &domain1),
+                        ssi_tol,
+                        false,
+                    )?
+                }
+            } else {
+                None
+            };
+            // Not upstream: the executive may have worked this intersection out ahead, on a
+            // worker, from these faces' extended surfaces as they were then
+            // ([`MateSsiAhead`]); it is taken only where the mate's own inputs read exactly
+            // as those it was worked out from, else it is worked out here as always.
+            let mut ahead = executive.take_mate_ssi_ahead(surf1, surf2);
+            let made = match ahead.as_mut() {
+                Some(a) if section.is_none() => a.take_intersection(
+                    k,
+                    [
+                        surface_of(brep, ext_surface1)?,
+                        surface_of(brep, ext_surface2)?,
+                    ],
+                    same,
+                    [&domain1, &domain2],
+                    [march_tol, ssi_tol],
+                ),
+                _ => None,
+            };
+            let from_ahead = made.is_some();
+            let mut ssi = match made {
+                Some(ssi) => ssi,
+                None => mate_intersection(
+                    k,
+                    &mut OffsetSurfaceSolveContext(brep),
+                    [Some(ext_surface1), Some(ext_surface2)],
+                    [&s1, other],
+                    [&domain1, &domain2],
+                    [march_tol, ssi_tol],
+                    section,
+                )?,
+            };
 
-        // Not upstream (WR-495; tangency-labs/smlib@fddc366 and @98ab1b0, #1453/#1130):
-        // the analytic copies of the two face surfaces whose exact curves replace the
-        // marched pieces ([`mate_exact_pieces`]).
-        let upstream = self.offset_distance().abs() * 5.0;
-        let margin1 = executive.analytic_extension_margin(surf1, upstream);
-        let margin2 = executive.analytic_extension_margin(surf2, upstream);
-        let analytic1 = create_analytic_extension(k, surface_of(brep, surf1)?, margin1)?;
-        let analytic2 = create_analytic_extension(k, surface_of(brep, surf2)?, margin2)?;
-        let tol = brep.brep_tolerance(edge)?;
-        let tangency = self.tangency_tol_radians();
-        let finished = match ahead.as_mut() {
-            Some(a) if from_ahead => a.take_finished(k, [&analytic1, &analytic2], tol, tangency),
-            _ => None,
+            // Not upstream (WR-495; tangency-labs/smlib@fddc366 and @98ab1b0, #1453/#1130):
+            // the analytic copies of the two face surfaces whose exact curves replace the
+            // marched pieces ([`mate_exact_pieces`]).
+            let upstream = self.offset_distance().abs() * 5.0;
+            let margin1 = executive.analytic_extension_margin(surf1, upstream);
+            let margin2 = executive.analytic_extension_margin(surf2, upstream);
+            let analytic1 = create_analytic_extension(k, surface_of(brep, surf1)?, margin1)?;
+            let analytic2 = create_analytic_extension(k, surface_of(brep, surf2)?, margin2)?;
+            let tol = brep.brep_tolerance(edge)?;
+            let tangency = self.tangency_tol_radians();
+            let finished = match ahead.as_mut() {
+                Some(a) if from_ahead => {
+                    a.take_finished(k, [&analytic1, &analytic2], tol, tangency)
+                }
+                _ => None,
+            };
+            match finished {
+                Some(finished) => ssi = finished,
+                None => mate_exact_pieces(
+                    k,
+                    &mut ssi,
+                    [&s1, other],
+                    [&domain1, &domain2],
+                    ssi_tol,
+                    [analytic1, analytic2],
+                    tol,
+                    tangency,
+                )?,
+            }
+            ssi
         };
-        match finished {
-            Some(finished) => ssi = finished,
-            None => mate_exact_pieces(
-                k,
-                &mut ssi,
-                [&s1, other],
-                [&domain1, &domain2],
-                ssi_tol,
-                [analytic1, analytic2],
-                tol,
-                tangency,
-            )?,
-        }
 
         let mut curves_3d: Vec<O> = Vec::new();
         let mut surface1_uv_curves: Vec<Option<O>> = Vec::new();
@@ -10208,6 +10253,9 @@ impl OffsetGeometryCreation {
                 ends: _,
             }) = my_trim
             {
+                if my_dropped > most_dropped {
+                    continue;
+                }
                 if !my_periodic_ends.is_empty() {
                     periodic_claims.push(PeriodicClaim {
                         curve: (c3, uv1, uv2),
@@ -10273,6 +10321,7 @@ impl OffsetGeometryCreation {
                 } else {
                     // only 1 curve to check branch - use this curve
                     trim_ivl = my_trim;
+                    min_dropped = my_dropped;
                     inverted = my_inverted;
                     unreached = my_unreached;
                     dropped_vertices = my_dropped_vertices;
@@ -10321,6 +10370,7 @@ impl OffsetGeometryCreation {
         if claim.is_none() && min_curve.is_none() && executive.take_periodic_pending() {
             executive.note_pending_periodic_mate(edgeuse, other_edgeuse);
         }
+        let claimed = claim.is_some();
         if let Some(claim) = claim {
             min_curve = Some(claim.curve);
             trim_ivl = claim.interval;
@@ -10345,6 +10395,64 @@ impl OffsetGeometryCreation {
         // above required)
 
         // (the found curves are removed from the arrays upstream so that they are not deleted)
+
+        // Not upstream (solidcraft#37881): the chosen curve may be another crossing than the one
+        // beside the edge, or stop short of it, where the intersection did not give that one
+        // whole. It is then drawn from the edge and mated instead, if it can be; else the chosen
+        // curve stands, as before. (Where a side is chosen, or a seam disappears, what chose the
+        // curve is no nearness to the edge; two analytic surfaces have exact crossings.)
+        let analytic = [&s1, other].iter().all(|s| {
+            [
+                PLANE_TYPE,
+                CYLINDER_TYPE,
+                CONE_TYPE,
+                SPHERE_TYPE,
+                TORUS_TYPE,
+            ]
+            .contains(&s.type_code())
+        });
+        if !along_seam
+            && !claimed
+            && !inverted
+            && !analytic
+            && curved_side.is_none()
+            && !brep.edge_is_closed(edge)?
+        {
+            let chosen = curve_of(brep, curve_3d_found)?.clone_for_evaluation()?;
+            let uses = [edgeuse, other_edgeuse];
+            let (surfaces, domains) = ([&s1, other], [&domain1, &domain2]);
+            let tol = brep.brep_tolerance(edge)?;
+            let stray = strays(k, brep, uses, surfaces, domains, &chosen, &trim_ivl, tol)?;
+            // (a curve no trim cut short stops where its neighbours do, short of nothing)
+            let allowed = match stray {
+                Some(Stray::Aside) => Some(min_dropped),
+                Some(Stray::Short) => min_dropped.checked_sub(1),
+                None => None,
+            };
+            if let Some(allowed) = allowed {
+                let beyond = 5.0 * self.offset_distance().abs();
+                let drawn = ignore_soft(seam_intersection(
+                    k, brep, uses, surfaces, domains, beyond, ssi_tol,
+                ))?
+                .flatten();
+                if let Some(drawn) = drawn {
+                    let mated = self.mate_edges_along(
+                        k,
+                        brep,
+                        executive,
+                        Some(edgeuse),
+                        Some(other_edgeuse),
+                        Some(offset_edgeuse),
+                        Some(other_offset_edgeuse),
+                        mark,
+                        Some((drawn, allowed)),
+                    );
+                    if ignore_soft(mated)?.is_some() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
 
         // Trim bound best XSectCurves to sTrimIvl (may snap sIvl by tol to existing knots).
         // Not upstream: upstream trims them in turn, the interval snapped by each trim
