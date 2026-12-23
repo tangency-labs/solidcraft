@@ -590,6 +590,8 @@ impl crate::ui_kit::SearchRowPainter for FontDropdownPreview {
         let ppp = ui.ctx().pixels_per_point().clamp(0.5, 4.0);
         let snap = |v: f32| (v * ppp).round() / ppp;
         let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+        let (preview_w, preview_h) = (preview_size.x, preview_size.y);
+        let quad_top = snap(rect.center().y - preview_h * 0.5);
 
         // When a built-in label carries a localized prefix/suffix (for example,
         // `Liberation Sans (built-in)` or `Liberation Sans（内蔵）`), render the family name in its
@@ -601,24 +603,24 @@ impl crate::ui_kit::SearchRowPainter for FontDropdownPreview {
             let prefix = &option.label[..pos];
             let suffix = &option.label[pos + static_sample.len()..];
             let ui_font = egui::TextStyle::Button.resolve(ui.style());
-            let mut x = rect.left();
+            let mut cursor_x = rect.left();
             if !prefix.is_empty() {
                 let prefix_galley = ui.painter().layout_no_wrap(prefix.to_owned(), ui_font.clone(), ink);
                 let prefix_w = prefix_galley.size().x;
-                let prefix_rect = Rect::from_min_max(pos2(x, rect.top()), pos2((x + prefix_w).min(rect.right()), rect.bottom()));
+                let prefix_rect = Rect::from_min_max(pos2(cursor_x, rect.top()), pos2((cursor_x + prefix_w).min(rect.right()), rect.bottom()));
                 crate::ui_kit::paint_text(ui, prefix_rect, prefix, ui_font.clone(), ink, false);
-                x += prefix_w;
+                cursor_x += prefix_w;
             }
-            let min = pos2(snap(x), snap(rect.center().y - preview_size.y * 0.5));
+            let min = pos2(snap(cursor_x), quad_top);
             let quad = Rect::from_min_size(min, preview_size);
             painter.image(texture_id, quad, uv, ink);
-            x += preview_size.x;
-            let mut truncated = x > rect.right() + 0.5;
+            cursor_x += preview_w;
+            let mut truncated = cursor_x > rect.right() + 0.5;
             if !suffix.is_empty() {
-                if x < rect.right() {
+                if cursor_x < rect.right() {
                     let suffix_w = ui.painter().layout_no_wrap(suffix.to_owned(), ui_font.clone(), ink).size().x;
-                    truncated |= x + suffix_w > rect.right() + 0.5;
-                    let suffix_rect = Rect::from_min_max(pos2(x, rect.top()), pos2(rect.right(), rect.bottom()));
+                    truncated |= cursor_x + suffix_w > rect.right() + 0.5;
+                    let suffix_rect = Rect::from_min_max(pos2(cursor_x, rect.top()), pos2(rect.right(), rect.bottom()));
                     crate::ui_kit::paint_text(ui, suffix_rect, suffix, ui_font, ink, false);
                 } else {
                     truncated = true;
@@ -627,10 +629,10 @@ impl crate::ui_kit::SearchRowPainter for FontDropdownPreview {
             return if truncated { SearchRowPaint::PaintedTruncated } else { SearchRowPaint::Painted };
         }
 
-        let min = pos2(snap(rect.left()), snap(rect.center().y - preview_size.y * 0.5));
+        let min = pos2(snap(rect.left()), quad_top);
         let quad = Rect::from_min_size(min, preview_size);
         painter.image(texture_id, quad, uv, ink);
-        if preview_size.x > rect.width() + 0.5 { SearchRowPaint::PaintedTruncated } else { SearchRowPaint::Painted }
+        if preview_w > rect.width() + 0.5 { SearchRowPaint::PaintedTruncated } else { SearchRowPaint::Painted }
     }
 
     fn prefetch(&mut self, option: &crate::ui_kit::SearchOption<'_>) {
