@@ -12,6 +12,328 @@ use super::{edge_floor, edge_mid};
 use crate::Session;
 
 #[test]
+fn knurl_keeps_a_named_face_and_rebuilds_its_dimensional_pitch() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"knurl_pitch", "expression":"1 mm"}));
+    run(&mut s, "solid.cylinder", json!({"diameter":"30 mm", "height":"28 mm", "body_name":"Stock"}));
+    let input = s.model.state();
+    let stock = input.body("Stock").unwrap();
+    let index = stock.body.face_at_point(Vec3::new(0.0, 15.0, 13.0)).unwrap().unwrap();
+    let name = &solidcraft_doc::naming::face_names(stock)[index];
+    let before = body_volume(&s, "Stock");
+    let params = json!({"body":"Stock", "face":name, "pitch":"knurl_pitch", "depth":"0.3 mm", "offset":"3 mm", "length":"2 cm"});
+    let mut explicit = s.scratch();
+    explicit.param_check = crate::schema::ParamCheck::Strict;
+    let mut explicit_params = params.clone();
+    explicit_params["pattern"] = json!("straight");
+    let explicit_out = run(&mut explicit, "solid.knurl", explicit_params);
+    let out = run(&mut s, "solid.knurl", params);
+    let implicit_state = s.model.state();
+    let explicit_state = explicit.model.state();
+    let implicit_stock = implicit_state.body("Stock").unwrap();
+    let explicit_stock = explicit_state.body("Stock").unwrap();
+    assert_eq!(implicit_stock.body.try_record().unwrap(), explicit_stock.body.try_record().unwrap());
+    assert_eq!(implicit_stock.body.history(), explicit_stock.body.history());
+    assert_eq!(solidcraft_doc::naming::face_names(implicit_stock), solidcraft_doc::naming::face_names(explicit_stock));
+    assert_eq!(solidcraft_doc::naming::edge_names(implicit_stock), solidcraft_doc::naming::edge_names(explicit_stock));
+    for field in ["groove_count", "effective_pitch", "root_diameter"] {
+        assert_eq!(out[field], explicit_out[field]);
+    }
+    let id = out["feature"].as_u64().unwrap();
+    assert_eq!(s.doc.feature(id).unwrap().face_names.as_slice(), std::slice::from_ref(name));
+    assert_eq!(out["groove_count"], 94);
+    assert!((out["effective_pitch"].as_f64().unwrap() - 1.002635953).abs() < 1e-8);
+    assert!((out["root_diameter"].as_f64().unwrap() - 29.4).abs() < 1e-8);
+    assert!((before - body_volume(&s, "Stock") - 168.088525).abs() < 1e-5);
+    run(&mut s, "parameters.change", json!({"name":"knurl_pitch", "expression":"1.2 mm"}));
+    assert_eq!(s.model.state().knurl_reports[&id].groove_count, 79);
+    assert!((before - body_volume(&s, "Stock") - 168.088525 * 79.0 / 94.0).abs() < 1e-5);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.model.state().knurl_reports[&id].groove_count, 94);
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature":id,"command":"solid.knurl","params":{"body":"Stock","face":name,"pitch":"knurl_pitch","depth":"0.3 mm","offset":"3 mm","length":"10 mm"}}),
+    );
+    assert!((before - body_volume(&s, "Stock") - 168.088525 / 2.0).abs() < 1e-5);
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn knurl_dialog_and_kernel_accept_the_same_band_at_a_tolerant_rim() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter":"30 mm","height":"28 mm","body_name":"Stock"}));
+    let state = s.model.state();
+    let mut stock = state.body("Stock").unwrap().clone();
+    let mut record = stock.body.record().clone();
+    let body_tolerance = record.tolerance;
+    record.edges[0].tolerance = record.edges[0].tolerance.max(2.0 * body_tolerance);
+    stock.body = Body::from_record(record).unwrap();
+    let face =
+        (0..stock.body.face_count()).find(|&face| solidcraft_kernel::exact_cylinder_face(&stock.body, face).is_some_and(|c| !c.internal)).unwrap();
+    let overshoot = 3.0 * body_tolerance;
+    assert!(2.0 * stock.body.tolerance() < overshoot);
+    assert!(overshoot < solidcraft_kernel::knurl::band_tolerance(&stock.body));
+    let length = 24.0 + overshoot;
+    let pick = crate::cmd::knurl_face(&stock, face).unwrap();
+    let shown = pick.measure(&s, &json!({"pitch":"4 mm","depth":"0.2 mm","offset":"4 mm","length":format!("{length} mm")})).unwrap();
+    let made = solidcraft_kernel::straight_knurl(
+        &stock.body,
+        face,
+        solidcraft_kernel::KnurlRequest { pitch: 4.0, depth: 0.2, angle_deg: 90.0, offset: 4.0, length: Some(length), reverse: false },
+    )
+    .unwrap();
+    assert_eq!(shown.groove_count, made.groove_count);
+    assert_eq!(shown.effective_pitch, made.effective_pitch);
+    assert_eq!(shown.root_diameter, made.root_diameter);
+}
+
+#[test]
+fn a_move_copy_of_knurl_keeps_the_stock_material_after_reopening() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter":"30 mm","height":"28 mm","body_name":"Stock"}));
+    run(&mut s, "material.assign", json!({"bodies":["Stock"],"material":"Aluminum"}));
+    let knurl = run(
+        &mut s,
+        "solid.knurl",
+        json!({
+            "body":"Stock","face":[0,15,13],"pitch":"4 mm","depth":"0.2 mm","offset":"4 mm","length":"16 mm"
+        }),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+    run(&mut s, "solid.move", json!({"body_features":[knurl],"translate":[40,0,0],"copy":true,"body_name":"Grip Copy"}));
+    assert_eq!(s.doc.resolved_body_material("Grip Copy"), Some("Aluminum"));
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("knurl-copy.sc");
+    run(&mut s, "file.save_as", json!({"path":path,"cache":false}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path":path}));
+    assert_eq!(reopened.doc.resolved_body_material("Grip Copy"), Some("Aluminum"));
+}
+
+#[test]
+fn knurl_refusals_leave_the_document_and_body_intact() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius":15,"height":28,"body_name":"Stock"}));
+    let original = body_volume(&s, "Stock");
+    let features = s.doc.features.len();
+    let base = json!({"body":"Stock", "face":[0,15,13], "pitch":1, "depth":0.3, "length":20});
+    for (key, value, reason) in [
+        ("face", json!([0, 0, 28]), "cylindrical"),
+        ("face", json!("missing-face"), "missing-face"),
+        ("pitch", json!(0), "pitch"),
+        ("pitch", json!(0.1), "grooves"),
+        ("depth", json!(-1), "depth"),
+        ("angle", json!(180), "angle"),
+        ("offset", json!(20), "offset"),
+        ("full_length", json!(true), "full_length"),
+    ] {
+        let mut params = base.clone();
+        params[key] = value;
+        let error = s.execute("solid.knurl", &params).unwrap_err().to_string();
+        assert!(error.contains(reason), "{key}: {error}");
+        assert_eq!(s.doc.features.len(), features);
+        assert_eq!(body_volume(&s, "Stock"), original);
+        assert!(s.model.state().knurl_reports.is_empty());
+    }
+}
+
+#[test]
+fn knurl_pattern_schema_advertises_only_the_executable_default() {
+    let schema = crate::schema::input_schema_for::<crate::schema::knurl::KnurlParams>().to_value();
+    let pattern = &schema["properties"]["pattern"];
+    assert_eq!(pattern["type"], "string");
+    assert_eq!(pattern["enum"], json!(["straight"]));
+    assert_eq!(pattern["default"], "straight");
+    assert!(!schema["required"].as_array().unwrap().contains(&json!("pattern")));
+}
+
+#[test]
+fn knurl_pattern_refusals_preserve_the_design_on_create_and_redefine() {
+    use crate::schema::ParamCheck;
+    use solidcraft_doc::knurl::KnurlPattern;
+
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius":15,"height":28,"body_name":"Stock"}));
+    let valid = json!({"body":"Stock","face":[0,15,13],"pattern":"straight","pitch":4.7,"depth":0.2,"offset":4,"length":16});
+    let feature = run(&mut s, "solid.knurl", valid.clone())["feature"].as_u64().unwrap();
+    let document = s.doc.to_json();
+    let original = s.model.state();
+    let record = original.body("Stock").unwrap().body.try_record().unwrap();
+    let planned = KnurlPattern::ALL.into_iter().filter(|pattern| !pattern.is_available()).map(|pattern| (json!(pattern.id()), "not implemented yet"));
+    let invalid = [
+        (json!("future"), "Invalid knurl pattern"),
+        (json!(""), "Invalid knurl pattern"),
+        (json!("Straight"), "Invalid knurl pattern"),
+        (json!(false), "Give a string pattern identifier"),
+        (json!(12), "Give a string pattern identifier"),
+        (json!([]), "Give a string pattern identifier"),
+        (json!({}), "Give a string pattern identifier"),
+        (Value::Null, "Give a string pattern identifier"),
+    ];
+    let cases: Vec<_> = planned.chain(invalid).collect();
+    for check in ParamCheck::ALL {
+        s.param_check = check;
+        for (pattern, message) in &cases {
+            let mut params = valid.clone();
+            params["pattern"] = pattern.clone();
+            let error = s.execute("solid.knurl", &params).unwrap_err().to_string();
+            assert!(error.contains(message), "{check:?}, {pattern}: {error}");
+            let error = s.execute("timeline.redefine", &json!({"feature":feature,"command":"solid.knurl","params":params})).unwrap_err().to_string();
+            assert!(error.contains(message), "{check:?}, {pattern}: {error}");
+            assert_eq!(s.doc.to_json(), document);
+            assert_eq!(s.model.state().body("Stock").unwrap().body.try_record().unwrap(), record);
+        }
+    }
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Still editing"}));
+    let active_sketch = s.active_sketch.expect("the sketch is open for editing");
+    let with_open_sketch = s.doc.to_json();
+    let mut refused = valid.clone();
+    refused["pattern"] = json!("diagonal_left");
+    let error = s.execute("solid.knurl", &refused).unwrap_err().to_string();
+    assert!(error.contains("not implemented yet"), "{error}");
+    let error = s.execute("timeline.redefine", &json!({"feature":feature,"command":"solid.knurl","params":refused})).unwrap_err().to_string();
+    assert!(error.contains("not implemented yet"), "{error}");
+    assert_eq!(s.active_sketch, Some(active_sketch));
+    assert_eq!(s.doc.to_json(), with_open_sketch);
+    run(&mut s, "sketch.cancel", json!({}));
+
+    let mut recovery = valid;
+    recovery["pitch"] = json!("4 mm");
+    run(&mut s, "timeline.redefine", json!({"feature":feature,"command":"solid.knurl","params":recovery}));
+    assert_eq!(s.model.state().knurl_reports[&feature].groove_count, 24);
+}
+
+#[test]
+fn knurl_keeps_the_downstream_top_rim_and_axial_bore_on_same_count_rebuild() {
+    let mut s = Session::default();
+    for (name, expression) in [("stock_d", "30 mm"), ("stock_h", "28 mm"), ("knurl_pitch", "stock_d / 6")] {
+        run(&mut s, "parameters.add", json!({"name":name,"expression":expression}));
+    }
+    run(&mut s, "solid.cylinder", json!({"diameter":"stock_d","height":"stock_h","body_name":"Stock"}));
+    let knurl =
+        run(&mut s, "solid.knurl", json!({"body":"Stock","face":[0,15,13],"pitch":"knurl_pitch","depth":"0.2 mm","offset":"4 mm","length":"16 mm"}));
+    let id = knurl["feature"].as_u64().unwrap();
+    run(&mut s, "solid.chamfer", json!({"edges":[[0,15,28]],"distance":"0.5 mm","body":"Stock","name":"Rim"}));
+    run(&mut s, "solid.hole", json!({"position":[0,0,"stock_h"],"diameter":"5 mm","targets":["Stock"],"name":"Bore"}));
+
+    let check = |s: &mut Session, radius: f64, height: f64| {
+        assert!(s.model.results.iter().all(|result| result.error.is_none()), "{:?}", s.model.results);
+        assert_eq!(s.model.state().knurl_reports[&id].groove_count, 19);
+        let report = run(s, "model.faces", json!({"body":"Stock"}));
+        let faces = report["faces"].as_array().unwrap();
+        let approx = |value: &Value, expected: f64| (value.as_f64().unwrap() - expected).abs() < 1e-7;
+        let cones: Vec<_> = faces.iter().filter_map(|f| f.get("cone")).collect();
+        assert!(!cones.is_empty());
+        assert!(cones.iter().all(|cone| {
+            approx(&cone["apex"][0], 0.0)
+                && approx(&cone["apex"][1], 0.0)
+                && approx(&cone["apex"][2], height + radius - 0.5)
+                && approx(&cone["half_angle_deg"], 45.0)
+        }));
+        let bore = faces.iter().find(|f| f["name"].as_str().is_some_and(|name| name.contains(":bore:side:"))).unwrap();
+        assert!(approx(&bore["cylinder"]["radius"], 2.5));
+        for coordinate in 0..2 {
+            assert!(approx(&bore["cylinder"]["origin"][coordinate], 0.0));
+            assert!(approx(&bore["cylinder"]["axis"][coordinate], 0.0));
+        }
+        assert!(approx(&bore["centroid"][2], height / 2.0));
+    };
+    check(&mut s, 15.0, 28.0);
+    run(&mut s, "parameters.change", json!({"name":"stock_d","expression":"32 mm"}));
+    run(&mut s, "parameters.change", json!({"name":"stock_h","expression":"30 mm"}));
+    check(&mut s, 16.0, 30.0);
+}
+
+/// A point pick on an unaffected knurl rim names the whole circle and keeps its
+/// identity when the rim moves and the groove count changes. Cutting away part of
+/// that circle must invalidate the pick, even when the picked point is on a land.
+#[test]
+fn knurl_whole_rim_blends_survive_recount_but_refuse_consumption() {
+    for (command, size, surface) in [("solid.chamfer", "distance", "cone"), ("solid.fillet", "radius", "torus")] {
+        let mut s = Session::default();
+        for (name, expression) in [("stock_d", "30 mm"), ("stock_h", "28 mm"), ("grip_pitch", "4.7 mm")] {
+            run(&mut s, "parameters.add", json!({"name":name,"expression":expression}));
+        }
+        run(&mut s, "solid.cylinder", json!({"diameter":"stock_d","height":"stock_h","body_name":"Stock"}));
+        let grip = json!({"name":"Grip","body":"Stock","face":[0,15,13],"pitch":"grip_pitch","depth":0.2,"offset":4,"length":16});
+        let knurl = run(&mut s, "solid.knurl", grip.clone())["feature"].as_u64().unwrap();
+        // This azimuth lies in the land between the first two grooves in the 20-groove fixture.
+        let a = 44.0_f64.to_radians();
+        let pick = [15.0 * a.det_cos(), 15.0 * a.det_sin(), 28.0];
+        let mut blend = json!({"body":"Stock","name":"Blend","edges":[pick]});
+        blend[size] = json!(0.5);
+        run(&mut s, command, blend);
+
+        let check = |s: &mut Session, diameter: f64, height: f64, count: u32| {
+            let info = run(s, "timeline.inspect", json!({"feature":"Blend"}));
+            assert!(info["error"].is_null(), "{command}: {info}");
+            assert_eq!(info["pick_names"]["edge_names"], json!(["F1:side|F1:top"]));
+            let report = s.model.state().knurl_reports[&knurl];
+            assert_eq!(report.groove_count, count);
+            let close = |actual: f64, expected: f64| assert!((actual - expected).abs() < 1e-6, "{command}: {actual} != {expected}");
+            close(report.effective_pitch, std::f64::consts::PI * diameter / f64::from(count));
+            close(report.root_diameter, diameter - 0.4);
+            let model = run(s, "model.faces", json!({"body":"Stock"}));
+            let mut area = 0.0;
+            for face in model["faces"].as_array().unwrap().iter().filter(|f| f.get(surface).is_some()) {
+                let kind = &face[surface];
+                if surface == "cone" {
+                    close(kind["half_angle_deg"].as_f64().unwrap(), 45.0);
+                    close(kind["apex"][2].as_f64().unwrap(), height + diameter / 2.0 - 0.5);
+                } else {
+                    close(kind["major"].as_f64().unwrap(), diameter / 2.0 - 0.5);
+                    close(kind["minor"].as_f64().unwrap(), 0.5);
+                    close(kind["center"][2].as_f64().unwrap(), height - 0.5);
+                }
+                area += face["area"].as_f64().unwrap();
+            }
+            let pi = std::f64::consts::PI;
+            let expected_area =
+                if surface == "cone" { pi * (diameter - 0.5) / 2.0_f64.sqrt() } else { pi * ((diameter / 2.0 - 0.5) * pi / 2.0 + 0.5) };
+            close(area, expected_area);
+            let measure = run(s, "inspect.measure", json!({}));
+            let bodies = measure["bodies"].as_array().unwrap();
+            assert_eq!(bodies.len(), 1);
+            assert_eq!(bodies[0]["closed"], true);
+            assert_eq!(bodies[0]["kernel"]["shells"], 1);
+            assert!(bodies[0]["volume_mm3"].as_f64().unwrap() > 0.0);
+        };
+        check(&mut s, 30.0, 28.0, 20);
+
+        for (name, expression) in [("stock_d", "32 mm"), ("stock_h", "30 mm"), ("grip_pitch", "5 mm")] {
+            run(&mut s, "parameters.change", json!({"name":name,"expression":expression}));
+        }
+        check(&mut s, 32.0, 30.0, 20);
+        run(&mut s, "parameters.change", json!({"name":"grip_pitch","expression":"4 mm"}));
+        check(&mut s, 32.0, 30.0, 25);
+        let mut reopened = Session { doc: solidcraft_doc::format::read(&s.doc.to_json()).unwrap().into(), ..Default::default() };
+        reopened.refresh();
+        check(&mut reopened, 32.0, 30.0, 25);
+
+        for (name, expression) in [("stock_d", "30 mm"), ("stock_h", "28 mm"), ("grip_pitch", "4.7 mm")] {
+            run(&mut s, "parameters.change", json!({"name":name,"expression":expression}));
+        }
+        check(&mut s, 30.0, 28.0, 20);
+        for (offset, length, full) in [(12, json!(16), false), (0, Value::Null, true)] {
+            let mut band = grip.clone();
+            band["offset"] = json!(offset);
+            band["length"] = length;
+            band["full_length"] = json!(full);
+            run(&mut s, "timeline.redefine", json!({"feature":knurl,"command":"solid.knurl","params":band}));
+            let info = run(&mut s, "timeline.inspect", json!({"feature":"Blend"}));
+            assert!(info["error"].as_str().is_some_and(|e| e.contains("reselect")), "{command}: {info}");
+            assert_eq!(s.model.state().knurl_reports[&knurl].groove_count, 20);
+            let model = run(&mut s, "model.faces", json!({"body":"Stock"}));
+            assert!(model["faces"].as_array().unwrap().iter().all(|face| face.get(surface).is_none()));
+            run(&mut s, "edit.undo", json!({}));
+            check(&mut s, 30.0, 28.0, 20);
+        }
+    }
+}
+
+#[test]
 fn grouped_face_auto_operation_keeps_implicit_and_explicit_participants() {
     let mut s = Session::default();
     let part = run(&mut s, "component.create", json!({"name":"Part","grounded":false}));

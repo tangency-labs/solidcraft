@@ -21,6 +21,36 @@ pub enum BoolOp {
     Intersect,
 }
 
+/// Axial V grooves cut into an external cylindrical face. Distances are in millimetres.
+#[derive(Clone, Copy, Debug)]
+pub struct KnurlRequest {
+    /// Requested circumferential pitch at the original cylinder radius.
+    pub pitch: f64,
+    /// Radial depth below the original cylindrical surface.
+    pub depth: f64,
+    /// Included groove angle, in degrees.
+    pub angle_deg: f64,
+    /// Distance from the starting rim to the band.
+    pub offset: f64,
+    /// Axial band length, or `None` to cover the entire selected face with zero offset.
+    pub length: Option<f64>,
+    /// Measure the axial offset from the opposite rim.
+    pub reverse: bool,
+}
+
+/// Result of a straight knurl operation.
+#[derive(Debug)]
+pub struct KnurlResult<B> {
+    /// The resulting solid with its topology history.
+    pub body: B,
+    /// The integer number of grooves around the circumference.
+    pub groove_count: u32,
+    /// The circumferential pitch after fitting a whole number of grooves, in millimetres.
+    pub effective_pitch: f64,
+    /// Diameter at the groove roots, in millimetres.
+    pub root_diameter: f64,
+}
+
 /// How two rounds turn where they meet at a sharp side edge on a face they share, such as the
 /// rounds along a boss's base at its upright edges.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -590,6 +620,8 @@ pub trait Modelling: Backend {
     }
     /// `a` with `b` by `op`. `None` when nothing is left.
     fn boolean(&self, a: &Self::Form, b: &Self::Form, op: BoolOp) -> Result<Option<Self::Form>, Self::Error>;
+    /// Cut straight knurl grooves on the cylindrical face at the given canonical B-rep index.
+    fn straight_knurl(&self, body: &Self::Form, face: usize, request: KnurlRequest) -> Result<KnurlResult<Self::Form>, Self::Error>;
     /// Constant-radius rounds of the edges nearest `edges`, turning at side edges as `turn` says.
     fn fillet(&self, body: &Self::Form, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Self::Form, Self::Error>;
     /// [`Modelling::fillet`], with the picks whose edges are gone: where some rounds overflow

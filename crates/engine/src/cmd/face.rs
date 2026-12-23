@@ -115,14 +115,13 @@ pub(super) fn face_ref(s: &Session, v: &Value, body: Option<&str>, cmd: &str) ->
     }
 }
 
-/// Resolve a single face on this exact model (placed or local). Unlike Offset Face,
-/// Transform Face must know which owner's frame to use before interpreting the motion.
-pub(crate) fn transform_face_owner<'a>(
+/// Resolve the unique body holding a single face pick on this exact model, placed or local.
+pub(crate) fn single_face_owner<'a>(
     st: &'a solidcraft_doc::ModelState,
     face: &Value,
     body: Option<&str>,
+    cmd: &str,
 ) -> Result<&'a solidcraft_doc::ModelBody> {
-    let cmd = "solid.transform_face";
     let point = match face_ref_form(face).map_err(|why| bad(cmd, why))? {
         FaceRefForm::Name(name) => {
             let hit = solidcraft_doc::naming::locate_one(st, body, name).map_err(|why| bad(cmd, why))?;

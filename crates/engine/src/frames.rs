@@ -114,6 +114,7 @@ use K::*;
 /// What `timeline.redefine` maps for a surface revolve, which no command is called.
 const SURFACE_REVOLVE_EDIT: &str = "surface.revolve (edit)";
 const TRANSFORM_FACE: &str = "solid.transform_face";
+const KNURL: &str = crate::cmd::knurl::CMD;
 
 /// What `timeline.redefine` maps for a box: Edit Feature gives back the sizes the box saved, in
 /// its component's frame, so only a new corner or centre is a world point (`Mapper::world_box`
@@ -239,6 +240,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
             &[("faces", Picks), ("face_bodies", Body), ("plane", Plane), ("tool", ToolFace), ("direction", ActiveDir), ("body", Body)]
         }
         TRANSFORM_FACE => &[("face", Pick), ("body", Body), ("translate", Delta), ("axis", Dir), ("origin", Moved)],
+        KNURL => &[("face", Pick), ("body", Body)],
         "solid.thread" => &[("face", Pick), ("faces", Picks), ("from", Plane), ("up_to", Plane)],
         "shaft_spline.insert" => &[("shaft_face", Pick), ("shaft_start", Pick), ("bore_face", Pick), ("bore_start", Pick)],
         "solid.emboss" => &[("face", Make)],
@@ -1659,13 +1661,12 @@ fn thread_body_picks(s: &Session, input: &solidcraft_doc::ModelState, faces: &[V
     Ok(normalized)
 }
 
-/// A face transform is expressed in the world, including its default axis. Resolve the
-/// owner there before mapping any motion. A named face stays named for the constructor.
-fn transform_face_local(s: &Session, params: &Value, prefix: Option<std::sync::Arc<solidcraft_doc::ModelState>>) -> crate::Result<Value> {
-    let face = params.get("face").ok_or_else(|| crate::params::bad(TRANSFORM_FACE, "`face` must be a point or a face name"))?;
-    let explicit =
-        params.get("body").map(|v| v.as_str().ok_or_else(|| crate::params::bad(TRANSFORM_FACE, "`body` must be a body name"))).transpose()?;
-    let (translate, axis, origin, _) = crate::cmd::transform_face_motion(s, params)?;
+/// Resolve a single face's owner in the world before mapping into its frame.
+/// A named face stays named for the constructor.
+fn single_face_local(s: &Session, cmd: &str, params: &Value, prefix: Option<std::sync::Arc<solidcraft_doc::ModelState>>) -> crate::Result<Value> {
+    let face = params.get("face").ok_or_else(|| crate::params::bad(cmd, "`face` must be a point or a face name"))?;
+    let explicit = params.get("body").map(|v| v.as_str().ok_or_else(|| crate::params::bad(cmd, "`body` must be a body name"))).transpose()?;
+    let motion = (cmd == TRANSFORM_FACE).then(|| crate::cmd::transform_face_motion(s, params)).transpose()?;
     let placed = placed(s);
     let world = match (placed, &prefix) {
         (true, Some(input)) => std::sync::Arc::new(solidcraft_doc::world_state(&s.placed_document(), input)?),
@@ -1673,7 +1674,7 @@ fn transform_face_local(s: &Session, params: &Value, prefix: Option<std::sync::A
         (false, Some(input)) => input.clone(),
         (false, None) => s.model.state(),
     };
-    let pick = crate::cmd::face_ref_form(face).map_err(|why| crate::params::bad(TRANSFORM_FACE, why))?;
+    let pick = crate::cmd::face_ref_form(face).map_err(|why| crate::params::bad(cmd, why))?;
     // Selection can distinguish touching bodies or two occurrences whose faces have the
     // same name. An unrelated selection never changes the meaning of a scripted command.
     let selected = match (explicit, s.selection.as_slice()) {
@@ -1686,7 +1687,7 @@ fn transform_face_local(s: &Session, params: &Value, prefix: Option<std::sync::A
         }
         _ => None,
     };
-    let owner = crate::cmd::transform_face_owner(&world, face, explicit.or(selected))?;
+    let owner = crate::cmd::single_face_owner(&world, face, explicit.or(selected), cmd)?;
     let mut out = params.clone();
     out["body"] = Value::String(owner.name.clone());
     if let crate::cmd::FaceRefForm::Point(p) = pick {
@@ -1695,18 +1696,19 @@ fn transform_face_local(s: &Session, params: &Value, prefix: Option<std::sync::A
     if !placed {
         return Ok(out);
     }
-    out["axis"] = pt(axis.0);
-    // Expand point objects, preserving the meaning of bare lengths before the affine
-    // conversion combines them with other expressions or with a placement measured in mm.
-    let lengths = |p: solidcraft_doc::PointExpr| serde_json::json!(p.map(|e| s.doc.with_design_unit(&e, solidcraft_doc::expr::Kind::Length)));
-    if params.get("translate").is_some() {
-        out["translate"] = lengths(translate);
+    if let Some((translate, axis, origin, _)) = motion {
+        out["axis"] = pt(axis.0);
+        // Preserve the design unit before combining bare lengths with a world placement in mm.
+        let lengths = |p: solidcraft_doc::PointExpr| serde_json::json!(p.map(|e| s.doc.with_design_unit(&e, solidcraft_doc::expr::Kind::Length)));
+        if params.get("translate").is_some() {
+            out["translate"] = lengths(translate);
+        }
+        if let Some(origin) = origin {
+            out["origin"] = lengths(origin);
+        }
     }
-    if let Some(origin) = origin {
-        out["origin"] = lengths(origin);
-    }
-    map_local_with_input(s, &world, TRANSFORM_FACE, &out, prefix.as_deref(), None)
-        .ok_or_else(|| crate::params::bad(TRANSFORM_FACE, format!("could not map the placement of `{}`", owner.name)))
+    map_local_with_input(s, &world, cmd, &out, prefix.as_deref(), None)
+        .ok_or_else(|| crate::params::bad(cmd, format!("could not map the placement of `{}`", owner.name)))
 }
 
 /// What a command is told when a pick it would keep as a reference is on a body that the world
@@ -1868,8 +1870,8 @@ pub fn to_local(s: &Session, id: &str, params: &Value) -> crate::Result<Option<V
 }
 
 fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Option<Value>> {
-    if id == TRANSFORM_FACE {
-        return transform_face_local(s, params, None).map(Some);
+    if matches!(id, TRANSFORM_FACE | KNURL) {
+        return single_face_local(s, id, params, None).map(Some);
     }
     // Resolve the edit target with the same name/id precedence as timeline.redefine.
     let edit_target = || match params.get("feature") {
@@ -1877,11 +1879,16 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
         Some(value) => value.as_u64().and_then(|id| s.doc.feature(id)),
         None => None,
     };
-    if id == "timeline.redefine" && params.get("command").and_then(Value::as_str).is_some_and(|c| c.trim().eq_ignore_ascii_case(TRANSFORM_FACE)) {
-        // The existing transform or a later feature can have moved or removed this face.
+    if id == "timeline.redefine"
+        && let Some(cmd) = params
+            .get("command")
+            .and_then(Value::as_str)
+            .and_then(|name| [TRANSFORM_FACE, KNURL].into_iter().find(|id| name.trim().eq_ignore_ascii_case(id)))
+    {
+        // The existing feature or a later one can have changed this face.
         let (Some(feature), Some(inner)) = (edit_target(), params.get("params")) else { return Ok(None) };
         let mut out = params.clone();
-        out["params"] = transform_face_local(s, inner, Some(s.model.state_before(feature.id)))?;
+        out["params"] = single_face_local(s, cmd, inner, Some(s.model.state_before(feature.id)))?;
         return Ok(Some(out));
     }
     // A command with no world picks has nothing to map, and may not need the bodies placed.
@@ -2337,7 +2344,8 @@ fn map_local_with_input(
     // frame's origin and, without `axis`, its Z, so moves written before `origin` existed land
     // where they did. A given `origin` (a matrix gives [0, 0, 0]) puts the whole turn in the
     // world: a missing axis is then world Z.
-    let first = if id == TRANSFORM_FACE {
+    let exact_face_owner = matches!(id, TRANSFORM_FACE | KNURL);
+    let first = if exact_face_owner {
         // The exact owner was resolved before this mapping, including for a named face
         // (where `pick` sees no coordinate). Never substitute the active component.
         let name = obj.get("body")?.as_str()?;
@@ -2367,8 +2375,7 @@ fn map_local_with_input(
     } else {
         None
     };
-    let mut m =
-        Mapper { s, world, f: command_frames, first, changed: id == TRANSFORM_FACE, here: false, design, face_captured_bodies: face_captures };
+    let mut m = Mapper { s, world, f: command_frames, first, changed: exact_face_owner, here: false, design, face_captured_bodies: face_captures };
     let body = obj.get("body").or_else(|| obj.get("face_body")).and_then(Value::as_str).map(str::to_string);
     // Parting Draft with no `body` drafts the only body there is, so its plane goes into that
     // body's frame too.

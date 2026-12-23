@@ -83,6 +83,7 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "solid.offset_face", scopes: SELECT_MANIP, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.transform_face", scopes: SELECT_MANIP, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.thread", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
+    ToolModifiers { tool: "solid.knurl", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "material.assign", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "inspect.section", scopes: SELECT_MANIP, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "inspect.measure", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
@@ -757,6 +758,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             Gear(crate::dialogs_gear::Gear),
             /// Shaft Spline: a splined shaft, its hub or both (`dialogs_shaft_spline`).
             ShaftSpline(Box<crate::dialogs_shaft_spline::Spline>),
+            Knurl(Box<crate::dialogs_knurl::Knurl>),
             /// Insert Design: how the picked design comes in (`dialogs_insert_design`).
             InsertDesign(crate::dialogs_insert_design::InsertDesign),
             /// Plastic features (`dialogs_plastic`).
@@ -1250,11 +1252,11 @@ impl DialogComputation {
             session,
             cmds,
             marker: d.editing.map(|(_, marker)| marker),
-            // The editor's pinned original is for a dialog that previews (as `open_feature_edit`
-            // keeps it); one that no longer does (Modeled unticked) edits the design as it is.
+            // Read the pinned original for editors that keep it, including Knurl's dependent
+            // suffix. A thread with Modeled unticked edits the design as it is.
             editing: d
                 .editing
-                .filter(|_| d.previews())
+                .filter(|_| d.keeps_edit_source())
                 .and(app.editing_state.as_ref())
                 .map(|state| EditingState { source: state.source.scratch(), original: state.original.scratch() }),
         })
@@ -1380,7 +1382,9 @@ fn display_quality(app: &SolveApp) -> solidcraft_engine::doc::display_quality::D
 /// a dialog with a live preview, several modelled threads at once, and a Section Stack, which
 /// fits a sketch for every plane of the stack (seconds on a large scan) and has no preview.
 fn computes_on_ok(d: &Dialog) -> bool {
-    d.previews() || (matches!(d.kind, Kind::Thread { .. }) && sels(d, 0).len() > 1) || matches!(d.kind, Kind::MeshSectionStack { .. })
+    d.previews()
+        || (matches!(d.kind, Kind::Thread { .. }) && sels(d, 0).len() > 1)
+        || matches!(d.kind, Kind::Knurl(_) | Kind::MeshSectionStack { .. })
 }
 
 /// Desktop feature dialogs evaluate the entire command and its dependent suffix once; so does
@@ -1515,6 +1519,11 @@ impl Dialog {
     /// picks, and keep what they saved, rather than the picks choosing the method again.
     fn rows_take_picks(&self) -> bool {
         self.editing.is_some() && self.auto.as_ref().is_some_and(auto::Auto::method_asked)
+    }
+
+    /// Preserve the original evaluated suffix during long edits so Apply and Cancel can reuse it.
+    pub(crate) fn keeps_edit_source(&self) -> bool {
+        self.previews() || matches!(self.kind, Kind::Knurl(_))
     }
 
     pub(crate) fn command(&self) -> Option<&'static str> {
@@ -2084,6 +2093,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_plastic::start(app, id))
                     .or_else(|| crate::dialogs_frame::start(app, id))
                     .or_else(|| crate::dialogs_shaft_spline::start(app, id))
+                    .or_else(|| crate::dialogs_knurl::start(id))
                     .or_else(|| crate::dialogs_end_cap::start(app, id))
                     .or_else(|| crate::dialogs_end_plate::start(app, id))
                     .or_else(|| crate::dialogs_weld::start(app, id))
@@ -2182,7 +2192,12 @@ impl Dialog {
         // Select All's bodies are distinct already: each is taken without scanning those before it
         // (56,000 bodies would otherwise be over a billion comparisons as the dialog opens).
         let distinct_bodies = s.all_bodies_selected();
-        for sel in &preselection {
+        let preselection_for_inputs = if matches!(d.kind, Kind::Knurl(_)) && preselection.iter().filter(|sel| fits(FACES, sel)).take(2).count() > 1 {
+            &[][..]
+        } else {
+            &preselection[..]
+        };
+        for sel in preselection_for_inputs {
             if !matches!(d.kind, Kind::OffsetPlane { .. } | Kind::Construct { .. }) && is_wire_point(s, sel) {
                 continue;
             }
@@ -3911,6 +3926,14 @@ impl Dialog {
     /// Box selection result: replace (or add to) the active input.
     pub fn take_box(&mut self, s: &Session, sels: Vec<Sel>, add: bool) {
         self.drag_undo.picked();
+        if matches!(self.kind, Kind::Knurl(_)) {
+            let faces = sels.iter().filter(|s| fits(FACES, s));
+            let existing = add.then(|| self.inputs.first()).flatten().and_then(|i| i.items.first());
+            if faces.clone().take(2).count() > 1 || existing.is_some_and(|pick| faces.clone().any(|s| !selection::same_item(pick, s))) {
+                clear_input(self, 0);
+                return;
+            }
+        }
         if self.active == 1 && transform_face::pivot_input(self).is_some() {
             // A marquee is not a click on one offered point.
             return;
@@ -5348,6 +5371,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::InsertAirfoil(_) => crate::dialogs_insert_airfoil::title(),
         Kind::Gear(g) => crate::dialogs_gear::title(g),
         Kind::ShaftSpline(_) => crate::dialogs_shaft_spline::title(),
+        Kind::Knurl(_) => "cmd.solid_knurl",
         Kind::InsertDesign(_) => crate::dialogs_insert_design::title(),
         Kind::Plastic(k) => k.title(),
         Kind::Frame(_) => "FRAME MEMBER",
@@ -7449,7 +7473,7 @@ fn reveal_refusal(on_ok: bool, typing: bool, shown: Option<&str>, error: &str) -
 /// A refusal as the dialog shows it: without the engine's "invalid parameters for `id`: "
 /// prefix (the dialog already names the command), and in the interface language when the
 /// message is in the catalogs.
-fn shown_error(error: &str) -> String {
+pub(crate) fn shown_error(error: &str) -> String {
     let msg = error.strip_prefix("invalid parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(error, |(_, msg)| msg);
     crate::i18n::tr_diagnostic(solidcraft_ui_text::tr_label(msg))
 }
@@ -8449,8 +8473,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::SaveMesh(k) => crate::dialogs_save_mesh::ready_for(k, &d.inputs),
         Kind::StepExport { .. } => crate::toolbar::FileAction::Export("step").enabled(app),
         Kind::Split { trim: true, .. } => apply_commands(app, &d).is_ok() && app.preview.error.is_none(),
-        // OK waits for values the engine takes; the drawing says why it does not.
-        Kind::ShaftSpline(_) => built.unwrap_or_else(|| apply_commands(app, &d).is_ok()),
+        // OK waits for values the engine takes; the form says why it does not.
+        Kind::ShaftSpline(_) | Kind::Knurl(_) => built.unwrap_or_else(|| apply_commands(app, &d).is_ok()),
         // A browser worker can refuse a display transfer limit while OK can still build the
         // gear. Helical gears were accepted without a browser preview before this path.
         Kind::Gear(g) if cfg!(target_arch = "wasm32") && g.helix_angle != 0.0 => apply_commands(app, &d).is_ok(),
@@ -13185,6 +13209,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::InsertAirfoil(a) => return crate::dialogs_insert_airfoil::commands(a),
         Kind::Gear(g) => return crate::dialogs_gear::commands(g),
         Kind::ShaftSpline(k) => return crate::dialogs_shaft_spline::commands_with(app, k, &d.inputs),
+        Kind::Knurl(k) => return crate::dialogs_knurl::commands(app, k, &d.inputs),
         Kind::Plastic(k) => return crate::dialogs_plastic::commands(app, k, &d.inputs, &d.extra),
         Kind::Frame(k) => return crate::dialogs_frame::commands(app, k, &d.inputs, &d.extra),
         Kind::EndCap(k) => return crate::dialogs_end_cap::commands(app, k, &d.inputs, &d.extra),
@@ -16823,6 +16848,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             let mut d = start("solid.thread")?;
             crate::dialogs_thread::reopen(&mut d, s, &f);
             d.sync_thread(s);
+            d
+        }
+        FeatureKind::Knurl { .. } => {
+            let mut d = start(crate::dialogs_knurl::COMMAND)?;
+            crate::dialogs_knurl::reopen(&mut d, s, s.doc.feature(id)?);
             d
         }
         FeatureKind::ShaftSpline { .. } => {

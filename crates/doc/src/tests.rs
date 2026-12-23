@@ -6168,6 +6168,120 @@ fn saved_partial_arc_conversion_rebuilds_and_reports_obsolete_wall_references() 
 }
 
 #[test]
+fn knurl_round_trips_and_rebuilds_with_stable_groove_names() {
+    let mut doc = Document::new("Knurl");
+    doc.add_feature(
+        FeatureKind::Cylinder {
+            base: point_expr(Vec3::ZERO),
+            axis: crate::dir_expr(Vec3::Z),
+            radius: "15 mm".into(),
+            height: "28 mm".into(),
+            operation: Operation::NewBody,
+            references: Vec::new(),
+        },
+        None,
+    )
+    .unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let stock = model.state();
+    let body = &stock.bodies[0];
+    let pick = Vec3::new(15.0, 0.0, 14.0);
+    let face = body.body.face_at_point(pick).unwrap().unwrap();
+    let target = crate::naming::face_names(body)[face].clone();
+    doc.add_user_param("groove_depth", "0.3 mm", Some("mm"), None).unwrap();
+    let knurl = doc
+        .add_feature(
+            FeatureKind::Knurl {
+                pattern: crate::knurl::KnurlPattern::Straight,
+                body: body.name.clone().into(),
+                face: FacePick(pick),
+                pitch: "1 mm".into(),
+                depth: "groove_depth".into(),
+                angle: "90 deg".into(),
+                offset: "3 mm".into(),
+                length: Some("20 mm".into()),
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(knurl).unwrap().face_names.push(target.clone());
+    let mut saved = Document::from_json(&doc.to_json()).unwrap();
+    assert_eq!(saved.feature_index(knurl), Some(1));
+    assert_eq!(saved.feature(knurl).unwrap().face_names, [target]);
+    assert!(matches!(&saved.feature(knurl).unwrap().kind, FeatureKind::Knurl { depth, .. } if depth.as_ref() == "groove_depth"));
+    let groove_names = |st: &ModelState| {
+        let prefix = format!("F{knurl}:knurl:");
+        crate::naming::face_names(&st.bodies[0]).iter().filter(|name| name.starts_with(&prefix)).cloned().collect::<std::collections::BTreeSet<_>>()
+    };
+    let mut model = Model::new();
+    model.evaluate(&saved);
+    assert!(model.result(knurl).unwrap().error.is_none(), "{:?}", model.result(knurl).unwrap().error);
+    let state = model.state();
+    let report = state.knurl_reports[&knurl];
+    assert_eq!(report.groove_count, 94);
+    assert!((report.effective_pitch - 1.002_635_95).abs() < 1e-8);
+    assert!((report.root_diameter - 29.4).abs() < 1e-8);
+    let names = groove_names(&state);
+    assert_eq!(names.len(), 94 * 4);
+    let volume = |st: &ModelState| {
+        assert_eq!(st.bodies.len(), 1);
+        let measured = measure(&st.bodies[0].body).unwrap();
+        assert_eq!(measured.shells, 1);
+        measured.volume
+    };
+    let stock_volume = std::f64::consts::PI * 15.0_f64.det_powi(2) * 28.0;
+    let knurled_volume = stock_volume - 168.088_524_863_051;
+    let assert_volume = |model: &Model, expected: f64| assert!((volume(&model.state()) - expected).abs() < 1e-6);
+    assert_volume(&model, knurled_volume);
+
+    saved.change_param("groove_depth", "-0.1 mm", None, None).unwrap();
+    model.evaluate(&saved);
+    assert!(model.result(knurl).unwrap().error.as_ref().unwrap().to_string().contains("radial depth"));
+    assert!(model.state().knurl_reports.is_empty());
+    assert_volume(&model, stock_volume);
+    assert_eq!(saved.features.len(), 2);
+
+    saved.change_param("groove_depth", "0.3 mm", None, None).unwrap();
+    model.evaluate(&saved);
+    assert!(model.result(knurl).unwrap().error.is_none());
+    assert_volume(&model, knurled_volume);
+    assert_eq!(groove_names(&model.state()), names);
+
+    if let FeatureKind::Knurl { depth, .. } = &mut saved.feature_mut(knurl).unwrap().kind {
+        *depth = "0.2 mm".into();
+    }
+    model.evaluate(&saved);
+    assert!(model.result(knurl).unwrap().error.is_none());
+    let state = model.state();
+    assert!((state.knurl_reports[&knurl].root_diameter - 29.6).abs() < 1e-8);
+    assert_eq!(groove_names(&state), names);
+    let edited_volume = volume(&state);
+
+    saved.feature_mut(knurl).unwrap().suppressed = true;
+    model.evaluate(&saved);
+    assert_volume(&model, stock_volume);
+    assert!(model.state().knurl_reports.is_empty());
+    saved.feature_mut(knurl).unwrap().suppressed = false;
+    model.evaluate(&saved);
+    assert_volume(&model, edited_volume);
+    assert_eq!(groove_names(&model.state()), names);
+
+    saved.marker = Some(saved.feature_index(knurl).unwrap());
+    model.evaluate(&saved);
+    assert_volume(&model, stock_volume);
+    saved.marker = None;
+    model.evaluate(&saved);
+    assert_volume(&model, edited_volume);
+    assert_eq!(groove_names(&model.state()), names);
+
+    saved.delete_feature(knurl).unwrap();
+    model.evaluate(&saved);
+    assert_volume(&model, stock_volume);
+    assert!(model.state().knurl_reports.is_empty());
+}
+
+#[test]
 fn thread_additional_faces_preserve_old_single_face_serialization() {
     let old = serde_json::json!({"type":"thread", "face":[3.0,0.0,5.0]});
     let kind: FeatureKind = serde_json::from_value(old.clone()).unwrap();

@@ -773,6 +773,7 @@ solid.cell_grid                   crates/engine/tests/unit/cmd/cell_grid_tests.r
 solid.convert_blend               in-place Fillet/Chamfer conversion; tested in crates/engine/src/cmd/edit_tests.rs and crates/ui-egui/src/timeline.rs
 solid.dogbone                     inside-corner reliefs; tested in crates/engine/tests/unit/cmd/dogbone_tests.rs (and solidcore's and solidcore-ops' dogbone unit tests)
 solid.finger_joint                finger-joint geometry and command behavior: crates/engine/tests/unit/cmd/finger_joint_tests.rs
+solid.knurl                       straight knurl geometry and persistent rim behavior: crates/kernel-solidcore/tests/straight_knurl.rs and crates/engine/src/cmd/features_more_tests.rs
 solid.living_hinge                crates/engine/tests/unit/cmd/living_hinge_tests.rs (volumes and slot counts against hand-derived values) and the planner tests in crates/feature-cell-grid/src/living_hinge/
 solid.loft.handles                read-only query of what the app draws to edit a loft's shape (crates/engine/src/cmd/features_more_tests.rs: the_square_to_circle_loft_shows_four_connectors_on_both_sections); builds no body
 solid.parting_draft               every wall drafted away from a parting plane: crates/engine/src/cmd/parting_draft_tests.rs (volumes integrated by hand from the cross-sections, face sorting and refusals)

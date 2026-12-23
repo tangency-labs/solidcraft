@@ -1411,6 +1411,12 @@ solid.hole .to.plane<Plane>.origin<PointExpr3>.x LengthExpr
 solid.hole .to.plane<Plane>.origin<PointExpr3>.y LengthExpr
 solid.hole .to.plane<Plane>.origin<PointExpr3>.z LengthExpr
 solid.hole .to.plane<Plane>.origin<PointExpr3>[] LengthExpr
+solid.knurl .depth LengthExpr
+solid.knurl .face<FaceRef> Point3
+solid.knurl .face<FaceRef>.point Point3
+solid.knurl .length LengthExpr
+solid.knurl .offset LengthExpr
+solid.knurl .pitch LengthExpr
 solid.living_hinge .anchor PointExpr3
 solid.living_hinge .anchor<PointExpr3>.x LengthExpr
 solid.living_hinge .anchor<PointExpr3>.y LengthExpr

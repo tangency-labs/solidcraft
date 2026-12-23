@@ -34,7 +34,7 @@ fn square_on_a_block() -> Harness {
 }
 
 /// Frames until OK's evaluation is in and applied (a few seconds at most).
-fn until_applied(h: &mut Harness) {
+pub(crate) fn until_applied(h: &mut Harness) {
     for _ in 0..500 {
         if h.app.applying.is_none() {
             break;

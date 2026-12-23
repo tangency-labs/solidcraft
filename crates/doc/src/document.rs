@@ -8,6 +8,7 @@ use solidcraft_sketch::Sketch;
 use crate::construct::{AxisDef, GeoRef, PointDef};
 use crate::expr::{self, Expr, Kind};
 use crate::ids::ObjectId;
+use crate::knurl::KnurlPattern;
 use crate::names::{BodyName, FeatureId, SketchId, copy_name};
 use crate::points::{Dir, FacePick, Position};
 use crate::{DocError, Result};
@@ -2295,6 +2296,26 @@ pub enum FeatureKind {
         /// Open the faces smoothly joined to the picked ones too.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         tangent_chain: bool,
+    },
+    /// A knurl on an external cylindrical face.
+    Knurl {
+        body: BodyName,
+        face: FacePick,
+        /// Older designs omit this and read as Straight. New designs save the identity.
+        #[serde(default)]
+        pattern: KnurlPattern,
+        #[walk(length = "Pitch")]
+        pitch: Expr,
+        #[walk(length = "Radial depth")]
+        depth: Expr,
+        #[walk(angle = "Included angle")]
+        angle: Expr,
+        #[walk(length = "Offset")]
+        offset: Expr,
+        /// None follows the full axial extent of the selected face on rebuild.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Length")]
+        length: Option<Expr>,
     },
     /// Raise a planar face of a body into a dome: a cap `height` high along the face's outward
     /// normal, its outline the face's own (#19532).
@@ -6375,6 +6396,7 @@ impl FeatureKind {
             FeatureKind::Loft { .. } => "LoftFeature",
             FeatureKind::Sweep { .. } => "SweepFeature",
             FeatureKind::Shell { .. } => "ShellFeature",
+            FeatureKind::Knurl { .. } => "KnurlFeature",
             FeatureKind::Dome { .. } => "DomeFeature",
             FeatureKind::Draft { .. } => "DraftFeature",
             FeatureKind::PartingDraft { .. } => "PartingDraftFeature",
@@ -6496,6 +6518,7 @@ impl FeatureKind {
             FeatureKind::Loft { .. } => "loft",
             FeatureKind::Sweep { .. } => "sweep",
             FeatureKind::Shell { .. } => "shell",
+            FeatureKind::Knurl { .. } => "knurl",
             FeatureKind::Dome { .. } => "dome",
             FeatureKind::Draft { .. } => "draft",
             FeatureKind::PartingDraft { .. } => "parting_draft",
@@ -6617,6 +6640,7 @@ impl FeatureKind {
             "LoftFeature" => "loft",
             "SweepFeature" => "sweep",
             "ShellFeature" => "shell",
+            "KnurlFeature" => "knurl",
             "DomeFeature" => "dome",
             "DraftFeature" => "draft",
             "PartingDraftFeature" => "parting_draft",
@@ -6748,6 +6772,7 @@ impl FeatureKind {
             FeatureKind::Loft { .. } => DefaultFeatureKind::Loft,
             FeatureKind::Sweep { .. } => DefaultFeatureKind::Sweep,
             FeatureKind::Shell { .. } => DefaultFeatureKind::Shell,
+            FeatureKind::Knurl { .. } => DefaultFeatureKind::Knurl,
             FeatureKind::Dome { .. } => DefaultFeatureKind::Dome,
             FeatureKind::Draft { .. } => DefaultFeatureKind::Draft,
             FeatureKind::PartingDraft { .. } => DefaultFeatureKind::PartingDraft,
@@ -7008,6 +7033,7 @@ define_default_feature_kinds!(
     Loft => ("Loft", "feature_name.Loft", Some("ui.loft")),
     Sweep => ("Sweep", "feature_name.Sweep", Some("ui.sweep")),
     Shell => ("Shell", "feature_name.Shell", Some("ui.shell")),
+    Knurl => ("Knurl", "feature_name.Knurl", Some("cmd.solid_knurl")),
     Dome => ("Dome", "feature_name.Dome", Some("cmd.solid_dome")),
     Draft => ("Draft", "feature_name.Draft", None),
     PartingDraft => ("PartingDraft", "feature_name.PartingDraft", None),
@@ -11589,6 +11615,7 @@ impl<'a> BodyCreators<'a> {
                 FeatureKind::Fillet { body: Some(b), .. }
                 | FeatureKind::Chamfer { body: Some(b), .. }
                 | FeatureKind::Shell { body: Some(b), .. }
+                | FeatureKind::Knurl { body: b, .. }
                 | FeatureKind::Draft { body: Some(b), .. }
                 | FeatureKind::OffsetFace { body: Some(b), .. }
                 | FeatureKind::SheetPerforate { body: Some(b), .. }

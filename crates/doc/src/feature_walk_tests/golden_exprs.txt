@@ -356,6 +356,14 @@ shell
   inputs:
     Thickness = shell.thickness (Length)
   expressions: shell.thickness
+knurl
+  inputs:
+    Pitch = knurl.pitch (Length)
+    Radial depth = knurl.depth (Length)
+    Included angle = knurl.angle (Angle)
+    Offset = knurl.offset (Length)
+    Length = knurl.length (Length)
+  expressions: knurl.pitch, knurl.depth, knurl.angle, knurl.offset, knurl.length
 dome
   inputs:
     Height = dome.height (Length)

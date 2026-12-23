@@ -195,6 +195,15 @@ impl Backend for Occt {
 }
 
 impl Modelling for Occt {
+    fn straight_knurl(
+        &self,
+        _body: &Shape,
+        _face: usize,
+        _request: solidcraft_kernel_api::KnurlRequest,
+    ) -> Result<solidcraft_kernel_api::KnurlResult<Shape>, BackendError> {
+        unsupported("straight knurling")
+    }
+
     fn primitive(&self, p: &Primitive) -> Result<Shape, BackendError> {
         // Input solidcore refuses goes to solidcore, so the refusal reads the same.
         match *p {

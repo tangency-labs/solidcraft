@@ -642,6 +642,15 @@ carries the chosen one.
 - **For translators:** a set of keyboard shortcuts, not a settings profile, a sketch profile or a
   frame profile (see *Words with more than one meaning*, "Profile").
 
+### knurl pattern
+
+The arrangement of cuts and lands around a cylindrical surface.
+
+- **In SolidCraft** — The `pattern` key in `solid.knurl` and the native Knurl feature.
+  The Straight pattern cuts V-grooves parallel to the cylinder axis.
+- **For translators** — The included groove angle describes the V-shaped cross-section.
+  The pattern describes how the grooves run over the cylinder.
+
 ### lay
 
 The predominant pattern or direction of marks left on a manufactured surface.

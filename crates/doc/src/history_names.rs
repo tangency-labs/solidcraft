@@ -135,7 +135,7 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
     }
     let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new(op, o)).collect::<Option<_>>()?;
     let fid = o.feature.id;
-    let mut named: Vec<Option<Named>> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect();
+    let mut named: Vec<Option<Named>> = h.faces.iter().map(|f| feature_face_name(f, &operands, &o.feature)).collect();
     if named.iter().any(Option::is_none) {
         let geometric = crate::naming::geometric_names(b, o, named.len());
         // A face only a tool without roles made (a thread's groove) is named from geometry, after
@@ -181,7 +181,7 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
     }
     let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new_no_mesh(op, o)).collect::<Option<_>>()?;
     let fid = o.feature.id;
-    let named: Vec<Named> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect::<Option<_>>()?;
+    let named: Vec<Named> = h.faces.iter().map(|f| feature_face_name(f, &operands, &o.feature)).collect::<Option<_>>()?;
     let named = pushed_faces(named, o, h, &operands);
     let needed_centres = std::cell::Cell::new(false);
     let centres = || {
@@ -753,6 +753,22 @@ fn pushed_cap<'a>(roles: &[Vec<String>], sketch: &'a solidcraft_sketch::Sketch, 
     let link = link.filter(|id| links.iter().any(|l| l == id))?;
     let link = sketch.links.iter().find(|l| l.id == link).filter(|l| l.auto_face && !l.lost)?;
     start.then_some((far?, link))
+}
+
+// The knurl records a unique profile segment for each groove flank and end face.
+// These roles come from construction on either route, without geometric lookup.
+fn feature_face_name(face: &FaceProv, operands: &[OperandNames], feature: &crate::Feature) -> Option<Named> {
+    if matches!(feature.kind, crate::FeatureKind::Knurl { .. })
+        && let [FaceOrigin::Profile { segment }] = face.origins.as_slice()
+    {
+        return Some(Named {
+            name: format!("F{}:knurl:{segment}", feature.id),
+            verified: true,
+            origins: Some(face.origins.clone()),
+            ..Named::default()
+        });
+    }
+    from_origins(face, operands, feature.id)
 }
 
 /// A face's name from what it came from; `None` when an origin cannot be named exactly.

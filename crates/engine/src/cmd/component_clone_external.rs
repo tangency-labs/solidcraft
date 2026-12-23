@@ -51,6 +51,7 @@ fn classify_kind_mode(kind: &FeatureKind) -> Option<KindFrameMode> {
         | FeatureKind::DeleteFace { .. }
         | FeatureKind::Dome { .. }
         | FeatureKind::Dogbone { .. }
+        | FeatureKind::Knurl { .. }
         | FeatureKind::TransformFace { .. }
         | FeatureKind::Boss { .. }
         | FeatureKind::Lip { .. }
@@ -111,7 +112,7 @@ fn feature_body_field(kind: &FeatureKind) -> Option<&BodyName> {
         | FeatureKind::SnapFit { body, .. }
         | FeatureKind::Rest { body, .. } => body.as_ref(),
         FeatureKind::SplitFace { body, face_bodies, .. } if face_bodies.is_empty() => body.as_ref(),
-        FeatureKind::TransformFace { body, .. } | FeatureKind::Split { body, .. } => Some(body),
+        FeatureKind::Knurl { body, .. } | FeatureKind::TransformFace { body, .. } | FeatureKind::Split { body, .. } => Some(body),
         _ => None,
     }
 }

@@ -624,6 +624,12 @@ pub enum Accessory<'a> {
 
 /// Status, editable source text, and structured validation reports.
 pub enum Content<'a> {
+    /// Choices whose unavailable entries remain visible with their localized reason.
+    AvailableChoice {
+        label: &'a str,
+        selected: &'a mut usize,
+        options: &'a [(&'a str, &'a str, Option<&'a str>)],
+    },
     /// A single choice in a long catalogue with localized section headings.
     GroupedChoice {
         label: &'a str,

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Knurl</title>
+  <path d="M12 16L12 47A20 11.55 0 0 0 52 47L52 16Z" fill="#b8c3cf"/>
+  <path d="M39 26.82A20 11.55 0 0 0 52 16L52 47A20 11.55 0 0 1 39 57.82Z" fill="#8e9faf"/>
+  <path d="M12 24A20 11.55 0 0 0 52 24L52 39A20 11.55 0 0 1 12 39Z" fill="#b9ddf8"/>
+  <path d="M39 34.82A20 11.55 0 0 0 52 24L52 39A20 11.55 0 0 1 39 49.82Z" fill="#328bd3"/>
+  <path d="M12.00 24.00C12.00 33.70 17.51 43.24 25.16 49.85M20.53 33.46C27.20 41.16 36.80 46.16 43.47 48.46M38.84 34.85C46.49 38.24 52.00 38.70 52.00 39.00" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M25.16 34.85C17.51 38.24 12.00 38.70 12.00 39.00M43.47 33.46C36.80 41.16 27.20 46.16 20.53 48.46M52.00 24.00C52.00 33.70 46.49 43.24 38.84 49.85" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M12 24A20 11.55 0 0 0 52 24M12 39A20 11.55 0 0 0 52 39" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M12 16L12 47A20 11.55 0 0 0 52 47L52 16" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M12 16A20 11.55 0 1 0 52 16A20 11.55 0 1 0 12 16Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

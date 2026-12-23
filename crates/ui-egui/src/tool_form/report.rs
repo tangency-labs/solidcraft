@@ -75,6 +75,24 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, host_id: egui::Id, control: Cont
             *control_rect = Some(response.rect);
             *changed = response.changed();
         }
+        Content::AvailableChoice { label, selected, options } => {
+            let current = options.get(*selected).map_or("", |(_, label, _)| *label);
+            *control_rect = Some(
+                ui_kit::row(ui, label, |ui| {
+                    ui_kit::dropdown_menu(ui, id, current, |ui| {
+                        for (index, &(key, label, unavailable)) in options.iter().enumerate() {
+                            let text = unavailable.map_or_else(|| label.to_owned(), |reason| format!("{label} ({reason})"));
+                            let response =
+                                ui.add_enabled_ui(unavailable.is_none(), |ui| ui_kit::list_picker(ui, key, &text, *selected == index)).inner;
+                            if response.clicked() {
+                                *selected = index;
+                            }
+                        }
+                    })
+                })
+                .rect,
+            );
+        }
         Content::GroupedChoice { label, selected, options, headings } => {
             *control_rect = Some(ui_kit::row(ui, label, |ui| ui_kit::dropdown_grouped(ui, id, selected, options, headings)).rect);
         }

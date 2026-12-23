@@ -685,7 +685,7 @@ pub fn groups(tab: &str, panel: &str) -> &'static [CommandGroup] {
                     "solid.remove",
                 ],
             },
-            CommandGroup { label: "Specialise", ids: &["sheet.convert", "solid.dogbone", "solid.tab_slot"] },
+            CommandGroup { label: "Specialise", ids: &["sheet.convert", "solid.dogbone", "solid.tab_slot", "solid.knurl"] },
         ],
         _ => &[],
     }
@@ -1920,12 +1920,30 @@ mod tests {
                 "sheet.convert",
                 "solid.dogbone",
                 "solid.tab_slot",
+                "solid.knurl",
                 "timeline.delete",
             ]
         );
         let plain = grouped_commands("SURFACE", "CREATE", &commands);
         assert!(plain.iter().all(|(h, _)| h.is_none()));
         assert_eq!(plain.iter().map(|(_, c)| c.id).collect::<Vec<_>>(), commands.iter().map(|c| c.id).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn knurl_is_registered_in_model_modify_and_found_by_both_search_terms() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.cylinder", json!({"radius": 15, "height": 28, "name": "Stock"})).unwrap();
+        let spec = solidcraft_engine_app::find_command("solid.knurl").unwrap();
+        assert_eq!(spec.icon, "knurl");
+        assert_eq!(destination(spec), Some(("MODEL", "MODIFY")));
+        let specs = solidcraft_engine_app::command_specs();
+        let (commands, promoted) = layout("MODEL", "MODIFY", &specs).unwrap();
+        assert!(commands.iter().skip(promoted).any(|c| c.id == spec.id));
+        for query in ["Knurl", "Knurling"] {
+            let results = crate::shortcut_box::search(&h.app, query);
+            assert_eq!(results.first().map(|row| row.0), Some(spec.id), "{query}");
+        }
     }
 
     /// The Joints section's buttons stay as they were when Constrain joined it (#6061): Constrain

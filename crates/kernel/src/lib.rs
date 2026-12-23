@@ -189,9 +189,9 @@ pub use modelling::{
     face_set_tool, fillet, fillet_each, fillet_removing, fillet_setback, loft, loft_regions, loft_sections_to_point, loft_to_point,
     loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim, offset_faces, revolve, revolve_joining_arcs,
     revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, shell, shell_with_walls, sphere, split_body, split_body_by_faces,
-    split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix, sweep_helix_radial,
-    sweep_point_path_with, sweep_whole_sides, sweep_with, swept_parts, swept_volume, swept_volume_along, thicken, torus, transform_face, trim_keep,
-    union_all, wedge,
+    split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, straight_knurl, sweep, sweep_helix,
+    sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_parts, swept_volume, swept_volume_along, thicken, torus,
+    transform_face, trim_keep, union_all, wedge,
 };
 
 /// The solid a set of faces stands for ([`face_set_tool`]).
@@ -232,6 +232,10 @@ pub use cad_geom::vector::directions_aligned;
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
 /// inputs and errors. The router's own, so the stub build has it too.
 pub use solidcraft_kernel_api as api;
+/// Dimensions of a straight knurl cut.
+pub use solidcraft_kernel_api::KnurlRequest;
+/// A straight knurl cut's solid and calculated dimensions.
+pub type KnurlResult = solidcraft_kernel_api::KnurlResult<Body>;
 /// The display mesh's facet angle (`cad-mesh`'s), in every build.
 pub use solidcraft_kernel_api::DISPLAY_ANGLE;
 /// A sweep path's segment, kernel-api's `PathSpan` under the name the applications use, in every
@@ -537,6 +541,51 @@ mod tests {
         for &op in OpKind::ALL {
             assert_eq!(which(op), Which::Solidcore, "{}", op.name());
         }
+    }
+
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn straight_knurl_preserves_exact_history_on_loopback_stock() -> Result<()> {
+        use solidcraft_kernel_api::record::Vec3;
+        use solidcraft_kernel_solidcore::history::BodyHistory;
+
+        let stock = cylinder(Vec3::ZERO, Vec3::Z, 15.0, 28.0)?;
+        let held = solidcraft_kernel_solidcore::loopback::hold(stock.clone());
+        assert!(held.held_body().is_some());
+        let face = (0..held.face_count())
+            .find(|&face| exact_cylinder_face(&held, face).is_some_and(|cylinder| !cylinder.internal))
+            .ok_or_else(|| KernelError::Failed("missing held stock cylinder face".into()))?;
+        let request = KnurlRequest { pitch: 4.0, depth: 0.2, angle_deg: 90.0, offset: 3.0, length: Some(20.0), reverse: false };
+        let refusal = straight_knurl(&held, held.face_count(), request).err().expect("out-of-range face must be refused");
+        assert!(refusal.to_string().contains("no exact loopback mapping"), "{refusal}");
+        let own = straight_knurl(&stock, face, request)?;
+        let loopback = straight_knurl(&held, face, request)?;
+        assert_eq!(own.groove_count, loopback.groove_count);
+        assert_eq!(own.body.record(), loopback.body.record());
+        assert!(loopback.body.held_body().is_some());
+        let history = loopback.body.history().ok_or_else(|| KernelError::Failed("missing loopback knurl history".into()))?;
+        assert_eq!(own.body.history(), Some(history));
+        history.check(&loopback.body, &[&held])?;
+        Ok(())
+    }
+
+    #[test]
+    fn straight_knurl_returns_production_geometry_and_history() -> Result<()> {
+        use solidcraft_kernel_api::record::Vec3;
+
+        let stock = cylinder(Vec3::ZERO, Vec3::Z, 15.0, 28.0)?;
+        let face = (0..stock.face_count())
+            .find(|&face| exact_cylinder_face(&stock, face).is_some_and(|cylinder| !cylinder.internal))
+            .ok_or_else(|| KernelError::Failed("missing stock cylinder face".into()))?;
+        let request = KnurlRequest { pitch: 1.0, depth: 0.3, angle_deg: 90.0, offset: 3.0, length: Some(20.0), reverse: false };
+        let result = straight_knurl(&stock, face, request)?;
+        assert_eq!(result.groove_count, 94);
+        assert!((result.effective_pitch - 1.002_635_953).abs() < 1e-9);
+        assert!((result.root_diameter - 29.4).abs() < 1e-9);
+        let history = result.body.history().ok_or_else(|| KernelError::Failed("missing knurl history".into()))?;
+        assert_eq!(history.operands, 1);
+        assert_eq!(history.faces.len(), result.body.face_count());
+        Ok(())
     }
 }
 

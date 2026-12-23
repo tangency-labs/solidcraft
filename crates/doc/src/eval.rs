@@ -2151,6 +2151,14 @@ pub(crate) struct MoveRecord {
     pub(crate) motion: Mat,
 }
 
+/// Calculated results of a knurl feature at its current evaluation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KnurlReport {
+    pub groove_count: u32,
+    pub effective_pitch: f64,
+    pub root_diameter: f64,
+}
+
 /// Model after some prefix of the timeline.
 #[derive(Clone, Debug, Default)]
 pub struct ModelState {
@@ -2172,6 +2180,7 @@ pub struct ModelState {
     /// Modelled threads (a Thread cut into the body), by feature. They are the body's groove, not
     /// a cosmetic marking, and `model.threads` lists them beside the cosmetic ones (#26387).
     pub modelled_threads: BTreeMap<u64, Vec<ThreadInfo>>,
+    pub knurl_reports: BTreeMap<u64, KnurlReport>,
     pub bodies: Vec<ModelBody>,
     /// Shared between states: a feature that does not change a sketch keeps it as it was.
     pub sketches: Vec<Arc<SolvedSketch>>,
@@ -2435,6 +2444,7 @@ impl ModelState {
             origin_failures: _,
             threads,
             modelled_threads,
+            knurl_reports,
             bodies: _,
             sketches,
             sketch_copies,
@@ -2481,6 +2491,7 @@ impl ModelState {
             origin_failures: OriginFailures::default(),
             threads: threads.clone(),
             modelled_threads: modelled_threads.clone(),
+            knurl_reports: knurl_reports.clone(),
             bodies,
             sketches: sketches.clone(),
             sketch_copies: sketch_copies.clone(),
@@ -2627,6 +2638,12 @@ impl ModelState {
         serde_json::to_string(&self.threads).unwrap_or_default().hash(&mut h);
         if !self.modelled_threads.is_empty() {
             serde_json::to_string(&self.modelled_threads).unwrap_or_default().hash(&mut h);
+        }
+        for (feature, report) in &self.knurl_reports {
+            feature.hash(&mut h);
+            report.groove_count.hash(&mut h);
+            report.effective_pitch.to_bits().hash(&mut h);
+            report.root_diameter.to_bits().hash(&mut h);
         }
         serde_json::to_string(&self.surface_sheets).unwrap_or_default().hash(&mut h);
         // Construction axes, planes and points so far: features find them here by name, and a
@@ -8243,6 +8260,7 @@ impl Feature {
                 | FeatureKind::OffsetFace { body: Some(_), .. }
                 | FeatureKind::DeleteFace { body: Some(_), .. }
                 | FeatureKind::Dome { body: Some(_), .. }
+                | FeatureKind::Knurl { .. }
         );
         // A fillet or chamfer finds its edges by name on its own body alone; a thread or a
         // body-scoped face feature may name faces on its target bodies alone.
@@ -8514,7 +8532,8 @@ impl Feature {
             FeatureKind::Shell { body: Some(n), .. }
             | FeatureKind::OffsetFace { body: Some(n), .. }
             | FeatureKind::DeleteFace { body: Some(n), .. }
-            | FeatureKind::Dome { body: Some(n), .. } => bodies(body_with_scoped_faces(n)?),
+            | FeatureKind::Dome { body: Some(n), .. }
+            | FeatureKind::Knurl { body: n, .. } => bodies(body_with_scoped_faces(n)?),
             FeatureKind::Draft { body: Some(n), neutral, .. } if fixed_plane(neutral) => bodies(body_with_scoped_faces(n)?),
             FeatureKind::Sketch { plane, sketch } if fixed_plane(plane) => {
                 let mut read = Reads::default();
@@ -8700,6 +8719,7 @@ struct ModelChange {
     added_threads: Arc<[ThreadInfo]>,
     /// Modelled threads this feature made (`t.feature == feature`), in order.
     modelled_threads: Option<Vec<ThreadInfo>>,
+    knurl_report: Option<KnurlReport>,
     /// Inflated exact bounds of bodies this feature made or changed whose face names may fall
     /// back to geometry: replaying is sound only while no unread non-mesh body overlaps them.
     clear_of: Arc<[solidcraft_geom::Aabb3]>,
@@ -9159,6 +9179,7 @@ impl ModelState {
             && self.member_ends == before.member_ends
             && self.named_faces == before.named_faces
             && self.modelled_threads == before.modelled_threads
+            && self.knurl_reports == before.knurl_reports
             && self.cut_extents.len() == before.cut_extents.len();
         if !same_rest || self.bodies.len() < before.bodies.len() || self.threads.len() < before.threads.len() {
             return None;
@@ -9221,7 +9242,8 @@ impl ModelState {
             && others_same(&self.member_ends, &before.member_ends, feature)
             && others_same(&self.named_faces, &before.named_faces, feature)
             && others_same(&self.feature_bodies, &before.feature_bodies, feature)
-            && others_same(&self.modelled_threads, &before.modelled_threads, feature);
+            && others_same(&self.modelled_threads, &before.modelled_threads, feature)
+            && others_same(&self.knurl_reports, &before.knurl_reports, feature);
         if !same_rest {
             return None;
         }
@@ -9298,6 +9320,7 @@ impl ModelState {
             named_faces: self.named_faces.get(&feature).cloned(),
             added_threads: Arc::from(added_threads.to_vec()),
             modelled_threads: self.modelled_threads.get(&feature).cloned(),
+            knurl_report: self.knurl_reports.get(&feature).copied(),
             clear_of: Arc::from(clear_boxes),
             clear_read_indices,
             relative: Relative::of(before, self, f, read, clear_checked).map(Arc::new),
@@ -9413,6 +9436,10 @@ impl ModelState {
         next.modelled_threads.remove(&feature);
         if let Some(t) = &change.modelled_threads {
             next.modelled_threads.insert(feature, t.clone());
+        }
+        next.knurl_reports.remove(&feature);
+        if let Some(report) = change.knurl_report {
+            next.knurl_reports.insert(feature, report);
         }
         next.blend_edges.remove(&feature);
         next.fitted.remove(&feature);
@@ -9674,6 +9701,7 @@ fn pose_moved(old: Option<&FeatureResult>, f: &Feature, fp: u64, state: &ModelSt
         && old.state.bodies.len() == state.bodies.len()
         && old.state.threads == state.threads
         && old.state.modelled_threads == state.modelled_threads
+        && old.state.knurl_reports == state.knurl_reports
         && old.state.construct.len() == state.construct.len();
     same.then_some(after)
 }
@@ -36972,6 +37000,43 @@ fn eval_feature_kind(
             }
             Ok(())
         }
+        FeatureKind::Knurl { body, face, pattern, pitch, depth, angle, offset, length } => {
+            let build = match pattern {
+                crate::knurl::KnurlPattern::Straight => kernel::straight_knurl,
+                _ => return Err(DocError::Invalid(format!("knurl pattern `{}` is not implemented yet", pattern.id()))),
+            };
+            let offset = val(vals, offset, Kind::Length)?;
+            if length.is_none() && offset != 0.0 {
+                return Err(DocError::Invalid("a full-length knurl requires zero axial offset".into()));
+            }
+            let request = kernel::KnurlRequest {
+                pitch: val(vals, pitch, Kind::Length)?,
+                depth: val(vals, depth, Kind::Length)?,
+                angle_deg: val(vals, angle, Kind::Angle)?.to_degrees(),
+                offset,
+                length: length.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?,
+                reverse: false,
+            };
+            let i = st.bodies.iter().position(|b| b.name == body.as_ref()).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+            let mb = st.bodies.get(i).ok_or_else(|| DocError::Invalid("the knurl's target body no longer exists".into()))?;
+            let index = match f.face_names.first().filter(|name| !name.is_empty()) {
+                Some(name) => {
+                    crate::name_lookup::locate_face_on_body(st, Some(body.as_ref()), name, face.0).filter(|hit| hit.body == i).map(|hit| hit.face)
+                }
+                None => mb.body.face_at_point(face.0)?,
+            }
+            .ok_or_else(|| DocError::Invalid("the knurl's face no longer exists on its target body".into()))?;
+            let result = build(&mb.body, index, request)?;
+            let report =
+                KnurlReport { groove_count: result.groove_count, effective_pitch: result.effective_pitch, root_diameter: result.root_diameter };
+            let nb = Traced::step(result.body, &[&mb.traced()]);
+            let remade = mb.remade(nb);
+            if let Some(slot) = st.bodies.get_mut(i) {
+                *slot = remade;
+            }
+            st.knurl_reports.insert(f.id, report);
+            Ok(())
+        }
         FeatureKind::Dome { face, height, shape, reverse, body } => {
             let h = val(vals, height, Kind::Length)?;
             let i = body_at(st, body, &[face.0])?;
@@ -39935,7 +40000,7 @@ fn slot_face_name(kind: &FeatureKind, slot: usize, st: &ModelState, p: Vec3) -> 
 /// its bore on the shaft's own surface, and the bore's pick would otherwise take the shaft's name.
 /// A Thread names a pick on a rim after the cylinder it lies on ([`slot_face_name`]).
 pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64) -> Result<Vec<String>> {
-    if let FeatureKind::TransformFace { body, face, .. } = kind {
+    if let FeatureKind::TransformFace { body, face, .. } | FeatureKind::Knurl { body, face, .. } = kind {
         let owner = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
         let name = owner.body.face_at_point(face.0)?.and_then(|i| crate::naming::face_names(owner).get(i).cloned());
         return Ok(vec![name.filter(|s| !s.is_empty()).ok_or_else(|| DocError::Invalid(format!("no named face of `{body}` at {}", face.0)))?]);
@@ -40500,6 +40565,7 @@ fn world_state_placed(
         body_counter: st.body_counter,
         feature_bodies: st.feature_bodies.clone(),
         plane_trim_pieces: st.plane_trim_pieces.clone(),
+        knurl_reports: st.knurl_reports.clone(),
         ..Default::default()
     };
     // A body moved in from another component keeps its place (its offset).

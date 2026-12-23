@@ -32,6 +32,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::InsertAirfoil(_) => Some("sketch.insert_airfoil"),
         Kind::Gear(g) => Some(crate::dialogs_gear::command_id(g)),
         Kind::ShaftSpline(_) => Some(crate::dialogs_shaft_spline::COMMAND),
+        Kind::Knurl(_) => Some(crate::dialogs_knurl::COMMAND),
         Kind::InsertDesign(_) => Some("component.insert_design"),
         Kind::Sketch => Some("sketch.create"),
         Kind::ScaleInk { .. } => Some(crate::brush_3d::SCALE),
@@ -999,6 +1000,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         if selected == 2 && !sels(d, 0).is_empty() {
             picks_range(host, d, &app.session, 1..2, PickLayout::Inline);
         }
+    } else if matches!(d.kind, Kind::Knurl(_)) {
+        render(host, [Field::content("knurl_selection", crate::tool_form::Content::Heading(tr!("ui.selection")))]);
+        picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
     } else if matches!(d.kind, Kind::ShaftSpline(_)) {
         // The face a part's teeth start from shows once the part's round face is picked (#17693).
         for rows in crate::dialogs_shaft_spline::shown_picks(&d.inputs) {
@@ -1075,6 +1079,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         Kind::InsertDrawing(p) => crate::dialogs_insert_drawing::rows(app, host, p),
         Kind::InsertAirfoil(a) => crate::dialogs_insert_airfoil::rows(host, a),
         Kind::Gear(g) => crate::dialogs_gear::rows(host, g),
+        Kind::Knurl(k) => enter |= crate::dialogs_knurl::rows(app, host, k, &d.inputs),
         Kind::ShaftSpline(k) => {
             // A face taken by a row it does not belong in goes to its own row (a bore out of Shaft, a shaft out
             // of Bore, a start face out of a round face's row). After any change of the picks the row that

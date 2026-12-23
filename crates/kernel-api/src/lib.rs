@@ -138,8 +138,9 @@ pub use lines::Lines;
 pub use measure::{BodyMeasure, MassMeasure, Measures, TopoCounts};
 pub use mesh_fit::{MeshFit, MeshFitError};
 pub use modelling::{
-    Axis2, BoolOp, ChamferCorner, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletOverflow, FilletTurn, Modelling, OffsetCorners,
-    OffsetKeptApart, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool, SweptCurve, Taper, ThickWall, TrimKeep, UntrimHoles,
+    Axis2, BoolOp, ChamferCorner, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletOverflow, FilletTurn, KnurlRequest, KnurlResult,
+    Modelling, OffsetCorners, OffsetKeptApart, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool, SweptCurve, Taper, ThickWall, TrimKeep,
+    UntrimHoles,
 };
 pub use nets::{ControlNets, FaceNet, NetCheck, NetRefused};
 pub use picks::{CylinderFace, EdgeCircle, EndOpening, FacePicks};
@@ -197,6 +198,8 @@ pub enum OpKind {
     Revolve,
     /// Union, cut or intersection of two bodies ([`Modelling::boolean`]).
     Boolean,
+    /// Straight grooves cut into an external cylindrical face ([`Modelling::straight_knurl`]).
+    Knurl,
     /// Constant-radius rounds of edges ([`Modelling::fillet`]).
     Fillet,
     /// Equal and unequal chamfers of edges ([`Modelling::chamfer`], [`Modelling::chamfer_sides`]).
@@ -281,6 +284,7 @@ impl OpKind {
         OpKind::Extrude,
         OpKind::Revolve,
         OpKind::Boolean,
+        OpKind::Knurl,
         OpKind::Fillet,
         OpKind::Chamfer,
         OpKind::Shell,
@@ -325,6 +329,7 @@ impl OpKind {
             OpKind::Extrude => "extrude",
             OpKind::Revolve => "revolve",
             OpKind::Boolean => "boolean",
+            OpKind::Knurl => "knurl",
             OpKind::Fillet => "fillet",
             OpKind::Chamfer => "chamfer",
             OpKind::Shell => "shell",

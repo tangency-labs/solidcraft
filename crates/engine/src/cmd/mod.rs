@@ -182,7 +182,7 @@ pub use drawing_ui::{icon as drawing_icon, pending_icon as drawing_pending_icon}
 pub(crate) use edit::pick_mode;
 pub(crate) use face::FaceRefForm;
 pub(crate) use face::face_ref_form;
-pub(crate) use face::transform_face_owner;
+pub(crate) use face::single_face_owner;
 pub(crate) use features::EdgeRefForm;
 pub(crate) use features::MAX_LOFT_CONNECTORS;
 pub(crate) use features::PLANE_FORMS;
@@ -268,6 +268,7 @@ pub use joints::joint_name_for_kind;
 pub use joints::posed_joints;
 pub use joints::reach_from;
 pub use joints::reach_preview;
+pub use knurl_query::{KnurlFace, knurl_face};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use motion::drives_solved;
@@ -340,6 +341,8 @@ mod intended_contacts;
 pub(crate) mod interference;
 pub(crate) mod joints;
 pub mod kept_body;
+pub(crate) mod knurl;
+mod knurl_query;
 mod libraries;
 mod library_copy;
 mod limit_warnings;
@@ -1035,6 +1038,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(hole_stacks::COMMANDS.iter());
     v.extend(loft_handles::COMMANDS.iter());
     v.extend(holes::COMMANDS.iter());
+    v.extend(knurl::COMMANDS.iter());
     v.extend(machinability::COMMANDS.iter());
     v.extend(fastener_rationalize::COMMANDS.iter());
     v.extend(intended_contacts::COMMANDS.iter());
