@@ -1011,7 +1011,10 @@ pub struct WeldCreateParams {
     /// backing strip, with a backing root). Default: empty.
     #[serde(default)]
     pub picks: Option<BTreeMap<String, Vec<WeldPickParams>>>,
-    /// Type-specific positive sizes: a,z,z1,z2,h,h2,s,d,w,t,l,e (length expressions), n (unitless positive integer).
+    /// Type-specific positive sizes: a,z,z1,z2,h,h2,s,d,w,t,l,e,o (length expressions), n (unitless positive integer).
+    /// A spot weld with the inset `o`, an edge of its top sheet in `line` and a click on the face
+    /// beside it in `point` lays a row of spots along the edge, `o` in from it: one every `e`, or
+    /// `n` (at most 10000) spread evenly (#24180 W48); without `o` it lays its clicked spots.
     /// h2: a fillet's second half's face height, with different_halves. A butt weld's t only with
     /// path (a floating groove's plate thickness).
     #[serde(default)]
