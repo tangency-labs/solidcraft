@@ -4063,6 +4063,97 @@ fn copies_of_a_join_that_merged_its_targets_join_the_merged_body() {
     }
 }
 
+/// A 40 x 40 x 10 floor, and `command` along a 24 mm line on a plane at z = 24, 2 mm thick, as the
+/// body `Wall`: 24 x 2 x 14 = 672 mm3 above the floor. `y` is the line's distance from the middle.
+fn floor_with_separate_wall(command: &str, direction: &str, y: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 10, "body_name": "Floor"}));
+    let up = if direction == "normal" { json!([0, 1, 0]) } else { json!([0, 0, 1]) };
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, y, 24], "x_dir": [1, 0, 0], "y_dir": up}, "name": "R"}));
+    run(&mut s, "sketch.line", json!({"points": [[-12, 0], [12, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let wall =
+        json!({"sketch": "R", "curves": ["l1"], "direction": direction, "thickness": 2, "operation": "new", "name": "Div", "body_name": "Wall"});
+    run(&mut s, command, wall);
+    s
+}
+
+/// The bodies' volumes in the order they were made, against `want`.
+fn check_body_volumes(s: &Session, want: &[f64], what: &str) {
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", s.model.results);
+    let got: Vec<f64> = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+    assert!(got.len() == want.len() && got.iter().zip(want).all(|(g, w)| rel(*g, *w) < 1e-9), "{what}: {got:?} for {want:?}");
+}
+
+/// #38232: four walls 8 mm from the middle cross at four corners, 2 x 2 x 14 = 56 mm3 each. The
+/// earlier body has each crossing: the wall is whole (672), the copies at 90 and 180 degrees give
+/// one to the body before them (616), and the last gives one to the copy before it and one to the
+/// wall (560). Together they are 4 x 672 - 4 x 56 = 2464, as when each wall is made by hand after
+/// the others. A pattern that joins its copies makes one body of that volume.
+#[test]
+fn copies_of_a_separate_wall_that_cross_share_no_material() {
+    let around = json!({"features": ["Div"], "axis": "Z", "count": 4});
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = floor_with_separate_wall(command, "normal", -8.0);
+        run(&mut s, "solid.pattern.circular", around.clone());
+        check_body_volumes(&s, &[16_000.0, 672.0, 616.0, 616.0, 560.0], command);
+
+        let mut s = floor_with_separate_wall(command, "normal", -8.0);
+        let mut joined = around.clone();
+        joined["join"] = json!(true);
+        run(&mut s, "solid.pattern.circular", joined);
+        check_body_volumes(&s, &[16_000.0, 2464.0], "joined");
+    }
+    let mut s = floor_with_separate_wall("solid.rib", "normal", -8.0);
+    let by_hand = [("R2", [8, 0, 24], [0, 1, 0], [-1, 0, 0]), ("R3", [0, 8, 24], [-1, 0, 0], [0, -1, 0]), ("R4", [-8, 0, 24], [0, -1, 0], [1, 0, 0])];
+    for (name, origin, x_dir, y_dir) in by_hand {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": origin, "x_dir": x_dir, "y_dir": y_dir}, "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [[-12, 0], [12, 0]], "ids": ["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.rib", json!({"sketch": name, "curves": ["l1"], "direction": "normal", "thickness": 2, "operation": "new"}));
+    }
+    check_body_volumes(&s, &[16_000.0, 672.0, 616.0, 616.0, 560.0], "by hand");
+}
+
+/// #38232 in the sketch's plane: no two of the bodies share material.
+#[test]
+fn copies_of_a_separate_wall_in_its_sketch_plane_share_no_material() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = floor_with_separate_wall(command, "in_plane", -8.0);
+        run(&mut s, "solid.pattern.circular", json!({"features": ["Div"], "axis": "Z", "count": 4}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command}: {:?}", s.model.results);
+        assert_eq!(s.model.state().bodies.len(), 5, "{command}");
+        let overlaps = run(&mut s, "inspect.interference", json!({}));
+        assert_eq!(overlaps["count"], 0, "{command}: {overlaps}");
+        assert_eq!(overlaps["unchecked"], json!([]), "{command}: {overlaps}");
+    }
+}
+
+/// A wall through the middle, patterned four times with the half turn skipped: the copies at 90
+/// and 270 degrees are the same wall. Nothing of the second would be left beside the first, so it
+/// stays, as before #38232: each is 672 less the 56 where it crosses the wall itself.
+#[test]
+fn a_copy_of_a_separate_wall_that_an_earlier_copy_fills_stays() {
+    let mut s = floor_with_separate_wall("solid.rib", "normal", 0.0);
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Div"], "axis": "Z", "count": 4, "skip": [3]}));
+    check_body_volumes(&s, &[16_000.0, 672.0, 616.0, 616.0], "half turn skipped");
+}
+
+/// A cut patterned with the separate wall it cuts changes only its own instance's wall, though a
+/// copy now ends on the copy before it (#38232). The notch, x 6 to 10, y -10 to -6, 2 deep, takes
+/// 4 x 2 x 2 = 16 from the wall: 656. It opens the crossing with the copy at 90 degrees, which
+/// keeps 2 x 2 x 2 = 8 more there: 616 + 8 - 16 = 608. The next is 616 - 16 = 600. At the last
+/// one's notch the wall already has half the width: 560 - 8 = 552. A notch that also cut the
+/// next copy would take 1 x 2 x 2 = 4 more from it.
+#[test]
+fn a_cut_patterned_with_a_separate_wall_cuts_only_its_own_copy() {
+    let mut s = floor_with_separate_wall("solid.rib", "normal", -8.0);
+    let notch = json!({"corner": [6, -10, 22], "length": 4, "width": 4, "height": 2, "operation": "cut", "targets": ["Wall"], "name": "Notch"});
+    run(&mut s, "solid.box", notch);
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Div", "Notch"], "axis": "Z", "count": 4}));
+    check_body_volumes(&s, &[16_000.0, 656.0, 608.0, 600.0, 552.0], "notched");
+}
+
 /// A separate rib is not a support for its own seed. Markers use its fitted height,
 /// and skipped placements reserve their numbers even for a newly fitted copy.
 #[test]

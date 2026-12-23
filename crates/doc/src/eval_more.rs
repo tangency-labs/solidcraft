@@ -377,6 +377,19 @@ pub(super) fn rib_walls(
     Ok(vec![(fitted_rib_tool(st, walls, curves)?, None)])
 }
 
+/// `copy` of a separate rib or web without the material the copies made before it (`earlier`, each
+/// with its [`exact_box`]) already fill, so where two copies cross the earlier body has the
+/// crossing, as it does where a copy crosses the wall itself (#38232). How far the copy's walls
+/// run is not changed. A copy the earlier ones fill completely stays whole.
+pub(super) fn rib_copy_beside(copy: Traced, bounds: &Option<Aabb3>, earlier: &[(Option<Aabb3>, Traced)]) -> Result<Traced> {
+    let mut rest = copy.clone();
+    for (_, other) in earlier.iter().filter(|(b, _)| !boxes_apart(bounds, b)) {
+        let Some(next) = kernel::boolean(&rest.body, &other.body, BoolOp::Cut)? else { return Ok(copy) };
+        rest = Traced::step(next, &[&rest, other]);
+    }
+    Ok(rest)
+}
+
 /// The walls of [`rib_walls`] as they run into the bodies, a separate rib's not yet fitted.
 fn walls_before_fitting(
     vals: &BTreeMap<String, Value>,
