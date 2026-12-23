@@ -7846,6 +7846,7 @@ impl EvalKey {
             ^ blend_suppressed_makers_digest(doc, f).unwrap_or(0)
             ^ depth_digest(st)
             ^ missing_sketches_digest(doc, f, st)
+            ^ skipped_sources_digest(doc, f, st)
             ^ hole_start_digest(doc, f);
         let reached = components.reachable_digest(doc, f, st);
         let whole = cache_key(f, fp, local, ctx ^ reached, st_digest);
@@ -26555,17 +26556,28 @@ fn missing_pattern_bodies_error(missing: &[String]) -> DocError {
 
 /// The names of the bodies the patterns before feature `before` would have made but for their
 /// skipped instances, each with the name of the pattern that skips it. Read from what each pattern
-/// left unmade and the names it keeps for those places, and from the objects a later pattern left
-/// out for that, whose copies are missing with them (#37850). A name that a later feature gives to
-/// a body of its own is that body's from then on, so it is not named here: nor is a body that is
-/// missing for any other reason (deleted, renamed).
-pub fn bodies_skipped_by_patterns(doc: &Document, st: &ModelState, before: u64) -> BTreeMap<String, String> {
+/// left unmade and the names it keeps for those places, and from the objects a later pattern or
+/// mirror left out for that, whose copies are missing with them (#37850). A name that a later
+/// feature gives to a body of its own is that body's from then on, so it is not named here: nor is
+/// a body that is missing for any other reason (deleted, renamed).
+fn bodies_skipped_by_patterns(doc: &Document, st: &ModelState, before: u64) -> BTreeMap<String, String> {
     let mut gone = BTreeMap::<String, String>::new();
     for g in doc.features.iter().take_while(|g| g.id != before) {
         for name in &g.body_names {
             gone.remove(name.trim());
         }
         if g.suppressed {
+            continue;
+        }
+        // A mirror keeps one name for each body it copies.
+        if let FeatureKind::Mirror { bodies, combine: false, .. } = &g.kind {
+            for s in st.pattern_left_out(g.id) {
+                if let Some(why) = bodies.get(*s).and_then(|n| gone.get(n.trim())).cloned()
+                    && let Some(name) = g.body_names.get(*s).map(|n| n.trim()).filter(|n| !n.is_empty())
+                {
+                    gone.insert(name.to_string(), why);
+                }
+            }
             continue;
         }
         // A joined pattern's stored names are its pieces', not one for each copy.
@@ -26600,6 +26612,64 @@ pub fn bodies_skipped_by_patterns(doc: &Document, st: &ModelState, before: u64) 
         }
     }
     gone
+}
+
+/// Why body `n` is left out of a pattern or mirror when the pattern `by` skips that instance.
+fn skipped_body(n: &str, by: &str) -> DocError {
+    DocError::Invalid(format!("`{n}` is skipped in {by}"))
+}
+
+/// Why a body that a pattern or mirror copies is not there for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MissingBody {
+    /// The pattern of this name skips the instance it is.
+    Skipped(String),
+    /// The feature that makes it is suppressed.
+    Suppressed,
+    /// Deleted, renamed, or no longer made.
+    Gone,
+}
+
+/// The bodies pattern or mirror `f` copies that are not in `st`, the state before it, by their
+/// place in its list, each with why (#37850). Empty for any other feature.
+pub fn missing_copied_bodies(doc: &Document, st: &ModelState, f: &Feature) -> BTreeMap<usize, MissingBody> {
+    let (FeatureKind::Pattern { bodies, .. } | FeatureKind::Mirror { bodies, .. }) = &f.kind else {
+        return BTreeMap::new();
+    };
+    if bodies.is_empty() {
+        return BTreeMap::new();
+    }
+    let there: std::collections::HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
+    let missing: Vec<(usize, &crate::BodyName)> = bodies.iter().enumerate().filter(|(_, n)| !there.contains(n.0.as_str())).collect();
+    if missing.is_empty() {
+        return BTreeMap::new();
+    }
+    let skipped = bodies_skipped_by_patterns(doc, st, f.id);
+    let why = |n: &crate::BodyName| {
+        if let Some(by) = skipped.get(n.trim()) {
+            MissingBody::Skipped(by.clone())
+        } else if body_made_by_suppressed_feature(doc, f, n) {
+            MissingBody::Suppressed
+        } else {
+            MissingBody::Gone
+        }
+    };
+    missing.into_iter().map(|(k, n)| (k, why(n))).collect()
+}
+
+/// What the bodies missing from `st` add to the key of a pattern or mirror that copies them: which
+/// they are, and the pattern that skips each. The bodies of `st` are the same whether an instance
+/// is skipped or no longer made, and the one is left out where the other fails (#37850).
+fn skipped_sources_digest(doc: &Document, f: &Feature, st: &ModelState) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut any = false;
+    for (k, why) in missing_copied_bodies(doc, st, f) {
+        if let MissingBody::Skipped(by) = why {
+            any = true;
+            (k, by).hash(&mut h);
+        }
+    }
+    if any { h.finish() } else { 0 }
 }
 
 /// Prepare the copies of body `n` a body pattern makes, one per matrix of `mats`. Picked where
@@ -26801,7 +26871,7 @@ fn pattern_bodies(
             if matches!(entry, Err(PatternPrepError::Missing { suppressed: false, .. }))
                 && let Some(by) = skipped.get(n.trim())
             {
-                *entry = Err(PatternPrepError::LeftOut(DocError::Invalid(format!("`{n}` is skipped in {by}"))));
+                *entry = Err(PatternPrepError::LeftOut(skipped_body(n, by)));
             }
         }
     }
@@ -37803,14 +37873,22 @@ fn eval_feature_kind(
             // the other bodies are still mirrored, and their copies keep their names. A mirror that
             // joins each copy to its body still refuses: its pieces are named in output order, so
             // a later body's piece would take the stored name of one left out.
+            // A body an earlier pattern skips is left out in the same way, until the instance is
+            // back (#37850).
+            let missing = missing_copied_bodies(doc, st, f);
             let mut left_out = Vec::new();
             for (k, n) in bodies.iter().enumerate() {
-                if !*combine
-                    && body_index_for_placement(doc, st, n, placements.get(k).map(Vec::as_slice)).is_none()
-                    && body_made_by_suppressed_feature(doc, f, n)
-                {
-                    left_out.push(k);
-                    continue;
+                match missing.get(&k) {
+                    Some(MissingBody::Skipped(by)) if *combine => {
+                        return Err(DocError::Invalid(format!(
+                            "`{n}` is skipped in {by}, and a mirror that joins its copies can't leave a body out: remove it from the mirror"
+                        )));
+                    }
+                    Some(MissingBody::Skipped(_) | MissingBody::Suppressed) if !*combine => {
+                        left_out.push(k);
+                        continue;
+                    }
+                    _ => {}
                 }
                 let item = (|| -> Result<Option<MirrorPrep>> {
                     let path = placements.get(k).map(Vec::as_slice);
@@ -37846,14 +37924,36 @@ fn eval_feature_kind(
                 }
             }
             st.pattern_left_out.remove(&f.id);
-            if let Some(first) = left_out.first().and_then(|k| bodies.get(*k)) {
+            if let Some(first) = left_out.first() {
+                let skipped: Vec<(&crate::BodyName, DocError)> = left_out
+                    .iter()
+                    .filter_map(|k| match (bodies.get(*k), missing.get(k)) {
+                        (Some(n), Some(MissingBody::Skipped(by))) => Some((n, skipped_body(n, by))),
+                        _ => None,
+                    })
+                    .collect();
                 if left_out.len() == bodies.len() {
-                    return Err(DocError::Unknown(format!("body `{first}`")));
+                    return Err(match (missing.get(first), bodies.get(*first)) {
+                        (Some(MissingBody::Skipped(by)), Some(n)) => skipped_body(n, by),
+                        (_, Some(n)) => DocError::Unknown(format!("body `{n}`")),
+                        (_, None) => DocError::Unknown("body".into()),
+                    });
                 }
-                let names: Vec<String> = left_out.iter().filter_map(|k| bodies.get(*k)).map(|n| format!("`{n}`")).collect();
-                let why =
-                    if names.len() == 1 { "is left out: the feature that makes it is" } else { "are left out: the features that make them are" };
-                append_warning(warning, format!("{} {why} suppressed", names.join(", ")));
+                let names: Vec<String> = left_out
+                    .iter()
+                    .filter(|k| matches!(missing.get(*k), Some(MissingBody::Suppressed)))
+                    .filter_map(|k| bodies.get(*k))
+                    .map(|n| format!("`{n}`"))
+                    .collect();
+                if !names.is_empty() {
+                    let why =
+                        if names.len() == 1 { "is left out: the feature that makes it is" } else { "are left out: the features that make them are" };
+                    append_warning(warning, format!("{} {why} suppressed", names.join(", ")));
+                }
+                if let Some((_, why)) = skipped.first() {
+                    let names: Vec<String> = skipped.iter().map(|(n, _)| n.to_string()).collect();
+                    append_warning(warning, pattern_skipped_note(&names, why));
+                }
                 st.pattern_left_out.insert(f.id, left_out);
             }
             let run_one = |p: &MirrorPrep| -> Result<MirrorOut> {

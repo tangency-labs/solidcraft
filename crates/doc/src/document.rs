@@ -7466,9 +7466,11 @@ impl Feature {
     /// When a body Pattern's bodies change from `old`, move its stored names with their sources:
     /// each source it still copies keeps its copies' names, and a new source's copies get new
     /// names (#12114). Names still read in order (`pattern_names_in_order`) stay as they are, as
-    /// they did before then.
+    /// they did before then. A Mirror's copies keep theirs in the same way, one for each body, so
+    /// taking a body out of its list does not give the next one's copy that name (#37850); one
+    /// that joins its copies names pieces, not copies.
     pub fn keep_pattern_names_with_sources(&mut self, old: &[BodyName]) {
-        let FeatureKind::Pattern { bodies, .. } = &self.kind else { return };
+        let (FeatureKind::Pattern { bodies, .. } | FeatureKind::Mirror { bodies, combine: false, .. }) = &self.kind else { return };
         if self.pattern_names_in_order || old.is_empty() || bodies.as_slice() == old || !self.body_names.len().is_multiple_of(old.len()) {
             return;
         }

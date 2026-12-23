@@ -14840,3 +14840,128 @@ fn a_changed_list_with_a_skipped_instance_keeps_the_saved_placements() {
     assert_eq!(errors(&s), Vec::<String>::new());
     assert_eq!(saved(&s), [before[0].clone(), before[2].clone()]);
 }
+
+/// A 4 x 4 x 62.5 post (1000 mm³) from Y 1 to 5, patterned 4 along X at 20 (centres X 2, 22, 42,
+/// and 62, Y 3), and all four mirrored across XZ (Y -3).
+fn mirrored_posts(s: &mut Session) -> Value {
+    run(s, "solid.box", json!({"length": 4, "width": 4, "height": 62.5, "corner": [0, 1, 0], "body_name": "Post"}));
+    run(s, "solid.pattern.rectangular", json!({"bodies": ["Post"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 20}));
+    let mirror = json!({"bodies": ["Post", "Post (2)", "Post (3)", "Post (4)"], "plane": "XZ"});
+    run(s, "solid.mirror", mirror.clone());
+    mirror
+}
+
+fn redefine_mirror(s: &mut Session, params: &Value) -> Result<Value, String> {
+    let p = json!({"feature": "Mirror1", "command": "solid.mirror", "params": params});
+    s.execute("timeline.redefine", &p).map_err(|e| e.to_string())
+}
+
+fn warnings(s: &Session) -> String {
+    s.model.results.iter().filter_map(|r| r.warning.clone()).collect::<Vec<_>>().join(" ")
+}
+
+/// The name of the body whose centre is `at`.
+fn named_at(centres: &BTreeMap<String, String>, at: &str) -> String {
+    centres.iter().find(|(_, c)| c.as_str() == at).map(|(name, _)| name.clone()).unwrap_or_else(|| panic!("nothing at {at}: {centres:?}"))
+}
+
+/// A Mirror leaves out a body an earlier pattern skips, says so, and takes it back with the
+/// instance, and so does a pattern of the image that is missing with it (#37850). Each post is
+/// 1000 mm³: 4 posts, 4 images, and a copy of the first's and of the third's image make 10, and
+/// without the third post, its image, and that one's copy 7.
+#[test]
+fn a_mirror_of_a_pattern_leaves_out_a_skipped_instance_and_takes_it_back() {
+    let mut s = Session::default();
+    let mirror = mirrored_posts(&mut s);
+    let third = named_at(&centres(&mut s), "42 -3 31");
+    let first = named_at(&centres(&mut s), "2 -3 31");
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": [first, third], "dir1": [0, 0, 1], "count1": 2, "spacing1": 100}));
+    let all = centres(&mut s);
+    assert_eq!(all.len(), 10, "{all:?}");
+
+    let mut pattern = json!({"bodies": ["Post"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 20});
+    pattern["skip"] = json!([3]);
+    redefine_pattern(&mut s, "RectangularPattern1", &pattern).unwrap();
+    // What OK sends for the mirror: the objects it has, the missing one among them.
+    for again in [false, true] {
+        if again {
+            redefine_mirror(&mut s, &mirror).unwrap();
+        }
+        assert_eq!(errors(&s), Vec::<String>::new());
+        let said = warnings(&s);
+        assert!(said.contains("`Post (3)` is skipped in RectangularPattern1"), "{said}");
+        assert!(said.contains(&format!("`{third}` is skipped in RectangularPattern1")), "{said}");
+        // Three posts, their three mirror images, and the first image's copy.
+        let left = centres(&mut s);
+        assert_eq!(left.len(), 7, "{left:?}");
+        assert!(left.iter().all(|(name, at)| all.get(name) == Some(at)), "{left:?} of {all:?}");
+        assert!(rel(volume(&mut s), 7000.0) < 1e-9);
+    }
+
+    pattern["skip"] = json!([]);
+    redefine_pattern(&mut s, "RectangularPattern1", &pattern).unwrap();
+    assert_eq!(errors(&s), Vec::<String>::new());
+    assert_eq!(centres(&mut s), all);
+}
+
+/// A Mirror still fails for a body that is gone for another reason, also when the bodies before
+/// it are the same as while it was skipped (4 with the last skipped, then 3), so that a kept
+/// result is not shown again. A Mirror that joins its copies can't leave one out, and says why.
+#[test]
+fn a_mirror_of_a_pattern_fails_for_a_deleted_body_and_a_joined_one_for_a_skipped_one() {
+    let mut s = Session::default();
+    mirrored_posts(&mut s);
+    let last_skipped = json!({"bodies": ["Post"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 20, "skip": [4]});
+    let fewer = json!({"bodies": ["Post"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20});
+    for _ in 0..2 {
+        redefine_pattern(&mut s, "RectangularPattern1", &last_skipped).unwrap();
+        assert_eq!(errors(&s), Vec::<String>::new());
+        // Three posts and their three mirror images.
+        assert!(rel(volume(&mut s), 6000.0) < 1e-9);
+        redefine_pattern(&mut s, "RectangularPattern1", &fewer).unwrap();
+        let failed = errors(&s).join(" ");
+        assert!(failed.contains("unknown body `Post (4)`"), "{failed}");
+        assert!(rel(volume(&mut s), 3000.0) < 1e-9);
+    }
+
+    let mut s = Session::default();
+    let mut mirror = mirrored_posts(&mut s);
+    mirror["combine"] = json!(true);
+    redefine_mirror(&mut s, &mirror).unwrap();
+    redefine_pattern(&mut s, "RectangularPattern1", &last_skipped).unwrap();
+    let failed = errors(&s).join(" ");
+    assert!(failed.contains("`Post (4)` is skipped in RectangularPattern1"), "{failed}");
+}
+
+/// Taking one body out of a Mirror's list leaves the names of the other copies (#37850): the
+/// fourth's copy does not take the name of the third's. Four posts and three images: 7000 mm³.
+#[test]
+fn taking_a_body_out_of_a_mirror_keeps_the_other_copies_names() {
+    let mut s = Session::default();
+    let mut mirror = mirrored_posts(&mut s);
+    let all = centres(&mut s);
+    mirror["bodies"] = json!(["Post", "Post (2)", "Post (4)"]);
+    redefine_mirror(&mut s, &mirror).unwrap();
+    let left = centres(&mut s);
+    assert_eq!(left.len(), 7, "{left:?}");
+    assert!(left.iter().all(|(name, at)| all.get(name) == Some(at)), "{left:?} of {all:?}");
+    assert!(rel(volume(&mut s), 7000.0) < 1e-9);
+}
+
+/// `mirror-of-pattern-skipped-source-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli
+/// run`): the design of `mirrored_posts` with 5 x 5 x 40 posts, the third skipped afterwards. 0.69.0 refused
+/// the mirror over the missing post, so it saved the three posts left, 3000 mm³. Now each has its
+/// mirror image: 6000 mm³.
+#[test]
+fn a_mirror_over_a_skipped_instance_saved_by_0_69_0_is_built() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirror-of-pattern-skipped-source-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), 3000.0) < 1e-9, "shown as 0.69.0 saved it at first");
+    // The posts it saved are the same: the images are only added, so there is nothing to undo.
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert_eq!(errors(&s), Vec::<String>::new());
+    assert_eq!(centres(&mut s).len(), 6);
+    assert!(rel(volume(&mut s), 6000.0) < 1e-9, "rebuilt: {}", volume(&mut s));
+}

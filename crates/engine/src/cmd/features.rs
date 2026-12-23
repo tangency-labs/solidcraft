@@ -6115,22 +6115,26 @@ fn pattern_occurrences(p: &Value, cmd: &str) -> Result<Vec<Vec<u64>>> {
     Ok(paths)
 }
 
-/// The objects the pattern being edited already lists that an earlier pattern now skips.
-fn listed_and_skipped(s: &Session, st: &solidcraft_doc::ModelState) -> std::collections::BTreeSet<String> {
+/// The objects the pattern or mirror being edited already lists that are left out for now: an
+/// earlier pattern skips that instance, or the feature that makes it is suppressed.
+fn listed_and_left_out(s: &Session, st: &solidcraft_doc::ModelState) -> std::collections::BTreeSet<String> {
     let Some(f) = s.redefining.and_then(|id| s.doc.feature(id)) else { return std::collections::BTreeSet::default() };
-    let FeatureKind::Pattern { bodies, .. } = &f.kind else { return std::collections::BTreeSet::default() };
-    let skipped = solidcraft_doc::bodies_skipped_by_patterns(&s.doc, st, f.id);
-    bodies.iter().filter(|b| skipped.contains_key(b.0.trim())).map(|b| b.0.clone()).collect()
+    let (FeatureKind::Pattern { bodies, .. } | FeatureKind::Mirror { bodies, .. }) = &f.kind else { return std::collections::BTreeSet::default() };
+    let missing = solidcraft_doc::missing_copied_bodies(&s.doc, st, f);
+    let left_out = missing.iter().filter(|(_, why)| !matches!(why, solidcraft_doc::MissingBody::Gone));
+    left_out.filter_map(|(k, _)| Some(bodies.get(*k)?.0.clone())).collect()
 }
 
-/// The objects of the pattern being edited, each with the placement saved for it, when `names`
-/// lists one that an earlier pattern now skips. Empty otherwise.
-fn saved_picks_beside_skipped(s: &Session, names: &[String]) -> Vec<(String, Vec<u64>)> {
-    let Some(FeatureKind::Pattern { bodies, placements, .. }) = s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind) else {
+/// The objects of the pattern or mirror being edited, each with the placement saved for it, when
+/// `names` lists one that is left out for now. Empty otherwise.
+fn saved_picks_beside_left_out(s: &Session, names: &[String]) -> Vec<(String, Vec<u64>)> {
+    let Some(FeatureKind::Pattern { bodies, placements, .. } | FeatureKind::Mirror { bodies, placements, .. }) =
+        s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind)
+    else {
         return Vec::new();
     };
-    let skipped = listed_and_skipped(s, &s.model.state());
-    if !names.iter().any(|n| skipped.contains(n)) {
+    let left_out = listed_and_left_out(s, &s.model.state());
+    if !names.iter().any(|n| left_out.contains(n)) {
         return Vec::new();
     }
     bodies.iter().zip(placements).map(|(b, path)| (b.0.clone(), path.clone())).collect()
@@ -6176,9 +6180,9 @@ fn pattern_sources(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<solidcraft_
     let st = s.model.state();
     let mut missing = resolved.bodies.iter().filter(|b| st.body(b).is_none()).peekable();
     if missing.peek().is_some() {
-        // An edit sends the pattern's objects back as they are: one that an earlier pattern now
-        // skips stays listed, and the pattern leaves it out until it is back (#37850).
-        let listed = listed_and_skipped(s, &st);
+        // An edit sends the pattern's objects back as they are: one that is only left out for now
+        // stays listed, and the pattern leaves it out until it is back (#37850).
+        let listed = listed_and_left_out(s, &st);
         if let Some(b) = missing.find(|b| !listed.contains(b.as_str())) {
             return Err(bad(cmd, format!("no body `{b}`")));
         }
@@ -6538,12 +6542,12 @@ impl Session {
 
     /// Marker positions for an edited pattern, using the saved path placement rules.
     pub fn pattern_marker_info_for_edit(&self, command: &str, p: &Value, editing: Option<u64>) -> Result<solidcraft_doc::PatternMarkerInfo> {
-        // The preview of an edit takes a listed body that an earlier pattern skips as the edit
-        // itself does (#37850).
+        // The preview of an edit takes a listed body that is left out for now as the edit itself
+        // does (#37850).
         if editing.is_some() && self.redefining.is_none() {
             let mut trial = self.scratch();
             trial.redefining = editing;
-            if !listed_and_skipped(&trial, &trial.model.state()).is_empty() {
+            if !listed_and_left_out(&trial, &trial.model.state()).is_empty() {
                 return trial.pattern_marker_info_for_edit(command, p, editing);
             }
         }
@@ -7354,8 +7358,8 @@ fn placed_bodies(s: &Session, names: Vec<String>, cmd: &str) -> Result<ResolvedB
     if let Some(FeatureKind::Pattern { bodies, placements, .. } | FeatureKind::Mirror { bodies, placements, .. }) =
         s.redefining.and_then(|id| s.doc.feature(id)).map(|feature| &feature.kind)
         && bodies.iter().map(AsRef::<str>::as_ref).eq(names.iter().map(String::as_str))
-        // One an earlier pattern skips is nowhere to be found: the stored placements stay.
-        && (placements.is_empty() || !listed_and_skipped(s, &s.model.state()).is_empty())
+        // One left out for now is nowhere to be found: the stored placements stay.
+        && (placements.is_empty() || !listed_and_left_out(s, &s.model.state()).is_empty())
     {
         let placements = placements.clone();
         return Ok(ResolvedBodies { bodies: names, placements, warning: None });
@@ -7372,9 +7376,17 @@ fn placed_bodies(s: &Session, names: Vec<String>, cmd: &str) -> Result<ResolvedB
     let frames = s.doc.body_frames_with_source(&s.model.state());
     let occ_names = occurrence_names(&s.doc);
     let mut picked: Vec<(String, u64, Vec<u64>, bool)> = Vec::with_capacity(names.len());
-    // An edit that changes the list of a pattern with a skipped body in it: each object it keeps
-    // stays where it was picked (the skipped one is nowhere to be found now).
-    let mut saved = saved_picks_beside_skipped(s, &names);
+    // An edit that changes the list with an object left out for now in it: each object it keeps
+    // stays where it was picked (the one left out is nowhere to be found now).
+    let mut saved = saved_picks_beside_left_out(s, &names);
+    // A placement the list names in full is that name's: a bare name beside it is another pick.
+    saved.retain(|(own, path)| {
+        !names.iter().filter(|n| *n != own).any(|n| {
+            frames.iter().any(|(world, o, _, at, _)| {
+                o == own && at == path && (world == n || qualified_body_name(&occ_names, o, at).as_deref() == Some(n.as_str()))
+            })
+        })
+    });
     for name in &names {
         let kept = saved.iter().position(|(own, _)| own == name).map(|at| saved.swap_remove(at));
         if let Some((own, path)) = kept

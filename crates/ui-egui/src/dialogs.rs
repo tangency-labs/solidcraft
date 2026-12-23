@@ -1066,6 +1066,13 @@ pub struct Dialog {
     /// picked at (#26245). They are not in `inputs[0]` and are never sent: the Edges list shows them
     /// first, in red, each removable, and OK asks to drop them before it applies.
     pub(crate) missing_edges: Vec<Vec3>,
+    /// The bodies an edited pattern or Mirror copies that no longer exist (#37850). Held as an
+    /// edited Fillet's missing edges are: not in `inputs[0]`, never sent, first in the Objects list.
+    pub(crate) missing_bodies: Vec<String>,
+    /// The bodies of an edited pattern or Mirror that are missing for now, each with why: skipped in
+    /// an earlier pattern, or their feature is suppressed. They stay in `inputs[0]`, so the copies
+    /// come back with them; the Objects list shows them before the bodies that are there.
+    pub(crate) left_out_bodies: std::collections::BTreeMap<String, solidcraft_engine::doc::MissingBody>,
     /// Whether `inputs[0]` currently includes the tangent chains of `picked_edges`.
     pub(crate) chain_applied: bool,
     /// A pattern's (or Align's) objects of each Object Type not shown now, by its index in the
@@ -1577,6 +1584,8 @@ impl Dialog {
             picked_edges: Vec::new(),
             sheet_corners: false,
             missing_edges: Vec::new(),
+            missing_bodies: Vec::new(),
+            left_out_bodies: std::collections::BTreeMap::new(),
             chain_applied,
             other_objects: Default::default(),
             whole_components: None,
@@ -3977,6 +3986,9 @@ impl Dialog {
             self.picked_edges.clear();
             self.missing_edges.clear();
         }
+        if self.active == 0 && !add {
+            self.missing_bodies.clear();
+        }
         // As a click there: bodies boxed into Target Bodies stop the window choosing its operation.
         targets::stop_choosing(self);
         if add {
@@ -4196,13 +4208,27 @@ impl Dialog {
         (0..rows.len()).filter_map(|row| rows.item(row, &input.items).cloned()).collect()
     }
 
-    /// Remove the missing saved edge at row `row` of the Edges list (#26245). OK's refusal to apply
-    /// with missing edges goes when the last of them does.
-    pub(crate) fn remove_missing_edge(&mut self, row: usize) {
-        if row < self.missing_edges.len() {
-            self.missing_edges.remove(row);
+    /// How many rows of missing saved picks come first in input `i`'s list: a Fillet's or
+    /// Chamfer's edges (#26245), a pattern's or Mirror's bodies (#37850).
+    fn missing_rows(&self, i: usize) -> usize {
+        match (i, &self.kind) {
+            (0, Kind::Fillet { .. }) => self.missing_edges.len(),
+            (0, kind) if is_pattern(kind) && self.inputs.first().is_some_and(|inp| inp.accept & BODIES != 0) => self.missing_bodies.len(),
+            _ => 0,
         }
-        if self.missing_edges.is_empty() && self.error.as_deref() == Some(MISSING_EDGES) {
+    }
+
+    /// Remove the missing saved pick at row `row` of the first input's list. OK's refusal to apply
+    /// with missing picks goes when the last of them does.
+    pub(crate) fn remove_missing(&mut self, row: usize) {
+        if row < self.missing_rows(0) {
+            if matches!(self.kind, Kind::Fillet { .. }) {
+                self.missing_edges.remove(row);
+            } else {
+                self.missing_bodies.remove(row);
+            }
+        }
+        if self.missing_rows(0) == 0 && matches!(self.error.as_deref(), Some(MISSING_EDGES | MISSING_BODIES)) {
             self.error = None;
             self.refused = None;
         }
@@ -6307,8 +6333,8 @@ fn pick_text(
     } else {
         input_hint()
     };
-    // An edited Fillet's or Chamfer's saved edges that no longer exist can be cleared too.
-    let missing = i == 0 && matches!(d.kind, Kind::Fillet { .. }) && !d.missing_edges.is_empty();
+    // Saved picks that no longer exist can be cleared too.
+    let missing = d.missing_rows(i) > 0;
     PickText { filled, prompt: prompt.to_owned(), help, clearable: !inp.items.is_empty() || stored_reference.is_some() || missing }
 }
 
@@ -6355,7 +6381,7 @@ struct PickEvents {
     toggle_list: Option<PickAt>,
     hovered: Option<(PickAt, Sel)>,
     remove: Option<(PickAt, usize, Sel)>,
-    /// A row of an edited Fillet's saved edges that no longer exist ([`Dialog::remove_missing_edge`]).
+    /// A row of the saved picks that no longer exist ([`Dialog::remove_missing`]).
     remove_missing: Option<usize>,
     chain_set: Option<(PickAt, bool)>,
     /// A Path row's own turn set (`dialogs_frame::set_row_turn`): its item and the turn in degrees.
@@ -6364,7 +6390,7 @@ struct PickEvents {
 
 impl PickEvents {
     /// Note what one row's outcome asked for; `item_at` gives a listed row's item, after the
-    /// `gone` rows of missing saved edges that come first. True when the row took the keyboard back.
+    /// `gone` rows of missing saved picks that come first. True when the row took the keyboard back.
     fn note(
         &mut self,
         at: PickAt,
@@ -6446,7 +6472,7 @@ fn apply_pick_events(d: &mut Dialog, s: &Session, events: PickEvents) -> bool {
         d.remove_listed(s, input, row, &item);
     }
     if let Some(row) = events.remove_missing {
-        d.remove_missing_edge(row);
+        d.remove_missing(row);
     }
     if let Some((input, item, degrees)) = events.turn
         && let Some(input) = pick_index(d, input)
@@ -6520,24 +6546,29 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
         let active = i == d.active && !keyboard_focus && !d.pattern_skip_active();
         let text = pick_text(d, s, names, i, inp, shell_count, unresolved_axis);
         let enabled = crate::dialogs_assembly::alignment_input_available(d, i);
-        // An edited Fillet's or Chamfer's saved edges that no longer exist: the first rows, in red.
-        let missing: &[Vec3] = if i == 0 && matches!(d.kind, Kind::Fillet { .. }) { &d.missing_edges } else { &[] };
+        // The saved picks that no longer exist: the first rows, in red.
+        let missing = d.missing_rows(i);
         let expanded = inp.multi.then(|| crate::dialogs_frame::folds_own_rows(&d.kind, i).unwrap_or(d.listed == Some(i)));
         let show_list = inp.multi
             && d.listed == Some(i)
-            && (!inp.items.is_empty() || !missing.is_empty())
+            && (!inp.items.is_empty() || missing > 0)
             && !crate::boundary_curves::lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, i)
             && !crate::dialogs_surface::split_tool_cards(s, &d.kind, &d.inputs, i);
         let faces = if i == 0 && show_list { shell.as_deref() } else { None };
         let listing = (show_list && faces.is_none()).then(|| pick_list::Listing::get(d, s, i, inp));
-        let gone = if show_list { missing.len() } else { 0 };
+        let gone = if show_list { missing } else { 0 };
+        let fillet = matches!(d.kind, Kind::Fillet { .. });
         let item_at = |index: usize| {
             let index = index.checked_sub(gone)?;
             faces.and_then(|rows| rows.get(index)).or_else(|| listing.as_ref()?.item(index, &inp.items))
         };
         let label_at = |index: usize| {
-            if let Some(point) = missing.get(index).filter(|_| index < gone) {
-                return missing_edge_label(s, *point);
+            if index < gone {
+                return if fillet {
+                    d.missing_edges.get(index).map(|point| missing_edge_label(s, *point)).unwrap_or_default()
+                } else {
+                    d.missing_bodies.get(index).cloned().unwrap_or_default()
+                };
             }
             let index = index.saturating_sub(gone);
             let label = |item: &Sel| selection_row_parts(s, names, d, inp, item).0;
@@ -6547,7 +6578,12 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
                 faces.and_then(|rows| rows.get(index)).map(label).unwrap_or_default()
             }
         };
-        let detail_at = |index: usize| item_at(index).and_then(|item| selection_row_parts(s, names, d, inp, item).1);
+        let detail_at = |index: usize| {
+            if index < gone && !fillet {
+                return Some(tr!("ui.object_gone").to_string());
+            }
+            item_at(index).and_then(|item| selection_row_parts(s, names, d, inp, item).1)
+        };
         let tone_at =
             |index: usize| item_at(index).map_or(solidcraft_ui_intent::form::PickTone::Normal, |item| selection_row_parts(s, names, d, inp, item).2);
         let count = gone + faces.map_or_else(|| listing.as_ref().map_or(0, |rows| rows.len()), <[Sel]>::len);
@@ -6847,6 +6883,7 @@ pub(crate) fn clear_input(d: &mut Dialog, i: usize) {
         d.profile_selection_changed = true;
         d.picked_edges.clear();
         d.missing_edges.clear();
+        d.missing_bodies.clear();
     }
     d.active = i;
     d.awaiting_pick = true;
@@ -6987,9 +7024,13 @@ fn command_disabled(app: &SolveApp, d: &Dialog, error: &str) -> bool {
 /// and applies.
 pub(crate) const MISSING_EDGES: &str = "some saved edges no longer exist";
 
-/// Whether OK has to ask first: the Fillet or Chamfer lists missing saved edges.
-fn holds_missing_edges(d: &Dialog) -> bool {
-    matches!(d.kind, Kind::Fillet { .. }) && !d.missing_edges.is_empty()
+/// OK's refusal while an edited pattern or Mirror still lists bodies that no longer exist
+/// (#37850), shown and answered as [`MISSING_EDGES`] is.
+pub(crate) const MISSING_BODIES: &str = "some objects no longer exist";
+
+/// Why OK has to ask first: the dialog lists saved picks that no longer exist.
+fn missing_refusal(d: &Dialog) -> Option<&'static str> {
+    (d.missing_rows(0) > 0).then_some(if matches!(d.kind, Kind::Fillet { .. }) { MISSING_EDGES } else { MISSING_BODIES })
 }
 
 /// A missing saved edge's row in the Edges list: where it was picked, in the design's length unit.
@@ -7043,6 +7084,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
         // to do, instead of the kernel's words and an issue report.
         if !missing_pick(&error)
             && error != MISSING_EDGES
+            && error != MISSING_BODIES
             && let Some(part) = refused_operand(app, d)
         {
             if let Some(face) = part.face {
@@ -7076,21 +7118,34 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
         // instead: guidance as well.
         let rect = if missing_pick(&error) {
             render_region(ui, [Field::hint("missing_pick", &shown_error(&error))])
-        } else if error == MISSING_EDGES {
-            // Saved edges an upstream edit removed: what to do, and the one click that does it
-            // (#26245). Guidance, not a failure of the design: nothing to report.
-            let count = d.missing_edges.len().to_string();
-            let message = tr!("ui.fillet_missing_edges", count = &count);
+        } else if error == MISSING_EDGES || error == MISSING_BODIES {
+            // Saved picks an upstream edit removed: what to do, and the one click that does it
+            // (#26245, #37850). Guidance, not a failure of the design: nothing to report.
             let mut drop = false;
-            let rect = render_region(
-                ui,
-                [
-                    Field::hint("missing_edges", &message).target("dialog:missing_edges"),
-                    Field::action("drop_missing_edges", tr!("ui.fillet_drop_missing_edges"), true, &mut drop).target("dialog:drop_missing_edges"),
-                ],
-            );
+            let rect = if error == MISSING_EDGES {
+                let count = d.missing_edges.len().to_string();
+                let message = tr!("ui.fillet_missing_edges", count = &count);
+                render_region(
+                    ui,
+                    [
+                        Field::hint("missing_edges", &message).target("dialog:missing_edges"),
+                        Field::action("drop_missing_edges", tr!("ui.fillet_drop_missing_edges"), true, &mut drop).target("dialog:drop_missing_edges"),
+                    ],
+                )
+            } else {
+                let count = d.missing_bodies.len().to_string();
+                let message = tr!("ui.missing_objects", count = &count);
+                render_region(
+                    ui,
+                    [
+                        Field::hint("missing_objects", &message).target("dialog:missing_objects"),
+                        Field::action("drop_missing_objects", tr!("ui.drop_missing_objects"), true, &mut drop).target("dialog:drop_missing_objects"),
+                    ],
+                )
+            };
             if drop {
                 d.missing_edges.clear();
+                d.missing_bodies.clear();
                 d.error = None;
                 d.refused = None;
                 d.confirm = true;
@@ -7514,7 +7569,8 @@ fn feature_body_row(s: &Session, d: &Dialog, id: u64) -> (String, String, solidc
 
 /// Structured `(label, detail, tone)` for a row in an expanded picked-item list.
 /// Missing static bodies and deleted features show in `PickTone::Error`, while suppressed or
-/// 0-body features show in `PickTone::Warning` so broken inputs stand out for one-click removal.
+/// 0-body features, and a pattern's bodies that are left out for now, show in `PickTone::Warning`
+/// so broken inputs stand out for one-click removal.
 fn selection_row_parts(
     s: &Session,
     names: crate::prefs::OriginPlaneNames,
@@ -7522,6 +7578,7 @@ fn selection_row_parts(
     inp: &SelInput,
     item: &Sel,
 ) -> (String, Option<String>, solidcraft_ui_intent::form::PickTone) {
+    use solidcraft_engine::doc::MissingBody;
     use solidcraft_ui_intent::form::PickTone;
     match item {
         Sel::Feature { id } if inp.accept & BODIES != 0 && inp.accept & selection::FEATURES != 0 => {
@@ -7535,7 +7592,12 @@ fn selection_row_parts(
             };
             let exists = st.body(name).is_some()
                 || (!s.doc.occurrences.is_empty() && s.placed_document().body_frames_with_source(&st).iter().any(|(w, ..)| w == name));
-            let (detail, tone) = if exists { (None, PickTone::Normal) } else { (Some("missing".into()), PickTone::Error) };
+            let (detail, tone) = match d.left_out_bodies.get(name) {
+                _ if exists => (None, PickTone::Normal),
+                Some(MissingBody::Skipped(pattern)) => (Some(tr!("ui.object_skipped", pattern = pattern)), PickTone::Warning),
+                Some(MissingBody::Suppressed) => (Some(tr!("ui.object_suppressed").to_string()), PickTone::Warning),
+                Some(MissingBody::Gone) | None => (Some("missing".into()), PickTone::Error),
+            };
             (name.clone(), detail, tone)
         }
         _ => (selection_label(s, names, d, inp, item), None, PickTone::Normal),
@@ -8858,11 +8920,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         d.repeat_after_apply = apply_again;
         // Only components picked, not moved, and Capture All Positions unticked: nothing to do.
         let nothing_to_run = crate::dialogs_move::nothing_to_run(app, &d);
-        // Saved edges that no longer exist are not dropped unasked (#26245).
-        let missing_edges = holds_missing_edges(&d);
+        // Saved picks that no longer exist are not dropped unasked (#26245, #37850).
+        let missing = missing_refusal(&d);
         // Edit Text applies its own way: its live changes and OK are one undo step.
         let run = match &mut d.kind {
-            _ if missing_edges => Some(Err(MISSING_EDGES.to_string())),
+            _ if missing.is_some() => missing.map(|why| Err(why.to_string())),
             Kind::Text(k) => Some(crate::sketch_text::apply(app, k)),
             Kind::ChatContext => Some(crate::agent_chat::pick_done(app, &d)),
             Kind::InsertDrawing(p) if p.opens_design() => Some(crate::dialogs_insert_drawing::apply_open(app, p)),
@@ -8960,6 +9022,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // not bring them back into the next one.
         d.picked_edges.clear();
         d.missing_edges.clear();
+        d.missing_bodies.clear();
         // The name typed went to the feature just applied (#18668).
         d.extra.remove("feature_edit_name");
         // Target Bodies follow the next feature's picks afresh: the box emptied here
@@ -14981,6 +15044,32 @@ fn default_material_in(d: &Dialog, sketch: u64, ss: &solidcraft_engine::doc::Sol
     })
 }
 
+/// Tell apart the bodies edited pattern or mirror `f` lists that are not there (#37850): one that
+/// is gone is held apart, in red, for the user to drop, and one that is only left out for now
+/// stays, with why. The list opens to show either.
+fn note_missing_bodies(s: &Session, d: &mut Dialog, f: &solidcraft_engine::doc::Feature) {
+    use solidcraft_engine::doc::{MissingBody, missing_copied_bodies};
+    let missing = missing_copied_bodies(&s.doc, &s.model.state_before(f.id), f);
+    if missing.is_empty() {
+        return;
+    }
+    let Some(input) = d.inputs.first_mut() else { return };
+    // The input lists the feature's bodies one for one, in its order.
+    let mut kept = Vec::with_capacity(input.items.len());
+    for (k, item) in std::mem::take(&mut input.items).into_iter().enumerate() {
+        match (missing.get(&k), &item) {
+            (Some(MissingBody::Gone), Sel::Body { name }) => d.missing_bodies.push(name.clone()),
+            (Some(why), Sel::Body { name }) => {
+                d.left_out_bodies.insert(name.clone(), why.clone());
+                kept.push(item);
+            }
+            _ => kept.push(item),
+        }
+    }
+    input.items = kept;
+    d.listed = Some(0);
+}
+
 fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dialog> {
     let _refill = Refill::start();
     let s = &app.session;
@@ -16982,6 +17071,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             d
         }
     };
+    note_missing_bodies(s, &mut d, &f);
     // Join, Cut and Intersect show their stored target bodies so the picks can be edited.
     targets::seed_edit(&mut d, &f);
     crate::dialogs_new_component::seed_edit(app, &mut d, id);

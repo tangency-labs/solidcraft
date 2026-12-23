@@ -2988,6 +2988,12 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             nf.keep_pattern_names_with_sources(old);
         }
     }
+    if let FeatureKind::Mirror { bodies: old, combine: false, .. } = &f.kind
+        && set.get("body_names").is_none()
+        && nf.body_names.len() == old.len()
+    {
+        nf.keep_pattern_names_with_sources(old);
+    }
     // Before the names: a point that keeps or loses its reference names a face or not.
     keep_object_refs(
         &f,
@@ -6457,6 +6463,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 slot.keep_pattern_names_with_sources(old_bodies);
             }
+        }
+        if let FeatureKind::Mirror { bodies: old_bodies, combine: false, .. } = &old.kind
+            && params.get("body_name").is_none()
+            && params.get("body_names").is_none()
+            && slot.body_names.len() == old_bodies.len()
+        {
+            slot.keep_pattern_names_with_sources(old_bodies);
         }
         slot.edge_refs = new.edge_refs;
         slot.edge_names = new.edge_names;
