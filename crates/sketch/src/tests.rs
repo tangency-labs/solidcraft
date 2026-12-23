@@ -6520,14 +6520,16 @@ fn profiles_round_an_ellipse(width: f64, height: f64, center: Vec2, major: Vec2,
 /// #36009: where the ellipse comes out of a side by about the chords' tolerance, it meets the side
 /// again at the end of a chord. The two pieces between those corners were ordered by their bend at
 /// one of them and by their direction at the other, and the ellipse was no region: at 0.127 mm off
-/// on 200 x 110 and in a band of a few 1e-3 mm on every other size.
+/// on 200 x 110 and in a band of a few 1e-3 mm on every other size. Where a side cuts a chord in two
+/// places nearer to it than the tolerance (0.349 mm off on 110 x 130), the piece between them lies on
+/// the side and is part of it.
 #[test]
 fn an_ellipse_leaning_out_of_a_rectangle_by_a_chords_error_stays_a_region() {
-    for (width, height, from, to) in [(200.0, 110.0, 110, 145), (110.0, 130.0, 355, 390), (25.0, 60.0, 545, 580)] {
+    for (width, height, from, to) in [(200.0, 110.0, 110, 145), (110.0, 130.0, 345, 380), (25.0, 60.0, 545, 580), (40.0, 200.0, 80, 100)] {
         let (w, h) = (width / 2.0, height / 2.0);
         for off in (from..to).map(|k| f64::from(k) * 1e-3) {
             let areas: Vec<f64> = profiles_round_an_ellipse(width, height, v(0.0, 0.0), v(off, h), w).iter().map(|p| p.area).collect();
-            let ellipse = PI * w * h.hypot(off);
+            let ellipse = PI * w * v(off, h).len();
             assert!(areas.iter().any(|a| (a - ellipse).abs() < 0.1), "{width} x {height}, axis off by {off}: no {ellipse} in {areas:?}");
             // The regions fill the rectangle; what the ellipse has outside it is under 0.1.
             let total: f64 = areas.iter().sum();

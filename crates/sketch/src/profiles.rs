@@ -165,13 +165,24 @@ fn same_circle(c: Vec2, r: f64, c2: Vec2, r2: f64, tol: f64) -> bool {
 /// lie exactly on each other. Kept both, they would bound a sliver of no area, and the
 /// round-off in their directions would make the turns at their ends disagree, so the regions on
 /// both sides would be lost (#635). Each piece left out is given as the kept piece it lies on, so
-/// the curve it belongs to still bounds the regions beside it (#20503).
-fn without_overlaps(edges: &[Edge], tol: f64) -> Vec<Option<usize>> {
+/// the curve it belongs to still bounds the regions beside it (#20503). A piece of a chord
+/// on a line gives way to the line, whichever was drawn first.
+fn without_overlaps(edges: &[Edge], exact: &std::collections::HashMap<usize, Vec<Seg2>>, tol: f64) -> Vec<Option<usize>> {
+    // Whether `e` is a piece of a chord cut away from its curve's own points. On a line between the
+    // same nodes, it says nothing of the side the curve is on: the curve is within [`SAMPLE_TOL`]
+    // of it, on both sides of the line or on the other one, and the turns at its ends disagree (an
+    // ellipse 2e-4 mm out of a rectangle's side for 0.9 mm). Chords between points of the curve
+    // bound a region with the line, however thin.
+    let cut_chord = |e: &Edge| {
+        let seg = e.tag.and_then(|(ci, k, _, _)| exact.get(&ci)?.get(k));
+        seg.is_some_and(|seg| [e.seg.start(), e.seg.end()].iter().any(|p| seg.point_at(seg.closest_param(*p)).dist(*p) > ON_CARRIER_TOL))
+    };
     // Between the same nodes, two pieces of lines run along one path, and so do two pieces of
     // arcs or circles on one circle through the same middle (not the two halves of a circle). A
-    // line and an arc never do, nor does a sampled piece of a free-form curve: a chord and its
+    // line and an arc never do, nor does a whole chord of a free-form curve: a chord and its
     // curve bound a region, however thin.
     let same_path = |a: &Edge, b: &Edge| match (a.seg, b.seg) {
+        (Seg2::Line { .. }, Seg2::Line { .. }) if a.analytic && !b.analytic => cut_chord(b),
         _ if !(a.analytic && b.analytic) => false,
         (Seg2::Line { .. }, Seg2::Line { .. }) => true,
         (Seg2::Arc { center, radius, .. }, Seg2::Arc { center: c2, radius: r2, .. }) => {
@@ -180,18 +191,17 @@ fn without_overlaps(edges: &[Edge], tol: f64) -> Vec<Option<usize>> {
         _ => false,
     };
     let mut kept: std::collections::HashMap<(usize, usize), Vec<usize>> = std::collections::HashMap::new();
-    edges
-        .iter()
-        .enumerate()
-        .map(|(i, e)| {
+    let mut twins = vec![None; edges.len()];
+    for analytic in [true, false] {
+        for (i, (e, twin)) in edges.iter().zip(&mut twins).enumerate().filter(|(_, (e, _))| e.analytic == analytic) {
             let between = kept.entry((e.u.min(e.v), e.u.max(e.v))).or_default();
-            let twin = between.iter().copied().find(|k| edges.get(*k).is_some_and(|f| same_path(f, e)));
+            *twin = between.iter().copied().find(|k| edges.get(*k).is_some_and(|f| same_path(f, e)));
             if twin.is_none() {
                 between.push(i);
             }
-            twin
-        })
-        .collect()
+        }
+    }
+    twins
 }
 
 type Piece = (usize, usize, usize, usize);
@@ -419,9 +429,9 @@ fn crossing_back(a: &Run, b: &Run) -> Option<(Vec2, f64, f64)> {
     let angle = (turn + std::f64::consts::PI).rem_euclid(TAU) - std::f64::consts::PI;
     let dk = curvature(&on) - curvature(&back);
     let reach = chord(&back).min(chord(&on));
-    // Bending apart, or the same way within the tolerance: no crossing.
-    if angle.abs() <= TANGENT_ANGLE_TOL
-        || angle * dk >= 0.0
+    // Bending apart, or back at the corner itself: no other crossing.
+    if angle * dk >= 0.0
+        || 2.0 * angle.abs() <= MERGE_TOL * dk.abs()
         || back.end().dist(on.end()) <= TANGENT_JOIN_TOL
         || !leave_same_way(angle, dk, reach, SAMPLE_TOL)
     {
@@ -2908,7 +2918,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     });
     let n = nodes.len();
     // One edge where pieces overlap, then prune dangling edges.
-    let twins = without_overlaps(&edges, tol);
+    let twins = without_overlaps(&edges, &exact, tol);
     let mut alive: Vec<bool> = twins.iter().map(Option::is_none).collect();
     // The curves of the pieces left out on each kept piece (a side drawn on a projected edge).
     let mut also: Vec<Vec<String>> = vec![Vec::new(); edges.len()];
