@@ -3234,8 +3234,8 @@ fn side_reach(surface: &SurfaceEval, start: [f64; 2], d: usize, [a, b]: [f64; 2]
     }
     [1.01, 1.1, 1.25, 1.5]
         .into_iter()
-        .map(|m| m * far)
-        .filter(|r| *r > 0.0 && *r <= 2.5 * tolerance)
+        .map(|m| (m * far).min(MAX_TOLERANCE.max(far)))
+        .filter(|r| *r > 0.0 && *r <= MAX_TOLERANCE && *r <= 2.5 * tolerance)
         .find(|r| surface.pole_within(start, *r).ok().and_then(|p| p.get(d).copied()).unwrap_or(false))
 }
 

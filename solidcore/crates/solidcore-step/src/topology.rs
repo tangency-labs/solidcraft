@@ -337,6 +337,14 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
     out
 }
 
+/// [`solidcore_ops::vertex_meet::points_meet`] for two vertices joined into one, its margin over
+/// their distance stopped at [`MAX_TOLERANCE`], as a vertex's over its gap is
+/// ([`crate::assembly::vertex_cover`]).
+fn joined_tolerance(a: [f64; 3], a_tol: f64, b: [f64; 3], b_tol: f64) -> Option<f64> {
+    let apart = Vec3::from(a).dist(Vec3::from(b));
+    solidcore_ops::vertex_meet::points_meet(a, a_tol, b, b_tol).map(|t| t.min(MAX_TOLERANCE.max(apart)))
+}
+
 /// Read one solid item in the given context.
 pub fn read_solid(ex: &Exchange, item: u64, context: units::Context) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
@@ -1338,7 +1346,7 @@ impl<'b, 'a> Builder<'b, 'a> {
         let (keep, drop) = if self.members(a) >= self.members(b) { (a, b) } else { (b, a) };
         let (k, d) =
             (self.asm.vertices.get(keep as usize).ok_or("vertex reference")?, self.asm.vertices.get(drop as usize).ok_or("vertex reference")?);
-        let Some(tolerance) = solidcore_ops::vertex_meet::points_meet(k.point, k.tolerance, d.point, d.tolerance) else {
+        let Some(tolerance) = joined_tolerance(k.point, k.tolerance, d.point, d.tolerance) else {
             return Ok(false);
         };
         if self.edge_between(drop, keep) {
@@ -1373,7 +1381,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                 continue;
             }
             let (x, y) = (self.asm.vertices.get(r as usize).ok_or("vertex reference")?, self.asm.vertices.get(i).ok_or("vertex reference")?);
-            let tolerance = solidcore_ops::vertex_meet::points_meet(x.point, x.tolerance, y.point, y.tolerance).ok_or("joined vertices apart")?;
+            let tolerance = joined_tolerance(x.point, x.tolerance, y.point, y.tolerance).ok_or("joined vertices apart")?;
             if let Some(x) = self.asm.vertices.get_mut(r as usize) {
                 x.tolerance = tolerance;
             }

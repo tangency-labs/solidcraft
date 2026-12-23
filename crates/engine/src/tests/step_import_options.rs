@@ -718,6 +718,48 @@ fn a_loose_rim_inserted_by_0_69_0_says_it_came_out_differently() {
     assert!(volume.is_some_and(|v| (v - 1040.0).abs() < 1e-6 * 1040.0), "{volume:?} vs 1040");
 }
 
+/// `rounded-cylinder-0.69.0.step` is SolidCraft 0.69.0's export of a cylinder of radius 50 and
+/// height 70 with its top rim rounded 10. One rim vertex at a time is moved 0.9 mm: 0.824 mm along
+/// or across the axis and the rest round the rim. Such a part must never be refused as a whole: it
+/// comes in closed, within 1 mm of the part (its area is about 36 300 mm^2, so its volume within
+/// 36 500 mm^3), or as surfaces with a warning.
+#[test]
+fn a_rounded_cylinder_with_a_rim_vertex_0_9_mm_off_is_never_refused() {
+    use std::f64::consts::PI;
+    let exact = PI * (2500.0 * 60.0 + 1600.0 * 10.0 + 80.0 * 25.0 * PI + 100.0 * 10.0 - 1000.0 / 3.0);
+    let text = include_str!("fixtures/rounded-cylinder-0.69.0.step");
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-loose-rim-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (c, s) = (0.8178681931579773, 0.5754056122601738);
+    let (along, round) = (0.824, (0.81_f64 - 0.824 * 0.824).sqrt());
+    // The rim vertices where the cylinder meets the rounding, the rounding the top, and the bottom
+    // the cylinder: the vertex, its point's line and its height.
+    for (vertex, point, z) in [(25, 24, 60.0), (73, 72, 70.0), (32, 31, 0.0)] {
+        let r = if vertex == 73 { 40.0 } else { 50.0 };
+        for (out, up) in [(along, 0.0), (-along, 0.0), (0.0, along), (0.0, -along)] {
+            let line = format!("#{vertex}=VERTEX_POINT('',#{point});");
+            assert!(text.contains(&line), "{line}");
+            let p = [(r + out) * c - round * s, (r + out) * s + round * c, z + up];
+            let moved = format!("#{vertex}=VERTEX_POINT('',#900);\n#900=CARTESIAN_POINT('',({:?},{:?},{:?}));", p[0], p[1], p[2]);
+            let path = dir.join("rounded.step");
+            std::fs::write(&path, text.replace(&line, &moved)).unwrap();
+            let mut session = Session::default();
+            let reply = run(&mut session, "file.insert_step", json!({"path": path.to_string_lossy()}));
+            let m = run(&mut session, "inspect.measure", json!({}));
+            assert_eq!(m["body_count"], 1, "#{vertex} {out} {up}: {reply} {m}");
+            let body = &m["bodies"][0];
+            if body["closed"] == json!(true) {
+                let volume = body["volume_mm3"].as_f64().unwrap();
+                assert!((volume - exact).abs() < 36_500.0, "#{vertex} {out} {up}: {volume} vs {exact}");
+            } else {
+                let warned = reply["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("surfaces"))));
+                assert!(warned, "#{vertex} {out} {up}: {reply}");
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// `ring-torus-step-0.67.1.sc` was saved by SolidCraft 0.67.1 from a STEP import of a complete ring
 /// torus (major radius 7 mm, minor radius 2 mm: the face is a surface of revolution of a closed
 /// rational spline profile whose knots start at 10, not 0). That release already brought the ring
