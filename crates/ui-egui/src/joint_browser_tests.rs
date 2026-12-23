@@ -2020,6 +2020,39 @@ fn a_weld_a_configuration_suppresses_shows_no_symbol() {
     assert_eq!((drawn(&h), places(&h)), (ids, first), "W1 is on again: its symbol is back");
 }
 
+/// A weld column in the configurations panel works like the other suppression columns: its heading
+/// says what it does, its cells are check boxes, and × takes it out with its cells.
+#[test]
+fn a_weld_column_in_the_configurations_panel_has_boxes_and_can_be_removed() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1600, "height": 1200}));
+    let ids = plated_base(&mut h, 2, 20.0, false);
+    h.app.run("config.configure", json!({"welds": ids})).unwrap();
+    h.app.run("config.row", json!({"name": "Bare"})).unwrap();
+    h.app.start("config.table");
+    h.frames(4);
+
+    h.step(&json!({"click": {"handle": "config:cell:Bare:suppress_weld:W1"}})).unwrap();
+    h.frames(2);
+    let suppressed = |h: &Harness| h.app.session.doc.welds.iter().map(|w| w.suppressed).collect::<Vec<_>>();
+    h.step(&json!({"click": {"handle": "config:activate:Bare"}})).unwrap();
+    h.frames(4);
+    assert_eq!(suppressed(&h), [true, false], "the box ticked for W1 alone");
+    h.step(&json!({"click": {"handle": "config:activate:Default"}})).unwrap();
+    h.frames(4);
+
+    let heading = crate::scenario::rect_of("dialog:column:configuration_table:Suppress Weld: W1").unwrap();
+    h.step(&json!({"move": [heading.center().x, heading.center().y]})).unwrap();
+    h.frames(2);
+    let remove = crate::scenario::rect_of("dialog:button:Suppress Weld: W1:×").unwrap();
+    h.step(&json!({"click": [remove.center().x, remove.center().y]})).unwrap();
+    h.frames(4);
+    let configs = &h.app.session.doc.configs;
+    assert_eq!(configs.columns, [solidcraft_engine::doc::config::Column::SuppressWeld(ids[1])]);
+    assert!(configs.rows.iter().all(|row| row.cells.len() == 1), "its cells went with it");
+}
+
 /// Moving a symbol by `weld.symbol.place` asks the kernel for nothing: the joint is where it was.
 #[test]
 fn moving_a_weld_symbol_finds_no_joint_again() {
