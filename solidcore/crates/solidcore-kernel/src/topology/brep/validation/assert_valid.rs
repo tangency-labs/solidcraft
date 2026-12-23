@@ -501,7 +501,7 @@ pub fn check_brep_local(
         }
     }
     let mut reports = AssertArray::new();
-    let index = base::Index::new(b);
+    let index = base::Index::for_local(b, &face_list, &edge_list, &vertex_list);
     let mut cx = Cx {
         rep: Rep {
             array: Some(&mut reports),

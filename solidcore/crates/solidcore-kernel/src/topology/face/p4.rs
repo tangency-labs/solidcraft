@@ -157,7 +157,7 @@ use crate::query::face::p2::{
     CurveOnClassifyBrep, CurveOnClassifyCache, CurveOnClassifyObjects, FaceBrep, FaceSurfaceCache,
     PointClassifyOptions, SnapshotObjects,
 };
-use crate::surface::surface::p5::{SS_NONE, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
+use crate::surface::surface::p5::{within_a_pole, SS_NONE, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
 use crate::surface::surface::p8::{FaceSolveCache, HeldSolveCache};
 use crate::surface::surface::Surface;
 use crate::surface::surface_cache::SurfaceCache;
@@ -1465,9 +1465,27 @@ pub fn find_vertex_sector(
                 }
             }
 
-            // remember when Surface is singular at pEU1EndPoint->SurfaceUVPOINT
+            // remember when Surface is singular at pEU1EndPoint->SurfaceUVPOINT. Not
+            // upstream (#32208): only where the vertex is at a pole, within the larger of
+            // the zone tolerance (the one the branch below compares pole distances with)
+            // and its own tolerance (`within_a_pole`); a vertex beside the pole has its
+            // own sectors.
             let surface = face_surface(b, f)?;
             (on_singularity, sing_dir) = surface_is_singularity(k, b, f, &surface, eu1_uv)?;
+            // (a point singular in no direction failed its evaluations and stays singular)
+            if on_singularity && sing_dir != SurfParamType::Neither {
+                if !checked_poles {
+                    checked_poles = true;
+                    (singularities, pole_points) = surface_singularities(k, b, f, &surface)?;
+                    vertex_point = vertex::point(b, v)?;
+                    surf_domain = surface.natural_uv_domain_with_nurb(k)?;
+                }
+                let tol = max_of(zone_tol_3d, vertex_zone_tol_3d);
+                if !within_a_pole(vertex_point, singularities, &pole_points, tol) {
+                    on_singularity = false;
+                    sing_dir = SurfParamType::Neither;
+                }
+            }
             if on_singularity {
                 out.possible_problem = true;
                 out.problem = ClassifyProblem::VertexOnSingularity;
