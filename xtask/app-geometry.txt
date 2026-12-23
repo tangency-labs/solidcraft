@@ -1882,8 +1882,6 @@ crates/render/src/transmission.rs:Transmission::attenuation exp=3
 crates/render/src/transmission.rs:refract dot=1
 crates/sketch/src/carried.rs:Unit::moved dot=1
 crates/sketch/src/cursor.rs:move_cursor_towards dot=2
-crates/sketch/src/cursor.rs:target_step dot=3,normalized=1
-crates/sketch/src/cursor.rs:weighted components=6
 crates/sketch/src/curves.rs:arc_nurbs components=4
 crates/sketch/src/curves.rs:bezier_distance components=3
 crates/sketch/src/curves.rs:bezier_distance3 dot=1

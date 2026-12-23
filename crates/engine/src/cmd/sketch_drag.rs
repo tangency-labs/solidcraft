@@ -204,13 +204,13 @@ pub(super) fn drag_entity(
         let step = (size * SHORT_STEP_FRACTION).min(path.length()).max(MIN_STEP);
         (step, driving * SHORT_STEP_FRACTION)
     };
-    let valid = |before: &Sketch, after: &Sketch, blocked: &[usize]| {
+    let valid = |before: &Sketch, after: &Sketch, guarded: &[usize]| {
         let mut geometry = Geometry::default();
         geometry.take(before);
         !geometry.sweep_wrapped(after)
             && !geometry.shrank(after)
             && !geometry.flung(after, reach)
-            && !as_found.squashed(after, blocked)
+            && !as_found.squashed(after, guarded)
             && solidcraft_sketch::fillets_kept(before, after)
     };
     let followed_drag = |sk: &Sketch, moving, spent: bool, collapse_limit| {
@@ -539,6 +539,22 @@ fn same_linkage_pose(stored: &Sketch, evaluated: &Sketch) -> bool {
 }
 
 #[test]
+fn only_lines_guarded_by_the_linkage_skip_the_relative_squash_check() {
+    let mut sk = Sketch::new();
+    let guarded = sk.add_line(Vec2::ZERO, Vec2::X * 10., None, None, None).unwrap();
+    let other = sk.add_line(Vec2::Y, Vec2::Y + Vec2::X * 10., None, None, None).unwrap();
+    let mut start = Geometry::default();
+    start.take(&sk);
+    let end = sk.curves[guarded].kind.ends().unwrap().1;
+    sk.points[end].pos.x = 0.005;
+    assert!(start.squashed(&sk, &[]));
+    assert!(!start.squashed(&sk, &[guarded]));
+    let end = sk.curves[other].kind.ends().unwrap().1;
+    sk.points[end].pos.x = 0.005;
+    assert!(start.squashed(&sk, &[guarded]));
+}
+
+#[test]
 fn pose_matching_keeps_locks_and_driving_values_exact() {
     let mut stored = Sketch::new();
     let p = stored.add_point(Vec2::new(10.0, 0.0), None).unwrap();
@@ -794,14 +810,14 @@ impl Geometry {
     /// Did the step press a line to (nearly) no length: under 1/1000 of what it had when this
     /// geometry was taken? A line with no length has no direction left for the constraints on
     /// it, so an end dragged past the point where its line would have to turn over stops there.
-    /// A rejected trial at the equal-length floor can trip this check on
-    /// the same lines. Only look for additional causes on such trials.
-    fn squashed(&self, sk: &Sketch, blocked: &[usize]) -> bool {
+    /// The linkage solver bounds each step of its Equal lines and checks
+    /// an absolute floor. A relative floor would stop long links too soon.
+    fn squashed(&self, sk: &Sketch, guarded: &[usize]) -> bool {
         self.curves.iter().enumerate().any(|(i, (kind, _))| {
             let CurveKind::Line { a, b } = *kind else { return false };
             let (Some(a0), Some(b0)) = (self.pos.get(a), self.pos.get(b)) else { return false };
             let before = a0.dist(*b0);
-            before > 1e-3 && sk.point(a).zip(sk.point(b)).is_some_and(|(a1, b1)| a1.dist(b1) < before * 1e-3) && !blocked.contains(&i)
+            before > 1e-3 && sk.point(a).zip(sk.point(b)).is_some_and(|(a1, b1)| a1.dist(b1) < before * 1e-3) && !guarded.contains(&i)
         })
     }
 

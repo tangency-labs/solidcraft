@@ -8,6 +8,7 @@ use crate::{
     Budget, CurveKind, Sketch,
     union_find::{find, union},
 };
+use cad_geom::cursor::{above_floor, cursor_direction, limit_scale, stationary, target_step, weighted};
 use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use solidcore_numerics::tangent::{length, null_space, retract};
@@ -87,8 +88,8 @@ pub enum LinkageGrip {
 /// limit is `max_step`. A finite `physical_step` bounds longer predictions.
 /// On success return the indices of equal lines that stopped further motion
 /// at the length floor. An ordinary successful drag returns an empty list.
-/// The validator's third argument lists lines already rejected at the
-/// length floor. Such trials can explain a stop but are never accepted.
+/// The validator's third argument lists lines guarded here by bounded
+/// steps and the absolute floor. Other lines still need squash protection.
 pub fn move_linkage_towards(
     sk: &mut Sketch,
     grip: LinkageGrip,
@@ -175,7 +176,9 @@ fn move_cursor_towards(
     }
     let root = find(&mut parent, px);
     let vars: Vec<usize> = (0..lay.n).filter(|v| find(&mut parent, *v) == root).collect();
-    if vars.len() > MAX_VARIABLES {
+    // The linkage reduction has a smaller cap. Leave the remaining
+    // budget for the held solve before evaluating residuals or a Jacobian.
+    if vars.len() > MAX_VARIABLES || (hold.is_some() && vars.len() > 64) {
         return false;
     }
     let sub: Vec<_> =
@@ -219,6 +222,20 @@ fn move_cursor_towards(
     let vector = |sk: &Sketch, (a, b): (usize, usize)| sk.point(b).unwrap_or_default() - sk.point(a).unwrap_or_default();
     // Keep a direction at the engine's 1 µm collapse threshold.
     const MIN_EQUAL_LENGTH: f64 = 1e-3;
+    let guarded: Vec<_> = equal.iter().map(|&(curve, _)| curve).collect();
+    // A jump can flip a line without ever sampling the floor. Only a
+    // bounded step can identify which lines actually prevented motion.
+    let check_equal = |from: &Sketch, to: &Sketch| {
+        let mut short = Vec::new();
+        for &(curve, line) in &equal {
+            let before = vector(from, line);
+            let after = vector(to, line);
+            if !above_floor(before, after, 0.25, MIN_EQUAL_LENGTH)? {
+                short.push(curve);
+            }
+        }
+        Some(short)
+    };
     let mut handled = false;
     let mut best = problem.clone();
     let mut spent = 0;
@@ -242,7 +259,13 @@ fn move_cursor_towards(
             trial_tol = ACCEPT;
         }
         apply(&mut best, &lay, &x);
-        if !in_range(&best) || !valid(&problem, &best, &[]) {
+        if !check_equal(&problem, &best).is_some_and(|short| short.is_empty()) {
+            // The starting pose already satisfies ACCEPT. Keep it as the
+            // baseline so a refinement cannot lower the floor or block reversal.
+            best.clone_from(&problem);
+            x = initial_x(&problem, &lay);
+            trial_tol = ACCEPT;
+        } else if !in_range(&best) || !valid(&problem, &best, &guarded) {
             return false;
         }
     }
@@ -264,8 +287,7 @@ fn move_cursor_towards(
         if hold.is_some() {
             origin.get_or_insert(residual);
         }
-        // Bound both dimensions before requesting an augmented reduction.
-        if hold.is_some() && (j.cols > 64 || j.rows > 96) {
+        if hold.is_some() && j.rows > 96 {
             break;
         }
         let Some((z, corrector)) = null_space(&j, NULL_SPACE_TOL, hold.is_some(), |work| within_budget(&mut budget, work)) else { break };
@@ -278,12 +300,7 @@ fn move_cursor_towards(
         // At the closest point, an ordinary hard pin can force a small
         // off-path error into the design. Still probe both directions below:
         // a circle's farthest point is stationary too.
-        let stationary = hold.is_some()
-            && z.first().is_some_and(|q| {
-                let axis = cursor_direction(q, &axes);
-                let projected = cursor_direction(&direction, &axes);
-                axis.len2() > 1e-12 && projected.len2() <= minimum_gain
-            });
+        let stationary = hold.is_some() && z.first().is_some_and(|q| stationary(q, &direction, &axes, minimum_gain));
         let norm = length(&direction);
         // Adapt to curvature of the reachable locus. Inside a circle the Gauss-Newton
         // cursor step can be arbitrarily small although useful freedom remains.
@@ -299,11 +316,8 @@ fn move_cursor_towards(
                 Vec2::new(direction.get(i).copied().unwrap_or_default(), direction.get(i + 1).copied().unwrap_or_default())
             };
             for &(_, (a, b)) in &equal {
-                let change = (delta(b) - delta(a)).len();
                 // Predict at most 20% to leave room for correction up to 25%.
-                if change > 0.0 {
-                    scale = scale.min(0.20 * vector(&best, (a, b)).len() / change);
-                }
+                scale = limit_scale(scale, vector(&best, (a, b)), delta(a), delta(b), 0.20);
             }
         }
         for v in &mut direction {
@@ -400,21 +414,12 @@ fn move_cursor_towards(
                 }
                 let mut candidate = best.clone();
                 apply(&mut candidate, &lay, &trial);
-                let mut too_far = false;
-                let mut short = Vec::new();
-                for &(curve, line) in &equal {
-                    let before = vector(&best, line);
-                    let after = vector(&candidate, line);
-                    if after.dist(before) > 0.25 * before.len() {
-                        too_far = true;
-                        break;
-                    }
-                    if after.len() < before.len().min(MIN_EQUAL_LENGTH) {
-                        short.push(curve);
-                    }
-                }
-                handled |= too_far || !short.is_empty();
-                if too_far || !in_range(&candidate) || !valid(&best, &candidate, &short) {
+                let Some(short) = check_equal(&best, &candidate) else {
+                    handled = true;
+                    continue;
+                };
+                handled |= !short.is_empty();
+                if !in_range(&candidate) || !valid(&best, &candidate, &guarded) {
                     continue;
                 }
                 if !short.is_empty() {
@@ -481,43 +486,6 @@ fn in_range(sk: &Sketch) -> bool {
             .all(|c| !matches!(c.kind, CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } if !crate::model::radius_in_range(r)))
 }
 
-/// The second weight component multiplies a 90-degree rotation of the endpoint.
-fn weighted(v: Vec2, w: Vec2) -> Vec2 {
-    if w.y == 0.0 { v * w.x } else { Vec2::new(v.x * w.x - v.y * w.y, v.y * w.x + v.x * w.y) }
-}
-
-fn cursor_direction(v: &[f64], axes: &[(usize, Vec2)]) -> Vec2 {
-    axes.iter().fold(Vec2::ZERO, |at, (i, w)| at + weighted(Vec2::new(v.get(*i).copied().unwrap_or(0.0), v.get(*i + 1).copied().unwrap_or(0.0)), *w))
-}
-
-fn target_step(z: &[Vec<f64>], axes: &[(usize, Vec2)], error: Vec2) -> Vec<f64> {
-    let mut a = 0.0;
-    let mut b = 0.0;
-    let mut c = 0.0;
-    for q in z {
-        let Vec2 { x, y } = cursor_direction(q, axes);
-        a += x * x;
-        b += x * y;
-        c += y * y;
-    }
-    let high = 0.5 * (a + c + (a - c).det_hypot(2.0 * b));
-    let low = if high > 0.0 { (a * c - b * b).max(0.0) / high } else { 0.0 };
-    let axis = if a >= c { Vec2::new(high - c, b) } else { Vec2::new(b, high - a) }.normalized().unwrap_or(if a >= c { Vec2::X } else { Vec2::Y });
-    let other = Vec2::new(-axis.y, axis.x);
-    let mut u = if high > 1e-12 { axis * (axis.dot(error) / high) } else { Vec2::ZERO };
-    if low > high * 1e-8 {
-        u += other * (other.dot(error) / low);
-    }
-    let mut step = vec![0.0; z.first().map_or(0, Vec::len)];
-    for q in z {
-        let d = cursor_direction(q, axes).dot(u);
-        for (x, v) in step.iter_mut().zip(q) {
-            *x += d * v;
-        }
-    }
-    step
-}
-
 fn apply(sk: &mut Sketch, lay: &Layout, x: &[f64]) {
     for (i, p) in sk.points.iter_mut().enumerate() {
         if let Some(v) = lay.pvar.get(i).copied().flatten()
@@ -568,26 +536,81 @@ mod tests {
             assert!(ok == Some(Vec::new()) && s.point(q).unwrap().dist(target) < 1e-7);
         }
     }
-    #[test]
-    fn equal_links_stop_before_collapse_and_extend_on_reversal() {
+
+    fn equal_links(count: usize, length: f64) -> (Sketch, Vec<usize>, usize) {
         let mut sk = Sketch::new();
         let mut lines = Vec::new();
-        for y in [0., 10.] {
-            let a = Vec2::new(0., y);
+        for i in 0..count {
+            let a = Vec2::new(0., i as f64 * 10.);
             let i = sk.add_point(a, None).unwrap();
             sk.points[i].fixed = true;
-            let line = sk.add_line(a, a + Vec2::X * 0.1, Some(i), None, None).unwrap();
+            let line = sk.add_line(a, a + Vec2::X * length, Some(i), None, None).unwrap();
             sk.add_constraint(ConstraintKind::Horizontal { l: line }, None).unwrap();
             lines.push(line);
         }
-        sk.add_constraint(ConstraintKind::Equal { a: lines[0], b: lines[1] }, None).unwrap();
+        for &b in &lines[1..] {
+            sk.add_constraint(ConstraintKind::Equal { a: lines[0], b }, None).unwrap();
+        }
         let p = sk.curves[lines[0]].kind.ends().unwrap().1;
+        (sk, lines, p)
+    }
+
+    #[test]
+    fn oversized_linkages_leave_the_frame_budget_for_fallback() {
+        for count in [32, 33] {
+            let (mut sk, _, p) = equal_links(count, 10.);
+            let report = solve(&mut sk);
+            assert_eq!(report.dof, 1);
+            let before = sk.clone();
+            let mut budget = Budget::new(sk.points.len() + sk.curves.len() + sk.constraints.len());
+            let result = move_linkage_towards(&mut sk, LinkageGrip::Point(p), &report, Vec2::X * 9., 0.1, 1., &mut budget, |_, _, _| true);
+            assert_eq!(result, None);
+            assert_eq!(sk, before);
+            // 64 variables attempt the next charge. 66 stop after setup.
+            assert_eq!(budget.exhausted(), count == 32);
+        }
+    }
+
+    #[test]
+    fn initial_refinement_cannot_move_the_equal_length_floor() {
+        let (mut sk, lines, p) = equal_links(2, 0.001);
+        let report = solve(&mut sk);
+        let other = sk.curves[lines[1]].kind.ends().unwrap().1;
+        // A solvable residual between TOL and ACCEPT. Refinement alone
+        // would split it across both lines and shorten the first below 1 µm.
+        sk.points[other].pos.x -= 4e-7;
+        let drag = |sk: &mut Sketch, x| {
+            move_linkage_towards(sk, LinkageGrip::Point(p), &report, Vec2::X * x, 0.001, 1., &mut Budget::frame(), |before, _, _| {
+                assert!(before.point(p).unwrap().x >= 0.001, "a refined pose below the floor became the next baseline");
+                true
+            })
+        };
+        let before = sk.clone();
+        // A failed refinement alone must not suppress fallback when the
+        // previous report no longer describes the available freedom.
+        let mut stale = sk.clone();
+        stale.constraints.remove(1);
+        let unchanged = stale.clone();
+        assert_eq!(drag(&mut stale, -1.), None);
+        assert_eq!(stale, unchanged);
+        assert_eq!(drag(&mut sk, -1.), Some(lines));
+        assert_eq!(sk, before);
+        assert_eq!(drag(&mut sk, 0.01), Some(vec![]));
+        assert!((sk.point(p).unwrap().x - 0.01).abs() < 1e-7);
+    }
+
+    #[test]
+    fn equal_links_stop_before_collapse_and_extend_on_reversal() {
+        let (mut sk, lines, p) = equal_links(2, 10.);
         let report = solve(&mut sk);
         assert_eq!(report.dof, 1);
         for to in [-1., -1., 5.] {
             let mut budget = Budget::frame();
             let step = (sk.point(p).unwrap().x.abs() * 0.125).max(0.001);
-            let ok = move_linkage_towards(&mut sk, LinkageGrip::Point(p), &report, Vec2::X * to, step, 1., &mut budget, |_, _, _| true);
+            let relative_floor = sk.point(p).unwrap().x * 1e-3;
+            let ok = move_linkage_towards(&mut sk, LinkageGrip::Point(p), &report, Vec2::X * to, step, 1., &mut budget, |_, after, guarded| {
+                after.point(p).unwrap().x >= relative_floor || lines.iter().all(|line| guarded.contains(line))
+            });
 
             assert_eq!(ok.as_deref(), Some(if to < 0. { &lines[..] } else { &[] }));
             for &line in &lines {
