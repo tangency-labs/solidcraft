@@ -26,17 +26,31 @@
 //! cancellation), the curve stays as traced. The ends stay where they are: the edges'
 //! vertices do not move.
 //!
+//! Two surfaces that miss touching by a gap within the trace's tolerance (#7039) have no node
+//! their curves meet at: the branches turn off just before it, and where it lies on a side of a
+//! surface's domain (a turned face's rim), each runs into that side beside it, square to its
+//! own branch: 7e-5 mm off for a gap of 9.4e-11 mm. An edge on it turns there within a
+//! distance the check reads as a cusp (tests 13 and 14). Within the tolerance the surfaces do
+//! meet at that node, so the ends beside it are made to end on it, by the same span from the
+//! last station clear of the turn ([`end_at_near_nodes`]).
+//!
 //! Upstream: none.
 
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
 use crate::geom::assert_array::ObjectKey;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
+use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::Surface;
+
+use super::singular_splits::{branch_lines, singular_point};
+use super::tangent_curves::node_reach;
+use super::tangent_tracer::{TangentTracer, TcPt};
 
 /// The share of a traced curve's domain under which [`end_at_nodes`] reads a run of spans at an
 /// end as the marcher's crawl into a node (as the trace refit's floor, `TRACE_SPAN_SHARE`).
@@ -44,6 +58,16 @@ const CRAWL_SHARE: f64 = 1e-3;
 
 /// The points along the new span at which [`end_at_nodes`] measures it.
 const SAMPLES: usize = 16;
+
+/// How many times as far from a near node as the end beside it the station lies from which
+/// [`end_at_near_nodes`] runs the new span into the node. A branch that passes a node at
+/// distance `a` is, to second order, a hyperbola about it: `n a` away its tangent is within a
+/// share `1 / (2 n^2)` of its asymptote's slope, here half a percent, so the span leaves the
+/// station along the branch and not along the turn.
+const CLEAR_OF_NODE: f64 = 10.0;
+
+/// The end of a crossing curve: the curve, whether it is its start, and its point.
+type End = (usize, bool, Point3);
 
 /// `r` with every error but a cancellation as `None`: this step is a cleanup of curves the
 /// trace has already made, so whatever stops it (an unported evaluation, a preparation a
@@ -286,8 +310,79 @@ fn passes(k: &Kernel, c: &Curve, surface: Option<&Surface>) -> Result<bool> {
     verified(b.assert_valid_on(k, None, true, ObjectKey(0), surface))
 }
 
+/// The knot index of the first station from the end `start` names on, past the run of short
+/// spans there (`crawl`), that lies at least `clear` from `node`; `None` where no station
+/// before the other end does.
+fn clear_of(
+    p: &Pieces,
+    start: bool,
+    crawl: Option<usize>,
+    node: Point3,
+    clear: f64,
+) -> Option<usize> {
+    let last = p.knots.len() - 1;
+    let far = |&m: &usize| {
+        p.points
+            .get(3 * m)
+            .is_some_and(|q| q.distance(node) >= clear)
+    };
+    if start {
+        (crawl.unwrap_or(1)..last).find(far)
+    } else {
+        (1..=crawl.unwrap_or(last - 1)).rev().find(far)
+    }
+}
+
+/// The near node the end at `t` of a crossing curve (its UV curves `u1` and `u2`) turns off
+/// beside: the singular point solved from the end ([`singular_point`], within `reach`), where
+/// the surfaces are no more than `tol_3d` apart, two branches cross ([`branch_lines`]: a point
+/// two surfaces only touch at has none to end there), and the end and the point lie on one
+/// side of a surface's domain (off it by no more than twice the trace's `uv_tol`).
+///
+/// # Errors
+///
+/// Those of the curve evaluations, of [`singular_point`] and of [`branch_lines`].
+fn near_node(
+    k: &Kernel,
+    tracer: &mut TangentTracer<'_>,
+    [srf1, srf2]: [&Surface; 2],
+    uv_domains: [Extent2d; 2],
+    [u1, u2]: [&Curve; 2],
+    t: f64,
+    (tol_3d, reach): (f64, f64),
+) -> Result<Option<TcPt>> {
+    let Some(node) = singular_point(k, tracer, srf1, srf2, u1, u2, t, reach)? else {
+        return Ok(None);
+    };
+    let ends = [u1.evaluate_point(k, t)?, u2.evaluate_point(k, t)?];
+    let [a, b, c, d] = node.x;
+    let on_one_side =
+        uv_domains
+            .iter()
+            .zip(ends)
+            .zip([(a, b), (c, d)])
+            .any(|((dom, end), (u, v))| {
+                let (lo, hi) = (dom.min(), dom.max());
+                let on = 2.0 * EFF_ZERO * (1.0 + dom.max_dimension());
+                [
+                    (end.x, u, lo.x),
+                    (end.x, u, hi.x),
+                    (end.y, v, lo.y),
+                    (end.y, v, hi.y),
+                ]
+                .iter()
+                .any(|&(e, n, side)| (e - side).abs() <= on && (n - side).abs() <= on)
+            });
+    if !on_one_side || node.gap > tol_3d || branch_lines(k, tracer, &node.x)?.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(node))
+}
+
 /// What [`end_at_nodes`] makes of one end of crossing curve `ii`: its three curves with the new
-/// end span and the deviation measured on it, `None` where the end is left as traced.
+/// end span and the deviation measured on it, `None` where the end is left as traced. The span
+/// ends where the curve does, at a node another of `ends` meets it at, or in the near node
+/// `near` ([`near_node`]).
 #[allow(clippy::too_many_arguments)] // the intersector's curve arrays
 fn new_end(
     k: &Kernel,
@@ -295,9 +390,10 @@ fn new_end(
     srf2: &Surface,
     tol_3d: f64,
     (c3, u1, u2): (&Curve, &Curve, &Curve),
-    ends: &[(usize, Point3)],
+    ends: &[End],
     ii: usize,
     start: bool,
+    near: Option<&TcPt>,
 ) -> Result<Option<(Curve, Curve, Curve, f64)>> {
     let (Some(p3), Some(q1), Some(q2)) = (pieces(c3)?, pieces(u1)?, pieces(u2)?) else {
         return Ok(None);
@@ -305,9 +401,7 @@ fn new_end(
     if p3.knots != q1.knots || p3.knots != q2.knots {
         return Ok(None);
     }
-    let Some(m) = crawl_start(&p3.knots, start) else {
-        return Ok(None);
-    };
+    let crawl = crawl_start(&p3.knots, start);
     let end_of = |q: &Pieces| {
         if start {
             q.points.first().copied()
@@ -319,12 +413,23 @@ fn new_end(
         return Ok(None);
     };
     // a node: another crossing curve's end meets this one
-    if !ends
-        .iter()
-        .any(|&(j, p)| p.distance(end3) <= tol_3d && !(j == ii && p == end3))
-    {
+    let met = || {
+        ends.iter()
+            .any(|&(j, _, p)| p.distance(end3) <= tol_3d && !(j == ii && p == end3))
+    };
+    let (m, end3, e1, e2) = match near {
+        Some(node) => {
+            let clear = CLEAR_OF_NODE * end3.distance(node.p);
+            let [a, b, c, d] = node.x;
+            let (n1, n2) = (Point3::new(a, b, 0.0), Point3::new(c, d, 0.0));
+            (clear_of(&p3, start, crawl, node.p, clear), node.p, n1, n2)
+        }
+        None if met() => (crawl, end3, e1, e2),
+        None => return Ok(None),
+    };
+    let Some(m) = m else {
         return Ok(None);
-    }
+    };
     let Some(&t0) = p3.knots.get(m) else {
         return Ok(None);
     };
@@ -373,6 +478,152 @@ fn new_end(
     Ok(Some((c3n, u1n, u2n, worst)))
 }
 
+/// Puts what [`new_end`] makes of one end of crossing curve `ii` in that curve's place;
+/// `false`, with the curve as it was, where the end is left as traced.
+///
+/// # Errors
+///
+/// A cancellation.
+#[allow(clippy::too_many_arguments)] // the intersector's curve arrays
+fn replace_end(
+    k: &Kernel,
+    srf1: &Surface,
+    srf2: &Surface,
+    tol_3d: f64,
+    ends: &[End],
+    ii: usize,
+    start: bool,
+    near: Option<&TcPt>,
+    curves_3d: &mut [Curve],
+    uv1_curves: &mut [Curve],
+    uv2_curves: &mut [Curve],
+    deviations: &mut [f64],
+) -> Result<bool> {
+    k.check_cancelled("intersect::node_ends")?;
+    let (Some(c), Some(a), Some(b), Some(d)) = (
+        curves_3d.get_mut(ii),
+        uv1_curves.get_mut(ii),
+        uv2_curves.get_mut(ii),
+        deviations.get_mut(ii),
+    ) else {
+        return Ok(false);
+    };
+    let made = soft(new_end(
+        k,
+        srf1,
+        srf2,
+        tol_3d,
+        (c, a, b),
+        ends,
+        ii,
+        start,
+        near,
+    ))?
+    .flatten();
+    let Some((c3n, u1n, u2n, worst)) = made else {
+        return Ok(false);
+    };
+    *c = c3n;
+    *a = u1n;
+    *b = u2n;
+    *d = d.max(worst);
+    Ok(true)
+}
+
+/// See the module docs: the ends that turn off beside one near node ([`near_node`]) end on it,
+/// all of them or none, since an end left as traced would lie apart from the ones moved. One
+/// end alone stays, and so does an end another one meets: that is a node, [`end_at_nodes`]'
+/// own case.
+///
+/// # Errors
+///
+/// A cancellation.
+#[allow(clippy::too_many_arguments)] // the intersector's curve arrays
+fn end_at_near_nodes(
+    k: &Kernel,
+    srf1: &Surface,
+    srf2: &Surface,
+    tol_3d: f64,
+    uv_domains: [Extent2d; 2],
+    size: f64,
+    ends: &[End],
+    curves_3d: &mut [Curve],
+    uv1_curves: &mut [Curve],
+    uv2_curves: &mut [Curve],
+    deviations: &mut [f64],
+) -> Result<()> {
+    let reach = node_reach(tol_3d, size);
+    let mut tracer = TangentTracer::new([srf1, srf2], uv_domains, tol_3d, size);
+    let mut near = Vec::new();
+    for (e, &(ii, start, p)) in ends.iter().enumerate() {
+        let another = |within: f64| {
+            ends.iter()
+                .enumerate()
+                .any(|(o, &(_, _, q))| o != e && q.distance(p) <= within)
+        };
+        // two ends within `reach` of one node are within twice that of each other
+        if another(tol_3d) || !another(2.0 * reach) {
+            continue;
+        }
+        let (Some(u1), Some(u2)) = (uv1_curves.get(ii), uv2_curves.get(ii)) else {
+            continue;
+        };
+        let ivl = u1.natural_interval();
+        let node = near_node(
+            k,
+            &mut tracer,
+            [srf1, srf2],
+            uv_domains,
+            [u1, u2],
+            if start { ivl.min() } else { ivl.max() },
+            (tol_3d, reach),
+        );
+        if let Some(node) = soft(node)?.flatten() {
+            near.push((ii, start, node));
+        }
+    }
+    while let Some(at) = near.last().map(|(_, _, node)| node.p) {
+        let (beside, rest): (Vec<_>, Vec<_>) = near
+            .into_iter()
+            .partition(|(_, _, node)| node.p.distance(at) <= tol_3d);
+        near = rest;
+        if beside.len() < 2 {
+            continue;
+        }
+        let (mut c, mut u1, mut u2, mut d) = (
+            curves_3d.to_vec(),
+            uv1_curves.to_vec(),
+            uv2_curves.to_vec(),
+            deviations.to_vec(),
+        );
+        let mut all = true;
+        for (ii, start, node) in &beside {
+            all = all
+                && replace_end(
+                    k,
+                    srf1,
+                    srf2,
+                    tol_3d,
+                    ends,
+                    *ii,
+                    *start,
+                    Some(node),
+                    &mut c,
+                    &mut u1,
+                    &mut u2,
+                    &mut d,
+                )?;
+        }
+        if all {
+            curves_3d.clone_from_slice(&c);
+            uv1_curves.clone_from_slice(&u1);
+            uv2_curves.clone_from_slice(&u2);
+            deviations.copy_from_slice(&d);
+        }
+    }
+    Ok(())
+}
+
 /// See the module docs: each crossing curve's ends at a node, their crawl replaced by one span
 /// where that holds within `tol_3d` and passes the check. `deviations` grow to what the new
 /// spans were measured at, where larger. A curve whose new end fails to build or measure for any
@@ -387,6 +638,8 @@ pub(crate) fn end_at_nodes(
     srf1: &Surface,
     srf2: &Surface,
     tol_3d: f64,
+    uv_domains: [Extent2d; 2],
+    size: f64,
     curves_3d: &mut [Curve],
     uv1_curves: &mut [Curve],
     uv2_curves: &mut [Curve],
@@ -404,7 +657,7 @@ pub(crate) fn end_at_nodes(
     };
     // every crossing curve's two end points, to find the ends another curve meets (a curve
     // whose ends do not evaluate takes no part)
-    let mut ends: Vec<(usize, Point3)> = Vec::new();
+    let mut ends: Vec<End> = Vec::new();
     for (i, c) in curves_3d.iter().enumerate() {
         if !crossing(i) || !matches!(c.kind(), CurveKind::BSpline(_)) {
             continue;
@@ -414,8 +667,8 @@ pub(crate) fn end_at_nodes(
             soft(c.evaluate_point(k, ivl.min()))?,
             soft(c.evaluate_point(k, ivl.max()))?,
         ) {
-            ends.push((i, a));
-            ends.push((i, b));
+            ends.push((i, true, a));
+            ends.push((i, false, b));
         }
     }
     for ii in 0..curves_3d.len() {
@@ -423,40 +676,16 @@ pub(crate) fn end_at_nodes(
             continue;
         }
         for start in [true, false] {
-            k.check_cancelled("intersect::node_ends")?;
-            let (Some(c3), Some(u1), Some(u2)) =
-                (curves_3d.get(ii), uv1_curves.get(ii), uv2_curves.get(ii))
-            else {
-                continue;
-            };
-            let made = soft(new_end(
-                k,
-                srf1,
-                srf2,
-                tol_3d,
-                (c3, u1, u2),
-                &ends,
-                ii,
-                start,
-            ))?
-            .flatten();
-            let Some((c3n, u1n, u2n, worst)) = made else {
-                continue;
-            };
-            if let (Some(c), Some(a), Some(b), Some(d)) = (
-                curves_3d.get_mut(ii),
-                uv1_curves.get_mut(ii),
-                uv2_curves.get_mut(ii),
-                deviations.get_mut(ii),
-            ) {
-                *c = c3n;
-                *a = u1n;
-                *b = u2n;
-                *d = d.max(worst);
-            }
+            replace_end(
+                k, srf1, srf2, tol_3d, &ends, ii, start, None, curves_3d, uv1_curves, uv2_curves,
+                deviations,
+            )?;
         }
     }
-    Ok(())
+    end_at_near_nodes(
+        k, srf1, srf2, tol_3d, uv_domains, size, &ends, curves_3d, uv1_curves, uv2_curves,
+        deviations,
+    )
 }
 
 #[cfg(test)]

@@ -1,0 +1,1 @@
+make: two crossing curves of a surface intersection that turn off beside one point on a side of a surface's domain (a turned face's seam), where the two surfaces are parallel and no further apart than the intersection's tolerance, both end at that point, each on one span from its last trace station clear of it (#7039)
