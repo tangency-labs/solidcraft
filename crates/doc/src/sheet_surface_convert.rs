@@ -5908,11 +5908,14 @@ impl SurfaceSheet {
     }
 
     /// The bend ends where a profile flange's side leans across the bend, as [`settle`] left them.
-    /// The zone's end follows that side where neither panel runs on past the end
-    /// ([`Relief::Outline`]), or where the panel under the flange does and the side flares over
-    /// its bend relief by no more than the relief's width ([`Relief::Lean`]). Anything else is
-    /// refused: a corner with another bend or a rip (a notch or a tear), a tear bend relief, and
-    /// an end that was not read from the side.
+    /// The zone's end runs straight in the flat from the bend's end on the panel under the flange
+    /// to the place where the side crosses the flange's tangent line, where neither panel runs on
+    /// past the end ([`Relief::Taper`]), or where the panel under the flange does and the side
+    /// flares over its bend relief by no more than the relief's width ([`Relief::Lean`]). Carried
+    /// in square through the sheet ([`Relief::Outline`]), a side drawn from the outer sharp has
+    /// already moved along the bend by the inner one, which left a step halfway round a bend that
+    /// turns away from the material. Anything else is refused: a corner with another bend or a rip
+    /// (a notch or a tear), a tear bend relief, and an end that was not read from the side.
     fn settle_leaning(&mut self) -> Result<()> {
         const WHY: &str = "not supported yet: the flange's profile leans across the bend where its end";
         for &(joint, at_end) in &self.leaning {
@@ -5922,7 +5925,10 @@ impl SurfaceSheet {
             let outward = if at_end { bend.ends.far.1 - bend.length } else { -bend.ends.far.0 };
             let relief = if at_end { &mut bend.relief.1 } else { &mut bend.relief.0 };
             let (width, depth, round) = match *relief {
-                Relief::Outline => continue,
+                Relief::Outline => {
+                    *relief = Relief::Taper;
+                    continue;
+                }
                 Relief::Slot { width, depth } => (width, depth, false),
                 Relief::Obround { width, depth } => (width, depth, true),
                 Relief::None if !parted => (0.0, 0.0, false),

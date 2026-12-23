@@ -11,11 +11,12 @@
 //! out along the flange from the outer one. There the profile is moved out by that much.
 //!
 //! Across the bend, out to its tangent line, each side of the profile is one straight line,
-//! square to the edge or leaning. A leaning side is carried onto the bend as it is drawn, as a
-//! flange on a slanted edge carries its sides (`Relief::Outline`), so the flange past the bend
-//! stays exactly as drawn and the flat's side curves across the zone. Where the panel under the
-//! flange runs on past a leaning end it is cut the rule's bend relief (`Relief::Lean`), which
-//! the side may flare over by no more than the relief's width. A leaning end at a corner with
+//! square to the edge or leaning. The flange past the bend is exactly as drawn. In the bend a
+//! leaning side tapers from the bend's end on the panel under the flange to the drawn side's
+//! place at the flange's tangent line, one straight line across the zone in the flat, as a fold
+//! leaves a blank's side, whichever way the bend turns (`Relief::Taper`). Where the panel under
+//! the flange runs on past a leaning end it is cut the rule's bend relief (`Relief::Lean`),
+//! which the side may flare over by no more than the relief's width. A leaning end at a corner with
 //! another bend, at a rip, or beside a tear bend relief is refused (see
 //! `SurfaceSheet::settle_leaning`). Past the tangent line the profile may taper, step and hold
 //! holes as it likes.

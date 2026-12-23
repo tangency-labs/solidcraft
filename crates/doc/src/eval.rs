@@ -4844,6 +4844,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // (#29606) rebuild once, so a design that comes out differently says so.
         "hem-stops-at-bend-29606".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::SheetFlange { profile: Some(_), .. }) {
+        // Saved flanges with a profile sketch, refused where its sides leaned across the bend
+        // (#34079), are tried again.
+        "profile-flange-leaning-sides-34079".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
         "emboss-newell-local".hash(&mut h);

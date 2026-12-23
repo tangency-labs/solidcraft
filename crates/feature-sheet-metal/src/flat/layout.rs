@@ -1370,8 +1370,7 @@ fn add_zone(
         let stray = || Refusal::Joint { joint: j, why: JointRefusal::TornEnd };
         let end = |relief: &Relief, (from, to): (f64, f64)| match *relief {
             Relief::Tear { normal, offset } => torn(sheet, bend, frame, (normal, offset), (from, to)).ok_or_else(stray),
-            Relief::Outline => outline_end(sheet, joint, bend, frame, placed, (from, to), false).map_err(|why| Refusal::Joint { joint: j, why }),
-            Relief::Lean { .. } => outline_end(sheet, joint, bend, frame, placed, (from, to), true).map_err(|why| Refusal::Joint { joint: j, why }),
+            Relief::Outline => outline_end(sheet, joint, bend, frame, placed, (from, to)).map_err(|why| Refusal::Joint { joint: j, why }),
             _ => Ok(vec![Seg2::Line { a: frame.at(from, near_line), b: frame.at(to, far_line) }]),
         };
         let mut segs = vec![Seg2::Line { a: n0, b: n1 }];
@@ -1414,7 +1413,7 @@ fn add_zone(
         let (n, f) = if e == 0 { (near.0, far.0) } else { (near.1, far.1) };
         if far_line - near_line > 1e-12 { n + (f - n) * (across - near_line) / (far_line - near_line) } else { n }
     };
-    let relieved = |r: &Relief| matches!(r, Relief::Notch | Relief::Outline | Relief::Tear { .. });
+    let relieved = |r: &Relief| matches!(r, Relief::Notch | Relief::Outline | Relief::Taper | Relief::Lean { .. } | Relief::Tear { .. });
     // A panel that runs on past an end by less than the bend relief's width keeps none of it in
     // its band: left, it would lie against the zone's end, face on face.
     let narrow = |r: &Relief, run_on: f64| match *r {
@@ -1435,7 +1434,7 @@ fn add_zone(
         let follow_side =
             |u: f64, way: f64| side_reach(sheet, panel, place, frame, (line, depth), u, way).map(|(x, y)| (x + way * REACH_TOL, y + way * REACH_TOL));
         let side = |relief: &Relief, u: f64, way: f64| match *relief {
-            Relief::Outline if tail == Tail::Keep => follow_side(u, way),
+            Relief::Outline | Relief::Taper if tail == Tail::Keep => follow_side(u, way),
             // The `a` panel (its band runs up from its tangent line) ends square at the end where
             // it runs on far enough for its relief, and is trimmed past it where it does not; the
             // `b` panel's side bounds what the zone takes of it.
@@ -1718,7 +1717,6 @@ fn outline_end(
     frame: &JointFrame,
     placed: (&Rigid2, &Rigid2),
     (from, to): (f64, f64),
-    lean: bool,
 ) -> Result<Vec<Seg2>, JointRefusal> {
     let t = sheet.thickness;
     let width = bend.allowance(t, sheet.k_factor);
@@ -1730,19 +1728,13 @@ fn outline_end(
     // A sheet some change has left before its ends are settled again (a given end off its
     // outline) runs straight across between its given ends, as at a notch, whatever the other
     // side does.
-    let mut near = carried(sheet, joint.a.panel, placed.0, frame, &map, false, from);
-    // At a leaning end the `a` panel runs on past it, with no outline there: its half of the end
-    // is square across.
-    if lean && matches!(near, Carried::Off) {
-        let (tangent, way) = map.side(false);
-        near = Carried::Along(vec![Seg2::Line { a: start, b: map.carry(frame, false, frame.at(from, tangent + way * map.setback)) }]);
-    }
-    let (mut out, back) = match (near, carried(sheet, joint.b.panel, placed.1, frame, &map, true, to)) {
-        (Carried::Along(a), Carried::Along(b)) => (a, b),
-        (Carried::Off, _) | (_, Carried::Off) => return Ok(straight),
-        (Carried::Unfit, _) | (_, Carried::Unfit) => return Err(JointRefusal::OutlineFit),
-        _ => return Err(JointRefusal::OutlineEnd),
-    };
+    let (mut out, back) =
+        match (carried(sheet, joint.a.panel, placed.0, frame, &map, false, from), carried(sheet, joint.b.panel, placed.1, frame, &map, true, to)) {
+            (Carried::Along(a), Carried::Along(b)) => (a, b),
+            (Carried::Off, _) | (_, Carried::Off) => return Ok(straight),
+            (Carried::Unfit, _) | (_, Carried::Unfit) => return Err(JointRefusal::OutlineFit),
+            _ => return Err(JointRefusal::OutlineEnd),
+        };
     let mut back: Vec<Seg2> = back.iter().rev().map(Seg2::reversed).collect();
     // Moving a cubic's end by `d` moves none of its points further than `d`: the ends are moved
     // onto the zone's corners, and the two sides onto one point at the sharp, only within the
