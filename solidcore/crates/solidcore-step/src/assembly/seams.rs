@@ -51,7 +51,7 @@ use solidcore_ops::pcurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Curve as BCurve, Curve2, Frame, Surface as BSurface, Vertex};
 
-use super::{Assembly, Bound, EdgeB, R, index, unsupported};
+use super::{Assembly, Bound, EdgeB, MAX_NAMED_FAILURES, R, index, unsupported};
 use solidcore::math::det;
 
 /// Samples per edge when following a loop around the axis.
@@ -614,7 +614,25 @@ impl Assembly<'_> {
     /// loops bound several disjoint bands (or bands and pole caps) on the same periodic surface
     /// is split into one face per band in `self.faces` and `shells` before each piece gets its
     /// seam. Returns `(seams_added, faces_split)`.
+    ///
+    /// A face with one bound around an open surface has no pole to close at and is refused. The
+    /// refusal names every such face (up to [`MAX_NAMED_FAILURES`]), the first first, so a reader
+    /// that leaves out the faces a refusal names leaves them out together.
     pub(crate) fn add_seams(&mut self, shells: &mut [Vec<(u32, bool)>]) -> R<(usize, usize)> {
+        let mut unclosed = Vec::new();
+        let done = self.seam_faces(shells, &mut unclosed);
+        let Some(first) = unclosed.first() else { return done };
+        let mut why = format!("face #{first}: a face around an open surface of revolution with one bound");
+        if unclosed.len() > 1 {
+            let named: Vec<String> = unclosed.iter().take(MAX_NAMED_FAILURES).map(|f| format!("face #{f}")).collect();
+            why.push_str(&format!(" ({} such faces: {})", unclosed.len(), named.join(", ")));
+        }
+        Err(why)
+    }
+
+    /// [`Self::add_seams`], going on past each face with one bound around an open surface: its
+    /// file face is added to `unclosed`.
+    fn seam_faces(&mut self, shells: &mut [Vec<(u32, bool)>], unclosed: &mut Vec<u64>) -> R<(usize, usize)> {
         let mut added = 0;
         let mut split_faces = 0;
         let mut splits = 0;
@@ -721,6 +739,11 @@ impl Assembly<'_> {
             // The face lies to the left of its loops in (u, v): above a loop running +u, and on
             // the side of lower u of a loop running +v.
             let (left_of_up, left_of_down) = if ax.kind.winds_in() == 1 { (ax.poles[0], ax.poles[1]) } else { (ax.poles[1], ax.poles[0]) };
+            if let ([_], [], None) | ([], [_], None) = (up.as_slice(), down.as_slice(), if down.is_empty() { left_of_up } else { left_of_down }) {
+                unclosed.push(step);
+                fi += 1;
+                continue;
+            }
             match (up.as_slice(), down.as_slice()) {
                 ([l], []) => self.pole_seam(fi, *l, &ax, left_of_up, &eval)?,
                 ([], [l]) => self.pole_seam(fi, *l, &ax, left_of_down, &eval)?,
@@ -1146,8 +1169,11 @@ impl Assembly<'_> {
                         // The new vertex is the pole, as the face's parameters have it.
                         if let Some(x) = self.vertices.get_mut(v as usize) {
                             let gap = Vec3::from(x.point).dist(*pole);
+                            if !(gap <= super::MAX_TOLERANCE) {
+                                return Err(format!("a vertex lies {gap} mm off a pole"));
+                            }
                             x.point = arr(*pole);
-                            x.tolerance = x.tolerance.max(1.5 * gap);
+                            x.tolerance = x.tolerance.max(super::vertex_cover(gap, 0.0));
                         }
                         // Either piece may pass through another pole; neither through this one,
                         // which is now an end of both (`through_at` takes no pole at an end).
@@ -1408,13 +1434,17 @@ impl Assembly<'_> {
     }
 
     /// A new edge on `curve` over `interval` between `vertices`, each vertex's tolerance raised to
-    /// cover its gap to the curve's end.
+    /// cover its gap to the curve's end ([`super::vertex_cover`]). Refused where a gap is over
+    /// [`super::MAX_TOLERANCE`].
     fn new_edge(&mut self, curve: BCurve, interval: [f64; 2], vertices: [u32; 2]) -> R<u32> {
         let c = CurveEval::new(&curve).map_err(|m| m.to_string())?;
         for (t, v) in interval.into_iter().zip(vertices) {
             let gap = c.point(t).ok_or("seam point")?.dist(self.vpoint(v)?);
+            if !(gap <= super::MAX_TOLERANCE) {
+                return Err(format!("a new edge's vertex lies {gap} mm off its curve"));
+            }
             if let Some(x) = self.vertices.get_mut(v as usize) {
-                x.tolerance = x.tolerance.max(1.5 * gap);
+                x.tolerance = x.tolerance.max(super::vertex_cover(gap, 0.0));
             }
         }
         let i = index(self.edges.len())?;
@@ -3345,7 +3375,8 @@ impl Assembly<'_> {
     /// seam" to SMLib's check ("Face Near missing Seam"), which the isoline's end vertices are
     /// not. The vertex's tolerance is raised to cover its move and the ends of the edges that
     /// already meet it, as a new edge's covers its gap.
-    /// A vertex already on the ruling (to 1e-10 mm), or one the surface cannot place there, stays as it is.
+    /// A vertex already on the ruling (to 1e-10 mm), or one the surface cannot place there, stays as it is,
+    /// and so does one whose move would put an end of an edge at it over [`super::MAX_TOLERANCE`] away.
     fn seat_on_ruling(&mut self, va: u32, vb: u32, d: usize, eval: &SurfaceEval) -> R<()> {
         let (pa, pb) = (self.vpoint(va)?, self.vpoint(vb)?);
         let Some(qa) = eval.project(pa, None, f64::INFINITY) else { return Ok(()) };
@@ -3361,19 +3392,22 @@ impl Assembly<'_> {
         }
         // The edges already ending at the vertex keep their ends where they were: its tolerance
         // covers each end's distance from where the vertex now is, as `new_edge` covers a new one's.
-        let mut widest = 1.5 * gap;
+        let mut farthest = gap;
         for e in self.edges.iter().filter(|e| e.vertices.contains(&vb)) {
             let c = CurveEval::new(&e.curve).map_err(|m| m.to_string())?;
             for (t, v) in e.interval.into_iter().zip(e.vertices) {
                 if v == vb {
                     let end = c.point(t).ok_or("edge end")?;
-                    widest = widest.max(1.5 * end.dist(on));
+                    farthest = farthest.max(end.dist(on));
                 }
             }
         }
+        if !(farthest <= super::MAX_TOLERANCE) {
+            return Ok(());
+        }
         let x = self.vertices.get_mut(vb as usize).ok_or("vertex reference")?;
         x.point = arr(on);
-        x.tolerance = x.tolerance.max(widest);
+        x.tolerance = x.tolerance.max(super::vertex_cover(farthest, 0.0));
         Ok(())
     }
 
