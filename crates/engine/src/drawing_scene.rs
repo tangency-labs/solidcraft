@@ -4147,6 +4147,8 @@ struct Inputs {
     datums: Vec<Arc<solidcraft_doc::drawing::gdt::DatumFeature>>,
     /// The weld annotations in the views, with what each draws from.
     welds: Vec<Arc<solidcraft_doc::drawing::weld::WeldAnnotation>>,
+    /// The drafting profile id and length decimals when the sheet has weld annotations.
+    weld_profile: Option<(String, u8)>,
     gdt_standard: solidcraft_geom::gdt::Standard,
     /// Views whose centre references cannot be read from the host design.
     centre_foreign_views: Vec<u64>,
@@ -4346,7 +4348,11 @@ impl Cache {
         let circles = d.centre_circles.iter().filter(|circle| ids.contains(&circle.view)).cloned().collect();
         let frames = d.feature_frames.iter().filter(|f| ids.contains(&f.view)).cloned().collect();
         let datums = d.datum_features.iter().filter(|x| ids.contains(&x.view)).cloned().collect();
-        let welds = d.weld_annotations.iter().filter(|w| ids.contains(&w.view)).cloned().collect();
+        let welds: Vec<_> = d.weld_annotations.iter().filter(|w| ids.contains(&w.view)).cloned().collect();
+        let weld_profile = (!welds.is_empty()).then(|| {
+            let profile = d.drafting_profile();
+            (profile.id.clone(), profile.length_decimals)
+        });
         let automatic =
             d.views.iter().filter(|view| ids.contains(&view.id)).filter_map(|view| view.centre_marks.clone().map(|rule| (view.id, rule))).collect();
         let images = crate::drawing_pictures::groups(d, record.id);
@@ -4375,6 +4381,7 @@ impl Cache {
             frames,
             datums,
             welds,
+            weld_profile,
             gdt_standard: d.gdt_standard_in_use(),
             centre_foreign_views,
             centre_flat_views,

@@ -341,6 +341,31 @@ fn switching_the_drafting_profile_redraws_the_weld_symbol_and_invalidates_the_sc
     let aws = settled(&mut s);
     assert_ne!(aws.generation, iso.generation, "a profile change invalidates the scene cache");
     assert_ne!(group(&aws), iso_items, "ISO 2553-A and AWS A2.4 draw the symbol differently");
+
+    // In inches, ISO decimal point and ASME share the same Lettering number format, so both
+    // directions must still invalidate the scene cache.
+    run(&mut s, "drawing.set", json!({"units": "in", "profile": "iso_decimal_point"}));
+    let iso_in = settled(&mut s);
+    let iso_in_items = group(&iso_in);
+    run(&mut s, "drawing.set", json!({"profile": "asme_y14_5"}));
+    let aws_in = settled(&mut s);
+    assert_ne!(aws_in.generation, iso_in.generation, "ISO -> ASME in inches invalidates the scene cache");
+    assert_ne!(group(&aws_in), iso_in_items, "ISO -> ASME in inches redraws the weld symbol");
+    run(&mut s, "drawing.set", json!({"profile": "iso_decimal_point"}));
+    let iso_in_back = settled(&mut s);
+    assert_ne!(iso_in_back.generation, aws_in.generation, "ASME -> ISO in inches invalidates the scene cache");
+    assert_eq!(group(&iso_in_back), iso_in_items, "ASME -> ISO in inches restores the ISO weld symbol");
+
+    // In mm, a custom profile differing only in length_decimals must invalidate the scene cache.
+    run(&mut s, "drawing.set", json!({"units": "mm", "profile": "iso_decimal_point"}));
+    let iso_mm = settled(&mut s);
+    let iso_mm_items = group(&iso_mm);
+    let mut three_decimals = run(&mut s, "drawing.inspect", json!({}))["profile"].clone();
+    three_decimals["length_decimals"] = json!(3);
+    run(&mut s, "drawing.set", json!({"profile": three_decimals}));
+    let three_mm = settled(&mut s);
+    assert_ne!(three_mm.generation, iso_mm.generation, "length_decimals change invalidates the scene cache");
+    assert_ne!(group(&three_mm), iso_mm_items, "length_decimals change redraws the weld symbol");
 }
 
 #[test]
