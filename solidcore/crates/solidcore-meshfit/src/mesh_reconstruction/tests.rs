@@ -969,9 +969,10 @@ fn a_fold_in_a_flat_face_cancels_to_the_area_that_is_left() {
     }
 }
 
-/// The pyramid of [`a_fold_in_a_flat_face_cancels_to_the_area_that_is_left`] 1e9 mm from the
-/// origin, where a product of two coordinates is 1e18 and its last digit 128 mm2: the base still
-/// has the 30 mm2 that is left, so it still converts to the same 5 faces.
+/// The pyramid of [`a_fold_in_a_flat_face_cancels_to_the_area_that_is_left`] about 1e9 mm from the
+/// origin, where a product of two coordinates has a last digit of 64 or 128 mm2. At these places
+/// such products, summed round the 30 mm2 that is left, lose its sign, though not that of the
+/// triangles apart. It still converts to the same 5 faces.
 #[test]
 fn a_fold_far_from_the_origin_cancels_too() {
     let triangles = [
@@ -983,9 +984,9 @@ fn a_fold_far_from_the_origin_cancels_too() {
         [0, 3, 4],
     ];
     for offset in [
-        Vec3::new(1e9, 1e9, 0.),
-        Vec3::new(1e9, 7e8, 0.),
-        Vec3::new(-1e9, 1e9, 0.),
+        Vec3::new(533_456_978., -597_846_874., 0.),
+        Vec3::new(925_953_215., 374_281_865., 0.),
+        Vec3::new(-963_440_274., 640_909_627., 0.),
     ] {
         let positions = [
             Vec3::ZERO,
