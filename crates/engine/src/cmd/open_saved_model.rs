@@ -1708,7 +1708,7 @@ mod tests {
         let width = drawn["dimensions"]["width"]["param"].as_str().unwrap().to_string();
         s.execute("sketch.finish", &json!({})).unwrap();
         s.execute("solid.extrude", &json!({"distance": 5})).unwrap();
-        s.execute("solid.box", &json!({"body_name": "Block", "base": [100, 0, 0], "length": 10, "width": 20, "height": 30})).unwrap();
+        s.execute("solid.box", &json!({"body_name": "Block", "corner": [100, 0, 0], "length": 10, "width": 20, "height": 30})).unwrap();
         s.execute("solid.fillet", &json!({"edges": [[110, 10, 30]], "radius": 2})).unwrap();
         s.execute("parameters.change", &json!({"name": width, "expression": "-10"})).unwrap();
         let failed = |s: &Session| s.model.results.iter().filter(|r| r.error.is_some()).count();
@@ -1732,12 +1732,12 @@ mod tests {
         let mut s = Session::default();
         for (name, x) in [("A", 0), ("B", 20)] {
             s.execute("component.create", &json!({"name": name, "grounded": name == "A"})).unwrap();
-            s.execute("solid.box", &json!({"body_name": name, "base": [x, 0, 0], "length": 10, "width": 10, "height": 10})).unwrap();
+            s.execute("solid.box", &json!({"body_name": name, "corner": [x, 0, 0], "length": 10, "width": 10, "height": 10})).unwrap();
             s.execute("component.activate", &json!({"component": "root"})).unwrap();
         }
         s.execute(
             "joint.create",
-            &json!({"type": "rigid", "a": {"occurrence": "A", "point": [5, 5, 10]}, "b": {"occurrence": "B", "point": [25, 5, 0]}}),
+            &json!({"type": "rigid", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [25, 5, 0]}}),
         )
         .unwrap();
         s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "join", "keep_tools": true})).unwrap();
