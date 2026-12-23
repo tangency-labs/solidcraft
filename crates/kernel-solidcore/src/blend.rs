@@ -352,13 +352,19 @@ fn last_try<T>(built: Result<T>) -> Result<Option<T>> {
 /// `out`, what the blend of `edges` at `radius` gave, unless [`rounds_overlap`] proves the blend
 /// cannot be built: then a refusal as too large, whether the blend gave a body or failed some
 /// other way, so that the search for the largest radius that fits goes below it. A refusal the
-/// blend already made as too large stays.
+/// blend already made as too large stays. Work cancelled before or during the proof is the cancel.
 fn unless_overlapping<T>(body: &Body, edges: &[Vec3], radius: f64, out: Result<T>) -> Result<T> {
+    let out = match out {
+        Err(e @ KernelError::TooLarge(_)) => return Err(e),
+        out => out,
+    };
+    let overlap = !cancelled() && rounds_overlap(body, edges, radius);
+    let stopped = cancelled();
     match out {
-        Err(e @ KernelError::TooLarge(_)) => Err(e),
-        _ if !cancelled() && rounds_overlap(body, edges, radius) => {
-            Err(too_large("the rounds are too large for the body: they would run into each other"))
-        }
+        Err(e) if stopped && e.to_string().contains("cancelled") => Err(e),
+        // a stop here is passed on too: the proof may have been cut short
+        _ if stopped => Err(crate::watch::cancelled_error("fillet")),
+        _ if overlap => Err(too_large("the rounds are too large for the body: they would run into each other")),
         out => out,
     }
 }
