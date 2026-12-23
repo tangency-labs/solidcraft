@@ -28,6 +28,7 @@ fn schemas_and_the_key_check_agree() {
             "sketch",
             "tool",
             "tool_bodies",
+            "tool_body_features",
             "tool_faces",
             "tool_plane",
             "tool_sheet",
@@ -149,6 +150,19 @@ fn strict_keeps_todays_errors() {
         let off = error(ParamCheck::Off);
         assert!(off.is_some(), "{id} {p} should fail today");
         assert_eq!(error(ParamCheck::Strict), off, "{id} {p}");
+    }
+}
+
+/// #28993: a sketch tool with neither `line` nor `curves` names both ways of giving one. The
+/// engine takes a whole chain in `curves`, so a refusal that names `line` alone hides it, and the
+/// dialog that reads this contract offers one curve because of it.
+#[test]
+fn a_sketch_tool_with_no_curve_names_both_line_and_curves() {
+    let (_, cuts, _, _) = design(ParamCheck::Off);
+    for p in [json!({"body": "B", "sketch": cuts}), json!({"body": "B", "sketch": cuts, "curves": []})] {
+        let e = design(ParamCheck::Off).0.execute("solid.split_body", &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("{p} should fail"));
+        assert!(e.contains("`line`"), "{p}: {e}");
+        assert!(e.contains("`curves`"), "{p}: {e}");
     }
 }
 
@@ -360,6 +374,77 @@ fn split_body_by_faces_meets_a_moved_tool_where_it_is_shown() {
     }
 }
 
+/// The volumes of the bodies named `Block…`, smallest first.
+fn block_parts(s: &Session) -> Vec<f64> {
+    let st = s.model.state();
+    let mut v: Vec<f64> =
+        st.bodies.iter().filter(|b| b.name.starts_with("Block")).map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+    v.sort_by(f64::total_cmp);
+    v
+}
+
+/// #33019: a tool face extended cuts where the tool is shown too. A 10 mm block at the origin,
+/// and in a component a flat sheet drawn on the plane x = `drawn`, the component then moved along
+/// x so the sheet is shown at x = `shown`. Split Body by the sheet's face, picked where it is
+/// shown, with `tool_sheet` (none: left at its default, `extended`).
+fn block_split_by_a_moved_sheet(drawn: f64, shown: f64, tool_sheet: Option<&str>) -> (Session, Result<Value, String>) {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    run("component.create", json!({"name": "ToolPart", "grounded": false}));
+    run("construct.plane.offset", json!({"base": "YZ", "offset": drawn, "name": "Tool plane"}));
+    run("sketch.create", json!({"plane": "Tool plane", "name": "TS"}));
+    run("sketch.rectangle.two_point", json!({"p0": [-5, -5], "p1": [15, 15]}));
+    run("sketch.finish", json!({}));
+    run("surface.patch", json!({"sketch": "TS", "body_name": "Tool"}));
+    run("component.activate", json!({"component": "root"}));
+    run("occurrence.move", json!({"occurrence": "ToolPart:1", "space": "world", "translate": [shown - drawn, 0, 0]}));
+    let mut p = json!({"body": "Block", "tool": {"body": "Tool", "point": [shown, 5, 5]}});
+    if let Some(sheet) = tool_sheet {
+        p["tool_sheet"] = json!(sheet);
+    }
+    let split = s.execute("solid.split_body", &p).map_err(|e| e.to_string());
+    (s, split)
+}
+
+/// #33019: the sheet drawn at x = −7, clear of the block, and shown at x = 5 was used where it is
+/// drawn, and the split refused ("the tool does not split the body"). Drawn at x = 3 and shown at
+/// x = 8, it cut at x = 3 (300 and 700 mm³), not where it is shown (800 and 200). Extended or as
+/// it is, the face cuts where it is shown; moving the component after moves the cut with it.
+#[test]
+fn split_body_by_an_extended_face_meets_a_moved_tool_where_it_is_shown() {
+    let near = |v: &[f64], want: [f64; 2]| v.len() == 2 && v.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6);
+    for sheet in [None, Some("extended"), Some("faces")] {
+        let (s, split) = block_split_by_a_moved_sheet(-7.0, 5.0, sheet);
+        assert!(split.is_ok(), "{sheet:?}: {split:?}");
+        assert!(near(&block_parts(&s), [500.0, 500.0]), "{sheet:?}: {:?}", block_parts(&s));
+        let (mut s, split) = block_split_by_a_moved_sheet(3.0, 8.0, sheet);
+        assert!(split.is_ok(), "{sheet:?}: {split:?}");
+        assert!(near(&block_parts(&s), [200.0, 800.0]), "{sheet:?}: {:?}", block_parts(&s));
+        s.execute("occurrence.move", &json!({"occurrence": "ToolPart:1", "space": "world", "translate": [-4, 0, 0]})).unwrap();
+        assert!(near(&block_parts(&s), [400.0, 600.0]), "{sheet:?}, moved to x = 4: {:?}", block_parts(&s));
+    }
+}
+
+/// `split-moved-tool-face-0.64.0.sc` was saved by the SolidCraft 0.64.0 release CLI from the
+/// sheet drawn at x = 3 and shown at x = 8 above (#33019), the block cut at x = 3: 300 and
+/// 700 mm³. Opened now, the rebuild says the block came out differently and keeps it as saved;
+/// Undo shows it rebuilt, cut where the sheet is shown: 200 and 800 mm³.
+#[test]
+fn a_block_split_by_a_moved_face_in_0_64_0_says_it_came_out_differently() {
+    let near = |v: &[f64], want: [f64; 2]| v.len() == 2 && v.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/split-moved-tool-face-0.64.0.sc");
+    let mut opened = crate::schema::tests::session_at(ParamCheck::Strict);
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(near(&block_parts(&opened), [300.0, 700.0]), "shown as 0.64.0 saved it at first: {:?}", block_parts(&opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!(near(&block_parts(&opened), [300.0, 700.0]), "kept as saved: {:?}", block_parts(&opened));
+    opened.execute("edit.undo", &json!({})).unwrap();
+    assert!(near(&block_parts(&opened), [200.0, 800.0]), "{:?}", block_parts(&opened));
+}
+
 /// #16078: a block 60 high on XY whose outline is the 125 wide back edge at y = 100, two sides
 /// drawn 15° in from its ends, and an arc of radius 75 about (0, 75) through the origin between
 /// them; and a surface swept across it: an arc of radius 160 on the back face (its top at z = 40,
@@ -471,7 +556,7 @@ fn split_body_by_several_surface_bodies_refuses_what_cannot_cut() {
     s.execute("solid.box", &json!({"corner": [30, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Block"})).unwrap();
     let tool = json!({"body": "AtX3", "point": [3, 2, 10]});
     for (p, says) in [
-        (json!({"body": "Cube", "tool": tool, "tool_bodies": ["AtX8"]}), "needs `tool_sheet` \"body\""),
+        (json!({"body": "Cube", "tool": tool, "tool_bodies": ["AtX8"]}), "`tool_bodies` and `tool_body_features` need `tool_sheet` \"body\""),
         (json!({"body": "Cube", "plane": "XY", "tool_bodies": ["AtX8"]}), "needs a face `tool`"),
         (json!({"body": "Cube", "tool": tool, "tool_sheet": "body", "tool_bodies": ["Nope"]}), "no body `Nope`"),
         (json!({"body": "Cube", "tool": tool, "tool_sheet": "body", "tool_bodies": ["Block"]}), "not a surface body"),
@@ -657,4 +742,64 @@ fn split_body_splits_a_surface_body_along_sketch_curves() {
         let want = [past, whole - past];
         assert!(areas.len() == 2 && areas.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3 * b), "{cut} {p}: {areas:?} want {want:?}");
     }
+}
+
+/// #35235: Split Body by a sketch circle exactly tangent to the body's top face splits the box
+/// into three closed solids (the main body below the cylinder and two slivers above it that
+/// touched along the tangent line), while a circle tangent from outside still refuses cleanly.
+/// Box [0, 700] x [-30, 30] x [0, 7] (294 000 mm³), circle on YZ at (0, -243) radius 250:
+/// each sliver has cross-section ∫₀³⁰ (250 − √(250² − y²)) dy, volume 12 627.356956 mm³, and
+/// the lower piece is 294 000 − 2 · sliver = 268 745.286088 mm³.
+#[test]
+fn split_body_by_tangent_sketch_circle_splits_into_three_closed_solids() {
+    let r = 250.0f64;
+    let w = 30.0f64;
+    let sliver = 700.0 * (r * w - 0.5 * (w * (r * r - w * w).sqrt() + r * r * (w / r).det_asin()));
+    let lower = 700.0 * 60.0 * 7.0 - 2.0 * sliver;
+    let want = [sliver, sliver, lower];
+
+    for (label, use_curves) in [("curves", true), ("line", false)] {
+        let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+        let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{label} {id} {p}: {e}"));
+        run("solid.box", json!({"corner": [0, -30, 0], "length": 700, "width": 60, "height": 7, "body_name": "Board"}));
+        let sk = run("sketch.create", json!({"plane": "YZ", "name": "Cut"}))["sketch"].as_u64().unwrap();
+        run("sketch.circle.center", json!({"center": [0, -243], "radius": 250, "id": "cut"}));
+        run("sketch.finish", json!({}));
+        let p = if use_curves {
+            json!({"body": "Board", "sketch": sk, "curves": ["cut"], "extend": false})
+        } else {
+            json!({"body": "Board", "sketch": sk, "line": "cut"})
+        };
+        let id = run("solid.split_body", p.clone())["feature"].as_u64().unwrap();
+        let volumes = |s: &Session| {
+            let st = s.model.state();
+            let pieces: Vec<_> = st.bodies.iter().filter(|b| b.name.starts_with("Board")).collect();
+            assert!(pieces.iter().all(|b| !b.body.is_surface()), "{label}: every piece is a closed solid");
+            let mut v: Vec<f64> = pieces.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+            v.sort_by(f64::total_cmp);
+            v
+        };
+        let got = volumes(&s);
+        assert!(got.len() == 3 && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4 * b), "{label}: got {got:?} want {want:?}");
+        let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(reopened.model.result(id).unwrap().error.is_none(), "{label}: reopen failed");
+        let got_reopened = volumes(&reopened);
+        assert!(
+            got_reopened.len() == 3 && got_reopened.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4 * b),
+            "{label} reopen: got {got_reopened:?} want {want:?}"
+        );
+    }
+
+    // A circle tangent to the top face from outside (z = 257, r = 250) does not cut through.
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    s.execute("solid.box", &json!({"corner": [0, -30, 0], "length": 700, "width": 60, "height": 7, "body_name": "Board"})).unwrap();
+    let sk = s.execute("sketch.create", &json!({"plane": "YZ", "name": "Kiss"})).unwrap()["sketch"].as_u64().unwrap();
+    s.execute("sketch.circle.center", &json!({"center": [0, 257], "radius": 250, "id": "kiss"})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    let err = s
+        .execute("solid.split_body", &json!({"body": "Board", "sketch": sk, "curves": ["kiss"], "extend": false}))
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(err.contains("do not cut"), "exterior tangent circle should be refused: {err}");
 }

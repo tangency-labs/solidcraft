@@ -379,6 +379,7 @@ fn groups(t: &Tokens) -> Vec<Group> {
             &[
                 ("body", t.body),
                 ("sel_face", t.sel_face),
+                ("sel_face_kept", t.sel_face_kept),
                 ("body_selected", t.body_selected),
                 ("hover_face_lift", lift(t.body)),
                 ("preview_add", t.preview_add),
@@ -669,6 +670,7 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("sel_profile_edge", "selection highlight"),
     ("hover_profile", "hover highlight"),
     ("hover_profile_edge", "hover highlight"),
+    ("weld_lit", "hover highlight: a weld bead under the pointer, picked or moved, see-through over the bead"),
     ("sel_vertex", "selection highlight"),
     ("rubber_band", "the shape being drawn"),
     ("manipulator", "a drag handle, alone"),
@@ -920,6 +922,7 @@ fn each_mode_changes_only_its_table() {
         "preview_sketch",
         "form_success_fill",
         "sketch_conflict",
+        "sel_face_kept",
     ];
     let mut red_green_light =
         red_green_both.into_iter().filter(|name| !["surface_accent", "mesh_accent", "form_accent"].contains(name)).collect::<Vec<_>>();
@@ -950,6 +953,7 @@ fn each_mode_changes_only_its_table() {
                 "preview_sketch",
                 "sketch_conflict",
                 "analysis.hatch",
+                "sel_face_kept",
             ]),
         ),
         (
@@ -973,6 +977,7 @@ fn each_mode_changes_only_its_table() {
                 "preview_sketch",
                 "sketch_conflict",
                 "analysis.hatch",
+                "sel_face_kept",
             ]),
         ),
     ] {
