@@ -9550,6 +9550,71 @@ fn faces_moved_under_closed_give_the_proved_body() {
     same_body(&closed, &proved);
 }
 
+/// solidcraft#36413: a loft (degree 2) from a 20 x 20 square at z = 0 through a circle r 8 at
+/// `z_mid` to a circle r 15 at z = 30, shelled `t` inward with its round end open; the crease
+/// between two sides is convex below the middle circle and concave above it, so the offsets of
+/// the sides touch where they meet at its height.
+///
+/// Outside are the floor and 4 sides, inside as many, and the rim: 11 faces; 12 edges and 8
+/// corners each: 24 and 16. `volume` is the independent one: the loft's own section and the
+/// section of its exact offset (the points `S + t n`, their crease on the diagonals), each
+/// integrated over its height (200 Gauss points, 1,500 across a side), one less the other. The
+/// shell's walls are fitted to 2e-5 over some 2,000 mm^2.
+fn assert_necked_loft_shells(z_mid: f64, t: f64, volume: f64) {
+    use crate::sweep::Curve;
+    all_fixes();
+    let corners = [
+        [10.0, -10.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [-10.0, 10.0, 0.0],
+        [-10.0, -10.0, 0.0],
+    ];
+    let square = (0..4)
+        .map(|i| Curve::Line {
+            start: corners[i],
+            end: corners[(i + 1) % 4],
+        })
+        .collect();
+    let circle = |radius: f64, z: f64| -> Vec<Curve> {
+        (0..4)
+            .map(|i| Curve::Arc {
+                center: [0.0, 0.0, z],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius,
+                start: (f64::from(i) - 0.5) * PI / 2.0,
+                end: (f64::from(i) + 0.5) * PI / 2.0,
+            })
+            .collect()
+    };
+    let b = crate::sweep::loft(&[square, circle(8.0, z_mid), circle(15.0, 30.0)], 2, true).unwrap();
+    let o = order(&b);
+    shell(&b, &o, &[through(&b, &o, [0.0, 0.0, 30.0])], -t).unwrap();
+    assert_eq!(b.counts().unwrap(), [11, 24, 16]);
+    assert!(b.is_manifold_solid().unwrap());
+    b.check_solid().unwrap();
+    let got = b.volume(1e-8).unwrap();
+    assert!((got - volume).abs() < 0.01, "{got} vs {volume}");
+}
+
+/// See [`assert_necked_loft_shells`]: the report's loft and wall.
+#[test]
+fn a_loft_through_a_small_circle_shells() {
+    assert_necked_loft_shells(15.0, 1.0, 2220.2869);
+}
+
+/// See [`assert_necked_loft_shells`]: a wall at which one trace of the crease strays 3.5e-4.
+#[test]
+fn a_loft_through_a_small_circle_shells_with_a_thick_wall() {
+    assert_necked_loft_shells(15.0, 2.0, 4035.8549);
+}
+
+/// See [`assert_necked_loft_shells`]: a crease whose traces turn at the touching point.
+#[test]
+fn a_loft_through_a_small_circle_near_its_end_shells() {
+    assert_necked_loft_shells(21.0, 1.0, 2128.4708);
+}
+
 /// A 90.5 x 52 x 50 box less a tunnel lofted (degree 2) from a circle r 16 about (4, -5) on its
 /// floor, through a circle r 13.5 on the plane through its edges x = 69, z = 0 and
 /// x = -21.5, z = 50, to a circle r 11.07 about y = -4.5, z = 34 on its side x = 69: the body

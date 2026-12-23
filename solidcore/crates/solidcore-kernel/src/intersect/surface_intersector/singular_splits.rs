@@ -9,6 +9,7 @@
 //! |------------------------------------|------------------------------------|
 //! | [`split_curves_at_singular_points`] | `sm_SplitCurvesAtSingularPoints`  |
 //! | [`end_curves_at_singular_points`] | (solidcore's, #25935: a curve stopped short ends at the singular point) |
+//! | [`drop_repeated_curves`] | (solidcore's, solidcraft#36413: a piece found twice is reported once) |
 //! | `singular_sine` (private)          | `sm_SingularSine`                  |
 //! | `piece_deviation` (private)        | (solidcore's: certified piece deviation) |
 //! | `singular_point` (private)         | (solidcore's: the split at the singular point) |
@@ -53,18 +54,21 @@ use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{ignored, Result, SolidError};
 use crate::geom::extent2d::Extent2d;
+use crate::geom::global_solver::SolverOperation;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve_n_lib::piece_moves_at_most;
+use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::NOW;
 use crate::nurbs::nurbs_crv::{is_clamped, nonempty_spans};
 use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::Surface;
 
-use super::tangent_curves::node_reach;
+use super::p2::TsectCurves;
+use super::tangent_curves::{node_reach, remove_curve};
 use super::tangent_tracer::{SolveMode, TangentTracer, TcPt};
 
 const OP: &str = "intersect::surface_intersector::split_curves_at_singular_points";
@@ -885,7 +889,10 @@ fn at(v: &[f64], i: usize) -> Result<f64> {
 /// (#19957): the split is at the singular point itself ([`singular_point`], solved in
 /// `uv_domains` by the tangent tracer of model size `size`), where both pieces' 3D and UV
 /// curves are made to end ([`move_end`]); a minimum where no such point solves is no
-/// singular point and is not split. The fork split at the sine's minimum, which is where
+/// singular point and is not split. Not the fork's either (solidcraft#36413): a trace that came
+/// in on one branch and left on the other cuts the corner between them, so its sine stays above
+/// `1e-6`; where it passes a singular point no further off than a trace may ([`within_trace`])
+/// it is split at its nearest point to it. The fork split at the sine's minimum, which is where
 /// this approximation of the curve passes closest to the singular point: two branches
 /// crossing there, each split at its own minimum, ended 1.5e-5 to 4.5e-5 apart, more
 /// than the tolerance, and the boolean found no vertex where they meet. The leading part
@@ -1008,22 +1015,43 @@ pub(crate) fn split_curves_at_singular_points(
             };
             let rise_before = rise(last_split_index..kk);
             let rise_after = rise(kk + 1..ss.len());
-            // parallel to numerical precision, a true crossing on both sides, away from
-            // the curve ends
-            if (0.0..1.0e-6).contains(&s_star)
+            // a true crossing on both sides, away from the curve ends
+            if !(s_star >= 0.0
                 && rise_before > 1.0e-3
                 && rise_after > 1.0e-3
                 && p.distance(start) > 10.0 * tol_3d
-                && p.distance(end) > 10.0 * tol_3d
+                && p.distance(end) > 10.0 * tol_3d)
             {
-                let Some(node) =
-                    singular_point(k, &mut tracer, srf1, srf2, uv1, uv2, t_star, reach)?
-                else {
+                continue;
+            }
+            let Some(node) = singular_point(k, &mut tracer, srf1, srf2, uv1, uv2, t_star, reach)?
+            else {
+                continue;
+            };
+            // parallel to numerical precision there, or (solidcore's, solidcraft#36413) a
+            // trace that turned at the point from one branch onto the other: it cuts the
+            // corner between them, so its sine never falls to zero, yet it passes the point
+            // as near as a trace of either branch may, and is split where it comes closest
+            let split = if s_star < 1.0e-6 {
+                t_star
+            } else {
+                let Some((t, distance)) = nearest_on(k, c3, node.p, tol_3d)? else {
                     continue;
                 };
-                splits.push((t_star, node));
-                last_split_index = kk;
+                let sine = singular_sine(k, srf1, srf2, uv1, uv2, t)?;
+                if sine < 0.0 || !within_trace(distance, sine, 2.0 * tol_3d, reach) {
+                    continue;
+                }
+                t
+            };
+            // the splits rise along the curve, each at a point of its own
+            if splits.last().is_some_and(|&(before, last): &(f64, TcPt)| {
+                split <= before || last.p.distance(node.p) <= 10.0 * tol_3d
+            }) {
+                continue;
             }
+            splits.push((split, node));
+            last_split_index = kk;
         }
 
         // split from the last parameter down: the curve keeps the leading part, each new
@@ -1341,6 +1369,264 @@ pub(crate) fn end_curves_at_singular_points(
                 *uv2 = parent_uv2;
             }
         }
+    }
+    Ok(())
+}
+
+/// The interior points of a curve at which [`drop_repeated_curves`] compares it with another.
+const REPEAT_SAMPLES: u32 = 16;
+
+/// Whether two points `distance` apart can be one point of a crossing that two traces hold, where
+/// the surfaces cross at the sine `sine` and the points lie `off` from the surfaces, summed over
+/// both points and both surfaces: a step across the crossing that moves by `e1` along one unit
+/// normal and by `e2` along the other is at most `(e1 + e2) / sine` long. `reach`
+/// ([`node_reach`]) caps it where the sine goes to zero. (No quotient, for a zero sine; a NaN is
+/// not within.)
+fn within_trace(distance: f64, sine: f64, off: f64, reach: f64) -> bool {
+    distance <= reach && distance * sine <= off
+}
+
+/// How far the point of a trace at `t` lies from the two surfaces at its UV points, summed, each
+/// at least the trace's tolerance `tol_3d`. Measured, not read off the trace's deviation: that is
+/// the largest the marcher saw at its own points, and a trace of long steps can lie a hundred
+/// times that off between them.
+fn trace_off(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    [c3, uv @ ..]: [&Curve; 3],
+    t: f64,
+    tol_3d: f64,
+) -> Result<f64> {
+    let p = c3.evaluate_point(k, t)?;
+    let mut off = 0.0;
+    for (surface, c) in surfaces.iter().zip(uv) {
+        let q = c.evaluate_point(k, t)?;
+        let q = surface.evaluate_point(k, Point2::new(q.x, q.y))?;
+        off += p.distance(q).max(tol_3d);
+    }
+    Ok(off)
+}
+
+/// The point of `c` nearest `p`, its parameter and distance; `None` where the drop finds none.
+fn nearest_on(k: &Kernel, c: &Curve, p: Point3, tol: f64) -> Result<Option<(f64, f64)>> {
+    let ivl = c.natural_interval();
+    let drop = c.drop_point(k, &ivl, p, None, tol, None, SolverOperation::Minimize);
+    Ok(ignored(drop)?
+        .filter(|d| d.success)
+        .map(|d| (d.parameter, d.distance)))
+}
+
+/// Whether the intersection curve `a` (its 3D curve, then its two UV curves) runs along `b`:
+/// from each of [`REPEAT_SAMPLES`] points inside it, `b` is no further away than two traces of
+/// one crossing can be, at the same place of both surfaces (the two sides of a seam are not one
+/// curve), with the surfaces crossing there in the same sense (the two crossings that bound a
+/// thin lens are not one curve).
+///
+/// How far apart that is depends on the angle ([`within_trace`]). The UV images (`|du| |S_u| +
+/// |dv| |S_v|`, each traced apart from the 3D curve) get twice that. Two different crossings of
+/// one sense have a crossing of the other sense between them, so curves this near each other, end
+/// to end and in one sense, are one.
+fn runs_along(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    tol_3d: f64,
+    reach: f64,
+    a: [&Curve; 3],
+    b: [&Curve; 3],
+) -> Result<bool> {
+    let ([a3, a_uv @ ..], [b3, b_uv @ ..]) = (a, b);
+    let ivl = a3.natural_interval();
+    for i in 1..=REPEAT_SAMPLES {
+        let t = ivl.evaluate(f64::from(i) / f64::from(REPEAT_SAMPLES + 1));
+        let Some((s, distance)) = nearest_on(k, b3, a3.evaluate_point(k, t)?, tol_3d)? else {
+            return Ok(false);
+        };
+        let mut normals = [[Vec3::ZERO; 2]; 2];
+        // how far apart the two UV images are, on the surface they are further apart on
+        let mut apart = 0.0_f64;
+        for (((surface, uv_a), uv_b), [n_a, n_b]) in
+            surfaces.iter().zip(a_uv).zip(b_uv).zip(&mut normals)
+        {
+            let (pa, pb) = (uv_a.evaluate_point(k, t)?, uv_b.evaluate_point(k, s)?);
+            let (pa, pb) = (Point2::new(pa.x, pa.y), Point2::new(pb.x, pb.y));
+            let ders = surface.evaluate(k, pa, 1, 1, EvaluateFlags::default())?;
+            let (Some(su), Some(sv)) = (
+                ders.get(1).and_then(|r| r.first()),
+                ders.first().and_then(|r| r.get(1)),
+            ) else {
+                return Ok(false);
+            };
+            let moved = (pa.x - pb.x).abs() * su.length() + (pa.y - pb.y).abs() * sv.length();
+            if !moved.is_finite() {
+                return Ok(false);
+            }
+            apart = apart.max(moved);
+            *n_a = surface.evaluate_normal(k, pa, Side::Right, Side::Right)?;
+            *n_b = surface.evaluate_normal(k, pb, Side::Right, Side::Right)?;
+        }
+        let [[a1, b1], [a2, b2]] = normals;
+        let (cross_a, cross_b) = (a1.cross(a2), b1.cross(b2));
+        let sine = cross_a.length().min(cross_b.length());
+        let off = trace_off(k, surfaces, a, t, tol_3d)? + trace_off(k, surfaces, b, s, tol_3d)?;
+        let near = |d: f64| within_trace(d, sine, off, reach);
+        if !(near(distance) && near(0.5 * apart)) || cross_a.dot(cross_b) <= 0.0 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// An end tangent within this sine of its end span is smooth ([`end_turn`]): a span's own
+/// curvature, not a hook.
+const SMOOTH_END: f64 = 1e-3;
+
+/// The sine of the angle by which `c` turns within its first or its last knot span, the larger:
+/// between the tangent at the end and the chord of the span; 1 where it turns back or has no
+/// tangent there. A trace that turned at a singular point from one branch onto the other holds
+/// one tangent there, on neither branch, and its pieces end in a hook ([`leave_along_branch`]
+/// straightens only one within the trace's tolerance).
+fn end_turn(k: &Kernel, c: &Curve) -> Result<f64> {
+    let (knots, _) = c.knots(k, None)?;
+    let mut inward = knots.clone();
+    inward.reverse();
+    let mut worst = 0.0_f64;
+    for (ts, last) in [(knots, false), (inward, true)] {
+        let mut ts = ts.into_iter();
+        let (Some(end), Some(next)) = (ts.next(), ts.next()) else {
+            return Ok(1.0);
+        };
+        let ders = c.evaluate(k, end, 1, last, true)?;
+        let (Some(&p), Some(&d)) = (ders.first(), ders.get(1)) else {
+            return Ok(1.0);
+        };
+        let into = if last { -d } else { d };
+        let chord = c.evaluate_point(k, next)? - p;
+        let (Some((_, into)), Some((_, chord))) = (into.length_and_unit(), chord.length_and_unit())
+        else {
+            return Ok(1.0);
+        };
+        if into.dot(chord) <= 0.0 {
+            return Ok(1.0);
+        }
+        worst = worst.max(into.cross(chord).length());
+    }
+    Ok(worst)
+}
+
+/// The furthest the trace `c` lies from its surfaces ([`trace_off`]) at [`REPEAT_SAMPLES`] points
+/// inside it.
+fn worst_off(k: &Kernel, surfaces: [&Surface; 2], c: [&Curve; 3], tol_3d: f64) -> Result<f64> {
+    let ivl = c[0].natural_interval();
+    let mut worst = 0.0_f64;
+    for i in 1..=REPEAT_SAMPLES {
+        let t = ivl.evaluate(f64::from(i) / f64::from(REPEAT_SAMPLES + 1));
+        worst = worst.max(trace_off(k, surfaces, c, t, tol_3d)?);
+    }
+    Ok(worst)
+}
+
+/// Not the fork's (tangency-labs/solidcraft#36413): keeps one of the crossing curves that are the
+/// same piece of the intersection: one on its surfaces ([`worst_off`]) before one that strays from
+/// them, then the one whose ends hook least ([`end_turn`]), of those with smooth ends the one of
+/// least deviation (the first of equals).
+///
+/// Two passes find crossing curves: the marcher, and the tangent tracer's branches through the
+/// points where the surfaces touch. A branch that runs on through such a point covers several of the
+/// marcher's curves, which stop there, so neither pass sees the other's as its own; split at
+/// that point ([`split_curves_at_singular_points`]), its pieces are the curves already found.
+/// The offsets of two neighbouring sides of a loft whose crease closes at a middle section meet
+/// in one such curve, and each of its pieces came back up to five times: the mate, which joins an
+/// end only to the one end that continues it, took every joint for a branching.
+///
+/// Two curves are one piece when their ends are the same two points within `10 tol_3d` (in either
+/// order) and each runs along the other (`runs_along`). Closed and degenerate curves and the
+/// other types are left.
+///
+/// # Errors
+///
+/// Those of the curve and surface evaluations.
+pub(crate) fn drop_repeated_curves(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    tol_3d: f64,
+    size: f64,
+    curves: &mut TsectCurves,
+) -> Result<()> {
+    // (the splits' own measure of a point at a curve's end)
+    let (joint, reach) = (10.0 * tol_3d, node_reach(tol_3d, size));
+    // each curve that can repeat another: its place in the arrays and its two ends
+    let mut open = Vec::new();
+    for (i, (c, kind)) in curves.curves_3d.iter().zip(&curves.curve_types).enumerate() {
+        if !matches!(kind, TsectCurveType::Crossing | TsectCurveType::NearTangent)
+            || c.is_degenerate(k, EFF_ZERO, None)?
+        {
+            continue;
+        }
+        let ivl = c.natural_interval();
+        let ends = [
+            c.evaluate_point(k, ivl.min())?,
+            c.evaluate_point(k, ivl.max())?,
+        ];
+        if ends[0].distance(ends[1]) > joint {
+            open.push((i, ends));
+        }
+    }
+    let family = |i: usize| -> Option<[&Curve; 3]> {
+        let [uv1, uv2] = &curves.uv_curves;
+        Some([curves.curves_3d.get(i)?, uv1.get(i)?, uv2.get(i)?])
+    };
+    // whether the curve `i` is a better trace of the piece than `j`
+    let better = |i: usize, j: usize| -> Result<bool> {
+        let (Some(a), Some(b)) = (family(i), family(j)) else {
+            return Ok(false);
+        };
+        // within ten tolerances of each surface is on them
+        let on = 20.0 * tol_3d;
+        let off_a = worst_off(k, surfaces, a, tol_3d)?.max(on);
+        let off_b = worst_off(k, surfaces, b, tol_3d)?.max(on);
+        if off_a != off_b {
+            return Ok(off_a < off_b);
+        }
+        let turn_a = end_turn(k, a[0])?.max(SMOOTH_END);
+        let turn_b = end_turn(k, b[0])?.max(SMOOTH_END);
+        let deviation = |i: usize| curves.deviations.get(i).copied().unwrap_or(f64::INFINITY);
+        Ok(turn_a < turn_b || (turn_a == turn_b && deviation(i) < deviation(j)))
+    };
+    let mut kept: Vec<(usize, [Point3; 2])> = Vec::new();
+    let mut repeated = Vec::new();
+    for (i, ends) in open {
+        let mut same = None;
+        for (at, &(j, other)) in kept.iter().enumerate() {
+            let meet = |p: Point3, q: Point3| p.distance(q) <= joint;
+            let along = meet(ends[0], other[0]) && meet(ends[1], other[1]);
+            let against = meet(ends[0], other[1]) && meet(ends[1], other[0]);
+            if !(along || against) {
+                continue;
+            }
+            let (Some(a), Some(b)) = (family(i), family(j)) else {
+                continue;
+            };
+            if runs_along(k, surfaces, tol_3d, reach, a, b)?
+                && runs_along(k, surfaces, tol_3d, reach, b, a)?
+            {
+                same = Some((at, j));
+                break;
+            }
+        }
+        match same {
+            Some((at, j)) if better(i, j)? => {
+                repeated.push(j);
+                if let Some(slot) = kept.get_mut(at) {
+                    *slot = (i, ends);
+                }
+            }
+            Some(_) => repeated.push(i),
+            None => kept.push((i, ends)),
+        }
+    }
+    repeated.sort_unstable();
+    for i in repeated.into_iter().rev() {
+        remove_curve(curves, i);
     }
     Ok(())
 }
@@ -2616,5 +2902,189 @@ mod tests {
                 "piece {piece} end {end}: {next:?}"
             );
         }
+    }
+
+    /// The plane z = 0 over `[-1, 1]^2` and a second surface over it, `z` at its four corners
+    /// `(-1, -1), (-1, 1), (1, -1), (1, 1)`: bilinear, both `u = (x + 1) / 2`, `v = (y + 1) / 2`.
+    fn over_the_plane(z: [f64; 4]) -> [Surface; 2] {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as Patch;
+        [[0.0; 4], z].map(|[a, b, c, d]| {
+            let net = vec![
+                vec![
+                    CPoint::new(-1.0, -1.0, a, NOW),
+                    CPoint::new(-1.0, 1.0, b, NOW),
+                ],
+                vec![
+                    CPoint::new(1.0, -1.0, c, NOW),
+                    CPoint::new(1.0, 1.0, d, NOW),
+                ],
+            ];
+            let knots = vec![0.0, 0.0, 1.0, 1.0];
+            let net = Patch::new(net, 1, 1, knots.clone(), knots).unwrap();
+            Surface::from(BSplineSurface::from_gw_nurb(&net))
+        })
+    }
+
+    /// The trace of degree one through the points `(x, y)` in the plane z = 0.
+    fn trace(points: &[(f64, f64)]) -> [Curve; 3] {
+        let last = points.len() - 1;
+        let mut knots = vec![0.0];
+        knots.extend((0..=last).map(|i| i as f64));
+        knots.push(last as f64);
+        trace_with(points, 1, &knots)
+    }
+
+    /// The trace in the plane z = 0 with the control points `(x, y)`: its 3D curve and its UV
+    /// curve on either surface of [`over_the_plane`].
+    fn trace_with(points: &[(f64, f64)], degree: usize, knots: &[f64]) -> [Curve; 3] {
+        let curve = |at: &dyn Fn(f64, f64) -> CPoint| {
+            let pw = points.iter().map(|&(x, y)| at(x, y)).collect();
+            let nurb = Nurb::new(pw, degree, knots.to_vec()).unwrap();
+            Curve::from(BSplineCurve::from_gw_nurb(3, &nurb))
+        };
+        let uv = |x: f64, y: f64| CPoint::new((x + 1.0) / 2.0, (y + 1.0) / 2.0, NOZ, NOW);
+        [
+            curve(&|x, y| CPoint::new(x, y, 0.0, NOW)),
+            curve(&uv),
+            curve(&uv),
+        ]
+    }
+
+    /// `traces` with their deviations, all crossing curves.
+    fn found(traces: Vec<([Curve; 3], f64)>) -> TsectCurves {
+        let mut out = TsectCurves {
+            curves_3d: Vec::new(),
+            uv_curves: [Vec::new(), Vec::new()],
+            curve_types: Vec::new(),
+            deviations: Vec::new(),
+        };
+        for ([c3, uv1, uv2], deviation) in traces {
+            out.curves_3d.push(c3);
+            out.uv_curves[0].push(uv1);
+            out.uv_curves[1].push(uv2);
+            out.curve_types.push(TsectCurveType::Crossing);
+            out.deviations.push(deviation);
+        }
+        out
+    }
+
+    /// solidcraft#36413: the saddle z = x y meets the plane z = 0 along both axes, which cross at
+    /// the origin, where the surfaces touch. A trace that came in along the x axis and left along
+    /// the y axis, cutting the corner 1e-4 from the origin, lies within `(1e-4)^2 / 4` of the
+    /// saddle, yet its sine never falls below about 7e-5 (the sine at `(x, y)` is
+    /// `sqrt(x^2 + y^2)` to first order). It is split in two there, both ending at the origin.
+    #[test]
+    fn a_trace_that_turns_at_a_branch_point_is_split_there() {
+        let k = Kernel::default();
+        let [plane, saddle] = over_the_plane([1.0, -1.0, -1.0, 1.0]);
+        let e = 1e-4;
+        let [c3, uv1, uv2] = trace(&[(-1.0, 0.0), (-e, 0.0), (0.0, e), (0.0, 1.0)]);
+        let domain = Extent2d::from_points(Point2::new(0.0, 0.0), Point2::new(1.0, 1.0));
+        let (mut c3, mut uv1, mut uv2) = (vec![c3], vec![uv1], vec![uv2]);
+        let mut types = vec![TsectCurveType::Crossing];
+        let mut deviations = vec![1e-8];
+        split_curves_at_singular_points(
+            &k,
+            &plane,
+            &saddle,
+            1e-6,
+            [domain; 2],
+            2.0,
+            &mut c3,
+            &mut uv1,
+            &mut uv2,
+            &mut types,
+            &mut deviations,
+        )
+        .unwrap();
+        assert_eq!(c3.len(), 2);
+        let at = |c: &Curve, last: bool| {
+            let ivl = c.natural_interval();
+            c.evaluate_point(&k, if last { ivl.max() } else { ivl.min() })
+                .unwrap()
+        };
+        assert!(at(&c3[0], false).distance(Vec3::new(-1.0, 0.0, 0.0)) < 1e-12);
+        assert!(at(&c3[0], true).distance(Vec3::ZERO) < 1e-9);
+        assert!(at(&c3[1], false).distance(Vec3::ZERO) < 1e-9);
+        assert!(at(&c3[1], true).distance(Vec3::new(0.0, 1.0, 0.0)) < 1e-12);
+    }
+
+    /// solidcraft#36413: the planes z = 0 and z = x cross along the y axis at 45 degrees. Of four
+    /// traces of it, one the other way round, one 2e-3 off at its middle that claims the least
+    /// deviation, and one that leaves its end in a hook, the true one is left. (The tolerance is
+    /// 1e-4, so 2e-3 is off the surfaces: the ten tolerances of a trace on them are 1e-3.)
+    #[test]
+    fn a_crossing_found_again_is_reported_once_by_its_best_trace() {
+        let k = Kernel::default();
+        let [plane, slope] = over_the_plane([-1.0, -1.0, 1.0, 1.0]);
+        let straight = || trace(&[(0.0, -1.0), (0.0, 0.0), (0.0, 1.0)]);
+        let reversed = trace(&[(0.0, 1.0), (0.0, 0.0), (0.0, -1.0)]);
+        // off in 3D only: its UV curves keep to the crossing
+        let [bulged, ..] = trace(&[(0.0, -1.0), (2e-3, 0.0), (0.0, 1.0)]);
+        let [_, uv1, uv2] = straight();
+        let stray = [bulged, uv1, uv2];
+        // it leaves its first end at 45 degrees to the crossing
+        let hooked = trace_with(
+            &[(0.0, -1.0), (1e-4, 1e-4 - 1.0), (0.0, -0.999), (0.0, 1.0)],
+            2,
+            &[0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0],
+        );
+        let mut curves = found(vec![
+            (stray, 0.0),
+            (hooked, 0.0),
+            (reversed, 2e-5),
+            (straight(), 1e-5),
+        ]);
+        drop_repeated_curves(&k, [&plane, &slope], 1e-4, 2.0, &mut curves).unwrap();
+        assert_eq!(curves.curves_3d.len(), 1);
+        assert_eq!(curves.uv_curves.each_ref().map(Vec::len), [1, 1]);
+        assert_eq!(curves.curve_types.len(), 1);
+        assert_eq!(curves.deviations, [1e-5]);
+        for y in [-0.7, 0.0, 0.4] {
+            let on = nearest_on(&k, &curves.curves_3d[0], Vec3::new(0.0, y, 0.0), 1e-9);
+            assert!(on.unwrap().unwrap().1 < 1e-12, "y = {y}");
+        }
+    }
+
+    /// Curves with the same two ends that are not one crossing are all kept: the saddle z = x y
+    /// cut by a trace out along a branch and one round it, and the two sides of a thin lens, which
+    /// the surfaces cross in opposite senses.
+    #[test]
+    fn curves_between_the_same_ends_that_differ_are_kept() {
+        let k = Kernel::default();
+        let [plane, slope] = over_the_plane([-1.0, -1.0, 1.0, 1.0]);
+        let mut curves = found(vec![
+            (trace(&[(0.0, -1.0), (0.0, 1.0)]), 0.0),
+            (trace(&[(0.0, -1.0), (0.1, 0.0), (0.0, 1.0)]), 0.0),
+        ]);
+        drop_repeated_curves(&k, [&plane, &slope], 1e-4, 2.0, &mut curves).unwrap();
+        assert_eq!(curves.curves_3d.len(), 2);
+
+        // the trough z = (2 u - 1)^2 - h^2 dips below the plane z = 0 between u = (1 -+ h) / 2:
+        // two crossings h apart at the sine 4 h, where a trace may lie tol / (4 h) off
+        let h = 1e-3;
+        let (floor, trough) = (patch(&[0.0, 0.0]), {
+            // Bernstein coefficients of (2 u - 1)^2 - h^2
+            patch(&[1.0 - h * h, -1.0 - h * h, 1.0 - h * h])
+        });
+        let side = |u: f64| {
+            let line = |z: f64| {
+                let pw = vec![CPoint::new(u, 0.0, z, NOW), CPoint::new(u, 1.0, z, NOW)];
+                let knots = vec![0.0, 0.0, 1.0, 1.0];
+                Curve::from(BSplineCurve::from_gw_nurb(
+                    3,
+                    &Nurb::new(pw, 1, knots).unwrap(),
+                ))
+            };
+            [line(0.0), line(NOZ), line(NOZ)]
+        };
+        let tol = 1e-4;
+        let mut curves = found(vec![
+            (side((1.0 - h) / 2.0), 0.0),
+            (side((1.0 + h) / 2.0), 0.0),
+        ]);
+        drop_repeated_curves(&k, [&floor, &trough], tol, 2.0, &mut curves).unwrap();
+        assert_eq!(curves.curves_3d.len(), 2);
     }
 }
