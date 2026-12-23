@@ -336,7 +336,7 @@ pub struct OffsetExecutive {
     pub(super) eliminated_bands: Vec<(FaceId, [FaceId; 2])>,
     /// Not upstream (solidcraft#19904): each rail of those bands and the rail opposite it,
     /// over the same angles on the band's other side: the edges the neighbours' new surfaces
-    /// are mated across.
+    /// are mated across. Those of a collapsed round whole round an axis too (solidcraft#38034).
     pub(super) band_opposites: BTreeMap<EdgeId, EdgeId>,
     /// Not upstream (solidcraft#16983): the offset faces with an edge whose offset is
     /// inverted (its neighbours' offsets crossed over it; `TrimmedEdge`), which

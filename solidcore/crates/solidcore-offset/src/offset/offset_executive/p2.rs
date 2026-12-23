@@ -2566,6 +2566,7 @@ impl OffsetExecutive {
             && self.operation() != OffsetOperation::LocalOperation
         {
             self.eliminate_closed_bands(kernel, original, notifications)?;
+            self.pair_ring_rounds(kernel, original, notifications)?;
         }
         // Not upstream (#18239): an inset whose opposite planar walls meet (a square boss
         // inset by half its width) is refused, as a round's collapse is below, unless the
@@ -4089,6 +4090,55 @@ impl OffsetExecutive {
             }
         }
         self.set_eliminated_bands(&bands);
+        Ok(())
+    }
+
+    /// Not upstream (solidcraft#38034): records the opposite rails ([`Self::band_opposites`]) of
+    /// each round of `original` that runs whole round an axis (`eliminated_strip::ring_round`: a
+    /// cup's bottom edge) and that the inset by the offset distance collapses. Its neighbours'
+    /// offsets are mated across it, arc by arc, and each neighbour's seam cuts its own rail: the
+    /// rails are cut at the same angles first (`band_pairs`). With the seam of one neighbour
+    /// turned (`shell_seams`), that rail had two arcs and the other one, no arc had one
+    /// opposite, and the round was refused as one that cannot be bridged.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries, the surface evaluations, the round's inset and the edge
+    /// splits.
+    fn pair_ring_rounds(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &mut Brep,
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<()> {
+        let unmoved = self.shell_faces().to_vec();
+        let (wall, tangency) = (self.offset_distance(), self.tangency_tol_degrees());
+        for face in bp1::faces(original, None)? {
+            if unmoved.contains(&face) || self.is_collapsed_face(face) {
+                continue;
+            }
+            let Some(beside) =
+                super::eliminated_strip::ring_round(kernel, original, face, tangency, &unmoved)?
+            else {
+                continue;
+            };
+            if beside.iter().any(|&f| self.is_collapsed_face(f))
+                || !inset_face_collapses(kernel, original, face, wall)?
+            {
+                continue;
+            }
+            let pairs = crate::topology::brep::local_operation::band_pairs(
+                kernel,
+                original,
+                face,
+                beside,
+                notifications,
+            )?;
+            for (a, b) in pairs.into_iter().flatten() {
+                self.band_opposites.insert(a, b);
+                self.band_opposites.insert(b, a);
+            }
+        }
         Ok(())
     }
 

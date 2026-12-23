@@ -8,6 +8,7 @@
 //! |------|----------|
 //! | [`rails`] | none |
 //! | [`band`] | none |
+//! | [`ring_round`] | none |
 //! | [`spherical_strip_rails`] | none |
 //!
 //! **The event.** A plane face P of one loop, each edge shared with one other face,
@@ -67,6 +68,13 @@
 //! circles, and `P'` is empty once both rails are convex and the inset ridge circle `N1' ∩ N2'`
 //! has crossed onto or inside `P'`'s material side while staying off the axis and non-tangent.
 //! The band's sides are then mated arc by arc (`OffsetExecutive::eliminate_closed_bands`).
+//!
+//! **Rounds that run whole round an axis** (solidcraft#38034). A round of such an edge collapses
+//! where its radius is at most `d`, as any round does, and its neighbours' offsets are mated
+//! across it. Its two rails are circles too, each cut where a seam ends on it: with the seam of
+//! one neighbour turned clear of a notch, that rail has two arcs and the other one, and no arc
+//! has one opposite. So its rails are cut and paired as a band's are
+//! (`OffsetExecutive::pair_ring_rounds`).
 //!
 //! **Sectors of a band** (solidcraft#31609). Where the chamfer between a side and a bottom
 //! runs on round a rounded corner, the corner's piece is a sector of such a cone: one loop of
@@ -1803,22 +1811,14 @@ fn closed_section(
     Ok(None)
 }
 
-/// The two neighbours of original face `p` where it is a band of revolution whose inset by
-/// `d` is empty between them (the module notes, "Bands of revolution"), `tan_tol_deg` the
-/// tangency tolerance and `unmoved` the faces the offset leaves in place. `None` for any
-/// other face.
+/// The two neighbours of original face `p` where it is on the body's outside and each of its
+/// edges but its seams is shared with one of two other faces, neither of them `unmoved` (the
+/// faces the offset leaves in place). `None` for any other face.
 ///
 /// # Errors
 ///
-/// Those of the topology queries and the surface evaluations.
-pub(super) fn band(
-    k: &Kernel,
-    b: &Brep,
-    p: FaceId,
-    d: f64,
-    tan_tol_deg: f64,
-    unmoved: &[FaceId],
-) -> Result<Option<[FaceId; 2]>> {
+/// Those of the topology queries.
+fn between_two(b: &Brep, p: FaceId, unmoved: &[FaceId]) -> Result<Option<[FaceId; 2]>> {
     // the face is on the body's outside, as a strip is
     let Some(fu) = face2::outer_faceuse(b, p)? else {
         return Ok(None);
@@ -1851,9 +1851,70 @@ pub(super) fn band(
     let &[f1, f2] = beside.as_slice() else {
         return Ok(None);
     };
-    if unmoved.contains(&f1) || unmoved.contains(&f2) {
+    Ok((!unmoved.contains(&f1) && !unmoved.contains(&f2)).then_some([f1, f2]))
+}
+
+/// The two neighbours of original face `p` where it runs whole round an axis between them,
+/// tangent to both along every edge (a round of a circular edge), and they are planes,
+/// cylinders, cones or spheres about that axis; `tan_tol_deg` the tangency tolerance and
+/// `unmoved` the faces the offset leaves in place. `None` for any other face.
+///
+/// # Errors
+///
+/// Those of the topology queries, the tangency test and the surface evaluations.
+pub(super) fn ring_round(
+    k: &Kernel,
+    b: &mut Brep,
+    p: FaceId,
+    tan_tol_deg: f64,
+    unmoved: &[FaceId],
+) -> Result<Option<[FaceId; 2]>> {
+    let Some([f1, f2]) = between_two(b, p, unmoved)? else {
         return Ok(None);
+    };
+    let faces = [p, f1, f2];
+    let Some((origin, axis)) = band_axis(b, faces)? else {
+        return Ok(None);
+    };
+    let ang_tol = Meridian::axis_tol(b, &faces, origin, b.tolerance())?;
+    for f in [f1, f2] {
+        if meridian_curve(k, b, f, origin, axis, ang_tol)?.is_none() {
+            return Ok(None);
+        }
     }
+    for e in face4::edges(b, p, None, false, None)? {
+        if edge::faces(b, e, None)?.iter().all(|&f| f == p) {
+            continue;
+        }
+        let Some(&u) = edge::edgeuses(b, e, None, None)?.first() else {
+            return Ok(None);
+        };
+        if !eu2::is_tangent_sector(k, b, u, tan_tol_deg, false, true)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some([f1, f2]))
+}
+
+/// The two neighbours of original face `p` where it is a band of revolution whose inset by
+/// `d` is empty between them (the module notes, "Bands of revolution"), `tan_tol_deg` the
+/// tangency tolerance and `unmoved` the faces the offset leaves in place. `None` for any
+/// other face.
+///
+/// # Errors
+///
+/// Those of the topology queries and the surface evaluations.
+pub(super) fn band(
+    k: &Kernel,
+    b: &Brep,
+    p: FaceId,
+    d: f64,
+    tan_tol_deg: f64,
+    unmoved: &[FaceId],
+) -> Result<Option<[FaceId; 2]>> {
+    let Some([f1, f2]) = between_two(b, p, unmoved)? else {
+        return Ok(None);
+    };
     // the neighbours' circle after the inset lies off the axis too: the ridge moves on a
     // line, so it does all the way
     let ridge = closed_section(k, b, [p, f1, f2], d, tan_tol_deg)?;
