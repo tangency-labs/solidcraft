@@ -6268,6 +6268,18 @@ pub fn base_global_surface_intersect_in<O: SolutionObject + Copy + PartialEq>(
     }
 }
 
+/// Whether the tube of `t` stays clear of the torus's axis by more than the tolerance of the
+/// coaxial intersection (`approx_tol_3d`, or without one that intersection's own default for
+/// the torus's size). The closed form of two coaxial tori meets their tubes' circles in one
+/// plane through the axis, on one side of it. A tube that reaches over the axis (a minor
+/// radius above the major one) also meets the other torus's tube on the far side, in circles
+/// that meeting doesn't show.
+fn clear_of_axis(t: &Torus, approx_tol_3d: Option<f64>) -> bool {
+    let (major, minor) = (t.major_radius(), t.minor_radius());
+    let tol = approx_tol_3d.unwrap_or(EFF_ZERO_SQRT * (1.0 + 2.0 * (major + minor)));
+    major - minor > tol
+}
+
 /// The special cases of the torus `t` (held by `this`, over `uv_domain`) against `other`,
 /// into `out`, and whether the general intersection is still needed: the inherited
 /// `SmSurfOfRevolution::GlobalSurfaceIntersect`. The plane case runs the inherited
@@ -6282,7 +6294,8 @@ pub fn base_global_surface_intersect_in<O: SolutionObject + Copy + PartialEq>(
 /// meet in their exact circles. So do two tori about one axis (an `SmTorus` is not
 /// `SmSurfOfRevolution_TYPE` there), whose crossings were fitted curves
 /// (tangency-labs/solidcraft#29892). Two tori that share a stretch of their tubes keep the
-/// general intersection, which gives that region its UV curves.
+/// general intersection, which gives that region its UV curves, and so do two tori of which
+/// one reaches the axis ([`clear_of_axis`]).
 #[allow(clippy::too_many_arguments)]
 fn torus_special_cases_into(
     t: &Torus,
@@ -6328,6 +6341,12 @@ fn torus_special_cases_into(
         )?,
         SurfaceKind::Sphere(o) => revolved(o.as_ref(), out)?,
         SurfaceKind::Cone(o) => revolved(o.as_ref(), out)?,
+        // (a torus that reaches its axis has circles the generators don't show)
+        SurfaceKind::Torus(o)
+            if !clear_of_axis(t, approx_tol_3d) || !clear_of_axis(o.as_ref(), approx_tol_3d) =>
+        {
+            true
+        }
         SurfaceKind::Torus(o) => {
             revolved(o.as_ref(), out)?
                 || out.curve_types.iter().any(|ty| {
@@ -11671,6 +11690,101 @@ mod order_dependence_tests {
             );
             assert_eq!(points(&k, &got), points(&k, &want), "{what}");
             assert_eq!(got.curve_types, want.curve_types, "{what}");
+        }
+    }
+
+    /// A torus that reaches its axis meets another about it on both sides of the axis, so two
+    /// tori of which one does keep the general intersection, to the last bit. By hand, two of
+    /// R 2 and r 3 with their middles 4 apart meet in four circles. On one side their tubes
+    /// (rho - 2)² + z² = 9 and (rho - 2)² + (z - 4)² = 9 meet at z = 2, rho = 2 ± √5, the
+    /// inner one past the axis. The first tube and the second's far side,
+    /// (rho + 2)² + (z - 4)² = 9, meet at rho = ±1/√2, z = 2 ± 1/√2. The limit is the
+    /// tolerance: given 1e-3, a tube 2e-3 clear of the axis takes the closed form, and one
+    /// 5e-4 clear of it doesn't.
+    #[test]
+    fn tori_that_reach_their_axis_keep_the_general_intersection() {
+        let k = Kernel::default();
+        // (R and r of the first; R, r and height of the second)
+        for ((major, minor), (major2, minor2, h)) in [
+            ((2.0, 3.0), (2.0, 3.0, 4.0)),
+            ((2.0, 3.0), (5.0, 4.5, 1.0)),
+            ((2.0, 3.0), (2.0, 2.0, 3.0)),
+            ((3.0, 3.0), (3.0, 3.0, 2.0)),
+            ((3.0, 3.0), (5.0, 3.0, 1.0)),
+        ] {
+            let a = torus_at(&k, &frame(0.0), major, minor);
+            let b = torus_at(&k, &frame(h), major2, minor2);
+            for (first, second) in [(&a, &b), (&b, &a)] {
+                let (got, want) = (
+                    torus_pair(&k, first, second, None),
+                    torus_pair_in_general(&k, first, second, None),
+                );
+                let what = format!("R {major} r {minor}, R {major2} r {minor2} h {h}");
+                assert_eq!(points(&k, &got), points(&k, &want), "{what}");
+                assert_eq!(got.curve_types, want.curve_types, "{what}");
+            }
+        }
+
+        let tol = 1e-4;
+        let (five, half) = (5.0f64.sqrt(), 0.5f64.sqrt());
+        let pair = [0.0, 4.0].map(|z| torus_at(&k, &frame(z), 2.0, 3.0));
+        let found = points(&k, &torus_pair(&k, &pair[0], &pair[1], Some(tol)));
+        let on = |c: &[Point3], (z, rho): (f64, f64)| {
+            c.iter()
+                .all(|p| det::hypot(det::hypot(p.x, p.y) - rho, p.z - z) <= tol)
+        };
+        let circles = [
+            (2.0, five + 2.0),
+            (2.0, five - 2.0),
+            (2.0 - half, half),
+            (2.0 + half, half),
+        ];
+        for circle in circles {
+            assert!(
+                found.iter().any(|c| on(c, circle)),
+                "no curve on {circle:?}"
+            );
+        }
+        for c in &found {
+            assert!(circles.iter().any(|&circle| on(c, circle)), "{c:?}");
+        }
+
+        for (gap, exact) in [(2e-3, true), (5e-4, false)] {
+            let pair = [0.0, 2.0].map(|z| torus_at(&k, &frame(z), 3.0, 3.0 - gap));
+            let out = torus_pair(&k, &pair[0], &pair[1], Some(1e-3));
+            assert_eq!(out.curves_3d.len(), 2, "gap {gap}");
+            for c in &out.curves_3d {
+                assert_eq!(
+                    matches!(c.kind(), CurveKind::Ellipse(_)),
+                    exact,
+                    "gap {gap}"
+                );
+            }
+        }
+    }
+
+    /// Two tori that cross at a shallow angle have the label every pair of revolved surfaces
+    /// has at that angle: tangent below two degrees. Tubes of r 8 overlapping by g cross at
+    /// 2 acos(1 - g / 16): 0.18 degrees for 2e-5, 1.28 for 1e-3 and 4.05 for 1e-2. A cylinder
+    /// or a revolved line at rho = 30 + 8 cos of that angle crosses the torus at it too.
+    #[test]
+    fn tori_crossing_at_a_shallow_angle_are_labelled_as_other_revolved_pairs() {
+        let k = Kernel::default();
+        let first = torus_at(&k, &frame(0.0), 30.0, 8.0);
+        for (g, ty) in [
+            (2e-5, TsectCurveType::Tangent),
+            (1e-3, TsectCurveType::Tangent),
+            (1e-2, TsectCurveType::Crossing),
+        ] {
+            let rho = 30.0 + 8.0 * det::cos(2.0 * det::acos(1.0 - g / 16.0));
+            for (what, second) in [
+                ("torus", torus_at(&k, &frame(16.0 - g), 30.0, 8.0)),
+                ("cylinder", cylinder(&k, rho)),
+                ("line", revolved_line(&k, rho)),
+            ] {
+                let out = torus_pair(&k, &first, &second, None);
+                assert_eq!(out.curve_types, [ty; 2], "{what} at {g:e}");
+            }
         }
     }
 

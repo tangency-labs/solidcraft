@@ -324,7 +324,8 @@ first. Any other pair, and every B-spline, procedural blend, offset or curve-bou
 straight to the general intersector. A sphere takes a cylinder as it takes a cone, and a sphere,
 cone, cylinder or surface of revolution first runs the torus's cases against a torus second, with
 the UV curves swapped, so these pairs take the same closed form in either order. Two tori about
-one axis meet in their circles too, except where they share a stretch of their tubes. A surface of
+one axis meet in their circles too, except where they share a stretch of their tubes or where one
+of them reaches the axis (its tube then meets the other's across the axis too). A surface of
 revolution or an extrusion first still sends a cylinder to the general intersector, though the
 cylinder first takes the closed form.
 
