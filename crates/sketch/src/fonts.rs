@@ -1111,6 +1111,7 @@ fn read_font_stamped(path: &Path, known: Option<FileStamp>) -> std::result::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcraft_testkit::named_font;
     use ttf_parser::name_id;
 
     #[cfg(target_os = "linux")]
@@ -1283,38 +1284,6 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// The embedded font with these names and this style, for tests that choose a face: its
-    /// outlines are immaterial. The new name table goes at the end of the file.
-    fn named_font(names: &[(u16, &str)], bold: bool, italic: bool) -> Vec<u8> {
-        let mut bytes = DEFAULT_FONT.to_vec();
-        let tables = usize::from(u16::from_be_bytes(bytes[4..6].try_into().unwrap()));
-        let record = |bytes: &[u8], tag: &[u8; 4]| (0..tables).map(|i| 12 + 16 * i).find(|&r| &bytes[r..r + 4] == tag).unwrap();
-        let os2 = record(&bytes, b"OS/2");
-        let selection = u32::from_be_bytes(bytes[os2 + 8..os2 + 12].try_into().unwrap()) as usize + 62;
-        let regular = u16::from(!bold && !italic);
-        let flags = u16::from(italic) | (u16::from(bold) << 5) | (regular << 6);
-        bytes[selection..selection + 2].copy_from_slice(&flags.to_be_bytes());
-        let (mut table, mut text) = (Vec::new(), Vec::new());
-        for part in [0, names.len(), 6 + 12 * names.len()] {
-            table.extend((part as u16).to_be_bytes());
-        }
-        for (id, name) in names {
-            let utf16: Vec<u8> = name.encode_utf16().flat_map(u16::to_be_bytes).collect();
-            for part in [3, 1, 0x409, *id, utf16.len() as u16, text.len() as u16] {
-                table.extend(part.to_be_bytes());
-            }
-            text.extend(utf16);
-        }
-        table.extend(text);
-        bytes.resize(bytes.len().next_multiple_of(4), 0);
-        let name = record(&bytes, b"name");
-        let (offset, length) = (bytes.len() as u32, table.len() as u32);
-        bytes[name + 8..name + 12].copy_from_slice(&offset.to_be_bytes());
-        bytes[name + 12..name + 16].copy_from_slice(&length.to_be_bytes());
-        bytes.extend(table);
-        bytes
-    }
-
     /// Arial Narrow's files give "Arial" as their typographic family, and the bold one comes
     /// before arialbd.ttf in the folder: bold Arial was set in Arial Narrow Bold (#36607).
     #[test]
@@ -1328,10 +1297,10 @@ mod tests {
         let file = |family: &str, style: &str| format!("{family} {style}.ttf");
         for (style, bold, italic) in styles {
             let full = |family: &str| format!("{family} {style}").trim().to_string();
-            let own = named_font(&[(name_id::FAMILY, "Arial"), (name_id::FULL_NAME, &full("Arial"))], bold, italic);
+            let own = named_font(DEFAULT_FONT, &[(name_id::FAMILY, "Arial"), (name_id::FULL_NAME, &full("Arial"))], bold, italic).unwrap();
             let narrow_names =
                 [(name_id::FAMILY, "Arial Narrow"), (name_id::FULL_NAME, &full("Arial Narrow")), (name_id::TYPOGRAPHIC_FAMILY, "Arial")];
-            let narrow = named_font(&narrow_names, bold, italic);
+            let narrow = named_font(DEFAULT_FONT, &narrow_names, bold, italic).unwrap();
             // Capitals sort before small letters, as ARIALNB.TTF does before arialbd.ttf.
             std::fs::write(both.join(file("arial", style)), own).unwrap();
             for dir in [&both, &narrow_only] {
