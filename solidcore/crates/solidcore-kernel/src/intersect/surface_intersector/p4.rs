@@ -2628,7 +2628,22 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             // value comes back after the extension, so a later pass on this intersector clips
             // as before.
             let forward_last_through = v.intersector().last_through_parameter;
+            let forward_clipping = v.intersector().doing_extension_clipping;
+            let forward_end_point = v.intersector().end_point;
             if v.intersector().doing_extension_clipping && forward_last_through != 0.0 {
+                v.intersector_mut().last_through_parameter = start_param;
+            } else if !opts.extend_after_end
+                && v.intersector().extension_distance > 0.0
+                && forward_end_point.is_some()
+                && start_param > 0.0
+            {
+                // Not upstream (#36260): when only the start extends (e.g. a split arc rim
+                // meeting a seam at its end and an open notch at its start), the forward pass
+                // ends at `end_point` without turning clipping on. Clip the backward extension
+                // to `extension_distance` past `start_param` too, instead of running around
+                // the full circle back to `end_point` and crossing the curve's far continuation.
+                v.intersector_mut().end_point = None;
+                v.intersector_mut().doing_extension_clipping = true;
                 v.intersector_mut().last_through_parameter = start_param;
             }
             if v.intersector().extension_stops_on_closure {
@@ -2650,6 +2665,8 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             let backward = trace_curve_with(v, k, tsp_id, &out.curves_3d);
             v.intersector_mut().extending_back = false;
             v.intersector_mut().extension_closes_at = None;
+            v.intersector_mut().end_point = forward_end_point;
+            v.intersector_mut().doing_extension_clipping = forward_clipping;
             v.intersector_mut().last_through_parameter = forward_last_through;
             backward?;
             if v.intersector().extension_closed {

@@ -35752,6 +35752,156 @@ fn variable_round_along_a_notched_cylinder_rim_is_symmetric_and_seam_independent
         (v_right - 75113.065).abs() < 0.005,
         "volume should match analytic rolling-ball sum ~75113.065: got {v_right:.11}"
     );
+
+    // PR #36260 rev-165: single-picked rims split across a seam (`fillet_variable_from`, #36868)
+    // keep the same parameter-split retry as `fillet_variable_chain_from`, and backward-only arc
+    // extension clipping prevents a short split rim from wrapping behind the cylinder.
+    let make_cyl = |r: f64| {
+        extrude(
+            &[Curve::Arc {
+                center: [0.0, 0.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r,
+                start: SEAM,
+                end: SEAM + 2.0 * PI,
+            }],
+            [0.0, 0.0, 1.0],
+            60.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let check_single_and_chain = |make_body: &dyn Fn() -> Body,
+                                  pick: [f64; 3],
+                                  start: [f64; 3],
+                                  radii: [f64; 2],
+                                  want_faces: usize,
+                                  label: &str| {
+        let b_single = make_body();
+        let seed = edge_at(&b_single, pick);
+        fillet_variable_from(&b_single, seed, start, 1, &[0.0, 0.0, 1.0, 1.0], &radii)
+            .unwrap_or_else(|e| panic!("{label} single-edge failed: {e:?}"));
+        assert!(
+            b_single.check(CheckLevel::All).unwrap().is_valid(),
+            "{label} single-edge invalid"
+        );
+        assert_eq!(b_single.solid_count().unwrap(), 1, "{label} single-edge");
+        assert_eq!(
+            b_single.to_record().unwrap().0.faces.len(),
+            want_faces,
+            "{label} single-edge face count"
+        );
+
+        let b_chain = make_body();
+        let seed_c = edge_at(&b_chain, pick);
+        let chain = tangent_chain(&b_chain, None, &[seed_c], &[], 1.0e-3).unwrap();
+        assert_eq!(chain.members.len(), 2, "{label} seam splits rim into 2");
+        fillet_variable_chain_from(
+            &b_chain,
+            &chain.members,
+            start,
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+            &radii,
+        )
+        .unwrap_or_else(|e| panic!("{label} chain failed: {e:?}"));
+        assert!(
+            b_chain.check(CheckLevel::All).unwrap().is_valid(),
+            "{label} chain invalid"
+        );
+        assert_eq!(b_chain.solid_count().unwrap(), 1, "{label} chain");
+        assert_eq!(
+            b_chain.to_record().unwrap().0.faces.len(),
+            want_faces,
+            "{label} chain face count"
+        );
+        let (v_s, v_c) = (volume(&b_single), volume(&b_chain));
+        assert!(
+            (v_s - v_c).abs() < 1e-6,
+            "{label}: single ({v_s:.9}) and chain ({v_c:.9}) volumes must agree"
+        );
+        v_s
+    };
+
+    // 1. R=20, w=7 notch at 0 deg, 2 -> 1 mm (plus symmetric 1 -> 2 from the other notch side).
+    let rev165_w7 = || {
+        let cyl = make_cyl(20.0);
+        let notch = make_box([17.6, -3.5, 40.0], [5.4, 7.0, 20.0]).unwrap();
+        boolean(cyl, notch, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let x_w7 = (400.0_f64 - 3.5 * 3.5).sqrt();
+    let v_w7_21 = check_single_and_chain(
+        &rev165_w7,
+        [-20.0, 0.0, 60.0],
+        [x_w7, 3.5, 60.0],
+        [2.0, 1.0],
+        9,
+        "R20 w7 0deg 2->1",
+    );
+    let v_w7_12 = check_single_and_chain(
+        &rev165_w7,
+        [-20.0, 0.0, 60.0],
+        [x_w7, -3.5, 60.0],
+        [1.0, 2.0],
+        9,
+        "R20 w7 0deg 1->2",
+    );
+    assert!(
+        (v_w7_21 - v_w7_12).abs() < 1e-6,
+        "R20 w7 symmetric starts must agree: 2->1={v_w7_21:.9}, 1->2={v_w7_12:.9}"
+    );
+
+    // 2. Rotated notches across the remaining rev-165 single-edge regressions.
+    for (r, w, deg, radii) in [
+        (10.0, 4.8, 90.0_f64, [2.0, 1.0]),
+        (20.0, 2.4, 143.0, [2.0, 1.0]),
+        (20.0, 2.4, 270.0, [1.0, 2.0]),
+        (20.0, 4.8, 143.0, [2.0, 1.0]),
+        (20.0, 4.8, 270.0, [1.0, 2.0]),
+    ] {
+        let rad = deg.to_radians();
+        let (c, s) = (rad.cos(), rad.sin());
+        let rot = solidcore_ops::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], rad).unwrap();
+        let make_rot = || {
+            let cyl = make_cyl(r);
+            let notch = make_box([r - 2.4, -0.5 * w, 40.0], [w + 2.4, w, 20.0]).unwrap();
+            notch.transform(&rot).unwrap();
+            boolean(cyl, notch, BooleanOp::Subtract).unwrap().unwrap()
+        };
+        let x0 = (r * r - 0.25 * w * w).sqrt();
+        let y0 = 0.5 * w;
+        let start = [x0 * c - y0 * s, x0 * s + y0 * c, 60.0];
+        let pick = [-r * c, -r * s, 60.0];
+        check_single_and_chain(
+            &make_rot,
+            pick,
+            start,
+            radii,
+            9,
+            &format!("R{r} w{w} {deg}deg {radii:?}"),
+        );
+    }
+
+    // 3. R=30 with a 6 mm wide flat cut at 270 deg, both 1 -> 2 and 2 -> 1 mm.
+    let y_flat = (900.0_f64 - 9.0).sqrt();
+    let make_flat = || {
+        let cyl = make_cyl(30.0);
+        let cut = make_box([-35.0, -35.0, 40.0], [70.0, 35.0 - y_flat, 20.0]).unwrap();
+        boolean(cyl, cut, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    for radii in [[1.0, 2.0], [2.0, 1.0]] {
+        check_single_and_chain(
+            &make_flat,
+            [0.0, 30.0, 60.0],
+            [3.0, -y_flat, 60.0],
+            radii,
+            9,
+            &format!("R30 flat6 270deg {radii:?}"),
+        );
+    }
 }
 
 /// #36260: a variable round over a line-arc-line tangent chain (a D-shaped plate and a box

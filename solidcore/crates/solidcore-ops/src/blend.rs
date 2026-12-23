@@ -10258,152 +10258,216 @@ fn fillet_variable_impl(
     if matches!(start, VariableStart::Point(p) if p.iter().any(|x| !x.is_finite())) {
         return Err(Error::Argument);
     }
-    ConcaveTrim::run_or_retry(|trim| {
-        with_body("fillet_variable", body, |k, b| {
-            let edges = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
-            let Some(&e) = edges.get(edge) else {
-                return Ok(Err(Error::Argument));
-            };
-            if order.is_some() && !b.edge_list().contains(&e) {
-                return Ok(Err(Error::Argument));
-            }
-            let reversed = match start {
-                VariableStart::Vertex(start) => {
-                    let Some(&v) = b.vertex_list().get(start) else {
-                        return Ok(Err(Error::Argument));
-                    };
-                    let Some(reversed) = room::runs_back(b, e, v)? else {
-                        return Ok(Err(Error::Argument));
-                    };
-                    reversed
+    let run = |by_parameter: bool,
+               primary_maps: Option<&[solidcore::geom::extent1d::Extent1d]>,
+               out_maps: Option<&std::cell::Cell<Vec<solidcore::geom::extent1d::Extent1d>>>|
+     -> Result<()> {
+        ConcaveTrim::run_or_retry(|trim| {
+            with_body("fillet_variable", body, |k, b| {
+                let edges = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
+                let Some(&e) = edges.get(edge) else {
+                    return Ok(Err(Error::Argument));
+                };
+                if order.is_some() && !b.edge_list().contains(&e) {
+                    return Ok(Err(Error::Argument));
                 }
-                VariableStart::Point([x, y, z]) => {
-                    let edge = b.edge(e)?;
-                    let Some(curve) = edge.curve.as_ref() else {
-                        return Ok(Err(Error::Argument));
-                    };
-                    let lo = curve.evaluate_point(k, edge.interval.min())?;
-                    let hi = curve.evaluate_point(k, edge.interval.max())?;
-                    let point = Vec3::new(x, y, z);
-                    point_distance(hi, point)?.value < point_distance(lo, point)?.value
-                }
-            };
-            // a law wider than its band's room is no refusal of its own: the round overflows
-            // across the cliff there (docs/generic-blend.md §3.4), and the construction's own
-            // checks refuse what does not build (§3.3 to §3.5)
-            let law = FilletLaw::of_radii(degree, knots, radii, reversed)?.with_section(section);
-            // A seam splits the representation, not the requested round. Give every
-            // continuation its share of one law, rather than ending a variable round
-            // at the seam or repeating the whole law on each piece.
-            let mut chain = vec![e];
-            chain.extend(
-                runs_on_across_seams(k, b, &[e], 10.0)?
-                    .into_iter()
-                    .map(|piece| piece.edge),
-            );
-            let laws = if chain.len() == 1 {
-                vec![law.clone()]
-            } else {
-                // A vertex inside the chain is a seam's, not an end the law can start from.
-                if let VariableStart::Vertex(start) = start {
-                    let Some(&v) = b.vertex_list().get(start) else {
-                        return Ok(Err(Error::Argument));
-                    };
-                    for &piece in chain.iter().skip(1) {
-                        if room::runs_back(b, piece, v)?.is_some() {
+                let reversed = match start {
+                    VariableStart::Vertex(start) => {
+                        let Some(&v) = b.vertex_list().get(start) else {
                             return Ok(Err(Error::Argument));
+                        };
+                        let Some(reversed) = room::runs_back(b, e, v)? else {
+                            return Ok(Err(Error::Argument));
+                        };
+                        reversed
+                    }
+                    VariableStart::Point([x, y, z]) => {
+                        let edge = b.edge(e)?;
+                        let Some(curve) = edge.curve.as_ref() else {
+                            return Ok(Err(Error::Argument));
+                        };
+                        let lo = curve.evaluate_point(k, edge.interval.min())?;
+                        let hi = curve.evaluate_point(k, edge.interval.max())?;
+                        let point = Vec3::new(x, y, z);
+                        point_distance(hi, point)?.value < point_distance(lo, point)?.value
+                    }
+                };
+                // a law wider than its band's room is no refusal of its own: the round overflows
+                // across the cliff there (docs/generic-blend.md §3.4), and the construction's own
+                // checks refuse what does not build (§3.3 to §3.5)
+                let law =
+                    FilletLaw::of_radii(degree, knots, radii, reversed)?.with_section(section);
+                // A seam splits the representation, not the requested round. Give every
+                // continuation its share of one law, rather than ending a variable round
+                // at the seam or repeating the whole law on each piece.
+                let mut chain = vec![e];
+                chain.extend(
+                    runs_on_across_seams(k, b, &[e], 10.0)?
+                        .into_iter()
+                        .map(|piece| piece.edge),
+                );
+                let laws = if chain.len() == 1 {
+                    if by_parameter {
+                        return Ok(Err(Error::NoEffect));
+                    }
+                    vec![law.clone()]
+                } else {
+                    // A vertex inside the chain is a seam's, not an end the law can start from.
+                    if let VariableStart::Vertex(start) = start {
+                        let Some(&v) = b.vertex_list().get(start) else {
+                            return Ok(Err(Error::Argument));
+                        };
+                        for &piece in chain.iter().skip(1) {
+                            if room::runs_back(b, piece, v)?.is_some() {
+                                return Ok(Err(Error::Argument));
+                            }
                         }
                     }
-                }
-                let edge = b.edge(e)?;
-                let curve = edge.curve.as_ref().ok_or_else(|| {
-                    SolidError::invalid_input("fillet_variable", "an edge without a curve")
-                })?;
-                let start_point = match start {
-                    VariableStart::Point([x, y, z]) => Vec3::new(x, y, z),
-                    VariableStart::Vertex(_) => curve.evaluate_point(
-                        k,
-                        if reversed {
-                            edge.interval.max()
-                        } else {
-                            edge.interval.min()
-                        },
-                    )?,
-                };
-                let Some(laws) =
-                    FilletLaw::chain_of_radii(k, b, &chain, start_point, degree, knots, radii)?
-                else {
-                    return Ok(Err(Error::Unsupported(
-                    "a radius law across seams requires one open chain: split a closed loop at a physical end",
-                )));
-                };
-                // A piece with a corner inside it reads the law in its parameter
-                // (`FilletLaw::along_arc_length` declines it). The other pieces must too:
-                // read along arc length, their radius would change at another rate where
-                // the pieces meet, and the two rounds would end on different circles of
-                // one ball, leaving the body open.
-                let cornered = !law.corner_parameters(&edge.interval, false)?.is_empty();
-                laws.into_iter()
-                    .map(|law| {
-                        let law = law.with_section(section);
-                        if cornered {
-                            law.keeping_parameter()
-                        } else {
-                            law
+                    let edge = b.edge(e)?;
+                    let curve = edge.curve.as_ref().ok_or_else(|| {
+                        SolidError::invalid_input("fillet_variable", "an edge without a curve")
+                    })?;
+                    let start_point = match start {
+                        VariableStart::Point([x, y, z]) => Vec3::new(x, y, z),
+                        VariableStart::Vertex(_) => curve.evaluate_point(
+                            k,
+                            if reversed {
+                                edge.interval.max()
+                            } else {
+                                edge.interval.min()
+                            },
+                        )?,
+                    };
+                    let laws = if by_parameter {
+                        FilletLaw::chain_of_radii_by_parameter(
+                            k,
+                            b,
+                            &chain,
+                            start_point,
+                            degree,
+                            knots,
+                            radii,
+                        )?
+                    } else {
+                        FilletLaw::chain_of_radii(k, b, &chain, start_point, degree, knots, radii)?
+                    };
+                    let Some(laws) = laws else {
+                        return Ok(Err(Error::Unsupported(
+                            "a radius law across seams requires one open chain: split a closed loop at a physical end",
+                        )));
+                    };
+                    if let Some(prev) = primary_maps {
+                        let same = prev.len() == laws.len()
+                            && prev
+                                .iter()
+                                .zip(&laws)
+                                .all(|(&map, law)| law.same_edge_map(map));
+                        if same {
+                            return Ok(Err(Error::NoEffect));
                         }
-                    })
-                    .collect()
-            };
-            // (#24765) a closed edge whose law has a corner where the edge closes: the round's two
-            // ends there are two circles of one ball, which the closed round joins only where they
-            // nearly coincide. Where the round then fails with no reason of its own (a generic
-            // failure, or a result that is not a solid), the failure is given as that corner, the
-            // failure kept as its cause; a typed refusal is passed on as it is
-            let corner =
-                law_corner_where_it_closes(k, b, e, &law)?.and_then(|_| Names::of(b).edge(e));
-            let named = |error: Error| match corner {
-                Some(edge)
-                    if error.is_generic_kernel_failure()
-                        || matches!(
-                            error,
-                            Error::BlendFailed { .. } | Error::NotSolid | Error::NotSolidBecause(_)
-                        ) =>
-                {
-                    Error::LawCornerWhereItCloses {
-                        edge,
-                        cause: Box::new(error),
+                    } else if let Some(slot) = out_maps {
+                        let mut saved = slot.take();
+                        if saved.is_empty() {
+                            saved.extend(laws.iter().map(|law| law.edge_map));
+                        }
+                        slot.set(saved);
                     }
+                    // A piece with a corner inside it reads the law in its parameter
+                    // (`FilletLaw::along_arc_length` declines it). The other pieces must too:
+                    // read along arc length, their radius would change at another rate where
+                    // the pieces meet, and the two rounds would end on different circles of
+                    // one ball, leaving the body open.
+                    let cornered = !law.corner_parameters(&edge.interval, false)?.is_empty();
+                    laws.into_iter()
+                        .map(|law| {
+                            let law = law.with_section(section);
+                            if cornered {
+                                law.keeping_parameter()
+                            } else {
+                                law
+                            }
+                        })
+                        .collect()
+                };
+                // (#24765) a closed edge whose law has a corner where the edge closes: the round's two
+                // ends there are two circles of one ball, which the closed round joins only where they
+                // nearly coincide. Where the round then fails with no reason of its own (a generic
+                // failure, or a result that is not a solid), the failure is given as that corner, the
+                // failure kept as its cause; a typed refusal is passed on as it is
+                let corner =
+                    law_corner_where_it_closes(k, b, e, &law)?.and_then(|_| Names::of(b).edge(e));
+                let named = |error: Error| match corner {
+                    Some(edge)
+                        if error.is_generic_kernel_failure()
+                            || matches!(
+                                error,
+                                Error::BlendFailed { .. }
+                                    | Error::NotSolid
+                                    | Error::NotSolidBecause(_)
+                            ) =>
+                    {
+                        Error::LawCornerWhereItCloses {
+                            edge,
+                            cause: Box::new(error),
+                        }
+                    }
+                    _ => error,
+                };
+                let expect = blend_expect(k, b, contract)?;
+                let (r0, r1) = (
+                    radii.first().copied().unwrap_or(0.0),
+                    radii.last().copied().unwrap_or(0.0),
+                );
+                let p = Pass {
+                    edges: &chain,
+                    section: Section::Variable(if r0 > r1 { r0 } else { r1 }),
+                    laws,
+                    setbacks: &[],
+                    earlier: &[],
+                    patches: false,
+                    overflow: None,
+                    // one edge: no two rounds meet to turn
+                    turn: Turn::Mitre,
+                    edge_turns: &[],
+                    chamfer_corner: ChamferCorner::Mitre,
+                    roll_over: RollOverStep::No,
+                    contract,
+                    trim,
+                    seam_split: false,
+                };
+                if let Err(e) = pass_or_refuse(k, b, p)? {
+                    return Ok(Err(named(e)));
                 }
-                _ => error,
-            };
-            let expect = blend_expect(k, b, contract)?;
-            let (r0, r1) = (
-                radii.first().copied().unwrap_or(0.0),
-                radii.last().copied().unwrap_or(0.0),
-            );
-            let p = Pass {
-                edges: &chain,
-                section: Section::Variable(if r0 > r1 { r0 } else { r1 }),
-                laws,
-                setbacks: &[],
-                earlier: &[],
-                patches: false,
-                overflow: None,
-                // one edge: no two rounds meet to turn
-                turn: Turn::Mitre,
-                edge_turns: &[],
-                chamfer_corner: ChamferCorner::Mitre,
-                roll_over: RollOverStep::No,
-                contract,
-                trim,
-                seam_split: false,
-            };
-            if let Err(e) = pass_or_refuse(k, b, p)? {
-                return Ok(Err(named(e)));
-            }
-            Ok(done(k, b, expect, contract)?.map_err(named))
-        })?
-    })
+                Ok(done(k, b, expect, contract)?.map_err(named))
+            })?
+        })
+    };
+    let primary_maps = std::cell::Cell::new(Vec::new());
+    let Err(first) = run(false, None, Some(&primary_maps)) else {
+        return Ok(());
+    };
+    let primary_maps = primary_maps.into_inner();
+    if primary_maps.len() <= 1
+        || matches!(
+            first,
+            Error::Cancelled
+                | Error::OutOfFuel { .. }
+                | Error::Argument
+                | Error::Unsupported(_)
+                | Error::ChangedMeanwhile
+                | Error::Internal(_)
+        )
+    {
+        return Err(first);
+    }
+    if crate::cancel::is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    match run(true, Some(&primary_maps), None) {
+        Ok(()) => Ok(()),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(_) => Err(first),
+    }
 }
 
 #[cfg(test)]
