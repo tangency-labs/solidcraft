@@ -16459,6 +16459,131 @@ fn issue_35092_thin_trimmed_extrusions_join_and_intersect() {
         );
     }
 
+    // PR #35114 review (`film.json`): a cut where `main` succeeds via its own retries must
+    // keep `main`'s result (no 1.1e-5 mm film left on the cap face) so the follow-up Shell
+    // builds with 17 faces and volume ~92.370893 mm^3.
+    {
+        let plane_xz_pos_y = |y: f64| Plane {
+            origin: solidcore_record::Vec3::new(0.0, y, 0.0),
+            x: solidcore_record::Vec3::new(1.0, 0.0, 0.0),
+            y: solidcore_record::Vec3::new(0.0, 0.0, -1.0),
+        };
+        let sa = Region2 {
+            outer: Loop2::polygon(&[
+                Vec2::new(0.0, 0.0),
+                Vec2::new(22.321_866_417_825_33, 0.0),
+                Vec2::new(22.321_866_417_825_33, -3.444_570_702_948_578_6),
+                Vec2::new(0.0, -3.444_570_702_948_578_6),
+            ]),
+            holes: vec![],
+        };
+        let a = extrude_planar_regions(&plane_xz_pos_y(0.0), &[sa], 0.0, 13.611_646_391_328_56)
+            .unwrap();
+        let sb = Region2 {
+            outer: Loop2::polygon(&[
+                Vec2::new(4.008_796_711_797_888, -3.444_559_702_948_578_4),
+                Vec2::new(19.325_995_829_141_828, -3.207_291_265_478_116_5),
+                Vec2::new(19.437_851_129_529_307, -10.428_268_175_138_133),
+                Vec2::new(4.120_652_012_185_366, -10.665_536_612_608_594),
+            ]),
+            holes: vec![],
+        };
+        let b = extrude_planar_regions(&plane_xz_pos_y(-1.1e-5), &[sb], 0.0, 13.611_646_391_328_56)
+            .unwrap();
+        let cut = session::settling_contacts(
+            || boolean(round_tripped(&a), round_tripped(&b), BooleanOp::Subtract),
+            |r| matches!(r, Ok(Some(_))),
+        )
+        .expect("film cut must succeed")
+        .expect("film cut non-empty");
+        let chk_cut = cut.check(CheckLevel::All).unwrap();
+        assert!(chk_cut.is_valid(), "film cut invalid:\n{}", chk_cut.text);
+        let order = cut.own_order();
+        let face_count = cut.counts().unwrap()[0];
+        let bottom_face = (0..face_count)
+            .find(|&fi| {
+                cut.point_on_face(&order, fi, [11.161, 6.806, 0.0], 1e-3)
+                    .unwrap()
+                    .is_some()
+            })
+            .expect("film bottom face at z = 0");
+        solidcore_ops::offset::shell(&cut, &order, &[bottom_face], -0.172_25)
+            .expect("film shell must succeed");
+        let chk_sh = cut.check(CheckLevel::All).unwrap();
+        assert!(chk_sh.is_valid(), "film shell invalid:\n{}", chk_sh.text);
+        assert_eq!(cut.counts().unwrap()[0], 17, "film shell face count");
+        let vol = cut.volume(1e-6).unwrap();
+        assert!(
+            (vol - 92.370_893).abs() < 0.01,
+            "film shelled volume {vol:.6} vs expected 92.370893"
+        );
+    }
+
+    // PR #35114 review (`foot.json`): a foot resting 5e-6 mm above the plate (within normal
+    // coincidence reach) beside a rib starting 1.1e-5 mm above the plate must NOT be tightened
+    // by the last-resort retry into a join with an open 5e-6 mm slit under the foot; it must
+    // keep main's refusal (or if main ever joins it, keep the foot joined without the extra
+    // 144 mm^2 slit area).
+    {
+        let plate = make_box([0.0, 0.0, 0.0], [40.0, 20.0, 5.0]).unwrap();
+        let plane_xz_pos_y = Plane {
+            origin: solidcore_record::Vec3::new(0.0, 0.0, 0.0),
+            x: solidcore_record::Vec3::new(1.0, 0.0, 0.0),
+            y: solidcore_record::Vec3::new(0.0, 0.0, -1.0),
+        };
+        let foot_reg = Region2 {
+            outer: Loop2::polygon(&[
+                Vec2::new(4.0, -5.000_005),
+                Vec2::new(10.0, -5.000_005),
+                Vec2::new(10.0, -7.0),
+                Vec2::new(13.0, -7.0),
+                Vec2::new(13.0, -5.000_011),
+                Vec2::new(23.0, -4.0),
+                Vec2::new(23.0, -9.0),
+                Vec2::new(4.0, -9.0),
+            ]),
+            holes: vec![],
+        };
+        let bracket = extrude_planar_regions(&plane_xz_pos_y, &[foot_reg], 0.0, 12.0).unwrap();
+        for (label, res) in [
+            (
+                "boolean",
+                session::settling_contacts(
+                    || {
+                        boolean(
+                            round_tripped(&plate),
+                            round_tripped(&bracket),
+                            BooleanOp::Union,
+                        )
+                    },
+                    |r| matches!(r, Ok(Some(_))),
+                ),
+            ),
+            (
+                "union_copies",
+                session::settling_contacts(
+                    || union_copies(&round_tripped(&plate), &round_tripped(&bracket)),
+                    |r| matches!(r, Ok(Some(_))),
+                ),
+            ),
+        ] {
+            match res {
+                Err(_) => {} // keeps main's refusal
+                Ok(Some(joined)) => {
+                    let order = joined.own_order();
+                    let area: f64 = (0..joined.counts().unwrap()[0])
+                        .map(|fi| joined.face_area(&order, fi, 1e-6).unwrap())
+                        .sum();
+                    assert!(
+                        (area - 2556.0).abs() < 1.0,
+                        "foot.json ({label}) joined with open slit under foot: area={area:.2} (expected refusal or ~2556.0, not ~2700.0)"
+                    );
+                }
+                Ok(None) => panic!("foot.json ({label}) returned empty"),
+            }
+        }
+    }
+
     let profile: [[f64; 2]; 12] = [
         [-13.2, 18.6],
         [-13.2, 4.0],

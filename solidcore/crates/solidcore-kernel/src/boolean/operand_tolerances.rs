@@ -501,25 +501,240 @@ fn distinct_vertex_planes(k: &Kernel, body: &mut Brep, other: &Brep) -> Result<f
 /// Smallest certified shallow-crossing vertex-to-plane separation in
 /// `(coincidence_reach_3d, zone_reach_3d(v.tol + f.tol)]` across both operand directions,
 /// or `f64::INFINITY` when none exists.
-pub(super) fn distinct_vertex_planes_clearance(
-    k: &Kernel,
-    a: &mut Brep,
-    b: &mut Brep,
-) -> Result<f64> {
+pub fn distinct_vertex_planes_clearance(k: &Kernel, a: &mut Brep, b: &mut Brep) -> Result<f64> {
     let vp_a = distinct_vertex_planes(k, a, b)?;
     let vp_b = distinct_vertex_planes(k, b, a)?;
     Ok(vp_a.min(vp_b))
 }
 
-/// Failure-path retry helper for [`crate::boolean::api_brep`]: tightens operands to resolve a
-/// shallow-crossing vertex-to-plane clearance reported by [`distinct_vertex_planes_clearance`],
-/// returning `true` when at least one operand's tolerance was strictly lowered.
-pub(super) fn tighten_for_vertex_plane_clearance(
-    k: &mut Kernel,
+/// Collects planar faces of `body` with valid unit normals, bounding boxes, and tolerances.
+fn collect_planar_face_boxes(k: &Kernel, body: &mut Brep) -> Result<Vec<PlanarFaceBox>> {
+    let mut faces: Vec<PlanarFaceBox> = Vec::new();
+    for f in body.faces().ids() {
+        k.check_cancelled(OP_DISTINCT_VERTEX_PLANES)?;
+        let face = body.face(f)?;
+        let Some(SurfaceKind::Plane(plane)) = face.surface.as_ref().map(Surface::kind) else {
+            continue;
+        };
+        let pos = plane.position();
+        let raw_n = pos.z_axis();
+        let len = raw_n.length();
+        if !(len.is_finite() && len > 0.0) {
+            continue;
+        }
+        let normal = raw_n * (1.0 / len);
+        let origin = pos.origin();
+        let bbox = crate::query::api_queries::face_bounding_box(k, body, f, false)?;
+        if !bbox.is_defined() {
+            continue;
+        }
+        let tol = face.tolerance.max(body.tolerance());
+        if !(tol.is_finite() && tol > 0.0) {
+            continue;
+        }
+        let origin_scale = origin.x.abs().max(origin.y.abs()).max(origin.z.abs());
+        faces.push(PlanarFaceBox {
+            face: f,
+            origin,
+            normal,
+            tol,
+            origin_scale,
+            bbox,
+        });
+    }
+    Ok(faces)
+}
+
+/// True when two 2D segments `(a0, a1)` and `(b0, b1)` intersect (including touching ends).
+fn segments_2d_intersect(a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f64; 2]) -> bool {
+    let cross = |o: [f64; 2], p: [f64; 2], q: [f64; 2]| {
+        (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0])
+    };
+    let on_seg = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| {
+        r[0] >= p[0].min(q[0])
+            && r[0] <= p[0].max(q[0])
+            && r[1] >= p[1].min(q[1])
+            && r[1] <= p[1].max(q[1])
+    };
+    let d1 = cross(b0, b1, a0);
+    let d2 = cross(b0, b1, a1);
+    let d3 = cross(a0, a1, b0);
+    let d4 = cross(a0, a1, b1);
+    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
+        && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+    {
+        return true;
+    }
+    (d1 == 0.0 && on_seg(b0, b1, a0))
+        || (d2 == 0.0 && on_seg(b0, b1, a1))
+        || (d3 == 0.0 && on_seg(a0, a1, b0))
+        || (d4 == 0.0 && on_seg(a0, a1, b1))
+}
+
+/// Collects endpoints of straight boundary edges of `face` in `body`.
+fn planar_face_edge_segments(
+    k: &Kernel,
+    body: &Brep,
+    face: FaceId,
+) -> Result<Vec<(Point3, Point3)>> {
+    let mut segs: Vec<(Point3, Point3)> = Vec::new();
+    for e in crate::topology::face::p4::edges(body, face, None, false, None)? {
+        k.check_cancelled(OP_DISTINCT_VERTEX_PLANES)?;
+        let (Some(v0), Some(v1)) = (edge::start_vertex(body, e)?, edge::end_vertex(body, e)?)
+        else {
+            continue;
+        };
+        let (p0, p1) = (body.vertex(v0)?.point, body.vertex(v1)?.point);
+        if p0.x.is_finite()
+            && p0.y.is_finite()
+            && p0.z.is_finite()
+            && p1.x.is_finite()
+            && p1.y.is_finite()
+            && p1.z.is_finite()
+        {
+            segs.push((p0, p1));
+        }
+    }
+    Ok(segs)
+}
+
+/// True when trimmed planar faces `fa` (in `a`) and `fb` (in `b`) on parallel planes overlap
+/// when projected onto their shared plane (one rests on the other).
+fn planar_faces_overlap_in_plane(
+    k: &Kernel,
+    a: &mut Brep,
+    fa: &PlanarFaceBox,
+    b: &mut Brep,
+    fb: &PlanarFaceBox,
+) -> Result<bool> {
+    let segs_b = planar_face_edge_segments(k, b, fb.face)?;
+    for &(p0, p1) in &segs_b {
+        for p in [p0, (p0 + p1) * 0.5] {
+            let sd = (p - fa.origin).dot(fa.normal);
+            if point_on_planar_face(k, a, fa, p, sd, fb.tol)? {
+                return Ok(true);
+            }
+        }
+    }
+    let segs_a = planar_face_edge_segments(k, a, fa.face)?;
+    for &(p0, p1) in &segs_a {
+        for p in [p0, (p0 + p1) * 0.5] {
+            let sd = (p - fb.origin).dot(fb.normal);
+            if point_on_planar_face(k, b, fb, p, sd, fa.tol)? {
+                return Ok(true);
+            }
+        }
+    }
+    // Crossed footprints (no vertex or midpoint inside the other face): check 2D edge crossings.
+    let ref_axis = if fa.normal.x.abs() < 0.9 {
+        Point3::new(1.0, 0.0, 0.0)
+    } else {
+        Point3::new(0.0, 1.0, 0.0)
+    };
+    let u = fa.normal.cross(ref_axis);
+    let u_len = u.length();
+    if !(u_len.is_finite() && u_len > 0.0) {
+        return Ok(false);
+    }
+    let u = u * (1.0 / u_len);
+    let v = fa.normal.cross(u);
+    let proj = |p: Point3| {
+        let d = p - fa.origin;
+        [d.dot(u), d.dot(v)]
+    };
+    for &(a0, a1) in &segs_a {
+        let (pa0, pa1) = (proj(a0), proj(a1));
+        for &(b0, b1) in &segs_b {
+            k.check_cancelled(OP_DISTINCT_VERTEX_PLANES)?;
+            if segments_2d_intersect(pa0, pa1, proj(b0), proj(b1)) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// True when any planar face of one operand rests on a parallel planar face of the other with
+/// a plane separation strictly between the tightened coincidence reach at `need` and the normal
+/// coincidence reach (PR #35114 review, `foot.json`). Tightening both operands to `need` would
+/// open that resting contact into an unjoined gap instead of keeping main's refusal.
+fn has_resting_planar_face_in_band(
+    k: &Kernel,
     a: &mut Brep,
     b: &mut Brep,
-    clearance: f64,
+    need: f64,
 ) -> Result<bool> {
+    let faces_a = collect_planar_face_boxes(k, a)?;
+    if faces_a.is_empty() {
+        return Ok(false);
+    }
+    let faces_b = collect_planar_face_boxes(k, b)?;
+    if faces_b.is_empty() {
+        return Ok(false);
+    }
+    let max_tol_a = faces_a.iter().fold(0.0_f64, |m, f| m.max(f.tol));
+    let max_scale_a = faces_a.iter().fold(0.0_f64, |m, f| m.max(f.origin_scale));
+    let index_a = SpatialIndex::new(faces_a.iter().map(|pf| Some(pf.bbox)));
+    for fb in &faces_b {
+        k.check_cancelled(OP_DISTINCT_VERTEX_PLANES)?;
+        let fb_center = (fb.bbox.min() + fb.bbox.max()) * 0.5;
+        let fb_scale = fb_center
+            .x
+            .abs()
+            .max(fb_center.y.abs())
+            .max(fb_center.z.abs())
+            .max(fb.origin_scale);
+        let search = coincidence_reach_3d(k, max_tol_a, fb.tol, max_scale_a.max(fb_scale)) * 2.0;
+        for candidate in index_a.boxes_in_box(&fb.bbox, search) {
+            k.check_cancelled(OP_DISTINCT_VERTEX_PLANES)?;
+            let Some(fa) = faces_a.get(candidate) else {
+                continue;
+            };
+            if fa.normal.cross(fb.normal).length() > 1e-5 {
+                continue;
+            }
+            let size = fa.origin_scale.max(fb_scale);
+            let normal_reach = coincidence_reach_3d(k, fa.tol, fb.tol, size);
+            let tight_reach = zone_reach_3d(need.min(fa.tol).max(need.min(fb.tol)), size);
+            if !(tight_reach.is_finite() && normal_reach.is_finite()) || tight_reach >= normal_reach
+            {
+                continue;
+            }
+            let delta = fb_center - fa.origin;
+            let raw = delta.dot(fa.normal).abs();
+            let round = gamma(16) * delta.length() + UNDERFLOW_ROOT;
+            if !(raw + round > tight_reach && raw - round <= normal_reach) {
+                continue;
+            }
+            let box_reach = normal_reach + round;
+            if fa.bbox.min_distance_squared(&fb.bbox) > box_reach * box_reach {
+                continue;
+            }
+            if planar_faces_overlap_in_plane(k, a, fa, b, fb)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Last-resort failure-path retry helper for `solidcore-ops::boolean`: tightens operands to
+/// resolve a shallow-crossing vertex-to-plane clearance reported by
+/// [`distinct_vertex_planes_clearance`] when no resting parallel planar face pair lies between
+/// the tightened coincidence limit and the normal one, returning `true` when at least one
+/// operand's tolerance was strictly lowered.
+pub fn resolve_distinct_vertex_planes(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<bool> {
+    let clearance = distinct_vertex_planes_clearance(k, a, b)?;
+    if !clearance.is_finite() {
+        return Ok(false);
+    }
+    let need = zone_tolerance(FEATURE_MARGIN * clearance);
+    if !(need > 0.0 && (need < a.tolerance() || need < b.tolerance())) {
+        return Ok(false);
+    }
+    if has_resting_planar_face_in_band(k, a, b, need)? {
+        return Ok(false);
+    }
     let before_a = a.tolerance();
     let before_b = b.tolerance();
     tighten_for_clearance(k, a, b, clearance)?;
@@ -1298,7 +1513,7 @@ mod tests {
         assert_eq!(b.tolerance(), before);
         let clearance = distinct_vertex_planes_clearance(&k, &mut a, &mut b).unwrap();
         assert!((clearance - 1.1e-5).abs() < 1e-10, "clearance={clearance}");
-        assert!(tighten_for_vertex_plane_clearance(&mut k, &mut a, &mut b, clearance).unwrap());
+        assert!(resolve_distinct_vertex_planes(&mut k, &mut a, &mut b).unwrap());
         let expected = zone_tolerance(FEATURE_MARGIN * 1.1e-5);
         assert!(a.tolerance() <= expected + 1e-12 && a.tolerance() < before);
         assert!(b.tolerance() <= expected + 1e-12 && b.tolerance() < before);
@@ -1389,8 +1604,40 @@ mod tests {
         let mut h_copy = brep_copy(&mut k, &holed).unwrap();
         let mut o_copy = brep_copy(&mut k, &over_hole).unwrap();
         matched_tolerances(&mut k, &mut h_copy, &mut o_copy).unwrap();
-        assert_eq!(h_copy.tolerance(), before);
-        assert_eq!(o_copy.tolerance(), before);
+        // Resting-face guard (`foot.json`, PR #35114 review): when a flat foot rests 5e-6 mm
+        // above a plate (within normal coincidence reach 1e-5 mm) alongside a shallowly crossing
+        // rib at 1.1e-5 mm, `resolve_distinct_vertex_planes` refuses to tighten so the foot is
+        // not split open by a tightened limit.
+        let mut plate = create_box(&mut k, Point3::ZERO, 40.0, 20.0, 5.0).unwrap();
+        let foot = create_box(&mut k, Point3::new(4.0, 0.0, 5.0 + 5.0e-6), 6.0, 12.0, 2.0).unwrap();
+        let rib = make_tilted(&mut k, 15.0, 2.0, 1.1e-5);
+        // Move `rib` onto z = 5 + 1.1e-5 over `plate`.
+        let mut rib = rib;
+        let shift = Axis2Placement::new(
+            Point3::new(0.0, 0.0, 4.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        transform(&mut k, &mut rib, &shift, None, false).unwrap();
+        let mut bracket = crate::boolean::api_brep::boolean_union(&mut k, foot, rib).unwrap();
+        assert!(
+            distinct_vertex_planes_clearance(&k, &mut plate, &mut bracket)
+                .unwrap()
+                .is_finite()
+        );
+        assert!(
+            !resolve_distinct_vertex_planes(&mut k, &mut plate, &mut bracket).unwrap(),
+            "resting foot in (tight_reach, normal_reach] must block tightening"
+        );
+        assert_eq!(plate.tolerance(), before);
+        assert_eq!(bracket.tolerance(), before);
+
+        // Without the resting foot, `resolve_distinct_vertex_planes` tightens cleanly.
+        let mut base_r = brep_copy(&mut k, &base).unwrap();
+        let mut tilted_r = brep_copy(&mut k, &in_band).unwrap();
+        assert!(resolve_distinct_vertex_planes(&mut k, &mut base_r, &mut tilted_r).unwrap());
+        assert!(base_r.tolerance() < before);
+        assert!(tilted_r.tolerance() < before);
     }
 
     #[test]

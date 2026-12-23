@@ -234,6 +234,31 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Runs `f` with the last-resort distinct-vertex-planes boolean retry suppressed so all of
+/// `main`'s own retries (operand order, rebuilt native operands, alternate contact readings)
+/// run first (PR #35114).
+fn deferring_vp_retry<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ALLOW_VP_RETRY.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(ALLOW_VP_RETRY.with(|c| c.replace(false)));
+    f()
+}
+
+/// Whether the current thread may run the last-resort distinct-vertex-planes boolean retry.
+pub(crate) fn vp_retry_allowed() -> bool {
+    ALLOW_VP_RETRY.with(Cell::get)
+}
+
+/// Records that a deferred distinct-vertex-planes retry was available during a failed attempt,
+/// so [`settling_contacts`] can run one final pass after every alternate contact reading fails.
+pub(crate) fn note_vp_retry_candidate() {
+    VP_RETRY_CANDIDATE.with(|c| c.set(true));
+}
+
 /// `attempt`, an operation whose booleans may fail because an intersection took a narrow strip
 /// where two surfaces coincide for a line along which they touch, or the other way round
 /// ([`solidcore::kernel::ContactReading`], tangency-labs/solidcraft#36480). Near the tolerance
@@ -245,15 +270,29 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// `stands` is asked of an answer only where a contact was in doubt. It is to be `true` for
 /// stopped work, which is then passed on and not tried again.
 pub fn settling_contacts<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let prev_candidate = VP_RETRY_CANDIDATE.with(|c| c.replace(false));
     let readings = ContactReadings::default();
-    let first = reading_contacts(readings.clone(), &mut attempt);
+    let first = deferring_vp_retry(|| reading_contacts(readings.clone(), &mut attempt));
     let mut others = readings.others().peekable();
-    if others.peek().is_none() || stands(&first) {
+    let had_others = others.peek().is_some();
+    if stands(&first) {
+        VP_RETRY_CANDIDATE.with(|c| c.set(prev_candidate));
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
-    for other in others {
-        let answer = reading_contacts(ContactReadings::by(other), &mut attempt);
+    if had_others {
+        for other in others {
+            let answer =
+                deferring_vp_retry(|| reading_contacts(ContactReadings::by(other), &mut attempt));
+            if stands(&answer) {
+                VP_RETRY_CANDIDATE.with(|c| c.set(prev_candidate));
+                return answer;
+            }
+        }
+    }
+    let has_vp_candidate = VP_RETRY_CANDIDATE.with(|c| c.replace(prev_candidate));
+    if has_vp_candidate && vp_retry_allowed() {
+        let answer = reading_contacts(ContactReadings::default(), &mut attempt);
         if stands(&answer) {
             return answer;
         }
@@ -677,6 +716,10 @@ thread_local! {
     /// How this thread's calls read contacts ([`settling_contacts`]).
     static CONTACTS: std::cell::RefCell<ContactReadings> =
         std::cell::RefCell::new(ContactReadings::default());
+    /// Whether the last-resort distinct-vertex-planes boolean retry is allowed now.
+    static ALLOW_VP_RETRY: Cell<bool> = const { Cell::new(true) };
+    /// Whether a failed boolean inside [`settling_contacts`] had a deferred vertex-plane retry.
+    static VP_RETRY_CANDIDATE: Cell<bool> = const { Cell::new(false) };
     /// How many kernel calls this thread is inside: a panic now is caught ([`run_on`]).
     static IN_CALL: Cell<u32> = const { Cell::new(0) };
     /// Whether this thread is running the failure callback.

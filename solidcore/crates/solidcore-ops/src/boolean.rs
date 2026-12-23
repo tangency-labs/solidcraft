@@ -19,7 +19,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use solidcore::boolean::apart::{union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
-use solidcore::boolean::operand_tolerances::{matched_tolerances, sized_tolerances};
+use solidcore::boolean::operand_tolerances::{
+    distinct_vertex_planes_clearance, matched_tolerances, resolve_distinct_vertex_planes,
+    sized_tolerances,
+};
 use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
@@ -207,6 +210,20 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
         let [(mut ca, _), (mut cb, _)] = operands;
         sized_tolerances(k, &mut ca, &mut cb)?;
         matched_tolerances(k, &mut ca, &mut cb)?;
+        let vp_backup = if distinct_vertex_planes_clearance(k, &mut ca, &mut cb)?.is_finite() {
+            if crate::session::vp_retry_allowed() {
+                match (ca.snapshot(), cb.snapshot()) {
+                    (Ok(s1), Ok(s2)) => Some((s1, s2)),
+                    (Err(e), _) | (_, Err(e)) if e.is_unported_or_cancelled() => return Err(e),
+                    _ => None,
+                }
+            } else {
+                crate::session::note_vp_retry_candidate();
+                None
+            }
+        } else {
+            None
+        };
         let primary_orig_slots = ca
             .faces()
             .ids()
@@ -218,7 +235,52 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
         } else {
             sm::boolean_with_empty_crossing_diagnostic(k, ca, cb, operation(op))
         };
-        let done = finish_or_refute_empty(k, res, witnesses, expect, contract, primary_orig_slots);
+        let mut done =
+            finish_or_refute_empty(k, res, witnesses, expect, contract, primary_orig_slots);
+        let should_vp_retry = matches!(&done, Err(e) if e.boolean_failure().is_some())
+            || matches!(
+                &done,
+                Ok(Done::Refused(Error::NotSolid | Error::NotSolidBecause(_)))
+            );
+        if should_vp_retry {
+            if let Some((s1, s2)) = vp_backup {
+                let mut ra = Brep::new();
+                ra.restore(s1);
+                let mut rb = Brep::new();
+                rb.restore(s2);
+                if resolve_distinct_vertex_planes(k, &mut ra, &mut rb)? {
+                    let retry_slots = ra
+                        .faces()
+                        .ids()
+                        .next_back()
+                        .map_or(0, |f| f.index().saturating_add(1));
+                    let retry_witnesses = Witnesses::of(k, &ra, &rb, op, expect)?;
+                    let retry_res = if op == BooleanOp::Union {
+                        sm::boolean_union_constrained(k, ra, rb).map(|body| (body, None))
+                    } else {
+                        sm::boolean_with_empty_crossing_diagnostic(k, ra, rb, operation(op))
+                    };
+                    let retry_done = finish_or_refute_empty(
+                        k,
+                        retry_res,
+                        retry_witnesses,
+                        expect,
+                        contract,
+                        retry_slots,
+                    );
+                    if matches!(
+                        retry_done,
+                        Ok(Done::Body(..))
+                            | Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })
+                    ) || retry_done
+                        .as_ref()
+                        .is_err_and(|e| e.root_cause().is_not_certified())
+                    {
+                        done = retry_done;
+                    }
+                }
+            }
+        }
         if let Err(e) = &done {
             if matches!(
                 e.boolean_failure(),
@@ -260,6 +322,11 @@ pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
         let first = union_pair(k, ca, cb, expect, Contract::Closed);
         let Err(original) = first else { return first };
         if !expect.solid() || !radial_sector_failure(&original) {
+            if original.boolean_failure().is_some() {
+                if let Some(vp_done) = try_union_vp_tightened(k, a, b, expect)? {
+                    return vp_done;
+                }
+            }
             return Err(crossing_in_source_faces(original, &source_a, &source_b));
         }
         drop((source_a, source_b));
@@ -315,7 +382,12 @@ pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
             done @ (Ok(Done::Body(..))
             | Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => done,
             Err(e) if e.root_cause().is_not_certified() => Err(e),
-            _ => Err(diagnose_exhausted_retry(k, a, b, original)),
+            _ => {
+                if let Some(vp_done) = try_union_vp_tightened(k, a, b, expect)? {
+                    return vp_done;
+                }
+                Err(diagnose_exhausted_retry(k, a, b, original))
+            }
         }
     })?;
     result(d, Ok(None))
@@ -432,6 +504,89 @@ fn union_pair_constrained(
     finished(k, r, expect, contract)
 }
 
+/// Last-resort union retry when every try `main` makes has failed: tightens operands for a
+/// shallowly crossing vertex-to-plane clearance when no resting planar face sits in the
+/// tightened band (#35092, PR #35114).
+fn try_union_vp_tightened(
+    k: &mut Kernel,
+    a: &Body,
+    b: &Body,
+    expect: Expect,
+) -> KernelResult<Option<KernelResult<Done>>> {
+    let mut ca = read_locked(a, |a| brep_copy(k, a))?;
+    let mut cb = read_locked(b, |b| brep_copy(k, b))?;
+    sized_tolerances(k, &mut ca, &mut cb)?;
+    matched_tolerances(k, &mut ca, &mut cb)?;
+    if !distinct_vertex_planes_clearance(k, &mut ca, &mut cb)?.is_finite() {
+        return Ok(None);
+    }
+    if !crate::session::vp_retry_allowed() {
+        crate::session::note_vp_retry_candidate();
+        return Ok(None);
+    }
+    if !resolve_distinct_vertex_planes(k, &mut ca, &mut cb)? {
+        return Ok(None);
+    }
+    let attempt = (|| {
+        let mut r = sm::boolean_union_constrained(k, ca, cb)?;
+        after_boolean(k, &mut r)?;
+        finished(k, r, expect, Contract::Proved)
+    })();
+    if matches!(
+        attempt,
+        Ok(Done::Body(..)) | Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })
+    ) || attempt
+        .as_ref()
+        .is_err_and(|e| e.root_cause().is_not_certified())
+    {
+        return Ok(Some(attempt));
+    }
+    Ok(None)
+}
+
+/// Last-resort intersection retry when every try `main` makes has failed (#35092, PR #35114).
+fn try_intersect_vp_tightened(
+    k: &mut Kernel,
+    a: &Body,
+    b: &Body,
+    expect: Expect,
+) -> KernelResult<Option<KernelResult<Done>>> {
+    let mut ca = read_locked(a, |a| brep_copy(k, a))?;
+    let mut cb = read_locked(b, |b| brep_copy(k, b))?;
+    sized_tolerances(k, &mut ca, &mut cb)?;
+    matched_tolerances(k, &mut ca, &mut cb)?;
+    if !distinct_vertex_planes_clearance(k, &mut ca, &mut cb)?.is_finite() {
+        return Ok(None);
+    }
+    if !crate::session::vp_retry_allowed() {
+        crate::session::note_vp_retry_candidate();
+        return Ok(None);
+    }
+    if !resolve_distinct_vertex_planes(k, &mut ca, &mut cb)? {
+        return Ok(None);
+    }
+    let primary_orig_slots = ca
+        .faces()
+        .ids()
+        .next_back()
+        .map_or(0, |f| f.index().saturating_add(1));
+    let witnesses = Witnesses::of(k, &ca, &cb, BooleanOp::Intersect, expect)?;
+    let res =
+        sm::boolean_with_empty_crossing_diagnostic(k, ca, cb, operation(BooleanOp::Intersect));
+    let attempt = finish_or_refute_empty(
+        k,
+        res,
+        witnesses,
+        expect,
+        Contract::Proved,
+        primary_orig_slots,
+    );
+    if is_settled_intersect(&attempt) {
+        return Ok(Some(attempt));
+    }
+    Ok(None)
+}
+
 /// Intersect copies of two bodies under [`Contract::Closed`]. For a failed radial search at a
 /// shared edge between solid operands, retry in reverse order and, if needed, with rebuilt native
 /// operands in both orders. The inputs and the attributes that carry their provenance are kept.
@@ -451,6 +606,11 @@ pub fn intersect_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
         let first = intersect_pair(k, ca, cb, expect, Contract::Closed);
         let Err(original) = first else { return first };
         if !expect.solid() || !radial_sector_failure(&original) {
+            if original.boolean_failure().is_some() {
+                if let Some(vp_done) = try_intersect_vp_tightened(k, a, b, expect)? {
+                    return vp_done;
+                }
+            }
             return Err(crossing_in_source_faces(original, &source_a, &source_b));
         }
         drop((source_a, source_b));
@@ -478,6 +638,9 @@ pub fn intersect_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
         })();
         if is_settled_intersect(&rebuilt_ba) {
             return rebuilt_ba;
+        }
+        if let Some(vp_done) = try_intersect_vp_tightened(k, a, b, expect)? {
+            return vp_done;
         }
         Err(diagnose_exhausted_retry(k, a, b, original))
     })?;

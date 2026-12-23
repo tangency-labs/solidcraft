@@ -1123,15 +1123,10 @@ fn merge_boolean_with_driver(
     }
 
     // Only snapshot operands when one carries a sub-default tolerance strictly finer than the
-    // other's (for `FaceLoopsTouch` retry) or when a shallowly crossing vertex sits strictly past
-    // coincidence reach yet inside the summed intersection search band (#35092, PR #35114):
-    // ordinary booleans pay no snapshot cost, and every boolean that succeeds at default tolerance
-    // stays identical to main (so faces resting within the normal coincidence limit stay joined).
-    let has_sub_finer = crate::boolean::operand_tolerances::has_sub_default_finer(&brep1, &brep2);
-    let vp_clearance = crate::boolean::operand_tolerances::distinct_vertex_planes_clearance(
-        k, &mut brep1, &mut brep2,
-    )?;
-    let retry_backup = if has_sub_finer || vp_clearance.is_finite() {
+    // other's: ordinary booleans pay no snapshot cost, and only a `FaceLoopsTouch` refusal
+    // retries after tightening the coarser operand to the finer one's tolerance.
+    let retry_backup = if crate::boolean::operand_tolerances::has_sub_default_finer(&brep1, &brep2)
+    {
         let ub = k.upstream_ub_passed.clone();
         match (brep1.snapshot(), brep2.snapshot()) {
             (Ok(s1), Ok(s2)) => Some((s1, s2, ub, driver.fresh_copy())),
@@ -1144,15 +1139,10 @@ fn merge_boolean_with_driver(
 
     match run_merge_boolean_with_driver(k, brep1, brep2, operation, options, method, driver) {
         Ok(res) => Ok(res),
-        Err(err) if err.is_unported_or_cancelled() => Err(err),
-        Err(err) if retry_backup.is_some() => {
-            let sub_finer_retry =
-                matches!(err.boolean_failure(), Some(BooleanFailure::FaceLoopsTouch))
-                    && has_sub_finer;
-            let vp_retry = vp_clearance.is_finite() && err.boolean_failure().is_some();
-            if !sub_finer_retry && !vp_retry {
-                return Err(err);
-            }
+        Err(err)
+            if matches!(err.boolean_failure(), Some(BooleanFailure::FaceLoopsTouch))
+                && retry_backup.is_some() =>
+        {
             let Some((s1, s2, ub, retry_driver)) = retry_backup else {
                 return Err(err);
             };
@@ -1161,21 +1151,11 @@ fn merge_boolean_with_driver(
             retry1.restore(s1);
             let mut retry2 = Brep::new();
             retry2.restore(s2);
-            let tightened = if sub_finer_retry {
-                crate::boolean::operand_tolerances::tighten_coarse_to_sub_default_finer(
-                    k,
-                    &mut retry1,
-                    &mut retry2,
-                )?
-            } else {
-                crate::boolean::operand_tolerances::tighten_for_vertex_plane_clearance(
-                    k,
-                    &mut retry1,
-                    &mut retry2,
-                    vp_clearance,
-                )?
-            };
-            if tightened {
+            if crate::boolean::operand_tolerances::tighten_coarse_to_sub_default_finer(
+                k,
+                &mut retry1,
+                &mut retry2,
+            )? {
                 match run_merge_boolean_with_driver(
                     k,
                     retry1,
