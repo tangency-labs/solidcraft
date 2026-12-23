@@ -720,3 +720,43 @@ fn a_shell_over_a_cavity_saved_by_0_64_0_says_it_came_out_differently() {
     let rebuilt = volume(&opened);
     assert!(near(rebuilt, 9296.0), "{rebuilt}");
 }
+
+/// #32234: a 60 m × 40 m × 25 m block with every edge rounded at 5 m, hollowed to 3 m walls with
+/// no face open. With its corner at the origin or 10 mm from it, the shell was refused ("Control
+/// Net doubles back on itself"): the pole of the cavity's corner patch, one point, was noise of
+/// 7e-12 the check read as the patch folding. It built 1000 mm out.
+///
+/// The volume by hand: a block a × b × c with every edge and corner rounded at r holds
+/// ABC + 2r(AB + BC + CA) + πr²(A + B + C) + 4πr³/3 with A = a − 2r, B = b − 2r, C = c − 2r. The
+/// outside is that at r = 5000, the cavity that of 54000 × 34000 × 19000 at r = 2000:
+/// 16200000000000 + 2151000000000π.
+#[test]
+fn shell_rounded_block_at_the_origin_with_a_noisy_corner_pole() {
+    let want = 16_200_000_000_000.0 + 2_151_000_000_000.0 * std::f64::consts::PI;
+    for o in [0.0, 10.0, 1000.0] {
+        let at = |x: f64, y: f64, z: f64| [x + o, y + o, z + o];
+        let mut edges = Vec::new();
+        for (y, z) in [(0.0, 0.0), (0.0, 25000.0), (40000.0, 0.0), (40000.0, 25000.0)] {
+            edges.push(at(30000.0, y, z));
+        }
+        for (x, z) in [(0.0, 0.0), (0.0, 25000.0), (60000.0, 0.0), (60000.0, 25000.0)] {
+            edges.push(at(x, 20000.0, z));
+        }
+        for (x, y) in [(0.0, 0.0), (0.0, 40000.0), (60000.0, 0.0), (60000.0, 40000.0)] {
+            edges.push(at(x, y, 12500.0));
+        }
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 60000.0, "width": 40000.0, "height": 25000.0, "corner": at(0.0, 0.0, 0.0)}));
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 5000.0}));
+        run(&mut s, "solid.shell", json!({"faces": [], "thickness": 3000.0}));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "corner at {o}: {errors:?}");
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 1, "corner at {o}: one body");
+        let body = &st.bodies[0].body;
+        assert_eq!(body.shell_count(), 2, "corner at {o}: the outside and the cavity");
+        assert!(body.validity().is_empty(), "corner at {o}: {:?}", body.validity());
+        let got = volume(&s);
+        assert!((got - want).abs() < 1e-9 * want, "corner at {o}: shell volume {got}, want {want}");
+    }
+}

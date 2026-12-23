@@ -1079,6 +1079,44 @@ fn a_bend_radius_of_0_is_refused_wherever_it_is_given() {
     assert_eq!(s.doc.to_json(), before, "contour");
 }
 
+/// A negative bend radius on an edge flange or a path flange is refused for what it is, as it is on a fold, a jog
+/// and a contour flange, and not as a joint that "turns more than 0 and at most a half turn, round a radius of 0 or
+/// more". A radius of 0 keeps its own refusal. Each refusal leaves the design as it was.
+#[test]
+fn a_negative_bend_radius_on_an_edge_or_path_flange_is_refused_as_negative() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": 1.2, "bend_radius": 1.2, "active": true}));
+    base(&mut s, 100.0, 60.0);
+    let mut path = Session::default();
+    path_sketch(&mut path, json!([[0, 10], [-20, 30]]));
+    let edge = json!({"edges": [[50, 0, 1.2]], "height": 20});
+    let along = json!({"edge": [1, 0, 20], "sketch": "Path", "curves": ["p1"]});
+    let mut wrong = Vec::new();
+    for (what, session, command, params) in
+        [("an edge flange", &mut s, "sheet.flange", edge), ("a path flange", &mut path, "sheet.path_flange", along)]
+    {
+        for radius in [json!(-1), json!("-0.001 mm"), json!("-1 mm"), json!(0)] {
+            let mut p = params.clone();
+            p["radius"] = radius.clone();
+            let before = session.doc.to_json();
+            let want = if radius == json!(0) { "the bend radius must be more than 0" } else { "the bend radius must not be negative" };
+            match session.execute(command, &p) {
+                Ok(_) => wrong.push(format!("{what}, radius {radius}: was built")),
+                Err(e) => {
+                    let says = e.to_string();
+                    if !says.contains(want) || says.contains("joint") {
+                        wrong.push(format!("{what}, radius {radius}: {says}"));
+                    }
+                    if session.doc.to_json() != before {
+                        wrong.push(format!("{what}, radius {radius}: the design changed"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A bend's angle, radius, gap or setback given as no number or expression (a number past 1e9,
 /// `true`, a list) is refused naming it, never read as left out. Before, an angle of 1e10 bent a
 /// flange or a fold to the default 90° and a radius of `true` took the rule's. Each refusal leaves
@@ -4245,6 +4283,31 @@ fn a_flange_on_a_wall_that_closes_a_corner_says_why_it_is_refused() {
     let mut s = walls(5.0);
     run(&mut s, "sheet.flange", json!({"edges": [[100, 0, 22.5]], "height": 12}));
     assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+}
+
+/// A hole cut in the flat that only just crosses the line a bend starts at folds with the sheet. Its edge in
+/// the bend starts and ends on that line, and rounding took it for one before the bend: about half the holes
+/// 0.02 to 0.3 mm past the line were refused ("no exact pcurve"). At K 0.5 the hole takes its area times the
+/// thickness, folded as flat.
+#[test]
+fn a_hole_that_only_just_crosses_a_bend_line_folds() {
+    for (radius, past) in [2.0, 4.0, 8.0].into_iter().flat_map(|r| [0.02, 0.04, 0.06, 0.1, 0.12, 0.2, 0.3].map(|d| (r, d))) {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "K half", "thickness": 2, "k_factor": 0.5, "bend_radius": 4, "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+        // Bent outside, the bend starts on the edge, x = 100.
+        run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": 40, "position": "outside"}));
+        let whole = volume(&mut s);
+        run(&mut s, "sheet.unfold", json!({}));
+        let tool = json!({"radius": radius, "height": 20, "base": [100.0 - radius + past, 30, -10], "axis": "Z", "operation": "cut"});
+        run(&mut s, "solid.cylinder", tool);
+        run(&mut s, "sheet.refold", json!({}));
+        let left = whole - PI * radius * radius * 2.0;
+        assert!((volume(&mut s) - left).abs() < 1e-3, "Ø{} {past} past: {} for {left}", radius * 2.0, volume(&mut s));
+    }
 }
 
 #[test]
@@ -10091,6 +10154,69 @@ fn an_edge_flange_too_short_for_its_height_datum_or_with_an_unknown_one_is_refus
     assert_eq!(s.doc.features.len(), features);
     run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 4, "height_from": "tangent"}));
     assert_eq!(s.doc.features.len(), features + 1);
+}
+
+#[test]
+fn an_edge_flange_on_a_base_shallower_than_its_bends_setback_is_refused() {
+    // #34690. T = 2, R = 3, K = 0.5; a 100 × L base and a 90° flange 20 high from the outer
+    // sharp, inside position, on the edge y = L. The bend starts (R + T)·tan 45° = 5 in from the
+    // edge, at y = L − 5: a base under 5 deep has no flat for it to start on.
+    // Where it fits, the volume is the flat base 2·100·(L − 5), the bend 100·π/4·(5² − 3²) = 400π
+    // and the flange's leg 100·2·(20 − 5) = 3000.
+    let build = |l: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "R3", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "3 mm", "active": true}));
+        base(&mut s, 100.0, l);
+        let (features, v) = (s.doc.features.len(), volume(&mut s));
+        let p = json!({"edges": [[50.0, l, 2.0]], "height": 20, "angle": "90 deg", "position": "inside", "height_from": "outer"});
+        let got = s.execute("sheet.flange", &p).map(|_| ()).map_err(|e| e.to_string());
+        (s, features, v, got)
+    };
+    for l in [2.0, 4.0, 4.9] {
+        let (mut s, features, v, got) = build(l);
+        let e = match got {
+            Ok(()) => panic!("a flange on a base {l} deep was accepted: {}", volume(&mut s)),
+            Err(e) => e,
+        };
+        assert!(e.contains("must reach at least 5.000 mm in from the edge"), "{l}: {e}");
+        assert_eq!(s.doc.features.len(), features, "{l}");
+        assert!(rel(volume(&mut s), v) < 1e-12, "{l}");
+    }
+    for l in [5.0, 6.0] {
+        let (mut s, features, _, got) = build(l);
+        assert_eq!(got, Ok(()), "{l}");
+        assert_eq!(s.doc.features.len(), features + 1, "{l}");
+        let want = 200.0 * (l - 5.0) + 400.0 * PI + 3000.0;
+        let v = volume(&mut s);
+        assert!(rel(v, want) < 1e-9, "{l}: {v} vs {want}");
+    }
+}
+
+/// The same base, 4 mm deep, in a design saved by 0.69.0 (#34690). T = 2, R = 3: the bend starts 5 mm in from the edge. 0.69.0 built
+/// the flange without its base, reaching to y = -1. Opened, it is shown as saved, the rebuild says
+/// it came out differently and keeps it, and Undo shows the base alone with the flange's reason.
+#[test]
+fn a_flange_on_a_base_too_shallow_for_its_bend_saved_by_0_69_0_is_kept_when_opened() {
+    let holds = |s: &mut Session, when: &str, want: f64, faces: u64| {
+        let m = run(s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "{when}: {m}");
+        let (v, f) = (m["bodies"][0]["volume_mm3"].as_f64().unwrap(), m["bodies"][0]["faces"].as_u64().unwrap());
+        assert!(rel(v, want) < 1e-8 && f == faces, "{when}: {v}, {f} faces");
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/flange-on-shallow-base-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    // The bend 100·π/4·(5² − 3²) and the leg 100·2·15, without the base.
+    let saved = 400.0 * PI + 3000.0;
+    holds(&mut s, "when opened", saved, 8);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    holds(&mut s, "kept as saved", saved, 8);
+    run(&mut s, "edit.undo", json!({}));
+    // The base alone: 100 × 4 × 2.
+    holds(&mut s, "rebuilt", 800.0, 6);
+    let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| e.to_string())).collect();
+    assert!(errors.len() == 1 && errors[0].contains("must reach at least 5.000 mm in from the edge"), "{errors:?}");
 }
 
 #[test]
