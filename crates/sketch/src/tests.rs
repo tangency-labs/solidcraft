@@ -28,6 +28,8 @@ impl Lcg {
 }
 
 thread_local! {
+    /// Ends held against the lines lying on each other ([`find_profiles`]).
+    pub(crate) static PATH_END_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static ID_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -6498,6 +6500,79 @@ fn an_ellipse_touching_a_rectangle_keeps_every_region_when_its_axis_is_a_little_
             assert!(areas.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "axis off by {off}: {areas:?}, not {want:?}");
         }
     }
+}
+
+/// The profiles of a `width` x `height` rectangle round the origin with an ellipse from `center` to
+/// its axis end `major`, `minor` wide. The sides are l1 (below) to l4 (left), the ellipse e1.
+fn profiles_round_an_ellipse(width: f64, height: f64, center: Vec2, major: Vec2, minor: f64) -> Vec<Profile> {
+    let mut sk = Sketch::new();
+    let (w, h) = (width / 2.0, height / 2.0);
+    let corners = [v(-w, -h), v(w, -h), v(w, h), v(-w, h)].map(|p| sk.add_point(p, None).unwrap());
+    for i in 0..4 {
+        sk.add_line_pts(corners[i], corners[(i + 1) % 4], None).unwrap();
+    }
+    let c = sk.add_point(center, None).unwrap();
+    let m = sk.add_point(major, None).unwrap();
+    sk.add_curve(CurveKind::Ellipse { c, m, r: minor }, None).unwrap();
+    find_profiles(&sk)
+}
+
+/// #36009: where the ellipse comes out of a side by about the chords' tolerance, it meets the side
+/// again at the end of a chord. The two pieces between those corners were ordered by their bend at
+/// one of them and by their direction at the other, and the ellipse was no region: at 0.127 mm off
+/// on 200 x 110 and in a band of a few 1e-3 mm on every other size.
+#[test]
+fn an_ellipse_leaning_out_of_a_rectangle_by_a_chords_error_stays_a_region() {
+    for (width, height, from, to) in [(200.0, 110.0, 110, 145), (110.0, 130.0, 355, 390), (25.0, 60.0, 545, 580)] {
+        let (w, h) = (width / 2.0, height / 2.0);
+        for off in (from..to).map(|k| f64::from(k) * 1e-3) {
+            let areas: Vec<f64> = profiles_round_an_ellipse(width, height, v(0.0, 0.0), v(off, h), w).iter().map(|p| p.area).collect();
+            let ellipse = PI * w * h.hypot(off);
+            assert!(areas.iter().any(|a| (a - ellipse).abs() < 0.1), "{width} x {height}, axis off by {off}: no {ellipse} in {areas:?}");
+            // The regions fill the rectangle; what the ellipse has outside it is under 0.1.
+            let total: f64 = areas.iter().sum();
+            assert!((total - width * height).abs() < 0.1, "{width} x {height}, axis off by {off}: {areas:?} fill {total}");
+        }
+    }
+}
+
+/// #36009: the ellipse rises above the top side for 0.016 mm left of its axis end, by under 1e-6 mm.
+/// The upper left region ends where it comes down again: run on to the axis end its outline crossed
+/// itself, and no body could be built on it. And "l1, l4 and the ellipse" are the lower left region:
+/// the ellipse's own runs along both sides too, for under 1 mm where the ellipse touches them.
+#[test]
+fn a_region_beside_an_ellipse_ends_where_the_two_cross_back() {
+    let (center, major) = (v(-0.003068872682645182, -0.00005697777832303856), v(0.0018499891463146102, 55.0));
+    let profiles = profiles_round_an_ellipse(200.0, 110.0, center, major, 100.0);
+    let named = |ids: &[&str]| {
+        let ids: Vec<String> = ids.iter().map(|s| (*s).to_owned()).collect();
+        &profiles[profile_by_curves(&profiles, &ids).unwrap()]
+    };
+    assert!((named(&["l1", "e1", "l4"]).area - 1180.459).abs() < 1e-3);
+    let upper = named(&["l3", "l4", "e1"]);
+    assert!((upper.area - 1179.843).abs() < 1e-3, "{}", upper.area);
+    let corner = upper.region.outer.segs.iter().map(Seg2::start).filter(|p| p.x > -1.0).collect::<Vec<_>>();
+    // The ellipse leaves its axis end at the slope the axis is off square, 8.9e-5, and bends by
+    // 55 / 100^2: level 0.016 mm on, and down on the side again after as much.
+    assert!(corner.len() == 1, "{corner:?}");
+    let slope = (major.x - center.x) / (major.y - center.y);
+    let back = major.x - 2.0 * 100.0 * 100.0 / 55.0 * slope;
+    assert!((corner[0].x - back).abs() < 1e-3 && (corner[0].y - 55.0).abs() < 1e-9, "{corner:?}, not {back}");
+}
+
+/// Lines drawn over each other many times: each end is held against each line once (#36009).
+#[test]
+fn many_lines_on_one_line_are_searched_in_time() {
+    let mut sk = Sketch::new();
+    for _ in 0..150 {
+        sk.add_line(v(-100.0, 0.0), v(100.0, 0.0), None, None, None).unwrap();
+        sk.add_line(v(-20.0, 0.0), v(20.0, 0.0), None, None, None).unwrap();
+    }
+    PATH_END_CHECKS.with(|c| c.set(0));
+    assert!(find_profiles(&sk).is_empty());
+    let checks = PATH_END_CHECKS.with(std::cell::Cell::get);
+    // 600 ends and 300 lines.
+    assert!(checks > 0 && checks <= 600 * 300, "{checks}");
 }
 
 /// #36009, the reporter's sketch: a line lies on the rectangle's top side where the ellipse touches
