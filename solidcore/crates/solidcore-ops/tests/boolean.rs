@@ -12453,8 +12453,9 @@ fn a_circular_pocket_near_a_fixed_spline_seam_leaves_one_valid_solid() {
         axis: [0.0, 0.0, 1.0],
         reference: [1.0, 0.0, 0.0],
         radius: r,
-        start: 0.0,
-        end: TAU,
+        // where the app starts its circles, so the seam is away from the corner at (2, 0)
+        start: 0.6131,
+        end: 0.6131 + TAU,
     };
     let tool = extrude(
         &[circle],
