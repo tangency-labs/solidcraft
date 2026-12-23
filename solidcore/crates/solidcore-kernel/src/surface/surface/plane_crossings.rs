@@ -104,8 +104,8 @@ fn bernstein_over(own: &[f64], knots: &[f64], lo: f64, hi: f64) -> Option<Vec<f6
 struct Excursion {
     /// The parameters of the two places (or an end of the interval looked at).
     between: [f64; 2],
-    /// Whether it is on the side the plane's normal points to.
-    above: bool,
+    /// The height farthest from the plane, above 0 on the side its normal points to.
+    far: f64,
 }
 
 /// Where `curve`, whose control points are `nurb`'s, goes through the plane through `origin`
@@ -114,6 +114,11 @@ struct Excursion {
 /// else is near. A side that rises less than that lies on the plane as far as the bodies' own
 /// tolerances tell, and the vertices and faces such a crossing makes are too close to its
 /// neighbours to stand. `known` tells which crossings are already found; those are left out.
+///
+/// None at all where one that is not `known`, at a place `on_face` accepts, stays within a hundred
+/// times `tolerance` of the plane on both sides. Beside a contact, the faces' pieces there are too
+/// thin to be told apart by the side they lie on, and a body made without the crossing is off by no
+/// more than that height.
 ///
 /// None at all where the curve changes sides along a stretch that lies on the plane, at a place
 /// `on_face` accepts (it is given the ends of the stretch). The faces are not split along such a
@@ -170,14 +175,14 @@ pub(super) fn crossings_left_out(
         if far.abs() > 4.0 * tolerance {
             excursions.push(Excursion {
                 between: [a, b],
-                above: far > 0.0,
+                far,
             });
         }
     }
     let mut left_out = Vec::new();
     for pair in excursions.windows(2) {
         let [before, after] = pair else { continue };
-        if before.above == after.above {
+        if (before.far > 0.0) == (after.far > 0.0) {
             continue;
         }
         let ([start, from], [to, end]) = (before.between, after.between);
@@ -192,9 +197,16 @@ pub(super) fn crossings_left_out(
             }
         }
         let crossing = place(from, Some(start), Some(end));
-        if !known(&crossing) {
-            left_out.push(crossing);
+        if known(&crossing) {
+            continue;
         }
+        if before.far.abs().max(after.far.abs()) <= 100.0 * tolerance {
+            if on_face(curve.evaluate_point(k, from)?) {
+                return Ok(Vec::new());
+            }
+            continue;
+        }
+        left_out.push(crossing);
     }
     Ok(left_out)
 }
@@ -247,6 +259,12 @@ mod tests {
         // the same with a rise of less than 1e-5
         let shallow = left_out(&[0.0, 0.0, 0.0, 5e-5, -1.0, 0.0, 0.0, 0.0], 100.0);
         assert!(shallow.is_empty(), "{shallow:?}");
+        // a crossing 1.6e-4 high on one side and as deep on the other, beside contacts
+        let thin = left_out(&[0.0, 0.0, 0.0, 3e-4, -3e-4, 0.0, 0.0, 0.0], 100.0);
+        assert!(thin.is_empty(), "{thin:?}");
+        // the same ten times as deep
+        let deeper = left_out(&[0.0, 0.0, 0.0, 3e-3, -3e-3, 0.0, 0.0, 0.0], 100.0);
+        assert_eq!(deeper.len(), 1, "{deeper:?}");
         // on the plane between knots 6 and 8, below it before and above it after
         let along = [
             0.0, 0.0, 0.0, 0.1, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0,

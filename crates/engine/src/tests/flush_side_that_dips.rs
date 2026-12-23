@@ -86,3 +86,38 @@ fn a_box_cut_by_a_side_that_changes_sides_along_its_top_is_right_or_refused() {
         Err(why) => assert!(why.contains("SMLib boolean"), "{why}"),
     }
 }
+
+/// #36862: a side 0.13 below a box's top that touches it at x = 13.514, dips 5e-5 under it again and
+/// comes through it at x = 15.511, by 1.3e-4. With that crossing split, the overlap kept the piece
+/// between the two, 0.00003 mm³, and lost the rest. It is the integral, 0.226227 mm³, or refused.
+#[test]
+fn an_overlap_beside_a_touch_and_a_shallow_crossing_is_whole_or_refused() {
+    let commands = [
+        ("sketch.create", json!({"plane": "XY", "name": "S"})),
+        (
+            "sketch.spline.control_knots",
+            json!({"points": [[0.0, -0.12837835407838316], [5.330346264904229, 0.01699485654203266], [10.660692529808458, -0.0019194548335049672], [15.991038794712686, 0.00013312329939920103]], "degree": 3, "knots": [0.0, 0.0, 0.0, 0.0, 15.991038794712686, 15.991038794712686, 15.991038794712686, 15.991038794712686]}),
+        ),
+        (
+            "sketch.line",
+            json!({"points": [[0.0, -0.12837835407838316], [0, 3], [15.991038794712686, 3], [15.991038794712686, 0.00013312329939920103]]}),
+        ),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S", "distance": 0.5, "operation": "new", "body_name": "Plate"})),
+        (
+            "solid.box",
+            json!({"corner": [-1, -5, -1], "length": 17.991038794712686, "width": 5, "height": 2.5, "operation": "new", "body_name": "Box"}),
+        ),
+        ("solid.combine", json!({"target": "Plate", "tools": ["Box"], "operation": "intersect"})),
+    ];
+    let near = |volume: std::result::Result<f64, String>, exact: f64| match volume {
+        Ok(volume) => assert!((volume - exact).abs() < 1e-4, "{volume}"),
+        Err(why) => assert!(why.contains("SMLib boolean"), "{why}"),
+    };
+    near(combined(&commands), 0.226227);
+    // the plate cut by the box, which is made
+    let mut cut = commands;
+    cut[cut.len() - 1].1["operation"] = json!("cut");
+    let volume = combined(&cut);
+    assert!(volume.as_ref().is_ok_and(|v| (v - 23.986544).abs() < 1e-4), "{volume:?}");
+}
