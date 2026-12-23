@@ -44,6 +44,7 @@ use std::collections::{HashMap, HashSet};
 use solidcore_record::Vec3;
 use solidcore_record::brep as b;
 
+use crate::core::MAX_VALUE;
 use crate::flat::{self, *};
 use crate::history::{Order, Piece};
 use crate::import::Arrays;
@@ -566,6 +567,19 @@ fn straight_piece(n: &Nurbs, r: [f64; 2], ends: [[f64; 3]; 2]) -> Option<(b::Cur
     Some((b::Curve::Line { start, end }, [on(r[0]), on(r[1])], [scale, -lo * scale]))
 }
 
+/// An edge on an ellipse whose centre or radii pass the size the flat arrays take back
+/// ([`MAX_VALUE`]), as its own arc between its vertices: a plane almost along a cylinder's axis
+/// (leaning less than about 3·10⁻⁷ on a radius of 300 mm) cuts such an ellipse, and as an ellipse
+/// the edge made the body one that could not be imported again. The arc runs from SMLib's start
+/// to its end on [0, 1]. None for any other ellipse, and for an arc that is not a short one.
+fn far_piece(f: b::Frame, radii: [f64; 2], r: [f64; 2], flat: View, e: usize) -> Res<Option<b::Curve>> {
+    if !radii.iter().chain(&f.origin).any(|x| x.abs() > MAX_VALUE) {
+        return Ok(None);
+    }
+    let arc = cad_geom::forms::conic_piece(&[f.origin, f.x_axis, f.y_axis], radii, r, edge_ends(flat, e)?);
+    Ok(arc.map(|arc| b::Curve::RationalSpline { knots: arc.knots, homogeneous: arc.homogeneous }))
+}
+
 /// How a UV trim's parameter (SMLib's edge parameter, as the arrays carry it) becomes the edge
 /// record's: t ↦ scale · t + offset, scale > 0. None where the record's parameter is not an
 /// affine image of SMLib's (a circle or ellipse, whose angle is not its NURBS parameter).
@@ -640,6 +654,8 @@ fn curves(flat: View, n_edges: usize) -> Res<(Vec<(b::Curve, Option<b::Curve>, [
                 if forms.get(e) == Some(&1) {
                     let form = next_nurbs()?.record();
                     (b::Curve::Ellipse { frame: along(f, &form, r)?, radii }, Some(form), r, Some([1.0, 0.0]))
+                } else if let Some(piece) = far_piece(f, radii, r, flat, e)? {
+                    (piece, None, [0.0, 1.0], None)
                 } else {
                     (b::Curve::Ellipse { frame: f, radii }, None, r, None)
                 }
