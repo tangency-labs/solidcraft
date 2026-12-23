@@ -539,7 +539,9 @@ pub fn side_edge(
     let a = snap(*uv.first()?.get(run)?);
     let b = snap(*uv.last()?.get(run)?);
     let (from, to) = (a.min(b), a.max(b));
-    if !(from < to)
+    if from.is_nan()
+        || to.is_nan()
+        || from >= to
         || !uv.iter().all(|x| {
             x.get(run)
                 .is_some_and(|x| *x >= from - band(range) && *x <= to + band(range))
