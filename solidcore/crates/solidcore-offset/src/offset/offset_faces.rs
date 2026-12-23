@@ -616,8 +616,8 @@ pub struct OffsetFacesExecutive {
     /// (not in the fork, tangency-labs/solidcraft#36575) Whether [`Self::take_off`] kept the
     /// plain join of the extended faces, where the wider one can still build a refused move.
     joined_plainly: bool,
-    /// (not in the fork) The blends from this one on are the rounds behind the others
-    /// ([`Self::rounds_behind`]), put back once those are there.
+    /// (not in the fork) The blends from this one on are put back once the others are there: a
+    /// bend's outside round, once its inside one is ([`Self::rounds_behind`]).
     behind_from: Option<usize>,
 }
 
@@ -2758,6 +2758,15 @@ fn loops_crossed(e: &SolidError) -> bool {
         .any(|e| matches!(e.offset_failure(), Some(OffsetFailure::LoopsCross { .. })))
 }
 
+/// Whether the round `f` is on a convex edge, by the `bulge` of its surface
+/// ([`Recognised::Blend`]), whose normals the face can turn round.
+fn bulges_out(b: &Brep, f: FaceId, bulge: f64) -> Result<bool> {
+    let outer = crate::topology::face::p2::outer_faceuse(b, f)?
+        .ok_or_else(|| failed(OffsetFailure::FaceHasNoOuterFaceuse { face: f }))?;
+    let with_surface = b.faceuse(outer)?.orientation == OrientType::Same;
+    Ok((bulge > 0.0) == with_surface)
+}
+
 /// The faces of `b` that share an edge with face `f` (not `f`).
 fn neighbours(b: &Brep, f: FaceId) -> Result<Vec<FaceId>> {
     let mut out = Vec::new();
@@ -4015,8 +4024,8 @@ impl OffsetFacesExecutive {
     /// [`OffsetFacesRefusal::NotPutBack`] when the blends put back leave a solid open; the
     /// executive's and the stitch's own errors.
     pub fn reblend(&mut self, k: &mut Kernel, b: &mut Brep, blends: &[Followed]) -> Result<()> {
-        // (not in the fork) the rounds behind last: with the corner before one of them still
-        // sharp, it has less room than the finished part gives it
+        // (not in the fork) a bend's outside round last: with the corner inside it still sharp,
+        // it has less room than the finished part gives it
         let first = self.behind_from.unwrap_or(blends.len()).min(blends.len());
         self.reblend_some(k, b, blends, 0..first)?;
         if first < blends.len() {
@@ -5345,9 +5354,19 @@ impl OffsetFacesExecutive {
                 return self.stand_by(first, refusal, reason, followed)
             }
             Ok(behind) => {
-                let mut all = again;
-                self.behind_from = Some(all.len());
-                all.extend(behind);
+                // a bend's outside round goes back last: the one behind, or, with an inside
+                // round behind, the one that follows (a sheet bent up at one end and down at the
+                // other has both)
+                let inside_behind = behind.iter().any(|x| !x.1);
+                let mut rounds = Vec::new();
+                for round in again {
+                    let outside = inside_behind && Self::on_convex_edge(k, b, &round, tol)?;
+                    rounds.push((round, outside));
+                }
+                rounds.extend(behind);
+                let (last, first): (Vec<_>, Vec<_>) = rounds.into_iter().partition(|x| x.1);
+                self.behind_from = Some(first.len());
+                let all: Vec<Followed> = first.into_iter().chain(last).map(|x| x.0).collect();
                 self.followed = all.len();
                 let r = self.follow(k, b, all, how);
                 self.behind_from = None;
@@ -5378,11 +5397,40 @@ impl OffsetFacesExecutive {
         Err(first)
     }
 
+    /// Whether the blend `round`, still on the body, is on a convex edge; not where it cannot be
+    /// read.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology's queries; an unported call or a cancellation.
+    fn on_convex_edge(k: &Kernel, b: &mut Brep, round: &Followed, tol: f64) -> Result<bool> {
+        let Some(face) = round.blend else {
+            return Ok(false);
+        };
+        let options = IdentifyFilletOptions {
+            tol_3d: tol,
+            tangency_tol_deg: TANGENCY_TOL_DEG,
+            require_tangent: true,
+            require_manifold: true,
+            want_min_max_radii: false,
+        };
+        let found = match identify_fillet(k, b, face, &options) {
+            Ok(id) if id.is_fillet => Self::recognised(k, b, face, &id, tol),
+            Ok(_) => return Ok(false),
+            Err(e) => Err(e),
+        };
+        match found {
+            Ok(Recognised::Blend(_, bulge)) => bulges_out(b, face, bulge),
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Ok(_) | Err(_) => Ok(false),
+        }
+    }
+
     /// Not in the fork: the rounds behind the blends `blends`, across the wall from them: each
     /// ends on every face a blend of `blends` ends on (a bend's two sides), rolls on neither
     /// face that blend rolls on, and is a clean round of constant radius that can be taken off
     /// and put back ([`Self::recognised`]). A round that cannot is left where it is, as is one
-    /// of `moved`.
+    /// of `moved`. With each, whether it is on a convex edge.
     ///
     /// # Errors
     ///
@@ -5393,8 +5441,8 @@ impl OffsetFacesExecutive {
         blends: &[Followed],
         moved: &[FaceId],
         tol: f64,
-    ) -> Result<Vec<Followed>> {
-        let mut behind: Vec<Followed> = Vec::new();
+    ) -> Result<Vec<(Followed, bool)>> {
+        let mut behind: Vec<(Followed, bool)> = Vec::new();
         for blend in blends {
             let Some(face) = blend.blend else {
                 continue;
@@ -5417,7 +5465,8 @@ impl OffsetFacesExecutive {
                 if other == face
                     || moved.contains(&other)
                     || rolls_on.contains(&other)
-                    || blends.iter().chain(&behind).any(|x| x.blend == Some(other))
+                    || blends.iter().any(|x| x.blend == Some(other))
+                    || behind.iter().any(|x| x.0.blend == Some(other))
                 {
                     continue;
                 }
@@ -5440,10 +5489,11 @@ impl OffsetFacesExecutive {
                     Err(e) => Err(e),
                 };
                 match found {
-                    Ok(Recognised::Blend(round, _))
+                    Ok(Recognised::Blend(round, bulge))
                         if round.solver == FilletSolverType::ConstRadius =>
                     {
-                        behind.push(*round);
+                        let convex = bulges_out(b, other, bulge)?;
+                        behind.push((*round, convex));
                     }
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     Ok(_) | Err(_) => {}

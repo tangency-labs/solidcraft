@@ -5094,6 +5094,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved ribs predating an end that follows a slanted wall (#31260) rebuild once, so a
         // design that comes out differently says so.
         "rib-end-fill-31260".hash(&mut h);
+        if matches!(&f.kind, FeatureKind::Rib { normal: false, depth: None, .. }) {
+            // Recompute the wall at its actual tips when it starts on a corner.
+            "rib-plate-corner-22902".hash(&mut h);
+        }
     }
     if matches!(f.kind, FeatureKind::Rib { symmetric: true, .. }) {
         // Saved symmetric ribs predating #32930 had a face for every sample along a side that
@@ -5264,6 +5268,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // So do the features after them saved by 0.70.0, where a cut beside a bend's end lost the
         // strip it left there (#37295).
         "sheet-cut-beside-bend-end-37295".hash(&mut h);
+        // And flanges put on beside such a strip, cut before them.
+        "sheet-bend-end-beside-a-cut-37295".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::TabSlot { .. } | FeatureKind::FrameEndPlate { mating: Some(_), .. }) {
         // Saved tabs and slots, and end plates with a Mating Surface, predating a face that stands
@@ -5279,6 +5285,17 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
         "emboss-newell-local".hash(&mut h);
+    }
+    if matches!(
+        f.kind,
+        FeatureKind::SheetFlange { .. }
+            | FeatureKind::SheetConvert { .. }
+            | FeatureKind::SheetSurfaceConvert { .. }
+            | FeatureKind::SheetRecognize { .. }
+    ) {
+        // Saved flanges that meet at an inside corner stood nearer each other than the rule's gap
+        // once folded: they rebuild once, so a design that comes out differently says so.
+        "sheet-inside-corner-gap".hash(&mut h);
     }
     if matches!(&f.kind, FeatureKind::SurfaceTrim { with: None, tool, tool_body, curves, .. } if tool.is_some() || tool_body.is_some() || curves.is_some())
         && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
@@ -15259,7 +15276,7 @@ pub fn select_profiles(ss: &SolvedSketch, sel: &ProfileSel) -> Result<Vec<Region
         }
         // What a feature left without `profiles` takes, worked out from the sketch as it is now,
         // so it follows an outline drawn again with new curves (#33362).
-        ProfileSel::DrawnMaterial => match crate::profile_refs::drawn_pick(ss) {
+        ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled => match crate::profile_refs::drawn_pick(ss, sel) {
             crate::profile_refs::DrawnPick::Every => return select_profiles(ss, &ProfileSel::All),
             // The drawn material as it is: projected references neither add to it nor cut it, and
             // its holes stay open whether or not curve ids name its pieces.
@@ -18319,7 +18336,9 @@ fn faces_near(st: &ModelState, p: Vec3, reach: f64, scope: &[String]) -> Vec<Nea
         if b.body.exact_bounds().is_ok_and(|bounds| !bounds.inflated(reach).contains(p)) {
             continue;
         }
-        for face in 0..b.body.face_count() {
+        for face in faces_to_measure(b, p, reach) {
+            #[cfg(test)]
+            cost_tests::count(|c| c.faces_measured += 1);
             let Ok(Some(closest)) = kernel::point_closest(p, &b.body, kernel::Members::Faces(&[face])) else { continue };
             if closest.distance > reach {
                 continue;
@@ -18330,6 +18349,19 @@ fn faces_near(st: &ModelState, p: Vec3, reach: f64, scope: &[String]) -> Vec<Nea
     }
     out.sort_by(|a, b| a.0.total_cmp(&b.0));
     out
+}
+
+/// The faces of `b` that may lie within `reach` of `p`, in face order. One question to the kernel
+/// finds them; measuring each face of a detailed body on its own takes far longer. It is asked a
+/// hair further than `reach`, so rounding never drops a face that is just within it. Every face
+/// when the reach has no limit or the kernel can't tell.
+fn faces_to_measure(b: &ModelBody, p: Vec3, reach: f64) -> Vec<usize> {
+    let all = || (0..b.body.face_count()).collect();
+    if !reach.is_finite() || !p.is_finite() {
+        return all();
+    }
+    let further = reach + (reach + b.body.size() + p.len()) * 1e-9;
+    b.body.faces_within(p, further).map_or_else(|_| all(), |near| near.into_iter().map(|(face, _)| face).collect())
 }
 
 /// A face of [`faces_near`]: its distance from the point, its body, its index and the outward
@@ -18402,17 +18434,18 @@ fn hole_faces_near(st: &ModelState, p: Vec3, reach: f64, on: f64, scope: &[Strin
 /// of the bodies in `scope` (the bodies the hole drills; empty for every body) decide.
 pub fn hole_direction_at(st: &ModelState, p: Vec3, scope: &[String]) -> Option<Vec3> {
     let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
+    let on = size * 1e-4;
+    // The nearest face answers when `p` lies on it, as nearly every hole's point does: look only
+    // that far first. Measuring every face of every body to find it takes far longer.
+    if let Some(nearest) = hole_faces_near(st, p, on, on, scope).first() {
+        return Some(-face_through(st, p, *nearest).1);
+    }
     // Every face of the model, nearest first; each surface is classified only when the rules
     // below reach it. Classifying all of them first took most of a hole's time in an assembly
     // of hundreds of parts, where the nearest face nearly always answers.
-    let near = hole_faces_near(st, p, f64::INFINITY, size * 1e-4, scope);
+    let near = hole_faces_near(st, p, f64::INFINITY, on, scope);
     let mut faces = near.iter().map(|c| face_through(st, p, *c));
     let first = faces.next();
-    if let Some((d, n, _, _)) = first
-        && d <= size * 1e-4
-    {
-        return Some(-n);
-    }
     // A point on a plane's surface counts wherever it is on it. One on a curved surface counts
     // where it is near that face's mesh: the mesh passes inside the surface, so a point on a
     // round wall is a chord's depth from it, not on it, and must not give way to the plane of
