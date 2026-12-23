@@ -8,7 +8,7 @@ adds its own tools to the header, and that you leave with Finish or Cancel.
 
 | | Sketch | Assemble | Forms (before this work) |
 |---|---|---|---|
-| Entry | `sketch.create`, `sketch.create3d`, `sketch.edit`; a double-click on a sketch feature (`edit_feature_at` → `edit_sketch`) | `assemble.begin` (ASSEMBLE › ASSEMBLE MODE); New Assembly | `form.prototype.create`, `form.pipe`, `form.surface` (SURFACE › FORMS); a double-click on a Form feature (`form.edit`) |
+| Entry | `sketch.create`, `sketch.create3d`, `sketch.edit`; a double-click on a sketch feature (`edit_feature_at` → `edit_sketch`) | `assemble.begin` (ASSEMBLE › ASSEMBLE MODE); New Assembly | `form.prototype.create` (MODEL › CREATE, SURFACE › FORMS), `form.pipe`, `form.surface` (SURFACE › FORMS); a double-click on a Form feature (`form.edit`) |
 | Header | Contextual tab SKETCH (accent Sketch), selected on entry; the tab it was started from comes back on exit (#3250) | Contextual tab ASSEMBLE MODE, same rules | No ribbon at all: `cad_ui` hands the whole window below the app bar to `forms_prototype::show` |
 | Finish / Cancel | FINISH SKETCH group pinned at the tab's right, captioned Exit (`toolbar::exit_panel`) | FINISH ASSEMBLE group, same | Finish and Cancel buttons at the top of the Form panel |
 | Tools | SKETCH sections in `workspace::SECTIONS` | ASSEMBLE MODE sections | The Form panel's own rows (primitive, pick filter, transform, tools) |
@@ -35,8 +35,6 @@ engine's mode row:
 - `context_key()`, `context(app)`, `open(app)`, `entry_tab(app)`, `tab_kept(app)`: when its tab is
   up, which tab is selected on entry, and whether the tab stays shown while closed.
 - `edits(kind)`, `enter_feature(app, id)`: which features a double-click or Edit opens in it.
-- `document_shown()`: how much of the design stays drawn (`Whole` for Sketch and Assemble; `Own`
-  for an environment that draws its own view, which then shows only its own tab).
 
 `ENVIRONMENTS` lists them in precedence order. The tab row, `sync_context`, `contextual_tab`, the
 tab underline, `exit_panel` and `edit_feature_at` all read the list, so a new environment is one
@@ -44,13 +42,21 @@ trait impl plus one engine row and gets the header, the Exit group and the retur
 
 ## Forms
 
-`environment::Form` makes Form an environment. Creating a Form (SURFACE › FORMS) or a double-click
-on a Form feature opens the FORM contextual tab: the cage tools (Insert Edge, Insert Points, Weld,
-Unweld, Make Symmetric) and FINISH FORM (Finish, Cancel) pinned at its right. Form draws its own
-view of the cage (`DocumentShown::Own`), so while it is open the header shows only the FORM tab,
-and the Form panel stays at the right, repeating Finish and Cancel as the sketch panel does. Finish fits the cage:
+`environment::Form` makes Form an environment. Creating a Form (MODEL › CREATE or SURFACE › FORMS)
+or a double-click on a Form feature opens the FORM contextual tab: the cage tools (Insert Edge, Insert Points, Weld,
+Unweld, Make Symmetric) and FINISH FORM (Finish, Cancel) pinned at its right. Form edits in the
+main view: the design is drawn around the cage, the browser, the timeline and the other tabs stay
+as they are in a sketch, and the Form panel sits at the right below the ribbon, repeating Finish
+and Cancel as the sketch panel does. Finish fits the cage:
 a closed cage becomes a solid and an open one a surface. Cancel drops the Form and leaves the
 design as it was. Leaving goes back to the tab Form was started from.
+
+**One mode, two entries (owner, 2026-12-19).** Create Form on the Model tab starts a solid Form;
+on the Surface tab, a surface Form. Same environment, tools and card; the entry only sets the
+Form's result (`result: solid | surface` in its definition), shown on the card as a Result row
+that switches it. A solid Form with openings is refused at Finish, naming the switch; a surface
+Form with a closed cage makes a closed surface body (`kernel::as_surface`). A Form saved before
+the choice has no `result` and keeps the old rule above.
 
 The old way in, a `FORMS_PROTOTYPE` environment variable that started the app inside a Form, is
 gone; Form features saved before still open and edit through the same double-click.
@@ -61,9 +67,7 @@ An environment is a place to do one kind of work on the design, not a separate w
 in particular has to mix with ordinary modelling:
 
 1. **The design stays in view and in reach.** Form edits in the main view with the rest of the
-   model, the browser and the timeline shown and the other tabs usable, as in a sketch. The first
-   Form-mode change still draws its own view (`DocumentShown::Own`, only the FORM tab); the next
-   one moves it into the main view and retires `Own`.
+   model, the browser and the timeline shown and the other tabs usable, as in a sketch.
 2. **A Form references the design,** the way a sketch projects edges. Boundary edges of existing
    faces become constraints with G0, G1 or G2 continuity; Match Form Boundary and Form Surface
    (from a face) already do this inside a Form. The trait takes nothing away here: an environment
@@ -74,8 +78,12 @@ in particular has to mix with ordinary modelling:
    it in place, and Finish rebuilds what follows it; a later feature that fails shows its error
    at that feature, and the Form edit is kept.
 4. **Downstream faces lead back.** Double-clicking a face that came from a Form, even one trimmed
-   by a later boolean, opens Form mode on the original Form feature, with later features shown as
-   ghosts.
+   by a later boolean, opens Form mode on the original Form feature (the face is traced to the
+   feature that made it, as for any feature), with what later features made of the Form drawn as
+   ghost edges that are never picked and never hide the cage.
+5. **Form results are ordinary bodies.** An open Form is a normal surface body and a closed one a
+   normal solid: stitch, extend, trim, thicken and booleans take them like any other, with no
+   Form-only body kind or special cases.
 
 ## Editing spline faces (planned)
 
@@ -98,9 +106,13 @@ The same tools edit any spline face of any body (imported NURBS, lofts, G2 blend
 - **Shared maths.** Control-point editing reuses Rebuild Surface's CV edits (#32569); loading a
   NURBS face as a regular T-mesh uses the T-spline maths in `solidcore-nurbs::tspline` (#32744).
   Neither is copied.
-- **Out of scope:** analytic faces (planes, cylinders, tori; never converted to splines behind
-  your back) and blend radius edits, which have their own handles. An explicit "convert to
-  freeform" for spline blends may come later.
+- **Convert to freeform (owner, 2026-12-19).** An analytic or blend face (a plane, cylinder,
+  cone, sphere or torus, a fillet or blend) enters Edit Face only through an explicit "Convert to
+  freeform" step the user picks: the face goes onto its exact NURBS form where the kernel has one,
+  or a certified refit within tolerance (Rebuild Surface's bound, #32569) otherwise, and the
+  edited face keeps it. It is never done behind your back: without the step, Edit Face refuses an
+  analytic face and names the step.
+- **Out of scope:** blend radius edits, which have their own handles.
 
 ## T-spline surfaces (later, with their author)
 

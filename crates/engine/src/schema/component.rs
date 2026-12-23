@@ -12,6 +12,7 @@ use solidcraft_doc::Occurrence;
 
 use super::check::{located, whole};
 use super::component_link::{ComponentRef, component_key, require};
+use super::edit::FailingFeature;
 use super::types::{AngleExpr, Direction3, IdOrName, LengthExpr, Move3, Point3, PointExpr3, StringList, not_blank_pattern, present};
 use crate::cmd::{MirrorAs, mirror_as_form, mirror_symmetry_form};
 use crate::params;
@@ -1170,7 +1171,8 @@ pub struct RenameResult {
 }
 
 /// Delete a component with its subcomponents, placements and features. Refused for the design
-/// itself, and for a tree that supplies a body transfer recorded outside it.
+/// itself, and for a tree that supplies a body transfer recorded outside it. Features outside it
+/// that fail without it stay and are named in `failing`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = component_required)]
 pub struct DeleteParams {
@@ -1188,6 +1190,10 @@ pub struct DeleteResult {
     pub deleted: Vec<u64>,
     /// The features that were inside them, by id.
     pub features: Vec<u64>,
+    /// Features outside them that worked before and fail now (a plane made on the component's
+    /// origin, a sketch on that plane, an extrude of the sketch). Absent when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing: Option<Vec<FailingFeature>>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2086,7 +2092,8 @@ pub struct MoveKeys {
     /// `true` keeps the joints that hold the occurrence (#24112): its rigid joints are changed in
     /// place (same names, same partners) to hold it where the move puts it, as `joint.edit`'s
     /// `translate_world` would. A move by translation only; a joint that is not a plain rigid one
-    /// toward the fixed parts refuses the move (what the part carries follows it). One undo step.
+    /// toward the fixed parts refuses the move (what the part carries follows it). An offset that
+    /// follows an expression keeps it, with the shift added to it. One undo step.
     /// Default: `false` (the joints put it back, `reverted`).
     #[serde(default)]
     pub keep_joints: Option<bool>,
@@ -2770,6 +2777,37 @@ pub struct BodyCollisionResult {
     pub bodies: Vec<String>,
     /// The shape they now have.
     pub shape: String,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Count bodies in the mass, or leave them out of it (a body there only to be seen).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BodyMassParams {
+    /// The body, by name. Give this, `bodies` or `component`.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Several bodies, by name. Give this, `body` or `component`.
+    #[serde(default)]
+    pub bodies: Option<Vec<String>>,
+    /// The component whose own bodies to set, by id or name. Give this, `body` or `bodies`.
+    #[serde(default)]
+    pub component: Option<IdOrName>,
+    /// `false` leaves the bodies out of the mass: they add no mass, centre of mass or inertia to
+    /// physical properties, the bill of materials' weight or a physics export, and are still
+    /// drawn and exported as geometry. `true` counts them again.
+    pub include: bool,
+}
+
+/// What `body.mass` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyMassResult {
+    /// The bodies set.
+    pub bodies: Vec<String>,
+    /// Whether they now add their mass.
+    pub include: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

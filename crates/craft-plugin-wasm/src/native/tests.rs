@@ -20,6 +20,8 @@ struct App {
     no_design: bool,
     fail_commit: bool,
     unchanged_at_commit: Option<PathBuf>,
+    /// Each path `hidden_beside_import` was asked about.
+    hidden_asked: std::cell::RefCell<Vec<PathBuf>>,
     /// The sensitive group `app.write` is in, and the groups the user granted.
     write_group: Option<String>,
     groups: BTreeSet<String>,
@@ -35,6 +37,8 @@ struct App {
     real_clock: bool,
     /// Cancel pressed at this moment, as the progress card's Cancel does while a call runs.
     cancel_at: Option<Instant>,
+    /// The error the next `app.write` returns instead of running.
+    refuse_next: Option<HostError>,
     /// Design token JSON of exactly this many bytes; 0 keeps the small token every other test uses.
     /// The host builds the token, so no plugin can make it too big: the size check is there for a
     /// host that does, and its refusal has to name the size it refused (#25891).
@@ -45,6 +49,10 @@ struct App {
     reply_bytes: usize,
 }
 impl PluginHost for App {
+    fn hidden_beside_import(&self, _: &Path, relative: &Path) -> bool {
+        self.hidden_asked.borrow_mut().push(relative.to_path_buf());
+        relative.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+    }
     fn time_limit_clock_stopped(&self) -> bool {
         !self.real_clock
     }
@@ -103,6 +111,9 @@ impl PluginHost for App {
         }
         if name == "document.inspect" {
             return Ok(json!({"name":"Bracket","bodies":1}));
+        }
+        if let Some(error) = self.refuse_next.take() {
+            return Err(error);
         }
         self.value += 1;
         Ok(json!({"value":self.value}))
@@ -1048,6 +1059,26 @@ fn traps_runaway_loops_memory_and_swallowed_failures_rollback() {
         let failure = run(&mut app, &manifest(), &component(code), "make", &json!({})).unwrap_err();
         assert!(failure.to_string().contains(diagnostic), "{code}: {failure}");
         assert_eq!((app.value, app.begins, app.commits, app.rollbacks), (7, 1, 0, 1));
+    }
+}
+/// A command's own error comes back to the guest and its run goes on and commits (#25682);
+/// a refused permission, a limit or a cancel from the host still ends the run.
+#[test]
+fn a_commands_own_error_comes_back_and_only_host_refusals_end_the_run() {
+    let failed = HostError::CommandFailed { command: "app.write".into(), reason: "no body `Nope`".into() };
+    let mut app = App { value: 7, refuse_next: Some(failed), ..Default::default() };
+    let result = run(&mut app, &manifest(), &component("call $box call $box"), "make", &json!({})).unwrap();
+    assert_eq!(result, json!({"value":8}), "the second call ran after the first was refused");
+    assert_eq!((app.value, app.commits, app.rollbacks), (8, 1, 0));
+    for refusal in [
+        HostError::PermissionDenied { permission: "command app.write: outside the folders this agent may use".into() },
+        HostError::LimitExceeded { limit: "command JSON size".into() },
+        HostError::Cancelled,
+    ] {
+        let mut app = App { value: 7, refuse_next: Some(refusal.clone()), ..Default::default() };
+        let failure = run(&mut app, &manifest(), &component("call $box call $box"), "make", &json!({})).unwrap_err();
+        assert_eq!(failure, refusal);
+        assert_eq!((app.value, app.commits, app.rollbacks), (7, 0, 1), "{refusal}");
     }
 }
 #[test]
@@ -2727,6 +2758,7 @@ fn folder_reads_confine_paths_resolve_case_and_share_the_import_budgets() {
     let mut importing = make();
     importing.import = Some(ImportState {
         dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(),
+        folder: root.clone(),
         dialog: None,
         name: "Part.BIN".into(),
         input_folder: true,
@@ -2758,6 +2790,17 @@ fn folder_reads_confine_paths_resolve_case_and_share_the_import_budgets() {
     {
         std::os::unix::fs::symlink(root.join("Part.BIN"), root.join("linked")).unwrap();
         assert!(make().read("library".into(), "linked".into(), 0, 1).is_err());
+        // A link beside the import is refused before the host, which may follow it, sees the path.
+        std::os::unix::fs::symlink(root.join("parts"), root.join("linked-parts")).unwrap();
+        source::Host::size(&mut importing, "parts/sub.bin".into()).unwrap();
+        assert_eq!(importing.host.hidden_asked.borrow().last().unwrap(), Path::new("parts/sub.bin"));
+        importing.host.hidden_asked.borrow_mut().clear();
+        for path in ["linked", "linked-parts/sub.bin"] {
+            importing.failed = None;
+            let refused = source::Host::size(&mut importing, path.into()).unwrap_err();
+            assert!(format!("{refused:?}").contains("links are not followed"), "{path}: {refused:?}");
+        }
+        assert!(importing.host.hidden_asked.borrow().is_empty());
     }
     // Each state keeps the folder open, and Windows refuses to delete an open folder (os error 32).
     drop((allowed, edge, importing, exhausted, cancelled));
