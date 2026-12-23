@@ -643,7 +643,7 @@ mod tests {
         assert_eq!(rear.body, "Plate");
         assert!(rear.same(&click(&mut app)));
         assert_eq!(pick(&mut app, sheet, point, 0.15, true).unwrap().unwrap().1.body, "Cover");
-        let kind = kind_for(&app, &[rear], Vec2::new(100.0, 190.0)).unwrap();
+        let kind = kind_for(&app, 0, &[rear], Vec2::new(100.0, 190.0)).unwrap();
         let dimension = add(&mut app, &view, kind).unwrap();
         assert!((dimension["value"].as_f64().unwrap() - 100.0).abs() < 1e-6, "{dimension}");
         close_panel(&mut app);
