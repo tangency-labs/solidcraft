@@ -8429,14 +8429,14 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                 // Into the face the position lies on: against the outward normal of the face
                 // nearest it (planar or curved), as it faces out of its own body. A hole that
                 // names the bodies it drills goes by the face of one of them where one passes
-                // through the position, never that of a body touching it there (#12066).
-                let named = match string_list(cmd, p, "participants")? {
-                    v if v.is_empty() => string_list(cmd, p, "targets")?,
-                    v => v,
-                };
+                // through the position, never that of a body touching it there (#12066). A `body`
+                // is the one the position was picked on, so its face decides among them (#36994).
                 let named = match &body {
-                    Some(body) if named.is_empty() => vec![body.clone()],
-                    _ => named,
+                    Some(body) => vec![body.clone()],
+                    None => match string_list(cmd, p, "participants")? {
+                        v if v.is_empty() => string_list(cmd, p, "targets")?,
+                        v => v,
+                    },
                 };
                 let scope: &[String] = match (named.iter().any(|b| b == "*"), &picked) {
                     (true, _) => &[],
@@ -8640,44 +8640,43 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     };
     let mut p = p.clone();
     let targets = string_list(cmd, &p, "targets")?;
-    if let Some(body) = &body
-        && targets.is_empty()
-        && string_list(cmd, &p, "participants")?.is_empty()
-    {
-        // `body` alone is the one body drilled (#36994).
-        p["participants"] = json!([body]);
-    } else if p.get("participants").is_none() {
-        // The bodies to drill, as `targets` (like an extrude's): its participants.
+    // The bodies to drill, as `hole_body` checks them: `participants`, else `targets` (like an
+    // extrude's), else `body`, an empty or null `participants` naming none (#36994).
+    if string_list(cmd, &p, "participants")?.is_empty() {
         if !targets.is_empty() {
             p["participants"] = json!(targets);
-        } else if let Some(body) = points.as_ref().filter(|(sp, _, _)| !sp.single).and_then(|(sp, _, _)| sketch_face_body(s, sp.sketch.0)) {
-            // Holes at the points of a sketch on a body's face drill that body (#2882): a body
-            // further along, past the face, doesn't take them. Stored, so recomputes and
-            // reopening keep the same scope.
+        } else if let Some(body) = &body {
             p["participants"] = json!([body]);
-        } else if points.is_none()
-            && !off_face
-            && !position_in_component
-            && let Some(body) = body_of_other_component_at(s, position, picked.as_deref())
-        {
-            // A hole picked on a body of another component (a moved one, shown where it is
-            // placed) cuts that body: the pick is already in that body's frame, and the
-            // component's own bodies alone would leave nothing to cut.
-            p["participants"] = json!([body]);
-        } else if let Some(mut shown) = shown_scope(s) {
-            // Like a cut (#3961), a hole leaves hidden bodies alone (#7520): while some are
-            // hidden, it drills the shown ones, stored so showing the others later changes
-            // nothing. The body whose face was picked is drilled though hidden (picked through
-            // Select Other, or hidden with the dialog open): it is the one the hole is for.
-            if !shown.is_empty()
-                && points.is_none()
+        } else if p.get("participants").is_none() {
+            if let Some(body) = points.as_ref().filter(|(sp, _, _)| !sp.single).and_then(|(sp, _, _)| sketch_face_body(s, sp.sketch.0)) {
+                // Holes at the points of a sketch on a body's face drill that body (#2882): a body
+                // further along, past the face, doesn't take them. Stored, so recomputes and
+                // reopening keep the same scope.
+                p["participants"] = json!([body]);
+            } else if points.is_none()
+                && !off_face
                 && !position_in_component
-                && let Some(body) = hidden_body_picked_at(s, position, &shown)
+                && let Some(body) = body_of_other_component_at(s, position, picked.as_deref())
             {
-                shown.push(body);
-            }
-            if !shown.is_empty() {
-                p["participants"] = json!(shown);
+                // A hole picked on a body of another component (a moved one, shown where it is
+                // placed) cuts that body: the pick is already in that body's frame, and the
+                // component's own bodies alone would leave nothing to cut.
+                p["participants"] = json!([body]);
+            } else if let Some(mut shown) = shown_scope(s) {
+                // Like a cut (#3961), a hole leaves hidden bodies alone (#7520): while some are
+                // hidden, it drills the shown ones, stored so showing the others later changes
+                // nothing. The body whose face was picked is drilled though hidden (picked through
+                // Select Other, or hidden with the dialog open): it is the one the hole is for.
+                if !shown.is_empty()
+                    && points.is_none()
+                    && !position_in_component
+                    && let Some(body) = hidden_body_picked_at(s, position, &shown)
+                {
+                    shown.push(body);
+                }
+                if !shown.is_empty() {
+                    p["participants"] = json!(shown);
+                }
             }
         }
     }

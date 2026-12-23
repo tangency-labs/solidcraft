@@ -9773,7 +9773,13 @@ fn a_hole_drills_only_the_body_it_names() {
     };
     for components in [true, false] {
         for (name, other) in [("A", "B"), ("B", "A")] {
-            for p in [hole("body", json!(name)), hole("targets", json!([name]))] {
+            // An empty or null `participants` names none: `targets`, holding `body`, decides.
+            let mut emptied = hole("body", json!(name));
+            emptied["targets"] = json!([name]);
+            emptied["participants"] = json!([]);
+            let mut nulled = emptied.clone();
+            nulled["participants"] = Value::Null;
+            for p in [hole("body", json!(name)), hole("targets", json!([name])), emptied, nulled] {
                 let mut s = blocks(components);
                 run(&mut s, "solid.hole", p);
                 assert!(rel(vol(&s, name), drilled) < 1e-9, "{components} {name}: {}", vol(&s, name));
@@ -9802,6 +9808,18 @@ fn a_hole_drills_only_the_body_it_names() {
     run(&mut s, "timeline.redefine", json!({"feature": "H", "command": "solid.hole", "params": hole("body", json!("B"))}));
     assert!(rel(vol(&s, "A"), full) < 1e-9, "{}", vol(&s, "A"));
     assert!(rel(vol(&s, "B"), drilled) < 1e-9, "{}", vol(&s, "B"));
+
+    // B stands on A (z 10..20 on z 0..10) and both are drilled, with no `direction`: it is into
+    // the face of `body` at z = 10, so down into A's 10 mm or up into B's. The one entered loses
+    // pi * 2.5^2 * 10 = 196.35 mm^3 (5803.65 left), the other stays 6000.
+    for (name, other) in [("A", "B"), ("B", "A")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 10, "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 10], "length": 20, "width": 30, "height": 10, "operation": "new", "body_name": "B"}));
+        run(&mut s, "solid.hole", json!({"position": [10, 15, 10], "diameter": 5, "targets": ["A", "B"], "body": name}));
+        assert!(rel(vol(&s, name), drilled) < 1e-9, "{name}: {}", vol(&s, name));
+        assert!(rel(vol(&s, other), full) < 1e-9, "{other}: {}", vol(&s, other));
+    }
 }
 
 /// #7520 (history): a hole made with a body hidden stores the bodies it drills, so it replays
