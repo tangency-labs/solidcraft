@@ -1827,6 +1827,149 @@ fn pasted_bodies_go_into_the_component_where_the_body_is() {
     assert!(s.model.state().body(&copy).is_none());
 }
 
+/// #34353: a body with an offset of its own (as a STEP import places a body in its part) is
+/// pasted where it is shown, offset included, both into its own component and into another one.
+/// The part's 20 mm cube is offset up 100, so it and both copies span z 100…120; without the
+/// offset the copies sat at z 0…20.
+#[test]
+fn pasted_bodies_keep_the_bodys_own_offset() {
+    let mut s = Session::default();
+    let (part, _) = created(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Cube"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let (other, other_at) = created(&mut s, "Other");
+    run(&mut s, "occurrence.move", json!({"occurrence": other_at, "translate": [0,50,0]}));
+    let mut up = solidcraft_doc::IDENTITY;
+    up[3][2] = 100.0;
+    s.doc_mut().body_offsets.insert("Cube".into(), up);
+    s.refresh();
+    run(&mut s, "component.activate", json!({"component": part}));
+    let copy = |s: &mut Session, p: Value| run(s, "component.copy_bodies", p)["bodies"][0].as_str().unwrap().to_string();
+    let beside = copy(&mut s, json!({"bodies": ["Cube"]}));
+    let elsewhere = copy(&mut s, json!({"bodies": ["Cube"], "component": other}));
+    let world = s.world_state().unwrap();
+    let shown = world.body("Cube").unwrap().mesh().bounds();
+    assert!((shown.min.z - 100.0).abs() < 1e-6 && (shown.max.z - 120.0).abs() < 1e-6, "{shown:?}");
+    for (name, component) in [(&beside, part), (&elsewhere, other)] {
+        let copied = world.body(name).unwrap().mesh().bounds();
+        assert!(shown.min.dist(copied.min) < 1e-6 && shown.max.dist(copied.max) < 1e-6, "{name}: {shown:?} vs {copied:?}");
+        let state = s.model.state();
+        assert_eq!(s.doc.model_body_component(state.body(name).unwrap()), component, "{name}");
+    }
+}
+
+/// The body's own offset `O` for the #34353 turned cases: turned 45° about Z, then shifted 100
+/// along Y (columns are the matrix's first index, as `IDENTITY[3]` is the translation).
+fn turned_offset() -> solidcraft_doc::Mat {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    [[h, h, 0.0, 0.0], [-h, h, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 100.0, 0.0, 1.0]]
+}
+
+/// A 40 × 20 × 10 block (corner at the origin, so it has no symmetry a 45° or 90° turn hides) in
+/// `Part`, whose placement `P` turns it 90° about X and shifts it 50 along Y, with the body offset
+/// `O` of [`turned_offset`]; `Other` is placed turned 90° about Y and shifted (200, 0, 0). The
+/// block is pasted beside itself and into `Other`. Returns the session, `Part`, `Other` and the
+/// two copies.
+fn pasted_turned_offset_block() -> (Session, u64, u64, String, String) {
+    let mut s = Session::default();
+    let (part, part_at) = created(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let (other, other_at) = created(&mut s, "Other");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": part_at, "translate": [0, 50, 0], "axis": [1, 0, 0], "angle": "90 deg"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": other_at, "translate": [200, 0, 0], "axis": [0, 1, 0], "angle": "90 deg"}));
+    s.doc_mut().body_offsets.insert("Block".into(), turned_offset());
+    s.refresh();
+    run(&mut s, "component.activate", json!({"component": part}));
+    let copy = |s: &mut Session, p: Value| run(s, "component.copy_bodies", p)["bodies"][0].as_str().unwrap().to_string();
+    let beside = copy(&mut s, json!({"bodies": ["Block"]}));
+    let elsewhere = copy(&mut s, json!({"bodies": ["Block"], "component": other}));
+    (s, part, other, beside, elsewhere)
+}
+
+/// Where [`pasted_turned_offset_block`]'s block is shown, worked out by hand: the world point of
+/// a block point (x, y, z) is P·O applied to it, O first. Rz45 gives (h(x−y), h(x+y), z) with
+/// h = 1/√2; O's shift makes it (h(x−y), h(x+y) + 100, z); Rx90 takes (a, b, c) to (a, −c, b):
+/// (h(x−y), −z, h(x+y) + 100); P's shift: (h(x−y), 50 − z, 100 + h(x+y)).
+///
+/// So the centre of mass (20, 10, 5) is at (10h, 45, 100 + 30h) = (7.0711, 45, 121.2132), the
+/// box spans x −14.142…28.284, y 40…50, z 100…142.426, and the volume stays 8000.
+///
+/// The frames in the wrong order (O·P: P first) put the centre at (−25h, 100 + 65h, 10) =
+/// (−17.678, 145.962, 10); leaving O out (the bug) puts it at (20, 45, 10).
+fn assert_shown_as_the_turned_offset_block(s: &mut Session, name: &str) {
+    use cad_values::Vec3;
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let mesh = s.world_state().unwrap().body(name).unwrap_or_else(|| panic!("no body {name}")).mesh();
+    let b = mesh.bounds();
+    let (min, max) = (Vec3::new(-20.0 * h, 40.0, 100.0), Vec3::new(40.0 * h, 50.0, 100.0 + 60.0 * h));
+    assert!(b.min.dist(min) < 1e-6 && b.max.dist(max) < 1e-6, "{name}: {b:?}, want {min:?}…{max:?}");
+    // Every corner of the block where the formula above puts it.
+    for x in [0.0, 40.0] {
+        for y in [0.0, 20.0] {
+            for z in [0.0, 10.0] {
+                let corner = Vec3::new(h * (x - y), 50.0 - z, 100.0 + h * (x + y));
+                assert!(mesh.positions.iter().any(|p| p.dist(corner) < 1e-6), "{name}: no vertex at {corner:?} (block corner {x}, {y}, {z})");
+            }
+        }
+    }
+    let com = run(s, "inspect.center_of_mass", json!({"bodies": [name]}));
+    near(&com["volume"], 8000.0);
+    for (i, want) in [10.0 * h, 45.0, 100.0 + 30.0 * h].into_iter().enumerate() {
+        near(&com["center"][i], want);
+    }
+}
+
+/// #34353 with turns: the body's offset turns it 45° about Z and shifts it, inside a part that is
+/// itself turned and moved, and the paste into another turned part. A frame taken in the wrong
+/// order still passes the pure up-shift case above, not this one (see
+/// [`assert_shown_as_the_turned_offset_block`]).
+#[test]
+fn pasted_bodies_keep_a_turning_offset_in_a_turned_part() {
+    let (mut s, part, other, beside, elsewhere) = pasted_turned_offset_block();
+    for name in ["Block", beside.as_str(), elsewhere.as_str()] {
+        assert_shown_as_the_turned_offset_block(&mut s, name);
+    }
+    let state = s.model.state();
+    assert_eq!(s.doc.model_body_component(state.body(&beside).unwrap()), part);
+    assert_eq!(s.doc.model_body_component(state.body(&elsewhere).unwrap()), other);
+}
+
+/// #34353 saved: the copies keep the body's offset in their Move's `copy_frames`, so a saved and
+/// reopened design shows them where the body is.
+#[test]
+fn pasted_bodies_keep_the_bodys_own_offset_when_reopened() {
+    let (mut s, _, _, beside, elsewhere) = pasted_turned_offset_block();
+    for name in ["Block", beside.as_str(), elsewhere.as_str()] {
+        assert_shown_as_the_turned_offset_block(&mut s, name);
+    }
+    let saved = s.doc.to_json();
+    let parsed: Value = serde_json::from_str(&saved).unwrap();
+    let offset = turned_offset();
+    let copies: Vec<&Value> = parsed["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["type"] == "move" && f["copy"] == true && f["bodies"] == json!(["Block"]))
+        .collect();
+    assert_eq!(copies.len(), 2, "one copying Move per paste: {copies:?}");
+    for f in copies {
+        let frames = f["copy_frames"].as_array().unwrap_or_else(|| panic!("no copy_frames: {f}"));
+        assert_eq!(frames.len(), 1, "{f}");
+        for (c, column) in offset.iter().enumerate() {
+            for (r, want) in column.iter().enumerate() {
+                near(&frames[0][c][r], *want);
+            }
+        }
+    }
+    let mut reopened = Session::opened(solidcraft_doc::Document::from_json(&saved).unwrap(), None);
+    reopened.refresh();
+    for name in ["Block", beside.as_str(), elsewhere.as_str()] {
+        assert_shown_as_the_turned_offset_block(&mut reopened, name);
+    }
+}
+
 /// A component pasted into another component, as an instance or as a new copy, sits where the
 /// copied placement is in the world; a new copy can't go inside the component itself.
 #[test]

@@ -10,7 +10,7 @@
     "prefs.browser_color_tabs_note": "Draw a coloured vertical tab beside each Browser item, shared by each component and its nested rows."
   },
   "ar": {
-    "prefs.browser_color_tabs": "إظهار شرائط الألوان",
+    "prefs.browser_color_tabs": "إظهار الشرائط الملونة",
     "prefs.browser_color_tabs_note": "رسم شريط عمودي ملون بجانب كل عنصر في المستعرض يشترك فيه كل مكوّن وصفوفه المتداخلة.",
     "prefs.browser_indent_guides": "إظهار خطوط إرشاد المسافة البادئة",
     "prefs.browser_indent_guides_note": "رسم خطوط عمودية خافتة بمحاذاة صفوف المستعرض المتداخلة أسفل سهم الطي لكل عنصر أب."
