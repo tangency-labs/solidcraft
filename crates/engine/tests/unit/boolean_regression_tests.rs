@@ -7663,3 +7663,44 @@ fn a_spline_side_combines_whichever_way_its_contact_reads() {
         near(spline_plate_and_box(&points, 4, &knots, 30.0, height, false, turned, op), want, &format!("{op} {a}"));
     }
 }
+
+/// Opens the STEP text `file`, cuts the cylinder of radius `r` along `y` through (`x`, 5) and returns
+/// the volume of the one body left, and whether it is valid.
+fn imported_wall_drilled(name: &str, file: &str, x: f64, r: f64) -> (f64, bool) {
+    let path = std::env::temp_dir().join(format!("solidcraft-{name}-{}.step", std::process::id()));
+    std::fs::write(&path, file).unwrap();
+    let mut s = crate::session();
+    let opened = s.execute("doc.open", &json!({"path": path.to_string_lossy()}));
+    std::fs::remove_file(&path).unwrap();
+    opened.unwrap();
+    s.execute("solid.cylinder", &json!({"base": [x, -5, 5], "axis": [0, 1, 0], "radius": r, "height": 50, "operation": "cut"})).unwrap();
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    (solidcraft_kernel::measure(body).unwrap().volume, body.validity().is_empty())
+}
+
+/// #37162: a wall imported as a cubic with two triple knots 2e-9 apart, and a hole across that
+/// place. The hole's rim turned a corner at each of the two, with a span too short to be a curve
+/// between them, and was refused. The wall is the same cubic without the extra knots: the part has
+/// 870.7 mm² under it, 10 mm thick, and the 4 mm hole takes the integral of its chord times the
+/// wall's height, 255.252736 mm³.
+#[test]
+fn a_hole_across_two_knots_a_hair_apart_in_an_imported_wall_is_cut() {
+    let wall = include_str!("../../../../examples/regressions/spline_wall_two_breaks_a_hair_apart.step");
+    let (volume, valid) = imported_wall_drilled("two-breaks", wall, 20.0, 2.0);
+    assert!(valid);
+    assert!((volume - (8707.0 - 255.252736)).abs() < 1e-5, "{volume}");
+}
+
+/// #37162: the same kind of wall with the strip between the two knots (8.3e-10 apart, 5.7e-7 mm) far
+/// faster than the wall on either side of it. One corner in place of the two would be a kink of the
+/// rim's trim there, which the check refuses, so the two stay and the hole is cut as before. The part
+/// under the wall has 7989.561931 mm³; the hole of radius 1.097 at x = 17.254 leaves 7913.565900 mm³
+/// (the integral of its chord times the wall's height).
+#[test]
+fn a_hole_across_two_knots_with_a_fast_strip_between_them_is_still_cut() {
+    let wall = include_str!("../../../../examples/regressions/spline_wall_two_breaks_fast_strip.step");
+    let (volume, _) = imported_wall_drilled("fast-strip", wall, 17.254, 1.097);
+    assert!((volume - 7913.565900279562).abs() < 1e-4, "{volume}");
+}

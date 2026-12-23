@@ -60,6 +60,7 @@ pub use design::design_text;
 pub use design::file_kind;
 pub use design::has_design_provenance;
 pub use design::has_form_recovery_draft;
+pub use design::import_store_identity;
 pub use design::inspect_design_links_and_content_sha256;
 pub use design::is_design_container;
 pub use design::large_file_text;
@@ -368,7 +369,7 @@ pub fn source_commit() -> &'static str {
 }
 
 /// The commit [`set_source_commit`] recorded, if the program set one.
-pub(crate) fn source_commit_set() -> Option<&'static str> {
+pub fn source_commit_set() -> Option<&'static str> {
     SOURCE_COMMIT.get().copied()
 }
 
