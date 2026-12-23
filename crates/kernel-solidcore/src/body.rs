@@ -6620,8 +6620,21 @@ thread_local! {
     pub(crate) static EDGE_POINTS_EVALUATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Points of an edge's curve over its interval, within `chord` of it: lines by their ends, the
-/// rest at the evaluator's points (capped).
+/// An edge's curve as a spline's knots and homogeneous control points, when it is one.
+pub(crate) fn edge_spline(c: &Curve) -> Option<(&[f64], Vec<solidcraft_geom::bspline::HPoint>)> {
+    use solidcraft_geom::bspline::HPoint;
+    match c {
+        Curve::Spline { knots, points } => Some((knots, points.iter().map(|p| HPoint::weighted(v3(*p), 1.0)).collect())),
+        Curve::RationalSpline { knots, homogeneous } => {
+            Some((knots, homogeneous.iter().map(|h| HPoint { x: h[0], y: h[1], z: h[2], w: h[3] }).collect()))
+        }
+        _ => None,
+    }
+}
+
+/// Points of an edge's curve over its interval: lines by their ends, the rest at the evaluator's
+/// points (capped). A spline lies within `chord` of the polyline all along it
+/// ([`solidcraft_geom::bspline::strays`]); another curve is judged at each segment's middle.
 pub(crate) fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     const MAX_POINTS: usize = 4096;
     let curve = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
@@ -6637,6 +6650,9 @@ pub(crate) fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     // Halve until every chord's midpoint is within `chord` of the curve, and no segment spans more
     // of its turn than a display facet may (#25524): `chord` follows the part's size, so a small
     // round on a large part would be left as one straight segment. Below a micron, only `chord`.
+    // A segment those accept is still halved where a spline leaves it by more than `chord`
+    // elsewhere: an S-shaped stretch crosses its own chord at the middle (#37225).
+    let spline = edge_spline(e.parameters());
     let half_turn = (DISPLAY_ANGLE * 0.5).det_cos();
     // Depth first, the left half first. `done` holds the points from `t0` up to the start of the
     // segment looked at, `ahead` the points after it, the nearest last: the segment runs from the
@@ -6653,7 +6669,8 @@ pub(crate) fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
         // The turn between the two half chords, by the law of cosines: half the segment's own.
         let across = pa.dist(pb);
         let turns = first.min(second) > 1e-3 && (across * across - first * first - second * second) / (2.0 * first * second) < half_turn;
-        if turns || pm.dist(pa.lerp(pb, 0.5)) > chord {
+        let strays = || spline.as_ref().is_some_and(|(knots, ctrl)| solidcraft_geom::bspline::strays(knots, ctrl, [a, b], [pa, pb], chord));
+        if turns || pm.dist(pa.lerp(pb, 0.5)) > chord || strays() {
             ahead.push((m, pm));
         } else if let Some(next) = ahead.pop() {
             done.push(next);

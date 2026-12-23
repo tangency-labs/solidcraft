@@ -83,6 +83,7 @@ pub use mesh::Mesh;
 pub use mesh::MeshBufferLimits;
 pub use mesh::MeshGeom;
 pub use mesh::MeshMeasure;
+pub use mesh::SurfacePatches;
 pub use mesh::TANGENT_CHAIN;
 pub use mesh::find_close_pair;
 pub use mesh::weld_distance;
