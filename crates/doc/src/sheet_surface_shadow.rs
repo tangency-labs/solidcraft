@@ -29,7 +29,7 @@
 
 use cad_geom::cylinder::plane_square_through_wall;
 use cad_geom::det::DetMath;
-use cad_geom::loop_close::{OpenChain, close_chains, orient_open_chain as orient_chain};
+use cad_geom::loop_close::{OpenChain, close_chains, on_turn_near, orient_open_chain as orient_chain};
 use cad_geom::vector::square_or_parallel_to_any;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
@@ -1354,7 +1354,7 @@ fn orient_open_chain(
             let Some((on, n)) = r.onto(f, pt, reach) else { continue };
             let (Some(from), Some(to)) = (r.slab.depth(on), r.slab.depth(on + n * h)) else { continue };
             // Round a roll, on the turn the chain is drawn on.
-            let turn = |at: Vec2| Vec2::new(at.x, at.y + if r.slab.angular() { ((around - at.y) / TAU).round() * TAU } else { 0.0 });
+            let turn = |at: Vec2| if r.slab.angular() { on_turn_near(at, around) } else { at };
             steps.push([turn(from.at), turn(to.at)]);
         }
     }
