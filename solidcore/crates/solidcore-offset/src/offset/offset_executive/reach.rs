@@ -9638,6 +9638,7 @@ mod tests {
     /// piece leads nowhere, it is bounded in a small part of them. The tops: the arc of radius 25 about (25, 0) from (40, 20) to
     /// (10, 20), whose turn is the horn torus with no label, and a wavy cubic of two spans.
     #[test]
+    #[allow(clippy::many_single_char_names)] // coordinates and weights
     fn a_revolved_tops_meridian_on_its_end_plane_is_bounded_in_few_pieces() {
         use crate::nurbs::b_spline_surface::BSplineSurface;
         use crate::nurbs::srf_basic::Surface as Patch;
