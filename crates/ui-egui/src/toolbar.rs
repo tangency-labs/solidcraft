@@ -1437,6 +1437,10 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_o
         line.push_str(" · ");
         line.push_str(&tr!(language, "ui.exported_pmi", datums = &datums, tolerances = &tolerances, dimensions = &dimensions));
         say_pmi_left_out(app, language, pmi.get("not_written"), &mut line, "ui.pmi_not_written");
+    } else if solidcraft_engine::io::is_step_path(path) && app.session.doc.annotations.has_pmi() {
+        // Written without it: say so, so nobody sends the file on thinking it is there.
+        line.push_str(" · ");
+        line.push_str(tr!(language, "ui.exported_without_pmi"));
     }
     app.set_localized_status(line, false);
 }
@@ -4637,6 +4641,18 @@ mod header_report_tests {
         assert!(line.contains("GD&T written: datums 1, tolerances 1, dimensions 1.") && line.contains("Left out: 1"), "{line}");
         let said = |h: &crate::scenario::Harness, text: &str| h.app.messages.iter().any(|m| m.text.contains(text));
         assert!(said(&h, "GD&T not written: 1 note"), "the note is listed with why");
+
+        // The plain STEP… row writes none, and says so. A format that never holds it says nothing.
+        let path = h.dir.join("plain.step");
+        *target.borrow_mut() = path.to_string_lossy().into_owned();
+        run_file_row(&mut h.app, "file.export_step");
+        h.frames(3);
+        h.settle();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("DATUM_FEATURE("));
+        let left_out = "GD&T and dimensions left out: STEP options… can include them.";
+        assert!(status(&h).ends_with(left_out), "{}", status(&h));
+        exported(&mut h.app, "plain.stl", &json!({}), false);
+        assert!(!status(&h).contains("GD&T"), "{}", status(&h));
 
         // Open it with the tick on.
         let file = h.dir.join("gdt.step").to_string_lossy().into_owned();

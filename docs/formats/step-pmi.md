@@ -2,7 +2,7 @@
 
 `file.export_step` with `pmi: true` writes the model annotations' datums, geometric tolerances and dimensions into the STEP file as AP242 semantic PMI, on the faces and edges they control. Without `pmi` the file is the same as before.
 
-In the app, tick **Include GD&T and dimensions** under **File > Export > CAD & 2D > STEP options**. It starts off for each export, and is greyed out when the model has no GD&T or dimensions. The status line says how many were written, and Messages lists each one that was not, with the reason.
+In the app, tick **Include GD&T and dimensions** under **File > Export > CAD & 2D > STEP options**. It starts off for each export, and is greyed out when the model has no GD&T or dimensions. The status line says how many were written, and Messages lists each one that was not, with the reason. An export without the tick says on the status line that they were left out.
 
 ```json
 {
