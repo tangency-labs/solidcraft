@@ -351,6 +351,34 @@ fn a_loft_the_new_spacing_cannot_make_is_made_with_the_old_one() {
     close(size(&mut old, "Rounds"), 126378.62315240316, "Rounds, edited");
 }
 
+/// The old spacing is taken only for a solid that has its sections. Through these circles and
+/// ellipses (radii and heights in mm) neither gives one. The new one's has no volume, which its
+/// measure says, and it stays: walls straight between the sections hold 29917 mm3, while what
+/// 0.69.0 made measured 5615 mm3 and had the middle of no inner section inside it.
+#[test]
+fn a_solid_that_misses_its_sections_is_not_taken_instead() {
+    let mut s = crate::session();
+    let mut picked = vec![];
+    let rounds = [(0.0, 5.8238812922744305, None), (9.04573768537426, 22.81042753129842, Some(11.193383637604589))].into_iter().chain([
+        (20.640178521514237, 16.123903320988983, Some(7.468688451204455)),
+        (24.689454516540565, 49.91066677196755, None),
+        (26.618747174817408, 9.75027445186738, None),
+    ]);
+    for (i, (z, major, minor)) in rounds.enumerate() {
+        let name = format!("Round{i}");
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        match minor {
+            None => run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": major})),
+            Some(minor) => run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [major, 0], "minor_radius": minor})),
+        };
+        run(&mut s, "sketch.finish", json!({}));
+        picked.push(json!({"sketch": name}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": picked, "body_name": "Pinched"}));
+    let measured = solidcraft_kernel::measure(&s.world_state().unwrap().body("Pinched").unwrap().body).map(|m| m.volume);
+    assert!(measured.is_err(), "{measured:?}");
+}
+
 /// The old spacing is only for what the new one cannot make: this funnel through circles of 58, 3
 /// and 23 mm keeps the new one, though a ray alone calls it inside out where its wall folds at the
 /// narrow circle. 16204.82 mm3 is what 0.70.0 makes of it (no closed form); 0.69.0 made 14889.29.

@@ -2956,9 +2956,34 @@ mod imp {
             return build(homogeneous_spacing);
         }
         // The check does not see a solid that is inside out. Of every loft that is asked by a
-        // ray first, which costs little; one taken instead always has its volume measured.
-        first_sound(build, |b| Ok(passes_its_check(b)? && !b.is_inside_out()), |b| Ok(passes_its_check(b)? && b.has_positive_volume()))
+        // ray first, which costs little; one taken instead always has its volume measured. Nor
+        // does it see walls that pass through each other, so that one must also have its sections.
+        let surely = |b: &Body| Ok(passes_its_check(b)? && b.has_positive_volume() && has_its_sections(b, sections)?);
+        first_sound(build, |b| Ok(passes_its_check(b)? && !b.is_inside_out()), surely)
     }
+
+    /// Whether `body`, a loft through `sections`, has its material where they are: a point inside
+    /// each of them, moved off its plane by [`BESIDE_SECTION`], is in the body on both sides of an
+    /// inner section and on one side of the first and the last.
+    fn has_its_sections(body: &Body, sections: &[(Plane, Vec<Piece>)]) -> Result<bool> {
+        let mut beside = Vec::new();
+        for (plane, pieces) in sections {
+            let outer = Loop2 { segs: pieces.iter().map(|x| x.seg).collect() };
+            let inside = crate::surfaces::patch_region(plane, &Region2 { outer, holes: Vec::new() })?.point_inside_face(0)?;
+            let off = plane.normal() * BESIDE_SECTION;
+            beside.extend([inside - off, inside + off]);
+        }
+        let classes = body.classify_points(&beside)?;
+        let last = sections.len().saturating_sub(1);
+        Ok(classes.chunks(2).enumerate().all(|(i, sides)| {
+            let within = sides.iter().filter(|c| matches!(c, crate::PointClass::Inside)).count();
+            within == if i == 0 || i == last { 1 } else { 2 }
+        }))
+    }
+
+    /// How far beside a section's plane (mm) [`has_its_sections`] looks: well over the tolerance a
+    /// point on a face is taken at, and little beside the distance between two sections.
+    const BESIDE_SECTION: f64 = 1e-3;
 
     /// Whether how a loft's sections are spaced ([`crate::LoftShape::homogeneous_spacing`]) can
     /// change it: at least three of them, and a curve with weights.
