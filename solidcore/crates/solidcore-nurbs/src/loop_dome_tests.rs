@@ -1,0 +1,374 @@
+use super::*;
+use std::f64::consts::PI;
+
+type Side = Box<dyn Fn(f64) -> [f64; 2]>;
+
+fn line(a: [f64; 2], b: [f64; 2]) -> Side {
+    Box::new(move |t| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t])
+}
+
+fn arc(c: [f64; 2], r: f64, from: f64, sweep: f64) -> Side {
+    Box::new(move |t| {
+        let a = from + sweep * t;
+        [c[0] + r * a.det_cos(), c[1] + r * a.det_sin()]
+    })
+}
+
+fn cubic(p: [[f64; 2]; 4]) -> Side {
+    Box::new(move |t| {
+        let s = 1.0 - t;
+        let w = [s * s * s, 3.0 * t * s * s, 3.0 * t * t * s, t * t * t];
+        [0, 1].map(|d| w.iter().zip(&p).map(|(w, p)| w * p[d]).sum())
+    })
+}
+
+fn polygon(corners: &[[f64; 2]]) -> Vec<Side> {
+    (0..corners.len())
+        .map(|k| line(corners[k], corners[(k + 1) % corners.len()]))
+        .collect()
+}
+
+fn circle(r: f64) -> Vec<Side> {
+    (0..4)
+        .map(|k| arc([0.0, 0.0], r, f64::from(k) * PI / 2.0, PI / 2.0))
+        .collect()
+}
+
+/// The dome over `sides` in the plane z = 0.
+fn dome(sides: &[Side], tol: f64, crown: f64, contact: usize) -> SplineResult<LoopDome> {
+    let mut point = |k: usize, t: f64| {
+        let [x, y] = sides.get(k)?(t);
+        Some(Vec3::new(x, y, 0.0))
+    };
+    dome_loop(sides.len(), &mut point, tol, crown, contact)
+}
+
+/// The dome's height over the plane point `q`.
+fn over(d: &LoopDome, q: [f64; 2]) -> f64 {
+    let p = Vec3::new(q[0], q[1], 0.0) - d.origin;
+    d.surface
+        .eval(p.dot(d.axes[0]), p.dot(d.axes[1]))
+        .unwrap()
+        .z
+}
+
+/// A loop's name, its sides and its spine.
+type Shape = (&'static str, Vec<Side>, [[f64; 2]; 2]);
+
+/// Loops of the shapes people draw, each with its spine: the ends of a level segment well inside
+/// it (one point for a compact loop). A point of the loop is looked at from the spine's nearest.
+fn shapes() -> Vec<Shape> {
+    let h = 7.5f64.det_atan2(10.0);
+    vec![
+        ("circle", circle(50.0), [[0.0, 0.0]; 2]),
+        (
+            "egg",
+            vec![
+                cubic([[60.0, 0.0], [60.0, 22.0], [38.0, 35.0], [10.0, 35.0]]),
+                cubic([[10.0, 35.0], [-18.0, 35.0], [-40.0, 20.0], [-40.0, 0.0]]),
+                cubic([[-40.0, 0.0], [-40.0, -20.0], [-18.0, -35.0], [10.0, -35.0]]),
+                cubic([[10.0, -35.0], [38.0, -35.0], [60.0, -22.0], [60.0, 0.0]]),
+            ],
+            [[10.0, 0.0]; 2],
+        ),
+        (
+            "three curves",
+            vec![
+                cubic([[0.0, 0.0], [20.0, -15.0], [60.0, -10.0], [80.0, 0.0]]),
+                cubic([[80.0, 0.0], [75.0, 30.0], [60.0, 50.0], [40.0, 60.0]]),
+                cubic([[40.0, 60.0], [15.0, 50.0], [5.0, 25.0], [0.0, 0.0]]),
+            ],
+            [[40.0, 20.0]; 2],
+        ),
+        (
+            "square",
+            polygon(&[[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]]),
+            [[10.0, 10.0]; 2],
+        ),
+        (
+            "rectangle",
+            polygon(&[[0.0, 0.0], [80.0, 0.0], [80.0, 40.0], [0.0, 40.0]]),
+            [[20.0, 20.0], [60.0, 20.0]],
+        ),
+        (
+            "long",
+            polygon(&[[0.0, 0.0], [200.0, 0.0], [200.0, 10.0], [0.0, 10.0]]),
+            [[5.0, 5.0], [195.0, 5.0]],
+        ),
+        (
+            "slanted",
+            polygon(&[[0.0, 0.0], [90.0, 10.0], [70.0, 50.0], [10.0, 30.0]]),
+            [[45.0, 25.0]; 2],
+        ),
+        (
+            "slot",
+            vec![
+                line([-40.0, -10.0], [40.0, -10.0]),
+                arc([40.0, 0.0], 10.0, -PI / 2.0, PI),
+                line([40.0, 10.0], [-40.0, 10.0]),
+                arc([-40.0, 0.0], 10.0, PI / 2.0, PI),
+            ],
+            [[-40.0, 0.0], [40.0, 0.0]],
+        ),
+        (
+            "bowed top",
+            vec![
+                line([0.0, 0.0], [20.0, 0.0]),
+                line([20.0, 0.0], [20.0, 20.0]),
+                arc([10.0, 12.5], 12.5, h, PI - 2.0 * h),
+                line([0.0, 20.0], [0.0, 0.0]),
+            ],
+            [[10.0, 11.0]; 2],
+        ),
+    ]
+}
+
+/// Four quarter arcs of radius 50 (#37200). The solution of Δφ = −1 that is zero on r = R is
+/// (R² − r²)/4, so the dome is H·(1 − r²/R²)^(k+1), a surface of revolution: the surface agrees
+/// with it as closely as the inside is fitted (10⁻⁴ of H, where a grid allows it, and the peak's own share),
+/// closest for k = 1, a polynomial the biquintic grid holds. H is the crown
+/// times 1.02 times the diagonal of the circle's 100 × 100 box.
+#[test]
+fn a_dome_over_a_circle_of_arcs_is_a_surface_of_revolution() {
+    for (contact, close) in [(1, 1e-4), (2, 4e-4), (3, 4e-4)] {
+        for crown in [0.001, 0.12, 0.25, 3.0, -0.9] {
+            let d = dome(&circle(50.0), 1e-4, crown, contact).unwrap();
+            let h = crown * 1.02 * 100.0 * 2.0f64.sqrt();
+            assert!(
+                (d.height - h).abs() < 1e-9 * h.abs(),
+                "{} against {h}",
+                d.height
+            );
+            let mut worst = 0.0f64;
+            for i in 0..=50 {
+                for j in 0..72 {
+                    let (r, a) = (f64::from(i), f64::from(j) * PI / 36.0);
+                    let want = h * crate::powi(1.0 - r * r / 2500.0, contact as i32 + 1);
+                    worst = worst.max((over(&d, [r * a.det_cos(), r * a.det_sin()]) - want).abs());
+                }
+            }
+            assert!(
+                worst < close * h.abs(),
+                "k {contact}, crown {crown}: {:e} of H off",
+                worst / h.abs()
+            );
+        }
+    }
+}
+
+/// On every shape the dome stays on the loop, touches the plane along it, rises to exactly the
+/// crown's height and no higher, and has no waves: along any straight line from the inside to the
+/// loop it bends down first and then, once, up into the plane (its second derivative changes sign
+/// once). The bound on that derivative leaves out rounding about its zeros.
+#[test]
+fn a_dome_follows_its_loop_and_has_no_waves() {
+    for (name, sides, [start, end]) in shapes() {
+        for crown in [-0.5, 1.0] {
+            let d = dome(&sides, 1e-4, crown, 1).unwrap();
+            let h = d.height;
+            assert!(
+                d.deviation <= 1e-4,
+                "{name}: {:e} off the loop",
+                d.deviation
+            );
+            assert_eq!(crown.signum(), h.signum());
+            let mut highest = 0.0f64;
+            for side in &sides {
+                for i in 0..24 {
+                    let rim = side((f64::from(i) + 0.37) / 24.0);
+                    let middle = [rim[0].clamp(start[0], end[0]), start[1]];
+                    let off = over(&d, rim).abs();
+                    assert!(
+                        off <= 2e-4,
+                        "{name}, crown {crown}: {off:e} off the loop at {rim:?}"
+                    );
+                    let at = |s: f64| [0, 1].map(|k| middle[k] + (rim[k] - middle[k]) * s);
+                    let n = 200;
+                    let heights: Vec<f64> = (0..=n)
+                        .map(|s| over(&d, at(f64::from(s) / f64::from(n))) / h)
+                        .collect();
+                    highest = heights.iter().copied().fold(highest, f64::max);
+                    // Tangent to the plane: the last two hundredths rise with the square of the
+                    // distance from the loop.
+                    assert!(
+                        heights[196] < 0.02,
+                        "{name}: {} close to the loop",
+                        heights[196]
+                    );
+                    let bend: Vec<f64> = heights
+                        .windows(3)
+                        .map(|w| w[0] - 2.0 * w[1] + w[2])
+                        .collect();
+                    let most = bend.iter().fold(0.0f64, |m, b| m.max(b.abs()));
+                    let signs: Vec<bool> = bend
+                        .iter()
+                        .filter(|b| b.abs() > 5e-3 * most)
+                        .map(|b| *b > 0.0)
+                        .collect();
+                    let turns = signs.windows(2).filter(|w| w[0] != w[1]).count();
+                    assert!(
+                        turns == 1,
+                        "{name}, crown {crown}: bends {turns} times to {rim:?}"
+                    );
+                }
+            }
+            assert!(
+                highest <= 1.0 + 1e-9,
+                "{name}: rises to {highest} of its height"
+            );
+            // Past the loop, over the rest of its box, the surface does not run away (unheld, it
+            // reached 5000 times the dome's height in the slanted box's corners).
+            let rim: Vec<[f64; 2]> = sides
+                .iter()
+                .flat_map(|side| (0..48).map(|i| side(f64::from(i) / 48.0)))
+                .collect();
+            let [us, vs] = d.surface.domain();
+            let mut past: Option<f64> = None;
+            for i in 0..=60 {
+                for j in 0..=60 {
+                    let u = us[0] + (us[1] - us[0]) * f64::from(i) / 60.0;
+                    let v = vs[0] + (vs[1] - vs[0]) * f64::from(j) / 60.0;
+                    let p = d.surface.eval(u.min(us[1]), v.min(vs[1])).unwrap();
+                    if inside_loop([p.x, p.y], &rim) {
+                        continue;
+                    }
+                    past = Some(past.unwrap_or(0.0).max((p.z / h).abs()));
+                }
+            }
+            let past = past.expect("a point past the loop");
+            eprintln!("{name}, crown {crown}: up to {past} high past the loop");
+            assert!(
+                past < 0.5,
+                "{name}, crown {crown}: up to {past} high past the loop"
+            );
+        }
+    }
+}
+
+/// Over a rectangle the dome is centred: 1.02 times the diagonal of the box seen along the
+/// rectangle's own diagonal gives its size. For the square of side 20 that box is 20√2 each way,
+/// so the size is 40.8; the highest point is over the centre, and the dome has the square's
+/// symmetries.
+#[test]
+fn a_dome_over_a_square_is_centred_and_symmetric() {
+    let square = polygon(&[[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]]);
+    let d = dome(&square, 1e-4, 0.5, 1).unwrap();
+    assert!((d.height - 20.4).abs() < 1e-9);
+    assert!((over(&d, [10.0, 10.0]) - 20.4).abs() < 1e-9);
+    for (x, y) in [(3.0, 1.0), (7.0, 4.0), (1.0, 9.0)] {
+        let here = over(&d, [10.0 + x, 10.0 + y]);
+        for [a, b] in [[-x, y], [x, -y], [y, x], [-y, -x]] {
+            assert!((over(&d, [10.0 + a, 10.0 + b]) - here).abs() < 1e-6 * 20.4);
+        }
+    }
+}
+
+/// A large triangle is a dome whichever way it is turned (#37200): at some turns no grid that can
+/// be solved is within the closeness asked inside, and the finest that keeps the loop is taken.
+/// The equilateral triangle's `φ` is the product of the distances to its sides, over twice its
+/// height, so the dome is (27 d₁d₂d₃/t³)² of its height, t the triangle's height, 1.5 R.
+#[test]
+fn a_large_triangle_is_a_dome_at_every_turn() {
+    let r = 300.0;
+    for (degrees, crown) in [
+        (0.0, 0.12),
+        (7.0, 0.12),
+        (30.0, 0.12),
+        (60.0, 0.12),
+        (90.0, 0.12),
+        (0.0, 0.5),
+        (30.0, 0.5),
+        (60.0, 0.5),
+    ] {
+        let out = |k: usize| PI * (degrees / 180.0 + 2.0 * k as f64 / 3.0);
+        let corner = |k: usize| [r * out(k).det_cos(), r * out(k).det_sin()];
+        let d = dome(&polygon(&[corner(0), corner(1), corner(2)]), 6e-4, crown, 1).unwrap();
+        for i in 0..12 {
+            for rho in [0.0, 40.0, 90.0, 140.0] {
+                let a = PI * f64::from(i) / 6.0;
+                let q = [rho * a.det_cos(), rho * a.det_sin()];
+                // The side opposite corner k is r/2 from the centre, on the corner's far side.
+                let share: f64 = (0..3)
+                    .map(|k| {
+                        (r / 2.0 + (q[0] * out(k).det_cos() + q[1] * out(k).det_sin())) / (r / 2.0)
+                    })
+                    .product();
+                let off = (over(&d, q) / d.height - share * share).abs();
+                assert!(
+                    off < 1e-3,
+                    "turned {degrees}, crown {crown}: {off:e} of the height off at {q:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The dome moves and scales with its loop, and runs of the loop the other way round give the
+/// same dome.
+#[test]
+fn a_dome_moves_and_scales_with_its_loop() {
+    let (_, sides, _) = shapes().remove(1);
+    let base = dome(&sides, 1e-4, 0.25, 1).unwrap();
+    let axis = Vec3::new(1.0, -2.0, 0.5).normalized().unwrap();
+    let (c, s) = (0.9f64.det_cos(), 0.9f64.det_sin());
+    for scale in [100.0, 0.01] {
+        let turn = |p: Vec3| p * c + axis.cross(p) * s + axis * (axis.dot(p) * (1.0 - c));
+        let place = |p: Vec3| turn(p) * scale + Vec3::new(30.0, -12.0, 7.0) * scale;
+        let mut point = |k: usize, t: f64| {
+            let [x, y] = sides.get(3 - k)?(1.0 - t);
+            Some(place(Vec3::new(x, y, 0.0)))
+        };
+        let moved = dome_loop(4, &mut point, 1e-4 * scale, 0.25, 1).unwrap();
+        let up = turn(Vec3::new(0.0, 0.0, 1.0)).dot(moved.normal).signum();
+        // Run the other way, and seen from the other side where the normal turned over.
+        assert_eq!(
+            moved.counter_clockwise,
+            base.counter_clockwise != (up > 0.0)
+        );
+        for q in [[10.0, 0.0], [40.0, 10.0], [-25.0, -8.0], [15.0, 30.0]] {
+            let p = place(Vec3::new(q[0], q[1], 0.0)) - moved.origin;
+            let at = moved
+                .surface
+                .eval(p.dot(moved.axes[0]), p.dot(moved.axes[1]))
+                .unwrap();
+            let want = place(Vec3::new(q[0], q[1], up * over(&base, q)));
+            let gap = at.dist(want) / scale;
+            assert!(
+                gap < 1e-3 * base.height,
+                "scale {scale}, {q:?}: {gap:e} apart"
+            );
+        }
+    }
+}
+
+#[test]
+fn hostile_domes_are_refused() {
+    let five = || {
+        polygon(&[
+            [10.0, 0.0],
+            [3.0, 9.5],
+            [-8.0, 5.9],
+            [-8.0, -5.9],
+            [3.0, -9.5],
+        ])
+    };
+    for crown in [f64::NAN, f64::INFINITY, 3.01, -0.91] {
+        assert!(dome(&five(), 1e-4, crown, 1).is_err());
+    }
+    for tol in [0.0, -1.0, f64::NAN] {
+        assert!(dome(&five(), tol, 0.5, 1).is_err());
+    }
+    assert!(dome(&[], 1e-4, 0.5, 1).is_err());
+    assert!(dome_loop(5, &mut |_, _| None, 1e-4, 0.5, 1).is_err());
+    assert!(dome_loop(5, &mut |_, _| Some(Vec3::X), 1e-4, 0.5, 1).is_err());
+    assert!(dome_loop(1_000_000, &mut |_, _| Some(Vec3::X), 1e-4, 0.5, 1).is_err());
+    let eight = polygon(&[[0.0, 0.0], [10.0, 10.0], [10.0, 0.0], [0.0, 6.0]]);
+    assert!(dome(&eight, 1e-4, 0.5, 1).is_err());
+    for scale in [1e-300, 1e300] {
+        let mut point = |k: usize, t: f64| {
+            let [x, y] = five().get(k)?(t);
+            Some(Vec3::new(x * scale, y * scale, 0.0))
+        };
+        let _ = dome_loop(5, &mut point, 1e-4, 0.5, 9);
+    }
+}

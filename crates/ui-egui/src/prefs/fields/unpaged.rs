@@ -55,6 +55,11 @@ macro_rules! unpaged_preferences {
             /// back on in Preferences stays.
             #[serde(default)]
             escape_twice_migrated: bool = true;
+            /// File › Export › Visible bodies only (#26619): ticked, an export from the File menu writes only
+            /// the bodies the view shows, and Export STL and Export 3MF start with them in Bodies. Kept as
+            /// last ticked, across restarts too. Set by the menu's own tick; no Preferences page shows or
+            /// resets it. Off until the person first ticks it: every body, as before.
+            export_visible_only: bool = false;
             /// The distance the last new extrude was applied with, in mm (empty until one is); kept when
             /// defaults are restored.
             extrude_last_distance: String = String::new();
@@ -80,11 +85,21 @@ macro_rules! unpaged_preferences {
             /// Preferences page shows or resets it. Off (the default): a new Hole opens with the usual
             /// defaults (or the session's, with `remember_dialog_values`).
             hole_remember: bool = false;
+            /// The material library entries the user starred, by qualified id (`<library id>/<entry id>`),
+            /// across every library (`library.entry.favorite`). A starred appearance entry is in
+            /// `render_library_favorites`, by its look. Per user, never the design; no page reset
+            /// discards them.
+            #[serde(deserialize_with = "strings_that_read")]
+            library_favorites: std::collections::BTreeSet<String> = Default::default();
             /// The user's library places, in the order their libraries are used, after the built-in library
             /// and My Library (`library_places`). Changed through `library.places.*`; no page reset
             /// discards them.
             #[serde(deserialize_with = "places_that_read")]
             library_places: Vec<solidcraft_engine::io::library::PlaceRow> = Vec::new();
+            /// The library entries the user copied into a design (`material.assign` or `appearance.assign`
+            /// with `entry`), newest first, by qualified id. No page reset discards them.
+            #[serde(deserialize_with = "strings_that_read")]
+            library_recent: std::collections::VecDeque<String> = Default::default();
             /// My Library: the folder new libraries are saved to, listed right after the built-in library.
             /// Empty where there is no data folder (the browser): then there is no My Library.
             my_library_folder: String = solidcraft_engine::recovery::data_dir().map(|d| d.join("libraries").to_string_lossy().into_owned()).unwrap_or_default();
@@ -216,6 +231,9 @@ macro_rules! unpaged_preferences {
             space_mouse_offered: std::collections::BTreeSet<String> = Default::default();
             /// Oldest-first bounded file answers; resetting settings preserves user history.
             stand_up_answers: crate::stand_up::Answers = Default::default();
+            /// Saved custom thread sizes, offered under the Custom series of the Thread and Hole dialogs
+            /// of every design in this profile (#6134). No page reset discards this user-authored library.
+            thread_sizes: crate::thread_sizes::Library = crate::thread_sizes::Library::default();
             /// The user has set touchscreen navigation themselves (in Preferences, or another way
             /// that changed it). Until they have, the first pen turns it on (`pencil::pen_turns_on_touch`),
             /// so fingers move the view on a device with a pen; once they have, their choice stays.

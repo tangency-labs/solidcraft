@@ -14,13 +14,13 @@ categories = ["data-structures", "encoding", "science"]
 [dependencies]
 # The kernel-neutral values (points, planes, profiles), re-exported under the record's paths.
 cad-values = { version = "0.1.0", path = "../cad-values" }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
 
 # The kernel rig corpus's records are gzip files (tests/kernel_cases_corpus.rs).
 [dev-dependencies]
-flate2 = "1.1"
+flate2 = { workspace = true }
 
 [lints]
 workspace = true
