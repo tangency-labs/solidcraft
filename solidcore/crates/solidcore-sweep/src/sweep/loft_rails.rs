@@ -1645,6 +1645,7 @@ impl<'a> Loft<'a> {
         let mut pairs = Vec::new();
         let mut gs = Vec::new();
         let mut hits = Vec::new();
+        let reach = k.tolerances.zone_tol_3d.max(self.tolerance);
         for (rail, anchors) in self.rails.iter().zip(&self.anchors) {
             let (Some(a0), Some(a1)) = (anchors.get(i), anchors.get(i + 1)) else {
                 return Err(invalid("a rail's anchors"));
@@ -1652,7 +1653,7 @@ impl<'a> Loft<'a> {
             let g = interpolate_g(a0.g, a1.g, f, n, self.opts.closed);
             let anchor = wire_point(&station, g)?;
             gs.push(g);
-            let (t, hit) = rail_crossing_in(k, rail, anchor, normal, (a0.t, a1.t))?;
+            let (t, hit) = rail_crossing_in(k, rail, anchor, normal, (a0.t, a1.t), reach)?;
             let target = hit + a0.nudge * (1.0 - f) + a1.nudge * f;
             pairs.push((anchor, target));
             hits.push((t, hit));
@@ -2663,6 +2664,103 @@ mod tests {
         }
         .curve()
         .unwrap()
+    }
+
+    #[test]
+    fn a_rail_that_only_touches_a_plane_does_not_cross_it_there() {
+        let k = Kernel::default();
+        // touches z = 0 at x = 1, crosses it at x = 2.5
+        let rail = Plain {
+            degree: 1,
+            knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 3.0],
+            points: vec![
+                Point3::new(0.0, 0.0, 1.0),
+                Point3::new(1.0, 0.0, 0.0),
+                Point3::new(2.0, 0.0, 1.0),
+                Point3::new(3.0, 0.0, -1.0),
+            ],
+            weights: None,
+        }
+        .curve()
+        .unwrap();
+        let hits = rail_crossings_all(&k, &rail, Point3::ZERO, Vec3::Z).unwrap();
+        assert!(
+            matches!(hits.as_slice(), [(t, p)] if (t - 2.5).abs() < 1e-12 && (p.x - 2.5).abs() < 1e-12),
+            "{hits:?}"
+        );
+        let in_span = |span| rail_crossing_in(&k, &rail, Point3::ZERO, Vec3::Z, span, 1e-3);
+        assert!(
+            in_span((0.5, 1.5)).is_err(),
+            "only the touch is in the span"
+        );
+        assert!((in_span((0.5, 3.0)).unwrap().0 - 2.5).abs() < 1e-12);
+
+        // the rail's own end in the plane is a crossing: a rail may start on its first section
+        let start = Point3::new(0.0, 0.0, 1.0);
+        let hits = rail_crossings_all(&k, &rail, start, Vec3::Z).unwrap();
+        assert!(
+            matches!(hits.as_slice(), [(t, _)] if *t == 0.0),
+            "the start crosses, the touch at x = 2 does not: {hits:?}"
+        );
+
+        // a section on the touch is refused, though the rail crosses its plane elsewhere
+        let on_touch = line_curve(Point3::new(0.9, 0.0, 0.0), Point3::new(1.1, 0.0, 0.0));
+        let below = line_curve(Point3::new(2.65, 0.0, -0.5), Point3::new(2.85, 0.0, -0.5));
+        let section = |z: f64, x: f64, curve| RailSection {
+            origin: Point3::new(x, 0.0, z),
+            normal: Vec3::Z,
+            curves: vec![curve],
+        };
+        let err = loft_rails(
+            &mut Kernel::default(),
+            &[section(0.0, 1.0, &on_touch), section(-0.5, 2.75, &below)],
+            &[&rail],
+            &RailLoftOptions::new(1e-3),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("a rail has to pass through every section"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_rails_only_crossing_counts_only_in_its_span() {
+        let k = Kernel::default();
+        let rail = line_curve(Point3::ZERO, Point3::new(0.0, 0.0, 10.0));
+        let at = Point3::new(0.0, 0.0, 5.0);
+        let in_span = |span| rail_crossing_in(&k, &rail, at, Vec3::Z, span, 1e-3);
+        assert!((in_span((0.4, 0.6)).unwrap().0 - 0.5).abs() < 1e-12);
+        assert!((in_span((0.6, 0.4)).unwrap().0 - 0.5).abs() < 1e-12);
+        // 1 mm past the span's end, and 0.0005 mm past it, within the loft's tolerance
+        assert!(in_span((0.0, 0.4)).is_err());
+        assert!((in_span((0.0, 0.49995)).unwrap().0 - 0.5).abs() < 1e-12);
+
+        // a rail that goes 1 mm away and comes back within the tolerance of the span's start:
+        // its crossing there is not the span's
+        let looping = Plain {
+            degree: 1,
+            knots: vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0],
+            points: vec![
+                Point3::new(0.0, 0.0, 1e-4),
+                Point3::new(0.0, 0.0, 1.0),
+                Point3::new(1.0, 0.0, 1.0),
+                Point3::new(5e-4, 0.0, -1e-4),
+                Point3::new(10.0, 0.0, 1.0),
+            ],
+            weights: None,
+        }
+        .curve()
+        .unwrap();
+        let low = Point3::new(0.0, 0.0, 6e-5);
+        assert_eq!(
+            rail_crossings_all(&k, &looping, low, Vec3::Z)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(rail_crossing_in(&k, &looping, low, Vec3::Z, (0.0, 1.0), 1e-3).is_err());
     }
 
     #[test]
