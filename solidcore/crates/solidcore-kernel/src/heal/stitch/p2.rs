@@ -2479,10 +2479,16 @@ mod tests {
         }
     }
 
-    /// (#37170) A box of six loose sheets, the side x = 20 with an extra edge 0.01 long from
-    /// the corner (20, 0, 0). The three vertices there are glued into one, so the corner's
-    /// tolerance is two such lengths (the sliver's gap, twice, as the check asks), and the
-    /// vertex's own small tolerance. Any more would narrow how close to the corner a cut may come.
+    /// (#37170) A box of six loose sheets, the bottom z = 0 and the side x = 20 each with an
+    /// extra edge from (20, 0, 0) to (20, 0.01, 0), both shorter than the stitch tolerance and
+    /// squeezed out. The long edges those two sheets share then run from (20, 0.01, 0) to
+    /// (20, 6, 0), while the front's edges end at (20, 0, 0). The corner is one vertex at one of
+    /// the two points, so an edge ends 0.01 from it, and the check asks for a tolerance of
+    /// twice that: 0.02, plus at most the vertex's own. Any more would narrow how close to the
+    /// corner a cut may come.
+    ///
+    /// With the extra edge in one sheet only, the long edge kept can be the other sheet's,
+    /// which ends at the corner and leaves no gap to state.
     #[test]
     fn a_stitched_boxs_sliver_corner_has_two_lengths_of_tolerance() {
         use crate::math::Point3;
@@ -2496,6 +2502,7 @@ mod tests {
             &[
                 p(0.0, 0.0, 0.0),
                 p(x, 0.0, 0.0),
+                p(x, gap, 0.0),
                 p(x, y, 0.0),
                 p(0.0, y, 0.0),
             ],
@@ -2532,9 +2539,9 @@ mod tests {
             .into_iter()
             .find(|&v| vertex::point(&b, v).unwrap().distance(p(x, 0.0, 0.0)) < 2.0 * gap)
             .unwrap();
+        assert_ends_stated(&k, &b, "box");
         let tol = vertex::tolerance(&b, corner).unwrap();
         assert!(tol >= 2.0 * gap - 1e-9 && tol < 2.0 * gap + 1e-4, "{tol}");
-        assert_ends_stated(&k, &b, "box");
     }
 
     /// The faces of the cube `[lo, hi]^3` as loose planar faces of `b`, each loop
