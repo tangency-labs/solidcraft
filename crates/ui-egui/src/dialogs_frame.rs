@@ -114,6 +114,9 @@ pub struct Group {
     /// group is shown: kept with its group so an edit leaves the group's members where they are
     /// attached.
     pub locate: Option<[f64; 2]>,
+    /// The offset from its anchor the group is placed by (`frame.member`'s `offset`), sent in
+    /// place of `locate`.
+    pub from_anchor: Option<[f64; 2]>,
     pub angle: String,
     pub mirror: bool,
     pub name: String,
@@ -138,9 +141,13 @@ pub struct Member {
     pub locate: Option<[f64; 2]>,
     /// Offset A and B: how far the section is moved from its anchor, along its own axes as drawn
     /// (A its width, B its height; not the world's X and Y; both empty: none). The user's
-    /// intention: kept as the shown group's `locate` (`sync_offset`), which the engine reads, and
-    /// worked out again into it when the profile, Anchor, Mirror or Angle change.
+    /// intention: saved as the member's `offset` (`from_anchor`), and worked out (`sync_offset`)
+    /// into the shown group's `locate`, again when the profile, Anchor, Mirror or Angle change.
     pub offset: [String; 2],
+    /// Offset A and B in mm as applied: sent as the member's `offset`, which stays measured from
+    /// the anchor when a parameter changes the section, in place of `locate`. None: the member
+    /// sits at its anchor, or at a `locate` it was made with.
+    pub from_anchor: Option<[f64; 2]>,
     /// The offset text `locate` was last worked out from (or shown from): a different text is an
     /// edit to apply.
     offset_applied: [String; 2],
@@ -577,6 +584,7 @@ impl Member {
             anchor: 0,
             locate: None,
             offset: Default::default(),
+            from_anchor: None,
             offset_applied: Default::default(),
             locate_written: None,
             params_applied: None,
@@ -655,7 +663,16 @@ impl Member {
     /// The shown group as it stands, its lines from the Lines input.
     fn shown(&self, inputs: &[SelInput], card: crate::tool_form::draft_id::DraftId) -> Group {
         let lines = crate::selection::items(inputs, 0).to_vec();
-        Group { card, lines, anchor: self.anchor, locate: self.locate, angle: self.angle.clone(), mirror: self.mirror, name: self.name.clone() }
+        Group {
+            card,
+            lines,
+            anchor: self.anchor,
+            locate: self.locate,
+            from_anchor: self.from_anchor,
+            angle: self.angle.clone(),
+            mirror: self.mirror,
+            name: self.name.clone(),
+        }
     }
 
     /// Every group as it stands, the shown one included (none is while `current` is past the end).
@@ -676,10 +693,11 @@ impl Member {
         self.pending = None;
         self.anchor = g.anchor;
         self.locate = g.locate;
+        self.from_anchor = g.from_anchor;
         self.angle = g.angle;
         self.mirror = g.mirror;
         self.name = g.name;
-        // Offset A and B are worked out again from this group's `locate` (`sync_offset`), so the
+        // Offset A and B are read again from this group's placement (`sync_offset`), so the
         // last group's typed offset is not applied to this one.
         self.offset = Default::default();
         self.offset_applied = Default::default();
@@ -1505,6 +1523,13 @@ const FINISHING: [&str; 6] = ["corner", "corners", "flip", "coped", "gap", "fit_
 /// empties both.
 fn sync_offset(app: &SolveApp, m: &mut Member, inputs: &[SelInput], extra: &Map<String, Value>) {
     let held = m.locate;
+    // A saved offset not shown yet (Edit Feature, another group shown): applied like a typed one.
+    if m.offset == m.offset_applied
+        && m.locate_written.is_none()
+        && let Some(off) = m.from_anchor
+    {
+        m.offset = off.map(|v| crate::length_input::model(&app.session.doc, nanometre(v)));
+    }
     let edited = m.offset != m.offset_applied;
     // Within float noise of the `locate` written: not set elsewhere (an arrow's move must not
     // rewrite the other offset's text from it).
@@ -1524,6 +1549,7 @@ fn sync_offset(app: &SolveApp, m: &mut Member, inputs: &[SelInput], extra: &Map<
             m.offset_applied = offset.clone();
             m.offset = offset;
             m.locate_written = held;
+            m.from_anchor = None;
             m.params_applied = base_key(app, m, inputs, extra);
         }
         return;
@@ -1532,21 +1558,30 @@ fn sync_offset(app: &SolveApp, m: &mut Member, inputs: &[SelInput], extra: &Map<
     if !edited && key == m.params_applied {
         return;
     }
-    let at = match offset_mm(app, m) {
+    let off = match offset_mm(app, m) {
         // Half typed: `locate` stays as it was, and with it the section in the view; OK refuses.
         Err(_) => return,
-        Ok(None) => None,
-        // No section yet (no line, an unfinished value), or past the largest profile: tried
+        Ok(off) => off,
+    };
+    let at = match off {
+        None => None,
+        // No section yet (no line, an unfinished value), or an offset too large: tried
         // again as values change, rather than taken as applied and later wiped; OK refuses.
-        Ok(Some(off)) => match base_view(app, m, inputs, extra).and_then(|v| locate_for(&v, m.anchor, off)) {
+        Some(off) => match base_view(app, m, inputs, extra).and_then(|v| locate_for(&v, m.anchor, off)) {
             Some(at) => Some(at),
             None => return,
         },
     };
+    let changed = !matches!((held, at), (Some(h), Some(a)) if same_locate(h, a));
     match at {
         Some(at) if !held.is_some_and(|h| same_locate(h, at)) => m.locate = Some(at),
         Some(_) => {}
         None => m.locate = None,
+    }
+    // A `locate` the member was made with stays one until its offsets are typed or move it. The
+    // shown text can be rounded: a saved offset it stands for stays as it was saved.
+    if (edited || changed || m.from_anchor.is_some()) && !off.zip(m.from_anchor).is_some_and(|(new, saved)| same_locate(new, saved)) {
+        m.from_anchor = off;
     }
     m.offset_applied = m.offset.clone();
     m.locate_written = m.locate;
@@ -1576,8 +1611,7 @@ fn offset_mm(app: &SolveApp, m: &Member) -> Result<Option<[f64; 2]>, String> {
         }
         crate::length_input::eval(&app.session.doc, t, ValueKind::Length)
             .ok()
-            // The limit is on the `locate` they give (`locate_for`), not on each offset: a stored
-            // `locate` the engine takes can be farther than that from its anchor.
+            // Their limit is checked where they are applied (`locate_for`).
             .filter(|v| v.is_finite())
             .ok_or_else(|| "Offset A and Offset B must be lengths".to_string())
     };
@@ -1590,6 +1624,7 @@ fn base_params(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<Stri
     let mut p = shown_params(app, m, inputs, extra)?;
     if let Value::Object(o) = &mut p {
         o.remove("locate");
+        o.remove("offset");
     }
     Ok(p)
 }
@@ -1608,11 +1643,10 @@ fn base_view(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<String
 }
 
 /// The `locate` that moves the section by Offset A and B (`a`, `b`) from anchor `anchor`: the
-/// anchor's point minus the offset is the point on the line. None past the largest profile.
+/// anchor's point minus the offset is the point on the line. None for an offset the engine refuses.
 pub(crate) fn locate_for(v: &SectionView, anchor: usize, [a, b]: [f64; 2]) -> Option<[f64; 2]> {
     let p = frame::anchor_point(&v.regions, anchor_at(anchor)?);
-    let at = v.locate_of(Vec2::new(p.x - a, p.y - b));
-    at.iter().all(|c| frame::within_profile_size(*c)).then_some(at)
+    (frame::within_offset(a) && frame::within_offset(b)).then(|| v.locate_of(Vec2::new(p.x - a, p.y - b)))
 }
 
 /// How far `locate` moves the section from anchor `anchor` (the inverse of `locate_for`).
@@ -1628,9 +1662,7 @@ fn offset_of(v: &SectionView, anchor: usize, at: [f64; 2]) -> Option<[f64; 2]> {
 fn applied_locate(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<String, Value>, off: [f64; 2]) -> Result<[f64; 2], String> {
     let view = crate::place_gizmo::frame_anchor::section_view(app, &base_params(app, m, inputs, extra)?)
         .map_err(|e| format!("Offset A and Offset B cannot be applied: {e}"))?;
-    locate_for(&view, m.anchor, off).ok_or_else(|| {
-        format!("Offset A and Offset B move the section's point on the line past the largest profile ({} mm)", frame::MAX_PROFILE_SIZE)
-    })
+    locate_for(&view, m.anchor, off).ok_or_else(|| format!("Offset A and Offset B must be within {} mm", 2.0 * frame::MAX_PROFILE_SIZE))
 }
 
 /// The command the dialog's OK runs (`extra`: parameters kept from the feature being edited).
@@ -1638,7 +1670,7 @@ fn applied_locate(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<S
 /// the corners and finishing are read once over every group's lines, since a corner override can
 /// name a line of each of two groups.
 pub fn commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
-    // Offset A and B typed for the group shown are applied to its `locate` as the values are now.
+    // Offset A and B typed for the group shown are applied as the values are now.
     let applied;
     let m = match offset_mm(app, m)? {
         Some(off) => {
@@ -1646,7 +1678,7 @@ pub fn commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<Str
             if m.locate.is_some_and(|h| same_locate(h, at)) {
                 m
             } else {
-                applied = Member { locate: Some(at), ..m.clone() };
+                applied = Member { locate: Some(at), from_anchor: Some(off), ..m.clone() };
                 &applied
             }
         }
@@ -1673,6 +1705,7 @@ pub fn commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<Str
         shown.current = 0;
         shown.anchor = group.anchor;
         shown.locate = group.locate;
+        shown.from_anchor = group.from_anchor;
         shown.angle = group.angle;
         shown.mirror = group.mirror;
         shown.name = group.name;
@@ -1689,12 +1722,13 @@ pub fn commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<Str
         shown.sync(&path.items);
         let mut kept = extra.clone();
         kept.remove("locate");
+        kept.remove("offset");
         for key in FINISHING {
             kept.remove(key);
         }
         let mut flat = flat_commands(app, &shown, &picks, &kept)?.into_iter().next().ok_or("select lines for the path first")?.1;
         let mut placement = Map::new();
-        for key in ["lines", "anchor", "locate", "angle", "mirror", "body_name"] {
+        for key in ["lines", "anchor", "locate", "offset", "angle", "mirror", "body_name"] {
             if let Some(value) = flat.as_object_mut().and_then(|o| o.remove(key)) {
                 placement.insert(key.into(), value);
             }
@@ -1738,6 +1772,7 @@ pub(crate) fn shown_params(app: &SolveApp, m: &Member, inputs: &[SelInput], extr
     let mut kept = extra.clone();
     kept.remove("groups");
     kept.remove("locate");
+    kept.remove("offset");
     let (_, p) = flat_commands(app, m, inputs, &kept)?.into_iter().next().ok_or("select lines for the path first")?;
     Ok(p)
 }
@@ -1849,7 +1884,9 @@ fn flat_commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<St
         p["anchor"] = json!(anchor);
     }
     put(&mut p, &[("angle", &m.angle), ("body_name", m.name.trim())]);
-    if let Some(locate) = m.locate {
+    if let Some(offset) = m.from_anchor {
+        p["offset"] = json!(offset);
+    } else if let Some(locate) = m.locate {
         p["locate"] = json!(locate);
     }
     if m.mirror {
@@ -1997,6 +2034,7 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
         profile,
         anchor,
         locate,
+        offset,
         angle,
         mirror,
         up,
@@ -2067,6 +2105,8 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
     let up = serde_json::to_value(up).ok();
     m.up = UP_AXES.iter().position(|(a, _)| up.as_ref().and_then(Value::as_str) == Some(*a)).unwrap_or(0);
     m.locate = *locate;
+    // Where a file holds both, the member is built from its `locate`, so the dialog shows that one.
+    m.from_anchor = offset.filter(|_| locate.is_none());
     m.name = body_name.clone().unwrap_or_default();
     // A located point stays as the feature has it (`m.locate`: the member stays where it is
     // attached); Offset A and B show it from the anchor, worked out once below (or once a section
@@ -2131,6 +2171,7 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
                     lines: ids.into_iter().map(|id| Sel::ExternalSketchCurve { sketch: path.0, id }).collect(),
                     anchor: anchor_index(g.anchor).unwrap_or(0),
                     locate: g.locate,
+                    from_anchor: g.offset.filter(|_| g.locate.is_none()),
                     angle: g.angle.as_deref().map(|a| shown_expr(a, ValueKind::Angle)).unwrap_or_default(),
                     mirror: g.mirror,
                     name: g.body_name.clone().unwrap_or_default(),
@@ -2141,7 +2182,7 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
         m.all = matches!(groups.as_slice(), [one] if one.lines.is_empty());
         m.show(0, &mut inputs);
     }
-    if m.locate.is_some() {
+    if m.locate.is_some() || m.from_anchor.is_some() {
         sync_offset(app, &mut m, &inputs, &extra);
     }
     Some((Kind::Frame(m), inputs, extra))

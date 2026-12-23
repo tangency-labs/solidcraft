@@ -38,7 +38,9 @@ const PREVIEW_VERSION: &str = "solidcraft-preview/2";
 const FORM_DRAFT_ENTRY: &str = "recovery/form.json";
 /// Maximum expanded size of the editor source in a recovery package.
 pub const MAX_FORM_DRAFT_BYTES: usize = 64 << 20;
-const MAX_ENTRIES: usize = 10_000;
+/// The most entries of a design file: what a ZIP without ZIP64 can say. Each different mesh is one,
+/// so a design of many small bodies has thousands. 0.70 and earlier read at most 10,000.
+const MAX_ENTRIES: usize = 65_534;
 /// The design file limit in force ([`crate::limits`]): the largest design file read or saved.
 fn max_design() -> usize {
     crate::limits::max_design_bytes()
@@ -6892,6 +6894,25 @@ mod tests {
         assert_eq!(write_design_container(&source).unwrap(), bytes, "deterministic archive");
         let compact = write_design_container_with_compression(&source, DesignCompression::Compact).unwrap();
         assert_eq!(crate::read_design(&compact).unwrap(), source);
+    }
+
+    /// #37576: each different mesh is an entry of the file, and a design of 10,000 of them could
+    /// not be saved.
+    #[test]
+    fn a_design_of_more_than_ten_thousand_meshes_is_saved() {
+        let mut doc = document();
+        let FeatureKind::MeshImport { meshes, .. } = &mut doc.features[2].kind else { panic!() };
+        let mesh = |i: u32| {
+            let mut positions = meshes[0].positions.to_vec();
+            positions[0] = f64::from(i);
+            MeshData { positions: positions.into(), ..meshes[0].clone() }
+        };
+        let many: Vec<_> = (0..10_050).map(mesh).collect();
+        *meshes = many;
+        let source = Document::from_json(&doc.to_json()).unwrap();
+        let bytes = write_design_container(&source).unwrap();
+        assert!(zip::ZipArchive::new(Cursor::new(&bytes)).unwrap().len() > 10_050);
+        assert!(crate::read_design(&bytes).unwrap() == source);
     }
 
     #[test]

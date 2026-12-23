@@ -653,6 +653,25 @@ impl NurbsSurface {
             .ok_or_else(|| SplineError::Invalid(format!("the surface cannot be evaluated at ({u}, {v})")))
     }
 
+    /// The widest gap between this surface along the straight parameter line `line` and `other`
+    /// along `other_line`, at `steps + 1` even steps of both from end to end: 0 where two patches
+    /// share a seam. It samples, so it is not a bound.
+    pub fn widest_gap_along(&self, line: [[f64; 2]; 2], other: &NurbsSurface, other_line: [[f64; 2]; 2], steps: u32) -> SplineResult<f64> {
+        use cad_geom::vec_geom::Vec3Geom as _;
+        let at = |[a, b]: [[f64; 2]; 2], t: f64| [a[0] * (1.0 - t) + b[0] * t, a[1] * (1.0 - t) + b[1] * t];
+        let mut widest = 0.0_f64;
+        for i in 0..=steps {
+            let t = f64::from(i) / f64::from(steps.max(1));
+            let ([u, v], [s, w]) = (at(line, t), at(other_line, t));
+            let gap = self.eval(u, v)?.dist(other.eval(s, w)?);
+            if !gap.is_finite() {
+                return invalid("the gap between two surfaces is not a finite number");
+            }
+            widest = widest.max(gap);
+        }
+        Ok(widest)
+    }
+
     /// An exact rational isoparametric curve segment. `dir` is its varying
     /// parameter; the other parameter is fixed. The returned ends are clamped.
     pub fn iso_curve_segment(&self, dir: Dir, fixed: f64, range: [f64; 2]) -> SplineResult<(Vec<f64>, Vec<HPoint>)> {
@@ -1258,6 +1277,24 @@ pub(crate) mod tests {
         // A clamped surface interpolates its corner control points.
         let corner = c.eval(3.0, 1.5).unwrap();
         assert!(corner.dist(c.point(0, 0).project().unwrap()) < 1e-12);
+    }
+
+    #[test]
+    fn the_gap_between_two_surfaces_is_measured_along_matching_parameter_lines() {
+        let flat = |z: [f64; 2]| {
+            let points = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].map(|(x, y)| Vec3::new(x, y, if x == 0.0 { z[0] } else { z[1] }));
+            NurbsSurface::new([1, 1], [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]], &points, &[1.0; 4]).unwrap()
+        };
+        let (a, b) = (flat([0.0, 0.0]), flat([0.0, 0.5]));
+        let (near, far) = ([[0.0, 0.0], [0.0, 1.0]], [[1.0, 0.0], [1.0, 1.0]]);
+        let gap = |line, other| a.widest_gap_along(line, &b, other, 8).unwrap();
+        // They share the edge x = 0, stand 0.5 apart at x = 1, and that edge run backwards is not
+        // the same line.
+        assert_eq!(gap(near, near), 0.0);
+        assert_eq!(gap(far, far), 0.5);
+        assert_eq!(gap(near, [near[1], near[0]]), 1.0);
+        // Off the domain there is nothing to measure.
+        assert!(a.widest_gap_along([[0.0, 0.0], [0.0, 2.0]], &b, near, 8).is_err());
     }
 
     #[test]

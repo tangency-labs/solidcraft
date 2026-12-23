@@ -1436,7 +1436,9 @@ fn fillet_selection(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = fillet_selection)]
 pub struct FilletParams {
-    /// Faces whose eligible boundary edges are found again on replay.
+    /// With `type: full_round`, pick three flat faces of one prism in order. Pick a side,
+    /// the end to round and the parallel side. Other types round each face's eligible boundary
+    /// edges, found again on replay.
     #[serde(default)]
     pub faces: Option<FaceRefs>,
     /// Round only the edges shared by two adjacent faces on one solid. Saves the edges.
@@ -1447,7 +1449,7 @@ pub struct FilletParams {
     #[serde(default)]
     pub edges: Option<EdgeRefs>,
     /// The radius; the chord's width with `type: chord`, the equivalent circular setback with
-    /// `type: curvature`, the start radius with `type: variable` or `spline`.
+    /// `type: curvature`, the start radius with `type: variable` or `spline`. Omit for a full round.
     #[serde(default)]
     pub radius: Option<LengthExpr>,
     /// `type: two_distance`: the setback on the more upward-facing face.
@@ -1512,10 +1514,41 @@ pub struct FilletParams {
     pub common: FeatureCommon,
 }
 
+/// A full round takes only its three faces and the usual body and feature settings.
+pub(crate) const FULL_ROUND_FORBIDDEN: &[&str] = &[
+    "edges",
+    "between_faces",
+    "radius",
+    "distance",
+    "distance2",
+    "flip",
+    "tangent_chain",
+    "edge_radii",
+    "radius2",
+    "start",
+    "mid",
+    "smooth",
+    "radii",
+    "knots",
+    "fit",
+    "corner",
+    "setbacks",
+    "turn",
+    "overflow",
+];
+
 fn fillet_size(schema: &mut Schema) {
     schema.insert("if".into(), json!({"required": ["type"], "properties": {"type": {"pattern": "^[tT][wW][oO]_[dD][iI][sS][tT][aA][nN][cC][eE]$"}}}));
     schema.insert("then".into(), json!({"required": ["distance", "distance2"]}));
-    schema.insert("else".into(), json!({"required": ["radius"]}));
+    let excluded: Vec<_> = FULL_ROUND_FORBIDDEN.iter().map(|key| json!({"required": [key]})).collect();
+    schema.insert(
+        "else".into(),
+        json!({
+            "if": {"required": ["type"], "properties": {"type": {"pattern": "^[fF][uU][lL][lL]_[rR][oO][uU][nN][dD]$"}}},
+            "then": {"required": ["faces"], "properties": {"faces": {"type": "array", "minItems": 3, "maxItems": 3}}, "not": {"anyOf": excluded}},
+            "else": {"required": ["radius"]}
+        }),
+    );
 }
 
 fn face_or_edges(schema: &mut Schema) {
@@ -1625,7 +1658,7 @@ pub struct ChamferParams {
     pub common: FeatureCommon,
 }
 
-/// The radius `fit: reduce` gave one edge.
+/// The radius applied to one edge.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct AppliedRadius {
     /// A point on the edge.
@@ -1634,15 +1667,15 @@ pub struct AppliedRadius {
     pub radius: f64,
 }
 
-/// What `solid.fillet` returns: a feature command's reply, with the radii `fit: reduce` used.
+/// What `solid.fillet` returns: a feature command's reply, with any automatically chosen radii.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FilletResult {
     #[serde(flatten)]
     pub feature: FeatureResult,
-    /// With `fit: reduce` where it reduced the radius: the smallest radius used.
+    /// The automatic full round radius, or the smallest radius used by `fit: reduce` if reduced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius_applied: Option<f64>,
-    /// With `fit: reduce` where it reduced the radius: each edge's radius.
+    /// The radius of each edge in a full round or a reduced fillet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radii_applied: Option<Vec<AppliedRadius>>,
 }
