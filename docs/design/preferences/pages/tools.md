@@ -24,7 +24,6 @@ Each group is a 120x64 figure at the left of its checkboxes, with a group name u
 
 | Label | Control | Edits | Default | Hover | Figure | Notes |
 |---|---|---|---|---|---|---|
-| Use joint motion handles for Move | Checkbox | `Prefs.assembly_move_handles` | `true` | "Off: the previous Move panel." | `assembly-move` | |
 | Show moved parts' old place as a ghost | Checkbox | `Prefs.drive_joints_ghost` | `true` | none | `assembly-move` | |
 | Align: the From pick moves its component | Checkbox | `Prefs.align_from_moves_component` | `true` | "On: with nothing picked to move, a From pick on a body inside a component moves the innermost component that holds it. Off: it moves that body." | `assembly-move` | |
 | Highlight what is under the pointer while Move's arrows drag a component | Checkbox | `Prefs.move_drag_highlights` | `false` | "Off: while Move's arrows drag a component, nothing under the pointer is highlighted, which keeps large assemblies smooth. With a section or an analysis shown it is highlighted all the same, and a part dragged along its joints never highlights it." | `assembly-move` | On: the highlight as before #7273, at the cost of a pick and a Browser lookup at each step. |
