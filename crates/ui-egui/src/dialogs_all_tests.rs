@@ -2339,13 +2339,16 @@ fn sweep_fixture(placed: &str) -> Harness {
 fn edited_solid_sweep_in_a_placed_component_keeps_its_axis() {
     use crate::dialogs::SAVED_AXIS;
     use solidcraft_engine::doc::FeatureKind;
+    // A slide has no point on an axis: the one saved with it means nothing.
     let axis_of = |h: &Harness, id: u64| match &h.app.session.doc.feature(id).unwrap().kind {
-        FeatureKind::SolidSweep { axis, origin, .. } => (axis.clone(), origin.clone()),
+        FeatureKind::SolidSweep { motion, axis, origin, .. } => {
+            (axis.clone(), (*motion != solidcraft_engine::doc::SolidSweepMotion::Slide).then(|| origin.clone()))
+        }
         _ => panic!("no solid sweep"),
     };
     for placed in ["as modelled", "quarter turn", "nested", "second placement"] {
         let mut h = sweep_fixture(placed);
-        let mut new = representative(&h, "solid.solid_sweep");
+        let mut new = Dialog::for_command(&h.app, "solid.solid_sweep").unwrap();
         let Kind::SolidSweep { motion, axis, .. } = &mut new.kind else { panic!("no solid sweep") };
         (*motion, *axis) = (2, 0);
         new.inputs[0].items = vec![Sel::Body { name: "Cutter".into() }];

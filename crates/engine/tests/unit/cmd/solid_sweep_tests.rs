@@ -280,7 +280,11 @@ fn a_sweep_in_a_turned_component_keeps_its_axis_when_read_and_sent_back() {
             }
             run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.solid_sweep", "params": params}));
             let now = read(&mut s);
-            assert_eq!((&now["axis"], &now["origin"]), (&was["axis"], &was["origin"]), "{active:?}: {params}");
+            assert_eq!(now["axis"], was["axis"], "{active:?}: {params}");
+            // A slide has no point on an axis.
+            if params["motion"] == json!("turn") {
+                assert_eq!(now["origin"], was["origin"], "{active:?}: {params}");
+            }
         }
         let after = (middle(&s, "Slid"), middle(&s, "Turned"));
         assert!(apart(after.0, before.0) < 1e-6 && apart(after.1, before.1) < 1e-6, "{active:?}: {before:?} {after:?}");
