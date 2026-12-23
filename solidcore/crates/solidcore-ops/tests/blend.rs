@@ -35673,3 +35673,133 @@ fn a_tangent_pinch_across_a_slightly_off_normal_smooth_edge_builds() {
         );
     }
 }
+
+/// A concave round along a short straight edge between orthogonal planes whose ends meet
+/// concentric circular rims (`R_in = 20`, `R_out = 25`): for `r > sqrt(25^2 - 20^2) = 15`,
+/// the rail on the planar annulus lies strictly past the inner end of the blended edge
+/// (`y ∈ [sqrt(20^2 - r^2), sqrt(25^2 - r^2)]`, disjoint from `y ∈ [20, 25]`).
+///
+/// Both the trace reach along the curved side edge (including across seam splits) and the
+/// rollover probe's extended-rail check must recognise that the rail still lies on its face,
+/// rather than rolling onto the outer rim's sharp edge or falling short of the inner rim.
+#[test]
+fn a_concave_round_ending_on_curved_barrel_rims_builds_past_its_edge_span() {
+    use solidcore::surface::procedural_blend::exact::ExactClass;
+    use solidcore::topology::face::p2 as face_p2;
+    use solidcore_ops::affine::rotation;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+
+    // Analytical added volume of a concave quarter-cylinder fillet of radius `r` between
+    // x = 0 and z = 40, bounded radially by concentric cylinders R_in = 20 and R_out = 25:
+    //   ΔV(r) = ∫_0^r (r - sqrt(2 r x - x^2)) (sqrt(25^2 - x^2) - sqrt(20^2 - x^2)) dx
+    // With x = r (1 - cos θ), θ ∈ [0, π/2], the integrand is smooth at x = 0.
+    let analytical_dv = |r: f64| -> f64 {
+        let n = 4000_usize;
+        let h = (PI * 0.5) / (n as f64);
+        let f = |theta: f64| -> f64 {
+            let x = r * (1.0 - theta.cos());
+            let w = r * (1.0 - theta.sin());
+            let h_y = (625.0 - x * x).max(0.0).sqrt() - (400.0 - x * x).max(0.0).sqrt();
+            w * h_y * r * theta.sin()
+        };
+        let mut sum = f(0.0) + f(PI * 0.5);
+        for i in 1..n {
+            let coeff = if i % 2 == 0 { 2.0 } else { 4.0 };
+            sum += coeff * f(i as f64 * h);
+        }
+        sum * h / 3.0
+    };
+
+    let make_part = |seam_angle: f64| {
+        let barrel = make_cylinder([0.0, 0.0, 0.0], 25.0, 100.0).unwrap();
+        let bore = make_cylinder([0.0, 0.0, -5.0], 20.0, 110.0).unwrap();
+        if seam_angle != 0.0 {
+            let rot = rotation([0.0; 3], [0.0, 0.0, 1.0], seam_angle).unwrap();
+            barrel.transform(&rot).unwrap();
+            bore.transform(&rot).unwrap();
+        }
+        let web = make_box([-20.0, -25.0, 0.0], [20.0, 50.0, 100.0]).unwrap();
+        let body = boolean(barrel, web, BooleanOp::Union).unwrap().unwrap();
+        let body = boolean(body, bore, BooleanOp::Subtract).unwrap().unwrap();
+        let slot = make_box([0.0, -35.0, 40.0], [35.0, 70.0, 20.0]).unwrap();
+        boolean(body, slot, BooleanOp::Subtract).unwrap().unwrap()
+    };
+
+    // Single-edge rounds past the r = 15 crossover up to the r = 20 tangent limit.
+    for rad in [16.0, 18.0, 20.0] {
+        let body = make_part(0.0);
+        let v_before = volume(&body);
+        let e = edge_at(&body, [0.0, 22.5, 40.0]);
+        let res = blend(&body, Blend::Round, &[e], &[rad], &[], Corners::Filled).unwrap();
+        let chk = body.check(CheckLevel::All).unwrap();
+        assert!(chk.is_valid(), "rad={rad} invalid: {chk:?}");
+        assert_eq!(body.solid_count().unwrap(), 1);
+        assert_eq!(body.to_record().unwrap().0.shells.len(), 1);
+
+        let dv_got = volume(&body) - v_before;
+        let dv_want = analytical_dv(rad);
+        assert!(
+            (dv_got - dv_want).abs() < 1e-5,
+            "rad={rad}: dv_got={dv_got}, dv_want={dv_want}"
+        );
+
+        let brep = body.kernel();
+        let has_exact_cyl = res.made.iter().any(|&idx| {
+            let surf = face_p2::surface(&brep, brep.face_list()[idx])
+                .unwrap()
+                .unwrap();
+            matches!(
+                surf.procedural_blend(),
+                Some(BlendRef::Exact { round, .. }) if round.class == ExactClass::Line
+            )
+        });
+        assert!(has_exact_cyl, "rad={rad} missing exact cylinder blend face");
+    }
+
+    // Seam-angle invariance: rotating the cylinder seams into the first quadrant splits the
+    // circular side edges before the rail's crossing, yet R = 20 still builds the same volume.
+    {
+        let body = make_part(0.45);
+        let v_before = volume(&body);
+        let e = edge_at(&body, [0.0, 22.5, 40.0]);
+        blend(&body, Blend::Round, &[e], &[20.0], &[], Corners::Filled).unwrap();
+        let chk = body.check(CheckLevel::All).unwrap();
+        assert!(chk.is_valid(), "rotated seam invalid: {chk:?}");
+        assert_eq!(body.solid_count().unwrap(), 1);
+        let dv_got = volume(&body) - v_before;
+        let dv_want = analytical_dv(20.0);
+        assert!(
+            (dv_got - dv_want).abs() < 1e-5,
+            "rotated seam: dv_got={dv_got}, dv_want={dv_want}"
+        );
+    }
+
+    // Multi-edge blend: both opposite vertical edges blended together at R = 18.
+    {
+        let body = make_part(0.0);
+        let v_before = volume(&body);
+        let e_top = edge_at(&body, [0.0, 22.5, 40.0]);
+        let e_bot = edge_at(&body, [0.0, -22.5, 40.0]);
+        blend(
+            &body,
+            Blend::Round,
+            &[e_top, e_bot],
+            &[18.0, 18.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let chk = body.check(CheckLevel::All).unwrap();
+        assert!(chk.is_valid(), "multi-edge invalid: {chk:?}");
+        assert_eq!(body.solid_count().unwrap(), 1);
+        let dv_got = volume(&body) - v_before;
+        let dv_want = 2.0 * analytical_dv(18.0);
+        assert!(
+            (dv_got - dv_want).abs() < 1e-5,
+            "multi-edge: dv_got={dv_got}, dv_want={dv_want}"
+        );
+    }
+}
