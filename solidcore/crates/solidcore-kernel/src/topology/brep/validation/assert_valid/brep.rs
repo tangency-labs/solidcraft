@@ -659,14 +659,18 @@ fn validate_and_update_body(
                     out.violated_or_updated = true;
                     grew_or_violated = true;
                     if !validate_only {
-                        let gap = 2.0 * edge_gap.unwrap_or(0.0).max(face_gap.unwrap_or(0.0));
+                        // covered with room for the rounding of the next check's measure
+                        let cover = tol::vertex_tol_covering_gap(
+                            edge_gap.unwrap_or(0.0).max(face_gap.unwrap_or(0.0)),
+                            b.vertex(v)?.point,
+                        );
                         // A tolerance grows to absorb a rounding or intersection gap, not a
                         // misplaced vertex: growth may pass the large/small size ratio of the
                         // body (Test #82) only up to `GROWTH_PAST_RATIO` times it, and the
                         // pointer check then keeps the vertex only if its ball reaches no
                         // topology it does not bound (validity rule 7). A gap needing more is
                         // left over its vertex for the check to report.
-                        let grown = tol::zone_tol3d(k, gap);
+                        let grown = tol::zone_tol3d(k, cover);
                         if grown < GROWTH_PAST_RATIO * tol::LARGE_SMALL_SIZE_RATIO * b.tolerance() {
                             tvertex::set_tolerance(b, v, grown, true, true)?;
                         }

@@ -37,19 +37,32 @@ fn a_drafted_notch_saved_by_0_67_1_says_it_came_out_differently() {
     assert!(near(rebuilt, 22.495725), "rebuilt: {rebuilt}");
 }
 
-/// A 26.1 × 55 × 55.7 block with a hole of radius 4.7 through it, its side at x = 26.1 drafted 8°
-/// about the XY plane, so that near the top the drafted face cuts into the hole (#37554). At
-/// height z the face stands at X(z) = 26.1 − z·tan 8°, which reaches the hole's side, x = 18.76, at
-/// z = 52.226814. The part's volume is 55·(26.1·55.7 − tan 8°·55.7²/2) − π·4.7²·55.7, and with it
-/// the piece of the hole beyond the face, the integral over z of r²·acos(d/r) − d·√(r² − d²) with
-/// d = X(z) − 14.06, which is 1.915098: 64103.078965 mm³ in all.
-#[test]
-fn a_drafted_face_that_cuts_into_a_through_hole_builds() {
+/// A 26.1 × 55 × 55.7 block with a hole of radius 4.7 through it, its side at x = 26.1 drafted
+/// by `angle` degrees about the XY plane, and the volume that leaves.
+fn drafted_into_a_hole(angle: f64) -> f64 {
     let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 26.1, "width": 55.0, "height": 55.7, "corner": [0, 0, 0], "body_name": "A"}));
     let hole = json!({"base": [14.06, 27.5, -1], "axis": "Z", "radius": 4.7, "height": 57.7, "operation": "cut", "targets": ["A"]});
     run(&mut s, "solid.cylinder", hole);
-    run(&mut s, "solid.draft", json!({"faces": [[26.1, 27.5, 27.85]], "angle": 8, "neutral": "XY"}));
-    let got = volume(&s);
+    run(&mut s, "solid.draft", json!({"faces": [[26.1, 27.5, 27.85]], "angle": angle, "neutral": "XY"}));
+    volume(&s)
+}
+
+// Near the top the drafted face cuts into the hole (#37554). At height z the face stands at
+// X(z) = 26.1 − z·tan a, which reaches the hole's side, x = 18.76, at z = 7.34/tan a. The part's
+// volume is 55·(26.1·55.7 − tan a·55.7²/2) − π·4.7²·55.7, and with it the piece of the hole beyond
+// the face, the integral from there to 55.7 of r²·acos(d/r) − d·√(r² − d²), d = X(z) − 14.06.
+
+/// At 8° the face reaches the hole at z = 52.226814 and the piece beyond it is 1.915098.
+#[test]
+fn a_drafted_face_that_cuts_into_a_through_hole_builds() {
+    let got = drafted_into_a_hole(8.0);
     assert!((got - 64103.078965).abs() < 1e-4, "{got}");
+}
+
+/// At 7.9° the face reaches the hole at z = 52.896529 and the piece beyond it is 1.102338.
+#[test]
+fn a_drafted_face_that_cuts_slightly_less_into_a_through_hole_builds() {
+    let got = drafted_into_a_hole(7.9);
+    assert!((got - 64254.079157).abs() < 1e-4, "{got}");
 }

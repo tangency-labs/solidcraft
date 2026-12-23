@@ -1,1 +1,0 @@
-offset: a drafted or moved face that cuts into a hole's wall is no longer refused where the two edges met further apart than the body's tolerance (#37554)

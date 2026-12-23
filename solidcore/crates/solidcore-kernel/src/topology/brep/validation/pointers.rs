@@ -2914,7 +2914,8 @@ fn edge_geometry(
         let v_tol = b.vertex(v)?.tolerance;
         if dist > v_tol + b.edge(e)?.tolerance {
             if fix_tolerances && dist < v_tol * 100.0 {
-                let zone = tol::zone_tol3d(k, dist * 2.0);
+                let at = b.vertex(v)?.point;
+                let zone = tol::zone_tol3d(k, tol::vertex_tol_covering_gap(dist, at));
                 crate::topology::vertex::set_tolerance(b, v, zone, true, true)?;
             } else {
                 return Err(crate::SolidError::topology(

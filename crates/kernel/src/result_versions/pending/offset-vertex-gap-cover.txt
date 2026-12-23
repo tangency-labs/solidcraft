@@ -1,0 +1,1 @@
+offset: a vertex tolerance set from a gap now covers the check's own measure of it, so some drafts that were refused now build (#37554)

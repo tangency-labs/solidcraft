@@ -137,7 +137,8 @@ const VERTICES: [(f64, f64, f64, f64); 18] = [
         2.511523290570555,
         0.008471199218126113,
         6.615215094454005,
-        1.0736511129039172e-5,
+        // twice the gap, and 2 x 2048 ulps of 6.615215094454005 (2^-50 each) = 2^-38
+        1.073_651_476_701_798e-5,
     ),
     (
         2.252231146648178,
@@ -267,13 +268,21 @@ fn the_projected_arcs_end_vertex_covers_its_gap() {
     // without the step the vertex keeps 1e-5, under twice the gap: AssertValid's half
     // tolerance (5e-6) is short of the gap
     assert!(gap > STEPPED_WITHOUT / 2.0, "gap {gap:e}");
-    // with it the tolerance is twice the gap (the step's own value; it only grows one).
-    // Allowance relative 1e-12: the gap is one distance, which rounding moves by a few ulp
-    // (about 1e-16 relative), and doubling is exact; without the step the tolerance is
-    // 1e-5, 7.4e-7 (7%) under twice the gap
+    // with it the tolerance covers the gap (the step's own value; it only grows one): twice
+    // the gap padded by 2048 ulps of the vertex's largest coordinate, z = 6.615..., which lies
+    // in [4, 8) where one ulp is 2^-50. Allowance relative 1e-12: the gap is one distance,
+    // which rounding moves by a few ulp (about 1e-16 relative); without the step the
+    // tolerance is 1e-5, 7% under twice the gap
+    let ulp = 1.0 / 1_125_899_906_842_624.0;
     assert!(
-        (tolerance - 2.0 * gap).abs() <= 1e-12 * tolerance,
+        (tolerance - 2.0 * (gap + 2048.0 * ulp)).abs() <= 1e-12 * tolerance,
         "gap {gap:e}"
+    );
+    // so a check that measures the gap again, a few ulps longer, still passes it
+    let got = b.vertex(b.vertex_list()[STEPPED]).unwrap().tolerance;
+    assert!(
+        got / 2.0 >= gap + 1024.0 * ulp,
+        "tolerance {got:e}, gap {gap:e}"
     );
 
     let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
