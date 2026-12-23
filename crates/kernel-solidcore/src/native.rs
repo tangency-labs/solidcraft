@@ -340,11 +340,21 @@ pub(crate) fn body_from_smlib_ordered(brep: &solidcraft_smlib::Brep) -> Result<(
     let _span = solidcraft_profile::span("kernel", "body_from_smlib_ordered");
     let (record, order) = solidcraft_profile::scope("kernel", "smlib_to_native_ordered", || brep.to_native_ordered())
         .map_err(|e| KernelError::Failed(e.to_string()))?;
-    // The faces built fast, or carried from an operand built fast, as the kernel reports them.
-    let fast =
-        if crate::rigor::results_may_be_unchecked() { brep.unchecked_faces(&order).map_err(|e| crate::smlib_error("SMLib", e))? } else { Vec::new() };
-    let body = solidcraft_profile::scope("kernel", "body_from_smlib_record", || Body::from_smlib_record_unchecked(record, fast))?;
+    let body = body_from_smlib_export(brep, record, &order)?;
     Ok((body, Some(order)))
+}
+
+/// The body of `brep`'s export (`record`, numbered by `order`) with the faces built fast, or
+/// carried from an operand built fast, unchecked as the kernel reports them. Their nets' bounds
+/// are sampled, so a body that does not name them is refused by the next certified read.
+pub(crate) fn body_from_smlib_export(
+    brep: &solidcraft_smlib::Brep,
+    record: solidcore_record::brep::Brep,
+    order: &solidcraft_smlib::history::Order,
+) -> Result<Body> {
+    let fast =
+        if crate::rigor::results_may_be_unchecked() { brep.unchecked_faces(order).map_err(|e| crate::smlib_error("SMLib", e))? } else { Vec::new() };
+    solidcraft_profile::scope("kernel", "body_from_smlib_record", || Body::from_smlib_record_unchecked(record, fast))
 }
 
 /// With healing off, a complete trusted import (or its copy) keeps the record's

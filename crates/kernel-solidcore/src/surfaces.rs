@@ -1848,8 +1848,15 @@ fn side_by_side(body: &Body, mut made: Vec<Body>) -> Result<Body> {
     if made.len() == 1 {
         return made.pop().ok_or_else(|| failed("offset: no faces were offset"));
     }
+    let unchecked = made.iter().any(|m| !m.unchecked_faces().is_empty());
     let pieces = made.iter().map(|m| (m.record().clone(), m.history().map(|h| h.faces.clone()).unwrap_or_default())).collect();
-    sheet_of(pieces, false, &[body])
+    let sheet = sheet_of(pieces, false, &[body])?;
+    // the pieces' faces are renumbered: with any unchecked, every blend face is taken as one
+    if unchecked {
+        let faces = crate::rigor::blend_face_indices(sheet.record());
+        return Ok(sheet.with_unchecked_faces(faces));
+    }
+    Ok(sheet)
 }
 
 /// How SMLib's stitch sewed the moved faces of [`offset_faces`], against the faces they were
@@ -2051,8 +2058,7 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
         let joined = if faces.len() > 1 { imp::offset_sheet_joined(r, faces, distance) } else { Ok(imp::Joined::Smooth) };
         // the joined sheet as a body with its history over `body`
         let joined = joined.and_then(|joined| match joined {
-            imp::Joined::Made(record, provenance) => {
-                let joined = Body::from_smlib_record(record)?;
+            imp::Joined::Made(joined, provenance) => {
                 let h = provenance.map(|faces| record_history(joined.record(), 1, faces, |_, between, faces| record::meeting(between, faces)));
                 Ok(Ok(joined.with_checked_history(h, &record::counts(&[body]))))
             }
@@ -4022,7 +4028,7 @@ mod imp {
         let (record, kept) = sewn.to_native_ordered().map_err(|e| failed(format!("SMLib stitch: {e}")))?;
         let h = order.and_then(|order| sewn.history().ok().and_then(|raw| raw.history(&[order], &kept).ok()));
         accept(&brep, &made, h.as_ref())?;
-        Ok((Body::from_smlib_record(record)?, h))
+        Ok((crate::native::body_from_smlib_export(&sewn, record, &kept)?, h))
     }
 
     pub(super) fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
@@ -4080,9 +4086,9 @@ mod imp {
 
     /// What [`offset_sheet_joined`] made of a component of the picked faces.
     pub(super) enum Joined {
-        /// The joined sheet's record, with each face's history (`None` where SMLib's history
-        /// cannot be read).
-        Made(Brep, Option<Vec<FaceProv>>),
+        /// The joined sheet, naming its faces built fast, with each face's history (`None` where
+        /// SMLib's history cannot be read).
+        Made(Body, Option<Vec<FaceProv>>),
         /// Faces that meet only smoothly, which the caller offsets face by face.
         Smooth,
         /// Faces the joined offset cannot be made of (the construction could not close it,
@@ -4093,7 +4099,7 @@ mod imp {
     }
 
     /// The faces `picked` of `r` offset by `d` as one sheet (`SmBrep::offset_sheet_joined`), when
-    /// their faces turn sharply across an edge they share: the result's record, with each face's
+    /// their faces turn sharply across an edge they share: the resulting body, with each face's
     /// history (the offset of the picked face it came from). [`Joined::Smooth`] for faces that
     /// meet only smoothly, [`Joined::Apart`] for faces the construction cannot take as they are
     /// (facing different ways across a shared edge, an edge three of them share, a closed set
@@ -4153,7 +4159,7 @@ mod imp {
                 })
                 .collect::<Option<Vec<_>>>()
         });
-        Ok(Joined::Made(record, faces))
+        Ok(Joined::Made(crate::native::body_from_smlib_export(&moved, record, &kept)?, faces))
     }
 
     /// An index into SMLib's numbering `list` as the canonical record's: the same where SMLib

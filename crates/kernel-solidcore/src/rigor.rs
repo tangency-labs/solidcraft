@@ -289,6 +289,35 @@ mod tests {
         assert!(joined.smlib().is_ok(), "a certifying thread takes the joined body: {:?}", joined.smlib_refusal());
     }
 
+    /// A floor 50 wide and a spline wall 25 high to its crest and 25 more back, 100 long, offset
+    /// 3 outwards with the corner between them joined, built fast: the wall's net is sampled, so
+    /// its face comes back unchecked and a certified thread takes the body as built. Built
+    /// certified, nothing is unchecked.
+    #[test]
+    fn a_joined_offset_built_fast_names_its_unchecked_faces() {
+        use crate::OffsetCorners;
+        use crate::surface_offset::offset_surface_with;
+        use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+        let v = Vec2::new;
+        let chain = vec![
+            Seg2::Line { a: v(0.0, 0.0), b: v(50.0, 0.0) },
+            Seg2::Cubic { p0: v(50.0, 0.0), p1: v(53.0, 25.0 / 3.0), p2: v(56.0, 50.0 / 3.0), p3: v(56.0, 25.0) },
+            Seg2::Cubic { p0: v(56.0, 25.0), p1: v(56.0, 100.0 / 3.0), p2: v(53.0, 125.0 / 3.0), p3: v(50.0, 50.0) },
+        ];
+        let spline = |a: &Seg2, b: &Seg2| matches!((a, b), (Seg2::Cubic { .. }, Seg2::Cubic { .. }));
+        let sheet = crate::surfaces::extrude_sheet_whole_curves(&plane, &[chain], 0.0, 100.0, &spline).unwrap();
+        assert_eq!(sheet.face_count(), 2, "the floor and the wall");
+        let offset = || offset_surface_with(&sheet, &[0, 1], 3.0, 0.01, OffsetCorners::Extended).unwrap();
+        let (fast, kept_apart) = with_rigor(Rigor::Fast, offset);
+        assert!(kept_apart.is_empty(), "joined: {kept_apart:?}");
+        let unchecked = fast.unchecked_faces();
+        assert!(!unchecked.is_empty(), "the wall's sampled net comes back unchecked");
+        assert_eq!(unchecked, blend_face_indices(fast.record()));
+        assert!(fast.smlib().is_ok(), "a certified thread takes the body: {:?}", fast.smlib_refusal());
+        assert!(offset().0.unchecked_faces().is_empty(), "built certified");
+    }
+
     /// A shell of a square-to-circle loft (its twisted sides B-splines, so each wall is a net
     /// of their offset): built fast, the walls' nets are sampled, not proved, and come back
     /// unchecked; the body goes in again on a certified thread with them taken as built, and
