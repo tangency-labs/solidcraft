@@ -732,8 +732,25 @@ fn a_removal_with_nothing_to_remove_warns_and_changes_nothing() {
 /// is shown, the wall is edited in the component's frame. The insertion adds one point along u;
 /// the removal leaves the 7 × 2 net that holds the lens exactly, the solid keeping its 4880 mm³
 /// where it is shown; undo, redo and a cold reopen agree.
+///
+/// Where it is shown, by hand: between two of its points the lens's spline is (70, 0) plus
+/// (10 c, 8 s) with c = 1 - 3t²/2 + t³/2 and s = 3t/2 - t³/2, t from 0 to 1, and the other three
+/// quarters are its mirror images (the periodic cubic through 1, 0, -1, 0 at whole parameters). The
+/// centre is shown at (10 + 70 cos 30°, 70 sin 30°), and along a direction in which the turned axes
+/// have the parts a and b the lens reaches the greatest a c + b s from it, where the derivative
+/// 3 (a - b) t²/2 - 3 a t + 3 b/2 is zero: a = 10 cos 30°, b = 8 sin 30° along X, a = 10 sin 30°,
+/// b = 8 cos 30° along Y. The exact box is compared, not `outline_bounds`: that one is a hull of
+/// control points, which a knot edit changes with the face where it was.
 #[test]
 fn a_face_of_a_moved_component_has_its_knots_edited_where_it_is_shown() {
+    let (sin, cos) = (0.5, 0.75_f64.sqrt());
+    let reach = |a: f64, b: f64| {
+        let t = (a - (a * a - b * (a - b)).sqrt()) / (a - b);
+        a * (1.0 - 1.5 * t * t + 0.5 * t * t * t) + b * (1.5 * t - 0.5 * t * t * t)
+    };
+    let (x, y) = (reach(10.0 * cos, 8.0 * sin), reach(10.0 * sin, 8.0 * cos));
+    let (cx, cy) = (10.0 + 70.0 * cos, 70.0 * sin);
+    let expected = [cx - x, cy - y, 0.0, cx + x, cy + y, 20.0];
     for root in [false, true] {
         let mut s = Session::default();
         run(&mut s, "component.create", json!({"name": "LensPart", "grounded": false}));
@@ -748,11 +765,13 @@ fn a_face_of_a_moved_component_has_its_knots_edited_where_it_is_shown() {
         }
         let at = solidcraft_doc::apply_point(&frame, Vec3::new(LENS_WALL[0], LENS_WALL[1], LENS_WALL[2]));
         let shown = [at.x, at.y, at.z];
-        let bounds = |s: &Session| {
-            let b = s.world_state().unwrap().body("Lens").unwrap().body.outline_bounds();
-            [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z]
+        let stands = |s: &Session| {
+            let b = s.world_state().unwrap().body("Lens").unwrap().body.exact_bounds().unwrap();
+            let b = [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z];
+            assert!(b.iter().zip(&expected).all(|(a, e)| (a - e).abs() <= 1e-6), "root active {root}: {b:?} {expected:?}");
         };
-        let (before, (u, v)) = (bounds(&s), count(&mut s, "Lens", shown));
+        stands(&s);
+        let (u, v) = count(&mut s, "Lens", shown);
         let r = run(&mut s, "surface.insert_knot", json!({"face": shown, "direction": "u", "value": 0.5}));
         assert_eq!(r["body"], json!("Lens"), "root active {root}: {r}");
         assert_eq!(r["faces"][0]["after"]["count"], json!({"u": u + 1, "v": v}), "root active {root}: {r}");
@@ -765,7 +784,7 @@ fn a_face_of_a_moved_component_has_its_knots_edited_where_it_is_shown() {
         for s in [&mut s, &mut cold] {
             assert_eq!(count(s, "Lens", shown), (7, 2), "root active {root}");
             assert!((volume(s, "Lens") - 4880.0).abs() <= 1e-6, "root active {root}: {}", volume(s, "Lens"));
-            assert!(bounds(s).iter().zip(&before).all(|(a, b)| (a - b).abs() <= 1e-3), "root active {root}: {:?} {before:?}", bounds(s));
+            stands(s);
         }
     }
 }
