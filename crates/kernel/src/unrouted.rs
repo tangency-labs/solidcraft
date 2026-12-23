@@ -21,6 +21,12 @@ pub fn loft_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg]
     solidcraft_kernel_solidcore::loft_along_centerline(sections, centerline, homogeneous_spacing)
 }
 
+/// [`solidcraft_kernel_solidcore::loft_sheet_along_centerline`], marking the Loft operation's family used.
+pub fn loft_sheet_along_centerline(sections: &[(Plane, Loop2)], centerline: &[PathSeg], homogeneous_spacing: bool) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::loft_sheet_along_centerline(sections, centerline, homogeneous_spacing)
+}
+
 /// [`solidcraft_kernel_solidcore::loft_blend`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn loft_blend(sections: &[Vec<Frame>], orders: [Continuity; 2], crown: [f64; 2], samples: usize) -> Result<Body> {
@@ -118,9 +124,9 @@ pub fn boundary_patch(boundaries: &[Boundary], crown: f64, samples: usize) -> Re
 }
 
 /// [`solidcraft_kernel_solidcore::crown_loop_sheet`], marking the Loft operation's family used.
-pub fn crown_loop_sheet(sheet: &Body, crown: f64) -> Result<Body> {
+pub fn crown_loop_sheet(sheet: &Body, crown: f64, orders: &[Continuity]) -> Result<Body> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::crown_loop_sheet(sheet, crown)
+    solidcraft_kernel_solidcore::crown_loop_sheet(sheet, crown, orders)
 }
 
 /// [`solidcraft_kernel_solidcore::boundary_surface`], marking the Loft operation's family used.

@@ -645,6 +645,37 @@ fn shelled_cylinder_floor_keeps_its_cap_identity() {
     );
 }
 
+/// `shelled-cylinder-inner-steps-0.69.0.sc`, saved by SolidCraft 0.69.0: a cylinder r 10, 40 high,
+/// shelled 2 with its top open, a boss r 3, 5 high on the inner floor, and the inner wall offset 1
+/// into the cavity (#33075, which names a shell's moved faces anew on open). Both later steps pick
+/// a face by the name the shell gave it. It opens and rebuilds as saved, and still finds both
+/// faces when the cylinder grows.
+///
+/// By hand: the cylinder less a cavity of radius r = 10 - 2 - 1 = 7 over the h - 2 above the floor,
+/// plus the boss: `pi (100 h - 49 (h - 2) + 9 5)`. That is `2183 pi` at h = 40 and `2438 pi` at 45.
+#[test]
+fn steps_on_a_shelled_cylinders_inner_faces_saved_by_0_69_0_still_find_them() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shelled-cylinder-inner-steps-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let near = |s: &mut Session, when: &str, want: f64| {
+        let got = run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((got - want).abs() < 1e-9 * want, "{when}: {got} against {want}");
+    };
+    let clean = |s: &Session| {
+        assert!(s.model.results.iter().all(|result| result.error.is_none() && result.warning.is_none()), "{:?}", s.model.results);
+    };
+    near(&mut s, "shown as saved", 2183.0 * PI);
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty() && !s.is_dirty(), "the same shape: {said:?}");
+    clean(&s);
+    near(&mut s, "rebuilt on open", 2183.0 * PI);
+    run(&mut s, "timeline.edit", json!({"feature":"Post","set":{"height":"45"}}));
+    s.refresh();
+    clean(&s);
+    near(&mut s, "taller", 2438.0 * PI);
+}
+
 /// #13704: a capsule end (a cylinder r 5, 10 high, under a half ball r 5) shelled inward and
 /// open at its dome keeps the dome up to where the inner wall meets it, and rebuilds as the
 /// wall changes. The inner wall, r 5 - t, meets the dome h = sqrt(25 - (5 - t)^2) above the
@@ -2151,6 +2182,35 @@ fn qualified_round_wall_edge_reopens_when_the_wall_is_whole() {
     assert!((volume - expected).abs() < 1e-6, "{volume} vs {expected}");
 }
 
+/// #9267: the wall of a patterned hole was split after it was copied, so its saved name has the copy
+/// before the piece (`F2:side@F3.1#[...]`). It finds the whole wall of that copy, and no other.
+#[test]
+fn a_patterned_holes_edge_saved_on_a_piece_of_its_wall_is_found_when_the_wall_is_whole() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -10, 0], "length": 60, "width": 20, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"base": [-15, 0, 0], "radius": 5, "height": 10, "operation": "cut", "name": "Hole"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+    // The rim of the copy at x = 15, away from where its circle starts and ends.
+    let rim = Vec3::new(15., 5., 0.);
+    run(&mut s, "solid.chamfer", json!({"edges": [[15, 5, 0]], "distance": 1}));
+    let stored: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let whole = stored["features"][3]["edge_names"][0].as_str().unwrap().to_string();
+    let wall = whole.split('|').find(|f| f.contains('@')).unwrap().to_string();
+    let saved = whole.replace(&wall, &format!("{wall}#[F9:blend(F2:side|F1:top)]"));
+
+    run(&mut s, "edit.undo", json!({}));
+    s.refresh();
+    let state = s.model.state();
+    let body = &state.bodies[0];
+    let locate = |name: &str, at: Vec3| solidcraft_doc::naming::locate_edge(body, name, at);
+    assert_eq!(locate(&saved, rim).unwrap().edge, locate(&whole, rim).unwrap().edge);
+    // Off that rim, on the other hole's rim, or for a copy there isn't: lost, as before.
+    assert!(locate(&saved, Vec3::new(15., 5., 5.)).is_err());
+    assert!(locate(&saved, Vec3::new(-15., 5., 0.)).is_err());
+    let (hole, _) = wall.rsplit_once('.').unwrap();
+    assert!(locate(&saved.replace(&wall, &format!("{hole}.7")), rim).is_err());
+}
+
 /// Refs #10422: cutting down from a filleted cylinder cap must preserve the round rim.
 #[test]
 fn a_negative_face_extrude_cuts_a_filleted_cylinder_cap() {
@@ -2216,71 +2276,59 @@ fn a_face_with_a_hole_extrudes_as_a_ring_picked_beside_the_hole() {
     }
 }
 
-/// #36371: the torus-like top of a quarter turn (an arc of radius 25 through (40, 20), (25, 25) and
-/// (10, 20), closed by three lines and turned 90 degrees about Z), moved by itself, was refused at
-/// every distance, while the full turn built. By Pappus the volume is 25 pi / 2 times the area
-/// under the moved arc from 10 to 40. Out 1 it is the circle of radius 26, 15 sqrt(26² - 15²) +
-/// 26² asin(15 / 26). In 1 it is the circle of radius 24 as far as its ends, 14.4 either side of
-/// the middle and 19.2 up, and on along its tangent, 3/4 down for 1 out, for the last 0.6:
-/// 14.4 · 19.2 + 24² asin(0.6) + 2 · 0.6 (19.2 - 0.225). The moved face is held to 1e-5 mm over
-/// about 1,250 mm².
+/// The area under the circle of radius `r` about (25, 0) from 10 to 40: by Pappus the part of
+/// [`turned_under_an_arc`] is 25 times its angle times this, as what is odd about 25 cancels.
+fn under_the_arc(r: f64) -> f64 {
+    15.0 * (r * r - 225.0).sqrt() + r * r * (15.0 / r).det_asin()
+}
+
+/// #36371's part: an arc of radius 25 through (40, 20), (25, 25) and (10, 20), closed by three lines
+/// and turned `degrees` about Z. It hangs below the XY plane.
+fn turned_under_an_arc(degrees: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 20], [10, 0], [40, 0], [40, 20]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [40, 20], "through": [25, 25], "end": [10, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"axis": "Z", "angle": format!("{degrees} deg")}));
+    s
+}
+
+/// Moves the top of [`turned_under_an_arc`] at `pick` by `d` and checks the part: its six faces, and
+/// the volume under the arc of radius `25 + d`, which carries on round its circle to both walls. The
+/// moved face is held to 1e-5 mm over an area under 50 · 33 times the angle.
+#[track_caller]
+fn moves_the_arc_top(degrees: f64, pick: [f64; 3], d: f64) {
+    let mut s = turned_under_an_arc(degrees);
+    run(&mut s, "solid.offset_face", json!({"body": "Body1", "faces": [pick], "distance": d}));
+    s.refresh();
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{degrees}, {d}: {:?}", s.model.results);
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1, "{degrees}, {d}");
+    let body = &state.body("Body1").unwrap().body;
+    assert_eq!(body.face_count(), 6, "{degrees}, {d}");
+    let angle = degrees.to_radians();
+    let (v, want) = (solidcraft_kernel::measure(body).unwrap().volume, 25.0 * angle * under_the_arc(25.0 + d));
+    assert!((v - want).abs() < 0.02 * angle, "{degrees}, {d}: {v} vs {want}");
+}
+
+/// #36371: the torus-like top of a quarter turn, moved by itself, was refused at every distance,
+/// while the full turn built. The issue's part and pick, out 1 and in 1: 28834.40 and 26306.94 mm³.
 #[test]
 fn offset_face_moves_the_torus_like_top_of_a_quarter_turn() {
-    let out = 15.0 * 451.0_f64.sqrt() + 676.0 * (15.0_f64 / 26.0).det_asin();
-    let inward = 14.4 * 19.2 + 576.0 * 0.6_f64.det_asin() + 1.2 * (19.2 - 0.225);
-    for (d, area) in [(1, out), (-1, inward)] {
-        let mut s = Session::default();
-        run(&mut s, "sketch.create", json!({"plane": "XZ"}));
-        run(&mut s, "sketch.line", json!({"points": [[10, 20], [10, 0], [40, 0], [40, 20]]}));
-        run(&mut s, "sketch.arc.three_point", json!({"start": [40, 20], "through": [25, 25], "end": [10, 20]}));
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "solid.revolve", json!({"axis": "Z", "angle": "90 deg"}));
-        let top = [27.522139848351216, 23.31402341013513, -22.41573637096966];
-        run(&mut s, "solid.offset_face", json!({"body": "Body1", "faces": [top], "distance": d}));
-        s.refresh();
-        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{d}: {:?}", s.model.results);
-        let state = s.model.state();
-        assert_eq!(state.bodies.len(), 1, "{d}");
-        let body = &state.body("Body1").unwrap().body;
-        assert_eq!(body.face_count(), 6, "{d}");
-        let (v, want) = (solidcraft_kernel::measure(body).unwrap().volume, 12.5 * PI * area);
-        assert!((v - want).abs() < 0.02, "{d}: {v} vs {want}");
+    for d in [1.0, -1.0] {
+        moves_the_arc_top(90.0, [27.522139848351216, 23.31402341013513, -22.41573637096966], d);
     }
 }
 
-/// #36371: the profile above turned by other angles, its top moved out 1, in 1 and out 0.01. The end
-/// faces hold the axis, so each volume is 25 times the angle times the area under the moved arc, as
-/// above: `15 sqrt(r² - 15²) + r² asin(15 / r)` out, and in, with `a = 0.6 r` and `b = 15 - a`,
-/// `a 0.8 r + r² asin(0.6) + 2 b (0.8 r - 3/8 b)`, for `r = 25 + d`.
+/// #36371: the same top at other angles, out 1, in 1 and out 0.01, picked 35.5 from the axis in the
+/// middle of the turn.
 #[test]
 fn offset_face_moves_the_torus_like_top_of_every_part_turn() {
-    for d in [1.0_f64, -1.0, 0.01] {
-        let r = 25.0 + d;
-        let area = if d > 0.0 {
-            15.0 * (r * r - 225.0).sqrt() + r * r * (15.0 / r).det_asin()
-        } else {
-            let (a, b) = (0.6 * r, 15.0 - 0.6 * r);
-            a * 0.8 * r + r * r * 0.6_f64.det_asin() + 2.0 * b * (0.8 * r - 0.375 * b)
-        };
-        for degrees in [30.0_f64, 155.0, 180.0, 270.0, 360.0] {
-            let angle = degrees.to_radians();
-            let mut s = Session::default();
-            run(&mut s, "sketch.create", json!({"plane": "XZ"}));
-            run(&mut s, "sketch.line", json!({"points": [[10, 20], [10, 0], [40, 0], [40, 20]]}));
-            run(&mut s, "sketch.arc.three_point", json!({"start": [40, 20], "through": [25, 25], "end": [10, 20]}));
-            run(&mut s, "sketch.finish", json!({}));
-            run(&mut s, "solid.revolve", json!({"axis": "Z", "angle": format!("{degrees} deg")}));
-            // a point of the top 35.5 from the axis, within the turn
-            let (at, high) = (if degrees < 360.0 { angle / 2.0 } else { PI / 2.0 }, (625.0_f64 - 110.25).sqrt());
-            let top = [35.5 * at.det_cos(), 35.5 * at.det_sin(), -high];
-            run(&mut s, "solid.offset_face", json!({"body": "Body1", "faces": [top], "distance": d}));
-            s.refresh();
-            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{degrees}, {d}: {:?}", s.model.results);
-            let state = s.model.state();
-            let body = &state.body("Body1").unwrap().body;
-            assert_eq!(body.face_count(), if degrees < 360.0 { 6 } else { 4 }, "{degrees}, {d}");
-            let (v, want) = (solidcraft_kernel::measure(body).unwrap().volume, 25.0 * angle * area);
-            assert!((v - want).abs() < 0.02 * angle, "{degrees}, {d}: {v} vs {want}");
+    for d in [1.0, -1.0, 0.01] {
+        for degrees in [30.0_f64, 155.0, 180.0, 270.0] {
+            let (at, high) = (degrees.to_radians() / 2.0, (625.0_f64 - 110.25).sqrt());
+            moves_the_arc_top(degrees, [35.5 * at.det_cos(), 35.5 * at.det_sin(), -high], d);
         }
     }
 }

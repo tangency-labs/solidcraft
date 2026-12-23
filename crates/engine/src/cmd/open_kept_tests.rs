@@ -231,6 +231,37 @@ fn a_design_saved_with_a_hole_to_a_point_near_a_face_keeps_its_saved_hole_and_sa
     crate::wait_for_kept_designs();
 }
 
+/// #33713: `thread-on-countersink-before-33713.sc`, written by the 0.69.0 release CLI: a 20 x 20 x
+/// 12 Block "B", a Hole 5 mm across with a 10 mm 90 degree countersink at (10, 10), an M5 Thread on
+/// its bore with ends chamfered 1 mm and `cone_tip`. That release left a ring ledge below the
+/// countersink. CLI measurements: the file 4492.7875; each chamfered end of a Thread on a plain
+/// 5 mm hole cuts 2.7157. From geometry, the Hole alone is 4498.9307, so the rebuilt body, without
+/// the ledge, is 4498.9307 - 2.7157 = 4496.2150. This build's kernel result numbers are higher than
+/// that release's, so the file is evaluated again whatever the salt says; the salt, for a design
+/// saved by a build with the same numbers, is checked by the doc test
+/// `a_thread_with_cone_tips_is_salted_and_one_without_is_not`. The window shows the file as saved,
+/// says B came out differently, and Undo shows the rebuilt body (radius 2.5 at 2.55 mm depth).
+#[test]
+fn a_thread_on_a_countersunk_hole_saved_by_the_last_release_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thread-on-countersink-before-33713.sc");
+    let mut window = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    window.execute("doc.open", &json!({"path": path})).unwrap();
+    let saved = volumes(&window)[0].1;
+    assert!((saved - 4492.7875).abs() < 1e-3, "shown as saved, with the ledge: {saved}");
+    let said = window.settle_recheck(true).join(" ");
+    assert!(said.contains("B came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((volumes(&window)[0].1 - saved).abs() < 1e-6, "kept as saved");
+    window.execute("edit.undo", &json!({})).unwrap();
+    let rebuilt = volumes(&window)[0].1;
+    assert!((rebuilt - 4496.2150).abs() < 1e-3, "Undo shows the rebuilt body, without the ledge: {rebuilt}");
+    let top = cad_values::Vec3::new(10.0, 10.0, 12.0);
+    let down = cad_values::Vec3::new(0.0, 0.0, -1.0);
+    for r in crate::thread_tests::end_radii(&window, top, down, 2.55, true, 9.0) {
+        assert!((r - 2.5).abs() < 4e-3, "the rebuilt body has no ledge: radius {r} at 2.55 mm depth");
+    }
+    crate::wait_for_kept_designs();
+}
+
 /// A 10 x 20 x 30 `Block` (`w` long) beside a 5 mm cube `Other`, saved by a build that made `Block`
 /// 40 tall: an open here keeps that one. Its path.
 fn block_saved_taller(dir: &std::path::Path) -> std::path::PathBuf {
@@ -354,12 +385,13 @@ fn windowed() -> Session {
     Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() }
 }
 
-/// An edit made in the window before the rebuild beside it ended does not take the saved body away
-/// either: when the rebuild ends, the saved body is kept with what was built on it since, once said,
-/// and the rebuilt one is there to use, as for an edit made after it. The edited design is 12 mm
-/// long, and the saved body 10 x 20 x 40.
+/// An edit made in the window before the rebuild beside it ended stays in the model (#37013): the
+/// body it changed is shown edited, which is said once, with how to see it as it was saved. A hole
+/// added alone changes no feature behind the saved body: that body is kept with the hole in it, and
+/// the rebuilt one is there to use. The edited design is 12 mm long and 20 x 30, and the saved body
+/// 10 x 20 x 40.
 #[test]
-fn an_edit_before_the_rebuild_ended_keeps_the_saved_body() {
+fn an_edit_before_the_rebuild_ended_stays_and_a_hole_alone_keeps_the_saved_body() {
     let dir = tempfile::tempdir().unwrap();
     let path = block_saved_taller(dir.path());
     let hole = std::f64::consts::PI * 4.0;
@@ -384,15 +416,21 @@ fn an_edit_before_the_rebuild_ended_keeps_the_saved_body() {
         }
         let said = s.settle_recheck(true).join(" ");
         assert_eq!(said.matches("Block came out differently").count(), 1, "{said}");
-        assert!(said.contains("8000.000 mm³ saved, 6000.000 mm³ rebuilt") && said.contains("The body as it was saved is kept"), "{said}");
-        assert!(!said.contains("fails"), "{said}");
+        assert!(said.contains("8000.000 mm³ saved, 6000.000 mm³ rebuilt") && !said.contains("fails"), "{said}");
+        assert!((volume(&s, "Other") - 125.0).abs() < 1e-6 && !s.rechecking());
         let cut = |depth: f64| if drilled { hole * depth } else { 0.0 };
-        assert!((volume(&s, "Block") - (8000.0 - cut(40.0))).abs() < 1e-3, "as saved: {edits} {drilled} {:?}", volumes(&s));
-        assert!((volume(&s, "Other") - 125.0).abs() < 1e-6 && s.kept_as_saved().len() == 1 && !s.rechecking());
+        if edits > 0 {
+            assert!(said.contains("Block is shown as rebuilt") && said.contains("open the file again"), "{said}");
+            assert!(s.kept_as_saved().is_empty());
+            assert!((volume(&s, "Block") - (7200.0 - cut(30.0))).abs() < 1e-3, "edited: {edits} {drilled} {:?}", volumes(&s));
+            continue;
+        }
+        assert!(said.contains("The body as it was saved is kept"), "{said}");
+        assert!((volume(&s, "Block") - (8000.0 - cut(40.0))).abs() < 1e-3, "as saved: {:?}", volumes(&s));
+        assert_eq!(s.kept_as_saved().len(), 1);
         let reply = s.execute("timeline.use_rebuilt", &json!({})).unwrap();
         assert!(reply.get("failing").is_none(), "{reply}");
-        let long = if edits > 0 { 12.0 } else { 10.0 };
-        assert!((volume(&s, "Block") - (long * 600.0 - cut(30.0))).abs() < 1e-3, "rebuilt: {edits} {drilled} {:?}", volumes(&s));
+        assert!((volume(&s, "Block") - (6000.0 - cut(30.0))).abs() < 1e-3, "rebuilt: {:?}", volumes(&s));
     }
     crate::wait_for_kept_designs();
 }
@@ -835,6 +873,61 @@ fn what_is_on_a_kept_bodys_faces_moves_to_the_rebuilt_body() {
         solidcraft_doc::naming::face_names(&body).iter().any(|n| Some(n) == face.name.as_ref()),
         "the colour names a face of the plate: {face:?}"
     );
+    crate::wait_for_kept_designs();
+}
+
+/// 0.69.0 saved a 40 x 30 x 5 plate with a chamfered blind hole of radius 10 (`d4`) and a Delete
+/// Face on its wall and floor, and ran the chamfer's 45 degree cone to its apex: the plate
+/// 6000 - pi 11^3 / 3. This build trims the cone by the underside. The radius set to 8 before the
+/// rebuild ends stays in the model and in the saved file: the cone then has radius 9 at the top
+/// and 4 at the underside, 5 below, so the plate is 6000 - pi 5 (9^2 + 9 x 4 + 4^2) / 3 =
+/// 6000 - 5 pi 133 / 3, and Undo gives radius 10 back as rebuilt, 6000 - 5 pi 223 / 3. A block
+/// added elsewhere instead leaves the plate alone, which is kept as saved.
+#[test]
+fn an_edit_made_before_the_rebuild_ends_stays_in_the_model_and_the_file() {
+    use std::f64::consts::PI;
+    let saved = 6000.0 - PI * 1331.0 / 3.0;
+    let edited = 6000.0 - 5.0 * PI * 133.0 / 3.0;
+    let undone = 6000.0 - 5.0 * PI * 223.0 / 3.0;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plate.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/delete-face-cone-past-floor-0.69.0.sc")).unwrap();
+    let open = |path: &std::path::Path| {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        s
+    };
+    let radius = json!({"name": "d4", "expression": "8 mm"});
+    let near = |s: &Session, want: f64| (volume(s, "Plate") - want).abs() < 1e-6 * want;
+
+    let mut s = open(&path);
+    assert!(s.rechecking() && near(&s, saved), "{:?}", volumes(&s));
+    s.execute("parameters.change", &radius).unwrap();
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently") && said.contains("edited before that was known"), "{said}");
+    assert!(near(&s, edited) && s.kept_as_saved().is_empty(), "{:?}", volumes(&s));
+    let again = dir.path().join("again.sc");
+    s.execute("file.save_as", &json!({"path": again})).unwrap();
+    let reread = open(&again);
+    assert!(near(&reread, edited) && reread.kept_as_saved().is_empty(), "{:?}", volumes(&reread));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(near(&s, undone), "{:?}", volumes(&s));
+
+    // Saved while the rebuild still runs.
+    let mut s = open(&path);
+    s.execute("parameters.change", &radius).unwrap();
+    let early = dir.path().join("early.sc");
+    s.execute("file.save_as", &json!({"path": early})).unwrap();
+    let reread = open(&early);
+    assert!(near(&reread, edited) && reread.kept_as_saved().is_empty(), "{:?}", volumes(&reread));
+
+    // An edit that leaves the plate as it was.
+    let mut s = open(&path);
+    s.execute("solid.box", &json!({"body_name": "Beside", "length": 1, "width": 1, "height": 1, "corner": [100, 0, 0], "operation": "new"})).unwrap();
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("The body as it was saved is kept"), "{said}");
+    assert!(near(&s, saved) && (volume(&s, "Beside") - 1.0).abs() < 1e-9, "{:?}", volumes(&s));
+    assert_eq!(s.kept_as_saved().len(), 1);
     crate::wait_for_kept_designs();
 }
 
