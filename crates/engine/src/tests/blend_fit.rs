@@ -1999,25 +1999,35 @@ fn an_uneven_strip_round_saved_by_0_69_0_says_it_came_out_differently() {
     assert!((volume(&mut opened) - want).abs() < 1e-6, "rebuilt: {} vs {want}", volume(&mut opened));
 }
 
-/// The same with a boss of radius 0.3 sqrt(10) standing 3 out of the cut, saved by 0.69.0: again one
-/// edge rounded and the other left as it was, without a word. The ball would roll under the boss,
-/// so the round is refused now. The design opens as saved, the rebuild says it came out differently
-/// and keeps it, and Undo gives the part before the round, the round's error on it.
+/// Rounds of a strip's two edges that a release built wrong and that are refused now. A corner cut
+/// 1 x 3 with a boss of radius 0.3 sqrt(10) standing 3 out of it, both edges rounded 5: 0.69.0
+/// rounded one edge and left the other, 0.70.0 left material standing round the boss's foot. A corner
+/// cut 1 x 1 with a slot across one edge, that edge picked below the slot only and the other whole,
+/// rounded 2.872: 0.70.0 left a crease below the slot, where one ball rolls off the cut. Each design
+/// opens as saved, the rebuild says it came out differently and keeps it, and Undo gives the part
+/// before the round, the round's error on it.
 #[test]
-fn an_uneven_strip_round_with_a_boss_saved_by_0_69_0_is_kept_and_says_so() {
-    let saved_volume = 7931.70494683819;
-    let before = 8000.0 - 20.0 * 1.5 + PI * 0.9 * 3.0;
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/uneven-strip-boss-round-0.69.0.sc");
-    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
-    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "shown as 0.69.0 saved it at first");
-    let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
-    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "kept as saved");
-    run(&mut opened, "edit.undo", json!({}));
-    assert!((volume(&mut opened) - before).abs() < 1e-6, "rebuilt: {} vs {before}", volume(&mut opened));
-    let said: Vec<_> = opened.model.results.iter().filter_map(|r| r.error.as_ref()).map(|e| e.to_string()).collect();
-    assert!(matches!(said.as_slice(), [e] if e.contains("the fillet is larger than the faces beside its edges allow")), "{said:?}");
+fn strip_rounds_saved_wrong_and_refused_now_are_kept_and_say_so() {
+    let boss = 8000.0 - 20.0 * 1.5 + PI * 0.9 * 3.0;
+    // the slot from x = 0.739 to 3.249, 0.332 deep, less the corner already cut there
+    let slot = 7990.0 - (7.75 - 5.06) * ((3.249 - 0.739) * 0.332 - 0.5 * 0.261 * 0.261);
+    for (file, saved, before) in [
+        ("uneven-strip-boss-round-0.69.0.sc", 7931.70494683819, boss),
+        ("uneven-strip-boss-round-0.70.0.sc", 7904.528999979615, boss),
+        ("strip-beside-slot-round-0.70.0.sc", 7983.4695987050245, slot),
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!((volume(&mut opened) - saved).abs() < 1e-6, "{file}: shown as saved at first: {}", volume(&mut opened));
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{file}: {said}");
+        assert!((volume(&mut opened) - saved).abs() < 1e-6, "{file}: kept as saved: {}", volume(&mut opened));
+        run(&mut opened, "edit.undo", json!({}));
+        assert!((volume(&mut opened) - before).abs() < 1e-6, "{file}: rebuilt: {} vs {before}", volume(&mut opened));
+        let said: Vec<_> = opened.model.results.iter().filter_map(|r| r.error.as_ref()).map(|e| e.to_string()).collect();
+        assert!(matches!(said.as_slice(), [e] if e.contains("not supported yet")), "{file}: {said:?}");
+    }
 }
 
 /// A strip's end edge picked besides its two sides (#36478: a 20 cube's upright edge chamfered 1,
