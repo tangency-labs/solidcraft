@@ -4802,6 +4802,7 @@ fn blend_routes(
                             | Error::TooLarge { .. }
                             | Error::BlendFailed { .. }
                             | Error::FaceClosesToPoint { .. }
+                            | Error::BlendNotCertified { .. }
                     )) =>
         {
             let asked = Asked {
