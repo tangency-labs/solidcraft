@@ -1500,6 +1500,42 @@ fn a_boss_foot_round_rolls_onto_the_round_above_it() {
     }
 }
 
+/// [`boss_rounded_top_then_foot`] on a boss of radius 36.09 and height 1.946 on a plate 7.218
+/// thick of radius 81.1827, no bore: a ring 35 times its tube. The same sections give, with
+/// a = 36.09 - 0.7227 and zc = 1.946 - 0.7227, the volume 157550.264.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_wide_low_boss_foot_round_rolls_onto_the_round_above_it() {
+    all_fixes();
+    let (radius, height, top, foot) = (36.09, 1.946, 0.7227, 2.07);
+    let plate = make_cylinder([0.0; 3], 81.1827, 7.218).unwrap();
+    let boss = make_cylinder([0.0, 0.0, 7.218], radius, height).unwrap();
+    let part = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+    let at = [edge_at(&part, [0.0, -radius, 7.218 + height])];
+    blend(&part, Blend::Round, &at, &[top], &[], Corners::Filled).unwrap();
+    let at = [edge_at(&part, [0.0, -radius, 7.218])];
+    blend(&part, Blend::Round, &at, &[foot], &[], Corners::Filled).unwrap();
+    assert!(part.check(CheckLevel::All).unwrap().is_valid());
+    let pi = std::f64::consts::PI;
+    let g = |c: f64, s: f64, r: f64, t: f64| {
+        let chord = (r * r - t * t).max(0.0).sqrt();
+        c * c * t + s * c * (t * chord + r * r * det::asin(t / r)) + r * r * t - t * t * t / 3.0
+    };
+    let (a, zc) = (radius - top, height - top);
+    let reach = top + foot;
+    let q = a + (reach * reach - (foot - zc) * (foot - zc)).sqrt();
+    let zt = zc + (foot - zc) * top / reach;
+    let off = radius * radius * top - g(a, 1.0, top, top);
+    let added = g(q, -1.0, foot, zt - foot)
+        - g(q, -1.0, foot, -foot)
+        - radius * radius * zc
+        - g(a, 1.0, top, zt - zc);
+    let want = pi * (81.1827 * 81.1827 * 7.218 + radius * radius * height - off + added);
+    assert!((want - 157_550.264).abs() < 1e-3, "{want}");
+    let got = volume(&part);
+    assert!(rel(got, want) < 1e-7, "{got} {want}");
+}
+
 /// SolidCraft #19967's block, 5 tall: a tangent chain (the wall x = 4.5 and the arc r 4.5 on to
 /// `P`) and the V edge from `Q` to the origin, with a 0.687 wall `PQ` between them, and the
 /// mirror image on the left. Returns the part and the bottom edges of the chain and of the V.
