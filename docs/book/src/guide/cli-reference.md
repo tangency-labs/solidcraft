@@ -1,7 +1,7 @@
 # Command-line reference
 
 `solidcraft-cli` runs the same commands as the app, without a window. [Getting started](getting-started.md#cli)
-shows the basics; this page covers the options of `snapshot`, `run` and `eval`.
+shows the basics; this page covers the options of `snapshot`, `thumbnail`, `run` and `eval`.
 
 ## Pictures with `snapshot`
 
@@ -49,6 +49,24 @@ always has in the window. A face painted with a see-through look of its own stil
 body's opacity.
 
 Windows PowerShell 5.1 drops the double quotes inside an argument it passes to a program: write them as `\"` there.
+
+## The picture saved in a design with `thumbnail`
+
+Saving a `.sc` design keeps a small preview picture in the file. `thumbnail` writes that picture to a
+PNG file. It does not open or rebuild the design, so it is quick for a large one, and a script or a
+file browser can use it for a whole folder.
+
+```sh
+solidcraft-cli thumbnail part.sc --out part.png
+```
+
+The reply gives the picture's `path`, `width`, `height` and `bytes` as JSON. The picture shows the
+design as it was last saved, from the iso view, on a transparent background. A design saved by an
+older version can hold a smaller picture, which is written as it is. Some designs have no saved
+picture, such as a `.json` design or a very large one. The command then says so, exits with
+status 1 and writes nothing; `snapshot` draws a new picture. A saved picture that can't be read
+whole counts as none. `--out` must be a `.png` file, and a link there is refused, so a link to a
+design never has its design replaced.
 
 ## Errors and exit status
 

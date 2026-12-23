@@ -17,6 +17,7 @@ use solidcraft_ui_intent::continuity::{self, Levels};
 
 use crate::SolveApp;
 use crate::dialogs::{Kind, OPS, op_index};
+use crate::loft_sections::SurfaceSection;
 use crate::selection::{
     AXES, AXIS_PICKS, BODIES, CURVES, EDGES, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES,
     items, point_value as pt,
@@ -366,9 +367,9 @@ pub struct PatchEdge {
 /// back as it was (#36436): a whole sketch, every profile of one, or several profiles as one section.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoredSection {
-    sketch: u64,
+    pub(crate) sketch: u64,
     /// The profiles the Sections field shows for it, one pick after another.
-    picks: Vec<usize>,
+    pub(crate) picks: Vec<usize>,
     /// The section as `surface.loft` takes it.
     section: Value,
 }
@@ -392,7 +393,7 @@ impl StoredSection {
     }
 
     /// Whether `picks` start with all of this section's own.
-    fn starts(&self, picks: &[Sel]) -> bool {
+    pub(crate) fn starts(&self, picks: &[Sel]) -> bool {
         picks.len() >= self.picks.len()
             && self.picks.iter().zip(picks).all(|(own, x)| matches!(x, Sel::Profile { sketch, index } if *sketch == self.sketch && index == own))
     }
@@ -1339,12 +1340,8 @@ pub(crate) enum Chain {
 }
 
 /// The picks grouped into curves: picks of one sketch (or one body) whose ends meet run on into
-/// one chain, in the order they were first picked; anything else is a curve of its own.
-fn chains(s: &solidcraft_engine::Session, picks: &[Sel]) -> Result<Vec<Chain>, String> {
-    Ok(grouped(s, picks)?.into_iter().map(|(c, _)| c).collect())
-}
-
-/// [`chains`], each with the picks it holds (indices into `picks`, in pick order), so a list of
+/// one chain, in the order they were first picked; anything else is a curve of its own. Each
+/// chain comes with the picks it holds (indices into `picks`, in pick order), so a list of
 /// curves and the command group the picks alike.
 pub(crate) fn grouped(s: &solidcraft_engine::Session, picks: &[Sel]) -> Result<Vec<(Chain, Vec<usize>)>, String> {
     let st = crate::open_meshing::session_world(s);
@@ -1516,40 +1513,18 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             // Each picked profile is a section, and so is each chain of picked curves (those of
             // one sketch that meet end to end), in the order of their first pick: two sections
             // can come from one sketch (#8221). Body edge chains are also sections. The picks a
-            // stored section came back as are that section again, as it is stored (#36436).
-            let picks = items(inputs, 0);
-            let curves_and_edges: Vec<Sel> = picks.iter().filter(|x| matches!(x, Sel::SketchCurve { .. } | Sel::Edge { .. })).cloned().collect();
-            let mut chained: Vec<Option<Chain>> = chains(&app.session, &curves_and_edges)?.into_iter().map(Some).collect();
+            // stored section came back as are that section again, as it is stored (#36436). The
+            // dialog lists them so (#34781).
             let mut sections: Vec<Value> = Vec::new();
-            let mut stored: Vec<&StoredSection> = stored.iter().collect();
-            let mut rest = picks;
-            while let Some((x, after)) = rest.split_first() {
-                if let Some(at) = stored.iter().position(|own| own.starts(rest)) {
-                    let own = stored.remove(at);
-                    sections.push(own.section.clone());
-                    rest = rest.get(own.picks.len()..).unwrap_or_default();
-                    continue;
-                }
-                rest = after;
-                match x {
-                    Sel::Profile { sketch, index } => {
-                        sections.push(json!({"sketch": sketch, "profiles": [index]}));
+            for (section, _) in crate::loft_sections::surface(&app.session, items(inputs, 0), stored)? {
+                sections.push(match section {
+                    SurfaceSection::Stored(own) => own.section.clone(),
+                    SurfaceSection::Profile { sketch, index } => json!({"sketch": sketch, "profiles": [index]}),
+                    SurfaceSection::Chain(Chain::Sketch { sketch, ids }) => json!({"sketch": sketch, "curves": ids}),
+                    SurfaceSection::Chain(Chain::Edges { body, points }) => {
+                        json!({"body": body, "edges": points.into_iter().map(pt).collect::<Vec<_>>()})
                     }
-                    Sel::SketchCurve { id, .. } => {
-                        let sk = crate::dialogs::picks_sketch(app, std::slice::from_ref(x), None).ok_or("a picked curve is no longer in a sketch")?;
-                        let holds = |c: &Option<Chain>| matches!(c, Some(Chain::Sketch { sketch, ids }) if *sketch == sk && ids.contains(id));
-                        if let Some(Some(Chain::Sketch { sketch, ids })) = chained.iter_mut().find(|c| holds(c)).map(Option::take) {
-                            sections.push(json!({"sketch": sketch, "curves": ids}));
-                        }
-                    }
-                    Sel::Edge { body, point, .. } => {
-                        let holds = |c: &Option<Chain>| matches!(c, Some(Chain::Edges { body: b, points }) if b == body && points.contains(point));
-                        if let Some(Some(Chain::Edges { body, points })) = chained.iter_mut().find(|c| holds(c)).map(Option::take) {
-                            sections.push(json!({"body": body, "edges": points.into_iter().map(pt).collect::<Vec<_>>()}));
-                        }
-                    }
-                    _ => {}
-                }
+                });
             }
             if sections.len() < 2 {
                 return Err("pick at least two sections".into());
