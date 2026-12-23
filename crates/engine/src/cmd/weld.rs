@@ -4,11 +4,11 @@ use super::CommandSpec;
 use super::remove_history::{FrozenPayload, try_freeze_native};
 use crate::params::{bad, req_expr};
 use crate::schema::weld::{
-    WeldBodyMade, WeldCopied, WeldCopyParams, WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldEditParams, WeldEdited,
-    WeldExecutionClass, WeldExecutionClassParams, WeldNotConverted, WeldSequence, WeldSequenceParams, WeldSequenceStep, WeldSizeMeasured,
-    WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusNote, WeldStatusParams, WeldStatuses, WeldSuppressParams, WeldSuppressed,
-    WeldSymbolDeleteParams, WeldSymbolDeleted, WeldSymbolLookParams, WeldSymbolLooked, WeldSymbolPlaceParams, WeldSymbolPlaced, WeldSymbolVisibility,
-    WeldSymbolVisibilityParams, WeldToBodiesParams, WeldsToBodies,
+    WeldBodyMade, WeldCopied, WeldCopyParams, WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldDesignStandard,
+    WeldDesignStandardParams, WeldEditParams, WeldEdited, WeldExecutionClass, WeldExecutionClassParams, WeldNotConverted, WeldSequence,
+    WeldSequenceParams, WeldSequenceStep, WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusNote, WeldStatusParams,
+    WeldStatuses, WeldSuppressParams, WeldSuppressed, WeldSymbolDeleteParams, WeldSymbolDeleted, WeldSymbolLookParams, WeldSymbolLooked,
+    WeldSymbolPlaceParams, WeldSymbolPlaced, WeldSymbolVisibility, WeldSymbolVisibilityParams, WeldToBodiesParams, WeldsToBodies,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -16,10 +16,13 @@ use serde_json::Value;
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::weld::{MAX_WELDS, WeldPick, WeldRecord, WeldSettings};
 use solidcraft_doc::weld_symbol_place::Placement;
+/// The AWS weld symbol standard, as `symbol_standard` names it: it calls a fillet out by its leg.
+const AWS: &str = "aws_a2_4_2020";
 const COPY: TypedContract<WeldCopyParams> = TypedContract::new();
 const CREATE: TypedContract<WeldCreateParams> = TypedContract::new();
 const DELETE: TypedContract<WeldDeleteParams> = TypedContract::new();
 const EDIT: TypedContract<WeldEditParams> = TypedContract::new();
+const STANDARD: TypedContract<WeldDesignStandardParams> = TypedContract::new();
 const EXECUTION_CLASS: TypedContract<WeldExecutionClassParams> = TypedContract::new();
 const SEQUENCE: TypedContract<WeldSequenceParams> = TypedContract::new();
 const SIZE_UP_TO: TypedContract<WeldSizeUpToParams> = TypedContract::new();
@@ -55,6 +58,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("weld.execution_class", "Execution Class", crate::checked!("weld.execution_class", execution_class))
         .icon("weld").contract(&EXECUTION_CLASS).output(output_schema_for::<WeldExecutionClass>)
         .params("class?: EXC1|EXC2|EXC3|EXC4, sets the design's execution class to EN 1090-2; clear?: true removes it; neither: reads it → execution_class (null when none). The class is saved as given; nothing is derived from it"),
+    CommandSpec::new("weld.standard", "Weld Standard", crate::checked!("weld.standard", standard))
+        .icon("weld").contract(&STANDARD).output(output_schema_for::<WeldDesignStandard>)
+        .params("standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020, sets the design's weld symbol standard: every weld's symbol_standard is rewritten to it in one undo step, under AWS a fillet sized by its throat a taking the equal leg z = a·√2 (refused, naming the weld, when one has no symbol under it), a new weld takes it when it names none and is refused when it names another; clear?: true removes it, only in a design with no welds; neither: reads it → standard (null when none)"),
     CommandSpec::new("weld.sequence", "Weld Sequence", crate::checked!("weld.sequence", sequence))
         .icon("weld").contract(&SEQUENCE).output(output_schema_for::<WeldSequence>)
         .params("order?: weld identities, each once, first made first: the design's weld sequence (welds left out have no place in it; [] or clear: true removes it); neither: reads it → sequence: [{step, id, weld}] in order"),
@@ -267,6 +273,11 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
         }
     }
     let (built, notes) = built_to_place(s, CMD, &mut settings)?;
+    // a throat still here in an AWS design has no leg that keeps it, so no callout either (W42)
+    if s.doc.weld_standard.as_deref() == Some(AWS) {
+        by_leg(s, &mut settings)
+            .map_err(|why| bad(CMD, format!("the design's weld standard {AWS} sizes a fillet by its leg, and {why}: give its leg z")))?;
+    }
     if let Some(old) = replace {
         let at = s.doc.welds.iter().position(|w| w.id == old).ok_or_else(|| bad(CMD, "the weld to replace does not exist"))?;
         let weld = &mut s.doc_mut().welds[at];
@@ -586,6 +597,22 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
             }
         }
     }
+    // A weld that names no standard takes the design's; one that names another is refused: a
+    // design has one weld standard and every weld follows it (W42, AlexanderMech's review).
+    if let Some(standard) = &s.doc.weld_standard {
+        match raw.get("symbol_standard").and_then(Value::as_str) {
+            None => {
+                raw.insert("symbol_standard".into(), Value::String(standard.clone()));
+            }
+            Some(given) if given != standard => {
+                return Err(bad(
+                    cmd,
+                    format!("the design's weld standard is {standard}: every weld follows it (weld.standard changes it for all welds)"),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
     let tack_mode = raw.get("tack_mode").and_then(Value::as_str).map(str::to_owned);
     sized(s, cmd, &mut raw, tack_mode.as_deref())?;
     // the other side's own weld: its sizes and face the same way (the tack mode is the weld's)
@@ -645,7 +672,16 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
     settings.symbol_look = settings.symbol_look.filter(|look| !look.is_default());
     // The form may contain expressions it cannot evaluate locally. Build the same supported
     // symbol after evaluation, retaining null for unsupported types and groove shapes.
-    let symbol = symbol.or_else(|| settings.symbol().ok());
+    let mut symbol = symbol.or_else(|| settings.symbol().ok());
+    // AWS A2.4 calls a fillet out by its leg: in an AWS design a throat given (or the default one)
+    // is saved as the leg that keeps it, and a symbol built from the settings follows (W42). One
+    // that cannot be is refused as it is placed ([`create_parsed`]), with its picks complete.
+    if s.doc.weld_standard.as_deref() == Some(AWS) {
+        let built = symbol.is_none() || symbol == settings.symbol().ok();
+        if by_leg(s, &mut settings).is_ok() && built {
+            symbol = settings.symbol().ok();
+        }
+    }
     Ok((settings, symbol))
 }
 
@@ -669,7 +705,10 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "weld.delete";
     let params: WeldDeleteParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let ids = named_welds(s, CMD, params.id.into_iter().chain(params.ids).collect())?;
-    s.doc_mut().welds.retain(|w| !ids.contains(&w.id));
+    let doc = s.doc_mut();
+    doc.welds.retain(|w| !ids.contains(&w.id));
+    // A deleted weld's configuration column goes with it (#24180 W36).
+    doc.remove_configuration_welds(&ids);
     // Deleted welds leave the sequence; the welds after them move up.
     if s.doc.weld_sequence.iter().any(|id| ids.contains(id)) {
         s.doc_mut().weld_sequence.retain(|id| !ids.contains(id));
@@ -794,6 +833,85 @@ fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     serde_json::to_value(WeldSymbolDeleted { ids, deleted, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+}
+/// The design's weld symbol standard (#24180 W42): set, cleared or read. One standard per design:
+/// setting or changing it rewrites every weld's `symbol_standard` to it, in the same undo step,
+/// because ISO 2553:2019 (4.7.2.1, Table 5) marks the side differently in system A and B, so a
+/// drawing that mixes them misreads. Every weld switches or none does: one whose symbol has no
+/// callout under the new standard refuses the switch, named. Clearing is allowed only in a
+/// design with no welds, so standards never mix. Setting the standard it already has, or reading
+/// it, changes nothing (no undo step).
+fn standard(s: &mut Session, p: &Value) -> Result<Value> {
+    use solidcraft_doc::weld::SYMBOL_STANDARDS;
+    const CMD: &str = "weld.standard";
+    let params: WeldDesignStandardParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let standard = match (params.standard, params.clear.unwrap_or(false)) {
+        (Some(_), true) => return Err(bad(CMD, "give standard or clear, not both")),
+        (Some(name), false) if SYMBOL_STANDARDS.contains(&name.as_str()) => Some(name),
+        (Some(_), false) => return Err(bad(CMD, "standard must be iso2553_2019_a, iso2553_2019_b or aws_a2_4_2020")),
+        (None, true) => None,
+        (None, false) => s.doc.weld_standard.clone(),
+    };
+    if s.doc.weld_standard != standard {
+        // Cleared with welds in it, new welds would take the preference while the old ones keep
+        // theirs: the standards would mix.
+        if standard.is_none() && !s.doc.welds.is_empty() {
+            return Err(bad(CMD, "the weld standard is cleared only in a design with no welds: every weld follows it"));
+        }
+        // Every weld updates or none does, in this one undo step: under AWS a fillet sized by its
+        // throat takes the equal leg of that throat (AWS calls a fillet out by its leg), and one
+        // whose symbol still has no form under the new standard refuses the switch, named.
+        if let Some(name) = &standard {
+            let mut welds = s.doc.welds.clone();
+            // (the legs are worked out on each weld's own joint, with its own face)
+            for weld in &mut welds {
+                weld.settings.symbol_standard = name.clone();
+                if name == AWS {
+                    // a symbol built from the settings follows them, as weld.edit's does; one the
+                    // weld was given stays
+                    let built = weld.symbol.is_some() && weld.symbol == weld.settings.symbol().ok();
+                    by_leg(s, &mut weld.settings).map_err(|why| {
+                        bad(CMD, format!("{} cannot be sized by its leg for {AWS}: {why}. Give it a leg z, then switch", weld.name()))
+                    })?;
+                    if built {
+                        weld.symbol = weld.settings.symbol().ok();
+                    }
+                }
+            }
+            if let Some(why) = no_form_under(&welds, name) {
+                return Err(bad(CMD, why));
+            }
+            s.doc_mut().welds = welds;
+        }
+        s.doc_mut().weld_standard = standard.clone();
+    }
+    serde_json::to_value(WeldDesignStandard { standard, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+}
+/// A fillet sized by its throat `a` sized instead by the equal leg that keeps that throat on the
+/// model as it is now ([`solidcraft_doc::weld_build::size_by_leg`]), so its bead stays the same.
+/// Why it cannot be, in words; the settings are then left as they were.
+fn by_leg(s: &Session, settings: &mut WeldSettings) -> std::result::Result<(), String> {
+    let state = s.world_state().map_err(|e| e.to_string())?;
+    let parts: Vec<(&str, &solidcraft_kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::size_by_leg(settings, &parts).map_err(|why| s.weld_text(&why))
+}
+/// The first weld of `welds` whose symbol has no callout under the standard `name`, in words:
+/// its number and the drawing's reason. `None` when every weld can be drawn under it.
+fn no_form_under(welds: &[solidcraft_doc::weld::WeldRecord], name: &str) -> Option<String> {
+    use solidcraft_feature_weld::symbol_drawing::{Convention, IdentificationLine, Style};
+    let convention = match name {
+        "aws_a2_4_2020" => Convention::AwsA2_4_2020,
+        "iso2553_2019_b" => Convention::Iso2553_2019B,
+        _ => Convention::Iso2553_2019A { identification: IdentificationLine::Above },
+    };
+    welds.iter().find_map(|w| {
+        let symbol = w.symbol.clone().or_else(|| w.settings.symbol().ok())?;
+        let drawn = symbol.draw(convention, Style::default(), |v| Ok((format!("{v}"), v)), |text, h| text.chars().count() as f64 * h * 0.6);
+        drawn.err().map(|why| {
+            let label = w.label.clone().unwrap_or_else(|| format!("W{}", w.number));
+            format!("{label} has no symbol under {name} ({why}): give it a size that standard draws, then switch")
+        })
+    })
 }
 /// The design's weld sequence (#24180 W55): set, cleared or read. Setting the order it already has
 /// changes nothing (no undo step).

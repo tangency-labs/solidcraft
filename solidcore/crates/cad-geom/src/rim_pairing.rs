@@ -1,7 +1,8 @@
 //! Two open rims (edge chains given as points in the order each runs) paired square across, as a
 //! blend between them places its cross-sections ([`square_pairing`], [`Pairing`]); the way a side
-//! leaves its face within the plane of such a cross-section ([`section_leave`]); and how far a rim
-//! and the direction it is left in turn between neighbouring points ([`turning`]).
+//! leaves its face within the plane of such a cross-section ([`section_leave`]), or on the side of
+//! a direction ([`side_towards`]); and how far a rim and the direction it is left in turn between
+//! neighbouring points ([`turning`]).
 
 use cad_values::Vec3;
 
@@ -450,8 +451,14 @@ pub fn section_leave(n: Vec3, normal: Vec3, tangent: Vec3, other: Vec3) -> Optio
     if tangent.normalized()?.dot(normal).abs() < SECTION_ACROSS {
         return None;
     }
-    let w = n.cross(normal).normalized()?;
-    Some(if w.dot(other) < 0.0 { w * -1.0 } else { w })
+    Some(side_towards(n.cross(normal).normalized()?, other))
+}
+
+/// `w` or its opposite, whichever points to the side `other` does (`w` where `other` is square
+/// to it).
+#[must_use]
+pub fn side_towards(w: Vec3, other: Vec3) -> Vec3 {
+    if w.dot(other) < 0.0 { w * -1.0 } else { w }
 }
 
 /// How far a chain turns between each two neighbouring `points` along it (radians): its

@@ -956,3 +956,26 @@ fn an_edge_leaves_by_the_face_it_carries_on_past() {
     assert!(up.held < 1e-12, "{up:?}");
     assert_eq!(q.face_past_edge(b.edges.len(), 0.5, Vec3::X, 1e-9), None);
 }
+
+#[test]
+fn an_edge_names_the_face_holding_most_of_a_direction() {
+    // Straight up from the floor's edge the floor carries on past it across, holding none of the
+    // way; the wall holds all of it.
+    let b = tetra();
+    let q = Query::new(&b);
+    let (e, floor, wall) = (0, 0, 3);
+    let up = Vec3::new(0., 0., 1.);
+    assert_eq!(
+        q.face_past_edge(e, 0.5, up, 1e-9).map(|p| p.face),
+        Some(floor)
+    );
+    let held = q.face_holding(e, 0.5, up, 1e-9).unwrap();
+    assert_eq!(held.face, wall, "{held:?}");
+    assert!((held.held - 1.).abs() < 1e-12, "{held:?}");
+    let out = q
+        .face_holding(e, 0.5, Vec3::new(-1., 0., 0.), 1e-9)
+        .unwrap();
+    assert_eq!(out.face, floor, "{out:?}");
+    assert!((out.held - 1.).abs() < 1e-12, "{out:?}");
+    assert_eq!(q.face_holding(b.edges.len(), 0.5, up, 1e-9), None);
+}
