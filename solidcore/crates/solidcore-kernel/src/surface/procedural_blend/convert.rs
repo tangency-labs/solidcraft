@@ -2051,6 +2051,7 @@ pub fn section_blend_to_record(surface: &Surface) -> Result<SectionBlendRecord> 
                 scale: m.scale.map(xyz),
             })
             .collect(),
+        closed: blend.closed(),
         net: surface_record(form)?,
     })
 }
@@ -2099,7 +2100,8 @@ pub fn section_blend_from_record(rec: &SectionBlendRecord) -> Result<Surface> {
         .collect();
     let [o0, o1] = rec.orders;
     let definition =
-        SectionBlendDefinition::from_parts(sections, [order(o0), order(o1)], rec.crown, motions);
+        SectionBlendDefinition::from_parts(sections, [order(o0), order(o1)], rec.crown, motions)
+            .closing(rec.closed);
     let mut net = Surface::from(surface_of(&rec.net)?);
     net.set_section_blend_definition(definition);
     Ok(net)

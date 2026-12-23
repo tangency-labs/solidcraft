@@ -3223,6 +3223,24 @@ pub fn space_loft_section_closed(sec: &SpaceLoftSection) -> bool {
     }
 }
 
+/// Whether a section's ends meet as its curves meet each other: a 3D path's within
+/// [`solidcraft_kernel_api::PATH_JOIN`], where the path goes further from its start than that; a
+/// planar one's as [`space_loft_section_closed`] says. Wider than that for a path: for a loft
+/// whose other sections say it is one of closed sections, so that a loft of open sections stays
+/// one.
+#[must_use]
+pub fn space_loft_section_meets(sec: &SpaceLoftSection) -> bool {
+    let SpaceLoftSection::Space(path) = sec else { return space_loft_section_closed(sec) };
+    if space_loft_section_closed(sec) {
+        return true;
+    }
+    let Ok(segs) = crate::point_path::path_segs_by_piece(path) else { return false };
+    let (Some((first, _)), Some((last, _))) = (segs.first(), segs.last()) else { return false };
+    let start = first.start();
+    let near = |p: Vec3| p.dist(start) <= solidcraft_kernel_api::PATH_JOIN;
+    near(last.end()) && segs.iter().any(|(s, _)| s.along(0.5).is_some_and(|(p, _)| !near(p)))
+}
+
 /// The places `ats` of a closed loop of `n` segments, distinct and each next to the one before,
 /// in the loop's order, round its seam when they run across it: `[5, 0, 1]` of six; and whether
 /// they are the whole loop (then where a piece across them sets off is the piece's to say, not
@@ -3709,11 +3727,11 @@ fn loft_runs(sections: &[(Vec<solidcraft_geom::bspline::CurveN<4>>, Vec<bool>)],
 }
 
 /// The most pieces one section of [`lofted_sheet_space`] takes.
-const MAX_SPACE_SECTION_PIECES: usize = 4096;
+pub(crate) const MAX_SPACE_SECTION_PIECES: usize = 4096;
 
 /// The size refusal of a section of `n` pieces, past [`MAX_SPACE_SECTION_PIECES`]: a size the
 /// exact loft does not take, which a caller may build another way.
-fn too_many_pieces(n: usize) -> KernelError {
+pub(crate) fn too_many_pieces(n: usize) -> KernelError {
     KernelError::TooLarge(format!("a loft section takes at most {MAX_SPACE_SECTION_PIECES} pieces, this one has {n}"))
 }
 
@@ -3842,7 +3860,7 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
 /// whether it goes on the drawn curve of the span before it: a planar section's segments carried
 /// onto its plane (joined where `joins` says), a 3D section's spans joined within each drawn 3D
 /// sketch curve of its path.
-fn space_section_spans(k: usize, sec: &SpaceLoftSection, joins: &[Vec<bool>]) -> Result<(Vec<crate::PathSeg>, Vec<bool>)> {
+pub(crate) fn space_section_spans(k: usize, sec: &SpaceLoftSection, joins: &[Vec<bool>]) -> Result<(Vec<crate::PathSeg>, Vec<bool>)> {
     match sec {
         SpaceLoftSection::Planar { plane, segs } => {
             checked_planar_space_section(plane, segs)?;
@@ -3882,6 +3900,24 @@ fn close_gaps(spans: &mut [crate::PathSeg]) {
         } else if let Some(moved) = before.reversed().starting_at(start, most) {
             *before = moved.reversed();
         }
+    }
+}
+
+/// [`close_gaps`] of a run that closes: its last span and its first meet as any two do.
+pub(crate) fn close_round(spans: &mut [crate::PathSeg]) {
+    let most = solidcraft_kernel_api::PATH_JOIN;
+    let (Some(first), Some(last)) = (spans.first().copied(), spans.last().copied()) else { return };
+    if last.end().dist(first.start()) <= SPAN_GAP {
+        return;
+    }
+    if let Some(moved) = first.starting_at(last.end(), most) {
+        if let Some(first) = spans.first_mut() {
+            *first = moved;
+        }
+    } else if let Some(moved) = last.reversed().starting_at(first.start(), most)
+        && let Some(last) = spans.last_mut()
+    {
+        *last = moved.reversed();
     }
 }
 

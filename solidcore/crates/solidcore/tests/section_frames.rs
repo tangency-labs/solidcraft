@@ -14,8 +14,8 @@ use solidcore::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use solidcore::primitive::api_primitives::{create_box, create_cylinder, create_plane};
 use solidcore::query::api_queries::{edge_closest_point, surface_closest_point};
 use solidcore::sweep::section_blend::{
-    open_section_turns, point_frames, section_frames, section_frames_outward, section_positions,
-    FrameOptions,
+    chain_frames_outward, open_section_turns, pair_closed_sections, point_frames, section_frames,
+    section_frames_outward, section_positions, ClosedSection, FrameOptions, Stop,
 };
 use solidcore::topology::{Brep, EdgeId};
 use solidcore::{Kernel, SolidError};
@@ -415,6 +415,101 @@ fn a_cylinder_rim_left_outward_up_its_wall_is_straight() {
         assert!(near(f.leave, Vec3::Z, 1e-9), "{:?}", f.leave);
         assert!(f.bend.length() <= 1e-9, "{:?}", f.bend);
         assert!(f.bend_change.length() <= 1e-9, "{:?}", f.bend_change);
+    }
+}
+
+/// The closed chain `chain` of `b` at `stations` stations from its own start.
+fn stops_round(k: &Kernel, b: &Brep, chain: &[EdgeId], stations: usize) -> Vec<Stop> {
+    let section = ClosedSection::of_edges(k, b, chain).unwrap();
+    let place = pair_closed_sections(std::slice::from_ref(&section), 0)
+        .unwrap()
+        .places[0];
+    section.stops(k, place, stations).unwrap()
+}
+
+/// A cylinder's top rim of radius 5 with a circle of radius 6 in its plane, its middle 9 aside.
+/// On average the step to the partner runs out of the top face, by 1, and never up the wall, so
+/// the top is left all round. The stations whose own partner lies inwards follow.
+#[test]
+fn a_round_rim_is_left_over_one_face_all_round() {
+    let mut k = Kernel::default();
+    let mut b = create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap();
+    let rim = [pick(&k, &b, [0.0, 5.0, 10.0])];
+    let stops = stops_round(&k, &b, &rim, 41);
+    let radial = |p: Point3| Vec3::new(p.x / 5.0, p.y / 5.0, 0.0);
+    let paired: Vec<Point3> = stops
+        .iter()
+        .map(|s| s.p + radial(s.p) + Vec3::new(9.0, 0.0, 0.0))
+        .collect();
+    let frames = chain_frames_outward(&k, &mut b, &rim, &stops, &paired, true).unwrap();
+    assert_eq!(frames.len(), 41);
+    assert_eq!(frames.first(), frames.last());
+    for f in &frames {
+        assert!(near(f.leave, radial(f.p), 1e-6), "{:?}: {:?}", f.p, f.leave);
+    }
+}
+
+/// A rim whose curve stops 5e-4 short of the vertex it set off from is closed: it comes back to
+/// that vertex.
+#[test]
+fn a_rim_that_comes_back_to_its_vertex_is_closed_whatever_its_curve_s_gap() {
+    use solidcore::geom::extent1d::Extent1d;
+    use solidcore::topology::edge;
+
+    let mut k = Kernel::default();
+    let mut b = create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap();
+    let rim = pick(&k, &b, [0.0, 5.0, 10.0]);
+    let whole = edge::interval(&b, rim).unwrap();
+    let short = Extent1d::from_min_max(whole.min(), whole.max() - 1e-4);
+    edge::set_interval(&mut b, rim, &short).unwrap();
+    let section = ClosedSection::of_edges(&k, &b, &[rim]).unwrap();
+    let pairing = pair_closed_sections(std::slice::from_ref(&section), 0).unwrap();
+    assert!(!pairing.corners);
+}
+
+/// A box's top rim, 60 round, at 61 stations: one a unit, so four are its corners. Towards points
+/// outside in its plane the top face is left, square to each edge, and at a corner along the
+/// middle of the two edges' directions. Towards points above the four walls are, straight up,
+/// corners too: one side of the rim, though it is four faces.
+#[test]
+fn a_box_rim_is_left_over_one_side_with_the_middle_direction_at_its_corners() {
+    let mut k = Kernel::default();
+    let mut b = create_box(&mut k, Point3::ZERO, 20.0, 10.0, 5.0).unwrap();
+    let rim = [
+        [10.0, 0.0, 5.0],
+        [20.0, 5.0, 5.0],
+        [10.0, 10.0, 5.0],
+        [0.0, 5.0, 5.0],
+    ]
+    .map(|p| pick(&k, &b, p));
+    let stops = stops_round(&k, &b, &rim, 61);
+    // out of the rectangle 20 by 10, along both axes at a corner
+    let out = |p: Point3| {
+        let along = |c: f64, size: f64| {
+            if c < 1e-6 {
+                -1.0
+            } else if c > size - 1e-6 {
+                1.0
+            } else {
+                0.0
+            }
+        };
+        Vec3::new(along(p.x, 20.0), along(p.y, 10.0), 0.0)
+            .unitize()
+            .unwrap()
+    };
+    let corners = stops[..60]
+        .iter()
+        .filter(|s| out(s.p).x.abs() > 0.1 && out(s.p).y.abs() > 0.1)
+        .count();
+    assert_eq!(corners, 4);
+    for up in [false, true] {
+        let way = |p: Point3| if up { Vec3::Z } else { out(p) };
+        let paired: Vec<Point3> = stops.iter().map(|s| s.p + way(s.p) * 3.0).collect();
+        let frames = chain_frames_outward(&k, &mut b, &rim, &stops, &paired, true).unwrap();
+        for f in &frames {
+            assert!(near(f.leave, way(f.p), 1e-6), "{:?}: {:?}", f.p, f.leave);
+        }
     }
 }
 

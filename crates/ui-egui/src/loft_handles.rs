@@ -81,6 +81,8 @@ pub(crate) struct LoftShape {
     notice: Option<String>,
     /// The handles shown answer the current parameters (the last query did not fail).
     fresh: bool,
+    /// Why the engine gives no handles for the current parameters, in its words.
+    refused: Option<String>,
     /// Which arrows showed in the last frame (`[end][0 angle, 1 strength]`): their rows show with
     /// them.
     ends_shown: [[bool; 2]; 2],
@@ -460,7 +462,7 @@ pub(crate) fn add_from_menu(app: &mut SolveApp) {
 pub(crate) fn rows(app: &SolveApp, host: &mut impl ToolBody, d: &mut Dialog) -> bool {
     let doc = &app.session.doc;
     let mut enter = false;
-    notes(host, d);
+    notes(app, host, d);
     for end in 0..2 {
         let labels = if end == 0 { ["ui.loft_start_angle", "ui.loft_start_strength"] } else { ["ui.loft_end_angle", "ui.loft_end_strength"] };
         for field in 0..2 {
@@ -524,8 +526,9 @@ pub(crate) fn rows(app: &SolveApp, host: &mut impl ToolBody, d: &mut Dialog) -> 
 /// What the dialog says about its connectors: that the stored ones do not fit the sections now
 /// picked and are not used (Undo of the pick brings them back), and why the engine left any out.
 /// Stored connectors the engine left out (a curve their section no longer has) have no dot to
-/// reset, so a button removes them (Undo brings them back).
-fn notes(host: &mut impl ToolBody, d: &mut Dialog) {
+/// reset, so a button removes them (Undo brings them back). And why a loft that builds has no
+/// handles at all.
+fn notes(app: &SolveApp, host: &mut impl ToolBody, d: &mut Dialog) {
     let sections = d.loft_shape.asked.as_ref().and_then(|a| a.params.get("sections")).and_then(Value::as_array).map(Vec::len);
     let stored = d.extra.get(CONNECTORS).and_then(Value::as_array).is_some_and(|l| !l.is_empty());
     if let Some(n) = sections
@@ -539,6 +542,14 @@ fn notes(host: &mut impl ToolBody, d: &mut Dialog) {
     }
     if let Some(why) = &d.loft_shape.notice {
         host.show([Field::warning("loft_notice", why)]);
+    }
+    // Only once there are two sections, and only for a loft that builds: one that does not shows
+    // its own reason.
+    if let Some(why) = &d.loft_shape.refused
+        && sections.is_some_and(|n| n >= 2)
+        && matches!(app.preview.answer(), Some(Ok(())))
+    {
+        host.show([Field::warning("loft_no_handles", &tr!("ui.loft_no_handles", reason = why))]);
     }
     let (count, lost) = unplaced(d);
     if !lost.is_empty() {
@@ -620,19 +631,22 @@ fn loft_params(app: &SolveApp, d: &Dialog) -> Option<Asked> {
 /// The handles for `asked`: asked of the engine (on the window thread, a scratch copy of the
 /// design) only when the parameters or the design changed and no handle is being dragged (a drag
 /// moves its handle itself until it ends). A refusal keeps the last handles while the sections
-/// are as many; the dialog shows the loft's refusal from its preview.
+/// are as many, and its reason: a loft can build and still have no handles, so the preview does
+/// not always say why ([`notes`]).
 fn refresh(app: &SolveApp, d: &mut Dialog, asked: &Asked) -> Option<Arc<Shown>> {
     let state = &mut d.loft_shape;
     if state.drag.is_none() && state.asked.as_ref() != Some(asked) {
         // What the last Add Connector could not do belongs to the dialog as it was.
         state.notice = None;
+        state.refused = None;
         match app.session.loft_handles_editing(asked.edited.as_deref(), &asked.command, &asked.params, None) {
             Ok(handles) => {
                 state.shown = Some(Arc::new(Shown::new(handles)));
                 state.fresh = true;
             }
-            Err(_) => {
+            Err(e) => {
                 state.fresh = false;
+                state.refused = Some(e.to_string());
                 let count = asked.params.get("sections").and_then(Value::as_array).map_or(0, Vec::len);
                 if state.shown.as_ref().is_some_and(|s| s.handles.sections.len() != count) {
                     state.shown = None;
@@ -691,6 +705,7 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         d.loft_shape.drag = None;
         d.loft_shape.shown = None;
         d.loft_shape.asked = None;
+        d.loft_shape.refused = None;
         return;
     }
     // A drop the loft is refused at goes back before the handles are asked again, so the reason
