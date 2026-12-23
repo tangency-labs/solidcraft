@@ -292,17 +292,18 @@ pub fn check_box_turn(kind: &FeatureKind) -> Result<()> {
 }
 
 /// The `turn` of a scale by `factors`, turned by `turn`, after its bodies move by `m`: its three
-/// directions turned with them. `None` when they are the component's own axes, and for the same
-/// factor on every axis, which has no directions. A direction scales the same both ways along it,
-/// so a half turn about an axis needs no `turn`, and a reflection is stored as the rotation with
-/// one direction reversed.
+/// directions turned with them. Unchanged when the bodies don't turn. Otherwise `None` when they
+/// are the component's own axes, and for the same factor on every axis, which has no directions.
+/// A direction scales the same both ways along it, so a half turn about an axis needs no `turn`,
+/// and a reflection is stored as the rotation with one direction reversed.
 fn moved_scale_turn(factors: Option<&[crate::Expr; 3]>, turn: Option<Mat>, m: &Mat) -> Option<Mat> {
     let [x, y, z] = factors?;
-    if x.trim() == y.trim() && y.trim() == z.trim() {
-        return None;
-    }
+    // Nothing turns, so what is saved stays.
     if m[..3] == IDENTITY[..3] {
         return turn;
+    }
+    if x.trim() == y.trim() && y.trim() == z.trim() {
+        return None;
     }
     let mut rotation = *m;
     rotation[3] = IDENTITY[3];

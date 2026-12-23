@@ -789,6 +789,32 @@ fn moving_only_the_scale_or_only_its_body_keeps_the_stretched_body() {
     }
 }
 
+/// The 10 x 20 x 30 box, doubled about the origin by `Double` (20 x 40 x 60), then scaled 2, 3
+/// and 1/2 by `Stretch`, which picks the box as what `Double` changed: 40 x 120 x 30. The
+/// directions are the box's, so moving `Double` alone into a turned component changes nothing.
+/// Pasted there without the box, the two copies scale the root's box again, about the same point:
+/// 80 x 240 x 60, then 160 x 720 x 30.
+#[test]
+fn a_scale_picked_by_a_feature_that_changed_its_body_follows_the_bodys_frame() {
+    for paste in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "B", "name": "Block"}));
+        run(&mut s, "solid.scale", json!({"bodies": ["B"], "factor": 2, "name": "Double"}));
+        run(&mut s, "solid.scale", json!({"body_features": ["Double"], "factors": [2, 3, 0.5], "name": "Stretch"}));
+        let part = turned_part(&mut s, [0, 0, 1], 90);
+        assert_fills(&s, "B", [0.0; 3], [40.0, 120.0, 30.0], 0.0, "before");
+        if paste {
+            run(&mut s, "timeline.copy", json!({"features": ["Double", "Stretch"]}));
+            run(&mut s, "timeline.paste", json!({"component": part}));
+            assert_fills(&s, "B", [0.0; 3], [160.0, 720.0, 30.0], 0.0, "pasted");
+        } else {
+            run(&mut s, "component.move_features", json!({"features": ["Double"], "component": part}));
+            assert_fills(&s, "B", [0.0; 3], [40.0, 120.0, 30.0], 0.0, "moved");
+        }
+        assert!(!scale_has_turn(&s), "paste: {paste}");
+    }
+}
+
 /// Pasted into a turned component, the stretched copy lies where the original is.
 #[test]
 fn paste_keeps_a_stretched_body_in_a_turned_component() {
@@ -822,6 +848,23 @@ fn a_moved_scale_about_the_centre_keeps_its_centre_and_directions() {
     let redefine = |scale: Value| json!({"feature": "Stretch", "command": "solid.scale", "params": scale});
     run(&mut s, "timeline.redefine", redefine(json!({"bodies": ["L"], "factors": [3, 1, 1], "about": "centre"})));
     assert_fills(&s, "L", [-30.0, 0.0, 0.0], [60.0, 20.0, 10.0], 6000.0, "redefined");
+    // Three equal factors and one factor are the same scale, about the centre of the L's box
+    // along the component's axes u = (cos 30, sin 30) and v = (-sin 30, cos 30). Its corners
+    // reach 0 to 15√3 + 5 along u and -15 to 10√3 along v, so the centre is (15 - 5√3/4, 35/4, 5)
+    // in the world. Twice the size about it, the box runs from -centre to (60, 40, 20) - centre,
+    // and the 200 x 10 mm³ the L leaves empty is 8 times as much.
+    let centre = [15.0 - 5.0 * 3.0_f64.sqrt() / 4.0, 8.75, 5.0];
+    let (min, max) = ([-centre[0], -centre[1], -centre[2]], [60.0 - centre[0], 40.0 - centre[1], 20.0 - centre[2]]);
+    run(&mut s, "timeline.redefine", redefine(json!({"bodies": ["L"], "factors": [2, 2, 2], "about": "centre"})));
+    assert_fills(&s, "L", min, max, 16000.0, "three equal factors");
+    // A move of something else leaves the saved directions alone.
+    assert!(scale_has_turn(&s));
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [0, 200, 0], "name": "Other"}));
+    run(&mut s, "component.move_features", json!({"features": ["Other"], "component": part}));
+    assert!(scale_has_turn(&s), "an unrelated move keeps them");
+    assert_fills(&s, "L", min, max, 16000.0, "after an unrelated move");
+    run(&mut s, "timeline.redefine", redefine(json!({"bodies": ["L"], "factor": 2, "about": "centre"})));
+    assert_fills(&s, "L", min, max, 16000.0, "one factor");
     run(&mut s, "timeline.redefine", redefine(json!({"bodies": ["L"], "factor": 1, "about": "centre"})));
     assert!(!scale_has_turn(&s), "made uniform, it has no directions");
 }

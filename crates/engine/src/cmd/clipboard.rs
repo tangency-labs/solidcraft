@@ -233,10 +233,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         // A Scale's point and directions go with the bodies it scales: with their copies, or
         // nowhere when it is pasted without them.
         let scaled = match &f.kind {
-            FeatureKind::Scale { bodies, body_features, .. } => match bodies.first() {
-                Some(body) => s.model.state_before(f.id).body(body.as_ref()).map(|b| b.feature),
-                None => body_features.first().map(|id| id.0),
-            },
+            FeatureKind::Scale { bodies, body_features, .. } => s.model.state_before(f.id).scaled_body_maker(bodies, body_features),
             _ => None,
         };
         // A body made by an earlier copy is the one this copy acts on (#613).

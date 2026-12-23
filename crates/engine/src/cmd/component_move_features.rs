@@ -89,10 +89,7 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     // Scale whose bodies aren't found goes as it moves itself.
     let scaled_delta = |f: &Feature| -> Option<solidcraft_doc::Mat> {
         let FeatureKind::Scale { bodies, body_features, .. } = &f.kind else { return None };
-        let made = match bodies.first() {
-            Some(body) => s.model.state_before(f.id).body(body.as_ref()).map(|b| b.feature),
-            None => body_features.first().map(|id| id.0),
-        };
+        let made = s.model.state_before(f.id).scaled_body_maker(bodies, body_features);
         let delta = |of: &Feature| {
             if moving.contains(&of.id) { mat_mul(&to_dest, &s.doc.component_transform(of.component)) } else { solidcraft_doc::IDENTITY }
         };
