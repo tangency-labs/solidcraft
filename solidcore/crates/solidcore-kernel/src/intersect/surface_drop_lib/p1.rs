@@ -1047,7 +1047,9 @@ pub(super) const RUNS_ALONG: f64 = 1.0;
 /// adjustment was made (`rbFixBCChange` is only ever set); fewer than four points
 /// change nothing. Check all spans, since projecting the two neighbours
 /// leaves the far handles unconstrained. If the proposed changes lose
-/// containment, keep the original only when it passes the same check.
+/// containment, keep the original only when it passes the same check. Failing that, handles
+/// outside by less than the curve's own tolerance are put on the boundary
+/// ([`super::boundary_moves::nudged_inside`]).
 ///
 /// # Errors
 ///
@@ -1062,7 +1064,7 @@ pub fn fix_boundary_curves(
     uv_tol_x: f64,
     uv_tol_y: f64,
 ) -> Result<bool> {
-    use super::boundary_moves::{copy_polygon, polygon_inside, valid_repair};
+    use super::boundary_moves::{copy_polygon, nudged_inside, polygon_inside, valid_repair};
     if ctrl_poly.len() < 4 {
         return Ok(false);
     }
@@ -1076,6 +1078,15 @@ pub fn fix_boundary_curves(
     copy_polygon(ctrl_poly, &traced)?;
     if polygon_inside(None, &traced, uv_domain)? {
         return Ok(false);
+    }
+    // Not upstream (#37891): a handle a hair past the boundary beside a knot point that is
+    // just inside it, which the steps above leave alone.
+    let uv_tol = (uv_tol_x, uv_tol_y);
+    if let Some(nudged) = nudged_inside(&traced, uv_domain, uv_tol) {
+        if valid_repair(None, &traced, &nudged, uv_domain, uv_tol)? {
+            copy_polygon(ctrl_poly, &nudged)?;
+            return Ok(true);
+        }
     }
     Err(SolidError::intersect_uv_polygon_not_in_domain(
         OP_FIX_CURVES,

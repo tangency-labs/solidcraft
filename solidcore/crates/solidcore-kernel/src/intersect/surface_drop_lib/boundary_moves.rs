@@ -1406,6 +1406,63 @@ pub(super) fn valid_repair(
     polygon_inside(k, after, dom)
 }
 
+/// The traced polygon with every handle outside `dom` put on the boundary, `None` where that
+/// could move a span by more than `uv_tol` in either parameter, or a knot point is outside.
+///
+/// A trace that leaves a boundary along it can put a handle a hair past the boundary while the
+/// next knot point is already further inside than the tolerance, so no fix-up at a knot point
+/// on the boundary sees it (#37891: 7e-9 mm on a cylinder's wall, the curve 1e-9 mm outside).
+/// At a smooth interior knot point the handle opposite turns with the moved one, so the curve
+/// stays smooth there.
+///
+/// A cubic whose two handles move by `m1` and `m2` in a parameter moves by at most
+/// `4/9 (m1 + m2)` in it, the largest value of either handle's weight being `4/9`.
+pub(super) fn nudged_inside(
+    traced: &[Point3],
+    dom: &Extent2d,
+    uv_tol: (f64, f64),
+) -> Option<Vec<Point3>> {
+    use crate::math::det;
+    let mut out = traced.to_vec();
+    for (i, &p) in traced.iter().enumerate() {
+        let mut q = p;
+        if !clamp_uv(&mut q, dom) {
+            continue;
+        }
+        // the knot point the handle belongs to, and the handle on its other side
+        let (knot, opposite) = match i % 3 {
+            1 => (i - 1, i.checked_sub(2)),
+            2 => (i + 1, Some(i + 2)),
+            _ => return None,
+        };
+        *out.get_mut(i)? = q;
+        let k_pt = *traced.get(knot)?;
+        let Some((j, o)) = opposite.and_then(|j| Some((j, *traced.get(j)?))) else {
+            continue;
+        };
+        let (dx, dy) = (k_pt.x - p.x, k_pt.y - p.y);
+        let ahead = Point3::new(k_pt.x + dx, k_pt.y + dy, 0.0);
+        let len = det::hypot(dx, dy);
+        if len > 0.0 && same_direction(o, k_pt, ahead) {
+            let ratio = det::hypot(o.x - k_pt.x, o.y - k_pt.y) / len;
+            let turned = out.get_mut(j)?;
+            turned.x += ratio * (p.x - q.x);
+            turned.y += ratio * (p.y - q.y);
+        }
+    }
+    let within = |axis, tol: f64| {
+        (0..traced.len() / 3).all(|s| {
+            let (Some([_, a, b, _]), Some([_, p, q, _])) = (span_of(traced, s), span_of(&out, s))
+            else {
+                return false;
+            };
+            let moved = |x, y| (coord(x, axis) - coord(y, axis)).abs();
+            4.0 / 9.0 * (moved(a, p) + moved(b, q)) <= tol
+        })
+    };
+    (within(Axis::U, uv_tol.0) && within(Axis::V, uv_tol.1)).then_some(out)
+}
+
 /// Prove the curve is inside, even if its control polygon is not.
 pub(super) fn span_inside(span: [Point3; 4], dom: &Extent2d) -> bool {
     let (lo, hi) = (dom.min(), dom.max());
@@ -1980,6 +2037,57 @@ mod tests {
 
     /// A curve along the boundary (neighbours a little off it) is flattened onto it as
     /// upstream flattens it: an exact isoline, on every side.
+    /// The start of a drop on a cylinder's wall (#37891), and the same with the handle further
+    /// out than the tolerance allows.
+    #[test]
+    fn a_handle_a_hair_outside_beside_a_knot_point_inside_is_put_on_the_boundary() {
+        let dom = Extent2d::from_bounds(0.0, 0.0, 95.0, 18.028);
+        let start = |over: f64| {
+            let (knot, step) = ((64.17005613604232, 18.028 - 2.178e-8), 0.00527321668);
+            let handle = 18.028 + over;
+            vec![
+                Point3::new(64.1858237201453, 18.028, 0.0),
+                Point3::new(64.18058465811438, 18.028, 0.0),
+                Point3::new(knot.0 + step, handle, 0.0),
+                Point3::new(knot.0, knot.1, 0.0),
+                Point3::new(knot.0 - step, 2.0 * knot.1 - handle, 0.0),
+                Point3::new(64.15949179189204, 18.027999883858293, 0.0),
+                Point3::new(64.15418096443463, 18.02799964456078, 0.0),
+            ]
+        };
+        let traced = start(7.402849888649143e-9);
+        assert!(!polygon_inside(None, &traced, &dom).unwrap());
+        let mut fixed = traced.clone();
+        assert!(fix_boundary_curves(&mut fixed, &dom, 5e-9, 5e-9).unwrap());
+        assert!(polygon_inside(None, &fixed, &dom).unwrap());
+        assert_eq!(fixed[2].y, 18.028);
+        // smooth at the knot point, and no point of either span moved past the tolerance
+        assert!(same_direction(
+            fixed[4],
+            fixed[3],
+            Point3::new(
+                2.0 * fixed[3].x - fixed[2].x,
+                2.0 * fixed[3].y - fixed[2].y,
+                0.0
+            ),
+        ));
+        for s in 0..2 {
+            let (a, b) = (span_of(&traced, s).unwrap(), span_of(&fixed, s).unwrap());
+            for i in 0..=100 {
+                let t = f64::from(i) / 100.0;
+                let u = 1.0 - t;
+                let w = [u * u * u, 3.0 * t * u * u, 3.0 * t * t * u, t * t * t];
+                let at = |c: [Point3; 4]| -> f64 { c.iter().zip(w).map(|(p, w)| p.y * w).sum() };
+                assert!((at(a) - at(b)).abs() <= 5e-9);
+            }
+        }
+        // 4/9 of 2e-8 is more than the tolerance
+        let mut far = start(2e-8);
+        let given = far.clone();
+        assert!(fix_boundary_curves(&mut far, &dom, 5e-9, 5e-9).is_err());
+        assert_eq!(far, given);
+    }
+
     #[test]
     fn an_isoline_is_snapped_on_every_side() {
         for side in 0..4 {
