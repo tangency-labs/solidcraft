@@ -36,13 +36,16 @@ pub enum BandFeatureKind {
     Boss,
 }
 
+/// Points of a boss.
+type Points = Vec<[f64; 3]>;
+
 /// The pieces of bosses the rounds of [`noting_pieces`] would remove.
 #[derive(Default)]
 struct Pieces {
     /// Whether such a round is made all the same.
     let_go: bool,
     /// Points along the rim of each boss that would lose a piece.
-    rims: Vec<Vec<[f64; 3]>>,
+    rims: Vec<Points>,
 }
 
 thread_local! {
@@ -64,7 +67,7 @@ fn letting_go() -> bool {
 /// the middle of its top stays in material. Such a round is refused as ever; with `let_go` it is
 /// made, for the caller to judge, and the rims of the bosses it covers a part of are noted too: what it
 /// adds over a boss that stands on the face is not kept either.
-pub(super) fn noting_pieces<R>(let_go: bool, blend: impl FnOnce() -> R) -> (R, Vec<Vec<[f64; 3]>>) {
+pub(super) fn noting_pieces<R>(let_go: bool, blend: impl FnOnce() -> R) -> (R, Vec<Points>) {
     /// What was noted before, put back on drop.
     struct Restore(Option<Pieces>);
     impl Drop for Restore {
@@ -185,7 +188,7 @@ pub(super) fn round_over(
         Err(_) => return Ok(None),
     };
     let letting_go = letting_go();
-    let mut bosses: Vec<(Vec<[f64; 3]>, Vec<[f64; 3]>)> = Vec::new();
+    let mut bosses: Vec<(Points, Points)> = Vec::new();
     let mut watched = Vec::new();
     let mut probes: Vec<[f64; 3]> = Vec::new();
     for island in islands {
@@ -200,7 +203,7 @@ pub(super) fn round_over(
         watched.push((kind, island.at, None));
         probes.push([island.probe.x, island.probe.y, island.probe.z]);
         let rim = (kind == BandFeatureKind::Boss).then(|| {
-            let rim: Vec<[f64; 3]> = island.rim.iter().map(|p| [p.x, p.y, p.z]).collect();
+            let rim: Points = island.rim.iter().map(|p| [p.x, p.y, p.z]).collect();
             std::rc::Rc::new(rim)
         });
         if let Some(rim) = rim.as_ref().filter(|_| letting_go) {
