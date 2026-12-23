@@ -6,7 +6,7 @@
 //! breadth-first walk over the joints, each joint followed once, and every subdivision
 //! ([`roots`], [`span_crossings`]) runs on an explicit stack with a budget.
 use cad_geom::det::DetMath;
-use cad_geom::sketch::outline_turns;
+use cad_geom::sketch::{outline_bends, outline_turns, turns_in_within};
 use std::collections::VecDeque;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -2441,12 +2441,12 @@ struct Overhang {
 /// How an outline that ran out past a bend's end comes back to it inside the band.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Return {
-    /// Round a strip: it turns the way of a cut-out's inner corner before the panel's tangent
-    /// line, or comes back along the bend.
+    /// Round a strip: it turns up into the panel as at a cut-out's inner corner, sharp or rounded,
+    /// before the panel's tangent line or after it came back along the bend.
     Strip,
     /// Up a side that starts at the bend's end on the panel's tangent line.
     TangentLine,
-    /// Straight on up a side that crosses the bend's end on its way into the panel.
+    /// On up a side that crosses the bend's end on its way into the panel, straight or curving in.
     Side,
 }
 
@@ -2457,14 +2457,31 @@ struct Course {
     /// How far the outline turns at each edge's start, and along each edge, positive as at a convex
     /// corner of the panel.
     turn: Vec<(f64, f64)>,
+    /// Where each edge that is no line turns along its way ([`outline_bends`]): the place, as
+    /// `at`, and how far.
+    bends: Vec<Vec<(Vec2, f64)>>,
 }
 
 impl Course {
     /// Less than this (radians) is no turn: a point put on a straight side, to four decimals.
     const STRAIGHT: f64 = 1e-3;
+    /// A cut-out's inner corner turns by this much or more (radians) within a length of the panel's
+    /// reach under the bend, whether it is sharp or rounded. The side of a panel that widens towards
+    /// the bend curves in far more gently, and a kink in it is far less.
+    const INNER_CORNER: f64 = PI / 6.0;
+    /// The same past an end of the strip's own, where a cut-out's far side may lean.
+    const LEANING_CORNER: f64 = PI / 12.0;
 
     fn of(outline: &[Seg2], at: impl Fn(Vec2) -> (f64, f64)) -> Self {
-        Self { at: outline.iter().map(|s| at(s.start())).collect(), turn: outline_turns(outline) }
+        let place = |p: Vec2| {
+            let (past, deep) = at(p);
+            Vec2::new(past, deep)
+        };
+        Self {
+            at: outline.iter().map(|s| at(s.start())).collect(),
+            turn: outline_turns(outline),
+            bends: outline_bends(outline).into_iter().map(|bends| bends.into_iter().map(|(p, turn)| (place(p), turn)).collect()).collect(),
+        }
     }
 
     /// The ways the outline, having run out past the bend's end inside the band (`depth` deep, the
@@ -2500,22 +2517,39 @@ impl Course {
                 }
                 // On along what brought it back, to where that turns.
                 let last = (back..back + n).find(|&i| turns(i).0.abs() > Self::STRAIGHT).unwrap_or(back);
-                let (mut inner_corner, mut sides) = (false, 0);
-                for i in 1..=last {
-                    let ((at, along), (d, before)) = (turns(i), (place(i).1, place(i - 1).1));
-                    inner_corner |= at < -Self::STRAIGHT && within(d) && d < tangent - EDGE_TOL;
-                    inner_corner |= i > 1 && along < -Self::STRAIGHT && before.min(d) < tangent - EDGE_TOL;
-                    sides += usize::from(i < last && at > Self::STRAIGHT)
-                        + usize::from(i > 1 && along > Self::STRAIGHT) * if along > 0.75 * PI { 2 } else { 1 };
-                }
-                // Back along the bend (at less than 1 : 2) to a cut-out's inner corner past the
-                // tangent line, round an end of the strip's own: a closed corner's side is steeper.
+                let sides: usize = (1..=last)
+                    .map(|i| {
+                        let (at, along) = turns(i);
+                        usize::from(i < last && at > Self::STRAIGHT)
+                            + usize::from(i > 1 && along > Self::STRAIGHT) * if along > 0.75 * PI { 2 } else { 1 }
+                    })
+                    .sum();
+                // Back along the bend (at less than 1 : 2), round an end of the strip's own, it may
+                // turn up as far past the tangent line again, or as deep as the bend's relief: a closed
+                // corner's side is steeper.
                 let ((u0, d0), (u1, d1)) = (place(back - 1), place(back));
-                let turns_in = turns(last).0 < -Self::STRAIGHT;
-                let along_the_bend = turns_in && sides > 1 && (u1 - u0).abs() > 2.0 * (d1 - d0).abs();
+                let own_end = sides > 1;
+                let along_the_bend = own_end && (u1 - u0).abs() > 2.0 * (d1 - d0).abs();
+                let up_to = if along_the_bend { depth.max(2.0 * tangent) } else { tangent - EDGE_TOL };
+                // Its way from there: on till it is that deep, so a round drawn as short lines is seen
+                // whole.
+                let mut path = Vec::new();
+                for i in 1..n {
+                    if i > last && place(i - 1).1 >= up_to {
+                        break;
+                    }
+                    if i > 1 {
+                        let bends = self.bends.get(on(k, if fwd { i - 1 } else { i }, fwd)).map(Vec::as_slice).unwrap_or_default();
+                        if fwd { path.extend(bends) } else { path.extend(bends.iter().rev()) }
+                    }
+                    path.push((Vec2::new(place(i).0, place(i).1), turns(i).0));
+                }
+                path.retain(|(p, _)| (-EDGE_TOL..up_to).contains(&p.y));
+                let corner = if own_end { Self::LEANING_CORNER } else { Self::INNER_CORNER };
+                let strip = turns_in_within(&path, tangent) >= corner;
                 let on_the_tangent_line = (back..=last).any(|i| within(place(i).1) && place(i).1 > tangent - EDGE_TOL);
                 found.push(match () {
-                    () if inner_corner || along_the_bend => Return::Strip,
+                    () if strip => Return::Strip,
                     () if on_the_tangent_line => Return::TangentLine,
                     () => Return::Side,
                 });

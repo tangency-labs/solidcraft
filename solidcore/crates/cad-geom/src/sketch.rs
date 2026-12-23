@@ -283,6 +283,65 @@ pub fn outline_turns(outline: &[Seg2]) -> Vec<(f64, f64)> {
         .collect()
 }
 
+/// Where each segment of a closed outline that is no line turns along its way, and how far there
+/// (radians, signed as in [`outline_turns`]): a run of places a small part of the curve apart, so
+/// that a curve reads as the short lines it could be drawn as.
+#[must_use]
+pub fn outline_bends(outline: &[Seg2]) -> Vec<Vec<(Vec2, f64)>> {
+    const PIECES: usize = 32;
+    // Its area is negative where the outline runs clockwise.
+    let area: f64 = outline
+        .iter()
+        .flat_map(|s| {
+            let at = |i: usize| seg_point_at(s, i as f64 / PIECES as f64);
+            (0..PIECES).map(move |i| (at(i), at(i + 1)))
+        })
+        .map(|(a, b)| a.x * b.y - a.y * b.x)
+        .sum();
+    let way = if area < 0.0 { -1.0 } else { 1.0 };
+    outline
+        .iter()
+        .map(|s| {
+            if matches!(s, Seg2::Line { .. }) {
+                return Vec::new();
+            }
+            let places: Vec<Vec2> = (0..=PIECES)
+                .map(|i| seg_point_at(s, i as f64 / PIECES as f64))
+                .collect();
+            places
+                .windows(3)
+                .filter_map(|w| {
+                    let [a, b, c] = *w else { return None };
+                    let (d, e) = (b - a, c - b);
+                    let turn = crate::det::atan2(d.x * e.y - d.y * e.x, d.x * e.x + d.y * e.y);
+                    Some((b, turn * way))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The most that a run of an outline turns inwards (radians) within a length of `within` along it:
+/// `path` its places in order and how far it turns at each, signed as in [`outline_turns`]. A sharp
+/// corner reads as its whole turn, a curve of radius `r` as `within / r` at most.
+#[must_use]
+pub fn turns_in_within(path: &[(Vec2, f64)], within: f64) -> f64 {
+    let mut most = 0.0_f64;
+    for (i, &(from, _)) in path.iter().enumerate() {
+        let (mut before, mut length, mut turned) = (from, 0.0, 0.0);
+        for &(p, turn) in path.iter().skip(i) {
+            length += len2d(p - before);
+            if length > within {
+                break;
+            }
+            before = p;
+            turned -= turn;
+            most = most.max(turned);
+        }
+    }
+    most
+}
+
 /// The segment the other way round.
 pub fn seg_reversed(s: &Seg2) -> Seg2 {
     match *s {
@@ -1074,6 +1133,63 @@ mod tests {
                 assert!((along - round).abs() < 1e-12, "{i}: {along}");
             }
         }
+    }
+
+    /// A quarter round of radius 2 cut into a 3 x 3 square's corner turns in by 90 degrees along its
+    /// way, all but the half steps at its two ends (one of 32 pieces), at places on its circle, the
+    /// same whichever way round the outline runs. Lines have no such places.
+    #[test]
+    fn an_outlines_curves_turn_a_little_at_a_time() {
+        use core::f64::consts::FRAC_PI_2;
+        let v = Vec2::new;
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let cut = [
+            line(v(0.0, 0.0), v(3.0, 0.0)),
+            line(v(3.0, 0.0), v(3.0, 1.0)),
+            Seg2::Arc {
+                center: v(3.0, 3.0),
+                radius: 2.0,
+                start: 3.0 * FRAC_PI_2,
+                sweep: -FRAC_PI_2,
+            },
+            line(v(1.0, 3.0), v(0.0, 3.0)),
+            line(v(0.0, 3.0), v(0.0, 0.0)),
+        ];
+        let back: Vec<Seg2> = cut.iter().rev().map(seg_reversed).collect();
+        for outline in [&cut[..], &back[..]] {
+            for (s, bends) in outline.iter().zip(outline_bends(outline)) {
+                if matches!(s, Seg2::Line { .. }) {
+                    assert!(bends.is_empty());
+                    continue;
+                }
+                assert_eq!(bends.len(), 31);
+                let turned: f64 = bends.iter().map(|b| b.1).sum();
+                assert!((turned + FRAC_PI_2 * 31.0 / 32.0).abs() < 1e-12, "{turned}");
+                assert!(
+                    bends
+                        .iter()
+                        .all(|(p, _)| (len2d(*p - v(3.0, 3.0)) - 2.0).abs() < 1e-12)
+                );
+            }
+        }
+    }
+
+    /// A path of 1 mm steps along x that turns in by 0.1 at each of its places, out by 0.3 at x = 4,
+    /// and in by 1.0 at x = 6: three places lie within 2 mm (0.3), and with the sharp turn 1.2.
+    #[test]
+    fn a_path_turns_in_most_where_it_turns_sharply() {
+        let turn = |i: u32| match i {
+            4 => 0.3,
+            6 => -1.0,
+            _ => -0.1,
+        };
+        let path: Vec<(Vec2, f64)> = (0..10)
+            .map(|i| (Vec2::new(f64::from(i), 0.0), turn(i)))
+            .collect();
+        assert!((turns_in_within(&path[..4], 2.0) - 0.3).abs() < 1e-12);
+        assert!((turns_in_within(&path, 2.0) - 1.2).abs() < 1e-12);
+        assert!((turns_in_within(&path, 0.5) - 1.0).abs() < 1e-12);
+        assert!(turns_in_within(&[], 2.0).abs() < 1e-12);
     }
 
     /// The XY plane's frame planes as seen from a direction: square on from +Z, +X or -Y gives

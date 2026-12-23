@@ -1941,4 +1941,49 @@ fn a_strip_beside_a_cut_out_stays_past_a_bends_end() {
     {
         assert_eq!(corner(&lines(side)).overhangs, [(0, 0, 1)], "{what}");
     }
+
+    // So is one whose side bows into the panel: a concave arc of 70 mm from (104, 0) at 45 degrees up
+    // to 65 degrees, whole and as six lines, the same behind a 0.4 mm chamfer, a shallow one of
+    // 420 mm from (112, 0) at 14 to 20 degrees with the panel's side square up from its end, and a side
+    // with a 10 degree kink. Each turns in by less than 6 degrees in the 3 mm under the bend, or by 10.
+    let deg = PI / 180.0;
+    let bow = |x: f64, r: f64, from: f64, to: f64| {
+        // Its center lies square off the side, away from the panel; the side runs up to the left.
+        let center = Vec2::new(x + r * (from * deg).det_sin(), r * (from * deg).det_cos());
+        let at = move |a: f64| center - Vec2::new((a * deg).det_sin(), (a * deg).det_cos()) * r;
+        (Seg2::Arc { center, radius: r, start: -(90.0 + from) * deg, sweep: (from - to) * deg }, at)
+    };
+    let (arc, at) = bow(104.0, 70.0, 45.0, 65.0);
+    let as_lines: Vec<(f64, f64)> = (0..=6).map(|i| at(45.0 + f64::from(i) * 20.0 / 6.0)).map(|p| (p.x, p.y)).collect();
+    let (shallow, shallow_at) = bow(112.0, 420.0, 14.0, 20.0);
+    let end = shallow_at(20.0);
+    let mut chamfered = vec![(103.5, 0.0), (103.6, 0.4)];
+    chamfered.extend(&as_lines[1..]);
+    for (what, side) in [
+        ("concave", vec![arc]),
+        ("concave, as lines", lines(&as_lines)),
+        ("concave, its tip cut off", lines(&chamfered)),
+        ("shallow", vec![shallow, Seg2::Line { a: end, b: Vec2::new(end.x, 40.0) }]),
+        ("kinked", lines(&[(103.0, 0.0), (101.0, 2.0), (81.0, 2.0 + 20.0 * (55.0 * deg).det_tan())])),
+    ] {
+        let dev = corner(&side);
+        assert_eq!((dev.overhangs, dev.trimmed_corners), (vec![(0, 0, 1)], vec![(0, 0, 100.0)]), "{what}");
+    }
+    // A cut-out's inner corner rounded by 1 mm and by 5 mm still leaves a strip, 1 mm deep.
+    for r in [1.0, 5.0] {
+        let dev = corner(&[
+            Seg2::Line { a: Vec2::new(150.0, 0.0), b: Vec2::new(150.0, 1.0) },
+            Seg2::Line { a: Vec2::new(150.0, 1.0), b: Vec2::new(100.0 + r, 1.0) },
+            Seg2::Arc { center: Vec2::new(100.0 + r, 1.0 + r), radius: r, start: -FRAC_PI_2, sweep: -FRAC_PI_2 },
+            Seg2::Line { a: Vec2::new(100.0, 1.0 + r), b: Vec2::new(100.0, 40.0) },
+        ]);
+        assert!(dev.overhangs.is_empty() && dev.trimmed_corners.is_empty(), "rounded by {r}: {:?}", dev.overhangs);
+    }
+    // So does one rounded by 3 mm and drawn as four lines from the strip's top on, each turning 11 or
+    // 22 degrees, cut 4 mm into the bend.
+    let mut drawn = vec![(150.0, 0.0), (150.0, 1.0)];
+    drawn.extend((0..=4).map(|i| f64::from(i) * PI / 8.0).map(|a| (99.0 - 3.0 * a.det_sin(), 4.0 - 3.0 * a.det_cos())));
+    drawn.push((96.0, 40.0));
+    let dev = corner(&lines(&drawn));
+    assert!(dev.overhangs.is_empty() && dev.trimmed_corners.is_empty(), "rounded, as lines: {:?}", dev.overhangs);
 }
