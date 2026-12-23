@@ -84,10 +84,29 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             // #10940: an emboss or deboss whose tool lies clear of the body (a sketch on the far
             // side of the material, a depth that stops short) used to report success and change
-            // nothing. Say so: the body is compared before and after, as the command's reply does.
+            // nothing. Join and Cut are monotone: the material added (or removed) is
+            // their exact boolean difference, even when the result rebuilds the old faces.
             let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
             apply_op(doc, st, f, tools, if *deboss { Operation::Cut } else { Operation::Join }, &resolved_targets)?;
-            let unchanged = st.bodies.len() == before.len() && st.bodies.iter().zip(&before).all(|(b, old)| old.same(&b.body));
+            let unchanged = st.bodies.len() == before.len()
+                && st.bodies.iter().zip(&before).all(|(b, old)| {
+                    if old.same_content(&b.body) {
+                        return true;
+                    }
+                    // A changed face count or material volume rules out a no-op without
+                    // another boolean. Only ambiguous rebuilt bodies need the exact difference.
+                    if old.face_count() != b.body.face_count() {
+                        return false;
+                    }
+                    let Some((was, now)) = old.volume_at(0.0).zip(b.body.volume_at(0.0)) else {
+                        return false;
+                    };
+                    if !was.is_finite() || !now.is_finite() || (was - now).abs() > 1e-9 * was.abs().max(now.abs()).max(1.0) {
+                        return false;
+                    }
+                    let (larger, smaller) = if *deboss { (old, &b.body) } else { (&b.body, old) };
+                    matches!(kernel::boolean(larger, smaller, BoolOp::Cut), Ok(None))
+                });
             if unchanged {
                 let what = if *deboss { "deboss" } else { "emboss" };
                 append_warning(
@@ -1620,6 +1639,26 @@ pub fn edge_flange_cut_salt() -> u64 {
 /// rebuild); one on a model without keeps the key it had.
 pub(super) fn edge_flange_on_cut_sheet(f: &Feature, st: &ModelState) -> bool {
     matches!(&f.kind, FeatureKind::SheetFlange { edges, .. } if !edges.is_empty()) && st.surface_sheets.iter().any(|s| !s.sheet.cuts.is_empty())
+}
+
+/// The salt a `SheetUnfold` (unfold or refold) on a sheet with flat cuts adds to its fingerprint
+/// (see `sheet_unfold_on_cut_sheet`; a saved model's old fingerprint is the new one XOR this, and
+/// a test of a saved design reads it).
+#[doc(hidden)]
+pub fn refold_cut_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash("refold-cut-near-bend-tangent-35449", &mut h);
+    std::hash::Hasher::finish(&h)
+}
+
+/// Whether `f` is a `SheetUnfold` (unfold or refold) and a sheet of the model as it stands before
+/// it, `st`, holds a flat cut ([`crate::develop::Cut`]). A refold on a cut sheet can now keep a
+/// bend zone whose edge a cut corner nudged within planar-boolean vertex tolerance of its tangent
+/// line (#35449), so its fingerprint is salted ([`refold_cut_salt`]) and a saved design rebuilds
+/// once to recover the bend. Every `SheetUnfold` on a model whose sheet holds cuts is salted
+/// (over-salting only costs one rebuild); one on a model without cuts keeps the key it had.
+pub(super) fn sheet_unfold_on_cut_sheet(f: &Feature, st: &ModelState) -> bool {
+    matches!(&f.kind, FeatureKind::SheetUnfold { .. }) && st.surface_sheets.iter().any(|s| !s.sheet.cuts.is_empty())
 }
 
 /// The sheet made from surfaces an edge flange `f` takes its first edge, at `pick`, on: the one

@@ -553,6 +553,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     // The model's evaluation as it is now goes with the step back: redoing what this undoes (or
     // undoing it again) takes the results it has.
     let was = Snapshot {
+        id: snap.id,
         part: snap.part,
         numbers: snap.numbers.clone(),
         steps: snap.steps,
@@ -1611,6 +1612,17 @@ fn counted_names_from(s: &Session, ids: &[u64]) -> Vec<BodyNamePins> {
             Some((f.id, made(f), state.pattern_left_out(f.id).to_vec(), state.pattern_body_layout(f.id).cloned()))
         })
         .collect()
+}
+
+/// Whether an edit of the pattern `f` finds the names of its copies stored by their places
+/// (`Feature::pattern_names_by_place`): a Join says so itself, and without one they always are
+/// when its result has places for them.
+fn names_by_place(s: &Session, f: &Feature) -> bool {
+    match f.kind {
+        FeatureKind::Pattern { join: true, .. } => f.pattern_names_by_place,
+        FeatureKind::Pattern { .. } => s.model.result(f.id).is_some_and(|r| r.state.pattern_body_layout(f.id).is_some()),
+        _ => false,
+    }
 }
 
 /// The sheet metal changes a later feature drops, as (feature that made the change, feature that
@@ -2969,7 +2981,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if let FeatureKind::Pattern { bodies: old, .. } = &f.kind {
         if set.get("body_names").is_some() {
             nf.pattern_names_in_order = nf.pins_every_body_name();
+            nf.pattern_names_by_place = false;
         } else {
+            nf.pattern_names_by_place = names_by_place(s, &f);
             if f.pins_every_body_name() && !f.pattern_names_in_order {
                 let pinned: Vec<String> = s
                     .model
@@ -3243,6 +3257,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
             }
             let (distance2, flip) = match style {
                 FilletStyle::Constant => (None, false),
+                FilletStyle::FullRound => return Err("cannot convert a full round to a chamfer".into()),
                 FilletStyle::TwoDistance { distance2, flip } => (Some(distance2.clone()), *flip),
                 FilletStyle::Chord => return Err("cannot convert a chord-length fillet to a chamfer".into()),
                 FilletStyle::Curvature => return Err("cannot convert a curvature (G2) fillet to a chamfer".into()),
@@ -4818,7 +4833,10 @@ fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcr
                     *key = "fillet.distance2".into();
                 }
             }
-            solidcraft_doc::FilletStyle::Constant | solidcraft_doc::FilletStyle::Chord | solidcraft_doc::FilletStyle::Curvature => {}
+            solidcraft_doc::FilletStyle::Constant
+            | solidcraft_doc::FilletStyle::FullRound
+            | solidcraft_doc::FilletStyle::Chord
+            | solidcraft_doc::FilletStyle::Curvature => {}
         }
     }
     // Every segment's angle and height has the same label ("Segment angle", "Segment height"), so
@@ -6384,6 +6402,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         std::collections::HashMap::new()
     };
+    let placed = names_by_place(s, &old);
     let pattern_pinned: Vec<String> = if matches!(old.kind, FeatureKind::Pattern { .. })
         && params.get("body_name").is_none()
         && params.get("body_names").is_none()
@@ -6447,7 +6466,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         if let FeatureKind::Pattern { bodies: old_bodies, .. } = &old.kind {
             if params.get("body_names").is_some() {
                 slot.pattern_names_in_order = slot.pins_every_body_name();
+                slot.pattern_names_by_place = false;
             } else if params.get("body_name").is_none() {
+                slot.pattern_names_by_place = placed;
                 if !pattern_pinned.is_empty() && pattern_pinned.len() != slot.body_names.len() {
                     slot.body_names = pattern_pinned;
                 }
@@ -6527,6 +6548,17 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         // Preserve `unretried` for any feature so a live preview can retry certified (#29568).
         return Err(if blend || res.unretried { EngineError::of_feature(res, e) } else { EngineError::Other(e) });
     }
+    // The pieces of a joined Pattern keep their names, for the checks below. The names given with the
+    // edit are kept as they are.
+    s.note_pattern_pieces();
+    if params.get("body_name").is_none() && params.get("body_names").is_none() {
+        trial.take_noted_patterns(s);
+        if trial.follow_pattern_names(id) {
+            built_alone += trial.model.last_recomputed;
+            trial.refresh();
+        }
+    }
+    s.forget_noted_pattern(id);
     // What this edit rebuilt: the trial computed the edited feature and the features after it. The
     // session's evaluation below only takes those results from what the trial kept, so its own
     // counters read as "nothing was rebuilt" (#5694).
