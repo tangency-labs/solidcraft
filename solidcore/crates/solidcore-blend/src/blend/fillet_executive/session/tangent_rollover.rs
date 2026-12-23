@@ -38,6 +38,7 @@ use std::collections::BTreeMap;
 
 use super::ball_regular::{ball_section_at, ball_section_from, set_ball_radius};
 use super::{FilletObject, FilletSession, SessionObjects, SolverObject};
+use crate::blend::contact_crossings::{END_CLEARANCE, END_STUB};
 use crate::blend::edge_support::{
     edge_support, EdgeSupport, FanParameter, CURVE_TOL, LINE_SAMPLES,
 };
@@ -3084,7 +3085,13 @@ fn rail_end_touches_face(
 /// Finds a small parameter inset from `ctx.lo` (`at_start`) or `ctx.hi` where `ctx.curve` has
 /// moved strictly clear of `other` (certified lower bound `> 1.5 * ctx.gap`) while staying
 /// strictly inside `ctx.face` along the departure stub. Returns `None` if no inset up to 5% of
-/// the rail's parameter span clears `other` cleanly inside `ctx.face`.
+/// the rail's parameter span clears `other` cleanly inside `ctx.face`; in a seam split session
+/// (`ctx.seam_split`), up to nine tenths of it. A piece of an edge split where its ball's
+/// contact crosses a tangent seam ([`crate::blend::contact_crossings`]) may be short, its rail
+/// running from near the seam to the seam itself: a twentieth of its span does not leave the
+/// seam's gap, while the rail lies on `ctx.face` there (each stub point is checked on it), so it
+/// cannot cross into `other`, whose boundary with `ctx.face` the seam is. The stub is then checked
+/// at sixteen points, not three.
 ///
 /// # Errors
 /// Those of the evaluations, distance bounds, drops and classifications.
@@ -3096,14 +3103,17 @@ fn end_inset_clear_of(
     at_start: bool,
 ) -> Result<Option<f64>> {
     const FRACTIONS: [f64; 7] = [1e-5, 1e-4, 1e-3, 5e-3, 1e-2, 2.5e-2, 5e-2];
+    const SEAM_FRACTIONS: [f64; 5] = [0.1, 0.25, 0.5, 0.75, END_STUB];
     const STUB_STEPS: [f64; 3] = [0.25, 0.5, 0.75];
+    const SEAM_STUB_STEPS: u32 = 16;
     let span = ctx.hi - ctx.lo;
     if !span.is_finite() || span <= 0.0 {
         return Ok(None);
     }
-    let clear_want = 1.5 * ctx.gap;
+    let clear_want = END_CLEARANCE * ctx.gap;
     let bound_want = 2.0 * ctx.gap;
-    for frac in FRACTIONS {
+    let seam: &[f64] = if ctx.seam_split { &SEAM_FRACTIONS } else { &[] };
+    for &frac in FRACTIONS.iter().chain(seam) {
         let delta = frac * span;
         let t_in = if at_start {
             ctx.lo + delta
@@ -3181,7 +3191,14 @@ fn end_inset_clear_of(
                 return Ok(None);
             }
         }
-        for step in STUB_STEPS {
+        let steps: Vec<f64> = if frac > 5e-2 {
+            (1..SEAM_STUB_STEPS)
+                .map(|i| f64::from(i) / f64::from(SEAM_STUB_STEPS))
+                .collect()
+        } else {
+            STUB_STEPS.to_vec()
+        };
+        for step in steps {
             let t = if at_start {
                 ctx.lo + step * delta
             } else {

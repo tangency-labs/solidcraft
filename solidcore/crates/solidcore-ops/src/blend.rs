@@ -1854,9 +1854,10 @@ fn pass_split_at_contact_crossings(
     }
     b.with_rollback(
         |b| {
-            let Some(pieces) = split_at_contact_crossings(k, b, p.edges, radii)? else {
+            let Some(split) = split_at_contact_crossings(k, b, p.edges, radii)? else {
                 return Ok(None);
             };
+            let pieces = split.pieces;
             // a crossing the edit made no vertex at (within an end vertex's tolerance) splits
             // nothing: no pass again
             if pieces.iter().all(|each| each.len() < 2) {
@@ -1883,7 +1884,12 @@ fn pass_split_at_contact_crossings(
                 ..p.clone()
             };
             let mut stopped = Stopped::default();
-            Ok(Some(pass(k, b, again, &mut stopped)?))
+            // the creases the pieces roll over, their contacts lying past them, taken as tangent
+            // by the roll-over for this pass alone (`Kernel::rolled_creases`)
+            let before = std::mem::replace(&mut k.rolled_creases, split.rolled_creases);
+            let made = pass(k, b, again, &mut stopped);
+            k.rolled_creases = before;
+            Ok(Some(made?))
         },
         |r| matches!(r, Ok(Some(Ok(_)))),
     )
