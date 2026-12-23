@@ -15,6 +15,13 @@ use crate::det;
 use crate::prelude::*;
 use crate::ring::Ring;
 
+/// Whether a traced planar boundary encloses a resolvable region. Area alone
+/// cannot distinguish a small disc from a collapsed, long thin boundary.
+/// `area` is the unsigned area and `perimeter` is the exact curve length.
+pub fn resolvable_region(area: f64, perimeter: f64, merge_tol: f64) -> bool {
+    area > 1e-9 || (area > 0.0 && 2.0 * area / perimeter.max(1e-12) > merge_tol)
+}
+
 /// Highest derivative order [`Seg2Geom::derivatives`] hands out, and therefore the highest
 /// continuity order a blend curve can be built for (4 = G4).
 pub const MAX_DERIVATIVE_ORDER: usize = 4;
