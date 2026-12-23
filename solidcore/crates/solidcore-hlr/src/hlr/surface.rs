@@ -292,8 +292,9 @@ impl S3 {
 
     /// The recognised quadric or torus as a revolution chart: closed-form inversion and exact
     /// points for trimming, whatever record (spline, rational spline) the face was stored as.
-    /// `h` bounds the axial extent of cylinders and cones (the face's boundary along the axis);
-    /// `toward` points from a sphere's centre to the face.
+    /// `h` bounds the axial extent of cylinders and cones (the face's boundary along the axis) and
+    /// the tube angle of a torus ([`outer_tube`], or a whole turn); `toward` points from a sphere's
+    /// centre to the face.
     pub fn from_analytic(an: &Analytic, h: [f64; 2], toward: Vec3) -> Option<S3> {
         let rev = match *an {
             Analytic::Cylinder { p, a, r } => {
@@ -353,7 +354,7 @@ impl S3 {
                         x: e1,
                         y: a,
                         r: [minor, minor],
-                        range: [0., TAU],
+                        range: h,
                     },
                     [0., TAU],
                 )
@@ -790,6 +791,21 @@ pub(crate) fn ball_sphere(face: &Face) -> Result<Option<Analytic>, HlrError> {
 /// Steps per direction when a face's NURBS form is read back onto its label: along a direction
 /// that turns (at most a turn, in rational quarter arcs) each step stays well within half a turn.
 const FORM_STEPS: usize = 16;
+
+/// The tube angles of a torus that lie on the outside of its axis, where the distance from the axis
+/// is `major + minor cos s >= 0`: a whole turn on a ring torus, and the angles between the two points
+/// where the tube's circle meets the axis when the ring radius is the smaller. Past them the circle
+/// comes round on the other side of the axis and turns into a second, inner sheet, only
+/// `2 major cos s` inside the first: a chart over both has two answers for a point (#38159). A
+/// recognised patch is on the outer sheet, as [`Analytic::distance`] measures it.
+pub(crate) fn outer_tube(major: f64, minor: f64) -> [f64; 2] {
+    if major < minor {
+        let axis = det::acos(-major / minor);
+        [-axis, axis]
+    } else {
+        [0., TAU]
+    }
+}
 
 /// The angle `x` on the turn nearest `near`.
 fn unwrapped(x: f64, near: f64) -> f64 {

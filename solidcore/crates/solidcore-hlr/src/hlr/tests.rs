@@ -1894,6 +1894,139 @@ fn a_torus_seen_face_on_is_drawn_at_both_equators() {
     assert_eq!(d.stats.uncertain_uncovered, 0, "{:?}", d.stats);
 }
 
+/// A part turned about Z whose round side is a face of a torus stored as the spline a full revolve
+/// makes: ring radius `ring`, tube radius 9.6, the tube's centre 2.8 below the flat top. The side
+/// runs from the top down to a flat bottom 6 below it, or to the axis when `closed`. Its lowest and
+/// highest tube angles come with it.
+fn dome(ring: f64, closed: bool) -> (Brep, [f64; 2]) {
+    let tube = 9.6;
+    let out = |drop: f64| (tube * tube - drop * drop).sqrt();
+    // The tube meets the axis where its distance from it, ring - sqrt(tube^2 - drop^2), is 0.
+    let (drop, across) = if closed {
+        (out(ring), -ring)
+    } else {
+        (8.8, out(8.8))
+    };
+    let (top, low) = (det::atan2(-2.8, out(2.8)), det::atan2(-drop, across));
+    let height = drop - 2.8;
+    let mut body = turned(ring + across, ring + out(2.8), height);
+    let shell = &mut body.shells[0];
+    shell.edges[2].curve = Curve::CircleArc {
+        frame: k::Frame {
+            origin: [ring, 0., drop],
+            x_axis: [1., 0., 0.],
+            y_axis: [0., 0., 1.],
+        },
+        radius: tube,
+        angle: [low, top],
+    };
+    // The meridian as one rational quadratic span, turned as four quarter turns.
+    let (mid, half) = (0.5 * (low + top), 0.5 * (top - low));
+    let meridian = [
+        (low, tube, 1.),
+        (mid, tube / det::cos(half), det::cos(half)),
+        (top, tube, 1.),
+    ];
+    let homogeneous = (0..9)
+        .map(|i| {
+            let turn = f64::from(i) * std::f64::consts::FRAC_PI_4;
+            let wi = if i % 2 == 0 {
+                1.
+            } else {
+                std::f64::consts::FRAC_1_SQRT_2
+            };
+            meridian
+                .iter()
+                .map(|&(s, r, wj)| {
+                    let (rho, w) = (ring + r * det::cos(s), wi * wj);
+                    [
+                        rho * det::cos(turn) * wj,
+                        rho * det::sin(turn) * wj,
+                        (drop + r * det::sin(s)) * w,
+                        w,
+                    ]
+                })
+                .collect()
+        })
+        .collect();
+    shell.faces[0].surface = Surface::RationalSpline {
+        u_knots: vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.],
+        v_knots: vec![0., 0., 0., 1., 1., 1.],
+        homogeneous,
+    };
+    if closed {
+        // The side ends in a point: no bottom edge and no bottom face.
+        shell.vertices[0] = [0.; 3];
+        shell.faces.remove(1);
+        shell.faces[0].loops = vec![vec![uses(1, true), uses(0, false), uses(1, false)]];
+        shell.faces[1].loops = vec![vec![uses(0, true)]];
+        shell.edges.remove(0);
+        shell.edges[0].vertices = [1, 1];
+    }
+    (body, [low, top])
+}
+
+/// A torus face's outline is the part of the tube's circle inside the face, however small the ring
+/// (#38159). With the ring smaller than the tube, the circle crosses the axis and comes back
+/// 2 ring cos(s) inside itself. Seen from the front the outline is the side's own arc to the left
+/// and to the right: as tall as the part, 9.6 (top - low) long on each side, and as wide as the
+/// top edge, 2 (ring + sqrt(9.6^2 - 2.8^2)). The whole circle would be 19.2 tall.
+/// A side that runs down to the axis turns up again before it gets there: it is level all round the
+/// circle of radius `ring` at tube angle -90 degrees, an outline too, seen edge on as a level line,
+/// and its outline is 9.6 - 2.8 tall, down to that circle.
+#[test]
+fn a_torus_face_with_a_small_ring_draws_only_its_own_part_of_the_circle() {
+    let rings = [0., 0.001, 0.0174, 0.05, 0.1, 0.2, 0.5, 1., 5., 12.];
+    let open = rings.map(|ring| (ring, false));
+    // Down to the axis: only a tube that reaches it.
+    let closed = [0.001, 0.0174, 0.2, 0.5, 5.].map(|ring| (ring, true));
+    for (ring, closed) in open.into_iter().chain(closed) {
+        let (body, [low, top]) = dome(ring, closed);
+        let height = if closed { 9.6 - 2.8 } else { 6. };
+        let def = prepare(&body, &Options::default()).unwrap();
+        let kind = if ring == 0. { "sphere" } else { "torus" };
+        assert_eq!(
+            def.report.surfaces.get(kind),
+            Some(&1),
+            "ring {ring}: {:?}",
+            def.report
+        );
+        let view = View::new(Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)).unwrap();
+        let d = hidden_lines(
+            &[def],
+            &[identity(0, [0.; 3])],
+            &view,
+            &Options::default(),
+            &never,
+        )
+        .unwrap();
+        assert!(d.unsupported.is_empty(), "ring {ring}: {:?}", d.unsupported);
+        let (mut lo, mut hi, mut length) = ([f64::MAX; 2], [f64::MIN; 2], 0.);
+        for g in silhouette_pieces(&d).iter().flat_map(|p| &p.geometry) {
+            let points: Vec<_> = (0..=64).map(|k| g.point_at(k as f64 / 64.)).collect();
+            for p in &points {
+                lo = [lo[0].min(p.x), lo[1].min(p.y)];
+                hi = [hi[0].max(p.x), hi[1].max(p.y)];
+            }
+            // A level line is that lowest circle, not the tube's.
+            if points.iter().any(|p| (p.y - points[0].y).abs() > 1e-9) {
+                length += points.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>();
+            }
+        }
+        // The outline may run on past an edge by the chords the edge is sampled in: under 1e-3.
+        let wide = 2. * (ring + (9.6f64 * 9.6 - 2.8 * 2.8).sqrt());
+        let long = 2. * 9.6 * (top - low);
+        assert!(
+            (hi[1] - lo[1] - height).abs() < 1e-3
+                && (hi[0] - lo[0] - wide).abs() < 1e-3
+                && (length - long).abs() < 5e-3,
+            "ring {ring}, closed {closed}: {} tall for {height}, {} wide for {wide}, {length} long for {long}",
+            hi[1] - lo[1],
+            hi[0] - lo[0],
+        );
+    }
+}
+
 #[test]
 fn an_edge_under_a_torus_is_hidden_where_the_tube_covers_it() {
     // Looking down on a torus (R 20, r 5) over a long bar: the bar's top edge along y = 1 is

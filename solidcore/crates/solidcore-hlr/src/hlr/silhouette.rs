@@ -293,9 +293,10 @@ pub(crate) fn silhouettes(
         }
         Analytic::Torus { .. } | Analytic::Other => {
             // Several faces of one torus may each hold part of its silhouette: trace it on the
-            // whole torus then. One face keeps its own chart (finer along a narrow strip).
+            // whole torus then, both its sheets where the tube crosses the axis (each face's own
+            // chart keeps what lies on it). One face keeps its own chart (finer along a narrow strip).
             let whole = if parts.len() > 1 {
-                S3::from_analytic(&an, [0., 0.], Vec3::ZERO)
+                S3::from_analytic(&an, [0., TAU], Vec3::ZERO)
             } else {
                 None
             };
