@@ -123,6 +123,7 @@ mod tangent_rollover;
 mod touching_rails;
 mod trace_reach;
 mod trim_at_creases;
+pub(in crate::blend) use trim_at_creases::straight_seam;
 mod two_offsets;
 
 thread_local! {
@@ -582,6 +583,9 @@ struct SessionObjects<'target> {
     /// station, which main keeps on one offset: the held chamfer's room checks
     /// (`check_station_room`) are theirs alone.
     open_held_chamfers: Vec<EdgeId>,
+    /// (not upstream, #36730) The edges beside a curved face that keep their own offset where
+    /// their chain's edges between planes have another (`steady_beside_planes`).
+    own_offset_chamfers: Vec<EdgeId>,
     /// (not upstream) How knife edges take a chamfer's distances
     /// ([`FilletSession::set_chamfers_as_before`]).
     measure: ChamferMeasure,
@@ -2353,6 +2357,7 @@ impl<'target> FilletSession<'target> {
                 band_cut_cache: None,
                 knife_chamfers: Vec::new(),
                 open_held_chamfers: Vec::new(),
+                own_offset_chamfers: Vec::new(),
                 measure: ChamferMeasure::Exact,
                 bands_crossing_past_ends: Vec::new(),
                 run_ons_along_rails: Vec::new(),
@@ -4092,6 +4097,14 @@ impl<'target> FilletSession<'target> {
         self.executive.split_ends_at_notches = split;
     }
 
+    /// Not upstream (tangency-labs/solidcraft#36577): the tolerance the blends are approximated to
+    /// is `factor` times the one worked out from their edges (1, the default). A caller sets
+    /// more to build again a blend whose pieces missed each other at a corner by little more
+    /// than the tolerance. Set it before preparing the blends.
+    pub fn set_tolerance_factor(&mut self, factor: f64) {
+        self.executive.tolerance_factor = factor;
+    }
+
     /// Whether chamfers are made as designs saved before their sizes were measured exactly were
     /// built (`on`): a knife edge's chamfer is the chord between the contacts of the ball of
     /// radius its distance, equal distances only. Off (the default), the sizes asked: a knife
@@ -4282,6 +4295,22 @@ impl<'target> FilletSession<'target> {
         self.executive.fit_open_limit()
     }
 
+    /// Not the fork's: whether the blends were refused for taking polygon faces whole
+    /// exactly at their limit ([`FilletExecutive::polygons_at_their_limit`]): every such face
+    /// a point or a segment within the edges' tolerance, none taken past it.
+    #[must_use]
+    pub fn polygons_taken_at_their_limit(&self) -> bool {
+        self.executive.polygons_at_their_limit
+    }
+
+    /// Not the fork's: whether the blends take some polygon face nearly whole, a strip of it
+    /// narrower than the fit margin left, none past its limit
+    /// ([`FilletExecutive::polygons_near_their_limit`]).
+    #[must_use]
+    pub fn polygons_near_their_limit(&self) -> bool {
+        self.executive.polygons_near_their_limit
+    }
+
     /// `GetFitRadius`, `GetFitEdge`, `GetFitKind` (the fork's, tangency-labs/smlib#79
     /// a3d6d81): with a refusal as too large ([`ErrorInfo::no_room_reason`]), the largest
     /// size that builds the refused blend and its edge, computed from the refusal's cause;
@@ -4371,6 +4400,15 @@ impl<'target> FilletSession<'target> {
     /// it, so set it after preparing the edges.
     pub fn set_do_piecewise_merge(&mut self, do_piecewise_merge: bool) {
         self.executive.options.piecewise_merge = do_piecewise_merge;
+    }
+
+    /// Not upstream: whether `DoFilleting` also keeps the pins and holes standing in the band
+    /// of a concave round, which fills the corner over them: a pin's own walls cut the round,
+    /// and a hole's walls are continued up to it. Without it such a feature is left to the
+    /// merge, which may take it out with no error. `SetFilletParameters` resets it, so set it
+    /// after preparing the edges.
+    pub fn set_keep_features_in_fills(&mut self, keep: bool) {
+        self.executive.options.keep_in_fills = keep;
     }
 
     /// `SmEdge::GetBlendEdgeuse` of a target edge.
@@ -10345,7 +10383,7 @@ impl FilletParametersAccess<FilletObject> for SessionObjects<'_> {
 ///
 /// # Errors
 /// Those of the topology walks and the seam and tangency tests.
-pub(crate) fn runs_on_across_seams(
+pub fn runs_on_across_seams(
     k: &Kernel,
     target: &mut Brep,
     edges: &[EdgeId],
