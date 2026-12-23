@@ -2905,6 +2905,30 @@ pub(super) fn planar_loft_section_in(doc: &Document, raw: &SolvedSketch, compone
     Ok((ss, chain))
 }
 
+/// Whether sections `a` and `b` of a surface loft in `component` are one: picked in the same
+/// words, or picks of one sketch that come to the same chain there, as the loft reads them.
+pub(super) fn same_sheet_section(doc: &Document, st: &ModelState, component: u64, a: &SheetSection, b: &SheetSection) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.sketch != b.sketch || a.body.is_some() || b.body.is_some() {
+        return false;
+    }
+    match (section_in_space(st, a), section_in_space(st, b)) {
+        (true, true) => {
+            let path = |sec: &SheetSection| space_section_path(doc, st, component, sec).ok().map(|(path, _)| path);
+            path(a).is_some_and(|p| path(b) == Some(p))
+        }
+        (false, false) => {
+            let chain = |sec: &SheetSection| {
+                planar_loft_section_in(doc, loft_section_sketch(doc, st, sec).ok()?, component, sec).ok().map(|(_, chain)| chain)
+            };
+            chain(a).is_some_and(|c| chain(b) == Some(c))
+        }
+        _ => false,
+    }
+}
+
 /// The error of a Surface Loft with connectors through 3D sketch sections in the user's words. A
 /// loft the kernel fails on is blended when it has no connectors ([`space_loft_blend_note`]), but
 /// the blend takes none, so what failed and what to do is said here. Its refusals, which say so
