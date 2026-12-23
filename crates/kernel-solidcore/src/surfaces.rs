@@ -1831,31 +1831,41 @@ fn refused_where_sheets_meet(at: Vec3, why: &str) -> KernelError {
 }
 
 /// [`thicken`] to one side of a body with [`meetings`]: SMLib's thicken of the whole body where
-/// every face has its wall in it ([`every_wall`]), else refused, naming the edge at `at`: there it
-/// can leave a wall out, or turn one inside out, and say nothing (#37023).
+/// every face has its wall in it ([`missing_wall`]), else refused, naming the edge at `at` and what
+/// is wrong with the thickened whole: there it can leave a wall out, or turn one inside out, and
+/// say nothing (#37023).
 fn thicken_one_side(body: &Body, at: Vec3, thickness: f64) -> Result<Body> {
-    let refused = || refused_where_sheets_meet(at, "to one side (Symmetric thickens them)");
-    match imp::thicken(body, thickness, false) {
-        Ok(made) if !made.is_surface() && every_wall(body, &made, thickness)? => Ok(made),
-        Err(e @ KernelError::Stopped(_)) => Err(e),
-        Ok(_) | Err(_) => Err(refused()),
-    }
+    let why = match imp::thicken(body, thickness, false) {
+        Ok(made) if made.is_surface() => "the thickened whole does not close".to_owned(),
+        Ok(made) => match missing_wall(body, &made, thickness)? {
+            Some(why) => why,
+            None => return Ok(made),
+        },
+        Err(e @ KernelError::Stopped(_)) => return Err(e),
+        Err(e) => format!("the whole does not thicken: {e}"),
+    };
+    let refused = refused_where_sheets_meet(at, "to one side (Symmetric thickens them)");
+    Err(match refused {
+        KernelError::Invalid(said) => invalid(format!("{said} ({why})")),
+        other => other,
+    })
 }
 
-/// Whether `made` holds the wall of every face of the sheet `body` thickened to one side by
-/// `thickness`. A face's wall runs from the face to `thickness` along its normal, so the face's
-/// offset by half of that lies in the material: in its own wall, or past a mitre in its
-/// neighbour's. A wall left out, on the other side or inside out leaves those points outside.
+/// `None` where `made` holds the wall of every face of the sheet `body` thickened to one side by
+/// `thickness`, else which face's wall it lacks, and where. A face's wall runs from the face to
+/// `thickness` along its normal, so the face's offset by half of that lies in the material: in its
+/// own wall, or past a mitre in its neighbour's. A wall left out, on the other side or inside out
+/// leaves those points outside.
 /// Asked at a point inside the half offset and at one by each of its edges, keeping the thickness
 /// clear of it (less on a narrower face). The volume is not compared: mitres add and share
 /// material, so the walls' own volumes do not give the whole's.
-fn every_wall(body: &Body, made: &Body, thickness: f64) -> Result<bool> {
+fn missing_wall(body: &Body, made: &Body, thickness: f64) -> Result<Option<String>> {
     let r = body.record();
     for f in 0..r.faces.len() {
         let half = match imp::offset_face(r, f, thickness / 2.0) {
             Ok(half) => half,
             Err(e @ KernelError::Stopped(_)) => return Err(e),
-            Err(_) => return Ok(false),
+            Err(e) => return Ok(Some(format!("face {f} does not offset: {e}"))),
         };
         let (sheet, _) = record_body(&half)?;
         let mut points = vec![sheet.point_inside_face(0)?];
@@ -1866,11 +1876,13 @@ fn every_wall(body: &Body, made: &Body, thickness: f64) -> Result<bool> {
                 points.push(p);
             }
         }
-        if made.classify_points(&points)?.contains(&crate::PointClass::Outside) {
-            return Ok(false);
+        let classes = made.classify_points(&points)?;
+        if let Some((p, _)) = points.iter().zip(&classes).find(|(_, class)| **class == crate::PointClass::Outside) {
+            let mm = crate::blend::trimmed_mm;
+            return Ok(Some(format!("the wall of face {f} is missing at ({}, {}, {}) mm", mm(p.x), mm(p.y), mm(p.z))));
         }
     }
-    Ok(true)
+    Ok(None)
 }
 
 /// Symmetric [`thicken`] of a body with [`meetings`]: SMLib's thicken leaves a wall out there, so
