@@ -283,7 +283,9 @@ pub struct Sweep {
     pub corner_angle: Option<f64>,
     /// Degrees the profile turns about the path from its start to its end, in proportion to the
     /// length travelled, at most 1440 either way (0): right-handed about the direction of travel
-    /// when positive. A closed path takes whole turns.
+    /// when positive. A closed path takes whole turns. Each segment along the path twists the
+    /// profile by less than a half turn, so four turns take at least 9 segments along a straight
+    /// path; a path out of one plane adds a turn of its own to each segment.
     pub twist: Option<f64>,
     /// The size of the profile at the end of the path relative to its start, across the path
     /// and in proportion to the length travelled, 0.01..100 (1). A closed path takes 1.

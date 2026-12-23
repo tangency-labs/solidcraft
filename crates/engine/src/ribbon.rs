@@ -258,7 +258,7 @@ pub const SECTIONS: &[Section] = &[
     Section {
         tab: FORM_TAB,
         panel: "CREATE",
-        promoted: 6,
+        promoted: 4,
         ids: &["form.surface", "form.pipe", "form.extrude", "form.revolve", "form.loft", "form.sweep"],
     },
     Section {

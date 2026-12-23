@@ -574,6 +574,101 @@ fn a_twist_of_a_half_turn_or_more_from_one_ring_to_the_next_is_refused() {
     assert_eq!(refused(&across, &rectangle, twisted(720.0, 6)), None);
 }
 
+/// A closed path of seven legs at right angles, from the origin along +X: round a rectangle in
+/// the plane z = 0, `2 * long` by `short`, and back to the origin over a handle that stands
+/// `lift` out of that plane, in the plane y = 0. Its corners are (0, 0, 0), (long, 0, 0),
+/// (long, short, 0), (-long, short, 0), (-long, 0, 0), (-long, 0, lift) and (0, 0, lift). Each
+/// leg has its middle point too, so that the path's frames are carried along every leg's own
+/// direction from one corner to the next.
+fn handle(long: f64, short: f64, lift: f64) -> Vec<Vec3> {
+    let corners = [
+        v(0.0, 0.0, 0.0),
+        v(long, 0.0, 0.0),
+        v(long, short, 0.0),
+        v(-long, short, 0.0),
+        v(-long, 0.0, 0.0),
+        v(-long, 0.0, lift),
+        v(0.0, 0.0, lift),
+    ];
+    let legs = corners.iter().zip(corners.iter().cycle().skip(1));
+    let mut path: Vec<Vec3> = legs
+        .flat_map(|(&from, &to)| [from, (from + to) * 0.5])
+        .collect();
+    path.extend(path.first().copied());
+    path
+}
+
+#[test]
+fn a_path_out_of_one_plane_turns_its_rings_and_that_turn_counts_with_the_twist() {
+    // A square of side 0.2 across the first leg at the origin, where the path starts, and a
+    // ring at each of the path's seven corners.
+    let across = [
+        v(0.0, -0.1, -0.1),
+        v(0.0, 0.1, -0.1),
+        v(0.0, 0.1, 0.1),
+        v(0.0, -0.1, 0.1),
+    ];
+    let refused = |path: &[Vec3], twist: f64| {
+        let settings = Sweep {
+            twist,
+            ..along(4, 7)
+        };
+        sweep(&across, path, &settings).err()
+    };
+    // Carried round the path from its first leg, a direction across it turns at each corner
+    // about the normal of the plane the corner lies in. +Z is that normal at the first three
+    // corners, round the rectangle, and stays as it is. Where the path turns from -Y up to +Z,
+    // about X, +Z goes over to +Y, and +Y is the normal at the last three corners, round the
+    // handle, and stays. So +Z comes back to the first leg as +Y, a quarter turn short,
+    // right-handed about that leg's direction +X: the frames take up that quarter turn in
+    // proportion to the length travelled, and the rings turn as if by 90 degrees more twist.
+    //
+    // Legs of 9, 1, 18, 1, 1, 9 and 1 make 40, so the long side is 0.45 of the path. Its two
+    // corners lie in one plane, so the shortest turn from one corner's tangent to the other's
+    // is the turn along the leg. A whole turn of twist is 0.45 x 360 = 162 degrees along it,
+    // short of a half turn, but with the path's quarter turn the ring turns 0.45 x 450 = 202.5
+    // degrees. A whole turn the other way leaves 0.45 x 270 = 121.5 degrees. The other legs
+    // turn their rings by less: one of 9 by half as much, and any by asin(1 / 3), 19.5
+    // degrees, more or less where its two corners lie in two planes. There the shortest turn
+    // between the corners' tangents cuts off the triangle that those two and the leg's
+    // direction span on the unit sphere, which has two sides of 45 degrees about a right
+    // angle.
+    let up = handle(9.0, 1.0, 1.0);
+    assert_eq!(refused(&up, 360.0), Some(Refused::WideStep));
+    assert_eq!(refused(&up, -360.0), None);
+    assert_eq!(refused(&up, 0.0), None);
+    // With the handle below the plane the path is the mirror image, and its frames turn the
+    // other way.
+    let down = handle(9.0, 1.0, -1.0);
+    assert_eq!(refused(&down, -360.0), Some(Refused::WideStep));
+    assert_eq!(refused(&down, 360.0), None);
+    // Legs of 6, 5, 12, 5, 5, 6 and 5 make 44. Two turns of twist are 12 / 44 x 720 = 196.4
+    // degrees along the long side, but against the path's quarter turn the ring turns
+    // 12 / 44 x 630 = 171.8 degrees, and with it 12 / 44 x 810 = 220.9.
+    let wide = handle(6.0, 5.0, 5.0);
+    assert_eq!(refused(&wide, -720.0), None);
+    assert_eq!(refused(&wide, 720.0), Some(Refused::WideStep));
+    // The two ends of a U in one segment, its right angles below a corner angle of 180
+    // degrees, face opposite ways, and no turn from one to the other is the shortest: there
+    // the twist alone counts, a quarter turn here, and the sweep is refused for folding and
+    // not for its twist.
+    let hairpin = [
+        v(0.0, 0.0, 0.0),
+        v(0.0, 0.0, 40.0),
+        v(20.0, 0.0, 40.0),
+        v(20.0, 0.0, 0.0),
+    ];
+    let quarter = Sweep {
+        corner_angle: 180.0,
+        twist: 90.0,
+        ..along(4, 1)
+    };
+    assert!(matches!(
+        sweep(&square(), &hairpin, &quarter),
+        Err(Refused::TooWide { .. })
+    ));
+}
+
 #[test]
 fn an_end_scale_grows_the_profile_across_the_path_in_proportion_to_the_length_travelled() {
     let path = [v(0.0, 0.0, 0.0), v(0.0, 0.0, 40.0)];
@@ -798,16 +893,17 @@ fn an_open_profile_along_an_open_path_is_a_sheet_whose_corners_stay() {
 
 #[test]
 fn an_open_profile_with_a_strip_along_the_path_is_refused() {
-    let path = vec![vec![v(0.0, 0.0, 0.0), v(0.0, 0.0, 40.0)]];
     let open = |segments: usize, corner_angle: f64| Sweep {
         corner_angle,
         caps: false,
         ..along(segments, 1)
     };
-    let built = |profile: &[Vec3], settings: Sweep| {
-        let profile = vec![profile.to_vec()];
+    let built_on = |path: &[Vec3], profile: &[Vec3], settings: Sweep| {
+        let (profile, path) = (vec![profile.to_vec()], vec![path.to_vec()]);
         swept(&forward(&profile), &forward(&path), &settings)
     };
+    let straight = [v(0.0, 0.0, 0.0), v(0.0, 0.0, 40.0)];
+    let built = |profile: &[Vec3], settings: Sweep| built_on(&straight, profile, settings);
     // An elbow: 10 up the path, then 10 across it, which is extent enough across the path for
     // the profile as a whole. With a segment on each leg the elbow is a station, and the
     // first strip would lie between the columns of (0, 0, 0) and (0, 0, 10), which are one
@@ -857,6 +953,49 @@ fn an_open_profile_with_a_strip_along_the_path_is_refused() {
         let carried = drawn + v(0.0, 0.0, 40.0);
         assert!(near(cage.points[3 + index], carried), "{index}");
     }
+    // So does one that leans 1 in 500, which shows two thousandths of itself.
+    let slight = [v(0.0, 0.0, 0.0), v(0.02, 0.0, 10.0), v(10.0, 0.0, 10.0)];
+    let cage = built(&slight, open(2, 30.0)).unwrap();
+    assert_eq!((cage.points.len(), cage.faces.len()), (6, 2));
+    // The leg along the path may be any of the profile's: the middle one of a step, between
+    // (10, 0, 0) and (10, 0, 10), or the last one of a hook.
+    let step = [
+        v(0.0, 0.0, 0.0),
+        v(10.0, 0.0, 0.0),
+        v(10.0, 0.0, 10.0),
+        v(20.0, 0.0, 10.0),
+    ];
+    assert_eq!(built(&step, open(3, 30.0)).err(), Some(Refused::AlongPath));
+    assert_eq!(
+        built(&step[..3], open(2, 30.0)).err(),
+        Some(Refused::AlongPath)
+    );
+    // Where the stations fall decides it. A shallow V with no corner, its ends 0.005 apart
+    // across the path and 10 along it: in one segment the stations are the two ends, which show
+    // 1 in 2000 of their distance, and in two the tip between them is one, 5 across the path
+    // from either end.
+    let wedge = [v(0.0, 0.0, 0.0), v(0.0025, 5.0, 5.0), v(0.005, 0.0, 10.0)];
+    assert_eq!(
+        built(&wedge, open(1, 180.0)).err(),
+        Some(Refused::AlongPath)
+    );
+    let cage = built(&wedge, open(2, 180.0)).unwrap();
+    assert_eq!((cage.points.len(), cage.faces.len()), (6, 2));
+    // What counts is the way the path starts, +Z here, whichever way it bends later, by 11.6
+    // and 11.8 degrees toward +X: every ring keeps the two ends of the elbow's first leg in
+    // one line along the path there.
+    let bending = [
+        v(0.0, 0.0, 0.0),
+        v(0.0, 0.0, 40.0),
+        v(8.0, 0.0, 79.0),
+        v(24.0, 0.0, 116.0),
+    ];
+    assert_eq!(
+        built_on(&bending, &elbow, open(2, 30.0)).err(),
+        Some(Refused::AlongPath)
+    );
+    let cage = built_on(&bending, &leaning, open(2, 30.0)).unwrap();
+    assert_eq!((cage.points.len(), cage.faces.len()), (6, 2));
 }
 
 #[test]

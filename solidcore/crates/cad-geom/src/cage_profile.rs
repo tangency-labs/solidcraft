@@ -430,9 +430,9 @@ pub enum Refused {
     TwoPoles,
     /// With closed ends on a partial turn: a side of the closed profile lies on the axis.
     PoleCaps,
-    /// A step of the turn around the axis, or of a sweep's twist from one ring to the next, is a
-    /// half turn or more: its two rings lie across the axis or the path from each other, or
-    /// nearer the other way round.
+    /// A step of the turn around the axis, or the turn of a sweep's profile about its path from
+    /// one ring to the next, is a half turn or more: its two rings lie across the axis or the
+    /// path from each other, or nearer the other way round.
     WideStep,
     /// The controls near the axis did not settle.
     Settle,
@@ -450,7 +450,8 @@ pub enum Refused {
     PathCrowded,
     /// The path turns straight back at a point, or closes over fewer than three points.
     Reverses,
-    /// The profile lies along the path where the path starts: it has no extent across it.
+    /// The profile lies along the path where the path starts, with no extent across it, or a
+    /// strip of an open profile does, between two neighbouring stations of it.
     AlongPath,
     /// A point of the profile would travel backwards along the path: the profile reaches
     /// further into a bend or a corner than the path is long there. How far the point reaches

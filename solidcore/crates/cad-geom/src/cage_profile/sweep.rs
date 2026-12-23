@@ -47,8 +47,8 @@ const ACROSS: f64 = 1e-3;
 /// How far the twist round a closed path may be from whole turns, in turns, and its end scale
 /// from 1.
 const CLOSES: f64 = 1e-9;
-/// How far short of a half turn the twist from one ring to the next stays at the least, in
-/// degrees.
+/// How far short of a half turn the profile's turn from one ring to the next stays at the
+/// least, in degrees.
 const SHORT_OF_HALF_TURN: f64 = 1e-9;
 
 /// How a profile is carried along a path. Lengths are in the unit of the points.
@@ -65,7 +65,8 @@ pub struct Sweep {
     /// How far the profile turns about the path from its start to its end, in degrees, at most
     /// [`MAX_TWIST`] either way. A positive twist turns right-handed about the direction of
     /// travel. A closed path takes whole turns. From one ring to the next the profile turns by
-    /// less than a half turn, so a larger twist takes more segments along the path.
+    /// less than a half turn, so a larger twist takes more segments along the path. A path out
+    /// of one plane turns its rings without a twist too, which counts with it.
     pub twist: f64,
     /// The size of the profile at the end of the path relative to its start, across the path,
     /// [`MIN_SCALE`] to [`MAX_SCALE`]. A closed path takes 1.
@@ -443,17 +444,34 @@ impl Carry<'_> {
     }
 }
 
+/// How far the frame of the station `to` is turned about its tangent, in degrees and
+/// right-handed, from the frame of `from` carried there by the shortest turn between the two
+/// tangents: nothing along a path in one plane. Out of a plane it is what the path's frames turn
+/// by between the two, with the share of the turn that closes them round a closed path
+/// ([`minimal_frames`]). Nothing where the tangents are opposite, and no turn between them is
+/// the shortest.
+fn own_turn(from: &Station, to: &Station) -> f64 {
+    let ([up, _, tangent], [onward, _, ahead]) = (from.frame, to.frame);
+    let carried = transport(up.into(), tangent.into(), ahead.into()).map(Vec3::from);
+    carried.map_or(0.0, |carried| {
+        det::atan2(ahead.dot(carried.cross(onward)), carried.dot(onward)).to_degrees()
+    })
+}
+
 /// Whether the profile turns about the path by a half turn or more from one of `stations` to
-/// the next, and round a `closed` path from the last on to the first, where it turns by `twist`
-/// degrees over the path's length. Between two rings a column of the cage has no point of its
-/// own: at a half turn the columns would cross on the path, and beyond it the rings would lie
-/// where a smaller twist, or none, puts them.
+/// the next, and round a `closed` path from the last on to the first: by its share of the
+/// `twist`, in degrees over the path's length, and by what the path's frames turn of themselves
+/// ([`own_turn`]). Between two rings a column of the cage has no point of its own: at a half
+/// turn the columns would cross on the path, and beyond it the rings would lie where a smaller
+/// twist, or none, puts them.
 fn overtwisted(stations: &[Station], closed: bool, twist: f64) -> bool {
     let wrap = stations.first().filter(|_| closed);
-    let after = stations.iter().skip(1).map(|station| station.share);
-    let after = after.chain(wrap.map(|first| first.share + 1.0));
-    stations.iter().zip(after).any(|(station, after)| {
-        ((after - station.share) * twist).abs() >= 180.0 - SHORT_OF_HALF_TURN
+    let after = stations.iter().skip(1);
+    let after = after.map(|station| (station, station.share));
+    let after = after.chain(wrap.map(|first| (first, first.share + 1.0)));
+    stations.iter().zip(after).any(|(from, (to, share))| {
+        let turned = (share - from.share) * twist + own_turn(from, to);
+        turned.abs() >= 180.0 - SHORT_OF_HALF_TURN
     })
 }
 
@@ -560,8 +578,9 @@ fn folds(rings: &[Vec<Vec3>], stations: &[Station], closed: bool, length: f64) -
 /// The profile is refused when it crosses or touches itself as the path sees it where it
 /// starts: a closed profile in its plane, an open one seen along the path. An open one is
 /// refused too when a strip of it lies along the path there ([`Refused::AlongPath`]), and
-/// a twist when it turns the profile by a half turn or more from one ring to the next
-/// ([`Refused::Settings`]).
+/// a twist when the profile turns by a half turn or more from one ring to the next
+/// ([`Refused::WideStep`]): by the twist, and out of a plane by what the path's frames turn of
+/// themselves.
 pub fn swept(profile: &[Path], path: &[Path], sweep: &Sweep) -> Result<ProfileCage, Refused> {
     if !sweep.in_range() {
         return Err(Refused::Settings);

@@ -327,7 +327,10 @@ mod tests {
         let elbow = sketched(&mut s, "XZ", "Elbow", &[("sketch.line", json!({"points":[[0,0],[0,-10],[10,-10]]}))]);
         let straight = sketched(&mut s, "XZ", "Straight", &[("sketch.line", json!({"points":[[0,0],[0,-30]]}))]);
         let strip = refused(&mut s, json!({"sketch":elbow,"path_sketch":straight,"segments":2,"along":1}));
-        assert!(strip.contains("the profile lies along the path where the path starts, or one of its segments does"), "{strip}");
+        assert!(
+            strip.contains("the profile lies along the path where the path starts, or two neighbouring points of the swept profile do"),
+            "{strip}"
+        );
         // A profile wider than the first leg is long folds into the corner: 100 wide, set back
         // 50 from the corner on a leg of 40.
         let wide = sketched(&mut s, "XY", "Wide", &[("sketch.rectangle.two_point", json!({"p0":[-50,-5],"p1":[50,5]}))]);
