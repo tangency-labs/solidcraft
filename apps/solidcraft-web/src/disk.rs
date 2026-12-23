@@ -13,16 +13,17 @@ pub const PREFIX: &str = "/disk/";
 
 /// Where designs kept in the browser's private storage (OPFS) appear to the engine.
 pub const OPFS_PREFIX: &str = "/opfs/";
+/// Paths written here are handed to the user as downloads.
+pub const DOWNLOADS_PREFIX: &str = "/downloads/";
+
 /// The autosave of unsaved work (in OPFS: `recovery.sc` and `recovery.json`), named with
 /// `solidcraft_engine::io::DESIGN_EXT`.
 pub const RECOVERY: &str = "recovery.sc";
-pub const RECOVERY_META: &str = "recovery.json";
 /// The autosaves earlier releases kept, newest first, one per entry of
 /// `solidcraft_engine::io::LEGACY_DESIGN_EXTS` (compatibility shim, docs/compatibility.md): the
 /// newest is recovered when there is no current one.
 pub const LEGACY_RECOVERY: [&str; 1] = ["recovery.solidcraft"];
-/// Paths written here are handed to the user as downloads.
-pub const DOWNLOADS_PREFIX: &str = "/downloads/";
+pub const RECOVERY_META: &str = "recovery.json";
 
 /// Where what a command wrote to an engine path goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,19 +53,15 @@ pub fn route(path: &str) -> WriteTo {
 }
 
 /// A design save needs a persistent destination. Disk handles are resolved by
-/// the asynchronous writer, including handles recalled from IndexedDB. A file the app keeps for
-/// itself is no destination: the autosave would replace or delete the design (#35267).
-pub fn design_save_route(path: &str) -> Result<WriteTo, String> {
+/// the asynchronous writer, including handles recalled from IndexedDB.
+pub fn design_save_route(path: &str) -> Result<WriteTo, &'static str> {
     let target = route(path);
     let valid = match target {
-        WriteTo::Opfs => path.strip_prefix(OPFS_PREFIX).is_some_and(|name| !name.is_empty() && !name.contains('/')),
+        WriteTo::Opfs => path.strip_prefix(OPFS_PREFIX).is_some_and(|name| !name.is_empty() && !name.contains('/') && !own_file(name)),
         WriteTo::Disk | WriteTo::Download => true,
         WriteTo::Memory => false,
     };
-    if !valid {
-        return Err("this browser cannot keep a design at that path; use Save As to choose a file".into());
-    }
-    own_file_refusal(path).map_or(Ok(target), |why| Err(format!("{why}; use Save As to store the design under another name")))
+    if valid { Ok(route(path)) } else { Err("this browser cannot keep a design at that path; use Save As to choose a file") }
 }
 
 /// The engine path of the design `name` kept under handle `id`.
@@ -197,12 +194,14 @@ pub fn open_route(api: bool, extensions: &[&str]) -> OpenRoute {
 }
 
 /// The `accept` list of a file input for `extensions` (with or without their dot): ".dxf,.svg".
+/// It takes no wildcards, so a Creo file's versions are listed (`.prt.1`).
 pub fn accept_list(extensions: &[&str]) -> String {
     let list: Vec<String> = extensions
         .iter()
         .map(|e| e.trim().trim_start_matches('.'))
         .filter(|e| !e.is_empty())
-        .map(|e| format!(".{}", e.to_ascii_lowercase()))
+        .flat_map(|e| solidcraft_engine::io::dialog_extensions(&e.to_ascii_lowercase()))
+        .map(|e| format!(".{e}"))
         .collect();
     list.join(",")
 }
@@ -223,7 +222,12 @@ pub fn input_accept(extensions: &[&str], apple_touch: bool) -> String {
 pub fn picker_extensions() -> Vec<String> {
     let suffix_ok =
         |s: &str| s.starts_with('.') && !s.ends_with('.') && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'.');
-    solidcraft_engine::io::formats::open_extensions(true).into_iter().map(|e| format!(".{e}")).filter(|e| suffix_ok(e)).collect()
+    solidcraft_engine::io::formats::open_extensions(true)
+        .into_iter()
+        .flat_map(solidcraft_engine::io::dialog_extensions)
+        .map(|e| format!(".{e}"))
+        .filter(|e| suffix_ok(e))
+        .collect()
 }
 
 /// The browser runs on an iPhone or iPad (every browser there is WebKit), from its
@@ -271,45 +275,82 @@ pub fn stored_name_refusal(name: &str, reserved: &[&str]) -> Option<String> {
     if name == "." || name == ".." {
         return Some(format!("`{name}` is not a file name"));
     }
-    reserved_name_refusal(name, reserved)
-}
-
-/// The part of [`stored_name_refusal`] about SolidCraft's own files.
-fn reserved_name_refusal(name: &str, reserved: &[&str]) -> Option<String> {
-    let own = reserved.contains(&name) || crate::keep::parse_name(name).is_some();
-    own.then(|| format!("`{name}` is a name SolidCraft keeps for its own files"))
-}
-
-/// The names of the recovered design's files, current and from earlier releases.
-pub fn recovery_names() -> Vec<&'static str> {
-    [RECOVERY, RECOVERY_META].into_iter().chain(LEGACY_RECOVERY).collect()
-}
-
-/// Why nothing but the app itself may write `path`, if so: it is the recovered design or a kept
-/// copy in the browser's storage, and writing it would lose unsaved work (#35267).
-pub fn own_file_refusal(path: &str) -> Option<String> {
-    reserved_name_refusal(path.strip_prefix(OPFS_PREFIX)?, &recovery_names())
-}
-
-/// The name to store a file from the computer under: `name`, else `name (2)`, `name (3)`…, the
-/// first that no stored file has (`taken`) and SolidCraft does not keep for its own files.
-/// `None` when a thousand are taken.
-pub fn free_stored_name(name: &str, taken: impl Fn(&str) -> bool) -> Option<String> {
-    let (stem, ext) = name.rsplit_once('.').map_or((name, String::new()), |(stem, ext)| (stem, format!(".{ext}")));
-    let reserved = recovery_names();
-    (1..1000)
-        .map(|i| if i == 1 { name.to_string() } else { format!("{stem} ({i}){ext}") })
-        .find(|n| reserved_name_refusal(n, &reserved).is_none() && !taken(n))
-}
-
-/// The name Save As stores a design under in the browser, where no dialog asks for one: the
-/// `offered` name, so that saving over the design's own file works, unless SolidCraft keeps it for
-/// its own files; then a free one ([`free_stored_name`]).
-pub fn browser_save_name(offered: &str, taken: impl Fn(&str) -> bool) -> Option<String> {
-    match reserved_name_refusal(offered, &recovery_names()) {
-        Some(_) => free_stored_name(offered, taken),
-        None => Some(offered.to_string()),
+    if reserved.contains(&name) || crate::keep::parse_name(name).is_some() {
+        return Some(own_name(name));
     }
+    None
+}
+
+fn own_name(name: &str) -> String {
+    format!("`{name}` is a name SolidCraft keeps for its own files")
+}
+
+/// Why a command may not write `path`, if so: it is the recovered design or a kept copy in the
+/// browser's storage, and writing it would lose unsaved work (#35267).
+pub fn own_file_refusal(path: &str) -> Option<String> {
+    let name = path.strip_prefix(OPFS_PREFIX)?;
+    own_file(name).then(|| own_name(name))
+}
+
+/// The stored name of a design saved or brought in as `name`, one the browser's storage takes
+/// and SolidCraft doesn't use for its own files. A design's name may hold slashes, and may be
+/// the autosave's.
+pub fn stored_name(name: &str) -> String {
+    let name = name.replace(['/', '\\'], "-");
+    if !own_file(&name) {
+        return name;
+    }
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((&name, ""));
+    format!("{stem} design.{ext}")
+}
+
+/// The stored path for `name` that no stored file has (`taken`): `name`, else `name (2)`,
+/// `name (3)`…
+pub fn free_path(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let (stem, ext) = name.rsplit_once('.').map_or((name, String::new()), |(stem, ext)| (stem, format!(".{ext}")));
+    let first = format!("{OPFS_PREFIX}{name}");
+    if !taken(&first) {
+        return first;
+    }
+    // The stored files are finite, so one of these is free.
+    (2_u64..).map(|i| format!("{OPFS_PREFIX}{stem} ({i}){ext}")).find(|path| !taken(path)).unwrap_or(first)
+}
+
+/// Where Save As puts the design `name` in the browser's storage, where no dialog asks before a
+/// file is replaced: under its own name ([`stored_name`]) when no file has it (`taken`) or the
+/// file is one of the design's `own`, else under the first free numbered name.
+pub fn save_as_path(name: &str, own: &[String], taken: impl Fn(&str) -> bool) -> String {
+    let name = stored_name(name);
+    let path = format!("{OPFS_PREFIX}{name}");
+    if own.contains(&path) { path } else { free_path(&name, taken) }
+}
+
+/// The most names looked up in the browser's storage for one save.
+const MAX_LOOKUPS: usize = 10_000;
+
+/// [`save_as_path`], passing over names the browser's storage itself holds too: another tab may
+/// have stored a file since this one listed its files. `stored` looks a path up in the storage.
+pub async fn unused_save_path<F: std::future::Future<Output = Result<bool, String>>>(
+    name: &str,
+    own: &[String],
+    taken: impl Fn(&str) -> bool,
+    mut stored: impl FnMut(String) -> F,
+) -> Result<String, String> {
+    let mut found: Vec<String> = Vec::new();
+    while found.len() < MAX_LOOKUPS {
+        let path = save_as_path(name, own, |path| taken(path) || found.iter().any(|f| f == path));
+        // `taken` again: this tab may have queued a write to the path during the lookup.
+        if own.contains(&path) || (!stored(path.clone()).await? && !taken(&path)) {
+            return Ok(path);
+        }
+        found.push(path);
+    }
+    Err(format!("{name}: no free name in the browser's storage"))
+}
+
+/// Is `name` a file SolidCraft keeps in the browser's storage for itself?
+fn own_file(name: &str) -> bool {
+    [RECOVERY, RECOVERY_META].into_iter().chain(LEGACY_RECOVERY).any(|own| own == name) || crate::keep::parse_name(name).is_some()
 }
 
 /// Does a stored-design rename still being stored (`pending`, as old and new names) involve `name`?
@@ -769,6 +810,89 @@ mod tests {
         }
     }
 
+    /// Save As into the browser's storage and a design brought in from the computer take their
+    /// name from the design: one the storage can't hold, or one SolidCraft keeps for its own
+    /// files, would fail to save, or be taken for the autosave and deleted with it.
+    #[test]
+    fn a_design_is_stored_under_a_name_of_its_own() {
+        let kept = crate::keep::design_file("p1-a1");
+        for (given, stored) in [
+            ("1/4 bracket.sc", "1-4 bracket.sc"),
+            ("a\\b.sc", "a-b.sc"),
+            ("recovery.sc", "recovery design.sc"),
+            ("recovery.solidcraft", "recovery design.solidcraft"),
+            ("recovery.json", "recovery design.json"),
+            (kept.as_str(), "keep-p1-a1 design.sc"),
+            ("Bracket.sc", "Bracket.sc"),
+            ("recovery.scprt", "recovery.scprt"),
+            ("keep-notes.sc", "keep-notes.sc"),
+        ] {
+            assert_eq!(stored_name(given), stored, "{given}");
+            let path = format!("{OPFS_PREFIX}{}", stored_name(given));
+            assert_eq!(design_save_route(&path), Ok(WriteTo::Opfs), "{given} is saved");
+        }
+        for own in ["recovery.sc", "recovery.json", "recovery.solidcraft", kept.as_str()] {
+            assert!(design_save_route(&format!("{OPFS_PREFIX}{own}")).is_err(), "a design is never saved over {own}");
+        }
+    }
+
+    /// #35267: an export to `/opfs/recovery.sc` replaced the recovered design.
+    #[test]
+    fn a_command_does_not_write_the_files_the_app_keeps_for_itself() {
+        let (kept, kept_meta) = (crate::keep::design_file("p1-a1"), crate::keep::meta_file("p1-a1"));
+        for name in ["recovery.sc", "recovery.json", "recovery.solidcraft", &kept, &kept_meta] {
+            assert!(own_file_refusal(&format!("{OPFS_PREFIX}{name}")).is_some_and(|why| why.contains(name)), "`{name}` is refused");
+        }
+        // Only those names, and only in the browser's storage.
+        for path in [
+            "/opfs/plate.sc",
+            "/opfs/recovery design.sc",
+            "/opfs/keep-notes.sc",
+            "/downloads/recovery.sc",
+            "/upload/recovery.sc",
+            "/disk/18f-2a/recovery.sc",
+        ] {
+            assert_eq!(own_file_refusal(path), None, "{path}");
+        }
+    }
+
+    /// The browser's storage has no dialog to ask before a file is replaced, and every new
+    /// design is named Untitled: Save As takes a name only its own file has.
+    #[test]
+    fn save_as_does_not_replace_another_stored_design() {
+        let stored = ["/opfs/Untitled.sc", "/opfs/Untitled (2).sc", "/opfs/Bracket.sc"].map(String::from);
+        let taken = |path: &str| stored.iter().any(|s| s == path);
+        assert_eq!(save_as_path("Untitled.sc", &[], taken), "/opfs/Untitled (3).sc");
+        assert_eq!(save_as_path("Plate.sc", &[], taken), "/opfs/Plate.sc");
+        // The design's own file, and a drawing's, are saved over.
+        let own = ["/opfs/Bracket.sc".to_string()];
+        assert_eq!(save_as_path("Bracket.sc", &own, taken), "/opfs/Bracket.sc");
+        assert_eq!(save_as_path("Untitled.sc", &own, taken), "/opfs/Untitled (3).sc");
+    }
+
+    /// A file another tab stored is not in this tab's list: Save As looks in the storage itself.
+    #[test]
+    fn save_as_does_not_replace_a_design_another_tab_stored() {
+        fn now<T>(future: impl std::future::Future<Output = T>) -> T {
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            match std::pin::pin!(future).poll(&mut context) {
+                std::task::Poll::Ready(out) => out,
+                std::task::Poll::Pending => panic!("the lookup here never waits"),
+            }
+        }
+        let others = ["/opfs/Untitled.sc", "/opfs/Untitled (2).sc", "/opfs/Bracket.sc"];
+        let stored = |path: String| std::future::ready(Ok::<_, String>(others.contains(&path.as_str())));
+        let unlisted = |_: &str| false;
+        assert_eq!(now(unused_save_path("Untitled.sc", &[], unlisted, stored)).as_deref(), Ok("/opfs/Untitled (3).sc"));
+        assert_eq!(now(unused_save_path("Plate.sc", &[], unlisted, stored)).as_deref(), Ok("/opfs/Plate.sc"));
+        let own = ["/opfs/Bracket.sc".to_string()];
+        assert_eq!(now(unused_save_path("Bracket.sc", &own, unlisted, stored)).as_deref(), Ok("/opfs/Bracket.sc"));
+        let listed = |path: &str| path == "/opfs/Untitled (3).sc";
+        assert_eq!(now(unused_save_path("Untitled.sc", &[], listed, stored)).as_deref(), Ok("/opfs/Untitled (4).sc"));
+        let blocked = |_: String| std::future::ready(Err::<bool, _>("blocked".to_string()));
+        assert_eq!(now(unused_save_path("Plate.sc", &[], unlisted, blocked)), Err("blocked".to_string()));
+    }
+
     /// While A.sc is being renamed to C.sc, nothing else may rename to or from either name, or
     /// save to either: a second rename to C.sc would store over the first and remove both
     /// originals, and a save to A.sc would bring it back after the rename removes it.
@@ -873,54 +997,6 @@ mod tests {
         assert_eq!(design_save_route("/disk/unknown/part.sc"), Ok(WriteTo::Disk));
     }
 
-    /// #35267: a design saved as "recovery" went into the file the autosave uses, and was deleted
-    /// with it once it had no unsaved changes.
-    #[test]
-    fn a_design_is_not_saved_under_a_name_the_app_keeps_for_itself() {
-        let (kept, kept_meta) = (crate::keep::design_file("p1-a1"), crate::keep::meta_file("p1-a1"));
-        for name in ["recovery.sc", "recovery.json", "recovery.solidcraft", &kept, &kept_meta] {
-            assert!(design_save_route(&format!("{OPFS_PREFIX}{name}")).is_err(), "`{name}` is refused");
-        }
-        for name in ["recovery (2).sc", "recovery copy.sc", "keep-notes.sc", "plate.sc"] {
-            assert_eq!(design_save_route(&format!("{OPFS_PREFIX}{name}")), Ok(WriteTo::Opfs), "`{name}` is a design's own name");
-        }
-        // Any other write (an export, a screenshot) is refused the same files, and only those.
-        assert!(own_file_refusal("/opfs/recovery.sc").is_some_and(|why| why.contains("keeps for its own files")));
-        for path in ["/opfs/plate.sc", "/opfs/plate.step", "/downloads/recovery.sc", "/upload/recovery.sc", "/disk/18f-2a/recovery.sc"] {
-            assert_eq!(own_file_refusal(path), None, "{path}");
-        }
-        // Only browser storage holds the app's files: elsewhere the names are free.
-        assert_eq!(design_save_route("/disk/18f-2a/recovery.sc"), Ok(WriteTo::Disk));
-        assert_eq!(design_save_route("/downloads/recovery.sc"), Ok(WriteTo::Download));
-    }
-
-    /// A design from the computer is stored beside the others, never over one or over the app's
-    /// own files: `recovery.sc` would be deleted with the autosave (#35267).
-    #[test]
-    fn a_design_from_the_computer_gets_a_free_name_of_its_own() {
-        let free = |name: &str, stored: &[&str]| free_stored_name(name, |n| stored.contains(&n));
-        assert_eq!(free("plate.sc", &[]).as_deref(), Some("plate.sc"));
-        assert_eq!(free("plate.sc", &["plate.sc", "plate (2).sc"]).as_deref(), Some("plate (3).sc"));
-        assert_eq!(free("plate", &["plate"]).as_deref(), Some("plate (2)"));
-        assert_eq!(free("recovery.sc", &[]).as_deref(), Some("recovery (2).sc"));
-        assert_eq!(free("recovery.sc", &["recovery (2).sc"]).as_deref(), Some("recovery (3).sc"));
-        assert_eq!(free("recovery.solidcraft", &[]).as_deref(), Some("recovery (2).solidcraft"));
-        assert_eq!(free(&crate::keep::design_file("p1-a1"), &[]).as_deref(), Some("keep-p1-a1 (2).sc"));
-        assert_eq!(free_stored_name("plate.sc", |_| true), None);
-    }
-
-    /// Where no dialog asks for a name, Save As still stores a design named "recovery", and still
-    /// writes over the design's own file.
-    #[test]
-    fn save_as_in_the_browser_changes_only_a_name_the_app_keeps() {
-        let stored = ["plate.sc", "recovery.sc", "recovery (2).sc"];
-        let save = |name: &str| browser_save_name(name, |n| stored.contains(&n));
-        assert_eq!(save("plate.sc").as_deref(), Some("plate.sc"));
-        assert_eq!(save("new.sc").as_deref(), Some("new.sc"));
-        assert_eq!(save("recovery.sc").as_deref(), Some("recovery (3).sc"));
-        assert_eq!(browser_save_name("recovery.sc", |_| false).as_deref(), Some("recovery (2).sc"));
-    }
-
     #[test]
     fn only_unreferenced_handles_unused_for_long_are_forgotten() {
         let keep: std::collections::HashSet<String> = ["recent".to_string()].into();
@@ -974,6 +1050,8 @@ mod tests {
         assert_eq!(accept_list(&["dxf"]), ".dxf");
         assert_eq!(accept_list(&["png", ".JPG", "", "jpeg"]), ".png,.jpg,.jpeg");
         assert_eq!(accept_list(&[]), "");
+        let creo = accept_list(&["prt"]);
+        assert!(creo.starts_with(".prt,.prt.1,.prt.2,") && creo.ends_with(",.prt.99"), "{creo}");
         assert!(upload_limit(&["png", "jpg", "jpeg"]).is_some());
         assert_eq!(upload_limit(&["dxf"]), None);
     }
@@ -985,7 +1063,7 @@ mod tests {
         let offered = picker_extensions();
         let designs: Vec<String> = solidcraft_engine::io::DESIGN_EXTS.iter().map(|e| format!(".{e}")).collect();
         assert_eq!(offered.get(..designs.len()), Some(designs.as_slice()), "designs first: {offered:?}");
-        for e in [".json", ".step", ".igs", ".iges", ".fcstd", ".3dm", ".ply", ".e57", ".usdz", ".dxf", ".svg"] {
+        for e in [".json", ".step", ".igs", ".iges", ".fcstd", ".3dm", ".ply", ".e57", ".usdz", ".dxf", ".svg", ".prt", ".prt.3", ".asm.12"] {
             assert!(offered.iter().any(|x| x == e), "{e} missing from {offered:?}");
         }
         assert!(!offered.iter().any(|x| x.starts_with(".kicad")), "the picker refuses `_`: {offered:?}");

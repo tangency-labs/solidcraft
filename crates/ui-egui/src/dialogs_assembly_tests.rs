@@ -1817,6 +1817,55 @@ fn edit_joint_runs_edit_and_limits() {
     assert!((j.offset - 2.0).abs() < 1e-12);
 }
 
+/// Edit Joint's Name shows the automatic name of the type picked, and OK gives it to the joint; a
+/// name typed in the field, or given to the joint before, stays (#36080).
+#[test]
+fn edit_joint_shows_and_applies_the_automatic_name_of_the_picked_type() {
+    let mut app = two_boxes();
+    let (a, b) = (occ(&app, "A"), occ(&app, "B"));
+    app.run("joint.create", json!({"type": "rigid", "a": {"occurrence": a, "face": [10, 10, 10]}, "b": {"occurrence": b, "face": [40, 10, 0]}}))
+        .unwrap();
+    let id = app.session.doc.assembly.joints[0].id;
+    // A deleted joint left the first number free: back at its own type, the joint keeps its own.
+    app.run("joint.edit", json!({"joint": id, "name": "Rigid Joint3"})).unwrap();
+    let at = |name: &str| TYPES.iter().position(|t| *t == name).unwrap();
+    let mut d = edit_joint(&app, id).unwrap();
+    let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("Edit Joint") };
+    let doc = &app.session.doc;
+    for (kind, name) in
+        [("slider", "Slider Joint1"), ("rigid", "Rigid Joint3"), ("pin_slot", "Pin_slot Joint1"), ("cylindrical", "Cylindrical Joint1")]
+    {
+        f.select_kind(at(kind), doc);
+        assert_eq!(f.name, name);
+    }
+    let mut typed = f.clone();
+    typed.name = "Piston".into();
+    typed.select_kind(at("slider"), doc);
+    assert_eq!(typed.name, "Piston");
+    // Left empty, the field hints at the name OK gives.
+    typed.name.clear();
+    assert_eq!(typed.unnamed(doc), "Slider Joint1");
+    typed.select_kind(at("rigid"), doc);
+    assert_eq!(typed.unnamed(doc), "Rigid Joint3");
+    // Another joint takes the name shown while the dialog is open: OK gives the next one.
+    let mut other = app.session.doc.assembly.joints[0].clone();
+    (other.id, other.name, other.suppressed) = (id + 1000, "Cylindrical Joint1".into(), true);
+    app.session.doc_mut().assembly.joints.push(other);
+    for (id, p) in apply_commands(&app, &d).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    let j = &app.session.doc.assembly.joints[0];
+    assert_eq!((j.kind, j.name.as_str()), (JointKind::Cylindrical, "Cylindrical Joint2"));
+
+    app.run("joint.edit", json!({"joint": id, "name": "Piston"})).unwrap();
+    let mut d = edit_joint(&app, id).unwrap();
+    let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("Edit Joint") };
+    f.select_kind(at("slider"), &app.session.doc);
+    assert_eq!(f.name, "Piston");
+    f.name.clear();
+    assert_eq!(f.unnamed(&app.session.doc), "Piston");
+}
+
 /// Edit Joint sends the joint's name with every edit: a joint whose own name is over 128
 /// characters (joint.create takes any) can still be edited from the dialog, its name kept.
 #[test]
@@ -4335,6 +4384,45 @@ fn drive_says_which_parts_a_contact_set_stopped() {
     let r = app.run("joint.drive", json!({"joint": "Rail", "value": -20})).unwrap();
     let why = drive_stop(&r).unwrap();
     assert!(why.starts_with("Stopped at -1") && why.contains("A:1") && why.contains("B:1") && why.contains("would pass through"), "{why}");
+}
+
+/// A drive of a joint in error moves nothing and says what is wrong with it, as `joint.drive`
+/// words it (#32602); a drive that moved something, or has no reason, says nothing.
+#[test]
+fn drive_says_why_a_joint_in_error_moved_nothing() {
+    let why = "the face of Base no longer exists";
+    assert_eq!(drive_stop(&json!({"moved": false, "reason": why})).as_deref(), Some(why));
+    assert_eq!(drive_stop(&json!({"moved": true, "reason": why})), None);
+    assert_eq!(drive_stop(&json!({"moved": false})), None);
+}
+
+/// The issue's case driven for real: a hinge on a face of B's Foot, whose Foot is then
+/// suppressed, so the hinge's face is gone and the joint is in error. Driving it moves nothing,
+/// its reply's `reason` is the joint's own error, and the dialog's stop line says that same text.
+#[test]
+fn driving_a_joint_whose_face_is_gone_moves_nothing_and_says_why() {
+    let mut s = Session::default();
+    let run = |s: &mut Session, c: &str, p: serde_json::Value| s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
+    for (name, x) in [("A", 0), ("B", 20)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 3, "corner": [22, 2, -2], "operation": "join", "name": "Foot"}));
+    let a = s.doc.occurrence_of(s.doc.find_component("A").unwrap()).unwrap().id;
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let hinge =
+        json!({"type": "revolute", "name": "Hinge", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [25, 5, -2]}});
+    run(&mut s, "joint.create", hinge);
+    let moving = run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 30}));
+    assert_eq!(drive_stop(&moving), None, "a hinge that turns says nothing: {moving}");
+    run(&mut s, "timeline.suppress", json!({"feature": "Foot"}));
+    let reply = run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 60}));
+    assert_eq!(reply["moved"], json!(false), "{reply}");
+    let reason = reply["reason"].as_str().unwrap_or_else(|| panic!("a reason: {reply}"));
+    assert!(reason.contains("no longer exists"), "the joint's error: {reply}");
+    assert_eq!(drive_stop(&reply).as_deref(), Some(reason), "the dialog says the same: {reply}");
 }
 
 /// A drive whose joint is joined to nothing grounded moves nothing: the preview row and the
@@ -7330,4 +7418,90 @@ fn intended_pairs_stay_in_the_pair_choice_beside_many_clashes() {
         pairs.iter().any(|(a, b, l)| (a, b) == (&"W".to_string(), &"B".to_string()) && matches!(l, super::Listed::Intended { .. })),
         "the intended pair is offered"
     );
+}
+
+/// Regression test for #35034: while the Joint tool waits for its Component picks, the Angle field
+/// must not steal keyboard focus so the visibility shortcut (`V`) hides and shows the selected
+/// body/component instead of typing into `Angle`. After both Components are picked, selecting a
+/// component in the Browser to toggle visibility for Alignments also releases `Angle` focus.
+#[test]
+fn joint_tool_keeps_angle_unfocused_and_allows_visibility_shortcut_on_selected_body() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 30, 0], "operation": "new", "body_name": "Cover"})).unwrap();
+    h.app.run("select.set", json!({"items": [Sel::Body { name: "Cover".into() }]})).unwrap();
+    h.call("ui.view", json!({"view": "iso"}));
+    h.app.fit_view();
+    h.settle();
+
+    let angle_text = |h: &crate::scenario::Harness| -> String {
+        match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::Assembly(Asm::Joint(f))) => f.angle.clone(),
+            other => panic!("expected Joint dialog, got {other:?}"),
+        }
+    };
+    let focused = |h: &crate::scenario::Harness| h.ctx.memory(|m| m.focused());
+
+    // 1. Open Joint with on-canvas value boxes off: Angle must not steal focus while picks are empty.
+    //    Clicking a component row in the Browser selects it, and V toggles its visibility without
+    //    typing into Angle; the same holds for a selected body.
+    h.app.preferences.value_boxes_in_view = false;
+    h.step(&json!({"start": "joint.create"})).unwrap();
+    h.frames(4);
+    assert_eq!(focused(&h), None, "Joint must not focus Angle before required picks are made");
+    assert!(h.app.dialog.as_ref().unwrap().awaits_required_pick());
+    let occ_a = occ(&h.app, "A");
+    h.step(&json!({"click": {"browser": "A:1"}})).unwrap();
+    h.frames(3);
+    assert!(
+        h.app.session.selection.contains(&Sel::Occurrence { path: vec![occ_a] }),
+        "clicking A:1 in Browser during Joint selects the occurrence: {:?}",
+        h.app.session.selection
+    );
+    h.step(&json!({"key": "v"})).unwrap();
+    h.frames(2);
+    assert!(h.app.session.occurrence_hidden(&[occ_a]), "V must hide A:1 while Joint is open");
+    assert_eq!(angle_text(&h), "0 deg", "Angle must not absorb V");
+    h.step(&json!({"key": "v"})).unwrap();
+    h.frames(2);
+    assert!(!h.app.session.occurrence_hidden(&[occ_a]), "V must show A:1 again");
+
+    // 2. Pick Component 1 in the 3D view (Component 2 still missing): Angle must still not steal focus.
+    h.app.preferences.value_boxes_in_view = true;
+    h.app.run("select.set", json!({"items": [Sel::Body { name: "Cover".into() }]})).unwrap();
+    h.step(&json!({"click": {"world": [10, 10, 10]}})).unwrap();
+    h.frames(6);
+    assert!(!h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty(), "Component 1 was picked");
+    assert!(h.app.dialog.as_ref().unwrap().inputs[1].items.is_empty(), "Component 2 is still empty");
+    assert!(h.app.dialog.as_ref().unwrap().awaits_required_pick());
+    assert_eq!(focused(&h), None, "Angle must not steal focus while Component 2 is still missing");
+    h.step(&json!({"key": "v"})).unwrap();
+    h.frames(2);
+    assert!(h.app.session.visibility.hidden_bodies.contains(&"Cover".to_string()), "V must hide Cover after picking Component 1");
+    assert_eq!(angle_text(&h), "0 deg", "Angle must not absorb V after picking Component 1");
+    h.step(&json!({"key": "v"})).unwrap();
+    h.frames(2);
+    assert!(!h.app.session.visibility.hidden_bodies.contains(&"Cover".to_string()), "V must show Cover again");
+
+    // 3. Pick Component 2 in the 3D view: both required picks are now in, so Angle may focus.
+    //    Then clicking a component row in the Browser to toggle visibility before selecting
+    //    Alignments releases Angle focus so V hides that component instead of typing into Angle.
+    h.step(&json!({"click": {"world": [40, 10, 10]}})).unwrap();
+    h.frames(6);
+    assert!(!h.app.dialog.as_ref().unwrap().inputs[1].items.is_empty(), "Component 2 was picked");
+    assert!(!h.app.dialog.as_ref().unwrap().awaits_required_pick());
+    assert!(focused(&h).is_some(), "both required picks are in: Angle may take focus");
+    h.step(&json!({"click": {"browser": "A:1"}})).unwrap();
+    h.frames(3);
+    assert!(
+        h.app.session.selection.contains(&Sel::Occurrence { path: vec![occ_a] }),
+        "clicking A:1 in Browser selects the occurrence: {:?}",
+        h.app.session.selection
+    );
+    h.step(&json!({"key": "v"})).unwrap();
+    h.frames(2);
+    assert!(h.app.session.occurrence_hidden(&[occ_a]), "V must hide A:1 after selecting it in Browser with both components picked");
+    assert_eq!(angle_text(&h), "0 deg", "Angle must stay 0 deg when toggling visibility for Alignments");
 }

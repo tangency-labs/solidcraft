@@ -544,19 +544,13 @@ fn flat_plane(
 ///
 /// Those of reading the control points.
 fn straight(curve: &Curve, start: Point3, end: Point3, tol: f64) -> Result<bool> {
-    let (points, weights) = match curve.kind() {
-        CurveKind::Line(_) => return Ok(true),
-        CurveKind::BSpline(c) => c.control_polygon()?,
-        _ => return Ok(false),
-    };
-    if (end - start).length() <= tol || !weights.iter().all(|&w| w > 0.0) {
+    if matches!(curve.kind(), CurveKind::Line(_)) {
+        return Ok(true);
+    }
+    if (end - start).length() <= tol {
         return Ok(false);
     }
-    let dir = (end - start).unitize()?;
-    Ok(points.iter().all(|&p| {
-        let v = p - start;
-        (v - dir * v.dot(dir)).length() <= tol
-    }))
+    crate::blend::straight_wedge::straight_along(curve, start, (end - start).unitize()?, tol)
 }
 
 impl Frame {
