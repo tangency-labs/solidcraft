@@ -228,6 +228,13 @@ fn translated_detail(locale: Locale, text: &str, id: &str) -> Option<String> {
     Some(format!("{before}{}{after}", locale.text(id)))
 }
 
+/// An airfoil error ends in the hint. The filename may itself contain the same words.
+fn airfoil_binary_hint(locale: Locale, text: &str) -> Option<String> {
+    let id = "diagnostic.airfoil_binary_file";
+    let before = text.strip_suffix(Locale::new(&ENGLISH).text(id))?;
+    Some(format!("{before}{}", locale.text(id)))
+}
+
 /// A revolve can report the same axis hint in a command error or a timeline diagnostic.
 fn revolve_axis_hint(locale: Locale, text: &str) -> Option<String> {
     if !text.ends_with('?') {
@@ -513,6 +520,9 @@ impl LocaleNames for Locale {
     }
 
     fn diagnostic(self, text: &str) -> String {
+        if let Some(message) = airfoil_binary_hint(self, text) {
+            return message;
+        }
         // A linked design's name is user text, even when it contains a backtick.
         if let Some((before, after)) = Locale::new(&ENGLISH).text("diagnostic.bom_missing_suppressions").split_once("{design}")
             && let Some(design) = text.strip_prefix(before).and_then(|rest| rest.strip_suffix(after))
@@ -612,6 +622,10 @@ impl LocaleNames for Locale {
             "diagnostic.pattern_spacing_coordinate_range",
             "diagnostic.blend_open_rim",
             "diagnostic.thread_flat_face",
+            "diagnostic.drawing_dimension_reads_zero_horizontal",
+            "diagnostic.drawing_dimension_reads_zero_vertical",
+            "diagnostic.drawing_dimension_reads_zero_along",
+            "diagnostic.drawing_dimension_reads_zero_end_on",
         ] {
             if let Some(message) = translated_detail(self, text, id) {
                 return message;
@@ -689,7 +703,8 @@ pub fn tr_engine_error(error: &str) -> String {
     // `EngineError::BadParams` carries `invalid parameters for `<command>`: ` in front.
     let text = error.strip_prefix("invalid parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(error, |(_, text)| text);
     let locale = solidcraft_ui_text::locale();
-    if let Some(message) = revolve_axis_hint(locale, text)
+    if let Some(message) = airfoil_binary_hint(locale, text)
+        .or_else(|| revolve_axis_hint(locale, text))
         .or_else(|| translated_detail(locale, text, "diagnostic.blend_open_rim"))
         .or_else(|| translated_detail(locale, text, "diagnostic.thread_flat_face"))
     {
@@ -879,6 +894,27 @@ mod tests {
     }
 
     #[test]
+    fn binary_airfoil_errors_keep_the_filename_in_commands_and_previews() {
+        install();
+        let id = "diagnostic.airfoil_binary_file";
+        let english = "Insert Airfoil needs a Selig or Lednicer .dat coordinate file. This file contains binary data.";
+        assert_eq!(Locale::for_language("en").text(id), english);
+        let message = format!("wing.png: {english}");
+        for language in ["en-GB", "ar", "de", "he", "ja", "ko", "vi", "zh"] {
+            let _scope = scope(language);
+            let translated = Locale::for_language(language).text(id);
+            assert_ne!(translated, english, "{language}");
+            let expected = format!("wing.png: {translated}");
+            assert_eq!(super::tr_engine_error(&message), expected);
+            assert_eq!(super::tr_diagnostic(&message), expected);
+            let repeated = format!("{english}.png: {english}");
+            let expected = format!("{english}.png: {translated}");
+            assert_eq!(super::tr_engine_error(&repeated), expected);
+            assert_eq!(super::tr_diagnostic(&repeated), expected);
+        }
+    }
+
+    #[test]
     fn open_rim_blend_hint_is_translated_in_command_and_timeline_errors() {
         install();
         let _scope = scope("de");
@@ -908,6 +944,36 @@ mod tests {
             assert_eq!(Locale::for_language("en").diagnostic(&message), message);
         }
         assert_eq!(super::tr_engine_error(english), Locale::for_language("de").text(id));
+    }
+
+    /// A drawing dimension refused because it would read 0 gives its reason in the interface
+    /// language (#34609): the panel showed a Spanish lead-in followed by the engine's English. Each
+    /// reason the engine gives is the English text of its catalog message, and the Dimension tool's
+    /// panel (`tr_diagnostic`) puts the translation in its place, keeping what comes around it.
+    #[test]
+    fn a_drawing_dimension_that_reads_0_is_refused_in_the_interface_language() {
+        use super::LocaleNames;
+        use solidcraft_engine::doc::drawing::measure;
+
+        install();
+        for (engine, id) in [
+            (measure::READS_ZERO_HORIZONTAL, "diagnostic.drawing_dimension_reads_zero_horizontal"),
+            (measure::READS_ZERO_VERTICAL, "diagnostic.drawing_dimension_reads_zero_vertical"),
+            (measure::READS_ZERO_ALONG, "diagnostic.drawing_dimension_reads_zero_along"),
+            (measure::READS_ZERO_END_ON, "diagnostic.drawing_dimension_reads_zero_end_on"),
+        ] {
+            assert_eq!(Locale::for_language("en").text(id), engine, "{id}");
+            let message = format!("drawing view: {engine}");
+            assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+            for language in ["es", "de", "ja", "zh", "ko", "vi", "ar", "he"] {
+                let locale = Locale::for_language(language);
+                let translated = locale.text(id);
+                assert_ne!(engine, translated, "{language} {id}");
+                assert_eq!(locale.diagnostic(&message), format!("drawing view: {translated}"), "{language} {id}");
+            }
+            let _scope = scope("es");
+            assert_eq!(super::tr_diagnostic(engine), Locale::for_language("es").text(id));
+        }
     }
 
     #[test]
@@ -1910,6 +1976,29 @@ mod tests {
                 assert_eq!(placeholders(&text), placeholders(original), "{}: {id}", catalog.id);
             }
         }
+    }
+
+    /// A catalog is JSON, so a line break in a message is written `\n`. Written `\\n` it is the two
+    /// characters backslash and n, and the tooltip shows them in the middle of its text. Two
+    /// Brazilian Portuguese tooltips did that. English writes no such sequence, so no translation
+    /// may either.
+    #[test]
+    fn no_translation_shows_an_escape_sequence_as_text() {
+        install();
+        let english: Messages = serde_json::from_str(ENGLISH.source).unwrap();
+        let mut wrong = Vec::new();
+        for catalog in LOCALES {
+            let messages: Messages = serde_json::from_str(catalog.source).unwrap();
+            for (id, text) in messages {
+                let original = english.get(&id).map(String::as_str).unwrap_or_default();
+                for escape in ["\\n", "\\r", "\\t", "\\\""] {
+                    if text.contains(escape) && !original.contains(escape) {
+                        wrong.push(format!("{} {id}: shows {escape} as text", catalog.id));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "translations that show an escape sequence as text:\n{}", wrong.join("\n"));
     }
 
     /// `label()` resolves a literal by its English text (or, failing that, an id); `text()` only
