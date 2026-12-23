@@ -48,6 +48,7 @@ pub mod licences;
 mod mesh_lines;
 pub mod occurrences;
 pub mod origins;
+mod packed_text;
 pub mod panels;
 pub mod params;
 pub mod pick_pieces;
@@ -1088,6 +1089,8 @@ pub struct Snapshot {
     pub pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     /// Which of `pending_moves` an exploded view put there ([`Session::exploded`]).
     pub(crate) exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    /// The view shown last ([`Session::exploded_view`]), so Undo and Redo name the view they bring back.
+    pub(crate) exploded_view: Option<u64>,
     pub(crate) pending_move_records: Vec<PendingMoveRecord>,
     pub(crate) pending_joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
     pub(crate) last_capture_state:
@@ -1127,6 +1130,7 @@ impl Snapshot {
             active_sheet_sketch: s.active_sheet_sketch.clone(),
             pending_moves: s.pending_moves.clone(),
             exploded: s.exploded.clone(),
+            exploded_view: s.exploded_view,
             pending_move_records: s.pending_move_records.clone(),
             pending_joint_bases: s.pending_joint_bases.clone(),
             last_capture_state: s.last_capture_state.clone(),
@@ -1151,6 +1155,7 @@ impl Snapshot {
             active_sheet_sketch: None,
             pending_moves: Default::default(),
             exploded: Default::default(),
+            exploded_view: None,
             pending_move_records: Vec::new(),
             pending_joint_bases: Default::default(),
             last_capture_state: None,
@@ -1176,6 +1181,7 @@ impl Snapshot {
             active_sheet_sketch: self.active_sheet_sketch.clone(),
             pending_moves: self.pending_moves.clone(),
             exploded: self.exploded.clone(),
+            exploded_view: self.exploded_view,
             pending_move_records: self.pending_move_records.clone(),
             pending_joint_bases: self.pending_joint_bases.clone(),
             last_capture_state: self.last_capture_state.clone(),
@@ -1250,6 +1256,8 @@ pub(crate) struct SketchEntry {
     pub(crate) restore_marker: Option<Option<usize>>,
     pub(crate) pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pub(crate) exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    /// The view shown then ([`Session::exploded_view`]), so the step folded at Finish names it.
+    pub(crate) exploded_view: Option<u64>,
     pub(crate) pending_move_records: Vec<PendingMoveRecord>,
     pub(crate) pending_joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
     pub(crate) last_capture_state:
@@ -3620,6 +3628,8 @@ impl Session {
         if d.id != open.id {
             return Err(params::bad(cmd, "a drawing keeps its id"));
         }
+        // Whatever changed its first sheet's paper: its size, the order or a template.
+        d.keep_standard(open);
         // Preserve the last valid filled region immediately before a geometry
         // edit loses its identity. Only changed, filled sketches are solved;
         // changing names, sheets, patterns or other paper data does no such work.
@@ -9008,6 +9018,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         notes,
         annotations,
         welds,
+        weld_standard,
         weld_bodies,
         weld_symbol_look,
         weld_execution_class,
@@ -9083,6 +9094,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *notes == b.notes
         && *annotations == b.annotations
         && *welds == b.welds
+        && *weld_standard == b.weld_standard
         && *weld_bodies == b.weld_bodies
         && *weld_symbol_look == b.weld_symbol_look
         && *weld_execution_class == b.weld_execution_class
