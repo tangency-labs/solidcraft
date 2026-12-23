@@ -3741,7 +3741,11 @@ mod tests {
             Vec3::new(7.1, 0.0, -2.6),
         ];
         let profile: [Curve; 4] = core::array::from_fn(|i| {
-            Curve::from(Line::from_points(corners[i], corners[(i + 1) % corners.len()], 3).unwrap())
+            Curve::from(Line::from_points(
+                corners[i],
+                corners[(i + 1) % corners.len()],
+                3,
+            ))
         });
         let swept =
             screw_sweep_walls(&mut k, &profile, Vec3::ZERO, Vec3::Z, 3.4, 0.5, 1e-4).unwrap();
