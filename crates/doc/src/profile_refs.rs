@@ -201,7 +201,8 @@ pub fn profile_fallback_notes(ss: &SolvedSketch, selection: &ProfileSel) -> Vec<
 
 /// The profiles a solid feature takes when `profiles` is left out: even-odd nesting over what was
 /// drawn, so a loop inside an outline is its hole and a loop inside that hole is material again
-/// (#5172), and a gap that crossing loops close off without holding it stays out (#19963).
+/// (#5172), and a gap that crossing loops close off without holding it stays out (#19963) unless an
+/// outline holds them, where it is that outline's material ([`material_profiles`]).
 /// Projected reference geometry neither adds to it nor cuts it, as for `All` (#15521), unless
 /// the drawn curves make no profile. Without nesting or gaps this is `All`, and so it is for a
 /// sketch past the limits the nesting is worked out within, as before. Otherwise the material
@@ -314,16 +315,21 @@ pub(crate) fn profiles_inside(ss: &SolvedSketch, regions: &[solidcraft_sketch::P
         .collect()
 }
 
-/// The profiles of `ps` that are material: inside an even number of the others' holes, and not
-/// a gap (`gaps`, by index; none when empty).
+/// The profiles of `ps` that are material. With no `gaps` flag set, those inside an even number
+/// of the others' holes. A gap (`gaps`, by index; none when empty) is a region inside none of the
+/// drawn loops that close it off: empty on its own, and part of the material around it where an
+/// outline holds those loops (#19963, #37589). So is a region that holes touching only at their
+/// corners close off ([`enclosed_between`]). Such a region adds no level of nesting: a loop drawn
+/// inside one that is material is a hole in it.
 pub fn material_profiles<'a>(ps: &'a [solidcraft_sketch::Profile], gaps: &[bool]) -> Vec<&'a solidcraft_sketch::Profile> {
     // Only a profile with holes has others inside it: each hole's polyline (as `Loop2::contains`
     // builds it) and box once, by the profile it is a hole of.
-    let holes: Vec<Vec<(solidcraft_geom::Ring<cad_values::Vec2>, solidcraft_geom::Aabb2)>> = ps
+    let holes: Vec<(usize, Vec<_>)> = ps
         .iter()
-        .filter(|other| !other.region.holes.is_empty())
-        .map(|other| {
-            other
+        .enumerate()
+        .filter(|(_, other)| !other.region.holes.is_empty())
+        .map(|(owner, other)| {
+            let rings = other
                 .region
                 .holes
                 .iter()
@@ -332,20 +338,89 @@ pub fn material_profiles<'a>(ps: &'a [solidcraft_sketch::Profile], gaps: &[bool]
                     let bounds = ring.bounds();
                     (ring, bounds)
                 })
+                .collect();
+            (owner, rings)
+        })
+        .collect();
+    // The profiles whose holes each profile lies in.
+    let around: Vec<Vec<usize>> = ps
+        .iter()
+        .map(|p| {
+            let probe = p.region.interior_point();
+            holes
+                .iter()
+                .filter(|(_, of)| of.iter().any(|(ring, bounds)| bounds.contains(probe) && ring.contains(probe)))
+                .map(|(owner, _)| *owner)
                 .collect()
         })
         .collect();
-    ps.iter()
-        .enumerate()
-        .filter(|(i, p)| {
-            if gaps.get(*i).copied().unwrap_or(false) {
-                return false;
+    let between = if gaps.is_empty() { Vec::new() } else { enclosed_between(ps, &around, gaps) };
+    let flagged = |flags: &[bool], i: usize| flags.get(i).copied().unwrap_or(false);
+    // Outermost first, so that every profile around one is decided before it.
+    let mut order: Vec<usize> = (0..ps.len()).collect();
+    order.sort_by_key(|i| around.get(*i).map_or(0, Vec::len));
+    let mut filled = vec![false; ps.len()];
+    let mut material = vec![false; ps.len()];
+    for i in order {
+        let Some(of) = around.get(i) else { continue };
+        let odd = of.iter().filter(|owner| !flagged(&filled, **owner)).count() % 2 == 1;
+        let enclosed = flagged(gaps, i) || flagged(&between, i);
+        if let Some(slot) = material.get_mut(i) {
+            *slot = odd == enclosed;
+        }
+        if let Some(slot) = filled.get_mut(i) {
+            *slot = odd && enclosed;
+        }
+    }
+    ps.iter().zip(material).filter(|(_, m)| *m).map(|(p, _)| p).collect()
+}
+
+/// The curves of profile `i`'s outer loop, where it runs along whole curves only.
+fn outer_curve_set(ps: &[solidcraft_sketch::Profile], i: usize) -> Option<BTreeSet<&str>> {
+    Some(ps.get(i)?.whole_outer_curves()?.iter().map(String::as_str).collect())
+}
+
+/// The regions that holes touching only at their corners close off inside a plate, as four squares
+/// in a ring do (#37589): four curve ends meet at such a corner, so no drawn loop says which side
+/// is the hole. Such a region lies in a hole of a plate (`around`, the profiles whose holes hold
+/// each profile) and shares no curve with that hole's outline, while each of its curves bounds one
+/// of the regions that do, no two of which share a curve: separate holes all round it. Only whole
+/// curves count, so a region that crossing curves cut out is left to the drawn loops (`gaps`).
+fn enclosed_between(ps: &[solidcraft_sketch::Profile], around: &[Vec<usize>], gaps: &[bool]) -> Vec<bool> {
+    let depth = |i: usize| around.get(i).map_or(0, Vec::len);
+    // The regions directly in each plate's holes: a plate is material by nesting alone.
+    let mut inside: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    for (i, of) in around.iter().enumerate() {
+        if let Some(&plate) = of.iter().max_by_key(|owner| depth(**owner))
+            && depth(plate) % 2 == 0
+            && !gaps.get(plate).copied().unwrap_or(false)
+        {
+            inside.entry(plate).or_default().push(i);
+        }
+    }
+    let mut found = vec![false; ps.len()];
+    for (plate, regions) in inside {
+        let Some(plate) = ps.get(plate) else { continue };
+        let outline: BTreeSet<&str> = plate.hole_curves.iter().flatten().map(String::as_str).collect();
+        // The curves of the regions on the outline, while no two of them share one.
+        let mut ring: BTreeSet<&str> = BTreeSet::new();
+        let apart = regions
+            .iter()
+            .filter_map(|i| outer_curve_set(ps, *i))
+            .filter(|c| !c.is_disjoint(&outline))
+            .all(|c| c.into_iter().all(|id| ring.insert(id)));
+        if !apart {
+            continue;
+        }
+        for i in regions {
+            if outer_curve_set(ps, i).is_some_and(|c| !c.is_empty() && c.is_disjoint(&outline) && c.is_subset(&ring))
+                && let Some(slot) = found.get_mut(i)
+            {
+                *slot = true;
             }
-            let probe = p.region.interior_point();
-            holes.iter().filter(|of| of.iter().any(|(ring, bounds)| bounds.contains(probe) && ring.contains(probe))).count() % 2 == 0
-        })
-        .map(|(_, p)| p)
-        .collect()
+        }
+    }
+    found
 }
 
 /// What a feature that takes every profile of a sketch says when a closed loop of the sketch

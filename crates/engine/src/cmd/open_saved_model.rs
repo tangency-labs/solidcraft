@@ -584,9 +584,23 @@ fn differing<'a>(saved: &'a ModelState, rebuilt: &ModelState) -> Vec<(&'a ModelB
         .iter()
         .filter_map(|body| {
             let now = rebuilt.body(&body.name);
-            difference(body, now).map(|why| (body, Some(why), now.is_some()))
+            let why = difference(body, now).or_else(|| {
+                let more = more_bodies(saved, rebuilt, body);
+                (!more.is_empty()).then(|| format!("its step now also makes {}", more.join(", ")))
+            });
+            why.map(|why| (body, Some(why), now.is_some()))
         })
         .collect()
+}
+
+/// The bodies the rebuild makes that the saved model lacks, by the step that made `body`: a step
+/// that now builds one piece more leaves the saved bodies as they were (#37589). They are listed
+/// for the step's first saved body only.
+fn more_bodies(saved: &ModelState, rebuilt: &ModelState, body: &ModelBody) -> Vec<String> {
+    if saved.bodies.iter().find(|b| b.feature == body.feature).is_none_or(|first| first.name != body.name) {
+        return Vec::new();
+    }
+    rebuilt.bodies.iter().filter(|b| b.feature == body.feature && saved.body(&b.name).is_none()).map(|b| b.name.clone()).collect()
 }
 
 /// What came out differently in the press-in hardware the sheets of a design's saved model keep
@@ -767,6 +781,7 @@ fn keep_bodies(s: &mut Session, saved_state: &ModelState, edited: Option<&[(Stri
             // because this rebuild separated it. Bodies already saved separately stay.
             let mut removed = std::collections::BTreeSet::new();
             removed.insert(body.name.clone());
+            removed.extend(more_bodies(saved_state, &rebuilt, body));
             for _ in 0..rebuilt.bodies.len() {
                 let mut changed = false;
                 for piece in &rebuilt.bodies {

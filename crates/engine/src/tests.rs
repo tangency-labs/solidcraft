@@ -13349,6 +13349,85 @@ fn default_extrude_profiles_leave_the_gap_overlapping_loops_enclose() {
     assert!(rel(actual, expected) < 1e-6, "{actual} vs {expected}");
 }
 
+/// A 50 x 50 plate 1 thick with four holes of radius 5 centred on (20, 20), (30, 20), (20, 30) and
+/// (30, 30), each touching its neighbours.
+fn plate_with_four_touching_holes(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(s, "sketch.line", json!({"points": [[0, 0], [50, 0], [50, 50], [0, 50]], "closed": true}));
+    for center in [[20, 20], [30, 20], [20, 30], [30, 30]] {
+        run(s, "sketch.circle.center", json!({"center": center, "radius": 5}));
+    }
+    run(s, "sketch.solve", json!({}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "S", "distance": 1, "operation": "new", "body_name": "A"}));
+}
+
+fn total_volume(s: &Session) -> f64 {
+    s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum()
+}
+
+/// Holes that touch or cross all the way round close off a piece of the plate that lies inside
+/// none of them, which stays (#37589). Areas in the 50 x 50 plate:
+/// - four circles of radius 5 that touch: 2500 - 4 x 25 pi;
+/// - four 12 x 1 strips crossing as a #: 2500 less the strips, 4 x 12 - 4 crossings of 1 x 1 = 44;
+/// - the same circles with a circle of radius 1 in the middle piece, a hole there: less pi more;
+/// - four 10 x 10 squares that touch at their corners: 2500 - 4 x 100.
+#[test]
+fn default_extrude_profiles_keep_the_piece_between_holes_in_a_plate() {
+    let circle = |x: i32, y: i32, r: i32| ("sketch.circle.center", json!({"center": [x, y], "radius": r}));
+    let line = |points: [[i32; 2]; 4]| ("sketch.line", json!({"points": points, "closed": true}));
+    let square = |x: i32, y: i32| line([[x, y], [x + 10, y], [x + 10, y + 10], [x, y + 10]]);
+    let circles = vec![circle(20, 20, 5), circle(30, 20, 5), circle(20, 30, 5), circle(30, 30, 5)];
+    let mut ringed = circles.clone();
+    ringed.push(circle(25, 25, 1));
+    let strips = vec![
+        line([[19, 28], [31, 28], [31, 29], [19, 29]]),
+        line([[19, 21], [31, 21], [31, 22], [19, 22]]),
+        line([[21, 19], [22, 19], [22, 31], [21, 31]]),
+        line([[28, 19], [29, 19], [29, 31], [28, 31]]),
+    ];
+    let squares = vec![square(20, 10), square(30, 20), square(20, 30), square(10, 20)];
+    for (holes, expected) in [(circles, 2500.0 - 100.0 * PI), (ringed, 2500.0 - 101.0 * PI), (strips, 2500.0 - 44.0), (squares, 2100.0)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [50, 0], [50, 50], [0, 50]], "closed": true}));
+        for (command, params) in holes {
+            run(&mut s, command, params);
+        }
+        run(&mut s, "sketch.solve", json!({}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 1, "operation": "new", "body_name": "A"}));
+        assert_eq!(timeline_errors(&s), Vec::<String>::new());
+        let actual = total_volume(&s);
+        assert!(rel(actual, expected) < 1e-6, "{actual} vs {expected}");
+    }
+}
+
+/// SolidCraft 0.69.0 saved `plate-holes-that-touch-0.69.0.sc` from
+/// `plate_with_four_touching_holes`, without the middle piece: 2500 less the four discs, 100 pi,
+/// and less that piece, (4 - pi) x 25, which is 2400 - 75 pi. This build keeps the piece, a
+/// second body, so opened, the design is shown as saved, the rebuild says the plate came out
+/// differently and keeps it, and Undo shows both pieces, 2500 - 100 pi.
+#[test]
+fn a_plate_with_touching_holes_saved_by_0_69_0_says_it_came_out_differently() {
+    let saved = 2400.0 - 75.0 * PI;
+    let rebuilt = 2500.0 - 100.0 * PI;
+    let mut fresh = Session::default();
+    plate_with_four_touching_holes(&mut fresh);
+    assert!(rel(total_volume(&fresh), rebuilt) < 1e-6, "{}", total_volume(&fresh));
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plate-holes-that-touch-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!(rel(total_volume(&opened), saved) < 1e-6, "shown as 0.69.0 saved it: {}", total_volume(&opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently"), "{said}");
+    assert_eq!(opened.model.state().bodies.len(), 1, "kept as saved");
+    assert!(rel(total_volume(&opened), saved) < 1e-6, "kept as saved: {}", total_volume(&opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(rel(total_volume(&opened), rebuilt) < 1e-6, "rebuilt: {}", total_volume(&opened));
+}
+
 /// The # of strips drawn on the top face of a block whose corner meets a strip's corner: the
 /// face's projected edges end there too, but the gap among the strips is looked for among the
 /// drawn loops alone, so the default pick still leaves it out: the strips, 4 x 12 less the four
