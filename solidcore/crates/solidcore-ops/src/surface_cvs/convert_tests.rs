@@ -584,16 +584,14 @@ fn uneven(record: &mut Brep, edge: usize, d: f64) {
 /// face of a 10 mm cube read at a tolerance of `body` nm, its edges and vertices at `edges` nm, its
 /// plane moved `e` nm off its edges and one of them `t` nm uneven in pace ([`uneven`]). The
 /// net runs every side at an even pace and is put on the plane, so on it that edge is
-/// sqrt(e² + t²) from its pcurve, and the kernel holds an edge to a face within both zones, half of
-/// `edges` and half of the face's tolerance (the least of its edges', its vertices' and the
-/// body's).
+/// sqrt(e² + t²) from its pcurve: held to `edges`, and the pace alone to half of it. A face not on
+/// that net keeps its plane's own form, on which the edge is the `e` off it was, trimmed (its
+/// pcurve there is rational, at the edge's pace).
 ///
-/// At 1000 throughout, that is 1000: 450 uneven is taken, and 950 off, and 600 off with 450
-/// uneven (750); 950 off with 450 uneven is 1051, so that face keeps its plane's own form, on
-/// which the edge is the 950 off it was. With the edges at 3000 and the body at 1000 it is 2000:
-/// 1900 off is taken, and with 900 uneven it is 2102, past that though not past the edge's own
-/// 3000. The pace alone is held to half the edge's own tolerance: with the edges at 1000 and the
-/// body at 3000, 600 uneven is past 500.
+/// At 1000 throughout, 450 uneven is taken, and 950 off, and 600 off with 450 uneven (750); 950 off
+/// with 450 uneven is 1051 and is not. The edge's own tolerance decides, not the body's: with the
+/// edges at 3000 and the body at 1000, 2900 off is taken, and 1900 off with 900 uneven (2102), but
+/// not 2900 with 900 (3036); with the edges at 1000 and the body at 3000, 600 uneven is past 500.
 #[test]
 fn an_edge_off_its_plane_and_uneven_is_held_to_the_face_it_gets() {
     let (exact, faces) = faces_of(&make_box([0.0; 3], [10.0; 3]).unwrap(), "plane");
@@ -604,8 +602,9 @@ fn an_edge_off_its_plane_and_uneven_is_held_to_the_face_it_gets() {
         (1000.0, 1000.0, 950.0, 0.0, true),
         (1000.0, 1000.0, 600.0, 450.0, true),
         (1000.0, 1000.0, 950.0, 450.0, false),
-        (1000.0, 3000.0, 1900.0, 0.0, true),
-        (1000.0, 3000.0, 1900.0, 900.0, false),
+        (1000.0, 3000.0, 2900.0, 0.0, true),
+        (1000.0, 3000.0, 1900.0, 900.0, true),
+        (1000.0, 3000.0, 2900.0, 900.0, false),
         (3000.0, 1000.0, 0.0, 600.0, false),
     ] {
         for &f in &faces {
@@ -635,11 +634,8 @@ fn an_edge_off_its_plane_and_uneven_is_held_to_the_face_it_gets() {
                 (off - want * nm).abs() <= 1e-3 * t * nm + 1e-9,
                 "{what}: {off}"
             );
-            if t > 0.0 {
-                assert_eq!(!now.trimmed, on_net, "{what}: {now:?}");
-            }
-            let both_zones = (edges + edges.min(body)) / 2.0 * nm;
-            assert!(off <= both_zones, "{what}: {off}, past {both_zones}");
+            assert_eq!(!now.trimmed, on_net, "{what}: {now:?}");
+            assert!(off <= edges * nm, "{what}: {off}, past the tolerance");
         }
     }
 }
