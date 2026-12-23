@@ -1,6 +1,6 @@
 # Authoring kernel features and queries
 
-**Design proposal.** The registration API, definition syntax and job runner below are experimental proposals. The Rust entry points linked here exist today. A first implementation can ship typed native calls before accepting user definitions. A reader that lacks the extension must identify it and stop before changing the design.
+**Design proposal.** The parser recognizes typed feature and query headers. It preserves the bodies as unsupported source. The registration API, procedure semantics and job runner remain proposals. The Rust entry points linked here exist today. A first implementation can ship typed native calls before accepting user definitions. A reader that lacks the extension must identify it and stop before changing the design.
 
 ## A reusable operation
 

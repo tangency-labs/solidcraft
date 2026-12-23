@@ -1,6 +1,6 @@
 # SolidScript
 
-**Draft language specification 1 • initial implementation proposal**
+**Draft version 1 with a standalone Rust parser**
 
 A designer opens a rail in SolidCraft, moves a mounting pattern and saves. A coding agent changes the stock thickness in the same text file. Both edits must survive a clean checkout, with the original feature names, equations and engineering requirements intact. This is the release test for SolidScript.
 
@@ -34,12 +34,18 @@ part GuideRail {
 
 Changing `bias` to 4 mm leaves 5 mm of material next to the outermost hole. The solid still builds. A check must identify the failed 7 mm requirement and its supporting geometry. At 2 mm offset the remaining material is exactly 7 mm. The volume is identical in all three cases.
 
+## From a part to an assembly
+
+Open [conveyor.solid](examples/conveyor.solid) to see six definitions in one file. A reusable sketch feeds a part. Two parts form a roller, and one pattern places those subassemblies in the conveyor. Its drawing points to the same source. Change `Conveyor.span` to edit the spacing driver while leaving the long configuration alone.
+
+[future.solid](examples/future.solid) shows how unsupported definitions survive inspection. The reader keeps each block intact and reports the reserved capability. A file containing a stub cannot be edited through the lab.
+
 ## What exists at this revision
 
 | Surface | Status |
 |---|---|
-| [Standalone Rust lab](../../tools/solidscript/README.md) | Structural parsing of one part and byte-preserving replacement of a numeric parameter. It has no application dependency. |
-| [Core language](language.md) | Proposed source semantics, grammar and initial feature signatures. The lab covers a subset of syntax only. |
+| [Standalone Rust lab](../../tools/solidscript/README.md) | File and expression trees, nested outlines and byte-preserving numeric parameter previews. It has no application dependency. |
+| [Core language](language.md) | Syntax for parts, sketches, patterns, assemblies, configurations, poses and drawings. Native operation signatures and behavior remain proposals. |
 | [Document and editor](document.md) | Proposed identity, selection, edit, validation, packaging and collaboration rules. |
 | [Kernel operations](kernel.md) | Proposed typed calls, authored features, pure queries, topology lineage and explicit jobs. |
 | [Coverage](coverage.md) | Target scope, current registry inventory and criteria for declaring support. |

@@ -1,0 +1,23 @@
+solidscript 1
+
+// Reserved profiles. Only the plate has native syntax today.
+part Plate {
+    param thickness = 8mm
+    stock = box(120mm, 36mm, thickness)
+}
+
+study Bending of Plate {
+    fix Plate.stock.left
+    load Plate.stock.right force [0N, 0N, -100N]
+    require stiffness: max_displacement() <= 0.2mm
+}
+
+feature Peg(diameter: Length) -> Body {
+    control diameter in 4mm..12mm
+    return kernel.cylinder(point(0mm, 0mm, 0mm), Z, diameter / 2, 20mm)
+}
+
+setup Finish of Plate {
+    stock allowance(1mm)
+    face Plate.stock.top with tool("Face mill 25mm")
+}

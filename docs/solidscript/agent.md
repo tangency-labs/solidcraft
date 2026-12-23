@@ -4,7 +4,7 @@
 
 ## Working on a design
 
-1. Read the root, named dependencies, relevant interface contracts and project preferences. Identify inputs, editable owners, existing requirements and the actual manufacturing process. Record unresolved assumptions without inventing part tolerances.
+1. Identify the target definition by file and name. Read its dependencies, relevant interface contracts and project preferences. Identify inputs, editable owners, existing requirements and the actual manufacturing process. Record unresolved assumptions without inventing part tolerances.
 2. Choose the smallest edit. Modify the source directly, keeping names, equations, references, comments and IDs. Never generate a replacement from a screenshot. Do not change a requirement to turn a failing result green without an explicit change of engineering intent.
 3. Build in scratch, check the candidate, inspect relevant views or sections and compare affected geometry. Read the location and ownership of any rejection. Change the driver and verify again. If a user changed a file, reread it and rebase the intended edit.
 4. Report material changes, the limiting measurement, evidence scope and remaining uncertainty. Keep unsatisfied results visible. Stage exports only on request. A design can be checked in a clean checkout without an open GUI, a network connection or MCP.

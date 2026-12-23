@@ -23,8 +23,8 @@ Require the original volume within a declared absolute tolerance of 0.00001 mm³
 
 | Milestone | Required work | Proof before broadening |
 |---|---|---|
-| S0 • parser | Standalone Rust library, CLI syntax report and literal patch preview | Run lab tests on LF, CRLF, UTF-8 comments, malformed and bounded input. Parse the rail. Patch, reparse and restore byte for byte. |
-| S1 • native design | Add a typed expression tree with byte spans, bind units and names, lower the rail to editable native features | Headless cold build of R0 through R7. Check exact references and measured positions. Reopen without cached bodies. No source write on build. |
+| S0 • parser | Standalone Rust library, CLI syntax report and literal patch preview | Run lab tests on LF, CRLF, UTF-8 comments, malformed and bounded input. Parse the rail and conveyor. Patch, reparse and restore byte for byte. Reject ambiguous edits and report each reserved definition. |
+| S1 • native design | Type the parsed expressions, bind names and units, lower the rail to editable native features | Headless cold build of R0 through R7. Check exact references and measured positions. Reopen without cached bodies. No source write on build. |
 | S2 • feedback | Add requirements, diagnostics, revision receipts and file-based CLI | R1 exits 1 and R2 exits 0 with exact evidence. A deliberately unavailable measurement exits 2. An unknown feature is a build error. |
 | S3 • two-way editing | Bind history selection to source, add parameter, center and pitch controls, support undo and external files | Change bias in the UI, edit pitch externally, cancel another preview, detect a stale save and preserve both revisions. Reopen and compare. |
 | S4 • extensibility | Typed construction and measurement catalog, then custom operations | Run the [kernel proposal tests](kernel.md), including ambiguity, cancellation, budget and stale handle cases. |

@@ -1,46 +1,150 @@
 # SolidScript 1 language reference
 
-**Status** • Proposed semantics. The core below is the first implementation target. Sections marked extension describe the intended interfaces for later profiles. A consumer declares a language major and a list of supported profiles. A consumer must reject unsupported constructs with a location and a capability name. Dropping a feature during open, edit or export is an error.
+The [standalone Rust reader](../../tools/solidscript/README.md) recognizes the syntax below. Each definition, statement and expression points back to the original text. Binding names, resolving units, building native history and evaluating requirements remain proposals. No code runs when a file opens.
 
-## Text and statements
+Start with [conveyor.solid](examples/conveyor.solid). A sketch defines a ring. Two parts use ordinary features. One assembly joins the sleeve to its frame. A second assembly patterns that subassembly and provides a longer configuration. A drawing references the resulting design. The whole file can be reviewed as one change.
 
-A source file contains UTF-8 text, a header and one root. The canonical writer uses LF, four spaces per indent and no trailing spaces. A patch preserves untouched bytes, including CRLF, whitespace, comments and unit spellings. Both LF and CRLF end a line. A double slash starts a comment through the next line break outside strings. Leading blank or comment lines are allowed.
+## Text and ownership
 
-`solidscript 1` ends at a physical newline. Within a block, a newline or a semicolon ends a statement. Newlines inside parentheses and square brackets are whitespace. A closing brace can end the preceding statement. To wrap a long expression, put it inside parentheses. A comma may trail the last argument or list member. Statements on one line need a separator. A semicolon after a block is optional.
+A UTF-8 file has one version header and one or more named definitions. Definitions share one file namespace. The host selects which definition to build or display. If a consumer needs a single target and more than one matches, require a name. Never pick a root by declaration order. The single-part API accepts exactly one part.
 
-Names match `[A-Za-z_][A-Za-z_0-9]*`. They are case sensitive. Keywords and a profile's standard constants are reserved. The language rejects implicit reassignment, loops over arbitrary code, callbacks, reflection, imports with executable initializers and recursion. An expression cannot observe a clock, active selection or process state. Every repetition has a finite bound checked before expansion.
+Names match `[A-Za-z_][A-Za-z_0-9]*` and are case sensitive. The version keyword, native definition keywords, `param`, `let`, `require`, Boolean literals and control-flow words are reserved as bindings. Other words are contextual. For example, `frame = Frame()` binds an occurrence. Argument labels and members accept identifier spellings even when reserved. Function definitions, loops, callbacks and conditionals have no syntax inside native definitions. Use a pattern for repetition and a configuration for named alternatives.
 
-## Core grammar
+A newline or semicolon separates statements and definitions. A closing brace may end the last statement. The version header ends at a physical newline. Each opening brace shares the line with its header. LF and CRLF are accepted. Inside parentheses and brackets newlines count as spaces. A trailing comma is legal. Outside double-quoted strings, `//` starts a line comment. Strings accept UTF-8 text and the escapes `\\`, `\"`, `\n`, `\r` and `\t`. Raw control characters in strings are errors. A patch preserves whitespace, line endings, comments and unit spelling. The proposed canonical writer uses LF and four spaces per indent.
 
-EBNF uses braces for repetition, brackets for optional grammar and quoted strings for terminals. `NL` is a physical line break outside parentheses and lists. The scanner omits whitespace and comments, keeping their spans. `end` may consume zero tokens only directly before a closing brace. Parentheses and lists contain no statement separators.
+## File and expression grammar
+
+In this EBNF, braces repeat, square brackets mark optional syntax and quoted text is literal. `NL` is a newline outside parentheses and lists. `before_close` and `at_eof` are zero-width checks. `block` uses the enclosing scope's statement set in the tables below. The first argument of a link is a nonempty quoted path.
 
 ```ebnf
-source     = { NL }, "solidscript", "1", [ ";" ], NL, { NL }, part, [ ";" ], { NL }, EOF ;
-part       = "part", name, "{", { NL }, { statement, end }, "}" ;
-end        = ( NL | ";" | before_close ), { NL } ;
-statement  = "param", name, "=", expr
-           | "let", name, "=", expr
-           | [ identity ], name, "=", expr
-           | "require", [ name, ":" ], expr ;
-identity   = "@", "id", "(", uint, ")" ;
-expr       = sum, [ comparator, sum ] ;
-comparator = "<" | "<=" | "==" | "!=" | ">=" | ">" ;
-sum        = product, { ("+" | "-"), product } ;
-product    = unary, { ("*" | "/"), unary } ;
-unary      = [ "+" | "-" ], primary, { ".", name } ;
-primary    = number, [ unit ] | name, [ "(", [ args ], ")" ]
-           | "(", expr, ")" | "[", [ list ], "]" ;
-args       = arg, { ",", arg }, [ "," ] ;
-arg        = [ name, ":" ], expr ;
-list       = expr, { ",", expr }, [ "," ] ;
-number     = uint, [ ".", uint ], [ ("e" | "E"), [ "+" | "-" ], uint ] ;
-uint       = digit, { digit } ;
-unit       = "mm" | "cm" | "m" | "in" | "ft" | "deg" | "rad" | "g" | "kg" ;
+source      = { NL }, "solidscript", "1", [ ";" ], NL, { NL },
+              definition, boundary, { definition, boundary }, EOF ;
+boundary    = ( NL | ";" | at_eof ), { NL } ;
+definition  = ( "part" | "assembly" ), name, block
+            | "sketch", name, [ "on", expr ], block
+            | "drawing", name, "of", reference, block
+            | stub ;
+block       = "{", { NL }, { [ identity ], statement, end }, "}" ;
+end         = ( NL | ";" | before_close ), { NL } ;
+identity    = "@", "id", "(", uint, ")" ;
+reference   = name, { access } ;
+access      = ".", identifier | "[", expr, "]" ;
+expr        = and_expr, { "||", and_expr } ;
+and_expr    = comparison, { "&&", comparison } ;
+comparison  = sum, [ ( "<" | "<=" | "==" | "!=" | ">=" | ">" ), sum ] ;
+sum         = product, { ( "+" | "-" ), product } ;
+product     = unary, { ( "*" | "/" | "%" ), unary } ;
+unary       = [ "+" | "-" | "!" ], primary, { access } ;
+primary     = number, [ unit ] | string | "true" | "false" | name | call
+            | "(", expr, ")" | "[", [ list ], "]" ;
+call        = path, "(", [ args ], ")" ;
+path        = head, { ".", identifier } ;
+head        = name | "part" | "assembly" | "drawing" | "sketch" ;
+args        = arg, { ",", arg }, [ "," ] ;
+arg         = [ identifier, ":" ], expr ;
+list        = expr, { ",", expr }, [ "," ] ;
+number      = uint, [ ".", uint ], [ ( "e" | "E" ), [ "+" | "-" ], uint ] ;
+uint        = digit, { digit } ;
+unit        = "mm" | "cm" | "m" | "in" | "ft" | "deg" | "rad" | "g" | "kg" ;
 ```
 
-A sign belongs to a unary expression. A literal handle may include one adjacent sign. A suffix binds more tightly than arithmetic, including division. `12mm/3mm` is 4. `1/2in` is an inverse length. Write `0.5in` for half an inch. Unit case matters. Only spaces or tabs may separate a number from its suffix. Unknown suffixes are errors. Decimal points use a period. Use `0.5` and `1.0`. Trailing decimal points and numeric separators are outside the initial grammar.
+For a standalone sketch without a support, the instantiating part supplies placement. Only a static name or dotted path may be called. Both `solid.extrude(...)` and `extrude(...)` are legal spellings. Positional arguments precede named arguments. A label occurs once per call. Accesses such as `rollers[0].shaft` preserve both the index expression and the member path. Use `lo <= x && x <= hi` for two comparisons. Calls on returned functions or indexed values are errors. Direct `kernel.*` calls are reserved for future procedures.
 
-## Binding and types
+A sign belongs to a unary expression. A literal edit can include one adjacent sign. A unit suffix binds before arithmetic. `12mm/3mm` is 4. `1/2in` is an inverse length. Write `0.5in` for half an inch. Unit case matters. Only spaces or tabs may separate a number from its suffix. Unknown suffixes fail in native definitions. Write `0.5` and `1.0` with digits on both sides of a decimal point.
+
+## Native statements
+
+These productions give the union of statement forms. Apply the scope and identity rules in the tables below. In particular, only a pattern body accepts an arbitrary bare call. An assembly accepts only the listed anonymous relations. `link_kind` is restricted by owner. A position after a plain assignment belongs to an assembly occurrence.
+
+```ebnf
+statement   = input_decl | requirement | binding | sketch_decl | constraint
+            | group | link | model_item | assembly_item | variation
+            | drawing_item | call ;
+input_decl  = ( "param" | "let" ), name, "=", expr ;
+requirement = "require", [ name, ":" ], expr ;
+binding     = name, "=", ( "pattern", expr, "at", expr | expr, [ "at", expr ] ) ;
+sketch_decl = "sketch", name, "on", expr, block ;
+constraint  = "constrain", call | "keep", expr ;
+group       = "pattern", name, "=", expr, block ;
+link        = "use", name, "=", link_kind, "(", string, [ ",", [ args ] ], ")" ;
+link_kind   = "sketch" | "part" | "assembly" ;
+model_item  = "output", expr | "suppress", reference
+            | ( "material" | "appearance" ), [ reference, "=" ], expr ;
+assembly_item = "ground", reference
+            | ( "joint" | "mate" | "relation" ), name, "=", call ;
+variation   = ( "config" | "pose" ), name, block
+            | "override", reference, "=", expr ;
+drawing_item = "standard", expr | "sheet", expr | "sheet", name, "=", expr, block
+            | "view", name, ( position | placement, reference, [ position ] ), [ scale ]
+            | "section", name, "through", expr, [ position ], [ scale ]
+            | "detail", name, "of", expr, [ position ], [ scale ]
+            | "dimension", expr, [ "tolerance", expr ], [ position ]
+            | "note", expr, position | "bom", position | "annotation", expr ;
+position    = "at", expr ;
+scale       = "scale", expr ;
+placement   = "above" | "below" | "beside" | "left_of" | "right_of" | "from" ;
+```
+
+In the tables, `n` is a new name, `r` a reference, `e` an expression and `f(...)` a call. Square brackets around a clause make it optional. A statement can carry a leading `@id(42)` except for parameters, locals, requirements, overrides, suppression and drawing standards. IDs are positive unsigned 64-bit integers and unique across the whole owning definition, including nested blocks. Names are unique among siblings. The same ID in two different parts is legal.
+
+| Scope | Syntax | Meaning |
+|---|---|---|
+| Part, assembly, sketch, drawing, sheet | `param n = e`, `let n = e`, `require [n:] e` | Public input, local expression, or persistent check |
+| Part | `n = e` | History feature, reference geometry, imported body or reusable sketch instance |
+| Sketch | `n = e`, `constrain f(...)`, `keep e` | Entity, solver constraint or equation. A requirement checks the result after solving. |
+| Part, assembly | `sketch n on e { ... }` | Local sketch supported by a plane or role. An assembly sketch can drive component placement. |
+| Part, assembly, sketch | `n = pattern e at e` | Keep the seed and station generator as distinct expressions |
+| Part, assembly, sketch | `pattern n = e { ... }` | Repeat a nonempty group of named bindings or bare calls. Only these seed statements are allowed inside. |
+| Part, assembly, sketch | `suppress r`, `output e` | Suppress a feature or station, or publish a named result or list |
+| Part, assembly | `use n = sketch("path", ...)` | Link a reusable sketch |
+| Part, assembly, config | `material e`, `material r = e`, `appearance e`, `appearance r = e` | Set the default or target a body, occurrence or role |
+| Part, assembly | `config n { ... }` | Named dimension, suppression and finish choices |
+| Config, pose | `n = e`, `override r = e` | Set a local or qualified value for this variant |
+| Config | `suppress r` | Suppress only in this variant |
+
+The compact pattern works for points, sketch entities, part features and assembly occurrences. For example, `bores = pattern cutter at circular(count: 6, radius: pcd/2)` and `rollers = pattern Roller() at stations` have the same structure. A rectangular grid, linear row, path, mirror or explicit list of placements is an expression. Pattern generators can also be ordinary arguments, as in the [rail](examples/rail.solid). The parser never expands a pattern. The future evaluator must check counts and the total expansion budget before allocating members.
+
+### Assemblies
+
+| Syntax | Meaning |
+|---|---|
+| `n = e [at e]` | Local part or subassembly instance with an optional initial placement |
+| `use n = part("path", ...)`, `use n = assembly("path", ...)` | External occurrence with explicit overrides. Use `definition: Name` to disambiguate a linked file. |
+| `ground r`, `override r = e` | Fix an occurrence or override a specific occurrence value |
+| `joint n = f(...)`, `mate n = f(...)`, `relation n = f(...)` | Named joints, geometric constraints and motion relationships |
+| `pose n { ... }` | Named set of joint values |
+
+Anonymous assembly relations take a bare call. The recognized names are `rigid`, `revolute`, `slider`, `cylindrical`, `pin_slot`, `planar`, `ball`, `parallel`, `perpendicular`, `angle`, `point_on_plane`, `point_on_line`, `line_on_plane`, `gear`, `rack_pinion`, `screw`, `cam`, `motion_link`, `contact` and `rigid_group`. Name a joint when another relationship must reference it. See the native [joints](../../crates/doc/src/joints.rs) and [occurrences](../../crates/doc/src/assembly.rs).
+
+### Drawings
+
+A drawing references a part or assembly through `of`. The target remains the owner of the dimensions. Give a single sheet a format with `sheet A3` or use named sheets for separate layouts. A named sheet accepts the drawing statements below except `standard` and `sheet`. Reference a view by name within its sheet.
+
+| Syntax | Meaning |
+|---|---|
+| `standard e`, `sheet e`, `sheet n = e { ... }` | Drafting standard, sheet format or named sheet |
+| `view n at e [scale e]` | Place a base view |
+| `view n placement r [at e] [scale e]` | Project relative to a view using `above`, `below`, `beside`, `left_of`, `right_of` or `from` |
+| `section n through e [at e] [scale e]`, `detail n of e [at e] [scale e]` | Cut or detail target and optional placement |
+| `dimension e [tolerance e] [at e]` | Reference a design value and optional tolerance and position |
+| `note e at e`, `bom at e`, `annotation e`, `n = e` | Positioned text, parts list or general annotation |
+
+### Reserved definitions
+
+The reader recognizes these headers and stores the exact body range in the original file. It checks delimiters, comments and string escapes only inside those bodies. They may contain units or operators from a later profile. See [future.solid](examples/future.solid).
+
+```ebnf
+stub      = ( "feature" | "query" ), name, "(", [ inputs ], ")", "->", name, opaque
+          | ( "study" | "setup" ), name, "of", reference, opaque
+          | ( "job" | "scene" | "interface" | "field" ), name, [ "of", reference ], opaque ;
+inputs    = input, { ",", input }, [ "," ] ;
+input     = name, ":", name ;
+opaque    = "{", balanced_text, "}" ;
+```
+
+A stub appears in the outline with its kind, name and location. The CLI returns a failure status and refuses edit previews for files containing stubs. Unknown top-level names and malformed headers are syntax errors. A future procedure profile can define logic inside `feature` without changing the declarative part or assembly grammar.
+
+## Proposed binding and types
 
 | Construct | Meaning and editing |
 |---|---|
@@ -50,7 +154,7 @@ A sign belongs to a unary expression. A literal handle may include one adjacent 
 | `require` | Persistent Boolean predicate with no construction effects. Labeled predicates have unique stable diagnostic names. Unlabeled predicates use their source location for reporting. |
 | `@id(n)` | Optional stable positive unsigned 64-bit identity for the feature within this definition. Decimal spellings with leading zeroes denote the same value. |
 
-Names, including labels, are unique within a part. A reference to a local declaration must follow it. Resolve locals, then registered constants and catalog names. Reject a declaration which would hide a reserved name. A member access is a role lookup on a typed result. An identifier such as `stock.top` never implies global face search. Resolve each argument by position or name exactly once, positional arguments first. Reject unknown keywords, repeated arguments, missing required inputs and wrong lengths. Keep the original argument order for edits.
+Names, including labels, are unique within their block. A reference to a local declaration must follow it. Resolve locals, then registered constants and catalog names. Reject a declaration which would hide a reserved name. A member access is a role lookup on a typed result. An identifier such as `stock.top` never implies global face search. Resolve each argument by position or name exactly once, positional arguments first. Reject unknown keywords, repeated arguments, missing required inputs and wrong lengths. Keep the original argument order for edits.
 
 Primitive types are Boolean, dimensionless scalar, integral count, length, angle and mass. Derived dimensions include area, volume and density. Profiles add time, force, stress, temperature with affine units, currency metadata, labels and materials through explicit descriptors. In particular, `N` and `MPa` are outside the first scanner. A positive integral scalar can bind a count after range checking. Reject fractional or dimensioned counts. Points, direction vectors, frames, lists, sketches, features, bodies, occurrences, face sets and measurement intervals are distinct typed values.
 
@@ -58,7 +162,7 @@ Normalize lengths to mm, angles to rad and masses to g using [SolidCraft's unit 
 
 Binary arithmetic groups to the left at its precedence level. A comparison has two operands. Equality of integers is exact. For measured geometry, compare bounds to a stated limit or use a tolerance predicate. Equality of raw approximations is insufficient evidence. Resolve math through the project's deterministic functions. Standard functions include `abs`, `min`, `max`, `sqrt`, `sin`, `cos`, `atan2`, `floor`, `ceil` and `round`. Trigonometric inputs must be angular, inverse functions return angles. Do not precompute away dependencies even if the current result is constant.
 
-## Core construction
+## Proposed core construction
 
 The initial native profile constructs a single body on right-handed axes with Z up. Stock is centered on XY with its base at Z = 0. Capture each operation's input state before it creates a new result. The receiver of an edit is the live descendant of the referenced body at that step. If a split or merge leaves several candidates, require an explicit reference. The part returns its last body-producing result. Additional roots require explicit output declarations in the multibody profile.
 
@@ -71,9 +175,9 @@ The initial native profile constructs a single body on right-handed axes with Z 
 
 For a hole of radius r centered at (x, y) in stock of width w and depth d, the independent reference is `min(w/2 − abs(x), d/2 − abs(y)) − r`. Take the minimum across all holes. This equation is a test oracle for the restricted case. The app obtains verified measurements through the kernel boundary.
 
-## Extension profiles
+## Native integration examples
 
-These examples define the design intent for later profiles. They require a versioned schema and conformance cases before release. A reader must report unavailable capabilities before applying any edit. The complete operation set comes from the [coverage plan](coverage.md), including native constructs that lack short syntax.
+The reader parses both examples below. Their native behavior requires a versioned schema and conformance cases before release. A reader must report unavailable capabilities before applying any edit. The complete operation set comes from the [coverage plan](coverage.md), including native constructs that lack short syntax.
 
 ### Sketches, geometry and construction history
 
@@ -119,4 +223,4 @@ An Interspace contract may exist before either component does. Preserve its immu
 
 Fields declare a bounded domain, coordinate frame, units, scalar meaning, inside convention and accuracy. A generic implicit function is not assumed to be a signed distance. A B-rep cut by a field states a conversion or hybrid result policy and the error budget. Preserve analytic faces and provenance where available. Refuse a requested exact export if some geometry cannot be represented. A user can request an explicitly reported approximation. Imported geometry retains its source digest and units. Parametric reconstruction creates a separate candidate with two-way comparison and rebuild evidence.
 
-The [kernel proposal](kernel.md) defines ordinary pure queries, reusable editable features and explicit jobs. Separate function bodies from the top-level document. A file with these definitions still has exactly one published root. A library export set can instead be the root in a future library profile.
+The [kernel proposal](kernel.md) defines ordinary pure queries, reusable editable features and explicit jobs. Separate function bodies from the top-level document. Treat each as a separate definition. For a package containing multiple definitions, the manifest identifies the entry by file and name.

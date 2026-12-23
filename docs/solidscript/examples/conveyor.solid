@@ -1,0 +1,73 @@
+solidscript 1
+
+// A row of replaceable guide rollers along the edge of a conveyor.
+sketch Ring on XY {
+    param diameter = 32mm
+    param bore_d = 10mm
+    outside = circle(center: [0mm, 0mm], diameter: diameter)
+    bore = circle(center: [0mm, 0mm], diameter: bore_d)
+    require wall: (diameter - bore_d) / 2 >= 3mm
+}
+
+part Sleeve {
+    param diameter = 32mm
+    param height = 24mm
+    profile = Ring(diameter: diameter)
+    @id(10) tube = extrude(profile, distance: height)
+    bore = axis(tube.inner_wall)
+}
+
+part Frame {
+    param thickness = 6mm
+    param pin_d = 9.98mm
+    sketch base on XY {
+        param width = 36mm
+        outline = rectangle(center: [0mm, 0mm], size: [width, 56mm])
+        datum = line([0mm, -28mm], [0mm, 28mm], construction: true)
+        constrain vertical(datum)
+        let centers = [[0mm, -21mm], [0mm, 21mm]]
+        mounts = pattern circle(diameter: 5.5mm) at centers
+    }
+    @id(10) plate = extrude(base, distance: thickness)
+    @id(20) pin = boss(plate.top, center: [0mm, 0mm], d: pin_d, height: 26mm)
+    shaft = axis(pin.wall)
+}
+
+assembly Roller {
+    param diameter = 32mm
+    frame = Frame()
+    roller = Sleeve(diameter: diameter)
+    ground frame
+    joint spin = revolute(frame.shaft, roller.bore, offset: 1mm)
+    require running_fit: roller.profile.bore_d > frame.pin_d
+}
+
+assembly Conveyor {
+    // Span is measured between the first and last shaft centers.
+    param span = 200mm
+    param qty = 6
+    param diameter = 32mm
+    let pitch = span / (qty - 1)
+    let stations = linear(count: qty, pitch: pitch, center: [0mm, 0mm])
+    rollers = pattern Roller(diameter: diameter) at stations
+    ground rollers[0].frame
+    require plate_gap: pitch - rollers[0].frame.base.width >= 2mm
+    require roller_gap: pitch - diameter >= 4mm
+
+    config Long {
+        span = 260mm
+    }
+}
+
+drawing Shop of Conveyor {
+    standard ISO
+    sheet A3
+    view front at [105mm, 150mm]
+    view top above front
+    view right beside front
+    section A through Conveyor.rollers[0].frame.shaft
+    dimension Conveyor.span
+    dimension Conveyor.rollers[0].roller.profile.bore.diameter tolerance H7
+    note "Check each roller for free rotation." at [20mm, 30mm]
+    bom at [300mm, 50mm]
+}

@@ -22,6 +22,8 @@ The [generated feature inventory at 23e72b50](https://github.com/tangency-labs/s
 | Extensions, forms and system | `form` `plugin` `engine` `settings` `diagnostics` | 65 | 0 | Inspect capabilities, run approved workflows and maintain installation and settings boundaries. |
 | **Total** | **55 namespaces** | **959** | **45** | **No native parity claimed yet** |
 
+The lab test `command_inventory_fits_static_paths` reads the command table and parses each ID as a dotted call. This checks spelling only. Calling an operation still requires a descriptor, an allowed context and validated arguments.
+
 To reproduce, read the command tables in `docs/features.md` at that revision, count the distinct IDs in the second column, and split on the first dot. Classify a row as planned only when its first cell marks it planned. For release checks use the actual built registry and its schemas. The document snapshot can lag or omit capabilities. Detect missing or duplicate IDs, record additions, retain retired names for migration and report every unresolved item.
 
 ## How to prove support
