@@ -15,7 +15,7 @@
 use std::collections::HashSet;
 
 use cad_values::{Loop2, Region2, Vec2};
-use solidcraft_feature_sheet_metal::{Development, HoleBend, HoleMass, HolePanel, HoleRefusal, Rigid3, Surface};
+use solidcraft_feature_sheet_metal::{Development, HoleBend, HoleMass, HolePanel, HoleRefusal, Rigid2, Rigid3, Surface};
 use solidcraft_geom::Aabb2;
 
 use crate::sheet::{PerforationRows, SheetPerforation};
@@ -66,9 +66,13 @@ impl SurfaceSheet {
         let made = self.perforations.iter().find(|p| p.feature == feature)?;
         let now = last.perforations.iter().find(|p| p.feature == feature)?;
         let clear = now.diameter / 2.0 + now.margin;
-        let off = as_read(last.field_corner(now)? + Vec2::new(clear, clear)) - now.rows.at;
-        let from = self.field_corner(made)? - self.start_corner(made).ok()??;
-        Some([from.x + off.dot(now.rows.along), from.y + off.dot(now.rows.across)])
+        let first = as_read(last.field_corner(now)? + Vec2::new(clear, clear));
+        // The place of that first hole in the rows: along them, and across.
+        let rows = Rigid2::onto(now.rows.at, now.rows.along, Vec2::ZERO, Vec2::X)?;
+        let turned_over = rows.vector(now.rows.across).y < 0.0;
+        let off = if turned_over { as_read(rows.point(first)) } else { rows.point(first) };
+        let Vec2 { x, y } = self.field_corner(made)? - self.start_corner(made).ok()?? + off;
+        Some([x, y])
     }
 
     /// Takes the flat from the panel placed at `flat`. Each perforation field stays where it is on
