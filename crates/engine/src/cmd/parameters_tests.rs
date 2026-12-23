@@ -649,6 +649,49 @@ fn favorites_survive_export_and_import() {
     assert_eq!(s.doc.param("note").map(|p| p.expr.as_str()), Some("len / 5"));
 }
 
+/// An import sets values as `parameters.change` does, so the configuration rules apply to it too:
+/// a switch parameter switches its features, and a limit marked `enforce_on_edit` holds.
+#[test]
+fn an_import_follows_the_configuration_rules_as_a_change_does() {
+    // A 10 mm cube with a 4 mm hole that `Enable` = 0 switches off; `W` is held between 5 and 40 mm.
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "Enable", "expression": "1", "unit": ""}));
+    run(&mut s, "parameters.add", json!({"name": "W", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": "W", "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.hole", json!({"position": [5, 5, 10], "diameter": 4, "name": "Hole"}));
+    let hole = s.doc.features.last().map_or(0, |f| f.id);
+    run(&mut s, "config.configure", json!({"params": ["Enable", "W"], "features": ["Hole"]}));
+    let off = json!({"type": "parameter", "parameter": "Enable", "operator": "eq", "expression": "0"});
+    run(
+        &mut s,
+        "config.rule",
+        json!({"rule": {"id": "off", "name": "Hole off", "enabled": true, "condition": off,
+            "effect": {"type": "drive_suppression", "feature": hole, "value": true}}}),
+    );
+    run(
+        &mut s,
+        "config.rule",
+        json!({"rule": {"id": "range", "name": "Width range", "enforce_on_edit": true, "condition": {"type": "always"},
+            "effect": {"type": "parameter_range", "parameter": "W", "minimum": "5 mm", "maximum": "40 mm"}}}),
+    );
+    let drilled = volume(&mut s);
+    assert!(drilled < 900.0, "the hole is cut: {drilled}");
+
+    // A value outside the limit refuses the whole table, as `parameters.change` refuses the edit.
+    let refused = err(&mut s, "parameters.import", json!({"text": "name,expression\nEnable,0\nW,90 mm\n"}));
+    assert!(refused.contains("Width range"), "{refused}");
+    assert_eq!((expr_of(&mut s, "Enable"), expr_of(&mut s, "W")), ("1".to_string(), "10 mm".to_string()));
+    assert!(rel(volume(&mut s), drilled) < 1e-9);
+
+    let r = run(&mut s, "parameters.import", json!({"text": "name,expression\nEnable,0\n"}));
+    assert_eq!(r["switched"], json!([{"feature": hole, "name": "Hole", "suppressed": true}]), "{r}");
+    assert!(rel(volume(&mut s), 1000.0) < 1e-9, "the hole is off: {}", volume(&mut s));
+    // One undo takes back the imported value and the switch.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(expr_of(&mut s, "Enable"), "1");
+    assert!(rel(volume(&mut s), drilled) < 1e-9);
+}
+
 /// A design whose only parameters are its dimensions (a sketch's dimensions, an extrude's
 /// distance) exports an empty table, since export writes user parameters only. The reply says
 /// so: how many dimension parameters were left out, and a note on what to do (#28815). With
