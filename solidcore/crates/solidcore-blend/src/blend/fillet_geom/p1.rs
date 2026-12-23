@@ -254,7 +254,7 @@ use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::CPoint;
-use crate::surface::surface::p1::get_surface_cache;
+use crate::surface::surface::p1::{cache_tolerances, make_surface_cache};
 use crate::surface::surface::p2::PointIntersection;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -1460,6 +1460,20 @@ pub struct FilletBrep {
     geoms: Vec<FilletGeom>,
     /// `m_bEditingEnabled`.
     editing_enabled: bool,
+    /// Not upstream: the knees of the end ribs built at tangent ends
+    /// ([`FilletBrep::note_end_rib_knee`]).
+    end_rib_knees: Vec<EndRibKnee>,
+}
+
+/// Not upstream: the knee of a round's end rib at a tangent end its end surface crosses at
+/// a small angle (`tangent_end_rib::TangentEndRib::knee`), as points of the rib, which the
+/// result's edge along the rib is found by once the fillet faces are in the target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EndRibKnee {
+    /// The rib's tangent end.
+    pub tangent_end: Point3,
+    /// The rib's point where the knee ends.
+    pub at: Point3,
 }
 
 impl Default for FilletBrep {
@@ -1487,7 +1501,18 @@ impl FilletBrep {
             vertexuses: BTreeMap::new(),
             geoms: Vec::new(),
             editing_enabled: true,
+            end_rib_knees: Vec::new(),
         }
+    }
+
+    /// Not upstream: notes the knee of an end rib just built ([`EndRibKnee`]).
+    pub fn note_end_rib_knee(&mut self, knee: EndRibKnee) {
+        self.end_rib_knees.push(knee);
+    }
+
+    /// Not upstream: the knees noted ([`FilletBrep::note_end_rib_knee`]), taken out.
+    pub fn take_end_rib_knees(&mut self) -> Vec<EndRibKnee> {
+        std::mem::take(&mut self.end_rib_knees)
     }
 
     /// `m_bEditingEnabled`.
@@ -2846,9 +2871,17 @@ pub fn surface_drop_point<O: SolutionObject>(
     pnt: Point3,
     approx_tol: f64,
 ) -> Result<Option<SolutionArray<O>>> {
-    // the surface cache the solves below use; a surface whose cache cannot be built
-    // (its Bezier decomposition fails, UB-166's u direction) is a null pointer here
-    if let Err(e) = get_surface_cache(k, surface, handle) {
+    // the untrimmed surface cache the solves below use (point testing is off below);
+    // during a Boolean or filleting operation match the deferred tree build instead
+    // of building and discarding a subdivision tree before the point solves; a
+    // surface whose cache cannot be built (its Bezier decomposition fails, UB-166's
+    // u direction) is a null pointer here
+    let cache_ok = if k.context.doing_boolean() {
+        cache_tolerances(k, surface).map(|_| ())
+    } else {
+        make_surface_cache(k, surface, handle).map(|_| ())
+    };
+    if let Err(e) = cache_ok {
         return Err(if e.is_unported_or_cancelled() {
             e
         } else {
@@ -3301,8 +3334,16 @@ pub(crate) fn classify_face_point_in(
         return Ok(2);
     }
 
-    // If both succeeded, check gaps.
-    if success1 {
+    // SmTol::GetZoneTol3d(pOrigFace): the face's tolerance returned as an SmZoneTol3d,
+    // used for both faces
+    let tol = zone_tol3d(k, face2::tolerance(brep, orig_face)?);
+
+    // If both succeeded, check gaps. (not upstream: only a gap past the tolerance says the
+    // point is off a face. Below it the point lies on both surfaces, and the ratio of two
+    // gaps of rounding size says nothing: a point on the new face's boundary, dropped
+    // there within a trimmed domain that ends 1e-11 short of it, went to the other face,
+    // and its rail with it, #25836.)
+    if success1 && gap1.max(gap2) > tol {
         if gap2 > 0.0 && gap1 > gap2 * 20.0 {
             return Ok(2);
         }
@@ -3313,9 +3354,6 @@ pub(crate) fn classify_face_point_in(
 
     // If we're still here, we'll have to do the more expensive point-in-Face test.
     let guess_uv = if success1 { Some(uv1) } else { None };
-    // SmTol::GetZoneTol3d(pOrigFace): the face's tolerance returned as an SmZoneTol3d,
-    // used for both faces
-    let tol = zone_tol3d(k, face2::tolerance(brep, orig_face)?);
     let (class1, stat1) = point_3d_classify(
         k, brep, orig_face, pos, tol, true, guess_uv, false, None, true,
     )?;
@@ -4970,6 +5008,50 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(!hit.is_empty());
+    }
+
+    #[test]
+    fn surface_drop_point_accepts_face_owned_surface() {
+        use solidcore_kernel::geom::assert_array::labels::FACE_TYPE;
+        use solidcore_kernel::geom::attribute::ObjectKey;
+        use solidcore_kernel::geom::object::ObjectRef;
+
+        let mut s = bilinear_patch();
+        s.set_owner(Some(ObjectRef {
+            type_code: FACE_TYPE,
+            key: ObjectKey(1),
+        }));
+        s.set_owner_zone_tol_3d(Some(1e-5));
+
+        let mut plane = Surface::from(solidcore_kernel::surface::plane::Plane::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0),
+        ));
+        plane.set_owner(Some(ObjectRef {
+            type_code: FACE_TYPE,
+            key: ObjectKey(2),
+        }));
+        plane.set_owner_zone_tol_3d(Some(1e-5));
+
+        for doing_boolean in [false, true] {
+            let mut k = Kernel::default();
+            k.context.set_doing_boolean(doing_boolean);
+            for surf in [&s, &plane] {
+                let hit = surface_drop_point(
+                    &k,
+                    surf,
+                    Some(SurfaceHandle(surf)),
+                    Point3::new(0.0, 0.0, 0.0),
+                    1e-3,
+                )
+                .expect("untrimmed surface_drop_point must not require SmFace")
+                .expect("point lies on surface");
+                assert!(!hit.is_empty());
+            }
+        }
     }
 
     /// #19827 (TE-B-F1): a start point that drops onto one surface but not the other gives
