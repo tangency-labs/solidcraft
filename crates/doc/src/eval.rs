@@ -19573,7 +19573,7 @@ fn blend_raw(
         _ => None,
     };
     // And what it does at the far edge of a face it is bigger than (#36390), for the same reason.
-    let _overflow_scope = match &f.kind {
+    let overflow_scope = match &f.kind {
         FeatureKind::Chamfer { overflow, .. } => Some(kernel::fillet_overflow_scope(overflow.kernel())),
         _ => None,
     };
@@ -19653,6 +19653,11 @@ fn blend_raw(
         FeatureKind::Chamfer { distance2, angle, flip, .. } => (chamfer_with(vals, &mb.body, edges, r, distance2, angle, *flip)?, input),
         _ => return Err(DocError::Invalid("blend".into())),
     };
+    // A chamfer wider than a face beside its edge that could not end on that face's far edge is
+    // built cut past it, and says so.
+    if overflow_scope.as_ref().is_some_and(kernel::FilletOverflowScope::cut_past) {
+        append_warning(warning, KEEP_EDGES_CHAMFER_CUT_PAST.to_string());
+    }
     Ok((nb, from, used, tapered))
 }
 
@@ -37529,7 +37534,12 @@ fn eval_feature_kind(
             for res in group_results {
                 let BlendGroupOut { ti, nb, edges, used, tapered, middles, group_notes, rounds: own } = res?;
                 rounds.extend(own);
-                notes.extend(group_notes);
+                // (several bodies' chamfers that cut past say so once)
+                for note in group_notes {
+                    if note != KEEP_EDGES_CHAMFER_CUT_PAST || !notes.contains(&note) {
+                        notes.push(note);
+                    }
+                }
                 reduced |= used.is_some();
                 fitted.extend(used.unwrap_or_else(|| vec![r; edges.len()]));
                 tapered_all.extend(tapered);

@@ -84,6 +84,8 @@ pub struct OverflowScope {
     before: Overflow,
     /// [`solidcore_ops::edges_kept`] when the scope was made.
     kept_at: u64,
+    /// [`solidcore_ops::chamfers_cut_past`] when the scope was made.
+    cut_at: u64,
 }
 
 impl OverflowScope {
@@ -93,6 +95,14 @@ impl OverflowScope {
     #[must_use]
     pub fn kept_edges(&self) -> bool {
         solidcore_ops::edges_kept() != self.kept_at
+    }
+
+    /// Whether a chamfer made on this thread since the scope was made was to keep edges, was
+    /// wider than a face beside its edge and cut past that face's far edge all the same
+    /// ([`solidcore_ops::chamfers_cut_past`]).
+    #[must_use]
+    pub fn cut_past(&self) -> bool {
+        solidcore_ops::chamfers_cut_past() != self.cut_at
     }
 }
 
@@ -104,7 +114,7 @@ impl Drop for OverflowScope {
 
 /// This thread's blends take `overflow` until the returned scope is dropped.
 pub fn overflow_scope(overflow: Overflow) -> OverflowScope {
-    OverflowScope { before: OVERFLOW.with(|o| o.replace(overflow)), kept_at: solidcore_ops::edges_kept() }
+    OverflowScope { before: OVERFLOW.with(|o| o.replace(overflow)), kept_at: solidcore_ops::edges_kept(), cut_at: solidcore_ops::chamfers_cut_past() }
 }
 
 /// The [`Overflow`] this thread's blends take now.
