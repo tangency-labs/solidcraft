@@ -758,6 +758,60 @@ pub fn map_dir_expr(m: &Mat, d: &mut crate::DirExpr) {
     map_exprs(&rotation, d, "");
 }
 
+/// One piece of a feature's world geometry moved by `m`.
+fn map_geometry(m: &Mat, g: crate::walk::GeoItemMut<'_>) {
+    use crate::feature_geometry::Geo;
+    match g {
+        Geo::Pick(p) | Geo::Pos(p) => *p = apply_point(m, *p),
+        Geo::Dir(v) => *v = apply_vector(m, *v),
+        Geo::Plane(p) => map_plane_ref(m, p),
+        Geo::Construct(r) => map_geo_ref(m, r),
+        Geo::Placement(e) => map_point_expr(m, e),
+        Geo::DirExpr(d) => map_dir_expr(m, d),
+        // An Emboss cylinder is picked in its component's frame (`EmbossFace`).
+        Geo::Pinned(_) | Geo::Profiles(..) => {}
+    }
+}
+
+impl crate::AxisRef {
+    /// Map the axis's world geometry by `m`, as [`FeatureKind::transform_geometry`] maps that of
+    /// a Revolve which has it: the pick of an edge or face, the origin and direction of a stated
+    /// line. A sketch's line or axis, a construction axis and X, Y or Z are the component's own.
+    pub fn transform_geometry(&mut self, m: &Mat) {
+        use crate::walk::Walk;
+        self.walk_geometry_mut(&mut |g| map_geometry(m, g));
+    }
+
+    /// The axis as the line it is in the frame of `component` of `doc`, for an axis fixed in
+    /// that frame: X, Y or Z, an origin axis of a placement, and a line stated in numbers, as it
+    /// is. [`Self::transform_geometry`] carries the line as it carries any stated in numbers,
+    /// where it would leave X, Y, Z and an origin axis as they are. `None` for an axis on a
+    /// sketch, a construction axis, an edge or a face, which goes with what it is on, and for an
+    /// origin axis that is not found.
+    pub fn fixed_line(&self, doc: &Document, component: u64) -> Option<Self> {
+        let (origin, direction) = match self {
+            Self::Line { .. } => return Some(self.clone()),
+            Self::World { axis } => (Vec3::ZERO, crate::eval::world_axis(axis).ok()?.1),
+            Self::Model { geo: crate::construct::GeoRef::Datum { datum } } => match crate::construct::resolve_datum_in(doc, datum, component).ok()? {
+                crate::construct::ConstructGeom::Axis { origin, dir } => (origin, dir),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(Self::Line { origin: crate::point_expr(origin), dir: crate::Dir(direction) })
+    }
+}
+
+impl crate::forms::Pipe {
+    /// Map the record's world geometry by `m`, as [`FeatureKind::transform_geometry`] maps that
+    /// of the Form which has it: the picks of its source's edges and its revolve axis's
+    /// geometry.
+    pub fn transform_geometry(&mut self, m: &Mat) {
+        use crate::walk::Walk;
+        self.walk_geometry_mut(&mut |g| map_geometry(m, g));
+    }
+}
+
 impl FeatureKind {
     /// The feature moved into another component by `m`, as [`Self::transform_geometry`] moves it,
     /// except where its points are kept on the bodies they lie on (a Surface Extend saved since
@@ -796,18 +850,8 @@ impl FeatureKind {
         if matches!(self, FeatureKind::CapturePosition { .. }) {
             return;
         }
-        use crate::feature_geometry::Geo;
         use crate::walk::Walk;
-        self.walk_geometry_mut(&mut |g| match g {
-            Geo::Pick(p) | Geo::Pos(p) => *p = apply_point(m, *p),
-            Geo::Dir(v) => *v = apply_vector(m, *v),
-            Geo::Plane(p) => map_plane_ref(m, p),
-            Geo::Construct(r) => map_geo_ref(m, r),
-            Geo::Placement(e) => map_point_expr(m, e),
-            Geo::DirExpr(d) => map_dir_expr(m, d),
-            // An Emboss cylinder is picked in its component's frame (`EmbossFace`).
-            Geo::Pinned(_) | Geo::Profiles(..) => {}
-        });
+        self.walk_geometry_mut(&mut |g| map_geometry(m, g));
         // A given net's control points move with the frame, its weights stay: a B-spline surface
         // is invariant under an affine map of its points, so the face is the net's surface moved.
         if let FeatureKind::SurfaceFromNet { net } = self

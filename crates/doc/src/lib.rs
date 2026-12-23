@@ -354,6 +354,7 @@ pub use eval::through_all_side;
 pub use eval::to_end_is_flat;
 pub use eval::to_object_body;
 pub use eval::with_placed_copies;
+pub use eval::world_axis_in_plane;
 pub use eval::world_body_paths;
 pub use eval::world_state;
 pub use eval::world_state_as_designed;

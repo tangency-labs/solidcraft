@@ -2,6 +2,7 @@
 //! Reported deviation is a sampled check on the next refinement level, not a bound: between points
 //! at the same parameters, or to the nearest point of the patch where no fit passes that way.
 use super::{Cage, Result, bad};
+use cad_geom::cage_limit::VertexRule;
 use cad_values::Vec3;
 use solidcraft_geom::bspline::NurbsSurface;
 use solidcraft_geom::prelude::*;
@@ -202,7 +203,6 @@ impl Cage {
         let mut out = Vec::with_capacity(self.points.len());
         for (v, &p) in self.points.iter().enumerate() {
             let edges = topology.incident.get(v).ok_or_else(|| bad("invalid vertex"))?;
-            let mut boundary = Vec::new();
             let mut neighbors = Vec::with_capacity(edges.len());
             let mut faces = BTreeSet::new();
             let mut sharp_neighbors = Vec::new();
@@ -220,9 +220,6 @@ impl Cage {
                 }
                 neighbors.push(q);
                 faces.extend(edge.faces.iter().copied());
-                if edge.faces.len() == 1 {
-                    boundary.push(q);
-                }
                 if edge.faces.len() == 1 || sharp_edges.contains(&super::key(edge.a, edge.b)) {
                     sharp_neighbors.push(q);
                 }
@@ -231,17 +228,16 @@ impl Cage {
                 out.push(self.corner_limit(v)?);
                 continue;
             }
-            if sharp_neighbors.len() > 2 || sharp_vertices.contains(&v) {
-                out.push(p);
-                continue;
-            }
-            if let [a, b] = sharp_neighbors.as_slice() {
-                out.push(crease_limit(p, [*a, *b]));
-                continue;
-            }
-            if let [a, b] = boundary.as_slice() {
-                out.push(crease_limit(p, [*a, *b]));
-                continue;
+            match (VertexRule::of(sharp_vertices.contains(&v), sharp_neighbors.len()), sharp_neighbors.as_slice()) {
+                (VertexRule::Corner, _) => {
+                    out.push(p);
+                    continue;
+                }
+                (VertexRule::Crease, &[a, b]) => {
+                    out.push(crease_limit(p, [a, b]));
+                    continue;
+                }
+                _ => {}
             }
             let mut diagonals = Vec::with_capacity(faces.len());
             for f in faces {
