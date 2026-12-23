@@ -394,7 +394,7 @@ pub(crate) struct Help {
 }
 
 /// `ui.render {path?, width?, height?, grid?, axes?, labels?, supersample?, isolate?, hide?,
-/// opacity?}`: `grid` and `axes` as the window shows them when left out; `supersample` 1 or 2, the
+/// opacity?, fit?}`: `grid` and `axes` as the window shows them when left out; `supersample` 1 or 2, the
 /// device's default when left out.
 #[derive(Deserialize)]
 pub(crate) struct Render {
@@ -411,6 +411,8 @@ pub(crate) struct Render {
     pub isolate: Option<Value>,
     pub hide: Option<Value>,
     pub opacity: Option<Value>,
+    /// Frame what this picture shows, looking the way the window does; the window's view stays.
+    pub fit: Option<bool>,
 }
 
 impl Render {
