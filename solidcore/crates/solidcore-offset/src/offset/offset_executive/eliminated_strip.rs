@@ -218,7 +218,7 @@ fn mixed_strip_closes(strip: Plane, n1: Plane, n2: Plane, d: f64, tol: f64, para
     let mut u = across * (1.0 / length);
     let mut width = u.dot(x2 - x1);
     if width < 0.0 {
-        u = u * -1.0;
+        u *= -1.0;
         width = -width;
     }
     let taken = d * (u.dot(n2.normal) / (1.0 + c2) - u.dot(n1.normal) / (1.0 + c1));
