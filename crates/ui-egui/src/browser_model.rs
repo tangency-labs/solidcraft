@@ -389,7 +389,8 @@ impl Model {
 /// Inactive (suppressed or rolled-back) pattern copies are skipped because `active_occurrences`
 /// already excludes them. Opposite-hand mirrors (`copy.component != source.component`) create a
 /// separate component definition with its own bodies and features, so they stay listed on their
-/// own Browser row.
+/// own Browser row. So does a copy put in a Browser group its source is not in: hidden, it would
+/// leave that group without it, or empty.
 pub(super) fn pattern_copy_map(doc: &Document) -> (HashMap<u64, u64>, HashMap<u64, usize>) {
     let mut active_info: HashMap<u64, (u64, u64)> = HashMap::new();
     for o in doc.active_occurrences() {
@@ -422,6 +423,11 @@ pub(super) fn pattern_copy_map(doc: &Document) -> (HashMap<u64, u64>, HashMap<u6
         return (HashMap::new(), HashMap::new());
     }
 
+    let mut groups = HashMap::new();
+    for group in doc.browser_groups.iter().filter(|g| g.folder == "components") {
+        groups.extend(group.item_keys().filter_map(|key| Some((key.parse::<u64>().ok()?, group.id))));
+    }
+
     let mut copy_sources: HashMap<u64, u64> = HashMap::with_capacity(direct.len());
     let mut source_copy_counts: HashMap<u64, usize> = HashMap::new();
     for &copy in direct.keys() {
@@ -436,7 +442,8 @@ pub(super) fn pattern_copy_map(doc: &Document) -> (HashMap<u64, u64>, HashMap<u6
             }
             curr = next;
         }
-        if !cycled && curr != copy {
+        let in_another_group = groups.get(&copy).is_some_and(|group| groups.get(&curr) != Some(group));
+        if !cycled && curr != copy && !in_another_group {
             copy_sources.insert(copy, curr);
             *source_copy_counts.entry(curr).or_insert(0) += 1;
         }

@@ -34,6 +34,10 @@ pub(super) struct Node {
 /// A row in a component's placed children: a placement path, or a `"components"` browser group.
 pub(super) enum ComponentRow {
     Placement(Vec<u64>),
+    /// A pattern or mirror copy that is not drawn: its source row stands for it. It keeps its
+    /// place here, so a new order saved from these rows doesn't lose it, and a group that is
+    /// picked or pointed at still takes it.
+    Hidden(Vec<u64>),
     Group(ComponentGroup),
 }
 
@@ -41,6 +45,7 @@ impl ComponentRow {
     pub fn count(&self) -> usize {
         match self {
             ComponentRow::Placement(_) => 1,
+            ComponentRow::Hidden(_) => 0,
             ComponentRow::Group(g) => g.count,
         }
     }
@@ -50,7 +55,7 @@ pub(super) struct ComponentGroup {
     pub id: solidcraft_engine::doc::ids::ObjectId,
     pub key: String,
     pub label: String,
-    /// How many placements it holds, groups inside it included.
+    /// How many placements it lists, groups inside it included.
     pub count: usize,
     pub rows: Vec<ComponentRow>,
 }
@@ -58,13 +63,14 @@ pub(super) struct ComponentGroup {
 fn collect_placements<'a>(rows: &'a [ComponentRow], out: &mut Vec<&'a [u64]>) {
     for r in rows {
         match r {
-            ComponentRow::Placement(p) => out.push(p.as_slice()),
+            ComponentRow::Placement(p) | ComponentRow::Hidden(p) => out.push(p.as_slice()),
             ComponentRow::Group(g) => collect_placements(&g.rows, out),
         }
     }
 }
 
 impl ComponentGroup {
+    /// Every placement in it, hidden copies included.
     pub fn placements(&self) -> Vec<&[u64]> {
         let mut all = Vec::new();
         collect_placements(&self.rows, &mut all);
@@ -74,33 +80,38 @@ impl ComponentGroup {
     pub fn any_placement(&self, test: &impl Fn(&[u64]) -> bool) -> bool {
         self.rows.iter().any(|r| match r {
             ComponentRow::Placement(p) => test(p),
+            ComponentRow::Hidden(_) => false,
             ComponentRow::Group(g) => g.any_placement(test),
         })
     }
 
     pub fn any_group(&self, test: &impl Fn(solidcraft_engine::doc::ids::ObjectId) -> bool) -> bool {
         self.rows.iter().any(|r| match r {
-            ComponentRow::Placement(_) => false,
+            ComponentRow::Placement(_) | ComponentRow::Hidden(_) => false,
             ComponentRow::Group(g) => test(g.id) || g.any_group(test),
         })
     }
 }
 
+/// The rows of a component's placed children, groups and hidden copies included, and the order
+/// of its top level.
 fn arrange_components(
     doc: &Document,
     comp: u64,
     prefix: &str,
-    children: &[Vec<u64>],
+    children: Vec<ComponentRow>,
 ) -> (Vec<ComponentRow>, Vec<solidcraft_engine::doc::BrowserEntry>) {
     use solidcraft_engine::doc::BrowserEntry;
     let mut index: HashMap<String, usize> = HashMap::with_capacity(children.len());
-    for (i, path) in children.iter().enumerate() {
-        if let Some(id) = path.last() {
+    for (i, row) in children.iter().enumerate() {
+        if let ComponentRow::Placement(path) | ComponentRow::Hidden(path) = row
+            && let Some(id) = path.last()
+        {
             index.entry(id.to_string()).or_insert(i);
         }
     }
-    let mut pool: Vec<Option<Vec<u64>>> = children.iter().cloned().map(Some).collect();
-    let mut take = |key: &str| index.get(key).and_then(|i| pool.get_mut(*i)?.take()).map(ComponentRow::Placement);
+    let mut pool: Vec<Option<ComponentRow>> = children.into_iter().map(Some).collect();
+    let mut take = |key: &str| index.get(key).and_then(|i| pool.get_mut(*i)?.take());
     fn build(
         doc: &Document,
         comp: u64,
@@ -136,11 +147,11 @@ fn arrange_components(
             BrowserEntry::Item(k) => rows.extend(take(&k)),
         }
     }
-    rows.extend(pool.into_iter().flatten().map(ComponentRow::Placement));
+    rows.extend(pool.into_iter().flatten());
     let top_order = rows
         .iter()
         .filter_map(|r| match r {
-            ComponentRow::Placement(p) => p.last().map(|id| BrowserEntry::item(&id.to_string())),
+            ComponentRow::Placement(p) | ComponentRow::Hidden(p) => p.last().map(|id| BrowserEntry::item(&id.to_string())),
             ComponentRow::Group(g) => Some(BrowserEntry::Group(g.id)),
         })
         .collect();
@@ -291,8 +302,8 @@ impl Cache {
         for (i, occurrence) in app.session.doc.occurrences.iter().enumerate() {
             self.ids.insert(occurrence.id, i);
         }
-        let root_children = self.children(app, 0, &[], solidcraft_engine::doc::MAX_PLACEMENTS);
-        let (component_rows, component_top_order) = arrange_components(&app.session.doc, 0, "c0", &root_children);
+        let (root_children, root_rows) = self.children(app, 0, &[], solidcraft_engine::doc::MAX_PLACEMENTS);
+        let (component_rows, component_top_order) = arrange_components(&app.session.doc, 0, "c0", root_rows);
         self.root = Node {
             name: component_name(app, 0),
             key: "c0".into(),
@@ -345,24 +356,32 @@ impl Cache {
         true
     }
 
-    fn children(&self, app: &SolveApp, component: u64, path: &[u64], remaining: usize) -> Vec<Vec<u64>> {
-        let Some(model) = app.tree.model.as_ref() else { return Vec::new() };
-        let Some(children) = model.children.get(&component) else { return Vec::new() };
+    /// The placements in `component`, placed at `path`: those the Browser lists, at most
+    /// `remaining`, and a row for each of them and for each copy hidden under its source.
+    fn children(&self, app: &SolveApp, component: u64, path: &[u64], remaining: usize) -> (Vec<Vec<u64>>, Vec<ComponentRow>) {
+        let (mut listed, mut rows) = (Vec::new(), Vec::new());
+        let Some(model) = app.tree.model.as_ref() else { return (listed, rows) };
+        let Some(children) = model.children.get(&component) else { return (listed, rows) };
         if path.len() >= 64 {
-            return Vec::new();
+            return (listed, rows);
         }
         let hide_copies = crate::browser::hide_pattern_copies(app);
-        children
-            .iter()
-            .filter(|id| !path.contains(id) && (!hide_copies || !model.copy_sources.contains_key(id)))
-            .take(remaining)
-            .map(|id| {
-                let mut child = Vec::with_capacity(path.len() + 1);
-                child.extend_from_slice(path);
-                child.push(*id);
-                child
-            })
-            .collect()
+        for id in children.iter().filter(|id| !path.contains(id)) {
+            let hidden = hide_copies && model.copy_sources.contains_key(id);
+            if !hidden && listed.len() >= remaining {
+                break;
+            }
+            let mut child = Vec::with_capacity(path.len() + 1);
+            child.extend_from_slice(path);
+            child.push(*id);
+            if hidden {
+                rows.push(ComponentRow::Hidden(child));
+            } else {
+                rows.push(ComponentRow::Placement(child.clone()));
+                listed.push(child);
+            }
+        }
+        (listed, rows)
     }
 
     /// Index of `component` in `app.session.doc.components`, cached once per document snapshot.
@@ -413,10 +432,10 @@ impl Cache {
                 tooltip.push_str(&solidcraft_ui_text::format("browser.hidden_pattern_copies_other", &[("count", &hidden_copies.to_string())]));
             }
         }
-        let children = self.children(app, component, path, solidcraft_engine::doc::MAX_PLACEMENTS.saturating_sub(self.scheduled));
+        let (children, child_rows) = self.children(app, component, path, solidcraft_engine::doc::MAX_PLACEMENTS.saturating_sub(self.scheduled));
         self.scheduled += children.len();
         let key = occurrence_key(path);
-        let (component_rows, component_top_order) = arrange_components(&doc, component, &key, &children);
+        let (component_rows, component_top_order) = arrange_components(&doc, component, &key, child_rows);
         Some((
             path.to_vec(),
             Node {

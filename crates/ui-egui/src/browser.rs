@@ -2946,6 +2946,7 @@ fn component_level(
                 occurrence_rows(app, rows, parent_comp, child_path, depth, holder, top, acts, cache);
                 continue;
             }
+            cache::ComponentRow::Hidden(_) => continue,
             cache::ComponentRow::Group(g) => g,
         };
         let (id, gkey) = (group.id, &group.key);

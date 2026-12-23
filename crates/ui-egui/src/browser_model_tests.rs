@@ -1619,3 +1619,61 @@ fn render_source_row_keeps_hidden_copy_count_alongside_face_appearance_count() {
     let texts = painted_texts(&h);
     assert!(texts.iter().any(|t| t == "×6 · 1 face"), "Render source row keeps ×6 alongside face count: {texts:?}");
 }
+
+/// A copy put in a Browser group its source is not in keeps its row, so the group shows what it
+/// holds and the source counts only the copies it stands for. A copy in its source's group is
+/// hidden like any other, and picking that group still takes its body.
+#[test]
+fn a_copy_grouped_apart_from_its_source_keeps_its_row() {
+    let mut h = Harness::new();
+    let (_plate, screw, copies, bracket, mirror) = synthetic_pattern_and_mirror_assembly(&mut h);
+    let keys = |ids: &[u64]| ids.iter().map(u64::to_string).collect::<Vec<_>>();
+    h.app.run("browser.group", json!({"folder": "components", "name": "Spares", "items": keys(&copies[..2])})).unwrap();
+    h.app.run("browser.group", json!({"folder": "components", "name": "Brackets", "items": keys(&[bracket, mirror])})).unwrap();
+    h.frames(4);
+    let drawn: Vec<Vec<u64>> = super::drawn_occurrences().into_iter().map(|(path, ..)| path).collect();
+    for id in [copies[0], copies[1], screw, bracket] {
+        assert!(drawn.contains(&vec![id]), "{id} has a row: {drawn:?}");
+    }
+    for id in [copies[2], copies[3], copies[4], mirror] {
+        assert!(!drawn.contains(&vec![id]), "{id} is under its source: {drawn:?}");
+    }
+    let texts = painted_texts(&h);
+    assert!(texts.iter().any(|t| t == "×4") && !texts.iter().any(|t| t == "×6"), "the screw stands for itself and three copies: {texts:?}");
+
+    let mut cache = super::cache::Cache::default();
+    cache.prepare(&h.app);
+    let group = |name: &str| {
+        cache.root.component_rows.iter().find_map(|r| match r {
+            super::cache::ComponentRow::Group(g) if g.label == name => Some((g.count, g.placements())),
+            _ => None,
+        })
+    };
+    assert_eq!(group("Spares"), Some((2, vec![&[copies[0]][..], &[copies[1]][..]])));
+    assert_eq!(group("Brackets"), Some((1, vec![&[bracket][..], &[mirror][..]])), "one row, both placements");
+}
+
+/// A row dragged to another place saves an order that still names the hidden copies where they
+/// were, so turning the preference off shows them there and not at the end.
+#[test]
+fn dragging_a_row_keeps_the_saved_place_of_the_hidden_copies() {
+    let mut h = Harness::new();
+    let (plate, screw, copies, bracket, mirror) = synthetic_pattern_and_mirror_assembly(&mut h);
+    let entries = |ids: &[u64]| ids.iter().map(|id| solidcraft_engine::doc::BrowserEntry::item(&id.to_string())).collect::<Vec<_>>();
+    let mut before = vec![plate, screw];
+    before.extend(&copies);
+    before.extend([mirror, bracket]);
+    let order: Vec<String> = before.iter().map(u64::to_string).collect();
+    h.app.run("browser.order", json!({"folder": "components", "order": order})).unwrap();
+    h.frames(4);
+
+    let row = |id: u64| crate::scenario::handle_at(&format!("row:occurrence:{id}")).unwrap();
+    let (from, to) = (row(bracket), row(plate));
+    assert_eq!(h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": to.x, "y1": to.y - 10.0, "steps": 12}))["ok"], true);
+    h.frames(4);
+
+    let mut after = vec![bracket, plate, screw];
+    after.extend(&copies);
+    after.push(mirror);
+    assert_eq!(h.app.session.doc.browser_order.get("0/components"), Some(&entries(&after)), "only the bracket moved");
+}
