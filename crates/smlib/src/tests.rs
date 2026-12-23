@@ -246,6 +246,7 @@ const ANSWERING: &[&str] = &[
     "bounds",
     "edge_face_distance",
     "curve_face_gap_bound",
+    "curve_face_side_gap_bound",
     "area",
     "is_manifold_solid",
     "tagged",
