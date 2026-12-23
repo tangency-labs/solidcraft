@@ -2640,7 +2640,7 @@ fn a_ball_that_touches_a_bends_tangent_lines_is_cut() {
 fn folded_hooks(s: &Session) -> Vec<Vec3> {
     let state = s.model.state();
     let Some(plate) = state.bodies.iter().find(|b| b.name == "Plate") else { panic!("no plate") };
-    let record = plate.body.record();
+    let record = plate.body.try_record().unwrap();
     let q = solidcraft_kernel::query::Query::new(record);
     // Each end of each edge: the edge's faces, the point, and the way from it along the edge.
     let mut ends: Vec<(Vec<usize>, Vec3, Vec3)> = Vec::new();
