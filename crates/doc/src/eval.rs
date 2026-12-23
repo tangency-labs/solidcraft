@@ -38476,7 +38476,7 @@ fn eval_feature_kind(
             }
             // Column-major: scale about the point, along the turned axes when the factors differ.
             let along = turn.as_ref().filter(|_| k != [k[0]; 3]);
-            let m = kernel::affine::scaling(o.into(), k, along);
+            let m = kernel::affine::scaling_along(o.into(), k, along);
             let mut indices = Vec::with_capacity(resolved_bodies.len());
             let mut prep_err: Option<DocError> = None;
             let mut seen = std::collections::HashSet::with_capacity(resolved_bodies.len());

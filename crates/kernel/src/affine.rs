@@ -28,7 +28,7 @@ pub fn linear_determinant(matrix: &Matrix) -> f64 {
 
 /// The scale by `factors` that keeps `fixed`, along X, Y and Z or, with `turn`, along the
 /// directions that rotation gives them.
-pub fn scaling(fixed: [f64; 3], factors: [f64; 3], turn: Option<&Matrix>) -> Matrix {
+pub fn scaling_along(fixed: [f64; 3], factors: [f64; 3], turn: Option<&Matrix>) -> Matrix {
     cad_geom::affine::scaling(fixed, factors, turn)
 }
 
