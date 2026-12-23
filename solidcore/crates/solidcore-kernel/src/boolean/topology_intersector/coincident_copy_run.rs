@@ -284,7 +284,8 @@ fn copied_by_coincident_pair<O: ClassObject>(
             face::p2::tolerance(tb, tf)?,
         );
         if b_surface.same_analytic_surface(t_surface, tol, &region) != Some(true)
-            && !b_surface.is_one_wall_inside(t_surface, reach, &region)
+            && (k.caches.leaning_walls_apart.get()
+                || !b_surface.is_one_wall_inside(t_surface, reach, &region))
         {
             continue;
         }

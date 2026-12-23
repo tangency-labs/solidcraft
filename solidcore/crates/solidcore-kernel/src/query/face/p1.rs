@@ -145,7 +145,9 @@ pub fn surface_comparison_extent(
 /// Not upstream (#36787): whether two faces lie on round walls that are one where the faces
 /// meet: [`Surface::is_one_wall_inside`] over the box both faces reach, within the tolerance
 /// the intersector meets the two faces with. Two walls whose axes lean apart by a hair part
-/// beyond any tolerance far along them, where only one of the faces goes.
+/// beyond any tolerance far along them, where only one of the faces goes. Walls standing end to
+/// end share a rim and no wall ([`Surface::axis_runs_farther_than`]). `false` throughout a
+/// boolean's second try with such walls apart (`Caches::leaning_walls_apart`).
 ///
 /// # Errors
 ///
@@ -157,6 +159,9 @@ pub fn faces_share_one_wall(
     other: &Brep,
     other_face: FaceId,
 ) -> Result<bool> {
+    if k.caches.leaning_walls_apart.get() {
+        return Ok(false);
+    }
     let (Some(a), Some(b)) = (fp2::surface(brep, face)?, fp2::surface(other, other_face)?) else {
         return Ok(false);
     };
@@ -169,10 +174,76 @@ pub fn faces_share_one_wall(
         calculate_bounding_box(k, brep, face, false)?,
         calculate_bounding_box(k, other, other_face, false)?,
     );
-    // (disjoint boxes share nothing)
-    Ok(box_a
-        .intersect(&box_b)
-        .is_ok_and(|both| a.is_one_wall_inside(b, reach, &both)))
+    Ok(walls_are_one(a, b, reach, &box_a, &box_b))
+}
+
+/// Not upstream (#36787): whether the surfaces of two faces with the boxes `box_a` and `box_b`
+/// (grown by the faces' tolerances, whose sum is `reach`) are one round wall where both boxes
+/// reach. Disjoint boxes share nothing, and walls standing end to end share a rim no thicker
+/// than `reach`, not a wall.
+pub(crate) fn walls_are_one(
+    a: &Surface,
+    b: &Surface,
+    reach: f64,
+    box_a: &Extent3d,
+    box_b: &Extent3d,
+) -> bool {
+    box_a.intersect(box_b).is_ok_and(|both| {
+        a.axis_runs_farther_than(2.0 * reach, &both) && a.is_one_wall_inside(b, reach, &both)
+    })
+}
+
+/// Not upstream (#36787): whether faces of two of `breps` share one round wall
+/// ([`faces_share_one_wall`]) that is not the same surface to within a thousandth of that
+/// tolerance: the walls a boolean's second try keeps apart.
+///
+/// # Errors
+///
+/// Those of the faces' surfaces, tolerances and bounding boxes.
+pub(crate) fn breps_share_a_leaning_wall(k: &Kernel, breps: &[&Brep]) -> Result<bool> {
+    struct Wall<'a> {
+        surface: &'a Surface,
+        tolerance: f64,
+        extent: Extent3d,
+    }
+    fn walls<'a>(k: &Kernel, brep: &'a Brep) -> Result<Vec<Wall<'a>>> {
+        let mut out = Vec::new();
+        for face in brep.faces().ids() {
+            let Some(surface) = fp2::surface(brep, face)? else {
+                continue;
+            };
+            if matches!(surface.kind(), SurfaceKind::Cone(_)) {
+                out.push(Wall {
+                    surface,
+                    tolerance: fp2::tolerance(brep, face)?,
+                    extent: calculate_bounding_box(k, brep, face, false)?,
+                });
+            }
+        }
+        Ok(out)
+    }
+    if k.caches.leaning_walls_apart.get() {
+        return Ok(false);
+    }
+    let one_and_leaning = |a: &Wall<'_>, b: &Wall<'_>| {
+        let reach = xsect_tol_3d_from_zones(k, a.tolerance, b.tolerance);
+        walls_are_one(a.surface, b.surface, reach, &a.extent, &b.extent)
+            && a.surface
+                .same_analytic_surface(b.surface, reach * 1e-3, &a.extent.union(&b.extent))
+                != Some(true)
+    };
+    let mut before: Vec<Wall<'_>> = Vec::new();
+    for brep in breps {
+        let own = walls(k, brep)?;
+        if own
+            .iter()
+            .any(|a| before.iter().any(|b| one_and_leaning(b, a)))
+        {
+            return Ok(true);
+        }
+        before.extend(own);
+    }
+    Ok(false)
 }
 
 /// Not upstream: whether the definitions show the surfaces of two faces to be different

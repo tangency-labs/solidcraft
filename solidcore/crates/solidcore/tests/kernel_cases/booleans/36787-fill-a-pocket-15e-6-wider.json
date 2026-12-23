@@ -1,0 +1,54 @@
+{
+  "area": "booleans",
+  "case": "36787-fill-a-pocket-15e-6-wider",
+  "sources": [
+    "tangency-labs/solidcraft#36787"
+  ],
+  "what": "a 40 x 40 x 11.48 block with a blind pocket of radius 1.94, 2 deep, and a cylinder of radius 1.940015, 6.19 high, joined from its floor; the two walls are 1.5e-5 apart and the wider one makes no closed rim with the pocket's when they are taken as one",
+  "calls": [
+    {
+      "op": "boolean_tagged",
+      "inputs": [
+        "b6",
+        "b9"
+      ],
+      "outputs": [
+        "b99"
+      ],
+      "params": {
+        "op": "union"
+      }
+    }
+  ],
+  "bodies": {
+    "b6": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b9": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "records": "36787-fill-a-pocket-15e-6-wider.bodies.json.gz",
+  "params": {},
+  "result": [
+    {
+      "body": "A",
+      "made": "b99"
+    }
+  ],
+  "expected": {
+    "body_count": 1,
+    "faces": 8,
+    "volume_mm3": 18417.542061190765,
+    "source": "analytic",
+    "method": "the pocket is filled and the cylinder stands 6.19 - 2 = 4.19 above the block: V = 40*40*11.48 + pi*1.940015^2*4.19 = 18417.542061. Faces: 6 of the block, 1 wall and 1 top = 8",
+    "sources": [
+      "tangency-labs/solidcraft#36787"
+    ],
+    "what": "a 40 x 40 x 11.48 block with a blind pocket of radius 1.94, 2 deep, and a cylinder of radius 1.940015, 6.19 high, joined from its floor; the two walls are 1.5e-5 apart and the wider one makes no closed rim with the pocket's when they are taken as one"
+  },
+  "operation_expressible": true,
+  "expressible": true
+}

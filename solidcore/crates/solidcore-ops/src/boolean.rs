@@ -58,6 +58,46 @@ pub enum BooleanOp {
     Intersect,
 }
 
+/// `run` on `operands`; where it is refused, by the kernel or by the result's own tests, and two
+/// of the operands share a round wall within a hair ([`sm::leaning_walls_copies`], #36787), once
+/// more on copies of them with such walls kept apart, and that answer stands. The boolean takes
+/// the two walls as one, and their rims can stand farther apart than the result may carry.
+fn past_leaning_walls(
+    k: &mut Kernel,
+    operands: Vec<Brep>,
+    mut run: impl FnMut(&mut Kernel, Vec<Brep>) -> KernelResult<Done>,
+) -> KernelResult<Done> {
+    let copies = match sm::leaning_walls_copies(k, &operands.iter().collect::<Vec<_>>()) {
+        Err(e) if sm::stopped(&e) => return Err(e),
+        copies => copies.unwrap_or(None),
+    };
+    let first = run(k, operands);
+    let refused = match &first {
+        Ok(Done::Refused(_)) => true,
+        Ok(_) => false,
+        Err(e) => !sm::stopped(e),
+    };
+    match copies {
+        Some(copies) if refused => k.with_leaning_walls_apart(|k| run(k, copies)),
+        _ => first,
+    }
+}
+
+/// [`past_leaning_walls`] of two operands.
+fn pair_past_leaning_walls(
+    k: &mut Kernel,
+    a: Brep,
+    b: Brep,
+    mut run: impl FnMut(&mut Kernel, Brep, Brep) -> KernelResult<Done>,
+) -> KernelResult<Done> {
+    past_leaning_walls(k, vec![a, b], |k, both| {
+        let [a, b] = <[Brep; 2]>::try_from(both).map_err(|_| {
+            SolidError::port_invariant("SmApiBoolean", "a pair of operands is not two")
+        })?;
+        run(k, a, b)
+    })
+}
+
 /// What a call gave before it is a result.
 enum Done {
     /// The result, with the proof [`finish_proved`] made on it.
@@ -208,24 +248,26 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
         let [(mut ca, _), (mut cb, _)] = operands;
         sized_tolerances(k, &mut ca, &mut cb)?;
         matched_tolerances(k, &mut ca, &mut cb)?;
-        let primary_orig_slots = ca
-            .faces()
-            .ids()
-            .next_back()
-            .map_or(0, |f| f.index().saturating_add(1));
-        let witnesses = Witnesses::of(k, &ca, &cb, op, expect)?;
-        let held = if op == BooleanOp::Union {
-            Held::of(k, &[&ca, &cb], expect)?
-        } else {
-            Held::default()
-        };
-        let res = if op == BooleanOp::Union {
-            sm::boolean_union_constrained(k, ca, cb).map(|body| (body, None))
-        } else {
-            sm::boolean_with_empty_crossing_diagnostic(k, ca, cb, operation(op))
-        };
-        let done = finish_or_refute_empty(k, res, witnesses, expect, contract, primary_orig_slots)
-            .map(|d| held.refute(k, d));
+        let done = pair_past_leaning_walls(k, ca, cb, |k, ca, cb| {
+            let primary_orig_slots = ca
+                .faces()
+                .ids()
+                .next_back()
+                .map_or(0, |f| f.index().saturating_add(1));
+            let witnesses = Witnesses::of(k, &ca, &cb, op, expect)?;
+            let held = if op == BooleanOp::Union {
+                Held::of(k, &[&ca, &cb], expect)?
+            } else {
+                Held::default()
+            };
+            let res = if op == BooleanOp::Union {
+                sm::boolean_union_constrained(k, ca, cb).map(|body| (body, None))
+            } else {
+                sm::boolean_with_empty_crossing_diagnostic(k, ca, cb, operation(op))
+            };
+            finish_or_refute_empty(k, res, witnesses, expect, contract, primary_orig_slots)
+                .map(|d| held.refute(k, d))
+        });
         if let Err(e) = &done {
             if matches!(
                 e.boolean_failure(),
@@ -420,11 +462,13 @@ fn union_pair(
 ) -> KernelResult<Done> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
-    let held = Held::of(k, &[&a, &b], expect)?;
-    let mut r = sm::boolean_union(k, a, b)?;
-    after_boolean(k, &mut r)?;
-    let done = finished(k, r, expect, contract)?;
-    Ok(held.refute(k, done))
+    pair_past_leaning_walls(k, a, b, |k, a, b| {
+        let held = Held::of(k, &[&a, &b], expect)?;
+        let mut r = sm::boolean_union(k, a, b)?;
+        after_boolean(k, &mut r)?;
+        let done = finished(k, r, expect, contract)?;
+        Ok(held.refute(k, done))
+    })
 }
 
 fn union_pair_constrained(
@@ -436,11 +480,13 @@ fn union_pair_constrained(
 ) -> KernelResult<Done> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
-    let held = Held::of(k, &[&a, &b], expect)?;
-    let mut r = sm::boolean_union_constrained(k, a, b)?;
-    after_boolean(k, &mut r)?;
-    let done = finished(k, r, expect, contract)?;
-    Ok(held.refute(k, done))
+    pair_past_leaning_walls(k, a, b, |k, a, b| {
+        let held = Held::of(k, &[&a, &b], expect)?;
+        let mut r = sm::boolean_union_constrained(k, a, b)?;
+        after_boolean(k, &mut r)?;
+        let done = finished(k, r, expect, contract)?;
+        Ok(held.refute(k, done))
+    })
 }
 
 /// Intersect copies of two bodies under [`Contract::Closed`]. For a failed radial search at a
@@ -514,14 +560,17 @@ fn intersect_pair(
 ) -> KernelResult<Done> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
-    let primary_orig_slots = a
-        .faces()
-        .ids()
-        .next_back()
-        .map_or(0, |f| f.index().saturating_add(1));
-    let witnesses = Witnesses::of(k, &a, &b, BooleanOp::Intersect, expect)?;
-    let res = sm::boolean_with_empty_crossing_diagnostic(k, a, b, operation(BooleanOp::Intersect));
-    finish_or_refute_empty(k, res, witnesses, expect, contract, primary_orig_slots)
+    pair_past_leaning_walls(k, a, b, |k, a, b| {
+        let primary_orig_slots = a
+            .faces()
+            .ids()
+            .next_back()
+            .map_or(0, |f| f.index().saturating_add(1));
+        let witnesses = Witnesses::of(k, &a, &b, BooleanOp::Intersect, expect)?;
+        let res =
+            sm::boolean_with_empty_crossing_diagnostic(k, a, b, operation(BooleanOp::Intersect));
+        finish_or_refute_empty(k, res, witnesses, expect, contract, primary_orig_slots)
+    })
 }
 
 /// Finishes a Boolean result, letting operand-vertex refutation (`EmptyRefuted`) keep priority
@@ -860,35 +909,37 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         let mut held: Vec<(Brep, Proof)> = bodies.iter().map(take).collect();
         let expect = expect_of(k, &mut held, contract)?;
         let breps: Vec<Brep> = held.into_iter().map(|(b, _)| b).collect();
-        let kept = Held::of(k, &breps.iter().collect::<Vec<_>>(), expect)?;
-        let booleans = AtomicBool::new(false);
-        match sm::union_all_breps_with(k, breps, |kernel, pairs| {
-            crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
-                union_step(wk, a, b, &booleans)
-            })
-        })? {
-            Some(mut r) => {
-                // a pairwise boolean can build geometry the check refuses (#26689), which the
-                // topology tests of `Contract::Closed` let through
-                if contract == Contract::Closed
-                    && expect.solid()
-                    && booleans.load(Ordering::Relaxed)
-                {
-                    if let Some(test) = validity_failure(k, &mut r)? {
-                        // a pairwise union's intersection curve can leave a tangent contact
-                        // with a hook inside its tolerance (`SmBSplineCurve` test 14, #34109):
-                        // the certified cusp heal refits such a curve within half its edge's
-                        // tolerance, raising none, and the result is kept only if it then passes
-                        if !cusps_healed(k, &mut r)? || validity_failure(k, &mut r)?.is_some() {
-                            return Ok(Done::Refused(Error::NotSolidBecause(test)));
+        past_leaning_walls(k, breps, |k, breps| {
+            let kept = Held::of(k, &breps.iter().collect::<Vec<_>>(), expect)?;
+            let booleans = AtomicBool::new(false);
+            match sm::union_all_breps_with(k, breps, |kernel, pairs| {
+                crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
+                    union_step(wk, a, b, &booleans)
+                })
+            })? {
+                Some(mut r) => {
+                    // a pairwise boolean can build geometry the check refuses (#26689), which the
+                    // topology tests of `Contract::Closed` let through
+                    if contract == Contract::Closed
+                        && expect.solid()
+                        && booleans.load(Ordering::Relaxed)
+                    {
+                        if let Some(test) = validity_failure(k, &mut r)? {
+                            // a pairwise union's intersection curve can leave a tangent contact
+                            // with a hook inside its tolerance (`SmBSplineCurve` test 14, #34109):
+                            // the certified cusp heal refits such a curve within half its edge's
+                            // tolerance, raising none, and the result is kept only if it then passes
+                            if !cusps_healed(k, &mut r)? || validity_failure(k, &mut r)?.is_some() {
+                                return Ok(Done::Refused(Error::NotSolidBecause(test)));
+                            }
                         }
                     }
+                    let done = finished(k, r, expect, contract)?;
+                    Ok(kept.refute(k, done))
                 }
-                let done = finished(k, r, expect, contract)?;
-                Ok(kept.refute(k, done))
+                None => Ok(Done::Empty),
             }
-            None => Ok(Done::Empty),
-        }
+        })
     })?;
     result(d, Err(Error::Empty))?.ok_or(Error::Empty)
 }

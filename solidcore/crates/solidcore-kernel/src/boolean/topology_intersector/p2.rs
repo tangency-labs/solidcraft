@@ -1911,7 +1911,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 // where the faces meet. The faces meet only where both their boxes reach: walls
                 // that are one within the tolerance there are a coincident pair, and the
                 // crossing the surfaces have in that band is no event (docs/booleans.md §5).
-                if !are_coincident {
+                if !are_coincident && !k.caches.leaning_walls_apart.get() {
                     if let (Some(box1), Some(box2), Some(t1), Some(t2), Some(s1), Some(s2)) = (
                         boxes1.get(ii),
                         boxes2.get(jj),
@@ -1921,12 +1921,8 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                         brep.surface(surf2),
                     ) {
                         let reach = xsect_tol_3d_from_zones(k, t1, t2);
-                        // (the boxes are grown by the faces' tolerances, whose sum is
-                        // `reach`: walls end to end share a rim that thick, and no wall)
-                        are_coincident = box1.intersect(box2).is_ok_and(|both| {
-                            s1.axis_runs_farther_than(2.0 * reach, &both)
-                                && s1.is_one_wall_inside(s2, reach, &both)
-                        });
+                        are_coincident =
+                            crate::query::face::p1::walls_are_one(s1, s2, reach, box1, box2);
                     }
                 }
 
