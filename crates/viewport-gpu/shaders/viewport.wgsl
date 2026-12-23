@@ -1047,11 +1047,11 @@ fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
 }
 
 /// The studio light summed in linear light, encoded once (#7974): the key and the eye fill as in
-/// [`lit_color`], over a sky fill that grows as the face turns up (`light_up`), and the 4% every dielectric
+/// [`lit_color`], over a sky fill that grows as the face turns up (`light_turn`), and the 4% every dielectric
 /// reflects of that sky (a little more toward grazing), so a near-black face keeps a gradient. The sky
 /// and the fill are what ambient occlusion (`visibility`) takes away. sRGB out.
 fn sky_lit(base: vec3<f32>, n: vec3<f32>, diff: f32, fill: f32, visibility: f32) -> vec3<f32> {
-    let up = dot(n, light_up(normalize(u.back.xyz))) * 0.5 + 0.5;
+    let up = dot(n, world_up()) * light_turn(normalize(u.back.xyz)) * 0.5 + 0.5;
     let sky = mix(0.18, 0.42, up);
     // Schlick's rise toward grazing, tempered so mid-tones only gain a soft rim.
     let fresnel = 0.04 + 0.2 * pow(1.0 - fill, 5.0);
@@ -1282,11 +1282,14 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
     var v = back;
     if (u.eye.w > 0.5) { v = normalize(u.eye.xyz - i.wp); }
     let nv = clamp(dot(n, v), 0.0, 1.0);
-    let up = light_up(back);
+    let up = world_up();
     var front = back - up * dot(back, up);
     if (dot(front, front) < 1e-6) { front = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(up.x) > 0.9); }
     front = normalize(front);
     let side = cross(up, front);
+    // Seen from below, the studio's mirror image across the level plane: up and down swap, its
+    // sides stay where they are.
+    let turn = light_turn(back);
     // Brushed metal reflects a streak across its grooves: Filament's bent normal for anisotropy
     // (getReflectedVector), along the grooves' cross direction.
     let streak = cross(brush.across, v);
@@ -1295,8 +1298,8 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
     let bent = normalize(mix(scratched, cross(streak, brush.across), BRUSH_ANISOTROPY * brush.strength));
     // Filament getSpecularDominantDirection, whose roughness is a (perceptual squared).
     let r = normalize(mix(reflect(-v, bent), n, a * a));
-    let rl = vec3<f32>(dot(r, side), dot(r, up), dot(r, front));
-    let nl = vec3<f32>(dot(n, side), dot(n, up), dot(n, front));
+    let rl = studio_dir(vec3<f32>(dot(r, side), dot(r, up) * turn, dot(r, front)));
+    let nl = studio_dir(vec3<f32>(dot(n, side), dot(n, up) * turn, dot(n, front)));
     // Khronos getIBLRadianceGGX: lod = perceptual roughness × (mips - 1).
     let lod = roughness * (STUDIO_MIPS - 1.0);
     // Filament SpecularAO_Lagarde, whose roughness is a.
@@ -1312,31 +1315,40 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
     return vec4<f32>(srgb_encode(mapped), base.a);
 }
 
-/// Up for the light of a view looking along `-v`: the world's (`sky.xyz`, else +Z), turned over
-/// when the view looks up at the model from below, so the model seen from below is lit as the
-/// mirror image of it seen from above (the studio's sky then lies under it, its floor over it). A
-/// view from above or level with the model is lit as always.
-fn light_up(v: vec3<f32>) -> vec3<f32> {
-    var up = vec3<f32>(0.0, 0.0, 1.0);
+/// The world's up (`sky.xyz`, else +Z): the up the light and the studio are kept level with.
+fn world_up() -> vec3<f32> {
     if (dot(u.sky.xyz, u.sky.xyz) > 0.25) {
-        up = normalize(u.sky.xyz);
+        return normalize(u.sky.xyz);
     }
-    return select(up, -up, dot(v, up) < 0.0);
+    return vec3<f32>(0.0, 0.0, 1.0);
 }
 
-/// The key light of a view looking along `-v`: 0.8 toward the eye plus (-0.3, 0.2, 0.6), above
-/// the model, or, from below, that light mirrored across the level plane (as `light_up`), so an
-/// underside seen from below is lit as a top seen from above. `raster::Light` is the CPU's.
+/// How the light's up stands for a view looking along `-v`: 1 from above or level with the model,
+/// lit as always; -1 from further below than `LIGHT_TURN` (the cosine of the view's angle to
+/// level), where the model is lit as the mirror image of it seen from above, so an underside seen
+/// from below is lit as a top seen from above; smoothly in between, so orbiting below level never
+/// makes the light jump. `raster::Light` is the CPU's.
+fn light_turn(v: vec3<f32>) -> f32 {
+    return 1.0 - 2.0 * smoothstep(0.0, LIGHT_TURN, -dot(v, world_up()));
+}
+
+const LIGHT_TURN: f32 = 0.25;
+
+/// A studio direction whose up part `light_turn` scaled, as a direction again (straight ahead
+/// when nothing is left of it).
+fn studio_dir(d: vec3<f32>) -> vec3<f32> {
+    if (dot(d, d) < 1e-8) {
+        return vec3<f32>(0.0, 0.0, 1.0);
+    }
+    return normalize(d);
+}
+
+/// The key light of a view looking along `-v`: 0.8 toward the eye plus (-0.3, 0.2, 0.6), whose
+/// part along the world's up `light_turn` turns over from below.
 fn key_light(v: vec3<f32>) -> vec3<f32> {
-    let up = light_up(v);
-    var above = vec3<f32>(0.0, 0.0, 1.0);
-    if (dot(u.sky.xyz, u.sky.xyz) > 0.25) {
-        above = normalize(u.sky.xyz);
-    }
+    let up = world_up();
     var light = vec3<f32>(-0.3, 0.2, 0.6);
-    if (dot(up, above) < 0.0) {
-        light = light - above * (2.0 * dot(light, above));
-    }
+    light = light - up * (dot(light, up) * (1.0 - light_turn(v)));
     return normalize(v * 0.8 + light);
 }
 
