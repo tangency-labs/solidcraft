@@ -212,6 +212,11 @@ impl TsRuntime {
                 }),
             }
         });
+        if result.is_err()
+            && let Some(kept) = &run.failed_output
+        {
+            *lock(kept) = lock(&state.output).clone();
+        }
         let value = result?;
         let output = lock(&state.output).clone();
         Ok(Outcome { value, output })
