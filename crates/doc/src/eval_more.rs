@@ -4562,7 +4562,7 @@ enum PanelsBy<'a> {
 /// nothing says what made) are numbered in the order they stand along their bends' anchors. The
 /// keys are never names: the model names the panels' faces (see `lineage::sheet_lineage`).
 fn tag_panels(sk: &mut crate::SurfaceSheet, before: Option<&crate::SurfaceSheet>, from: usize, feature: u64, by: PanelsBy<'_>) {
-    use crate::sheet_surface_convert::{PanelMade, SheetPart};
+    use crate::sheet_surface_convert::{PanelMade, RimEdge, SheetPart};
     use solidcraft_feature_sheet_metal::JointKind;
     let n = sk.sheet.panels.len();
     // The joints the feature made: those past the ones the sheet had.
@@ -4615,14 +4615,13 @@ fn tag_panels(sk: &mut crate::SurfaceSheet, before: Option<&crate::SurfaceSheet>
                     JointKind::Bend(bend) => 2.0 * (bend.radius + sk.thickness) + past,
                     _ => 0.0,
                 };
-                let on = before.and_then(|b| b.rim_part_along(j.a.panel, j.a.origin, j.a.dir, band));
+                let (on, edge) = match before.and_then(|b| b.rim_part_along(j.a.panel, j.a.origin, j.a.dir, band)) {
+                    Some(rim @ SheetPart::Rim { edge: RimEdge::Converted { .. }, .. }) => (None, Some(rim)),
+                    on => (on, None),
+                };
                 let key = match &on {
                     Some(SheetPart::Rim { panel, edge }) => format!("F{feature}/{panel}/{}", edge.role().replace(':', ".")),
                     _ => format!("F{feature}/{on_key}/?"),
-                };
-                let edge = match &on {
-                    None => before.and_then(|b| b.converted_rim_along(j.a.panel, j.a.origin, j.a.dir, band)),
-                    Some(_) => None,
                 };
                 made.push((p, PanelMade::Bend { feature, on, edge }, key, stands));
             }
