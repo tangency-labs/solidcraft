@@ -50,7 +50,11 @@
 //! along E whose middle T's classification reads inside T or leaves unknown rather than on
 //! T's edge G along E ([`mark`]): the far side of the same rib, where the curve stays in E's
 //! band all along but strays past G's band (1e-5) in the middle, so its middle piece would
-//! be a second edge inside T beside the copy. (E's band is the cross-section tolerance from
+//! be a second edge inside T beside the copy. Such a run marks a chain only where the
+//! coincident pair's copy of E lies on an edge G of T ([`copied_onto_an_edge`]), so that the
+//! run and the copy are read apart. Where E lies inside T, as under a block standing on a
+//! larger face, T reads the run and the copy alike inside itself, the merge makes them one
+//! edge, and the run is intersected as before. (E's band is the cross-section tolerance from
 //! both zones, `xsect_tol_3d_from_zones`, up to twice E's tolerance: 5.16e-4 against
 //! 2.58e-4 here.) A chain of runs alone is dropped on three facts together: each run's
 //! middle is classified to E on F; the coincident pair (B, T) copies E whole; B and T are one
@@ -380,6 +384,61 @@ fn copied_by_coincident_pair<O: ClassObject>(
     Ok(false)
 }
 
+/// The coincident pairs (B, T) of the intersection that pair `t` with the other face B of `f`'s
+/// edge E (`ends`), on the same sides as a pair with `f` on side `side`: B's surface, with the
+/// pair's classifications.
+fn pairs_across<'a, O: ClassObject>(
+    g: &'a impl ClassGeometry<O>,
+    all: &'a [FacePairIntersection<O>],
+    side: usize,
+    ends: EdgeEnds<'_>,
+    (f, t): (O, O),
+) -> Result<Vec<(&'a Surface, CoincidentSide<'a, O>)>> {
+    let (eb, e, _, _) = ends;
+    let e_faces = edge::faces(eb, e, None)?;
+    let mut out = Vec::new();
+    for (q1, q2, are_coincident, fi, _) in all {
+        if !*are_coincident {
+            continue;
+        }
+        let (b, qt, on_b, on_t) = if side == 0 {
+            (*q1, *q2, &fi.cc1, &fi.cc2)
+        } else {
+            (*q2, *q1, &fi.cc2, &fi.cc1)
+        };
+        if qt != t || b == f {
+            continue;
+        }
+        let Some((bb, bf)) = face_of(g, b) else {
+            continue;
+        };
+        if !core::ptr::eq(bb, eb) || !e_faces.contains(&bf) {
+            continue;
+        }
+        if let Some(surface) = face::p2::surface(bb, bf)? {
+            out.push((surface, CoincidentSide { on_b, on_t }));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether a coincident pair across E ([`pairs_across`]) copies E whole onto an edge G of `t`,
+/// not into its inside.
+fn copied_onto_an_edge<O: ClassObject>(
+    g: &impl ClassGeometry<O>,
+    all: &[FacePairIntersection<O>],
+    side: usize,
+    ends: EdgeEnds<'_>,
+    faces: (O, O),
+) -> Result<bool> {
+    for (_, pair) in pairs_across(g, all, side, ends, faces)? {
+        if !pair.copy_edges_on_t(g, ends)?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether B's and T's surfaces are one plane over `region` ([`same_surface`]'s plane test,
 /// every rounding counted).
 fn one_plane(b: &Surface, t: &Surface, tol: f64, region: &Extent3d) -> bool {
@@ -412,8 +471,9 @@ fn chain_edge<'g, O: ClassObject>(
 }
 
 /// A link to E ([`chain_link`]) marked when the chain rule must take it: a detour on F, or a
-/// run along E whose middle `t_mid` T reads inside T or leaves unknown (off T's edges, so the
-/// run rule, which needs it read as the copy's, does not take it). An unlinked interval stays
+/// run along E whose middle `t_mid` T reads inside T or leaves unknown, asked only where the
+/// pair's copy of E lies on an edge of T ([`copied_onto_an_edge`]; the run rule, which needs the
+/// run read as the copy's, does not take it). An unlinked interval stays
 /// unlinked.
 fn mark(link: Option<bool>, t_mid: PointClassType) -> Option<bool> {
     link.map(|detour| detour || detour_class(t_mid))
@@ -575,7 +635,6 @@ fn tangent_chain_copied<O: ClassObject + SolutionObject + Ord>(
     let Some(t_surface) = face::p2::surface(tb, tf)? else {
         return Ok(false);
     };
-    let e_faces = edge::faces(eb, e, None)?;
     // every end of the chain's intervals as T reads them, with the curve's parameter there
     let mut t_ends: Vec<(&PointClassification<O>, f64)> = Vec::new();
     for l in first..=last {
@@ -585,41 +644,10 @@ fn tangent_chain_copied<O: ClassObject + SolutionObject + Ord>(
     }
     let mut region: Option<Extent3d> = None;
     let mut copied = false;
-    for (q1, q2, are_coincident, qfi, _) in all {
-        if !*are_coincident {
+    for (b_surface, pair) in pairs_across(g, all, side, ends, (f, t))? {
+        if !pair.copies_whole(g, ends)? {
             continue;
         }
-        let (b, qt, pair) = if side == 0 {
-            (
-                *q1,
-                *q2,
-                CoincidentSide {
-                    on_b: &qfi.cc1,
-                    on_t: &qfi.cc2,
-                },
-            )
-        } else {
-            (
-                *q2,
-                *q1,
-                CoincidentSide {
-                    on_b: &qfi.cc2,
-                    on_t: &qfi.cc1,
-                },
-            )
-        };
-        if qt != t || b == f {
-            continue;
-        }
-        let Some((bb, bf)) = face_of(g, b) else {
-            continue;
-        };
-        if !core::ptr::eq(bb, eb) || !e_faces.contains(&bf) || !pair.copies_whole(g, ends)? {
-            continue;
-        }
-        let Some(b_surface) = face::p2::surface(bb, bf)? else {
-            continue;
-        };
         if region.is_none() {
             region = edge_box(k, eb, e);
         }
@@ -764,10 +792,15 @@ pub(super) fn drop_runs_along_coincident_copies<O: ClassObject + SolutionObject 
                     }
                 }
                 for ends in edges {
+                    // (a run is marked only where the copy lies on an edge of T: module docs)
+                    let on_an_edge = copied_onto_an_edge(g, intersections, side, ends, faces)?;
                     let mut links = Vec::new();
                     for l in 0..n {
-                        let link = chain_link(g, ccs.0.at(l)?, ends);
-                        links.push(mark(link, ccs.1.at(l)?.mid.point_class()));
+                        let mut link = chain_link(g, ccs.0.at(l)?, ends);
+                        if on_an_edge {
+                            link = mark(link, ccs.1.at(l)?.mid.point_class());
+                        }
+                        links.push(link);
                     }
                     for chain in chains(&links) {
                         if tangent_chain_copied(

@@ -17125,3 +17125,37 @@ fn rib_side_slab_joins(slab: &[u8]) {
         "{v} vs {expected} within {band}"
     );
 }
+
+/// A block joined on the side of a box, its foot inside the box's face: the rule that drops a
+/// second copy of an edge beside a coincident pair's copy on an edge of the other face
+/// (`coincident_copy_run`, "Tangent along E") does not act, as the foot lies on no edge of that
+/// face. The foot's two edges along y keep the curves of the walls with the face, which the
+/// intersection runs over [0, 1]; a drop leaves the block's own edges there instead, which run
+/// over their length [0, 10].
+#[test]
+fn a_block_joined_on_a_larger_face_keeps_its_intersection_curves() {
+    all_fixes();
+    let plate = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]).unwrap();
+    let block = make_box([20.0, 5.0, 2.0], [5.0, 10.0, 5.0]).unwrap();
+    let joined = union_copies(&plate, &block).unwrap().unwrap();
+    // the box's 6 faces and the block's 5 free ones; 12 edges and 8 vertices of each
+    assert_eq!(joined.counts().unwrap(), [11, 24, 16]);
+    // (read on the kernel's edges: a record gives a line its own scale)
+    let (_, brep) = common::kernel_copy(&joined);
+    let on_the_foot = |p: solidcore::Point3| {
+        near(p.x, 20.0) && (near(p.y, 5.0) || near(p.y, 15.0)) && (near(p.z, 2.0) || near(p.z, 7.0))
+    };
+    let mut along_y = Vec::new();
+    for e in brep.edges().ids() {
+        let [p, q] = [
+            solidcore::topology::edge::start_vertex(&brep, e),
+            solidcore::topology::edge::end_vertex(&brep, e),
+        ]
+        .map(|v| brep.vertex(v.unwrap().unwrap()).unwrap().point);
+        if on_the_foot(p) && on_the_foot(q) && near(p.z, q.z) {
+            let interval = brep.edge(e).unwrap().interval;
+            along_y.push([interval.min(), interval.max()]);
+        }
+    }
+    assert_eq!(along_y, [[0.0, 1.0], [0.0, 1.0]]);
+}

@@ -427,7 +427,11 @@ or leaving E and coming back to it (a detour: its middle inside F, or left unkno
 classification; any other class ends the chain). At least one is a detour, or a run along E
 whose middle T's classification reads inside T or leaves unknown rather than on T's edge G
 along E: on the far side of the same rib the curve stays in E's band all along but strays
-past G's band (1e-5) in the middle, which made the same second edge inside T. E's band is
+past G's band (1e-5) in the middle, which made the same second edge inside T. A run counts so
+only where the pair's copy of E lies on such an edge G of T. Where E lies inside T (a block
+standing on a larger face), T reads the run and the copy alike inside itself, the merge makes
+them one edge, and the run is kept (test `boolean.rs`
+`a_block_joined_on_a_larger_face_keeps_its_intersection_curves`). E's band is
 the cross-section tolerance from both zones (`xsect_tol_3d_from_zones`), up to twice E's
 tolerance (5.16e-4 against 2.58e-4 there). A chain of runs alone is dropped on three facts
 together: each run's middle is classified to E on F; the coincident pair (B, T) copies E
