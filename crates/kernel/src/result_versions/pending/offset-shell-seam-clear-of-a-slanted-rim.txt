@@ -1,1 +1,0 @@
-offset: a shell builds where a hole breaks out through a leaning wall and the hole's seam closes as the wall thickens, which was refused or left a feature solid (#36539)

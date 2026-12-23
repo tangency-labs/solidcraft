@@ -5511,10 +5511,9 @@ pub struct SimpleShell {
 /// moves off the rim, or a sliver beside a seam whose offset is empty, refuses the offset.
 /// Where that still fails, ring-torus bands can also turn their meridians clear of a
 /// notched rim (#25115), and after that a sphere whose rims do not run round its axis is
-/// placed about the axis they do (#31454), and last a cone's or cylinder's band that a leaning
-/// plane cuts has its seam turned clear of where that rim is nearest the other (#36539), these
-/// two shells kept only where they pass the full check. Each retry must turn a new seam. The
-/// first shell that builds is kept, and if none builds the first refusal stands, unless a retry was
+/// placed about the axis they do (#31454), that shell kept only where it passes the full
+/// check. Each retry must turn a new seam. The first shell
+/// that builds is kept, and if none builds the first refusal stands, unless a retry was
 /// cancelled; the last retry's own refusal follows its message, so a reader sees how far the
 /// retry got (#22792).
 ///
@@ -5583,9 +5582,10 @@ fn shell_trying_clearances(
 /// that attempt, and place the spheres' poles on a fresh copy last: the rim clearance can run
 /// a half ball's seam across its face, pole to pole, and then neither part of the face has the
 /// rim's axis (#31454). A shell made with a seam turned so keeps poles on its rim; it is the
-/// answer only where the one with the sphere placed is refused. The bands with a slanted rim
-/// come after all of these, on a fresh copy too, so every shell built without them stays as it
-/// was. `Ok(Err(_))` means no further shell was built: it holds the last retry's refusal, `None` where no clearance turned a seam
+/// answer only where the one with the sphere placed is refused. The bands of
+/// [`Clearance::SlantedRims`] come after all of these, on a fresh copy too, so that a shell one
+/// of them builds keeps the seams it has (#36539). `Ok(Err(_))` means no further
+/// shell was built: it holds the last retry's refusal, `None` where no clearance turned a seam
 /// to try or no try was refused for a reason of its own (an unported step, work given up).
 fn shell_with_rim_clearance(
     kernel: &mut Kernel,
@@ -5606,11 +5606,7 @@ fn shell_with_rim_clearance(
         Clearance::SpherePoles,
         Clearance::SlantedRims,
     ] {
-        // the later clearances, each on a copy of its own and its shell checked in full
         let fresh = matches!(clearance, Clearance::SpherePoles | Clearance::SlantedRims);
-        if clearance == Clearance::SlantedRims && pole_on_rim.is_some() {
-            break;
-        }
         if fresh {
             (source, cleared) = match cleared_source(kernel, original, faces, clearance) {
                 Err(e) if !e.is_cancelled() => break,
