@@ -79,8 +79,11 @@ fn a_new_drawings_records_are_saved_as_a_release_from_before_reads_them() {
         assert_eq!(Drawing::from_value(saved.clone()).unwrap(), d);
     }
     assert_eq!(Drawing::from_json(&d.to_json().unwrap()).unwrap().to_json().unwrap(), d.to_json().unwrap(), "the same bytes");
-    // The field's keys name an object without being its id, so that release still deletes the object.
-    assert!(saved[FIELD].as_object().unwrap().keys().all(|key| ids::decode(key).is_none()));
+    // The field's keys name an object without being its id, and no text in it is one: 0.69.2 takes any text that
+    // reads as an id for a reference, and won't delete that object.
+    walk(&saved[FIELD], &mut |key, value| {
+        assert!(ids::decode(key).is_none() && value.as_str().and_then(ids::decode).is_none(), "{key}: {value}");
+    });
     // A drawing with only typed words saves no such field.
     assert!(serde_json::from_str::<Value>(&plate().to_json().unwrap()).unwrap().get(FIELD).is_none());
 }
