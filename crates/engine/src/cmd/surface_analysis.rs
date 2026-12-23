@@ -404,7 +404,10 @@ fn thickness_incomplete(bodies: &[contract::BodyThickness], left_out: &[String],
         if more > 0 { format!("{first} and {more} more") } else { first }
     };
     let mut out = Vec::new();
-    for (spent, advice) in [(true, " (check a piece of the body at a time)"), (false, "; they have no surface direction or no wall behind them")] {
+    for (spent, advice) in [
+        (true, " (check a piece of the body at a time)"),
+        (false, "; they lie on a sharp edge or a tip: give `edge_margin`, such as 0.5 mm, to leave those out"),
+    ] {
         let partly: Vec<&contract::BodyThickness> =
             bodies.iter().filter(|b| b.skipped.is_none() && b.not_measured.is_some() == spent && (spent || b.unmeasured > 0)).collect();
         if partly.is_empty() {
@@ -3318,6 +3321,23 @@ mod tests {
         assert_eq!(body_thickness(&map, 1.0, None, 5, &[]).unmeasured, 1);
     }
 
+    /// A box whose sides lean 3° has edges sharper than 90°, where a line straight into the part
+    /// leaves it at once: the check says to give `edge_margin`, and with one it is complete (#36377).
+    #[test]
+    fn a_drafted_box_is_checked_whole_with_an_edge_margin() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [20, 20]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"distance": 10, "taper": "-3 deg", "body_name": "Drafted"})).unwrap();
+        let out = s.execute("inspect.thickness", &json!({"min": 1})).unwrap();
+        assert_eq!(out["complete"], json!(false), "{out}");
+        let why = out["incomplete"][0].as_str().unwrap();
+        assert!(why.contains("not measured on Drafted") && why.contains("give `edge_margin`"), "{why}");
+        let out = s.execute("inspect.thickness", &json!({"min": 1, "edge_margin": 0.5})).unwrap();
+        assert!(out["complete"] == json!(true) && out.get("incomplete").is_none(), "{out}");
+    }
+
     /// Points with no thickness and no reason of their own (a cone's tip has no surface direction)
     /// were not checked either: the reply is no pass (#36377).
     #[test]
@@ -3338,7 +3358,7 @@ mod tests {
         assert!(thickness_incomplete(&[body("Box", 0, None, None)], &[], &[]).is_empty());
         let said = thickness_incomplete(&[body("Box", 0, None, None), body("Cone", 1, None, None)], &[], &[]);
         assert_eq!(said.len(), 1, "{said:?}");
-        assert!(said[0].starts_with("1 of 100 points were not measured on Cone:") && said[0].contains("no surface direction"), "{said:?}");
+        assert!(said[0].starts_with("1 of 100 points were not measured on Cone:") && said[0].contains("give `edge_margin`"), "{said:?}");
         // Each body under its own reason, once.
         let said = thickness_incomplete(
             &[body("Cone", 1, None, None), body("Big", 101, Some("spent"), None), body("Mesh", 9, None, Some("mesh"))],

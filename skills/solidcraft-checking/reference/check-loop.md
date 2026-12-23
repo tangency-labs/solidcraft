@@ -57,7 +57,7 @@ Before the first build call, write a table: what must be true, the command that 
 
 **Manufacturability**
 - `inspect.machinability {"bodies":[...], "machine":"3plus2", "min_internal_radius_mm":3, "tool_diameters_mm":[6,10]}`: `summary.errors`, `summary.machinable_in_setups`, and each `issues` entry with its `location`. Only planes and cylinders are judged for undercuts: read `unjudged_faces` (cone, sphere, torus and spline faces) and `warnings` before trusting `machinable_in_setups`.
-- `inspect.thickness {"min":"2 mm"}`: `thinnest` (`body`, `thickness`, `point`) of all the bodies measured; `left_out` and `measuring` name bodies it has no number for yet. `complete: false` means some points or bodies were not checked (`incomplete` says which), so `below_min: 0` is no pass: check a piece of the body at a time.
+- `inspect.thickness {"min":"2 mm"}`: `thinnest` (`body`, `thickness`, `point`) of all the bodies measured; `left_out` and `measuring` name bodies it has no number for yet. `complete: false` means some points or bodies were not checked (`incomplete` says which), so `below_min: 0` is no pass: check a piece of the body at a time when the check ran out of work, and give `edge_margin` (such as 0.5 mm) when the points are on sharp edges.
 - `inspect.minimum_radius {"faces":[[x,y,z]]}`: `min_radius` and `at`; with no picks, every face of every shown body; a pick finds only shown bodies.
 - `inspect.overhang.report {"angle":45}` for 3D printing; `body.print_faces` before an STL or 3MF export.
 - `inspect.draft {"pull":[0,0,1],"angle":1}` shades the view only and answers no numbers: use it to look, and check moulded faces' draft from the feature's own angle.
