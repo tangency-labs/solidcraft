@@ -8,8 +8,8 @@
 
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel_api::FacePicks;
+use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::record::Vec3;
-use solidcraft_kernel_api::{Mesh, OpKind};
 
 pub use solidcraft_kernel_api::picks::{CylinderFace, CylinderStart, EdgeCircle, FieldKind, PieceSides};
 
@@ -64,14 +64,12 @@ pub fn cylinder_face_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
     }
 }
 
-/// Face `face` of `b` as a cylinder: the axis and radius of its own surface, its extent along the
-/// axis and side read from `mesh` (the body's tessellation). `None` when the face is not part of
-/// a cylinder, or has no triangles.
+/// Face `face` of `b` as a cylinder in its surface frame, with its boundary extent and side.
 #[must_use]
-pub fn cylinder_face(b: &Body, mesh: &Mesh, face: usize) -> Option<CylinderFace> {
+pub fn cylinder_face(b: &Body, face: usize) -> Option<CylinderFace> {
     match which(OpKind::Query) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.cylinder_face(b, mesh, face),
+        Which::Solidcore => Solidcore.cylinder_face(b, face),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => unanswered("cylinder_face", None),
     }

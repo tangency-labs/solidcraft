@@ -846,3 +846,34 @@ fn a_base_body_from_remove_history_is_not_a_kept_one() {
     s.execute("body.remove_history", &json!({"body": "Block"})).unwrap();
     assert!(s.kept_as_saved().is_empty());
 }
+
+/// A painted face is said to have lost its look only when the body no longer has that face: not on
+/// the same body, and not on one with the face at the same place under another name, but on one
+/// that lies somewhere else.
+#[test]
+fn a_look_is_lost_only_with_its_face() {
+    let boxed = |x: f64, before: u32| {
+        let mut s = Session::default();
+        // Features before it give the box, and so its faces, another number.
+        for k in 0..before {
+            s.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1, "corner": [900, 50 * k, 0]})).unwrap();
+        }
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "name": "Made", "body_name": "Part"})).unwrap();
+        s
+    };
+    let mut painted = boxed(0., 0);
+    painted.execute("appearance.assign", &json!({"body": "Part", "faces": [[5, 5, 10], [5, 5, 0]], "color": "#cc3300"})).unwrap();
+    let was = painted.model.state();
+    let said = |other: &Session| {
+        // The looks as they are carried over: found by their place, their names are not known here.
+        let mut doc = (*other.doc).clone();
+        doc.appearances.faces.clone_from(&painted.doc.appearances.faces);
+        for face in &mut doc.appearances.faces {
+            face.name = None;
+        }
+        super::remove_history::lost_looks((&painted.doc, was.body("Part").unwrap()), (&doc, other.model.state().body("Part").unwrap()))
+    };
+    assert_eq!(super::remove_history::lost_looks((&painted.doc, was.body("Part").unwrap()), (&painted.doc, was.body("Part").unwrap())), None);
+    assert_eq!(said(&boxed(0., 1)), None, "the same faces, found by their place");
+    assert_eq!(said(&boxed(500., 1)).as_deref(), Some("the appearance of 2 faces could not be kept"));
+}

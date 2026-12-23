@@ -458,7 +458,7 @@ struct Support {
 
 /// What reading one station hands on to the next: the station's parameters (the hint for the
 /// next projection, which keeps the search on the same side of a periodic or split surface) and
-/// the finite-difference step that worked.
+/// the initial finite-difference step.
 struct Walk {
     hint: Option<[f64; 2]>,
     step: f64,
@@ -590,7 +590,6 @@ impl Support {
         // against the leave direction: the curvature vector is the same either way, the change of
         // curvature turns round with the direction of travel.
         let bend_change = if t.dot(w) < 0.0 { -bend_change } else { bend_change };
-        walk.step = h;
         Ok((Frame { p, leave: w, bend, bend_change }, n))
     }
 }
