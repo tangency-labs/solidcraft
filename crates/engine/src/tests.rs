@@ -2262,6 +2262,7 @@ mod barrel_join;
 mod bent_rod_saved;
 mod blend_fit;
 mod blend_surface_seam_saved;
+mod chamfer_band_features;
 mod chamfer_open_rim_saved;
 mod chamfer_slanted_rim_width_saved;
 mod chamfer_two_distance_saved;
@@ -2298,6 +2299,7 @@ mod narrow_bevelled_end_chamfer_saved;
 mod native_cad_import;
 mod nudge_slivers;
 mod offset_blunt_rounds_saved;
+mod offset_over_features;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
