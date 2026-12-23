@@ -183,10 +183,11 @@ fn result(d: Done, empty: Result<Option<Body>>) -> Result<Option<Body>> {
 /// `a` op `b` (`SmApiBoolean`) under [`Contract::Closed`]: `None` when the result is empty,
 /// [`Error::NotSolid`] when solid operands give a body that is not closed (solids touching
 /// along an edge or at a vertex are closed). An empty difference or intersection of solids is
-/// [`Error::EmptyRefuted`] where a vertex of an operand shows the result holds material.
+/// [`Error::EmptyRefuted`] where a vertex of an operand shows the result holds material; a union
+/// or an intersection of solids whose extent no right result has is [`Error::ExtentRefuted`].
 ///
 /// # Errors
-/// [`Error::NotSolid`]; [`Error::EmptyRefuted`]; the kernel's error.
+/// [`Error::NotSolid`]; [`Error::EmptyRefuted`]; [`Error::ExtentRefuted`]; the kernel's error.
 pub fn boolean(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
     boolean_with(a, b, op, Contract::Closed)
 }

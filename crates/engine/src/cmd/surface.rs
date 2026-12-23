@@ -522,7 +522,7 @@ fn surface_revolve(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(a) = &angle2 {
         check_expr(s, a, Kind::Angle, cmd, "angle2")?;
     }
-    let symmetric = bool_(p, "symmetric").unwrap_or(false) || str_(p, "direction").is_some_and(|d| d.eq_ignore_ascii_case("symmetric"));
+    let symmetric = super::features::revolve_direction_symmetric(p, cmd)? || bool_(p, "symmetric").unwrap_or(false);
     let faced = match p.get("faced") {
         None | Some(Value::Null) => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`faced` must be true or false"))?,
@@ -1762,6 +1762,27 @@ mod tests {
 
     fn area(s: &Session, name: &str) -> f64 {
         solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().area
+    }
+
+    #[test]
+    fn extend_takes_the_rim_when_the_point_is_where_a_cylinders_seam_meets_it() {
+        for mode in ["natural", "tangent", "curvature"] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "T", "distance": 10, "body_name": "Tube"}));
+            // [5, 0, z] is both a rim's end and the seam's.
+            run(&mut s, "surface.extend", json!({"body": "Tube", "edges": [[5, 0, 10]], "distance": 3, "mode": mode}));
+            run(&mut s, "surface.extend", json!({"body": "Tube", "edges": [[5, 0, 0]], "distance": 2, "mode": mode}));
+            let want = std::f64::consts::TAU * 5.0 * 15.0;
+            assert!((area(&s, "Tube") - want).abs() < 1e-6, "{mode}: {} != {want}", area(&s, "Tube"));
+            let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert!((area(&reopened, "Tube") - want).abs() < 1e-6, "{mode} reopened: {}", area(&reopened, "Tube"));
+            // A point along the seam, away from both rims, is still on no edge that can be extended.
+            let e = s.execute("surface.extend", &json!({"body": "Tube", "edges": [[5, 0, 5]], "distance": 1, "mode": mode}));
+            assert!(e.is_err_and(|e| e.to_string().contains("between two faces")), "{mode}");
+        }
     }
 
     #[test]
@@ -7982,6 +8003,33 @@ mod tests {
             let back = json!({"body": "Strip", "edges": [top], "distance": "-2 mm", "mode": mode});
             let e = s.execute("surface.extend", &back).expect_err(mode).to_string();
             assert!(e.contains("the extension distance must be positive"), "{mode}: {e}");
+        }
+        assert_eq!(s.doc.features.len(), before);
+    }
+
+    /// A distance past the offset's limit is refused naming the limit, and the design is left as
+    /// it was. Before, Offset Face and an outward Shell said only "offset distance".
+    #[test]
+    fn offset_refuses_a_distance_past_its_limit_naming_the_limit() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0]}));
+        let before = s.doc.features.len();
+        let top = json!([[20, 15, 20]]);
+        let opened = "with a face opened, a shell's walls outward or to both sides can be at most 499999.5 mm thick";
+        for (command, params, want) in [
+            ("solid.offset_face", json!({"faces": top, "distance": 2e6}), "the offset distance must be at most 1000000 mm either way"),
+            (
+                "solid.shell",
+                json!({"faces": [], "thickness": 2e6, "direction": "outside"}),
+                "the offset distance must be at most 1000000 mm either way",
+            ),
+            ("solid.shell", json!({"faces": top, "thickness": 600000, "direction": "outside"}), opened),
+            // Past the general limit too: the opened shell's own limit is the one that applies.
+            ("solid.shell", json!({"faces": top, "thickness": 1000001, "direction": "outside"}), opened),
+            ("solid.shell", json!({"faces": top, "thickness": 3e6, "direction": "both"}), opened),
+        ] {
+            let e = s.execute(command, &params).expect_err(command).to_string();
+            assert!(e.contains(want), "{command} {params}: {e}");
         }
         assert_eq!(s.doc.features.len(), before);
     }
