@@ -2236,6 +2236,63 @@ fn a_cut_corner_a_hair_from_a_bend_line_refolds() {
     }
 }
 
+/// #37952: a hole drilled straight down with its middle on a flange's outer face, through the
+/// flange's bend. Its outline leaves the wall for the bend right on the bend's line, to rounding,
+/// and 0.70.0 lost the bend there: the part came out flat, without a word. On a 100 x 60 plate,
+/// T 2, with a wall 30 high along y = 0 and a hole of radius `r` = 5 cut up to z = 10, the folded
+/// sheet less the hole, taken at each place as wide as it is at its widest through the thickness
+/// (the cut stands square to the sheet), is with `e = R + T`:
+/// `100 (T (60 - e) + T (30 - e) + π/4 (e² - R²))` less `2 r T (10 - e)` on the wall, less
+/// `T (R + T/2) ∫ 2 √(r² - e² (1 - cos φ)²) dφ` over the bend's quarter turn (while the root is
+/// real), less `T ∫ 2 √(r² - y²) dy` from `e` to `r` on the plate (R 1.5 only: at R 6 the hole ends
+/// in the bend).
+#[test]
+fn a_hole_drilled_on_a_flanges_outer_face_goes_through_its_bend() {
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let bends = |s: &mut Session| run(s, "sheet.export_bend_table", json!({"format": "json"}))["bends"].as_u64();
+    let want = |bend: f64| {
+        let (t, r, e) = (2.0, 5.0_f64, bend + 2.0);
+        let sum = |a: f64, b: f64, f: &dyn Fn(f64) -> f64| {
+            let n = 200_000;
+            (0..n).map(|i| f(a + (b - a) * (f64::from(i) + 0.5) / f64::from(n))).sum::<f64>() * (b - a) / f64::from(n)
+        };
+        let wide = |y: f64| 2.0 * (r * r - y * y).max(0.0).sqrt();
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let whole = 100.0 * (t * (60.0 - e) + t * (30.0 - e) + quarter / 2.0 * (e * e - bend * bend));
+        let plate = if r > e { t * sum(e, r, &wide) } else { 0.0 };
+        whole - 2.0 * r * t * (10.0 - e) - t * (bend + t / 2.0) * sum(0.0, quarter, &|phi| wide(e * (1.0 - phi.cos()))) - plate
+    };
+    for bend in [1.5, 6.0] {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "Q", "active": true, "thickness": 2, "k_factor": 0.44, "bend_radius": bend, "gap": 0.5}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 30}));
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [50, 0, -10], "axis": "Z", "operation": "cut"}));
+        let v = volume(&mut s);
+        assert!((v - want(bend)).abs() < 2e-3, "R {bend}: {v} of {}", want(bend));
+        assert!(bends(&mut s) >= Some(1), "R {bend}: the bend is there");
+        let body = s.model.state().bodies.first().expect("the part").body.clone();
+        assert!(body.shell_count() == 1 && body.validity().is_empty(), "R {bend}: {:?}", body.validity());
+    }
+
+    // The part as 0.70.0 saved it, flat, opens as saved, says that it came out differently, and
+    // Undo shows it with its bend.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/flange-face-drill-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 17132.66945;
+    assert!((volume(&mut s) - saved).abs() < 1e-3, "opened as 0.70.0 saved it");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((volume(&mut s) - saved).abs() < 1e-3, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    let v = volume(&mut s);
+    assert!((v - want(1.5)).abs() < 2e-3, "rebuilt: {v}");
+}
+
 /// #35449: after unfolding a slanted-edge flange (`material_outside`, 5 mm sheet, R 20, K 0.44,
 /// 89.3°), cutting across the curved end of the bend zone and refolding must keep the 89.3° R20
 /// bend on one closed solid shell with the cut's material removed, instead of silently dropping
