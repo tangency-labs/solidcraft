@@ -10,17 +10,15 @@
 //! bend turns toward the material, the inner one where it turns away, which lies `T·tan(θ/2)`
 //! out along the flange from the outer one. There the profile is moved out by that much.
 //!
-//! Across the bend, out to its tangent line, the profile's sides run square to the edge. A side
-//! that leans there is refused, naming it: when the sheet is settled, a bend's free end is read
-//! from the panels' sides only as a blank's side laid on in the flat, its line running on through
-//! the bend to the bend's end on the anchor (see `outline_ends` in `sheet_surface_convert`). A
-//! profile's side is drawn on the folded flange instead, through the bend's end on the outer
-//! sharp, so in the flat it runs on to the anchor somewhere else; read from the line it has on
-//! the panel past the tangent line, its end is a free end that runs on, with the rule's bend
-//! relief, and the body does not build (`sew: ambiguous edge contact`, for a flange flared past
-//! a plain plate's corners). Building one would take a bend end read from a side that is not the
-//! blank's, which is how every bend's end is settled, not a part of this feature. Past the
-//! tangent line the profile may taper, step and hold holes as it likes.
+//! Across the bend, out to its tangent line, each side of the profile is one straight line,
+//! square to the edge or leaning. A leaning side is carried onto the bend as it is drawn, as a
+//! flange on a slanted edge carries its sides (`Relief::Outline`), so the flange past the bend
+//! stays exactly as drawn and the flat's side curves across the zone. Where the panel under the
+//! flange runs on past a leaning end it is cut the rule's bend relief (`Relief::Lean`), which
+//! the side may flare over by no more than the relief's width. A leaning end at a corner with
+//! another bend, at a rip, or beside a tear bend relief is refused (see
+//! `SurfaceSheet::settle_leaning`). Past the tangent line the profile may taper, step and hold
+//! holes as it likes.
 
 use solidcraft_feature_sheet_metal::{Joint, JointKind, Rigid3, anchor_past_outer_sharp, edge_fractions, profile_frame, profile_tilt, shift_along};
 use solidcraft_geom::prelude::*;
@@ -52,11 +50,13 @@ fn bend_onto(sk: &SurfaceSheet, panel: usize) -> Option<&Joint> {
 }
 
 /// One of a profile's two sides, in the profile's frame: the far end of its first line (it stands
-/// on an end of the bottom line), and whether it is the side at the bend's start (`x` least).
+/// on an end of the bottom line), whether it is the side at the bend's start (`x` least), and how
+/// far it moves along the edge for each mm out from it (0 where it is square to the edge).
 #[derive(Clone, Copy, Debug)]
 struct Side {
     top: Vec2,
     at_start: bool,
+    lean: f64,
 }
 
 /// Where a profile flange's profile sketch lies in the chart of the panel it made: the map that
@@ -102,8 +102,8 @@ impl SurfaceSheet {
     /// line on the bend's outer virtual sharp. The bend runs along the edge as far as that line
     /// does, the flange is as high as the profile, and the profile is the flange's panel, its
     /// holes the panel's holes. Nothing of it but its bottom line and its two sides, straight
-    /// lines running square to the edge from the bottom line's ends out to the bend's tangent
-    /// line or past it, may lie in the bend (see the module's note on leaning sides). The new
+    /// lines running from the bottom line's ends out to the bend's tangent line or past it, may
+    /// lie in the bend (see the module's note on leaning sides). The new
     /// bend's joint, its corners not closed yet (see [`SurfaceSheet::close_flange_corners`]), and
     /// where the profile lies in the new panel's chart.
     pub fn profile_flange_on(
@@ -241,20 +241,11 @@ impl SurfaceSheet {
                     -top.y
                 ));
             }
-            // How far the side has moved along the edge by the time it is out of the bend: in
-            // toward the profile's middle, or out past the bend's end.
-            let shift = (top.x - foot.x) * (band / -top.y);
-            let inward = if at_start { shift } else { -shift };
-            if inward.abs() > tol {
-                let way = if inward > 0.0 { "in toward the middle" } else { "out past the end of the bottom line" };
-                return err(format!(
-                    "not supported yet: the flange's profile leans across the bend at {name}, {:.3} mm {way} by the bend's \
-                     tangent line, {band:.3} mm out from the edge. Draw that side square to the edge out to there; past it the \
-                     profile may taper",
-                    inward.abs()
-                ));
-            }
-            Ok(Side { top, at_start })
+            // How far the side has moved along the edge by the time it is out of the bend: a side
+            // that moves no further than a rounding is square.
+            let lean = (top.x - foot.x) / -top.y;
+            let lean = if (lean * band).abs() > tol { lean } else { 0.0 };
+            Ok(Side { top, at_start, lean })
         };
         let sides = [side_at(before)?, side_at(after)?];
         if sides.iter().all(|s| s.at_start) || sides.iter().all(|s| !s.at_start) {
@@ -312,10 +303,12 @@ impl SurfaceSheet {
             other => other.map_controls(to_chart),
         };
         // The outline from the bottom line on, in the loop's order: the bottom line runs from the
-        // side `before` it to the side `after` it, each side square to the edge from the bend's
-        // end on the anchor's line (exactly: the zone's ends are read from them) to its top.
+        // side `before` it to the side `after` it, each side one line from the anchor's line to its
+        // top (the zone's ends are read from them). A square side starts at the bend's end, exactly.
+        // A leaning one is the drawn line, which leaves the edge at the bend's end on the outer
+        // sharp: it meets the anchor's line `past` further out.
         let [side_in, side_out] = sides;
-        let corner = |side: &Side| if side.at_start { Vec2::ZERO } else { Vec2::new(bend_len, 0.0) };
+        let corner = |side: &Side| Vec2::new(if side.at_start { 0.0 } else { bend_len } + side.lean * past, 0.0);
         let mut outer: Vec<Seg2> = vec![Seg2::Line { a: corner(&side_in), b: corner(&side_out) }];
         outer.push(Seg2::Line { a: corner(&side_out), b: to_chart(side_out.top) });
         outer.extend((1..n - run - 1).map(|k| (after + k) % n).filter_map(|i| segs.get(i)).map(moved));
@@ -328,6 +321,7 @@ impl SurfaceSheet {
             Some(panel) => panel.region = region,
             None => return err("the flange has no panel"),
         }
+        self.leaning.extend(sides.iter().filter(|side| side.lean != 0.0).map(|side| (j, !side.at_start)));
         Ok((j, ProfileChart { plane: *plane, back, shift }))
     }
 }

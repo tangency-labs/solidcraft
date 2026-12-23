@@ -58,7 +58,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{
     Anchor, Bend, Corner, CornerRelief, Cut, Datum, Development, Fold, Joint, JointKind, Lap, Panel, Query, Relief, Rigid2, Rigid3, Rip, Sheet,
-    Surface, Tail, ZoneEnds, curve_through, develop, fold, tear_slit,
+    Surface, Tail, ZoneEnds, anchor_past_outer_sharp, curve_through, develop, fold, tear_slit,
 };
 use solidcraft_feature_sheet_metal::{DevelopError, JointRefusal, joint_words};
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
@@ -965,7 +965,10 @@ fn outline_ends(sheet: &Sheet, b: &BendEdge, bend: &Bend, end: f64, tol: f64) ->
     // Across the joint in the flat, out from the `a` anchor: each panel's points, its anchor's
     // line (`base`) and its tangent line. The `a` panel's material lies left of its anchor, the
     // `b` panel's right of its own, which lies `width - 2·setback` out.
-    let side = |an: &Anchor, into: Vec2, base: f64, sign: f64, tangent: f64| -> Option<(f64, bool)> {
+    // A profile flange's leaning side leaves the bend's end on the outer sharp, this far in from
+    // the `b` anchor where the bend turns away from the material.
+    let past = anchor_past_outer_sharp(bend.toward_material, bend.angle, t);
+    let side = |an: &Anchor, into: Vec2, base: f64, sign: f64, tangent: f64, past: f64| -> Option<(f64, bool)> {
         let region = &sheet.panels.get(an.panel)?.region;
         let flat = |p: Vec2| ((p - an.origin).dot(an.dir), base + sign * (p - an.origin).dot(into));
         // Each loop's segments in order, its lines laid out (a curve, `None`, has no line to
@@ -1050,32 +1053,36 @@ fn outline_ends(sheet: &Sheet, b: &BendEdge, bend: &Bend, end: f64, tol: f64) ->
         if let Some((_, s, across)) = beside {
             return Some((s, across));
         }
-        let mut found = None;
-        for &(p, q) in lines.iter().flatten().flatten() {
-            let (ds, dy) = (q.0 - p.0, q.1 - p.1);
-            if dy.abs() <= 1e-9 * (ds.abs() + dy.abs()) {
-                continue;
-            }
-            let through = p.0 + ds * (base - p.1) / dy;
-            let (lo, hi) = (p.1.min(q.1), p.1.max(q.1));
-            if (through - end).abs() > tol || hi < tangent.min(base) - tol || lo > tangent.max(base) + tol {
-                continue;
-            }
-            // A side that crosses the tangent line wins over a line that only touches it there
-            // (the edge of a cut-out with a corner on the crossing).
-            if let Some(s) = meets((p, q)) {
-                let across = crosses((p, q));
-                if across || !found.is_some_and(|(_, c)| c) {
-                    found = Some((s, across));
+        // The line that runs through the end `level` across the joint.
+        let through_at = |level: f64| -> Option<(f64, bool)> {
+            let mut found = None;
+            for &(p, q) in lines.iter().flatten().flatten() {
+                let (ds, dy) = (q.0 - p.0, q.1 - p.1);
+                if dy.abs() <= 1e-9 * (ds.abs() + dy.abs()) {
+                    continue;
+                }
+                let through = p.0 + ds * (level - p.1) / dy;
+                let (lo, hi) = (p.1.min(q.1), p.1.max(q.1));
+                if (through - end).abs() > tol || hi < tangent.min(base) - tol || lo > tangent.max(base) + tol {
+                    continue;
+                }
+                // A side that crosses the tangent line wins over a line that only touches it there
+                // (the edge of a cut-out with a corner on the crossing).
+                if let Some(s) = meets((p, q)) {
+                    let across = crosses((p, q));
+                    if across || !found.is_some_and(|(_, c)| c) {
+                        found = Some((s, across));
+                    }
                 }
             }
-        }
+            found
+        };
         // With no edge on its anchor (its sharp drawn inside its edge, the band taking what lies
         // past it), the side through the end bounds the panel there all the same: it crosses
         // the tangent line where it runs on across it.
-        found
+        through_at(base).or_else(|| if past > 0.0 { through_at(base - past) } else { None })
     };
-    (side(&b.a, b.a.dir.perp(), 0.0, -1.0, -setback), side(&b.b, -b.b.dir.perp(), width - 2.0 * setback, 1.0, width - setback))
+    (side(&b.a, b.a.dir.perp(), 0.0, -1.0, -setback, 0.0), side(&b.b, -b.b.dir.perp(), width - 2.0 * setback, 1.0, width - setback, past))
 }
 
 /// The plane through `v` with normal `m`, in a bend's frame at its `a` anchor `a` (`x` along the
@@ -4247,6 +4254,10 @@ pub struct SurfaceSheet {
     /// their length). No corner is closed there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept_ends: Vec<(usize, bool)>,
+    /// The bend ends where a profile flange's side leans across the bend (see
+    /// [`SurfaceSheet::profile_flange_on`]): the joint and the end, as `kept_ends` has them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leaning: Vec<(usize, bool)>,
     /// Where the flat is cut along a junction of a split edge whose two stretches bend to opposite
     /// sides (see [`SurfaceSheet::junctions`]), as last laid out: each `[start, end]` in the flat,
     /// from the deeper of the two bends' lines on the panel they stand on out to the nearer of
@@ -4808,6 +4819,7 @@ impl SurfaceSheet {
             torn: Vec::new(),
             junctions: Vec::new(),
             kept_ends: Vec::new(),
+            leaning: Vec::new(),
             slits: Vec::new(),
             junction_tears: Vec::new(),
             notes: c.notes.clone(),
@@ -5047,6 +5059,7 @@ impl SurfaceSheet {
             torn: Vec::new(),
             junctions: Vec::new(),
             kept_ends: Vec::new(),
+            leaning: Vec::new(),
             slits: Vec::new(),
             junction_tears: Vec::new(),
             notes: Vec::new(),
@@ -5891,6 +5904,44 @@ impl SurfaceSheet {
         let mut torn = Vec::new();
         self.notes = settle(&mut self.sheet, &places, &self.reliefs, &chosen, &shaped, &butt, (reach * 1e-6).max(1e-6), &at, &mut torn)?;
         self.torn = torn;
+        self.settle_leaning()
+    }
+
+    /// The bend ends where a profile flange's side leans across the bend, as [`settle`] left them.
+    /// The zone's end follows that side where neither panel runs on past the end
+    /// ([`Relief::Outline`]), or where the panel under the flange does and the side flares over
+    /// its bend relief by no more than the relief's width ([`Relief::Lean`]). Anything else is
+    /// refused: a corner with another bend or a rip (a notch or a tear), a tear bend relief, and
+    /// an end that was not read from the side.
+    fn settle_leaning(&mut self) -> Result<()> {
+        const WHY: &str = "not supported yet: the flange's profile leans across the bend where its end";
+        for &(joint, at_end) in &self.leaning {
+            let parted = self.torn.iter().any(|&(j, end, _)| j == joint && end == usize::from(at_end));
+            let Some(Joint { kind: JointKind::Bend(bend), .. }) = self.sheet.joints.get_mut(joint) else { continue };
+            // How far the side has moved out past the bend's end by the flange's tangent line.
+            let outward = if at_end { bend.ends.far.1 - bend.length } else { -bend.ends.far.0 };
+            let relief = if at_end { &mut bend.relief.1 } else { &mut bend.relief.0 };
+            let (width, depth, round) = match *relief {
+                Relief::Outline => continue,
+                Relief::Slot { width, depth } => (width, depth, false),
+                Relief::Obround { width, depth } => (width, depth, true),
+                Relief::None if !parted => (0.0, 0.0, false),
+                _ => {
+                    return err(format!(
+                        "{WHY} meets another bend, a rip or a tear; draw that side square to the edge out to the bend's tangent line"
+                    ));
+                }
+            };
+            if outward.abs() <= 1e-9 {
+                return err(format!("{WHY} cannot follow it; draw that side square to the edge out to the bend's tangent line"));
+            }
+            if outward > width + 1e-9 {
+                return err(format!(
+                    "{WHY} runs on into the panel under it: it flares {outward:.3} mm past its bend's end, more than the bend relief's width, {width:.3} mm"
+                ));
+            }
+            *relief = Relief::Lean { width, depth, round };
+        }
         Ok(())
     }
 

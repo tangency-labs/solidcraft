@@ -1370,7 +1370,8 @@ fn add_zone(
         let stray = || Refusal::Joint { joint: j, why: JointRefusal::TornEnd };
         let end = |relief: &Relief, (from, to): (f64, f64)| match *relief {
             Relief::Tear { normal, offset } => torn(sheet, bend, frame, (normal, offset), (from, to)).ok_or_else(stray),
-            Relief::Outline => outline_end(sheet, joint, bend, frame, placed, (from, to)).map_err(|why| Refusal::Joint { joint: j, why }),
+            Relief::Outline => outline_end(sheet, joint, bend, frame, placed, (from, to), false).map_err(|why| Refusal::Joint { joint: j, why }),
+            Relief::Lean { .. } => outline_end(sheet, joint, bend, frame, placed, (from, to), true).map_err(|why| Refusal::Joint { joint: j, why }),
             _ => Ok(vec![Seg2::Line { a: frame.at(from, near_line), b: frame.at(to, far_line) }]),
         };
         let mut segs = vec![Seg2::Line { a: n0, b: n1 }];
@@ -1431,10 +1432,19 @@ fn add_zone(
         // At an end that follows the panels' outlines, the panel's side there bounds what the
         // zone takes: the band runs just past that side, square across, and no further, so that
         // whatever of the panel lies on beyond a gap (a notch in the edge) keeps its band.
-        let side = |relief: &Relief, u: f64, way: f64| match relief {
-            Relief::Outline if tail == Tail::Keep => {
-                side_reach(sheet, panel, place, frame, (line, depth), u, way).map(|(x, y)| (x + way * REACH_TOL, y + way * REACH_TOL))
-            }
+        let follow_side =
+            |u: f64, way: f64| side_reach(sheet, panel, place, frame, (line, depth), u, way).map(|(x, y)| (x + way * REACH_TOL, y + way * REACH_TOL));
+        let side = |relief: &Relief, u: f64, way: f64| match *relief {
+            Relief::Outline if tail == Tail::Keep => follow_side(u, way),
+            // The `a` panel (its band runs up from its tangent line) ends square at the end where
+            // it runs on far enough for its relief, and is trimmed past it where it does not; the
+            // `b` panel's side bounds what the zone takes of it.
+            Relief::Lean { width, .. } if tail == Tail::Keep && depth > 0.0 => extent.map(|(lo, hi)| {
+                let run_on = if way < 0.0 { u - lo } else { hi - u };
+                let x = if run_on < width + EDGE_TOL { u + way * reach } else { u };
+                (x, x)
+            }),
+            Relief::Lean { .. } if tail == Tail::Keep => follow_side(u, way),
             _ => None,
         };
         let sides = (side(&bend.relief.0, u0, -1.0), side(&bend.relief.1, u1, 1.0));
@@ -1503,6 +1513,7 @@ fn add_zone(
             let (w, d, round) = match relief {
                 Relief::Slot { width, depth } => (width, depth, false),
                 Relief::Obround { width, depth } => (width, depth, true),
+                Relief::Lean { width, depth: reach_in, round } if depth > 0.0 && width > 0.0 => (width, reach_in, round),
                 _ => continue,
             };
             let runs_on = if out_dir < 0.0 { lo < u - w - EDGE_TOL } else { hi > u + w + EDGE_TOL };
@@ -1707,6 +1718,7 @@ fn outline_end(
     frame: &JointFrame,
     placed: (&Rigid2, &Rigid2),
     (from, to): (f64, f64),
+    lean: bool,
 ) -> Result<Vec<Seg2>, JointRefusal> {
     let t = sheet.thickness;
     let width = bend.allowance(t, sheet.k_factor);
@@ -1718,13 +1730,19 @@ fn outline_end(
     // A sheet some change has left before its ends are settled again (a given end off its
     // outline) runs straight across between its given ends, as at a notch, whatever the other
     // side does.
-    let (mut out, back) =
-        match (carried(sheet, joint.a.panel, placed.0, frame, &map, false, from), carried(sheet, joint.b.panel, placed.1, frame, &map, true, to)) {
-            (Carried::Along(a), Carried::Along(b)) => (a, b),
-            (Carried::Off, _) | (_, Carried::Off) => return Ok(straight),
-            (Carried::Unfit, _) | (_, Carried::Unfit) => return Err(JointRefusal::OutlineFit),
-            _ => return Err(JointRefusal::OutlineEnd),
-        };
+    let mut near = carried(sheet, joint.a.panel, placed.0, frame, &map, false, from);
+    // At a leaning end the `a` panel runs on past it, with no outline there: its half of the end
+    // is square across.
+    if lean && matches!(near, Carried::Off) {
+        let (tangent, way) = map.side(false);
+        near = Carried::Along(vec![Seg2::Line { a: start, b: map.carry(frame, false, frame.at(from, tangent + way * map.setback)) }]);
+    }
+    let (mut out, back) = match (near, carried(sheet, joint.b.panel, placed.1, frame, &map, true, to)) {
+        (Carried::Along(a), Carried::Along(b)) => (a, b),
+        (Carried::Off, _) | (_, Carried::Off) => return Ok(straight),
+        (Carried::Unfit, _) | (_, Carried::Unfit) => return Err(JointRefusal::OutlineFit),
+        _ => return Err(JointRefusal::OutlineEnd),
+    };
     let mut back: Vec<Seg2> = back.iter().rev().map(Seg2::reversed).collect();
     // Moving a cubic's end by `d` moves none of its points further than `d`: the ends are moved
     // onto the zone's corners, and the two sides onto one point at the sharp, only within the

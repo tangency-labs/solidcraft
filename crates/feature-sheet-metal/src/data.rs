@@ -206,6 +206,11 @@ pub enum Relief {
     /// line on to the sharp, carried into the zone square through the sheet (the kernel's
     /// `develop::Relief::Outline`).
     Outline,
+    /// An end where the `b` panel's side leans across the bend and the `a` panel runs on past it:
+    /// the zone's end is the `b` panel's side carried in as [`Relief::Outline`] carries it, square
+    /// across on the `a` panel's half, and the `a` panel alone is cut the bend relief `width` by
+    /// `depth`, its inner end round where `round` (nothing where `width` is 0).
+    Lean { width: f64, depth: f64, round: bool },
     /// A bend relief in each panel that runs on past the end: a slot `width` along past the
     /// end, cut from `depth` inside the panel's tangent line out through its edge. None is cut
     /// in a panel that runs on less far than that.

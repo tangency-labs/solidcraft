@@ -3311,7 +3311,7 @@ impl SurfaceSheet {
         for pair in &mut self.junctions {
             pair.swap(0, 1);
         }
-        for (_, end) in &mut self.kept_ends {
+        for (_, end) in self.kept_ends.iter_mut().chain(&mut self.leaning) {
             *end = !*end;
         }
         for (pair, _) in &mut self.junction_tears {

@@ -14004,34 +14004,140 @@ fn a_profile_flange_short_of_its_edge_gets_the_bend_relief_where_the_base_runs_o
     }
 }
 
+/// A 100 x 50 base 2 thick (R 2, K 0.5) with a 90° edge flange 20 high on its y = 0 edge, its
+/// drawn profile (x along the bend, y out from the outer sharp) redrawn as `points`, as a user
+/// edits it.
+fn redrawn_profile_flange(points: &[[f64; 2]], flip: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "S2", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "2 mm", "active": true}));
+    base(&mut s, 100.0, 50.0);
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type": "edge", "edges": [[50, 0, 2]], "height": 20, "angle": "90 deg", "profile_sketch": true, "flip": flip, "name": "F1"}),
+    );
+    run(&mut s, "sketch.edit", json!({"sketch": "F1 Profile"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["l1", "l2", "l3", "l4"]}));
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// A side that leans at the bend line is carried onto the bend as drawn: the flange past the bend
+/// stays as drawn, and in the flat the side is square for the part of the zone past the sharp
+/// and curves across the rest.
+#[test]
+fn a_trapezoid_profile_flange_leans_across_its_bend_and_unfolds() {
+    // Setback (R + T)·tan 45° = 4 and neutral radius R + K T = 3, so the zone is w = 1.5π wide,
+    // the flange 16 past it, and the base ends at y = 4. Flat area × T is the volume at K = 0.5.
+    // A rectangle: 2 × (100 × 46 + 100 × (w + 16)) = 12400 + 300π.
+    //
+    // The trapezoid 0…100 on the edge and 20…80 at 20 moves in 1 for each mm out. Past the bend it
+    // is as drawn: 92 wide at 4 out and 60 at 20, 76 × 16 = 1216. In the bend, a point d in from
+    // the flange's tangent line toward the sharp lies s = 3·atan(d / r) along the zone, r the
+    // radius of the sheet's surface, and the side there is u = 4 − d in from the bend's end.
+    // Turning up (r = R + T = 4) the side reaches the sharp at s = 3π/4 = w/2, so each side takes
+    // ∫₀^{3π/4} (4 − 4·tan(s/3)) ds = 3π − 12·ln √2 = 3π − 6 ln 2.
+    // Turning down (flipped) the sheet's surface is the inside, r = R = 2, and its sharp lies
+    // T = 2 short of the drawn edge: ∫₀^{3π/4} (4 − 2·tan(s/3)) ds = 3π − 6·ln √2 = 3π − 3 ln 2.
+    // Area = 4600 + (100 w − 2 × side) + 1216.
+    let trapezoid = [[0.0, 0.0], [100.0, 0.0], [80.0, 20.0], [20.0, 20.0]];
+    let square = [[0.0, 0.0], [100.0, 0.0], [100.0, 20.0], [0.0, 20.0]];
+    let ln2 = 2f64.det_ln();
+    let w = 1.5 * PI;
+    for (flip, side) in [(false, 3.0 * PI - 6.0 * ln2), (true, 3.0 * PI - 3.0 * ln2)] {
+        let what = format!("flip {flip}");
+        let mut rectangle = redrawn_profile_flange(&square, flip);
+        assert!((volume(&mut rectangle) - (12400.0 + 300.0 * PI)).abs() < 1e-2, "{what}: {}", volume(&mut rectangle));
+        let mut s = redrawn_profile_flange(&trapezoid, flip);
+        assert!(no_errors_or_warnings(&s), "{what}: {:?}", s.model.results);
+        let want = 2.0 * (4600.0 + 100.0 * w - 2.0 * side + 1216.0);
+        assert!((volume(&mut s) - want).abs() < 2e-2, "{what}: {} vs {want}", volume(&mut s));
+        let body = &s.model.state().bodies[0].body;
+        assert!(body.validity().is_empty() && body.shell_count() == 1, "{what}: {:?}", body.validity());
+        // The flat's corners, in the base sketch's frame: the base, the zone's middle where the
+        // two halves of each end meet, the flange's tangent line 4 in from each end, and its top.
+        // Turned down, the drawn side meets the sharp of the sheet's surface 2 in.
+        let f = flat(&mut s);
+        let got: Vec<(f64, f64)> = f["outline"][0]
+            .as_array()
+            .map(|l| l.iter().map(|p| (p[0].as_f64().unwrap_or(f64::NAN), p[1].as_f64().unwrap_or(f64::NAN))).collect())
+            .unwrap_or_default();
+        let (mid, far, top) = (4.0 - w / 2.0, 4.0 - w, 4.0 - w - 16.0);
+        let in_at_sharp = if flip { 2.0 } else { 0.0 };
+        for (x, y) in [(0.0, 50.0), (in_at_sharp, mid), (4.0, far), (20.0, top)] {
+            for x in [x, 100.0 - x] {
+                assert!(got.iter().any(|q| (q.0 - x).abs() < 1e-6 && (q.1 - y).abs() < 1e-6), "{what}: no corner at ({x}, {y}) in {f}");
+            }
+        }
+        run(&mut s, "sheet.unfold", json!({}));
+        assert!((volume(&mut s) - want).abs() < 2e-2, "{what}: unfolded {} vs {want}", volume(&mut s));
+        run(&mut s, "sheet.refold", json!({}));
+        assert!((volume(&mut s) - want).abs() < 2e-2, "{what}: refolded {} vs {want}", volume(&mut s));
+    }
+}
+
+#[test]
+fn a_profile_flange_with_sides_leaning_in_or_out_builds() {
+    // The default rule: setback 5, neutral radius 2.5 + 0.44 × 2.5 = 3.6, so the zone is 1.8π
+    // wide. The base ends at y = 5 under the flange and the flange is 15 past its tangent line.
+    // Where the base runs on past an end it has a relief 2.5 wide and 6.25 deep.
+    //
+    // A side that moves 0.5 for each mm out takes (leaning in) or adds (leaning out):
+    // past the bend ∫₅²⁰ 0.5 h dh = 93.75 of area, × 2.5 = 234.375; in the bend, at s along the
+    // zone from the flange's tangent line, 0.5 × (5 − 5·tan(s / 3.6)) for s up to 3.6 π/4, the
+    // area 2.5 × (0.9π − 1.8 ln 2), and the metal for each flat area there is
+    // 4.6875π / 1.8π of it: 11.71875 × (π/2 − ln 2) in all.
+    let side = 234.375 + 11.71875 * (PI / 2.0 - 2f64.det_ln());
+    // Each profile, its bottom line's length, the reliefs, and the sides leaning out less those in.
+    let cases: [([[f64; 2]; 4], f64, f64, f64); 4] = [
+        ([[20.0, 0.0], [80.0, 0.0], [70.0, 20.0], [30.0, 20.0]], 60.0, 2.0, -2.0),
+        ([[20.0, 0.0], [80.0, 0.0], [80.0, 20.0], [30.0, 20.0]], 60.0, 2.0, -1.0),
+        // Flared over the relief beside it by 2.5, its whole width.
+        ([[20.0, 0.0], [80.0, 0.0], [90.0, 20.0], [20.0, 20.0]], 60.0, 2.0, 1.0),
+        // Flared past the base's corners.
+        ([[0.0, 0.0], [100.0, 0.0], [110.0, 20.0], [-10.0, 20.0]], 100.0, 0.0, 2.0),
+    ];
+    for (points, l, reliefs, sides) in cases {
+        let mut s = Session::default();
+        profile_on_front(&mut s, &points, None);
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 1, "profile": "Shape"}));
+        assert!(no_errors_or_warnings(&s), "{points:?}: {:?}", s.model.results);
+        let area = 6000.0 - PROFILE_SETBACK * l - reliefs * 2.5 * 6.25 + 15.0 * l;
+        let want = 2.5 * area + PROFILE_BEND_PER_MM * l + sides * side;
+        assert!((volume(&mut s) - want).abs() < 2e-2, "{points:?}: {} vs {want}", volume(&mut s));
+        let body = &s.model.state().bodies[0].body;
+        assert!(body.validity().is_empty() && body.shell_count() == 1, "{points:?}: {:?}", body.validity());
+    }
+}
+
+/// Where a leaning side cannot be followed it is refused, and nothing changes.
+#[test]
+fn a_leaning_profile_side_that_meets_something_is_refused() {
+    // Flared 5 over a relief 2.5 wide, into the base beside it.
+    let mut s = Session::default();
+    profile_on_front(&mut s, &[[20.0, 0.0], [80.0, 0.0], [100.0, 20.0], [20.0, 20.0]], None);
+    let before = s.doc.to_json();
+    let e = s.execute("sheet.flange", &json!({"edges": [[50, 0, 2.5]], "height": 1, "profile": "Shape"})).unwrap_err().to_string();
+    assert!(e.contains("flares 5.000 mm past its bend's end, more than the bend relief's width, 2.500 mm"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+    // A flange on the base's side edge makes a corner with the leaning end.
+    let mut s = Session::default();
+    profile_on_front(&mut s, &[[0.0, 0.0], [100.0, 0.0], [90.0, 20.0], [10.0, 20.0]], None);
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 1, "profile": "Shape"}));
+    let before = s.doc.to_json();
+    let e = s.execute("sheet.flange", &json!({"edges": [[0, 30, 2.5]], "height": 20})).unwrap_err().to_string();
+    assert!(e.contains("leans across the bend where its end meets another bend"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
 #[test]
 fn a_profile_sketch_that_cannot_be_a_flange_is_refused() {
-    let cases: [(&[[f64; 2]], Option<([f64; 2], f64)>, &str); 8] = [
+    let cases: [(&[[f64; 2]], Option<([f64; 2], f64)>, &str); 4] = [
         // Below the edge, into the base.
         (&[[20.0, -3.0], [80.0, -3.0], [80.0, 20.0], [20.0, 20.0]], None, "runs 3.000 mm below the edge, into the base"),
         // Past the end of the edge.
         (&[[-10.0, 0.0], [80.0, 0.0], [80.0, 20.0], [-10.0, 20.0]], None, "runs 10.000 mm past the end of its edge"),
-        // A side leaning across the bend, out to its tangent line 5 up, is refused, naming the
-        // side as the sketch shows it and how far it leans by then (see `sheet_surface_profile`):
-        // a trapezoid narrowing 10 over 20 up each side leans 2.5 in on both (whichever side is read
-        // first is named); one side leaning in, one leaning out; a flange flared past the base's
-        // corners.
-        (
-            &[[20.0, 0.0], [80.0, 0.0], [70.0, 20.0], [30.0, 20.0]],
-            None,
-            "0.000) in the sketch), 2.500 mm in toward the middle by the bend's tangent line, 5.000 mm out from the edge. Draw that side square to the edge out to there; past it the profile may taper",
-        ),
-        (
-            &[[20.0, 0.0], [80.0, 0.0], [80.0, 20.0], [30.0, 20.0]],
-            None,
-            "not supported yet: the flange's profile leans across the bend at its left side (standing on the edge at (20.000, 0.000) in the sketch), 2.500 mm in toward the middle",
-        ),
-        (
-            &[[20.0, 0.0], [80.0, 0.0], [90.0, 20.0], [20.0, 20.0]],
-            None,
-            "leans across the bend at its right side (standing on the edge at (80.000, 0.000) in the sketch), 2.500 mm out past the end of the bottom line",
-        ),
-        (&[[0.0, 0.0], [100.0, 0.0], [110.0, 20.0], [-10.0, 20.0]], None, "2.500 mm out past the end of the bottom line by the bend's tangent line"),
         // A side that stops short of the bend's tangent line, 5 out.
         (
             &[[20.0, 0.0], [80.0, 0.0], [80.0, 3.0], [85.0, 3.0], [85.0, 20.0], [20.0, 20.0]],
