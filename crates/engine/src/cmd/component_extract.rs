@@ -1751,8 +1751,28 @@ pub(super) fn break_link(s: &mut Session, comp: u64, link: &DesignLink) -> Resul
         return Err(bad(cmd, "move the timeline marker to the end before Break Link"));
     }
     let mut stack: Vec<std::path::PathBuf> = s.path.iter().map(|own| absolute(Path::new(own))).collect();
-    match bring_history(s, comp, link, &mut stack, &mut out) {
-        Ok(next) => {
+    // A suppressed link shows no bodies to hold the history against: it is brought in with the
+    // link unsuppressed, and then suppressed as the link was.
+    let shown = s.doc.feature(link.feature).is_some_and(|f| f.suppressed).then(|| {
+        let mut t = s.scratch();
+        t.path = s.path.clone();
+        if let Some(f) = t.doc_mut().feature_mut(link.feature) {
+            f.suppressed = false;
+        }
+        t.refresh();
+        t
+    });
+    match bring_history(shown.as_ref().unwrap_or(s), comp, link, &mut stack, &mut out) {
+        Ok(mut next) => {
+            if shown.is_some() {
+                let added: Vec<u64> = next.doc.features.iter().map(|f| f.id).filter(|id| s.doc.feature(*id).is_none()).collect();
+                for id in added {
+                    if let Some(f) = next.doc_mut().feature_mut(id) {
+                        f.suppressed = true;
+                    }
+                }
+                next.refresh();
+            }
             s.accept_computed(next)?;
             out.history = true;
         }
@@ -3045,6 +3065,34 @@ mod tests {
         // Nothing comes along for the linked design's root, whose expressions are not copied.
         assert!(s.doc.params.iter().all(|p| p.name != "code"), "{:?}", s.doc.params);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A suppressed link shows no bodies; its history still comes in, suppressed as the link was.
+    #[test]
+    fn break_link_of_a_suppressed_link_brings_the_history_in_suppressed() {
+        let dir = folder("break-suppressed");
+        let part = dir.join("part.sc");
+        let mut p = Session::default();
+        run(&mut p, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+        run(&mut p, "file.save", json!({"path": part}));
+        let mut s = Session::default();
+        run(&mut s, "file.save", json!({"path": dir.join("host.sc")}));
+        let inserted = run(&mut s, "component.insert_design", json!({"path": part}));
+        run(&mut s, "material.assign", json!({"bodies": ["Block"], "material": "Steel"}));
+        let shown = shapes(&s);
+        run(&mut s, "timeline.suppress", json!({"feature": inserted["feature"], "suppressed": true}));
+
+        let r = run(&mut s, "component.break_link", json!({"component": inserted["component"]}));
+        assert_eq!((&r["history"], &r["warnings"]), (&json!(true), &json!([])), "{r}");
+        assert!(shapes(&s).is_empty(), "still suppressed: {:?}", shapes(&s));
+        let features: Vec<(u64, bool)> = s.doc.features.iter().map(|f| (f.id, f.suppressed)).collect();
+        assert!(!features.is_empty() && features.iter().all(|f| f.1), "{features:?}");
+
+        for (id, _) in features {
+            run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
+        }
+        assert_eq!(shapes(&s), shown);
+        assert_eq!(s.doc.materials.get("Block").map(String::as_str), Some("Steel"));
     }
 
     #[test]
