@@ -7014,6 +7014,31 @@ mod importers {
         }
     }
 
+    /// The files beside an import leave out the names every other file access of a plugin does.
+    #[test]
+    fn an_import_reads_no_hidden_folder_beside_its_file() {
+        let (package, version) = API.split_once('@').unwrap();
+        for (part, read) in [("parts/part.bin", true), (".private/part.bin", false), ("AppData/part.bin", !cfg!(windows))] {
+            let (mut s, root) = installed("hidden-beside", &[("smp", &["smp"], true)]);
+            let source = include_str!("importer_fixture.wat").replace("__PACKAGE__", package).replace("__VERSION__", version);
+            let length = "i32.const 2048\n        i32.const 8\n";
+            assert!(source.contains(length) && source.contains("\"part.bin\""), "the fixture's path");
+            let source =
+                source.replace(length, &format!("i32.const 2048\n        i32.const {}\n", part.len())).replace("\"part.bin\"", &format!("{part:?}"));
+            std::fs::write(root.join("plugins/smp/importer.wasm"), wat::parse_str(source).unwrap()).unwrap();
+            let approval = read_package(&root.join("plugins/smp").to_string_lossy()).unwrap().approval;
+            s.plugin_state.grants.insert("smp".into(), Grants { package_hash: Some(approval), input_folder: true, ..Default::default() });
+            std::fs::create_dir_all(root.join("files").join(part).parent().unwrap()).unwrap();
+            put(&root, part, &design());
+            let reply = s.execute("doc.open", &json!({"path": put(&root, "assembly.smp", b"S")}));
+            match read {
+                true => assert_eq!(reply.unwrap()["bodies"], 1, "{part}"),
+                false => assert!(reply.unwrap_err().to_string().contains("is not a plain path inside the folder"), "{part}"),
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     /// A session that keeps its grants in the store of `plugins`, as the command line's do.
     fn stored_session(plugins: &Path) -> Session {
         let mut s = Session::default();
