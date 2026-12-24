@@ -82,7 +82,7 @@ pub fn straight_wedge(
     e: EdgeId,
     tol: f64,
 ) -> Result<Option<StraightWedge>> {
-    let Some(w) = wedge_with_any_ends(k, b, e, tol)? else {
+    let Some(w) = flat_wedge(k, b, e, tol)? else {
         return Ok(None);
     };
     for end in w.vertices {
@@ -95,12 +95,11 @@ pub fn straight_wedge(
     Ok(Some(w))
 }
 
-/// [`straight_wedge`] whatever meets the edge at its ends: for a blend that stops at its ends'
-/// planes instead of running on past them.
+/// [`straight_wedge`] whatever the other edges at the edge's ends are.
 ///
 /// # Errors
 /// As [`straight_wedge`].
-pub(super) fn wedge_with_any_ends(
+pub(super) fn flat_wedge(
     k: &Kernel,
     b: &mut Brep,
     e: EdgeId,
