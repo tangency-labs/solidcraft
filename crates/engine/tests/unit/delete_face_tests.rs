@@ -117,6 +117,63 @@ fn delete_a_boss_and_keep_the_hole_through_it() {
     assert_eq!((s.doc.features.len(), volume(&mut s, "Plate")), (features, before));
 }
 
+/// A 100 x 100 x 8 plate with a pocket in its top, a leaning hole through the pocket's floor, and a
+/// ball-shaped cavity of radius 1.9 under it that touches the floor from below, at z = 5.68.
+/// Deleting the pocket leaves the cavity in the plate, as in the same plate drawn without the
+/// pocket. Shell then leaves two bodies in both: the plate's skin, and the skin of 0.4 round the
+/// ball, 4π/3 · (2.3³ - 1.9³) = 22.234 mm³.
+#[test]
+fn a_cavity_that_touched_a_deleted_floor_stays_a_cavity() {
+    use std::f64::consts::PI;
+    let plate = |pocket: bool| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 8, "body_name": "P"}));
+        if pocket {
+            let cut = json!({"corner": [38.51, 38.51, 5.68], "length": 22.98, "width": 22.98, "height": 7.32, "operation": "cut", "targets": ["P"]});
+            run(&mut s, "solid.box", cut);
+        }
+        let hole = json!({"base": [46, 50, -3], "axis": [0.263, 0, 1], "radius": 3.46, "height": 19.646_119_438_708_503, "operation": "cut", "targets": ["P"]});
+        run(&mut s, "solid.cylinder", hole);
+        run(&mut s, "solid.sphere", json!({"center": [53.9, 56, 3.78], "radius": 1.9, "operation": "cut", "targets": ["P"]}));
+        if pocket {
+            let walls = [[38.51, 39.659, 6.84], [61.49, 39.659, 6.84], [39.659, 38.51, 6.84], [39.659, 61.49, 6.84], [39.4292, 39.4292, 5.68]];
+            run(&mut s, "face.delete", json!({ "faces": walls }));
+        }
+        s
+    };
+    let volumes = |s: &mut Session| -> Vec<f64> {
+        let all = run(s, "inspect.measure", json!({}))["bodies"].as_array().cloned().unwrap_or_default();
+        let mut out: Vec<f64> = all.iter().filter_map(|b| b["volume_mm3"].as_f64()).collect();
+        out.sort_by(f64::total_cmp);
+        out
+    };
+    let (mut healed, mut drawn) = (plate(true), plate(false));
+    let (a, b) = (volumes(&mut healed), volumes(&mut drawn));
+    assert!(a.len() == 1 && b.len() == 1 && (a[0] - b[0]).abs() < 1e-3, "{a:?} {b:?}");
+    for s in [&mut healed, &mut drawn] {
+        run(s, "solid.shell", json!({"faces": [[4, 4, 0]], "thickness": 0.4}));
+        let v = volumes(s);
+        assert_eq!(v.len(), 2, "{v:?}");
+        let ball = 4.0 * PI / 3.0 * (2.3 * 2.3 * 2.3 - 1.9 * 1.9 * 1.9);
+        assert!((v[0] - ball).abs() < 1e-3, "{v:?} vs {ball}");
+        assert!((v[0] + v[1] - 5_290.101).abs() < 1e-2, "{v:?}");
+    }
+}
+
+/// A ball-shaped cavity inside a boss, touching the boss's top from below, has no material left
+/// round it once the boss is gone: the boss is not deleted, and the design is unchanged.
+#[test]
+fn a_boss_with_a_cavity_under_its_top_is_not_deleted() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 8, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"base": [50, 50, 8], "radius": 16, "height": 4, "operation": "join"}));
+    run(&mut s, "solid.cylinder", json!({"base": [50, 50, -1], "radius": 6, "height": 20, "operation": "cut"}));
+    run(&mut s, "solid.sphere", json!({"center": [61, 50, 10.5], "radius": 1.5, "operation": "cut", "targets": ["Plate"]}));
+    let (features, before) = (s.doc.features.len(), volume(&mut s, "Plate"));
+    assert!(s.execute("face.delete", &json!({"faces": [[34, 50, 10], [42, 50, 12]]})).is_err());
+    assert_eq!((s.doc.features.len(), volume(&mut s, "Plate")), (features, before));
+}
+
 /// A face whose neighbours can't close the gap is refused, and the design is unchanged.
 #[test]
 fn a_box_face_cannot_be_deleted() {

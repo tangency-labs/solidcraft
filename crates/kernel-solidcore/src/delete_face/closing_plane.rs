@@ -144,7 +144,11 @@ pub(super) fn heal(body: &Body, faces: &[usize]) -> Result<Closed> {
         (Some(_), false) => return Ok(Closed::Not),
         (None, _) => return Ok(why.map_or(Closed::Not, |m| Closed::Refused(fail(m)))),
     };
-    let healed = gap.build(&plan)?;
+    let cavities = match gap.left_loose(&plan)? {
+        Ok(cavities) => cavities,
+        Err(why) => return Ok(Closed::Refused(why)),
+    };
+    let healed = gap.build(&plan, &cavities)?;
     match checked_locally(body, &healed) {
         Ok(None) => Ok(match gap.passes_through(&plan, &healed)? {
             Some(why) => Closed::Refused(why),
@@ -337,6 +341,86 @@ impl<'a> Gap<'a> {
             height * side > self.tol && bounds.contains(*p)
         };
         (0..self.rec.faces.len()).filter(|f| !gone.contains(&shell(*f))).any(|f| self.corners(f).iter().any(among))
+    }
+
+    /// The faces at each vertex among the kept ones: at the ends of their edges, and where a face
+    /// touches another at a point.
+    fn touching(&self) -> BTreeMap<u32, BTreeSet<usize>> {
+        let mut at = self.faces_at.clone();
+        for (f, loops) in self.asm.vertex_loops().iter().filter(|(f, _)| !self.gone(**f)) {
+            for (_, v) in loops {
+                at.entry(*v).or_default().insert(*f);
+            }
+        }
+        at
+    }
+
+    /// The groups of faces of the closing face's shell that hung on the deleted faces alone, each
+    /// touching them at points: a ball-shaped cavity under a pocket, whose top touches the
+    /// pocket's floor. With the floor gone each is a cavity of its own. The inner error where one
+    /// is not that: a cavity in a boss that touches its top would be left outside the body, and a
+    /// piece of material that hung on the boss would be left loose.
+    fn left_loose(&self, plan: &Plan) -> Result<std::result::Result<Vec<BTreeSet<usize>>, KernelError>> {
+        let shell = |f: usize| self.asm.faces.get(f).and_then(Option::as_ref).map(|f| f.shell);
+        let first = plan.members.first().copied().ok_or_else(|| fail("face"))?;
+        let at = self.touching();
+        let mut vertices: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+        for (v, faces) in &at {
+            for f in faces {
+                vertices.entry(*f).or_default().push(*v);
+            }
+        }
+        let spread = |mut open: Vec<usize>| {
+            let mut found: BTreeSet<usize> = open.iter().copied().collect();
+            while let Some(f) = open.pop() {
+                for g in vertices.get(&f).into_iter().flatten().filter_map(|v| at.get(v)).flatten() {
+                    if found.insert(*g) {
+                        open.push(*g);
+                    }
+                }
+            }
+            found
+        };
+        // The closing plane joins its own faces and every wall.
+        let mut joined = spread(plan.members.iter().chain(plan.walls.keys()).copied().collect());
+        let mut loose = Vec::new();
+        for f in (0..self.rec.faces.len()).filter(|f| !self.gone(*f) && shell(*f) == shell(first)) {
+            if joined.contains(&f) {
+                continue;
+            }
+            let group = spread(vec![f]);
+            joined.extend(&group);
+            // Over the closing plane of a boss there is no material left for a cavity.
+            let points: Vec<Vec3> = group.iter().filter_map(|g| vertices.get(g)).flatten().filter_map(|v| self.asm.point(*v)).collect();
+            let bossed = self.side(&plan.plane).is_some_and(|side| side > 0.0);
+            let over = bossed && reach(&points, &plan.plane).is_none_or(|(_, hi)| hi > self.tol);
+            if over || !self.is_cavity(&group)? {
+                return Ok(Err(fail(format!(
+                    "face {f} ({}) touches the faces taken off at a point and nothing else holds it, so it would be left on its own. Delete it first, with the faces it leads to",
+                    surface_kind(self.rec, f)
+                ))));
+            }
+            loose.push(group);
+        }
+        Ok(Ok(loose))
+    }
+
+    /// Whether the closed `faces` bound a void: turned to face the other way, they enclose a
+    /// volume.
+    fn is_cavity(&self, faces: &BTreeSet<usize>) -> Result<bool> {
+        let mut asm = self.asm.clone();
+        for (f, slot) in asm.faces.iter_mut().enumerate() {
+            match slot {
+                Some(face) if faces.contains(&f) => {
+                    face.natural_out = !face.natural_out;
+                    for l in &mut face.loops {
+                        reverse(l);
+                    }
+                }
+                _ => *slot = None,
+            }
+        }
+        Ok(Body::from_record(asm.finish()?.record)?.validated_volume()? > 0.0)
     }
 
     /// Why `healed` is refused where a kept face that is not beside the gap passes through the new
@@ -656,9 +740,10 @@ impl<'a> Gap<'a> {
         Some(outer)
     }
 
-    /// The body `plan` makes.
-    fn build(&self, plan: &Plan) -> Result<Body> {
+    /// The body `plan` makes, each of `cavities` ([`Self::left_loose`]) in a shell of its own.
+    fn build(&self, plan: &Plan, cavities: &[BTreeSet<usize>]) -> Result<Body> {
         let mut asm = self.asm.clone();
+        self.part_cavities(&mut asm, cavities)?;
         let mut at: BTreeMap<u32, u32> = BTreeMap::new();
         for (v, p) in &plan.moved {
             at.insert(*v, asm.vertex(*p)?);
@@ -750,6 +835,28 @@ impl<'a> Gap<'a> {
         let history = asm.faces.iter().enumerate().filter(|(_, f)| f.is_some()).map(|(f, _)| self.origin(plan, f, first)).collect();
         let finished = asm.finish()?;
         crate::assemble::body_with_history(finished, &asm, self.body, history)
+    }
+
+    /// Give each of `cavities` a shell of its own in the material round it, without the points
+    /// where it touched the deleted faces.
+    fn part_cavities(&self, asm: &mut Assembly, cavities: &[BTreeSet<usize>]) -> Result<()> {
+        if cavities.is_empty() {
+            return Ok(());
+        }
+        let edges = self.rec.edges.iter().zip(&self.edge_faces).filter(|(_, fs)| fs.iter().any(|f| self.gone(*f)));
+        let loops = self.asm.vertex_loops().iter().filter(|(f, _)| self.gone(**f));
+        let touched: BTreeSet<u32> = edges.flat_map(|(e, _)| e.vertices).chain(loops.flat_map(|(_, l)| l.iter().map(|(_, v)| *v))).collect();
+        for faces in cavities {
+            let beside = faces.first().and_then(|f| self.asm.faces.get(*f)).and_then(Option::as_ref).map(|f| f.shell);
+            let shell = beside.and_then(|s| asm.cavity(s)).ok_or_else(|| fail("the material round a cavity"))?;
+            for f in faces {
+                if let Some(face) = asm.faces.get_mut(*f).and_then(Option::as_mut) {
+                    face.shell = shell;
+                }
+                asm.drop_vertex_loops(*f, |v| touched.contains(&v));
+            }
+        }
+        Ok(())
     }
 
     /// Where face `f` of the result comes from.

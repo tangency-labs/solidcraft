@@ -61,7 +61,7 @@ pub struct AUse {
 
 /// One face of the assembly: its surface, whether its natural normal points out of the
 /// material, its loops (outer first) seen from outside, and the shell it belongs to (a shell of
-/// the source record, by index).
+/// the source record, or one added by [`Assembly::cavity`], by index).
 #[derive(Clone, Debug)]
 pub struct AFace {
     pub surface: Surface,
@@ -85,8 +85,8 @@ pub struct Assembly {
     pub faces: Vec<Option<AFace>>,
     /// Vertex loops by face, each with its original position among the face's loops.
     vertex_loops: BTreeMap<usize, Vec<(usize, u32)>>,
-    /// The source's regions, by shell index (shells keep their indices; a shell left with no
-    /// face is dropped).
+    /// The source's regions and those of the cavities added, by shell index (shells keep their
+    /// indices; a shell left with no face is dropped).
     regions: Vec<Region>,
     shells: usize,
 }
@@ -187,6 +187,26 @@ impl Assembly {
         }
     }
 
+    /// Drop the vertex loops of face `f` at the vertices `at` holds for.
+    pub fn drop_vertex_loops(&mut self, f: usize, at: impl Fn(u32) -> bool) {
+        if let Some(loops) = self.vertex_loops.get_mut(&f) {
+            loops.retain(|(_, v)| !at(*v));
+        }
+    }
+
+    /// A new shell round a void in the material that shell `beside` bounds, with no face yet:
+    /// its index. `None` where not exactly one region of material has that shell.
+    pub fn cavity(&mut self, beside: usize) -> Option<usize> {
+        let shell = self.shells;
+        let (new, beside) = (u32::try_from(shell).ok()?, u32::try_from(beside).ok()?);
+        let mut around = self.regions.iter_mut().skip(1).filter(|r| !r.void && r.shells.contains(&beside));
+        let (Some(region), None) = (around.next(), around.next()) else { return None };
+        region.shells.push(new);
+        self.regions.push(Region { shells: vec![new], void: true });
+        self.shells += 1;
+        Some(shell)
+    }
+
     /// A new vertex at `p`.
     pub fn vertex(&mut self, p: Vec3) -> Result<u32> {
         if !p.is_finite() {
@@ -250,12 +270,12 @@ impl Assembly {
         &self.vertex_loops
     }
 
-    /// The source's regions, by shell index.
+    /// The source's regions and those of the cavities added, by shell index.
     pub fn regions(&self) -> &[Region] {
         &self.regions
     }
 
-    /// How many shells the source had (shells keep their indices).
+    /// How many shells the source had, and the cavities added (shells keep their indices).
     pub fn shells(&self) -> usize {
         self.shells
     }
