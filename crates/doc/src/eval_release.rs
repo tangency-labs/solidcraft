@@ -133,6 +133,8 @@ impl Noted {
         }
         // A section view cuts a body at any time, and so does a feature that then fails: the body
         // stays where it is, and what was left of it is noted with the next state that holds it.
+        // This looks at two locks of every body of that state, as it did before #27041: the one pass
+        // of a command at the end that still grows with the bodies. The cost tests do not count it.
         newest.into_iter().flat_map(|newest| newest.bodies.iter()).for_each(|b| self.note_left(b));
         while let Some((state, last)) = earlier.pop() {
             self.note_state(&state, last, &mut earlier);

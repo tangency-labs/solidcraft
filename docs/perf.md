@@ -1243,8 +1243,9 @@ builds of `main` (684b27326a) and of this change run alternately, medians of thr
 
 When a long design is slow again, or its memory grows:
 
-1. Run the guards: `cargo test -p solidcraft-doc --lib -- 27041`. A failure names the measure that
-   was lost, and its marker says what it does.
+1. Run the guards: `cargo test -p solidcraft-doc --lib -- 27041
+   features_added_one_by_one_keep_a_whole_model_once_per_checkpoint` (one line; the second name is
+   the guard of S8). A failure names the measure that was lost, and its marker says what it does.
 2. If they pass, the loss is in something they do not count. Write the scripts
    (`python3 scripts/dev/long-design-cases.py target/long-design 400 800 1600`) and run each kind at
    its three sizes (`solidcraft-cli run target/long-design/edits_800.json --quiet --timings`). The
