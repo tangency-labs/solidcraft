@@ -910,6 +910,9 @@ impl Sketch {
                     c.id
                 )));
             }
+            if !c.driven && matches!(&c.kind, WireConstraintKind::ArcLength { arc, .. } if arc == id) {
+                return Err(SketchError::Invalid(format!("3D dimension {} sets the length of `{id}`: delete it to break the arc", c.id)));
+            }
             let remap = |p: &mut WirePoint| -> Result<()> {
                 if p.wire != id {
                     return Ok(());
