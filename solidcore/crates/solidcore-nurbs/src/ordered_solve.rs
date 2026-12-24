@@ -442,8 +442,10 @@ fn factor_block(rows: &mut [f64], r0: usize, n: usize, bw: usize) -> Result<()> 
 }
 
 /// The normal equations' matrix: banded where the band is narrow against the size, else dense.
+#[derive(Clone)]
 pub struct Normal(Storage);
 
+#[derive(Clone)]
 enum Storage {
     Band(Band),
     Dense(Vec<f64>, usize),
@@ -502,29 +504,122 @@ impl Normal {
     /// not read the right-hand side, and every entry a substitution changes receives the same
     /// subtractions in the same order).
     pub fn solve_columns(self, b: &[Vec<f64>]) -> Result<Vec<Vec<f64>>> {
-        match self.0 {
+        let factor = self.factor()?;
+        b.iter().map(|col| factor.substitute(col)).collect()
+    }
+
+    /// [`Normal::solve`] for equations that rounding may decide. What the solution leaves of `b`
+    /// is solved for in turn: how far that moves it, against its greatest entry, is how far
+    /// rounding moved it. Up to [`ACCURATE`] the solution is [`Normal::solve`]'s, bit for bit;
+    /// past it the corrections are added until one is that small. Where they don't get within
+    /// [`SETTLED`], rounding decides the solution and the equations count as singular.
+    pub fn solve_refined(self, b: Vec<f64>) -> Result<Vec<f64>> {
+        let matrix = self.clone();
+        let factor = self.factor()?;
+        let mut x = factor.substitute(&b)?;
+        let greatest = |v: &[f64]| v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        let mut moved = f64::INFINITY;
+        for step in 0..MAX_CORRECTIONS {
+            let size = greatest(&x);
+            if size == 0.0 {
+                return Ok(x);
+            }
+            let left: Vec<f64> = b.iter().zip(matrix.times(&x)).map(|(b, y)| b - y).collect();
+            let change = factor.substitute(&left)?;
+            let next = greatest(&change) / size;
+            if step == 0 && next <= ACCURATE {
+                return Ok(x);
+            }
+            if next >= moved {
+                break;
+            }
+            moved = next;
+            for (x, d) in x.iter_mut().zip(&change) {
+                *x += d;
+            }
+            if moved <= ACCURATE {
+                break;
+            }
+        }
+        if moved <= SETTLED {
+            Ok(x)
+        } else {
+            refuse(LinearSolveFailure::PatchSingular)
+        }
+    }
+
+    /// The matrix times `x`.
+    fn times(&self, x: &[f64]) -> Vec<f64> {
+        let at = |i: usize| x.get(i).copied().unwrap_or(0.0);
+        let mut y = vec![0.0; x.len()];
+        let mut add = |r: usize, v: f64| {
+            if let Some(y) = y.get_mut(r) {
+                *y += v;
+            }
+        };
+        match &self.0 {
             Storage::Band(m) => {
-                let factor = m.factor_rows()?;
-                b.iter().map(|col| factor.substitute(col.clone())).collect()
+                for (r, row) in m.a.chunks_exact(m.bw + 1).enumerate() {
+                    for (k, v) in row.iter().enumerate().filter(|(_, v)| **v != 0.0) {
+                        add(r, v * at(r + k));
+                        if k > 0 {
+                            add(r + k, v * at(r));
+                        }
+                    }
+                }
             }
             Storage::Dense(a, n) => {
-                dimension(n)?;
-                if a.len() != n * n || b.iter().any(|col| col.len() != n) {
-                    return refuse(LinearSolveFailure::InvalidShape);
+                for (r, row) in a.chunks_exact((*n).max(1)).enumerate() {
+                    add(r, row.iter().zip(x).map(|(v, x)| v * x).sum());
                 }
-                let factor = cholesky_factor(a, n)?;
-                b.iter()
-                    .map(|col| cholesky_substitute(&factor, col.clone(), n))
-                    .collect()
             }
             Storage::Blocks(m) => {
-                let n = m.owner.len();
-                if b.iter().any(|col| col.len() != n) {
-                    return refuse(LinearSolveFailure::InvalidShape);
+                for ((r, s), v) in &m.entries {
+                    add(*r, v * at(*s));
                 }
-                let factor = m.factor()?;
-                b.iter().map(|col| factor.substitute(col)).collect()
             }
+        }
+        y
+    }
+
+    /// The factor every right-hand side is substituted into.
+    fn factor(self) -> Result<Factor> {
+        Ok(match self.0 {
+            Storage::Band(m) => Factor::Band(m.factor_rows()?),
+            Storage::Dense(a, n) => {
+                dimension(n)?;
+                Factor::Dense(cholesky_factor(a, n)?, n)
+            }
+            Storage::Blocks(m) => Factor::Blocks(m.factor()?),
+        })
+    }
+}
+
+/// How far rounding may have moved a solution, against its greatest entry, for
+/// [`Normal::solve_refined`] to leave it alone.
+const ACCURATE: f64 = 1e-4;
+
+/// The last correction [`Normal::solve_refined`] accepts, against the solution's greatest entry.
+const SETTLED: f64 = 1e-3;
+
+/// Most corrections [`Normal::solve_refined`] makes: one that settles shrinks several times over
+/// at each.
+const MAX_CORRECTIONS: usize = 8;
+
+/// A factored [`Normal`].
+enum Factor {
+    Band(Band),
+    Dense(Vec<f64>, usize),
+    Blocks(BlockFactor),
+}
+
+impl Factor {
+    /// The solution for one right-hand side.
+    fn substitute(&self, b: &[f64]) -> Result<Vec<f64>> {
+        match self {
+            Factor::Band(m) => m.substitute(b.to_vec()),
+            Factor::Dense(a, n) => cholesky_substitute(a, b.to_vec(), *n),
+            Factor::Blocks(m) => m.substitute(b),
         }
     }
 }
@@ -537,6 +632,7 @@ impl Normal {
 /// known (callers add both halves of the symmetric matrix), in ordered maps: the eliminations
 /// sum them in their order, so a hashed map's order (another each run) would make the fill
 /// differ in its last bits from one run to the next, and a design read back another surface.
+#[derive(Clone)]
 struct BlockNormal {
     /// Each coordinate's patch when only one patch holds its point, else `None`.
     owner: Vec<Option<usize>>,

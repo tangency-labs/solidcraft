@@ -2265,7 +2265,7 @@ fn least_squares(
             }
         }
     }
-    let x = a.solve(b)?;
+    let x = a.solve_refined(b)?;
     Ok((0..quilt.unknowns)
         .map(|i| {
             origin
