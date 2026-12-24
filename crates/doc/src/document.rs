@@ -11263,14 +11263,10 @@ impl Document {
         let mut font_error = None;
         for link in &mut sk.links {
             let solidcraft_sketch::LinkSource::Text { text, at, height, angle, font, style, exprs, .. } = &mut link.source else { continue };
-            // Validate before changing any of this label's values. A missing family or face
-            // keeps the last good source without blocking the remaining labels.
-            let family = exprs.font.as_deref().map(|name| {
-                let family = self.text_font(name, vals)?;
-                solidcraft_sketch::font_data_styled(Some(&family), style.bold, style.italic)?;
-                Ok(family)
-            });
-            let family = match family.transpose() {
+            // Validate before changing any of this label's values. An invalid value or missing
+            // parameter keeps the last good source without blocking the remaining labels; an
+            // uninstalled family still updates `font` so the link refresh keeps outlines and warns.
+            let family = match exprs.font.as_deref().map(|name| self.text_font(name, vals)).transpose() {
                 Ok(family) => family,
                 Err(error) => {
                     font_error.get_or_insert(error);

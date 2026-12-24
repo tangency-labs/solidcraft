@@ -254,6 +254,12 @@ impl TextExprs {
         *self == TextExprs::default()
     }
 
+    /// Whether only the font family follows a parameter (position, size, angle, spacing and words
+    /// are all stored literally).
+    pub fn has_only_font(&self) -> bool {
+        matches!(self, Self { x: None, y: None, height: None, angle: None, letter_spacing: None, line_spacing: None, text: None, font: Some(_) })
+    }
+
     /// The numeric expressions and the values they control.
     pub fn list(&self) -> Vec<(&'static str, &String)> {
         [
