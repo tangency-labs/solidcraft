@@ -350,7 +350,8 @@ fn normal_target(s: &Session) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
             let at = sk.center(index).or_else(|| {
                 // A bowed curve can lie entirely outside a tight view of its chord midpoint.
                 match &sk.curves.get(index)?.kind {
-                    solidcraft_sketch::CurveKind::Spline { pts, .. } => sk.point(*pts.first()?),
+                    // The control points of a closed spline need not lie on it.
+                    solidcraft_sketch::CurveKind::Spline { .. } => sk.polyline(index).first().copied(),
                     solidcraft_sketch::CurveKind::Conic { a, .. } => sk.point(*a),
                     _ => Some(sk.line_or_arc_seg(index)?.mid()),
                 }
@@ -1217,6 +1218,23 @@ mod tests {
         s.selection = vec![Sel::ExternalSketchCurve { sketch, id }];
         s.execute("view.normal_to", &json!({})).unwrap();
         assert!(s.camera.unwrap().target.dist(Vec3::new(0., 50., 0.)) < 1e-8);
+    }
+
+    /// The closed cubic over these control points touches none of them. Its first piece starts at
+    /// (P1 + 4 P2 + P3) / 6 = ((0 + 480 + 120) / 6, (0 + 0 + 120) / 6).
+    #[test]
+    fn normal_to_selection_aims_at_a_point_on_a_closed_control_spline() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
+        let sketch = s.active_sketch.unwrap();
+        let points = [[0, 0], [120, 0], [120, 120], [0, 120]];
+        s.execute("sketch.spline.control_point", &json!({"points":points,"degree":3,"periodic":true})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let id = s.world_state().unwrap().sketch(sketch).unwrap().sketch.curves[0].id.clone();
+        s.selection = vec![Sel::ExternalSketchCurve { sketch, id }];
+        s.execute("view.normal_to", &json!({})).unwrap();
+        let target = s.camera.unwrap().target;
+        assert!(target.dist(Vec3::new(100., 20., 0.)) < 1e-8, "{target:?}");
     }
 
     #[test]
