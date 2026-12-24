@@ -3886,6 +3886,79 @@ fn a_body_with_round_pieces_swept_under_a_degree_takes_a_later_round() {
     assert!((got - removed).abs() < 1e-5, "removed {got} mm³, the rim's round takes {removed}");
 }
 
+/// #39126: a turned block away from the origin whose four uprights are rounded `r` and then its top
+/// all round by `q`, a hair less. Each corner piece of the top's round turns about an axis it comes
+/// within `r - q` of, where rounding turned the angles read off it, and the block was refused with
+/// "an exact net's NURBS form is not a surface of revolution's parametrisation". 0.70.0 built them.
+///
+/// The top's round takes off the corner between a square and its quarter circle, `q² (1 - pi/4)`,
+/// along the straight sides and, by Pappus, round the four corners at its centroid,
+/// `q (10 - 3 pi) / (12 - 3 pi)` in from the side.
+#[test]
+fn a_top_round_a_hair_smaller_than_the_uprights_builds_away_from_the_origin() {
+    use std::f64::consts::PI;
+    for (at, size, axis, turn, uprights, top, r, q) in [
+        (
+            [-650.0, 195.0, 0.0],
+            [17.279, 24.079, 30.1],
+            [-1.0, -0.82, 0.35],
+            165.3,
+            [
+                [-658.1108389046256, 193.1164526649656, -12.53670776958202],
+                [-638.0661978608891, 187.57115847257108, -24.67179403823126],
+                [-655.8859222857167, 209.79136474111357, -16.48143770858133],
+                [-635.8412812419804, 204.24607054871905, -28.616523977230564],
+            ],
+            [-665.1092194997965, 199.57036136800522, -27.045780508663693],
+            1.0,
+            0.99995,
+        ),
+        (
+            [0.0, 691.0, -158.404],
+            [160.635, 170.45, 309.25],
+            [0.02, -0.01, 0.51],
+            30.0,
+            [
+                [-0.7036499121199975, 687.5656339460375, -3.8187463966612185],
+                [-85.86437790277175, 835.1884268645044, -0.9267023005872836],
+                [138.44337383977887, 767.7895298883903, -1.4030630939444464],
+                [53.2826458491271, 915.4123228068574, 1.488981002129485],
+            ],
+            [68.16621205170944, 724.2432158632513, 151.97434885803597],
+            10.323116,
+            10.322280453292557,
+        ),
+        (
+            [0.0, 439.0, 7.0],
+            [63.046, 64.104, 120.685],
+            [0.24, 0.45, -0.47],
+            118.607399,
+            [
+                [13.446524682161375, 381.4303349716828, 19.08891842760842],
+                [72.87028693039807, 390.64648340229917, -3.119231075893259],
+                [-5.5755592552933475, 364.8548437257902, -38.68833945673363],
+                [53.84820299294335, 374.07099215640665, -60.89648896023532],
+            ],
+            [17.382007395595387, 315.5729243204193, 2.2892079130458143],
+            5.651,
+            5.65,
+        ),
+    ] {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"corner": at, "length": size[0], "width": size[1], "height": size[2], "body_name": "A"})).unwrap();
+        s.execute("solid.move", &json!({"bodies": ["A"], "origin": at, "axis": axis, "angle": format!("{turn} deg")})).unwrap();
+        s.execute("solid.fillet", &json!({"body": "A", "edges": uprights, "radius": r})).unwrap();
+        s.execute("solid.fillet", &json!({"body": "A", "edges": [top], "radius": q, "tangent_chain": true})).unwrap_or_else(|e| panic!("{r}: {e}"));
+        let section = q * q * (1.0 - PI / 4.0);
+        let round = 2.0 * (size[0] + size[1]) - 8.0 * r + 2.0 * PI * (r - q * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI));
+        let want = size[2] * (size[0] * size[1] - (4.0 - PI) * r * r) - section * round;
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-10 * want, "{r}: {got} against {want}");
+        let state = s.model.state();
+        assert!(state.body("A").unwrap().body.validity().is_empty(), "{r}");
+    }
+}
+
 /// #15603: a circle (R 55) with a handle, extruded 16 mm. The concave arc (R 49) from the handle's
 /// top meets the circle at a 6° bend, not tangentially, and the two circles cross again 5.5 mm on.
 /// The 2 mm fillet of the arc and the handle's top was refused (status 1001): the kernel ran the

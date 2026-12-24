@@ -5569,6 +5569,28 @@ impl AnalyticSupport {
     /// row, or is not the derived one's parametrisation; those of the derivation and the
     /// evaluations.
     pub fn derive_revolution(k: &Kernel, form: &BSplineSurface) -> Result<Surface> {
+        Self::derive_revolution_measuring(k, form, &[false])
+    }
+
+    /// The surface of revolution a NURBS form labelled as one is: [`Self::derive_revolution`],
+    /// or, where that finds none, with its angles measured on the form's widest circle
+    /// (solidcraft#39126, [`Self::revolution_from_rows`]). For a reader of a form that was
+    /// written as a surface of revolution, which has no other surface to take for it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::derive_revolution`].
+    pub fn derive_labelled_revolution(k: &Kernel, form: &BSplineSurface) -> Result<Surface> {
+        Self::derive_revolution_measuring(k, form, &[false, true])
+    }
+
+    /// [`Self::derive_revolution`] with each of `measured` in turn, on each direction:
+    /// [`Self::revolution_from_rows`]'s `widest`.
+    fn derive_revolution_measuring(
+        k: &Kernel,
+        form: &BSplineSurface,
+        measured: &[bool],
+    ) -> Result<Surface> {
         use crate::nurbs::b_spline_surface::SurfParamType;
         let not_kind = || {
             SolidError::invalid_input(
@@ -5583,12 +5605,9 @@ impl AnalyticSupport {
             (form.degree(SurfParamType::U) == 2).then_some(true),
             (form.degree(SurfParamType::V) == 2).then_some(false),
         ];
-        // Each direction with its angles measured as upstream does, then, where that is not
-        // the form's parametrisation, on the widest circle ([`Self::revolution_from_rows`]).
-        let tries = candidates
-            .into_iter()
-            .flatten()
-            .flat_map(|along_u| [(along_u, false), (along_u, true)]);
+        let tries = measured
+            .iter()
+            .flat_map(|&widest| candidates.into_iter().flatten().map(move |u| (u, widest)));
         for (sweep_along_u, widest) in tries {
             let candidate = match Self::revolution_from_rows(k, form, sweep_along_u, widest) {
                 Ok(Some(surface)) => surface,
