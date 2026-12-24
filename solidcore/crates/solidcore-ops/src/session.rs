@@ -1475,10 +1475,15 @@ fn with_body_keeping<T: Answer>(
         let log_before = k.blend_face_log.clone();
         let mut committed = false;
         let r = catch_unwind(AssertUnwindSafe(|| {
+            if !keep {
+                // asked of a copy: the body itself keeps its write stamps, by which a blend told
+                // that its input passed its caller's check knows it is that body still
+                return b.with_rollback_untouched(|br| f(k, br), |_| false);
+            }
             b.with_rollback(
                 |br| f(k, br),
                 |result| {
-                    committed = kept(result) && keep && !stale;
+                    committed = kept(result) && !stale;
                     committed
                 },
             )

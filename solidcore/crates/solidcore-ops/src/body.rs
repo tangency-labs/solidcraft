@@ -2104,9 +2104,10 @@ mod tests {
         assert_eq!(r, Ok(()));
     }
 
-    /// A question about a body ([`crate::session::ask_body`]) leaves its count of changes, and an
-    /// expectation of it, as they were; so does a round or chamfer that is refused. A body
-    /// another call changed meanwhile is answered [`Error::ChangedMeanwhile`].
+    /// A question about a body ([`crate::session::ask_body`]) leaves its count of changes, its
+    /// write stamps and an expectation of it as they were; a round or chamfer that is refused
+    /// leaves the count too. A body another call changed meanwhile is answered
+    /// [`Error::ChangedMeanwhile`].
     #[test]
     fn a_question_and_a_refused_blend_leave_the_count_of_changes() {
         use crate::session::ask_body;
@@ -2115,9 +2116,14 @@ mod tests {
         let body = Body::from_kernel(
             primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap(),
         );
-        let now = body.edits_now();
+        let (now, stamps) = (body.edits_now(), body.lock().write_stamps());
         let faces = ask_body("asked", &body, |_, b| Ok(b.face_list().len()));
         assert_eq!((faces, body.edits_now()), (Ok(6), now));
+        assert_eq!(
+            body.lock().write_stamps(),
+            stamps,
+            "a check of it still holds"
+        );
         for kind in [Blend::Round, Blend::Chamfer] {
             let r = blend(&body, kind, &[0], &[50.0], &[], Corners::Filled);
             assert!(r.is_err(), "{kind:?}: {r:?}");
