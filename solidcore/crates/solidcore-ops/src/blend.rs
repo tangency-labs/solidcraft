@@ -4040,13 +4040,12 @@ fn blend_impl_tried(
         {
             // the refusal stands as it was, its failure code too, where the question itself failed
             let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
-            match ball_radii(body, order, edges, sizes)? {
-                Some(radii) => chords_as_balls(body, order, edges, &radii, options, refused),
-                None => {
-                    crate::session::note_back(note);
-                    crate::session::failure_back(failed);
-                    Err(refused)
-                }
+            if let Some(radii) = ball_radii(body, order, edges, sizes)? {
+                chords_as_balls(body, order, edges, &radii, options, refused)
+            } else {
+                crate::session::note_back(note);
+                crate::session::failure_back(failed);
+                Err(refused)
             }
         }
         made => made,
