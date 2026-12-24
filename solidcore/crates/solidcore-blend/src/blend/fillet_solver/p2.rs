@@ -425,6 +425,35 @@ fn turn_into_half_plane(origin: Point3, axis: Vec3, target: Point3, tol: f64, po
     *point = origin + axis * along + t_rad * (p_len / t_len);
 }
 
+/// Not upstream (#31946): the point `radius` from both `first` and `second` in the plane of
+/// `centre` and the two, on `centre`'s side of the line through them: the centre of the arc
+/// of that radius through the two ends. `centre` as it is where no such point is defined (ends
+/// farther apart than the diameter, or in line with it), which the arc's own checks judge.
+///
+/// # Errors
+///
+/// Those of `Vec3::unitize`.
+fn centre_a_radius_from(
+    centre: Point3,
+    radius: f64,
+    first: Point3,
+    second: Point3,
+) -> Result<Point3> {
+    let chord = second - first;
+    let middle = first + chord * 0.5;
+    let length_sq = chord.dot(chord);
+    let rise_sq = radius * radius - 0.25 * length_sq;
+    if length_sq <= 0.0 || rise_sq <= 0.0 {
+        return Ok(centre);
+    }
+    let to_centre = centre - middle;
+    let across = to_centre - chord * (to_centre.dot(chord) / length_sq);
+    if across.length() <= EFF_ZERO {
+        return Ok(centre);
+    }
+    Ok(middle + across.unitize()? * rise_sq.sqrt())
+}
+
 /// Not upstream (#17263): the section of a round whose spine `class` classifies as a circle,
 /// in the half-plane through the axis and `centre`: the ball's centre on the class's centre
 /// circle there ([`circle_spine_station`]) and its feet on the two faces' quadrics, as
@@ -2038,12 +2067,21 @@ impl FilletSolver {
         // Not upstream (WR-592): a rail point within the tolerance of the axis turns round
         // it in a circle smaller than the tolerance, a point: it is the axis's point, so the
         // surface is exactly singular there.
+        let mut moved = false;
         for rail_pnt in [&mut p0, &mut p1] {
             let off = *rail_pnt - axis_pnt;
             let on_axis = axis_pnt + unit_axis * off.dot(unit_axis);
             if on_axis.distance(*rail_pnt) < center_tol {
+                moved |= *rail_pnt != on_axis;
                 *rail_pnt = on_axis;
             }
+        }
+        // Not upstream (#31946): a rail point put on the axis from `e` off it is
+        // `sqrt(r^2 + e^2)` from the arc's centre and the other end still `r`, which differ by
+        // more than an arc's two radii may. The arc keeps its ends and its radius: its centre
+        // is the point `r` from both, on the side it was, about `e^2 / 2r` away.
+        if moved && section == FilletSurfaceGeneratorType::Circular && !linear_section {
+            arc_center = centre_a_radius_from(arc_center, radius, p0, p1)?;
         }
 
         // allocate the arc from the points [centerPoint, sP0, sP1] (a linear section: the
@@ -2184,12 +2222,17 @@ impl FilletSolver {
                         }
 
                         // when rail endPoint is before start of edge - set m_bExtendAfter
+                        // Not upstream (tangency-labs/solidcraft#33549): before it by more
+                        // than the solver's tolerance, as a distance (as #17594 judges a
+                        // point on the axis), not by a cosine past an absolute 1e-12: a ball
+                        // corner's rail ends lie square to the edge at its end, and rounding
+                        // put one 2e-11 before it, which turned the round on 67.5 degrees
+                        // past its end and left the corner open
                         let pt = pseudo.vertex_point(rail_end_v)?;
                         let vector = pt - vertex::point(b, v)?;
                         let (_, tangent) = curve_pv(k, &curve, ivl.min())?;
                         let tangent = tangent.unitize()?;
-                        let vector = vector.unitize()?;
-                        if vector.dot(tangent) < -EFF_ZERO {
+                        if vector.dot(tangent) < -center_tol {
                             s.extend_after = true;
                         }
                     }
@@ -2218,12 +2261,13 @@ impl FilletSolver {
                         }
 
                         // when rail EndPoint is beyond edge end - set m_bExtendAfter = TRUE
+                        // (not upstream, tangency-labs/solidcraft#33549: beyond it by more
+                        // than the solver's tolerance, as above)
                         let pt = pseudo.vertex_point(rail_end_v)?;
                         let vector = pt - vertex::point(b, v)?;
                         let (_, tangent) = curve_pv(k, &curve, ivl.max())?;
                         let tangent = tangent.unitize()?;
-                        let vector = vector.unitize()?;
-                        if vector.dot(tangent) > EFF_ZERO {
+                        if vector.dot(tangent) > center_tol {
                             s.extend_after = true;
                         }
                     }
