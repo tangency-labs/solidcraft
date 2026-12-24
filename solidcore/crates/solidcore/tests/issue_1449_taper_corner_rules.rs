@@ -1117,9 +1117,8 @@ fn two_rounds_in_two_arcs_that_meet_at_their_joints_split_the_plate() {
 ///
 /// Every point of the plate stands as high as the draft takes to reach it from the outline, so the
 /// volumes are the outline's distance summed over the plate, on a grid of 0.005 without the kernel.
-/// Refused is fine too; a body with any other volume is not.
 #[test]
-fn a_keyhole_slot_in_two_arcs_is_not_built_through_itself() {
+fn a_keyhole_slot_in_two_arcs_closes_to_its_ridges() {
     let mut k = kernel();
     let first = [
         p(0.0, 0.0),
@@ -1168,11 +1167,8 @@ fn a_keyhole_slot_in_two_arcs_is_not_built_through_itself() {
         let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
         let corner = OffsetCornerType::CurveExtension;
         let made = create_taper_extrude_with_corner(&mut k, &refs, height, degrees, 3, corner);
-        let made = made.unwrap();
-        if matches!(made, TaperExtrude::Solid(_)) {
-            let (_, v) = solid(&k, made);
-            assert_rel(v, want, 1e-5);
-        }
+        let (_, v) = solid(&k, made.unwrap());
+        assert_rel(v, want, 1e-6);
     }
 }
 
