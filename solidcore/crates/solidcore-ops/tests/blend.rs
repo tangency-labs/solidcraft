@@ -40474,3 +40474,27 @@ fn a_varying_round_refused_when_run_on_to_curved_sides_builds_without() {
     let gain = volume(&b) - volume(&pocket);
     assert!(rel(gain, 13.727) < 1e-3, "{gain}");
 }
+
+#[test]
+fn try_neg_hollow() {
+    all_fixes();
+    for (size, laws, middle, at, wall) in [
+        ([30.0, 80.0, 20.0], [1.5, 1.5], 1.52, 0.98725, 1.02),
+        ([30.0, 80.0, 20.0], [1.5, 1.28], 1.303, 0.9865, 1.08),
+        ([30.0, 80.0, 20.0], [1.5, 1.5], 1.52, 0.98725, 1.0),
+    ] {
+        eprintln!("NEG ==== {size:?} {middle} {at} wall {wall}");
+        let b = make_box([0.0; 3], size).unwrap();
+        let e = edge_at(&b, [0.0, size[1] / 2.0, size[2]]);
+        let start = vertex_at(&b, [0.0, 0.0, size[2]]);
+        let knots = [0.0, 0.0, at, 1.0, 1.0];
+        fillet_variable(&b, e, start, 1, &knots, &[laws[0], middle, laws[1]]).unwrap();
+        let order = b.own_order();
+        let before = volume(&b);
+        let r = solidcore_ops::session::settling_node_ends(
+            || solidcore_ops::offset::shell(&b, &order, &[], -wall),
+            Result::is_ok,
+        );
+        eprintln!("NEG result {r:?} {before} -> {}", volume(&b));
+    }
+}

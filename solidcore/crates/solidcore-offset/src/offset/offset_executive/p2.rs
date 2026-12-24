@@ -2525,6 +2525,7 @@ impl OffsetExecutive {
             ))?
             .is_some()
             {
+                dbg_body(kernel, "manifold", &result);
                 for region in bp1::regions(&result, None)? {
                     let is_void = Some(region) == result.infinite_region();
                     result.region_mut(region)?.is_void = i32::from(is_void);
@@ -3194,6 +3195,8 @@ impl OffsetExecutive {
             // whose trims, caches and tolerance growth they would leave on `result`.
             let cavities = self.inset_cavities(kernel, original, &mut result)?;
             let select = cavities.is_some();
+            eprintln!("NEG cavities {cavities:?}");
+            dbg_body(kernel, "stitched", &result);
             // (not upstream, #18570) a local operation (Offset Face, Draft) keeps the body's
             // cavities: `make_manifold` with no regions given keeps every finite region and
             // deletes the faces between two of them, the walls of a hollowed body's cavity
@@ -3278,6 +3281,7 @@ impl OffsetExecutive {
                     result.set_editing_enabled(previous);
                     status?;
                 }
+                dbg_body(kernel, "manifold", &result);
                 for region in bp1::regions(&result, None)? {
                     let is_void = Some(region) == result.infinite_region();
                     result.region_mut(region)?.is_void = i32::from(is_void);
@@ -6288,6 +6292,36 @@ fn run_shell_offset_closing(
     )
 }
 
+fn dbg_body(kernel: &mut Kernel, label: &str, b: &Brep) {
+    let Ok(mut c) = b.clone_for_trial() else {
+        eprintln!("NEG {label}: no copy");
+        return;
+    };
+    let v = crate::mass::integrator::properties::brep_volume_default(kernel, &mut c, 1e-6);
+    let inf = b.infinite_region();
+    eprintln!("NEG {label}: volume {v:?} infinite {inf:?}");
+    for r in bp1::regions(b, None).unwrap_or_default() {
+        eprintln!(
+            "NEG   region {r:?} void {:?}",
+            b.region(r).map(|x| x.is_void)
+        );
+    }
+    for f in bp1::faces(b, None).unwrap_or_default() {
+        let up = crate::topology::face::p2::upward_faceuse(b, f)
+            .ok()
+            .flatten();
+        let out = crate::topology::face::p2::outer_faceuse(b, f)
+            .ok()
+            .flatten();
+        let at = crate::topology::face::p4::vertices(b, f, None, false, None).unwrap_or_default();
+        let at: Vec<_> = at
+            .into_iter()
+            .filter_map(|v| b.vertex(v).ok().map(|v| (v.point.x, v.point.y, v.point.z)))
+            .collect();
+        eprintln!("NEG   face {f:?} up {up:?} out {out:?} {at:.4?}");
+    }
+}
+
 fn shell_difference(
     kernel: &mut Kernel,
     original: &mut Option<Brep>,
@@ -6335,6 +6369,10 @@ fn shell_difference_with(
         &mut AttributeStore,
     ) -> Result<bool>,
 ) -> Result<Brep> {
+    if let Some(o) = original.as_ref() {
+        dbg_body(kernel, "part", o);
+    }
+    dbg_body(kernel, "inset", &shell);
     let inset = distance < 0.0;
     let source_lists = |region| (notifications.boolean_source_lists)(!inset, region);
     let keys = ManifoldNotificationKeys {
@@ -6395,7 +6433,12 @@ fn shell_difference_with(
         // Difference assigns rpResult to primary, not a clone. A still-present
         // original on error remains in its caller slot; other may already have
         // been consumed before a late cache/inverse-transform error (p4).
-        Ok(true) => present(primary.take(), OP_SHELL, DIFFERENCE_RESULT_MISSING),
+        Ok(true) => {
+            if let Some(b) = primary.as_ref() {
+                dbg_body(&mut Kernel::default(), "difference", b);
+            }
+            present(primary.take(), OP_SHELL, DIFFERENCE_RESULT_MISSING)
+        }
         Ok(false) => Err(defect(OP_SHELL, DIFFERENCE_RESULT_UNASSIGNED, SM_ERR)),
         Err(error) => Err(error),
     }
