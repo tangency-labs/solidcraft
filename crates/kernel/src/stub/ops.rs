@@ -1873,6 +1873,14 @@ pub fn loft_shown(_sections: &[(Plane, Vec<Seg2>)], _joins: &[Vec<bool>], _rails
     refused("loft shown")
 }
 
+/// Whether each of `rails` meets each of `sections` (`crate::loft_rails_meet`).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_rails_meet(_sections: &[(Plane, Vec<Seg2>)], _rails: &[Vec<Vec3>]) -> Result<()> {
+    refused("loft rails meet")
+}
+
 /// `crate::fillet` of `radius`, each edge whose round is too large for its faces tapered to
 /// fit instead, with the taper each edge took (`None`: the constant round).
 ///

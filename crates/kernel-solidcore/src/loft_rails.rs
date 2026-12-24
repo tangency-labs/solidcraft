@@ -811,6 +811,16 @@ pub(crate) fn rail_points(sections: &[(Plane, &[Seg2])], rails: &[Vec<Vec3>]) ->
         .collect()
 }
 
+/// Whether each of `rails` meets each of the closed or open planar `sections` (in loft order), as a
+/// loft along them needs ([`rail_points`]).
+///
+/// # Errors
+/// The loft's refusal of a rail that misses a section.
+pub fn loft_rails_meet(sections: &[(Plane, Vec<Seg2>)], rails: &[Vec<Vec3>]) -> Result<()> {
+    let given: Vec<(Plane, &[Seg2])> = sections.iter().map(|(plane, segs)| (*plane, segs.as_slice())).collect();
+    rail_points(&given, rails).map(|_| ())
+}
+
 /// Where a rail polyline first passes within `tol` of a 3D section's curves at or after `from`:
 /// the refined point on the rail, its `(segment, fraction)` cursor, the section wire parameter
 /// `g`, and the closest point on the section.

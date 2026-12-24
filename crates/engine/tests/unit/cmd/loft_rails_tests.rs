@@ -931,6 +931,63 @@ fn a_spline_guide_rail_builds_when_a_section_meets_it_between_fit_points() {
     }
 }
 
+/// The connector dots of a loft along a rail lie on the body's seam: they are paired by the rail as
+/// the body took it. Circles of radius 48 at z = 0 and 100 and one between them at z = 20.165, along
+/// an arc that leans 40 degrees round the axis and bulges 6 mm. A rail meets a section within 1e-4 of
+/// the loft's size, 0.0169 mm, and the arc's samples run 0.003 mm inside it at that height. With the
+/// middle circle 0.0185 mm inside the arc only the samples meet it; 0.015 mm outside, only the arc's
+/// exact crossing does.
+#[test]
+fn the_connector_dots_of_a_loft_along_a_leaning_rail_lie_on_its_seam() {
+    let lean = 40f64.to_radians();
+    let from = Vec3::new(48.0 * lean.det_cos(), -48.0 * lean.det_sin(), 0.0);
+    let to = Vec3::new(48.0, 0.0, 100.0);
+    let (half, middle) = ((to - from) * 0.5, (from + to) * 0.5);
+    let out = Vec3::new(middle.x, middle.y, 0.0);
+    // (square to the chord, as the chord's horizontal part is square to `out`)
+    let (along, out) = (half * (1.0 / half.length()), out * (1.0 / out.length()));
+    let (chord, bulge) = (half.length(), 6.0);
+    let radius = (chord * chord + bulge * bulge) / (2.0 * bulge);
+    // The arc at z = 20.165: its place along the chord gives its height over it.
+    let place = (20.165 - middle.z) / along.z;
+    let on_arc = middle + along * place + out * ((radius * radius - place * place).sqrt() - (radius - bulge));
+    let reach = on_arc.x.det_hypot(on_arc.y);
+    for off in [-0.0185, 0.015] {
+        let mut s = crate::session();
+        for (name, z, r) in [("Low", 0.0, 48.0), ("Mid", 20.165, reach + off), ("High", 100.0, 48.0)] {
+            run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let at = |v: Vec3| json!([v.x, v.y, v.z]);
+        run(&mut s, "sketch.create", json!({"name": "Rail", "plane": {"origin": at(middle), "x_dir": at(along), "y_dir": at(out)}}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [-chord, 0], "through": [0, bulge], "end": [chord, 0], "id": "arc"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sections = json!([{"sketch": "Low"}, {"sketch": "Mid"}, {"sketch": "High"}]);
+        let params = json!({"sections": sections, "rails": [{"sketch": "Rail", "curves": ["arc"]}], "body_name": "B"});
+        let shown = s.loft_handles("solid.loft", &params).unwrap();
+        run(&mut s, "solid.loft", params);
+        let world = s.world_state().unwrap();
+        let query = solidcraft_kernel::query::Query::of(&world.body("B").unwrap().body);
+        let edges: Vec<Vec<Vec3>> = (0..64).filter_map(|e| query.edge_points(e, 1e-3)).map(|e| e.into_iter().map(|(_, p)| p).collect()).collect();
+        // The seams: edges from the first section to the last.
+        let seams: Vec<&Vec<Vec3>> = edges.iter().filter(|e| (e[0].z - e[e.len() - 1].z).abs() > 99.0).collect();
+        assert!(!seams.is_empty() && !shown.connectors.is_empty(), "{off}: {} edges, {shown:?}", edges.len());
+        for dot in shown.connectors.iter().flat_map(|c| &c.points).map(|p| Vec3::from(p.at)) {
+            let gap = seams
+                .iter()
+                .flat_map(|e| e.windows(2))
+                .map(|w| {
+                    let d = w[1] - w[0];
+                    let t = ((dot - w[0]).dot(d) / d.dot(d)).clamp(0.0, 1.0);
+                    (w[0] + d * t - dot).length()
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(gap < 0.05, "{off}: the dot at {dot:?} is {gap} mm off the seam");
+        }
+    }
+}
+
 /// Two lofts saved by the 0.69.0 release CLI through circles at z = 0, 85.699 and 100 along an arc
 /// rail bulging 12 mm in: the middle circle lies on the arc, and 0.02 mm off it. Both build along
 /// the rail's samples. Taking the arc's exact crossing instead moved the first and refused the
