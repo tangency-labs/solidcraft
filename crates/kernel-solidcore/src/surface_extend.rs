@@ -635,7 +635,7 @@ fn continued(
 fn keeps_corner(r: &brep::Brep, at: u32, longer: &Body, alone: &Body) -> Result<bool> {
     let p = r.vertices.get(at as usize).map(|v| v.point).ok_or_else(|| failed("extend", format!("no vertex {at}")))?;
     let tol = on_tolerance(longer, alone);
-    Ok(longer.record().vertices.iter().any(|v| v.point.dist(p) <= tol))
+    Ok(longer.record().vertices.iter().any(|v| v.point.iter().zip(p).all(|(a, b)| (a - b).abs() <= tol)))
 }
 
 /// Refuses `distance` where the edges of `body` nearest `at`, continued naturally, would wrap
