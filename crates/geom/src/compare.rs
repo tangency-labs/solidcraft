@@ -362,6 +362,35 @@ impl TriangleTree {
     }
 }
 
+/// Whether a line towards +`k` enters (+1) or leaves (-1) the mesh through triangle `t`: it enters
+/// where the outward normal points against it. `None` for a triangle along the line.
+fn entering(t: &[Vec3; 3], k: usize) -> Option<i8> {
+    let nk = comp((t[1] - t[0]).cross(t[2] - t[0]), k);
+    (nk != 0.0 && nk.is_finite()).then_some(if nk < 0.0 { 1 } else { -1 })
+}
+
+/// Where the line along axis `k` at (`pu`, `pv`) across it (the next two axes in turn) crosses
+/// triangle `t`: the coordinate along the axis. Watertight edge tests (Woop, Benthin & Wald, JCGT
+/// 2013) in the plane across the axis: two triangles get exactly opposite values on the edge they
+/// share.
+fn line_meets(t: &[Vec3; 3], k: usize, (pu, pv): (f64, f64)) -> Option<f64> {
+    let (ku, kv) = ((k + 1) % 3, (k + 2) % 3);
+    let at = |p: Vec3| (comp(p, ku) - pu, comp(p, kv) - pv);
+    let ((ax, ay), (bx2, by), (cx, cy)) = (at(t[0]), at(t[1]), at(t[2]));
+    let u = cx * by - cy * bx2;
+    let v = ax * cy - ay * cx;
+    let w = bx2 * ay - by * ax;
+    if (u < 0.0 || v < 0.0 || w < 0.0) && (u > 0.0 || v > 0.0 || w > 0.0) {
+        return None;
+    }
+    let det = u + v + w;
+    if det == 0.0 {
+        return None;
+    }
+    let along = (u * comp(t[0], k) + v * comp(t[1], k) + w * comp(t[2], k)) / det;
+    along.is_finite().then_some(along)
+}
+
 fn longest_edge(t: &[Vec3; 3]) -> f64 {
     t[0].dist(t[1]).max(t[1].dist(t[2])).max(t[2].dist(t[0]))
 }
@@ -831,12 +860,7 @@ fn region_volume(trees: [&TriangleTree; 2], bx: &Aabb3, side: Side, max_lines: u
                 return VolumeResult::Cancelled;
             }
             let Some(t) = tree.tris.get(ti) else { continue };
-            let nk = comp((t[1] - t[0]).cross(t[2] - t[0]), k);
-            if nk == 0.0 || !nk.is_finite() {
-                continue;
-            }
-            // Lines run towards +axis: they enter where the outward normal points against them.
-            let sign: i8 = if nk < 0.0 { 1 } else { -1 };
+            let Some(sign) = entering(t, k) else { continue };
             let tb = box_of(t);
             let (Some((i0, i1)), Some((j0, j1))) = (
                 span(comp(tb.min, ku), comp(tb.max, ku), u0, du, LINE_OFFSET[0], nu),
@@ -852,22 +876,7 @@ fn region_volume(trees: [&TriangleTree; 2], bx: &Aabb3, side: Side, max_lines: u
                 let pu = g.u(i);
                 for j in j0..=j1 {
                     let pv = g.v(j);
-                    // Watertight edge tests (Woop, Benthin & Wald, JCGT 2013) in the plane across
-                    // the axis: two triangles get exactly opposite values on the edge they share.
-                    let at = |p: Vec3| (comp(p, ku) - pu, comp(p, kv) - pv);
-                    let ((ax, ay), (bx2, by), (cx, cy)) = (at(t[0]), at(t[1]), at(t[2]));
-                    let u = cx * by - cy * bx2;
-                    let v = ax * cy - ay * cx;
-                    let w = bx2 * ay - by * ax;
-                    if (u < 0.0 || v < 0.0 || w < 0.0) && (u > 0.0 || v > 0.0 || w > 0.0) {
-                        continue;
-                    }
-                    let det = u + v + w;
-                    if det == 0.0 {
-                        continue;
-                    }
-                    let along = (u * comp(t[0], k) + v * comp(t[1], k) + w * comp(t[2], k)) / det;
-                    if let (true, Ok(line)) = (along.is_finite(), u32::try_from(i * nv + j)) {
+                    if let (Some(along), Ok(line)) = (line_meets(t, k, (pu, pv)), u32::try_from(i * nv + j)) {
                         hits.push((line, along, sign, m as u8));
                     }
                 }
