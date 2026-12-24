@@ -7,8 +7,10 @@
 //! material of the round's two faces carried on across it, and of the faces the opening's walls
 //! rise to); here the steps are built with the booleans: the part filled with that material
 //! within the column, below those faces (the part's own outline), the part's curves the fill
-//! cut at the column's sides joined again ([`join_run_on`]), the round on the filled part (the
-//! picked edges and their run-on inside the column), and the column less the part as it was cut
+//! cut at the column's sides joined again ([`join_run_on`]), the round on the filled part (each
+//! picked edge as rejoined across the opening — rounding the far side of a splitting pocket too,
+//! as `blend_running_out` does where it applies — plus any separate run-on inside the column),
+//! and the column less the part as it was cut
 //! away again. The column's sides are the opening's own walls, so nothing of the fill is left
 //! outside the opening, and the round outside the column is the one on the part before the
 //! opening was cut.
@@ -287,22 +289,23 @@ pub(super) fn round_past_opening(
         join_run_on(k, b, &at)?;
         Ok(Ok::<_, Error>(()))
     })??;
-    // the picked edges on the filled part, and their run-on within the columns
+    // each picked edge on the filled part (including a far span rejoined across a splitting
+    // pocket, as `blend_running_out` does where it applies), plus any separate run-on edge
+    // inside the columns
     let tolerance = plans.iter().map(|p| p.tolerance).fold(0.0_f64, f64::max);
     let found = with_body("round_past_opening", &filled, |k, b| {
         let native = b.edge_list().to_vec();
         let mut at = Vec::new();
         for m in &mids {
             let through = edges_through(k, b, Vec3::new(m[0], m[1], m[2]), tolerance)?;
-            if through.is_empty() {
+            let [e] = through.as_slice() else {
                 return Ok(Ok::<_, Error>(None));
-            }
-            for e in through {
-                if let Some(i) = native.iter().position(|&n| n == e) {
-                    if !at.contains(&i) {
-                        at.push(i);
-                    }
-                }
+            };
+            let Some(i) = native.iter().position(|&n| n == *e) else {
+                return Ok(Ok::<_, Error>(None));
+            };
+            if !at.contains(&i) {
+                at.push(i);
             }
         }
         Ok(Ok(Some(at)))
