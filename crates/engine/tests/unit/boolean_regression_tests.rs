@@ -7730,6 +7730,45 @@ fn half_disc_cut_beside_split_5e6() {
     check_half_disc_cut_beside_split(5e-6);
 }
 
+/// #38458: a 90 degree bend and a straight pipe of the same radius that start on one circle, some meters
+/// from the origin. The pipes touch where the curve they cross in runs into that circle. Rounding put the
+/// curve's end up to 1.3e-3 mm beside where the curve arrived, a kink the check refused (the first two
+/// pairs), or the curve stopped 6e-5 mm before the circle and the loop stayed open (the last). The volumes
+/// are from the pipes' own, `π² r² c / 2` (bend) and `π r² h`, and what they share: at each height `z` the
+/// part of the bend's disc `ρ <= c + w` beyond `x = c - w`, `w² = r² - z²`, integrated over `z`.
+#[test]
+fn two_pipes_parting_from_one_circle_far_from_the_origin_are_combined() {
+    let pi = std::f64::consts::PI;
+    for (c, r, height, shift, shared) in [
+        (4.166, 2.701, 8.56, [-1884.8511, -1347.7167, -62.4102], 103.653602146),
+        (4.645, 2.612, 9.162, [3174.7588, 1254.9954, -3542.6472], 99.461555850),
+        (7.921, 4.488, 17.023, [-893.3901, -985.9278, 608.6991], 502.935570952),
+    ] {
+        let (bend, pipe) = (pi * pi * r * r * c / 2.0, pi * r * r * height);
+        for (operation, volume) in [("join", bend + pipe - shared), ("cut", bend - shared), ("intersect", shared)] {
+            let mut s = crate::session();
+            let mut run = |command: &str, params: Value| s.execute(command, &params).unwrap();
+            run("sketch.create", json!({"plane": "XZ", "name": "sT"}));
+            run("sketch.circle.center", json!({"center": [c, 0], "radius": r}));
+            run("sketch.finish", json!({}));
+            run("solid.revolve", json!({"sketch": "sT", "axis": "Z", "angle": "90 deg", "operation": "new", "body_name": "T"}));
+            run(
+                "solid.cylinder",
+                json!({
+                    "base": [c, 0, 0], "radius": r, "height": height, "axis": [0, 1, 0],
+                    "operation": "new", "body_name": "A"
+                }),
+            );
+            run("solid.move", json!({"bodies": ["T", "A"], "translate": shift}));
+            run("solid.combine", json!({"operation": operation, "target": "T", "tools": ["A"]}));
+            let state = s.model.state();
+            assert_eq!(state.bodies.len(), 1);
+            let measured = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+            assert!((measured - volume).abs() < 2e-5 * volume, "{operation} {c}: {measured} is not {volume}");
+        }
+    }
+}
+
 /// `solid.living_hinge` `target_features` dynamically tracks upstream body count changes, refuses
 /// silent fallback to all bodies when the referenced feature is suppressed, and survives save/reload.
 #[test]
