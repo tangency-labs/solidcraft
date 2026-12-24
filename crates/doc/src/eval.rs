@@ -13184,8 +13184,11 @@ impl Model {
                     &components,
                 );
                 // A check that refused this feature's bodies on these inputs after its evaluation
-                // returned: it ends as it would have ended there.
-                if let Some(c) = carried.as_ref().filter(|c| c.id == f.id && c.key == key.whole) {
+                // returned: it ends as it would have ended there. Not over a refusal of this
+                // evaluation: that one is the certified run's, and the feature ends with it.
+                if checks.refused_at(i).is_none()
+                    && let Some(c) = carried.as_ref().filter(|c| c.id == f.id && c.key == key.whole)
+                {
                     checks.refuse(i, c.failure.clone());
                 }
                 let kept = self.kept.0.as_ref().filter(|_| !self.no_cache);

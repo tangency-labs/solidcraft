@@ -8001,6 +8001,22 @@ fn a_fast_build_its_check_refuses_is_run_again_certified_wherever_the_check_runs
             assert!(error.contains("refused for a test"), "{cores} cores, background {background}: {error}");
             assert_eq!(work.blends, 2, "{cores} cores, background {background}: the fast run and the certified one");
         }
+        // The first refusal comes beside the window, the certified run's while the next evaluation
+        // still runs: that one is the answer. The first was put in its place and the feature run
+        // certified again, each time its check ended before the evaluation.
+        let mut m = start();
+        m.set_background_checks(true);
+        let work = counted(|| {
+            with_checks_refused(4, EVERY, || {
+                m.evaluate(&rounded);
+                m.settle_feature_checks(true);
+                m.set_background_checks(false);
+                m.evaluate(&rounded);
+            })
+        });
+        let error = m.result(round).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("refused for a test"), "refused during the next evaluation: {error}");
+        assert_eq!(work.blends, 2, "refused during the next evaluation: the fast run and the certified one");
     });
 }
 
