@@ -9,6 +9,7 @@ use solidcraft_kernel_api::history::History;
 use solidcraft_kernel_api::op_values::{
     Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftPoint, SpaceLoftSection, Taper,
 };
+use solidcraft_kernel_api::picks::EdgeSought;
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, FirstFace, Mesh, RailFit, TrimKeep};
 
@@ -711,6 +712,16 @@ pub fn blend_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> {
     refused("blend edges")
 }
 
+/// The edge a copied blend takes for each edge of `sought`, and the point to blend it at: the edge
+/// through the point sought, or the one nearest across it that runs the same way. `None` where
+/// there is no such edge.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn blend_edges_along(_body: &Body, _sought: &[EdgeSought]) -> Result<Vec<Option<(usize, Vec3)>>> {
+    refused("blend edges")
+}
+
 /// `fillet_max` for each group of the edges that may limit each other's radius (sharing a
 /// face or a vertex, directly or through other edges in the group), so a round that fits isn't
 /// reduced for a tight edge elsewhere. The radius per edge (in `edges`' order) and the result,
@@ -1355,6 +1366,13 @@ pub fn sweep_face_count(_b: &Body) -> usize {
     0
 }
 
+/// The axes of the rounds Offset Face extended beside the faces it moved to make `b`: none known
+/// of a body another kernel holds.
+#[must_use]
+pub fn extended_rounds(_b: &Body) -> &[([f64; 3], [f64; 3])] {
+    &[]
+}
+
 /// What a terminal face is, under the solidcore build's name (#32651).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalKind {
@@ -1466,6 +1484,14 @@ pub fn mutual_trim(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _
 /// # Errors
 /// None: `None` in the stub build.
 pub fn split_body_not_continued(_body: &Body, _sheet: &Body, _face: usize) -> Result<Option<String>> {
+    Ok(None)
+}
+
+/// Where a plane crosses a place at which a body touches itself: never asked in the stub build.
+///
+/// # Errors
+/// None: `None` in the stub build.
+pub fn touch_on_plane(_body: &Body, _plane: &Plane) -> Result<Option<Vec3>> {
     Ok(None)
 }
 

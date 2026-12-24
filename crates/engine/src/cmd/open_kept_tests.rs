@@ -1029,23 +1029,37 @@ fn a_look_is_lost_only_with_its_face() {
 /// there, worked on (`later`), saved, and brought back: the file, with that feature built again as
 /// a box `height` tall (#38762). The older version kept the body as `Block Saved Model`.
 fn saved_by_a_version_that_cant_read_it(dir: &std::path::Path, height: f64, later: impl Fn(&mut Session)) -> std::path::PathBuf {
-    use solidcraft_doc::{FeatureKind, newer_file::RawFeature};
     let boxed = |height: f64| {
         let mut s = Session::default();
         s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": height})).unwrap();
         s
     };
-    let first = boxed(30.0);
+    let later = |s: &mut Session| {
+        let names: Vec<&str> = s.doc.features.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Box1", "Block Saved Model"], "kept, with no rebuilt body to take away");
+        later(s);
+    };
+    saved_without_reading_the_last_feature(dir, &boxed(30.0), boxed(height).doc.features[0].kind.clone(), later)
+}
+
+/// [`saved_by_a_version_that_cant_read_it`] for the last feature of `first`, which this build then
+/// reads as `again`.
+fn saved_without_reading_the_last_feature(
+    dir: &std::path::Path,
+    first: &Session,
+    again: solidcraft_doc::FeatureKind,
+    later: impl Fn(&mut Session),
+) -> std::path::PathBuf {
+    use solidcraft_doc::{FeatureKind, newer_file::RawFeature};
     let mut unread = (*first.doc).clone();
-    unread.features[0].kind = FeatureKind::NewerFileFeature { raw: RawFeature(Box::new(json!({"type": "gyroid_lattice"}))) };
+    let at = unread.features.len() - 1;
+    unread.features[at].kind = FeatureKind::NewerFileFeature { raw: RawFeature(Box::new(json!({"type": "gyroid_lattice"}))) };
     let mut older = Session::opened(unread, None);
     crate::cmd::open_saved_model::keep_saved_model(&mut older, &first.model.saved(&first.doc).unwrap());
-    let names: Vec<&str> = older.doc.features.iter().map(|f| f.name.as_str()).collect();
-    assert_eq!(names, ["Box1", "Block Saved Model"], "kept, with no rebuilt body to take away");
     later(&mut older);
     let saved = older.model.saved(&older.doc).unwrap();
     let mut back = (*older.doc).clone();
-    back.features[0].kind = boxed(height).doc.features[0].kind.clone();
+    back.features[at].kind = again;
     with_stale_model(dir, "back.sc", &back, &saved)
 }
 
@@ -1418,4 +1432,108 @@ fn a_drawing_of_an_older_versions_copy_keeps_its_dimension() {
         assert!(read["text"].as_str().is_some_and(|text| text.starts_with("10")), "{read}");
     }
     crate::wait_for_kept_designs();
+}
+
+/// One feature the older version couldn't read makes two bodies, and each has its copy: both are
+/// there once, one of them where the older version moved it.
+#[test]
+fn two_bodies_of_one_feature_an_older_version_kept_are_there_once_each() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = Session::default();
+    first.execute("sketch.create", &json!({"plane": "XY", "name": "Two"})).unwrap();
+    for x in [0, 60] {
+        first.execute("sketch.circle.center", &json!({"center": [x, 0], "radius": 10})).unwrap();
+    }
+    first.execute("sketch.finish", &json!({})).unwrap();
+    first.execute("solid.extrude", &json!({"sketch": "Two", "distance": 20, "operation": "new_body"})).unwrap();
+    let cylinder = std::f64::consts::PI * 2000.0;
+    let made = volumes(&first);
+    assert!(made.len() == 2 && made.iter().all(|(_, volume)| (volume - cylinder).abs() < 1e-6), "one feature, two bodies: {made:?}");
+    let moved = made[1].0.clone();
+    let again = first.doc.features.last().unwrap().kind.clone();
+    let path = saved_without_reading_the_last_feature(dir.path(), &first, again, |s| {
+        let kept = s.doc.features.iter().filter(|f| f.name.ends_with(" Saved Model")).count();
+        assert_eq!(kept, 2, "a copy of each");
+        s.execute("solid.move", &json!({"bodies": [moved], "translate": [0, 0, 5]})).unwrap();
+    });
+    for (mut s, said) in opened_both_ways(&path) {
+        let mut now = volumes(&s);
+        now.sort_by(|a, b| a.0.cmp(&b.0));
+        assert!(now.len() == 2 && now.iter().all(|(_, volume)| (volume - cylinder).abs() < 1e-6), "{now:?}: {said}");
+        assert_eq!(said.matches("again, which").count(), 2, "each is said: {said}");
+        let measured = s.execute("inspect.measure", &json!({})).unwrap();
+        let mut bottoms: Vec<f64> = measured["bodies"].as_array().unwrap().iter().map(|b| b["bbox"]["min"][2].as_f64().unwrap()).collect();
+        bottoms.sort_by(f64::total_cmp);
+        assert!(bottoms[0].abs() < 1e-6 && (bottoms[1] - 5.0).abs() < 1e-6, "{bottoms:?}");
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// #38875: an assembly gets the body of such a design once: inserted, opened from a file without the
+/// linked bodies, taken in by Update Links, and with the link broken.
+#[test]
+fn a_linked_design_that_went_through_0_69_2_comes_in_with_its_body_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (part, whole, thin) = (dir.path().join("part.sc"), dir.path().join("whole.sc"), dir.path().join("thin.sc"));
+    let one = |s: &mut Session, bottom: f64, said: &str| {
+        let now = volumes(s);
+        assert!(now.len() == 1 && (now[0].1 - 6282.547).abs() < 0.01, "{now:?}: {said}");
+        let low = s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["bbox"]["min"][2].as_f64().unwrap();
+        assert!((low - bottom).abs() < 1e-6, "{low}: {said}");
+    };
+    std::fs::write(&part, include_bytes!("../tests/fixtures/form-body-kept-by-0.69.2-then-renamed.sc")).unwrap();
+    let mut s = Session::default();
+    let said = s.execute("component.insert_design", &json!({"path": part})).unwrap();
+    one(&mut s, 0.0, &said.to_string());
+    assert!(said.to_string().contains("Body1 Saved Model, is left out"), "{said}");
+    s.execute("file.save", &json!({"path": whole})).unwrap();
+    s.execute("file.save", &json!({"path": thin, "linked_bodies": false})).unwrap();
+
+    // The same part again, moved up 5 mm in the older version.
+    std::fs::write(&part, include_bytes!("../tests/fixtures/form-body-kept-by-0.69.2-then-moved.sc")).unwrap();
+    let mut updated = Session::default();
+    updated.execute("doc.open", &json!({"path": whole})).unwrap();
+    let said = updated.execute("component.update_links", &json!({})).unwrap();
+    assert_eq!(said["updated"].as_array().unwrap().len(), 1, "{said}");
+    one(&mut updated, 5.0, &said.to_string());
+    let mut opened = Session::default();
+    let said = opened.execute("doc.open", &json!({"path": thin})).unwrap();
+    one(&mut opened, 5.0, &said.to_string());
+    let component = *updated.doc.links.keys().next().unwrap();
+    let said = updated.execute("component.break_link", &json!({"component": component})).unwrap();
+    assert_eq!(said["history"], true, "{said}");
+    one(&mut updated, 5.0, &said.to_string());
+    crate::wait_for_kept_designs();
+}
+
+/// The copies the older version patterned from its kept body come into an assembly once each too,
+/// the second where that version moved it.
+#[test]
+fn a_linked_design_with_copies_of_the_kept_body_has_each_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |s| {
+        s.execute("solid.pattern.rectangular", &json!({"bodies": ["Block"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 40})).unwrap();
+        s.execute("solid.move", &json!({"bodies": ["Block (2)"], "translate": [0, 0, 7]})).unwrap();
+    });
+    let mut s = Session::default();
+    let reply = s.execute("component.insert_design", &json!({"path": path})).unwrap();
+    let mut at: Vec<_> = placed(&mut s).into_iter().map(|(_, volume, low)| (volume, low)).collect();
+    at.sort();
+    assert_eq!(at, [(6_000_000, [0, 0, 0]), (6_000_000, [0, 40_000, 7_000]), (6_000_000, [0, 80_000, 0])], "{reply}");
+    crate::wait_for_kept_designs();
+}
+
+/// A linked design with two bodies of one shape in one place, made on purpose, keeps both.
+#[test]
+fn a_linked_design_with_two_equal_bodies_keeps_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut two = Session::default();
+    for name in ["A", "B"] {
+        let block = json!({"body_name": name, "length": 10, "width": 10, "height": 10, "operation": "new"});
+        two.execute("solid.box", &block).unwrap();
+    }
+    let part = with_stale_model(dir.path(), "two.sc", &two.doc, &two.model.saved(&two.doc).unwrap());
+    let mut s = Session::default();
+    s.execute("component.insert_design", &json!({"path": part})).unwrap();
+    assert_eq!(volumes(&s).len(), 2);
 }
