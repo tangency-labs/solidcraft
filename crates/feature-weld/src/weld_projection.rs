@@ -27,9 +27,7 @@
 //! along +X), then placed. A dished top is the arc through its rims and its middle
 //! ([`curve::arc_through`]), cut where each zone ends ([`curve::closest_to_ray`]). On curved
 //! sheets each zone's flat profile runs along the normal through the stack and cuts the outer
-//! face's footprint thickened by the marks' thickness, so the marks follow the face. An edge zone
-//! held to the room ends on the face's rim, touching it at one point; it is cut from the face
-//! continued past that rim ([`slab_past_rim`]), so no wall of the footprint stands on that point.
+//! face's footprint thickened by the marks' thickness, so the marks follow the face.
 //!
 //! # Sheets as found
 //!
@@ -58,15 +56,13 @@ use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::api::record::brep::Curve as RecordCurve;
 use solidcraft_kernel::curves as curve;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
-use solidcraft_kernel::{
-    Body, BoolOp, ExtendLimit, ExtendMode, ExtendOptions, KernelError, Members, affine, box_solid, extend_surface, segment_closest, transform_matrix,
-};
+use solidcraft_kernel::{Body, BoolOp, KernelError, affine, box_solid, transform_matrix};
 
 use crate::weld_seam::{SeamPiece, SeamRefusal, seam_site};
 use crate::weld_spot::{
     MARKS, MarkFaces, MarkTop, SpotFound, SpotLook, SpotMarks, SpotNotice, SpotPiece, SpotRefusal, SpotSheet, SpotSide, SpotSite, SpotStyle,
-    SpotWeld, SpotZone, along, apart_on_curved, check_sheets, face_sheet, fold_fit, mark_slab, positive, reach, single_valued, spot_site,
-    spot_site_as_found, spot_site_curved, spot_weld, spot_weld_fitted, spot_weld_on, stack_reach,
+    SpotWeld, SpotZone, along, apart_on_curved, check_sheets, face_sheet, fold_fit, mark_slab, positive, reach, spot_site, spot_site_as_found,
+    spot_site_curved, spot_weld, spot_weld_fitted, spot_weld_on, stack_reach,
 };
 
 /// Why a projection weld is refused.
@@ -744,6 +740,12 @@ fn curved_as_found(sheets: &[&Body], picked: usize, face: usize, projections: &[
     }
 }
 
+/// How many zone tolerances wide an edge zone on curved sheets has to be to be drawn. It is cut by
+/// its outline's inner and outer wall, and where those are only a few tolerances apart the kernel
+/// can take them for one: at two (2e-5 mm) the cut kept the whole slab, over 5 mm across, for a mark
+/// of 3e-6 mm³ (#38192). At ten the zone is a ten-thousandth of a millimetre wide.
+const THIN_EDGE: f64 = 10.0;
+
 /// A projection's overall size across: a round's or a ring's outer diameter, an oval's length.
 fn overall(shape: ProjectionShape) -> f64 {
     match shape {
@@ -755,9 +757,9 @@ fn overall(shape: ProjectionShape) -> f64 {
 /// The look A marks of oval or ring projection `p` of overall size `size` at `site` on curved
 /// sheets ([`projection_weld_on`]): on each outer face, each zone is the flat zone's profile run
 /// along the line through the stack, cut from the face's footprint thickened by the marks'
-/// thickness ([`mark_slab`]); an edge zone held to the band by the room is not drawn, and one held
-/// to the room outside the band is cut from the face continued past its rim ([`slab_past_rim`]).
-/// The spot's refusals come as [`ProjectionRefusal::AtProjection`] of projection 0.
+/// thickness ([`mark_slab`]); an edge zone held to the band by the room, or no more than
+/// [`THIN_EDGE`] wider, is not drawn. The spot's refusals come as
+/// [`ProjectionRefusal::AtProjection`] of projection 0.
 fn curved(sheets: &[&Body], site: &SpotSite, p: Projection, size: f64, tol: f64) -> Result<Vec<SpotPiece>> {
     let at = |why| ProjectionRefusal::AtProjection { projection: 0, why };
     let (Some(lower), Some(upper)) = (site.sheets.first(), site.sheets.last()) else {
@@ -769,8 +771,7 @@ fn curved(sheets: &[&Body], site: &SpotSite, p: Projection, size: f64, tol: f64)
         return bad("an oval or a ring projection without its sizes");
     };
     // the edge zone held to the room past the centre line's end or circle, as a spot's is
-    let to_room = 2.0 * (site.room - extent) / laid.d;
-    laid.edge = MARKS.edge.min(to_room).max(MARKS.band);
+    laid.edge = MARKS.edge.min(2.0 * (site.room - extent) / laid.d).max(MARKS.band);
     let frame = match p.shape {
         ProjectionShape::Elongated { along, .. } => placement(site.at, site.normal, in_face(site.normal, along)?)?,
         _ => placement(site.at, site.normal, [1.0, 0.0, 0.0])?,
@@ -794,21 +795,19 @@ fn curved(sheets: &[&Body], site: &SpotSite, p: Projection, size: f64, tol: f64)
             Ok(slab) => slab,
             Err(e) => return Err(at(fold_fit(e, &face_sheet, on, out, size, extent + r[3], h, sheet, face).map_err(at)?)),
         };
-        // an edge zone that reaches as far as the room touches the rim, where `slab` ends
-        let past_rim = if to_room <= MARKS.edge && r[3] - r[2] > tol { slab_past_rim(&face_sheet, on, out, extent + r[3] + h, h) } else { None };
         for (k, zone) in ZONES.into_iter().enumerate() {
-            // a zone no wider than the zone tolerance is not drawn: an edge zone held to the band's
-            // width (no room past it, or a hair more)
-            if r[k + 1] - r[k] <= tol {
+            // a zone no wider than the zone tolerance is not drawn, nor an edge zone too thin to cut:
+            // one held to the band's width (no room past it, or a hair more)
+            let least = if zone == SpotZone::Edge { THIN_EDGE * tol } else { tol };
+            if r[k + 1] - r[k] <= least {
                 continue;
             }
             let columns = match p.shape {
                 ProjectionShape::Elongated { .. } => laid.oval_zone(extent, k, [-reach, reach], &prism)?,
                 _ => vec![solidcraft_kernel::union_all(&laid.ring_zone(extent, k, &prism)?.iter().collect::<Vec<_>>())?],
             };
-            let slab = past_rim.as_ref().filter(|_| k == 2).unwrap_or(&slab);
             for column in columns {
-                let Some(body) = solidcraft_kernel::boolean(slab, &transform_matrix(&column, frame)?, BoolOp::Intersect)? else {
+                let Some(body) = solidcraft_kernel::boolean(&slab, &transform_matrix(&column, frame)?, BoolOp::Intersect)? else {
                     return bad("a projection mark zone that came out empty");
                 };
                 pieces.push(SpotPiece { body, zone, side });
@@ -816,38 +815,6 @@ fn curved(sheets: &[&Body], site: &SpotSite, p: Projection, size: f64, tol: f64)
         }
     }
     Ok(pieces)
-}
-
-/// [`mark_slab`] of the face sheet `face_sheet` with radius `r` and thickness `h`, the face first
-/// continued past each edge of its rim that the footprint's circle reaches. The mark cut from it
-/// lies on the face itself: it reaches the rim and no farther, so the continuation is outside it,
-/// and only takes the footprint's wall off the point where the mark touches the rim. There the
-/// Intersect kept part of the slab outside the mark (#38192). The rim moves out by `2 h`, twice as
-/// far as the circle passes a rim the mark touches, so the circle ends inside the new rim.
-///
-/// `None` where the circle reaches no edge, or where the kernel does not continue the face (a
-/// hole's edge, a surface that ends there), does not prove the continued face single-valued over
-/// the footprint, or does not thicken it: the mark is then cut from the face as it ends.
-fn slab_past_rim(face_sheet: &Body, p: [f64; 3], out: [f64; 3], r: f64, h: f64) -> Option<Body> {
-    let far = reach(face_sheet, r).ok()?;
-    let (from, to) = (Vec3::from(along(p, out, -far)), Vec3::from(along(p, out, far)));
-    let faces: Vec<usize> = (0..face_sheet.face_count()).collect();
-    let mut reached = Vec::new();
-    for edge in face_sheet.rim_edges(&faces).ok()? {
-        let c = segment_closest(from, to, face_sheet, Members::Edges(&[edge])).ok()??;
-        if c.distance < r {
-            reached.push(c.to);
-        }
-    }
-    if reached.is_empty() {
-        return None;
-    }
-    let past = ExtendOptions { mode: ExtendMode::Natural, limit: ExtendLimit::Distance(2.0 * h), neighbours: true, angle: 0.0 };
-    let continued = extend_surface(face_sheet, &reached, &past).ok()?;
-    if !single_valued(&continued, p, out, r).ok()? {
-        return None;
-    }
-    mark_slab(&continued, p, out, r, h).ok()?.ok()
 }
 
 /// What kind of projection a size is proposed for.

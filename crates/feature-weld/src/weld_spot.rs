@@ -1180,7 +1180,7 @@ fn footprint(sheet: &Body, at: [f64; 3], u: [f64; 3], r: f64) -> Result<Option<B
 /// along `u` (module docs): one piece there, every face of it with its normals proved within a
 /// quarter turn of the line, all the same way. The caller has checked that the face's edges lie
 /// at least `r` from the line.
-pub fn single_valued(sheet: &Body, at: [f64; 3], u: [f64; 3], r: f64) -> Result<bool> {
+fn single_valued(sheet: &Body, at: [f64; 3], u: [f64; 3], r: f64) -> Result<bool> {
     let _span = solidcraft_profile::span("weld", "spot_single_valued");
     let Some(patch) = footprint(sheet, at, u, r)? else {
         return Ok(false);
