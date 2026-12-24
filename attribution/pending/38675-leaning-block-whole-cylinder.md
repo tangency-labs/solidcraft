@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/intersect-leaning-block-whole-cylinder-0.70.0.sc | SolidCraft contributors | the block and cylinder of leaning-block-hairpin.step intersected, saved by the SolidCraft 0.70.0 release; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |

@@ -60,3 +60,24 @@ fn an_imported_block_and_a_cylinder_just_leaving_its_leaning_sides_combine_to_th
         assert!((got - want).abs() < 1e-3, "{target} {operation} {tool}: {got} against {want}");
     }
 }
+
+/// #38675: `intersect-leaning-block-whole-cylinder-0.70.0.sc`, saved by the SolidCraft 0.70.0
+/// release, is the block and cylinder above, intersected. 0.70.0 kept the whole cylinder. It opens
+/// as saved, the note says the block came out differently, and Undo shows the common part.
+#[test]
+fn a_whole_cylinder_saved_by_0_70_0_where_a_side_is_left_in_a_hairpin_is_rebuilt_as_the_common_part() {
+    let (whole, common) = (162.0 * PI, 248.4818);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/intersect-leaning-block-whole-cylinder-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = volume(&mut s);
+    assert!(rel(saved, whole) < 1e-9, "shown as saved: {saved} against {whole}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("BL came out differently"), "{said}");
+    let kept = volume(&mut s);
+    assert!(rel(kept, whole) < 1e-9, "kept as saved: {kept} against {whole}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let rebuilt = volume(&mut s);
+    assert!((rebuilt - common).abs() < 1e-3, "rebuilt: {rebuilt} against {common}");
+}
