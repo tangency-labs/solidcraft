@@ -1,0 +1,634 @@
+//! Not upstream: skins through sections stacked on parallel planes that neither fold back
+//! nor turn inside out between sections of very different size (tangency-labs/solidcraft#38194).
+//!
+//! The interpolating skin spaces its sections by how far their points move. Where a large
+//! section lies close above a small one, most of that motion is sideways: the height's
+//! interpolant overshoots and the wall runs up, down and up again, through itself or past a
+//! section's plane. Spaced by the planes' distances instead, the height is exact but the
+//! sections' sizes overshoot, past zero too: the wall pinches to a point and goes on inside out.
+//!
+//! [`stack_skin_is_wrong`] finds both on contours of the skin at heights of the stack.
+//! [`skinned_surface_through_stack`] makes the skin that has neither: cubic Hermite pieces
+//! between neighbouring sections, whose derivative at a section is the harmonic mean of the steps
+//! to its neighbours, with one pair of weights for the whole section. A contour of it is
+//! then the same combination of whole sections at every point (circles stay circles where the
+//! weights agree), its height rises all the way, and no size passes those of the two sections it lies
+//! between. It is smooth to the first derivative across a section, not the second.
+
+use crate::error::{Result, SolidError};
+use crate::math::{det, Point3, Vec3};
+use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_surface::BSplineSurface;
+use crate::nurbs::b_spline_surface_n_lib::p1::create_nlib_curve;
+use crate::nurbs::crv_basic::Curve;
+use crate::nurbs::crv_tool::p2::KnotMap;
+use crate::nurbs::knots::{KnotVector, Side};
+use crate::nurbs::math::{CPoint, NOW};
+use crate::nurbs::nurbs_crv::{basis_eval, to_euclid};
+use crate::nurbs::srf_basic::Surface;
+use crate::sweep::skin_ends::prepared;
+
+const OP: &str = "sweep::skin_through_stack";
+
+/// Contours are looked at this many times in each knot span across the sections, first and, where
+/// that shows a wall wrong, to confirm it: a contour is joined up straight between two rows, so
+/// what only the coarser rows show is theirs and not the wall's.
+const ROWS_PER_SPAN: [usize; 2] = [24, 96];
+/// Points on a contour, at most.
+const MOST_COLUMNS: usize = 96;
+/// What a contour must be wrong by to count, over its own size: above what sampling can invent.
+const MARGIN: f64 = 1e-3;
+/// What a wall must pass the first or last plane by to count, over the gap to the next plane.
+const PAST: f64 = 1e-2;
+/// What a fold must reach either side of an inner section's plane by to count, over the
+/// narrower gap beside it: any such fold cuts the section itself, so only rounding is let off.
+const FOLD: f64 = 1e-4;
+/// The longest derivative at a section over that of a wall rising evenly: at 3 the height would
+/// stand still between two such sections.
+const MOST_ROUNDING: f64 = 2.4;
+
+/// Sections on parallel planes, strictly in order.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Stack<'a> {
+    /// A point of the first section's plane.
+    pub origin: Point3,
+    /// The unit normal of the planes.
+    pub unit: Vec3,
+    /// The last plane's signed height along `unit` (not 0).
+    pub last: f64,
+    /// Each plane's height over `last`: 0 at the first section, 1 at the last.
+    pub heights: &'a [f64],
+}
+
+type Flat = (f64, f64);
+
+/// Twice the signed area of the triangle `a`, `b`, `c`.
+fn turn(a: Flat, b: Flat, c: Flat) -> f64 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+/// The sides of a closed polygon.
+fn sides(polygon: &[Flat]) -> impl Iterator<Item = (Flat, Flat)> + Clone + '_ {
+    polygon
+        .iter()
+        .copied()
+        .zip(polygon.iter().copied().cycle().skip(1))
+}
+
+fn cross((a, b): (Flat, Flat), (c, d): (Flat, Flat)) -> bool {
+    turn(a, b, c) * turn(a, b, d) < 0.0 && turn(c, d, a) * turn(c, d, b) < 0.0
+}
+
+fn area(polygon: &[Flat]) -> f64 {
+    let Some(&o) = polygon.first() else {
+        return 0.0;
+    };
+    0.5 * sides(polygon).map(|(a, b)| turn(o, a, b)).sum::<f64>()
+}
+
+/// The width and height of a polygon's box.
+fn extent(polygon: &[Flat]) -> Flat {
+    let (mut lo, mut hi) = (
+        (f64::INFINITY, f64::INFINITY),
+        (f64::NEG_INFINITY, f64::NEG_INFINITY),
+    );
+    for p in polygon {
+        lo = (lo.0.min(p.0), lo.1.min(p.1));
+        hi = (hi.0.max(p.0), hi.1.max(p.1));
+    }
+    (hi.0 - lo.0, hi.1 - lo.1)
+}
+
+/// Whether `p` is inside the polygon, and its distance from it.
+fn place(polygon: &[Flat], p: Flat) -> (bool, f64) {
+    let (mut inside, mut nearest) = (false, f64::INFINITY);
+    for (a, b) in sides(polygon) {
+        if (a.1 > p.1) != (b.1 > p.1) && (turn(a, b, p) > 0.0) == (b.1 > a.1) {
+            inside = !inside;
+        }
+        let d = (b.0 - a.0, b.1 - a.1);
+        let length = d.0 * d.0 + d.1 * d.1;
+        let t = if length > 0.0 {
+            (((p.0 - a.0) * d.0 + (p.1 - a.1) * d.1) / length).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        nearest = nearest.min(det::hypot(a.0 + t * d.0 - p.0, a.1 + t * d.1 - p.1));
+    }
+    (inside, nearest)
+}
+
+/// Whether the polygon crosses itself with more than [`MARGIN`] of its box on either side of the
+/// crossing.
+fn crosses_itself(polygon: &[Flat]) -> bool {
+    // (all turns one way, once round: convex)
+    let corners = sides(polygon).zip(polygon.iter().copied().cycle().skip(2));
+    let (mut left, mut right) = (false, false);
+    for ((a, b), c) in corners {
+        let t = turn(a, b, c);
+        left |= t > 0.0;
+        right |= t < 0.0;
+    }
+    let turns_across = sides(polygon)
+        .map(|(a, b)| b.1 > a.1)
+        .zip(sides(polygon).skip(1).map(|(a, b)| b.1 > a.1))
+        .filter(|(p, q)| p != q)
+        .count();
+    if !(left && right) && turns_across <= 2 {
+        return false;
+    }
+    let (w, h) = extent(polygon);
+    let least = MARGIN * w * h;
+    let whole = area(polygon);
+    for (i, first) in sides(polygon).enumerate() {
+        for (j, second) in sides(polygon).enumerate().skip(i + 2) {
+            if !cross(first, second) {
+                continue;
+            }
+            let (c, d) = second;
+            let (p, q) = (turn(first.0, first.1, c), turn(first.0, first.1, d));
+            let t = p / (p - q);
+            let mut lobe = vec![(c.0 + t * (d.0 - c.0), c.1 + t * (d.1 - c.1))];
+            lobe.extend(polygon.iter().skip(i + 1).take(j - i));
+            let one = area(&lobe);
+            if one.abs() > least && (whole - one).abs() > least {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether two contours at one height run through each other by more than `least`.
+fn run_through(a: &[Flat], b: &[Flat], least: f64) -> bool {
+    if !sides(a).any(|s| sides(b).any(|t| cross(s, t))) {
+        return false;
+    }
+    let both_sides = |a: &[Flat], b: &[Flat]| {
+        let (mut within, mut without) = (false, false);
+        for &p in a {
+            let (inside, far) = place(b, p);
+            if far > least {
+                within |= inside;
+                without |= !inside;
+            }
+        }
+        within && without
+    };
+    both_sides(a, b) || both_sides(b, a)
+}
+
+/// Whether the contours at one height bound no solid: one crosses itself or another, or goes
+/// round the inside the wrong way. Each comes with whether the wall rises through it.
+/// `outward` is the sign of a section's own area.
+fn contours_are_wrong(contours: &[(Vec<Flat>, bool)], outward: f64) -> bool {
+    if contours.iter().any(|(c, _)| crosses_itself(c)) {
+        return true;
+    }
+    let least = |c: &[Flat]| {
+        let (w, h) = extent(c);
+        MARGIN * det::hypot(w, h)
+    };
+    for (i, (a, _)) in contours.iter().enumerate() {
+        for (b, _) in contours.iter().skip(i + 1) {
+            if run_through(a, b, least(a).max(least(b))) {
+                return true;
+            }
+        }
+    }
+    // The solid lies once inside what goes round it once, and nowhere else.
+    let sense = |c: &[Flat], rises: bool| -> Option<i32> {
+        let (w, h) = extent(c);
+        let a = area(c) * outward;
+        (a.abs() > MARGIN * w * h).then_some(if (a > 0.0) == rises { 1 } else { -1 })
+    };
+    contours.iter().enumerate().any(|(i, (c, rises))| {
+        let (Some(own), Some(&p)) = (sense(c, *rises), c.first()) else {
+            return false;
+        };
+        let mut round = 0;
+        for (j, (other, up)) in contours.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let (inside, far) = place(other, p);
+            if far <= least(other) {
+                return false;
+            }
+            if inside {
+                let Some(s) = sense(other, *up) else {
+                    return false;
+                };
+                round += s;
+            }
+        }
+        !(0..=1).contains(&round) || !(0..=1).contains(&(round + own))
+    })
+}
+
+/// The first control point that counts at `u` and the basis functions from it on.
+fn basis_at(knots: &[f64], degree: usize, u: f64) -> Result<(usize, Vec<f64>)> {
+    let last = knots.len().saturating_sub(degree + 2);
+    let (start, end) = (knots.get(degree), knots.get(last + 1));
+    if start.is_some_and(|s| u <= *s) {
+        return Ok((0, vec![1.0]));
+    }
+    if end.is_some_and(|e| u >= *e) {
+        return Ok((last, vec![1.0]));
+    }
+    let basis = basis_eval(&KnotVector::from_slice(knots)?, degree, u, Side::Right)?;
+    Ok((basis.span.saturating_sub(degree), basis.values))
+}
+
+fn combined(points: &[CPoint], from: usize, basis: &[f64]) -> CPoint {
+    points
+        .iter()
+        .skip(from)
+        .zip(basis)
+        .fold(CPoint::new(0.0, 0.0, 0.0, 0.0), |sum, (p, b)| {
+            let w = if p.w == NOW { 1.0 } else { p.w };
+            CPoint::new(
+                sum.x + p.x * b,
+                sum.y + p.y * b,
+                sum.z + p.z * b,
+                sum.w + w * b,
+            )
+        })
+}
+
+/// The distinct knots of the domain with `between` more parameters in every span.
+fn stations(knots: &[f64], degree: usize, between: usize) -> Vec<f64> {
+    let domain = knots
+        .get(degree..knots.len().saturating_sub(degree))
+        .unwrap_or(&[]);
+    let mut at: Vec<f64> = domain.first().copied().into_iter().collect();
+    for (a, b) in domain.iter().zip(domain.iter().skip(1)) {
+        if b > a {
+            at.extend((1..=between).map(|i| a + (b - a) * i as f64 / (between + 1) as f64));
+            at.push(*b);
+        }
+    }
+    at
+}
+
+/// The wall sampled on a grid, column by column (a column runs across the sections): each point
+/// in the planes' own coordinates and its height over the last plane's. `rows` in each knot span
+/// across the sections.
+fn columns_of(
+    surface: &BSplineSurface,
+    stack: &Stack<'_>,
+    rows: usize,
+) -> Result<Vec<Vec<(Flat, f64)>>> {
+    let (_, _, points) = surface.control_points()?;
+    let Some(net) = surface.gw_nurb() else {
+        return Err(SolidError::invalid_input(OP, "a skin without its net"));
+    };
+    let (across, along) = net.knot_vectors()?;
+    let (across, along) = (across.knots().to_vec(), along.knots().to_vec());
+    let across_at = stations(&across, net.p(), rows.saturating_sub(1));
+    let spans = stations(&along, net.q(), 0).len().saturating_sub(1).max(1);
+    let mut along_at = stations(
+        &along,
+        net.q(),
+        (MOST_COLUMNS / spans).saturating_sub(1).min(7),
+    );
+    // (the wall is closed: its last column is its first)
+    along_at.pop();
+    let every = along_at.len().div_ceil(MOST_COLUMNS).max(1);
+    let along_basis = along_at
+        .into_iter()
+        .step_by(every)
+        .map(|v| basis_at(&along, net.q(), v))
+        .collect::<Result<Vec<_>>>()?;
+
+    let x = if stack.unit.x.abs() < 0.6 {
+        Vec3::X
+    } else {
+        Vec3::Y
+    };
+    let x = (x - stack.unit * stack.unit.dot(x)).unitize()?;
+    let y = stack.unit.cross(x);
+    let mut columns = vec![Vec::with_capacity(across_at.len()); along_basis.len()];
+    let count = net.m() + 1;
+    for u in across_at {
+        let (from, basis) = basis_at(&across, net.p(), u)?;
+        let row: Vec<CPoint> = (0..count)
+            .map(|j| {
+                let line: Vec<CPoint> = points
+                    .iter()
+                    .skip(from * count + j)
+                    .step_by(count)
+                    .take(basis.len())
+                    .copied()
+                    .collect();
+                combined(&line, 0, &basis)
+            })
+            .collect();
+        for (column, (from, basis)) in columns.iter_mut().zip(&along_basis) {
+            let d = to_euclid(combined(&row, *from, basis)) - stack.origin;
+            column.push(((x.dot(d), y.dot(d)), stack.unit.dot(d) / stack.last));
+        }
+    }
+    Ok(columns)
+}
+
+/// Whether the wall shrinks to a point and opens again on the far side of it between two
+/// neighbouring rows of samples: about their own middles, the rows' points lie opposite each
+/// other.
+fn pinches(columns: &[Vec<(Flat, f64)>]) -> bool {
+    let rows = columns.first().map_or(0, Vec::len);
+    let centred = |i: usize| -> Vec<Flat> {
+        let row: Vec<Flat> = columns
+            .iter()
+            .filter_map(|c| c.get(i))
+            .map(|p| p.0)
+            .collect();
+        let n = row.len() as f64;
+        let sum = row.iter().fold((0.0, 0.0), |s, p| (s.0 + p.0, s.1 + p.1));
+        row.iter()
+            .map(|p| (p.0 - sum.0 / n, p.1 - sum.1 / n))
+            .collect()
+    };
+    let mut before = centred(0);
+    (1..rows).any(|i| {
+        let row = centred(i);
+        let along: f64 = row
+            .iter()
+            .zip(&before)
+            .map(|(p, q)| p.0 * q.0 + p.1 * q.1)
+            .sum();
+        before = row;
+        along < 0.0
+    })
+}
+
+/// The wall's contours at `height`, in order across the sections, each with whether the wall
+/// rises through it; `None` where some columns pass that height more often than others.
+fn contours_at(columns: &[Vec<(Flat, f64)>], height: f64) -> Option<Vec<(Vec<Flat>, bool)>> {
+    let mut contours: Vec<(Vec<Flat>, bool)> = Vec::new();
+    for (i, column) in columns.iter().enumerate() {
+        let mut count = 0;
+        for (&(p, a), &(q, b)) in column.iter().zip(column.iter().skip(1)) {
+            if (a <= height) == (b <= height) {
+                continue;
+            }
+            let t = (height - a) / (b - a);
+            let at = (p.0 + t * (q.0 - p.0), p.1 + t * (q.1 - p.1));
+            if i == 0 {
+                contours.push((vec![at], b > a));
+            } else {
+                contours.get_mut(count)?.0.push(at);
+            }
+            count += 1;
+        }
+        if count != contours.len() {
+            return None;
+        }
+    }
+    Some(contours)
+}
+
+/// Whether the closed wall `surface` (its sections U isoparameters) through the sections of
+/// `stack` is shown to be no wall of a solid through them: it passes the first or last plane by
+/// more than [`PAST`] of the gap beside it, folds through another section's plane ([`FOLD`]),
+/// shrinks to a point between sections, or its contour at some height crosses itself or bounds
+/// an inside turned out ([`MARGIN`]). `false` proves nothing.
+pub(crate) fn stack_skin_is_wrong(surface: &BSplineSurface, stack: &Stack<'_>) -> Result<bool> {
+    for rows in ROWS_PER_SPAN {
+        if !is_wrong_on(surface, stack, rows)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// [`stack_skin_is_wrong`] on one grid.
+fn is_wrong_on(surface: &BSplineSurface, stack: &Stack<'_>, rows: usize) -> Result<bool> {
+    let columns = columns_of(surface, stack, rows)?;
+    let heights = || columns.iter().flatten().map(|(_, h)| *h);
+    if columns.len() < 3 || !heights().all(f64::is_finite) {
+        return Ok(false);
+    }
+    if pinches(&columns) {
+        return Ok(true);
+    }
+    let gaps: Vec<f64> = stack
+        .heights
+        .iter()
+        .zip(stack.heights.iter().skip(1))
+        .map(|(a, b)| b - a)
+        .collect();
+    let (Some(first), Some(last)) = (gaps.first(), gaps.last()) else {
+        return Ok(false);
+    };
+    if heights().any(|h| h < -PAST * first || h > 1.0 + PAST * last) {
+        return Ok(true);
+    }
+    for ((below, above), at) in gaps
+        .iter()
+        .zip(gaps.iter().skip(1))
+        .zip(stack.heights.iter().skip(1))
+    {
+        let margin = FOLD * below.min(*above);
+        let folds = |h: f64| contours_at(&columns, h).is_some_and(|c| c.len() > 1);
+        if folds(at - margin) && folds(at + margin) {
+            return Ok(true);
+        }
+    }
+    let ends: Vec<f64> = [0, columns.first().map_or(0, |c| c.len().saturating_sub(1))]
+        .into_iter()
+        .map(|i| {
+            let end: Vec<Flat> = columns
+                .iter()
+                .filter_map(|c| c.get(i))
+                .map(|p| p.0)
+                .collect();
+            area(&end)
+        })
+        .collect();
+    let outward = ends.first().map_or(0.0, |a| a.signum());
+    if ends.iter().any(|a| a * outward <= 0.0) {
+        return Ok(false);
+    }
+    let Some(line) = columns.first() else {
+        return Ok(false);
+    };
+    Ok(line.iter().zip(line.iter().skip(1)).any(|(a, b)| {
+        contours_at(&columns, a.1.midpoint(b.1)).is_some_and(|c| contours_are_wrong(&c, outward))
+    }))
+}
+
+/// The harmonic mean of two steps of one sign, 0 where they differ in sign.
+fn eased(a: f64, b: f64) -> f64 {
+    if a * b > 0.0 {
+        2.0 * a * b / (a + b)
+    } else {
+        0.0
+    }
+}
+
+/// The skin through the closed `cross_sections` of `stack`, spaced by their planes' distances
+/// (this module's documentation): a U-cubic with every inner section's parameter a double knot.
+/// `ease` from 1 down to 0 scales the wall's lean at the sections; at 0 it meets every
+/// section square to its plane. The maps say where each section's knots went, as
+/// `skinned_surface_with_chord_ends` gives them.
+///
+/// # Errors
+///
+/// `InvalidInput` for other heights than one per section, in order, and those of making the
+/// sections compatible and of the surface.
+pub(crate) fn skinned_surface_through_stack(
+    cross_sections: &[BSplineCurve],
+    stack: &Stack<'_>,
+    ease: f64,
+    want_maps: bool,
+) -> Result<(BSplineSurface, Option<Vec<Option<KnotMap>>>)> {
+    let bad = |reason: &'static str| SolidError::invalid_input(OP, reason);
+    let mut curves: Vec<Curve> = cross_sections
+        .iter()
+        .map(create_nlib_curve)
+        .collect::<Result<_>>()?;
+    let mut maps: Option<Vec<Option<KnotMap>>> = want_maps.then(|| {
+        curves
+            .iter()
+            .map(|c| Some(KnotMap::identity(c.knots())))
+            .collect()
+    });
+    let ts = prepared(
+        &mut curves,
+        Some(stack.heights),
+        maps.as_deref_mut(),
+        &mut Vec::new(),
+        true,
+        false,
+    )?;
+    let gaps: Vec<f64> = ts
+        .iter()
+        .zip(ts.iter().skip(1))
+        .map(|(a, b)| b - a)
+        .collect();
+    if gaps.is_empty() || !gaps.iter().all(|g| *g > 0.0 && g.is_finite()) {
+        return Err(bad("sections of a stack in order"));
+    }
+    let first = curves.first().ok_or_else(|| bad("an end section"))?;
+    let (count, degree, knots) = (first.cpts().len(), first.degree(), first.knots().to_vec());
+    if curves.iter().any(|c| c.cpts().len() != count) {
+        return Err(bad("the sections are not compatible"));
+    }
+    let rational = first.is_rational();
+    // Every section's control points and weights, and the steps between sections over their gaps.
+    let rows: Vec<Vec<(Vec3, f64)>> = curves
+        .iter()
+        .map(|c| {
+            c.cpts()
+                .iter()
+                .map(|p| (to_euclid(*p), if p.w == NOW { 1.0 } else { p.w }))
+                .collect()
+        })
+        .collect();
+    let steps: Vec<Vec<(Vec3, f64)>> = rows
+        .iter()
+        .zip(rows.iter().skip(1))
+        .zip(&gaps)
+        .map(|((a, b), gap)| {
+            a.iter()
+                .zip(b)
+                .map(|((p, v), (q, w))| ((*q - *p) * (1.0 / gap), (w - v) / gap))
+                .collect()
+        })
+        .collect();
+    let up = stack.unit * stack.last;
+    // How far a whole section moves within its plane: its farthest control point.
+    let sideways = |d: &[(Vec3, f64)]| {
+        d.iter()
+            .map(|(d, _)| (*d - stack.unit * stack.unit.dot(*d)).length())
+            .fold(0.0, f64::max)
+    };
+    let moves: Vec<f64> = steps.iter().map(|s| sideways(s)).collect();
+    let inner: Vec<Vec<(Vec3, f64)>> = steps
+        .iter()
+        .zip(steps.iter().skip(1))
+        .zip(moves.iter().zip(moves.iter().skip(1)))
+        .map(|((before, after), (g, h))| {
+            let share = if g + h > 0.0 { h / (g + h) } else { 0.5 };
+            before
+                .iter()
+                .zip(after)
+                .map(|((d, v), (e, w))| (*d * share + *e * (1.0 - share), eased(*v, *w)))
+                .collect()
+        })
+        .collect();
+    // An end's derivative: its piece bends one way, from the inner section's on.
+    let end = |step: Option<&Vec<(Vec3, f64)>>, next: Option<&Vec<(Vec3, f64)>>| {
+        let step = step.map_or(&[][..], Vec::as_slice);
+        let next = next.map_or(step, Vec::as_slice);
+        step.iter()
+            .zip(next)
+            .map(|((d, v), (e, w))| (*d * 1.5 - *e * 0.5, v * 1.5 - w * 0.5))
+            .collect::<Vec<_>>()
+    };
+    // The derivatives leaning `ease` as much, `by` times as long.
+    let leaning = |slope: &[(Vec3, f64)], by: f64| -> Vec<(Vec3, f64)> {
+        slope
+            .iter()
+            .map(|(d, v)| ((up + (*d - up) * ease) * by, *v))
+            .collect()
+    };
+    let mut slopes = vec![leaning(&end(steps.first(), inner.first()), 1.0)];
+    for (slope, (g, h)) in inner.iter().zip(moves.iter().zip(moves.iter().skip(1))) {
+        // Where the wall runs far sideways in a small gap and turns back at the section, it turns
+        // on a radius of the derivative squared over that run: a longer one rounds the rim.
+        // Up to 3 times a step's own derivative, a cubic between two values stays between them.
+        let steep = (g.max(*h) / stack.last.abs()).sqrt();
+        let lean = ease * sideways(slope) / g.min(*h);
+        let most = if lean > 0.0 { 3.0 / lean } else { 3.0 };
+        slopes.push(leaning(slope, steep.min(most).clamp(1.0, MOST_ROUNDING)));
+    }
+    slopes.push(leaning(&end(steps.last(), inner.last()), 1.0));
+
+    let made = |p: Vec3, w: f64| {
+        if rational {
+            CPoint::weighted(p, w)
+        } else {
+            let mut c = CPoint::from_point(p);
+            c.w = NOW;
+            c
+        }
+    };
+    let mut net: Vec<Vec<CPoint>> = Vec::new();
+    for (i, (row, slope)) in rows.iter().zip(&slopes).enumerate() {
+        // The control row a third of the way into the gap on one side (`toward` its sign).
+        let beside = |gap: f64, toward: f64| -> Vec<CPoint> {
+            let t = toward * gap / 3.0;
+            row.iter()
+                .zip(slope)
+                .map(|((p, w), (d, v))| {
+                    // (w p)' = w' p + w p' over the weight there
+                    let weight = w + v * t;
+                    made(*p + *d * (w * t / weight), weight)
+                })
+                .collect()
+        };
+        let own = || row.iter().map(|(p, w)| made(*p, *w)).collect::<Vec<_>>();
+        match i.checked_sub(1).and_then(|j| gaps.get(j)) {
+            Some(gap) => net.push(beside(*gap, -1.0)),
+            None => net.push(own()),
+        }
+        match gaps.get(i) {
+            Some(gap) => net.push(beside(*gap, 1.0)),
+            None => net.push(own()),
+        }
+    }
+    let (t0, t1) = (
+        ts.first().copied().unwrap_or(0.0),
+        ts.last().copied().unwrap_or(1.0),
+    );
+    let mut across = vec![t0; 4];
+    for t in ts.iter().skip(1).take(gaps.len() - 1) {
+        across.extend([*t, *t]);
+    }
+    across.extend([t1; 4]);
+    let skin = Surface::new(net, 3, degree, across, knots)?;
+    skin.weights_are_valid()?;
+    Ok((BSplineSurface::from_gw_nurb(&skin), maps))
+}

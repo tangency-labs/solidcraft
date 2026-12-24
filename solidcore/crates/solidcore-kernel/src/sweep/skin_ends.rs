@@ -733,7 +733,7 @@ pub(crate) fn skinned_surface_leaving(
 /// sections within a thousandth of the range to one value and keeps the control points: every
 /// such section changes shape (by 33 µm on the six ellipses of #15863), and the skin passes
 /// through the changed sections. The union keeps short spans that upstream's tolerance merges.
-fn prepared(
+pub(super) fn prepared(
     cur: &mut [Curve],
     params: Option<&[f64]>,
     maps: Option<&mut [Option<KnotMap>]>,

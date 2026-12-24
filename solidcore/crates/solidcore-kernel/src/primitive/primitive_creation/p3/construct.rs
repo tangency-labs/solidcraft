@@ -81,6 +81,7 @@ use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
+use crate::nurbs::crv_tool::p2::KnotMap;
 use crate::nurbs::knots::Side;
 use crate::offset::construction::sheets::{certify_regular, Regularity};
 use crate::primitive::primitive_creation::{p1::PrimitiveCreation, SweepOptions};
@@ -96,6 +97,7 @@ use crate::sweep::skin_ends::{
     end_tangents_of, leave_regular, leaves_of, open_end_tangents, skinned_surface_leaving,
     skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd, SkinStarts,
 };
+use crate::sweep::skin_through_stack::{skinned_surface_through_stack, stack_skin_is_wrong, Stack};
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
 
@@ -811,6 +813,62 @@ impl SectionPlanes {
     }
 }
 
+/// A layer's skin and where each section's knots went in it.
+type MappedSkin = (BSplineSurface, Option<Vec<Option<KnotMap>>>);
+
+/// What [`through_stack`] finds of the skins it is given.
+enum ThroughStack {
+    /// None is shown wrong, or the sections are no stack of planes in order.
+    AsTheyAre,
+    /// One is, and these are the skins to take for them.
+    Again(Vec<MappedSkin>),
+    /// One is, and so is every other try.
+    AllWrong,
+}
+
+/// The skins through sections on parallel planes in order, made so that they neither fold back
+/// nor turn inside out ([`skinned_surface_through_stack`]), where one of `surfaces`, the skins
+/// as they are, is shown to ([`stack_skin_is_wrong`]) and none of the new ones is. The walls lean at
+/// the sections as their neighbours have them, or, where that is wrong too, stand square there.
+fn through_stack(
+    a: &impl PrimitiveAccess,
+    faces: &[FaceRef],
+    surfaces: &[MappedSkin],
+    layer_curves: &[Vec<BSplineCurve>],
+    want_maps: bool,
+) -> Result<ThroughStack> {
+    let Some(planes) = SectionPlanes::of(a, faces)? else {
+        return Ok(ThroughStack::AsTheyAre);
+    };
+    let stack = Stack {
+        origin: planes.origin,
+        unit: planes.unit,
+        last: planes.last,
+        heights: planes.params(),
+    };
+    let wrong = |skins: &[MappedSkin]| -> Result<bool> {
+        for (s, _) in skins {
+            if stack_skin_is_wrong(s, &stack)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    if !wrong(surfaces)? {
+        return Ok(ThroughStack::AsTheyAre);
+    }
+    for ease in [1.0, 0.0] {
+        let again = layer_curves
+            .iter()
+            .map(|curves| skinned_surface_through_stack(curves, &stack, ease, want_maps))
+            .collect::<Result<Vec<_>>>()?;
+        if !wrong(&again)? {
+            return Ok(ThroughStack::Again(again));
+        }
+    }
+    Ok(ThroughStack::AllWrong)
+}
+
 /// Distance of a coordinate interval from the range `[lo, hi]`, including subtraction rounding.
 fn outside_interval(p: Ivl, lo: f64, hi: f64) -> Ivl {
     let below = Ivl::from(lo).sub_ulp(p);
@@ -1385,6 +1443,23 @@ impl PrimitiveCreation {
             }
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Ok(SkinPlan::ChordLength) | Err(_) => {}
+        }
+        // Not upstream: a skin shown to fold back through a section's plane or itself, or to turn
+        // inside out between two sections, is made again as one that cannot, every layer alike
+        // (tangency-labs/solidcraft#38194). Where that is wrong too the loft is refused; an error on
+        // the way there keeps the skins as they are.
+        if free_ends && degree >= 3 {
+            match through_stack(&*a, faces, &surfaces, &layer_curves, want_maps) {
+                Ok(ThroughStack::Again(again)) => surfaces = again,
+                Ok(ThroughStack::AllWrong) => {
+                    return Err(SolidError::invalid_input(
+                        OP,
+                        "loft walls cross between sections: widen the narrow section or add an intermediate section to keep the walls apart",
+                    ));
+                }
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Ok(ThroughStack::AsTheyAre) | Err(_) => {}
+            }
         }
         // Not upstream: both ends conditioned against each layer's free skin as built, at the
         // same parameters, when an end asks for an angle or a strength.

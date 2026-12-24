@@ -4178,6 +4178,120 @@ fn a_loft_whose_net_turns_back_across_uneven_sections_is_valid() {
     assert!(report.is_valid(), "{}", report.text);
 }
 
+/// Circles of radii `r` about the z axis at heights `z`, lofted smooth, with its volume.
+#[track_caller]
+fn stacked_circles(z: &[f64], r: &[f64]) -> (Body, f64) {
+    rig_fixes();
+    let sections: Vec<Vec<Curve>> = z
+        .iter()
+        .zip(r)
+        .map(|(&z, &r)| vec![circle([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r)])
+        .collect();
+    let b = loft(&sections, 3, true).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let v = b.volume(1e-9).unwrap();
+    (b, v)
+}
+
+/// The volume of the solid of revolution whose rim passes radius `r[i]` at height `z[i]`, and
+/// between two heights runs as a cubic in both, with the derivatives there `s` times 1 in the
+/// height and `m` in the radius (over the height's own parameter). `m` is at an inner height
+/// the harmonic mean of the slopes `d` of the straight lines on either side, or 0 where one rises
+/// and the other falls, and at an end `(3 d - m) / 2`, `m` the slope at the next height. `s` is
+/// 1 at the ends and, at an inner height, the root of the steeper slope there (of the corners of
+/// the circles' squares, which move sqrt 2 times as far), from 1 to 2.4 and to 3 times the flatter
+/// slope over `m`. Simpson's rule in 2000 steps a piece.
+fn hermite_revolution(z: &[f64], r: &[f64]) -> f64 {
+    let n = z.len();
+    let d: Vec<f64> = (1..n)
+        .map(|i| (r[i] - r[i - 1]) / (z[i] - z[i - 1]))
+        .collect();
+    let (mut m, mut s) = (vec![0.0; n], vec![1.0; n]);
+    for i in 1..n - 1 {
+        let (a, b) = (d[i - 1], d[i]);
+        let mut most = 2.4;
+        if a * b > 0.0 {
+            m[i] = 2.0 * a * b / (a + b);
+            most = f64::min(most, 3.0 * a.abs().min(b.abs()) / m[i].abs());
+        }
+        s[i] = (2.0_f64.sqrt() * a.abs().max(b.abs()))
+            .sqrt()
+            .clamp(1.0, most);
+    }
+    m[0] = (3.0 * d[0] - m[1]) / 2.0;
+    m[n - 1] = (3.0 * d[n - 2] - m[n - 2]) / 2.0;
+    let mut volume = 0.0;
+    for i in 1..n {
+        let h = z[i] - z[i - 1];
+        let (r0, r1, a, b) = (r[i - 1], r[i], s[i - 1] * h, s[i] * h);
+        let ring = |t: f64| {
+            let u = 1.0 - t;
+            let radius = r0 * (1.0 + 2.0 * t) * u * u
+                + m[i - 1] * a * t * u * u
+                + r1 * t * t * (3.0 - 2.0 * t)
+                - m[i] * b * t * t * u;
+            let rise = 6.0 * h * t * u + a * u * (1.0 - 3.0 * t) - b * t * (2.0 - 3.0 * t);
+            radius * radius * rise
+        };
+        let steps = 2000;
+        for j in 0..steps {
+            let (a, b) = (
+                f64::from(j) / f64::from(steps),
+                f64::from(j + 1) / f64::from(steps),
+            );
+            volume += PI * (b - a) / 6.0 * (ring(a) + 4.0 * ring(0.5 * (a + b)) + ring(b));
+        }
+    }
+    volume
+}
+
+/// tangency-labs/solidcraft#38194: circles of very different radii close above each other. The
+/// skin spaced by the sections' motion went up, down and up again between them, through the
+/// planes of the sections and itself, so the middles of the sections lay outside the body, and
+/// nothing said so. Now every section's middle is inside, just past its rim is outside, and the
+/// volume is that of the solid of revolution the skin is meant to be ([`hermite_revolution`]).
+#[test]
+fn a_loft_between_close_circles_of_very_different_size_does_not_fold_back() {
+    let z = [0.0, 1.184637, 2.395514, 5.098547];
+    let r = [8.471436, 26.839209, 4.137695, 7.776229];
+    let (b, v) = stacked_circles(&z, &r);
+    let truth = hermite_revolution(&z, &r);
+    assert!((v - truth).abs() < 1e-6 * truth, "{v} against {truth}");
+    for i in [1, 2] {
+        for (x, inside) in [(0.0, true), (0.99 * r[i], true), (1.01 * r[i], false)] {
+            let class = b.classify_point([x, 0.0, z[i]]).unwrap();
+            assert_eq!(
+                class == solidcore_ops::PointClass::Inside,
+                inside,
+                "{x} at section {i}: {class:?}"
+            );
+        }
+    }
+}
+
+/// Between the second and third of these circles the radius of the skin spaced by the sections'
+/// motion fell below 0 and came back: the wall shrank to a point twice, and was a solid that
+/// hung together there by nothing. The radius now stays between those of the two sections.
+#[test]
+fn a_loft_does_not_shrink_to_a_point_between_circles() {
+    let z = [0.0, 20.0, 30.0, 31.0, 41.0];
+    let r = [5.0, 5.0, 10.0, 2.0, 10.0];
+    let (_, v) = stacked_circles(&z, &r);
+    let truth = hermite_revolution(&z, &r);
+    assert!((v - truth).abs() < 1e-6 * truth, "{v} against {truth}");
+}
+
+/// A loft whose skin does neither keeps it: the cubic through the sections, spaced by the lengths
+/// of the straight steps between the circles' rims. The volume is `PI` times the integral of
+/// `r(t)^2 z'(t)` over that spline in `r` and `z`, solved apart from the kernel.
+#[test]
+fn a_loft_between_circles_that_neither_folds_nor_pinches_is_as_it_was() {
+    let (_, v) = stacked_circles(&[0.0, 10.0, 20.0, 21.0, 31.0], &[10.0, 3.0, 8.0, 10.0, 8.0]);
+    let truth = 5524.476234249724;
+    assert!((v - truth).abs() < 1e-6 * truth, "{v} against {truth}");
+}
+
 /// The sections of tangency-labs/solidcore#3457 on the planes x = 0, 100, 200 and 300, each
 /// in the sketch frame (y, z): a circle of radius 40, an upright ellipse (half axes 25 across,
 /// 80 up), a flat slot (arc centres at y = -50 and 50, width 70) and a small upright ellipse
