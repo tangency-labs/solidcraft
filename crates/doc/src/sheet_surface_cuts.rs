@@ -2211,6 +2211,90 @@ fn holders(sk: &SurfaceSheet, p: usize) -> Vec<Vec2> {
     out
 }
 
+/// A step of [`without_surviving_panels`] that could not be worked out. A cancel still fails the
+/// cut. Any other miss keeps the shadow as it was, so the cut goes on as it did before the
+/// surviving-panel filter (#34075).
+enum ShadowStep {
+    Cancel(String),
+    Keep,
+}
+
+fn shadow_step<T, E: std::fmt::Display>(r: std::result::Result<T, E>) -> std::result::Result<T, ShadowStep> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(e) if e.to_string().to_ascii_lowercase().contains("cancel") => Err(ShadowStep::Cancel(e.to_string())),
+        Err(_) => Err(ShadowStep::Keep),
+    }
+}
+
+/// A crossing cut's shadow is what it takes in the flat. A wall that lands exactly on a panel's
+/// face merges with it, so the shadow includes that panel even though the panel is still there
+/// (#34075). Where both faces still show a piece of the shadow, and that piece is the whole of
+/// what they show, it is the panel, however narrow, and it goes. A bore along the panel is only
+/// a thin band past either face, no wider than the sheet is thick, and that band stays. A bend
+/// the shadow squared through is not a panel face, and stays. A panel the shadow only shares an
+/// edge with is left alone: cutting it out would rewrite the shadow's loops. A region step that
+/// cannot be worked out leaves the shadow as it was; a cancel still fails the cut.
+#[allow(clippy::too_many_arguments)]
+fn without_surviving_panels(
+    sk: &SurfaceSheet,
+    dev: &Development,
+    frames: &[Option<Rigid3>],
+    now: &Body,
+    qb: &Query,
+    through: &[Region2],
+    t: f64,
+    tol: f64,
+) -> std::result::Result<Vec<Region2>, String> {
+    let filtered = (|| -> std::result::Result<Vec<Region2>, ShadowStep> {
+        let mut keep = Vec::new();
+        for (p, panel) in sk.sheet.panels.iter().enumerate() {
+            if !matches!(panel.surface, Surface::Plane) {
+                continue;
+            }
+            let Some(Some(frame)) = frames.get(p) else { continue };
+            let Some(place) = dev.placements.get(p).copied().flatten() else { continue };
+            let after = shadow_step(on_panel(now, qb, frame, t, std::slice::from_ref(&panel.region), tol, tol, None))?;
+            let seen = if after.near.is_empty() {
+                after.far
+            } else if after.far.is_empty() {
+                after.near
+            } else {
+                shadow_step(planar_regions_boolean(&after.near, &after.far, BoolOp::Intersect, tol))?
+            };
+            let seen = shadow_step(union(seen, tol))?;
+            let slack = tol * 10.0 * perimeter(&seen).max(1.0);
+            if area(&seen) <= slack {
+                continue;
+            }
+            let flat: Vec<Region2> = seen.iter().map(|r| place.region(r)).collect();
+            let overlap = shadow_step(planar_regions_boolean(through, &flat, BoolOp::Intersect, tol))?;
+            if area(&overlap) <= slack {
+                continue;
+            }
+            // Both faces still show this. When the overlap is the whole of what they show, it is
+            // the panel, even a flange no taller than the sheet: the width check would take that
+            // panel for a bore's band. The width check is only for a piece of the panel. A bore's
+            // shadow runs past either face in a band no wider than the sheet. For a long band,
+            // twice the area over the perimeter is that width.
+            let whole = area(&seen) - area(&overlap) <= slack;
+            if !whole && 2.0 * area(&overlap) <= t * perimeter(&overlap).max(1.0) {
+                continue;
+            }
+            keep.extend(flat);
+        }
+        if keep.is_empty() {
+            return Ok(through.to_vec());
+        }
+        shadow_step(planar_regions_boolean(through, &keep, BoolOp::Cut, tol))
+    })();
+    match filtered {
+        Ok(regions) => Ok(regions),
+        Err(ShadowStep::Cancel(why)) => Err(why),
+        Err(ShadowStep::Keep) => Ok(through.to_vec()),
+    }
+}
+
 /// The sheet `sk` with what its body lost between `was` and `now` read onto its flat panels: what
 /// went through is out of their outlines, and their recesses are the floors `now` has in them.
 /// Reading a cut, `walls` are the faces of `now` it made, and where a panel's walls are not
@@ -2255,6 +2339,8 @@ fn onto_panels(
     // Folded, the pieces of the flat (by their places in its list) that some wall of the cut
     // reaches.
     let mut touched: BTreeSet<usize> = BTreeSet::new();
+    // Unfolded, the flat's pieces: what of a panel's chart lies on another's material there.
+    let mut laid: Vec<(Piece, Region2)> = Vec::new();
     if let Some(walls) = walls.filter(|w| !w.is_empty()) {
         let fold =
             if sk.unfolded { None } else { Some(crate::sheet_surface_convert::fold_onto(&sk.sheet, &dev, &sk.places).map_err(|e| e.to_string())?) };
@@ -2309,6 +2395,10 @@ fn onto_panels(
             }
             touched.extend(reach.iter().copied());
             let through = shadow(now, &qb, &folded, &group, &names(sk, &pieces, &reach), 0.0, tol, sag)?;
+            // A wall that lands on a panel's face merges with it, so the shadow includes that
+            // panel even though the panel is still there (#34075). The bend the shadow squared
+            // through is not a panel face, and stays.
+            let through = without_surviving_panels(sk, &dev, &frames, now, &qb, &through, t, tol)?;
             // Each region is kept in the chart of the panel where it lies (see `holder`).
             for r in &through {
                 let anchor = holder(&pieces, r).ok_or("leaves no panel of the sheet any material: not supported yet")?;
@@ -2321,7 +2411,10 @@ fn onto_panels(
             taken.shadowed = true;
         }
         drop(folded);
-        whole = fold.map(|f| (f, pieces));
+        match fold {
+            Some(f) => whole = Some((f, pieces)),
+            None => laid = pieces,
+        }
     }
     let rest: Option<Vec<usize>> = walls.map(|w| w.iter().copied().filter(|f| !crossing.contains(f)).collect());
     for (p, (panel, frame)) in sk.sheet.panels.iter().zip(&frames).enumerate() {
@@ -2448,10 +2541,40 @@ fn onto_panels(
             }
             Ok(off)
         };
+        // Unfolded, a panel's region runs on under each of its bends to the sharp, and where the
+        // sharp lies farther than the bend is wide (folded past about 150°), that stretch of its
+        // chart lies over the next panel's flat material. What the panel's reading sees there,
+        // with none of it on the panel's own pieces, is another panel's cut: taken as its own it
+        // would be left out under the bend, and carried into the bend as a slit (#37412). The
+        // other pieces are the other panels and their tabs only: a bend is no one panel's, and
+        // what lies on it alone is read by the panels beside it.
+        let (own_pieces, other_pieces): (Vec<_>, Vec<_>) = laid
+            .iter()
+            .filter(|(piece, _)| !matches!(piece, Piece::Zone(_)))
+            .partition(|(piece, _)| matches!(*piece, Piece::Panel(i) | Piece::Tab(_, i) if i == p));
+        let back = dev.placements.get(p).copied().flatten().map(|pl| pl.inverse());
+        let elsewhere = |g: &Region2| -> std::result::Result<bool, String> {
+            let Some(back) = back else { return Ok(false) };
+            let slack = tol * 10.0 * perimeter(std::slice::from_ref(g)).max(1.0);
+            let on = |pieces: &[&(Piece, Region2)]| -> std::result::Result<bool, String> {
+                for (_, r) in pieces {
+                    let shared =
+                        planar_regions_boolean(std::slice::from_ref(g), &[back.region(r)], BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
+                    if area(&shared) > slack {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
+            Ok(on(&other_pieces)? && !on(&own_pieces)?)
+        };
         // A recess's floor lies in the flat material: one reaching into a bend has no one place.
         let floors = |list: Vec<(f64, Region2)>| -> std::result::Result<Vec<(f64, Region2)>, String> {
             let mut kept = Vec::new();
             for (depth, r) in list {
+                if elsewhere(&r)? {
+                    continue;
+                }
                 if apart(std::slice::from_ref(&r), &footprint)? > slack {
                     return Err(format!("leaves a recess reaching into a bend from {}: not supported yet", panel.name));
                 }
@@ -2503,6 +2626,13 @@ fn onto_panels(
             taken.shadowed = true;
             union(through.into_iter().chain(bands.iter().cloned()).collect(), tol).map_err(|e| e.to_string())?
         };
+        let mut mine = Vec::with_capacity(through.len());
+        for g in through {
+            if !elsewhere(&g)? {
+                mine.push(g);
+            }
+        }
+        let through = mine;
         if region != panel.region {
             out.set_panel_region(p, region.clone(), origins.clone()).map_err(|e| e.to_string())?;
         }
@@ -2550,14 +2680,13 @@ fn onto_panels(
             recesses.retain(|r| r.panel != p);
             recesses.extend(fresh);
         }
-        let fresh_cs: Vec<Countersink> = after
-            .countersinks
-            .into_iter()
-            .map(|(mut c, _)| {
+        let mut fresh_cs: Vec<Countersink> = Vec::new();
+        for (mut c, _) in after.countersinks {
+            if !elsewhere(&Region2 { outer: Loop2::circle(c.center, c.outer_radius).ccw(), holes: Vec::new() })? {
                 c.panel = p;
-                c
-            })
-            .collect();
+                fresh_cs.push(c);
+            }
+        }
         if !same_countersinks(&fresh_cs, countersinks.iter().filter(|c| c.panel == p).collect(), tol * 10.0) {
             countersinks.retain(|c| c.panel != p);
             countersinks.extend(fresh_cs);
