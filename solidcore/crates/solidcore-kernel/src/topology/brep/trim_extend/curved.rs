@@ -48,12 +48,12 @@
 //!   edge is no corner but the rest of the same side (the piece an earlier extension carried it
 //!   on by): refused, as the edge moved alone would leave it behind as a step.
 //! - The surface is continued past each side of its parameter box the grown trim's new curves
-//!   cross, as `how` says, by the kernel's one entry for that ([`Surface::extended_sides`]: a
+//!   cross, as `how` says, by the kernel's one entry for that ([`Surface::extended_sides_apart`]: a
 //!   side the surface closes across or that is a point is left, a cone, sphere or torus is
 //!   continued as itself whatever the continuity asked, a side refused naming a shorter distance
 //!   is continued that far). Which sides is found on the surface continued as itself [`GROWTH`]
 //!   times the distance past every side (a torus round its tube only so far that the box does not
-//!   meet itself, [`round_the_tube`]): the trim is grown there first and its new curves
+//!   meet itself, [`grown`]): the trim is grown there first and its new curves
 //!   sampled against the box. The sides crossed are continued as far as that. A Tangent or
 //!   Curvature trim is then grown again on the surface continued as asked (and on past that as
 //!   itself, where only the geodesics that find its corners run). Every trim is refused if it
@@ -86,7 +86,7 @@ use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
 use crate::primitive::primitive_creation::p3::bspline_with_nurb;
 use crate::query::curve_surface_gap::curve_surface_gap_bound_within;
-use crate::surface::extend::{round_the_axis, Continuity, ExtendRefusal, SideExtension};
+use crate::surface::extend::{Continuity, ExtendRefusal, SideExtension};
 use crate::surface::side::BoxSide;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
@@ -613,7 +613,7 @@ fn winds_left(k: &Kernel, b: &Brep, f: FaceId, old_same: bool) -> Result<bool> {
 }
 
 /// `s` continued past each side of `sides` by `distance` as `how` says, by the kernel's one
-/// entry for it ([`Surface::extended_sides`]: a side that closes or is a point left, a cone,
+/// entry for it ([`Surface::extended_sides_apart`]: a side that closes or is a point left, a cone,
 /// sphere or torus continued by its own net); where it refuses naming a shorter distance every
 /// side reaches, continued that far (the grown trim is checked against it). An analytic source
 /// (a plane, cone, sphere, torus, surface of revolution or extrusion, a ball patch, or an
@@ -623,8 +623,13 @@ fn winds_left(k: &Kernel, b: &Brep, f: FaceId, old_same: bool) -> Result<bool> {
 /// ([`crate::surface::plane::Plane::is_nurb_surface_plane`]'s ten points, a 7 by 7 grid of
 /// parameters), so a spline with a bump between the samples would come back a plane without it.
 ///
-/// A torus is continued as itself round its tube only so far that its box holds each point of the
-/// face once ([`round_the_tube`]), its other sides first.
+/// A torus continued as itself runs on round its tube for less than half of the turn its tube
+/// leaves open past either side ([`Surface::extended_sides_apart`]). Continued past both for all of
+/// it, its box would end on the line the face's other side runs along, or hold part of the tube
+/// twice: a point there has two feet on the box, and rounding says which of them a neighbour or a
+/// geodesic starts from (from the one at the box's end it leaves the box at once). Nothing is lost
+/// by it: a point farther round than half is nearer the face's other side, so [`sides_crossed`]
+/// reads it as past that one, and no trim that reaches it is built.
 fn grown(
     k: &Kernel,
     s: &Surface,
@@ -632,71 +637,12 @@ fn grown(
     how: Continuity,
     distance: f64,
 ) -> Result<Surface> {
-    let Some((tube, reach)) = round_the_tube(s, sides, how, distance) else {
-        return continued_past(k, s, sides, how, distance);
-    };
-    let rest: Vec<BoxSide> = sides
-        .iter()
-        .filter(|side| !tube.contains(side))
-        .copied()
-        .collect();
-    if rest.is_empty() {
-        return continued_past(k, s, &tube, how, reach);
-    }
-    let first = continued_past(k, s, &rest, how, distance)?;
-    continued_past(k, &first, &tube, how, reach)
-}
-
-/// The sides of `sides` past which torus `s`, continued as itself, runs on round its tube, and how
-/// far it is to run there, where that is less than `distance` ([`GROWTH`] times the trim's own);
-/// `None` where it is not, and for any other surface.
-///
-/// The extension lets each side of a torus run on for all of the turn its tube leaves open. The box
-/// then ends on the line the face's other side runs along, and with both sides continued it holds
-/// part of the tube twice. A point there has two feet on the box, and rounding says which of them
-/// a neighbour or a geodesic starts from: from the one at the box's end it leaves the box at once.
-/// So a side runs on for less than half of the open turn, the two ends never meeting; for a quarter
-/// more than the trim's own distance where that is farther, which the moved edge lies within; and
-/// never for all of the open turn.
-fn round_the_tube(
-    s: &Surface,
-    sides: &[BoxSide],
-    how: Continuity,
-    distance: f64,
-) -> Option<(Vec<BoxSide>, f64)> {
-    let SurfaceKind::Torus(torus) = s.kind() else {
-        return None;
-    };
-    if how != Continuity::Natural {
-        return None;
-    }
-    let open = (360.0 - s.step_uv_domain().v_interval().length()).to_radians();
-    let radius = torus.minor_radius();
-    let moved = distance / GROWTH / radius;
-    let turn = (0.45 * open).max(1.25 * moved).min(0.999 * open);
-    let reach = turn * radius;
-    let tube: Vec<BoxSide> = sides
-        .iter()
-        .filter(|side| round_the_axis(s, **side) == Some(false))
-        .copied()
-        .collect();
-    (!tube.is_empty() && reach > 0.0 && reach < distance).then_some((tube, reach))
-}
-
-/// `s` continued past each side of `sides` by `distance` ([`grown`]).
-fn continued_past(
-    k: &Kernel,
-    s: &Surface,
-    sides: &[BoxSide],
-    how: Continuity,
-    distance: f64,
-) -> Result<Surface> {
-    let e = match s.extended_sides(k, sides, how, distance) {
+    let e = match s.extended_sides_apart(k, sides, how, distance) {
         Ok(e) => e,
         Err(SolidError::ExtendRefused {
             distance: Some(reach),
             ..
-        }) if reach > 0.0 && reach < distance => s.extended_sides(k, sides, how, reach)?,
+        }) if reach > 0.0 && reach < distance => s.extended_sides_apart(k, sides, how, reach)?,
         Err(e) => return Err(e),
     };
     if analytic_source(s)

@@ -66,6 +66,18 @@ const OP: &str = "surface::extend::Surface::extended_sides";
 /// Smaller asks checked against all requested sides before naming a distance that works.
 const NAMING_TRIES: usize = 60;
 
+/// What an extension past several sides keeps to besides the sides, the continuity and the distance
+/// asked ([`Surface::extended_sides`]: nothing more).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Keeping<'a> {
+    /// The source's parameters, a plane's too ([`Surface::extended_sides_keeping_parameters`]).
+    pub(super) parameters: bool,
+    /// The two ends of a torus's tube apart ([`Surface::extended_sides_apart`]).
+    pub(super) ends_apart: bool,
+    /// The runs round the axis to hold ([`Surface::extended_sides_to_hold`]).
+    pub(super) runs: &'a [AxisRun],
+}
+
 /// What [`Surface::extended_sides`] did at one side of the source's box.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SideExtension {
@@ -154,7 +166,32 @@ impl Surface {
         how: Continuity,
         distance: f64,
     ) -> Result<ExtendedSides> {
-        self.extended_sides_with(k, asked, how, distance, false, &[])
+        self.extended_sides_with(k, asked, how, distance, Keeping::default())
+    }
+
+    /// [`Surface::extended_sides`] for a caller that looks up points on the result by their place:
+    /// a torus (or an offset surface of one) extended as itself, `Natural`, runs on past each side
+    /// along its tube for a little less than half of the turn its tube leaves open, where
+    /// [`Surface::extended_sides`] lets it run on for all of it. Extended past both sides the
+    /// surface then never comes round to itself, so it has every point once, and a point past a
+    /// side is nearer that side round the tube than the other. Every other side, kind and
+    /// continuity is extended as [`Surface::extended_sides`] extends it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Surface::extended_sides`].
+    pub(crate) fn extended_sides_apart(
+        &self,
+        k: &Kernel,
+        asked: &[BoxSide],
+        how: Continuity,
+        distance: f64,
+    ) -> Result<ExtendedSides> {
+        let keep = Keeping {
+            ends_apart: true,
+            ..Keeping::default()
+        };
+        self.extended_sides_with(k, asked, how, distance, keep)
     }
 
     /// [`Surface::extended_sides`] of a cone, cylinder, sphere or torus (a revolved circle arc
@@ -187,7 +224,11 @@ impl Surface {
                 "a run's points or its distance beyond are not finite",
             ));
         }
-        self.extended_sides_with(k, asked, how, distance, false, runs)
+        let keep = Keeping {
+            runs,
+            ..Keeping::default()
+        };
+        self.extended_sides_with(k, asked, how, distance, keep)
     }
 
     /// [`Surface::extended_sides`] for a caller that keeps the face's UV trims on the result
@@ -206,7 +247,11 @@ impl Surface {
         how: Continuity,
         distance: f64,
     ) -> Result<ExtendedSides> {
-        self.extended_sides_with(k, asked, how, distance, true, &[])
+        let keep = Keeping {
+            parameters: true,
+            ..Keeping::default()
+        };
+        self.extended_sides_with(k, asked, how, distance, keep)
     }
 
     fn extended_sides_with(
@@ -215,8 +260,7 @@ impl Surface {
         asked: &[BoxSide],
         how: Continuity,
         distance: f64,
-        keeping: bool,
-        runs: &[AxisRun],
+        keep: Keeping<'_>,
     ) -> Result<ExtendedSides> {
         // a label its form does not prove is dropped (owner 22254, as a face's read label is,
         // `face_surface::labelled`): the surface is its exact NURBS, extended as one. A body
@@ -225,7 +269,7 @@ impl Surface {
         if !AnalyticSupport::label_stands(k, self)? {
             if let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, self)? {
                 return Surface::from(form.into_owned())
-                    .extended_sides_with(k, asked, how, distance, keeping, runs);
+                    .extended_sides_with(k, asked, how, distance, keep);
             }
         }
         // a ball patch as its sphere (`ball`)
@@ -238,11 +282,11 @@ impl Surface {
         // a torus asked for another continuity (`Ruled`, `Tangent`, `Curvature`) turns on round
         // its axis as a torus below and extends along its tube as asked, matching a revolved arc
         if let Some(e) =
-            super::analytic::analytic_extended_sides(k, self, asked, how, distance, keeping, runs)?
+            super::analytic::analytic_extended_sides(k, self, asked, how, distance, keep)?
         {
             return Ok(e);
         }
-        match self.extended_in_turn(k, asked, how, distance, runs) {
+        match self.extended_in_turn(k, asked, how, distance, keep.runs) {
             Err(SolidError::ExtendRefused {
                 operation,
                 refusal: ExtendRefusal::NotExact,
@@ -258,7 +302,7 @@ impl Surface {
                     if tried <= 0.0 {
                         break;
                     }
-                    match self.extended_in_turn(k, asked, how, tried, runs) {
+                    match self.extended_in_turn(k, asked, how, tried, keep.runs) {
                         Ok(e) => {
                             // Below every side's resolution the operation extends nothing.
                             if e.sides.iter().any(|s| {

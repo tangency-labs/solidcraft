@@ -71,7 +71,9 @@
 //!   shell's rule for a round, WR-532), so it never laps itself; farther only to hold the runs
 //!   the caller names (**Runs**, below);
 //! - **along the generator**, never past the cone's apex or the sphere's pole, and never past
-//!   the torus's full turn of its tube.
+//!   the torus's full turn of its tube; for a caller that keeps the tube's two ends apart
+//!   ([`Surface::extended_sides_apart`]), a little less than half of the turn it leaves open
+//!   ([`APART`]).
 //!
 //! **The distance** across a side is measured at the side's middle on the iso across it, in
 //! closed form on the analytic: the iso is certified (on its homogeneous control points, within
@@ -98,7 +100,7 @@
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use super::ball::{knot_box, reach, source_iso, Built, Probe};
-use super::sides::{round_the_axis, AxisRun, ExtendedSides, SideExtension};
+use super::sides::{round_the_axis, AxisRun, ExtendedSides, Keeping, SideExtension};
 use super::{below_resolution, keeps, Continuity, ExtendRefusal, Local};
 use crate::error::surface::SurfaceFailure;
 use crate::error::{Result, SolidError};
@@ -124,6 +126,11 @@ const OP: &str = "surface::extend::analytic::analytic_extended_sides";
 
 /// A full turn, radians.
 const TURN: f64 = 2.0 * PI;
+
+/// How much of the turn a torus's tube leaves open a side runs on for at most where the two ends
+/// are to stay apart ([`Keeping::ends_apart`]): half of it, less a ten-thousandth, so that the ends
+/// are a five-thousandth of it from each other.
+const APART: f64 = 0.4999;
 
 fn refused(refusal: ExtendRefusal, distance: Option<f64>) -> SolidError {
     SolidError::ExtendRefused {
@@ -159,13 +166,15 @@ struct Frame {
     size: f64,
     /// A quarter of the turn the source leaves open round the axis, radians.
     quarter: f64,
-    /// The turn a torus's tube leaves open, radians (0 for the other kinds).
+    /// The turn a side along a torus's tube runs on for at most, radians: what the tube leaves
+    /// open, or [`APART`] of it (0 for the other kinds).
     tube_left: f64,
 }
 
-/// `s`, an analytic kind (cone, sphere, or a `Natural` torus; a plane with `planes`) or an
-/// offset surface of one, extended past the sides `asked` of its natural box by `distance`
-/// and round the axis as far as `runs` ask (module docs); `None` for any other kind (including
+/// `s`, an analytic kind (cone, sphere, or a `Natural` torus; a plane where `keep` says its
+/// parameters are kept) or an offset surface of one, extended past the sides `asked` of its
+/// natural box by `distance`, round the axis as far as the runs of `keep` ask and round a torus's
+/// tube with its ends apart where it says so (module docs); `None` for any other kind (including
 /// a torus asked for a non-`Natural` continuity, whose round-the-axis sides are handled by
 /// [`revolution_turned_on`] and whose tube sides are then extended as asked).
 pub(super) fn analytic_extended_sides(
@@ -174,8 +183,7 @@ pub(super) fn analytic_extended_sides(
     asked: &[BoxSide],
     how: Continuity,
     distance: f64,
-    planes: bool,
-    runs: &[AxisRun],
+    keep: Keeping<'_>,
 ) -> Result<Option<ExtendedSides>> {
     let mut offsets = Vec::new();
     let mut carrier = s;
@@ -186,7 +194,7 @@ pub(super) fn analytic_extended_sides(
     let plane = matches!(carrier.kind(), SurfaceKind::Plane(_));
     let torus_natural =
         how == Continuity::Natural && matches!(carrier.kind(), SurfaceKind::Torus(_));
-    if !(plane && planes
+    if !(plane && keep.parameters
         || torus_natural
         || matches!(
             carrier.kind(),
@@ -266,7 +274,8 @@ pub(super) fn analytic_extended_sides(
                 apex: None,
                 size: major + minor,
                 quarter: 0.25 * open,
-                tube_left: TURN - step.v_interval().length().to_radians(),
+                tube_left: (TURN - step.v_interval().length().to_radians())
+                    * if keep.ends_apart { APART } else { 1.0 },
             },
             Iso::Tube { major, minor },
         ),
@@ -289,7 +298,7 @@ pub(super) fn analytic_extended_sides(
         (carrier, &offsets),
         form,
         (implicit, frame, Some(along)),
-        (open, runs),
+        (open, keep.runs),
         (asked, distance),
     )
     .map(Some)

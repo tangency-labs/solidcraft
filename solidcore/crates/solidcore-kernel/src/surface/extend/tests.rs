@@ -4503,6 +4503,48 @@ fn a_torus_extended_ruled_turns_round_its_axis_and_runs_straight_along_its_tube(
     }
 }
 
+/// A torus of radii 20 and 10 over 227.5 degrees of its tube leaves 132.5 open. Extended 24 along the
+/// tube (137.5 degrees) with its ends apart, each side runs on for 0.4999 of that, 66.23675 degrees or
+/// 11.560494, and says so; asked 5, for all of the 5. An offset surface of it is extended as its base
+/// is. The sides round the axis are those of [`Surface::extended_sides`]: a quarter of the 270 open
+/// degrees at most, at the middle of the tube (5 degrees, radius 20 + 10 cos 5) 24 long as asked.
+#[test]
+fn a_torus_extended_with_its_ends_apart_runs_on_for_less_than_half_of_the_open_tube() {
+    use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
+    use crate::surface::torus::{Torus, TorusOptions};
+    let kk = k();
+    let torus = Surface::from(
+        Torus::create_canonical(
+            &kk,
+            &Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y),
+            20.0,
+            10.0,
+            TorusOptions::default(),
+            Some(&Extent2d::from_bounds(0.0, -108.75, 90.0, 118.75)),
+        )
+        .unwrap(),
+    );
+    let offset = OffsetSurface::new(&kk, 1.0, torus.clone(), true, SS_UNKNOWN).unwrap();
+    for s in [torus, Surface::from(offset)] {
+        for (asked, along) in [(24.0, 11.560_493_733_203_5), (5.0, 5.0)] {
+            let e = s
+                .extended_sides_apart(&kk, &BoxSide::ALL, Continuity::Natural, asked)
+                .unwrap();
+            for (side, done) in BoxSide::ALL.iter().zip(e.sides) {
+                let round = side.is_u();
+                let (a, capped) = match done {
+                    SideExtension::Extended(a) => (a, false),
+                    SideExtension::UpToLimit(a) => (a, true),
+                    other => panic!("{side:?}: {other:?}"),
+                };
+                let want = if round { asked } else { along };
+                assert!((a.enclosure.mid() - want).abs() < 1e-9, "{side:?}: {a:?}");
+                assert_eq!(capped, want < asked, "{side:?} {asked}");
+            }
+        }
+    }
+}
+
 /// A quarter-round torus extended `Continuity::Natural` past its single quadratic arc's
 /// 3*pi/4 asymptote refuses cleanly with `ExtendRefusal::NotExact` naming a reachable length,
 /// never merging source knots or triggering a port invariant (#32441).

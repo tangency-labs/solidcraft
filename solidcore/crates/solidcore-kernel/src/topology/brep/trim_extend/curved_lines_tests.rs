@@ -812,10 +812,10 @@ fn on_tube(tube: f64, turn: f64) -> Point3 {
 }
 
 /// A torus over the tube from -108.75 to 118.75 degrees leaves 132.5 open. To grow a trim by `d` it
-/// is continued by 3 `d` where that is less than 0.45 of it (59.625 degrees: `d` = 2 asks for 6 of
-/// the tube, 34.3775 degrees), by 59.625 for `d` = 8 (45.8366 degrees and a quarter more are less),
-/// by a quarter more than `d` for 12 (85.9437 degrees), and never by all of it (132.3675 for 25).
-/// One side is continued as far as two are, and the other then stays where it is.
+/// is continued by 3 `d` past every side: for `d` = 2 that is 6 along the tube, 34.3775 degrees, and
+/// for 3.8 it is 65.3172. For 8, 12 and 25 it would pass half of the open turn, and stops at 0.4999
+/// of it, 66.23675 degrees, short of the other side's. One side is continued as far as two are, and
+/// the other then stays where it is.
 #[test]
 fn a_torus_runs_on_round_its_tube_short_of_its_other_side() {
     let k = Kernel::default();
@@ -834,9 +834,10 @@ fn a_torus_runs_on_round_its_tube_short_of_its_other_side() {
     };
     for (d, by) in [
         (2.0, 34.377_467_707_849_4),
-        (8.0, 59.625),
-        (12.0, 85.943_669_269_623_5),
-        (25.0, 132.3675),
+        (3.8, 65.317_188_644_913_8),
+        (8.0, 66.23675),
+        (12.0, 66.23675),
+        (25.0, 66.23675),
     ] {
         let on = |sides: &[BoxSide]| {
             grown(&k, &own, sides, Continuity::Natural, GROWTH * d).expect("continued")
@@ -850,9 +851,50 @@ fn a_torus_runs_on_round_its_tube_short_of_its_other_side() {
     }
 }
 
-/// The meridian side of a sheet more than half round a torus's tube, moved out so far that the
-/// surface continued by three times that would meet itself round the tube: both circles beside it
-/// still run on along themselves. The gains are integrated apart from the kernel: with `K` the
+/// A sheet on the torus of [`tube`] that has 40 degrees round z of its upper border, or its lower
+/// one, and runs 60 degrees round the tube from there: that side moved `d` along the tube, up to
+/// just short of half of the 132.5 degrees left open (11.563). The meridians beside it run on along
+/// themselves, so the gain is the band of the torus under the side, 40 degrees wide:
+/// `(2 pi / 9) 10 (20 a + 10 (sin(t + a) - sin t))` for `a = d / 10` from the border at `t` up (for
+/// the lower border `t` and `a` are mirrored). Moved past half of the open turn the side is nearer
+/// the torus's other border, and is refused.
+#[test]
+fn a_circle_moves_round_the_tube_up_to_half_of_what_is_open() {
+    let mut k = Kernel::default();
+    for (border, into) in [(118.75_f64, -1.0), (-108.75, 1.0)] {
+        let on = On {
+            name: "torus tube",
+            surface: tube(&k, -108.75, 118.75),
+            at: Box::new(move |s, h| on_tube(border + into * h, 45.0 + s)),
+            strip: Box::new(|d| d),
+        };
+        let outline = vec![
+            on.line([-20.0, 0.0], [20.0, 0.0]),
+            on.line([20.0, 0.0], [20.0, 60.0]),
+            on.line([20.0, 60.0], [-20.0, 60.0]),
+            on.line([-20.0, 60.0], [-20.0, 0.0]),
+        ];
+        let (mut b, f) = on.face(&mut k, outline);
+        let e = on.edge(&k, &b, 0.0, 0.0);
+        let t = border.abs().to_radians();
+        for d in [3.0, 8.0, 11.0, 11.5] {
+            let what = format!("{border}, {d}");
+            let mut out = extend_trim_on_surface(&mut k, &b, f, e, d, Continuity::Natural)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            let a = d / 10.0;
+            let gain = 2.0 * PI / 9.0 * 10.0 * (20.0 * a + 10.0 * (det::sin(t + a) - det::sin(t)));
+            assert_grown(&k, &what, (&mut b, f), &mut out, gain, [4, 0]);
+            let h = -a.to_degrees();
+            on.assert_corners(&out.brep, &[[-20.0, h], [20.0, h]]);
+        }
+        let past = extend_trim_on_surface(&mut k, &b, f, e, 12.0, Continuity::Natural);
+        assert!(past.is_err(), "{border}: built past half");
+    }
+}
+
+/// The meridian side of a sheet more than half round a torus's tube, or a quarter round it, moved out
+/// so far that the surface continued by three times that would meet itself round the tube, or run
+/// farther than its one arc can be carried on: both circles beside it still run on along themselves. The gains are integrated apart from the kernel: with `K` the
 /// torus's curvature, the meridian's strip from the geodesics square to it (their spread `J` has
 /// J'' = -K J), cut off at the two circles, and the corner between each circle and the moved side,
 /// which runs on along its own geodesic, from the band `(20 + 10 cos t) 10 dt` under it. With one
@@ -865,6 +907,8 @@ fn both_circles_run_on_beside_a_side_most_of_the_way_round_a_tube() {
         (-108.75, 84.375, 8.5, 290.402_636),
         (-108.75, 118.75, 8.0, 322.452_878),
         (-108.75, 118.75, 12.0, 494.713_866),
+        (-40.0, 50.0, 8.0, 126.005_972),
+        (-40.0, 50.0, 12.0, 189.739_336),
     ] {
         let what = format!("{from} to {to}, {d}");
         let own = tube(&k, from, to);
