@@ -1589,15 +1589,20 @@ const STEP: f64 = 1e-3;
 /// other nowhere: nearest the target's surface, it can come down beside the other, which ends
 /// before it. The other is then cut again by `x` as grown
 /// (`recut`) where its cut was by the grown surface itself; else (its cut by the surface of `x`
-/// extended, or by `x` as grown, which growing it elsewhere doesn't move) it stands.
+/// extended, or by `x` as grown, which growing it elsewhere doesn't move) it stands. Each side
+/// grown on has to bring `x` to one more line of that cut. One that doesn't is no answer to the
+/// line it was grown for: where a curved other was cut twice by the same end of `x`, extended
+/// through it, the second line is gone once `x` ends at the first, and a side beside that end only
+/// runs on along the other's surface, however far off the other that is.
 ///
 /// A line no other side of `x` heads toward is a cut wider than `x`, left as it is (a wall
 /// narrower than its floor, or a quarter arch whose top end runs level). Main's
 /// result stands, unchanged, whenever every line is met or no other side is found. Where a side
 /// is found but `x` can't be grown there too (the extension refused, or grown it still misses its
-/// line), or the lines and sides can't be measured, or the result cut again or checked, main's
-/// result stands as well, grown at its one side: a valid sheet, only incomplete, and a design
-/// that built on main (a Surface Fillet or Chamfer reaching here too) still builds. That is never
+/// line, or comes to no line of its own), or the lines and sides can't be measured, or the result
+/// cut again or checked, main's result stands as well, grown at its one side: a valid sheet, only
+/// incomplete, and a design that built on main (a Surface Fillet or Chamfer reaching here too)
+/// still builds. That is never
 /// silent: the [`FurtherSide`] returned with it names the side not grown, where one was found, and
 /// why. With [`ShortSides::Nearest`] no other side is looked for. Only a stop or a kernel failure
 /// inside ([`halted`]) is passed on.
@@ -1643,7 +1648,7 @@ fn every_short_side(
     };
     let checked = recut.and_then(|again| {
         let missed = still_short(x, &found, grown, &regrown, other, &again)?;
-        Ok((missed, again))
+        Ok((missed.map(|(side, why)| (side, why.to_string())), again))
     });
     match checked {
         Ok((None, again)) => Ok((
@@ -1651,7 +1656,7 @@ fn every_short_side(
             again,
             Some(FurtherSide { surface: name, at: Some(first), left_short: None, nearest_let_go: !nearest_meets, other_cut: true }),
         )),
-        Ok((Some(side), _)) => main(cut, Some(side), "extended, it still doesn't reach the line the other is cut along there".into()),
+        Ok((Some((side, why)), _)) => main(cut, Some(side), why),
         Err(e) if halted(&e) => Err(e),
         Err(e) => main(cut, Some(first), format!("grown there too, the result can't be cut again or checked: {}", said(&e))),
     }
@@ -1675,8 +1680,10 @@ struct OtherSides<'a> {
     at: Vec<Vec3>,
     /// The middle of the first side found.
     first: Vec3,
-    /// Whether the surface as first grown reaches any line the other is cut along.
-    reached: bool,
+    /// How many sides those are: runs of edges, each facing a line of its own.
+    count: usize,
+    /// How many lines the other is cut along the surface as first grown reaches.
+    reached: usize,
 }
 
 impl OtherSides<'_> {
@@ -1687,7 +1694,7 @@ impl OtherSides<'_> {
 
     /// Whether the surface as first grown (`grown`) meets `other` anywhere.
     fn nearest_meets(&self, grown: &Grown, other: &Body) -> Result<bool> {
-        Ok(self.reached || ends_on(&grown.body, other)?)
+        Ok(self.reached > 0 || ends_on(&grown.body, other)?)
     }
 }
 
@@ -1703,34 +1710,38 @@ fn other_short_sides<'a>(x: &Body, grown: &Grown, target: &Target<'a>, other: &B
     let record = crate::native::brep_record(x)?;
     let gap = target.gap(x)?;
     let mut at = Vec::new();
-    let mut first = None;
+    let (mut first, mut count) = (None, 0);
     for line in &lines {
         let Some(run) = short_side_facing(x, &rim, &record, &gap, cut, line, &grown.at)? else { continue };
         if run.iter().any(|p| grown.at.contains(p)) {
             continue;
         }
         first = first.or(run.first().copied());
+        let known = at.len();
         for p in run {
             if !at.contains(&p) {
                 at.push(p);
             }
         }
+        count += usize::from(at.len() > known);
     }
-    Ok(first.map(|first| OtherSides { rim, record, gap, at, first, reached }))
+    Ok(first.map(|first| OtherSides { rim, record, gap, at, first, count, reached }))
 }
 
 /// Of the lines `regrown` (`x` grown at every side found, [`every_short_side`]) still misses in
 /// `cut`, the first whose side of `x` heads toward the target and wasn't the side `grown` grew at
-/// first: that side's middle.
-fn still_short(x: &Body, found: &OtherSides, grown: &Grown, regrown: &Body, other: &Body, cut: &Body) -> Result<Option<Vec3>> {
-    for line in unmet_cuts(regrown, other, cut)?.0 {
+/// first: that side's middle, and why it is short. With none, the first side found where `regrown`
+/// doesn't reach as many lines more than `grown` did as sides were found.
+fn still_short(x: &Body, found: &OtherSides, grown: &Grown, regrown: &Body, other: &Body, cut: &Body) -> Result<Option<(Vec3, &'static str)>> {
+    let (unmet, reached) = unmet_cuts(regrown, other, cut)?;
+    for line in unmet {
         if let Some(run) = short_side_facing(x, &found.rim, &found.record, &found.gap, cut, &line, &grown.at)?
             && !run.iter().any(|p| grown.at.contains(p))
         {
-            return Ok(run.first().copied());
+            return Ok(run.first().map(|side| (*side, "extended, it still doesn't reach the line the other is cut along there")));
         }
     }
-    Ok(None)
+    Ok((reached < found.reached + found.count).then_some((found.first, "extended there, it comes to no line the other is cut along")))
 }
 
 /// Whether failure `e` is the work's own, to be passed on rather than read as an answer: the
@@ -1796,17 +1807,17 @@ pub(crate) fn joined_at_vertices(all: Vec<(usize, [u32; 2])>) -> Vec<Vec<usize>>
 /// ([`cut_lines`], within [`touch_of`]) that `grown` does not reach. A line is reached where any
 /// point of it lies within [`touch_of`] of the faces of `grown`, so a line `grown` meets over part
 /// of its length (a wall narrower than its floor) is reached. Each line by the indices of its
-/// edges in `cut`; and whether any line is reached.
-fn unmet_cuts(grown: &Body, other: &Body, cut: &Body) -> Result<(Vec<Vec<usize>>, bool)> {
+/// edges in `cut`; and how many lines are reached.
+fn unmet_cuts(grown: &Body, other: &Body, cut: &Body) -> Result<(Vec<Vec<usize>>, usize)> {
     let touch = touch_of(other).max(touch_of(grown));
     let faces: Vec<usize> = (0..grown.face_count()).collect();
-    let (mut unmet, mut reached) = (Vec::new(), false);
+    let (mut unmet, mut reached) = (Vec::new(), 0);
     for line in cut_lines(other, cut, touch)? {
         let reach = crate::distance::edges_closest(cut, &line, grown, crate::distance::Members::Faces(&faces))?.ok_or_else(unmeasured)?;
         if reach.distance > touch {
             unmet.push(line);
         } else {
-            reached = true;
+            reached += 1;
         }
     }
     Ok((unmet, reached))
