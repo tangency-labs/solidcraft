@@ -5105,6 +5105,13 @@ impl SurfaceSheet {
         crate::sheet::perforation_grid(&self.regions, &zones, p)
     }
 
+    /// What each perforation field makes in the flat, in the fields' order: a hole two fields have,
+    /// or one that lies inside another field's, is one hole of the sheet, the wider or the
+    /// earlier field's.
+    pub fn perforation_fields(&self) -> Vec<crate::PerforationField> {
+        crate::sheet_surface_perforation::fields(self)
+    }
+
     /// Whether the flat describes the body: refused while a feature the sheet can't hold changed
     /// it (see `altered_by`).
     pub fn flat_matches_body(&self) -> Result<()> {

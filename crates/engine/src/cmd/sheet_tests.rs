@@ -11486,6 +11486,138 @@ fn a_perforation_cut_into_the_solid_needs_a_margin_and_room() {
     assert!(e.contains("their holes meet"), "{e}");
 }
 
+/// A 100 x 60 x 2 plate of a rule that bends at radius 2 with its neutral fiber in the middle.
+fn two_mm_plate() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "S", "thickness": 2, "bend_radius": 2, "k_factor": 0.5, "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0], [100, 60], [0, 60]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Blank"}));
+    s
+}
+
+/// A 100 x 60 x 2 plate with a perforation for each of `fields`, and the last one's reply.
+fn plate_with_fields(fields: &[Value]) -> (Session, Value) {
+    let mut s = two_mm_plate();
+    let made = fields.iter().map(|f| run(&mut s, "sheet.perforate", f.clone())).last().unwrap_or_default();
+    (s, made)
+}
+
+/// #38734: perforations over the same area take their holes out once, as one field does, whether
+/// they are left in the flat pattern or cut into the solid: volume, area, mass and centre, folded, laid
+/// flat and reopened. The flat pattern and its DXF have each hole once, and the later field says
+/// that it overlaps.
+#[test]
+fn perforations_over_the_same_area_take_their_holes_out_once() {
+    let field = json!({"diameter": "5", "pitch": "7"});
+    let model = json!({"diameter": "5", "pitch": "7", "cut": "model"});
+    let removed = 100.0 * PI * 6.25;
+    let (volume, area) = (12000.0 - removed * 2.0, 2.0 * (6000.0 - removed) + 640.0 + 100.0 * PI * 5.0 * 2.0);
+    for fields in [
+        vec![field.clone()],
+        vec![field.clone(), field.clone()],
+        vec![field.clone(), model.clone()],
+        vec![model.clone(), field.clone()],
+        vec![field.clone(), field.clone(), field.clone()],
+        vec![field.clone(), field.clone(), model.clone()],
+    ] {
+        let (mut s, made) = plate_with_fields(&fields);
+        let check = |s: &mut Session, what: &str| {
+            let m = run(s, "inspect.measure", json!({}));
+            let (v, a) = (m["total"]["volume_mm3"].as_f64().unwrap(), m["total"]["area_mm2"].as_f64().unwrap());
+            assert!(rel(v, volume) < 1e-9, "{fields:?} {what}: {v} against {volume}");
+            assert!(rel(a, area) < 1e-9, "{fields:?} {what}: {a} against {area}");
+            assert!(rel(m["bodies"][0]["mass_g"].as_f64().unwrap(), volume * s.doc.density("Body1") / 1000.0) < 1e-9, "{fields:?} {what}");
+        };
+        check(&mut s, "as made");
+        let perforations = flat(&mut s)["perforations"].clone();
+        let list = perforations.as_array().unwrap();
+        assert_eq!(list.len(), fields.len());
+        assert_eq!(list.iter().map(|p| p["count"].as_u64().unwrap()).sum::<u64>(), 100, "{perforations}");
+        assert!(rel(list.iter().map(|p| p["open_area_mm2"].as_f64().unwrap()).sum(), removed) < 1e-9, "{perforations}");
+        assert!(list.iter().skip(1).all(|p| p["repeated"] == 100), "{perforations}");
+        let dxf = run(&mut s, "sheet.export_dxf", json!({}))["dxf"].as_str().unwrap_or_default().to_string();
+        assert_eq!(perforation_circles(&dxf).len(), 100);
+        let warning = made["warning"].as_str().unwrap_or_default();
+        assert_eq!(warning.contains("100 of its 100 holes overlap"), fields.len() > 1, "{warning}");
+        run(&mut s, "sheet.fold", json!({"points": [[80, 0, 2], [80, 60, 2]], "fixed": [40, 30, 1]}));
+        let folded = self::volume(&mut s);
+        assert!(rel(folded, volume) < 1e-9, "{fields:?} folded: {folded} against {volume}");
+        run(&mut s, "sheet.unfold", json!({}));
+        let flat_again = self::volume(&mut s);
+        assert!(rel(flat_again, volume) < 1e-9, "{fields:?} unfolded: {flat_again} against {volume}");
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(rel(self::volume(&mut reopened), volume) < 1e-9, "{fields:?} reopened");
+    }
+}
+
+/// #38734: two fields whose holes overlap in part take out the union of the holes: 5 mm holes on one
+/// square grid, and 4 mm ones on the same grid moved 3 mm along x by their margin and outline. Each pair
+/// shares the lens of two circles 3 mm apart. The plate with the first field cut into the solid measures
+/// the same.
+#[test]
+fn perforations_that_overlap_in_part_take_out_the_union_of_their_holes() {
+    let (r, q, d) = (2.5f64, 2.0f64, 3.0f64);
+    let part = |r: f64, q: f64| {
+        let x = (d * d + r * r - q * q) / (2.0 * d);
+        r * r * (x / r).det_acos() - x * (r * r - x * x).sqrt()
+    };
+    let lens = part(r, q) + part(q, r);
+    for cut in ["annotate", "model"] {
+        let mut s = two_mm_plate();
+        // First centres at (10, 10) and at (13, 10), on a 10 mm grid: 5 x 3 holes each.
+        for (name, x0, x1, y0, y1) in [("A", 6.5, 53.5, 6.5, 33.5), ("B", 10.0, 56.0, 7.0, 33.0)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x0, y0], "p1": [x1, y1]}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let field = |sketch: &str, diameter: f64, cut: &str| json!({"diameter": diameter, "pitch": 10, "margin": 1, "pattern": "square", "sketch": sketch, "cut": cut});
+        run(&mut s, "sheet.perforate", field("A", 5.0, cut));
+        let made = run(&mut s, "sheet.perforate", field("B", 4.0, "annotate"));
+        assert!(made["warning"].as_str().is_some_and(|w| w.contains("15 of its 15 holes overlap")), "{made}");
+        let removed = 15.0 * (PI * (r * r + q * q) - lens);
+        let v = volume(&mut s);
+        assert!(rel(v, 2.0 * (6000.0 - removed)) < 1e-9, "{cut}: {v} against {}", 2.0 * (6000.0 - removed));
+        let list = flat(&mut s)["perforations"].clone();
+        assert_eq!((list[0]["count"].as_u64(), list[1]["count"].as_u64()), (Some(15), Some(15)), "{list}");
+        assert!(rel(list[0]["open_area_mm2"].as_f64().unwrap() + list[1]["open_area_mm2"].as_f64().unwrap(), removed) < 1e-9, "{list}");
+        // Folded through a column of the pairs, the metal is the same (K = 0.5).
+        run(&mut s, "sheet.fold", json!({"points": [[31, 0, 2], [31, 60, 2]], "fixed": [80, 30, 1]}));
+        let v = volume(&mut s);
+        assert!(rel(v, 2.0 * (6000.0 - removed)) < 1e-9, "{cut} folded: {v}");
+    }
+}
+
+/// #38734: Perforate warns of an overlap where the flat pattern's holes overlap, and only there. A
+/// field's grid starts at the lowest point of its outline, so its rows are elsewhere when they are
+/// counted from the top. Field A, 4 mm holes from y = 7 to 33 at 10 mm with 1 mm margin, has its rows
+/// at 10, 20 and 30 either way. An outline from 7 to 28 has rows at 10 and 20 (15 and 25 from the
+/// top), each hole one of A's; one from 12 to 33 has rows at 15 and 25 (20 and 30 from the top),
+/// between A's.
+#[test]
+fn perforate_warns_of_an_overlap_where_the_flat_pattern_has_one() {
+    let hole = PI * 4.0;
+    for (low, high, overlap, holes) in [(7.0, 28.0, true, 15.0), (12.0, 33.0, false, 25.0)] {
+        let mut s = two_mm_plate();
+        for (name, y0, y1) in [("A", 7.0, 33.0), ("B", low, high)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [6.5, y0], "p1": [53.5, y1]}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let field = |sketch: &str| json!({"diameter": 4, "pitch": 10, "margin": 1, "pattern": "square", "sketch": sketch});
+        run(&mut s, "sheet.perforate", field("A"));
+        let made = run(&mut s, "sheet.perforate", field("B"));
+        let warned = made["warning"].as_str().is_some_and(|w| w.contains("10 of its 10 holes overlap"));
+        assert_eq!(warned, overlap, "{low} to {high}: {made}");
+        assert!(overlap || !made["warning"].as_str().unwrap_or_default().contains("overlap"), "{low} to {high}: {made}");
+        let list = flat(&mut s)["perforations"].clone();
+        assert_eq!(list[1]["repeated"].as_u64().unwrap_or(0), if overlap { 10 } else { 0 }, "{list}");
+        let v = volume(&mut s);
+        assert!(rel(v, 2.0 * (6000.0 - holes * hole)) < 1e-9, "{low} to {high}: {v}");
+    }
+}
+
 /// #732: a real mesh panel - 400 x 470 with Rv 1.0-1.5 is about 94 000 holes - is quick to perforate, measure and
 /// export (the holes never enter the flat-geometry budget).
 #[test]

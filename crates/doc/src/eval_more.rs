@@ -2981,6 +2981,9 @@ pub(super) fn sheet_eval(
             // It keeps clear of the bends the sheet has now; a bend made later runs through it.
             let joints = sh.sheet.joints.len();
             sh.perforation_joints.push((f.id, joints));
+            if let Some(note) = crate::sheet_surface_perforation::overlap_note(sh) {
+                append_warning(warning, note);
+            }
             // Cut into the solid: the body is built again with the holes (#732).
             if model { rebuild_surface_sheet(st, i) } else { Ok(()) }
         }

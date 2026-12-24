@@ -788,7 +788,8 @@ pub struct HardwareInfo {
 
 /// Add a field of round perforations over a whole flat sheet, or inside a sketch's outline: holes
 /// in the flat pattern, the DXF (layer PERFORATION) and the measured volume, and with `cut: model`
-/// in the solid too. `participants` changes nothing.
+/// in the solid too. Holes that overlap an earlier field's are measured once, with a
+/// warning. `participants` changes nothing.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PerforateParams {
@@ -1963,9 +1964,12 @@ pub struct FlatPerforation {
     pub pitch: f64,
     pub margin: f64,
     pub pattern: FlatPerforationPattern,
-    /// How many holes the field has.
+    /// How many holes the field has, but for those in `repeated`.
     pub count: usize,
-    /// The holes' area together, in mm².
+    /// How many of its holes are, or lie inside, another field's: they are counted there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repeated: Option<usize>,
+    /// The holes' area together, in mm². What holes of two fields share counts for one of them.
     pub open_area_mm2: f64,
 }
 
