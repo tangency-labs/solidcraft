@@ -9,8 +9,9 @@
 //! at its own angle and height, to its own side: the stretches' bends butt where they meet. A
 //! flange on a hole's edge (an internal flange, or tongue) is laid out in the hole, narrower than
 //! the edge by the rule's relief width at each corner of the hole, where its bend reliefs lie
-//! inside the hole and leave the hole's sides as drawn (a hem there likewise); one whose flat does
-//! not lie clear in the hole is refused when the sheet is built (see
+//! inside the hole and leave the hole's sides as drawn (a hem there likewise). With no relief width
+//! the flange takes the edge's whole width, and the blank is cut with no width along its sides. One
+//! whose flat does not lie clear in the hole is refused when the sheet is built (see
 //! `sheet_surface::refuse_overlaps`).
 //!
 //! Not built yet: flanges on a curved edge or a roll's edge.
@@ -1343,11 +1344,13 @@ impl SurfaceSheet {
     /// hole has: it gives up no relief there, and its bend's end and its side follow the slit's
     /// side (see `flanges_on`), so the two flanges end on the corner's diagonal, which opens up
     /// the corner as they rise. Those sides run straight on across the bends as the sheet lies
-    /// unfolded about their sharps; laid flat, a bend whose allowance is longer than the setbacks
-    /// either side of its sharp (one turning away from the material) moves its flange `spread`
-    /// further out than that, toward the other flange. The slit is the rule's gap wide and as much
-    /// wider as takes up that move of both flanges, so that laid flat they still lie the gap
-    /// apart (the kernel's [`solidcraft_feature_sheet_metal::flat::inside_corner_slit`]). A corner the panel's
+    /// unfolded about their sharps, and a bend's metal reaches up to `spread` further out than
+    /// that, toward the other flange: its outside early in its turn, and laid flat the whole
+    /// flange where the allowance is longer than the setbacks either side of the sharp (the
+    /// kernel's [`solidcraft_feature_sheet_metal::flat::corner_spread`]). The slit is the rule's gap wide and
+    /// as much wider as takes that up, so that the two flanges are the gap apart, metal to metal,
+    /// where they come closest
+    /// (the kernel's [`solidcraft_feature_sheet_metal::flat::inside_corner_slit`]). A corner the panel's
     /// material fills (a corner of the outline) is closed as before (see `close_corners`). The
     /// edges as the slits leave them, in order: an end at a corner slit moves to where the slit
     /// cuts the edge's line; every other end, and an edge with neither, stays as it was.
@@ -1764,6 +1767,7 @@ impl SurfaceSheet {
                 tails: (Tail::Keep, Tail::Keep),
                 relief: (Relief::None, Relief::None),
                 k_factor: None,
+                keeps_overhang: [[false; 2]; 2],
             };
             // Its sides carry on the edges beside it on the part's surfaces: the plate's and the
             // flange's surfaces unfolded about the sharp, each side runs straight on from the
@@ -2105,6 +2109,7 @@ impl SurfaceSheet {
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
             k_factor: None,
+            keeps_overhang: [[false; 2]; 2],
         };
         let flat_area = dev.panels.iter().map(|p| p.as_ref().map_or(0.0, |p| p.region.area())).collect();
         // The sheet's cuts across joints, each drawn in the chart of a panel it reaches, in this
@@ -3302,6 +3307,9 @@ impl SurfaceSheet {
                     b.ends = ZoneEnds { near: (l - b.ends.near.1, l - b.ends.near.0), far: (l - b.ends.far.1, l - b.ends.far.0) };
                     b.tails = (b.tails.1, b.tails.0);
                     b.relief = (b.relief.1, b.relief.0);
+                    for ends in &mut b.keeps_overhang {
+                        ends.reverse();
+                    }
                 }
                 JointKind::Seam => {
                     turn(&mut j.a, 0.0);
@@ -3987,8 +3995,9 @@ impl SurfaceSheet {
     /// no panel's outline shows them) is the free edge nearest `p` (the body's coordinates, see
     /// [`SurfaceSheet::free_edge_at`]), takes what those cuts take from that panel into its
     /// outline, so that the edge is one of the outline's, and returns the panel. The sheet builds
-    /// the same: the cuts still take that material from the flat. None where the nearest edge is
-    /// one of the outline as it is (or a part of one), or the cuts would part the panel in pieces
+    /// the same: the cuts still take that material from the flat. So it does where the edge is one
+    /// of the outline that the cuts shortened. None where the nearest edge is one of the outline
+    /// that they leave whole, or the cuts would part the panel in pieces
     /// (#25042). An outline edge a cut runs through still runs on in the outline, so a pick on
     /// the cut's edge near its end can lie nearer that edge than the reach; the edge the cut left
     /// is the one there.
@@ -4007,14 +4016,14 @@ impl SurfaceSheet {
     /// [`SurfaceSheet::take_cuts_into_panel_at`] at `p`, where `found` is the free edge of the
     /// outline as it is nearest `p`.
     fn take_cuts_into_panel_near(&mut self, p: Vec3, found: Option<FreeEdge>) -> Result<Option<usize>> {
-        // Whether the edge `e` of panel `i` lies on the edge found before: taking cuts in only
-        // shortens an outline's edges.
+        // Whether the edge `e` of panel `i` is the edge found before, as long as it was. One the
+        // cuts shortened is taken as they left it, or a flange on it would run on past the sheet.
         let along = |i: usize, e: &FreeEdge| {
             found.is_some_and(|f| {
                 let s = Seg2::Line { a: f.a, b: f.b };
                 let tol = AT_CORNER.max(1e-9 * f.a.dist(f.b));
                 let on = |q: Vec2| s.point_at(s.closest_param(q)).dist(q) <= tol;
-                f.panel == i && on(e.a) && on(e.b)
+                f.panel == i && on(e.a) && on(e.b) && f.a.dist(f.b) - e.a.dist(e.b) <= tol
             })
         };
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
@@ -4237,6 +4246,7 @@ impl SurfaceSheet {
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
             k_factor: None,
+            keeps_overhang: [[false; 2]; 2],
         };
         let panel = self.add_panel("hem", &edge, a + d * inset.0, d, len, leg, bend);
         // Where it meets another hem at a corner of the panel, the two are each the sheet carried
@@ -6009,6 +6019,7 @@ mod tests {
                 tails: (Tail::Keep, Tail::Keep),
                 relief: (Relief::None, Relief::None),
                 k_factor: None,
+                keeps_overhang: [[false; 2]; 2],
             })
         };
         let first_edge = Seg2::Line { a: Vec2::new(120.0, -40.0), b: Vec2::new(120.0, 0.0) };
@@ -6642,6 +6653,7 @@ mod tests {
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
             k_factor: None,
+            keeps_overhang: [[false; 2]; 2],
         };
         let sheet = Sheet {
             thickness: 2.0,
@@ -7098,10 +7110,9 @@ mod tests {
     fn flange_together(sheet: &mut crate::SurfaceSheet, edges: &[FreeEdge], height: f64) -> Result<Vec<usize>> {
         let t = sheet.sheet.thickness;
         let depth = (1.0 + t) * (PI / 4.0).det_tan() + t;
-        // Picked on the sheet's surface, each bends away from the material: its allowance against
-        // the setbacks, R tan(θ/2), either side of its sharp.
-        let allowance = PI / 2.0 * (1.0 + sheet.sheet.k_factor * t);
-        let edges = sheet.slit_inside_corners(edges, depth, allowance - 2.0 * (PI / 4.0).det_tan())?;
+        // Picked on the sheet's surface, each bends away from the material.
+        let spread = solidcraft_feature_sheet_metal::flat::corner_spread(PI / 2.0, 1.0, t, sheet.sheet.k_factor, false);
+        let edges = sheet.slit_inside_corners(edges, depth, spread)?;
         let (mut made, mut square) = (Vec::new(), Vec::new());
         for edge in edges {
             let run = [(WHOLE_EDGE.0, WHOLE_EDGE.1, height, PI / 2.0, false)];
@@ -7196,9 +7207,10 @@ mod tests {
     /// corner is slit on its diagonal, so each flange gives up no relief at its ends, its bend
     /// runs from slit to slit and its ends follow the diagonal: the sheet builds, and no piece of
     /// its flat lies over another. Picked on the sheet's surface, each bends away from the
-    /// material: laid flat, its allowance π/2 (1 + 0.44 × 2) puts it that less 2 R = 2 further out
-    /// than the sheet unfolded about its sharp, so the slit is the gap 0.5 and twice that times
-    /// cos 45° wide, and leaves each edge (w / 2) / sin 45° shorter at each end. Its sharp lies a
+    /// material: the outside of its bend, R + T = 3, gets furthest past the side it ends on
+    /// `turn` = 66.738° round, where 3 cos a sin² a = 1, by 3 sin a − 2 + cot a = 1.186, more than
+    /// the 0.953 its allowance puts it out laid flat. So the slit is the gap 0.5 and twice that
+    /// times cos 45° wide, and leaves each edge (w / 2) / sin 45° shorter at each end. Its sharp lies a
     /// thickness (2) inside its edge, where the slit's sides lie that much further apart.
     #[test]
     fn flanges_on_a_holes_four_edges_picked_together_end_on_its_corners_diagonals() {
@@ -7207,7 +7219,8 @@ mod tests {
         let hole = [v(50.0, 35.0), v(150.0, 35.0), v(150.0, 115.0), v(50.0, 115.0)];
         let (mut sheet, edges) = plate_with_edges(&outer, &[&hole], &[v(100.0, 35.0), v(100.0, 115.0), v(50.0, 75.0), v(150.0, 75.0)]);
         let made = flange_together(&mut sheet, &edges, 15.0).unwrap();
-        let spread = PI / 2.0 * (1.0 + 0.44 * 2.0) - 2.0;
+        let turn = (2.0 / 3f64.sqrt() * 70f64.to_radians().det_cos()).det_acos();
+        let spread = 3.0 * turn.det_sin() - 2.0 + 1.0 / turn.det_tan();
         let wide = 0.5 + 2.0 * spread / 2f64.sqrt();
         let cut = wide / 2.0 * 2f64.sqrt();
         let lengths: Vec<f64> = made
@@ -7670,5 +7683,97 @@ mod tests {
                 "at = {at}: setback should find the snapped side"
             );
         }
+    }
+
+    #[test]
+    fn a_flat_cut_across_curved_bend_end_keeps_bend_on_refold() {
+        let rule = crate::ConvertRule {
+            thickness: 5.0,
+            k_factor: 0.44,
+            bend_radius: 20.0,
+            gap: 0.1,
+            corner_relief: crate::sheet::ReliefShape::Notch,
+            corner_relief_size: 0.0,
+            relief_width: 0.0,
+            relief_depth: 0.0,
+            bend_relief: crate::sheet::BendReliefShape::Rectangular,
+        };
+        let v = Vec2::new;
+        let base = Loop2::polygon(&[v(0.0, 0.0), v(-720.0, 0.0), v(-720.0, 1290.3076), v(-420.0, 1290.3076)]).ccw();
+        let (mut s, _) =
+            crate::SurfaceSheet::base("Body1", "S5", &rule, cad_values::Plane::XY, Region2 { outer: base.clone(), holes: vec![] }, &[], 1).unwrap();
+        s.add_flange(Vec3::new(-210.0, 645.1538, 5.0), 200.0, 89.3_f64.to_radians(), 20.0, "material_outside", HeightFrom::Outer, false).unwrap();
+        let _folded = s.build().unwrap();
+        assert_eq!(s.bend_infos().len(), 1);
+        s.unfolded = true;
+        let flat_body = s.build().unwrap();
+        let flat_sheet = s.clone();
+        let cut_loop = Loop2::polygon(&[
+            v(-25.0, -2.0),
+            v(14.1144, 4.5943),
+            v(40.4511, 13.167),
+            v(155.4013, 54.9992),
+            v(600.0, 200.0),
+            v(600.0, -200.0),
+            v(-25.0, -200.0),
+        ])
+        .ccw();
+        let tool =
+            solidcraft_kernel::extrude_planar_regions(&cad_values::Plane::XY, &[Region2 { outer: cut_loop, holes: vec![] }], -25.0, 25.0).unwrap();
+        let cut_body = solidcraft_kernel::boolean(&flat_body, &tool, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+        let (mut s, _) = crate::sheet_surface_cuts::cut(&s, &flat_body, &cut_body, true, None).unwrap();
+        let dev = s.develop().unwrap();
+        let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut crate::sheet::FlatWork::new()).unwrap().geometry;
+        let panel_area: f64 = pieces.iter().filter(|(p, _)| matches!(p, crate::sheet_surface::Piece::Panel(_))).map(|(_, r)| r.area()).sum();
+        let zone_area: f64 = pieces.iter().filter(|(p, _)| matches!(p, crate::sheet_surface::Piece::Zone(_))).map(|(_, r)| r.area()).sum();
+        assert!(zone_area > 40_000.0, "bend zone must stay a Zone piece, not become a flat Tab: {zone_area}");
+        s.unfolded = false;
+        let refolded = s.build().unwrap();
+        let bends = s.bend_infos();
+        assert_eq!(bends.len(), 1, "refold must preserve the 89.3 deg R20 bend");
+        assert!((bends[0].angle_deg - 89.3).abs() < 1e-9, "angle: {}", bends[0].angle_deg);
+        assert!((bends[0].radius - 20.0).abs() < 1e-9, "radius: {}", bends[0].radius);
+        assert_eq!(refolded.shell_count(), 1, "refolded sheet must be one closed shell");
+        assert!(refolded.validity().is_empty(), "refolded sheet must be valid: {:?}", refolded.validity());
+        let expected_vol = panel_area * 5.0 + zone_area * 5.0 * (22.5 / 22.2);
+        let actual_vol = solidcraft_kernel::measure_mass(&refolded).unwrap().volume;
+        assert!(((actual_vol - expected_vol) / expected_vol).abs() < 1e-5, "refolded volume {actual_vol} vs expected {expected_vol}");
+        // Sweep the cut vertex across the full near-tangent band around `zone.far` (±1.5e-5 mm):
+        // every perturbation that boolean_2d can snap must still preserve the bend and 1-shell solid.
+        let [fa, fb] = dev.zones[0].far;
+        let fu = (fb - fa).normalized().unwrap();
+        let fn_perp_xy = Vec2::new(-fu.y, -fu.x);
+        for shift in [-1.5e-5_f64, -9e-6, -5e-6, -1e-6, 0.0, 1e-6, 5e-6, 9e-6, 1.5e-5] {
+            let v1 = v(14.114408441831184, 4.594302747849434) + fn_perp_xy * shift;
+            let cut2 =
+                Loop2::polygon(&[v(-25.0, -2.0), v1, v(40.4511, 13.167), v(155.4013, 54.9992), v(600.0, 200.0), v(600.0, -200.0), v(-25.0, -200.0)])
+                    .ccw();
+            let tool2 =
+                solidcraft_kernel::extrude_planar_regions(&cad_values::Plane::XY, &[Region2 { outer: cut2, holes: vec![] }], -25.0, 25.0).unwrap();
+            let cut_body2 = solidcraft_kernel::boolean(&flat_body, &tool2, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+            let (mut s2, _) = crate::sheet_surface_cuts::cut(&flat_sheet, &flat_body, &cut_body2, true, None).unwrap();
+            s2.unfolded = false;
+            let refolded2 = s2.build().unwrap();
+            assert_eq!(s2.bend_infos().len(), 1, "shift={shift:e}: bend lost");
+            assert_eq!(refolded2.shell_count(), 1, "shift={shift:e}: shell count");
+            assert!(refolded2.validity().is_empty(), "shift={shift:e}: validity {:?}", refolded2.validity());
+        }
+    }
+
+    /// `along` keeps its pre-#35449 shortest-edge threshold (`1e-7` mm) separate from the `2e-5` mm
+    /// off-line tolerance, so a zone piece touching a tangent line along a short edge between
+    /// `1e-7` and `2e-5` mm still counts as running along the line.
+    #[test]
+    fn along_keeps_short_tangent_contact_separate_from_offline_tolerance() {
+        let v = Vec2::new;
+        let line = [v(0.0, 0.0), v(10.0, 0.0)];
+        let make_region = |edge_len: f64, y_off: f64| {
+            let outer = Loop2::polygon(&[v(1.0, y_off), v(1.0 + edge_len, y_off), v(1.0 + edge_len, 1.0), v(1.0, 1.0)]).ccw();
+            Region2 { outer, holes: vec![] }
+        };
+        assert!(crate::sheet_surface::along(&make_region(1e-6, 0.0), line), "short 1e-6 mm contact on line must still match");
+        assert!(!crate::sheet_surface::along(&make_region(5e-8, 0.0), line), "sub-1e-7 mm contact must stay rejected");
+        assert!(crate::sheet_surface::along(&make_region(1.0, 1.5e-5), line), "endpoint nudged 1.5e-5 mm off line must match");
+        assert!(!crate::sheet_surface::along(&make_region(1.0, 5e-5), line), "edge 5e-5 mm off line must not match");
     }
 }
