@@ -2491,6 +2491,7 @@ mod step_import_options;
 mod surface_offset_apart_saved;
 mod surface_offset_far_saved;
 mod sweep_into_itself;
+mod tab_slot_moved_saved;
 mod tangent_split_refused_saved;
 mod thickened_loft_steps_saved;
 mod thickened_slot_cover_saved;

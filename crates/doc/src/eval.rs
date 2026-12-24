@@ -5346,6 +5346,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // face got no tabs, or no holes in the face it bolts to.
         "faces-in-closed-cavity-32517".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::TabSlot { .. }) && !doc.occurrences.is_empty() {
+        // Saved tabs and slots in a design with placed components, predating plates judged where
+        // their components place them (#33756), rebuild once: a plate in a turned or moved part
+        // was judged where its part's own frame has it, and got no joint.
+        "tab-slot-plates-where-placed-33756".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SheetHem { .. }) {
         // Saved hems predating one beside a contour flange's bend stopping where the bend starts
         // (#29606) rebuild once, so a design that comes out differently says so.
@@ -37039,7 +37045,30 @@ fn eval_feature_kind(
             if let Some(p) = tab_plates.iter().chain(slot_plates).find(|p| doc.body_offsets.contains_key(p.body.as_ref())) {
                 return Err(DocError::Invalid(tab_slot::offset_plate_text(p.body.as_ref())));
             }
-            let report = tab_slot::apply(vals, &f.kind, f.plate_face_history, st, warning)?;
+            let frames = tab_slot::plate_frames(doc, st, tab_plates, slot_plates)?;
+            // The joints are judged where the assembly shows the plates (#33756), and again in
+            // the parts' own frames, as before, when the plates are placed differently and the
+            // placed try is refused or skips a pair (a part moved aside after the joint was
+            // made): the unplaced try is kept when it cuts strictly more pairs than the placed
+            // one, or when the placed one was refused; otherwise the placed try is kept. Whole
+            // feature, not per pair: with equal counts the placed try is kept and its skipped
+            // pairs are named. A stop in either try is passed on; when both are refused, the
+            // placed error is the one the user sees. Neither try writes; only the kept one is
+            // committed.
+            let unplaced = || tab_slot::apply(vals, &f.kind, f.plate_face_history, &BTreeMap::new(), st, warning);
+            let made = match tab_slot::apply(vals, &f.kind, f.plate_face_history, &frames, st, warning) {
+                Ok(placed) if !frames.is_empty() && placed.pairs().1 > 0 => match unplaced() {
+                    Ok(own) if own.pairs().0 > placed.pairs().0 => own,
+                    Err(e) if tab_slot_stopped(&e) => return Err(e),
+                    _ => placed,
+                },
+                Ok(placed) => placed,
+                Err(placed) if !frames.is_empty() && !tab_slot_stopped(&placed) => {
+                    unplaced().map_err(|e| if tab_slot_stopped(&e) { e } else { placed })?
+                }
+                Err(e) => return Err(e),
+            };
+            let report = made.commit(st, warning);
             st.tab_slots.insert(f.id, report);
             Ok(())
         }
@@ -40166,6 +40195,15 @@ pub fn combine_tool_placement(
     // In the target's coordinates the target is at the identity, and so is the tool's copy, which
     // the Combine has already brought into them.
     place_tool(&crate::IDENTITY, &crate::IDENTITY, size, &rules)
+}
+
+/// Whether Tab and Slot's error `e` is work that was stopped (a cancel, out of fuel), no answer
+/// about the plates: not tried again in the parts' own frames.
+fn tab_slot_stopped(e: &DocError) -> bool {
+    matches!(e, DocError::Kernel(kernel::KernelError::Stopped(_)))
+        || kernel::stop_token().is_some_and(|token| token.is_cancelled())
+        || kernel::watch::cancelled()
+        || crate::progress::cancelled()
 }
 
 fn body_world(doc: &Document, mb: &ModelBody) -> Mat {
