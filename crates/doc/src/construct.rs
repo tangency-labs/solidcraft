@@ -1252,6 +1252,26 @@ pub fn model_axis_in(doc: Option<&Document>, st: &ModelState, g: &GeoRef, compon
     }
 }
 
+/// [`model_axis_in`] for a plane turned about `g`: a sketch line runs the way it is drawn, or the
+/// other way, as `along_line` says ([`PlaneRef::AtAngle`]).
+pub(crate) fn turning_axis_in(doc: &Document, st: &ModelState, g: &GeoRef, component: u64, along_line: Option<bool>) -> Result<(Vec3, Vec3)> {
+    match (g, along_line) {
+        (GeoRef::SketchCurve { sketch, curve }, Some(along)) => sketch_line(st, *sketch, curve).map(|(o, d)| (o, if along { d } else { -d })),
+        _ => model_axis_in(Some(doc), st, g, component),
+    }
+}
+
+/// Whether [`model_axis_in`] gives the sketch line `g` the way it is drawn, in the frame that
+/// `into` maps the state's coordinates into (`None`: the state's own): what a plane made now
+/// keeps as its `along_line` ([`PlaneRef::AtAngle`]). `None` for any other reference.
+pub fn runs_along_line(st: &ModelState, g: &GeoRef, into: Option<&crate::Mat>) -> Result<Option<bool>> {
+    let GeoRef::SketchCurve { sketch, curve } = g else { return Ok(None) };
+    let (_, drawn) = sketch_line(st, *sketch, curve)?;
+    let drawn = into.map_or(drawn, |m| crate::assembly::apply_vector(m, drawn));
+    // It gives the direction as it is, or reversed.
+    Ok(Some(canonical_dir(drawn) == drawn))
+}
+
 /// What a plane through the sketch line `line` alone is square to at 0 degrees (#17274): the plane
 /// its sketch lies on, found again on each evaluation. A 3D sketch line has no such plane.
 pub fn sketch_line_plane(st: &ModelState, line: &GeoRef) -> Result<GeoRef> {
@@ -2527,6 +2547,26 @@ impl PlaneRef {
             pivot: None,
             through_axis: false,
             auto_base: false,
+            along_line: None,
+        }
+    }
+
+    /// A plane turned about a sketch line, keeping the way round it has now (`along_line` of
+    /// [`PlaneRef::AtAngle`]). Any other plane as it is.
+    #[must_use]
+    pub fn turning_along(mut self, along: Option<bool>) -> PlaneRef {
+        if let PlaneRef::AtAngle { along_line, .. } = &mut self {
+            *along_line = along;
+        }
+        self
+    }
+
+    /// The way round a plane turned about the sketch line `about` keeps ([`PlaneRef::turning_along`]);
+    /// `None` for one that keeps none, turns about something else, or is no such plane.
+    pub fn along_line(&self, about: &GeoRef) -> Option<bool> {
+        match self.unreversed().0 {
+            PlaneRef::AtAngle { line: Some(line), along_line, .. } if line.as_ref() == about => *along_line,
+            _ => None,
         }
     }
 
