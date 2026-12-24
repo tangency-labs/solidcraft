@@ -13,7 +13,8 @@
 //! engrave is no panel: its recess is kept on the panel round it, as deep as its floor lies
 //! behind that panel's face. Recognize reads a body that is sheet metal already
 //! (`SheetFaces::Sheet`): its larger side, every face of which has its other side one thickness
-//! behind it, the shell's or the plate's own recesses kept. The sheet
+//! behind it, the shell's or the plate's own recesses and countersinks kept, from whichever side
+//! they open. The sheet
 //! is the rule's, as the tooling makes it: the rule's thickness, taken into the material from
 //! that side whatever the body's, and its bends at the rule's radius. A cylinder modelled between
 //! two planes, its inside radius short of `ROLL_FROM` (10^0.7, about 5) thicknesses, is a bend at
@@ -1191,11 +1192,12 @@ fn charted_on(f: &Shape, g: &Shape) -> Option<(Shape, Vec2)> {
 /// the boss's faces: its walls and the faces level with the face in front of it; walls of the
 /// sheet bent up from the face, whose faces in front are only their ends, are none); a floor facing
 /// the way the face does behind it (a recess: its walls and floors, a hole through its floor or
-/// not); the face's other side, or a floor facing away (a hole through); or none of these.
+/// not); the face's other side, or a floor facing away (a hole through: its walls); or none of
+/// these.
 enum Opening {
     Raised(usize, BTreeSet<usize>),
     Recess(BTreeSet<usize>),
-    Through,
+    Through(BTreeSet<usize>),
     Open,
 }
 
@@ -1862,7 +1864,7 @@ fn read_surfaces(
         if !floors.is_empty() {
             return Opening::Recess(walls.into_iter().chain(floors).collect());
         }
-        if levels.iter().any(|(_, depth, same)| !*same && *depth > near) { Opening::Through } else { Opening::Open }
+        if levels.iter().any(|(_, depth, same)| !*same && *depth > near) { Opening::Through(walls) } else { Opening::Open }
     };
     // Each face's inner loops (their edges: its holes, and the openings of recesses and bosses)
     // and what they open onto, for a shell's or a plate's faces. Its outer loop is the panel's
@@ -2466,6 +2468,8 @@ fn read_surfaces(
     let mut places = Vec::with_capacity(order.len());
     let mut uses_of: BTreeMap<usize, Vec<UseChart>> = BTreeMap::new();
     let mut recesses: Vec<crate::Recess> = Vec::new();
+    // A point of each hole whose slanted or rounded walls the sheet does not keep.
+    let mut unkept: Vec<Vec3> = Vec::new();
     for &f in &order {
         let Some(shape) = shaped.get(&f) else { continue };
         let point = face_point(&q, f).unwrap_or_default();
@@ -2524,8 +2528,31 @@ fn read_surfaces(
                         });
                         origins.holes = origins.holes.into_iter().zip(kept).filter_map(|(tags, keep)| keep.then_some(tags)).collect();
                     }
-                    Opening::Through | Opening::Open => {}
+                    Opening::Through(_) | Opening::Open => {}
                 }
+            }
+        }
+        // Recognizing, the panel keeps the material behind a countersink that opens from the face:
+        // the hole is as wide as it is on the far side, and the cone is read once the sheet is
+        // built, as a recess is (see `sheet_surface_cuts`).
+        if let (Some(d), Shape::Plane { .. }, Some(frame)) = (sheet, *shape, shape.frame()) {
+            let (mut sunk, mut through, mut middles) = (BTreeSet::new(), Vec::new(), Vec::new());
+            for (edges, what) in openings.get(f).into_iter().flatten() {
+                match what {
+                    Opening::Raised(_, faces) | Opening::Recess(faces) => sunk.extend(faces.iter().copied()),
+                    Opening::Through(walls) => {
+                        through.push(walls);
+                        middles.push(region.holes.iter().find(|h| on(h, edges)).map(|h| h.centroid()));
+                    }
+                    Opening::Open => {}
+                }
+            }
+            let read = crate::sheet_surface_cuts::countersunk_face(b, &q, f, &frame, d, (&region, &origins), &through, &sunk, &around, &side)
+                .map_err(DocError::Invalid)?;
+            let lost = read.unkept.iter().filter_map(|k| middles.get(*k).copied().flatten()).chain(read.apart);
+            unkept.extend(lost.map(|c| frame.point(c.extend(0.0))));
+            if let Some((grown, sources)) = read.grown {
+                (region, origins) = (grown, sources);
             }
         }
         // Along a modelled bend, the panel runs on to the bend's sharp.
@@ -2911,6 +2938,14 @@ fn read_surfaces(
             "{n} {corners} where walls round an opening meet (one at {}) {are} cut on the diagonal, as the flat needs: {volume:.3} mm³ {less}",
             at(p)
         ));
+    }
+    // Where a hole's walls are not kept as modelled, say so.
+    if let Some(first) = unkept.first() {
+        let (hole, are, their) = match unkept.len() {
+            1 => (format!("the hole at {}", at(*first)), "is", "its"),
+            n => (format!("{n} holes (one at {})", at(*first)), "are", "their"),
+        };
+        notes.push(format!("{hole} {are} cut straight through the sheet: {their} slanted or rounded walls are not kept"));
     }
     // Where the rule's tooling changes the body, say so.
     if let Some(own) = own.filter(|own| (own - t).abs() > tol) {

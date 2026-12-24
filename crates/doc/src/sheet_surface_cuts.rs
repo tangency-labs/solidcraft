@@ -1967,6 +1967,165 @@ pub(crate) fn engraved(sk: &SurfaceSheet, built: &Body, body: &Body) -> Result<(
     Ok((out, solid))
 }
 
+/// What [`countersunk_face`] reads of a face Recognize makes a panel.
+#[derive(Default)]
+pub(crate) struct CountersunkFace {
+    /// The face's region grown by the material behind its countersinks, each of its segments with
+    /// its sources. None where the face has no countersink the sheet keeps.
+    pub(crate) grown: Option<(Region2, crate::sheet_surface::RegionOrigins)>,
+    /// The holes through the face (by their places in the list given) that have slanted or rounded
+    /// walls the sheet does not keep.
+    pub(crate) unkept: BTreeSet<usize>,
+    /// The centers of the face's countersinks that are not kept and are in none of those holes
+    /// (one that runs off the face's edge).
+    pub(crate) apart: Vec<Vec2>,
+}
+
+/// Face `f` of `b`, a plane of the side Recognize makes the sheet's surface, with the material
+/// behind the countersinks that open from it (#38751): in `frame`, its material toward `z`, `t`
+/// deep. A countersink takes the face's own material as wide as its opening, but the sheet is cut
+/// through only as far as its far side is, so the panel is the face's `region` and what the far
+/// side still has within each opening; [`engraved`] then reads the cone itself, as it reads one
+/// that opens from the far side. `through` are the walls of each hole through the face, `sunk` the
+/// faces of its recesses (the panel has that material already), `around` the faces each face
+/// meets, and `side` the faces of the sheet's own side.
+///
+/// A countersink is kept only where all the walls of its hole are square to the face or are
+/// countersinks too; any other hole stays as wide as the face shows it, and is named.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn countersunk_face(
+    b: &Body,
+    q: &Query,
+    f: usize,
+    frame: &Rigid3,
+    t: f64,
+    (region, origins): (&Region2, &crate::sheet_surface::RegionOrigins),
+    through: &[&BTreeSet<usize>],
+    sunk: &BTreeSet<usize>,
+    around: &[BTreeSet<usize>],
+    side: &BTreeSet<usize>,
+) -> std::result::Result<CountersunkFace, String> {
+    let tol = tolerance(b);
+    let sag = (b.size() * 1e-4).max(1e-4);
+    // As far off the panel's faces as [`engraved`] takes a face for one of them.
+    let level = (b.size() * 1e-6).max(1e-6) * 10.0;
+    let inv = frame.inverse();
+    let beside = |g: usize| around.get(g).into_iter().flatten().copied();
+    let cone = |g: usize| matches!(face_surface(b, g), Some(FaceSurface::Cone { .. }));
+    // The cones that open from the face, straight or below a pocket for the screw's head.
+    let mut opening: BTreeSet<usize> = BTreeSet::new();
+    for g in beside(f) {
+        match face_surface(b, g) {
+            Some(FaceSurface::Cone { .. }) => {
+                opening.insert(g);
+            }
+            Some(FaceSurface::Cylinder { .. }) => opening.extend(beside(g).filter(|h| cone(*h))),
+            _ => {}
+        }
+    }
+    opening.retain(|g| !sunk.contains(g) && !side.contains(g));
+    // The walls of each hole that lean and lie within the sheet: a wall of the sheet's own bent up
+    // round an opening is none.
+    let in_sheet = |g: usize| {
+        q.face_loops(g).is_some_and(|loops| {
+            loops.iter().all(|l| {
+                let TopoLoop::Edges(edges) = l else { return true };
+                edges.iter().all(|e| {
+                    q.edge_points(e.0 as usize, sag).is_some_and(|pts| {
+                        pts.iter().all(|(_, p)| {
+                            let depth = inv.point(*p).z;
+                            depth > -level && depth < t + level
+                        })
+                    })
+                })
+            })
+        })
+    };
+    let slanted: Vec<Vec<usize>> = through
+        .iter()
+        .map(|walls| {
+            walls.iter().copied().filter(|g| !side.contains(g) && matches!(lean(b, *g, frame, t, tol), Lean::Leaning) && in_sheet(*g)).collect()
+        })
+        .collect();
+    let all_slanted = || (0..slanted.len()).filter(|k| slanted.get(*k).is_some_and(|w| !w.is_empty())).collect::<BTreeSet<usize>>();
+    if opening.is_empty() && slanted.iter().all(Vec::is_empty) {
+        return Ok(CountersunkFace::default());
+    }
+    let read = (|| -> std::result::Result<CountersunkFace, ShadowStep> {
+        // Read past the face's outline, which a countersink near the sheet's edge has cut into.
+        let bounds = loop_box(&region.outer).inflated(b.size());
+        let (lo, hi) = (bounds.min, bounds.max);
+        let whole = Region2 { outer: Loop2::polygon(&[lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]).ccw(), holes: Vec::new() };
+        let whole = std::slice::from_ref(&whole);
+        let seen = shadow_step(on_panel(b, q, frame, t, whole, tol, level, None))?;
+        let cones: BTreeSet<usize> = seen.countersinks.iter().flat_map(|(_, faces)| faces.iter().copied()).collect();
+        // Whether the sheet keeps the whole hole countersink `c` is in, followed from its `faces`
+        // along the cylinders on its axis: no other wall of it leans, and no other face of the
+        // sheet's surface meets it (a countersink wider than the sheet parts the surface).
+        let whole_hole = |c: &Countersink, faces: &[usize]| {
+            let mut met: BTreeSet<usize> = faces.iter().copied().collect();
+            let mut queue = faces.to_vec();
+            while let Some(g) = queue.pop() {
+                for h in beside(g) {
+                    if !met.insert(h) {
+                        continue;
+                    }
+                    match lean(b, h, frame, t, tol) {
+                        Lean::Parallel(depth) if h != f && depth.abs() <= level => return false,
+                        Lean::Leaning | Lean::Lying(..) if !cones.contains(&h) => return false,
+                        Lean::Square => {
+                            if let Some(FaceSurface::Cylinder { origin, .. }) = face_surface(b, h) {
+                                let at = inv.point(origin);
+                                if Vec2::new(at.x, at.y).dist(c.center) <= tol * 10.0 {
+                                    queue.push(h);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            true
+        };
+        let (kept, left): (Vec<_>, Vec<_>) = seen.countersinks.into_iter().partition(|(c, faces)| whole_hole(c, faces));
+        let kept_faces: BTreeSet<usize> = kept.iter().flat_map(|(_, faces)| faces.iter().copied()).collect();
+        let unkept = (0..slanted.len()).filter(|k| slanted.get(*k).is_some_and(|w| w.iter().any(|g| !kept_faces.contains(g)))).collect();
+        let opens_here = |c: &Countersink, faces: &[usize]| !c.far && faces.iter().any(|g| opening.contains(g));
+        let apart = left
+            .iter()
+            .filter(|(c, faces)| opens_here(c, faces) && !through.iter().any(|walls| faces.iter().any(|g| walls.contains(g))))
+            .map(|(c, _)| c.center)
+            .collect();
+        let mut out = CountersunkFace { grown: None, unkept, apart };
+        let kept: Vec<_> = kept.into_iter().filter(|(c, faces)| c.far || opens_here(c, faces)).collect();
+        if kept.iter().all(|(c, _)| c.far) {
+            return Ok(out);
+        }
+        let far = shadow_step(union(seen.far.into_iter().chain(seen.far_floors.into_iter().map(|x| x.1)).collect(), tol))?;
+        let (behind, _) = shadow_step(fill_countersinks(Vec::new(), far, &kept, whole, t, tol))?;
+        if behind.is_empty() {
+            return Ok(out);
+        }
+        let grown = crate::sheet_surface::compose_regions(
+            shadow_step(solidcraft_kernel::planar_regions_boolean_with_history(std::slice::from_ref(region), &behind, BoolOp::Union, tol))?,
+            std::slice::from_ref(origins),
+            &[],
+            &mut FlatWork::new(),
+        );
+        // In one piece, or the face is not the panel's whole surface there.
+        let one = <[(Region2, crate::sheet_surface::RegionOrigins); 1]>::try_from(grown.geometry.into_iter().zip(grown.origins).collect::<Vec<_>>());
+        let Ok([one]) = one else { return Err(ShadowStep::Keep) };
+        out.grown = Some(one);
+        Ok(out)
+    })();
+    match read {
+        Ok(read) => Ok(read),
+        // What can't be worked out leaves the face as it shows itself, and its holes are named.
+        Err(ShadowStep::Keep) => Ok(CountersunkFace { unkept: all_slanted(), ..CountersunkFace::default() }),
+        Err(ShadowStep::Cancel(why)) => Err(why),
+    }
+}
+
 /// How near two points of `b` are one: as near as the body's exact edges close its faces' loops.
 fn tolerance(b: &Body) -> f64 {
     (b.size() * 1e-7).clamp(1e-7, 1e-3)
@@ -2211,9 +2370,9 @@ fn holders(sk: &SurfaceSheet, p: usize) -> Vec<Vec2> {
     out
 }
 
-/// A step of [`without_surviving_panels`] that could not be worked out. A cancel still fails the
-/// cut. Any other miss keeps the shadow as it was, so the cut goes on as it did before the
-/// surviving-panel filter (#34075).
+/// A step of [`without_surviving_panels`] or [`countersunk_face`] that could not be worked out. A
+/// cancel still fails the cut or the reading. Any other miss keeps the shadow (or the face) as it
+/// was, so the cut goes on as it did before the surviving-panel filter (#34075).
 enum ShadowStep {
     Cancel(String),
     Keep,

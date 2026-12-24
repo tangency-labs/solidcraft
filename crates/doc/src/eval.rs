@@ -5378,6 +5378,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // And those whose start face was chosen by a normal's rounding (a plate turned up on its
         // edge read from either face) rebuild once.
         "recognize-start-face-rounding".hash(&mut h);
+        // And those with a countersink on the face read, whose hole came out as wide as the
+        // countersink (#38751), rebuild once, so a design that comes out differently says so.
+        "recognize-countersink-on-read-face-38751".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SheetRecognize { face: None, .. }) {
         // Saved sheet-metal recognitions with no picked start face predating outer-outline and
