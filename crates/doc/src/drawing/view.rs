@@ -709,6 +709,11 @@ fn is_zero(v: &f64) -> bool {
 }
 
 impl View {
+    /// The saved name used by the Browser, when the view has one.
+    pub fn saved_name(&self) -> Option<&str> {
+        (!self.name.is_empty()).then_some(self.name.as_str())
+    }
+
     /// Its own break map at the resolved scale. Children keep their independent projections.
     pub fn break_map(&self, scale: Scale) -> Result<Option<BreakMap>> {
         let Some(breaks) = &self.breaks else { return Ok(None) };

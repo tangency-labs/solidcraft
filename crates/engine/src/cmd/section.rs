@@ -126,7 +126,9 @@ fn set_shown(s: &mut Session, ids: &[u64], shown: bool) {
 /// The change `p` asks for; the plane made, or null.
 fn change(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.section";
-    if flag(p, "clear", cmd)?.unwrap_or(false) {
+    // Every flag is read before the first return, so a flag that cannot be read is refused whatever else is asked.
+    let (clear, add, flip, hatch) = (flag(p, "clear", cmd)?, flag(p, "add", cmd)?.unwrap_or(false), flag(p, "flip", cmd)?, flag(p, "hatch", cmd)?);
+    if clear.unwrap_or(false) {
         s.section.clear();
         s.section_hidden.clear();
         s.section_slices.clear();
@@ -134,10 +136,6 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(Value::Null);
     }
     let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
-    let add = match p.get("add") {
-        None | Some(Value::Null) => false,
-        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`add` must be true or false"))?,
-    };
     if given("folder") {
         if ["plane", "replace", "remove", "hide", "show"].iter().any(|k| given(k)) || add {
             return Err(bad(cmd, "`folder` is given alone, without `plane`, `add`, `replace`, `remove`, `hide` or `show`"));
@@ -210,7 +208,7 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(e) = expr(p, key) else { return Ok(None) };
         let kind = solidcraft_doc::expr::Kind::Length;
         let typed: solidcraft_doc::Expr = s.doc.with_design_unit(&e, kind).into();
-        s.doc.eval(&typed, kind).map(Some).map_err(|e| bad(cmd, format!("{key}: {e}")))
+        crate::cmd::features::typed_value(&s.doc, &typed, kind).map(Some).map_err(|e| bad(cmd, format!("{key}: {e}")))
     };
     let (offset, at) = (length("offset")?, length("at")?);
     let offset = match (offset, at, axis) {
@@ -221,7 +219,7 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         (offset, None, _) => offset.unwrap_or(0.0),
     };
     let origin = origin - normal * offset;
-    let normal = if flag(p, "flip", cmd)?.unwrap_or(false) { -normal } else { normal };
+    let normal = if flip.unwrap_or(false) { -normal } else { normal };
     // `+ 0.0` turns a negative zero (a flipped axis, a plane's own cross product) into a plain zero in the reply.
     let normal = Vec3::new(normal.x + 0.0, normal.y + 0.0, normal.z + 0.0);
     let slice = length("slice")?;
@@ -231,7 +229,7 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
     if !origin.is_finite() || !normal.is_finite() || (normal.len() - 1.0).abs() > 1e-6 {
         return Err(bad(cmd, "the plane must be finite"));
     }
-    let hatch = match flag(p, "hatch", cmd)? {
+    let hatch = match hatch {
         Some(h) => h,
         None if add || replace.is_some() => s.section_hatch,
         None => true,

@@ -1,0 +1,81 @@
+use super::*;
+
+/// The design of `boundary-crown-circle-thickened-0.70.0.sc`: four quarter arcs of radius 50 about
+/// the origin, a Boundary Surface through them with crown 0.12, thickened by 2.
+fn crowned_circle_thickened(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let ends = [[50, 0], [0, 50], [-50, 0], [0, -50], [50, 0]];
+    for w in ends.windows(2) {
+        run(s, "sketch.arc.center_point", json!({"center": [0, 0], "start": w[0], "end": w[1]}));
+    }
+    run(s, "sketch.finish", json!({}));
+    run(s, "surface.boundary", json!({"sketch": "S", "curves": ["a1", "a2", "a3", "a4"], "crown": 0.12, "body_name": "B"}));
+    run(s, "surface.thicken", json!({"bodies": ["B"], "thickness": 2}));
+}
+
+/// #37200: SolidCraft 0.70.0 saved `boundary-crown-circle-thickened-0.70.0.sc` from the design
+/// above, when a crown was a bump cut off along the patch's grid, wrinkled round its foot. This
+/// build makes it a smooth dome (the pending result version
+/// `make-boundary-loop-crown-smooth.txt`), so the saved wall is not this build's result: opened,
+/// it is shown as saved, the rebuild says it came out differently and keeps it, and Undo shows it
+/// rebuilt, as the design built fresh here.
+///
+/// The new wall's volume has a formula to compare with. The dome is the surface of revolution
+/// `h = H (1 - r^2/R^2)^2`, `H = 0.12 * 1.02 * 100 sqrt(2)`. A wall of thickness `t` on one side
+/// of a surface has the volume `A t +- t^2 M + t^3 G / 3`: `A` the area, the integral of
+/// `2 pi r sqrt(1 + p^2)` with `p = h'`; `M` its integrated mean curvature, which is
+/// `pi` times the integral of `p - atan p`, as `r atan p` is zero at both ends; and `G` its
+/// integrated Gaussian curvature, `2 pi (1 - cos)` of the slope at the rim, zero as the rim is
+/// level. The wall is held to that to one part in 10^4.
+#[test]
+fn a_crowned_circle_saved_by_0_70_0_says_it_came_out_differently() {
+    let mut fresh = Session::default();
+    crowned_circle_thickened(&mut fresh);
+    let now = volume(&mut fresh);
+    let (radius, height) = (50.0, 0.12 * 1.02 * 100.0 * 2f64.sqrt());
+    let (mut area, mut bend) = (0.0, 0.0);
+    for i in 0..20_000 {
+        let dr = radius / 20_000.0;
+        let r = (f64::from(i) + 0.5) * dr;
+        let p = -4.0 * height * r / (radius * radius) * (1.0 - r * r / (radius * radius));
+        area += std::f64::consts::TAU * r * (1.0 + p * p).sqrt() * dr;
+        bend += std::f64::consts::PI * (p - cad_geom::det::atan(p)) * dr;
+    }
+    let off = [2.0 * area + 4.0 * bend, 2.0 * area - 4.0 * bend].map(|want| (now - want).abs());
+    assert!(off[0].min(off[1]) < 1e-4 * now, "the smooth dome's wall: {now} against {area} twice, {bend}");
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/boundary-crown-circle-thickened-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    assert!((now - saved).abs() > 100.0, "a smooth dome's wall differs from the wrinkled one's: {now} vs {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - now).abs() < 1e-6, "rebuilt as built here: {} vs {now}", volume(&mut opened));
+}
+
+/// #38273: `boundary-inward-corner-0.70.0.sc`, a Boundary Surface saved by 0.70.0 through a flat
+/// loop of two lines, a cubic spline and an arc of radius 12.672595 with an inward corner between
+/// the last two. 0.70.0's face lies folded over itself beside that corner, 487.007 mm² of it, and
+/// its corners have a tolerance to match, which hid the difference from this build's flat face:
+/// it opened with the new face without a word. It is kept as saved now, with a note, and Undo
+/// shows the new one.
+///
+/// The flat face's area is the loop's, by Green's theorem: 390.612324 for the four corners, and
+/// 11.822158 and 72.468077 between the spline, the arc and their chords.
+#[test]
+fn a_sheet_folded_at_an_inward_corner_by_0_70_0_opens_as_saved_and_says_so() {
+    let sheet = |s: &Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("B").unwrap().body).unwrap().area;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/boundary-inward-corner-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = sheet(&s);
+    assert!((saved - 487.007).abs() < 1e-3, "0.70.0's own face: {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((sheet(&s) - saved).abs() < 1e-9, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    assert!((sheet(&s) - 474.902559).abs() < 1e-4, "rebuilt: {}", sheet(&s));
+}
