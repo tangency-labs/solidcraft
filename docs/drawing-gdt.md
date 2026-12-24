@@ -84,7 +84,7 @@ refused: `annotation.frame.add` still takes every frame the grammar allows.
 |---|---|
 | `shape_mismatch` | a form tolerance is on a shape it isn't the form of: roundness or cylindricity on a flat face, flatness on a hole's wall or a diameter, flatness or cylindricity on a straight edge, which belongs to two faces |
 | `self_datum` | it names its own feature as a datum |
-| `angle_mismatch` | it is parallelism with no datum at 0° to its feature, or perpendicularity with none at 90° (within 0.01°). One such datum is enough. Angularity is never listed |
+| `angle_mismatch` | it is parallelism and its deciding datum isn't at 0° to its feature, or perpendicularity and that one isn't at 90° (within 0.01°). The first datum the frame names that gives a direction decides, so `[A, B]` and `[B, A]` can differ; a sphere gives none. Without `datums`, `annotation.choices` looks for any datum at the angle. Angularity is never listed |
 | `no_datum_axis` | it is a runout and none of its datums gives an axis (a cylinder, a cone, a torus, a round edge or a diameter does) |
 | `zone_shape` | it has a diameter zone on the distance between two flat faces, which has a middle plane and no axis |
 

@@ -264,7 +264,7 @@ pub struct ChoicesParams {
     /// What the frame would control, as `annotation.frame.add` takes it.
     #[serde(default)]
     pub controls: Option<ModelControlsParam>,
-    /// The datums the frame would name (default: whichever of the component's fits).
+    /// The datums the frame would name, in its order (default: whichever of the component's fits).
     #[serde(default)]
     pub datums: Vec<DatumRefParam>,
 }
@@ -466,7 +466,8 @@ pub enum CheckKind {
     ShapeMismatch,
     /// A frame that names its own feature as a datum.
     SelfDatum,
-    /// Parallelism or perpendicularity with no datum at 0° or 90° to its feature.
+    /// Parallelism or perpendicularity whose first datum with a direction isn't at 0° or 90° to its
+    /// feature.
     AngleMismatch,
     /// A runout with no datum that gives an axis.
     NoDatumAxis,

@@ -915,6 +915,11 @@ fn rules_fixture() -> (Session, u64, String, String) {
 #[test]
 fn choices_and_check_judge_a_tolerance_by_the_same_rule_on_each_shape_and_datum() {
     let (mut s, plane, diameter, height) = rules_fixture();
+    // Datum C is a sphere, which gives no direction, and D a free-form wall, whose direction isn't known.
+    run(&mut s, "solid.sphere", json!({"diameter": 20, "center": [60, 20, 60], "operation": "new", "body_name": "Ball"}));
+    for at in [json!([60, 20, 70]), json!([20, 108, 2.5])] {
+        run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": at}, "at": [0, -10]}));
+    }
     let top = json!({"face": [60, 20, 30]});
     let bottom = json!({"face": [60, 20, 0]});
     let side = json!({"face": [0, 20, 10]});
@@ -948,8 +953,16 @@ fn choices_and_check_judge_a_tolerance_by_the_same_rule_on_each_shape_and_datum(
         (&front, "perpendicularity", false, &["B"], "flat_face", ""),
         (&front, "perpendicularity", false, &["A", "B"], "flat_face", ""),
         (&front, "parallelism", false, &["A", "B"], "flat_face", "angle_mismatch"),
-        // One datum of a system at the angle is enough.
-        (&side, "parallelism", false, &["A", "B"], "flat_face", ""),
+        // Of several datums the first decides, so their order does: A is square to the side, B along it.
+        (&side, "parallelism", false, &["A", "B"], "flat_face", "angle_mismatch"),
+        (&side, "parallelism", false, &["B", "A"], "flat_face", ""),
+        (&side, "perpendicularity", false, &["A", "B"], "flat_face", ""),
+        (&side, "perpendicularity", false, &["B", "A"], "flat_face", "angle_mismatch"),
+        // A sphere leaves it to the next one; one whose direction isn't known doesn't.
+        (&side, "perpendicularity", false, &["C", "A"], "flat_face", ""),
+        (&side, "parallelism", false, &["C", "A", "B"], "flat_face", "angle_mismatch"),
+        (&side, "perpendicularity", false, &["C"], "flat_face", "unchecked"),
+        (&side, "perpendicularity", false, &["D", "A"], "flat_face", "unchecked"),
         // A sloped datum plane.
         (&slope, "angularity", false, &["A"], "flat_face", ""),
         (&slope, "parallelism", false, &["A"], "flat_face", "angle_mismatch"),
@@ -1050,6 +1063,11 @@ fn choices_and_check_judge_a_tolerance_by_the_same_rule_on_each_shape_and_datum(
             run(&mut s, "annotation.frame.delete", json!({"frame": frame}));
         }
     }
+    // The reason names the datum that decides, and no other.
+    let datums = json!([{"letters": "C"}, {"letters": "A"}, {"letters": "B"}]);
+    let choices = run(&mut s, "annotation.choices", json!({"plane": plane, "controls": side, "characteristic": "parallelism", "datums": datums}));
+    let own = choices["characteristics"].as_array().unwrap().iter().find(|c| c["name"] == "parallelism").unwrap();
+    assert_eq!(own["why_not"], "parallelism is for 0° to the first datum with a direction, and A is at 90°");
 }
 
 /// #36558: without the pick itself `annotation.choices` answers as it did, for a kind of pick only.
@@ -1080,6 +1098,8 @@ fn choices_answer_for_a_pick_only_when_it_is_given_and_look_through_the_componen
     assert_eq!(rule(&mut s, top.clone(), "parallelism"), "");
     assert_eq!(rule(&mut s, top.clone(), "perpendicularity"), "angle_mismatch");
     assert_eq!(rule(&mut s, top.clone(), "circular_runout"), "");
+    // A side: A is square to it, but B's axis lies along it, and a frame could name B first.
+    assert_eq!(rule(&mut s, json!({"face": [0, 20, 10]}), "parallelism"), "");
     // The bottom is datum A itself, which it can't name: B is left.
     assert_eq!(rule(&mut s, json!({"face": [60, 20, 0]}), "parallelism"), "");
     // The hole is datum B itself: no other datum gives an axis.
@@ -1296,7 +1316,7 @@ fn a_rule_not_listed_for_a_standard_leaves_its_frames_unchecked() {
         .flat_map(|frame| [(frame, iso), (frame, asme)])
         .map(|(frame, standard)| {
             let on = element(&s, on_plane, &now, &frame.controls);
-            let asked = Asked { characteristic: frame.characteristic, zone: frame.zone.shape, on: &on, datums: &known };
+            let asked = Asked { characteristic: frame.characteristic, zone: frame.zone.shape, on: &on, datums: &known, named: true };
             let verdict = judge(&iso_only, standard, &asked);
             (verdict.mismatches.len(), verdict.unchecked.len())
         })

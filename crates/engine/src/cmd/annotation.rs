@@ -110,7 +110,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("component?: id (default 0); standard: iso|asme → the component's GD&T standard, and needs_attention: frames it now refuses. Unset, a design in inches or feet reads as ASME and any other as ISO. One undo step if changed."),
     CommandSpec::new(CHOICES, "Annotation Choices", crate::checked!("annotation.choices", choices_of))
         .icon("inspect").noundo().read_only().contract(&CHOICES_CONTRACT).output(output_schema_for::<ChoicesResult>)
-        .params("component?: id; pick: surface (a face or an edge) | size (a size dimension); characteristic → as drawing.gdt.choices: the component's standard, each characteristic with why_not, the options with why_not, needs_datum, the component's datum letters and the next free one. Or, in place of pick, plane: id; controls (as annotation.frame.add); datums?: [{letters}] (default: whichever of the component's fits) → the same for the picked face, edge or dimension itself, read off the exact model: shape (flat_face|cylinder_face|cone_face|sphere_face|torus_face|freeform_face|straight_edge|round_edge|diameter|width|unknown), and on a choice that doesn't fit it why_not and rule (shape_mismatch|self_datum|angle_mismatch|no_datum_axis|zone_shape, as annotation.check names them), or unchecked: why that can't be told. annotation.frame.add still accepts a choice a rule objects to; it refuses only a why_not without a rule. Read-only."),
+        .params("component?: id; pick: surface (a face or an edge) | size (a size dimension); characteristic → as drawing.gdt.choices: the component's standard, each characteristic with why_not, the options with why_not, needs_datum, the component's datum letters and the next free one. Or, in place of pick, plane: id; controls (as annotation.frame.add); datums?: [{letters}], in the frame's order (default: whichever of the component's fits) → the same for the picked face, edge or dimension itself, read off the exact model: shape (flat_face|cylinder_face|cone_face|sphere_face|torus_face|freeform_face|straight_edge|round_edge|diameter|width|unknown), and on a choice that doesn't fit it why_not and rule (shape_mismatch|self_datum|angle_mismatch|no_datum_axis|zone_shape, as annotation.check names them), or unchecked: why that can't be told. annotation.frame.add still accepts a choice a rule objects to; it refuses only a why_not without a rule. Read-only."),
     CommandSpec::new(LIST, "List Annotations", crate::checked!("annotation.list", list))
         .icon("list").noundo().read_only().contract(&LIST_CONTRACT).output(output_schema_for::<ListResult>)
         .params("component?: id; plane?: id; kind?: frame|datum|dimension → items: [{kind, id, plane, component, record, text, references: [{kind: face|edge, body, name, path}], status, attention, frames}]: every frame, datum and plane dimension, with the faces and edges it references by persistent name. Read-only."),
@@ -664,7 +664,9 @@ fn choices_of(s: &mut Session, p: &Value) -> Result<Value> {
     let name = |c: Characteristic| serde_json::to_value(c).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
     // What the rules say of the pick itself, when it is given.
     let fits = |characteristic: Characteristic, zone: ZoneShape| {
-        picked.as_ref().map_or_else(Verdict::default, |p| judge(RULES, standard, &Asked { characteristic, zone, on: &p.on, datums: &p.datums }))
+        picked
+            .as_ref()
+            .map_or_else(Verdict::default, |p| judge(RULES, standard, &Asked { characteristic, zone, on: &p.on, datums: &p.datums, named: p.named }))
     };
     let round = fits(request.characteristic.0, ZoneShape::Diameter).only(CheckKind::ZoneShape);
     let option = |name: &str, why: Option<String>| choice(name.into(), why, Verdict::default());
@@ -697,12 +699,13 @@ fn choice(name: String, refused: Option<String>, verdict: Verdict) -> ModelChoic
 }
 
 /// The face, edge or dimension `annotation.choices` is asked about, with the datums a frame on it
-/// names, or could name.
+/// names (`named`), or could name.
 struct Picked {
     component: u64,
     pick: PickKind,
     on: Element,
     datums: Vec<Datum>,
+    named: bool,
 }
 
 /// What `request` picks; `None` when it asks about a kind of pick only.
@@ -723,9 +726,10 @@ fn picked(s: &Session, request: &ChoicesParams) -> Result<Option<Picked>> {
     }
     let on = rules::element(s, &plane, &plane_now(s, &plane), &controls);
     let known = rules::datums_of(s, component);
-    let named = datums(s, component, &request.datums, CHOICES)?;
-    let datums = if named.is_empty() { rules::nameable(&known, &on) } else { rules::named(&known, named.iter().map(|d| d.identifier.as_str())) };
-    Ok(Some(Picked { component, pick, on, datums }))
+    let asked = datums(s, component, &request.datums, CHOICES)?;
+    let named = !asked.is_empty();
+    let datums = if named { rules::named(&known, asked.iter().map(|d| d.identifier.as_str())) } else { rules::nameable(&known, &on) };
+    Ok(Some(Picked { component, pick, on, datums, named }))
 }
 
 fn list(s: &mut Session, p: &Value) -> Result<Value> {

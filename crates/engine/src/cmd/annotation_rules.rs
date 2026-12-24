@@ -98,6 +98,8 @@ pub(crate) struct Asked<'a> {
     pub zone: ZoneShape,
     pub on: &'a Element,
     pub datums: &'a [Datum],
+    /// Whether `datums` are the ones a frame names, in its order, or each one it could still name.
+    pub named: bool,
 }
 
 /// What the rules say about a tolerance: each that objects, with its reason, and each that couldn't
@@ -153,7 +155,7 @@ pub(super) fn fix(kind: CheckKind) -> String {
         CheckKind::SelfDatum => format!("name another datum, or none, with {}", edit("datums")),
         CheckKind::AngleMismatch => {
             format!(
-                "name a datum at that angle with {}, or change the type with {}: parallelism is for 0°, perpendicularity for 90°, angularity for any angle",
+                "name a datum at that angle first with {}, or change the type with {}: parallelism is for 0°, perpendicularity for 90°, angularity for any angle",
                 edit("datums"),
                 edit("characteristic")
             )
@@ -196,6 +198,11 @@ impl Element {
             Shape::Model(ReferenceShape::ConeFace(axis)) => Some((axis, false)),
             _ => self.direction(),
         }
+    }
+
+    /// Whether it sets a direction as a datum, told or not. A sphere gives a point alone.
+    fn gives_direction(&self) -> bool {
+        !matches!(self.shape, Shape::Model(ReferenceShape::SphereFace))
     }
 
     /// Whether it gives a datum axis, when that can be told.
@@ -301,17 +308,25 @@ fn others<'a>(asked: &'a Asked) -> impl Iterator<Item = &'a Datum> {
     asked.datums.iter().filter(|d| !d.element.is(asked.on))
 }
 
-/// `angle_mismatch`: parallelism and perpendicularity need a datum at 0° or 90°. One such datum is
-/// enough: the others of a datum system may be at any angle.
+/// `angle_mismatch`: parallelism and perpendicularity need a datum at 0° or 90°. Of the datums a
+/// frame names, the first that gives a direction decides: the ones after it only hold what it leaves
+/// free. Of those it could still name one at the angle is enough, since each can come first.
 fn datum_is_at_the_angle(asked: &Asked) -> Option<Answer> {
     let (nominal, needs) = match asked.characteristic {
-        Characteristic::Parallelism => (0.0, "parallelism is for 0° to a datum"),
-        Characteristic::Perpendicularity => (90.0, "perpendicularity is for 90° to a datum"),
+        Characteristic::Parallelism => (0.0, "parallelism is for 0°"),
+        Characteristic::Perpendicularity => (90.0, "perpendicularity is for 90°"),
         _ => return None,
     };
+    let mut deciding: Vec<&Datum> = others(asked).collect();
+    let mut to = "a datum";
+    if asked.named && deciding.len() > 1 {
+        let first = deciding.iter().position(|d| d.element.gives_direction()).unwrap_or(0);
+        deciding = deciding.into_iter().skip(first).take(1).collect();
+        to = "the first datum with a direction";
+    }
     let mut found = Vec::new();
     let mut untold = None;
-    for datum in others(asked) {
+    for datum in deciding {
         match nominal_angle(asked.on, &datum.element) {
             Some(angle) if (angle - nominal).abs() <= SAME_ANGLE => return Some(Answer::Fits),
             Some(angle) => found.push(format!("{} is at {}°", datum.letters, (angle * 100.0).round() / 100.0)),
@@ -321,7 +336,7 @@ fn datum_is_at_the_angle(asked: &Asked) -> Option<Answer> {
     if let Some(letters) = untold {
         return Some(Answer::Unchecked(format!("the angle to datum {letters} can't be told")));
     }
-    (!found.is_empty()).then(|| Answer::Mismatch(format!("{needs}, and {}", listed(&found))))
+    (!found.is_empty()).then(|| Answer::Mismatch(format!("{needs} to {to}, and {}", listed(&found))))
 }
 
 /// The angle a drawing shows between `on` and a datum, 0° to 90°. Two flat elements, or two axes,
