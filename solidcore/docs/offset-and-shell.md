@@ -591,6 +591,27 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   that has the input's face one wall behind it and none with it one wall ahead (a point solve
   along the normal). If all or none are cavity, every region is kept. This is a local test, not
   S4's winding number.
+- **A wall whose loop crosses itself** (`offset_executive/crossing_loops.rs`,
+  `resolve_crossing_loops`) is rebuilt before the merge, which does not cut a loop against
+  itself. Where a blind hole breaks into a through hole, the inset of the blind floor can lie
+  below the cavity's floor. The notch it leaves in the through hole's inset then reaches below
+  that inset's foot, and the loop crosses itself there. The loop is cut at its crossings, and the
+  regions that wind the right way are kept. The seam of a closed wall bounds that wall on both
+  sides, so the wall of an inset is rebuilt with its seam
+  (`a_plate_whose_blind_hole_breaks_into_a_through_hole_is_hollowed_whole`,
+  `solidcore-ops/src/offset/tests.rs`). A face of several loops that cross, or one with an
+  inverted edge, is refused if it has a seam. After such a rebuild the merged offset is searched
+  for two edges in one place (`merge::leaves_doubled_edge`). They mean that the merge left the
+  cavity open, and the offset is refused. The regions kept are then tried against points that
+  every correct shell hollows (`cavity::solid_where_hollow`). A point inside a wall is stepped
+  the wall and a margin into the body along the wall's normal. It is kept where every wall is
+  farther than the wall and a margin from it, and no two walls have their nearest points to it
+  in one place, as they have in the mitre at a concave edge; the distances are solved on the
+  exact trimmed faces. The material of a correct shell lies within the wall of a wall or in such
+  a mitre, so a kept point lies in every correct cavity. If one lies in the body and outside the
+  regions kept, a pocket of the cavity was lost, and the offset is refused. The margin is ten
+  times the largest tolerance at stake (the offsets' approximation tolerance, and the body's and
+  the offset's tolerances). A lost pocket that no point reaches still passes.
 - **The loop gaps** (`offset_executive/step_gaps.rs`, `close_loop_gaps`): where an input vertex's
   faces' offsets do not meet in one point, a face's loop has a gap between its two edges at the
   vertex. Where the gap's end lies on the other edge, that edge is trimmed to it and the vertex
@@ -1000,6 +1021,17 @@ than the one asked for. From the wall at which N1's and N2's insets no longer me
 (5/8 in the example) the near side's inset is refused: its faces part along E, which is the
 arrangement's job (§5.1).
 
+**Holes in line whose offsets overlap.** Two slots of one width in line grow by the wall
+w until, the bridge between them thinner than 2w, they overlap with their sides on one line: on
+the face they open through, the two holes' loops run along one another the same way. The face is
+bounded by the holes' union, whose boundary holds the shared stretch once: one hole's copy is
+kept, the other's goes with the two ends inside one another (`SharedRuns::join`,
+`offset_executive/crossing_loops.rs`), and the merge unites the walls behind them, which lie on
+one surface. The bridge is solid. Only a merged offset does this; holes that run along one
+another in opposite directions (a bridge of exactly 2w), or along the face's outer loop, are
+refused (`WallContact::RunAlong`)
+(`slotted_half_cylinder_shell_merges_overlapping_bridges`, `solidcore-ops/src/offset/tests.rs`).
+
 **An open face split into pieces of one surface** (`offset_executive/open_splits.rs`). A wall's
 offset that runs straight on into an open face is mated to the one open face beside it (§5.2). A
 dome split into a band and a cap below the crossing did not hold it, and one split upright into
@@ -1172,6 +1204,13 @@ local operation.
   that face is fitted densely, which on spline patches of 20 and more knots a side takes many
   minutes. Only where the fit ends above the tolerance is that net written, and a later offset of
   the face can then be refused.
+- A face extended by a rounding width (its neighbour smooth across the edge, so the reach between
+  their offsets is rounding) leaves its net an end span whose control points coincide. A net that
+  the check's internal pole test refuses is made again without such ends
+  (`domain_without_sliver_ends`, `p1.rs`). The nets a writer makes of the skin behind a symmetric
+  thicken are not, and an edge's fit can still get a break a rounding beside its end there, a span
+  the check refuses (tests 14 and 15): a symmetric thicken of a sheet of several smooth faces, such
+  as a T-spline with a star point, can be refused where the one-way one builds.
 
 ## 10. If you're stuck
 
