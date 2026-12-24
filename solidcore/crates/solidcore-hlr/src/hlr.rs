@@ -1621,7 +1621,7 @@ fn lines_of_within(
                         },
                         samples: Vec::new(),
                         sags: Vec::new(),
-                        splits: Vec::new(),
+                        splits: s.turns.clone(),
                     });
                 }
             }

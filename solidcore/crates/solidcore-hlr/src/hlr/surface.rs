@@ -422,7 +422,9 @@ impl S3 {
     /// Silhouette points of a revolution for direction `d`, traced along the profile: at each
     /// profile parameter the normal is perpendicular to `d` at up to two angles. Returns
     /// polylines of exact points with their chord deviation, and exact circles when `d` is the axis.
-    pub fn rev_silhouette(&self, d: Vec3) -> Vec<(C3, f64)> {
+    /// With each curve come its turns: the parameters where it may pass from in front to behind on
+    /// the surface itself, touching another silhouette there rather than crossing it.
+    pub fn rev_silhouette(&self, d: Vec3) -> Vec<(C3, f64, Vec<f64>)> {
         let S3::Rev(r) = self else { return Vec::new() };
         r.silhouette(d)
     }
@@ -1308,7 +1310,7 @@ impl Rev {
     }
 
     /// cos(theta - phi) = dr (a.d) / (dh rho) along the profile; see `S3::rev_silhouette`.
-    fn silhouette(&self, d: Vec3) -> Vec<(C3, f64)> {
+    fn silhouette(&self, d: Vec3) -> Vec<(C3, f64, Vec<f64>)> {
         let (d1, d2, da) = (d.dot(self.e1), d.dot(self.e2), d.dot(self.a));
         let rho = (d1 * d1 + d2 * d2).sqrt();
         let phi = det::atan2(d2, d1);
@@ -1339,15 +1341,19 @@ impl Rev {
                             range: [0., TAU],
                         },
                         0.,
+                        Vec::new(),
                     ));
                 }
             }
             return out;
         }
+        // Where the profile runs radially (dh = 0), seen square to the axis.
+        let mut level = Vec::new();
         if da.abs() <= 1e-12 {
             // Square to the axis: where the profile runs radially (dh = 0) the normal is the
             // axis, square to d for every angle, so the whole parallel circle is a silhouette.
-            for s0 in self.roots(&ss, 1) {
+            level = self.roots(&ss, 1);
+            for &s0 in &level {
                 let [r, h] = self.rh(s0);
                 if r > 1e-12 {
                     out.push((
@@ -1359,6 +1365,7 @@ impl Rev {
                             range: [0., TAU],
                         },
                         0.,
+                        Vec::new(),
                     ));
                 }
             }
@@ -1370,7 +1377,10 @@ impl Rev {
             // Square to the axis the silhouette is where the meridian plane faces d sideways:
             // h' (d1 cos θ + d2 sin θ) = r' (a.d) = 0 at θ = φ ± π/2 for every profile point.
             // A profile in one half-plane through the axis is then the silhouette turned there,
-            // exactly: the profile curve itself under a rotation.
+            // exactly: the profile curve itself under a rotation. Along d the
+            // surface curves with its parallel circle: the line of sight stays outside the body
+            // where the normal points away from the axis, and enters it where the normal points to
+            // the axis. That changes only where dh = 0, on the parallel circle found above.
             if let Some(at) = self.meridian_angle() {
                 for sign in [1., -1.] {
                     let turn = phi + sign * std::f64::consts::FRAC_PI_2 - at;
@@ -1379,7 +1389,7 @@ impl Rev {
                     let dir = move |v: Vec3| v * c + a.cross(v) * s + a * (a.dot(v) * (1. - c));
                     let point = move |p: Vec3| o + dir(p - o);
                     if let Ok(turned) = self.profile.placed(&point, &dir) {
-                        out.push((turned, 0.));
+                        out.push((turned, 0., level.clone()));
                     }
                 }
                 return out;
@@ -1449,7 +1459,7 @@ impl Rev {
                         };
                         dev = dev.max(at(sign, 0.5 * (a + b)).dist_to_segment(*pa, *pb));
                     }
-                    out.push((C3::Polyline(pts), dev));
+                    out.push((C3::Polyline(pts), dev, Vec::new()));
                 }
                 run.clear();
             };
