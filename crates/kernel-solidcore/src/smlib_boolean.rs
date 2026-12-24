@@ -126,6 +126,11 @@ mod smlib {
         }
     }
 
+    /// The body of a union, for [`second_held`].
+    fn the_body(made: &Body) -> Option<&Body> {
+        Some(made)
+    }
+
     /// The kernel's work units ([`solidcore_ops::fuel`]) each call of a second try may spend.
     const SECOND_WORK: u64 = 100_000;
 
@@ -165,7 +170,7 @@ mod smlib {
             let Some(near) = unless_stopped(other.exact_bounds())? else { continue };
             let spacing = other.size() / (POINTS as f64).sqrt();
             let Some(samples) = unless_stopped(of.area_samples(spacing, POINTS))? else { continue };
-            points.extend(samples.points.iter().map(|p| p.point).filter(|p| near.contains(Vec3::from(*p))));
+            points.extend(samples.points.iter().map(|p| p.point).filter(|p| near.contains(solidcore_record::Vec3::from(*p))));
         }
         Ok(unless_stopped(refuting(a, b, op, Some(made), &points))?.flatten().is_some())
     }
@@ -409,7 +414,7 @@ mod smlib {
         let lost = |r: &Result<Body>| guarded && r.as_ref().is_ok_and(|made| lost_a_piece(made, bodies));
         let contacts = || {
             solidcore_ops::session::settling_contacts(
-                || second_held(bodies, BoolOp::Union, || union_all_as_read(bodies), Some),
+                || second_held(bodies, BoolOp::Union, || union_all_as_read(bodies), the_body),
                 |r| stands(r.as_ref().map(Some)) && !lost(r),
             )
         };
