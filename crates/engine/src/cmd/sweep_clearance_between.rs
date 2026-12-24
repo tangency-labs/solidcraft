@@ -18,10 +18,11 @@
 //! measured at the positions tried alone, and its reply is not certain.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use cad_geom::affine::{IDENTITY, translation_of};
-use cad_geom::travel_bound::{box_over_slide, gap_ceiling, gap_floor, moved_apart};
+use cad_geom::travel_bound::{box_over_slide, gap_ceiling, gap_floor, moved_apart, slide_per_unit};
+use cad_geom::triangle_parts::{TrianglePart, triangle_parts};
 use solidcraft_doc::joints::JointKind;
 use solidcraft_doc::{Mat, ModelBody, mat_inverse, mat_mul};
 use solidcraft_geom::mesh_distance::{TriangleSet, box_gap};
@@ -49,8 +50,12 @@ const SEARCH_S: f64 = if cfg!(target_arch = "wasm32") { 10.0 } else { 60.0 };
 /// The nearest pairs, by their boxes, tried for a first gap that tells how far apart a pair may be
 /// and still hold the least one.
 const NEAREST_TRIED: usize = 16;
-/// Most halvings of one pair's stretches that lie between two positions where it is too close, to
-/// find where it comes free in between. Past it the stretch counts as too close throughout.
+/// The longest travel, in tolerances, between two neighbouring positions where a pair is too close
+/// that is given as too close throughout. A shorter free stretch between them may not be listed.
+const SHORT_FREE: f64 = 10.0;
+/// Halvings of one pair's stretches longer than [`SHORT_FREE`] that lie between two positions
+/// where it is too close, to find where it comes free in between. No round of them is begun past
+/// it (a round begun is finished), and the pair is not certain while such a stretch is left.
 const MAX_WINDOWS: usize = 32;
 /// Where the probe that tells the moving parts from the others is taken, as a share of the sweep:
 /// not a simple fraction, so that it falls on no position of an even step.
@@ -153,15 +158,11 @@ impl Course {
         Ok((course, kept))
     }
 
-    /// What a joint that slides moves its part by for each unit of its value: the way the moving
-    /// body that went farthest is from where it was.
+    /// What a joint that slides moves its part by for each unit of its value, told from the moving
+    /// bodies at the probe.
     fn slid_by(&self, sweep: &Sweep, placed: &[(f64, HashMap<String, Mat>)]) -> Option<Vec3> {
-        let (x, placed) = placed.get(1).filter(|(x, _)| (x - self.from).abs() > 0.0)?;
-        let gone = sweep.moving.iter().filter_map(|name| {
-            let m = mat_mul(placed.get(name)?, &self.bodies.get(name)?.back);
-            Some(Vec3::new(m[3][0], m[3][1], m[3][2]))
-        });
-        gone.max_by(|a, b| a.len2().total_cmp(&b.len2())).map(|way| way * (1.0 / (x - self.from)))
+        let (x, placed) = placed.get(1)?;
+        slide_per_unit(sweep.moving.iter().filter_map(|name| Some([self.bodies.get(name)?.back, *placed.get(name)?])), x - self.from)
     }
 
     /// Whether body `name` is, at position `x`, where it is when it `goes` so.
@@ -331,6 +332,8 @@ impl Point {
     fn of(x: f64, seen: Seen) -> Self {
         let (lo, hi) = match seen {
             Seen::Overlap => (0.0, 0.0),
+            // The faces may stand as far apart as the triangles stand off them.
+            Seen::MeshOverlap { off } => (0.0, off + SLACK),
             Seen::Gap(g) => (g.distance - g.off - SLACK, g.distance + g.off + SLACK),
             Seen::Unchecked => (f64::NEG_INFINITY, f64::INFINITY),
         };
@@ -343,7 +346,7 @@ impl Point {
 
     fn distance(&self) -> Option<f64> {
         match self.seen? {
-            Seen::Overlap => Some(0.0),
+            Seen::Overlap | Seen::MeshOverlap { .. } => Some(0.0),
             Seen::Gap(g) => Some(g.distance),
             Seen::Unchecked => None,
         }
@@ -352,8 +355,14 @@ impl Point {
     fn off(&self) -> f64 {
         match self.seen {
             Some(Seen::Gap(g)) => g.off,
+            Some(Seen::MeshOverlap { off }) => off,
             _ => 0.0,
         }
+    }
+
+    /// Whether it was measured on triangles.
+    fn on_triangles(&self) -> bool {
+        matches!(self.seen, Some(Seen::Gap(Gap { exact: false, .. }) | Seen::MeshOverlap { .. }))
     }
 }
 
@@ -374,6 +383,8 @@ enum Stretch {
     Halve(Halve),
     /// Something may lie in it that halving it does not find.
     Open,
+    /// Too close at both ends, and too long to be given as too close throughout.
+    Long,
 }
 
 /// One pair followed over the sweep.
@@ -438,8 +449,11 @@ impl Track {
             (Some(x), Some(y)) if x != y => Stretch::Halve(Halve::Gap),
             (Some(false), _) if near => Stretch::Halve(Halve::Gap),
             _ if lower => Stretch::Halve(Halve::Gap),
-            (Some(true), _) if self.windows < MAX_WINDOWS && gap_ceiling(p.hi, q.hi, travel) >= aim.threshold => Stretch::Halve(Halve::Window),
-            _ => Stretch::Settled,
+            (Some(false), _) => Stretch::Settled,
+            // Too close at both ends. It is so throughout, or free for a short way at most.
+            _ if gap_ceiling(p.hi, q.hi, travel) < aim.threshold || travel <= SHORT_FREE * aim.tolerance => Stretch::Settled,
+            _ if self.windows < MAX_WINDOWS => Stretch::Halve(Halve::Window),
+            _ => Stretch::Long,
         }
     }
 
@@ -474,11 +488,16 @@ impl Track {
     fn result(&self, course: &Course, aim: Aim) -> Between {
         let least = self.least();
         let mut floor = self.points.iter().map(|p| p.lo).fold(f64::INFINITY, f64::min);
-        let mut open = false;
+        let (mut open, mut long) = (false, false);
         for two in self.points.windows(2) {
             let [p, q] = two else { continue };
             floor = floor.min(self.floor(course, p, q));
-            open |= matches!(self.stretch(course, aim, least.unwrap_or(0.0), p, q), Stretch::Open | Stretch::Halve(Halve::Gap));
+            match self.stretch(course, aim, least.unwrap_or(0.0), p, q) {
+                Stretch::Settled => {}
+                // The halvings, the measurements or the time ran out before it was looked at.
+                Stretch::Long | Stretch::Halve(Halve::Window) => long = true,
+                Stretch::Open | Stretch::Halve(_) => open = true,
+            }
         }
         let mut too_close: Vec<[f64; 2]> = Vec::new();
         let mut run: Option<[f64; 2]> = None;
@@ -500,6 +519,8 @@ impl Track {
             Some("some positions could not be measured")
         } else if open {
             Some("the measurements or the time ran out before every stretch was settled")
+        } else if long {
+            Some("the pair may come free within a stretch given as too close: not every part of it was looked at")
         } else if off > aim.tolerance / 2.0 {
             // The other half is left to the travel between two positions.
             Some("measured on triangles that stand off the faces by more than half the tolerance")
@@ -514,7 +535,7 @@ impl Track {
             at_least: least.map(|least| if floor.is_nan() { 0.0 } else { floor.clamp(0.0, least) }),
             too_close,
             uncertain,
-            exact: self.points.iter().all(|p| !matches!(p.seen, Some(Seen::Gap(Gap { exact: false, .. })))),
+            exact: !self.points.iter().any(Point::on_triangles),
         }
     }
 }
@@ -766,7 +787,24 @@ fn nearest<'a>(s: &Session, sweep: &'a Sweep, course: &Course, from: f64, to: f6
 /// it is.
 struct MeshSides {
     tolerance: f64,
-    kept: HashMap<String, (solidcraft_kernel::Body, Arc<TriangleSet>, f64)>,
+    kept: HashMap<String, Arc<Side>>,
+}
+
+/// One body's triangles in the world.
+struct Side {
+    /// The body they are of.
+    body: solidcraft_kernel::Body,
+    set: TriangleSet,
+    /// How far they stand off its faces at most.
+    off: f64,
+    parts: OnceLock<Vec<TrianglePart>>,
+}
+
+impl Side {
+    /// Its connected parts, worked out once.
+    fn parts(&self) -> &[TrianglePart] {
+        self.parts.get_or_init(|| triangle_parts((0u32..).map_while(|t| self.set.triangle(t))))
+    }
 }
 
 impl MeshSides {
@@ -775,27 +813,28 @@ impl MeshSides {
     /// than the ones it is shown with. Triangles that touch cannot be told from ones that cross:
     /// both count as an overlap.
     fn measure(&mut self, a: &ModelBody, b: &ModelBody) -> Seen {
-        let (Some((of_a, off_a)), Some((of_b, off_b))) = (self.side(a), self.side(b)) else { return Seen::Unchecked };
-        let Some(d) = of_a.closest(&of_b, f64::INFINITY) else { return Seen::Unchecked };
+        let (Some(of_a), Some(of_b)) = (self.side(a), self.side(b)) else { return Seen::Unchecked };
+        let Some(d) = of_a.set.closest(&of_b.set, f64::INFINITY) else { return Seen::Unchecked };
+        let off = of_a.off + of_b.off;
         if d.distance <= SLACK {
-            return Seen::Overlap;
+            return Seen::MeshOverlap { off };
         }
-        for ((outer, bounds), inner) in [((a, &of_a), &of_b), ((b, &of_b), &of_a)] {
+        for (outer, bounds, inner) in [(a, &of_a, &of_b), (b, &of_b, &of_a)] {
             match holds(outer, bounds, inner) {
-                Some(true) => return Seen::Overlap,
+                Some(true) => return Seen::MeshOverlap { off },
                 Some(false) => {}
                 None => return Seen::Unchecked,
             }
         }
-        Seen::Gap(Gap { distance: d.distance, near: Some([d.a, d.b]), off: off_a + off_b, exact: false })
+        Seen::Gap(Gap { distance: d.distance, near: Some([d.a, d.b]), off, exact: false })
     }
 
-    /// The body's triangles in the world, and how far they stand off its faces at most.
-    fn side(&mut self, b: &ModelBody) -> Option<(Arc<TriangleSet>, f64)> {
-        if let Some((of, set, off)) = self.kept.get(&b.name)
-            && of.same(&b.body)
+    /// The body's triangles.
+    fn side(&mut self, b: &ModelBody) -> Option<Arc<Side>> {
+        if let Some(side) = self.kept.get(&b.name)
+            && side.body.same(&b.body)
         {
-            return Some((set.clone(), *off));
+            return Some(side.clone());
         }
         let own = b.body.is_mesh();
         if !own && b.body.unmeshed_faces() > 0 {
@@ -804,23 +843,33 @@ impl MeshSides {
         // A mesh body gives its own triangles, whatever the tolerance.
         let shown = b.display_tol();
         let chord = (self.tolerance / 2.0).clamp(shown / 20.0, shown);
-        let set = Arc::new(TriangleSet::new(&b.body.mesh(&solidcraft_kernel::MeshTolerance::chord(chord)).ok()?));
+        let set = TriangleSet::new(&b.body.mesh(&solidcraft_kernel::MeshTolerance::chord(chord)).ok()?);
         let off = if own { 0.0 } else { chord };
-        self.kept.insert(b.name.clone(), (b.body.clone(), set.clone(), off));
-        Some((set, off))
+        let side = Arc::new(Side { body: b.body.clone(), set, off, parts: OnceLock::new() });
+        self.kept.insert(b.name.clone(), side.clone());
+        Some(side)
     }
 }
 
-/// Whether the body `outer`, whose triangles are clear of `inner`'s, holds them. `None`: it cannot
-/// be told, since an open body has no inside.
-fn holds(outer: &ModelBody, bounds: &TriangleSet, inner: &TriangleSet) -> Option<bool> {
-    let (out, within) = (bounds.bounds(), inner.bounds());
-    if out.union(&within) != out {
+/// Whether the body `outer`, whose triangles `bounds` are clear of `inner`'s, holds any of them. A
+/// connected part of them is inside it or outside as a whole, so one corner tells it; another part
+/// may lie elsewhere. `None`: it cannot be told, since an open body has no inside, or the call was
+/// cancelled.
+fn holds(outer: &ModelBody, bounds: &Side, inner: &Side) -> Option<bool> {
+    let out = bounds.set.bounds();
+    if !out.meets(&inner.set.bounds()) {
         return Some(false);
     }
-    let [corner, ..] = inner.triangle(0)?;
-    if !outer.is_closed() {
-        return None;
+    let mut told = true;
+    for part in inner.parts().iter().filter(|part| out.union(&part.bounds) == out) {
+        if !outer.is_closed() || solidcraft_kernel::watch::cancelled() {
+            return None;
+        }
+        match outer.body.classify_point(part.corner) {
+            Ok(PointClass::Inside) => return Some(true),
+            Ok(_) => {}
+            Err(_) => told = false,
+        }
     }
-    outer.body.classify_point(corner).ok().map(|class| class == PointClass::Inside)
+    told.then_some(false)
 }

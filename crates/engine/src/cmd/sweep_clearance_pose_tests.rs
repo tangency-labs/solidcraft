@@ -54,6 +54,27 @@ fn measurements_that_run_out_leave_a_range() {
     assert!(floor <= want + 1e-6 && want <= least + 1e-6 && least - floor <= 0.01 + 1e-5, "{r}");
 }
 
+/// Measurements that run out before a stretch too close at both ends is halved leave it open: the
+/// pair may come free in it. `BB` slid 12 to 28 mm toward `BA` is in it all the way (from 10 to
+/// 30). One measurement for the first gap and one at each end are all there are. With enough of
+/// them the 16 mm are halved to pieces of 2, ten times the tolerance.
+#[test]
+fn measurements_that_run_out_in_a_stretch_too_close_leave_it_open() {
+    let mut s = three_blocks();
+    let b = occurrence(&s, "B");
+    let p = json!({"occurrence": b, "direction": [-1, 0, 0], "from": 12, "to": 28, "step": 16, "against": ["BA"], "gap_tolerance": 0.2});
+    let limit = pose_counts::MeasurementLimitGuard::set(3);
+    let r = run(&mut s, SWEEP, p.clone());
+    let pair = &r["pairs"][0];
+    assert_eq!((&pair["min_clearance"], &pair["too_close"]), (&json!(0.0), &json!([[12.0, 28.0]])), "{r}");
+    assert_eq!((&r["certain"], &pair["certain"]), (&json!(false), &json!(false)), "{r}");
+    assert!(pair["uncertain"].as_str().unwrap().contains("may come free"), "{r}");
+    assert!(r["measurements"].as_u64().unwrap() <= 3, "{r}");
+    drop(limit);
+    let r = run(&mut s, SWEEP, p);
+    assert_eq!((&r["certain"], &r["pairs"][0]["too_close"]), (&json!(true), &json!([[12.0, 28.0]])), "with enough of them: {r}");
+}
+
 /// Stopped at any point, a sweep followed between its positions is refused whole and leaves the
 /// design as it was.
 #[test]
@@ -210,6 +231,7 @@ fn seen_list(m: &HashMap<(String, String), Seen>) -> Vec<String> {
         .iter()
         .map(|((a, b), seen)| match seen {
             Seen::Overlap => format!("{a} {b} overlap"),
+            Seen::MeshOverlap { off } => format!("{a} {b} mesh overlap {:x}", off.to_bits()),
             Seen::Gap(g) => format!("{a} {b} gap {:x}", g.distance.to_bits()),
             Seen::Unchecked => format!("{a} {b} unchecked"),
         })

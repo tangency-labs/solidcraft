@@ -284,19 +284,23 @@ pub struct SweepPair {
     pub min_clearance_at_least: Option<f64>,
     /// With `gap_tolerance`: every stretch of the sweep where they overlap or are closer than
     /// `clearance`, `[first, last]` in sweep order. Each end is the clear position next to it, at
-    /// most `gap_tolerance` of travel outside the true one. Two with a short free stretch between
-    /// them may be given as one. One no longer than `gap_tolerance`, in which the gap goes below
-    /// `clearance` by less than half of it, may be missing: `min_clearance_at_least` is then below
-    /// `clearance`.
+    /// most `gap_tolerance` of travel outside the true one. Two that are less than ten times
+    /// `gap_tolerance` of travel apart may be given as one; where a longer free stretch between
+    /// them is not ruled out, `certain` is false. One no longer than `gap_tolerance`, in which the
+    /// gap goes below `clearance` by less than half of it, may be missing: `min_clearance_at_least`
+    /// is then below `clearance`, or 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub too_close: Option<Vec<[f64; 2]>>,
-    /// With `gap_tolerance`: whether the least gap and the stretches are known to it.
+    /// With `gap_tolerance`: whether the least gap and the stretches are known to it. False too
+    /// where they may come free for ten times `gap_tolerance` or more within a stretch of
+    /// `too_close`: a long one is looked at in a limited number of places.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certain: Option<bool>,
     /// Why `certain` is false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uncertain: Option<String>,
-    /// False when the gaps were measured on triangles: a mesh body's own, a solid's display mesh.
+    /// False when a gap or an overlap was measured on triangles: a mesh body's own, a solid's
+    /// display mesh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact: Option<bool>,
 }

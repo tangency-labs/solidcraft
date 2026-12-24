@@ -551,6 +551,111 @@ fn a_mesh_body_is_measured_on_its_triangles() {
     }
 }
 
+/// The STL text of the boxes from `min` to `max`, one after the other.
+fn boxes_stl(boxes: &[[[i32; 3]; 2]]) -> String {
+    #[rustfmt::skip]
+    const TRIANGLES: [[usize; 3]; 12] = [
+        [0, 2, 3], [0, 3, 1], [4, 5, 7], [4, 7, 6], [0, 1, 5], [0, 5, 4],
+        [2, 6, 7], [2, 7, 3], [0, 4, 6], [0, 6, 2], [1, 3, 7], [1, 7, 5],
+    ];
+    let mut stl = String::from("solid boxes\n");
+    for ends in boxes {
+        // Corner `i` takes its x, y and z from the box's `max` where bit 0, 1 and 2 of it is set.
+        let corner = |i: usize| (0..3).map(|k| ends[(i >> k) & 1][k].to_string()).collect::<Vec<_>>().join(" ");
+        for t in TRIANGLES {
+            let corners: String = t.iter().map(|&i| format!("vertex {}\n", corner(i))).collect();
+            stl += &format!("facet normal 0 0 0\nouter loop\n{corners}endloop\nendfacet\n");
+        }
+    }
+    stl + "endsolid boxes\n"
+}
+
+/// The cube `Block` on the origin in the component `Carriage`, and a mesh body of `boxes` in the
+/// component `Scan`; the mesh body's name too.
+fn carriage_and_scan(test: &str, boxes: &[[[i32; 3]; 2]]) -> (Session, String) {
+    let dir = std::env::temp_dir().join(format!("solidcraft-sweep-{test}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("boxes.stl");
+    std::fs::write(&path, boxes_stl(boxes)).unwrap();
+    let mut s = crate::session();
+    block(&mut s, "Carriage", "Block", 0.0);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Scan"}));
+    run(&mut s, "file.insert_mesh", json!({"path": path.to_string_lossy()}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let _ = std::fs::remove_dir_all(&dir);
+    let meshes: Vec<String> = s.world_state().unwrap().bodies.iter().filter(|b| b.body.is_mesh()).map(|b| b.name.clone()).collect();
+    assert_eq!(meshes.len(), 1, "one mesh body holds all the boxes: {meshes:?}");
+    (s, meshes[0].clone())
+}
+
+/// One mesh body of two cubes far apart: `Block`, x 36 to 46 at the first position and 42 to 52 at
+/// the last, holds the second one (x 43 to 45, y and z 4 to 6) all the way without touching its
+/// triangles, at least 1 mm away. The first one, beside it, tells nothing of the second.
+#[test]
+fn a_mesh_with_one_part_inside_a_body_overlaps_it() {
+    let (mut s, mesh) = carriage_and_scan("parts", &[[[30, 30, 2], [32, 32, 4]], [[43, 4, 4], [45, 6, 6]]]);
+    for (moved, direction) in [("Carriage", 1), ("Scan", -1)] {
+        let o = occurrence(&s, moved);
+        let r = run(&mut s, SWEEP, json!({"occurrence": o, "direction": [direction, 0, 0], "from": 36, "to": 42, "step": 3, "gap_tolerance": 0.1}));
+        let p = pair(&r, if moved == "Scan" { &mesh } else { "Block" }, if moved == "Scan" { "Block" } else { &mesh });
+        assert_eq!((f(&p["min_clearance"]), f(&p["min_clearance_at_least"]), stretches(p)), (0.0, 0.0, vec![[36.0, 42.0]]), "{p}");
+        assert_eq!((&p["exact"], &p["certain"]), (&json!(false), &json!(true)), "{p}");
+    }
+}
+
+/// A mesh bar (x 43 to 45, y 4 to 6, z -5 to 15) goes right through `Block` at every position:
+/// the overlap is one of triangles, and the reply says so. `Block`'s own stand off its faces by a
+/// twentieth of its display tolerance at least (its diagonal of 17.3 mm / 1000 / 20 = 0.00087),
+/// which is more than half of a `gap_tolerance` of 0.0005: the pair is then not certain.
+#[test]
+fn an_overlap_of_triangles_is_not_exact() {
+    let (mut s, mesh) = carriage_and_scan("bar", &[[[43, 4, -5], [45, 6, 15]]]);
+    let o = occurrence(&s, "Carriage");
+    let mut call = json!({"occurrence": o, "direction": [1, 0, 0], "from": 36, "to": 42, "step": 3, "gap_tolerance": 0.1});
+    let r = run(&mut s, SWEEP, call.clone());
+    let p = pair(&r, "Block", &mesh);
+    assert_eq!((f(&p["min_clearance"]), stretches(p)), (0.0, vec![[36.0, 42.0]]), "{p}");
+    assert_eq!((&p["exact"], &p["certain"]), (&json!(false), &json!(true)), "{p}");
+    (call["to"], call["step"], call["gap_tolerance"]) = (json!(36.004), json!(0.004), json!(0.0005));
+    let r = run(&mut s, SWEEP, call);
+    let p = pair(&r, "Block", &mesh);
+    assert_eq!((&p["exact"], &p["certain"], &r["certain"]), (&json!(false), &json!(false), &json!(false)), "{r}");
+    assert!(p["uncertain"].as_str().unwrap_or_default().contains("triangles"), "{p}");
+}
+
+/// A 0.5 mm slat (x 1 to 1.5) slid through a beam (x 0 to 131) is free only in the beam's slot,
+/// x 33.5 to 35: from 33.5 - 1 = 32.5 to 35 - 1.5 = 33.5. From 0 to 128 it is too close at both
+/// ends, so the stretch is halved, and with it all its pieces: after 1, 2, 4, 8 and 16 halvings,
+/// 31 in all, one more round is begun, whose 32 leave the pieces 128 / 64 = 2 mm long. Every
+/// position measured is thus a multiple of 2, and none lies in the slot: not certain. From 32 to
+/// 34 the first halving, at 33, finds it.
+#[test]
+fn a_long_stretch_that_may_come_free_is_not_certain() {
+    let mut s = crate::session();
+    for (component, body, corner, size) in [("Slats", "Slat", [1, 2, 2], [0.5, 8.0, 8.0]), ("Beams", "Beam", [0, 0, 0], [131.0, 12.0, 12.0])] {
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.create", json!({"name": component}));
+        run(&mut s, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner, "body_name": body}));
+    }
+    run(&mut s, "solid.box", json!({"length": 1.5, "width": 10, "height": 12, "corner": [33.5, 1, 1], "operation": "cut", "targets": ["Beam"]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let o = occurrence(&s, "Slats");
+    let mut call = json!({"occurrence": o, "direction": [1, 0, 0], "from": 0, "to": 128, "step": 128, "gap_tolerance": 0.01});
+    let r = run(&mut s, SWEEP, call.clone());
+    let p = pair(&r, "Slat", "Beam");
+    assert_eq!((f(&p["min_clearance"]), stretches(p)), (0.0, vec![[0.0, 128.0]]), "{p}");
+    assert_eq!((&p["certain"], &r["certain"]), (&json!(false), &json!(false)), "{r}");
+    assert!(p["uncertain"].as_str().unwrap_or_default().contains("may come free"), "{p}");
+
+    (call["from"], call["to"], call["step"]) = (json!(32), json!(34), json!(2));
+    let r = run(&mut s, SWEEP, call);
+    let close = stretches(pair(&r, "Slat", "Beam"));
+    assert!(close.len() == 2 && encloses(close[0], [32.0, 32.5], 0.01) && encloses(close[1], [33.5, 34.0], 0.01), "{r}");
+    assert_eq!(r["certain"], true, "{r}");
+}
+
 /// Only a slide is followed between its positions so far. A joint that turns is measured at the
 /// positions tried alone, as without `gap_tolerance`; the reply says so and is not certain.
 #[test]

@@ -19,7 +19,7 @@ use std::f64::consts::{FRAC_PI_4, TAU};
 
 use cad_values::Vec3;
 
-use crate::affine::{Matrix, apply_point, rotation};
+use crate::affine::{Matrix, apply_point, concat, rotation};
 use crate::det;
 use crate::values::Aabb3;
 use crate::vec_geom::{Vec3Geom, line_point_distance};
@@ -76,6 +76,23 @@ fn greatest_at_a_corner(b: &Aabb3, of: impl Fn(Vec3) -> f64) -> f64 {
         p
     });
     most
+}
+
+/// What a part that slides is moved by for each unit of a travel of `travel`, told from bodies
+/// placed at its two ends: `placed` gives, for each body, the inverse of its placement at the
+/// start and its placement at the end. The body that went farthest tells it, so those that stand
+/// still may be among them. `None` without a body or a travel.
+#[must_use]
+pub fn slide_per_unit(placed: impl IntoIterator<Item = [Matrix; 2]>, travel: f64) -> Option<Vec3> {
+    if !(travel.is_finite() && travel != 0.0) {
+        return None;
+    }
+    let ways = placed.into_iter().map(|[back, now]| {
+        let [_, _, _, [x, y, z, _]] = concat(&back, &now);
+        Vec3::new(x, y, z)
+    });
+    ways.max_by(|a, b| a.len2().total_cmp(&b.len2()))
+        .map(|way| way * (1.0 / travel))
 }
 
 /// The box holding every point of `b` while it slides along `along` from `from` to `to` (in
@@ -205,6 +222,34 @@ mod tests {
         let mut broken = IDENTITY;
         broken[3][0] = f64::NAN;
         assert_eq!(moved_apart(&b, &IDENTITY, &broken), f64::INFINITY);
+    }
+
+    /// Two bodies placed 5 mm along x, and turned there, at the start: the one stands still, the
+    /// other goes from (5, 0, 0) to (8, 4, 0) over a travel of -2, so 1.5 and 2 mm back for each
+    /// unit. Its turn does not count.
+    #[test]
+    fn the_body_that_went_farthest_tells_the_slide() {
+        let quarter = |way: f64| {
+            rotation([0.0; 3], [0.0, 0.0, 1.0], way * std::f64::consts::FRAC_PI_2).unwrap()
+        };
+        let start = concat(&quarter(1.0), &translation_of([5.0, 0.0, 0.0]));
+        let back = concat(&translation_of([-5.0, 0.0, 0.0]), &quarter(-1.0));
+        let end = concat(&quarter(1.0), &translation_of([8.0, 4.0, 0.0]));
+        let (still, gone) = ([back, start], [back, end]);
+        for placed in [[still, gone], [gone, still]] {
+            let along = slide_per_unit(placed, -2.0).unwrap();
+            assert!(
+                along.distance(Vec3::new(-1.5, -2.0, 0.0)) < 1e-12,
+                "{along:?}"
+            );
+        }
+        assert_eq!(
+            slide_per_unit([still], 3.0).map(|v| v.len() < 1e-12),
+            Some(true)
+        );
+        assert_eq!(slide_per_unit([], 3.0), None);
+        assert_eq!(slide_per_unit([gone], 0.0), None);
+        assert_eq!(slide_per_unit([gone], f64::NAN), None);
     }
 
     #[test]
