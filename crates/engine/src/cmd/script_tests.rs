@@ -257,6 +257,47 @@ fn units_materials_and_rules_come_back() {
     assert_eq!(a, b, "mass comes from the replayed material");
 }
 
+/// A design material's look keeps its surface response (`pbr`), a look with a label no library of
+/// the app has (one `library.apply` leaves) replays as its colour and response, and the engineering
+/// card comes back. The script used to carry the colour and opacity alone, and its replay stopped
+/// at a look with an unknown label.
+#[test]
+fn a_materials_surface_response_look_name_and_card_come_back() {
+    use solidcraft_doc::pbr_appearance::PbrParameters;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+    run(
+        &mut s,
+        "material.create",
+        json!({"name": "Glossy", "density_g_cm3": 2.0, "color": "#805030", "pbr": {"metallic": 0.5, "roughness": 0.4, "dielectric_ior": 1.5}}),
+    );
+    run(&mut s, "material.create", json!({"name": "Timber", "density_g_cm3": 0.8, "color": "#b47846"}));
+    // As `library.apply` leaves a material: its look keeps the label the library entry gave it.
+    if let Some(look) = s.doc_mut().user_materials.get_mut(1).and_then(|m| m.appearance.as_mut()) {
+        look.name = "Timber tint".into();
+        look.pbr = PbrParameters::new(0.0, 0.65, 1.4).ok();
+    }
+    let card = json!({"schema_version": 1, "designation": "Original synthetic candidate", "family": "other",
+        "sources": [{"id": "fixture", "title": "Original invented density", "kind": "illustrative", "license": "MIT"}],
+        "properties": [{"source_id": "fixture", "conditions": {"temperature_k": 293.15, "state": "synthetic"}, "data": {"kind": "density", "kg_m3": 700.0}}]});
+    run(&mut s, "material.create", json!({"name": "Carded", "density_g_cm3": 0.7, "physical_card": card}));
+    run(&mut s, "material.assign", json!({"bodies": ["Cube"], "material": "Timber"}));
+    let exported = run(&mut s, "timeline.export_script", json!({}));
+    let t = replay(&serde_json::from_str(&exported["script"].to_string()).unwrap());
+    assert_eq!(t.doc.user_materials.len(), 3);
+    for (a, b) in s.doc.user_materials.iter().zip(&t.doc.user_materials) {
+        assert_eq!(a.name, b.name);
+        assert_eq!(a.density, b.density, "{}", a.name);
+        assert_eq!(a.physical_card, b.physical_card, "{}", a.name);
+        let values = |m: &solidcraft_doc::UserMaterial| m.appearance.as_ref().map(|l| (l.color, l.opacity, l.pbr));
+        assert_eq!(values(a), values(b), "{}", a.name);
+    }
+    assert_eq!(t.doc.materials, s.doc.materials);
+    // The one thing a replay cannot give back is a look's label, and the reply says so.
+    let omitted: Vec<&str> = exported["omitted"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    assert_eq!(omitted, ["look name `Timber tint` of material `Timber`"]);
+}
+
 #[test]
 fn design_properties_come_back_and_odd_keys_are_listed() {
     let mut s = Session::default();
@@ -421,7 +462,9 @@ fn what_no_step_makes_is_listed_as_left_out() {
     run(&mut s, "drawing.create", json!({}));
     run(&mut s, "drawing.close", json!({}));
     run(&mut s, "note.add", json!({"text": "deburr", "anchor": [0, 0, 10]}));
-    run(&mut s, "weld.create", json!({"weld_type": "fillet"}));
+    // a weld must be placed: on a T joint of its own, clear of the box
+    let weld = crate::tests::tee_weld(&mut s, 1, json!({}));
+    run(&mut s, "weld.create", weld);
     run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}));
     run(&mut s, "body.collision", json!({"body": "Body1", "shape": "box"}));
     run(&mut s, "body.edge_lines", json!({"body": "Body1", "show": false}));
@@ -433,6 +476,25 @@ fn what_no_step_makes_is_listed_as_left_out() {
     s.doc_mut().named_selections.push(solidcraft_doc::NamedSelection { name: "Top".into(), items: Vec::new(), generated: false });
     s.doc_mut().plane_extents.insert(1, [0.0, 0.0, 10.0, 10.0]);
     s.doc_mut().plugin_data.insert("acme.tool/state.json".into(), Vec::from(*b"{}").into());
+    s.doc_mut().bend_notes.push(solidcraft_doc::bend_notes::BendNote {
+        id: solidcraft_doc::ids::ObjectId::numbered(90),
+        component: 0,
+        face: solidcraft_doc::model_ref::ModelFace { body: "Body1".into(), origin_feature: 1, name: "F1:+z".into(), path: Vec::new() },
+        plane: None,
+        at: None,
+        hidden: false,
+    });
+    s.doc_mut().plugin_screens.insert(
+        "acme.screen".into(),
+        solidcraft_doc::config::ConfigFaceTarget {
+            body: "Body1".into(),
+            origin_feature: 1,
+            name: "F1:+z".into(),
+            point: cad_values::Vec3::new(0.0, 0.0, 10.0),
+            certificate: None,
+        },
+    );
+    s.doc_mut().file_materials.insert("Body1".into(), "Steel".into());
     let r = run(&mut s, "timeline.export_script", json!({}));
     let omitted = r["omitted"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>();
     for what in [
@@ -447,6 +509,9 @@ fn what_no_step_makes_is_listed_as_left_out() {
         "construction plane sizes",
         "the design's Front and Top",
         "plugin data",
+        "bend notes (sheet.bend_notes.add)",
+        "live-canvas plugin screens (plugin.screen)",
+        "materials the imported files gave their bodies",
     ] {
         assert!(omitted.contains(&what), "`{what}` is not listed: {r}");
     }
@@ -462,19 +527,88 @@ fn left_out(s: &mut Session, reason: &str) {
     assert!(t.doc.configs.is_empty(), "the table is left out whole");
 }
 
+/// A text parameter the export leaves out (it reads a parameter the script does not create) is no
+/// column for the replay to configure: the table is left out whole, as for any such column.
 #[test]
-fn a_column_for_a_text_parameter_leaves_the_table_out() {
+fn a_column_for_a_text_parameter_the_script_leaves_out_leaves_the_table_out() {
     let mut s = Session::default();
     plate(&mut s);
-    // The script does not create text parameters, so a replay would have no `Label` to configure.
     s.doc_mut().text_params.push(solidcraft_doc::text_params::TextParam {
-        name: "Label".into(),
-        text: "Plate".into(),
+        name: "Full".into(),
+        text: "'x' + number(ghost, 0)".into(),
         comment: String::new(),
-        built: false,
+        built: true,
     });
+    run(&mut s, "config.configure", json!({"params": ["Full"]}));
+    let r = run(&mut s, "timeline.export_script", json!({}));
+    let omitted = r["omitted"].to_string();
+    assert!(omitted.contains("text parameters built from a parameter the script does not create (Full)"), "{r}");
+    assert!(omitted.contains("configurations (") && omitted.contains("parameter `Full`"), "{r}");
+    let t = replay(&r["script"]);
+    assert!(t.doc.configs.is_empty(), "the table is left out whole");
+}
+
+/// Text parameters replay as `parameters.add` steps: their text (quoted, built from a number and
+/// another text), comment and favourite, the sketch text that reads one, and a configuration
+/// column that sets one. A favourite text parameter used to break the replay at its
+/// `parameters.favorite` step ("unknown parameter"), and a column for one left the table out.
+#[test]
+fn text_parameters_replay() {
+    let mut s = Session::default();
+    plate(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "Label", "expression": "TAG-1", "unit": "text", "comment": "tag", "favorite": true}));
+    run(&mut s, "parameters.add", json!({"name": "Quoted", "expression": "' spaced '", "unit": "text"}));
+    run(&mut s, "parameters.add", json!({"name": "Full", "expression": "Label + '-' + number(w, 0)", "unit": "text"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Words"}));
+    run(&mut s, "sketch.text", json!({"text_expression": "Full", "at": [0, 0], "height": "5 mm"}));
+    run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "config.configure", json!({"params": ["Label"]}));
-    left_out(&mut s, "parameter `Label`");
+    run(&mut s, "config.row", json!({"name": "A", "values": {"param:Label": "TAG-2"}}));
+    let r = run(&mut s, "timeline.export_script", json!({}));
+    assert_eq!(r["omitted"], json!([]), "{r}");
+    let mut t = replay(&r["script"]);
+    assert_eq!(t.doc.text_params, s.doc.text_params);
+    assert_eq!(t.doc.favorites, s.doc.favorites);
+    assert_eq!(t.doc.features, s.doc.features);
+    assert_eq!(t.doc.configs.columns, s.doc.configs.columns);
+    assert_eq!(t.doc.configs.rows.iter().map(|r| &r.name).collect::<Vec<_>>(), s.doc.configs.rows.iter().map(|r| &r.name).collect::<Vec<_>>());
+    run(&mut t, "config.activate", json!({"row": "A"}));
+    run(&mut s, "config.activate", json!({"row": "A"}));
+    assert_eq!(t.doc.text_params, s.doc.text_params);
+    assert_eq!(t.doc.features, s.doc.features);
+}
+
+/// Replays `s`'s script and checks that nothing was left out and the parameters came back.
+#[track_caller]
+fn replays_its_parameters(s: &mut Session) {
+    let r = run(s, "timeline.export_script", json!({}));
+    assert_eq!(r["omitted"], json!([]), "{r}");
+    let t = replay(&r["script"]);
+    assert_eq!(t.doc.text_params, s.doc.text_params);
+    assert_eq!(t.doc.favorites, s.doc.favorites);
+    assert_eq!(t.doc.user_parameter_groups, s.doc.user_parameter_groups);
+    assert_eq!(t.doc.features, s.doc.features);
+}
+
+#[test]
+fn a_text_parameter_in_a_namespace_replays_after_its_namespace() {
+    // The namespace holds nothing but the text parameter.
+    let mut s = Session::default();
+    plate(&mut s);
+    run(&mut s, "parameters.group.create", json!({"name": "Board", "namespace": true}));
+    run(&mut s, "parameters.add", json!({"name": "Board.tag", "expression": "A-1", "unit": "text", "favorite": true}));
+    replays_its_parameters(&mut s);
+
+    // It holds a number and a built text that reads it, and a sketch text reads that one.
+    let mut s = Session::default();
+    plate(&mut s);
+    run(&mut s, "parameters.group.create", json!({"name": "Board", "namespace": true}));
+    run(&mut s, "parameters.add", json!({"name": "Board.pins", "expression": "8", "unit": ""}));
+    run(&mut s, "parameters.add", json!({"name": "Board.tag", "expression": "'P' + number(Board.pins, 0)", "unit": "text"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Words"}));
+    run(&mut s, "sketch.text", json!({"text_expression": "Board.tag", "at": [0, 0], "height": "5 mm"}));
+    run(&mut s, "sketch.finish", json!({}));
+    replays_its_parameters(&mut s);
 }
 
 #[test]
@@ -749,7 +883,11 @@ fn add_resolves_legacy_seed_and_plane_names() {
 /// A script recorded before the point stored with a To construction point stopped naming a face
 /// (#8527) holds a name for that point before the From face's. Replay takes the point's name out,
 /// as opening a saved design does, so the From face keeps its own name; a step this build records
-/// replays unchanged.
+/// replays unchanged. A script that says it is of a format before the change (84), or of the
+/// change's own format written while it was pending without it (85 with an empty
+/// `format_pending`), gets the format's own step instead, and the name is taken out once; one of
+/// that format that has the change, or of a later format that still runs other steps (86), has it
+/// taken out as a script of this build's has (#34235).
 #[test]
 fn add_takes_out_the_names_an_older_script_gave_reference_points() {
     let mut s = Session::default();
@@ -768,8 +906,26 @@ fn add_takes_out_the_names_an_older_script_gave_reference_points() {
     assert_eq!(names.len(), 1, "{names:?}");
     assert!(names[0].starts_with(&format!("F{plate}:")), "{names:?}");
     let recorded = script(&mut s);
-    for (old, kept) in [(json!(["F2:x0", names[0]]), &names), (json!(names), &names)] {
+    use solidcraft_doc::format::format_string;
+    let (older, own, later) = (format_string(84), format_string(85), format_string(86));
+    let (without, with) = (json!([]), json!(["extrude-reference-points-name-no-face"]));
+    let cases = [
+        (json!(["F2:x0", names[0]]), &names, None, None),
+        (json!(names), &names, None, None),
+        (json!(["F2:x0", names[0]]), &names, Some(&older), None),
+        (json!(["F2:x0", names[0]]), &names, Some(&own), Some(&without)),
+        (json!(["F2:x0", names[0]]), &names, Some(&own), Some(&with)),
+        (json!(["F2:x0", names[0]]), &names, Some(&later), None),
+    ];
+    for (old, kept, format, pending) in cases {
         let mut script = recorded.clone();
+        if let Some(format) = format {
+            script["about"]["format"] = json!(format);
+            script["about"].as_object_mut().unwrap().remove("format_pending");
+        }
+        if let Some(pending) = pending {
+            script["about"]["format_pending"] = pending.clone();
+        }
         let step = script["commands"]
             .as_array_mut()
             .unwrap()
@@ -779,7 +935,7 @@ fn add_takes_out_the_names_an_older_script_gave_reference_points() {
         step["params"]["feature"]["face_names"] = old;
         let t = replay(&script);
         let post = t.doc.find_feature("Post").unwrap();
-        assert_eq!(&post.face_names, kept);
+        assert_eq!(&post.face_names, kept, "{format:?} {pending:?}");
         assert!(t.model.result(post.id).is_some_and(|r| r.error.is_none()));
     }
 }
@@ -869,6 +1025,60 @@ fn an_assembly_with_a_joint_and_a_motion_link_replays() {
 
     let mut t = replay(&script);
     same(&mut s, &mut t);
+}
+
+/// A motion link's offset typed as an expression is written as it was typed, and the replayed
+/// link still follows the parameter (#36412): between two sliders (mm) and between two revolute
+/// joints (stored in radians, typed in degrees), one that comes to 0 now included. An offset
+/// given as a number is written as a number, in degrees between revolute joints.
+#[test]
+fn a_motion_link_offset_keeps_its_expression_through_the_replay() {
+    for (kind, value, zero, changed, typed) in [("slider", "10 mm", "0 mm", "25 mm", 7.0), ("revolute", "10 deg", "0 deg", "25 deg", 7.0)] {
+        for (offset, now, after) in [(json!("Phase"), 10.0, 25.0), (json!("Rest"), 0.0, 25.0), (json!(typed), typed, typed)] {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "Phase", "expression": value}));
+            run(&mut s, "parameters.add", json!({"name": "Rest", "expression": zero}));
+            run(&mut s, "component.create", json!({"name": "Base", "grounded": true, "activate": false}));
+            // The parts before the joints, as the script makes them, so the ids come out the same.
+            for part in ["Driver", "Follower"] {
+                run(&mut s, "component.create", json!({"name": part, "activate": false}));
+            }
+            for part in ["Driver", "Follower"] {
+                let frame = json!({"origin": [0, 0, 0], "z": [0, 0, 1], "x": [1, 0, 0]});
+                run(
+                    &mut s,
+                    "joint.create",
+                    json!({"type": kind, "name": format!("{part} joint"), "a": {"occurrence": "Base:1", "frame": frame},
+                    "b": {"occurrence": format!("{part}:1"), "frame": frame}}),
+                );
+            }
+            run(&mut s, "joint.motion_link", json!({"a": "Driver joint", "b": "Follower joint", "ratio": 1, "offset": offset}));
+
+            let script = script(&mut s);
+            let link = script["commands"].as_array().unwrap().iter().find(|c| c["command"] == "joint.motion_link").unwrap();
+            match offset.as_str() {
+                Some(_) => assert_eq!(link["params"]["offset"], offset, "{kind}: {link}"),
+                None => assert!((link["params"]["offset"].as_f64().unwrap() - typed).abs() < 1e-9, "{kind}: {link}"),
+            }
+            // The links alone: a part turned by the link comes back with its frame a rounding off.
+            let mut t = replay(&script);
+            assert_eq!(t.doc.assembly.links, s.doc.assembly.links, "{kind} {offset}");
+            // Where the follower goes when the driver is driven to `at`, in mm or degrees.
+            let follower = |t: &mut Session, at: f64| {
+                run(t, "joint.drive", json!({"joint": "Driver joint", "value": at}));
+                let l = run(t, "joint.list", json!({}));
+                let j = l["joints"].as_array().unwrap().iter().find(|j| j["name"] == "Follower joint").unwrap();
+                j["values"][0]["value"].as_f64().unwrap_or(f64::NAN)
+            };
+            let at = follower(&mut t, 5.0);
+            assert!((at - 5.0 - now).abs() < 1e-6, "{kind} {offset}: {at}");
+            for name in ["Phase", "Rest"] {
+                run(&mut t, "parameters.change", json!({"name": name, "expression": changed}));
+            }
+            let at = follower(&mut t, 6.0);
+            assert!((at - 6.0 - after).abs() < 1e-6, "{kind} {offset} changed: {at}");
+        }
+    }
 }
 
 /// Feature ownership follows the replayed components even when creation
@@ -1547,4 +1757,186 @@ fn rule_lengths_keep_their_size_through_a_script_export_after_a_units_switch() {
     assert!((mm(&t, &sheet.bend_radius) - 0.05).abs() < 1e-9, "sheet bend radius {:?}", sheet.bend_radius);
     assert_eq!(t.doc.plastic.rules[0].draft, s.doc.plastic.rules[0].draft, "an angle is left as stored");
     assert_eq!(sheet.k_factor, s.doc.sheet.rules[0].k_factor, "a unitless field is left as stored");
+}
+
+/// Two circles, radius 4 mm at z 0 and 8 mm at z 12, lofted as a surface `Sheet` with a `g1`
+/// start, as this build lofts it (square ends, #20545), and the script it exports (#34235).
+fn g1_loft() -> (Session, Value) {
+    let mut s = Session::default();
+    for (name, z, radius) in [("A", 0, 4), ("B", 12, 8)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let sections = json!([{"sketch": "A", "profiles": [0]}, {"sketch": "B", "profiles": [0]}]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Sheet", "continuity": ["g1", "g0"], "name": "Loft"}));
+    let script = script(&mut s);
+    (s, script)
+}
+
+/// `script` with its `about.format` set to `format`, or left out with `None`.
+fn at_format(script: &Value, format: Option<Value>) -> Value {
+    let mut script = script.clone();
+    let about = script["about"].as_object_mut().unwrap();
+    about.remove("format_pending");
+    match format {
+        Some(f) => about.insert("format".into(), f),
+        None => about.remove("format"),
+    };
+    script
+}
+
+/// Whether the loft keeps the ends it was saved with before #20545 (`sampled_ends`).
+fn sampled_ends(s: &Session) -> bool {
+    matches!(s.doc.find_feature("Loft").unwrap().kind, solidcraft_doc::FeatureKind::SurfaceLoft { sampled_ends: true, .. })
+}
+
+/// The volume the loft encloses with flat caps on both sections, stitched into one solid.
+fn closed_volume(s: &mut Session) -> f64 {
+    for sketch in ["A", "B"] {
+        run(s, "surface.patch", json!({"sketch": sketch, "profiles": [0], "body_name": format!("Cap{sketch}")}));
+    }
+    run(s, "surface.stitch", json!({"bodies": ["Sheet", "CapA", "CapB"]}));
+    volume(s)
+}
+
+/// A script exported before #20545 (format 80) replays its `g1` surface loft with the sampled
+/// ends that build gave it, as opening a design of that format does (#34235); on main the replay
+/// built the square ends instead.
+///
+/// The sampled `g1` start from the small rim, with crown 0, is r(u) = 4 + 4u² and
+/// z(u) = 12u² + 4u(1 − u) = 8u² + 4u (`surface_loft_crown_scales_only_the_g1_end`), so the capped
+/// volume is π∫₀¹ r² z′ du = 16π∫₀¹ (1 + u²)²(16u + 4) du = 16π · 392/15 = 6272π/15 mm³.
+#[test]
+fn a_loft_from_an_older_script_keeps_the_ends_it_was_recorded_with() {
+    let (s, script) = g1_loft();
+    assert!(!sampled_ends(&s), "this build lofts square ends");
+    let old = solidcraft_doc::format::format_string(80);
+    let mut t = replay(&at_format(&script, Some(json!(old))));
+    assert!(sampled_ends(&t), "the format step marks the replayed loft");
+    let replayed = closed_volume(&mut t);
+    let expected = 6272.0 * std::f64::consts::PI / 15.0;
+    assert!((replayed - expected).abs() < 1e-6, "{replayed} vs {expected}");
+    // The same design saved at that format opens to the same loft and the same volume.
+    let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    file["format"] = json!(old);
+    file.as_object_mut().unwrap().remove("format_pending");
+    let mut opened = Session::new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
+    assert_eq!(t.doc.find_feature("Loft").unwrap().kind, opened.doc.find_feature("Loft").unwrap().kind);
+    assert!((closed_volume(&mut opened) - replayed).abs() < 1e-9);
+}
+
+/// A script at this build's format replays unchanged, and so does one that says no format (a
+/// hand-written one, or one whose `about` names none), one whose `about.format` is no design
+/// format, and one a newer build wrote, which this build has no steps for: each is read as this
+/// build's own, as every script was before #34235.
+#[test]
+fn a_script_at_this_or_no_format_replays_as_before() {
+    use solidcraft_doc::format::{FORMAT, format_string, pending_names};
+    let (mut s, script) = g1_loft();
+    let pending = pending_names();
+    assert_eq!(script["about"]["format"], json!(format_string(FORMAT)));
+    assert_eq!(script["about"].get("format_pending").cloned().unwrap_or(json!([])), json!(pending), "the export names the pending changes");
+    let built = closed_volume(&mut s);
+    for script in [
+        script.clone(),
+        at_format(&script, None),
+        at_format(&script, Some(json!("not a format"))),
+        at_format(&script, Some(json!(42))),
+        at_format(&script, Some(json!(format_string(FORMAT + 1)))),
+    ] {
+        let mut t = replay(&script);
+        assert!(!sampled_ends(&t), "{}", script["about"]);
+        assert_eq!(t.doc.find_feature("Loft").unwrap().kind, s.doc.find_feature("Loft").unwrap().kind);
+        assert!((closed_volume(&mut t) - built).abs() < 1e-9, "{}", script["about"]);
+    }
+}
+
+/// A script's `about.format_pending` reaches each `timeline.add` step that names no format of its
+/// own as the changes this build has, each once, so a long list costs each step no more than this
+/// build's history (#34235). A list naming a change this build doesn't have is a newer build's:
+/// the step is left without a format, which it is read as anyway. Beside a format that isn't made
+/// of changes (10, written by hand) the list means nothing and is left out; other steps are left
+/// as written.
+#[test]
+fn a_script_gives_its_steps_the_changes_it_has_once_each() {
+    use solidcraft_doc::format::format_string;
+    let known = "extrude-reference-points-name-no-face";
+    let step = json!({"command": "timeline.add", "params": {"feature": {}}});
+    let at = |format: u32, pending: Value, step: &Value| {
+        crate::script_step_params(&json!({"about": {"format": format_string(format), "format_pending": pending}}), step).unwrap()
+    };
+    let long = Value::Array(vec![json!(known); 5000]);
+    assert_eq!(at(85, long.clone(), &step), json!({"feature": {}, "format": format_string(85), "format_pending": [known]}));
+    assert_eq!(at(85, json!([known, "not-a-change-anyone-made"]), &step), json!({"feature": {}}));
+    assert_eq!(at(10, long.clone(), &step), json!({"feature": {}, "format": format_string(10)}));
+    let other = json!({"command": "solid.box", "params": {"length": 1}});
+    assert_eq!(at(85, long, &other), json!({"length": 1}));
+}
+
+/// A `timeline.add` step's own `format` wins over the script's `about.format`; a damaged one, or
+/// `format_pending` without the format it belongs to, is refused and changes nothing.
+#[test]
+fn a_step_names_its_own_format() {
+    use solidcraft_doc::format::{FORMAT, format_string};
+    let (_, script) = g1_loft();
+    let mut own = at_format(&script, Some(json!(format_string(80))));
+    let step = own["commands"].as_array_mut().unwrap().iter_mut().find(|c| c["params"]["feature"]["name"] == "Loft").unwrap();
+    step["params"]["format"] = json!(format_string(FORMAT));
+    assert!(!sampled_ends(&replay(&own)), "the step's own format is this build's");
+    let add = |format: Value| {
+        let mut wrong = at_format(&script, None);
+        let commands = wrong["commands"].as_array_mut().unwrap();
+        let at = commands.iter().position(|c| c["params"]["feature"]["name"] == "Loft").unwrap();
+        commands.truncate(at + 1);
+        commands[at]["params"].as_object_mut().unwrap().extend(format.as_object().unwrap().clone());
+        let mut t = Session::default();
+        let e = t.run_script(&wrong).unwrap_err().to_string();
+        assert!(t.doc.find_feature("Loft").is_none(), "{e}");
+        e
+    };
+    for format in [json!({"format": 42}), json!({"format": "solidcraft-drawing/2"}), json!({"format": "solidcraft/0"})] {
+        assert!(add(format.clone()).contains("must name a design format"), "{format}");
+    }
+    assert!(add(json!({"format_pending": ["a"]})).contains("`format_pending` needs the `format`"));
+    assert!(add(json!({"format": format_string(80), "format_pending": 7})).contains("format_pending"));
+}
+
+/// A name an older format kept where this one keeps a feature id (a revolve's construction axis,
+/// before #28953) has no design to resolve against in a replayed step. The step is read as this
+/// build's format, as before #34235, rather than given an id another feature of the replayed
+/// design may have: this build refuses a revolve axis by name, at either format. The revolved
+/// circle (radius 2 about x = 10) lies wholly off the Y axis, so the revolve itself is valid.
+#[test]
+fn a_step_with_a_name_only_the_recorded_design_could_resolve_is_read_as_before() {
+    use solidcraft_doc::format::{FORMAT, format_string};
+    let (mut s, _) = g1_loft();
+    run(&mut s, "sketch.create", json!({"name": "Ring", "plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 0], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Ring", "axis": "Y", "angle": "90 deg", "body_name": "Turned", "name": "Turn"}));
+    let mut turn = serde_json::to_value(s.doc.find_feature("Turn").unwrap()).unwrap();
+    turn["axis"] = json!({"type": "construction", "name": "Spine"});
+    turn["id"] = json!(0);
+    for format in [format_string(84), format_string(FORMAT)] {
+        let before = s.doc.features.len();
+        let e = s.execute("timeline.add", &json!({"feature": turn, "format": format})).unwrap_err().to_string();
+        assert_eq!(s.doc.features.len(), before, "{e}");
+        let now = s.execute("timeline.add", &json!({"feature": turn})).unwrap_err().to_string();
+        assert_eq!(e, now, "refused as a step that says no format is");
+    }
+}
+
+/// A script has no step that makes a saved cable route: the reply says the routes are left out, and
+/// a design whose Cable body follows one is refused instead of replaying into a failed feature.
+#[test]
+fn cable_routes_are_listed_as_left_out_and_a_cable_body_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "route.create", json!({"anchors": [{"occurrence": [], "point": [0, 0, 0]}, {"occurrence": [], "point": [100, 0, 0]}], "od": 5}));
+    let r = run(&mut s, "timeline.export_script", json!({}));
+    assert_eq!(r["omitted"], json!(["cable routes (route.create)"]), "{r}");
+
+    run(&mut s, "route.body", json!({"route": "Route1"}));
+    let e = s.execute("timeline.export_script", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("not supported yet") && e.contains("a Cable body"), "{e}");
 }
