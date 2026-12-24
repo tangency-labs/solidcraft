@@ -520,7 +520,9 @@ inside the face, became a vertex short of the edge with the loop open beside it.
 within tolerance in each operand, and `glue_coincident_brep_vertices` (`proto_topology/p3.rs`) glues
 them into one. The first definition's vertex stays, unless only the other's lies on a seam: the
 operand's own vertex at the end of a seam edge, or, where the imprint made both vertices, the one
-made for such a vertex of the other operand. The two operands' vertices become one vertex of the
+made for such a vertex of the other operand. With three definitions or more, the first one takes
+over the vertices that stay, and each still counts as what it was, the operand's own or made by the
+imprint (`own_final_vertices`). The two operands' vertices become one vertex of the
 result, so it ends on the seam whichever definition came first. A shell opened at the end of a loft
 needs this: the cavity's closed rim is a curve whose own ends lie beside the wall's seam by up to
 the rim's tolerance, and its vertex is on the seam.
