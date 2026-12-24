@@ -917,7 +917,7 @@ pub fn sketch_lines_with_sampler(
     determined: &[bool],
     sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
 ) -> Vec<(Vec<Vec3>, Rgb, bool)> {
-    sketch_lines_in(sk, plane, active, determined, None, sampler, &Palette::DEFAULT)
+    sketch_lines_in(sk, plane, active, determined, None, &[], sampler, &Palette::DEFAULT)
 }
 
 /// [`sketch_lines_with_sampler`] for a sketch given a colour of its own (#18115), `own`, which
@@ -931,7 +931,39 @@ pub fn sketch_lines_in_own_color(
     own: Option<[u8; 3]>,
     sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
 ) -> Vec<(Vec<Vec3>, Rgb, bool)> {
-    sketch_lines_in(sk, plane, active, determined, own, sampler, &Palette::DEFAULT)
+    sketch_lines_in(sk, plane, active, determined, own, &[], sampler, &Palette::DEFAULT)
+}
+
+/// The colour each curve of `drawn`, a solved copy of the design's sketch `id`, takes from its
+/// text (#28108); `None` for a text without one and for every other curve. Read from the design by
+/// the text's link: the solved copy may still hold an older colour, as a colour rebuilds nothing.
+pub fn sketch_text_colors(doc: &solidcraft_doc::Document, id: u64, drawn: &Sketch) -> Vec<Option<[u8; 3]>> {
+    let colors: std::collections::HashMap<&str, [u8; 3]> = doc
+        .sketch(id)
+        .into_iter()
+        .flat_map(|sketch| &sketch.links)
+        .filter_map(|link| match &link.source {
+            solidcraft_sketch::LinkSource::Text { color, .. } => color.map(|color| (link.id.as_str(), color)),
+            _ => None,
+        })
+        .collect();
+    if colors.is_empty() {
+        return Vec::new();
+    }
+    drawn.curves.iter().map(|curve| colors.get(curve.link.as_deref()?).copied()).collect()
+}
+
+/// [`sketch_lines_in_own_color`] with individual colours for text curves.
+pub fn sketch_lines_in_own_color_and_text(
+    sk: &Sketch,
+    plane: &Plane,
+    active: bool,
+    determined: &[bool],
+    own: Option<[u8; 3]>,
+    text_colors: &[Option<[u8; 3]>],
+    sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
+) -> Vec<(Vec<Vec3>, Rgb, bool)> {
+    sketch_lines_in(sk, plane, active, determined, own, text_colors, sampler, &Palette::DEFAULT)
 }
 
 /// [`sketch_lines_with_sampler`] in the colours of `p`. A sketch's own colour `own` (#18115)
@@ -945,6 +977,7 @@ fn sketch_lines_in(
     active: bool,
     determined: &[bool],
     own: Option<[u8; 3]>,
+    text_colors: &[Option<[u8; 3]>],
     mut sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
     p: &Palette,
 ) -> Vec<(Vec<Vec3>, Rgb, bool)> {
@@ -985,6 +1018,13 @@ fn sketch_lines_in(
             p.sketch_fixed
         } else {
             p.sketch
+        };
+        // Custom text colours apply only to finished, ordinary text curves.
+        // While editing, sketch state colours retain priority.
+        let col = if !active && sk.is_text_curve(i) && !c.fixed && !c.centerline && !c.construction {
+            text_colors.get(i).copied().flatten().map_or(col, |[r, g, b]| Rgb(r, g, b))
+        } else {
+            col
         };
         for part in sampler(sk, i, plane) {
             out.push((part, col, c.construction || c.centerline));
@@ -1514,7 +1554,7 @@ fn build_scene(
         })
         .flatten()
         .collect();
-    let mut thread_budget = crate::cosmetic_threads::Budget::default();
+    let mut thread_markings = cosmetic_threads.then(|| crate::cosmetic_threads::Markings::new(&st.threads));
     // Where the section cuts each closed solid body, by its mesh in `sc.meshes`: their hatches.
     let mut cuts: Vec<(usize, u64, Vec<(Vec3, Vec3)>)> = Vec::new();
     // A body at 0% display opacity (`browser.opacity`) is not drawn, so it is not meshed for it.
@@ -1627,13 +1667,12 @@ fn build_scene(
             motion_slot,
         });
         let at = sc.meshes.len() - 1;
-        if cosmetic_threads
-            && thread_budget.available()
+        if let Some(markings) = thread_markings.as_mut().filter(|m| m.marks(&body.name))
             && shown >= solidcraft_viewport::SEE_THROUGH
             && s.doc.model_body_opacity(body) >= 0.999
             && all_faces_opaque.unwrap_or_else(|| s.doc.face_colors(body).iter().all(|(_, l)| l.opacity >= 0.999))
         {
-            for (a, b) in crate::cosmetic_threads::segments_with_budget(body, &mesh, &st.threads, &mut thread_budget) {
+            for (a, b) in markings.segments(body, &mesh) {
                 sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: 1.0, width: 0.85, on_top: false, motion_slot });
             }
         }
@@ -1682,7 +1721,8 @@ fn build_scene(
             tracked_ok = false;
         }
         let own = s.doc.sketch_color(ss.feature);
-        for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, own, &mut sampler, p) {
+        let text_colors = sketch_text_colors(&s.doc, ss.feature, &ss.sketch);
+        for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, own, &text_colors, &mut sampler, p) {
             sc.lines.push(SceneLine { points: pts, color: col, alpha: 1.0, width: if cons { 1.0 } else { 1.6 }, on_top: active, motion_slot: 0 });
         }
         for wire in &ss.sketch.wires {
@@ -2041,7 +2081,7 @@ fn sketch_shown_in(s: &Session, id: u64, path: Option<&[u64]>) -> bool {
         // The open sketch is drawn where it is edited, its copies where their parts are shown.
         return path.is_none() || !placement_hidden;
     }
-    if placement_hidden || v.hidden_sketches.contains(&id) {
+    if placement_hidden || s.sketch_hidden(id, path) {
         return false;
     }
     if s.doc

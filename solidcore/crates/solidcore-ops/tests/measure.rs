@@ -22,6 +22,92 @@ fn near(a: f64, b: f64, tol: f64) -> bool {
     (a - b).abs() <= tol * b.abs().max(1.0)
 }
 
+/// #38453: the tip a block leaves of a cone (#32208's intersect) at size 1000 and 2000 measures.
+/// The cone of radius 15s and height 20s based at (30s, 20s, 0), the block 60s x 40s x 25s from
+/// z = 20s - d: the tip is a cone of height d = 0.00002 and radius 15d/20, volume pi/3 r^2 d
+/// (4.7e-15), its centroid a quarter of the way up from the disc. As built, turned by an exact
+/// rotation and turned and moved by (100000, -200000, 50000), as #32208's poses. The disc lies
+/// in the middle of the block face's plane, whose uv domain is as wide as the face: its trim
+/// points, 79000 out at size 2000, were rounded to half a millionth of the disc, the integral
+/// along its trim was no more exact than that, and the step control, held to 1e-9, halved its
+/// pieces past their limit (status 1022) in all three poses at size 2000 (the app's own tip,
+/// its cone's seam elsewhere, failed so at 1000 too). The bounds: every length was built at
+/// world points up to 2.4e5, each off by a few rounding units there (about 3e-11, 1.5e-6 of
+/// d), so the volume, a product of three of them, holds to 1e-5 with room, and the centroid,
+/// along each axis, to a thousandth of d.
+#[test]
+fn a_cone_tip_a_block_leaves_far_out_on_its_face_measures() {
+    all_fixes();
+    let rot = [
+        [1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0, 0.0],
+        [2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0, 0.0],
+        [2.0 / 3.0, -2.0 / 3.0, -1.0 / 3.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let mut far = rot;
+    far[3] = [100_000.0, -200_000.0, 50_000.0, 1.0];
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    // a point moved as `Body::transform` moves it: the row `[x, y, z, 1]` times the matrix
+    let moved = |m: &[[f64; 4]; 4], p: [f64; 3]| -> [f64; 3] {
+        let mut q = [0.0; 3];
+        for (j, out) in q.iter_mut().enumerate() {
+            *out = p[0] * m[0][j] + p[1] * m[1][j] + p[2] * m[2][j] + m[3][j];
+        }
+        q
+    };
+    let d = 0.00002_f64;
+    let mut failures = Vec::new();
+    for scale in [1000.0_f64, 2000.0] {
+        for (pose, m) in [("origin", identity), ("turned", rot), ("turned+far", far)] {
+            let label = format!("scale {scale} {pose}");
+            let (r0, h) = (15.0 * scale, 20.0 * scale);
+            let cone =
+                solidcore_ops::make_cone([30.0 * scale, 20.0 * scale, 0.0], r0, 0.0, h).unwrap();
+            let block = make_box(
+                [0.0, 0.0, h - d],
+                [60.0 * scale, 40.0 * scale, 25.0 * scale],
+            )
+            .unwrap();
+            cone.transform(&m).unwrap();
+            block.transform(&m).unwrap();
+            let tip = match solidcore_ops::boolean::boolean(
+                cone,
+                block,
+                solidcore_ops::boolean::BooleanOp::Intersect,
+            ) {
+                Ok(Some(tip)) => tip,
+                other => {
+                    failures.push(format!("{label}: intersect {other:?}"));
+                    continue;
+                }
+            };
+            let r = r0 / h * d;
+            let volume = PI / 3.0 * r * r * d;
+            let centroid = moved(&m, [30.0 * scale, 20.0 * scale, h - 0.75 * d]);
+            match tip.mass_properties(1e-8) {
+                Ok(p) => {
+                    let off = (0..3)
+                        .map(|i| (p.centroid[i] - centroid[i]).abs())
+                        .fold(0.0, f64::max);
+                    if (p.volume - volume).abs() > 1e-5 * volume || off > 1e-3 * d {
+                        failures.push(format!(
+                            "{label}: volume {:e} (want {volume:e}), centroid {:?} {off:e} off",
+                            p.volume, p.centroid
+                        ));
+                    }
+                }
+                Err(e) => failures.push(format!("{label}: {e:?}")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// #25627 (stress corpus S3569): the cylinder r 20 x 60, its top rim rounded 2, a notch r 2.4
 /// cut down through the round, and an unequal chamfer (4 by 2) on the notch's edge, as
 /// SolidCraft 0.54.0 builds it (its exact B-rep, exported with `export-snapshot --record`).
@@ -2841,4 +2927,71 @@ fn a_face_point_clear_of_edges_keeps_no_margin_from_a_seam() {
     );
     assert!((q[0] - 5.0).abs() < 1e-6 && q[1].abs() < 1e-6, "{q:?}");
     assert_eq!(c.counts().unwrap(), [3, 3, 2]);
+}
+
+/// Whether each face's normals turn past an angle from a pull (`Body::normals_past`, #35612) on
+/// a 40 × 30 × 20 block with a Ø6 hole through its middle along z, pulled along +z, past a
+/// quarter turn and 0.01°: the bottom faces back against the pull everywhere, so a point of it is
+/// found, off the hole (its box's centre is in the hole); the top, the sides and the hole's wall
+/// are nowhere past it. A direction stored as small as 1e-160 is the same direction. A face the
+/// body doesn't have, a direction of no length or not finite, and an angle past a half turn are
+/// refused.
+#[test]
+fn normals_past_an_angle_on_a_holed_block() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::face_surface::Analytic;
+    use solidcore_ops::pull_side::NormalPast;
+    all_fixes();
+    let block = make_box([-20.0, -15.0, -10.0], [40.0, 30.0, 20.0]).unwrap();
+    let hole = make_cylinder([0.0, 0.0, -15.0], 3.0, 30.0).unwrap();
+    let b = boolean(block, hole, BooleanOp::Subtract).unwrap().unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let surfaces = analytic_surfaces(&b, &record, &order);
+    let faces: Vec<usize> = (0..surfaces.len()).collect();
+    let angle = PI / 2.0 + 0.01 * PI / 180.0;
+    let past = b
+        .normals_past(&order, &faces, [0.0, 0.0, 1.0], angle)
+        .unwrap()
+        .faces;
+    assert_eq!(past.len(), faces.len());
+    let mut bottoms = 0;
+    for (s, p) in surfaces.iter().zip(&past) {
+        match s {
+            Some(Analytic::Plane { normal, .. }) if normal[2] < -0.99 => {
+                bottoms += 1;
+                let Some(NormalPast::Somewhere { point }) = p else {
+                    panic!("the bottom: {p:?}")
+                };
+                let off_axis = point[0] * point[0] + point[1] * point[1];
+                assert!(
+                    (point[2] + 10.0).abs() < 1e-9 && off_axis > 9.0,
+                    "{point:?}"
+                );
+            }
+            Some(Analytic::Plane { .. } | Analytic::Cylinder { .. }) => {
+                assert_eq!(*p, Some(NormalPast::Nowhere), "{s:?}");
+            }
+            other => panic!("a face neither plane nor cylinder: {other:?}"),
+        }
+    }
+    assert_eq!(bottoms, 1, "{surfaces:?}");
+    let tiny = b
+        .normals_past(&order, &faces, [0.0, 0.0, 1e-160], angle)
+        .unwrap()
+        .faces;
+    let kind = |p: &Option<NormalPast>| p.map(|p| matches!(p, NormalPast::Somewhere { .. }));
+    assert_eq!(
+        tiny.iter().map(kind).collect::<Vec<_>>(),
+        past.iter().map(kind).collect::<Vec<_>>()
+    );
+    assert!(b
+        .normals_past(&order, &[faces.len()], [0.0, 0.0, 1.0], angle)
+        .is_err());
+    assert!(b.normals_past(&order, &faces, [0.0; 3], angle).is_err());
+    assert!(b
+        .normals_past(&order, &faces, [f64::NAN, 0.0, 1.0], angle)
+        .is_err());
+    assert!(b
+        .normals_past(&order, &faces, [0.0, 0.0, 1.0], 4.0)
+        .is_err());
 }
