@@ -41,6 +41,68 @@ Absolute paths are unchanged.
 or `--in` without a positional script, cannot use the option. Other CLI commands keep their
 existing path behavior.
 
+## Stop when a sketch font is missing
+
+If a sketch font is unavailable, changing the text can change the shape of
+the letters. By default, `run` and `eval` print the sketch warning on stderr
+and continue. To reject an export that uses a substitute font, use
+
+```sh
+solidcraft-cli run --in label.sc --param rev=R1 --fail-on-missing-fonts --out label.stl
+solidcraft-cli eval label.sc --fail-on-missing-fonts
+```
+
+With this flag, a missing font causes exit status 1 even with `--allow-errors`.
+`run` checks the final design after the script finishes and before writing
+`--out` or `--save`. The check cannot undo files written by commands inside
+the script. `eval` (also called `inspect`) still writes its report. The
+sketch's timeline entry includes the warning. `--quiet` silences stdout
+and leaves the warning on stderr.
+
+## Stop on an import warning
+
+A STEP file can load even when the reader has to leave out a solid. By default,
+`run` and `eval` print the warning on stderr and continue with the bodies that
+loaded. To stop a batch conversion on any input warning, use
+
+```sh
+solidcraft-cli run part.step --fail-on-import-warnings --save part.sc
+solidcraft-cli eval --in part.step --fail-on-import-warnings --quiet
+```
+
+With this option, `run`, `eval` and its alias `inspect` exit with status 1 if
+the STEP, mesh or point cloud reader reports any warning, even a minor repair.
+A STEP part that the check of the imported parts repaired, or finds needs repair,
+is a warning too. That check ends after the read, and the command waits for it
+with or without this option.
+The warning still appears on stderr. The command stops before it runs a script
+or writes `--save`, `--out` or `--json-out`, even with `--allow-errors`.
+This applies to a positional input file or `--in`. Imports inside scripts keep
+their normal behavior.
+
+## A design another build saved
+
+A design file usually keeps the model it was saved with. When another build of SolidCraft computed that
+model (another version that builds designs in another way, or the same version on another operating
+system), `run`, `eval` and the other commands that read a design rebuild it, and go on with the rebuilt bodies.
+(The app, and a `doc.open` step in a script, keep a body as it was saved when its rebuild differs,
+except one from a linked design.) When a body came out differently, stderr has a line for it: what
+differs, both volumes, and that the rebuilt body is used. Nothing is compared when the file keeps no
+model, is signed, or keeps a model that this build takes as its own.
+
+```text
+part.sc: warning: L came out differently when this version of SolidCraft rebuilt the design (…; volume 337166.154 mm³ saved, 337190.318 mm³ rebuilt): the rebuilt body is used
+```
+
+Press-in hardware in a sheet metal body that came out the same has a line of its own when its length
+changed, such as a stud's or a standoff's. That line gives both lengths instead of volumes, and ends with
+"it is shown as rebuilt".
+
+The JSON report of `run` and `eval` has the same lines in `rebuilt_differently`, a list that is there
+only when something differs. When `run --results` prints a plain list of results (without `--timings` or
+`--profile`, and with no failed step), the list has no room for it: read stderr there. The exit status
+stays the same.
+
 ## A step that fails
 
 A script stops at its first step that fails, and `solidcraft-cli run` exits with 1 without
@@ -61,7 +123,7 @@ time is in `timings`. A script whose steps all work prints the same JSON as befo
 
 Every step can work and still leave a body the kernel cannot measure. That body is left out of
 every total, so the totals are not the whole part: with no other body they read as an empty part
-(`total.volume_mm3` is `-0.0` and `total.faces` is 0), and with a body that does measure they hold
+(`total.volume_mm3` is `0.0` and `total.faces` is 0), and with a body that does measure they hold
 that body's share alone. `run` names the bodies on stderr and exits with 1, as it does for a
 failing feature; its measurement report is unchanged: the whole list is still in
 `unmeasured_bodies`, each entry with a `reason`, and each body that was left out still carries its

@@ -78,7 +78,7 @@ fn schemas_and_the_key_check_agree() {
         keys.sort_unstable();
         keys
     };
-    assert_keys(input_schema_for::<StitchParams>(), &with(&["allow_open", "bodies", "tolerance"]));
+    assert_keys(input_schema_for::<StitchParams>(), &with(&["allow_open", "bodies", "body_features", "tolerance"]));
     assert_keys(
         input_schema_for::<PatchParams>(),
         &["body", "body_name", "body_names", "continuity", "crown", "edges", "name", "participants", "points", "profiles", "profiles_3d", "sketch"],
@@ -90,17 +90,19 @@ fn schemas_and_the_key_check_agree() {
         &with(&[
             "all_bodies_touched",
             "bodies",
+            "body_features",
             "component_name",
             "keep_removed",
             "new_component",
             "operation",
             "symmetric",
+            "target_features",
             "targets",
             "thickness",
             "touching",
         ]),
     );
-    assert_keys(input_schema_for::<OffsetParams>(), &with(&["body", "chain", "distance", "faces", "stays_surface", "tolerance"]));
+    assert_keys(input_schema_for::<OffsetParams>(), &with(&["body", "chain", "corners", "distance", "faces", "stays_surface", "tolerance"]));
     assert_keys(input_schema_for::<UntrimParams>(), &with(&["face", "holes", "in_place", "outer"]));
     assert_keys(input_schema_for::<FairParams>(), &with(&["body", "faces", "iterations", "keep_edges", "strength", "tolerance"]));
 }
@@ -232,7 +234,7 @@ fn the_contracts_refuse_what_the_handlers_ignore() {
         (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "body": 5}), "body"),
         (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "chain": "yes"}), "chain"),
         (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "tolerance": true}), "tolerance"),
-        (plate, "surface.untrim", json!({"face": plate_top(), "outer": "yes"}), "outer"),
+        (plate, "surface.untrim", json!({"face": plate_top(), "outer": 1}), "outer"),
         (plate, "surface.untrim", json!({"face": plate_top(), "in_place": 1}), "in_place"),
         (shell, "surface.fair", fair(json!({"strength": "0.5"})), "strength"),
         (shell, "surface.fair", fair(json!({"iterations": "3"})), "iterations"),
@@ -244,6 +246,18 @@ fn the_contracts_refuse_what_the_handlers_ignore() {
         assert!(warned["param_warnings"].to_string().contains(key), "{warned}");
         let error = fixture(ParamCheck::Strict).execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains(&format!("`{key}`")), "{id} {p}: {error}");
+    }
+}
+
+/// #34053: a string `outer` is a mode since `"full"`, so one that names no mode (`"yes"`, which
+/// was read as left out before) is refused whatever the check, the reply naming `outer`, rather
+/// than read as `false` (a typo of `"full"` would quietly keep the outer boundary).
+#[test]
+fn an_outer_string_that_is_no_mode_is_refused() {
+    let p = json!({"face": plate_top(), "outer": "yes"});
+    for check in ParamCheck::ALL {
+        let error = plate(check).execute("surface.untrim", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains("`outer`"), "{check:?}: {error}");
     }
 }
 
@@ -282,6 +296,9 @@ fn the_schemas_take_what_the_handlers_take() {
             json!({"face": plate_top(), "holes": "all"}),
             json!({"face": plate_top(), "holes": null}),
             json!({"face": plate_top(), "holes": [[22, 10, 2]], "body_name": "Two"}),
+            json!({"face": plate_top(), "outer": "full"}),
+            json!({"face": plate_top(), "outer": true}),
+            json!({"face": plate_top(), "outer": "whole"}),
             json!({"face": {"body": "Plate", "point": [5, 5, 2], "note": "top"}}),
             json!({"face": plate_top(), "holes": "All"}),
             json!({"face": plate_top(), "holes": [[22, 10]]}),
@@ -530,6 +547,7 @@ fn surface_loft_contract_and_reply() {
         &[
             "body_name",
             "body_names",
+            "centerline",
             "connectors",
             "continuity",
             "crown",
@@ -540,6 +558,7 @@ fn surface_loft_contract_and_reply() {
             "rail_fit",
             "rails",
             "sampled_ends",
+            "sampled_sections",
             "sections",
             "stays_surface",
         ],
@@ -702,9 +721,19 @@ fn solid_loft_contract_describes_sections_guides_and_operations() {
         solid_loft(json!({"operation": "join", "touching": "one_body", "all_bodies_touched": true})),
         solid_loft(json!({"operation": "subtract", "targets": "Pin", "keep_removed": true, "participants": ["Pin"]})),
         solid_loft(json!({"operation": "intersect", "targets": ["Pin"], "body_names": "Stem"})),
+        // Flat 3D sketch loops (#32026), `profiles` null or empty beside one.
+        solid_loft(json!({"sections": [{"sketch": "Lo", "profiles_3d": [0]}, {"sketch": "Hi", "profiles_3d": [1], "profiles": null}]})),
+        solid_loft(json!({"sections": [{"sketch": "Lo", "profiles_3d": [0], "profiles": []}, {"sketch": "Hi", "profiles_3d": [1]}]})),
     ] {
         assert!(conforms(schema, schema, &p), "{p}");
         assert!(crate::schema::issues("solid.loft", &p).is_empty(), "{p}");
+    }
+    // An empty `profiles` with no 3D loop picked still picks nothing.
+    for p in [
+        solid_loft(json!({"sections": [{"sketch": "Lo", "profiles": []}, {"sketch": "Top"}]})),
+        solid_loft(json!({"sections": [{"sketch": "Lo", "profiles_3d": [], "profiles": []}, {"sketch": "Top"}]})),
+    ] {
+        assert!(!crate::schema::issues("solid.loft", &p).is_empty(), "{p}");
     }
     for p in [
         solid_loft(json!({"sections": [{"sketch": "Base", "point": 5}, {"sketch": "Top"}]})),
@@ -712,6 +741,9 @@ fn solid_loft_contract_describes_sections_guides_and_operations() {
         solid_loft(json!({"sections": [{"face": [1, 2, 3], "boddy": "Pin"}, {"sketch": "Top"}]})),
         solid_loft(json!({"centerline": {"sketch": "Path", "curves": [{"sketch": 4, "curve": "a1"}]}})),
         solid_loft(json!({"continuity": null})),
+        solid_loft(json!({"sections": [{"sketch": "Lo", "profiles_3d": [0], "point": "apex"}, {"sketch": "Top"}]})),
+        solid_loft(json!({"sections": [{"face": [1, 2, 3], "profiles_3d": [0]}, {"sketch": "Top"}]})),
+        solid_loft(json!({"sections": [{"sketch": "Lo", "profiles_3d": ["first"]}, {"sketch": "Top"}]})),
     ] {
         assert!(!conforms(schema, schema, &p), "{p}");
         assert!(!crate::schema::issues("solid.loft", &p).is_empty(), "{p}");

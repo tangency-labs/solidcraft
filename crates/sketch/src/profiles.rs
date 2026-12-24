@@ -92,6 +92,17 @@ impl Profile {
         Some((self.complete_outer.clone()?, self.complete_holes.clone()?))
     }
 
+    /// The whole source curves of the outer loop alone, certified as in
+    /// [`Self::whole_curve_boundaries`], whether or not the holes are whole.
+    pub fn whole_outer_curves(&self) -> Option<&[String]> {
+        self.complete_outer.as_deref()
+    }
+
+    /// Complete hole boundaries, certified independently of the outer boundary's coverage.
+    pub fn whole_hole_boundaries(&self) -> Option<&[Vec<String>]> {
+        self.complete_holes.as_deref()
+    }
+
     /// Whether `p` is in the profile: what `region.contains(p)` answers, from the loops sampled
     /// once. A point clearly outside the outer loop's box ([`hull_box`]) is answered without
     /// sampling anything, so the profiles away from the cursor cost a box test.
@@ -1100,8 +1111,17 @@ fn first_turn<T: Copy>(back: f64, kt: f64, reach: f64, leaving: impl IntoIterato
 /// Profiles of the drawn geometry only: linked reference curves (projections, intersections)
 /// are left out; text outlines count as drawn.
 pub fn find_drawn_profiles(sk: &Sketch) -> Vec<Profile> {
+    match drawn_sketch(sk) {
+        None => find_profiles(sk),
+        Some(d) => find_profiles(&d),
+    }
+}
+
+/// The sketch with its linked reference curves (projections; not intersections or text) made
+/// construction, as [`find_drawn_profiles`] searches it; `None` when it has none to leave out.
+pub fn drawn_sketch(sk: &Sketch) -> Option<Sketch> {
     if sk.links.iter().all(|l| l.kind == crate::LinkKind::Text) {
-        return find_profiles(sk);
+        return None;
     }
     let intersect_links: std::collections::HashSet<&str> =
         sk.links.iter().filter(|link| link.kind == crate::LinkKind::Intersect).map(|link| link.id.as_str()).collect();
@@ -1111,7 +1131,7 @@ pub fn find_drawn_profiles(sk: &Sketch) -> Vec<Profile> {
             c.construction = true;
         }
     }
-    find_profiles(&d)
+    Some(d)
 }
 
 /// A closed loop of drawn curves that crosses itself, and where (see [`crossing_loops`]).
@@ -1338,10 +1358,18 @@ const MAX_GAP_CURVES: usize = 20_000;
 /// A profile bounded in part by any other curve (a line that crosses the drawing, a branch) is
 /// never a gap, so regions that open curves close off stay as they are.
 pub fn enclosed_gaps(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {
-    let none = vec![false; profiles.len()];
     if sk.curves.len() > MAX_GAP_CURVES {
-        return none;
+        return vec![false; profiles.len()];
     }
+    every_enclosed_gap(sk, profiles, true)
+}
+
+/// [`enclosed_gaps`] for a sketch of any size: what a feature that saved a default pick needs on
+/// every rebuild, so that a sketch growing past the limit never fills a gap it kept (#33362).
+/// With `fill_twice_covered` a loop holds what it winds round a nonzero number of times (#31336);
+/// without it, what it goes round an odd number of times, as designs saved before that did.
+pub fn every_enclosed_gap(sk: &Sketch, profiles: &[Profile], fill_twice_covered: bool) -> Vec<bool> {
+    let none = vec![false; profiles.len()];
     let loops = drawn_loops(sk);
     if loops.is_empty() {
         return none;
@@ -1382,7 +1410,8 @@ pub fn enclosed_gaps(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {
     // Each loop's polyline (as `Loop2::contains` builds it) and box, once.
     let polys: Vec<Ring<Vec2>> = loops.iter().map(|(_, lp)| lp.polyline(1e-3)).collect();
     let boxes: Vec<Aabb2> = polys.iter().map(|pl| pl.bounds()).collect();
-    let holds = |l: usize, probe: Vec2| boxes.get(l).is_none_or(|b| b.contains(probe)) && polys.get(l).is_none_or(|pl| pl.contains(probe));
+    let inside = |pl: &Ring<Vec2>, probe: Vec2| if fill_twice_covered { pl.contains_nonzero(probe) } else { pl.contains(probe) };
+    let holds = |l: usize, probe: Vec2| boxes.get(l).is_none_or(|b| b.contains(probe)) && polys.get(l).is_none_or(|pl| inside(pl, probe));
     profiles
         .iter()
         .zip(&arounds)
@@ -4499,8 +4528,16 @@ mod tests {
     }
 
     fn text_into(sk: &mut Sketch, text: &str, at: Vec2, height: f64) {
-        let source =
-            crate::LinkSource::Text { text: text.into(), at, height, angle: 0.0, font: None, style: Default::default(), exprs: Default::default() };
+        let source = crate::LinkSource::Text {
+            text: text.into(),
+            at,
+            height,
+            angle: 0.0,
+            font: None,
+            color: None,
+            style: Default::default(),
+            exprs: Default::default(),
+        };
         sk.add_link(crate::LinkKind::Text, source, &crate::text_geometry(text, at, height, 0.0).unwrap()).unwrap();
     }
 
@@ -5652,6 +5689,7 @@ mod tests {
             height: 10.0,
             angle: 0.0,
             font: None,
+            color: None,
             style: Default::default(),
             exprs: Default::default(),
         };

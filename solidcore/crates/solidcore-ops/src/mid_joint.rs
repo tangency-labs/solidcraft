@@ -2,7 +2,8 @@
 //! a sheet's boundary edge moved onto it; the curve a halfway plane meets a halfway cylinder (or a
 //! bore) in, an ellipse read in a sheet's frame as exact quarters, and a round sheet's end carried
 //! along its axis ([`solidcore::surface::mid_joint`], at the kernel's angular and zone
-//! tolerances). Ops converts the arrays; the kernel computes. [`join_on_circles`] is the
+//! tolerances), and which of a sheet's sides lie along a wall's edge or a line
+//! ([`sides_along`]). Ops converts the arrays; the kernel computes. [`join_on_circles`] is the
 //! construction of a flat sheet's circle joints: the kernel's regions about each circle and its
 //! coverage test, sequenced with the exact planar booleans.
 
@@ -10,13 +11,16 @@ use solidcore::prism::profile as kp;
 use solidcore::surface::face_pair::OutwardPlane as KernelPlane;
 use solidcore::surface::mid_joint::{
     along_axis_to_plane as kernel_along_axis, area_left, band_coverage as kernel_band_coverage,
-    circle_joint_bands, circle_on_plane as kernel_circle_on_plane,
+    circle_joint_bands, circle_on_plane as kernel_circle_on_plane, corner_count,
     ellipse_in_frame as kernel_ellipse_in_frame, joint_lines as kernel_joint_lines,
     joint_lines_counts, move_edge_onto_line as kernel_move_edge,
     onto_cylinder as kernel_onto_cylinder, plane_meets_cylinder as kernel_plane_meets_cylinder,
-    planes_angle as kernel_planes_angle, planes_meeting as kernel_planes_meeting, Coverage,
-    Ellipse3, JointCircle as KernelJointCircle, Line3, Meeting as KernelMeeting,
-    PlaneCylinder as KernelPlaneCylinder, SheetOnPlane as KernelSheet,
+    planes_angle as kernel_planes_angle, planes_meeting as kernel_planes_meeting,
+    sides_along as kernel_sides_along, sides_on_line as kernel_sides_on_line,
+    without_slits as kernel_without_slits, Along as KernelAlong, Coverage,
+    EdgeMove as KernelEdgeMove, Ellipse3, JointCircle as KernelJointCircle, Line3,
+    Meeting as KernelMeeting, PlaneCylinder as KernelPlaneCylinder, SheetOnPlane as KernelSheet,
+    MOVE, SIDES, SLITS,
 };
 use solidcore::surface::mid_sheet::Frame as KernelFrame;
 use solidcore::Vec3;
@@ -124,28 +128,133 @@ pub fn planes_meeting(a: &OutwardPlane, b: &OutwardPlane) -> Result<Option<Line>
     })
 }
 
+/// What [`move_edge_onto_line`] did with a side
+/// ([`solidcore::surface::mid_joint::EdgeMove`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum EdgeMove {
+    /// The side moved onto the line: the polygon's corners after it, as many as before.
+    Moved(Vec<[f64; 3]>),
+    /// The side is not parallel to the line within the angular tolerance, or a side beside it
+    /// is parallel to the line (so it never crosses it, and the corner has nowhere to slide to).
+    NotParallel,
+    /// The move would turn side `side` (its first corner's index) round past its far corner,
+    /// folding the polygon: not made.
+    Folds {
+        /// The side that would turn round.
+        side: usize,
+    },
+    /// Side `side`, the one moved or one beside it, has no length: not moved.
+    Collapsed {
+        /// The side with no length.
+        side: usize,
+    },
+    /// Moved, the side or one beside it would cross side `side`, one not beside it (the line
+    /// runs through a notch): not made.
+    Crosses {
+        /// The side that would be crossed.
+        side: usize,
+    },
+}
+
+impl Answer for EdgeMove {}
+
 /// Edge `edge` of the planar polygon `polygon` (from its corner `edge` to the next) moved onto
 /// `line`, with the edges beside it met again there: the sheet grows where the line lies outside
-/// the polygon and shrinks where it lies inside. `None` when the edge is not parallel to the line
-/// within the angular tolerance, or a neighbouring edge is.
+/// the polygon and shrinks where it lies inside. One that cannot be moved there says why
+/// ([`EdgeMove`]).
 ///
 /// # Errors
-/// The kernel's refusal ([`crate::Error::Status`]) of fewer than three or too many corners, a
-/// corner or line that is not finite, an edge past the corners, two corners at one place, or a
-/// line outside the polygon's plane.
-pub fn move_edge_onto_line(
-    polygon: &[[f64; 3]],
-    edge: usize,
-    line: &Line,
-) -> Result<Option<Vec<[f64; 3]>>> {
-    let corners: Vec<Vec3> = polygon.iter().copied().map(vec).collect();
-    let line = Line3 {
-        point: vec(line.point),
-        direction: vec(line.direction),
-    };
+/// [`crate::Error::Refused`], the kernel's refusal of fewer than three or too many corners, a
+/// corner or line that is not finite, an edge past the corners, a line's direction of zero
+/// length, or a line outside the polygon's plane.
+pub fn move_edge_onto_line(polygon: &[[f64; 3]], edge: usize, line: &Line) -> Result<EdgeMove> {
     run("mid_joint::move_edge_onto_line", |k| {
-        Ok(kernel_move_edge(k, &corners, edge, &line)?
-            .map(|moved| moved.into_iter().map(array).collect()))
+        // The count first: nothing too large is copied before the kernel would refuse it.
+        corner_count(MOVE, polygon.len())?;
+        let corners: Vec<Vec3> = polygon.iter().copied().map(vec).collect();
+        let line = Line3 {
+            point: vec(line.point),
+            direction: vec(line.direction),
+        };
+        Ok(match kernel_move_edge(k, &corners, edge, &line)? {
+            KernelEdgeMove::Moved(moved) => EdgeMove::Moved(moved.into_iter().map(array).collect()),
+            KernelEdgeMove::NotParallel => EdgeMove::NotParallel,
+            KernelEdgeMove::Folds { side } => EdgeMove::Folds { side },
+            KernelEdgeMove::Collapsed { side } => EdgeMove::Collapsed { side },
+            KernelEdgeMove::Crosses { side } => EdgeMove::Crosses { side },
+        })
+    })
+}
+
+/// The sides of `polygon` (each by its first corner's index, in order) that already lie on
+/// `line`, within the kernel's zone tolerance
+/// ([`solidcore::surface::mid_joint::sides_on_line`]).
+///
+/// # Errors
+/// [`crate::Error::Refused`], the kernel's refusal of fewer than three or too many corners (a
+/// two-corner polygon, say), a corner or line that is not finite, or a line's direction of zero
+/// length.
+pub fn sides_on_line(polygon: &[[f64; 3]], line: &Line) -> Result<Vec<usize>> {
+    run("mid_joint::sides_on_line", |k| {
+        // The count first: nothing too large is copied before the kernel would refuse it.
+        corner_count(SIDES, polygon.len())?;
+        let corners: Vec<Vec3> = polygon.iter().copied().map(vec).collect();
+        let line = Line3 {
+            point: vec(line.point),
+            direction: vec(line.direction),
+        };
+        kernel_sides_on_line(k, &corners, &line)
+    })
+}
+
+/// `polygon` without its slits (where the outline runs in along a line and straight back out, as
+/// both sides of a rib's foot moved onto its halfway plane leave it), or `None` when it has none
+/// ([`solidcore::surface::mid_joint::without_slits`]).
+///
+/// # Errors
+/// [`crate::Error::Refused`], the kernel's refusal of fewer than three or too many corners, or a
+/// corner that is not finite.
+pub fn without_slits(polygon: &[[f64; 3]]) -> Result<Option<Vec<[f64; 3]>>> {
+    run("mid_joint::without_slits", |k| {
+        // The count first: nothing too large is copied before the kernel would refuse it.
+        corner_count(SLITS, polygon.len())?;
+        let corners: Vec<Vec3> = polygon.iter().copied().map(vec).collect();
+        let whole = kernel_without_slits(k, &corners)?;
+        Ok(whole.map(|corners| corners.into_iter().map(array).collect()))
+    })
+}
+
+/// What [`sides_along`] looks for a polygon's sides along.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Along {
+    /// A segment between two points: a side lies on its line, within its ends.
+    Segment([[f64; 3]; 2]),
+    /// A whole line: a side lies on it, anywhere.
+    Line(Line),
+}
+
+/// The sides of `polygon` (each by its first corner's index, in order) that lie along `along`
+/// within `slack`, parallel to it within the kernel's angular tolerance
+/// ([`solidcore::surface::mid_joint::sides_along`]). A segment no longer than `slack` (an edge
+/// seen end on) has none.
+///
+/// # Errors
+/// [`crate::Error::Refused`], the kernel's refusal of fewer than three or too many corners (a
+/// two-corner polygon, say), a corner, point or direction that is not finite, a line's direction
+/// of zero length, or a slack that is negative or not finite.
+pub fn sides_along(polygon: &[[f64; 3]], along: &Along, slack: f64) -> Result<Vec<usize>> {
+    run("mid_joint::sides_along", |k| {
+        // The count first: nothing too large is copied before the kernel would refuse it.
+        corner_count(SIDES, polygon.len())?;
+        let corners: Vec<Vec3> = polygon.iter().copied().map(vec).collect();
+        let along = match along {
+            Along::Segment([a, b]) => KernelAlong::Segment([vec(*a), vec(*b)]),
+            Along::Line(line) => KernelAlong::Line(Line3 {
+                point: vec(line.point),
+                direction: vec(line.direction),
+            }),
+        };
+        kernel_sides_along(k, &corners, &along, slack)
     })
 }
 
@@ -193,6 +302,9 @@ pub struct PlanesAngle {
     pub angle: f64,
     /// Whether they are square to each other within the kernel's angular tolerance.
     pub square: bool,
+    /// Whether they are parallel to the kernel's precision (the angle effectively zero), not a
+    /// slight kink.
+    pub parallel: bool,
 }
 
 impl Answer for PlanesAngle {}
@@ -210,6 +322,7 @@ pub fn planes_angle(a: &OutwardPlane, b: &OutwardPlane) -> Result<PlanesAngle> {
         Ok(PlanesAngle {
             angle: got.angle,
             square: got.square,
+            parallel: got.parallel,
         })
     })
 }
@@ -875,7 +988,9 @@ mod tests {
             [40.0, 1.0, 20.0],
             [2.0, 1.0, 20.0],
         ];
-        let moved = move_edge_onto_line(&leg, 3, &joint).unwrap().unwrap();
+        let EdgeMove::Moved(moved) = move_edge_onto_line(&leg, 3, &joint).unwrap() else {
+            panic!("not moved");
+        };
         let near = |p: &[f64; 3], x: f64, z: f64| {
             (p[0] - x).abs() < 1e-12 && (p[1] - 1.0).abs() < 1e-12 && (p[2] - z).abs() < 1e-12
         };
@@ -906,6 +1021,90 @@ mod tests {
             [0.0, 2.0, 0.0],
         ];
         assert!(move_edge_onto_line(&sheet, 0, &line).is_err());
+    }
+
+    #[test]
+    fn a_side_on_its_line_or_one_that_would_fold_is_said_through_ops() {
+        // The 4 x 2 sheet's left side (corner 3 to 0, x = 0): on the line x = 0 already, not on
+        // x = 5; moved to x = 5 it would turn the top side (corner 2 to 3) round past x = 4.
+        let sheet = [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [4.0, 2.0, 0.0],
+            [0.0, 2.0, 0.0],
+        ];
+        let at = |x: f64| Line {
+            point: [x, 0.0, 0.0],
+            direction: [0.0, 1.0, 0.0],
+        };
+        assert_eq!(sides_on_line(&sheet, &at(0.0)).unwrap(), vec![3]);
+        assert!(sides_on_line(&sheet, &at(5.0)).unwrap().is_empty());
+        assert!(matches!(
+            sides_on_line(&sheet[..2], &at(0.0)),
+            Err(crate::Error::Refused { .. })
+        ));
+        assert_eq!(
+            move_edge_onto_line(&sheet, 3, &at(5.0)).unwrap(),
+            EdgeMove::Folds { side: 2 }
+        );
+        let closed = [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ];
+        assert_eq!(
+            move_edge_onto_line(&closed, 1, &at(5.0)).unwrap(),
+            EdgeMove::Collapsed { side: 1 }
+        );
+    }
+
+    #[test]
+    fn the_sides_along_an_edge_or_a_line_are_read_through_ops() {
+        let sheet = [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [4.0, 2.0, 0.0],
+            [0.0, 2.0, 0.0],
+        ];
+        // The bottom side lies within an edge from x = -1 to 5, either way round; the top side
+        // (corner 2 to 3) on the line y = 2.
+        let edge = Along::Segment([[5.0, 0.0, 0.0], [-1.0, 0.0, 0.0]]);
+        assert_eq!(sides_along(&sheet, &edge, 1e-9).unwrap(), vec![0]);
+        let top = Along::Line(Line {
+            point: [9.0, 2.0, 0.0],
+            direction: [1.0, 0.0, 0.0],
+        });
+        assert_eq!(sides_along(&sheet, &top, 1e-9).unwrap(), vec![2]);
+        let point = Along::Segment([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]);
+        assert!(sides_along(&sheet, &point, 1e-9).unwrap().is_empty());
+        // Refused, as the docs say: a two-corner polygon, a negative slack.
+        assert!(matches!(
+            sides_along(&sheet[..2], &edge, 1e-9),
+            Err(crate::Error::Refused { .. })
+        ));
+        assert!(matches!(
+            sides_along(&sheet, &edge, -1.0),
+            Err(crate::Error::Refused { .. })
+        ));
+        // Too many corners: refused on the count, before the corners are copied, by all three.
+        let crowd = vec![[0.0, 0.0, 0.0]; solidcore::surface::mid_joint::MAX_CORNERS + 1];
+        let line = Line {
+            point: [0.0, 0.0, 0.0],
+            direction: [1.0, 0.0, 0.0],
+        };
+        assert!(matches!(
+            sides_along(&crowd, &edge, 1e-9),
+            Err(crate::Error::Refused { .. })
+        ));
+        assert!(matches!(
+            sides_on_line(&crowd, &line),
+            Err(crate::Error::Refused { .. })
+        ));
+        assert!(matches!(
+            move_edge_onto_line(&crowd, 0, &line),
+            Err(crate::Error::Refused { .. })
+        ));
     }
 
     /// A record holding only edges: circles of radius 1 about the origin in frame (`x`, `y`), each

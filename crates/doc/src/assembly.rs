@@ -266,13 +266,19 @@ fn inverse3(a: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
 }
 
 const TURN_MESSAGE: &str =
-    "a box's `turn` must be a rotation: a 4 x 4 matrix of numbers with orthonormal axes, determinant +1, no scale, mirror, shear or translation";
+    "a feature's `turn` must be a rotation: a 4 x 4 matrix of numbers with orthonormal axes, determinant +1, no scale, mirror, shear or translation";
 
-/// Takes a box's `turn` where a feature enters the document: a rotation within the tolerance is
-/// replaced by the nearest exact one; anything else (a scale, a mirror, a shear, NaN, a
-/// translation) is refused in words that name `turn`.
+/// Takes the `turn` of a box, a wedge or a scale where a feature enters the document: a rotation
+/// within the tolerance is replaced by the nearest exact one; anything else (a scale, a mirror, a
+/// shear, NaN, a translation) is refused in words that name `turn`.
 pub fn normalise_box_turn(kind: &mut FeatureKind) -> Result<()> {
-    let (FeatureKind::Box { turn: Some(t), .. } | FeatureKind::Wedge { turn: Some(t), .. }) = kind else { return Ok(()) };
+    // A uniform scale has no directions to keep.
+    if let FeatureKind::Scale { factors: None, turn, .. } = kind {
+        *turn = None;
+    }
+    let (FeatureKind::Box { turn: Some(t), .. } | FeatureKind::Wedge { turn: Some(t), .. } | FeatureKind::Scale { turn: Some(t), .. }) = kind else {
+        return Ok(());
+    };
     if !is_turn(t) {
         return Err(DocError::Invalid(TURN_MESSAGE.into()));
     }
@@ -283,6 +289,33 @@ pub fn normalise_box_turn(kind: &mut FeatureKind) -> Result<()> {
 /// Refuses a box whose `turn` is not a rotation, without changing it (see [`normalise_box_turn`]).
 pub fn check_box_turn(kind: &FeatureKind) -> Result<()> {
     normalise_box_turn(&mut kind.clone())
+}
+
+/// The `turn` of a scale by `factors`, turned by `turn`, after its bodies move by `m`: its three
+/// directions turned with them. Unchanged when the bodies don't turn. Otherwise `None` when they
+/// are the component's own axes, and for the same factor on every axis, which has no directions.
+/// A direction scales the same both ways along it, so a half turn about an axis needs no `turn`,
+/// and a reflection is stored as the rotation with one direction reversed.
+fn moved_scale_turn(factors: Option<&[crate::Expr; 3]>, turn: Option<Mat>, m: &Mat) -> Option<Mat> {
+    let [x, y, z] = factors?;
+    // Nothing turns, so what is saved stays.
+    if m[..3] == IDENTITY[..3] {
+        return turn;
+    }
+    if x.trim() == y.trim() && y.trim() == z.trim() {
+        return None;
+    }
+    let mut rotation = *m;
+    rotation[3] = IDENTITY[3];
+    let product = mat_mul(&rotation, &turn.unwrap_or(IDENTITY));
+    let mut turned = nearest_rotation(&product).unwrap_or(product);
+    if linear_determinant(&turned) < 0.0 {
+        for v in turned[0].iter_mut() {
+            *v = -*v;
+        }
+    }
+    let along_the_axes = turned.iter().enumerate().take(3).all(|(i, row)| row.iter().enumerate().all(|(j, v)| i == j || v.abs() < 1e-12));
+    (!along_the_axes).then_some(turned)
 }
 
 /// Capture a sketch's foreign construction plane in its author's frame. A new choice replaces
@@ -602,6 +635,24 @@ impl ExpressedMove {
 pub const MAX_PLACEMENT_DEPTH: usize = 64;
 pub const MAX_PLACEMENTS: usize = 100_000;
 
+impl PlaneRef {
+    /// Whether the plane is found again each time in its feature's component (#32918): a plane
+    /// the design names (an origin plane, a construction plane, a datum), one found on model
+    /// geometry, or one offset, turned about a fixed axis or flipped from such a plane. A plane
+    /// given by its place (explicit, with its origin's expressions, or a face's plane kept as it
+    /// was picked) is not: it stays where it was given ([`map_plane_ref`] moves it with a frame,
+    /// and leaves the names to their component).
+    pub fn found_in_component(&self) -> bool {
+        match self {
+            PlaneRef::Custom { .. } | PlaneRef::Placed { .. } | PlaneRef::Face { .. } => false,
+            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, line: None, pivot: None, .. } => {
+                base.found_in_component()
+            }
+            _ => true,
+        }
+    }
+}
+
 /// `p` moved by `m` (as [`FeatureKind::transform_geometry`] moves a feature's planes).
 pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
     match p {
@@ -634,10 +685,10 @@ pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
         // Named origin planes, construction planes and placement datums are the component's own.
         // A sketch's plane is found where the sketch is.
         PlaneRef::Origin { .. } | PlaneRef::Datum { .. } | PlaneRef::Construction { .. } | PlaneRef::Sketch { .. } => {}
-        PlaneRef::Tangent { face, at, reference, .. } => {
+        PlaneRef::Tangent { face, at, reference, point, .. } => {
             *at = apply_point(m, *at);
             map_geo_ref(m, face);
-            if let Some(r) = reference {
+            for r in [reference, point].into_iter().flatten() {
                 map_geo_ref(m, r);
             }
         }
@@ -740,7 +791,93 @@ pub fn map_dir_expr(m: &Mat, d: &mut crate::DirExpr) {
     map_exprs(&rotation, d, "");
 }
 
+/// The "up" of a Surface Chamfer (`None`: +Z) turned by `m`, as it is saved: `None` where none was
+/// and it comes out as +Z to rounding, so a part that is only moved or turned about Z saves nothing.
+/// One that was saved stays, also as +Z: only along a saved one are faces that lean alike but for
+/// rounding taken as alike, so without it rounding would choose the chamfer's sides again.
+pub(crate) fn turned_up(up: Option<[f64; 3]>, m: &Mat) -> Option<[f64; 3]> {
+    let [x, y, z] = up.unwrap_or([0.0, 0.0, 1.0]);
+    let v = apply_vector(m, Vec3::new(x, y, z));
+    let level = v.x.abs().max(v.y.abs()) < 1e-9 && v.z > 0.0;
+    (up.is_some() || !level).then_some([v.x, v.y, v.z])
+}
+
+/// Whether `v`, read from a design, is a direction: finite, with a length.
+pub fn is_direction(v: [f64; 3]) -> bool {
+    v.iter().all(|x| x.is_finite()) && v.iter().any(|x| *x != 0.0)
+}
+
 impl FeatureKind {
+    /// Turns the "up" of a Surface Chamfer by two sizes, +Z where none is saved, by `m`, as the
+    /// surface whose frame it is in ([`crate::ModelState::seam_frame_body`]) goes into another: its
+    /// distances stay on their surfaces. Any other feature is left as it is.
+    pub fn turn_chamfer_up(&mut self, m: &Mat) {
+        if let FeatureKind::SurfaceChamfer { distance2, angle, up, .. } = self
+            && (distance2.is_some() || angle.is_some())
+        {
+            *up = turned_up(*up, m);
+        }
+    }
+
+    /// The feature moved into another component by `m`, as [`Self::transform_geometry`] moves it,
+    /// except where its points are kept on the bodies they lie on (a Surface Extend saved since
+    /// #32918): each of those moves only with its body, by `moved(body)` for a body that moves
+    /// to the new component (re-expressed there), and stays as it is kept for one that does not.
+    /// A plane given by its place is kept in the sheet's frame, so it moves with the sheet; one
+    /// found in the feature's component ([`PlaneRef::found_in_component`]) moves by `m`. The two
+    /// points of a Surface Fillet or Chamfer saved since #37978 are kept so too.
+    pub fn transform_geometry_with_bodies(&mut self, m: &Mat, moved: &dyn Fn(&str) -> Option<Mat>) {
+        if let FeatureKind::SurfaceFillet { a, b, picks_on_bodies: true, .. } | FeatureKind::SurfaceChamfer { a, b, picks_on_bodies: true, .. } = self
+        {
+            for face in [a, b] {
+                if let Some(d) = moved(&face.body) {
+                    face.point.0 = apply_point(&d, face.point.0);
+                }
+            }
+            return;
+        }
+        let FeatureKind::SurfaceExtend { body, edges, up_to, picks_on_bodies: true, .. } = self else {
+            return self.transform_geometry(m);
+        };
+        let sheet = moved(body);
+        if let Some(d) = sheet {
+            for e in edges.iter_mut() {
+                e.0 = apply_point(&d, e.0);
+            }
+        }
+        match up_to {
+            Some(crate::ExtendTo::Face(t)) => {
+                if let Some(d) = moved(&t.body) {
+                    t.point.0 = apply_point(&d, t.point.0);
+                }
+            }
+            Some(crate::ExtendTo::Plane(p)) if p.found_in_component() => map_plane_ref(m, p),
+            Some(crate::ExtendTo::Plane(p)) => {
+                if let Some(d) = sheet {
+                    map_plane_ref(&d, p);
+                }
+            }
+            Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Bounds | crate::ExtendTo::EachOther) | None => {}
+        }
+    }
+
+    /// As [`Self::transform_geometry`], for a feature that moves by `m` while the bodies it works
+    /// on move by `bodies`. A Scale's saved point and its directions are in its bodies' frame,
+    /// whichever component the Scale itself is in, so they go where the bodies go.
+    pub fn transform_geometry_on_bodies(&mut self, m: &Mat, bodies: &Mat) {
+        let kept = match self {
+            FeatureKind::Scale { origin, turn, .. } => Some((origin.0, *turn)),
+            _ => None,
+        };
+        if !is_identity(m) {
+            self.transform_geometry(m);
+        }
+        if let (Some((point, saved)), FeatureKind::Scale { origin, factors, turn, .. }) = (kept, self) {
+            origin.0 = apply_point(bodies, point);
+            *turn = moved_scale_turn(factors.as_ref(), saved, bodies);
+        }
+    }
+
     /// Map the feature's world geometry (points, directions, explicit planes) by `m`.
     pub fn transform_geometry(&mut self, m: &Mat) {
         if matches!(self, FeatureKind::CapturePosition { .. }) {
@@ -758,6 +895,30 @@ impl FeatureKind {
             // An Emboss cylinder is picked in its component's frame (`EmbossFace`).
             Geo::Pinned(_) | Geo::Profiles(..) => {}
         });
+        // A given net's control points move with the frame, its weights stay: a B-spline surface
+        // is invariant under an affine map of its points, so the face is the net's surface moved.
+        if let FeatureKind::SurfaceFromNet { net } = self
+            && !is_identity(m)
+        {
+            let data = std::sync::Arc::make_mut(net);
+            for p in data.control_points.iter_mut().flatten() {
+                *p = apply_point(m, *p);
+            }
+        }
+        // An Edit Face's displacements are vectors in its body's frame: they turn with the
+        // frame, as its face pick moves with it, and never shift.
+        if let FeatureKind::EditFace { field, driven, .. } = self {
+            // Not rewritten by a frame that only shifts: the expressions stay as they were typed.
+            if m[..3] != IDENTITY[..3] {
+                for d in driven {
+                    map_vector_expr(m, &mut d.by);
+                }
+            }
+            for v in &mut field.vectors {
+                let turned = apply_vector(m, Vec3::new(v[0], v[1], v[2]));
+                *v = [turned.x, turned.y, turned.z];
+            }
+        }
         // A box has no axis to turn: its own rotation carries the turn of the frame it moves
         // to, about its moved corner.
         if let FeatureKind::Box { corner, length, centred, turn, .. } = self
@@ -832,6 +993,10 @@ impl FeatureKind {
                 flipped[0] = [-turned[0][0], -turned[0][1], -turned[0][2], 0.0];
                 *turn = if is_identity(&flipped) { None } else { Some(flipped) };
             }
+        }
+        // A scale by different factors turns its three directions with the frame.
+        if let FeatureKind::Scale { factors, turn, .. } = self {
+            *turn = moved_scale_turn(factors.as_ref(), *turn, m);
         }
         // A transform copied or transferred with its body carries its displacement as a
         // vector, not a position. Reflecting its rotation reverses the sense of its axis.
@@ -957,14 +1122,17 @@ impl Document {
         self.validate_component_pattern(feature_id).unwrap_or(false)
     }
 
-    /// The occurrences of inactive component patterns. They remain in the design so their
-    /// identity and assembly references survive suppression and history rollback.
+    /// The occurrences that place nothing now: the copies of inactive component patterns, the
+    /// placements the active configuration suppresses ([`crate::config::Column::SuppressOccurrence`]),
+    /// and what only those placements reach. They remain in the design so their identity and
+    /// assembly references survive suppression and history rollback.
     pub fn inactive_pattern_occurrences(&self) -> std::collections::BTreeSet<u64> {
         if self.occurrences.is_empty() {
             return std::collections::BTreeSet::new();
         }
         let marker = self.marker.unwrap_or(self.features.len());
-        self.features
+        let mut inactive: std::collections::BTreeSet<_> = self
+            .features
             .iter()
             .enumerate()
             .filter(|(index, feature)| *index >= marker || feature.suppressed)
@@ -974,7 +1142,40 @@ impl Document {
             })
             .flatten()
             .copied()
-            .collect()
+            .collect();
+        if self.configs.suppressed_occurrences.is_empty() {
+            return inactive;
+        }
+        // Only a placement the table still has a column for: a value left in a saved table
+        // without its column must not hide a placement that nothing could bring back.
+        for column in &self.configs.columns {
+            if let crate::config::Column::SuppressOccurrence(id) = column
+                && self.configs.suppressed_occurrences.contains(id)
+            {
+                inactive.insert(*id);
+            }
+        }
+        // What a suppressed placement holds is placed only if another placement still reaches
+        // it. Each component is walked once, however often it is placed.
+        if self.occurrences.iter().any(|o| o.parent != 0) {
+            let mut children = std::collections::HashMap::<u64, Vec<u64>>::new();
+            for o in &self.occurrences {
+                if !inactive.contains(&o.id) {
+                    children.entry(o.parent).or_default().push(o.component);
+                }
+            }
+            let mut reached = std::collections::HashSet::new();
+            let mut pending = vec![0];
+            while let Some(parent) = pending.pop() {
+                if reached.insert(parent)
+                    && let Some(members) = children.remove(&parent)
+                {
+                    pending.extend(members);
+                }
+            }
+            inactive.extend(self.occurrences.iter().filter(|o| !reached.contains(&o.parent)).map(|o| o.id));
+        }
+        inactive
     }
 
     /// The placement a pattern of components copies `component` from: the one of its `seeds`
@@ -983,6 +1184,30 @@ impl Document {
         let named = |o: &&Occurrence| o.component == component && seeds.contains(&o.id);
         let seeded = if seeds.is_empty() { None } else { self.occurrences.iter().find(named) };
         seeded.or_else(|| self.occurrence_of(component))
+    }
+
+    /// The placement a pattern of `components` copies its `index`th listed component from. A
+    /// component listed once is copied from [`Document::pattern_seed`]'s. One listed more than once
+    /// (two placements of it picked for one pattern, #34451) has every picked placement in `seeds`,
+    /// in the order it is listed: its `k`th listing copies the `k`th of those still placed, the
+    /// first listing its first placement when none is. A pattern with no `seeds` (a component named
+    /// twice by a script, as releases before #34451 kept it) copies every listing from the
+    /// component's first placement, as those releases did.
+    pub fn pattern_seed_at(&self, components: &[u64], seeds: &[u64], index: usize) -> Option<&Occurrence> {
+        let component = *components.get(index)?;
+        let before = components.iter().take(index).filter(|c| **c == component).count();
+        let after = components.iter().skip(index.saturating_add(1)).any(|c| *c == component);
+        if seeds.is_empty() || (before == 0 && !after) {
+            return self.pattern_seed(component, seeds);
+        }
+        let mut picked = seeds.iter().filter_map(|id| self.occurrences.iter().find(|o| o.id == *id && o.component == component));
+        picked.nth(before).or_else(|| if before == 0 { self.occurrence_of(component) } else { None })
+    }
+
+    /// Whether a pattern of `components` lists one of them more than once (#34451): its copies are
+    /// then told apart by their block, not by their component.
+    pub fn lists_a_component_twice(components: &[u64]) -> bool {
+        components.iter().enumerate().any(|(i, c)| components.iter().skip(i.saturating_add(1)).any(|d| d == c))
     }
 
     /// The placement a chained pattern (a pattern of the component patterns `features`) copies
@@ -1015,8 +1240,9 @@ impl Document {
     /// Active component-pattern copies mapped to their seed occurrence id.
     /// Each copy's placement is owned by its active `FeatureKind::Pattern` feature relative to
     /// its seed (`reconcile_component_patterns`): the placement its `seeds` name for its
-    /// component; for a chained pattern (no `components`, so no `seeds`), the one the component
-    /// pattern it copies names; else the first placement of its component.
+    /// component; for a chained pattern (no `components`, so no `seeds`), the one the placement it
+    /// copies follows (else the one the component pattern it copies names); else the first
+    /// placement of its component.
     pub fn pattern_occurrence_seeds(&self) -> std::collections::BTreeMap<u64, u64> {
         if self.occurrences.is_empty() {
             return std::collections::BTreeMap::new();
@@ -1029,6 +1255,9 @@ impl Document {
             first_of.entry(o.component).or_insert(o.id);
         }
         let mut out = std::collections::BTreeMap::new();
+        // Each component pattern's placements, its seeds and its copies, in the order
+        // `reconcile_component_patterns` gathers them: a chained pattern copies them in this order.
+        let mut placed_by: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
         for (index, feature) in self.features.iter().enumerate() {
             if index >= marker || feature.suppressed {
                 continue;
@@ -1037,6 +1266,78 @@ impl Document {
                 continue;
             };
             if !self.is_component_pattern(feature.id) {
+                continue;
+            }
+            let per = occurrences.len().checked_div(components.len()).unwrap_or(0);
+            let mut placed = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            if components.is_empty() {
+                // A chained pattern copies each of its sources' placements in turn, as many times
+                // each: every copy follows the placement its source follows (#34451: a source
+                // pattern that copies two placements of one component has copies of each).
+                let mut sources = Vec::new();
+                for f in features {
+                    for &id in placed_by.get(&f.0).map(Vec::as_slice).unwrap_or(&[]) {
+                        if by_id.contains_key(&id) && seen.insert(id) {
+                            sources.push(id);
+                        }
+                    }
+                }
+                let each = occurrences.len().checked_div(sources.len()).unwrap_or(0);
+                let lines_up = each > 0
+                    && each.saturating_mul(sources.len()) == occurrences.len()
+                    && occurrences.iter().enumerate().all(|(i, copy)| {
+                        i.checked_div(each)
+                            .and_then(|s| sources.get(s))
+                            .is_some_and(|src| by_id.contains_key(src) && by_id.get(src) == by_id.get(copy))
+                    });
+                if lines_up {
+                    let mut seen = std::collections::HashSet::new();
+                    for (i, &copy_id) in occurrences.iter().enumerate() {
+                        let Some(&src) = i.checked_div(each).and_then(|s| sources.get(s)) else { continue };
+                        if seen.insert(src) {
+                            placed.push(src);
+                        }
+                        let seed_id = out.get(&src).copied().unwrap_or(src);
+                        if seed_id != copy_id {
+                            out.entry(copy_id).or_insert(seed_id);
+                        }
+                        if seen.insert(copy_id) {
+                            placed.push(copy_id);
+                        }
+                    }
+                    placed_by.insert(feature.id, placed);
+                    continue;
+                }
+                // Copies that do not line up with their sources (a design changed since it was
+                // last placed) follow their component's seed, as below.
+                placed.extend(sources);
+                placed.extend(occurrences.iter().copied().filter(|id| seen.insert(*id)));
+                placed_by.insert(feature.id, placed);
+            } else {
+                for listing in 0..components.len() {
+                    let Some(seed) = self.pattern_seed_at(components, seeds, listing) else { continue };
+                    let start = listing.saturating_mul(per);
+                    let block = occurrences.get(start..start.saturating_add(per)).unwrap_or(&[]);
+                    for &id in std::iter::once(&seed.id).chain(block) {
+                        if seen.insert(id) {
+                            placed.push(id);
+                        }
+                    }
+                }
+                placed_by.insert(feature.id, placed);
+            }
+            // One that lists a component twice copies each listing from its own placement: its
+            // copies are a block per listing, in the order of `components` (as reconcile stores them).
+            if Self::lists_a_component_twice(components) {
+                let listed: Vec<Option<(u64, u64)>> =
+                    (0..components.len()).map(|l| self.pattern_seed_at(components, seeds, l).map(|o| (o.id, o.component))).collect();
+                for (i, &copy_id) in occurrences.iter().enumerate() {
+                    let Some(&Some((seed_id, component))) = i.checked_div(per).and_then(|listing| listed.get(listing)) else { continue };
+                    if seed_id != copy_id && by_id.get(&copy_id) == Some(&component) {
+                        out.entry(copy_id).or_insert(seed_id);
+                    }
+                }
                 continue;
             }
             // A chained pattern's lineage is walked once per component, not once per copy.
@@ -1061,10 +1362,53 @@ impl Document {
         out
     }
 
+    /// Active associative mirror images mapped to their source occurrence id.
+    /// Each image is kept at the mirror placement of its source (`assembly.mirrors`) when both
+    /// occurrences are active at the current history position.
+    pub fn mirror_occurrence_sources(&self) -> std::collections::BTreeMap<u64, u64> {
+        if self.assembly.mirrors.is_empty() || self.occurrences.is_empty() {
+            return std::collections::BTreeMap::new();
+        }
+        let present: std::collections::HashSet<u64> = self.active_occurrences().map(|o| o.id).collect();
+        let mut out = std::collections::BTreeMap::new();
+        for m in self.assembly.mirrors.iter().take(crate::occurrence_mirror::MAX_MIRRORS) {
+            if m.occurrence != m.source && present.contains(&m.occurrence) && present.contains(&m.source) {
+                out.entry(m.occurrence).or_insert(m.source);
+            }
+        }
+        out
+    }
+
     /// Occurrences available at the current history position, in document order.
     pub fn active_occurrences(&self) -> impl Iterator<Item = &Occurrence> {
         let inactive = self.inactive_pattern_occurrences();
         self.occurrences.iter().filter(move |o| !inactive.contains(&o.id))
+    }
+
+    /// The active occurrences another one places, each with the one it follows and how: a mirror
+    /// image kept following its source (`component.mirror`), and a component-pattern copy, placed
+    /// from its seed. Neither moves on its own, whatever its own joints leave it.
+    pub fn followed_occurrences(&self) -> std::collections::HashMap<u64, (u64, &'static str)> {
+        let mut follows = std::collections::HashMap::new();
+        for (image, source) in self.mirror_occurrence_sources() {
+            follows.entry(image).or_insert((source, "mirror"));
+        }
+        for (copy, seed) in self.pattern_occurrence_seeds() {
+            follows.entry(copy).or_insert((seed, "pattern"));
+        }
+        follows
+    }
+
+    /// The active top-level occurrences that are not grounded and that the joints leave free, in
+    /// document order, with how many degrees of freedom `dof` (a joint solve's) gives each. One
+    /// no joint reaches is missing from `dof` and has all 6. Mirror images and pattern copies are
+    /// in it too: [`Self::followed_occurrences`] tells them apart.
+    pub fn loose_occurrences(&self, dof: &std::collections::BTreeMap<u64, usize>) -> Vec<(u64, usize)> {
+        self.active_occurrences()
+            .filter(|o| o.parent == 0 && !o.grounded)
+            .map(|o| (o.id, dof.get(&o.id).copied().unwrap_or(6)))
+            .filter(|(_, left)| *left > 0)
+            .collect()
     }
 
     /// The first occurrence of a component (its placement for authoring).
@@ -1343,6 +1687,30 @@ impl Document {
             c = o.parent;
         }
         path
+    }
+
+    /// The occurrence path of the first placement of a component that is placed now: the one
+    /// the world shows its sketches and construction geometry at ([`crate::world_state`]). The
+    /// active configuration can suppress a component's first placement and leave a later one
+    /// ([`Self::inactive_pattern_occurrences`]); that one then stands for the component.
+    /// [`Self::first_path`] while every placement is placed, and when none is.
+    pub fn first_placed_path(&self, component: u64) -> Vec<u64> {
+        let inactive = self.inactive_pattern_occurrences();
+        if inactive.is_empty() {
+            return self.first_path(component);
+        }
+        let mut path = Vec::new();
+        let mut c = component;
+        for _ in 0..1000 {
+            if c == 0 {
+                path.reverse();
+                return path;
+            }
+            let Some(o) = self.occurrences.iter().find(|o| o.component == c && !inactive.contains(&o.id)) else { break };
+            path.push(o.id);
+            c = o.parent;
+        }
+        self.first_path(component)
     }
 
     /// Is `a` inside `b` (or `b` itself)?
@@ -1952,8 +2320,8 @@ pub fn eval_captured_joint(
         && let Some(joint) = doc.assembly.joints.iter().find(|j| j.id == cj.joint)
     {
         let dofs = joint.kind.dofs();
-        for (i, e) in cj.exprs.iter().enumerate().take(dofs.len()) {
-            let Some(e) = e.as_deref() else { continue };
+        for (i, expr) in out.exprs.iter_mut().enumerate().take(dofs.len()) {
+            let Some(e) = expr.as_deref() else { continue };
             let kind = if joint.kind.is_angle(i) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
             let v = crate::eval::val(vals, e, kind)?;
             if !v.is_finite() || v.abs() >= 1e9 {
@@ -1965,6 +2333,15 @@ pub fn eval_captured_joint(
             if let Some(slot) = out.values.get_mut(i) {
                 *slot = v;
             }
+            // Capture Position keeps the typed text on the feature, including literals like
+            // "1 mm". As for joint.create, only a parameter reference drives the live joint.
+            // A literal sets its pose without removing that degree of freedom (#32849).
+            if crate::expr::references(e).is_empty() {
+                *expr = None;
+            }
+        }
+        while out.exprs.last().is_some_and(Option::is_none) {
+            out.exprs.pop();
         }
     }
     if out.values.iter().any(|v| !v.is_finite() || v.abs() >= 1e9) {

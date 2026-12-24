@@ -1,5 +1,5 @@
 //! Bounded quad topology tools independent of document and viewport state.
-use super::{Cage, Result, bad, key};
+use super::{Cage, Result, bad, key, symmetry::Symmetry};
 use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,10 +12,100 @@ pub enum FillMode {
     Star,
 }
 
+pub use solidcraft_kernel::form_services::form_cage::MAX_BRIDGE_SEGMENTS;
+
+/// How [`Cage::bridge_with`] joins two openings. The default is one row of faces between the
+/// nearest pairing of their points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BridgeOptions {
+    /// Rows of faces across the gap, 1 to [`MAX_BRIDGE_SEGMENTS`]. Every row after the first puts a
+    /// ring of new points between the openings, on curves that leave each opening the way its
+    /// faces reach it (the kernel's `form_cage::bridge`).
+    pub segments: usize,
+    /// Turns the pairing by this many points of the second opening, the way the first opening
+    /// runs; negative turns it back. 0 keeps the nearest pairing.
+    pub offset: i64,
+    /// How far the rings' curves follow the faces' direction at both openings, 0 to 1: 0 puts
+    /// the rings on straight lines, 1 lets each curve leave fully along the faces. One row has
+    /// no rings and ignores it.
+    pub blend: f64,
+}
+impl Default for BridgeOptions {
+    fn default() -> Self {
+        Self { segments: 1, offset: 0, blend: 1.0 }
+    }
+}
+
+/// One row of quads between two closed rings of `first` and `second` points, as the steps it takes
+/// along both: each cell is where it starts and where it ends, counted along the first ring and
+/// along the second. The last cell ends where the first starts, one turn on.
+///
+/// A cell that takes one step along each ring is an ordinary quad. Where the rings differ, some
+/// cells take two steps along the longer ring and none along the other: a quad with three corners
+/// on the longer ring, which takes up two of its extra points. Those cells are spread evenly around
+/// the rings. `first + second` must be even.
+pub(super) fn bridge_cells(first: usize, second: usize) -> Vec<[[usize; 2]; 2]> {
+    let (mut i, mut j) = (0, 0);
+    let mut cells = Vec::with_capacity((first + second) / 2);
+    while i < first || j < second {
+        let start = [i, j];
+        for _ in 0..2 {
+            if i < first && (j == second || (i + 1) * second <= (j + 1) * first) {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        cells.push([start, [i, j]]);
+    }
+    cells
+}
+
+/// The faces of one row of quads between the rings `a` and `b`, appended to `faces`. Both rings
+/// run the same way round, against the winding of the new faces along `a` and with it along `b`.
+fn bridge_row(a: &[usize], b: &[usize], faces: &mut Vec<Vec<usize>>) {
+    let (on_a, on_b) = (|i: usize| a[i % a.len()], |j: usize| b[j % b.len()]);
+    for [[i, j], [next_i, next_j]] in bridge_cells(a.len(), b.len()) {
+        faces.push(match (next_i - i, next_j - j) {
+            (2, _) => vec![on_a(next_i), on_a(i + 1), on_a(i), on_b(j)],
+            (_, 2) => vec![on_a(i), on_b(j), on_b(j + 1), on_b(next_j)],
+            _ => vec![on_a(next_i), on_a(i), on_b(j), on_b(next_j)],
+        });
+    }
+}
+
+/// The strands along which the rings of a bridge lie, between openings of `first` and `second`
+/// points: one for each point of the opening with fewer points, in its order, as the place of its
+/// point in the first opening and in the second. A point faces the point it shares an edge with in
+/// [`bridge_cells`], or the middle one of the points that cells of three corners join it to.
+pub(super) fn bridge_strands(first: usize, second: usize) -> Result<Vec<[usize; 2]>> {
+    let first_has_fewer = first <= second;
+    // For each point of the opening with fewer points, the first and last point it is joined to.
+    let mut joined: Vec<Option<[usize; 2]>> = vec![None; first.min(second)];
+    for [[i, j], _] in bridge_cells(first, second) {
+        let (own, other) = if first_has_fewer { (i, j) } else { (j, i) };
+        let slot = joined.get_mut(own).ok_or_else(|| bad("bridge pairing left its opening"))?;
+        *slot = Some(slot.map_or([other, other], |[low, high]| [low.min(other), high.max(other)]));
+    }
+    joined
+        .into_iter()
+        .enumerate()
+        .map(|(own, span)| {
+            let [low, high] = span.ok_or_else(|| bad("bridge pairing skipped a point"))?;
+            let other = (low + high) / 2;
+            Ok(if first_has_fewer { [own, other] } else { [other, own] })
+        })
+        .collect()
+}
+
 impl Cage {
     /// Split a closed base cage along a separating seam, with independent
     /// compact controls on each new free boundary.
     pub fn split_seam(&self, selected: &[[usize; 2]]) -> Result<[Self; 2]> {
+        Ok(self.split_seam_with_map(selected)?.map(|(part, _)| part))
+    }
+    /// [`Cage::split_seam`], with where each point went in each part. A seam point is in both.
+    pub fn split_seam_with_map(&self, selected: &[[usize; 2]]) -> Result<[(Self, BTreeMap<usize, usize>); 2]> {
         self.validate()?;
         if self.faces.iter().any(|f| f.len() != 4) || !self.boundary_loops()?.is_empty() {
             return Err(bad("Unweld requires a closed all-quad base cage"));
@@ -60,7 +150,7 @@ impl Cage {
             }
             let mut part = self.clone();
             part.faces = faces.into_iter().map(|id| self.faces.get(id).cloned().ok_or_else(|| bad("invalid seam face"))).collect::<Result<_>>()?;
-            parts.push(part.finish_edit()?);
+            parts.push(part.finish_edit_with_map()?);
         }
         if parts.len() != 2 {
             return Err(bad("the selected seam does not separate the cage"));
@@ -200,6 +290,10 @@ impl Cage {
     }
 
     pub fn erase_and_fill(&self, selected: &[usize]) -> Result<Self> {
+        self.erase_and_fill_with_map(selected).map(|(cage, _)| cage)
+    }
+    /// [`Cage::erase_and_fill`], with where each kept point went: the erased interior points are dropped.
+    pub fn erase_and_fill_with_map(&self, selected: &[usize]) -> Result<(Self, BTreeMap<usize, usize>)> {
         let topology = self.topology()?;
         let removed = self.selected_faces(selected)?;
         if removed.len() == self.faces.len() {
@@ -229,7 +323,8 @@ impl Cage {
                 ])
             })
             .collect::<Result<Vec<_>>>()?;
-        out.fill_boundaries(&edges, FillMode::Minimal)
+        // A minimal fill only adds faces, so the kept points keep their numbers.
+        Ok((out.fill_boundaries(&edges, FillMode::Minimal)?, remap))
     }
 
     pub fn insert_edge_ring(&self, seed: [usize; 2], fraction: f64) -> Result<(Self, Vec<[usize; 2]>)> {
@@ -319,14 +414,71 @@ impl Cage {
         Ok((out, seams))
     }
 
-    pub fn bridge_transition(&self, vertices: [usize; 2], allow_unequal: bool) -> Result<Self> {
+    /// [`Cage::insert_edge_ring`] on a mirrored cage: the ring's mirror image is cut as well, unless the
+    /// ring is its own image. `fraction` starts at the seed's lower vertex ID, as it does there.
+    pub fn insert_mirrored_edge_ring(&self, seed: [usize; 2], fraction: f64, symmetry: &Symmetry) -> Result<(Self, Vec<[usize; 2]>)> {
+        let (first, seams) = self.insert_edge_ring(seed, fraction)?;
+        if symmetry.rederive(&first).is_ok() {
+            return Ok((first, seams));
+        }
+        // The ring only appends points, so the partners recorded for this cage still hold in `first`.
+        let image = |v: usize| symmetry.partners.get(v).copied().ok_or_else(|| bad("invalid mirror partner"));
+        let (low, high) = key(seed[0], seed[1]);
+        let (a, b) = (image(low)?, image(high)?);
+        let edges = first.topology()?.lookup;
+        let ([a, b], fraction) = if edges.contains_key(&key(a, b)) {
+            ([a, b], fraction)
+        } else {
+            // The ring crosses the plane and comes back against its own direction. It has cut this
+            // edge at `fraction` from `b`; the image belongs at `fraction` from `a`, in the longer part.
+            let cut = (self.points.len()..first.points.len())
+                .find(|&cut| edges.contains_key(&(a, cut)) && edges.contains_key(&(b, cut)))
+                .ok_or_else(|| bad("missing inserted endpoint"))?;
+            if fraction < 0.5 { ([a, cut], fraction / (1.0 - fraction)) } else { ([b, cut], (1.0 - fraction) / fraction) }
+        };
+        let (mut out, mut seams) = first.insert_edge_ring([a, b], if a < b { fraction } else { 1.0 - fraction })?;
+        let partners = symmetry.rederive(&out)?.partners;
+        let image = |v: usize| partners.get(v).copied().ok_or_else(|| bad("invalid mirror partner"));
+        // The second ring may have split seams of the first, so the first ring's are read as images.
+        let mirrored = seams.iter().map(|&[p, q]| Ok(<[usize; 2]>::from(key(image(p)?, image(q)?)))).collect::<Result<Vec<_>>>()?;
+        seams.extend(mirrored);
+        seams.sort_unstable();
+        seams.dedup();
+        // A point's sharpness must equal its image's exactly, not up to the rounding of the two cuts.
+        let sharpness: BTreeMap<_, _> = out.vertex_creases.iter().map(|c| (c.vertex, c.sharpness)).collect();
+        for crease in &mut out.vertex_creases {
+            if let Some(&given) = sharpness.get(&image(crease.vertex)?.min(crease.vertex)) {
+                crease.sharpness = given;
+            }
+        }
+        Ok((out, seams))
+    }
+
+    /// Join two openings with rows of quads. `vertices` names a point on each. The openings may have
+    /// different numbers of points, as long as both counts are even or both are odd: every face
+    /// then has four sides (see [`bridge_cells`]). The points of both openings keep their places and
+    /// numbers; the rings of [`BridgeOptions::segments`] are new points after them.
+    pub fn bridge_with(&self, vertices: [usize; 2], options: BridgeOptions) -> Result<Self> {
         let loops = self.boundary_loops()?;
         let first = loops.iter().position(|l| l.contains(&vertices[0])).ok_or_else(|| bad("pick the first boundary"))?;
         let second = loops.iter().position(|l| l.contains(&vertices[1])).ok_or_else(|| bad("pick the second boundary"))?;
         let a = loops.get(first).ok_or_else(|| bad("missing first boundary"))?;
         let mut b = loops.get(second).ok_or_else(|| bad("missing second boundary"))?.clone();
-        if first == second || a.len() > 256 || b.len() > 256 || (!allow_unequal && a.len() != b.len()) || (a.len() + b.len()) % 2 != 0 {
+        if first == second || a.len() > 256 || b.len() > 256 {
             return Err(bad("bridge requires separate compatible boundaries within256 controls"));
+        }
+        if (a.len() + b.len()) % 2 != 0 {
+            return Err(bad(&format!(
+                "these openings have {} and {} points; Bridge needs both counts even or both odd, so that every new face has four sides. Add a point to one of them or delete one first",
+                a.len(),
+                b.len()
+            )));
+        }
+        if !(1..=MAX_BRIDGE_SEGMENTS).contains(&options.segments) {
+            return Err(bad(&format!("Bridge takes 1 to {MAX_BRIDGE_SEGMENTS} segments, not {}", options.segments)));
+        }
+        if !(0.0..=1.0).contains(&options.blend) {
+            return Err(bad(&format!("Bridge takes a blend from 0 to 1, not {}", options.blend)));
         }
         b.reverse();
         let mut best = None;
@@ -339,26 +491,30 @@ impl Cage {
                 best = Some((shift, score));
             }
         }
-        b.rotate_left(best.ok_or_else(|| bad("empty bridge boundary"))?.0);
+        let nearest = best.ok_or_else(|| bad("empty bridge boundary"))?.0;
+        // The nearest pairing, turned by the offset: a whole turn is no turn.
+        let count = i64::try_from(b.len()).map_err(|_| bad("bridge boundary budget exceeded"))?;
+        let turn = usize::try_from(options.offset.rem_euclid(count)).map_err(|_| bad("invalid bridge offset"))?;
+        let turned = (nearest + turn) % b.len();
+        b.rotate_left(turned);
         let mut out = self.clone();
-        let (mut i, mut j) = (0, 0);
-        while i < a.len() || j < b.len() {
-            let (start_i, start_j) = (i, j);
-            let mut steps = [false; 2];
-            for step in &mut steps {
-                *step = i < a.len() && (j == b.len() || (i + 1) * b.len() <= (j + 1) * a.len());
-                if *step {
-                    i += 1
-                } else {
-                    j += 1
-                };
+        // The rows of points from the first opening to the second: the openings, and between them
+        // the rings, which have as many points as the opening with fewer.
+        let mut rows = vec![a.clone()];
+        if options.segments > 1 {
+            let strands: Vec<[usize; 2]> = bridge_strands(a.len(), b.len())?.into_iter().map(|[i, j]| [a[i], b[j]]).collect();
+            let rings =
+                solidcraft_kernel::form_services::form_cage::bridge_rings(&self.points, &self.faces, &strands, options.segments, options.blend)
+                    .map_err(|error| bad(&error.to_string()))?;
+            let first_new = out.points.len();
+            out.points.extend(rings);
+            for ring in 0..options.segments - 1 {
+                rows.push((0..strands.len()).map(|strand| first_new + ring * strands.len() + strand).collect());
             }
-            let face = match steps {
-                [true, true] => vec![a[i % a.len()], a[(start_i + 1) % a.len()], a[start_i % a.len()], b[start_j % b.len()]],
-                [false, false] => vec![a[start_i % a.len()], b[start_j % b.len()], b[(start_j + 1) % b.len()], b[j % b.len()]],
-                _ => vec![a[i % a.len()], a[start_i % a.len()], b[start_j % b.len()], b[j % b.len()]],
-            };
-            out.faces.push(face);
+        }
+        rows.push(b);
+        for (near, far) in rows.iter().zip(rows.iter().skip(1)) {
+            bridge_row(near, far, &mut out.faces);
         }
         out.edit_budget()?;
         out.finish_edit()

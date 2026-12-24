@@ -39,13 +39,28 @@ fn role_curves(lineage: &crate::lineage::Lineage, curves: &mut BTreeSet<String>)
 pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature) -> Result<Vec<Option<PatternMemberKey>>> {
     match &src.kind {
         FeatureKind::Hole { .. } => Ok(hole_keys(st, src)),
-        FeatureKind::Fillet { .. }
+        // A Combine's tools have no identity of their own, only a number. `st` is the model after the
+        // Combine, which has removed them unless it keeps them, so a tool feature's bodies are
+        // counted by the names it recorded, without repeats, as `resolve_body_inputs` takes them.
+        FeatureKind::Combine { tools, tool_features, .. } if !tool_features.is_empty() => {
+            let mut names: BTreeSet<&str> = tools.iter().map(|tool| tool.0.as_str()).collect();
+            for id in tool_features.iter().filter(|id| doc.feature(id.0).is_some_and(|feature| !feature.suppressed)) {
+                names.extend(st.feature_bodies.get(&id.0).into_iter().flatten().map(String::as_str));
+            }
+            Ok(vec![None; names.len()])
+        }
+        FeatureKind::Combine { tools, .. } => Ok(vec![None; tools.len()]),
+        // A separate rib or web is one fitted tool, however many walls it has. It is not built here:
+        // a Combine may have joined it to the part since, and it would then lie inside the part.
+        FeatureKind::Rib { new_body: true, .. }
+        | FeatureKind::Fillet { .. }
         | FeatureKind::Chamfer { .. }
         | FeatureKind::OffsetFace { .. }
         | FeatureKind::Thread { .. }
         | FeatureKind::Draft { .. }
         | FeatureKind::DeleteFace { .. }
         | FeatureKind::Stitch { form_seam: None, .. }
+        | FeatureKind::Remove { .. }
         | FeatureKind::TransformFace { .. } => Ok(vec![Some(PatternMemberKey::Stable(PatternMemberIdentity::Single))]),
         FeatureKind::Pattern { bodies, placements, .. } if !bodies.is_empty() => Ok(body_pattern_sources(st, src.id, bodies, placements)
             .into_iter()
@@ -54,7 +69,7 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
         FeatureKind::Move { copy: true, .. } | FeatureKind::FrameMember { .. } => {
             Ok(st.bodies.iter().filter(|body| body.feature == src.id).map(|body| Some(body_key(&body.name, &[]))).collect())
         }
-        FeatureKind::Rib { .. } => Ok(vec![None; more::rib_tools(vals, st, src, None)?.len()]),
+        FeatureKind::Rib { .. } => Ok(tool_keys(st, src, &more::rib_source_tools(vals, st, src)?)),
         _ => {
             let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
             let tools = feature_tools_with_constructor(
@@ -68,7 +83,8 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
                 &mut None,
                 false,
             )?;
-            Ok(tool_keys(st, src, &tools))
+            // A new feature that makes one body is one member, as its copies are.
+            Ok(tool_keys(st, src, &one_body_tools(src, tools)?))
         }
     }
 }
@@ -128,6 +144,7 @@ pub(super) fn tool_keys(st: &ModelState, src: &Feature, tools: &[Traced]) -> Vec
                 | FeatureKind::SurfaceLoft { .. }
                 | FeatureKind::SurfaceNetwork { .. }
                 | FeatureKind::Pipe { .. }
+                | FeatureKind::Rib { new_body: true, .. }
                 | FeatureKind::Coil { sketch: None, .. }
         )
     {

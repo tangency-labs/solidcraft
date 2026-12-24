@@ -216,7 +216,10 @@ fn spatial_move_axis_arrows_lock_the_other_coordinates_and_obey_snap() {
             h.frames(4);
             let name = ["x", "y", "z"][axis];
             let from = crate::gizmo::handle_point(name, Vec3::ZERO, 0.0).unwrap();
-            let step = solidcraft_engine::view::grid_step(h.app.cam.half_height()).0 / 10.0;
+            let rect_h = h.app.viewport.rect.map(|r| r.height()).unwrap_or(600.0);
+            let viewport_px = f64::from(rect_h.max(1.0)) * f64::from(h.app.viewport.pixels_per_point());
+            let ctx = crate::prefs::grid_draw_context(&h.app.preferences, &h.app.session.doc.units, viewport_px);
+            let step = crate::canvas::snap_step(h.app.cam.half_height(), ctx);
             let end = from + direction * (step * 12.4);
             // Project the known displacement in the orthographic sketch view, then apply
             // it at the published arrow grip. The visible shaft starts away from the pivot.
@@ -1259,6 +1262,32 @@ fn rect(h: &mut crate::scenario::Harness, count: &str, spacing: &str, count2: &s
         *s2 = spacing2.into();
     } else {
         panic!("not the rectangular pattern window: {:?}", d.kind);
+    }
+}
+
+#[test]
+fn offset_free_ends_is_opt_in_for_each_use() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["source"]})).unwrap();
+    let sid = h.app.session.active_sketch.unwrap();
+    let params = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.clone();
+    for cancel in [true, false] {
+        h.step(&json!({"start": "sketch.offset"})).unwrap();
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchCurve { id: "source".into(), sketch: None }];
+        h.settle();
+        assert!(params(&h).get("free_ends").is_none());
+        h.step(&json!({"click": {"handle": "dialog:ui.offset_free_ends"}})).unwrap();
+        assert_eq!(params(&h)["free_ends"], true);
+        if cancel {
+            h.step(&json!({"key": "Escape"})).unwrap();
+            assert!(h.app.session.model.state().sketch(sid).unwrap().sketch.offsets.is_empty());
+        } else {
+            h.step(&json!({"key": "Enter"})).unwrap();
+            h.settle();
+            assert!(h.app.session.model.state().sketch(sid).unwrap().sketch.offsets[0].free_ends);
+        }
     }
 }
 
@@ -2447,6 +2476,82 @@ fn a_closed_group_is_selected_whole_and_its_contents_are_edited_from_each_menu()
     h.frames(30);
     h.step(&json!({"click":{"world":[5, 0, 0]},"double":true})).unwrap();
     assert!(open(&h), "a double-click on a member opens Edit Group Contents: {:?}", h.app.status);
+    h.app.run("sketch.group.close", json!({})).unwrap();
+}
+
+/// Text in a sketch group (#34470): selecting standalone text offers Make Group (including via its
+/// filled profile), a closed group hides Edit Text / Explode Text and text handles and opens Edit
+/// Group Contents on double-click, and opening Edit Group Contents restores text editing.
+#[test]
+fn grouped_text_offers_make_group_hides_text_edits_while_closed_and_opens_contents_on_double_click() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane":"XY","name":"TextGroup"})).unwrap();
+    let sid = h.app.session.active_sketch.unwrap();
+    let txt = h.app.run("sketch.text", json!({"at":[0,0],"text":"AB","height":10})).unwrap();
+    let first_curve = txt["curves"][0].as_str().unwrap().to_string();
+    h.call("ui.view", json!({"view": "top"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    h.settle();
+
+    // Selecting standalone text curve offers Make Group alongside Edit Text.
+    h.app.session.selection = vec![Sel::SketchCurve { id: first_curve.clone(), sketch: None }];
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    assert!(menu.iter().any(|i| i.id == "sketch.group.make" && i.enabled), "standalone text offers Make Group");
+    assert!(menu.iter().any(|i| i.id == "sketch.edit_text" && i.enabled), "standalone text offers Edit Text");
+
+    // Selecting a text profile and invoking Make Group from selection groups the whole text.
+    let profile_index = {
+        let state = h.app.session.model.state();
+        let ss = state.sketch(sid).unwrap();
+        ss.profiles
+            .iter()
+            .position(|p| p.outer_curves.iter().any(|id| ss.sketch.curve_index(id).is_some_and(|ci| ss.sketch.is_text_curve(ci))))
+            .expect("text profile")
+    };
+    h.app.session.selection = vec![Sel::Profile { sketch: sid, index: profile_index }];
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let make = menu.iter().find(|i| i.id == "sketch.group.make" && i.enabled).expect("text profile offers Make Group");
+    crate::context_menu::run_item(&mut h.app, make, egui::pos2(0.0, 0.0));
+    let d = h.app.dialog.clone().expect("Make Group opens its dialog for a text profile");
+    let cmds = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(cmds[0].0, "sketch.group.make");
+    let made = h.app.run(&cmds[0].0, cmds[0].1.clone()).unwrap();
+    let group = made["group"].as_str().unwrap().to_string();
+    h.app.dialog = None;
+    h.settle();
+
+    // Closed group: selecting a text curve or text profile offers group actions and hides Edit Text / Explode Text.
+    for sel in [vec![Sel::SketchCurve { id: first_curve.clone(), sketch: None }], vec![Sel::Profile { sketch: sid, index: profile_index }]] {
+        h.app.session.selection = sel;
+        let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+        assert!(menu.iter().any(|i| i.id == "ui.editContents" && i.enabled), "closed text group offers Edit Group Contents");
+        assert!(!menu.iter().any(|i| i.id == "sketch.edit_text"), "closed text group hides Edit Text");
+        assert!(!menu.iter().any(|i| i.id == "sketch.break_link"), "closed text group hides Explode Text");
+    }
+
+    // Double-clicking a grouped text curve opens Edit Group Contents rather than Edit Text.
+    let click_world = {
+        let state = h.app.session.model.state();
+        let ss = state.sketch(sid).unwrap();
+        let ci = ss.sketch.curve_index(&first_curve).unwrap();
+        let pts = ss.sketch.curves[ci].kind.point_ids();
+        let p = ss.sketch.point(pts[0]).unwrap();
+        let w = ss.plane.to_world(p);
+        [w.x, w.y, w.z]
+    };
+    h.app.session.selection.clear();
+    h.frames(30);
+    h.step(&json!({"click":{"world":click_world},"double":true})).unwrap();
+    let is_open = h.app.session.doc.sketch(sid).unwrap().groups.iter().find(|g| g.id == group).is_some_and(|g| g.is_open());
+    assert!(is_open, "double-click on closed grouped text opens Edit Group Contents: {:?}", h.app.status);
+    assert!(h.app.dialog.is_none(), "double-click on closed grouped text does not open Edit Text");
+
+    // While open, selecting the text curve restores Edit Text and Explode Text.
+    h.app.session.selection = vec![Sel::SketchCurve { id: first_curve, sketch: None }];
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    assert!(menu.iter().any(|i| i.id == "sketch.edit_text" && i.enabled), "open group restores Edit Text");
+    assert!(menu.iter().any(|i| i.id == "sketch.break_link" && i.enabled), "open group restores Explode Text");
     h.app.run("sketch.group.close", json!({})).unwrap();
 }
 

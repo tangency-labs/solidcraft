@@ -2271,7 +2271,7 @@ fn ball_is_regular_scan(
             }
             i += 1;
         }
-        if lo > 0.0 && at.check == BallCheck::NotEnclosed && s_lo.fits < BIG_DOUBLE {
+        if at.check == BallCheck::NotEnclosed && lo > 0.0 && s_lo.fits < BIG_DOUBLE {
             lo = s_lo.fits;
         }
         Ok(lo)
@@ -3265,7 +3265,7 @@ mod tests {
 
     /// The support of a circle of radius 7 at z 10 over the fan from `normals`, and its pipe.
     fn circle_support(k: &Kernel, normals: [Vec3; 2]) -> (Surface, Surface) {
-        use crate::blend::edge_support::edge_support;
+        use crate::blend::edge_support::{edge_support, FanReach};
         use crate::curve::ellipse::Ellipse;
         use crate::geom::axis2_placement::Axis2Placement;
         use crate::geom::extent1d::Extent1d;
@@ -3276,7 +3276,7 @@ mod tests {
             .unwrap()
             .into();
         let ivl = Extent1d::from_min_max(0.0, 360.0);
-        let e = edge_support(k, &curve, ivl, normals, 0.0, 10.0)
+        let e = edge_support(k, &curve, ivl, normals, 0.0, 10.0, 1e-9, FanReach::Normals)
             .unwrap()
             .unwrap();
         let base = e.surface.clone();

@@ -118,6 +118,91 @@ fn circular_pattern_about_a_boss_wall_follows_the_boss() {
     );
 }
 
+/// #33822: a circular pattern about a sketch line keeps a reference to that line, so changing a
+/// parameter that moves the sketch line moves the pattern axis along with it, and saving and
+/// reopening preserves the link.
+#[test]
+fn circular_pattern_about_a_sketch_line_follows_the_line() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "axis_x", "expression": "10 mm"}));
+    // XZ plane: local x is +X, local y is -Z. A vertical line at local x = axis_x is parallel to Z
+    // through (axis_x, 0, 0).
+    let guide = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Guide"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, -20]], "ids": ["l5"], "infer": false}));
+    for end in ["l5.start", "l5.end"] {
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", end], "type": "horizontal", "value": "axis_x"}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"corner": [38, -2, 0], "length": 4, "width": 4, "height": 4, "body_name": "Lug"}));
+    let id = run(&mut s, "solid.pattern.circular", json!({"bodies": ["Lug"], "axis": {"sketch": guide, "curve": "l5"}, "count": 4, "name": "Ring"}))
+        ["feature"]
+        .as_u64()
+        .unwrap();
+
+    // The pattern stores the sketch curve reference, not fixed numbers.
+    let saved_ref = match &s.doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Circular { axis_ref, .. }, .. } => axis_ref.clone(),
+        other => panic!("expected circular pattern, got {other:?}"),
+    };
+    assert_eq!(saved_ref, Some(solidcraft_doc::construct::GeoRef::SketchCurve { sketch: guide, curve: "l5".into() }));
+
+    // The lug's centre is (40, 0, 2). Four copies around (cx, 0, *) lie at radius r = 40 - cx.
+    let has_ring = |s: &Session, cx: f64| {
+        let r = 40.0 - cx;
+        let st = s.world_state().unwrap();
+        let expected = [Vec3::new(cx + r, 0.0, 2.0), Vec3::new(cx, r, 2.0), Vec3::new(cx - r, 0.0, 2.0), Vec3::new(cx, -r, 2.0)];
+        expected.iter().all(|&pt| st.bodies.iter().any(|b| b.body.classify_point(pt).ok() == Some(solidcraft_kernel::PointClass::Inside)))
+    };
+
+    assert!(has_ring(&s, 10.0), "4 copies centred at x = 10");
+    run(&mut s, "parameters.change", json!({"name": "axis_x", "expression": "25 mm"}));
+    assert!(has_ring(&s, 25.0), "axis follows the sketch line to x = 25");
+
+    // Saved and reopened, the pattern still follows the sketch line.
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut reopened, "parameters.change", json!({"name": "axis_x", "expression": "5 mm"}));
+    assert!(has_ring(&reopened, 5.0), "axis still follows after save/reopen");
+
+    // Both sketch-by-name and saved `{type: "sketch_curve", ...}` forms work too.
+    run(
+        &mut reopened,
+        "solid.pattern.circular",
+        json!({"bodies": ["Lug"], "axis": {"sketch": "Guide", "curve": "l5"}, "count": 2, "name": "ByName"}),
+    );
+    run(
+        &mut reopened,
+        "solid.pattern.circular",
+        json!({"bodies": ["Lug"], "axis": {"type": "sketch_curve", "sketch": guide, "curve": "l5"}, "count": 2, "name": "SavedForm"}),
+    );
+}
+
+/// #33822: a circular pattern refuses sketch arcs/circles, missing curves/sketches, sketch points
+/// and hostile sketch-axis payloads without changing the design.
+#[test]
+fn circular_pattern_refuses_non_line_sketch_curves_and_missing_curves() {
+    let mut s = Session::default();
+    let sk = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Sk"}))["sketch"].as_u64().unwrap();
+    let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 4, "width": 4, "height": 4, "body_name": "Lug"}));
+    let before = s.doc.to_json();
+    for (axis, says) in [
+        (json!({"sketch": sk, "curve": arc}), "not a line"),
+        (json!({"sketch": sk, "curve": "nope"}), "nope"),
+        (json!({"sketch": 9999, "curve": "l1"}), "9999"),
+        (json!({"sketch": sk, "point": "l1.start"}), "pick a straight or circular edge"),
+        (json!({"type": "sketch_curve", "sketch": u64::MAX, "curve": "l1"}), "sketch"),
+    ] {
+        let err = s.execute("solid.pattern.circular", &json!({"bodies": ["Lug"], "axis": axis, "count": 3})).expect_err("refused").to_string();
+        assert!(err.contains(says), "{axis}: {err}");
+        assert_eq!(s.doc.to_json(), before, "{axis} left design unchanged");
+    }
+}
+
 #[test]
 fn plane_at_angle_about_a_cylinder_axis_follows_it() {
     let mut s = shaft();
@@ -223,6 +308,28 @@ fn plane_at_angle_about_a_world_axis_in_a_rotated_part_uses_the_world_reference(
     run(&mut s, "construct.plane.at_angle", json!({"axis": "Y", "angle": "0 deg", "name": "Slanted"}));
     let pl = slanted(&s);
     assert!(pl.normal().dist(Vec3::Z) < 1e-9 && pl.height(Vec3::ZERO).abs() < 1e-9, "{pl:?}");
+}
+
+/// #30164: a reversed plane made from an axis alone is edited as the plane it was made as: it
+/// keeps the world reference it was made from, and only its normal is turned over.
+#[test]
+fn redefining_a_reversed_plane_from_an_axis_alone_keeps_the_reference_it_was_made_from() {
+    for (reverse, normal) in [(false, Vec3::Z), (true, -Vec3::Z)] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [0, 1, 0], "angle": "30 deg", "translate": [5, 6, 7]}));
+        run(&mut s, "construct.plane.at_angle", json!({"axis": "Y", "angle": "0 deg", "reverse": reverse, "name": "Slanted"}));
+        assert!(slanted(&s).normal().dist(normal) < 1e-9, "made, reverse {reverse}: {:?}", slanted(&s));
+        let f = s.doc.features.iter().find(|f| f.name == "Slanted").unwrap();
+        let solidcraft_doc::FeatureKind::ConstructionPlane { plane } = &f.kind else { panic!("a plane") };
+        let solidcraft_doc::PlaneRef::AtAngle { axis_origin, axis_dir, .. } = plane.unreversed().0 else { panic!("a plane at an angle: {plane:?}") };
+        let axis = json!({"origin": axis_origin, "dir": [axis_dir.x, axis_dir.y, axis_dir.z]});
+        let params = json!({"axis": axis, "angle": "0 deg", "reverse": reverse});
+        let id = f.id;
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": "construct.plane.at_angle", "params": params}));
+        let pl = slanted(&s);
+        assert!(pl.normal().dist(normal) < 1e-9 && pl.height(Vec3::ZERO).abs() < 1e-9, "edited, reverse {reverse}: {pl:?}");
+    }
 }
 
 #[test]
