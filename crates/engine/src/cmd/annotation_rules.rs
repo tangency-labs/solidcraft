@@ -14,6 +14,7 @@ use std::fmt::Write as _;
 
 use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel, line_plane_angle_deg, lines_angle_deg, on_body_tolerance};
 use cad_geom::loop_lines::{foot, parallel};
+use cad_geom::vector::direction_between;
 use solidcraft_doc::Mat;
 use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
 use solidcraft_doc::drawing::dimension::{EdgePoints, ModelEdge, ModelFace, Reference, ReferencePart, ReferenceShape};
@@ -517,11 +518,11 @@ fn centre_line_axis(s: &Session, plane: &AnnotationPlane, sketch: &Sketch, frame
     let own = own_place(s, link, body)?;
     let seen = into_plane(s, plane, link, &own)?;
     let reach = on_body_tolerance(s.model.state().body(body)?.body.size());
+    let along = direction_between(frame.to_world(a).into(), frame.to_world(b).into())?;
     let shown = |(at, axis): &(Vec3, Vec3)| {
         let at = frame.to_local(solidcraft_doc::apply_point(&seen, solidcraft_doc::apply_point(&own, *at)));
         let axis = solidcraft_doc::apply_vector(&seen, solidcraft_doc::apply_vector(&own, *axis));
-        directions_parallel(axis.into(), frame.dir_to_world(b - a).into(), PARALLEL_ANGLE)
-            && foot(at, [a, b]).is_some_and(|foot| foot.dist(at) <= reach)
+        directions_parallel(axis.into(), along, PARALLEL_ANGLE) && foot(at, [a, b]).is_some_and(|foot| foot.dist(at) <= reach)
     };
     let of_face = model_face(s, link, body).and_then(|face| s.doc.exact_axis(&s.model, Reference::Face(&face)));
     let of_edge = |curve: usize| s.doc.exact_axis(&s.model, Reference::Edge(&model_edge(s, sketch, link, body, curve)?));
