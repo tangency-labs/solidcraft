@@ -66,13 +66,8 @@ fn a_closed_pipe_does_not_panic_version_crashes_or_benches() {
     for args in cases {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
-        let output = crate::cli_support::command()
-            .args(args)
-            .env("SOLIDCRAFT_CRASH_DIR", &crashes)
-            .stdout(writer)
-            .stderr(Stdio::piped())
-            .output()
-            .unwrap();
+        let output =
+            crate::cli_support::command().args(args).env("SOLIDCRAFT_CRASH_DIR", &crashes).stdout(writer).stderr(Stdio::piped()).output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{args:?}: status {}; stderr: {stderr}", output.status);
         assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
