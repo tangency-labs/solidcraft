@@ -922,7 +922,105 @@ impl<'a> TrimmedFace<'a> {
         }
         Ok(points)
     }
+
+    /// How long the face's parameter box is on the surface across u and across v: the largest
+    /// length of the surface's first derivative in each parameter over a grid of
+    /// [`LENGTH_GRID`] × [`LENGTH_GRID`] points of the box, times the box's width in that
+    /// parameter. An estimate from samples, not a bound: [`TrimmedFace::area_samples`] takes it
+    /// to choose how finely to cut the box, never to decide whether a point is on the face.
+    ///
+    /// # Errors
+    /// Failure to evaluate the surface.
+    pub fn parameter_lengths(&self) -> Result<[f64; 2]> {
+        let [[u0, u1], [v0, v1]] = self.uv_bounds();
+        let surface = super::p2::surface(self.brep, self.face)?
+            .ok_or_else(|| null("the face has no surface"))?;
+        let _exact = crate::surface::procedural_blend::NetScope::exact(self.kernel);
+        let flags = EvaluateFlags {
+            u_side: Side::Left,
+            v_side: Side::Left,
+            only_upper_half: true,
+            non_zero_tangents: false,
+        };
+        let mut most = [0.0f64; 2];
+        let step = 1.0 / f64::from(LENGTH_GRID - 1);
+        for i in 0..LENGTH_GRID {
+            self.kernel.check_cancelled(OP)?;
+            let u = u0 + f64::from(i) * step * (u1 - u0);
+            for j in 0..LENGTH_GRID {
+                let v = v0 + f64::from(j) * step * (v1 - v0);
+                let mut derivatives = [Vec3::UNDEF; 4];
+                let uv = self.natural.clamp_point(Point2::new(u, v));
+                surface.evaluate_into(self.kernel, uv, 1, 1, flags, &mut derivatives)?;
+                let [_, dv, du, _] = derivatives;
+                most[0] = most[0].max(du.length());
+                most[1] = most[1].max(dv.length());
+            }
+        }
+        let lengths = [most[0] * (u1 - u0), most[1] * (v1 - v0)];
+        if !lengths.into_iter().all(f64::is_finite) {
+            return Err(null("the face's parameter lengths are not finite"));
+        }
+        Ok(lengths)
+    }
+
+    /// Points of the trimmed face, each with the area of the face it stands for, by the midpoint
+    /// rule: the parameter box is cut into `counts[0]` equal strips across u; the middle iso-u
+    /// line of each strip is cut, span by span inside the trims ([`TrimmedFace::v_spans`]), into
+    /// equal pieces no longer than the box's height in v over `counts[1]` (at least one a span);
+    /// the point at the middle of each piece stands for the strip's width times the piece's
+    /// length times the area element there ([`FaceSurfaceSample::jacobian`]). The areas sum to
+    /// the midpoint rule's value of the face's area, which tends to it as the counts grow. Then
+    /// the points of its trims, standing for no area ([`TrimmedFace::boundary_samples`], each
+    /// curve at twice the larger count plus one points, from 2 to 257, its ends among them,
+    /// evaluated at their parameters clamped to the surface's domain):
+    /// the middles of the pieces keep half a piece from the edges, where two faces meet, and the
+    /// vertices.
+    ///
+    /// # Errors
+    /// Counts of zero, or failure to classify a line, sample a trim or evaluate the surface.
+    pub fn area_samples(&mut self, counts: [u32; 2]) -> Result<Vec<(Point3, f64)>> {
+        let [nu, nv] = counts;
+        if nu == 0 || nv == 0 {
+            return Err(null("cut the face into at least one piece each way"));
+        }
+        let [[u0, u1], [v0, v1]] = self.uv_bounds();
+        let du = (u1 - u0) / f64::from(nu);
+        let longest = (v1 - v0) / f64::from(nv);
+        let mut out = Vec::new();
+        for i in 0..nu {
+            let u = u0 + (f64::from(i) + 0.5) * du;
+            for [a, b] in self.v_spans(u)? {
+                let pieces = ((b - a) / longest).ceil().max(1.0).min(f64::from(nv));
+                let dv = (b - a) / pieces;
+                for j in (0..nv).map(f64::from).take_while(|j| *j < pieces) {
+                    self.kernel.check_cancelled(OP)?;
+                    let s = self.sample([u, a + (j + 0.5) * dv])?;
+                    out.push((s.point, s.jacobian * du * dv));
+                }
+            }
+        }
+        let along = nu.max(nv).saturating_mul(2).saturating_add(1).clamp(2, 257);
+        let along = u16::try_from(along).unwrap_or(257);
+        let trims = self.boundary_samples(along)?;
+        // Only the point of a trim's sample is wanted: its normal may be undefined (an apex),
+        // and a trim's parameters may stray from the surface's domain by a rounding.
+        let surface = super::p2::surface(self.brep, self.face)?
+            .ok_or_else(|| null("the face has no surface"))?;
+        let _exact = crate::surface::procedural_blend::NetScope::exact(self.kernel);
+        for [u, v] in trims {
+            self.kernel.check_cancelled(OP)?;
+            let uv = self.natural.clamp_point(Point2::new(u, v));
+            out.push((surface.evaluate_point(self.kernel, uv)?, 0.0));
+        }
+        Ok(out)
+    }
 }
+
+/// Points a side of [`TrimmedFace::parameter_lengths`]' grid has: the corners and middle of
+/// the box and the quarters between, so a surface whose derivative peaks inside the box (a
+/// bulge in a spline) is read there too.
+const LENGTH_GRID: u32 = 9;
 
 /// The class of the UV point `uv` of face `f` (`SmFace::PointClassify(uv, tol, true,
 /// true, pc)` into a classification of tolerance `tol`, status ignored).
