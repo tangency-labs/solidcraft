@@ -323,7 +323,7 @@ impl<'a> Poles<'a> {
 
     /// Whether each direction is collapsed at the node of parameters `q`.
     fn at(&self, q: [f64; 2]) -> [bool; 2] {
-        let key = [q[0].to_bits(), q[1].to_bits()];
+        let key = q.map(|x| if x == 0.0 { 0 } else { x.to_bits() });
         if let Some(f) = self.flags.borrow().get(&key) {
             return *f;
         }
@@ -550,7 +550,12 @@ pub(crate) fn flip_with_pos(s: &super::poles::Face, tol: f64, poles: &Poles, pos
             }
         };
         let (ma, mb) = (cached(t1, ta), cached(t2, tb));
-        let worse = ma.dev.max(mb.dev);
+        // A triangle facing against the surface (its corners on the surface, its facet turned
+        // over: a sliver across a narrow band that the surface bends under) has folded onto its
+        // neighbour, whatever its angle to the surface: any flip that turns both new triangles
+        // the surface's way is better.
+        let folded = |m: TriMetrics| m.dot_n.is_some_and(|v| v * sign < 0.0);
+        let worse = if folded(ma) || folded(mb) { f64::INFINITY } else { ma.dev.max(mb.dev) };
         let degree = 1f64.to_radians();
         if worse < degree {
             continue;

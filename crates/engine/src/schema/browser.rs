@@ -111,6 +111,10 @@ pub struct RepairDone {
     /// healed without growing tolerances, in a line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seam_healed: Option<String>,
+    /// Face loops that ran the wrong way or enclosed no area (`SmTrimmingTools::Test #3`, `#4`)
+    /// fixed without moving geometry, in a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_healed: Option<String>,
     /// That heal failed inside the kernel, and why: the repair went on from the part as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heal_failed: Option<String>,
@@ -205,11 +209,33 @@ pub const DESIGN_UNITS: [&str; 5] = ["mm", "cm", "m", "in", "ft"];
 #[derive(Clone, Debug, PartialEq)]
 pub struct DesignUnits(pub String);
 
+impl DesignUnits {
+    /// Why `value` is not one of the design units, after the key's name: what it is when it is not
+    /// text, or the text itself (cut short) when it is not a unit. The handler and the contract
+    /// check both say this.
+    pub fn refusal(value: &Value) -> String {
+        let names = DESIGN_UNITS.join(", ");
+        match value {
+            Value::String(u) => format!("must be one of {names} (not `{}`)", u.chars().take(40).collect::<String>()),
+            other => {
+                let kind = match other {
+                    Value::Null => "null",
+                    Value::Bool(_) => "a true or false value",
+                    Value::Number(_) => "a number",
+                    Value::Array(_) => "a list",
+                    _ => "an object",
+                };
+                format!("must be text, one of {names} (it is {kind})")
+            }
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for DesignUnits {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
             Value::String(u) if DESIGN_UNITS.contains(&u.as_str()) => Ok(DesignUnits(u)),
-            _ => Err(D::Error::custom("must be mm, cm, m, in or ft")),
+            other => Err(D::Error::custom(Self::refusal(&other))),
         }
     }
 }
