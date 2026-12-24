@@ -564,7 +564,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("annotation.cancel", "Cancel"),
     ("annotation.datum.add", "Datum"),
     ("annotation.finish", "Finish"),
-    ("annotation.frame.add", "GD&T"),
+    ("annotation.frame.add", "Tolerance"),
     ("annotation.plane.add", "Plane"),
     ("appearance.assign", "Appearance"),
     ("assemble.begin", "Start"),
@@ -826,6 +826,11 @@ fn word_cased(name: &str) -> String {
         .join(" ")
 }
 
+/// Keep the section key stable for toolbar preferences and automation.
+pub fn panel_label<'a>(tab: &str, panel: &'a str) -> &'a str {
+    if (tab, panel) == ("ANNOTATE", "GD&T") { "PMI" } else { panel }
+}
+
 /// All built-in default placements; no window, translation, or session is needed.
 pub fn placements(id: &str) -> Vec<Placement> {
     static ALL: std::sync::OnceLock<std::collections::BTreeMap<&'static str, Vec<Placement>>> = std::sync::OnceLock::new();
@@ -844,7 +849,10 @@ pub fn placements(id: &str) -> Vec<Placement> {
                             "DRAWING REVIEW" => "Review",
                             tab => tab,
                         }),
-                        group: word_cased(section.panel),
+                        group: match panel_label(section.tab, section.panel) {
+                            acronym @ ("PMI" | "GD&T") => acronym.into(),
+                            panel => word_cased(panel),
+                        },
                         label: if in_menu { command.label } else { ribbon_button_label(command) }.into(),
                         in_menu,
                     });

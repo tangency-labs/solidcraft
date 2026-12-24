@@ -2,7 +2,7 @@
   "en": {
     "ANNOTATE": "ANNOTATE",
     "help.annotation.datum.add": "Marks a face or an edge of the model as a datum feature, lettered on an annotation plane. Frames name its letter to say what they are measured from.",
-    "help.annotation.frame.add": "Puts a feature control frame on a face or an edge of the model, on an annotation plane. It says how far that feature may stray from its true form or place.",
+    "help.annotation.frame.add": "Adds a geometric tolerance to a model face or edge. The feature control frame is part of the model’s product and manufacturing information (PMI).",
     "ui.model_gdt.feature": "Feature",
     "ui.model_gdt.feature_datum_tip": "The face or edge the datum feature is.",
     "ui.model_gdt.feature_frame_tip": "The face or edge the frame controls.",

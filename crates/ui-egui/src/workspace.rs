@@ -715,8 +715,8 @@ pub fn ungrouped(tab: &str, panel: &str, commands: &[&CommandSpec]) -> Vec<&'sta
 }
 
 pub use solidcraft_engine::ribbon::{
-    AGENT_ONLY, RIBBON_LABELS, SECTIONS, destination, layout, layout_for, legacy_destination, legacy_panel, legacy_render_destination, panels,
-    ribbon_button_label,
+    AGENT_ONLY, RIBBON_LABELS, SECTIONS, destination, layout, layout_for, legacy_destination, legacy_panel, legacy_render_destination, panel_label,
+    panels, ribbon_button_label,
 };
 
 /// Families keep their full menu title while using the first command's compact ribbon name.
@@ -1756,7 +1756,7 @@ mod tests {
         );
     }
 
-    /// The model's Annotate tab mirrors the drawing's (its GD&T group, then Notes) and ends with
+    /// The model's Annotate tab mirrors the drawing's (its PMI group, then Notes) and ends with
     /// Finish and Cancel; Inspect has no Annotate group. A tool on the tab enters Annotate mode on
     /// the plane the view faces, and Finish leaves it with what it did as one undo step.
     #[test]
@@ -1771,10 +1771,12 @@ mod tests {
         assert_eq!(drawing, model, "the same GD&T tools, in the same order");
         let labels: Vec<_> =
             ["annotation.frame.add", "annotation.datum.add"].iter().map(|id| RIBBON_LABELS.iter().find(|(c, _)| c == id).map(|(_, l)| *l)).collect();
-        assert_eq!(labels, [Some("GD&T"), Some("Datum")], "the drawing's names");
+        assert_eq!(labels, [Some("Tolerance"), Some("Datum")]);
         let note = |id: &str| RIBBON_LABELS.iter().find(|(c, _)| *c == id).map(|(_, l)| *l);
         assert_eq!(note("note.add"), note("drawing.note"), "Note, as the drawing says it");
         let mut h = crate::scenario::Harness::new();
+        assert_eq!(tab_name(panel_label("ANNOTATE", "GD&T")), "PMI");
+        assert_eq!(panel_label("DRAWING ANNOTATE", "GD&T"), "GD&T");
         h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
         let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64();
         let steps = h.app.session.undo.len();

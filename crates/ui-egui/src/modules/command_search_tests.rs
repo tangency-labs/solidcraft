@@ -33,6 +33,17 @@ fn fresh(query: &str, setup: impl Fn(&mut SolveApp)) -> Vec<super::command_searc
 }
 
 #[test]
+fn model_annotations_are_searchable_by_pmi_and_tolerancing_terms() {
+    let app = app();
+    for query in ["PMI", "GD&T", "GDT", "ISO GPS", "product manufacturing information"] {
+        let rows = search(&app, query);
+        for id in ["annotation.frame.add", "annotation.datum.add"] {
+            assert!(rows.iter().any(|row| row.0 == id), "{query} should find {id}");
+        }
+    }
+}
+
+#[test]
 fn quick_measurement_is_searchable_by_name_and_task() {
     let app = app();
     for query in ["Quick Measurement", "quickmeasure", "measure on selection", "edge length", "selection measurements", "automatic measurement"] {
