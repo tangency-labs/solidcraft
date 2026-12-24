@@ -477,7 +477,7 @@ fn saved_material_keeps_a_spline_hole_whether_or_not_another_hole_remains() {
         let id = s.model.state().sketches[0].feature;
         run(&mut s, "solid.extrude", json!({"sketch":"S","distance":2,"direction":"negative","operation":"cut"}));
         assert_eq!(last_error(&s), None);
-        assert_eq!(extrude_kind(&s), ProfileSel::DrawnMaterial);
+        assert_eq!(extrude_kind(&s), ProfileSel::DrawnMaterialFilled);
         bring_splines_together(s.doc_mut().sketch_mut(id).unwrap());
         check_saved_cut_stops(&mut s, "unresolved spline boundary in S");
     }

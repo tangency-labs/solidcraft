@@ -207,10 +207,10 @@ pub fn profile_fallback_notes(ss: &SolvedSketch, selection: &ProfileSel) -> Vec<
 /// the drawn curves make no profile. Without nesting or gaps this is `All`, and so it is for a
 /// sketch past the limits the nesting is worked out within, as before. Otherwise the material
 /// profiles, by index where they are the solved sketch's own profiles and by their outer curves
-/// where projected references cut the drawn profiles into more; [`ProfileSel::DrawnMaterial`]
+/// where projected references cut the drawn profiles into more; [`ProfileSel::DrawnMaterialFilled`]
 /// where no such name finds them again.
 ///
-/// A feature saves [`ProfileSel::DrawnMaterial`] for this, so the pick is worked out again from
+/// A feature saves [`ProfileSel::DrawnMaterialFilled`] for this, so the pick is worked out again from
 /// the sketch on every evaluation and follows an outline drawn again with new curves (#33362).
 pub fn default_profile_selection(ss: &SolvedSketch) -> ProfileSel {
     default_profile_selection_within(ss, MAX_DEFAULT_PROFILES, true)
@@ -224,16 +224,16 @@ const MAX_DEFAULT_PROFILES: usize = 10_000;
 fn default_profile_selection_within(ss: &SolvedSketch, max_profiles: usize, gap_limit: bool) -> ProfileSel {
     // Keep an incomplete pick as a rule. Resolving it must report the error,
     // even if the remaining profiles could be named individually.
-    let Ok((ps, searched)) = drawn_geometry(ss) else { return ProfileSel::DrawnMaterial };
+    let Ok((ps, searched)) = drawn_geometry(ss) else { return ProfileSel::DrawnMaterialFilled };
     if ps.len() > max_profiles {
         return ProfileSel::All;
     }
     let sketch = searched.as_ref().unwrap_or(&ss.sketch);
-    let gaps = if gap_limit { solidcraft_sketch::enclosed_gaps(sketch, &ps) } else { solidcraft_sketch::every_enclosed_gap(sketch, &ps) };
+    let gaps = if gap_limit { solidcraft_sketch::enclosed_gaps(sketch, &ps) } else { solidcraft_sketch::every_enclosed_gap(sketch, &ps, true) };
     let material = match material_of(ss, &ps, &gaps) {
         Ok(Some(material)) => material,
         Ok(None) => return ProfileSel::All,
-        Err(_) => return ProfileSel::DrawnMaterial,
+        Err(_) => return ProfileSel::DrawnMaterialFilled,
     };
     // Profiles of the solved sketch itself are named by index; drawn profiles of a sketch with
     // projected references by curves.
@@ -246,7 +246,7 @@ fn default_profile_selection_within(ss: &SolvedSketch, max_profiles: usize, gap_
     };
     match profile_selection_indices(ss, &sel) {
         Ok(found) if found.len() == material.len() && material.iter().all(|p| !p.outer_curves.is_empty()) => sel,
-        _ => ProfileSel::DrawnMaterial,
+        _ => ProfileSel::DrawnMaterialFilled,
     }
 }
 
@@ -296,12 +296,13 @@ pub(crate) struct DrawnPick {
 }
 
 /// Every drawn profile for [`ProfileSel::All`], or the material of the drawing
-/// for [`ProfileSel::DrawnMaterial`]. A rebuild skips the limits on nesting
+/// for either default pick ([`ProfileSel::is_drawn_material`]). A rebuild skips the limits on nesting
 /// and gap detection and needs no curve names, so the same regions stay holes (#33362).
 pub(crate) fn drawn_pick(ss: &SolvedSketch, selection: &ProfileSel) -> Result<DrawnPick> {
     let (ps, searched) = drawn_geometry(ss)?;
-    if matches!(selection, ProfileSel::DrawnMaterial) {
-        let gaps = solidcraft_sketch::every_enclosed_gap(searched.as_ref().unwrap_or(&ss.sketch), &ps);
+    if selection.is_drawn_material() {
+        let fill_twice_covered = *selection != ProfileSel::DrawnMaterial;
+        let gaps = solidcraft_sketch::every_enclosed_gap(searched.as_ref().unwrap_or(&ss.sketch), &ps, fill_twice_covered);
         if let Some(material) = material_of(ss, &ps, &gaps)? {
             return Ok(DrawnPick { profiles: material.into_iter().cloned().collect(), every: false });
         }
@@ -360,7 +361,7 @@ fn checked_material_profiles<'a>(ps: &'a [solidcraft_sketch::Profile], gaps: &[b
 /// the feature takes; empty for any other selection. Public so that a command's reply can say it
 /// too, from the same words.
 pub fn crossing_loop_notes(ss: &SolvedSketch, selection: &ProfileSel, feature: &crate::Feature) -> Vec<String> {
-    if !matches!(selection, ProfileSel::All | ProfileSel::DrawnMaterial) {
+    if !matches!(selection, ProfileSel::All) && !selection.is_drawn_material() {
         return Vec::new();
     }
     let Ok(DrawnPick { profiles: taken, every: true }) = drawn_pick(ss, selection) else {
@@ -683,7 +684,7 @@ fn selection_indices_in(
             return Ok((0..ss.profiles.len()).collect());
         }
         ProfileSel::Indices { indices } => indices.clone(),
-        ProfileSel::DrawnMaterial => return profiles_inside(ss, &drawn_pick(ss, selection)?.profiles),
+        ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled => return profiles_inside(ss, &drawn_pick(ss, selection)?.profiles),
         ProfileSel::Curves { loops, sides } => {
             if !sides.is_empty() {
                 validate_sided_size(sides)?;
@@ -817,7 +818,7 @@ fn selection_indices_in(
                     return Err(DocError::Invalid("a mixed profile selection cannot hold another".into()));
                 }
                 // Each pick names one profile; the default pick is a rule for the whole sketch.
-                if matches!(pick, ProfileSel::DrawnMaterial) {
+                if pick.is_drawn_material() {
                     return Err(DocError::Invalid("a mixed profile selection cannot hold the default pick (`drawn_material`)".into()));
                 }
                 for index in selection_indices_in(ss, pick, notes.as_deref_mut(), gone)? {

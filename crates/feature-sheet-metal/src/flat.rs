@@ -70,6 +70,8 @@
 //! | [`cut_holes`]                | none (`cut: model`, #732)            |
 //! | [`overlap_across`]           | `crates/doc`'s `meeting`             |
 //! | [`shared_edge_ways`]         | `crates/doc`'s `meeting`             |
+//! | [`shared_sides`]             | `crates/doc`'s `refuse_overlaps`     |
+//! | [`join_stretches`]           | `crates/doc`'s `refuse_overlaps`     |
 //! | [`zone_middle`]              | `crates/doc`'s `refuse_overlaps`     |
 //! | [`zones_cross`]              | `crates/doc`'s `refuse_overlaps`     |
 //!
@@ -115,7 +117,7 @@ pub use flange_profile::{ProfileFrame, anchor_past_outer_sharp, edge_fractions, 
 pub use fold::{Bent, Fold, fold, round_axis, same_axis};
 pub use holes::{Circle, note_beside, same_circle};
 pub use layout::{crossings, curve_through, develop};
-pub use meet::{overlap_across, rip_gap_limit, shared_edge_ways, zone_middle, zones_cross};
+pub use meet::{join_stretches, overlap_across, rip_gap_limit, shared_edge_ways, shared_sides, zone_middle, zones_cross};
 pub use perforation::{HoleBend, HoleRefusal, cut_holes, flat_hole_masses, hole_masses};
 pub use refusal::{CornerTailRefusal, JointRefusal, PanelRefusal, Refusal, RuleRefusal};
 pub use solidcraft_math::{Rigid2, Rigid3};
