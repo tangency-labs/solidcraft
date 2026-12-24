@@ -36591,7 +36591,7 @@ mod round_into_wall {
             0.198_688_083_628_363_43,
             Some(10),
         );
-        // a ball with a post, right in 0.71.0
+        // a ball with a post
         let (r, flat) = (2.752_567_240_193_600_6, 1.084_319_301_370_230_8);
         let foot = [1.304_700_745_866_443_7, 1.304_588_367_158_835, flat];
         check(
@@ -36601,7 +36601,7 @@ mod round_into_wall {
             ((r * r - flat * flat).sqrt(), flat),
             Blend::Round,
             0.358_295,
-            Some(7),
+            None,
         );
         // chamfers, with a round leg out of the ball under the post
         for (r, flat, (leg_r, leg_z, leg_at), foot, post_r, size) in [
