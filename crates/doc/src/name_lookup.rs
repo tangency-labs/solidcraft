@@ -2352,6 +2352,12 @@ pub fn locate_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
     locate_face_with(st, name, p, false)
 }
 
+/// Resolve a mesh body's facet group for a saved sketch attachment.
+/// Other face consumers still require B-rep faces.
+pub(crate) fn locate_mesh_facet(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
+    locate_in(st.bodies.iter().enumerate().filter(|(_, b)| b.body.is_mesh()), name, Some(p)).ok()
+}
+
 fn locate_face_with(st: &ModelState, name: &str, p: Vec3, round: bool) -> Option<FaceHit> {
     // A `sheet:<body>:<panel>:<side>` name a design saved before keeps finds no face: no sheet
     // names a face so now (see [`crate::sheet::sheet_face_name`]).
@@ -3972,10 +3978,10 @@ pub(crate) fn locate_projected_face(body: &ModelBody, name: &str, p: Vec3) -> Op
     }
 }
 
-/// A thread's saved face the body no longer has, recovered as the one round face it is now: a
-/// numbered piece of a round side ([`recover_numbered_round_face`]) or a round wall under an old
-/// index ([`recover_renumbered_round_face`]).
-fn recover_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Option<(usize, Vec3)> {
+/// The saved face of a thread or a joint origin the body no longer has, recovered as the one round
+/// face it is now: a numbered piece of a round side ([`recover_numbered_round_face`]) or a round
+/// wall under an old index ([`recover_renumbered_round_face`]).
+pub(crate) fn recover_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Option<(usize, Vec3)> {
     recover_numbered_round_face(body, name, pick).or_else(|| recover_renumbered_round_face(body, name, pick))
 }
 
@@ -4039,7 +4045,8 @@ pub(crate) fn edge_inside_whole_face(body: &ModelBody, name: &str, at: Vec3) -> 
 
 /// A thread's numbered piece of a round side (`F1:side#2`) found as the whole side: it is the one
 /// face of its stem, a cylinder or cone (#16602). The pick may predate a diameter edit. A thread wants
-/// the whole face whatever piece it was saved on; no other feature may use this.
+/// the whole face whatever piece it was saved on, and a joint origin only its axis and rims, which
+/// are the same from every piece; no other feature may use this.
 fn recover_numbered_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Option<(usize, Vec3)> {
     let (face, _) = numbered_whole_face(body, name, pick)?;
     // Thread recovery may project a stale pick only onto a face certified by history.
@@ -4100,10 +4107,16 @@ fn numbered_whole_face<'n>(body: &ModelBody, name: &'n str, pick: Vec3) -> Optio
 /// (`F4:bore:side:0`). The wall is found again when it is the only face of that stem, a
 /// cylinder or cone, and the saved pick lies on it (#16602). `None` for any other name.
 fn recover_renumbered_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Option<(usize, Vec3)> {
+    let face = renumbered_round_face(body, name)?;
+    pick.is_finite().then(|| on_face(body, face, pick)).flatten()
+}
+
+/// [`recover_renumbered_round_face`] without a pick: the only face of the wall's stem, if it is round.
+/// The caller has to know by other means that it is the face saved.
+pub(crate) fn renumbered_round_face(body: &ModelBody, name: &str) -> Option<usize> {
     let (stem, index) = name.rsplit_once(':')?;
     if body.body.is_mesh()
         || body.body.face_count() > MAX_PROJECTION_RECOVERY_FACES
-        || !pick.is_finite()
         || !stem.ends_with(":side")
         || index.is_empty()
         || !index.bytes().all(|digit| digit.is_ascii_digit())
@@ -4130,7 +4143,7 @@ fn recover_renumbered_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Op
         exact.surface,
         solidcraft_kernel::api::record::brep::Surface::Cylinder { .. } | solidcraft_kernel::api::record::brep::Surface::Cone { .. }
     );
-    (round && names.info.get(face)?.verified).then(|| on_face(body, face, pick)).flatten()
+    (round && names.info.get(face)?.verified).then_some(face)
 }
 
 /// The point of face `face` nearest `pick`, when `pick` lies on that face itself (the exact
