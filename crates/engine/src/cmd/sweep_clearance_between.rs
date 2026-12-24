@@ -90,6 +90,7 @@ struct Traveller {
     back: Mat,
     /// A box that holds it there. `None`: none is known to.
     bounds: Option<Aabb3>,
+    /// The box is not the exact one, which has not been asked for yet.
     enclosing: bool,
     goes: Goes,
 }
@@ -129,7 +130,7 @@ impl Course {
             for (b, (bounds, kind)) in meshes.iter().chain(&solids).zip(boxes) {
                 let Some(back) = placed.get(&b.name).and_then(mat_inverse) else { continue };
                 let bounds = (kind != BoxKind::Outline && !bounds.is_empty()).then(|| bounds.inflated(b.body.tolerance().max(0.0) + SLACK));
-                course.bodies.insert(b.name.clone(), Traveller { back, bounds, enclosing: kind == BoxKind::Enclosing, goes: Goes::Still });
+                course.bodies.insert(b.name.clone(), Traveller { back, bounds, enclosing: kind != BoxKind::Exact, goes: Goes::Still });
             }
         }
         course.along = match &sweep.motion {
@@ -444,9 +445,12 @@ impl Track {
         }
         let first = self.first_least(least);
         if let Some([p, q]) = first.and_then(|k| self.points.get(k.checked_sub(1)?..=k))
-            && self.rate.is_some_and(|rate| rate * (q.at - p.at).abs() > aim.tolerance)
+            && let Some(rate) = self.rate
         {
-            out.push((Halve::First, (p.at + q.at) / 2.0));
+            let mid = (p.at + q.at) / 2.0;
+            if rate * (q.at - p.at).abs() > aim.tolerance && mid != p.at && mid != q.at {
+                out.push((Halve::First, mid));
+            }
         }
         out
     }
@@ -481,7 +485,7 @@ impl Track {
         too_close.extend(run);
         let off = self.points.iter().map(Point::off).fold(0.0, f64::max);
         let uncertain = if self.rate.is_none() {
-            Some("a body moves in another way than the sweep, so nothing is known between the positions measured")
+            Some("how a body moves between the positions measured is not known")
         } else if self.points.iter().any(|p| matches!(p.seen, Some(Seen::Unchecked))) && open {
             Some("some positions could not be measured")
         } else if open {
@@ -684,7 +688,7 @@ pub(super) fn tried(s: &Session, sweep: &Sweep, tolerance: f64) -> Result<Tried>
     out.uncertain = if may_leave_the_course(s, sweep) {
         Some("a closed loop of joints or a motion link may move the parts in another way between the positions measured")
     } else if search.left {
-        Some("a body moves in another way than the sweep, so nothing is known between the positions measured")
+        Some("how a body moves between the positions measured is not known")
     } else {
         None
     };
