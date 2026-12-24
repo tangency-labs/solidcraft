@@ -5050,10 +5050,10 @@ fn point_to_point_does_not_infer_picks_from_an_older_translation() {
 
 /// Two copies share topology names. Distance to the old location cannot identify a copy.
 #[test]
-fn point_to_point_requires_the_saved_owner_for_duplicate_face_names() {
+fn point_to_point_requires_the_saved_owner_for_duplicate_corners_and_faces() {
     use solidcraft_engine::doc::{
         BodyName,
-        construct::{GeoRef, move_point},
+        construct::{GeoRef, MovePick, move_corner, move_point},
         naming,
     };
     let mut h = crate::scenario::Harness::new();
@@ -5065,8 +5065,47 @@ fn point_to_point_requires_the_saved_owner_for_duplicate_face_names() {
     let mut other = b.clone();
     other.name = "Other".into();
     st.bodies.push(other);
-    let resolve = |body| move_point(&h.app.session.doc, &st, &GeoRef::Face { at, name: Some(name.clone()), body });
+    let mut corner = move_corner(st.body("B").unwrap(), Vec3::ZERO).unwrap();
+    assert_eq!(move_point(&h.app.session.doc, &st, &corner).unwrap(), Vec3::ZERO);
+    corner.owner = None;
+    assert!(move_point(&h.app.session.doc, &st, &corner).is_err());
+    corner.owner = Some(BodyName("Gone".into()));
+    assert!(move_point(&h.app.session.doc, &st, &corner).is_err());
+    let resolve = |body| move_point(&h.app.session.doc, &st, &MovePick { geo: GeoRef::Face { at, name: Some(name.clone()), body }, owner: None });
     assert!(resolve(None).is_err());
     assert!(resolve(Some(BodyName("Gone".into()))).is_err());
     assert!(resolve(Some(BodyName("B".into()))).unwrap().dist(at) < 1e-7);
+}
+
+#[test]
+fn point_to_point_keeps_a_midpoint_after_hover_history_is_cleared() {
+    use solidcraft_engine::snap::{SnapKind, snap_points};
+    let mut h = holed_plate_picking_from();
+    let edge = crate::dialogs::edge_sel(&h.app.session, Vec3::new(30., 0., 10.)).unwrap();
+    let snap = snap_points(&h.app.session, &edge).into_iter().find(|p| p.kind == SnapKind::Middle).unwrap();
+    let point = snap.at;
+    let pick = Sel::Vertex { body: snap.body.clone(), point };
+    h.app.viewport.snapped.push((edge, snap));
+    let mut d = h.app.dialog.take().unwrap();
+    crate::dialogs_frame::pick(&h.app, &mut d, pick);
+    h.app.viewport.snapped.clear();
+    let saved = move_pick(&h.app, &d, 1, point).unwrap();
+    assert_eq!(saved["kind"], "middle");
+    assert_eq!(saved["owner"], "Body1");
+    assert!(saved["of"]["name"].is_string());
+}
+
+#[test]
+fn point_to_point_keeps_a_mesh_face_centre_fixed() {
+    use solidcraft_engine::snap::{SnapKind, SnapPoint};
+    let mut h = crate::preselect_tests::mesh_conversion_harness();
+    h.app.start("solid.move");
+    let d = h.app.dialog.take().unwrap();
+    let point = Vec3::new(5., 10., 30.);
+    let body = "Mesh".to_owned();
+    let face = Sel::Face { body: body.clone(), index: 0, point };
+    h.app.viewport.snapped.push((face.clone(), SnapPoint { kind: SnapKind::FaceCentre, at: point, body: body.clone() }));
+    for pick in [face, Sel::Vertex { body, point }] {
+        assert_eq!(picked_reference(&h.app, &d, &pick, point).unwrap(), json!({"point":[5.,10.,30.]}));
+    }
 }

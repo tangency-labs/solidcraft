@@ -749,8 +749,8 @@ impl crate::Feature {
             | K::Pattern { pattern: crate::PatternKind::Circular { axis_ref: Some(geo), .. }, .. }
             | K::Move { rotate_about: Some(geo), .. } => checked_geo(geo, 0)?,
             K::Move { point_to_point: Some(points), .. } => {
-                for geo in points.iter() {
-                    checked_geo(geo, 0)?;
+                for pick in &points.picks {
+                    checked_geo(&pick.geo, 0)?;
                 }
             }
             K::Pattern { pattern: crate::PatternKind::Rectangular { reference1, reference2, .. }, .. } => {
@@ -938,8 +938,9 @@ impl crate::Feature {
             | K::Pattern { pattern: crate::PatternKind::Circular { axis_ref: Some(geo), .. }, .. }
             | K::Move { rotate_about: Some(geo), .. } => remap_geo(geo, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?,
             K::Move { point_to_point: Some(points), .. } => {
-                for geo in points.iter_mut() {
-                    remap_geo(geo, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+                for pick in &mut points.picks {
+                    let faces = pick.owner.as_ref().map_or(frozen_faces, |owner| frozen_faces.on_copy(owner, bodies));
+                    remap_geo(&mut pick.geo, ids, bodies, 0, placements, frozen_body_imports, faces)?;
                 }
             }
             K::Pattern { pattern: crate::PatternKind::Rectangular { reference1, reference2, .. }, .. } => {
@@ -1214,6 +1215,27 @@ mod clone_tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("another placement"), "{error}");
+    }
+
+    #[test]
+    fn copied_move_maps_both_picks_once() {
+        use serde_json::json;
+        let ids = BTreeMap::from([(7, 17), (17, 27)]);
+        let bodies = BTreeMap::from([("Box".into(), "Copy".into()), ("Copy".into(), "Next".into())]);
+        let mut feature: crate::Feature = serde_json::from_value(json!({
+            "id":9,"name":"Move","type":"move","bodies":["Box"],"translate":["1","0","0"],
+            "point_to_point":{"captured":["1","0","0"],"picks":[
+                {"type":"construct_point","feature":7},
+                {"type":"face","at":[1,0,0],"body":"Box","name":"F7:+x"}
+            ]}
+        }))
+        .unwrap();
+        feature.remap_clone(&ids, &BTreeMap::new(), &bodies, &BTreeMap::new(), None).unwrap();
+        let saved = serde_json::to_value(feature).unwrap();
+        let picks = &saved["point_to_point"]["picks"];
+        assert_eq!(picks[0]["feature"], 17);
+        assert_eq!(picks[1]["body"], "Copy");
+        assert_eq!(picks[1]["name"], "F17:+x");
     }
 
     #[test]

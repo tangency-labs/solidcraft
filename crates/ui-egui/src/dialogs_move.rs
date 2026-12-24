@@ -1734,16 +1734,41 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
     Ok(Step::Made(p))
 }
 
-/// Keep a saved reference until its own row changes. An arbitrary position on
-/// a face is a different pick from its centre, even when both use the same face.
-fn move_pick(app: &SolveApp, d: &Dialog, row: usize, p: Vec3) -> Result<Value, String> {
-    let pick = items(d, row).first().ok_or("select a point first")?;
+/// Hover history is bounded. Keep each accepted snap with its row, including multiple destinations.
+pub(crate) fn remember_pick(app: &SolveApp, d: &mut Dialog, row: usize, pick: &Sel) {
     let key = if row == 1 { "move_from" } else { "move_to" };
-    if let Some(saved) = d.extra.get(key)
-        && saved.get("pick") == Some(&json!(pick))
+    let mut saved = d
+        .extra
+        .remove(key)
+        .and_then(|v| match v {
+            Value::Array(a) => Some(a),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let selected = items(d, row);
+    saved.retain(|entry| selected.iter().any(|s| s != pick && entry["pick"] == json!(s)));
+    if selected.contains(pick)
+        && let Sel::Vertex { point, .. } = pick
+        && let Ok(reference) = picked_reference(app, d, pick, *point)
     {
+        saved.push(json!({"pick":pick, "reference":reference}));
+    }
+    if !saved.is_empty() {
+        d.extra.insert(key.into(), Value::Array(saved));
+    }
+}
+
+fn move_pick(app: &SolveApp, d: &Dialog, row: usize, p: Vec3) -> Result<Value, String> {
+    let pick = items(d, row).first().ok_or_else(|| tr!("ui.move_repick").to_string())?;
+    let key = if row == 1 { "move_from" } else { "move_to" };
+    if let Some(saved) = d.extra.get(key).and_then(Value::as_array).and_then(|entries| entries.iter().find(|entry| entry["pick"] == json!(pick))) {
         return Ok(saved["reference"].clone());
     }
+    picked_reference(app, d, pick, p)
+}
+
+fn picked_reference(app: &SolveApp, d: &Dialog, pick: &Sel, p: Vec3) -> Result<Value, String> {
+    let repick = || tr!("ui.move_repick").to_string();
     use solidcraft_engine::doc::{construct, naming};
     use solidcraft_engine::snap::SnapKind;
     let fixed = || json!({"point": [p.x, p.y, p.z]});
@@ -1753,11 +1778,17 @@ fn move_pick(app: &SolveApp, d: &Dialog, row: usize, p: Vec3) -> Result<Value, S
             .map_err(|e| e.to_string()),
         None => Ok(crate::open_meshing::session_world(&app.session)),
     };
+    if let Sel::Vertex { body, .. } | Sel::Face { body, .. } | Sel::Edge { body, .. } = pick
+        && !body.is_empty()
+        && world()?.body(body).is_some_and(|b| b.body.is_mesh())
+    {
+        return Ok(fixed());
+    }
     let face = |body: &str, index: usize| -> Result<Value, String> {
         let st = world()?;
-        let b = st.body(body).ok_or("select the face again")?;
+        let b = st.body(body).ok_or_else(repick)?;
         let names = naming::face_names(b);
-        let name = names.get(index).filter(|n| !n.is_empty()).ok_or("select the face again")?;
+        let name = names.get(index).filter(|n| !n.is_empty()).ok_or_else(repick)?;
         Ok(json!({"type":"face","name":name,"at":[p.x,p.y,p.z],"body":body}))
     };
     match pick {
@@ -1773,10 +1804,10 @@ fn move_pick(app: &SolveApp, d: &Dialog, row: usize, p: Vec3) -> Result<Value, S
             if crate::dialogs::edge_circle_in(&st, body, *index).is_none() {
                 return Ok(fixed());
             }
-            let b = st.body(body).ok_or("select the edge again")?;
+            let b = st.body(body).ok_or_else(repick)?;
             let names = naming::edge_names(b);
-            let name = names.get(*index).filter(|n| !n.is_empty()).ok_or("select the edge again")?;
-            Ok(json!({"type":"edge","at":[point.x,point.y,point.z],"name":name}))
+            let name = names.get(*index).filter(|n| !n.is_empty()).ok_or_else(repick)?;
+            Ok(json!({"type":"edge","at":[point.x,point.y,point.z],"name":name,"owner":body}))
         }
         Sel::ExternalSketchPoint { sketch, id } => Ok(json!({"sketch": sketch, "point": id})),
         Sel::PlacedSketchPoint { .. } => Ok(fixed()),
@@ -1792,8 +1823,25 @@ fn move_pick(app: &SolveApp, d: &Dialog, row: usize, p: Vec3) -> Result<Value, S
                             .find(|(candidate, _)| candidate == snap)
                             .and_then(|(_, source)| source.edge)
                     {
-                        return Ok(json!({"type":"snap","of":{"type":"edge","at":[edge.x,edge.y,edge.z]},"kind":snap.kind,"at":[p.x,p.y,p.z]}));
+                        // The face supplies a point inside its boundary edge. Name it on that body only.
+                        let st = world()?;
+                        let b = st.body(body).ok_or_else(repick)?;
+                        let name = naming::edge_names_at(b, &[edge]).into_iter().next().filter(|n| !n.is_empty()).ok_or_else(repick)?;
+                        return Ok(
+                            json!({"type":"snap","owner":body,"of":{"type":"edge","name":name,"at":[edge.x,edge.y,edge.z]},"kind":snap.kind,"at":[p.x,p.y,p.z]}),
+                        );
                     }
+                }
+                if let Sel::Edge { index, point, .. } = item
+                    && matches!(snap.kind, SnapKind::Middle | SnapKind::Centre)
+                {
+                    let st = world()?;
+                    let b = st.body(body).ok_or_else(repick)?;
+                    let names = naming::edge_names(b);
+                    let name = names.get(*index).filter(|n| !n.is_empty()).ok_or_else(repick)?;
+                    return Ok(
+                        json!({"type":"snap","owner":body,"of":{"type":"edge","at":[point.x,point.y,point.z],"name":name},"kind":snap.kind,"at":[p.x,p.y,p.z]}),
+                    );
                 }
                 if body.is_empty() || matches!(snap.kind, SnapKind::Middle | SnapKind::Centre) {
                     return crate::dialogs::construct_ref(app, pick);
@@ -1803,11 +1851,8 @@ fn move_pick(app: &SolveApp, d: &Dialog, row: usize, p: Vec3) -> Result<Value, S
                 return Ok(fixed());
             }
             let st = world()?;
-            let b = st.body(body).ok_or("select the vertex again")?;
-            if b.body.is_mesh() {
-                return Ok(fixed());
-            }
-            let vertex = construct::move_corner(b, p).ok_or("select a distinct body corner")?;
+            let b = st.body(body).ok_or_else(repick)?;
+            let vertex = construct::move_corner(b, p).ok_or_else(repick)?;
             Ok(json!(vertex))
         }
         _ => crate::dialogs::construct_ref(app, pick),

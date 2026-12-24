@@ -5385,7 +5385,7 @@ fn move_turn_about(s: &Session, p: &Value, cmd: &str) -> Result<Option<solidcraf
     Ok(Some(geo))
 }
 
-fn move_points(s: &Session, p: &Value) -> Result<Option<Box<[solidcraft_doc::construct::GeoRef; 2]>>> {
+fn move_points(s: &Session, p: &Value) -> Result<Option<Box<[solidcraft_doc::construct::MovePick; 2]>>> {
     let cmd = "solid.move";
     Ok(if let Some(pair) = p.get("point_to_point") {
         let Some([from, to]) = pair.as_array().map(Vec::as_slice) else {
@@ -5415,7 +5415,15 @@ fn move_points(s: &Session, p: &Value) -> Result<Option<Box<[solidcraft_doc::con
             {
                 *body = Some(BodyName(name.to_owned()));
             }
-            Ok(geo)
+            let owner = match &geo {
+                solidcraft_doc::construct::GeoRef::Vertex { .. }
+                | solidcraft_doc::construct::GeoRef::Edge { .. }
+                | solidcraft_doc::construct::GeoRef::Snap { .. } => {
+                    v.get("owner").or_else(|| v.get("body")).and_then(Value::as_str).map(|name| BodyName(name.to_owned()))
+                }
+                _ => None,
+            };
+            Ok(solidcraft_doc::construct::MovePick { geo, owner })
         };
         Some(Box::new([pick(from, "From")?, pick(to, "To")?]))
     } else {
@@ -5479,6 +5487,9 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
         let world = s.world_state()?;
         translate = point_expr(solidcraft_doc::construct::move_delta(&doc, &world, points, &frame).map_err(|e| bad(cmd, e.to_string()))?);
     }
+    let point_to_point = point_to_point.map(|picks| {
+        Box::new(solidcraft_doc::construct::MovePoints { picks: *picks, captured: translate.each_ref().map(|e| e.as_str().to_owned()) })
+    });
     let sources = if copy { resolved_body_names(s, &bodies, &body_features) } else { Vec::new() };
     // The joints on the parts whose bodies move keep them where they are moved (#26624): the
     // refresh that adds the feature solves them.

@@ -7440,6 +7440,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
                 bodies: vec!["BodyB".into()],
                 translate: ["0".into(), "0".into(), "0".into()],
                 rotate_axis: Some(Dir(Vec3::Z)),
+                point_to_point: None,
                 rotate_about: Some(crate::construct::GeoRef::Face { at: Vec3::new(15.0, 0.0, 5.0), name: Some(cyl_face_name), body: None }),
                 origin: Some(crate::point_expr(Vec3::new(10.0, 0.0, 0.0))),
                 angle: Some("90 deg".into()),
@@ -7524,6 +7525,20 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
         assert!(solidcraft_geom::Vec2Geom::dist(cp.pos, qp.pos) < 1e-9, "linked sketch point mismatch: {:?} vs {:?}", cp.pos, qp.pos);
     }
     let _ = cap_id;
+}
+
+#[test]
+fn older_editor_changing_a_referenced_moves_offset_requires_repair() {
+    // An older reader preserves the unknown pair while replacing only translate.
+    let feature: Feature = serde_json::from_value(serde_json::json!({
+        "id": 2, "name":"Move", "type":"move", "bodies":["Box"], "translate":["20","0","0"],
+        "point_to_point":{"captured":["10","0","0"],"picks":[
+            {"type":"point","p":[0,0,0]}, {"type":"point","p":[10,0,0]}
+        ]}
+    }))
+    .unwrap();
+    let error = crate::eval::move_motion(&Document::new("Older edit"), &Default::default(), &Default::default(), &feature, &mut None).unwrap_err();
+    assert!(error.to_string().contains("saved offset has changed"), "{error}");
 }
 
 #[test]

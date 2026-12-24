@@ -537,6 +537,22 @@ fn point_to_point_split_across_frames_reads_the_source_before_moving_either_body
 }
 
 #[test]
+fn fixed_move_points_stay_in_world_axes_after_rotating_the_part() {
+    let (mut s, _) = turned_part(
+        |s| {
+            run(s, "solid.box", json!({"length":4,"width":3,"height":2,"body_name":"Block"}));
+        },
+        false,
+        (Active::Part, true),
+    );
+    run(&mut s, "solid.move", json!({"bodies":["Block"],"point_to_point":[{"point":[0,0,0]},{"point":[10,0,0]}]}));
+    assert!(near(world_bbox(&s, "Block").0, Vec3::new(10., 0., 0.)));
+    run(&mut s, "occurrence.move", json!({"occurrence":"Part:1","axis":[0,0,1],"origin":[0,0,0],"angle":"90 deg","capture":true}));
+    let (min, max) = world_bbox(&s, "Block");
+    assert!(near(min, Vec3::new(7., 0., 0.)) && near(max, Vec3::new(10., 4., 2.)), "{min:?} {max:?}");
+}
+
+#[test]
 fn point_to_point_moves_a_turned_body_by_the_world_delta_once() {
     let block = |s: &mut Session| {
         run(s, "solid.box", json!({"length":4,"width":3,"height":2,"body_name":"Block"}));

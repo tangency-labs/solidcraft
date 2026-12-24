@@ -4713,7 +4713,7 @@ pub enum FeatureKind {
         /// The From and To picks of a Point to Point move. Their difference is read before
         /// this step on each rebuild. Older moves use their saved translation alone.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        point_to_point: Option<Box<[GeoRef; 2]>>,
+        point_to_point: Option<Box<crate::construct::MovePoints>>,
         /// Rotation pivot in the body's authoring frame. Older moves turn about the origin.
         #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_point_expr")]
         #[walk(placement)]

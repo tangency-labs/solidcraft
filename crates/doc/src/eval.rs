@@ -10403,7 +10403,13 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
     let mut has_captured_profile = false;
     let mut has_captured_anchor = false;
     if let FeatureKind::Move { point_to_point: Some(points), bodies, .. } = &f.kind {
-        for pick in points.iter() {
+        // A fixed world point does not follow a rotation of the consumer's frame.
+        hash_placement(&doc.component_transform(f.component), &mut h);
+        for saved in &points.picks {
+            if let Some(owner) = &saved.owner {
+                reads.placed_body(st, &owner.0);
+            }
+            let pick = &saved.geo;
             if let crate::construct::GeoRef::Datum { datum } = pick {
                 reads.paths.push(datum.path.clone());
             }
@@ -14987,6 +14993,13 @@ pub(crate) fn move_motion(
         return Err(DocError::Invalid("not a move".into()));
     };
     let t = if let Some(points) = point_to_point {
+        if translate.iter().zip(&points.captured).any(|(expr, saved)| expr.as_str() != saved.as_str())
+            || rotate_axis.is_some()
+            || rotate_about.is_some()
+            || angle.is_some()
+        {
+            return Err(DocError::Invalid("The saved offset has changed. Edit the Move and choose the points or the offset again.".into()));
+        }
         let world = world_state(doc, st)?;
         let frame = if let Some(copy_frame) = copy_frames.first() {
             crate::mat_mul(&doc.component_transform(f.component), copy_frame)
@@ -14998,7 +15011,7 @@ pub(crate) fn move_motion(
                 .ok_or_else(|| DocError::Invalid("the moved body is missing".into()))?;
             body_world(doc, first)
         };
-        crate::construct::move_delta(doc, &world, points, &frame)?
+        crate::construct::move_delta(doc, &world, &points.picks, &frame)?
     } else {
         Vec3::new(val(vals, &translate[0], Kind::Length)?, val(vals, &translate[1], Kind::Length)?, val(vals, &translate[2], Kind::Length)?)
     };
