@@ -20417,3 +20417,53 @@ fn plates_over_splines_that_start_flush_with_a_box_are_cut_joined_and_overlapped
         }
     }
 }
+
+/// Boxes less the plates over splines that rise from their tops by 0.0021 and 0.00043 and then dip
+/// into them: right bodies, whose edge along the flush start may be as thick as the rise. Held
+/// against the splines' farthest points, as the app holds them, they are kept
+/// (tangency-labs/solidcraft#37415). The volumes are the boxes' less the integrals of the splines'
+/// negative parts, by Gauss's rule over 1500 pieces with de Boor's rule, not by the kernel.
+#[test]
+fn a_box_less_a_plate_that_rises_and_then_dips_is_kept_when_held_against_the_rise() {
+    all_fixes();
+    let cases = [
+        (
+            5.008_755_385_454_313,
+            [0.026_657_751_907_160_07, -0.080_558_165_596_376_84],
+            140.061_494_380_979,
+        ),
+        (
+            7.465_007_481_057_206,
+            [0.009_849_484_356_616_374, -0.044_504_182_948_208_355],
+            189.195_240_686_060_43,
+        ),
+    ];
+    for (length, [rise, dip], want) in cases {
+        let points: Vec<[f64; 4]> = (0u32..)
+            .zip([0.0, 0.0, 0.0, rise, dip])
+            .map(|(i, y)| [length * f64::from(i) / 4.0, y, 0.0, 1.0])
+            .collect();
+        let plate = plate_over_a_spline(points, 4, 3.0, 2.0);
+        let block = make_box([-1.0, -5.0, -1.0], [length + 2.0, 5.0, 4.0]).unwrap();
+        let b = session::settling_contacts_held(
+            || boolean(block.copy()?, plate.copy()?, BooleanOp::Subtract),
+            |r| match r {
+                Ok(Some(b)) => b.check(CheckLevel::All).is_ok_and(|c| c.is_valid()),
+                Ok(None) => true,
+                Err(_) => false,
+            },
+            |r, at| {
+                let made = r.as_ref().ok()?.as_ref();
+                let op = BooleanOp::Subtract;
+                match solidcore_ops::boolean::refuting_point(&block, &plate, op, made, at) {
+                    Ok(Some(_)) => Some(Err(solidcore_ops::Error::NotSolid)),
+                    _ => None,
+                }
+            },
+        )
+        .unwrap_or_else(|e| panic!("{length}: {e:?}"))
+        .unwrap();
+        let got = volume(&b);
+        assert!((got - want).abs() < 2e-6, "{length}: {got}, not {want}");
+    }
+}
