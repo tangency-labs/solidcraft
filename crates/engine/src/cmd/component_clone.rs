@@ -1312,6 +1312,21 @@ fn build_to(
         // So do the planes of the images that come along.
         let image_expressions =
             source.canvases.iter().filter(|c| components.contains_key(&c.component)).flat_map(|c| solidcraft_doc::plane_expressions(&c.plane));
+        // The parameters the copied parts' moves were typed with (their units are another design's, so
+        // those with a length typed in them are not brought: see where the moves are copied).
+        let same_units = source.units == scratch.doc.units;
+        let user_names: BTreeSet<&str> = source.params.iter().filter(|p| !p.model).map(|p| p.name.as_str()).collect();
+        // A move that names a parameter that cannot come (a generated one of a part left behind) is left out
+        // below, so the user parameters it names are not brought for it either.
+        let move_expressions: Vec<String> = source
+            .occurrences
+            .iter()
+            .filter(|o| selected.contains(&o.parent))
+            .flat_map(|o| &o.expressed_moves)
+            .filter(|m| !m.world && (same_units || m.exprs().is_empty()))
+            .filter(|m| moves_params_come(m, |name| user_names.contains(name) || parameters.contains_key(name)))
+            .flat_map(|m| m.exprs().into_iter().map(|(_, e)| e.to_string()))
+            .collect();
         // So do the quantities and built part numbers of the components that come along.
         // A component copied into keeps its own, so the source root's are not read (Break Link).
         let copied_records = definitions.iter().filter(|old| into.is_none() || **old != component).filter_map(|old| definition_records.get(old));
@@ -1325,7 +1340,7 @@ fn build_to(
             &mut scratch,
             source,
             &feats,
-            rule_expressions.chain(image_expressions).chain(part_expressions).collect(),
+            rule_expressions.chain(image_expressions).chain(part_expressions).chain(move_expressions).collect(),
             &mut parameters,
         )?;
         for new in components.values() {
@@ -2240,16 +2255,31 @@ fn build_to(
             scratch.doc_mut().plane_extents.insert(*new, extent);
         }
     }
-    if !origin.other_design {
-        // The parts inside the copy follow the parameters their moves were typed with, as those inside
-        // the source do. A move typed in world axes keeps its source frame, so it is left out.
-        for old in source.occurrences.iter().filter(|o| selected.contains(&o.parent) && !o.expressed_moves.is_empty()) {
-            let Some(new) = occurrences.get(&old.id).and_then(|id| scratch.doc_mut().occurrences.iter_mut().find(|o| o.id == *id)) else { continue };
-            new.expressed_moves = old.expressed_moves.iter().filter(|m| !m.world).cloned().collect();
-            for e in new.expressed_moves.iter_mut().flat_map(|m| m.exprs_mut()) {
-                *e = solidcraft_doc::clone_expression(e, &parameters);
+    // The parts inside the copy follow the parameters their moves were typed with, as those inside
+    // the source do. A move typed in world axes keeps its source frame, so it is left out.
+    for old in source.occurrences.iter().filter(|o| selected.contains(&o.parent) && !o.expressed_moves.is_empty()) {
+        let originals: Vec<_> = old.expressed_moves.iter().filter(|m| !m.world).collect();
+        let mut moves: Vec<_> = originals.iter().map(|m| (*m).clone()).collect();
+        for e in moves.iter_mut().flat_map(|m| m.exprs_mut()) {
+            *e = solidcraft_doc::clone_expression(e, &parameters);
+        }
+        if origin.other_design {
+            // From another design the parameters came along, renamed where this design had the name. A move
+            // that can't be read here (a length typed in that design's units, a name that didn't come) is
+            // said to be left out, not dropped without a word.
+            let before = moves.len();
+            let values = solidcraft_doc::joints::Params::new(&scratch.doc);
+            // Evaluating the move here is not enough: a name this design has of its own is not the source's
+            // parameter, which has to have come (`parameters`) for the move to follow it.
+            let mut came = originals.iter().map(|m| moves_params_come(m, |name| parameters.contains_key(name)));
+            moves.retain(|m| came.next() == Some(true) && (source.units == scratch.doc.units || m.exprs().is_empty()) && m.eval(&values).is_ok());
+            if moves.len() < before {
+                let part = source.components.iter().find(|c| c.id == old.component).map_or("a part", |c| c.name.as_str());
+                notices.push(format!("{part} keeps its place but not the move it was typed with, which this design can't read"));
             }
         }
+        let Some(new) = occurrences.get(&old.id).and_then(|id| scratch.doc_mut().occurrences.iter_mut().find(|o| o.id == *id)) else { continue };
+        new.expressed_moves = moves;
     }
     scratch.selection = vec![Sel::Occurrence { path: clone_path }];
     let out = super::component::reply(PasteNewResult {
@@ -2418,6 +2448,11 @@ fn renamed_words(source: &str, parameters: &BTreeMap<String, String>) -> String 
         out = solidcraft_doc::text_params::rename_reference(&out, &token, new);
     }
     out
+}
+
+/// Whether every parameter the source move `m` names is one `come` accepts (it came, or can come, with the copy).
+fn moves_params_come(m: &solidcraft_doc::ExpressedMove, come: impl Fn(&str) -> bool) -> bool {
+    m.exprs().into_iter().all(|(_, e)| solidcraft_doc::expr::references(e).iter().all(|name| come(name)))
 }
 
 /// The user parameters copied features use (their expressions, their dimensions' and those placing
