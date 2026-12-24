@@ -481,6 +481,183 @@ pub fn arc_reach_along(
     reach_along(&points, direction)
 }
 
+/// How far along the line through `from` in the unit direction `axis` lies its point nearest the
+/// ray from `origin` in `direction` (any length): what a handle dragged along `axis` follows the
+/// pointer by. `None` when the line runs along the ray (the sine squared of the angle between
+/// them at most 1e-6), when `direction` is zero, or when an input is not finite.
+#[must_use]
+pub fn line_parameter_nearest_ray(
+    from: [f64; 3],
+    axis: [f64; 3],
+    origin: [f64; 3],
+    direction: [f64; 3],
+) -> Option<f64> {
+    let d = unit(direction)?;
+    let b = dot(axis, d);
+    let square = 1.0 - b * b;
+    if square.is_nan() || square <= 1e-6 {
+        return None;
+    }
+    let w = sub(from, origin);
+    let s = (b * dot(d, w) - dot(axis, w)) / square;
+    s.is_finite().then_some(s)
+}
+
+/// The rows of the map from a point given as its offset `p` from `from` to the coordinates of a
+/// box, which run from -1 to 1 across it. The box spans `min` to `max` in the frame whose unit,
+/// orthogonal `axes` start at `origin`: its coordinate `k` of the point `w` is
+/// `axes[k] · (w - origin)`. Row `k` is `[a, b, c, d]`, where the box coordinate `k` of
+/// `from + p` is `a p.x + b p.y + c p.z + d`.
+///
+/// Each side is moved out by `relative_room` times how far the box reaches from `from`, room for
+/// a caller that rounds its offsets to a lower precision, and a box no thicker than a point keeps
+/// a half width of 1e-6. Worked out from `from`, so points far from the origin, given from a
+/// `from` near them, are cut as exactly as points near it. `None` when the rows are not finite.
+#[must_use]
+pub fn box_rows(
+    axes: [[f64; 3]; 3],
+    origin: [f64; 3],
+    min: [f64; 3],
+    max: [f64; 3],
+    from: [f64; 3],
+    relative_room: f64,
+) -> Option<[[f64; 4]; 3]> {
+    let offset = sub(from, origin);
+    let start = axes.map(|a| dot(a, offset));
+    let (below, above) = (sub(min, start), sub(max, start));
+    let reach = [
+        below[0].abs().max(above[0].abs()),
+        below[1].abs().max(above[1].abs()),
+        below[2].abs().max(above[2].abs()),
+    ];
+    let room = relative_room * length(reach);
+    let row = |a: [f64; 3], min: f64, max: f64, start: f64| {
+        let middle = (min + max) * 0.5;
+        let half = ((max - min) * 0.5 + room).max(1e-6);
+        [
+            a[0] / half,
+            a[1] / half,
+            a[2] / half,
+            (start - middle) / half,
+        ]
+    };
+    let rows = [
+        row(axes[0], min[0], max[0], start[0]),
+        row(axes[1], min[1], max[1], start[1]),
+        row(axes[2], min[2], max[2], start[2]),
+    ];
+    rows.iter().flatten().all(|v| v.is_finite()).then_some(rows)
+}
+
+#[cfg(test)]
+mod box_rows_tests {
+    use super::box_rows;
+
+    const AXES: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+    fn at(rows: &[[f64; 4]; 3], p: [f64; 3]) -> [f64; 3] {
+        rows.map(|r| r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3])
+    }
+
+    /// The box from (0, 0, 0) to (10, 4, 2) placed 100 along x: from the anchor (100, 0, 0), the
+    /// offset (5, 2, 1) is its middle (0, 0, 0) and (10, 4, 2) its far corner (1, 1, 1).
+    #[test]
+    fn a_box_maps_its_middle_to_zero_and_its_corner_to_one() {
+        let rows = box_rows(
+            AXES,
+            [100.0, 0.0, 0.0],
+            [0.0; 3],
+            [10.0, 4.0, 2.0],
+            [100.0, 0.0, 0.0],
+            0.0,
+        )
+        .unwrap();
+        for (p, want) in [
+            ([5.0, 2.0, 1.0], [0.0; 3]),
+            ([10.0, 4.0, 2.0], [1.0; 3]),
+            ([0.0; 3], [-1.0; 3]),
+        ] {
+            let got = at(&rows, p);
+            assert!(
+                (0..3).all(|k| (got[k] - want[k]).abs() < 1e-12),
+                "{p:?}: {got:?}"
+            );
+        }
+    }
+
+    /// A frame turned a quarter about z: its x axis is the world's y. The box from 0 to 2 along
+    /// it keeps world y = 1 (coordinate 0) and leaves out y = 3 (coordinate 2).
+    #[test]
+    fn a_turned_frame_cuts_along_its_own_axes() {
+        let axes = [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let rows = box_rows(
+            axes,
+            [0.0; 3],
+            [0.0, -1.0, -1.0],
+            [2.0, 1.0, 1.0],
+            [0.0; 3],
+            0.0,
+        )
+        .unwrap();
+        assert!(at(&rows, [0.0, 1.0, 0.0])[0].abs() < 1e-12);
+        assert!((at(&rows, [0.0, 3.0, 0.0])[0] - 2.0).abs() < 1e-12);
+    }
+
+    /// Room widens each side by the relative room times the box's reach from the anchor: a box
+    /// 0 to 2 reaching (2, 0, 0) with room 0.5 has half width 1 + 1 = 2. A flat box keeps a
+    /// half width of 1e-6, and a box that is not finite has no rows.
+    #[test]
+    fn room_widens_each_side_and_a_flat_or_broken_box_is_handled() {
+        let rows = box_rows(AXES, [0.0; 3], [0.0; 3], [2.0, 0.0, 0.0], [0.0; 3], 0.5).unwrap();
+        assert!((rows[0][0] - 0.5).abs() < 1e-12);
+        let flat = box_rows(AXES, [0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3], 0.0).unwrap();
+        assert!((flat[2][2] - 1e6).abs() < 1e-3);
+        assert!(
+            box_rows(
+                AXES,
+                [0.0; 3],
+                [f64::NAN, 0.0, 0.0],
+                [1.0; 3],
+                [0.0; 3],
+                0.0
+            )
+            .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod line_ray_tests {
+    use super::line_parameter_nearest_ray;
+
+    /// The x line at height 5 and a ray along y through x = 3 come nearest at x = 3, whatever
+    /// the ray's length; a ray along the line, or with no direction, gives none.
+    #[test]
+    fn a_line_comes_nearest_a_crossing_ray_where_the_ray_passes_and_not_along_it() {
+        let (from, x) = ([0.0, 0.0, 5.0], [1.0, 0.0, 0.0]);
+        assert_eq!(
+            line_parameter_nearest_ray(from, x, [3.0, -10.0, 0.0], [0.0, 1.0, 0.0]),
+            Some(3.0)
+        );
+        assert_eq!(
+            line_parameter_nearest_ray(from, x, [3.0, -10.0, 0.0], [0.0, 4.0, 0.0]),
+            Some(3.0)
+        );
+        assert_eq!(
+            line_parameter_nearest_ray(from, x, [3.0, -10.0, 0.0], [-2.0, 0.0, 0.0]),
+            None
+        );
+        assert_eq!(
+            line_parameter_nearest_ray(from, x, [3.0, -10.0, 0.0], [0.0, 0.0, 0.0]),
+            None
+        );
+        assert_eq!(
+            line_parameter_nearest_ray(from, x, [f64::NAN, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            None
+        );
+    }
+}
+
 #[cfg(test)]
 mod select_tests {
     use super::{Reach, arc_reach_along, direction_between, reach_along};

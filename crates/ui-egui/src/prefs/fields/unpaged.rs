@@ -190,6 +190,15 @@ macro_rules! unpaged_preferences {
             /// Palette and kept for the next sketch; no Preferences page shows or resets it. Off (the
             /// default): picks are as they always were.
             sketch_picks_inside_only: bool = false;
+            /// While a plane sketch is edited, each point cloud shows only the points within
+            /// [`Self::sketch_point_cloud_slab_mm`] of the sketch plane, on either side (#8809): the
+            /// scan's cross-section, to trace. Only those points take Snap to point clouds. Set in
+            /// the Sketch Palette and kept for the next sketch; no Preferences page shows or resets
+            /// it. Off (the default): clouds are shown whole while sketching, as before.
+            sketch_point_cloud_slab: bool = false;
+            /// How far either side of the sketch plane [`Self::sketch_point_cloud_slab`] keeps points,
+            /// mm. A value that is not a positive length shows the whole cloud.
+            sketch_point_cloud_slab_mm: f64 = 0.5;
             /// While drawing, a sketch point snaps to a shown point-cloud sample near the cursor, projected
             /// straight onto the sketch plane (#14352). A drawing mode, set in the Sketch Palette beside
             /// Snap while a sketch is open and kept for the next sketch; no Preferences page shows or

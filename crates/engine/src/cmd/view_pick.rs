@@ -501,6 +501,7 @@ pub(crate) mod tests {
             filters: Vec::new(),
             source: String::new(),
             max_points: None,
+            trim: None,
         };
         s.doc_mut().point_clouds.push(cloud);
 
@@ -653,6 +654,7 @@ pub(crate) mod tests {
             filters: Vec::new(),
             source: String::new(),
             max_points: None,
+            trim: None,
         };
         s.doc_mut().point_clouds.push(cloud);
 

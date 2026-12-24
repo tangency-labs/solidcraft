@@ -959,7 +959,9 @@ pub fn refine_snap(
     // crossings, off-circle tangent points, and circle centers/rims.
     let mut reference_point = false;
     let mut locked: Option<(Vec2, &'static str, Option<String>, Vec<SnapTarget>, Option<crate::inference::Inference>)> = None;
-    let hits = pick(app, proj, a);
+    // With the Point Cloud Slab on (#8809), the pick leaves out the samples it hides before it
+    // chooses the nearest, so one in front of the profile can't keep the profile from the snap.
+    let hits = crate::viewport::pick_for_snap(app, proj, a);
     for h in hits.iter().cloned() {
         if let Hit::Vertex { point, body } = h {
             use solidcraft_engine::snap::SnapKind;
@@ -1010,7 +1012,8 @@ pub fn refine_snap(
     // midpoints come first. The pick already leaves out hidden, filtered and clipped samples and
     // those out of reach on screen. No snap argument: the point keeps plain coordinates and is
     // never tied to the cloud, so moving, reloading or deleting the cloud leaves it in place.
-    // The snap is for drawing: the Dimension tool and paste don't take it.
+    // The snap is for drawing: the Dimension tool and paste don't take it. With the Point Cloud
+    // Slab on (#8809), the pick has left out the samples it hides.
     if locked.is_none()
         && !mid_only
         && app.preferences.sketch_snap_to_point_clouds

@@ -90,6 +90,22 @@ cloud has at most 8 filters, and the view applies the first 4. **Filter by** in 
 one over a property's whole span (or with all its named values); × removes it. Filters change
 what is drawn, never the points the design holds.
 
+## Trim box
+
+A trim box keeps only the part of a cloud inside it: the bracket on the bench, not the whole
+room. **Trim to Box** in the card starts one round the whole cloud. While the card is open, the
+view draws the box with a handle in the middle of each face: drag a handle to move that face
+along its axis, and Shift-drag to move the opposite face the other way too, keeping the middle.
+The cloud is drawn trimmed as the face moves, and letting go keeps the box. Turning **Trim to
+Box** off removes it. Segments and triangles are cut exactly where they leave the box.
+
+The box is square to the cloud's own axes and saved with the cloud, in its placement, so it moves
+and turns with the cloud. Changing the cloud's units or up axis scales or turns the box with the
+points. Like a filter, a trim box changes only what is drawn: the points the design holds stay,
+and a point outside the box can't be picked or snapped to. The range tracks and a property's
+automatic colour range count only what the box keeps. Colouring by height is the exception: its
+automatic range still spans the whole cloud, trimmed or not.
+
 ## Range tracks
 
 Each range filter, and a ramp's range, is edited on a track, as a range is in an audio editor.
@@ -150,8 +166,8 @@ step. It does not align the cloud, scale it or leave points out as outliers.
   `within_tolerance_fraction` is `within_tolerance` / `measured`. With no measured point, each is
   `null`, not 0. `worst` lists the farthest points with their closest point on the body, and
   `per_point: true` adds every distance in sampling order.
-- **Filters and visibility** change only what the view shows. Every point of the cloud is a
-  candidate to measure.
+- **Filters, the trim box and visibility** change only what the view shows. Every point of the
+  cloud is a candidate to measure.
 
 What the numbers do and do not say:
 
@@ -179,8 +195,8 @@ view. The view shows the sample itself as a ring and a dashed line from it to th
 says how far the sample lies off the sketch plane: the point is a projection, not a measurement
 on the plane.
 
-- **What can snap.** Only samples the view shows: a hidden cloud, a sample a filter hides and a
-  sample a section cuts away take no snap. A sample behind a body is hidden by it. A sample takes
+- **What can snap.** Only samples the view shows: a hidden cloud, a sample a filter hides, a
+  sample outside the trim box or the point cloud slab and a sample a section cuts away take no snap. A sample behind a body is hidden by it. A sample takes
   the snap within a few pixels of the cursor, as a point cloud is picked. Of several samples in one
   cloud, those on the front surface count, a back wall behind them does not; of those, the nearest
   to the cursor wins, then the nearest to the eye, then the lower point index. Between two clouds,
@@ -195,6 +211,24 @@ on the plane.
   Nothing records which sample it came from. Moving the cloud, changing its units or up axis,
   reloading it or deleting it leaves the sketch as it is. Undo, redo, saving and opening keep the
   point where it was placed. To follow a moved scan, trace it again.
+
+### Point cloud slab
+
+A scan traced in a sketch is usually one profile of it, and the rest of the cloud is in the way.
+Turn on **Point cloud slab** in the Sketch Palette, under Snap, while a plane sketch is open in a
+design with a point cloud (or `ui.prefs` `sketch_point_cloud_slab`), and every shown cloud shows
+only its points within **Either side** of the sketch plane (`sketch_point_cloud_slab_mm`, 0.5 mm
+to start with, 0.01 mm to 1 m): the scan's cross-section where the sketch cuts it (#8809). It is
+off by default and kept for the next sketch, with its distance; a 3D sketch has no plane and
+doesn't offer it. Leaving the sketch shows the clouds whole again.
+
+- Only the points the slab shows take Snap to point clouds, so a trace lands on the profile and
+  not on the scan in front of it or behind it.
+- Like a filter, the slab changes only what is drawn while the sketch is open: the points the
+  design holds stay, and the cloud's trim box, filters and colour range are as they were. The
+  points are drawn where they are, up to the slab's distance off the plane, not flattened onto it.
+- `view.pick` and a click outside the sketch tools still find every shown point: the slab is a
+  view setting of the app, which the engine and scripts don't see.
 
 Scripts and agents get the projection without the UI: `view.pick` with `sketch` (a sketch id)
 gives each point-cloud hit `sketch_point`, where it projects onto that sketch in sketch
@@ -220,13 +254,15 @@ Scripted `view.pick` calls use the stored point cloud placement, even while the 
   numbers]}]`, or `null` for none).
 - `pointcloud.edit` — `cloud` (id or name); `name?`, `visible?`, `point_size?`, `color_by?`,
   `color?`, `color_range?`, `filters?`, `units?`, `up?`, `matrix?` (a rigid placement, as
-  `occurrence.move` takes it).
+  `occurrence.move` takes it), `trim?` (`[[x, y, z], [x, y, z]]`, the box's least and greatest
+  corners in mm in the cloud's placement, before `matrix`; `true` for the box round the points;
+  `false` or `null` for none).
 - `pointcloud.reload` — `cloud`; reads its file again (see [Reloading](#reloading)).
 - `pointcloud.delete`.
 - `pointcloud.deviation` — `cloud`, `body`; `faces?`, `tolerance?` (mm, default 0.1),
   `max_samples?`, `signed?`, `worst?`, `per_point?` (see [Deviation from a body](#deviation-from-a-body)).
 - `pointcloud.list` — each cloud with its `source`, its segment and triangle counts, its properties (name, whole-numbered or not, span, named
-  values), its filters and its ramp's range as drawn (`color_range`).
+  values), its filters, its `trim` box (or `null`) and its ramp's range as drawn (`color_range`).
 - `view.pick` — with `clouds: true` (or `cloud_radius`, or `point_px` in the app) picks cloud
   points; `sketch?` adds each hit's `sketch_point` and `off_plane` on that sketch (see
   [Tracing a scan in a sketch](#tracing-a-scan-in-a-sketch)).

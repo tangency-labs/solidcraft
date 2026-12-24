@@ -317,6 +317,55 @@ pub fn gap_to_plane(
     on_plane.is_finite().then_some((h.abs(), on_plane, v))
 }
 
+/// The slab within `half` of `plane`, on either side, as one row `[a, b, c, d]` for points given
+/// as offsets `p` from `from`: the point `from + p` lies in it where
+/// `|a p.x + b p.y + c p.z + d| <= 1`, its height over `plane` divided by `half`. Points far from
+/// the origin, given from a `from` near them, keep the precision of their offsets. `None` for a
+/// `half` that is not a positive length.
+#[must_use]
+pub fn slab_row(plane: &Plane, half: f64, from: Vec3) -> Option<[f64; 4]> {
+    if !(half.is_finite() && half > 0.0) {
+        return None;
+    }
+    let n = plane.normal();
+    let row = [
+        n.x / half,
+        n.y / half,
+        n.z / half,
+        plane.height(from) / half,
+    ];
+    row.iter().all(|v| v.is_finite()).then_some(row)
+}
+
+#[cfg(test)]
+mod slab_tests {
+    use super::*;
+
+    /// The slab 0.5 either side of the plane z = 10 keeps a point at height 10.4 (row value
+    /// 0.8) and leaves out one at 10.6 (1.2) and one at 9.4 (-1.2); no half width, no slab.
+    #[test]
+    fn a_slab_keeps_points_within_its_half_width_of_the_plane() {
+        let plane = Plane::new(
+            Vec3::new(3.0, 4.0, 10.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let row = slab_row(&plane, 0.5, Vec3::ZERO).unwrap();
+        let at = |p: [f64; 3]| row[0] * p[0] + row[1] * p[1] + row[2] * p[2] + row[3];
+        assert!((at([50.0, -7.0, 10.4]) - 0.8).abs() < 1e-12);
+        assert!((at([0.0, 0.0, 10.6]) - 1.2).abs() < 1e-12);
+        assert!((at([0.0, 0.0, 9.4]) + 1.2).abs() < 1e-12);
+        // Given from (1, 2, 10), the same points are offsets from there.
+        let row = slab_row(&plane, 0.5, Vec3::new(1.0, 2.0, 10.0)).unwrap();
+        let at = |p: [f64; 3]| row[0] * p[0] + row[1] * p[1] + row[2] * p[2] + row[3];
+        assert!((at([49.0, -9.0, 0.4]) - 0.8).abs() < 1e-12);
+        assert!((at([-1.0, -2.0, -0.6]) + 1.2).abs() < 1e-12);
+        assert_eq!(slab_row(&plane, 0.0, Vec3::ZERO), None);
+        assert_eq!(slab_row(&plane, f64::NAN, Vec3::ZERO), None);
+    }
+}
+
 /// Whether two cutting planes, each a point on it and its unit normal, are one cut as stored: the
 /// points within 1e-9 of each other, relative to how far from the origin they lie, and the
 /// normals within 1e-9. Planes copied from one another, or read back from a saved number, are;

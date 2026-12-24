@@ -370,7 +370,7 @@ fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) ->
         b = b.union(&sketch_bounds(ss));
     }
     for c in shown_point_clouds(s) {
-        for p in c.world_corners().into_iter().flatten() {
+        for p in c.shown_world_corners().into_iter().flatten() {
             b.add(p);
         }
     }

@@ -29,6 +29,7 @@ fn cloud(points: &[[f32; 3]], origin: Vec3, transform: solidcraft_doc::Mat) -> P
         filters: Vec::new(),
         source: String::new(),
         max_points: None,
+        trim: None,
     }
 }
 

@@ -790,6 +790,7 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
         // A joint drag's shown frame stands for this design: it must not stay with the
         // session, and no drag goes on into the design that comes in.
         crate::joint_drag::leave(app);
+        crate::cloud_trim::cancel();
         crate::occurrence_rotate::stop(app);
         crate::control_joint_drive::discard(app);
     }

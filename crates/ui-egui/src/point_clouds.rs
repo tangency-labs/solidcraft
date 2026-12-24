@@ -7,9 +7,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use egui::{Painter, Shape};
+use solidcraft_engine::doc::Mat;
 use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::point_cloud::Keep;
-use solidcraft_engine::doc::point_cloud::{ColorBy, On, PLAIN, PointCloud, Source, byte};
+use solidcraft_engine::doc::point_cloud::{ColorBy, On, PLAIN, PointCloud, Source, TrimBox, byte};
 use solidcraft_engine::doc::point_cloud_distribution::color_range_by;
 use solidcraft_viewport_gpu::view::{Cell, CloudFilter, CloudStyle, ColorMode, FILTERS, GpuCloud, cloud_cell};
 
@@ -80,20 +81,36 @@ pub(crate) fn color_range(ctx: &egui::Context, c: &PointCloud) -> Option<[f64; 2
             bins: 1,
             paint: Paint::One,
             filters: c.filters.iter().take(FILTERS).cloned().collect(),
+            trim: c.trim,
             changes_of: None,
         };
         EXTENTS.with(|e| e.borrow_mut().entry(c.id).or_default().answer(ctx, c, "extent", ask)).and_then(|a| a.extent)
     })
 }
 
+/// The design point a cloud's records are given from: its origin, placed. Each record's points
+/// are offsets from it ([`records`]), and the shaders add it back to draw them.
+fn anchor(c: &PointCloud) -> cad_values::Vec3 {
+    solidcraft_engine::doc::apply_point(&c.transform, c.origin)
+}
+
 fn records(c: &PointCloud) -> Records {
+    let from = anchor(c);
     let world: Vec<[f32; 3]> = (0..c.len())
         .map(|i| {
-            // Placed in double precision: the cloud's origin may be far from the design's.
-            let w = c.world_point(i).unwrap_or_default();
+            // Placed and taken from the anchor in double precision, then rounded: the cloud's
+            // origin may be far from the design's, and the trim box is cut on these offsets, so
+            // a point far out is kept or left out as exactly as one near the design's origin.
+            let w = c.world_point(i).unwrap_or_default() - from;
             [w.x as f32, w.y as f32, w.z as f32]
         })
         .collect();
+    // The values of x, y and z are the design's, not the offsets above: the colour range and the
+    // filters' ranges are in design coordinates.
+    let coordinate = |i: usize, k: usize| {
+        let w = c.world_point(i).unwrap_or_default();
+        [w.x as f32, w.y as f32, w.z as f32][k]
+    };
     let plain = PLAIN.map(byte);
     let single = c.color.unwrap_or(PLAIN).map(byte);
     let own = |i: u32| match c.color_by {
@@ -137,7 +154,7 @@ fn records(c: &PointCloud) -> Records {
                 Cell { corners: corners.map(|i| world.get(i as usize).copied().unwrap_or_default()), rgb: own(corners[0]), ..Default::default() };
             let values = sources.map(|s| {
                 s.map(|s| match s {
-                    Source::Coordinate(k) => cell.corners.map(|p| p[k]),
+                    Source::Coordinate(k) => corners.map(|i| coordinate(i as usize, k)),
                     Source::Corners(v) => corners.map(|i| v.get(i as usize).copied().unwrap_or(0.0)),
                     Source::Element(v) => [v.get(e).copied().unwrap_or(0.0); 3],
                 })
@@ -164,7 +181,7 @@ fn records(c: &PointCloud) -> Records {
         let mut cell = Cell { corners: [*p; 3], rgb: own(i as u32), ..Default::default() };
         let values = sources.map(|s| {
             s.map(|s| match s {
-                Source::Coordinate(k) => [p[k]; 3],
+                Source::Coordinate(k) => [coordinate(i, k); 3],
                 Source::Corners(v) | Source::Element(v) => [v.get(i).copied().unwrap_or(0.0); 3],
             })
         });
@@ -190,9 +207,15 @@ fn fill(cell: &mut Cell, values: [Option<[f32; 3]>; 1 + FILTERS]) {
 }
 
 /// The cloud as it is drawn now: a filter `playing` in the Edit Point Cloud card at its range
-/// now, so that what follows from the filters (the ramp's automatic range) follows it too.
-pub(crate) fn as_drawn(c: &PointCloud, playing: impl Fn(usize) -> Option<[f64; 2]>) -> std::borrow::Cow<'_, PointCloud> {
+/// now, and its trim box where a drag in its design `doc` (the session's uid) has it, so that what
+/// follows from them (the ramp's automatic range) follows them too.
+pub(crate) fn as_drawn(c: &PointCloud, doc: u64, playing: impl Fn(usize) -> Option<[f64; 2]>) -> std::borrow::Cow<'_, PointCloud> {
     let mut c = std::borrow::Cow::Borrowed(c);
+    if let Some(t) = crate::cloud_trim::live(doc, c.id)
+        && c.trim != Some(t)
+    {
+        c.to_mut().trim = Some(t);
+    }
     for k in 0..c.filters.len() {
         if let Some(range) = playing(k)
             && let Some(f) = c.to_mut().filters.get_mut(k)
@@ -205,8 +228,8 @@ pub(crate) fn as_drawn(c: &PointCloud, playing: impl Fn(usize) -> Option<[f64; 2
 
 /// How a cloud is coloured and which of its elements are shown, as the shaders read it; a filter
 /// playing in the Edit Point Cloud card shows its range now.
-fn style(ctx: &egui::Context, c: &PointCloud, playing: impl Fn(usize) -> Option<[f64; 2]>) -> CloudStyle {
-    let c = as_drawn(c, playing);
+fn style(ctx: &egui::Context, c: &PointCloud, doc: u64, playing: impl Fn(usize) -> Option<[f64; 2]>) -> CloudStyle {
+    let c = as_drawn(c, doc, playing);
     let property = c.colored_property();
     let mode = match (c.color_by, property) {
         (ColorBy::File | ColorBy::Single, _) | (_, None) => ColorMode::Own,
@@ -230,13 +253,57 @@ fn style(ctx: &egui::Context, c: &PointCloud, playing: impl Fn(usize) -> Option<
         };
     }
     let range = color_range(ctx, &c).unwrap_or([0.0, 1.0]).map(|v| v as f32);
-    CloudStyle { mode, range, filters, point_size: c.point_size as f32 }
+    let from = anchor(&c);
+    let trim = c.trim.and_then(|t| trim_rows(&c.trim_room(t), &c.transform, from));
+    CloudStyle { mode, range, filters, point_size: c.point_size as f32, trim, anchor: [from.x as f32, from.y as f32, from.z as f32], slab: None }
+}
+
+/// The rows of the map from a point as a cloud's records give it (its offset from `anchor`, the
+/// cloud's origin placed, [`records`]) to the box `t`'s own coordinates, which run from -1 to 1
+/// across it, for a cloud placed by the rigid move `m` (the box is in the cloud's placement).
+/// Worked out from the anchor in double precision: a cloud placed far from the design's origin is
+/// cut as exactly as one near it, and the box is not widened by how far it was moved. `None`, and
+/// the whole cloud shown, when the box or the move is not finite.
+fn trim_rows(t: &TrimBox, m: &Mat, anchor: cad_values::Vec3) -> Option<[[f32; 4]; 3]> {
+    // The view maps each offset, rounded to single precision, in single precision: each side has
+    // room for that rounding, so a point on a side is drawn as the CPU keeps it.
+    let axes = std::array::from_fn(|k| [m[k][0], m[k][1], m[k][2]]);
+    let origin = [m[3][0], m[3][1], m[3][2]];
+    let from = [anchor.x, anchor.y, anchor.z];
+    let rows = cad_geom::vector::box_rows(axes, origin, t.min, t.max, from, 4.0 * f64::from(f32::EPSILON))?;
+    Some(rows.map(|row| row.map(|v| v as f32)))
 }
 
 /// Let go of every cloud's records and extents: the design they are of is not shown any more.
 pub(crate) fn forget() {
     EXTENTS.with_borrow_mut(HashMap::clear);
     RECORDS.with_borrow_mut(HashMap::clear);
+}
+
+/// The slab every shown cloud is cut to while a plane sketch is edited with the Sketch
+/// Palette's Point Cloud Slab on (#8809): the sketch plane and how far either side of it points
+/// are kept, mm. `None` with no plane sketch open, the slab off or its distance not a positive
+/// length.
+pub(crate) fn sketch_slab(app: &SolveApp) -> Option<(cad_values::Plane, f64)> {
+    let half = app.preferences.sketch_point_cloud_slab_mm;
+    if !app.preferences.sketch_point_cloud_slab || !(half.is_finite() && half > 0.0) {
+        return None;
+    }
+    let id = app.session.active_sketch?;
+    let state = crate::open_meshing::session_world(&app.session);
+    let ss = state.sketch(id)?;
+    (!ss.sketch.view.three_d).then_some((ss.plane, half))
+}
+
+/// The row the shaders cut a cloud to the sketch slab with, for records given from `anchor`
+/// ([`records`]).
+fn slab_row(plane: &cad_values::Plane, half: f64, anchor: cad_values::Vec3) -> Option<[f32; 4]> {
+    cad_geom::plane_geom::slab_row(plane, half, anchor).map(|row| row.map(|v| v as f32))
+}
+
+/// Whether the sketch slab `slab` ([`sketch_slab`]) leaves point `i` of `c` out.
+pub(crate) fn outside_slab(c: &PointCloud, i: usize, slab: Option<&(cad_values::Plane, f64)>) -> bool {
+    slab.is_some_and(|(plane, half)| solidcraft_engine::point_cloud_pick::project_cloud_point(c, i, plane).is_none_or(|p| p.off_plane.abs() > *half))
 }
 
 /// The cloud's placement in the viewport, including the temporary Align Scan preview.
@@ -252,6 +319,7 @@ pub(crate) fn previewed<'a>(app: &SolveApp, cloud: &'a PointCloud) -> std::borro
 /// The shown point clouds as the GPU draws them.
 pub fn gpu_clouds(app: &SolveApp, ctx: &egui::Context) -> Vec<GpuCloud> {
     let doc = &app.session.doc;
+    let slab = sketch_slab(app);
     EXTENTS.with(|e| e.borrow_mut().retain(|id, _| doc.point_clouds.iter().any(|c| c.id == *id)));
     RECORDS.with(|m| {
         let mut m = m.borrow_mut();
@@ -273,7 +341,12 @@ pub fn gpu_clouds(app: &SolveApp, ctx: &egui::Context) -> Vec<GpuCloud> {
                     }
                 };
                 let playing = |k: usize| app.tree.cloud_panel.as_ref().and_then(|p| p.playing(c.id, k));
-                GpuCloud { id: c.id.bits(), version, dots, segments, triangles, style: style(ctx, &c, playing) }
+                // The slab's row maps the records' points, offsets from this cloud's anchor: worked
+                // out from it in double precision, so the slab cuts a cloud far from the design's
+                // origin as exactly as one near it, at the width asked.
+                let slab = slab.as_ref().and_then(|(plane, half)| slab_row(plane, *half, anchor(&c)));
+                let style = CloudStyle { slab, ..style(ctx, &c, app.session.uid, playing) };
+                GpuCloud { id: c.id.bits(), version, dots, segments, triangles, style }
             })
             .collect()
     })
@@ -290,12 +363,18 @@ pub fn show(app: &SolveApp, painter: &Painter, proj: &Proj) {
         return;
     }
     let stride = total.div_ceil(MAX_CPU_POINTS).max(1);
+    let slab = sketch_slab(app);
     let mut shapes = Vec::new();
     for raw_c in clouds {
-        let c = previewed(app, raw_c);
+        let placed = previewed(app, raw_c);
+        let drawn = as_drawn(&placed, app.session.uid, |_| None);
+        let c: &PointCloud = &drawn;
         let r = (c.point_size as f32 / painter.ctx().pixels_per_point() * 0.5).max(0.5);
-        let shade = c.shade(color_range(painter.ctx(), &c));
+        let shade = c.shade(color_range(painter.ctx(), c));
         for i in (0..c.len()).step_by(stride) {
+            if c.trimmed_away(i) || outside_slab(c, i, slab.as_ref()) {
+                continue;
+            }
             let Some(p) = c.world_point(i) else { continue };
             let Some(q) = proj.to_screen(p) else { continue };
             shapes.push(Shape::rect_filled(egui::Rect::from_center_size(q, egui::vec2(r * 2.0, r * 2.0)), 0.0, crate::theme::model_color(shade(i))));
@@ -353,6 +432,108 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The trim box [-0.5, 0.5]³ about a cloud's origin, the cloud placed at the design's origin
+    /// and moved 1e6 mm along X: either way the shaders keep what the CPU keeps, the points on a
+    /// side (x = ±0.5) shown and the one at x = 0.75 left out. The move must not widen the box.
+    #[test]
+    fn the_trim_box_is_cut_as_exactly_far_from_the_design_origin_as_near_it() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = std::env::temp_dir().join(format!("solidcraft-ui-cloud-trim-far-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("line.xyz");
+        std::fs::write(&path, "0 0 0\n0.5 0 0\n0.75 0 0\n-0.5 0 0\n0.25 0.5 -0.5\n").unwrap();
+        h.app.run("pointcloud.insert", serde_json::json!({"path": path.to_string_lossy()})).unwrap();
+        let size = solidcraft_viewport_gpu::view::CELL_SIZE;
+        for along in [0.0, 1e6] {
+            let mut c = h.app.session.doc.point_clouds[0].clone();
+            c.transform[3][0] = along;
+            c.trim = Some(TrimBox { min: [-0.5; 3], max: [0.5; 3] });
+            let [dots, _, _] = records(&c);
+            let rows = style(&h.ctx, &c, h.app.session.uid, |_| None).trim.unwrap();
+            for i in 0..c.len() {
+                // As the shader reads the record: its point, then each row of the box in single precision.
+                let cell = &dots[i * size..(i + 1) * size];
+                let p: [f32; 3] = std::array::from_fn(|k| f32::from_le_bytes(cell[4 * k..4 * k + 4].try_into().unwrap()));
+                let shown = rows.iter().all(|r| (r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3]).abs() <= 1.0);
+                assert_eq!(shown, !c.trimmed_away(i), "point {i} moved {along}: {p:?} against {rows:?}");
+            }
+            assert!(c.trimmed_away(2) && !c.trimmed_away(1) && !c.trimmed_away(3) && !c.trimmed_away(4), "moved {along}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The sketch slab's row (#8809) as the shaders read it, against the CPU's slab, for a cloud
+    /// far from the design's origin and the same cloud near it. A sample on a plane at
+    /// z = 1e6 + 0.04 is shown by a slab 0.01 either side, and a sample 0.02 mm beside a plane at
+    /// x = 1e6 + 0.02 is not, as at 0.04 and 0.02: the records' points and the row are taken from
+    /// the cloud's anchor, so neither the sample nor the plane is rounded at 1e6 mm, and the slab
+    /// keeps its width.
+    #[test]
+    fn the_sketch_slab_cuts_a_cloud_far_from_the_design_origin_as_near_it() {
+        use cad_values::{Plane, Vec3};
+        let mut h = crate::scenario::Harness::new();
+        let dir = std::env::temp_dir().join(format!("solidcraft-ui-cloud-slab-far-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("one.xyz");
+        std::fs::write(&path, "0 0 0\n").unwrap();
+        h.app.run("pointcloud.insert", serde_json::json!({"path": path.to_string_lossy()})).unwrap();
+        let half = 0.01;
+        for far in [0.0, 1e6] {
+            // (the sample, the plane through it or beside it, whether the slab shows the sample)
+            let level = Plane { origin: Vec3::new(0.0, 0.0, far + 0.04), x: Vec3::X, y: Vec3::Y };
+            let upright = Plane { origin: Vec3::new(far + 0.02, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+            for (sample, plane, shown) in [(Vec3::new(0.0, 0.0, far + 0.04), level, true), (Vec3::new(far, 0.0, 0.0), upright, false)] {
+                let mut c = h.app.session.doc.point_clouds[0].clone();
+                c.origin = sample;
+                assert_eq!(!outside_slab(&c, 0, Some(&(plane, half))), shown, "the CPU's slab, {far} out: {sample:?}");
+                let [dots, _, _] = records(&c);
+                let row = slab_row(&plane, half, anchor(&c)).unwrap();
+                let p: [f32; 3] = std::array::from_fn(|k| f32::from_le_bytes(dots[4 * k..4 * k + 4].try_into().unwrap()));
+                let gpu = (row[0] * p[0] + row[1] * p[1] + row[2] * p[2] + row[3]).abs() <= 1.0;
+                assert_eq!(gpu, shown, "the shaders' slab, {far} out: {sample:?}, {p:?} against {row:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A cloud whose first point, its records' anchor, is at (7, 0, 100): by Height and filtered
+    /// by z and x, the values in the records are the design's coordinates, as the ranges are, for
+    /// the dot at z = 100 and for the segment from z = 104 to 110.
+    #[test]
+    fn coordinate_values_are_the_designs_for_a_cloud_that_starts_away_from_zero() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = std::env::temp_dir().join(format!("solidcraft-ui-cloud-height-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("high.ply");
+        let ply = "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\n\
+                   element edge 1\nproperty int vertex1\nproperty int vertex2\nend_header\n7 0 100\n17 0 104\n27 0 110\n1 2\n";
+        std::fs::write(&path, ply).unwrap();
+        let id = h.app.run("pointcloud.insert", serde_json::json!({"path": path.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap();
+        let filters = serde_json::json!([{"property": "z", "range": [100, 110]}, {"property": "x", "range": [0, 30]}]);
+        h.app.run("pointcloud.edit", serde_json::json!({"cloud": id, "color_by": "height", "height_range": [100, 110], "filters": filters})).unwrap();
+        let c = &h.app.session.doc.point_clouds[0];
+        assert_eq!(anchor(c), cad_values::Vec3::new(7.0, 0.0, 100.0));
+        let style = style(&h.ctx, c, h.app.session.uid, |_| None);
+        assert_eq!((style.mode, style.range), (ColorMode::Ramp, [100.0, 110.0]));
+        assert!(matches!(style.filters[0], CloudFilter::Range([100.0, 110.0])));
+        let [dots, segments, _] = records(c);
+        let size = solidcraft_viewport_gpu::view::CELL_SIZE;
+        assert_eq!((dots.len(), segments.len()), (size, size));
+        // A record: three corners and two neighbours (15 floats), then three floats each of the
+        // coloured value and of each filter's.
+        let three = |cell: &[u8], at: usize| -> [f32; 3] {
+            std::array::from_fn(|k| f32::from_le_bytes(cell[4 * (at + k)..4 * (at + k) + 4].try_into().unwrap()))
+        };
+        for (cell, z, x) in [(&dots, [100.0; 3], [7.0; 3]), (&segments, [104.0, 110.0, 110.0], [17.0, 27.0, 27.0])] {
+            assert_eq!(three(cell, 15), z, "coloured by height");
+            assert_eq!(three(cell, 18), z, "filtered by z");
+            assert_eq!(three(cell, 21), x, "filtered by x");
+        }
+        // The points themselves stay offsets from the anchor.
+        assert_eq!((three(&dots, 0), three(&segments, 0)), ([0.0; 3], [10.0, 0.0, 4.0]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn an_automatic_range_is_what_is_kept_and_follows_a_playing_filter() {
         let mut h = crate::scenario::Harness::new();
@@ -366,7 +547,9 @@ mod tests {
         let id = h.app.run("pointcloud.insert", serde_json::json!({"path": path.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap();
         // Filtered by x, not by t: the range is what is kept of t, 2 to 4, once worked out.
         h.app.run("pointcloud.edit", serde_json::json!({"cloud": id, "color_by": "t", "filters": [{"property": "x", "range": [2, 4]}]})).unwrap();
-        let range = |h: &crate::scenario::Harness, playing: Option<[f64; 2]>| style(&h.ctx, &h.app.session.doc.point_clouds[0], |_| playing).range;
+        let range = |h: &crate::scenario::Harness, playing: Option<[f64; 2]>| {
+            style(&h.ctx, &h.app.session.doc.point_clouds[0], h.app.session.uid, |_| playing).range
+        };
         let settle = |h: &crate::scenario::Harness, playing: Option<[f64; 2]>, want: [f32; 2]| {
             (0..500).any(|_| {
                 let ok = range(h, playing) == want;

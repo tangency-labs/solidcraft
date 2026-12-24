@@ -796,6 +796,7 @@ fn point_cloud_points_pick_in_view_pick_viewport_and_construct_tools() {
         filters: Vec::new(),
         source: String::new(),
         max_points: None,
+        trim: None,
     };
     h.app.session.doc_mut().point_clouds.push(cloud);
     h.app.cam = Camera {

@@ -93,6 +93,34 @@ pub struct PointCloud {
     /// reader's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_points: Option<u64>,
+    /// The box the cloud is trimmed to: only what lies inside it is shown. The points are kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim: Option<TrimBox>,
+}
+
+/// A box in a cloud's placement (the frame its `origin` is in, before `transform`), so it moves
+/// with the cloud. Its sides are square to the cloud's own axes; both ends are inside.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TrimBox {
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+}
+
+impl TrimBox {
+    /// Whether the placement point `p` lies in the box, on its sides too.
+    pub fn contains(&self, p: [f64; 3]) -> bool {
+        (0..3).all(|k| (self.min[k]..=self.max[k]).contains(&p[k]))
+    }
+    /// The box of the same points scaled by `f` (a positive number) about the placement's origin.
+    pub fn scaled(&self, f: f64) -> TrimBox {
+        TrimBox { min: self.min.map(|v| v * f), max: self.max.map(|v| v * f) }
+    }
+    /// The box of the same points after `turn`, a quarter turn of the axes (swaps and sign
+    /// changes only, so the box stays square to them and nothing is rounded).
+    pub fn turned(&self, turn: impl Fn([f64; 3]) -> [f64; 3]) -> TrimBox {
+        let (a, b) = (turn(self.min), turn(self.max));
+        TrimBox { min: std::array::from_fn(|k| a[k].min(b[k])), max: std::array::from_fn(|k| a[k].max(b[k])) }
+    }
 }
 
 // A point cloud's id loads only as a whole number, as before point clouds held an ObjectId: no
@@ -163,16 +191,25 @@ impl Up {
 #[derive(Clone, Debug)]
 pub struct PointFilter<'a> {
     entries: Vec<(Source<'a>, &'a Keep)>,
+    /// The cloud, for its points in its placement, and its trim box with room for rounding.
+    cloud: &'a PointCloud,
+    trim: Option<TrimBox>,
 }
 
 impl PointFilter<'_> {
-    /// Whether this cloud has no point-level filters active.
+    /// Whether this cloud has no point-level filters active and no trim box.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.trim.is_none()
     }
 
-    /// Whether point `index` at design-space position `world` passes every active point filter.
+    /// Whether point `index` at design-space position `world` passes every active point filter
+    /// and lies in the cloud's trim box.
     pub fn keeps(&self, index: usize, world: Vec3) -> bool {
+        if let Some(t) = self.trim
+            && self.cloud.local_point(index).is_none_or(|p| !t.contains(p))
+        {
+            return false;
+        }
         for (source, keep) in &self.entries {
             let val = match *source {
                 Source::Coordinate(0) => world.x,
@@ -305,22 +342,49 @@ impl PointCloud {
     pub fn len(&self) -> usize {
         self.points.len()
     }
-    /// Turn the points (and their origin) from the file's axis as it was read with `self.up`
-    /// to `up`, in the cloud's own frame. The turns are quarter turns, so the coordinates are
-    /// only swapped and negated, never rounded. The placement (`transform`) is left alone.
+    /// Turn the points (with their origin and trim box) from the file's axis as it was read with
+    /// `self.up` to `up`, in the cloud's own frame. The turns are quarter turns, so the
+    /// coordinates are only swapped and negated, never rounded. The placement (`transform`) is
+    /// left alone.
     pub fn set_up(&mut self, up: Up) {
         if up == self.up {
             return;
         }
-        let turn = |p: [f64; 3]| up.stand(self.up.lay(p));
+        let was = self.up;
+        let turn = move |p: [f64; 3]| up.stand(was.lay(p));
         let o = turn([self.origin.x, self.origin.y, self.origin.z]);
         let points: Vec<f32> = self.points.iter().flat_map(|p| turn(p.map(f64::from)).map(|v| v as f32)).collect();
         self.origin = Vec3::new(o[0], o[1], o[2]);
         self.points = Points::new(points.into());
+        self.trim = self.trim.map(|t| t.turned(turn));
         self.up = up;
     }
     pub fn is_empty(&self) -> bool {
         self.points.len() == 0
+    }
+    /// The `i`th point in the cloud's placement (mm): from its origin, before `transform`.
+    pub fn local_point(&self, i: usize) -> Option<[f64; 3]> {
+        let p = self.points.get(i)?;
+        Some([self.origin.x + f64::from(p[0]), self.origin.y + f64::from(p[1]), self.origin.z + f64::from(p[2])])
+    }
+    /// Whether the `i`th point lies outside the cloud's trim box (never, without one).
+    pub fn trimmed_away(&self, i: usize) -> bool {
+        self.trim.is_some_and(|t| {
+            let t = self.trim_room(t);
+            self.local_point(i).is_none_or(|p| !t.contains(p))
+        })
+    }
+    /// The box `t` as the cloud is trimmed to it: grown on each side by what single precision
+    /// rounds a point near that side by. The points are kept in single precision from the
+    /// cloud's origin, and changing their units rounds them again, so a point on a side would
+    /// otherwise fall just outside. That rounding grows with the side's distance from the
+    /// origin, not with its distance from the design's origin: a scan far from zero keeps its
+    /// box as tight as the same scan near zero. Adding the offset to the origin in double
+    /// precision rounds once more, by a few units of the larger of the two.
+    pub fn trim_room(&self, t: TrimBox) -> TrimBox {
+        let o = [self.origin.x, self.origin.y, self.origin.z];
+        let room = |side: f64, k: usize| f64::from(f32::EPSILON) * (side - o[k]).abs() + 4.0 * f64::EPSILON * side.abs().max(o[k].abs());
+        TrimBox { min: std::array::from_fn(|k| t.min[k] - room(t.min[k], k)), max: std::array::from_fn(|k| t.max[k] + room(t.max[k], k)) }
     }
     /// The `i`th point in the design (mm).
     pub fn world_point(&self, i: usize) -> Option<Vec3> {
@@ -345,7 +409,7 @@ impl PointCloud {
     /// filter semantics on `On::Point` properties and design coordinates (`x`, `y`, `z`).
     pub fn point_filter(&self) -> PointFilter<'_> {
         let entries = self.filters.iter().filter_map(|f| self.source(&f.property, On::Point).map(|source| (source, &f.keep))).collect();
-        PointFilter { entries }
+        PointFilter { entries, cloud: self, trim: self.trim.map(|t| self.trim_room(t)) }
     }
     /// The corners of the box around the points, in the cloud's placement (mm), or `None` for
     /// an empty cloud.
@@ -464,10 +528,20 @@ impl PointCloud {
     /// The corners of the box around the points, placed in the design (mm).
     pub fn world_corners(&self) -> Option<[Vec3; 8]> {
         let (lo, hi) = self.local_bounds()?;
-        Some(std::array::from_fn(|i| {
-            let q = Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z });
-            crate::apply_point(&self.transform, q)
-        }))
+        Some(corners_placed(&self.transform, lo, hi))
+    }
+    /// The corners of the box around the points within the trim box, placed in the design (mm):
+    /// what the view frames. `None` for an empty cloud or a trim box that misses the points' box.
+    pub fn shown_world_corners(&self) -> Option<[Vec3; 8]> {
+        let (mut lo, mut hi) = self.local_bounds()?;
+        if let Some(t) = self.trim {
+            lo = Vec3::new(lo.x.max(t.min[0]), lo.y.max(t.min[1]), lo.z.max(t.min[2]));
+            hi = Vec3::new(hi.x.min(t.max[0]), hi.y.min(t.max[1]), hi.z.min(t.max[2]));
+            if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
+                return None;
+            }
+        }
+        Some(corners_placed(&self.transform, lo, hi))
     }
     /// The cloud is whole: as many colours as points, finite coordinates within range, a size
     /// on screen in range and a rigid placement.
@@ -519,8 +593,23 @@ impl PointCloud {
         if self.color_by == ColorBy::Property && self.color_property.is_none() {
             return bad("it is coloured by a property without naming it");
         }
+        if self.trim.is_some_and(|t| {
+            !(0..3).all(|k| {
+                t.min[k].is_finite() && t.max[k].is_finite() && t.min[k] <= t.max[k] && t.min[k].abs() <= MAX_COORD && t.max[k].abs() <= MAX_COORD
+            })
+        }) {
+            return bad("its trim box is not two corners within range, least first");
+        }
         Ok(())
     }
+}
+
+/// The eight corners of the box from `lo` to `hi`, placed by `m`.
+fn corners_placed(m: &Mat, lo: Vec3, hi: Vec3) -> [Vec3; 8] {
+    std::array::from_fn(|i| {
+        let q = Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z });
+        crate::apply_point(m, q)
+    })
 }
 
 /// A rotation and a translation within range (no scale, shear or mirror).
@@ -721,6 +810,7 @@ mod tests {
             filters: Vec::new(),
             source: String::new(),
             max_points: None,
+            trim: None,
         }
     }
 

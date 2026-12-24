@@ -7,7 +7,8 @@
 //! Done leaves the running tool, and Finish Sketch stays on the ribbon. Toggles run `sketch.options`, line types
 //! `sketch.construction` / `sketch.centerline`. Under Snap, in a design with a point cloud,
 //! Snap to point clouds is a drawing mode kept as a preference (`sketch_snap_to_point_clouds`,
-//! #14352), not with the sketch.
+//! #14352), not with the sketch; so is Point cloud slab under it (`sketch_point_cloud_slab`,
+//! #8809), which shows only the clouds' points near the sketch plane, with its distance.
 //!
 //! The line type is also a drawing mode: with nothing selected, Construction (or X) makes what
 //! is drawn next construction geometry until it is switched back.
@@ -58,6 +59,10 @@ thread_local! {
     /// The drawing line type (0 normal, 1 construction, 2 centerline) and the sketch it is for.
     static MODE: Cell<(u8, Option<u64>)> = const { Cell::new((0, None)) };
 }
+
+/// The Point Cloud Slab's distance either side of the sketch plane, mm: from a hundredth of a
+/// millimetre to a metre.
+const SLAB_MM: std::ops::RangeInclusive<f64> = 0.01..=1000.0;
 
 /// Option keys and existing localized labels. The primary design rows are selected below;
 /// the remaining display options live in More. Point/profile labels share the dialog IDs.
@@ -655,6 +660,16 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let has_clouds = !app.session.doc.point_clouds.is_empty();
     let cloud_snap = app.preferences.sketch_snap_to_point_clouds;
     let mut cloud_snap_clicked = false;
+    // Point Cloud Slab (#8809): only the clouds' points near the sketch plane are shown, to trace
+    // the scan's cross-section. A view mode kept for the next sketch, like Snap to point clouds,
+    // with its distance either side of the plane under it while it is on. A 3D sketch has no
+    // plane, so it doesn't offer it.
+    let cloud_slab = app.preferences.sketch_point_cloud_slab;
+    let mut cloud_slab_clicked = false;
+    let mut cloud_slab_mm = app.preferences.sketch_point_cloud_slab_mm;
+    let offers_slab = has_clouds && !crate::sketch3d::active(app);
+    let length_units = app.session.doc.units.clone();
+    let length_decimals = app.preferences.length_decimals;
     let selected_only = app.ui.constraint_glyphs_selected_only;
     let mut toggle_selected_only = false;
     // Pick only this sketch (#29459): kept for the next sketch, like the snap modes above.
@@ -885,6 +900,20 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             if key == "snap" && has_clouds {
                 cloud_snap_clicked = crate::ui_kit::checkbox_row(ui, "snap_to_point_clouds", tr!("ui.palette_snap_to_point_clouds"), cloud_snap);
             }
+            if key == "snap" && offers_slab {
+                cloud_slab_clicked = crate::ui_kit::checkbox_row_with_help(
+                    ui,
+                    "point_cloud_slab",
+                    tr!("ui.palette_point_cloud_slab"),
+                    cloud_slab,
+                    tr!("ui.palette_point_cloud_slab_tip"),
+                );
+                if cloud_slab {
+                    crate::ui_kit::row(ui, tr!("ui.palette_point_cloud_slab_distance"), |ui| {
+                        crate::ui_kit::bounded_length_field(ui, &mut cloud_slab_mm, &length_units, length_decimals, SLAB_MM, 0.05)
+                    });
+                }
+            }
             if key == "show_dimensions" {
                 toggle_hide_design_unit = crate::ui_kit::checkbox_row(
                     ui,
@@ -1033,6 +1062,12 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if cloud_snap_clicked {
         app.preferences.sketch_snap_to_point_clouds = !cloud_snap;
+    }
+    if cloud_slab_clicked {
+        app.preferences.sketch_point_cloud_slab = !cloud_slab;
+    }
+    if cloud_slab_mm.is_finite() && cloud_slab_mm != app.preferences.sketch_point_cloud_slab_mm {
+        app.preferences.sketch_point_cloud_slab_mm = cloud_slab_mm.clamp(*SLAB_MM.start(), *SLAB_MM.end());
     }
     if toggle_hide_design_unit {
         // A view-only palette choice; never modify the sketch or its undo history.

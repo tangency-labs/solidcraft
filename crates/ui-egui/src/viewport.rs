@@ -7255,7 +7255,7 @@ pub fn model_bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb3 {
     let bodies = joint_motions::bodies_bounds(app).unwrap_or_else(|| body_tree(app, &body_bounds(app, &st)).union);
     let mut b = bodies.union(&sketch_bounds(app, &st));
     for c in solidcraft_engine::view::shown_point_clouds(&app.session) {
-        for p in c.world_corners().into_iter().flatten() {
+        for p in c.shown_world_corners().into_iter().flatten() {
             b.add(p);
         }
     }
@@ -7473,6 +7473,8 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
             }
         }
         c.point_size.to_bits().hash(&mut h);
+        // The trim box as drawn: a drag moves what can be picked.
+        crate::cloud_trim::live(app.session.uid, c.id).or(c.trim).map(|t| [t.min, t.max].map(|p| p.map(f64::to_bits))).hash(&mut h);
         c.filters.len().hash(&mut h);
         for (k, f) in c.filters.iter().enumerate() {
             f.property.hash(&mut h);
@@ -7529,6 +7531,16 @@ pub(crate) fn pick_for_tool(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> 
         return vec![hit.clone()];
     }
     scoped_hits(app, proj, pos, PickOptions::default()).unwrap_or_default()
+}
+
+/// [`pick_for_tool`] for sketch snapping: the same hits, but a point cloud's samples outside the
+/// sketch's Point Cloud Slab are left out before the nearest is chosen (#8809), so the sample the
+/// snap takes is the nearest one the slab shows.
+pub(crate) fn pick_for_snap(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
+    if let Some(hit) = &app.viewport.select_other.forced {
+        return vec![hit.clone()];
+    }
+    scoped_hits(app, proj, pos, PickOptions { cloud_snap: true, ..PickOptions::default() }).unwrap_or_default()
 }
 
 /// Like [`pick_for_tool`], passing the active `tool` explicitly while `tools::on_click` has taken
@@ -7831,6 +7843,10 @@ struct PickOptions<'a> {
     inner_faces: bool,
     feedback: Option<&'a egui::Context>,
     tool: Option<&'a crate::tools::Tool>,
+    /// Sketch snapping's pick ([`pick_for_snap`]): a cloud's samples the sketch's Point Cloud
+    /// Slab hides (#8809) are no candidates, so a shown sample behind one under the cursor still
+    /// takes the snap. Ordinary picking finds them.
+    cloud_snap: bool,
     #[cfg(test)]
     linear_bodies: bool,
 }
@@ -8574,6 +8590,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // defer hover scans and repaint once ready.
     let mut best_cloud = Near::new(all);
     let cloud_max = if through || wireframe { None } else { hidden_from.map(|t| t + slack) };
+    let snap_slab = if options.cloud_snap { crate::point_clouds::sketch_slab(app) } else { None };
     for raw_cloud in solidcraft_engine::view::shown_point_clouds(s) {
         if raw_cloud.is_empty() {
             continue;
@@ -8590,11 +8607,18 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         }
         let playing = |k: usize| app.tree.cloud_panel.as_ref().and_then(|p| p.playing(raw_cloud.id, k));
         let placed = crate::point_clouds::previewed(app, raw_cloud);
-        let cloud = crate::point_clouds::as_drawn(&placed, playing);
+        let cloud = crate::point_clouds::as_drawn(&placed, app.session.uid, playing);
         let px = ((cloud.point_size as f32) * 0.5 + 2.0).max(6.0);
         let (a, b) = crate::pick_index::reach(proj, pos, px);
         if let Some((hit, dd)) =
             solidcraft_engine::point_cloud_pick::pick_cloud_screen(&cloud, index.as_deref(), o, d, a, b, cloud_max, &section, |w| {
+                // A sample the slab hides is no candidate at all: it neither wins nor sets the
+                // front band that would leave out a shown sample behind it.
+                if snap_slab.as_ref().is_some_and(|(plane, half)| {
+                    solidcraft_engine::point_cloud_pick::project_onto_sketch(w, plane).is_none_or(|p| p.off_plane.abs() > *half)
+                }) {
+                    return None;
+                }
                 proj.to_screen(w).map(|sp| sp.distance(pos)).filter(|d| *d <= px)
             })
         {
@@ -14328,8 +14352,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else {
                 let annotation = sketch_constraint_at(app, p, cand.as_ref().map(|c| &c.0));
                 let group_glyph = sketch_group_glyph_at(app, p, cand.as_ref().map(|c| &c.0));
-                if crate::sketch_text_handles::over(app, &proj, p) || crate::plane_resize::over(app, &proj, p) {
-                    // A text's resize or rotation handle, or a plane's: it stays selected.
+                if crate::sketch_text_handles::over(app, &proj, p)
+                    || crate::plane_resize::over(app, &proj, p)
+                    || crate::cloud_trim::over(app, &proj, p)
+                {
+                    // A text's resize or rotation handle, a plane's or a trim box's: the selection stays.
                 } else if !crate::sketch3d::click(app, &proj, p)
                     // A drawn point retains its movement controls and also takes the shared
                     // selection path, just as a planar point does.
@@ -15088,6 +15115,19 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         {
             app.viewport.refused_press = true;
         }
+        // Shift on a trim box's handle moves both faces, so a Shift-drag may start there; elsewhere
+        // it stays a selection box.
+        if resp.drag_started_by(egui::PointerButton::Primary)
+            && mods.shift
+            && !(mods.command || mods.ctrl || mods.alt)
+            && !crate::dim_view::dragging()
+            && let Some(a) = ui.input(|i| i.pointer.press_origin())
+            && rect.contains(a)
+            && !crate::shell::covered(app, a)
+            && !axes.contains(a)
+        {
+            let _ = crate::cloud_trim::drag_start(app, &proj, a, ui.ctx().viewport_id());
+        }
         if resp.drag_started_by(egui::PointerButton::Primary)
             // Physical Ctrl on macOS is not the primary click-selection modifier, but must
             // still keep a modified drag from moving a part.
@@ -15101,6 +15141,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !crate::joint_handles::start_drag(app, &proj, a)
             && !crate::feature_dims::drag_start(app, &proj, a)
             && !crate::plane_resize::drag_start(app, &proj, a)
+            && !crate::cloud_trim::drag_start(app, &proj, a, ui.ctx().viewport_id())
             && !crate::occurrence_drag::start(app, &proj, a)
             && !crate::joint_drag::start(app, &proj, a)
             && !crate::occurrence_drag::refuse(app, &proj, a)
@@ -15116,6 +15157,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && let Some(p) = drag_at
         {
             crate::plane_resize::drag_to(&proj, p, mods.shift);
+        }
+        if crate::cloud_trim::dragging_in(app, ui.ctx().viewport_id())
+            && resp.dragged_by(egui::PointerButton::Primary)
+            && let Some(p) = drag_at
+        {
+            crate::cloud_trim::drag_to(&proj, p, mods.shift);
         }
         if crate::feature_dims::dragging()
             && resp.dragged_by(egui::PointerButton::Primary)
@@ -15195,6 +15242,19 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         crate::plane_resize::drag_end(app);
     }
+    if crate::cloud_trim::dragging_in(app, ui.ctx().viewport_id()) && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
+        // As for a plane's handle: a release in the frame of the last move lands where it was let go.
+        let released = ui.input(|i| {
+            i.events.iter().rev().find_map(|e| match e {
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, pos, .. } => Some(*pos),
+                _ => None,
+            })
+        });
+        if let Some(p) = released.filter(|p| p.is_finite()) {
+            crate::cloud_trim::drag_to(&proj, p, ui.input(|i| i.modifiers.shift));
+        }
+        crate::cloud_trim::drag_end(app, ui.ctx().viewport_id());
+    }
     if crate::feature_dims::dragging() && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         // As for a plane's handle: a release in the frame of the last move lands where it was let go.
         let released = ui.input(|i| {
@@ -15228,6 +15288,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::sketch3d::dragging()
         && !crate::sketch_text_handles::dragging(app)
         && !crate::plane_resize::dragging()
+        && !crate::cloud_trim::dragging()
         && !crate::feature_dims::dragging()
     {
         // The release frame (#26394) moves a running box to where the button went up, from the
@@ -15297,6 +15358,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::dim_view::show(app, ui, &painter, &proj);
     crate::sketch_text_handles::show(app, ui, &painter, &proj, hover);
     crate::plane_resize::show(app, ui, &painter, &proj, hover);
+    crate::cloud_trim::show(app, ui, &painter, &proj, hover);
     crate::feature_dims::show(app, ui, &painter, &proj, hover);
     crate::sketch3d::show(app, &painter, &proj);
     let tracking_cursor = hover.filter(|_| inside && !navigating && !app.esc_handled && !ui.input(|i| i.key_pressed(egui::Key::Escape)));

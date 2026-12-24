@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.palette_point_cloud_slab": "Point cloud slab",
+    "ui.palette_point_cloud_slab_distance": "Either side",
+    "ui.palette_point_cloud_slab_tip": "Show only the point clouds' points near the sketch plane, so the scan's cross-section can be traced. Only those points take Snap to point clouds."
+  },
+  "ar": {
+    "ui.palette_point_cloud_slab": "شريحة سحابة النقاط",
+    "ui.palette_point_cloud_slab_distance": "على كل جانب",
+    "ui.palette_point_cloud_slab_tip": "اعرض فقط نقاط سحب النقاط القريبة من مستوى الرسم، لتتبع المقطع العرضي للمسح. هذه النقاط وحدها تقبل الالتقاط إلى سحب النقاط."
+  },
+  "de": {
+    "ui.palette_point_cloud_slab": "Punktwolken-Schicht",
+    "ui.palette_point_cloud_slab_distance": "Zu jeder Seite",
+    "ui.palette_point_cloud_slab_tip": "Nur die Punkte der Punktwolken nahe der Skizzenebene zeigen, um den Querschnitt des Scans nachzuzeichnen. Nur diese Punkte nehmen das Fangen an Punktwolken an."
+  },
+  "he": {
+    "ui.palette_point_cloud_slab": "פרוסת ענן נקודות",
+    "ui.palette_point_cloud_slab_distance": "לכל צד",
+    "ui.palette_point_cloud_slab_tip": "הצגת נקודות ענני הנקודות הקרובות למישור הסקיצה בלבד, כדי לשרטט את חתך הסריקה. רק נקודות אלה מקבלות הצמדה לענני נקודות."
+  },
+  "ja": {
+    "ui.palette_point_cloud_slab": "点群スラブ",
+    "ui.palette_point_cloud_slab_distance": "片側の幅",
+    "ui.palette_point_cloud_slab_tip": "スケッチ平面の近くにある点群の点だけを表示し、スキャンの断面をなぞれるようにします。点群へのスナップはこれらの点にのみ働きます。"
+  },
+  "ko": {
+    "ui.palette_point_cloud_slab": "점군 슬래브",
+    "ui.palette_point_cloud_slab_distance": "양쪽 거리",
+    "ui.palette_point_cloud_slab_tip": "스케치 평면 가까이에 있는 점군의 점만 표시하여 스캔의 단면을 따라 그릴 수 있게 합니다. 점군 스냅은 이 점들에만 적용됩니다."
+  },
+  "vi": {
+    "ui.palette_point_cloud_slab": "Lát đám mây điểm",
+    "ui.palette_point_cloud_slab_distance": "Mỗi bên",
+    "ui.palette_point_cloud_slab_tip": "Chỉ hiện các điểm của đám mây điểm gần mặt phẳng phác thảo, để có thể vẽ theo mặt cắt của bản quét. Chỉ những điểm đó mới nhận bắt dính vào đám mây điểm."
+  },
+  "zh": {
+    "ui.palette_point_cloud_slab": "点云切片",
+    "ui.palette_point_cloud_slab_distance": "每侧距离",
+    "ui.palette_point_cloud_slab_tip": "只显示靠近草图平面的点云点，以便描绘扫描的截面。只有这些点接受点云捕捉。"
+  }
+}
