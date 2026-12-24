@@ -19110,6 +19110,91 @@ mod awaiting_selection_tests {
         assert!(issue.top() > error.top() && issue.bottom() <= room + 0.5, "{issue:?} in the first {room} points");
     }
 
+    /// Buttons that wrap onto a second row need more than the message's share of a low dialog. Both
+    /// rows show whole, with a line of the message and the field in use; in a still lower dialog the
+    /// text gives way to them. One row of buttons leaves the message its usual share (#39149).
+    #[test]
+    fn wrapped_refusal_buttons_show_whole_in_a_low_dialog() {
+        use crate::tool_form::host::{ToolActions, ToolHeader, ToolHost};
+        use crate::tool_form::{Content, Field, render_refusal};
+        use crate::ui_kit;
+        let t = solidcraft_theme::Tokens::get();
+        let text = "The selected faces do not meet. ".repeat(6);
+        let side = crate::frame::Side::Right;
+        let rect = |name: &str| crate::scenario::rect_of(name).unwrap_or_else(|| panic!("{name} is drawn"));
+        // A card as wide as any plain dialog's in a view `height` tall, first without the message.
+        let draw = |height: f32, wraps: bool| {
+            let ctx = crate::fonts::test_context();
+            let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, height));
+            let card = egui::Id::unique("wrapped_refusal");
+            for frame in 0..40 {
+                crate::scenario::clear_handles();
+                let refused = (frame >= 5).then_some("faces");
+                let input = egui::RawInput { screen_rect: Some(view), time: Some(f64::from(frame) * 0.1), ..Default::default() };
+                let _ = crate::test_support::frame(&ctx, input, |_| {
+                    let frame = ui_kit::Panel::feature_frame(&ctx, ui_kit::LayoutMode::Floating, side);
+                    let panel = ui_kit::Panel::new("Fillet", card, view.right_top(), view, side, frame);
+                    let header = ToolHeader { icon: "fillet", title: "Fillet" };
+                    let host = ToolHost::new(panel, header, ToolActions::confirm(true), "", egui::Vec2::ZERO, view.right_top());
+                    host.panel.window(&ctx).show(&ctx, |ui| {
+                        let form = |ui: &mut egui::Ui| {
+                            for row in 0..12 {
+                                let (at, _) = ui.allocate_exact_size(egui::vec2(100.0, t.control_height), egui::Sense::hover());
+                                if row == 3 {
+                                    let field = ui.interact(at, card.with("field"), egui::Sense::click());
+                                    ui_kit::note_field_in_use(ui.ctx(), field.id);
+                                    crate::scenario::publish_rect("test:field", at);
+                                }
+                            }
+                            ui_kit::ComputeStatus { text: None, busy: false, applying: false }
+                        };
+                        let refusal = |ui: &mut egui::Ui, new: bool| {
+                            if refused.is_none() {
+                                return;
+                            }
+                            let (mut fit, mut copy, mut issue) = (false, false, false);
+                            let mut actions = Vec::new();
+                            if wraps {
+                                actions.push(Field::action("use_fit_size", "Use 12.3456 mm", true, &mut fit).target("dialog:use_fit_size"));
+                                actions.push(Field::action("copy_details", "Copy Details", true, &mut copy).target("dialog:copy_details"));
+                            }
+                            actions.push(Field::action("issue", "Create Issue…", true, &mut issue).target("dialog:create_issue"));
+                            render_refusal(ui, Some(Field::content("error", Content::Error(&text))), actions, new);
+                        };
+                        host.with_notice(ui, None, form, (egui::IdSalt::new(refused), refusal), None::<(f32, fn(&mut egui::Ui))>);
+                    });
+                });
+            }
+            let (body, notice, footer) = (rect("dialog:body:viewport"), rect("dialog:notice"), rect("dialog:footer"));
+            assert!(notice.bottom() <= footer.top() + 0.5 && view.contains_rect(footer), "{notice:?} above {footer:?} in {view:?}");
+            // The form and the message share what is between the header and the footer.
+            let share = (footer.top() - t.form_gap_y - body.top()) * 0.6;
+            // The space under the message is its own, so what reaches into it is cut off.
+            let seen = notice.with_max_y(notice.bottom() - t.space_12);
+            for button in ["dialog:use_fit_size", "dialog:copy_details", "dialog:create_issue"] {
+                if wraps || button == "dialog:create_issue" {
+                    assert!(seen.expand(0.5).contains_rect(rect(button)), "{button} at {:?} in {seen:?}, {height} points", rect(button));
+                }
+            }
+            (body, notice, share)
+        };
+
+        let (body, notice, share) = draw(265.0, true);
+        let first = rect("dialog:use_fit_size");
+        assert!(rect("dialog:create_issue").top() >= first.bottom(), "the buttons take two rows");
+        assert!(notice.height() > share + 1.0, "they need more than {share}: {notice:?}");
+        let line = first.top() - t.form_gap_y - notice.top();
+        assert!(line >= t.control_height - 0.5, "a line of the message shows: {line}");
+        assert!(rect("dialog:report:error").height() > line, "and the rest scrolls");
+        assert!(body.contains_rect(rect("test:field")), "the field in use shows: {:?} in {body:?}", rect("test:field"));
+
+        draw(200.0, true);
+
+        let (body, notice, share) = draw(265.0, false);
+        assert!((notice.height() - share).abs() < 1.0, "one row of buttons changes nothing: {notice:?} for {share}");
+        assert!(body.contains_rect(rect("test:field")), "the field in use shows: {:?} in {body:?}", rect("test:field"));
+    }
+
     /// OK on a fillet whose saved edges are gone says so with the button that drops them: the
     /// button has its room before the text too.
     #[test]
@@ -19189,7 +19274,9 @@ mod awaiting_selection_tests {
         }
         h.call("ui.resize", serde_json::json!({"width": 900, "height": 560}));
         h.frames(10);
-        whole(&h, "dialog:use_fit_size");
+        for button in ["dialog:use_fit_size", "dialog:copy_details", "dialog:create_issue"] {
+            whole(&h, button);
+        }
         crate::test_support::click(&mut h, "dialog:use_fit_size");
         previewed(&mut h);
         assert!(h.app.preview.error.is_none(), "{:?}", h.app.preview.error);

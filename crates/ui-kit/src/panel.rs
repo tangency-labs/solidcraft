@@ -396,6 +396,10 @@ fn keep_field_in_view(ui: &Ui, whole: egui::Rect) {
     }
 }
 
+fn notice_need_id() -> egui::Id {
+    egui::Id::unique("sc_notice_need")
+}
+
 impl<'a> Panel<'a> {
     /// Places N cards down one column of `column`, with the standard gap between them.
     ///
@@ -1101,15 +1105,26 @@ impl<'a> Panel<'a> {
         self.feature_contents(ui, heading, state.0, state.1, collapsed, (body, Some(notice), None::<fn(&mut Ui)>, diagram))
     }
 
-    /// Draw the message under the fields in at most `room`, scrolling past that. Returns the
-    /// height it took: 0 when `notice` drew nothing.
+    /// Say, while a notice of [`Self::feature_with_notice`] is drawn, that what must stay in view
+    /// needs `height` points. In a low card that can be more than the notice's share of the room,
+    /// and the form gives up the rest.
+    pub fn need_notice_height(ctx: &egui::Context, height: f32) {
+        ctx.data_mut(|data| data.insert_temp(notice_need_id(), height));
+    }
+
+    /// Draw the message under the fields in at most three fifths of `room`, so the fields it is
+    /// about stay in reach, or in what it needs ([`Self::need_notice_height`]) if that is more. It
+    /// scrolls past that. Returns the height it takes: 0 when `notice` drew nothing.
     fn notice(&self, ui: &mut Ui, room: f32, disabled: bool, (key, notice): (egui::IdSalt, impl FnOnce(&mut Ui, bool))) -> f32 {
         let t = Tokens::get();
         let min = ui.cursor().min;
-        let inner = egui::Rect::from_min_size(
-            min + vec2(t.space_12, 0.0),
-            vec2((ui.available_width() - t.space_12 * 2.0).max(0.0), (room - t.space_12).max(0.0)),
-        );
+        let share = (room * 0.6 - t.space_12).max(0.0);
+        let most = (room - ui.spacing().item_spacing.y - t.space_12).max(0.0);
+        // Known once it is drawn, so the last pass's counts here.
+        let need_key = self.id.with("notice_need");
+        let needed = ui.data(|data| data.get_temp::<f32>(need_key)).unwrap_or(0.0).min(most);
+        let inner =
+            egui::Rect::from_min_size(min + vec2(t.space_12, 0.0), vec2((ui.available_width() - t.space_12 * 2.0).max(0.0), share.max(needed)));
         // A refusal can return after another one. Start both scroll areas afresh even then.
         let last = self.id.with("last_notice");
         let new = ui.data_mut(|data| {
@@ -1132,11 +1147,18 @@ impl<'a> Panel<'a> {
             .min_scrolled_height(0.0)
             .max_height(inner.height())
             .show(&mut child, |ui| notice(ui, new));
+        let need = ui.data_mut(|data| {
+            let need = data.remove_temp::<f32>(notice_need_id()).unwrap_or(0.0);
+            data.insert_temp(need_key, need);
+            need.min(most)
+        });
         let height = shown.content_size.y.min(shown.inner_rect.height());
         if height <= 0.0 {
             return 0.0;
         }
-        let height = height + t.space_12;
+        // The height the next pass draws it in, now that its need is known: the form is laid out
+        // for it in that pass already.
+        let height = height.max(need).min(share.max(need)) + t.space_12;
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::hover());
         solidcraft_ui_registry::publish_rect("dialog:notice", rect);
         height
@@ -1306,8 +1328,7 @@ impl<'a> Panel<'a> {
                 })
                 .inner
             };
-            // At most three fifths of the room, so the fields the message is about stay in reach.
-            let notice_now = notice.map_or(0.0, |notice| self.notice(ui, room * 0.6, disabled, notice));
+            let notice_now = notice.map_or(0.0, |notice| self.notice(ui, room, disabled, notice));
             if (notice_now - notice_height).abs() > 0.5 {
                 ui.ctx().request_discard("dialog message height");
             }
