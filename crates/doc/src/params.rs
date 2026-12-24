@@ -17,6 +17,9 @@ use crate::sheet::rule_references;
 use crate::walk::Walk;
 use crate::{DocError, Document, FeatureKind, MAX_PARAMS, Result};
 
+/// Most rows a refused import names one by one.
+const MOST_ROWS_NAMED: usize = 10;
+
 /// Whether an expression of a feature is one of its inputs, which become model parameters named
 /// in walk order (`dN`), or a coordinate of a primitive's placement point, which gets no name and
 /// keeps bare numbers in mm whatever the design's units.
@@ -109,6 +112,30 @@ impl FeatureKind {
             }
         });
         v
+    }
+
+    /// The feature's typed values, as (label, expression): its inputs and placement coordinates in
+    /// a fixed order, and a Tab and Slot's seed, which is no parameter.
+    pub fn values(&self) -> Vec<(&'static str, &str)> {
+        let mut v = Vec::new();
+        self.walk_exprs(&mut |(label, e, ..)| v.push((label, e.as_str())));
+        if let FeatureKind::TabSlot { seed: Some(seed), .. } = self {
+            v.push(("Seed", seed.as_str()));
+        }
+        v
+    }
+
+    /// The feature's values that `saved`, the same feature before an edit, does not hold in the same
+    /// place, as (label, expression): inputs and placement coordinates. Where the edit gave the
+    /// feature more or fewer values, one is held when `saved` has it under the same label.
+    pub fn values_changed_from(&self, saved: &FeatureKind) -> Vec<(&'static str, &str)> {
+        let (now, before) = (self.values(), saved.values());
+        let same_places = now.iter().map(|(label, _)| label).eq(before.iter().map(|(label, _)| label));
+        now.into_iter()
+            .enumerate()
+            .filter(|(i, value)| if same_places { before.get(*i) != Some(value) } else { !before.contains(value) })
+            .map(|(_, value)| value)
+            .collect()
     }
 
     /// Every expression the feature uses: its inputs, then a primitive's placement coordinates.
@@ -1099,6 +1126,7 @@ impl Document {
                             Some(serde_json::Value::Bool(b)) => Some(*b),
                             Some(other) => Some(favorite_mark(other.as_str().unwrap_or_default())?),
                         },
+                        r.get("value").and_then(serde_json::Value::as_f64),
                     ))
                 })
                 .collect::<Result<_>>()?
@@ -1111,7 +1139,7 @@ impl Document {
             let (Some(ni), Some(ei)) = (col("name"), col("expression").or(col("value"))) else {
                 return Err(DocError::Invalid("the CSV needs `name` and `expression` columns".into()));
             };
-            let (ui, ci, fi) = (col("unit"), col("comment"), col("favorite"));
+            let (ui, ci, fi, vi) = (col("unit"), col("comment"), col("favorite"), col("value"));
             records
                 .filter(|record| !record.trim().is_empty())
                 .take(MAX_PARAMS + 1)
@@ -1123,13 +1151,16 @@ impl Document {
                         Some(mark) => Some(favorite_mark(&mark)?),
                         None => None,
                     };
-                    Ok((get(Some(ni)).unwrap_or_default(), get(Some(ei)).unwrap_or_default(), get(ui), comment, favorite))
+                    // A spreadsheet may write the number back with a decimal comma.
+                    let value = get(vi).and_then(|v| v.replace(',', ".").parse().ok());
+                    Ok((get(Some(ni)).unwrap_or_default(), get(Some(ei)).unwrap_or_default(), get(ui), comment, favorite, value))
                 })
                 .collect::<Result<_>>()?
         };
         if rows.len() > MAX_PARAMS {
             return Err(DocError::Invalid("too many parameters".into()));
         }
+        let own_values: BTreeSet<&str> = self.features.iter().flat_map(|f| f.param_names.iter().map(String::as_str)).collect();
         let mut row_by_name: BTreeMap<&str, usize> = BTreeMap::new();
         let mut previous_row = vec![None; rows.len()];
         let mut text_rows = vec![false; rows.len()];
@@ -1141,10 +1172,39 @@ impl Document {
             }
             previous_row[index] = row_by_name.insert(name, index);
             let was_text = previous_row[index].map_or(self.text_param(name).is_some(), |previous| text_rows[previous]);
-            text_rows[index] = unit.as_deref().map_or(was_text, crate::text_params::is_text_unit);
+            // A feature's own value is a number, whatever unit its row gives (`import_row`).
+            text_rows[index] = !own_values.contains(name.as_str()) && unit.as_deref().map_or(was_text, crate::text_params::is_text_unit);
         }
+        let imported = self.with_imported_rows(&rows, &text_rows);
+        // A table is typed too: `2 500 mm` in it would come in as 1000 mm. Nothing is guessed, and
+        // every such row is named, so that the file can be put right in one go. A table exported from
+        // an older design that holds such a product has the product in its `value` column too, so
+        // that row is what it says.
+        let is_product = |name: &str, given: Option<f64>| {
+            let read = imported.as_ref().ok().and_then(|(next, vals)| next.param_display_value(vals, name));
+            given.zip(read).is_some_and(|(given, read)| (given - read).abs() <= 1e-9 * read.abs())
+        };
+        let mut separated = rows.iter().zip(&text_rows).filter(|(_, is_text)| !**is_text).filter_map(|((name, expression, .., value), _)| {
+            let why = expr::thousands_separator(expression)?;
+            (!is_product(name, *value)).then(|| format!("`{name}`: {why}"))
+        });
+        let named: Vec<String> = separated.by_ref().take(MOST_ROWS_NAMED).collect();
+        if !named.is_empty() {
+            let more = match separated.count() {
+                0 => String::new(),
+                n => format!("; and {n} more"),
+            };
+            return Err(DocError::Expr(format!("{}{more}. Nothing was imported", named.join("; "))));
+        }
+        let (next, _) = imported?;
+        *self = next;
+        Ok(rows.into_iter().map(|(name, ..)| name).collect())
+    }
+
+    /// The design with an imported table's rows in it, all checked, and its values.
+    fn with_imported_rows(&self, rows: &[ImportRow], text_rows: &[bool]) -> Result<(Self, BTreeMap<String, Value>)> {
         let graph: Vec<_> =
-            rows.iter().zip(&text_rows).map(|((name, expression, ..), is_text)| (name.as_str(), expression.as_str(), *is_text)).collect();
+            rows.iter().zip(text_rows).map(|((name, expression, ..), is_text)| (name.as_str(), expression.as_str(), *is_text)).collect();
         let ordered_rows =
             import_order::order(&graph, expr::references).ok_or_else(|| DocError::Expr("circular parameter references in import".into()))?;
 
@@ -1153,10 +1213,10 @@ impl Document {
         let mut next = self.clone();
         let (mut vals, _) = next.param_values();
         for index in ordered_rows {
-            let (n, e, u, c, _) = &rows[index];
+            let (n, e, u, c, ..) = &rows[index];
             next.import_row(n, e, u.as_deref(), c.as_deref(), &mut vals)?;
         }
-        for (name, .., favorite) in &rows {
+        for (name, .., favorite, _) in rows {
             if let Some(on) = favorite {
                 next.set_favorite(name.trim(), *on)?;
             }
@@ -1179,7 +1239,6 @@ impl Document {
                 },
             );
         next.text_params.sort_by_key(|p| text_order.get(&p.name).copied().unwrap_or(usize::MAX));
-        let names = rows.iter().map(|(name, ..)| name.clone()).collect();
         let (vals, errors) = next.param_values();
         if let Some(e) = rows.iter().find_map(|(n, ..)| errors.get(n)) {
             return Err(DocError::Expr(e.clone()));
@@ -1190,8 +1249,7 @@ impl Document {
             return Err(DocError::Expr(format!("`{n}`: {}", e.to_string().trim_start_matches("expression: "))));
         }
         next.check_driven_timeline()?;
-        *self = next;
-        Ok(names)
+        Ok((next, vals))
     }
 
     /// One imported row: the checks and change of `change_param` (a feature's parameter) or
@@ -3038,8 +3096,9 @@ impl Document {
     }
 }
 
-/// One row of an imported parameter table: name, expression, unit, comment, favourite mark.
-type ImportRow = (String, String, Option<String>, Option<String>, Option<bool>);
+/// One row of an imported parameter table: name, expression, unit, comment, favourite mark, and
+/// the number in the `value` column beside an expression.
+type ImportRow = (String, String, Option<String>, Option<String>, Option<bool>, Option<f64>);
 
 /// The `favorite` cell export writes: `true` or `false`.
 fn favorite_mark(text: &str) -> Result<bool> {

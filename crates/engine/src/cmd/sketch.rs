@@ -1485,7 +1485,7 @@ fn point_number_in(
         }
         Value::String(e) if !e.trim().is_empty() && e.len() <= 4096 => {
             let e = if paper { e.trim().to_string() } else { doc.with_design_unit(e.trim(), Kind::Length) };
-            match doc.eval_point_expr(sk, &e) {
+            match crate::cmd::features::typed(&e).and_then(|()| doc.eval_point_expr(sk, &e)) {
                 Ok(x) => {
                     let x = crate::params::finite(x).ok_or_else(|| bad(cmd, must))?;
                     // The expression is kept when it names a parameter or a point, so the point
@@ -1729,6 +1729,9 @@ fn plane_ref_with(s: &Session, p: &Value, cmd: &str, index: face::IndexMode) -> 
         Some(Value::String(t)) if t.trim().is_empty() => None,
         given => Some(expr(p, "offset").ok_or_else(|| bad(cmd, format!("`offset` {}", crate::params::expr_problem(given))))?),
     };
+    if let Some(e) = &offset {
+        crate::cmd::features::typed(e).map_err(|why| bad(cmd, format!("offset: {why}")))?;
+    }
     Ok(match offset {
         Some(d) => PlaneRef::Offset { base: Box::new(base), distance: d },
         None => base,
@@ -3124,6 +3127,7 @@ fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String
 /// (`sqrt(w*w + 1)` adds 1 in², not 1 mm²). Any other value is read as [`rebuilt_value`] reads it.
 pub(super) fn drawn_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind, paper: bool) -> solidcraft_doc::Result<f64> {
     use solidcraft_doc::expr;
+    crate::cmd::features::typed(e)?;
     if paper || kind != Kind::Length || expr::references(e).is_empty() {
         return rebuilt_value(doc, e, kind, paper);
     }
@@ -3140,6 +3144,7 @@ pub(super) fn drawn_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind, p
 /// area or volume stays in mm² or mm³ ([`solidcraft_doc::Document::eval_as_features`]). A
 /// drawing sheet (`paper`) reads its own expressions in mm.
 pub(super) fn rebuilt_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind, paper: bool) -> solidcraft_doc::Result<f64> {
+    crate::cmd::features::typed(e)?;
     if paper || solidcraft_doc::expr::references(e).is_empty() {
         return doc.eval(e, kind);
     }
