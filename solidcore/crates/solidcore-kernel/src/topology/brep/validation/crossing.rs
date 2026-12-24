@@ -30,6 +30,10 @@
 //! distance bound); an edge whose box misses the face's box narrowed to what the face holds
 //! ([`crate::query::face::p1::proved_bounding_box`]: a curved face's loose box is its surface's
 //! whole control net).
+//!
+//! [`faces_run_into`] is the test for an edit that moved some faces of a sound body: those faces
+//! alone, each against the faces it shares no edge with, by the intersection of the two faces.
+//! That finds a crossing curve that closes inside both too, and a face that lies on another.
 
 use std::cell::Cell;
 
@@ -421,9 +425,188 @@ fn crosses_at(k: &Kernel, b: &mut Brep, e: EdgeId, f: FaceId, at: Point3) -> Res
     Ok(sin > min_crossing_sin())
 }
 
+/// Two faces of one body that run into each other: what [`faces_run_into`] found.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FacesMeet {
+    /// The face asked about.
+    pub face: FaceId,
+    /// The face it runs into.
+    pub other: FaceId,
+    /// A point inside both.
+    pub at: Point3,
+}
+
+/// Where along a curve [`faces_run_into`] looks, as shares of its interval: no middle alone,
+/// which can fall on an edge.
+const LOOKS: [f64; 3] = [0.21, 0.47, 0.83];
+
+/// The faces of `b` that one of `moved` runs into: those that share no edge with it and that it
+/// crosses inside both, at more than [`MIN_CROSSING_ANGLE_DEG`], or lies on (an edge of one runs
+/// inside the other). Each pair is given once. Faces that only touch at a point, or along the edge
+/// of either, are no such pair. Nothing is written on `b`.
+///
+/// # Errors
+///
+/// A cancellation; those of reading the topology and of copying the body. A pair whose
+/// intersection fails is given only where an edge of one lies on the other.
+pub fn faces_run_into(k: &Kernel, b: &Brep, moved: &[FaceId]) -> Result<Vec<FacesMeet>> {
+    let faces = solid_faces(b)?;
+    let mut boxes = Vec::with_capacity(faces.len());
+    let mut edges = Vec::with_capacity(faces.len());
+    for &f in &faces {
+        k.check_cancelled(OP)?;
+        boxes.push(face_box(k, b, f)?);
+        let mut own = face_edges(b, f)?;
+        own.sort_unstable();
+        own.dedup();
+        edges.push(own);
+    }
+    let index = SpatialIndex::new(boxes.iter().copied());
+    let mut copy: Option<Brep> = None;
+    let mut done: Vec<(FaceId, FaceId)> = Vec::new();
+    let mut out = Vec::new();
+    for &f in moved {
+        let Some(i) = faces.iter().position(|&g| g == f) else {
+            continue;
+        };
+        let (Some(bbox), Some(own)) = (boxes.get(i), edges.get(i)) else {
+            continue;
+        };
+        let near = match bbox {
+            Some(x) => index.boxes_in_box(x, fp2::tolerance(b, f)?),
+            None => (0..faces.len()).collect(),
+        };
+        for j in near {
+            let (Some(&g), Some(theirs)) = (faces.get(j), edges.get(j)) else {
+                continue;
+            };
+            if g == f
+                || done.contains(&(g, f))
+                || theirs.iter().any(|e| own.binary_search(e).is_ok())
+                || off_plane(b, f, boxes.get(j).and_then(Option::as_ref))?
+                || off_plane(b, g, bbox.as_ref())?
+            {
+                continue;
+            }
+            k.check_cancelled(OP)?;
+            done.push((f, g));
+            let copy = match &mut copy {
+                Some(c) => c,
+                None => copy.insert(b.clone_for_trial_keeping_definitions()?),
+            };
+            if let Some(at) = meeting_point(k, copy, (f, own), (g, theirs))? {
+                out.push(FacesMeet {
+                    face: f,
+                    other: g,
+                    at,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether box `x` lies wholly to one side of planar face `f`'s plane, out of its reach; `false`
+/// for a face on any other surface.
+fn off_plane(b: &Brep, f: FaceId, x: Option<&Extent3d>) -> Result<bool> {
+    let (Some(x), Some((at, n))) = (x, face_plane(b, f)?) else {
+        return Ok(false);
+    };
+    let reach = 4.0 * fp2::tolerance(b, f)?;
+    let side = x.corners().map(|c| (c - at).dot(n));
+    Ok(side.iter().all(|&d| d > reach) || side.iter().all(|&d| d < -reach))
+}
+
+/// A point inside both faces where they cross, or where an edge of one runs inside the other.
+fn meeting_point(
+    k: &Kernel,
+    b: &mut Brep,
+    (f, f_edges): (FaceId, &[EdgeId]),
+    (g, g_edges): (FaceId, &[EdgeId]),
+) -> Result<Option<Point3>> {
+    for (edges, face) in [(g_edges, f), (f_edges, g)] {
+        for &e in edges {
+            if let Some(at) = lies_inside(k, b, e, face)? {
+                return Ok(Some(at));
+            }
+        }
+    }
+    let met = crate::intersect::api_intersectors::intersect_faces(
+        k,
+        crate::intersect::api_intersectors::FaceBodies::One(b),
+        f,
+        g,
+        false,
+    );
+    let curves = match met {
+        Ok(met) => met.curves,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    for curve in &curves {
+        let ivl = curve.natural_interval();
+        for share in LOOKS {
+            let d = curve.evaluate(k, ivl.min() + share * ivl.length(), 0, false, false)?;
+            let Some(&at) = d.first() else { continue };
+            let (Some(n), Some(m)) = (normal_inside(k, b, f, at)?, normal_inside(k, b, g, at)?)
+            else {
+                continue;
+            };
+            if n.cross(m).length() > min_crossing_sin() {
+                return Ok(Some(at));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The middle of edge `e` where the edge runs inside face `f`: at each of [`LOOKS`] it is on the
+/// face, off its edges.
+fn lies_inside(k: &Kernel, b: &mut Brep, e: EdgeId, f: FaceId) -> Result<Option<Point3>> {
+    let Some(curve) = tedge::curve(b, e)?.cloned() else {
+        return Ok(None);
+    };
+    let ivl = tedge::interval(b, e)?;
+    let mut middle = None;
+    for share in LOOKS {
+        let d = curve.evaluate(k, ivl.min() + share * ivl.length(), 0, false, false)?;
+        let Some(&at) = d.first() else {
+            return Ok(None);
+        };
+        if normal_inside(k, b, f, at)?.is_none() {
+            return Ok(None);
+        }
+        middle = Some(at);
+    }
+    Ok(middle)
+}
+
+/// Face `f`'s unit normal at `at` where that point is inside the face, on none of its edges or
+/// vertices; `None` where it is not, or where it cannot be told.
+fn normal_inside(k: &Kernel, b: &mut Brep, f: FaceId, at: Point3) -> Result<Option<Vec3>> {
+    let tol = fp2::tolerance(b, f)?;
+    let mut pc = PointClassification::<EntityRef>::new(tol);
+    let options = Point3dClassifyOptions::default();
+    let uv = match point_3d_classify_at(k, b, f, at, tol, true, &mut pc, options) {
+        Ok(Some(uv)) if pc.point_class() == PointClassType::Face => uv,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(_) | Err(_) => return Ok(None),
+    };
+    let Some(surface) = fp2::surface(b, f)? else {
+        return Ok(None);
+    };
+    let n = match surface.evaluate_normal(k, uv, Side::Left, Side::Left) {
+        Ok(n) => n,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let len = n.length();
+    Ok((len > 0.0 && len.is_finite()).then(|| n / len))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::first_crossing;
+    use super::{faces_run_into, first_crossing};
     use crate::boolean::apart::finish_side_by_side_tail;
     use crate::boolean::merge::p3::combine_brep;
     use crate::kernel::Kernel;
@@ -519,5 +702,37 @@ mod tests {
         combine_brep(&mut k, &mut a, &b, None, None, true).unwrap();
         finish_side_by_side_tail(&mut k, &mut a).unwrap();
         assert_eq!(first_crossing(&k, &a).unwrap(), None);
+    }
+
+    /// A box 10 x 10 x 10 and a cylinder about the vertical line through (5, 5), of radius 2, put
+    /// into one body by hand, with no intersection step. From below the box to `top`: up through
+    /// the box's bottom, whose crossing circle closes inside both faces, and, at `top` = 10, with
+    /// its own top lying on the box's (the wall's rim lies there too). A cylinder that only stands inside the box meets nothing,
+    /// and neither does one that ends on the far side of the bottom.
+    #[test]
+    fn a_face_runs_into_the_faces_it_crosses_or_lies_on() {
+        use crate::primitive::api_primitives::create_cylinder;
+        let mut k = Kernel::default();
+        // the cylinder's foot and top, and how many of the box's faces run into one of its
+        for (foot, top, met) in [
+            (-3.0, 6.0, 1),
+            (-3.0, 10.0, 3),
+            (-3.0, 12.0, 2),
+            (2.0, 6.0, 0),
+            (-3.0, -1.0, 0),
+        ] {
+            let mut b = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+            let boxed = b.face_list().to_vec();
+            let pin = create_cylinder(&mut k, Vec3::new(5.0, 5.0, foot), 2.0, top - foot).unwrap();
+            combine_brep(&mut k, &mut b, &pin, None, None, true).unwrap();
+            finish_side_by_side_tail(&mut k, &mut b).unwrap();
+            let moved: Vec<_> = boxed
+                .into_iter()
+                .filter(|f| b.face_list().contains(f))
+                .collect();
+            assert_eq!(moved.len(), 6);
+            let found = faces_run_into(&k, &b, &moved).unwrap();
+            assert_eq!(found.len(), met, "{foot} to {top}: {found:?}");
+        }
     }
 }
