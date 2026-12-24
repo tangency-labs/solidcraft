@@ -131,10 +131,11 @@ impl Path {
 /// the design's remaining freedom, retaining only corrected, feasible poses. For other entities,
 /// when none past it solves, the first failed step stays placed but unsolved:
 /// the edit's ordinary, non-strict solve that follows (seeded on the last solved state, see
-/// [`Left::MovedFrom`]) then pulls it back (fully constrained geometry) or leaves the sketch
-/// unsolved for the user to see. A step that would sweep an arc through its own start is undone
-/// and the drag ends there. Returns how far it got and what it leaves for the edit's solve
-/// ([`Left::Solved`]: the retained pose satisfies the design constraints, even without progress).
+/// [`Left::MovedFrom`]) then pulls it onto the constraints, or puts the last solved state back.
+/// Only a sketch that doesn't solve from there either (it failed before the drag) keeps the step.
+/// A step that would sweep an arc through its own start is undone and the drag ends there.
+/// Returns how far it got and what it leaves for the edit's solve ([`Left::Solved`]: the retained
+/// pose satisfies the design constraints, even without progress).
 ///
 /// `with`: the rest of a selection dragged by one of its entities; all of it slides by the
 /// cursor's move as one (see [`plan_group`]).
@@ -453,7 +454,7 @@ pub(super) fn drag_entity(
         // The failed step is left placed for the edit's solve, seeded on the last solved state.
         Some(t) => {
             path.apply(sk, t);
-            Left::MovedFrom(last.pos)
+            Left::MovedFrom(last)
         }
         None if good > 0.0 => Left::Solved,
         None => Left::Unsolved,
@@ -670,20 +671,20 @@ impl LineGrab {
 /// The geometry a step changes (point positions; curves, for radii and the arc ends a solve
 /// may swap), kept to undo a step. Its buffers are reused from step to step.
 #[derive(Default)]
-struct Geometry {
-    pos: Vec<Vec2>,
+pub(in crate::cmd) struct Geometry {
+    pub(super) pos: Vec<Vec2>,
     curves: Vec<(CurveKind, bool)>,
 }
 
 impl Geometry {
-    fn take(&mut self, sk: &Sketch) {
+    pub(super) fn take(&mut self, sk: &Sketch) {
         self.pos.clear();
         self.pos.extend(sk.points.iter().map(|p| p.pos));
         self.curves.clear();
         self.curves.extend(sk.curves.iter().map(|c| (c.kind.clone(), c.reversed)));
     }
 
-    fn restore(&self, sk: &mut Sketch) {
+    pub(super) fn restore(&self, sk: &mut Sketch) {
         for (p, at) in sk.points.iter_mut().zip(&self.pos) {
             p.pos = *at;
         }
