@@ -256,7 +256,10 @@ impl SessionObjects<'_> {
         // corners, or itself
         let pieces = law_corner_pieces_joined_in(k, &base.law_corner_pieces, fillet)?
             .and_then(|i| base.law_corner_pieces.get(i))
-            .map_or(std::slice::from_ref(fillet), |kept| kept.pieces.as_slice());
+            .map_or_else(
+                || std::slice::from_ref(fillet),
+                |kept| kept.pieces.as_slice(),
+            );
         let mut round = Vec::new();
         for piece in pieces {
             let piece = piece.clone_for_evaluation()?;
