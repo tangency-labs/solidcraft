@@ -992,8 +992,9 @@ outside these steps stops, except as the next section says.
 
 - **Every sheet metal pull request names its step.** If no step fits, add one here first. The only
   others are the bugs listed at the end of this page as ones no step fixes.
-- **No patches on code a step removes.** Send the failing test, listed in `tests/KNOWN_FAILING_TESTS`,
-  and link the step. The step fixes the bug and takes the test off the list.
+- **Bug fixes still land,** on code a step removes too: people are using it today. The change says which step
+  deletes it, and its test stays, so what replaces that code has to pass it. New features and refactors
+  don't go onto code a step removes.
 - **Crashes and lost data are fixed now,** in the routine every tool shares, not in one tool's route.
 
 ### Rules for every change
