@@ -19,9 +19,9 @@ fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
 /// loft: its body, its volume (mm3; a sheet's area, mm2) as 0.69.0 measured it, and what 0.69.0 made
 /// of the same design with `mid` at 33 mm. The walls between the sections have no closed form, so
 /// that release's own answers are what its designs must keep. The other spacing moves these by up to
-/// 4.4% (`Conics`), all but the last three by more than a millionth.
-///
-/// The two along guide rails are the exception ([`RAILED`]).
+/// 4.4% (`Conics`), all but the last three by more than a millionth. `Circles angled` no longer
+/// rebuilds to these ([`ANGLED`]), nor do the two along guide rails, whose entries are what their
+/// rails turn into ([`RAILED`]).
 const SAVED: [(&str, f64, f64); 15] = [
     ("Circles", 206394.97884728725, 243272.26463487797),
     ("Circles tangent", 158281.74783142027, 180177.55089240902),
@@ -46,25 +46,32 @@ const SAVED: [(&str, f64, f64); 15] = [
 /// between those points, √1700 and √3924. π∫r² dz over its two cubics is this value. 0.69.0 made
 /// 196757.0655, 0.03% short, because it followed the rails as chords 0.01 mm wide (#36616).
 const RAILED: f64 = 196809.67611621768;
+/// The two bodies along guide rails.
+const RAILS: [&str; 2] = ["One rail", "Two rails"];
+/// The loft with an end angle on its circles. 0.69.0 turned the control points between the circles'
+/// quarters with a normal of the wrong length. That is put right, so the loft rebuilds to another
+/// shape.
+const ANGLED: &str = "Circles angled";
+/// `Circles angled` as rebuilt now (mm3), with `mid` at 30 mm and at 33 mm. Its circles lie off each
+/// other's axes, so these have no closed form: they are this version's own answers.
+const ANGLED_REBUILT: [f64; 2] = [208082.335, 245343.318];
 
 fn fixture() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/lofts-through-curved-sections-0.69.0.sc")
 }
 
-/// The fixture opened, and what the check of its bodies after that said. The two bodies along guide
-/// rails come out nearer their rails than 0.69.0 made them, so the open keeps them as saved, says so
-/// of them alone, and does it in one step: undone, every body is the one its loft makes.
+/// The fixture opened, and what the open said of its saved bodies. The two along guide rails come
+/// out nearer their rails than 0.69.0 made them, so the open keeps them as saved:
+/// `timeline.use_rebuilt` then shows the ones their lofts make.
 fn opened() -> (Session, String) {
     let mut s = crate::session();
-    let reply = run(&mut s, "doc.open", json!({"path": fixture()}));
-    let kept: Vec<&str> = reply["warnings"].as_array().unwrap().iter().map(|line| line.as_str().unwrap()).collect();
-    assert!(
-        matches!(kept[..], [one, two] if one.starts_with("One rail came out differently") && two.starts_with("Two rails came out differently")),
-        "{kept:?}"
-    );
-    let said = s.settle_recheck(true);
-    run(&mut s, "edit.undo", json!({}));
-    (s, said.join(" "))
+    // With no window the open rebuilds first, and says in its reply what came out differently.
+    let said = run(&mut s, "doc.open", json!({"path": fixture()}))["warnings"].to_string();
+    for body in RAILS {
+        assert!(said.contains(&format!("{body} came out differently")), "{said}");
+    }
+    run(&mut s, "timeline.use_rebuilt", json!({"bodies": RAILS}));
+    (s, said)
 }
 
 /// A solid's volume, or a sheet's area.
@@ -86,39 +93,68 @@ fn close(got: f64, want: f64, what: &str) {
     assert!((got - want).abs() < within * want, "{what}: {got}, wanted {want}");
 }
 
-/// Every one of them rebuilds to what 0.69.0 made, (those along rails to the solids their rails turn
-/// into), with nothing more said once they are undone to the rebuilt ones ([`opened`]): a change to `mid` moves the lofts through it to what 0.69.0 makes of that
-/// change, and so does the design saved and opened again.
+/// All but `Circles angled` rebuild to what 0.69.0 made, or along rails to the solids their rails
+/// turn into, with nothing said of any but those three and none kept as a fixed saved body: a change
+/// to `mid` moves the lofts through it to what 0.69.0 makes of that change, and so does the design
+/// saved and opened again. `Circles angled` came out differently: it is kept as saved, whatever `mid`
+/// is, until `timeline.use_rebuilt` shows the rebuilt one, which follows `mid`.
 #[test]
 fn lofts_saved_by_0_69_0_rebuild_as_they_were_and_follow_edits() {
     let (mut s, said) = opened();
-    assert!(!said.contains("differently"), "{said}");
+    assert!(said.contains(&format!("{ANGLED} came out differently")), "{said}");
+    assert_eq!(said.matches("came out differently").count(), 3, "no other body is named: {said}");
     let features = s.doc.features.len();
     for (body, saved, _) in SAVED {
         assert!(!measured(&s, &format!("{body} loft")), "{body}");
         close(size(&mut s, body), saved, body);
     }
-    run(&mut s, "parameters.change", json!({"name": "mid", "expression": "33 mm"}));
+    let reply = run(&mut s, "parameters.change", json!({"name": "mid", "expression": "33 mm"}));
+    assert!(reply["warnings"].to_string().contains(&format!("{ANGLED} is kept as it was saved")), "{reply}");
     let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     for s in [&mut s, &mut again] {
-        assert_eq!(s.doc.features.len(), features, "no saved body was kept in its place");
-        for (body, _, changed) in SAVED {
+        assert_eq!(s.doc.features.len(), features, "no other saved body was kept in its place");
+        let kept: Vec<String> = s.kept_as_saved().into_iter().map(|k| k.body).collect();
+        assert_eq!(kept, [ANGLED]);
+        for (body, saved, changed) in SAVED {
             assert!(!measured(s, &format!("{body} loft")), "{body}");
-            close(size(s, body), changed, body);
+            close(size(s, body), if body == ANGLED { saved } else { changed }, body);
+        }
+
+        let reply = run(s, "timeline.use_rebuilt", json!({"bodies": [ANGLED]}));
+        assert_eq!(reply["bodies"], json!([ANGLED]), "{reply}");
+        assert!(reply.get("failing").is_none() && s.kept_as_saved().is_empty(), "{reply}");
+        let [at_30, at_33] = ANGLED_REBUILT;
+        let got = size(s, ANGLED);
+        assert!((got - at_33).abs() < 0.01, "rebuilt with the edit: {got}, not {at_33}");
+        run(s, "parameters.change", json!({"name": "mid", "expression": "30 mm"}));
+        let got = size(s, ANGLED);
+        assert!((got - at_30).abs() < 0.01, "follows the next edit: {got}, not {at_30}");
+        for (body, saved, _) in SAVED.into_iter().filter(|(body, ..)| *body != ANGLED) {
+            close(size(s, body), saved, body);
         }
     }
 }
 
-/// A design inserted into another and a copy of it keep the spacing too.
+/// A design inserted into another and a copy of it keep the spacing too. An insert keeps no saved
+/// body, so both copies of `Circles angled` have its new shape. Its circles lie off each other's
+/// axes and there is no closed form to compare with: this checks only that the two copies agree with
+/// each other and with the body rebuilt in the design itself.
 #[test]
 fn a_loft_saved_by_0_69_0_keeps_its_shape_inserted_and_copied() {
+    let (mut own, _) = opened();
+    run(&mut own, "timeline.use_rebuilt", json!({"bodies": [ANGLED]}));
+    let rebuilt = size(&mut own, ANGLED);
     let mut s = crate::session();
     let part = run(&mut s, "component.insert_design", json!({"path": fixture(), "name": "Part"}))["component"].clone();
     run(&mut s, "component.paste_new", json!({"component": part, "translate": [500, 0, 0]}));
     let state = s.world_state().unwrap();
     let mut volumes: Vec<f64> = state.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).filter(|v| *v > 1.0).collect();
     volumes.sort_by(f64::total_cmp);
-    let mut wanted: Vec<f64> = SAVED.iter().filter(|(body, ..)| !body.contains("sheet")).flat_map(|(_, saved, _)| [*saved; 2]).collect();
+    let mut wanted: Vec<f64> = SAVED
+        .iter()
+        .filter(|(body, ..)| !body.contains("sheet"))
+        .flat_map(|(body, saved, _)| [if *body == ANGLED { rebuilt } else { *saved }; 2])
+        .collect();
     wanted.sort_by(f64::total_cmp);
     assert_eq!(volumes.len(), wanted.len(), "{volumes:?}");
     for (got, want) in volumes.into_iter().zip(wanted) {
@@ -228,4 +264,44 @@ fn a_loft_saved_by_0_69_0_keeps_its_shape_rounded_mirrored_patterned_and_configu
             close(size(s, body), volume, body);
         }
     }
+}
+
+/// A surface loft with a connector through arcs drawn in 3D sketches (#34055) is spaced as the loft
+/// without one: a new one has the same shape moved by (300, -200, 1000), and one that was saved
+/// with the old spacing keeps that, whose shape depends on where the loft lies (the middle arc is
+/// a half circle, the others quarters, so their control points weigh differently).
+#[test]
+fn a_connector_between_3d_sketch_arcs_keeps_the_loft_s_spacing() {
+    fn unmarked(v: &mut Value) -> usize {
+        match v {
+            Value::Object(o) => usize::from(o.remove("measured_spacing").is_some()) + o.values_mut().map(unmarked).sum::<usize>(),
+            Value::Array(a) => a.iter_mut().map(unmarked).sum(),
+            _ => 0,
+        }
+    }
+    let mut s = crate::session();
+    for (n, [x, y, z]) in [("Near", [0.0, 0.0, 0.0]), ("Far", [300.0, -200.0, 1000.0])] {
+        let (mut sections, mut points) = (vec![], vec![]);
+        for (i, (dx, dz, r, end)) in
+            [(0.0, 0.0, 20.0, (0.0, 1.0)), (10.0, 40.0, 30.0, (-1.0, 0.0)), (-5.0, 100.0, 12.0, (0.0, 1.0))].into_iter().enumerate()
+        {
+            let at = |a: f64, b: f64| json!([x + dx + a * r, y + b * r, z + dz]);
+            let name = format!("{n}{i}");
+            run(&mut s, "sketch.create3d", json!({"name": name}));
+            let arc =
+                run(&mut s, "sketch.arc3d", json!({"start": at(1.0, 0.0), "through": at(0.6, 0.8), "end": at(end.0, end.1)}))["curves"][0].clone();
+            run(&mut s, "sketch.finish", json!({}));
+            sections.push(json!({"sketch": name, "curves": [arc]}));
+            points.push(json!({"curve": arc, "at": 0.5}));
+        }
+        run(&mut s, "surface.loft", json!({"sections": sections, "connectors": [points], "body_name": n, "name": format!("{n} loft")}));
+        assert!(measured(&s, &format!("{n} loft")));
+    }
+    let (near, far) = (size(&mut s, "Near"), size(&mut s, "Far"));
+    assert!((near - far).abs() < 1e-9 * near, "{near} near, {far} far");
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    assert_eq!(unmarked(&mut saved), 2);
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let (near, far) = (size(&mut old, "Near"), size(&mut old, "Far"));
+    assert!((near - far).abs() > 1e-5 * near, "{near} near, {far} far");
 }
