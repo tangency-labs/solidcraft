@@ -1284,6 +1284,10 @@ enum ExtendSurface {
 /// [`BlendFailure::Defect`] for a zero axis or tangent; those of the classifications, drops,
 /// copies and trims.
 ///
+/// `allow_curved` extends a face that is not planar over its own surface; `end_wall` extends a
+/// cylindrical or conical one over that surface continued along its axis (SolidCraft #36046: the
+/// wall a round ends on, whose foot lies above the round's rail).
+///
 /// Crate-private: its rails come only from the trim at creases, which keeps the sheet's
 /// rails that lie on the face (`edge_on_surface`), so no caller hands it the rail off the
 /// plane its tangent Defect names.
@@ -1297,8 +1301,10 @@ pub fn extend(
     tol: f64,
     continued_rim: Option<&std::collections::BTreeSet<EdgeId>>,
     allow_curved: bool,
+    end_wall: bool,
 ) -> Result<ExtendOutcome> {
     let fills_void = continued_rim.is_some();
+    let allow_curved = allow_curved || end_wall;
     // the runs of the rails off the face, in the material
     let mut runs: Vec<OffRun> = Vec::new();
     for rail in rails {
@@ -1482,7 +1488,7 @@ pub fn extend(
             }
         }
         None if allow_curved => {
-            let cloned = if fills_void {
+            let cloned = if fills_void || end_wall {
                 if let Some(ContinuedWall::Cone {
                     origin,
                     axis,
