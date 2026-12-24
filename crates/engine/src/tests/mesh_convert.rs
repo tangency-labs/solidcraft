@@ -2405,7 +2405,7 @@ fn reconstruct_leaves_a_shaft_running_into_a_round_without_two_cones() {
         }
         if upside_down {
             // mirrored, each facet faces in until two of its corners change places
-            for facet in triangles.chunks_exact_mut(3) {
+            for facet in triangles.as_chunks_mut::<3>().0 {
                 facet.swap(1, 2);
             }
         }
