@@ -386,7 +386,7 @@ fn a_top_moved_beside_a_hole_keeps_the_holes_seam() {
     let mut k = Kernel::default();
     let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0, 5.0).unwrap();
     let tool = create_cylinder(&mut k, Point3::new(10.0, 10.0, -1.0), 3.0, 7.0).unwrap();
-    let mut b = solidcore::boolean::api_brep::boolean_difference(&mut k, plate, tool).unwrap();
+    let mut b = boolean_difference(&mut k, plate, tool).unwrap();
     let before = counts(&mut k, &b);
     let top: Vec<FaceId> = b
         .face_list()
@@ -485,7 +485,7 @@ fn a_rim_round_a_notch_cuts_follows_the_top() {
     let mut k = Kernel::default();
     let part = rim_rounded(&mut k, 20.0, 60.0, 2.0);
     let notch = create_box(&mut k, Point3::new(-2.0, 16.0, 50.0), 4.0, 6.0, 11.0).unwrap();
-    let mut b = solidcore::boolean::api_brep::boolean_difference(&mut k, part, notch).unwrap();
+    let mut b = boolean_difference(&mut k, part, notch).unwrap();
     let top = top_at(&b, 60.0);
     let mut ex = OffsetFacesExecutive::new();
     let r = ex.offset_faces(&mut k, &mut b, &[top], 2.0);
@@ -510,7 +510,7 @@ fn a_rim_round_a_hole_cuts_follows_the_top() {
     let mut k = Kernel::default();
     let part = rim_rounded(&mut k, 20.0, 60.0, 2.0);
     let tool = create_cylinder(&mut k, Point3::new(17.0, 0.0, 50.0), 2.0, 11.0).unwrap();
-    let mut b = solidcore::boolean::api_brep::boolean_difference(&mut k, part, tool).unwrap();
+    let mut b = boolean_difference(&mut k, part, tool).unwrap();
     let top = top_at(&b, 60.0);
     let mut ex = OffsetFacesExecutive::new();
     let r = ex.offset_faces(&mut k, &mut b, &[top], 2.0);
@@ -534,7 +534,7 @@ fn a_small_hole_into_the_rim_round_follows_the_top_up() {
     let mut k = Kernel::default();
     let part = rim_rounded(&mut k, 1.0, 3.0, 0.1);
     let tool = create_cylinder(&mut k, Point3::new(0.85, 0.0, 2.0), 0.12, 1.5).unwrap();
-    let mut b = solidcore::boolean::api_brep::boolean_difference(&mut k, part, tool).unwrap();
+    let mut b = boolean_difference(&mut k, part, tool).unwrap();
     let top = top_at(&b, 3.0);
     let mut ex = OffsetFacesExecutive::new();
     let r = ex.offset_faces(&mut k, &mut b, &[top], 0.8);
@@ -570,7 +570,7 @@ fn a_small_hole_into_the_rim_round_off_its_seam_follows_the_top_up() {
         let part = rim_rounded(&mut k, 1.0, 3.0, 0.1);
         let centre = Point3::new(c * det::cos(at), c * det::sin(at), 2.0);
         let tool = create_cylinder(&mut k, centre, h, 1.0).unwrap();
-        let mut b = solidcore::boolean::api_brep::boolean_difference(&mut k, part, tool).unwrap();
+        let mut b = boolean_difference(&mut k, part, tool).unwrap();
         let top = top_at(&b, 3.0);
         let mut ex = OffsetFacesExecutive::new();
         let r = ex.offset_faces(&mut k, &mut b, &[top], 0.8);
