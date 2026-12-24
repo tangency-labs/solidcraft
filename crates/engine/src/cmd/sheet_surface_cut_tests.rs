@@ -581,6 +581,62 @@ fn a_hole_at_a_slant_is_cut_from_the_flat_as_its_shadow() {
     assert!((exact_volume(&s) - want).abs() < 1e-5 * hole * T, "{} vs {want}", exact_volume(&s));
 }
 
+/// What a hole of radius `r` along `axis` takes from a panel square to `normal`, in the sheet's
+/// thickness: the hull of its two ellipses, `r / cos` by `r`, `T tan` apart.
+fn slanted_hole(r: f64, axis: [f64; 3], normal: [f64; 3]) -> f64 {
+    let [a, n] = [axis, normal].map(|v| Vec3::new(v[0], v[1], v[2]));
+    let cos = (a.dot(n) / a.length()).abs();
+    (PI * r * r / cos + 2.0 * r * T * (1.0f64 - cos * cos).sqrt() / cos) * T
+}
+
+/// Holes of 1 to 1.5 mm at a slant through a flanged sheet (#39198). A wall's fold is followed
+/// from its corner on one face to its corner on the other; the hole's other fold starts as near
+/// as a step, square across the hole, and rounding decided whether it was taken for the end.
+#[test]
+fn small_holes_at_a_slant_through_a_flanged_sheet_are_cut_as_their_shadows() {
+    let (up, out) = ([0.0, 0.0, 1.0], [0.0, 1.0, 0.0]);
+    let slant = 0.75f64.sqrt();
+    for (width, height, base, r, axis, normal) in [
+        (100, 20, [60.0, 47.0, 8.0], 0.5, [0.874042, 0.360509, -0.3257051], out),
+        (100, 40, [60.0, 44.0, 4.0], 0.5, [-1.0, 0.0, -1.0], up),
+        (100, 40, [60.0, 39.4, 4.0], 0.5, [0.0, 0.4833378, -0.8754339], up),
+        (100, 20, [60.0, 46.0, 4.0], 0.5, [0.1637376, -0.4710216, -0.8667921], up),
+        (100, 20, [60.0, 43.81, 8.0], 0.5, [-0.7919089, -0.5213341, -0.3179482], up),
+        (100, 40, [60.0, 43.62, 3.49], 0.5, [0.0744783, 0.2015395, -0.9766447], up),
+        (120, 40, [60.0, 44.78, 10.0], 0.75, [slant, 0.0, -0.5], up),
+        (120, 40, [60.0, 44.21, 10.0], 0.64, [slant, 0.0, -0.5], up),
+    ] {
+        let mut s = session();
+        rule(&mut s, "Test", T, 0.5, 2.0, 2.0);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [width, 50]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 50, T]], "angle": "90 deg", "height": height}));
+        let before = exact_volume(&s);
+        run(&mut s, "solid.cylinder", json!({"radius": r, "height": 60, "base": base, "axis": axis, "operation": "cut"}));
+        let (took, want) = (before - exact_volume(&s), slanted_hole(r, axis, normal));
+        assert!((took - want).abs() < 1e-3 * want, "r={r} {base:?} {axis:?}: {took} vs {want}");
+    }
+}
+
+/// Holes from 0.2 to 1.5 mm wide at 20 to 70 degrees, whichever way they lean.
+#[test]
+fn small_holes_at_any_slant_through_a_plate_are_cut_as_their_shadows() {
+    for r in [0.1, 0.3, 0.75] {
+        for tilt in [20f64, 45.0, 70.0].map(f64::to_radians) {
+            for way in [0f64, 37.0, 90.0].map(f64::to_radians) {
+                let mut s = plate();
+                let axis = [tilt.det_sin() * way.det_cos(), tilt.det_sin() * way.det_sin(), tilt.det_cos()];
+                let base = [50.0 - 10.0 * axis[0], 30.0 - 10.0 * axis[1], 1.0 - 10.0 * axis[2]];
+                run(&mut s, "solid.cylinder", json!({"radius": r, "height": 20, "base": base, "axis": axis, "operation": "cut"}));
+                let (took, want) = (100.0 * 60.0 * T - exact_volume(&s), slanted_hole(r, axis, [0.0, 0.0, 1.0]));
+                assert!((took - want).abs() < 2e-3 * want, "r={r} tilt={tilt} way={way}: {took} vs {want}");
+            }
+        }
+    }
+}
+
 /// The same slanted hole in a plate 1500 long: the shadow reads the walls in steps of a hundredth
 /// of the body's size, at most 1 mm but never under ten times the sag its edges are read within,
 /// and past a metre that sag (a ten-thousandth of the size) puts the floor above the cap. The
