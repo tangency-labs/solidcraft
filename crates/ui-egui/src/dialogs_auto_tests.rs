@@ -67,6 +67,17 @@ fn the_plane_window_changes_to_plane_through_curve_and_reopens_as_it() {
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(d.command(), Some("construct.plane.on_curve"));
     assert_eq!(d.inputs[0].items, vec![ring]);
+    crate::dialogs::cancel(&mut h.app);
+
+    // On a body's round edge it reopens with that edge.
+    h.app.run("solid.cylinder", json!({"radius":5,"height":10})).unwrap();
+    h.app.run("construct.plane.on_curve", json!({"curve":{"edge":[5,0,10]}})).unwrap();
+    let (id, ..) = solidcraft_engine::view::construction_planes(&h.app.session).pop().unwrap();
+    h.app.edit_feature(id);
+    h.settle();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.command(), Some("construct.plane.on_curve"));
+    assert!(matches!(d.inputs[0].items.as_slice(), [Sel::Edge { .. }]), "{:?}", d.inputs[0].items);
 }
 
 #[test]

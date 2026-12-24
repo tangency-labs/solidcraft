@@ -2315,18 +2315,23 @@ fn plane_on_curve(ctx: &Ctx, g: &GeoRef) -> Result<Plane> {
         .ok_or_else(|| bad("the curve does not lie in one plane, or runs straight: pick a flat, bent curve"))?;
     let drawn_on = match g {
         GeoRef::SketchCurve { sketch, curve } => {
-            ctx.st.sketch(*sketch).filter(|ss| !ss.sketch.wires.iter().any(|wire| wire.id == *curve)).map(|ss| ss.plane)
+            ctx.st.sketch(*sketch).filter(|ss| !ss.sketch.wires.iter().any(|wire| wire.id == *curve)).map(|ss| (ss, curve))
         }
         _ => None,
     };
-    let facing = drawn_on.unwrap_or(found);
+    // A sketch ellipse is read as rational spans, which don't carry its centre: its sketch does.
+    let oval = drawn_on.and_then(|(ss, curve)| match ss.sketch.curves.get(ss.sketch.curve_index(curve)?)?.kind {
+        solidcraft_sketch::CurveKind::Ellipse { c, .. } => Some(ss.plane.to_world(ss.sketch.point(c)?)),
+        _ => None,
+    });
+    let facing = drawn_on.map_or(found, |(ss, _)| ss.plane);
     let centre = |c: &Curve| match c {
         Curve::Circle { frame, .. } | Curve::Ellipse { frame, .. } => Some(frame.origin),
         _ => None,
     };
     // A round sketch curve comes in pieces, which share their centre.
     let shared = curves.first().and_then(centre).filter(|at| curves.iter().all(|c| centre(c) == Some(*at)));
-    Plane::new(shared.map_or(found.origin, Vec3::from), facing.x, facing.y).ok_or_else(|| bad("degenerate plane"))
+    Plane::new(oval.or(shared.map(Vec3::from)).unwrap_or(found.origin), facing.x, facing.y).ok_or_else(|| bad("degenerate plane"))
 }
 
 /// The plane sketch `id` lies on as `st` has it, with its origin moved to the middle of its

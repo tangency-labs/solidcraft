@@ -1780,7 +1780,8 @@ fn plane_through_a_curve_holds_a_round_edge_and_an_ellipse_at_their_centres() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "construct.plane.on_curve", json!({"curve": {"sketch": sketch, "curve": curve}, "name": "Oval"}));
     let p = plane(&s, "Oval");
-    assert!(near(p.origin, Vec3::new(30.0, 0.0, 20.0)) && parallel(p.normal(), Vec3::Y), "{p:?}");
+    // The XZ sketch's own up is -Z.
+    assert!(near(p.origin, Vec3::new(30.0, 0.0, -20.0)) && parallel(p.normal(), Vec3::Y), "{p:?}");
 }
 
 #[test]
