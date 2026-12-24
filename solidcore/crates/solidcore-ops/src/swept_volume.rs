@@ -27,6 +27,7 @@ use solidcore_record::brep::{
 };
 
 use crate::body::Body;
+use crate::edge_convexity::{convex_at_middle, face_sides};
 use crate::face_surface::{Exact, FaceSurface};
 use crate::split::{split_faces, Tool};
 use crate::{Error, Result};
@@ -807,33 +808,7 @@ fn convex(cut: &Body, s: &Sorted) -> Result<bool> {
         if !kernel::edge_turn_constant(&label, [&sa, &sb]) {
             return Ok(false);
         }
-        let along = solidcore_convert::curve(edge.nurbs.as_ref().unwrap_or(&edge.curve))
-            .map_err(invalid)?;
-        let Some((p, t)) = kernel::edge_point(&along, edge.interval) else {
-            return Ok(false);
-        };
-        let normal = |f: u32| -> Result<Option<[f64; 3]>> {
-            Ok(cut
-                .face_normal_at_point(order, f as usize, p)?
-                .map(|n| n.value))
-        };
-        let (Some(na), Some(nb)) = (normal(a.face)?, normal(b.face)?) else {
-            return Ok(false);
-        };
-        let forward = match fa.loops.get(a.r#loop as usize) {
-            Some(Loop::Edges { edges }) => {
-                edges
-                    .get(a.position as usize)
-                    .ok_or(Error::Exception)?
-                    .forward
-            }
-            _ => return Ok(false),
-        };
-        let &(_, face_forward) = s
-            .shell_side
-            .get(&(a.face as usize))
-            .ok_or(Error::Exception)?;
-        if !kernel::edge_convex(na, nb, t, forward == face_forward) {
+        if convex_at_middle(cut, record, order, &s.shell_side, edge)? != Some(true) {
             return Ok(false);
         }
     }
@@ -1740,19 +1715,6 @@ fn screw_label(
         .ok()?;
     definition.validate(&mut Budget::input()).ok()?;
     Some(definition)
-}
-
-/// Each face's shell and side in it: `(shell, forward)`.
-fn face_sides(record: &Record) -> BTreeMap<usize, (usize, bool)> {
-    let mut out = BTreeMap::new();
-    for (si, shell) in record.shells.iter().enumerate() {
-        if let Shell::Faces { faces, .. } = shell {
-            for of in faces {
-                out.entry(of.face as usize).or_insert((si, of.forward));
-            }
-        }
-    }
-    out
 }
 
 /// One piece of a tool path ([`swept_volume_along`]): the body slides without turning.
