@@ -254,18 +254,19 @@ pub fn levels_along_direction(b: &Body, at: Vec3, dir: Vec3) -> Result<[f64; 2]>
 /// How far `b`'s exact box reaches along `plane`'s normal from it, `[low, high]`: never less than the body's own
 /// reach ([`levels_along`]), and only the box's corners to read.
 pub fn box_levels(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 2]> {
+    Ok(corner_levels(b, plane)?.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |[low, high], &level| [low.min(level), high.max(level)]))
+}
+
+/// The heights of the eight corners of `b`'s exact box over `plane`, along its normal.
+pub(crate) fn corner_levels(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 8]> {
     let bb = b.exact_bounds()?;
-    let mut span = [f64::INFINITY, f64::NEG_INFINITY];
-    for k in 0..8 {
-        let c = Vec3::new(
+    Ok(std::array::from_fn(|k| {
+        plane.height(Vec3::new(
             if k & 1 == 0 { bb.min.x } else { bb.max.x },
             if k & 2 == 0 { bb.min.y } else { bb.max.y },
             if k & 4 == 0 { bb.min.z } else { bb.max.z },
-        );
-        let level = plane.height(c);
-        span = [span[0].min(level), span[1].max(level)];
-    }
-    Ok(span)
+        ))
+    }))
 }
 
 /// Whether some of `b` lies more than `tol` past `plane` (along its normal), when its box or its vertices tell:
