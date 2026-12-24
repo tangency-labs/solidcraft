@@ -8833,9 +8833,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // A click in the dialog's window, or the window holding the system's keyboard focus (with a
         // field focused or not: the OS switcher gives no press), takes the keyboard from the
         // Assistant's transcript (#34244 review).
-        if window_keys.clicked {
-            crate::agent_chat::release_keyboard_on_press(app, ctx);
-        } else if window_keys.active {
+        if window_keys.clicked || window_keys.active {
             crate::agent_chat::release_keyboard(app);
         }
         // A click in the window is judged on its release, as the docked tracker judges a click: one
@@ -8858,8 +8856,26 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         {
             app.dialog_window.keys_out.push(key.clone());
             // An Enter of the same input batch comes after it, as after the window's other keys.
-            if std::mem::take(&mut window_keys.enter) {
+            if std::mem::take(&mut window_keys.enter) | std::mem::take(&mut enter) {
                 app.dialog_window.enter_later = Some(window_keys.enter_shift);
+            }
+        }
+        // OK, Apply or Cancel clicked in the window waits for the keys queued so far; the click of
+        // an earlier frame whose keys have run since is this frame's. A modal card's answer comes
+        // before either (above).
+        if own_window && !crate::ui_kit::Container::modal_input_blocked_here_or_root(ctx) {
+            use crate::ui_kit::Action;
+            let clicked = match (ok, cancel || !keep) {
+                (_, true) => Action::Cancel,
+                (true, _) if apply_again => Action::Apply,
+                (true, _) => Action::Ok,
+                _ => Action::None,
+            };
+            let now = crate::dialog_window::answer(&mut app.dialog_window, clicked);
+            (ok, cancel) = (matches!(now, Action::Ok | Action::Apply), now == Action::Cancel);
+            keep = true;
+            if ok {
+                apply_again = now == Action::Apply;
             }
         }
         // A click that picked nothing forgets the drags, after the step above, and so does typing;
@@ -8992,10 +9008,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // The prompt of a dialog in its own window is drawn in the window that shows it (the main
     // window or a design view's): the system's keyboard moves there once as it opens, or the name
     // typed and its Escape would reach the dialog's window instead (#34244 review). The Custom
-    // Opacity card, drawn in the root window, takes the keyboard the same way.
+    // Opacity card, drawn in the root window, takes the keyboard the same way, and so does the weld
+    // symbol's editor, whose fields are typed in.
     let prompt_open = crate::hole_presets::name_prompt_open(Some(&d))
         || crate::personal_sheet_rules::name_prompt_open(Some(&d))
         || crate::thread_sizes::name_prompt_open(Some(&d))
+        || matches!(&d.kind, Kind::Weld(weld) if weld.panel.symbol_open)
         || opacity_card;
     if own_window && prompt_open && !app.dialog_window.prompt_focused {
         // The card is always drawn in the root window; a name prompt in the one that shows it.

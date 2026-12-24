@@ -511,17 +511,10 @@ pub(crate) fn owns_keyboard_input(app: &mut SolveApp, ctx: &egui::Context) -> bo
 
 /// A pointer press in another native window (a dialog's own window, #34244) is outside the
 /// transcript too: the chat lets go of the keyboard, as [`owns_keyboard_input`] does for a press
-/// elsewhere in its own window.
+/// elsewhere in its own window. A press there also ends the transcript's text selection
+/// ([`crate::dialog_window::show`]).
 pub(crate) fn release_keyboard(app: &mut SolveApp) {
     app.agent_chat.keyboard_owned = false;
-}
-
-/// [`release_keyboard`] for a press in a dialog's own window: the transcript's text selection
-/// (in the main window) goes too, as a press outside the chat in the main window clears it, so a
-/// later Copy there copies the model's selection, not the transcript's text (#34244 review).
-pub(crate) fn release_keyboard_on_press(app: &mut SolveApp, ctx: &egui::Context) {
-    release_keyboard(app);
-    ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().clear_selection();
 }
 
 fn update_hover(

@@ -42,6 +42,8 @@ use egui_wgpu::{RenderState, WgpuConfiguration};
 /// the same interval for invisible windows: long enough not to busy-loop, short enough that a
 /// viewport command such as `Visible(true)` is applied promptly.
 const HIDDEN_WINDOW_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
+/// How long a window whose surface was refused waits before it is painted, and so configured, again.
+const SURFACE_RETRY: Duration = Duration::from_millis(30);
 
 /// What runs in the main window.
 pub trait App {
@@ -265,6 +267,9 @@ struct Viewport {
     /// A child window's pointer button that came after typing in one input batch, with the events
     /// after it, held for the next pass ([`hold_click_after_typing`]).
     held: Vec<egui::Event>,
+    /// Its surface has been configured once. Until then the window can show no frame, and its info
+    /// gives no scale ([`Self::note_surface`]).
+    drawable: bool,
     /// What a child window's last paint showed; a pass that draws the same is not painted
     /// ([`same_as_painted`]). `None` until it paints, and again when its picture must be redone.
     painted: Option<Painted>,
@@ -370,8 +375,18 @@ impl Viewport {
             show_after_paint: false,
             pointer: Pointer::default(),
             held: Vec::new(),
+            drawable: false,
             painted: None,
         }
+    }
+
+    /// Notes whether the window has a surface that takes frames (`ready`), and gives its info the
+    /// window's `scale` once it had one. A window without a scale is not taken for open: a card or
+    /// panel waiting to move into it stays where it is drawn, and its own time limit ends the wait
+    /// (#34244 review). One refusal later on does not close a window that has shown frames.
+    fn note_surface(&mut self, ready: bool, scale: f32) {
+        self.drawable |= ready;
+        self.info.native_pixels_per_point = self.drawable.then_some(scale);
     }
 
     fn ask_repaint(&mut self, when: Instant) {
@@ -484,6 +499,8 @@ impl Shared {
             // Screen readers: AccessKit attaches to the window while it is still hidden.
             state.init_accesskit(event_loop, &window, self.proxy.clone());
             egui_winit::update_viewport_info(&mut viewport.info, &self.ctx, &window, true);
+            viewport.drawable = false;
+            viewport.note_surface(id == ViewportId::ROOT || self.painter.surface_ready(id), window.scale_factor() as f32);
             let commands = std::mem::take(&mut viewport.deferred_commands);
             // A show or hide asked for before the window existed decides whether it shows after
             // its first frame; the last one counts.
@@ -603,6 +620,7 @@ impl Shared {
         let viewport = self.viewports.get_mut(&id)?;
         let window = viewport.window.clone()?;
         egui_winit::update_viewport_info(&mut viewport.info, &self.ctx, &window, false);
+        viewport.note_surface(id == ViewportId::ROOT || self.painter.surface_ready(id), window.scale_factor() as f32);
         let state = viewport.state.as_mut()?;
         let mut input = on_clock(state.take_egui_input(&window), self.began);
         // The main window holds such a click in the app's own input hook, which runs for it alone.
@@ -673,6 +691,15 @@ impl Shared {
                         _ => None,
                     };
                     state.egui_input_mut().events.extend(event);
+                }
+            }
+            // Each paint configures a refused surface again: painted until one is taken.
+            if !viewport.drawable
+                && let Some(window) = viewport.window.clone()
+            {
+                viewport.note_surface(self.painter.surface_ready(id), window.scale_factor() as f32);
+                if !viewport.drawable {
+                    viewport.repaint_at = Some(Instant::now() + SURFACE_RETRY);
                 }
             }
         }
@@ -1455,6 +1482,22 @@ mod tests {
         DueRepaint, NewSurface, Painted, Viewport, ViewportBuilder, ViewportClass, ViewportId, ViewportIdMap, ViewportIdPair, due_repaint,
         forget_pictures_beside, new_surface, next_to_open, paints_without_redraw_request, same_as_painted, throttled_repaint_at,
     };
+
+    /// (#34244 review) A window whose surface was refused can show nothing, so it has no scale and
+    /// nobody takes it for open: the dialog's card stays docked until a surface is configured. A
+    /// refusal later on does not close a window that has shown frames. Fails when the scale is
+    /// given with the window, as before: the card moved into a window that stayed blank.
+    #[test]
+    fn a_window_without_a_surface_is_not_open_yet() {
+        let ids = ViewportIdPair::from_self_and_parent(ViewportId::from_hash_of("dialog"), ViewportId::ROOT);
+        let mut viewport = Viewport::new(ids, ViewportClass::Deferred, ViewportBuilder::default(), None);
+        viewport.note_surface(false, 1.5);
+        assert_eq!(viewport.info.native_pixels_per_point, None, "refused: not open");
+        viewport.note_surface(true, 1.5);
+        assert_eq!(viewport.info.native_pixels_per_point, Some(1.5), "configured: open");
+        viewport.note_surface(false, 1.25);
+        assert_eq!(viewport.info.native_pixels_per_point, Some(1.25), "refused once later: still open");
+    }
 
     /// #20963: a pop-out is made with its owner's live window, so the owner's opens first, whatever
     /// order the viewports are listed in. An owner that isn't waiting for a window holds nothing up.
