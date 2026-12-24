@@ -2932,6 +2932,13 @@ enum Held {
     Two,
 }
 
+/// The first share of a smooth edge's length tried for where it comes back through the face
+/// across its corner, as a power of a half (a millionth); each next share is twice the last.
+const CROSSING_STEPS: i32 = 20;
+
+/// The halvings that then place it: a share of `2^-50` of the edge at most.
+const CROSSING_HALVINGS: usize = 50;
+
 /// The share of a corner edge's length in parameter under which its first and last spans are a
 /// trace's first steps ([`with_long_ends`]), as for the trims dropped from a trace.
 const SHORT_SPAN: f64 = 1e-3;
@@ -4349,8 +4356,8 @@ impl OffsetExecutive {
     }
 
     /// (#37063) The edges at each corner of `corner_sections` with one cubic in place of the
-    /// tiny steps their curves start or end with ([`with_long_ends`]), within a quarter of
-    /// `tol`. The edges are intersections as traced, and the check reads the control points of
+    /// tiny steps their curves start or end with ([`with_long_ends`]), within `tol`, as near as
+    /// a curve's own end lies to its corner. The edges are intersections as traced, and the check reads the control points of
     /// those steps, and of the trims dropped from them, as kinks.
     ///
     /// # Errors
@@ -4390,7 +4397,7 @@ impl OffsetExecutive {
                 let CurveKind::BSpline(traced) = trimmed.kind() else {
                     continue;
                 };
-                if let Some(curve) = with_long_ends(traced, 0.25 * tol)? {
+                if let Some(curve) = with_long_ends(traced, tol)? {
                     let ivl = curve.natural_interval();
                     set_edge_curve(kernel, b, e, curve, notifications)?;
                     edge::set_interval(b, e, &ivl)?;
@@ -4809,8 +4816,8 @@ impl OffsetExecutive {
                 if outward(fa)? * shift.dot(normal) >= 0.0 {
                     continue;
                 }
-                let side = outward(fc)?;
-                if depth(kernel, c, corner)?.is_none_or(|off| side * off <= tol) {
+                let side_of_c = outward(fc)?;
+                if depth(kernel, c, corner)?.is_none_or(|off| side_of_c * off <= tol) {
                     continue;
                 }
                 let mut ends: Vec<(FaceId, Point3)> = Vec::new();
@@ -4836,19 +4843,45 @@ impl OffsetExecutive {
                         let p = moved.evaluate_point(kernel, ivl.evaluate(t))?;
                         smooth = smooth && on_surf(kernel, at, p)?;
                     }
-                    let Some(across) = exts.get(c).filter(|_| smooth) else {
+                    if !smooth {
+                        continue;
+                    }
+                    // Beyond `c` at the corner, the edge comes back through it at a slight
+                    // angle, too slight for an intersection to be found on a thin wall: the
+                    // sign of its distance from `c` is followed from the corner outward.
+                    let from_start = moved
+                        .evaluate_point(kernel, ivl.min())?
+                        .closer_than(tol, corner);
+                    let at = |s: f64| ivl.evaluate(if from_start { s } else { 1.0 - s });
+                    let beyond = |s: f64| -> Result<bool> {
+                        let p = moved.evaluate_point(kernel, at(s))?;
+                        Ok(depth(kernel, c, p)?.is_some_and(|off| side_of_c * off > 0.0))
+                    };
+                    let mut out = 0.0;
+                    let mut back = None;
+                    for step in (0..=CROSSING_STEPS).rev() {
+                        kernel.check_cancelled(OP)?;
+                        let s = 0.5_f64.powi(step);
+                        if beyond(s)? {
+                            out = s;
+                        } else {
+                            back = Some(s);
+                            break;
+                        }
+                    }
+                    let Some(mut back) = back else {
                         continue;
                     };
-                    let hits = match crate::intersect::api_intersectors::intersect_curve_surface(
-                        kernel, &moved, across,
-                    ) {
-                        Ok(hits) => hits,
-                        Err(e) if e.is_cancelled() => return Err(e),
-                        Err(_) => continue,
-                    };
-                    let nearest = (hits.points.iter().copied())
-                        .min_by(|p, q| p.distance(corner).total_cmp(&q.distance(corner)));
-                    if let Some(end) = nearest.filter(|p| p.distance(corner) > tol) {
+                    for _ in 0..CROSSING_HALVINGS {
+                        let s = 0.5 * (out + back);
+                        if beyond(s)? {
+                            out = s;
+                        } else {
+                            back = s;
+                        }
+                    }
+                    let end = moved.evaluate_point(kernel, at(back))?;
+                    if end.distance(corner) > tol {
                         ends.push((side, end));
                     }
                 }
