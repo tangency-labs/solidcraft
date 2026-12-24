@@ -2138,11 +2138,7 @@ fn classify_edge_faces(
 /// the edge, and the set lies on the side its face leaves the edge on. A set holding two (the
 /// face on either side of an edge drawn inside it, or both faces of an edge the sheet only
 /// touches from outside) reaches round to the other side.
-fn on_one_side(
-    b: &Brep,
-    edgeuses: &[crate::topology::EdgeuseId],
-    faces: &[FaceId],
-) -> Result<bool> {
+fn on_one_side(b: &Brep, edgeuses: &[EdgeuseId], faces: &[FaceId]) -> Result<bool> {
     let mut found = false;
     for &edgeuse in edgeuses.iter().step_by(2) {
         if eu::is_shell_edgeuse(b, edgeuse)? {
@@ -2365,7 +2361,7 @@ fn witness(
     other: &mut Brep,
     in_other: bool,
     face: FaceId,
-    edgeuse: crate::topology::EdgeuseId,
+    edgeuse: EdgeuseId,
     (edge_id, other_edge): (EdgeId, EdgeId),
     operation: BooleanOperation,
     recorded: bool,
