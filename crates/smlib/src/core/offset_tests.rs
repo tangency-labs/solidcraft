@@ -841,7 +841,7 @@ fn a_draft_past_the_neighbours_meeting_is_refused_as_an_edge_that_vanishes() {
     let profile: Vec<Curve> = (0..4).map(|i| Curve::Line { start: p[i], end: p[(i + 1) % 4] }).collect();
     let prism = super::sweep::extrude(&profile, [0.0, 0.0, 1.0], 10.0, 0.0, DraftCorner::default(), true).unwrap();
     let (tip, z, origin, angle) = ([[10.0, 18.0, 5.0]], [0.0, 0.0, 1.0], [0.0, 0.0, -100.0], (-2f64).to_radians());
-    let vanishes = solidcore_ops::Error::OffsetRefused { face: None, why: solidcore_ops::OffsetRefusal::EdgeVanishes };
+    let vanishes = solidcore_ops::Error::OffsetRefused { face: None, why: solidcore_ops::OffsetRefusal::EdgeVanishes { closes: None } };
     assert!(matches!(
         draft(&prism, &tip, TOL, origin, z, z, angle).err(),
         Some(Error::RefusedWithDiagnostic { refusal, .. }) if refusal == vanishes
@@ -962,7 +962,7 @@ fn a_wall_thicker_than_its_face_curves_is_refused_naming_the_largest() {
         points: vec![[-10.0, 0.0, z, 1.0], [0.0, 10.0, z, 1.0], [10.0, 0.0, z, 1.0]],
         knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
     };
-    let sheet = super::sweep::loft(&[vec![parabola(0.0)], vec![parabola(20.0)]], 1, false).unwrap();
+    let sheet = super::sweep::loft(&[vec![parabola(0.0)], vec![parabola(20.0)]], 1, false, Default::default()).unwrap();
     // Towards the centre is the side where an 11 wall folds; the other side takes any wall.
     let folds: Vec<String> = [11.0, -11.0].iter().filter_map(|&t| thicken(&sheet, t, false).err()).map(|e| e.to_string()).collect();
     let [why] = folds.as_slice() else { panic!("one side folds: {folds:?}") };
@@ -991,7 +991,7 @@ fn a_fold_between_the_samples_names_a_thinner_wall_and_where_it_folds() {
             .collect(),
         knots: vec![0.0, 0.0, 0.0, 1.0 / 6.0, 2.0 / 6.0, 0.5, 4.0 / 6.0, 5.0 / 6.0, 1.0, 1.0, 1.0],
     };
-    let sheet = super::sweep::loft(&[vec![profile(300.0, 0.0)], vec![profile(0.0, 100.0)]], 1, false).unwrap();
+    let sheet = super::sweep::loft(&[vec![profile(300.0, 0.0)], vec![profile(0.0, 100.0)]], 1, false, Default::default()).unwrap();
     let mut folds = 0;
     for t in [5.0, -5.0] {
         let Err(Error::WallFolds { largest, at }) = thicken(&sheet, t, false) else { continue };
@@ -1100,7 +1100,7 @@ fn a_thread_flank_moves_beside_its_root_and_crest() {
                 // only the stages after the reach may refuse (a pick that misses, a cancel
                 // or the reach itself would not): the offset's loops or its vanishing edges
                 let why = e.to_string();
-                let later = ["cannot be bridged", "closes to nothing", "could not be split"];
+                let later = ["cannot be bridged", "a gap in its offset's loops", "closes to nothing", "could not be split"];
                 assert!(later.iter().any(|stage| why.contains(stage)), "d {d}: {why}");
                 eprintln!("d {d}: refused after the reach: {why}");
                 continue;

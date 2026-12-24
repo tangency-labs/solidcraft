@@ -1484,6 +1484,14 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         self.inner.refined_rounded_thread_corners()
     }
 
+    fn exact_blunt_ends(&self) -> bool {
+        self.inner.exact_blunt_ends()
+    }
+
+    fn note_blunt_end(&mut self) {
+        self.inner.note_blunt_end();
+    }
+
     fn keeps_edge(&self, original: Handle) -> bool {
         match original.object {
             Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) => self.inner.keeps_edgeuse(u),
@@ -1528,6 +1536,36 @@ impl CreatorExecutive<Handle> for Executive<'_> {
             }
             _ => None,
         }
+    }
+
+    fn in_round_end(&self, face: Handle) -> bool {
+        matches!(face.object, Object::Topology(Arena::Original, EntityRef::Face(f))
+            if self.inner.round_ends.faces.contains(&f))
+    }
+
+    fn round_end_rail(&self, edgeuse: Handle) -> Option<Handle> {
+        let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = edgeuse.object else {
+            return None;
+        };
+        let &across = self.inner.round_ends.rails.get(&u)?;
+        Some(Handle::topology(
+            Arena::Original,
+            EntityRef::Edgeuse(across),
+        ))
+    }
+
+    fn round_end_side(&self, edgeuse: Handle) -> Option<[(Handle, Handle); 2]> {
+        let Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) = edgeuse.object else {
+            return None;
+        };
+        self.inner.round_ends.sides.get(&u).map(|at| {
+            at.map(|(v, across)| {
+                (
+                    Handle::topology(Arena::Original, EntityRef::Vertex(v)),
+                    Handle::topology(Arena::Original, EntityRef::Edgeuse(across)),
+                )
+            })
+        })
     }
 
     fn band_opposite(&self, edge: Handle) -> Option<Handle> {
@@ -1871,6 +1909,7 @@ pub(super) fn work_out_mates_ahead(
         if solidcore_kernel::works_alone(kernel) {
             return Ok(());
         }
+        let round = exec.carries_round;
         let Some(made) = solidcore_kernel::work_out_beside(kernel, mates.len(), |wk, i| {
             let mate = mates.get(i)?;
             // the extensions as the mate holds them: copies of the executive's, each with
@@ -1884,7 +1923,9 @@ pub(super) fn work_out_mates_ahead(
             {
                 let copy = match extension {
                     Some(made) => made.clone(),
-                    None => super::p1::extension_of(wk, surface, margin).ok()?.clone(),
+                    None => super::p1::extension_of(wk, surface, margin, round)
+                        .ok()?
+                        .clone(),
                 };
                 if copy.face().ok()?.is_some() {
                     return None;
