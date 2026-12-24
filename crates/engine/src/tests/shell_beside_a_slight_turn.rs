@@ -91,7 +91,7 @@ fn a_wall_that_uses_up_a_chamfer_on_a_curved_rim_leaves_the_plain_hollow() {
 /// before, and still does.
 #[test]
 fn a_wall_that_uses_up_a_chamfer_on_one_part_of_its_edge_still_builds() {
-    let mut s = leaning_bar(true, 3.0, 1.5);
-    run(&mut s, "solid.chamfer", json!({"edges": [[-10, -8, 8]], "distance": 0.2, "angle": "60 deg", "flip": true}));
+    let mut s = leaning_bar(true, 3.0, 3.0);
+    run(&mut s, "solid.chamfer", json!({"edges": [[-10, -8, 8]], "distance": 0.2, "angle": "60 deg"}));
     run(&mut s, "solid.shell", json!({"faces": [[-20, 0, 4]], "thickness": 0.5}));
 }
