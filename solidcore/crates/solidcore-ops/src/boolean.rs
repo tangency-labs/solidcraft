@@ -30,6 +30,7 @@ use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
+use solidcore::query::kept_vertices::kept_vertices;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
 };
@@ -776,11 +777,10 @@ impl Witnesses {
     /// with it 50 m from the origin, came back whole or with one end uncut: closed, valid, and up
     /// to 2.7 times its volume.
     ///
-    /// The vertex is classified at twice its tolerance. A result's own vertex lies on or in both
-    /// operands to a tolerance, so one that only comes to lie within a tolerance of the operand's
-    /// vertex is none it kept. Only vertices the result has are classified, and for a difference
-    /// only those in the box of the body taken away, so a small cut in a large body pays for the
-    /// few beside it.
+    /// The vertex is classified at its tolerance and the result's vertex's together, so one the
+    /// result holds loosely is none it kept ([`kept_vertices`]). Only vertices the result has are
+    /// classified, and for a difference only those in the box of the body taken away, so a small
+    /// cut in a large body pays for the few beside it.
     ///
     /// # Errors
     /// Cancellation.
@@ -788,27 +788,14 @@ impl Witnesses {
         if self.0.is_empty() {
             return Ok(None);
         }
-        let mut has: Vec<[f64; 3]> = vertices(k, result)?.into_iter().map(|(p, _)| p).collect();
-        has.sort_by(|p, q| p[0].total_cmp(&q[0]));
+        let has = vertices(k, result)?;
         for check in &self.0 {
-            let boxes = if check.material {
-                Vec::new()
-            } else {
-                face_boxes(k, &check.against, None, usize::MAX)?
-            };
-            // a face without a box may reach anywhere
-            let bounded = !check.material && boxes.len() == check.against.face_list().len();
-            let mut kept = points_among(&check.points, &has);
-            if bounded {
-                kept.retain(|&([x, y, z], tol)| {
-                    let p = solidcore::geom::vector3d::Point3::new(x, y, z);
-                    boxes.iter().any(|b| b.contains_point(p, tol))
-                });
-            }
+            // `material` is the side on which a vertex belongs to the result
+            let near = (!check.material).then_some(&check.against);
+            let kept = kept_vertices(k, &check.points, &has, near)?;
             if kept.is_empty() {
                 continue;
             }
-            // `material` is the side on which a vertex belongs to the result
             let located = locate_points_with_tolerances(k, &check.against, &kept);
             if let Some((&(at, _), _)) = kept.iter().zip(located).find(|(_, l)| {
                 matches!(l, Ok(Located::InRegion { material: Some(m), .. }) if *m != check.material)
@@ -909,28 +896,6 @@ impl Held {
             None => Done::Body(result, outward),
         }
     }
-}
-
-/// Those of `points` that have one of `among`, sorted by the first coordinate, within their
-/// tolerance in each coordinate; each with twice its tolerance.
-#[allow(
-    clippy::float_arithmetic,
-    reason = "a search window and a doubled tolerance, no geometry"
-)]
-fn points_among(points: &[([f64; 3], f64)], among: &[[f64; 3]]) -> Vec<([f64; 3], f64)> {
-    let met = |&&([x, y, z], tol): &&([f64; 3], f64)| {
-        let from = among.partition_point(|q| q[0] < x - tol);
-        among
-            .iter()
-            .skip(from)
-            .take_while(|q| q[0] <= x + tol)
-            .any(|q| (q[1] - y).abs() <= tol && (q[2] - z).abs() <= tol)
-    };
-    points
-        .iter()
-        .filter(met)
-        .map(|&(p, tol)| (p, 2.0 * tol))
-        .collect()
 }
 
 fn vertices(k: &Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {

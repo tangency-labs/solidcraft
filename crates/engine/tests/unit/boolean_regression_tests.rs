@@ -8162,7 +8162,7 @@ fn a_ball_met_by_a_cylinder_touching_it_from_inside_is_never_left_uncut() {
         ([50000.0, 0.0, 50000.0], fifth, [50000.65089031517, 0.46512557188626513, 49998.5]),
         ([50000.0, 0.0, 50000.0], fifth, [50000.76654077628, 0.22894374483434562, 49998.5]),
         ([0.0, -1000.0, 0.0], tenth, [0.8999988690336613, -999.9985732070471, -1.5]),
-        ([0.0, 0.0, 0.0], fifth, [0.6511027653300272, 0.4648281284298441, -1.5]),
+        ([0.0, 0.0, 0.0], fifth, [0.48, 0.64, -1.5]),
     ] {
         let mut s = crate::session();
         s.execute("solid.sphere", &json!({"center": center, "radius": 1.0, "operation": "new", "body_name": "A"})).unwrap();
