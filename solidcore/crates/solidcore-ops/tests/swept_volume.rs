@@ -708,6 +708,54 @@ fn an_arc_of_a_box_is_refused_by_name() {
     );
 }
 
+/// Three bars whose side faces a screw runs along at a line a short way from a corner
+/// (<https://github.com/tangency-labs/solidcraft/issues/38285>). The wall that short piece of edge
+/// sweeps leaves the bar's end face so slowly that it is within tolerance of it (1.8e-5 mm off,
+/// 0.2 mm before the end, in the second), and was taken for a face the union had lost.
+///
+/// Their volumes, by layers: at height `z` the section is spread over the turns that carry the bar
+/// past `z`, a window that grows from none to `min(angle, 2π height / pitch)` and stays there, and
+/// at radius `ρ` each arc of the section grows by that window until it meets the next. That
+/// integral over `ρ` and `z`, by the midpoint rule on 6000, 24000 and 48000 radii, settles on
+/// 1.4770163, 3159.0137 and 1.6111545.
+#[test]
+fn a_screw_that_runs_along_a_side_face_near_a_corner_builds() {
+    let bar = |section: [[f64; 2]; 4], height: f64| {
+        let section = polygon(&section.map(|[x, y]| [x, y, 0.0]));
+        let up = [0.0, 0.0, 1.0];
+        extrude(&section, up, height, 0.0, DraftCorner::Curvature, true).unwrap()
+    };
+    let upright = |[x0, y0]: [f64; 2], [x1, y1]: [f64; 2]| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    let slanted = [
+        [0.1784, -0.2725],
+        [0.8441, 0.5524],
+        [0.5873, 0.7596],
+        [-0.0784, -0.0653],
+    ];
+    for (section, height, angle, pitch, volume) in [
+        (slanted, 1.02, 90.0, 3.452, 1.477_016_3),
+        (
+            upright([1.83, -7.41], [5.76, 0.05]),
+            11.84,
+            180.0,
+            84.313,
+            3_159.013_7,
+        ),
+        (
+            upright([-0.2, -0.22], [0.01, 0.71]),
+            0.54,
+            300.0,
+            4.125,
+            1.611_154_5,
+        ),
+    ] {
+        let v = screwed(&bar(section, height), 0.0, angle, pitch)
+            .volume(1e-10)
+            .unwrap();
+        assert!((v - volume).abs() <= 1e-6 * volume, "{v} for {volume}");
+    }
+}
+
 /// Screw-swept walls from `swept_volume` carry `Surface::Sweep` procedural definitions alongside
 /// their NURBS nets, and the swept volume and the cut of a rod by it stay as before
 /// (tangency-labs/solidcore#3392).

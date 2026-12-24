@@ -666,7 +666,9 @@ fn read_back(swept: Body) -> Result<Body> {
 ///
 /// Every face of the union lies in one face of its operands, so which of them it lies in is the
 /// same all over it, and one point tells. The walls the edges sweep are on neither boundary
-/// between their ends.
+/// between their ends, though a wall next to where the motion runs along a face stays within
+/// tolerance of that face for a while: a screw's wall is known by its definition ([`screw_wall`]),
+/// since the normal of its fitted net is not exact enough to say it runs along the motion.
 ///
 /// # Errors
 /// Those of [`Body::to_record`] and of finding a face's side, a cancel and spent fuel. Points
@@ -702,7 +704,7 @@ fn bounds_the_sweep(swept: &Body, solid: &Body, motion: &Motion) -> Result<bool>
             return Ok(false);
         }
         let on = |at: PointClass| at == PointClass::OnBoundary;
-        if on(start) == on(end) {
+        if on(start) == on(end) || record.faces.get(i).is_some_and(|f| screw_wall(f, motion)) {
             continue;
         }
         let side = match swept.face_normal_at_point(&order, i, p) {
@@ -728,6 +730,21 @@ fn bounds_the_sweep(swept: &Body, solid: &Body, motion: &Motion) -> Result<bool>
         }
     }
     Ok(true)
+}
+
+/// Whether `face` lies on a surface the screw `motion` itself sweeps, so that it moves along itself
+/// and is no front or back face.
+fn screw_wall(face: &Face, motion: &Motion) -> bool {
+    let Surface::Sweep { definition } = &face.surface else {
+        return false;
+    };
+    let SweepMotion::Screw {
+        origin,
+        axis,
+        pitch,
+        law,
+    } = &definition.motion;
+    law.is_none() && definition.normal_offset.is_none() && motion.is_screw(*origin, *axis, *pitch)
 }
 
 /// Whether the envelope shell of the cut body is certified embedded: a convex solid slid, or
