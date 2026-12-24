@@ -529,6 +529,9 @@ pub fn preview_placement(p: &Place, cmds: &mut [(String, Value)]) {
         // placed mm) cannot be reproduced exactly there: at another scale it joins a different
         // file-unit gap. The preview keeps every end as drawn instead, rather than showing a
         // join the confirmed sketch may not make; the gaps it shows are at most the tolerance.
+        // A Keep Z import does not read `tolerance` at all: the engine joins its ends at a fixed
+        // 1e-9 mm, in file units here and in placed mm there, so the two differ only for gaps
+        // far below any DXF's precision (a Place scale of 1e5 or more, or well under 1).
         params["tolerance"] = json!(MIN_TOLERANCE_MM);
         // The preview is the drawing alone: a group's axis takes its length from the placed size.
         // A Keep Z import stays a 3D import: its lines and points are drawn with their heights,
