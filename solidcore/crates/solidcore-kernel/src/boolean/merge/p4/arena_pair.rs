@@ -42,7 +42,7 @@ use crate::intersect::point_class::{
 };
 use crate::intersect::topology_solver::p1::TopologyObjects;
 use crate::kernel::Kernel;
-use crate::math::{Point2, Point3};
+use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::BrepQuery;
@@ -886,8 +886,8 @@ impl ProtoBrep<H> for ArenaPair<'_> {
             return Err(invalid("not a face handle"));
         }
         let b = self.brep_m(face)?;
-        b.face(fid(face))
-            .map_err(|_| invalid("unknown face handle"))?;
+        let f = fid(face);
+        b.face(f).map_err(|_| invalid("unknown face handle"))?;
         let mut output = crate::topology::face::p1::UvDomainFromTrim {
             domain: Extent2d::new(),
             max_uv_loop_gap: 0.0,
@@ -896,7 +896,7 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         let result = crate::topology::face::p1::calculate_uv_domain_from_uv_trim_curves_into(
             k,
             b,
-            fid(face),
+            f,
             true,
             false,
             false,
@@ -1053,7 +1053,21 @@ impl ProtoBrep<H> for ArenaPair<'_> {
             }
             _ => None,
         };
-        let edges = crate::topology::face::p4::edges(b, fid(face), None, false, None)?;
+        let common = vx::common_edges(b, vid(start), Some(vid(end)), None)?;
+        let mut incident = Vec::new();
+        for e in common {
+            if ed::is_connected_to_face(b, e, Some(fid(face)))? {
+                incident.push(e);
+            }
+        }
+        if incident.is_empty() {
+            return Ok(None);
+        }
+        let edges = if incident.len() == 1 {
+            incident
+        } else {
+            crate::topology::face::p4::edges(b, fid(face), None, false, None)?
+        };
         let query = crate::geom::tools::CoincidentEdgeQuery {
             start_vertex: vid(start),
             end_vertex: vid(end),
@@ -1093,7 +1107,21 @@ impl ProtoBrep<H> for ArenaPair<'_> {
             return Err(invalid("not a face and two of its B-rep's vertices"));
         }
         let b = self.brep_r(face)?;
-        let edges = crate::topology::face::p4::edges(b, fid(face), None, false, None)?;
+        let common = vx::common_edges(b, vid(start), Some(vid(end)), None)?;
+        let mut incident = Vec::new();
+        for e in common {
+            if ed::is_connected_to_face(b, e, Some(fid(face)))? {
+                incident.push(e);
+            }
+        }
+        if incident.is_empty() {
+            return Ok(None);
+        }
+        let edges = if incident.len() == 1 {
+            incident
+        } else {
+            crate::topology::face::p4::edges(b, fid(face), None, false, None)?
+        };
         let query = crate::geom::tools::CoincidentEdgeQuery {
             start_vertex: vid(start),
             end_vertex: vid(end),
@@ -1239,7 +1267,7 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         k: &Kernel,
         edgeuse: H,
         param: f64,
-    ) -> crate::Result<crate::math::Vec3> {
+    ) -> crate::Result<Vec3> {
         if edgeuse.kind != K_EDGEUSE {
             return Err(invalid("not an edge use handle"));
         }
@@ -1393,6 +1421,12 @@ impl ProtoTopology<H> for ArenaPair<'_> {
             .into_iter()
             .map(|f| hd(edge.b, K_FACE, f.index()))
             .collect())
+    }
+    fn face_outward_plane(&self, k: &Kernel, face: H) -> crate::Result<Option<(Point3, Vec3)>> {
+        if face.kind != K_FACE {
+            return Err(invalid("not a face handle"));
+        }
+        crate::topology::proto_topology::p1::proto::outward_plane(k, self.brep_r(face)?, fid(face))
     }
 }
 

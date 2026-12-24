@@ -2861,3 +2861,140 @@ fn namespace_component_copy_avoids_existing_text_names() {
     let reopened = solidcraft_doc::Document::from_json(&target.doc.to_json()).unwrap();
     assert!(reopened.load_warnings.is_empty(), "{:?}", reopened.load_warnings);
 }
+
+#[test]
+fn a_copy_of_a_component_kept_out_of_the_history_bar_is_kept_out_too() {
+    let mut s = Session::default();
+    let knob = component(&mut s, "Knob");
+    box2(&mut s);
+    let inner = component(&mut s, "Shaft");
+    run(&mut s, "component.hide_history", json!({"component": knob}));
+    run(&mut s, "component.hide_history", json!({"component": inner}));
+    let copied = copy(&mut s, knob);
+    let new = copied["component"].as_u64().unwrap();
+    let hidden = |s: &Session, id: u64| s.doc.components.iter().find(|c| c.id == id).unwrap().history_hidden;
+    assert!(hidden(&s, new), "the copy of a hidden-history component shows its history");
+    let copies: Vec<u64> = s.doc.components.iter().filter(|c| c.id != knob && c.id != inner && c.id != new).map(|c| c.id).collect();
+    assert!(copies.iter().all(|c| hidden(&s, *c)), "{copies:?}");
+    // Showing the copy's history leaves the original's hidden.
+    run(&mut s, "component.show_history", json!({"component": new}));
+    assert!(hidden(&s, knob) && !hidden(&s, new));
+}
+
+#[test]
+fn a_copy_of_a_component_shows_its_sketches_and_planes_as_the_original_does() {
+    let mut s = Session::default();
+    let knob = component(&mut s, "Knob");
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY","name":"Aux"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[3,3]}));
+    run(&mut s, "sketch.finish", json!({}));
+    box2(&mut s);
+    let plane = run(&mut s, "construct.plane.offset", json!({"base":{"face":[1,1,2]},"offset":2,"name":"Above"}))["feature"].as_u64().unwrap();
+    s.visibility.hidden_sketches.push(sketch);
+    s.visibility.shown_sketches.push(sketch);
+    s.visibility.hidden_profiles.push(sketch);
+    s.visibility.shown_dimensions.push(sketch);
+    s.doc_mut().plane_extents.insert(plane, [0.0, 0.0, 9.0, 9.0]);
+    let new = copy(&mut s, knob)["component"].as_u64().unwrap();
+    let in_copy = |s: &Session, name: &str| s.doc.features.iter().find(|f| f.component == new && f.name.starts_with(name)).unwrap().id;
+    let (copied_sketch, copied_plane) = (in_copy(&s, "Aux"), in_copy(&s, "Above"));
+    let v = &s.visibility;
+    assert_eq!(v.hidden_sketches, [sketch, copied_sketch], "a hidden sketch is hidden in the copy");
+    assert_eq!(v.shown_sketches, [sketch, copied_sketch]);
+    assert_eq!(v.hidden_profiles, [sketch, copied_sketch]);
+    assert_eq!(v.shown_dimensions, [sketch, copied_sketch]);
+    assert_eq!(s.doc.plane_extents.get(&copied_plane), Some(&[0.0, 0.0, 9.0, 9.0]), "a plane dragged to a size keeps it");
+}
+
+#[test]
+fn a_copy_of_an_assembly_follows_the_parameters_its_parts_were_moved_by() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "dy", "expression": "10 mm"}));
+    let knob = component(&mut s, "Knob");
+    let kid = run(&mut s, "component.create", json!({"name": "Kid", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length":1,"width":1,"height":1,"body_name":"KidBox"}));
+    run(&mut s, "component.activate", json!({"component": knob}));
+    run(&mut s, "occurrence.move", json!({"occurrence": kid["occurrence"], "translate": ["0 mm", "dy", 0]}));
+    let copied = copy(&mut s, knob);
+    let new = copied["component"].as_u64().unwrap();
+    let placement = |s: &Session, owner: u64| s.doc.occurrences.iter().find(|o| o.parent == owner).unwrap().clone();
+    let (source, made) = (placement(&s, knob), placement(&s, new));
+    assert_eq!(made.expressed_moves.len(), 1, "the copy's part keeps the move it was typed with");
+    assert_eq!(made.expressed_moves[0].translate, source.expressed_moves[0].translate);
+    run(&mut s, "parameters.change", json!({"name": "dy", "expression": "25 mm"}));
+    let (source_after, made_after) = (placement(&s, knob), placement(&s, new));
+    let shift =
+        |a: &solidcraft_doc::Mat, b: &solidcraft_doc::Mat| -> Vec<f64> { a.iter().flatten().zip(b.iter().flatten()).map(|(a, b)| b - a).collect() };
+    let moved = shift(&source.transform, &source_after.transform);
+    assert!(moved.iter().any(|d| d.abs() > 1e-9), "the source's part follows the parameter");
+    assert_eq!(shift(&made.transform, &made_after.transform), moved, "the copy's part follows it by as much");
+}
+
+/// #35940, #27695: an imported solid that needs repair, held by a component that did not import
+/// it, is copied as it is, inside its design and into another: the same record apart from its
+/// place, still marked as needing repair. Through STEP it came back as another shape and the
+/// copy was refused.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_copied_import_that_needs_repair_is_the_same_body() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-paste-needs-repair-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("block.step");
+    // The block's edge ends 4e-4 mm off its vertex: the reader keeps it, SMLib's check fails it.
+    let step = include_str!("../../../../tests/step-regressions/block_edge_off_its_face.step")
+        .replace("LENGTH_MEASURE(1.E-6)", "LENGTH_MEASURE(1.E-5)")
+        .replace(
+            "#200=CARTESIAN_POINT('',(0.00000000000000000E0,0.00000000000000000E0,0.00000000000000000E0));",
+            "#200=CARTESIAN_POINT('',(4.00000000000000019E-4,0.00000000000000000E0,0.00000000000000000E0));",
+        )
+        .replace("2.00000000000000004E-3", "0.00000000000000000E0")
+        .replace("#320=EDGE_CURVE('',#220,#228,#300,.T.);", "#320=EDGE_CURVE('',#220,#221,#300,.T.);")
+        .replace("#403=ORIENTED_EDGE('',#332,.F.);", "")
+        .replace(",#403,", ",")
+        .replace("#403=ORIENTED_EDGE('',*,*,#332,.F.);", "")
+        .replace("#441=ORIENTED_EDGE('',*,*,#332,.T.);", "")
+        .replace(",#441,", ",");
+    std::fs::write(&file, step).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": file.to_string_lossy()}));
+    s.settle_import_checks();
+    let name = body_names(&s).remove(0);
+    let part = run(&mut s, "component.create", json!({"name":"Part","grounded":false,"activate":false}));
+    let (component, occurrence) = (part["component"].as_u64().unwrap(), part["occurrence"].as_u64().unwrap());
+    // The body is held by the component with an offset, as the parts of an imported assembly are.
+    let offset = [[0.6, -0.8, 0.0, 7.0], [0.8, 0.6, 0.0, -3.0], [0.0, 0.0, 1.0, 11.0], [0.0, 0.0, 0.0, 1.0]];
+    s.doc_mut().body_components.insert(name.clone(), component);
+    s.doc_mut().body_offsets.insert(name.clone(), offset);
+    s.refresh();
+    let placed = |s: &Session, body: &solidcraft_doc::ModelBody| {
+        s.doc.model_body_offset(body).map_or_else(|| body.body.clone(), |offset| solidcraft_kernel::transform_matrix(&body.body, *offset).unwrap())
+    };
+    let body = s.model.state().body(&name).unwrap().clone();
+    assert_eq!(s.doc.model_body_offset(&body), Some(&offset), "the source body has an offset");
+    let source = placed(&s, &body);
+    let needs_repair = |s: &mut Session, body: &str| {
+        let defects = run(s, "document.inspect", json!({"bodies":"names"}))["defects"].clone();
+        defects.as_array().is_some_and(|all| all.iter().any(|d| d["body"] == body && d["kind"] == "needs_repair"))
+    };
+    assert!(needs_repair(&mut s, &name), "the source needs repair");
+
+    let check = |s: &mut Session, component: u64| {
+        let state = s.model.state();
+        let copy = state.bodies.iter().find(|b| s.doc.model_body_component(b) == component).unwrap().clone();
+        assert!(placed(s, &copy).same_content(&source), "the copy holds the source's own record");
+        assert!(needs_repair(s, &copy.name), "the copy is marked as the source is");
+        // The design saved and opened again holds the same body.
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(placed(&reopened, reopened.model.state().body(&copy.name).unwrap()).same_content(&source));
+    };
+    let copied = copy(&mut s, component)["component"].as_u64().unwrap();
+    check(&mut s, copied);
+
+    let foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap()));
+    let mut target = Session { foreign_copy, ..Session::default() };
+    run(&mut target, "component.paste_from_design", json!({}));
+    let pasted = target.model.state().bodies[0].clone();
+    let component = target.doc.model_body_component(&pasted);
+    check(&mut target, component);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

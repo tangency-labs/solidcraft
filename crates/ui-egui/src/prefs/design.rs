@@ -308,8 +308,6 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         origin_plane_names(app, ui, label_width);
         viewport_grid(app, ui, label_width);
         ui_kit::settings_section(ui, "forms", tr!(app, "prefs.forms"), |ui| {
-            let response = setting::forms_compact_editor(app, ui).backing_on_hover_text(tr!(app, "prefs.forms_compact_editor_help"));
-            crate::scenario::publish_target("prefs:forms_compact_editor", response.rect);
             let response = setting::forms_drag_feedback(app, ui).backing_on_hover_text(tr!(app, "prefs.forms_drag_feedback_help"));
             crate::scenario::publish_target("prefs:forms_drag_feedback", response.rect);
             if cfg!(not(target_arch = "wasm32")) {
@@ -319,7 +317,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             setting::forms_greedy_selection(app, ui);
             let response = setting::forms_preserve_selection(app, ui).backing_on_hover_text(tr!(app, "prefs.forms_preserve_selection_help"));
             crate::scenario::publish_target("prefs:forms_preserve_selection", response.rect);
-            let response = setting::forms_region_selection(app, ui).backing_on_hover_text(tr!(app, "forms.prototype.region_help"));
+            let help = crate::tool_modifiers::mac_key_names(ui.ctx(), tr!(app, "forms.prototype.region_help")).into_owned();
+            let response = setting::forms_region_selection(app, ui).backing_on_hover_text(help);
             crate::scenario::publish_target("prefs:forms_region_selection", response.rect);
             setting::forms_match_adjacent(app, ui);
             setting::forms_surface_partition(app, ui);

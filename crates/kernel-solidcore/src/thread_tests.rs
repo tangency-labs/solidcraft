@@ -1,12 +1,13 @@
 //! Booleans with helical tools: faceted (modelled threads), and B-rep cuts by screw sweeps.
 
 use cad_geom::det::DetMath;
+use cad_geom::helix_mesh::sweep_helix_mesh;
 use std::f64::consts::PI;
 
 use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::MeshGeom;
 
-use crate::{BoolOp, cylinder, faceted_boolean, sweep_helix_mesh};
+use crate::{BoolOp, cylinder, faceted_boolean};
 
 /// A trapezoid groove screwed into a shaft: the result is closed, and the volume removed is
 /// the section's 2π∫r dA per turn over the turns inside the shaft.
@@ -175,6 +176,18 @@ fn a_ring_past_the_sweeps_limits_is_refused_past_a_free_end_too() {
     assert_eq!(past, over, "refused alike past the free end");
     // Within the limits the free end is still answered from the box.
     assert!(!crate::material_in_ring(&shaft, &c, 0.0, 1e3, above).unwrap());
+}
+
+/// Picking and measuring a thread face must not request any display tessellation.
+#[test]
+fn thread_face_query_does_not_tessellate() {
+    let body = cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 4.0, 12.0).unwrap().keeping_meshes();
+    let before = body.cached_mesh_count();
+    let face = crate::cylinder_face_at(&body, Vec3::new(4.0, 0.0, 2.0)).unwrap();
+    assert_eq!(body.cached_mesh_count(), before);
+    // The circular rims of this cylinder are the planes z=0 and z=12.
+    assert_eq!(face.start, 0.0);
+    assert_eq!(face.end, 12.0);
 }
 
 mod screwed_box_tunnel {
