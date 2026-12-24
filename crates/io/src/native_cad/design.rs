@@ -481,7 +481,11 @@ impl Builder {
         if self.bodies.contains_key(body) {
             return Err(format!("{name}: a copied shape after its body's first solid is not rebuilt yet"));
         }
-        let mut records = arenas.stored.after(id).ok_or_else(|| format!("{name}: the file stores no shape for it"))?;
+        let mut records = arenas
+            .stored
+            .after(id)
+            .ok_or_else(|| format!("{name}: the file stores no shape for it"))?
+            .map_err(|why| format!("{name}: its stored shape could not be read: {why}"))?;
         one_solid(name, &records)?;
         let object = arenas.placements.get(short(id)).copied().unwrap_or(IDENTITY);
         let placed = solidcraft_doc::mat_mul(&column_major(&self.frame), &column_major(&object));

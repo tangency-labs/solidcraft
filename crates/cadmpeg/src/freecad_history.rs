@@ -74,8 +74,9 @@ impl Decoded {
     /// file's bodies are: a state the design stores (FreeCAD keeps the shape after each member of
     /// a PartDesign body that builds its solid), else a current state of the model at that
     /// position (the shape after a body's Tip is the body's own; an object outside a body has
-    /// its own). `None` when the file keeps no state there.
-    pub(crate) fn state_after(&self, id: &str) -> Option<solidcraft_kernel::ImportRecords> {
+    /// its own). `None` when the file keeps no state there; an error, the reason, when a body of
+    /// the state was not read: the bodies that were read are not the shape.
+    pub(crate) fn state_after(&self, id: &str) -> Option<Result<solidcraft_kernel::ImportRecords, String>> {
         let ir = &self.0;
         let limits = cadmpeg_core::decode::ResourceLimits::default();
         let stored = ir
@@ -96,7 +97,11 @@ impl Decoded {
         shape.tolerances = ir.tolerances;
         shape.geometry = state.records().clone();
         let product = id.rsplit_once('#').map_or(id, |(_, n)| n);
-        Some(crate::records::traced_records_with(&shape, product, "FreeCAD", false, false, None).0)
+        let (records, _, refused) = crate::records::traced_records_with(&shape, product, "FreeCAD", false, false, None);
+        Some(match refused.into_iter().next() {
+            Some(lost) => Err(lost.reason),
+            None => Ok(records),
+        })
     }
 
     /// Whether the model's current state after feature `id` holds bodies and the file hides every
@@ -292,4 +297,38 @@ fn edge_point(ir: &CadIr, index: &ModelIndex<'_>, work: &WorkBudget, id: &str) -
     let t = 0.5 * (a + b);
     let p = finite_or_refusal(EvaluationAdmission::Standard.within_work_slice(work, |adm| model_curve_point_by_id(adm, index, curve, t))).ok()??;
     Some(Vec3::new(p.x, p.y, p.z))
+}
+
+#[cfg(test)]
+mod tests {
+    use cadmpeg_ir::ids::{BodyId, RegionId, ShellId};
+    use cadmpeg_ir::topology::Region;
+
+    use super::*;
+
+    const BASED_FCSTD: &[u8] = include_bytes!("../../io/src/native_cad/fixtures/based.FCStd");
+
+    /// A stored state with a body whose B-rep is not read is an error with the reason: the body
+    /// that was read is not given as the whole shape, which a base feature would then be built
+    /// from.
+    #[test]
+    fn a_stored_state_with_a_body_not_read_is_an_error() {
+        let (mut ir, _) = read_design("based.FCStd", BASED_FCSTD, u64::MAX).unwrap();
+        let id = "fcstd:design:feature#BaseFeature001";
+        let whole = Decoded(ir.clone()).state_after(id).unwrap().unwrap();
+        assert_eq!(whole.bodies.len(), 1);
+        // A second body in that state, on a region the model does not have: not read.
+        let mut lost = ir.geometry.bodies[0].clone();
+        lost.id = BodyId::try_from("test:lost:body#0".to_string()).unwrap();
+        ir.geometry.regions.push(Region::new(
+            RegionId::try_from("test:lost:region#0".to_string()).unwrap(),
+            lost.id.clone(),
+            vec![ShellId::try_from("test:lost:shell#0".to_string()).unwrap()],
+        ));
+        let state = ir.design.scopes.iter_mut().flat_map(|s| &mut s.current).find(|c| after(&c.at, id)).unwrap();
+        state.bodies.push(lost.id.clone());
+        ir.geometry.bodies.push(lost);
+        let partial = Decoded(ir).state_after(id).unwrap();
+        assert!(partial.as_ref().is_err_and(|why| !why.is_empty()), "{:?}", partial.map(|r| r.bodies.len()));
+    }
 }

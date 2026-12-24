@@ -686,7 +686,7 @@ fn every_feature_type_that_is_not_rebuilt_is_named() {
 #[test]
 fn a_base_feature_that_cannot_start_a_body_is_refused_with_why() {
     let based = convert::history("based.FCStd", BASED_FCSTD).unwrap();
-    let solid = based.stored.after("fcstd:design:feature#BaseFeature").unwrap();
+    let solid = based.stored.after("fcstd:design:feature#BaseFeature").unwrap().unwrap();
     assert_eq!(design::one_solid("Base", &solid), Ok(()));
     let mut none = solid.clone();
     none.bodies.clear();

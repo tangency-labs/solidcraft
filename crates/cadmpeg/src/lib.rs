@@ -101,8 +101,9 @@ impl StoredShapes {
     /// The shape the file stores for the state after feature `id`, as B-rep records in the
     /// feature's own coordinates, to be placed as [`DesignHistory::placements`] places the
     /// feature. `None` when the file stores no state there. A panic inside cadmpeg or the kernel
-    /// is `None` too.
-    pub fn after(&self, id: &str) -> Option<solidcraft_kernel::ImportRecords> {
+    /// is `None` too. An error, the reason, when a body of the state was not read: the bodies
+    /// that were read are not the shape.
+    pub fn after(&self, id: &str) -> Option<Result<solidcraft_kernel::ImportRecords, String>> {
         let file = self.0.as_deref()?;
         solidcraft_kernel::guard("cadmpeg stored shape", || Ok(file.state_after(id))).ok().flatten()
     }
