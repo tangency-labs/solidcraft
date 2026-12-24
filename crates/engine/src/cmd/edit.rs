@@ -1494,10 +1494,13 @@ fn step_marker(s: &mut Session, cmd: &str, direction: i32) -> Result<Value> {
     let n = s.doc.features.len();
     let at = s.doc.marker.unwrap_or(n);
     let to = if direction < 0 { at.saturating_sub(1) } else { at.saturating_add(1).min(n) };
-    s.doc_mut().marker = match to {
-        k if k < n => Some(k),
-        _ => None,
-    };
+    set_marker(
+        s,
+        match to {
+            k if k < n => Some(k),
+            _ => None,
+        },
+    );
     s.clear_selection();
     reply(cmd, TimelineMarkerResult { marker: s.doc.marker.unwrap_or(n), features: n, param_warnings: Vec::new() })
 }
@@ -1513,6 +1516,15 @@ fn roll_to_start(s: &mut Session, _p: &Value) -> Result<Value> {
 /// for the same reason.
 fn roll_to_end(s: &mut Session, _p: &Value) -> Result<Value> {
     move_marker(s, &json!({"position": "end"}), "timeline.roll_to_end")
+}
+
+/// Put the history marker at `marker`. A marker that stays leaves the design untouched: borrowing it
+/// mutably would copy it, and the command would then count as a change that adds an undo step and
+/// ends what Redo can bring back (#33710).
+fn set_marker(s: &mut Session, marker: Option<usize>) {
+    if s.doc.marker != marker {
+        s.doc_mut().marker = marker;
+    }
 }
 
 /// `timeline.rollback` and `timeline.roll_to`, refusing in the name of the one asked for (#4712).
@@ -1546,10 +1558,13 @@ fn move_marker(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
             }
         },
     };
-    s.doc_mut().marker = match pos {
-        Some(k) if k < n => Some(k),
-        _ => None,
-    };
+    set_marker(
+        s,
+        match pos {
+            Some(k) if k < n => Some(k),
+            _ => None,
+        },
+    );
     s.clear_selection();
     reply(cmd, TimelineMarkerResult { marker: s.doc.marker.unwrap_or(n), features: n, param_warnings: Vec::new() })
 }
