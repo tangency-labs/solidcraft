@@ -179,6 +179,7 @@ are the geometry tests that took over about 45 s on a CI runner, the certified-g
 fixed sample (`a_sample_of_the_corpus_names_alike_every_build_and_fails_where_a_reference_is_gone`):
 
 - `solidcraft-cli`: `naming_corpus::corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone`
+  (a merge batch that changes an example design or this test runs it too)
 - `solidcraft-engine`: `tests::blend_fit::a_sliver_rim_along_a_round_on_an_extended_spline_wall_is_certified`,
   `tests::hostile_params_never_panic`,
   `cmd::features_more::tests::a_tapered_text_joins_a_block_on_its_face_or_hanging_over_its_edge`,

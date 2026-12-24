@@ -874,7 +874,9 @@ fn a_sample_of_the_corpus_names_alike_every_build_and_fails_where_a_reference_is
     check(designs, false);
 }
 
-/// The whole corpus. Nightly only (`.config/nextest.toml`); every merge checks [`SAMPLE`].
+/// The whole corpus. Nightly (`.config/nextest.toml`) and in a merge batch that changes an example
+/// design or this file (`naming_corpus_paths` in `.github/workflows/ci.yml`); every merge checks
+/// [`SAMPLE`].
 #[test]
 fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
     let designs = designs();

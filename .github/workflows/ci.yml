@@ -197,6 +197,9 @@ jobs:
       # alone), in Reference tests.
       python: ${{ steps.paths.outputs.python }}
       typescript: ${{ steps.paths.outputs.typescript }}
+      # A merge batch that changes an example design: Native Linux tests also runs the whole naming
+      # corpus, which other batches leave to the nightly run.
+      naming_corpus: ${{ steps.paths.outputs.naming_corpus }}
       doctests: ${{ steps.paths.outputs.doctests }}
       # Cargo.lock or a Cargo.toml changed (pull requests and merge groups): Dependency advisories.
       deps: ${{ steps.paths.outputs.deps }}
@@ -359,6 +362,11 @@ jobs:
           typescript_paths() {
             if grep -qzE '^(typescript/|xtask/src/(typescript|python)\.rs$|scripts/ci/typescript-client\.sh$|crates/engine/src/schema/)' "$1"; then typescript=true; fi
           }
+          # Whether the NUL-separated paths in $1 reach the naming corpus test through its largest set
+          # of designs, the example designs, or change the test itself (naming_corpus).
+          naming_corpus_paths() {
+            if grep -qzE '^(examples/((acceptance|regressions|demo)/)?[^/]+\.json|apps/solidcraft-cli/tests/naming_corpus\.rs)$' "$1"; then naming_corpus=true; fi
+          }
           # Whether the NUL-separated paths in $1 (the diff $2..$3) change what the build jobs' caches
           # are keyed on, and which (cache_key): rust-cache hashes the toolchain file and the lockfile,
           # and this workflow installs the toolchain and names the caches. Of ci.yml only the lines
@@ -501,6 +509,7 @@ jobs:
               solidcore_paths "$RUNNER_TEMP/ci-paths"
               python_paths "$RUNNER_TEMP/ci-paths"
               typescript_paths "$RUNNER_TEMP/ci-paths"
+              naming_corpus_paths "$RUNNER_TEMP/ci-paths"
               if [ "$gpu_paths" = false ] && group_has_render_label "$GROUP_BASE_SHA..$GROUP_HEAD_SHA"; then
                 gpu_paths=true
               fi
@@ -758,6 +767,7 @@ jobs:
             echo "oracle=$oracle"
             echo "python=$python"
             echo "typescript=$typescript"
+            echo "naming_corpus=${naming_corpus:-false}"
             echo "doctests=$doctests"
             echo "deps=$deps"
             echo "wasm=$wasm"
@@ -1304,6 +1314,7 @@ jobs:
           FULL: ${{ needs.changes.outputs.full }}
           PACKAGES: ${{ needs.changes.outputs.packages }}
           GPU_SHARDS: ${{ needs.changes.outputs.gpu }}
+          NAMING_CORPUS: ${{ needs.changes.outputs.naming_corpus }}
           WARM_DISK: ${{ steps.target.outputs.warm }}
         run: |
           # Pull requests skip the heavy and the nightly tests (the `ci` profile's default-filter in
@@ -1346,6 +1357,11 @@ jobs:
             scope=(); for p in $PACKAGES; do scope+=(-p "$p"); done
             read -ra pkgs <<< "$PACKAGES"
             flags=$(python3 -I scripts/ci/affected.py --test-targets "${pkgs[@]}"); read -ra kinds <<< "$flags"
+          fi
+          # A batch that changes an example design runs the whole naming corpus too (nightly otherwise):
+          # a design it cannot load or name then fails its batch, not the next nightly run.
+          if [ "$profile" = ci-merge ] && [ "$NAMING_CORPUS" = true ]; then
+            base="($base) | (package(=solidcraft-cli) & binary(=naming_corpus))"
           fi
           # The GPU path tracer's tests run in their own job (GPU path tests): one at a time, they
           # took about 36 of this job's 45 minutes.
