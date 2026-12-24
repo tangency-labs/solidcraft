@@ -25,6 +25,10 @@ class SolidCraftError(RuntimeError):
     """A tool or command that SolidCraft refused or that failed; the message is SolidCraft's."""
 
 
+class ServerExited(SolidCraftError):
+    """The MCP server closed its output before replying."""
+
+
 def _version_tuple(text: str) -> tuple[int, int] | None:
     m = re.search(r"(\d+)\.(\d+)", text)
     return (int(m.group(1)), int(m.group(2))) if m else None
@@ -169,6 +173,9 @@ class Client:
                 self.close()
             raise
 
+    def is_running(self) -> bool:
+        return self._p.poll() is None
+
     def _send(self, msg: dict) -> None:
         if self._p.stdin is None:
             raise SolidCraftError("the SolidCraft MCP server has no input")
@@ -183,7 +190,7 @@ class Client:
             while True:
                 line = self._p.stdout.readline() if self._p.stdout else ""
                 if not line:
-                    raise SolidCraftError("the SolidCraft MCP server exited")
+                    raise ServerExited("the SolidCraft MCP server exited")
                 msg = json.loads(line)
                 if msg.get("id") != n:
                     continue

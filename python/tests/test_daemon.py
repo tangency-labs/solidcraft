@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
-from solidcraft import _daemon
+from solidcraft import _daemon, _mcp
 
 
 @pytest.fixture
@@ -111,8 +115,7 @@ def test_stop_command_closes_the_connection(monkeypatch):
     from solidcraft import __main__
 
     remote = Mock()
-    monkeypatch.setattr(__main__, "daemon_running", lambda: True)
-    monkeypatch.setattr(__main__, "Remote", lambda: remote)
+    monkeypatch.setattr(__main__, "connect_daemon", lambda: remote)
     assert __main__.main(["stop"]) == 0
     remote.stop.assert_called_once()
     remote.close.assert_called_once()
@@ -154,3 +157,191 @@ def test_remote_closes_the_socket_even_if_the_stream_fails(endpoint):
     stream.close.side_effect = OSError("flush failed")
     remote.close()
     sock.close.assert_called_once()
+
+
+@pytest.fixture
+def running(tmp_path, monkeypatch):
+    path = tmp_path / "session.json"
+    monkeypatch.setenv("SOLIDCRAFT_SESSION", str(path))
+    child = Mock()
+    child.poll.return_value = None
+    child.stdout.readline.return_value = '{"id":1,"result":{}}'
+    monkeypatch.setattr(_mcp.subprocess, "Popen", Mock(return_value=child))
+    ready = threading.Event()
+    with ThreadPoolExecutor() as pool:
+        task = pool.submit(_daemon.serve, [], path, cli="test-cli", ready=ready)
+        try:
+            assert ready.wait(5)
+            yield child, path, task
+        finally:
+            if not task.done() and path.exists():
+                with closing(_daemon.Remote()) as remote:
+                    remote.stop()
+            task.result(timeout=5)
+
+
+def test_ended_child_reports_recovery_and_can_still_stop(running, capsys):
+    import solidcraft
+    from solidcraft import __main__
+
+    child, _, task = running
+    assert _daemon.daemon_running()
+    assert __main__.main(["status"]) == 0
+    with closing(_daemon.Remote()) as remote:
+        child.poll.return_value = -9
+        assert __main__.main(["status"]) == 1
+        assert not _daemon.daemon_running()
+        message = "SolidCraft has ended"
+        out = capsys.readouterr().out
+        assert message in out and "solidcraft-session stop" in out and "solidcraft-session serve" in out
+        with pytest.raises(_daemon.SolidCraftError, match=message):
+            solidcraft.session()
+        with pytest.raises(_daemon.SolidCraftError, match=message):
+            remote.call_tool("measure", {})
+    assert __main__.main(["stop"]) == 0
+    task.result(timeout=5)
+
+
+@pytest.mark.parametrize("failure", ["broken pipe", "eof"])
+def test_child_lost_during_a_call_marks_the_session_ended(running, failure):
+    child, _, _ = running
+    with closing(_daemon.Remote()) as remote:
+        child.stdout.readline.return_value = '{"id":2,"error":"bad command"}'
+        with pytest.raises(_daemon.SolidCraftError, match="bad command"):
+            remote.call_tool("solid.box", {})
+        assert _daemon.daemon_running()
+        if failure == "broken pipe":
+            child.stdin.write.side_effect = BrokenPipeError()
+        else:
+            child.stdout.readline.return_value = ""
+        with pytest.raises(_daemon.SolidCraftError, match="SolidCraft has ended"):
+            remote.call_tool("measure", {})
+        assert not _daemon.daemon_running()
+
+
+def test_second_serve_preserves_the_first_session(running, capsys):
+    from solidcraft import __main__
+
+    _, path, _ = running
+    original = path.read_bytes()
+    assert __main__.main(["serve"]) == 1
+    assert "already running" in capsys.readouterr().err
+    assert path.read_bytes() == original
+    _mcp.subprocess.Popen.assert_called_once()
+    assert _daemon.daemon_running()
+
+
+def test_concurrent_serve_is_refused_before_publication(tmp_path, daemon):
+    _, server = daemon
+    path = tmp_path / "session.json"
+    binding = threading.Event()
+    release = threading.Event()
+
+    def bind():
+        binding.set()
+        assert release.wait(5)
+
+    server.bind.side_effect = bind
+    with ThreadPoolExecutor() as pool:
+        first = pool.submit(_daemon.serve, [], path)
+        try:
+            assert binding.wait(5)
+            assert not path.exists()
+            with pytest.raises(_daemon.SolidCraftError, match="already running"):
+                _daemon.serve([], path)
+            _daemon.Client.assert_called_once()
+        finally:
+            release.set()
+            first.result()
+    assert not list(tmp_path.iterdir())
+
+
+def test_serve_checks_existing_daemon_and_can_replace_a_stale_endpoint(endpoint, daemon):
+    path, sock = endpoint
+    original = path.read_bytes()
+    stream = sock.makefile.return_value
+    stream.readline.return_value = b'{"result":{"server_version":"1"}}\n'
+    with pytest.raises(_daemon.SolidCraftError, match="already running"):
+        _daemon.serve([], path)
+    assert path.read_bytes() == original
+    _daemon.Client.assert_not_called()
+    _daemon.socket.create_connection.side_effect = ConnectionRefusedError()
+    _daemon.serve([], path)
+    _daemon.Client.assert_called_once()
+    assert not path.exists()
+
+
+def test_unresponsive_daemon_is_not_replaced_or_mistaken_for_no_session(endpoint, daemon, monkeypatch, capsys):
+    import solidcraft
+    from solidcraft import __main__
+
+    path, sock = endpoint
+    monkeypatch.setenv("SOLIDCRAFT_SESSION", str(path))
+    original = path.read_bytes()
+    sock.makefile.return_value.readline.side_effect = TimeoutError()
+    with pytest.raises(_daemon.SolidCraftError, match="could not get information"):
+        _daemon.serve([], path)
+    with pytest.raises(_daemon.SolidCraftError, match="could not get information"):
+        solidcraft.session()
+    assert __main__.main(["status"]) == 1
+    assert "could not get information" in capsys.readouterr().err
+    assert path.read_bytes() == original
+    _daemon.Client.assert_not_called()
+
+
+def test_endpoint_permission_error_is_not_mistaken_for_no_session(endpoint, monkeypatch):
+    import solidcraft
+
+    path, sock = endpoint
+    monkeypatch.setenv("SOLIDCRAFT_SESSION", str(path))
+    original = path.read_bytes()
+    read_text = Path.read_text
+
+    def read(p, *args, **kwargs):
+        if p == path:
+            raise PermissionError("permission denied")
+        return read_text(p, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read)
+    with pytest.raises(_daemon.SolidCraftError, match="permission denied"):
+        solidcraft.session()
+    with pytest.raises(_daemon.SolidCraftError, match="permission denied"):
+        _daemon.serve([], path)
+    sock.makefile.assert_not_called()
+    assert path.read_bytes() == original
+
+
+def test_stop_waits_for_child_and_releases_claim(running):
+    from solidcraft import __main__
+
+    child, path, task = running
+    closing_child = threading.Event()
+    release = threading.Event()
+
+    def wait(timeout):
+        closing_child.set()
+        assert release.wait(5)
+        return 0
+
+    child.wait.side_effect = wait
+    with ThreadPoolExecutor() as pool:
+        stop = pool.submit(__main__.main, ["stop"])
+        try:
+            assert closing_child.wait(5)
+            assert not stop.done()
+        finally:
+            release.set()
+        assert stop.result(timeout=5) == 0
+    assert not path.exists()
+    assert not path.with_name(path.name + ".lock").exists()
+    task.result(timeout=5)
+
+
+def test_stop_reports_a_missing_confirmation(endpoint):
+    path, sock = endpoint
+    stream = sock.makefile.return_value
+    stream.readline.side_effect = [b'{"result":{}}\n', TimeoutError()]
+    with closing(_daemon.Remote(path)) as remote:
+        with pytest.raises(_daemon.SolidCraftError, match="could not stop"):
+            remote.stop()
+    sock.settimeout.assert_called_with(_daemon._STOP_TIMEOUT)
