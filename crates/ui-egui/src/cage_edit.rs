@@ -319,8 +319,9 @@ impl Cage<'_> {
     /// The point, else the line, under `pos`: of those behind the model or of those that are not.
     /// The screen maths is the shared one: the viewport's glyph pick, the Forms editor's segment hit.
     fn wire(&self, proj: &Proj, pos: Pos2, behind: bool) -> Option<Part> {
-        let from = proj.cam.eye();
-        let eye = |p: Vec3| form_maths::distance2(p, from);
+        let (from, back) = (proj.cam.eye(), proj.cam.back());
+        // A parallel view shows what is behind the eye too: there the depth along the view counts.
+        let depth = |p: Vec3| if proj.cam.fov > 0.0 { form_maths::distance2(p, from) } else { form_maths::component_along(from - p, back) };
         let projection = Projection { matrix: proj.vp.0, origin: [proj.rect.left(), proj.rect.top()], size: [proj.rect.width(), proj.rect.height()] };
         let pixel = [pos.x, pos.y];
         let point = || {
@@ -332,7 +333,7 @@ impl Cage<'_> {
             let near = shown.filter_map(|k| {
                 let p = *self.points.get(k)?;
                 let (d2, _) = form_maths::segment_hit(projection, pixel, [p, p])?;
-                (d2 <= POINT_REACH * POINT_REACH && (self.behind)(proj, k) == behind).then(|| (k, d2.max(0.0).sqrt(), eye(p)))
+                (d2 <= POINT_REACH * POINT_REACH && (self.behind)(proj, k) == behind).then(|| (k, d2.max(0.0).sqrt(), depth(p)))
             });
             front(near.collect()).map(Part::Point)
         };
@@ -340,7 +341,7 @@ impl Cage<'_> {
             let near = self.lines.iter().enumerate().filter(|_| self.pickable.lines).filter_map(|(k, line)| {
                 let [a, b] = *line;
                 let (d2, at) = form_maths::segment_hit(projection, pixel, [*self.points.get(a)?, *self.points.get(b)?])?;
-                (d2 <= LINE_REACH * LINE_REACH && self.line_behind(proj, line) == behind).then(|| (k, d2.max(0.0).sqrt(), eye(at)))
+                (d2 <= LINE_REACH * LINE_REACH && self.line_behind(proj, line) == behind).then(|| (k, d2.max(0.0).sqrt(), depth(at)))
             });
             let found = if self.closed { front(near.collect()) } else { near.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(k, ..)| k) };
             found.map(Part::Line)
@@ -446,8 +447,8 @@ impl Cage<'_> {
     }
 }
 
-/// The nearest on screen of `near` (index, distance on screen, distance to the eye); of those
-/// within [`SAME_PLACE`] of it, the one nearest the eye.
+/// The nearest on screen of `near` (index, distance on screen, depth in the view); of those within
+/// [`SAME_PLACE`] of it, the one in front.
 fn front(near: Vec<(usize, f32, f64)>) -> Option<usize> {
     let best = near.iter().map(|(_, d, _)| *d).min_by(f32::total_cmp)?;
     near.into_iter().filter(|(_, d, _)| *d <= best + SAME_PLACE).min_by(|a, b| a.2.total_cmp(&b.2)).map(|(k, ..)| k)
@@ -502,6 +503,18 @@ mod tests {
         assert_eq!(front(vec![(0, 0.2, 900.0), (1, 0.9, 100.0), (2, 1.5, 1.0)]), Some(1));
         assert_eq!(front(vec![(0, 3.0, 1.0), (1, 0.5, 900.0)]), Some(1));
         assert_eq!(front(Vec::new()), None);
+    }
+
+    #[test]
+    fn a_parallel_view_picks_the_point_in_front_also_where_both_are_behind_the_eye() {
+        let cam = solidcraft_viewport::Camera { fov: 0.0, distance: 10.0, ..Default::default() };
+        let rect = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let proj = Proj { cam, vp: cam.view_proj(4.0 / 3.0, 100.0), rect, bounds: None };
+        let points = [cam.target - cam.back() * 5.0, cam.target + cam.back() * 30.0];
+        with_square(false, |square| {
+            let cage = Cage { points: &points, closed: true, lines: &[], squares: &[], ..*square };
+            assert_eq!(cage.hit(&proj, rect.center()), Some(Part::Point(1)));
+        });
     }
 
     #[test]

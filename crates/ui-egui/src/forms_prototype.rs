@@ -484,6 +484,16 @@ pub(crate) fn command_completed(app: &mut SolveApp, id: &str) {
         app.forms_prototype.hover = None;
     }
 }
+/// The box round the points of the Form being edited, which its surface stays inside. It is no body
+/// of the scene, and a parallel view shows it behind the eye too, where [`Proj::ray`] has to start.
+pub(crate) fn bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb3 {
+    let mut bounds = solidcraft_engine::geom::Aabb3::EMPTY;
+    for p in app.session.forms_prototype.iter().flat_map(|form| form.control_positions()) {
+        bounds.add(p);
+    }
+    bounds
+}
+
 pub(crate) fn fit(app: &mut SolveApp) {
     frame(app, app.cam);
 }
@@ -2464,14 +2474,20 @@ mod tests {
     /// behind can have its middle nearer to the eye.
     #[test]
     fn a_cage_face_is_picked_where_the_pointers_ray_first_meets_the_cage() {
-        for (dimensions, segments, aim) in [([200, 200, 10], [2, 2, 1], 0.0), ([200, 200, 10], [2, 2, 1], 80.0), ([200, 20, 20], [2, 1, 1], 80.0)] {
+        for (dimensions, segments, aim, zoom) in [
+            ([200, 200, 10], [2, 2, 1], 0.0, 0.4),
+            ([200, 200, 10], [2, 2, 1], 80.0, 0.4),
+            ([200, 20, 20], [2, 1, 1], 80.0, 0.4),
+            ([40, 40, 40], [2, 2, 2], 0.0, 0.05),
+            ([40, 40, 40], [2, 2, 2], 0.0, 0.02),
+        ] {
             let mut app = SolveApp::new(Default::default(), Default::default());
             app.session.execute("form.prototype.create", &json!({"primitive":"box","dimensions":dimensions,"segments":segments,"levels":2})).unwrap();
             app.ui.forms_cage = true;
             app.forms_prototype.cage_shown = true;
             app.forms_prototype.pick = Pick::Face;
             fit(&mut app);
-            app.cam.distance *= 0.4;
+            app.cam.distance *= zoom;
             app.cam.target.x += aim;
             let form = app.session.forms_prototype.as_ref().unwrap();
             let (points, faces) = (form.control_positions(), form.logical.faces.clone());
@@ -2486,7 +2502,11 @@ mod tests {
                 app.cam.pitch = pitch;
                 let proj = crate::viewport::projection(&app, Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0)));
                 for at in (0..18).flat_map(|x| (0..14).map(move |y| Pos2::new(x as f32 * 50.0 + 25.0, y as f32 * 50.0 + 25.0))) {
-                    let (origin, direction) = proj.ray(at);
+                    let (mut origin, direction) = proj.ray(at);
+                    if proj.cam.fov <= 0.0 {
+                        // A parallel view shows what is behind the eye too.
+                        origin -= direction * 1000.0;
+                    }
                     let (o, d) = (array(origin), array(direction));
                     let span = |k: usize| {
                         let (a, b) = ((low[k] - o[k]) / d[k], (high[k] - o[k]) / d[k]);
@@ -2514,6 +2534,46 @@ mod tests {
             }
             assert!(checked > 1000, "only {checked} places on the cage");
         }
+    }
+    /// In a parallel view the eye can be anywhere along the view without changing the picture, and so
+    /// without changing what is picked. Zoomed in, it is inside the Form or past it.
+    #[test]
+    fn a_parallel_view_picks_the_same_wherever_along_it_the_eye_is() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[2,2,2],"levels":2})).unwrap();
+        app.forms_prototype.cage_shown = true;
+        app.cam.fov = 0.0;
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0));
+        let mut picked = [0; 6];
+        let views = [(0.4, 0.5), (2.2, 0.9), (4.0, 0.2)];
+        for ((zoom, side), (yaw, pitch)) in
+            [1.0, 0.3, 0.05, 0.02].into_iter().flat_map(|zoom| [(zoom, 1.0), (zoom, -1.0)]).flat_map(|at| views.map(|view| (at, view)))
+        {
+            fit(&mut app);
+            app.cam.distance *= zoom;
+            app.cam.yaw = yaw;
+            app.cam.pitch = pitch;
+            // Look at a corner of the cage, where points, lines and faces are all near: one in front, and
+            // the one across from it, with the whole Form before it.
+            app.cam.target = app.session.forms_prototype.as_ref().unwrap().control_positions()[0] * side;
+            for (kind, (cage, pick)) in
+                [false, true].into_iter().flat_map(|cage| [Pick::Vertex, Pick::Edge, Pick::Face].map(|pick| (cage, pick))).enumerate()
+            {
+                app.ui.forms_cage = cage;
+                app.forms_prototype.pick = pick;
+                let near = crate::viewport::projection(&app, rect);
+                let target = app.cam.target;
+                app.cam.target = target + app.cam.back() * 500.0;
+                let far = crate::viewport::projection(&app, rect);
+                app.cam.target = target;
+                for at in (0..15).flat_map(|x| (0..11).map(move |y| Pos2::new(x as f32 * 59.0 + 33.3, y as f32 * 61.0 + 41.7))) {
+                    let found = surface::nearest(&app, &near, at);
+                    assert_eq!(found, surface::nearest(&app, &far, at), "cage {cage}, kind {kind} at {at:?}, zoom {zoom}, turned {yaw}");
+                    picked[kind] += usize::from(found.is_some());
+                }
+            }
+        }
+        assert!(picked.iter().all(|n| *n >= 5), "{picked:?}");
     }
     /// With the Edges filter, an arrow drawn over a line of the Form's far side keeps the press.
     #[test]
