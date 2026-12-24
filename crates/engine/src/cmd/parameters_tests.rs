@@ -3003,6 +3003,66 @@ fn namespace_dimensions_define_qualified_users_and_reserve_roots_for_driven_name
     assert_eq!(opened.user_parameter_groups.membership("servo.width"), Some(group));
 }
 
+/// `1 000` read 0 and `2 500` read 1000, `1,000.5` read 0.5: a thousands separator typed in a
+/// value was taken for a product, and no command said so. Each is refused, and a refusal changes nothing.
+#[test]
+fn a_value_typed_with_a_thousands_separator_is_refused_and_changes_nothing() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
+    let before = run(&mut s, "parameters.list", json!({}));
+    for typed in ["1 000", "2 500 mm", "1,000.5 mm"] {
+        let added = err(&mut s, "parameters.add", json!({"name": "q", "expression": typed}));
+        assert!(added.contains("write the digits without a space") || added.contains("one decimal mark"), "{typed}: {added}");
+        let changed = err(&mut s, "parameters.change", json!({"name": "w", "expression": typed}));
+        assert_eq!(added.replace("parameters.add", "parameters.change"), changed, "{typed}");
+        err(&mut s, "solid.box", json!({"length": typed, "width": 10, "height": 10}));
+    }
+    assert_eq!(run(&mut s, "parameters.list", json!({})), before);
+    assert_eq!(run(&mut s, "expr.evaluate", json!({"expression": "1000"}))["value"], json!(1000.0));
+    assert_eq!(volume(&mut s), 0.0);
+}
+
+/// A design saved by 0.69.0 with `2 500 mm` as a box's length and `1,000.5 mm` as a parameter was
+/// built as 1000 and 0.5 mm. It opens built that way, says what the two values were read as, and
+/// still follows its parameters. Only giving such a value is refused.
+#[test]
+fn a_design_saved_with_thousands_separators_opens_as_built_and_warns() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thousands-separator-0.69.0.sc");
+    let mut s = Session::default();
+    let said = run(&mut s, "doc.open", json!({"path": path})).to_string();
+    assert!(said.contains("d1: `2 500` multiplies 2 by 500 (1000)"), "{said}");
+    assert!(said.contains("thin: bad number `1,000.5`"), "{said}");
+    assert!((volume(&mut s) - 5000.0).abs() < 1e-6, "{}", volume(&mut s));
+    run(&mut s, "parameters.change", json!({"name": "tall", "expression": "12 mm"}));
+    assert!((volume(&mut s) - 6000.0).abs() < 1e-6, "{}", volume(&mut s));
+    let again = err(&mut s, "parameters.change", json!({"name": "d1", "expression": "2 500 mm"}));
+    assert!(again.contains("write the digits without a space"), "{again}");
+    assert!((volume(&mut s) - 6000.0).abs() < 1e-6, "{}", volume(&mut s));
+}
+
+/// The refusal is at each place a value is given, not only at parameters and primitives.
+#[test]
+fn a_thousands_separator_is_refused_wherever_a_value_is_given() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": "w", "width": 10, "height": 10}));
+    run(&mut s, "config.column", json!({"param": "w"}));
+    run(&mut s, "sketch.create", json!({"plane": "xy"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    let refused = |s: &mut Session, cmd: &str, params: Value| {
+        let why = err(s, cmd, params.clone());
+        assert!(why.contains("write the digits without a space"), "{cmd} {params}: {why}");
+    };
+    refused(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "1 000"}));
+    refused(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": "1 000"}));
+    run(&mut s, "sketch.finish", json!({}));
+    refused(&mut s, "config.row", json!({"name": "wide", "values": {"w": "1 000 mm"}}));
+    refused(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": "1 000"}));
+    refused(&mut s, "parameters.change", json!({"changes": {"w": "1 000"}}));
+    let told = run(&mut s, "expr.evaluate", json!({"expression": "1 000"}));
+    assert!(told["error"].as_str().is_some_and(|e| e.contains("write the digits without a space")), "{told}");
+}
+
 /// A group id is kept only up to the format's largest id. An explicit id near it left no room,
 /// and a later group was accepted, then dropped when the design was reopened.
 #[test]
