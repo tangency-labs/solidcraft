@@ -1445,6 +1445,18 @@ pub(crate) fn deg(v: f64) -> String {
     format!("{} deg", if s == "-0" || s.is_empty() { "0" } else { s })
 }
 
+/// A composed turn's angle in radians as the text a move saves: the degrees in full, so the
+/// body turns by exactly the turns entered (#35635). [`deg`]'s four decimals fall short by up to
+/// 0.00005 deg, more than the modelling tolerance at a body's corners. A value that four decimals
+/// already hold to within 1e-9 deg (round-off of a whole turn like 90 deg) keeps that short form.
+fn saved_deg(v: f64) -> String {
+    let d = v.to_degrees();
+    if (d - (d * 1e4).round() / 1e4).abs() < 1e-9 {
+        return deg(v);
+    }
+    format!("{d} deg")
+}
+
 /// The solid.move parameters (bodies, translate, axis, angle): the current type's move after
 /// the earlier types' (`chain`), which alone is made while the current type's picks are missing.
 pub fn params(app: &SolveApp, d: &Dialog) -> Result<Value, String> {
@@ -1585,7 +1597,7 @@ fn with_transform(mut p: Value, m: &Mat) -> Value {
     if th.abs() > 1e-12 {
         p["origin"] = json!([mm(0.0), mm(0.0), mm(0.0)]);
         p["axis"] = json!([axis.x, axis.y, axis.z]);
-        p["angle"] = json!(deg(th));
+        p["angle"] = json!(saved_deg(th));
     }
     p
 }
@@ -1649,7 +1661,7 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
                     }
                     None => {
                         p["axis"] = json!([axis.x, axis.y, axis.z]);
-                        p["angle"] = json!(deg(th));
+                        p["angle"] = json!(saved_deg(th));
                     }
                 }
             }
