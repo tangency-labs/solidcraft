@@ -3,12 +3,14 @@
 //! drawing: the joint still constrains and drives. A hidden joint picked in the browser draws
 //! highlighted until the pick goes away.
 
+use cad_values::{Vec2, Vec3};
 use egui::pos2;
 use serde_json::json;
 
 use crate::context_menu::{self, Target};
 use crate::scenario::Harness;
 use crate::test_support::click;
+use solidcraft_engine::Sel;
 use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::weld_symbol_place::{Resolved, weld_tie};
 use solidcraft_engine::kernel::Body;
@@ -1568,111 +1570,82 @@ fn look(h: &mut Harness, view: &str) {
     h.frames(2);
 }
 
-/// The projection `h` draws the model with, and the points a paper millimetre of an annotation takes.
-fn drawn_with(h: &Harness) -> (crate::viewport::Proj, f32) {
+/// What a leader in `ink` ends with at `at` on the model: a dot there, an arrowhead with its tip there, or a
+/// datum's triangle with the middle of its base there.
+fn leader_sign(h: &Harness, ink: egui::Color32, at: Vec3) -> Option<&'static str> {
     let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
-    let scale = crate::model_annotations::view_pixels_per_mm(&h.app, &proj);
-    (proj, scale)
-}
-
-/// The filled shapes `h` painted last in the ink of an annotation that isn't faded: the ends of the
-/// leaders are the only ones.
-fn leader_marks(h: &Harness) -> Vec<Vec<egui::Pos2>> {
-    marks_in(h, solidcraft_theme::Tokens::get().text)
-}
-
-/// The filled shapes `h` painted last in `ink`.
-fn marks_in(h: &Harness, ink: egui::Color32) -> Vec<Vec<egui::Pos2>> {
-    let marks = h.shapes.iter().filter_map(|s| match &s.shape {
-        egui::Shape::Path(p) if p.closed && p.fill == ink => Some(p.points.clone()),
-        _ => None,
-    });
-    marks.collect()
-}
-
-/// What a leader ends with at `at` on the model, by the shape painted there: a dot round it, an arrowhead
-/// with its tip on it, or a datum's triangle with the middle of its base on it.
-fn leader_sign(h: &Harness, at: [f64; 3]) -> Option<&'static str> {
-    let (proj, scale) = drawn_with(h);
-    let end = proj.to_screen(at.into()).expect("in front of the camera");
+    let end = proj.to_screen(at).expect("in front of the camera");
     let near = |p: egui::Pos2| p.distance(end) < 0.1;
-    leader_marks(h).iter().find_map(|points| match points[..] {
-        [a, b, c] if near(a) || near(b) || near(c) => Some("arrowhead"),
-        [a, b, c] if near(a.lerp(b, 0.5)) || near(b.lerp(c, 0.5)) || near(c.lerp(a, 0.5)) => Some("triangle"),
-        // Five line widths of 0.25 mm across.
-        [_, _, _, _, ..] if points.iter().all(|p| (p.distance(end) - 0.625 * scale).abs() < 0.1) => Some("dot"),
+    h.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Circle(dot) if dot.fill == ink && near(dot.center) => Some("dot"),
+        egui::Shape::Path(path) if path.closed && path.fill == ink => match path.points[..] {
+            [a, b, c] if near(a) || near(b) || near(c) => Some("arrowhead"),
+            [a, b, c] if near(a.lerp(b, 0.5)) || near(b.lerp(c, 0.5)) || near(c.lerp(a, 0.5)) => Some("triangle"),
+            _ => None,
+        },
         _ => None,
     })
 }
 
-/// RFC 0025 §5.3 (#39544): a frame's leader ends with a dot on a face, and with an arrowhead on an
-/// edge or on a face the view sees edge-on.
+/// RFC 0025 §5.3 (#39544): a frame's leader on a face the view sees edge-on ends with an arrowhead, as on
+/// an edge; on one seen as a face, with a dot. The tool's preview ends as the placed one does.
 #[test]
-fn a_frames_leader_ends_with_a_dot_on_a_face_and_an_arrowhead_on_an_edge() {
+fn a_frame_on_a_face_seen_edge_on_ends_with_an_arrowhead() {
+    use solidcraft_engine::geom::prelude::*;
     let (mut h, plane) = plate_with_a_front_plane();
-    for (controls, at, characteristic) in [
-        (json!({"face": [15, 0, 5]}), [24, 19], "flatness"),
-        (json!({"face": [70, 20, 10]}), [60, 30], "flatness"),
-        (json!({"edge": {"edge": [40, 0, 10]}}), [30, 45], "straightness"),
-    ] {
-        let frame = json!({"plane": plane, "controls": controls, "at": at, "characteristic": characteristic, "tolerance_mm": 0.05});
-        h.app.run("annotation.frame.add", frame).unwrap();
-    }
-    let (front, top, edge) = ([15.0, 0.0, 5.0], [70.0, 20.0, 10.0], [40.0, 0.0, 10.0]);
-    // From the front the front face is seen square on and the top face as a line.
+    let mut frame = |face: [f64; 3], at: [f64; 2]| {
+        let frame = json!({"plane": plane, "controls": {"face": face}, "at": at, "characteristic": "flatness", "tolerance_mm": 0.05});
+        h.app.run("annotation.frame.add", frame).unwrap()["id"].as_u64().unwrap()
+    };
+    let (front, top) = ([15.0, 0.0, 5.0], [70.0, 20.0, 10.0]);
+    let (_, on_top) = (frame(front, [24.0, 19.0]), frame(top, [60.0, 30.0]));
+    let signs = |h: &Harness, ink| [front, top].map(|at| leader_sign(h, ink, at.into()));
+    let ink = solidcraft_theme::Tokens::get().text;
+    // From the front, the front face is seen square on and the top face as a line.
     look(&mut h, "front");
-    assert_eq!([front, top, edge].map(|at| leader_sign(&h, at)), [Some("dot"), Some("arrowhead"), Some("arrowhead")], "from the front");
+    assert_eq!(signs(&h, ink), [Some("dot"), Some("arrowhead")], "from the front");
     look(&mut h, "iso");
-    assert_eq!([front, top, edge].map(|at| leader_sign(&h, at)), [Some("dot"), Some("dot"), Some("arrowhead")], "both faces seen");
+    assert_eq!(signs(&h, ink), [Some("dot"), Some("dot")], "both faces seen");
+    look(&mut h, "front");
+    // The one on the top face, edited: its own end, then each face picked for it.
+    let accent = solidcraft_theme::Tokens::get().accent;
+    crate::model_gdt::edit(&mut h.app, on_top);
+    h.frames(3);
+    assert_eq!(signs(&h, accent), [None, Some("arrowhead")], "the preview of the placed one");
+    for (at, normal, expected) in [(top, [0.0, 0.0, 1.0], [None, Some("arrowhead")]), (front, [0.0, -1.0, 0.0], [Some("dot"), None])] {
+        let world = crate::open_meshing::shown_world(&h.app);
+        let plate = world.body("Plate").unwrap();
+        let faces = |i: &usize| crate::viewport::cover_plane(plate, *i).is_some_and(|p| p.normal().dist(normal.into()) < 1e-9);
+        let face = Sel::Face { body: "Plate".into(), index: (0..6).find(faces).unwrap(), point: at.into() };
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![face];
+        h.frames(3);
+        assert_eq!(signs(&h, accent), expected, "the preview with the face at {at:?} picked");
+    }
 }
 
-/// #39544: a datum's triangle stands on its face, its tip towards the box, as on a drawing sheet: 2.5 mm
-/// of paper high and 5 wide. It stays on the face when the plate gets higher, is only as high as the
-/// room there is below a near box, and is left out when the box stands on it.
+/// #39544: a datum on a plate's top face stays on it when the plate gets higher, and has no leader when
+/// its box stands on its end.
 #[test]
-fn a_datums_triangle_stands_on_its_face_with_its_tip_to_the_box() {
+fn a_datum_stays_on_its_face_when_a_change_moves_it() {
     let (mut h, plane) = plate_with_a_front_plane();
     let datum = json!({"plane": plane, "controls": {"face": [60, 20, 10]}, "at": [60, 19]});
     let datum = h.app.run("annotation.datum.add", datum).unwrap()["id"].as_u64().unwrap();
     look(&mut h, "front");
-    let triangle = |h: &Harness, at: [f64; 3], up: f32| {
-        let (proj, scale) = drawn_with(h);
-        let end = proj.to_screen(at.into()).unwrap();
-        let half = egui::vec2(2.5 * scale, 0.0);
-        let corners = [end - half, end + half, end - egui::vec2(0.0, up)];
-        let marks = leader_marks(h);
-        assert!(
-            marks.iter().any(|m| m.len() == 3 && corners.iter().all(|c| m.iter().any(|p| p.distance(*c) < 0.1))),
-            "no triangle at {corners:?}: {marks:?}"
-        );
-    };
-    // The box is above the face, 9 mm up: far more than the triangle's height on screen.
-    let scale = drawn_with(&h).1;
-    triangle(&h, [60.0, 20.0, 10.0], 2.5 * scale);
-    // Three times as high, the face is above the box, and the triangle hangs from it.
+    let ink = solidcraft_theme::Tokens::get().text;
+    let signs = |h: &Harness| [10.0, 30.0].map(|z| leader_sign(h, ink, Vec3::new(60.0, 20.0, z)));
+    assert_eq!(signs(&h), [Some("triangle"), None], "10 mm high");
     h.app.run("parameters.change", json!({"name": "height", "expression": "30 mm"})).unwrap();
     h.frames(3);
-    let scale = drawn_with(&h).1;
-    triangle(&h, [60.0, 20.0, 30.0], -2.5 * scale);
-    h.app.run("edit.undo", json!({})).unwrap();
-    // The box half a triangle above the face, its 3-point panel margin (at 16-point text) included.
-    let (proj, scale) = drawn_with(&h);
-    let rise = 1.25 * scale + 3.0 * scale / (16.0 / 3.5);
-    let end = proj.to_screen([60.0, 20.0, 10.0].into()).unwrap();
-    let front = crate::model_annotations::plane_of(&h.app, plane).unwrap();
-    let near = crate::dim_view::on_plane(&proj, &front, end - egui::vec2(0.0, rise)).unwrap();
-    h.app.run("annotation.datum.edit", json!({"datum": datum, "set": {"at": [near.x, near.y]}})).unwrap();
-    h.frames(3);
-    triangle(&h, [60.0, 20.0, 10.0], 1.25 * scale);
-    h.app.run("annotation.datum.edit", json!({"datum": datum, "set": {"at": [60, 10]}})).unwrap();
+    assert_eq!(signs(&h), [None, Some("triangle")], "30 mm high");
+    h.app.run("annotation.datum.edit", json!({"datum": datum, "set": {"at": [60, 30]}})).unwrap();
     h.frames(3);
     assert!(crate::model_annotations::drawn_rect(datum).is_some(), "the box is drawn");
-    assert_eq!(leader_marks(&h), Vec::<Vec<egui::Pos2>>::new(), "no leader under the box");
+    assert_eq!(signs(&h), [None, None], "no leader under the box");
 }
 
 /// #39544: a datum on a size dimension has its triangle on the dimension line, at the point of it
-/// nearest the box, as on a drawing sheet (#31806). A frame on the dimension keeps its arrow to the
-/// hole's centre.
+/// nearest the box, as on a drawing sheet (#31806), and so has the tool's preview of it. A frame on the
+/// dimension keeps its arrow to the hole's centre.
 #[test]
 fn a_datum_on_a_diameter_has_its_triangle_on_the_dimension_line() {
     let (mut h, _) = plate_with_a_front_plane();
@@ -1685,37 +1658,35 @@ fn a_datum_on_a_diameter_has_its_triangle_on_the_dimension_line() {
     let on_it = json!({"dimension": dimension});
     let datum = h.app.run("annotation.datum.add", json!({"plane": plane, "controls": on_it, "at": [66, 8]})).unwrap()["id"].as_u64().unwrap();
     look(&mut h, "top");
-    let (proj, scale) = drawn_with(&h);
     let top = crate::model_annotations::plane_of(&h.app, plane).unwrap();
-    let marks = leader_marks(&h);
-    let [triangle] = &marks[..] else { panic!("one triangle: {marks:?}") };
-    // The tip is the corner nearest the box; the base is the side across from it.
-    let centre = crate::model_annotations::placed(&h.app)
-        .iter()
-        .find(|p| p.id == datum)
-        .and_then(|p| crate::model_annotations::screen_rect(&h.app, p, &proj))
-        .unwrap()
-        .center();
-    let mut corners = triangle.clone();
-    corners.sort_by(|a, b| a.distance(centre).total_cmp(&b.distance(centre)));
-    let foot = crate::dim_view::on_plane(&proj, &top, corners[1].lerp(corners[2], 0.5)).unwrap();
+    let centre = top.to_world(Vec2::new(40.0, 20.0));
     // The line runs from the hole's centre (40, 20) towards the text at (62, 34), 26.08 mm away, and the
     // foot of the square from the box, about 17 mm along it, is past the rim (10) and before the text.
-    let (along, away) = ([22.0 / 680f64.sqrt(), 14.0 / 680f64.sqrt()], crate::dim_view::on_plane(&proj, &top, centre).unwrap());
-    let reach = (away.x - 40.0) * along[0] + (away.y - 20.0) * along[1];
-    assert!((14.0..20.0).contains(&reach), "{reach}");
-    let expected = [40.0 + along[0] * reach, 20.0 + along[1] * reach];
-    assert!((foot.x - expected[0]).abs() < 0.02 && (foot.y - expected[1]).abs() < 0.02, "{foot:?}, not {expected:?}");
-    assert!((corners[1].distance(corners[2]) - 5.0 * scale).abs() < 0.1, "a base of 5 mm of paper");
+    let foot = |h: &Harness| {
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let placed = crate::model_annotations::placed(&h.app);
+        let on_screen = placed.iter().find(|p| p.id == datum).and_then(|p| crate::model_annotations::screen_rect(&h.app, p, &proj)).unwrap();
+        let away = crate::dim_view::on_plane(&proj, &top, on_screen.center()).unwrap();
+        let along = [22.0 / 680f64.sqrt(), 14.0 / 680f64.sqrt()];
+        let reach = (away.x - 40.0) * along[0] + (away.y - 20.0) * along[1];
+        assert!((14.0..20.0).contains(&reach), "{reach}");
+        top.to_world(Vec2::new(40.0 + along[0] * reach, 20.0 + along[1] * reach))
+    };
+    let (ink, accent) = (solidcraft_theme::Tokens::get().text, solidcraft_theme::Tokens::get().accent);
+    assert_eq!([foot(&h), centre].map(|at| leader_sign(&h, ink, at)), [Some("triangle"), None]);
+    crate::model_gdt::edit(&mut h.app, datum);
+    h.frames(3);
+    assert_eq!([foot(&h), centre].map(|at| leader_sign(&h, accent, at)), [Some("triangle"), None], "the preview");
+    h.app.dialog = None;
 
     let position = json!({"plane": plane, "controls": on_it, "at": [10, 45], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true});
     h.app.run("annotation.frame.add", position).unwrap();
     h.frames(3);
-    assert_eq!(leader_sign(&h, [40.0, 20.0, 10.0]), Some("arrowhead"), "a frame's line is as it was");
+    assert_eq!([foot(&h), centre].map(|at| leader_sign(&h, ink, at)), [Some("triangle"), Some("arrowhead")], "a frame's line is as it was");
     // With the plane's dimensions hidden there is no line for the triangle to sit on.
     h.app.run("browser.visibility", json!({"tree_folders": ["c0/annotations/dimensions"], "visible": false})).unwrap();
     h.frames(3);
-    assert_eq!(leader_marks(&h).len(), 1, "only the frame's arrowhead");
+    assert_eq!([foot(&h), centre].map(|at| leader_sign(&h, ink, at)), [None, Some("arrowhead")], "without the dimension");
 }
 
 /// The size of a model annotation's paper mm on screen: a floor that follows the UI scale (it is in

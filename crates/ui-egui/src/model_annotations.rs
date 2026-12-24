@@ -3,10 +3,10 @@
 //! geometry, as a drawing sheet draws them), at a constant size on screen, so they read at any zoom.
 //!
 //! - A frame's corner and a datum's box stand at their place on their plane; the box faces the
-//!   screen. A leader runs to what they control and says what that is (§5.3): a dot on a face, an
-//!   arrowhead on an edge or on a face seen edge-on, a datum's filled triangle with its base on the
-//!   face or edge. A datum on a size dimension has its triangle on the dimension line, as on a sheet
-//!   (#31806); a frame on one points at the feature the dimension sizes (a hole's centre).
+//!   screen. A leader runs to what they control: a dot on a face, an arrowhead on an edge and on a
+//!   face seen edge-on, the filled datum triangle for a datum. A frame on a size dimension points
+//!   at the feature the dimension sizes (a hole's centre); a datum on one has its triangle on the
+//!   dimension line, as on a drawing sheet (#31806).
 //! - A leader on a face ends at the point of it nearest the picked one, so it stays on the face when
 //!   a change moves it, makes it smaller or cuts a hole there.
 //! - A lost reference is drawn at its last good place in the warning colour, with a ✕ (D26: shape,
@@ -23,19 +23,16 @@ use cad_geom::det::DetMath;
 use std::cell::RefCell;
 use std::sync::{Arc, Weak};
 
-use cad_values::{Seg2, Vec2, Vec3};
+use cad_values::{Vec2, Vec3};
 use egui::{Pos2, Rect, Stroke, pos2, vec2};
 use solidcraft_engine::doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
 use solidcraft_engine::doc::drawing::dimension::Status;
 use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::{Document, ModelState};
 use solidcraft_engine::drawing_scene;
-use solidcraft_engine::drawing_scene::gdt::{LEADER_MM, TRIANGLE_MM};
 use solidcraft_engine::geom::gdt::{self, Style};
-use solidcraft_engine::geom::paper::Item;
-use solidcraft_engine::geom::paper::annotate::{DOT_PER_LINE_WIDTH, EndStyle};
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_feature_drawing::gdt_leader::{datum_box_point, datum_triangle, foot_on_dimension};
+use solidcraft_feature_drawing::gdt_leader::foot_on_dimension;
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
@@ -76,29 +73,6 @@ pub(crate) enum Kind {
     Datum,
 }
 
-/// What an annotation's leader ends on.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum End {
-    /// A face, at `at`, with its normal there when it is known.
-    Face { at: Vec3, normal: Option<Vec3> },
-    /// An edge.
-    Edge(Vec3),
-    /// The feature a frame's size dimension measures.
-    Measured(Vec3),
-    /// The line of dimension `constraint` of annotation plane `plane`, where the view draws it: a
-    /// datum's on a size dimension.
-    Dimension { plane: u64, constraint: String },
-}
-
-/// The sign a leader ends with (RFC 0025, §5.3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Sign {
-    Dot,
-    Arrow,
-    /// A datum's: its base across the leader, its tip towards the box.
-    Triangle,
-}
-
 /// One annotation as the view draws it.
 #[derive(Clone)]
 pub(crate) struct Placed {
@@ -108,8 +82,14 @@ pub(crate) struct Placed {
     /// Its place on its plane, in the design's frame: a frame's lower-left corner, a datum box's
     /// lower middle.
     at: Vec3,
-    /// What its leader ends on, when it has one.
-    end: Option<End>,
+    /// Where its leader ends on the model, when it has one.
+    end: Option<Vec3>,
+    /// It controls a face, so a frame's leader ends there with a dot.
+    on_face: bool,
+    /// On a face: its normal at the leader's end, when it is known.
+    normal: Option<Vec3>,
+    /// On a size dimension: its annotation plane and the dimension.
+    dimension: Option<(u64, String)>,
     /// Its reference is lost (or its plane is).
     pub(crate) lost: bool,
     /// The component its plane belongs to: the component's Annotations folder eye hides it.
@@ -118,6 +98,22 @@ pub(crate) struct Placed {
     shown: bool,
     /// Its plane, for the edge-on fade.
     plane: cad_values::Plane,
+}
+
+impl Placed {
+    /// Where its leader ends on screen, with its box at `rect` in view tile `tile`: a datum's on a
+    /// size dimension on the dimension line, when the tile draws the dimension.
+    fn screen_end(&self, proj: &Proj, tile: Rect, rect: Rect) -> Option<Pos2> {
+        match (&self.dimension, self.kind) {
+            (Some((plane, constraint)), Kind::Datum) => on_dimension_line(tile, *plane, constraint, rect.center()),
+            _ => self.end.and_then(|e| proj.to_screen(e)),
+        }
+    }
+
+    /// Whether its leader ends on a face the view doesn't see as a line.
+    fn on_seen_face(&self, proj: &Proj) -> bool {
+        self.on_face && !seen_edge_on(proj, self.normal)
+    }
 }
 
 /// One annotation plane as it was last worked out.
@@ -167,6 +163,25 @@ struct DimensionLines {
     lines: Vec<Vec<Vec2>>,
 }
 
+/// Keeps the dimension `lines` of dimension `constraint` of annotation plane `plane` (its sketch
+/// coordinates, `to` the screen) as view tile `tile` draws them, for the datum features on it.
+pub(crate) fn keep_dimension_lines(tile: Rect, plane: u64, constraint: &str, lines: &[Vec<Vec2>], to: impl Fn(Vec2) -> Option<Pos2>) {
+    let on_screen = |line: &Vec<Vec2>| line.iter().filter_map(|p| to(*p)).map(|p| Vec2::new(p.x.into(), p.y.into())).collect();
+    let lines = lines.iter().map(on_screen).collect();
+    DIMENSION_LINES.with(|d| d.borrow_mut().push(DimensionLines { tile, plane, constraint: constraint.to_owned(), lines }));
+}
+
+/// The point nearest `from` (screen) of the line of dimension `constraint` of annotation plane
+/// `plane`, as view tile `tile` draws it. None when it doesn't.
+fn on_dimension_line(tile: Rect, plane: u64, constraint: &str, from: Pos2) -> Option<Pos2> {
+    let foot = DIMENSION_LINES.with(|d| {
+        let drawn = d.borrow();
+        let drawn = drawn.iter().find(|d| d.tile == tile && d.plane == plane && d.constraint == constraint)?;
+        foot_on_dimension(&drawn.lines, Vec2::new(from.x.into(), from.y.into()))
+    })?;
+    Some(pos2(foot.x as f32, foot.y as f32))
+}
+
 /// Every annotation and plane, worked out again only when the design or the model changed.
 fn worked(app: &SolveApp) -> Arc<Worked> {
     let doc = &app.session.doc;
@@ -198,27 +213,31 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
         let to_world = |p: Vec2| frame.map_or(Vec3::new(p.x, p.y, 0.0), |f| f.to_world(p));
         let mut add = |id: u64, kind: Kind, layout: gdt::Result<gdt::Layout>, at: [f64; 2], controls: &ModelControls| {
             let Ok(layout) = layout else { return };
-            let (status, end) = doc.resolve_model_controls(&app.session.model, plane, controls);
+            let (status, found) = doc.resolve_model_controls(&app.session.model, plane, controls);
             let dimension_lost = matches!(controls, ModelControls::Dimension { constraint } if now.as_ref().is_some_and(|n| n.is_lost(constraint)));
             let lost = plane_lost || dimension_lost || !matches!(status, Status::Ok);
-            let end = match (controls, kind) {
-                (ModelControls::Dimension { constraint }, Kind::Datum) => Some(End::Dimension { plane: plane.id, constraint: constraint.clone() }),
-                // A frame on a size dimension points at the feature it sizes: the centre of the
-                // projected circle (a hole's axis), or the dimension's first point, where the model
-                // has it now.
-                (ModelControls::Dimension { constraint }, Kind::Frame) => sketch
+            // A frame on a size dimension points at the feature it sizes: the centre of the
+            // projected circle (a hole's axis), or the dimension's first point, where the model
+            // has it now.
+            let end = match controls {
+                ModelControls::Dimension { constraint } => sketch
                     .constraints
                     .iter()
                     .find(|c| c.id == *constraint)
                     .and_then(|c| sketch.constraint_points(&c.kind).first().and_then(|i| sketch.point(*i)))
-                    .map(|p| End::Measured(to_world(p))),
-                (ModelControls::Face { .. }, _) => end.map(|end| End::Face { at: end.at, normal: end.normal }),
-                (ModelControls::Edge { .. }, _) => end.map(|end| End::Edge(end.at)),
+                    .map(to_world),
+                _ => leader_end(plane, controls, found.map(|f| f.at)),
+            };
+            let dimension = match controls {
+                ModelControls::Dimension { constraint } => Some((plane.id, constraint.clone())),
+                _ => None,
             };
             let shown = !plane.hidden && frame.is_some();
             let at = to_world(Vec2::new(at[0], at[1]));
             let plane = frame.unwrap_or(cad_values::Plane::XY);
-            all.push(Placed { id, kind, layout, at, end, lost, component: plane_component, shown, plane });
+            let on_face = matches!(controls, ModelControls::Face { .. });
+            let normal = found.and_then(|f| f.normal);
+            all.push(Placed { id, kind, layout, at, end, on_face, normal, dimension, lost, component: plane_component, shown, plane });
         };
         for datum in &plane.datums {
             let identifier = gdt::DatumIdentifier { standard, letters: datum.letters.clone() };
@@ -254,35 +273,13 @@ pub(crate) fn placed(app: &SolveApp) -> Arc<Vec<Placed>> {
     worked(app).shown.clone()
 }
 
-/// Keeps the dimension `lines` of dimension `constraint` of annotation plane `plane` (its sketch
-/// coordinates, `to` the screen) as view tile `tile` draws them, for the datum features on it.
-pub(crate) fn keep_dimension_lines(tile: Rect, plane: u64, constraint: &str, lines: &[Vec<Vec2>], to: impl Fn(Vec2) -> Option<Pos2>) {
-    let on_screen = |line: &Vec<Vec2>| line.iter().filter_map(|p| to(*p)).map(|p| Vec2::new(p.x.into(), p.y.into())).collect();
-    let lines = lines.iter().map(on_screen).collect();
-    DIMENSION_LINES.with(|d| d.borrow_mut().push(DimensionLines { tile, plane, constraint: constraint.to_owned(), lines }));
-}
-
-/// Where the leader of an annotation of `kind`, with its box at `rect` in `painter`'s view tile, ends
-/// on screen, and with what. None behind the camera, and on a dimension the tile doesn't draw.
-pub(crate) fn drawn_end(painter: &egui::Painter, proj: &Proj, kind: Kind, end: &End, rect: Rect) -> Option<(Pos2, Sign)> {
-    let at = match end {
-        End::Face { at, .. } | End::Edge(at) | End::Measured(at) => proj.to_screen(*at)?,
-        End::Dimension { plane, constraint } => {
-            let (tile, box_centre) = (painter.clip_rect(), rect.center());
-            let foot = DIMENSION_LINES.with(|d| {
-                let drawn = d.borrow();
-                let drawn = drawn.iter().find(|d| d.tile == tile && d.plane == *plane && d.constraint == *constraint)?;
-                foot_on_dimension(&drawn.lines, Vec2::new(box_centre.x.into(), box_centre.y.into()))
-            })?;
-            pos2(foot.x as f32, foot.y as f32)
-        }
-    };
-    let sign = match (kind, end) {
-        (Kind::Datum, _) => Sign::Triangle,
-        (Kind::Frame, End::Face { normal, .. }) if !normal.is_some_and(|n| off_edge_on(proj, n).is_some_and(|off| off < EDGE_ON_DEG)) => Sign::Dot,
-        (Kind::Frame, _) => Sign::Arrow,
-    };
-    Some((at, sign))
+/// Where a leader ends: the face's picked point or the point along the edge.
+fn leader_end(_plane: &AnnotationPlane, controls: &ModelControls, found: Option<Vec3>) -> Option<Vec3> {
+    match controls {
+        ModelControls::Face { at, .. } => Some(found.unwrap_or(*at)),
+        ModelControls::Edge { .. } => found,
+        ModelControls::Dimension { .. } => None,
+    }
 }
 
 /// Where `p`'s box stands on screen, when its place is in front of the camera.
@@ -312,8 +309,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         let ink = if p.lost { t.warning } else { t.text }.gamma_multiply(fade);
         DRAWN.with(|d| d.borrow_mut().push((tile, p.id, rect.expand(pad(scale)).intersect(tile))));
         crate::scenario::publish_target(&format!("annotation:{}", p.id), rect);
-        let end = p.end.as_ref().and_then(|end| drawn_end(painter, proj, p.kind, end, rect));
-        paint_box(painter, rect, end, &p.layout, ink, fade, scale);
+        paint_box(painter, rect, p.screen_end(proj, tile, rect), p.on_seen_face(proj), p.kind, &p.layout, ink, fade, scale);
         if p.lost {
             // ✕ by the box's top-right corner: a lost reference, kept where it was last found.
             let c = rect.right_top() + vec2(8.0, -2.0) * grow;
@@ -332,14 +328,16 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
 pub(crate) fn paint_box(
     painter: &egui::Painter,
     rect: Rect,
-    end: Option<(Pos2, Sign)>,
+    end: Option<Pos2>,
+    on_face: bool,
+    kind: Kind,
     layout: &gdt::Layout,
     ink: egui::Color32,
     fade: f32,
     scale: f32,
 ) {
-    if let Some((end, sign)) = end {
-        leader(painter, rect, end, sign, ink, scale);
+    if let Some(end) = end {
+        leader(painter, rect, end, kind, on_face, ink, scale / BASE_PIXELS_PER_MM);
     }
     painter.rect_filled(rect.expand(pad(scale)), 2.0, Tokens::get().panel.gamma_multiply(fade));
     crate::drawing_workspace::gdt::paint_layout(painter, rect, layout, ink);
@@ -378,9 +376,15 @@ pub(crate) fn place_of(app: &SolveApp, id: u64) -> Option<(cad_values::Plane, [f
     Some((plane_of(app, plane)?, at))
 }
 
-/// What placed frame or datum `id`'s leader ends on now, when it has one.
-pub(crate) fn end_of(app: &SolveApp, id: u64) -> Option<End> {
-    worked(app).all.iter().find(|p| p.id == id).and_then(|p| p.end.clone())
+/// Where placed frame or datum `id`'s leader ends on screen now, when it has one, with its box at
+/// `rect` in view tile `tile`.
+pub(crate) fn end_of(app: &SolveApp, id: u64, proj: &Proj, tile: Rect, rect: Rect) -> Option<Pos2> {
+    worked(app).all.iter().find(|p| p.id == id).and_then(|p| p.screen_end(proj, tile, rect))
+}
+
+/// Whether placed frame or datum `id` controls a face, one the view doesn't see as a line.
+pub(crate) fn on_face_of(app: &SolveApp, id: u64, proj: &Proj) -> bool {
+    worked(app).all.iter().any(|p| p.id == id && p.on_seen_face(proj))
 }
 
 /// The frame or datum whose box was drawn last under `at` (screen), the top one where boxes
@@ -424,71 +428,26 @@ fn off_edge_on(proj: &Proj, normal: Vec3) -> Option<f64> {
     Some(cos.abs().min(1.0).det_asin().to_degrees())
 }
 
+/// Whether the view sees a face with normal `normal` where a leader ends on it as a line: a frame's
+/// leader ends there with an arrowhead, as on an edge (RFC 0025, §5.3).
+pub(crate) fn seen_edge_on(proj: &Proj, normal: Option<Vec3>) -> bool {
+    normal.and_then(|n| off_edge_on(proj, n)).is_some_and(|off| off < EDGE_ON_DEG)
+}
+
 /// Within this angle of edge-on, a plane's annotations are gone.
 const FADE_GONE_DEG: f64 = 10.0;
 /// From this angle off edge-on, they show fully.
 const FADE_FULL_DEG: f64 = 25.0;
-/// Within this angle of edge-on, a face is seen as a line, and a frame's leader ends on it with an
-/// arrowhead: a view square to the part, whatever a turned camera's angles are rounded to.
+/// Within this angle of edge-on, a face is seen as a line: a view square to the part, whatever a
+/// turned camera's angles are rounded to.
 const EDGE_ON_DEG: f64 = 1.0;
 
-/// A frame's arrowhead: 10 points long at the smallest size, 6 wide.
-const ARROW_MM: f64 = 10.0 / BASE_PIXELS_PER_MM as f64;
-/// Its sides' angle, 2·atan(3/10).
-const ARROW_ANGLE: f64 = 0.582_913_588_955_734_2;
-
-/// A leader from the box at `rect` to `end`, finished with `sign`, at `scale` points per paper mm.
-fn leader(painter: &egui::Painter, rect: Rect, end: Pos2, sign: Sign, ink: egui::Color32, scale: f32) {
-    let stroke = Stroke::new(1.2 * (scale / BASE_PIXELS_PER_MM).sqrt(), ink);
-    // A curve within a fifth of a point of its place.
-    let points = |path: &[Seg2]| -> Vec<Pos2> {
-        crate::weld_symbol_paint::points(path, 0.2 / f64::from(scale)).into_iter().map(|p| end + p.to_vec2() * scale).collect()
-    };
-    for item in leader_items(rect, end, sign, scale) {
-        match item {
-            Item::Stroke { path, .. } => painter.add(egui::Shape::line(points(&path), stroke)),
-            Item::Fill { region } => painter.add(egui::Shape::convex_polygon(points(&region.outer.segs), ink, Stroke::NONE)),
-            _ => continue,
-        };
+/// A leader from the box's nearest side to `end`, finished as the standards finish one
+/// ([`leader_tip`]). `grow`: how many times its smallest size the box is drawn.
+fn leader(painter: &egui::Painter, rect: Rect, end: Pos2, kind: Kind, on_face: bool, ink: egui::Color32, grow: f32) {
+    if rect.expand(4.0 * grow).contains(end) {
+        return;
     }
-}
-
-/// The leader's line and its sign as a drawing sheet draws them ([`datum_triangle`],
-/// [`EndStyle::terminator`]), in paper millimetres from `end`, y up. Nothing when the box stands on
-/// `end`; a datum's triangle stays while there is any room for it.
-fn leader_items(rect: Rect, end: Pos2, sign: Sign, scale: f32) -> Vec<Item> {
-    if !(rect.is_finite() && end.is_finite() && scale > 0.0) {
-        return Vec::new();
-    }
-    let paper = |p: Pos2| {
-        let from_end = (p - end) / scale;
-        Vec2::new(from_end.x.into(), -f64::from(from_end.y))
-    };
-    if sign == Sign::Triangle {
-        // The panel round the box is drawn over the leader: the triangle's tip stays outside it.
-        let panel = rect.expand(pad(scale));
-        if panel.contains(end) {
-            return Vec::new();
-        }
-        let from = datum_box_point(paper(panel.left_bottom()), paper(panel.right_top()), Vec2::ZERO, paper(leader_start(panel, end)), TRIANGLE_MM);
-        return datum_triangle(Vec2::ZERO, from, TRIANGLE_MM, LEADER_MM).unwrap_or_default();
-    }
-    if rect.expand(4.0 * scale / BASE_PIXELS_PER_MM).contains(end) {
-        return Vec::new();
-    }
-    let from = paper(leader_start(rect, end));
-    let style = if sign == Sign::Dot { EndStyle::Dot } else { EndStyle::FilledArrow };
-    let Ok((marks, stop)) = style.terminator(ARROW_MM, ARROW_ANGLE, DOT_PER_LINE_WIDTH * LEADER_MM).place(Vec2::ZERO, from, LEADER_MM) else {
-        return Vec::new();
-    };
-    let mut items = vec![Item::Stroke { path: vec![Seg2::Line { a: from, b: stop }], closed: false, width_mm: LEADER_MM, pattern: None }];
-    items.extend(marks);
-    items
-}
-
-/// Where a leader to `end` leaves the box at `rect`: the middle of its left or right side when `end`
-/// is beside it, else its upper or lower side.
-fn leader_start(rect: Rect, end: Pos2) -> Pos2 {
     let start = pos2(
         end.x.clamp(rect.left(), rect.right()),
         if end.y > rect.bottom() {
@@ -500,7 +459,30 @@ fn leader_start(rect: Rect, end: Pos2) -> Pos2 {
         },
     );
     let start = if end.x > rect.right() && end.y >= rect.top() && end.y <= rect.bottom() { pos2(rect.right(), rect.center().y) } else { start };
-    if end.x < rect.left() && end.y >= rect.top() && end.y <= rect.bottom() { pos2(rect.left(), rect.center().y) } else { start }
+    let start = if end.x < rect.left() && end.y >= rect.top() && end.y <= rect.bottom() { pos2(rect.left(), rect.center().y) } else { start };
+    painter.line_segment([start, end], Stroke::new(1.2 * grow.sqrt(), ink));
+    let along = end - start;
+    let len = along.length();
+    if len < 1.0 {
+        return;
+    }
+    painter.add(leader_tip(end, along / len, kind, on_face, ink, grow));
+}
+
+/// What finishes a leader arriving at `end` along `dir`: a datum's filled triangle standing on
+/// its base there, as on a drawing sheet; a frame's dot on a face, or its arrowhead on anything
+/// else (RFC 0025, §5.3).
+fn leader_tip(end: Pos2, dir: egui::Vec2, kind: Kind, on_face: bool, ink: egui::Color32, grow: f32) -> egui::Shape {
+    let side = vec2(-dir.y, dir.x);
+    let points = match kind {
+        Kind::Datum => vec![end - dir * (7.0 * grow), end + side * (6.0 * grow), end - side * (6.0 * grow)],
+        Kind::Frame if on_face => return egui::Shape::circle_filled(end, 2.5 * grow, ink),
+        Kind::Frame => {
+            let base = end - dir * (10.0 * grow);
+            vec![end, base + side * (3.0 * grow), base - side * (3.0 * grow)]
+        }
+    };
+    egui::Shape::convex_polygon(points, ink, Stroke::NONE)
 }
 
 /// The Browser key of component `component`'s Annotations folder.
@@ -929,5 +911,22 @@ pub(crate) fn draw_dims(app: &SolveApp, painter: &egui::Painter, proj: &Proj, dr
         // the colour a failing dimension has.
         let (sketch, lost) = view.now.as_ref().map_or((&p.sketch, &[][..]), |n| (&n.sketch, &n.lost[..]));
         crate::browser::sketch_dims(app, painter, proj, view.id, sketch, plane, lost, true, drawn);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_datum_stands_on_its_base_and_a_frame_dots_a_face() {
+        let (end, down) = (egui::pos2(50.0, 50.0), egui::vec2(0.0, 1.0));
+        let points = |kind, on_face| match super::leader_tip(end, down, kind, on_face, egui::Color32::WHITE, 1.0) {
+            egui::Shape::Path(path) => path.points,
+            egui::Shape::Circle(dot) => vec![dot.center],
+            other => panic!("{other:?}"),
+        };
+        let datum = points(super::Kind::Datum, true);
+        assert_eq!(datum, [egui::pos2(50.0, 43.0), egui::pos2(44.0, 50.0), egui::pos2(56.0, 50.0)]);
+        assert_eq!(points(super::Kind::Frame, true), [end]);
+        assert_eq!(points(super::Kind::Frame, false)[0], end);
     }
 }

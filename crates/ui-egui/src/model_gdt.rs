@@ -36,7 +36,7 @@ use solidcraft_theme::Tokens;
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind as DialogKind, tool_body::ToolBody};
 use crate::drawing_workspace::gdt::{self, Draft, Given, Kind};
-use crate::model_annotations::{self, End};
+use crate::model_annotations;
 use crate::selection::{self, SelInput};
 use crate::tool_form::Field;
 use crate::viewport::{Hit, Proj};
@@ -459,18 +459,11 @@ pub(crate) fn picked(d: &mut Dialog, hit: &Hit) {
 }
 
 /// Where the leader ends on the model: the point clicked for the pick in Feature, else that pick's
-/// own point; a placed one being edited keeps its own until Feature picks again.
-fn leader_end(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Option<End> {
-    let Some(sel) = selection::items(inputs, 0).first() else { return k.editing.and_then(|id| model_annotations::end_of(app, id)) };
-    let clicked = k.clicked.as_ref().filter(|(clicked, _)| clicked == sel).map(|(_, [x, y, z])| Vec3::new(*x, *y, *z));
-    match sel {
-        Sel::Face { body, index, point } => {
-            // Only a flat face can be seen edge-on.
-            let world = crate::open_meshing::shown_world(app);
-            let plane = world.body(body).and_then(|b| crate::viewport::cover_plane(b, *index));
-            Some(End::Face { at: clicked.unwrap_or(*point), normal: plane.map(|p| p.normal()) })
-        }
-        Sel::Edge { point, .. } => Some(End::Edge(clicked.unwrap_or(*point))),
+/// own point.
+fn leader_end(k: &Tool, sel: &Sel) -> Option<Vec3> {
+    match (&k.clicked, sel) {
+        (Some((clicked, [x, y, z])), _) if clicked == sel => Some(Vec3::new(*x, *y, *z)),
+        (_, Sel::Face { point, .. } | Sel::Edge { point, .. }) => Some(*point),
         _ => None,
     }
 }
@@ -834,8 +827,23 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
     let Some(at) = proj.to_screen(plane.to_world(local)) else { return };
     let scale = model_annotations::view_pixels_per_mm(app, proj);
     let rect = model_annotations::box_rect(kind, at, layout.size_mm, scale);
-    let end = leader_end(app, k, &d.inputs).and_then(|end| model_annotations::drawn_end(painter, proj, kind, &end, rect));
-    model_annotations::paint_box(painter, rect, end, &layout, Tokens::get().accent, 1.0, scale);
+    let picked = selection::items(&d.inputs, 0).first();
+    // A placed one being edited keeps its own end until Feature picks again.
+    let end = match picked {
+        Some(sel) => leader_end(k, sel).and_then(|e| proj.to_screen(e)),
+        None => k.editing.and_then(|id| model_annotations::end_of(app, id, proj, painter.clip_rect(), rect)),
+    };
+    let on_face = match picked {
+        Some(Sel::Face { body, index, .. }) => {
+            // Only a flat face is seen edge-on as a whole.
+            let world = crate::open_meshing::shown_world(app);
+            let flat = world.body(body).and_then(|b| crate::viewport::cover_plane(b, *index));
+            !model_annotations::seen_edge_on(proj, flat.map(|plane| plane.normal()))
+        }
+        Some(_) => false,
+        None => k.editing.is_some_and(|id| model_annotations::on_face_of(app, id, proj)),
+    };
+    model_annotations::paint_box(painter, rect, end, on_face, kind, &layout, Tokens::get().accent, 1.0, scale);
     crate::scenario::publish_rect("viewport:model_gdt_preview", rect);
 }
 
@@ -1086,46 +1094,6 @@ mod tests {
         assert!(cmds[0].1["set"].get("controls").is_none(), "what it controls stays until picked again");
         run(&mut h.app, &k, &inputs).unwrap();
         assert_eq!(h.app.session.doc.annotations.planes[0].frames[0].at, [95.0, 25.0]);
-    }
-
-    /// The preview's leader ends where the placed one's does, with the same sign (#39544): on the face
-    /// picked, with a dot, an arrowhead when the view sees the face edge-on, or a datum's triangle.
-    #[test]
-    fn the_preview_ends_its_leader_as_the_placed_one_does() {
-        use crate::model_annotations::Sign;
-        let mut h = Harness::new();
-        h.app.home.open = false;
-        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
-        let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
-        h.call("ui.view", json!({"view": "front"}));
-        h.settle();
-        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
-        let painter = egui::Painter::new(h.ctx.clone(), egui::LayerId::background(), proj.rect);
-        let picked = |h: &Harness, [x, y, z]: [f64; 3], normal: Vec3| {
-            let world = crate::open_meshing::shown_world(&h.app);
-            let body = world.body("Box").unwrap();
-            let index = (0..6).find(|i| crate::viewport::cover_plane(body, *i).unwrap().normal().dist(normal) < 1e-9).unwrap();
-            Sel::Face { body: "Box".into(), index, point: Vec3::new(x, y, z) }
-        };
-        let (front, top) = (([40.0, 0.0, 15.0], Vec3::new(0.0, -1.0, 0.0)), ([60.0, 20.0, 30.0], Vec3::new(0.0, 0.0, 1.0)));
-        for (id, (at, normal), sign) in
-            [(FRAME, front, Sign::Dot), (FRAME, top, Sign::Arrow), (DATUM, front, Sign::Triangle), (DATUM, top, Sign::Triangle)]
-        {
-            let (mut k, mut inputs) = tool(&h, id);
-            inputs[0].items = vec![picked(&h, at, normal)];
-            k.on = Some(On::Plane(plane));
-            k.at = Some([90.0, 50.0]);
-            let kind = if id == FRAME { model_annotations::Kind::Frame } else { model_annotations::Kind::Datum };
-            let drawn = |end: &End| {
-                model_annotations::drawn_end(&painter, &proj, kind, end, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(20.0, 10.0)))
-            };
-            let expected = Some((proj.to_screen(at.into()).unwrap(), sign));
-            assert_eq!(drawn(&leader_end(&h.app, &k, &inputs).unwrap()), expected, "the preview of {id} at {at:?}");
-            run(&mut h.app, &k, &inputs).unwrap();
-            let on = &h.app.session.doc.annotations.planes[0];
-            let placed = if id == FRAME { on.frames.last().unwrap().id } else { on.datums.last().unwrap().id };
-            assert_eq!(drawn(&model_annotations::end_of(&h.app, placed).unwrap()), expected, "{id} placed at {at:?}");
-        }
     }
 
     /// A dimension on the annotation plane of a component placed away from the origin is drawn on

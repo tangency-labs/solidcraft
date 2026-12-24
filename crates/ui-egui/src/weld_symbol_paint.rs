@@ -15,9 +15,6 @@ use solidcraft_engine::geom::{
 };
 use solidcraft_feature_weld::symbol_drawing as weld;
 
-/// How far a symbol's curve may lie off the straight pieces it is painted with, in paper millimetres.
-const CURVE_MM: f64 = 0.05;
-
 /// A uniform paper-to-screen placement, centred in a target rectangle.
 #[derive(Clone, Copy, Debug)]
 pub struct Fit {
@@ -172,11 +169,9 @@ fn placed(
     Some(shapes)
 }
 
-/// The points of a paper `path`, y down, its curves within `tolerance_mm`; a closed one's first point
-/// is not repeated.
-pub(crate) fn points(path: &[Seg2], tolerance_mm: f64) -> Vec<egui::Pos2> {
+fn points(path: &[Seg2]) -> Vec<egui::Pos2> {
     // These are bounded, locally generated symbol curves, flattened for display only.
-    let mut points: Vec<_> = path.iter().flat_map(|seg| seg.polyline(tolerance_mm)).map(|p| pos2(p.x as f32, -p.y as f32)).collect();
+    let mut points: Vec<_> = path.iter().flat_map(|seg| seg.polyline(0.05)).map(|p| pos2(p.x as f32, -p.y as f32)).collect();
     points.dedup();
     if points.len() > 1 && points.first() == points.last() {
         points.pop();
@@ -242,7 +237,7 @@ fn shapes(painter: &Painter, drawing: &weld::Drawing, color: Color32, family: &F
     for item in &drawing.items {
         match item {
             Item::Stroke { path, closed: is_loop, width_mm, pattern } => {
-                let mut points = points(path, CURVE_MM);
+                let mut points = points(path);
                 let stroke = Stroke::new(*width_mm as f32, color);
                 if let Some(pattern) = pattern {
                     if *is_loop && let Some(first) = points.first().copied() {
@@ -256,7 +251,7 @@ fn shapes(painter: &Painter, drawing: &weld::Drawing, color: Color32, family: &F
                 }
             }
             // Weld::draw currently emits only a convex triangular field flag, without holes.
-            Item::Fill { region } => shapes.push(Shape::convex_polygon(points(&region.outer.segs, CURVE_MM), color, Stroke::NONE)),
+            Item::Fill { region } => shapes.push(Shape::convex_polygon(points(&region.outer.segs), color, Stroke::NONE)),
             Item::Text(_) | Item::Picture(_) => {}
         }
     }
