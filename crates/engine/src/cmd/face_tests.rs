@@ -2326,19 +2326,19 @@ fn a_0_18_2_design_finds_the_cap_it_picked_of_two_with_one_name() {
     check_two_sided_caps(&mut two_sided_caps_design());
 }
 
-/// The same caps told apart by the faces around them alone, as 0.18.2 named them where those differ.
+/// The upper cap of `Grooved` told apart by the faces around it alone, as 0.18.2 named a cap where no
+/// piece of the other one has the same faces around it.
 #[test]
 fn two_caps_with_one_old_name_are_told_apart_by_the_point_picked() {
     let mut s = two_sided_caps_design();
     let mut renamed = 0;
     for f in &mut std::sync::Arc::make_mut(&mut s.doc).features {
-        for name in &mut f.face_names {
-            let without = name.replace("#2#[", "#[");
-            renamed += usize::from(without != *name);
-            *name = without;
+        for name in f.face_names.iter_mut().filter(|name| **name == "F13:bottom#2#[F13:side:l2,F14:+x]") {
+            *name = "F13:bottom#[F13:side:l2,F14:+x]".into();
+            renamed += 1;
         }
     }
-    assert_eq!(renamed, 2, "the two pins");
+    assert_eq!(renamed, 1, "the pin to `Grooved`");
     s.refresh();
     check_two_sided_caps(&mut s);
 }
@@ -2359,7 +2359,7 @@ fn a_cap_picked_today_is_not_taken_for_the_other_one() {
     let pin = json!({"sketch": "Circle", "distance": 10, "to": [5, 0, 42], "operation": "new", "name": "Pin", "body_name": "Pin"});
     run(&mut s, "solid.extrude", pin);
     for (distances, height) in [([42, -38], 42.0), ([46, -42], 46.0)] {
-        run(&mut s, "timeline.edit", json!({"feature": "Post", "set": {"distance": distances[0], "distance2": distances[1]}}));
+        run(&mut s, "timeline.edit", json!({"feature": "Post", "set": {"extent.distance": distances[0], "extent.distance2": distances[1]}}));
         let [got, _] = volumes_and_heights(&mut s)["Pin"];
         assert!((got - height * PI).abs() < 1e-6 * got, "{got} mm³, not {}", height * PI);
     }
