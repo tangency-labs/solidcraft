@@ -16484,6 +16484,59 @@ fn a_hem_on_the_taller_walls_top_keeps_clear_of_the_shorter_wall() {
     assert!(rel(adds(true), adds(false)) < 1e-9, "{} with the hem, {} without", adds(true), adds(false));
 }
 
+/// #19758: a wall made beside a shorter one that already has a hem on its top, folded outwards,
+/// does not step out over that top: the hem's bend turns over it there, 1.5 above the top where
+/// the step would start c above it. The wall keeps its end set back to its tip, as it did before.
+///
+/// By hand (1 mm sheet, R 1, K 0.5, gap 1, a 60 x 50 base): the base 58 x 48 and its two bends,
+/// the hemmed wall 18 x (59 − c), the wall beside it (tall − 2)(49 − c), and the hem, 4 long at
+/// gap 1 with a leg of 2.5, π + 2.5 for each of its 60 mm.
+#[test]
+fn a_wall_taller_than_one_with_an_outward_hem_keeps_its_end_off_the_hem() {
+    let (bend, c) = (FRAC_PI_2 * 1.5, FRAC_1_SQRT_2);
+    for tall in [21.0, 22.0, 30.0] {
+        let mut s = Session::default();
+        rule_19758(&mut s, 1.0);
+        base(&mut s, 60.0, 50.0);
+        run(&mut s, "sheet.flange", json!({"edges": [[30, 50, 1]], "height": 20}));
+        run(&mut s, "sheet.hem", json!({"edges": [[30, 50, 20]], "length": 4, "gap": 1, "flip": true}));
+        run(&mut s, "sheet.flange", json!({"edges": [[0, 25, 1]], "height": tall}));
+        assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{tall}: {:?}", s.model.results);
+        assert_eq!(run(&mut s, "diagnostics.validation", json!({"prove": true}))["crossings"], json!([]), "{tall}");
+        let want = 58.0 * 48.0 + 106.0 * bend + 18.0 * (59.0 - c) + (tall - 2.0) * (49.0 - c) + (PI + 2.5) * 60.0;
+        let got = volume(&mut s);
+        assert!(rel(got, want) < 1e-9, "{tall}: {got} mm³, not {want}");
+    }
+}
+
+/// #19758: a shorter wall that leans in over the base stands higher on its outer side than the
+/// taller wall's step over it, so a hem on the taller wall's top is measured against that side
+/// too. Walls 15 high at 120° and 18 high: the leaning wall's top is at z = 15·sin 60° = 12.99
+/// on its outer side, 5.01 under the taller wall's top, and the step's corner at 12.75. A hem's
+/// leg is its length less 1.5: one 6.5 long stays over both and runs the whole edge, and from
+/// 6.625 on it comes down past the leaning wall's top and stops at the cut-back.
+#[test]
+fn a_hem_beside_a_shorter_wall_that_leans_in_keeps_clear_of_its_top() {
+    let hem_run = |length: f64| {
+        let mut s = Session::default();
+        rule_19758(&mut s, 1.0);
+        base(&mut s, 60.0, 50.0);
+        run(&mut s, "sheet.flange", json!({"edges": [[0, 25, 1]], "height": 15, "angle": 120}));
+        run(&mut s, "sheet.flange", json!({"edges": [[30, 50, 1]], "height": 18}));
+        let before = volume(&mut s);
+        run(&mut s, "sheet.hem", json!({"edges": [[30, 50, 18]], "length": length, "gap": 1}));
+        assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{length}: {:?}", s.model.results);
+        assert_eq!(run(&mut s, "diagnostics.validation", json!({"prove": true}))["crossings"], json!([]), "{length}");
+        // π for the hem's bend and its leg for each mm it runs.
+        (volume(&mut s) - before) / (PI + length - 1.5)
+    };
+    let (whole, set_back) = (hem_run(6.5), hem_run(7.0));
+    assert!(whole - set_back > 1.0, "{whole} mm whole, {set_back} mm set back");
+    for length in [6.625, 6.75] {
+        assert!(rel(hem_run(length), set_back) < 1e-9, "{length}: runs {} mm, not {set_back}", hem_run(length));
+    }
+}
+
 /// #19758: between the returns the web's top is its own edge again, on the line the two corners'
 /// rips lie on. It is a free edge, and a flange stands on it.
 #[test]

@@ -347,9 +347,11 @@ above that it runs out again to the end it had before the corner was closed, or 
 the two flanges meet on where it ended short of that line. That holds where the taller
 flange stands at 90° on a square corner of the part, whatever the shorter one's angle; a
 leaning taller flange, or one at a corner that is not square, keeps its end on the mitre up to
-its tip. A hem made on the taller flange's top after the shorter flange, folded to that flange's side
-with a leg that comes down past where the taller one runs out again, ends at the cut-back and
-not at the corner, so it stays clear of the shorter flange; otherwise it runs the whole edge. To have
+its tip, and so does one made beside a shorter flange that already has a hem on its top folded
+outwards. A hem made on the taller flange's top after the shorter flange, folded to that flange's side
+with a leg that comes down past where the taller one runs out again, or past the shorter flange's top,
+ends at the cut-back and not at the corner, so it stays clear of the shorter flange; otherwise it runs
+the whole edge. To have
 one flange cover the other's end at its full height instead, use Corner Join with a full
 overlap. Flanges at
 different angles made by separate features close their corner the same way. In the Flange

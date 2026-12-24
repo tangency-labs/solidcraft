@@ -4229,7 +4229,8 @@ impl SurfaceSheet {
     /// edge across that end starts over the step, and a hem on it that folds to the neighbour's
     /// side, with a leg that comes down past the step, would run into the neighbour: it stops at
     /// the set-back line instead, where the wall itself keeps clear. A leg that stays over the
-    /// step, or a hem folded the other way, keeps the whole edge, and 0 is given there.
+    /// step and over the neighbour's top, or a hem folded the other way, keeps the whole edge,
+    /// and 0 is given there.
     fn hem_setbacks_beside_walls(&self, edge: &FreeEdge, leg: f64, toward: bool) -> [f64; 2] {
         let Ok((a, b, _)) = straight(edge) else { return [0.0; 2] };
         let t = self.sheet.thickness;
@@ -4281,14 +4282,21 @@ impl SurfaceSheet {
                     };
                     let foot = under(corner)?;
                     let drop = corner.dist(foot);
-                    if !(drop > ON_LAP && leg > drop + 1e-9) {
+                    // A neighbour that leans in over the base stands higher on its far side, a
+                    // thickness out from the rip's end, than the step's corner over it.
+                    let top = band.start + band.way * if far { band.length } else { 0.0 };
+                    let nearest = [top, top - band.into * t]
+                        .into_iter()
+                        .filter_map(|q| cad_geom::plate_layout::lines_meet(q, along.perp(), p, along).map(|f| q.dist(f)))
+                        .fold(drop, f64::min);
+                    if !(drop > ON_LAP && leg > nearest + 1e-9) {
                         return None;
                     }
                     // Beside a leaning neighbour the set-back line slants: the hem stops where
                     // the line is farthest in over the leg's depth, at the corner or at the
-                    // leg's own edge.
-                    let deep =
-                        cad_geom::plate_layout::lines_meet(p + (corner - foot) * (leg / drop), along, band.inner(0.0), band.way).and_then(under);
+                    // leg's own edge (never over the corner, where the line has ended).
+                    let deep = cad_geom::plate_layout::lines_meet(p + (corner - foot) * (leg / drop).max(1.0), along, band.inner(0.0), band.way)
+                        .and_then(under);
                     Some(p.dist(foot).max(deep.map_or(0.0, |f| p.dist(f))))
                 })
                 .filter(|s| s.is_finite())
@@ -4711,7 +4719,17 @@ pub(crate) fn close_corners_on(
         // set-back to its tip.
         let square = (turn.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-9;
         let upright = |m: Vec2, an: &Anchor| cad_geom::circle_points::off_line(an.origin, an.dir.perp(), an.origin + m).abs() < 1e-9;
-        let (clear_f, clear_w) = (square && upright(mw, &on_w), square && upright(mf, &on_f));
+        // A hem already on the shorter flange's top at the corner, folded away from the taller
+        // one, turns over that top where the step would run out: no step there either.
+        let hemmed = |x: usize, top: Vec2| {
+            sheet.joints.iter().any(|q| {
+                matches!(&q.kind, JointKind::Bend(b) if q.a.panel == x
+                    && hem(b)
+                    && (turn > 0.0) != b.toward_material
+                    && dist_to_segment(top, q.a.origin, q.a.origin + q.a.dir * b.length) <= reach)
+            })
+        };
+        let (clear_f, clear_w) = (square && upright(mw, &on_w) && !hemmed(w, cw + mw * h), square && upright(mf, &on_f) && !hemmed(f, cf + mf * h));
         let inward = |m: Vec2, an: &Anchor, end: f64| {
             let along = if end == 0.0 { an.dir } else { -an.dir };
             (along - m * along.dot(m)).normalized()
