@@ -1,0 +1,170 @@
+//! Names of the caps of two-sided extrudes in designs from before format 52 (#37119).
+//!
+//! Those builds named both caps by the height they lie at, so where both ends lie on one side of
+//! the sketch both were `F2:top` (or `F2:bottom`), told apart by a number, the lower one first, or
+//! by the faces around them. Since then the lower cap is `bottom` and the upper `top`
+//! (`format/v52/two-sided-cut-cap-names.rs`). A name alone does not say which way it is meant, so
+//! each feature of such a design lists the names it still has from then
+//! ([`crate::Feature::old_cap_names`]), and only those are read the old way. Once the design is
+//! evaluated, [`renamed`] gives them their name of today, so that no later edit has to tell them.
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+
+use cad_values::Vec3;
+use serde_json::Value;
+
+use crate::name_lookup::{face_named_as_both_caps, split_top_level_bars};
+use crate::persistent_name::written_now;
+use crate::piece_names::strip_edge_number;
+use crate::{Document, Feature, FeatureKind, Model, ModelState};
+
+thread_local! {
+    /// The old names of the feature being evaluated, as [`written_now`] writes them.
+    static OLD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Read `names` the old way while the returned guard lives: around a feature's evaluation.
+pub(crate) fn reading(names: &[String]) -> Reading {
+    let names = names.iter().map(|name| written_now(name).to_string()).collect();
+    Reading(OLD.with(|old| old.replace(names)))
+}
+
+/// Restores what [`reading`] replaced when it is dropped.
+pub(crate) struct Reading(Vec<String>);
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        OLD.with(|old| old.replace(std::mem::take(&mut self.0)));
+    }
+}
+
+/// Whether the feature being evaluated has `name` (a face's, as [`written_now`] writes it) from before.
+pub(crate) fn is_old(name: &str) -> bool {
+    OLD.with(|old| old.borrow().iter().any(|known| known == name))
+}
+
+/// Have each feature of `doc`, just read from a design from before format 52, list the names it has
+/// of the caps of two-sided extrudes.
+pub(crate) fn mark(doc: &mut Document) {
+    let two_sided: BTreeSet<String> = doc
+        .features
+        .iter()
+        .filter(|f| matches!(&f.kind, FeatureKind::Extrude { extent, .. } if extent.distance2.is_some()))
+        .map(|f| format!("F{}", f.id))
+        .collect();
+    if two_sided.is_empty() {
+        return;
+    }
+    let of_a_cap = |part: &str| {
+        let root = part.split(['#', '@']).next().unwrap_or(part);
+        root.split_once(':').is_some_and(|(feature, role)| matches!(role, "top" | "bottom") && two_sided.contains(feature))
+    };
+    for f in &mut doc.features {
+        let Ok(mut v) = serde_json::to_value(&*f) else { continue };
+        let mut found = BTreeSet::new();
+        each_name(&mut v, None, &mut |name, _| {
+            found.extend(split_top_level_bars(strip_edge_number(name)).into_iter().filter(|part| of_a_cap(part)).map(str::to_string));
+        });
+        f.old_cap_names = found.into_iter().collect();
+    }
+}
+
+/// `doc` with the old names of its features given as today, each looked up in `model`, its
+/// evaluation, on the bodies the feature was made on. A name that does not say its cap there, or of
+/// a feature that did not build, stays as it is and listed. `None` when that changes nothing.
+pub fn renamed(doc: &Document, model: &Model) -> Option<Document> {
+    if doc.features.iter().all(|f| f.old_cap_names.is_empty()) {
+        return None;
+    }
+    let mut out = doc.clone();
+    let mut changed = false;
+    for f in out.features.iter_mut().filter(|f| !f.old_cap_names.is_empty()) {
+        if !model.result(f.id).is_some_and(|r| !r.skipped && r.error.is_none()) {
+            continue;
+        }
+        if let Some(new) = feature_renamed(f, &model.state_before(f.id)) {
+            *f = new;
+            changed = true;
+        }
+    }
+    changed.then_some(out)
+}
+
+fn feature_renamed(f: &Feature, before: &ModelState) -> Option<Feature> {
+    let _old = reading(&f.old_cap_names);
+    let (mut kept, mut v) = (BTreeSet::new(), serde_json::to_value(f).ok()?);
+    let faces = f.kind.face_points();
+    let mut rename = |name: &mut String, pick: Option<Vec3>| {
+        let known = strip_edge_number(name);
+        let mut parts: Vec<String> = split_top_level_bars(known).into_iter().map(str::to_string).collect();
+        let mut any = false;
+        for part in &mut parts {
+            if !f.old_cap_names.contains(part) {
+                continue;
+            }
+            let mut now = before.bodies.iter().map(|b| face_named_as_both_caps(b, part, pick));
+            // No body has two caps that shared this name: it means the same today.
+            if !before.bodies.iter().any(|b| crate::name_lookup::shares_cap_name(b, part)) {
+                continue;
+            }
+            let found: BTreeSet<String> = now.by_ref().flatten().collect();
+            match found.into_iter().collect::<Vec<_>>().as_slice() {
+                [one] => {
+                    any |= part != one;
+                    part.clone_from(one);
+                }
+                _ => {
+                    kept.insert(part.clone());
+                }
+            }
+        }
+        if any {
+            let number = name.get(known.len()..).unwrap_or_default().to_string();
+            if parts.len() > 1 {
+                parts.sort_unstable();
+            }
+            *name = parts.join("|") + &number;
+        }
+    };
+    // The names in lists go with the points in the feature's own order.
+    if let Some(fields) = v.as_object_mut() {
+        fields.remove("old_cap_names");
+        let edges: Vec<Option<Vec3>> = fields.get("edges").and_then(Value::as_array).map(|e| e.iter().map(point).collect()).unwrap_or_default();
+        for (key, at) in [("face_names", faces.into_iter().map(Some).collect()), ("edge_names", edges)] {
+            let Some(Value::Array(names)) = fields.get_mut(key) else { continue };
+            for (i, name) in names.iter_mut().enumerate() {
+                if let Value::String(name) = name {
+                    rename(name, at.get(i).copied().flatten());
+                }
+            }
+        }
+        for (key, value) in fields.iter_mut().filter(|(key, _)| !matches!(key.as_str(), "face_names" | "edge_names")) {
+            let _ = key;
+            each_name(value, None, &mut rename);
+        }
+    }
+    let mut new: Feature = serde_json::from_value(v).ok()?;
+    new.old_cap_names = kept.into_iter().collect();
+    (new != *f).then_some(new)
+}
+
+/// Every string in `v`, with the point picked beside it: `at` or `point` of the same object, or of
+/// its `source`.
+fn each_name(v: &mut Value, pick: Option<Vec3>, name: &mut impl FnMut(&mut String, Option<Vec3>)) {
+    match v {
+        Value::String(s) => name(s, pick),
+        Value::Array(list) => list.iter_mut().for_each(|v| each_name(v, pick, name)),
+        Value::Object(fields) => {
+            let own = |fields: &serde_json::Map<String, Value>| ["at", "point"].iter().find_map(|key| fields.get(*key).and_then(point));
+            let here = own(fields).or_else(|| fields.get("source").and_then(Value::as_object).and_then(own));
+            fields.values_mut().for_each(|v| each_name(v, here, name));
+        }
+        _ => {}
+    }
+}
+
+fn point(v: &Value) -> Option<Vec3> {
+    let [x, y, z] = v.as_array()?.as_slice() else { return None };
+    Some(Vec3::new(x.as_f64()?, y.as_f64()?, z.as_f64()?))
+}

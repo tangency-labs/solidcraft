@@ -2727,7 +2727,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // The pieces a join of an older design split a body into, named as that design has them. One
     // taken as saved is looked at when its rebuild ends.
     let mut opened = opened;
-    if !rebuild && opened.doc.pieces_named_before {
+    if !rebuild && opened.doc.has_names_to_settle() {
         read_stale(&mut file.stale, &mut unread);
         linked.extend(super::piece_names::settle(&mut opened, file.stale.as_ref()));
     }
@@ -4110,7 +4110,7 @@ impl Session {
             keep.write(&opened);
         }
         let mut opened = opened;
-        if opened.doc.pieces_named_before {
+        if opened.doc.has_names_to_settle() {
             // Only its pieces' names are taken from an older build's model (#37253).
             let stale = solidcraft_io::read_design_with_stale_model(bytes).map(|(_, model)| model);
             warnings.extend(super::piece_names::settle(&mut opened, stale.as_ref()));
