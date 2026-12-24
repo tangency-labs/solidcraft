@@ -36900,7 +36900,7 @@ pub(crate) fn with_missing_glyph_notes(doc: &Document, mut warning: Option<Strin
             continue;
         }
         let LinkSource::Text { font, style, exprs, .. } = &l.source else { continue };
-        let Ok(out) = ss.sketch.saved_text_source_geometry_with_missing(&l.source) else { continue };
+        let Ok(out) = ss.sketch.saved_text_source_geometry_with_missing_for(&l.id, &l.source) else { continue };
         if out.note.is_some() && style.path.is_none() && exprs.is_empty() && !ss.sketch.link_curves(&l.id).is_empty() {
             continue;
         }

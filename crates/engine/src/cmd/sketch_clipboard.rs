@@ -112,6 +112,8 @@ pub struct ClipGroup {
     pub texts: Vec<usize>,
     /// Its axis, when that was copied too.
     pub axis: Option<usize>,
+    /// Its axis origin and angle when the axis curve itself was not copied.
+    pub pose: Option<(Vec2, f64)>,
     pub scale: solidcraft_sketch::GroupScale,
     pub name: Option<String>,
     /// The constraints it holds, as indices into [`SketchClip::constraints`].
@@ -388,12 +390,14 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
         }
         if complete && (!group_curves.is_empty() || !group_texts.is_empty()) {
             let axis = sk.curve_index(&b.axis).and_then(|i| cmap.get(&i).copied());
+            let pose = axis.is_none().then(|| sk.group_axis_pose(&b.axis)).flatten();
             whole_groups.push((
                 b,
                 ClipGroup {
                     curves: group_curves,
                     texts: group_texts,
                     axis,
+                    pose,
                     scale: b.scale,
                     name: b.name.clone(),
                     held: Vec::new(),
@@ -839,7 +843,14 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
         // The copy sits where it was pasted: its place no longer follows the original's expressions.
         exprs.x = None;
         exprs.y = None;
-        let geom = sk.text_source_geometry(&src)?;
+        let frame = clip.groups.iter().find(|b| b.texts.contains(&text_index)).and_then(|b| {
+            b.axis
+                .and_then(|k| made.get(k))
+                .and_then(|i| sk.curves.get(*i))
+                .and_then(|c| sk.group_axis_pose(&c.id))
+                .or_else(|| b.pose.map(|(origin, angle)| (origin + t, angle)))
+        });
+        let geom = sk.text_source_geometry_in_frame(&src, frame)?;
         let link = sk.add_link(LinkKind::Text, src, &geom)?;
         if let Some(flags) = clip.text_construction.get(text_index) {
             for (index, construction) in sk.link_curves(&link).into_iter().zip(flags) {
@@ -860,9 +871,10 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
                 members.extend(tids.iter().cloned());
             }
         }
-        let group = match b.axis.as_ref().and_then(id_of) {
-            Some(axis) => sk.make_group_on(&members, &axis, b.scale, b.name.clone())?,
-            None => sk.make_group(&members, b.scale, None, b.name.clone())?,
+        let group = match (b.axis.as_ref().and_then(id_of), b.pose) {
+            (Some(axis), _) => sk.make_group_on(&members, &axis, b.scale, b.name.clone())?,
+            (None, Some((origin, angle))) => sk.make_group_at(&members, b.scale, origin + t, angle, b.name.clone())?,
+            (None, None) => sk.make_group(&members, b.scale, None, b.name.clone())?,
         };
         let held: Vec<String> = b.held.iter().filter_map(|k| pasted.get(*k).cloned().flatten()).collect();
         sk.set_group_held(&group.group, &held);
