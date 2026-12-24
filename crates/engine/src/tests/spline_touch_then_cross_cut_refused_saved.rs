@@ -43,32 +43,25 @@ fn a_cut_where_a_spline_touches_then_crosses_refused_by_0_70_0_builds_when_its_d
 
 /// #37636: `spline-touch-then-cross-sliver-0.70.0.sc`, saved by SolidCraft 0.70.0, holds the common
 /// part of a plate 0.5 high and a box whose flat top the plate's spline side touches and then crosses:
-/// the part under the crossing and a sliver beside the touch. 0.70.0 built the sliver with a fourth
-/// face, its first way to build it being refused; here that way stands, with three. The design opens
-/// as it was saved and the note says the sliver came out differently, and Undo shows it with three.
+/// the part under the crossing and a sliver beside the touch. With "Certify geometry" off, as here and
+/// in the app, 0.70.0 refused its first way to build it and took the certified one, which gives the
+/// sliver a fourth face; the first way stands now, with three. The kernel's result version makes the
+/// open rebuild the design rather than take the saved bodies for its own, and it says what changed.
 ///
 /// The side is the cubic Bezier of heights `Y` over `L = 29.14922832757453`, so what lies below
 /// y = 0 is `0.5 L` times the integral of `max(-y, 0)`: 0.258897408 in both.
 #[test]
-fn a_sliver_beside_a_touch_built_by_0_70_0_opens_as_saved() {
+fn a_sliver_beside_a_touch_built_by_0_70_0_says_it_came_out_differently() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spline-touch-then-cross-sliver-0.70.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
-    let faces = |s: &mut Session, when: &str| {
-        let m = run(s, "inspect.measure", json!({}));
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = Session::default();
+        let reply = run(&mut s, "doc.open", json!({"path": path})).to_string();
+        assert_eq!(refusal(&s), None);
+        assert!(reply.contains("P came out differently") && reply.contains("4 faces saved, 3 rebuilt"), "{reply}");
+        let m = run(&mut s, "inspect.measure", json!({}));
         let volume = m["total"]["volume_mm3"].as_f64().unwrap();
-        assert!((volume - 0.258897408).abs() < 1e-8, "{when}: {m}");
-        let mut faces: Vec<_> =
-            m["bodies"].as_array().unwrap().iter().map(|b| (b["name"].as_str().unwrap().to_owned(), b["faces"].as_u64().unwrap())).collect();
-        faces.sort();
-        faces
-    };
-    let with = |sliver: u64| [("P".to_owned(), sliver), ("P (1)".to_owned(), 5)];
-    assert_eq!(faces(&mut s, "opened"), with(4));
-    let said = s.settle_recheck(true).join(" ");
-    assert_eq!(refusal(&s), None);
-    assert!(said.contains("P came out differently"), "{said}");
-    assert_eq!(faces(&mut s, "kept as saved"), with(4), "{said}");
-    run(&mut s, "edit.undo", json!({}));
-    assert_eq!(faces(&mut s, "rebuilt"), with(3));
+        assert!((volume - 0.258897408).abs() < 1e-8, "{m}");
+        let faces: Vec<_> = m["bodies"].as_array().unwrap().iter().map(|b| (b["name"].as_str().unwrap(), b["faces"].as_u64().unwrap())).collect();
+        assert!(faces.len() == 2 && faces.contains(&("P", 3)) && faces.contains(&("P (1)", 5)), "{faces:?}");
+    });
 }
