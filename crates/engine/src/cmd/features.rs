@@ -623,7 +623,6 @@ fn extrude_base(s: &Session, p: &Value) -> Option<(Vec3, Vec3)> {
         ProfileSel::Points { points } => *points.first()?,
         selection @ (ProfileSel::Curves { .. }
         | ProfileSel::OffsetBoundaries { .. }
-        | ProfileSel::WholeBoundaries { .. }
         | ProfileSel::TextRegions { .. }
         | ProfileSel::LinkedFaces { .. }
         | ProfileSel::DrawnMaterial
@@ -631,8 +630,8 @@ fn extrude_base(s: &Session, p: &Value) -> Option<(Vec3, Vec3)> {
             let indices = solidcraft_doc::profile_selection_indices(ss, &selection).ok()?;
             ps.get(*indices.first()?)?.region.interior_point()
         }
-        // Where the feature builds, also after a change of the regions (#22548).
-        selection @ (ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. }) => {
+        // Where the feature builds, also after a change of the regions (#22548, #35262).
+        selection @ (ProfileSel::WholeBoundaries { .. } | ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. }) => {
             let (indices, _) = solidcraft_doc::profile_selection_indices_lenient(ss, &selection).ok()?;
             ps.get(*indices.first()?)?.region.interior_point()
         }
@@ -1980,7 +1979,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         component: None,
         notice,
         note: [r.as_ref().and_then(|r| r.hole_start_note_in(&s.doc)), split].into_iter().flatten().reduce(|a, b| format!("{a} {b}")),
-        ms: r.map(|r| r.ms),
+        ms: r.as_ref().and_then(solidcraft_doc::FeatureResult::time_ms),
         param_warnings: Vec::new(),
         picks,
     };
