@@ -104,7 +104,11 @@ fn four_rails_take_square_ends() {
         .map(|c| line([c[0], c[1], 0.0], [c[0], c[1], 10.0]))
         .collect();
     for order in 1..=3 {
-        let square = LoftEnd::Square { weight: 1.0, order };
+        let square = LoftEnd::Square {
+            weight: 1.0,
+            order,
+            by_control_points: false,
+        };
         for ends in [
             [square, LoftEnd::Free],
             [LoftEnd::Free, square],
@@ -124,7 +128,11 @@ fn four_rails_take_square_ends() {
         .map(|c| line([c[0], c[1], 0.0], [2.0 * c[0], 2.0 * c[1], 10.0]))
         .collect();
     for order in 1..=3 {
-        let square = LoftEnd::Square { weight: 1.0, order };
+        let square = LoftEnd::Square {
+            weight: 1.0,
+            order,
+            by_control_points: false,
+        };
         let how = RailLoft {
             ends: [square, square],
             ..RailLoft::relative(1e-4)
@@ -202,7 +210,11 @@ fn unlike_rails_with_square_ends_keep_the_stations_starts() {
     };
     let free = made(LoftEnd::Free).volume(1e-9).unwrap();
     for order in 1..=2 {
-        let body = made(LoftEnd::Square { weight: 1.0, order });
+        let body = made(LoftEnd::Square {
+            weight: 1.0,
+            order,
+            by_control_points: false,
+        });
         assert_eq!(body.counts().unwrap(), [5, 9, 6], "order {order}");
         let v = body.volume(1e-9).unwrap();
         assert!((v - free).abs() < 1e-4 * free, "order {order}: {v}, {free}");
