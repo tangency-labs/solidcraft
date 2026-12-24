@@ -84,6 +84,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "units?: for an STL or OBJ file (see file.insert_mesh); ",
             "origin?: bool for a mesh file (see file.insert_mesh); ",
             "folder?: bool for a STEP, IGES, FreeCAD, Rhino or Creo file (see file.insert_step); ",
+            "pmi?: bool for a STEP file (see file.insert_step; → pmi: {plane?, datums, tolerances, not_read?}); ",
             "split_to_files?: bool for a STEP file (see file.insert_step; opens the written top `.sc`); ",
             "split_folder?: folder path with `split_to_files` (default: the file's directory); ",
             "overwrite?: bool with `split_to_files` (default false: refuse when a target `.sc` already exists); ",
@@ -1631,8 +1632,11 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
     let (placement, placement_key) = match (p.get("matrix").filter(|v| !v.is_null()), p.get("translate").filter(|v| !v.is_null())) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give either matrix or translate, not both")),
         (Some(m), None) => {
-            let (numbers, names) =
-                super::component::matrix::with_exprs(m, |e| s.doc.eval(e, solidcraft_doc::expr::Kind::Length).map_err(|err| err.to_string()), cmd)?;
+            let (numbers, names) = super::component::matrix::with_exprs(
+                m,
+                |e| crate::cmd::features::typed_value(&s.doc, e, solidcraft_doc::expr::Kind::Length).map_err(|err| err.to_string()),
+                cmd,
+            )?;
             kept = names;
             (Some(super::component::matrix::rigid(&numbers, super::component::matrix::tolerance(p, cmd)?, cmd)?), "matrix")
         }
@@ -2637,6 +2641,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
             moved_to_origin: r.moved_to_origin,
             content_sha256: r.content_sha256,
             import_reused: r.import_reused,
+            pmi: r.pmi,
             history: r.history,
             features_added: r.features_added,
             board_path: r.board_path,
@@ -2719,6 +2724,13 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // Another build's model taken as it is is never kept as this build's, even when it evaluated
     // the features whose state a thinned file left out: its rebuild beside the window decides.
     let keep = kept.filter(|_| !rebuild).and_then(|kept| kept.prepare(&opened));
+    // The pieces a join of an older design split a body into, named as that design has them. One
+    // taken as saved is looked at when its rebuild ends.
+    let mut opened = opened;
+    if !rebuild && opened.doc.pieces_named_before {
+        read_stale(&mut file.stale, &mut unread);
+        linked.extend(super::piece_names::settle(&mut opened, file.stale.as_ref()));
+    }
     // A kept model was kept only where the rebuild matched the file's stale model: nothing to
     // compare again. A model taken as it is is compared when its rebuild ends
     // ([`Session::settle_recheck`]).
@@ -3247,6 +3259,8 @@ struct ImportedFile {
     content_sha256: Option<String>,
     #[serde(default)]
     import_reused: Option<bool>,
+    #[serde(default)]
+    pmi: Option<crate::schema::insert_step::PmiRead>,
     /// FreeCAD only: the rebuilt history (`features`) or the sketches (`sketches`) came in.
     #[serde(default)]
     history: Option<String>,
@@ -3833,7 +3847,9 @@ fn write_bytes(
         bytes: bytes.len(),
         name: s.doc.name.clone(),
         kept_format: None,
-        warnings: cache_not_saved.as_ref().map(|message| vec![message.clone()]),
+        // Leaving the cache out while a sketch is open is expected and loses nothing, so it is
+        // reported in `cache_not_saved` alone and the save reads as the success it is (#37243).
+        warnings: cache_not_saved.as_ref().filter(|_| s.active_sketch.is_none()).map(|message| vec![message.clone()]),
         link_warning: None,
         cache_not_saved,
         // The file's copy left them out (`design_at`); the session keeps them (#11512).
@@ -4068,7 +4084,7 @@ impl Session {
     ) -> solidcraft_io::Result<(Self, Vec<String>)> {
         let reuse = reuse && solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none();
         let (doc, saved, key) = solidcraft_io::read_design_for_rebuild(bytes, reuse)?;
-        let warnings = super::design_link::component_link_open_warning(&doc, path)
+        let mut warnings: Vec<String> = super::design_link::component_link_open_warning(&doc, path)
             .into_iter()
             .chain(doc.newer_file.iter().flat_map(|file| file.warnings()))
             .collect();
@@ -4077,6 +4093,12 @@ impl Session {
         let opened = Self::opened_at_validating(doc, model, Some(path), validation);
         if let Some(keep) = kept.and_then(|k| k.prepare(&opened)) {
             keep.write(&opened);
+        }
+        let mut opened = opened;
+        if opened.doc.pieces_named_before {
+            // Only its pieces' names are taken from an older build's model (#37253).
+            let stale = solidcraft_io::read_design_with_stale_model(bytes).map(|(_, model)| model);
+            warnings.extend(super::piece_names::settle(&mut opened, stale.as_ref()));
         }
         Ok((opened, warnings))
     }
@@ -5859,7 +5881,8 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`structure: products` cannot be combined with `instance_suffix: false`"));
     }
     if pmi {
-        if !selections && bodies.is_empty() && !s.doc.occurrences.is_empty() {
+        // `visible_only` says which bodies too, also when that is every one of them.
+        if !selections && bodies.is_empty() && !s.doc.occurrences.is_empty() && !visible_only(p, cmd)? {
             return Err(bad(cmd, "supply bodies to export PMI in a flat STEP file for an assembly"));
         }
         let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
@@ -8189,6 +8212,23 @@ Shape { geometry Box { size 2 2 2 } }",
         let objects = read(&sent.bytes);
         assert!(near(objects[1].2, [0., 20.]), "{objects:?}");
         assert!((objects[1].1[1] - objects[1].1[0] - 16.).abs() < 1e-6, "{objects:?}");
+        // A STEP has no objects, and Bar goes with Base there all the same: read back, the two
+        // together are as the object above, 20 mm high on Z = 0 and 16 mm across. Had Bar stayed,
+        // it would reach to x = 20, past Base's foot at -5 to 5.
+        let step = easyprint::export_bodies(&s, cmd, &all[1..], Format::STEP).unwrap();
+        assert_eq!((step.ext, step.laid.bodies.as_slice()), ("step", std::slice::from_ref(&base)), "{:?}", step.laid.warnings);
+        let path = std::env::temp_dir().join(format!("solidcraft-send-step-parts-{}.step", std::process::id()));
+        std::fs::write(&path, &step.bytes).unwrap();
+        let mut back = Session::default();
+        back.execute("file.insert_step", &json!({"path": path.to_string_lossy(), "up": "z", "link": false})).unwrap();
+        let state = back.model.state();
+        let boxes: Vec<_> = state.bodies.iter().map(|b| solidcraft_kernel::measure_mass(&b.body).unwrap().bbox).collect();
+        assert_eq!(boxes.len(), 2);
+        let low = |f: fn(&solidcraft_geom::Aabb3) -> f64| boxes.iter().map(f).fold(f64::INFINITY, f64::min);
+        let high = |f: fn(&solidcraft_geom::Aabb3) -> f64| boxes.iter().map(f).fold(f64::NEG_INFINITY, f64::max);
+        assert!(low(|b| b.min.z).abs() < 1e-6 && (high(|b| b.max.z) - 20.).abs() < 1e-6, "{boxes:?}");
+        assert!((high(|b| b.max.x) - low(|b| b.min.x) - 16.).abs() < 1e-6, "{boxes:?}");
+        let _ = std::fs::remove_file(&path);
     }
 
     /// #28199: the component's bodies sent to a slicer are one object with ONE mesh that holds
@@ -8902,6 +8942,33 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(open(false), (vec![], json!(true)), "no folder, reused import");
         cache.wait_for_writes();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `doc.open` with `pmi: true` says what of the file's PMI came in and what did not, as
+    /// `file.insert_step` does, also when the import is reused; without it the reply has no `pmi`.
+    /// The design it opens has a component, so its flat export names bodies or `visible_only`.
+    #[test]
+    fn doc_open_says_what_pmi_came_in_and_a_visible_only_export_writes_it_again() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-open-pmi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/formats/samples/pmi-block.step");
+        for file in ["fresh.step", "reused.step"] {
+            let mut s = Session::default();
+            let opened = s.execute("doc.open", &json!({"path": sample, "pmi": true})).unwrap();
+            assert_eq!((opened["pmi"]["datums"].as_u64(), opened["pmi"]["tolerances"].as_u64()), (Some(2), Some(3)), "{opened}");
+            assert_eq!(opened["pmi"]["not_read"].as_array().map(Vec::len), Some(1), "the position tolerance is listed: {opened}");
+            assert!(s.doc.annotations.has_pmi());
+            let out = dir.join(file);
+            let path = out.to_string_lossy();
+            let refused = s.execute("file.export_step", &json!({"path": path, "pmi": true})).unwrap_err().to_string();
+            assert!(refused.contains("supply bodies") && !out.exists(), "{refused}");
+            let wrote = s.execute("file.export_step", &json!({"path": path, "pmi": true, "visible_only": true})).unwrap();
+            assert_eq!((wrote["pmi"]["datums"].as_u64(), wrote["pmi"]["tolerances"].as_u64()), (Some(2), Some(3)), "{wrote}");
+        }
+        let mut s = Session::default();
+        let opened = s.execute("doc.open", &json!({"path": sample})).unwrap();
+        assert!(opened.get("pmi").is_none() && !s.doc.annotations.has_pmi(), "{opened}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `doc.open` brings a STEP file's PMI in exactly when `pmi: true` is given, whether the import
@@ -10917,6 +10984,77 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(opened.model.state().bodies.len(), 2);
     }
 
+    /// A caller that goes on with the rebuild (the command line's `--in`) is told of the same
+    /// differences `doc.open` finds, and keeps the rebuilt bodies: a body of another size with
+    /// both volumes, a moved hole (the same volume), and a body no longer built. Nothing is said of
+    /// a rebuild that matches, nor against a model saved while its checks ran (#36738).
+    #[test]
+    fn a_rebuild_used_as_it_is_says_how_it_differs_from_the_saved_model() {
+        let block = |height: f64, hole: f64| {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"body_name": "Block", "length": 40, "width": 20, "height": height})).unwrap();
+            s.execute("solid.cylinder", &json!({"radius": 3, "height": 60, "base": [hole, 10, -5], "operation": "cut"})).unwrap();
+            s
+        };
+        let here = block(10.0, 10.0);
+        let said = |other: &Session| here.rebuilt_differently(&other.model.saved(&other.doc).unwrap());
+        assert_eq!(said(&here), Vec::<String>::new());
+
+        // 40 x 20 less the 3 mm hole, 20 and 10 mm tall: (800 - 9 pi) x height.
+        let taller = said(&block(20.0, 10.0));
+        let area = 800.0 - 9.0 * std::f64::consts::PI;
+        let volumes_said = |saved: f64| format!("volume {:.3} mm³ saved, {:.3} mm³ rebuilt", saved * area, 10.0 * area);
+        let moved = said(&block(10.0, 15.0));
+        for (lines, saved) in [(&taller, 20.0), (&moved, 10.0)] {
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].starts_with("Block came out differently") && lines[0].ends_with("the rebuilt body is used"), "{lines:?}");
+            assert_eq!(lines[0].matches(&volumes_said(saved)).count(), 1, "{lines:?}");
+            assert_eq!(lines[0].matches("volume").count(), 1, "{lines:?}");
+        }
+
+        let mut extra = block(10.0, 10.0);
+        extra
+            .execute("solid.box", &json!({"body_name": "Ghost", "corner": [50, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new_body"}))
+            .unwrap();
+        let gone = said(&extra);
+        assert_eq!(gone.len(), 1, "Block matches: {gone:?}");
+        assert!(gone[0].starts_with("Ghost ") && gone[0].ends_with("used without it"), "{gone:?}");
+        assert!(gone[0].contains("(it is no longer built; volume 125.000 mm³ saved)"), "{gone:?}");
+
+        // From a file: only the model of another build is read, never one this build takes.
+        let dir = tempfile::tempdir().unwrap();
+        let other = block(20.0, 10.0);
+        let stale = with_stale_model(dir.path(), "stale.sc", &here.doc, &other.model.saved(&other.doc).unwrap());
+        let read = solidcraft_io::read_stale_model(&std::fs::read(stale).unwrap()).unwrap();
+        assert_eq!(here.rebuilt_differently(&read), taller);
+        let current = here.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap();
+        assert!(DesignContainerReader::new(Cursor::new(current.as_slice())).unwrap().has_model_cache());
+        assert!(solidcraft_io::read_stale_model(&current).is_none());
+
+        // A mesh body has its volumes in the line once: 10 x 20 x 40 saved, 10 x 20 x 30 rebuilt.
+        let mesh = |height: f64| {
+            let stl = dir.path().join("Cast.stl");
+            let mut solid = Session::default();
+            solid.execute("solid.box", &json!({"body_name": "Cast", "length": 10, "width": 20, "height": height})).unwrap();
+            solid.execute("file.export", &json!({"path": stl})).unwrap();
+            let mut s = Session::default();
+            s.execute("file.insert_mesh", &json!({"path": stl})).unwrap();
+            assert!(s.model.state().bodies.iter().all(|b| b.body.is_mesh()) && s.model.state().bodies.len() == 1);
+            s
+        };
+        let (rebuilt, saved) = (mesh(30.0), mesh(40.0));
+        let lines = rebuilt.rebuilt_differently(&saved.model.saved(&saved.doc).unwrap());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("volume 8000.000 mm³ saved, 6000.000 mm³ rebuilt"), "{lines:?}");
+        assert_eq!(lines[0].matches("volume").count(), 1, "{lines:?}");
+
+        let taller = block(20.0, 10.0);
+        let mut unchecked = taller.model.saved(&taller.doc).unwrap();
+        unchecked.records["unchecked"] = json!(true);
+        assert!(unchecked.is_unchecked());
+        assert_eq!(here.rebuilt_differently(&unchecked), Vec::<String>::new());
+    }
+
     /// A pattern copy with no material of its own takes its seed's. Kept as saved on open (a
     /// Remove feature and a base feature), it is no copy any more: it keeps the seed's material
     /// as its own, so the part's mass does not change; Undo gives the rebuilt copy, still
@@ -11467,7 +11605,7 @@ Shape { geometry Box { size 2 2 2 } }",
     }
 
     #[test]
-    fn save_with_an_open_sketch_warns_only_when_bodies_can_be_left_out() {
+    fn save_with_an_open_sketch_reports_a_left_out_cache_without_a_warning() {
         let path = std::env::temp_dir().join(format!("solidcraft-open-sketch-cache-{}.sc", std::process::id()));
         let mut s = Session::default();
         let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].clone();
@@ -11484,6 +11622,23 @@ Shape { geometry Box { size 2 2 2 } }",
         let saved = s.execute("file.save", &json!({"path":path})).unwrap();
         let notice = saved["cache_not_saved"].as_str().unwrap_or_default();
         assert!(notice.contains("a sketch is being edited"), "{saved}");
+        assert!(saved.get("warnings").is_none(), "an open sketch is no problem to warn about (#37243): {saved}");
+
+        // So does a body that shows beside the open sketch. The file keeps both.
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
+        assert_eq!(s.model.state().bodies.len(), 1);
+        let saved = s.execute("file.save", &json!({"path":path})).unwrap();
+        assert!(saved["cache_not_saved"].as_str().is_some_and(|notice| notice.contains("a sketch is being edited")), "{saved}");
+        assert!(saved.get("warnings").is_none(), "{saved}");
+        let mut reopened = Session::default();
+        reopened.execute("doc.open", &json!({"path":path})).unwrap();
+        assert_eq!(reopened.doc.features.len(), s.doc.features.len());
+
+        // Once the sketch is finished, the save keeps the cache.
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let saved = s.execute("file.save", &json!({"path":path})).unwrap();
+        assert!(saved.get("cache_not_saved").is_none() && saved.get("warnings").is_none(), "{saved}");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}.bak", path.display()));
     }

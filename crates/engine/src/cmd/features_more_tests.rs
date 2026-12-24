@@ -4253,6 +4253,86 @@ fn a_coils_overall_height_is_its_height_end_to_end() {
     }
 }
 
+/// #31021: how the coil was sized is kept with it — the Size by mode, the height as typed and what
+/// the height measures — so editing reopens it as it was made. A coil sized by revolutions and
+/// pitch, the original way, keeps none of it.
+#[test]
+fn a_coil_keeps_how_it_was_sized() {
+    let sizing_of = |s: &mut Session, p: Value| {
+        let mut p = p;
+        p["body_name"] = json!("Coil");
+        run(s, "solid.coil", p);
+        let id = s.doc.features.last().unwrap().id;
+        match &s.doc.feature(id).unwrap().kind {
+            solidcraft_doc::FeatureKind::Coil { sizing, .. } => sizing.clone(),
+            _ => panic!("not a coil"),
+        }
+    };
+    // Height and pitch: the mode, the height as typed — a parameter keeps its parameter — and the
+    // measure. It survives a save and reopen.
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "50 mm"}));
+    let sizing = sizing_of(&mut s, json!({"diameter": 20, "height": "H", "pitch": 7, "section_size": 2, "height_measure": "overall"})).unwrap();
+    assert_eq!(sizing.size_by.as_deref(), Some("height_pitch"));
+    assert_eq!(sizing.height.as_ref().map(ToString::to_string).as_deref(), Some("H"));
+    assert_eq!(sizing.height_measure.as_deref(), Some("overall"));
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let id = reopened.features.last().unwrap().id;
+    let kept = match &reopened.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Coil { sizing, .. } => sizing,
+        _ => panic!("not a coil"),
+    };
+    assert_eq!(kept.as_ref(), Some(&sizing));
+    // Height and revolutions: the mode and the height as typed, no measure.
+    let mut s = Session::default();
+    let sizing = sizing_of(&mut s, json!({"diameter": 20, "height": "30", "revolutions": 4, "section_size": 2})).unwrap();
+    assert_eq!(sizing.size_by.as_deref(), Some("height_revolutions"));
+    assert_eq!(sizing.height.as_ref().map(ToString::to_string).as_deref(), Some("30"));
+    assert_eq!(sizing.height_measure, None);
+    // Revolutions and pitch: the original way, nothing kept.
+    let mut s = Session::default();
+    assert!(sizing_of(&mut s, json!({"diameter": 20, "revolutions": 4, "pitch": 7, "section_size": 2})).is_none());
+}
+
+/// A bare height means the design's units as it was typed (#31021 review): it is kept with that
+/// unit written in, so an edit's field — which reads a bare number as millimetres — sends it back
+/// unchanged instead of re-deriving the turns from a height ten times too small in a cm design.
+#[test]
+fn a_bare_coil_height_keeps_the_design_unit_it_was_typed_in() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "cm"}));
+    run(&mut s, "solid.coil", json!({"diameter": 2, "height": "3", "pitch": "0.5", "section_size": "0.2", "body_name": "Coil"}));
+    let id = s.doc.features.last().unwrap().id;
+    let sizing = match &s.doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Coil { sizing, .. } => sizing.clone(),
+        _ => panic!("not a coil"),
+    };
+    assert_eq!(sizing.as_ref().and_then(|c| c.size_by.as_deref()), Some("height_pitch"));
+    assert_eq!(sizing.as_ref().and_then(|c| c.height.as_ref()).map(ToString::to_string).as_deref(), Some("3 cm"));
+    // The turns the height and pitch derive keep those units, not a millimetre reading's.
+    let turns = match &s.doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Coil { turns, .. } => turns.to_string(),
+        _ => panic!("not a coil"),
+    };
+    assert_eq!(turns, "(3 cm) / (0.5 cm)");
+}
+
+/// A Coil's sizing record keeps the height as typed (#31021); renaming the parameter it reads
+/// renames it there too, as it does in the coil's own inputs.
+#[test]
+fn renaming_a_coil_sizing_heights_parameter_follows() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "30 mm"}));
+    run(&mut s, "solid.coil", json!({"diameter": 20, "height": "H", "pitch": 5, "section_size": 2, "body_name": "Coil"}));
+    run(&mut s, "parameters.rename", json!({"name": "H", "new_name": "Reach"}));
+    let id = s.doc.features.last().unwrap().id;
+    let sizing = match &s.doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::Coil { sizing, .. } => sizing.clone(),
+        _ => panic!("not a coil"),
+    };
+    assert_eq!(sizing.as_ref().and_then(|c| c.height.as_ref()).map(ToString::to_string).as_deref(), Some("Reach"));
+}
+
 /// Square to the wire, a triangle section reaches its height (side × √3/2) across the diameter,
 /// so its centre runs round a circle that much narrower (inside) or wider (outside), and the
 /// pitch angle there sets how far its ends reach along the axis: the coil still spans `height`
@@ -4270,6 +4350,20 @@ fn a_triangle_coils_overall_height_with_square_ends_is_its_height_end_to_end() {
         let (lo, hi, _) = z_x(&mut s, "Coil");
         assert!((hi - lo - 30.0).abs() < 1e-6, "{position}: {}", hi - lo);
     }
+}
+
+/// With the revolutions, the pitch and the height all given, a height that can't be read was
+/// dropped, and the coil built from the other two.
+#[test]
+fn a_coil_height_that_cannot_be_read_is_refused_beside_revolutions_and_pitch() {
+    let mut s = Session::default();
+    for height in ["2 500 mm", "abc"] {
+        let p = json!({"diameter": 40, "revolutions": 2, "pitch": 5, "height": height, "section_size": 2});
+        let e = s.execute("solid.coil", &p).unwrap_err().to_string();
+        assert!(e.contains("height: "), "{height}: {e}");
+        assert!(s.doc.features.is_empty(), "{height}");
+    }
+    run(&mut s, "solid.coil", json!({"diameter": 40, "revolutions": 2, "pitch": 5, "height": 10, "section_size": 2}));
 }
 
 /// A coil's numbers that are not numbers in range, or not expressions, are refused naming them:
@@ -9839,6 +9933,61 @@ fn opening_the_oloid_patch_refused_by_0_69_0_builds_one_sheet() {
     let area = solidcraft_kernel::measure(&patch.body).unwrap().area;
     let expected = 2745.06;
     assert!((area - expected).abs() < 1e-3 * expected, "area {area} vs {expected}");
+}
+
+/// A 60 x 30 x 10 block with a 6 mm slot at 45 degrees cut through it from front to back, open at
+/// the top, and its top front edge rounded 1 mm: on both pieces the slot leaves, and on either
+/// alone. The slot's straight side runs on smoothly into its round end just below the top, so the
+/// round's contact line leaves the front face there and comes back past the slot; the round ends at
+/// the slot (the plain Fillet's side of #37597, where Offset Face's round runs on past the gap).
+/// Each is what cutting the slot from the rounded block leaves, on the pieces picked.
+#[test]
+fn a_top_edge_a_slanted_slot_cuts_in_two_is_rounded_on_either_side() {
+    let part = |before: &[[f64; 3]], after: &[[f64; 3]]| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 30, "height": 10, "operation": "new", "body_name": "P"}));
+        if !before.is_empty() {
+            run(&mut s, "solid.fillet", json!({"edges": before, "radius": 1}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 40, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "H"}));
+        run(&mut s, "sketch.slot.center_to_center", json!({"p0": [28.586, 7.586], "p1": [31.414, 10.414], "width": 6}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "H", "distance": 50, "operation": "cut", "targets": ["P"]}));
+        if !after.is_empty() {
+            run(&mut s, "solid.fillet", json!({"edges": after, "radius": 1}));
+        }
+        volume(&mut s)
+    };
+    let (left, right) = ([2.0, 0.0, 10.0], [58.0, 0.0, 10.0]);
+    let sharp = part(&[], &[]);
+    let both = part(&[[30.0, 0.0, 10.0]], &[]);
+    let got = part(&[], &[left, right]);
+    assert!((got - both).abs() < 1e-5, "{got}, not {both}");
+    // either piece alone takes off its own share of what both do
+    let (l, r) = (part(&[], &[left]), part(&[], &[right]));
+    assert!(l < sharp - 1.0 && r < sharp - 1.0, "{l} {r} of {sharp}");
+    assert!((sharp - l + (sharp - r) - (sharp - both)).abs() < 1e-5, "{l} and {r}, not {both} of {sharp}");
+}
+
+/// Two designs beside #37597, as the release that built them saved them. In
+/// `top-edge-round-beside-slanted-slot-0.70.0.sc` a Fillet rounds both pieces of the edge in the test
+/// above. In `rounded-top-moved-into-bore-0.69.0.sc` Offset Face moves the top of a 60 x 30 x 20
+/// block, rounded 1 mm at its front edge, 9 mm down into a 3 mm bore (0.70.0 refused that). Both
+/// open as saved, rebuild to the same solid without a message, and no feature fails.
+#[test]
+fn rounds_across_a_gap_saved_by_0_69_0_and_0_70_0_open_and_rebuild_the_same() {
+    for (file, want) in
+        [("top-edge-round-beside-slanted-slot-0.70.0.sc", 16966.16852592457), ("rounded-top-moved-into-bore-0.69.0.sc", 19032.851266244743)]
+    {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        assert!((volume(&mut s) - want).abs() < 1e-4, "{file} opens at {}", volume(&mut s));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently"), "{file}: {said}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file}: a feature fails");
+        assert!((volume(&mut s) - want).abs() < 1e-4, "{file} rebuilds to {}", volume(&mut s));
+    }
 }
 
 /// The whole oloid of #30146 (R = 30): its patch lofted between the two arcs with connectors on
