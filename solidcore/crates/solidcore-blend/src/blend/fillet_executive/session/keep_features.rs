@@ -82,9 +82,11 @@
 //!   against the others as before. A boss that ends within the round is cut by its top too, so
 //!   every face of it is a wall.
 //! - **A tube in a concave round.** A boss whose bore goes on through the floor is kept whether
-//!   the caller asks or not, for it is no island a caller can watch (`runs_on`). Its outside cuts
-//!   the round; where the round stands over its top, its bore goes on up from its mouth there as
-//!   a hole's does (`tube_faces`). The holes right through beside it are kept with it.
+//!   the caller asks or not, for it is no island a caller can watch (`unwatched`). Its outside
+//!   cuts the round; where the round stands over its top, its bore goes on up from its mouth
+//!   there as a hole's does (`tube_faces`). The holes right through beside it are kept with it.
+//!   A boss of more faces than a caller watches is kept the same way: left to the caller, it
+//!   would be lost without a message.
 //! - **The trace.** The fork's `SM_ERR_MESSAGE` naming a reached feature isn't kept: the
 //!   port's kernel has no message channel for a step that goes on.
 //! - **Merging on a face.** The fork's `MergeCurvesOnSurface` takes the face's surface; the
@@ -687,13 +689,18 @@ fn faces_across(b: &Brep, support: FaceId, rim: &[EdgeId]) -> Result<Vec<FaceId>
     Ok(across)
 }
 
-/// Not the fork's: whether the feature on `support` with the footprint `rim` runs on into the
-/// rest of the body (a tube, whose bore goes on through the floor; a pillar up to a ceiling; a
-/// hole right through) and so is no island ([`crate::blend::band_islands`]) that a round's
-/// caller watches. The faces the rails enclose then have no end at the feature: from the band
-/// over the tube's wall, its top, and down its bore they come out past the rails, and the merge
-/// refuses the trim.
-fn runs_on(
+/// Not the fork's: whether the feature on `support` with the footprint `rim` is no island
+/// ([`crate::blend::band_islands::island`]) that a round's caller watches, so that only this
+/// step can keep it. That says nothing of how the feature is joined to the body, for it is so in
+/// two cases:
+///
+/// - it runs on into the rest of the body (a tube, whose bore goes on through the floor; a
+///   pillar up to a ceiling; a hole right through). The faces the rails enclose then have no end
+///   at the feature: from the band over the tube's wall, its top, and down its bore they come out
+///   past the rails, and the merge refuses the trim;
+/// - it has more faces than the caller's search takes. The caller, which looks with the same
+///   search, doesn't see such a boss, and a round that drops it would pass.
+fn unwatched(
     b: &Brep,
     support: FaceId,
     rim: &[EdgeId],
@@ -1144,6 +1151,7 @@ impl FilletSession<'_> {
         let rolled_on: BTreeSet<FaceId> = supports.iter().copied().collect();
         let mut sites: Vec<Site> = Vec::new();
         // not the fork's: the footprints standing in a concave round, and whether one is a tube's
+        // (or another boss's that the caller doesn't watch)
         let mut filled: Vec<Site> = Vec::new();
         let mut any_tube = false;
         for &support in supports {
@@ -1171,16 +1179,16 @@ impl FilletSession<'_> {
                     stands_on: None,
                 };
                 if in_fill {
-                    // asked for or not, a tube is kept: the merge has no other end for it
-                    // (`runs_on`). A hole right through is kept with it: alone, the caller fills
-                    // it, rounds, and cuts it again
+                    // asked for or not, a tube is kept: the merge has no other end for it, and the
+                    // caller doesn't watch it (`unwatched`). A hole right through is kept with
+                    // it: alone, the caller fills it, rounds, and cuts it again
                     if !keep_all && !any_tube {
                         let mut boss = true;
                         for &e in &site.rim {
                             boss = boss && is_concave_edge(k, self.objects.target, e)?;
                         }
                         any_tube =
-                            boss && runs_on(self.objects.target, support, &site.rim, &rolled_on)?;
+                            boss && unwatched(self.objects.target, support, &site.rim, &rolled_on)?;
                     }
                     filled.push(Site {
                         fills: true,
@@ -1192,7 +1200,8 @@ impl FilletSession<'_> {
         }
         for site in filled {
             if keep_all
-                || (any_tube && runs_on(self.objects.target, site.support, &site.rim, &rolled_on)?)
+                || (any_tube
+                    && unwatched(self.objects.target, site.support, &site.rim, &rolled_on)?)
             {
                 sites.push(site);
             }
@@ -1236,9 +1245,10 @@ impl FilletSession<'_> {
                 if smooth_rim(k, self.objects.target, &rim)? {
                     continue;
                 }
-                if boss && runs_on(self.objects.target, support, &rim, &rolled_on)? {
-                    // a tube: cut by its outside, and where the round stands over its top,
-                    // its bore goes on up from its mouth there as a hole's does
+                if boss && unwatched(self.objects.target, support, &rim, &rolled_on)? {
+                    // a tube, or a boss of many faces: cut by its outside, and where the round
+                    // stands over its top, its bore goes on up from its mouth there as a hole's
+                    // does
                     let plane = face::p2::surface(self.objects.target, support)?
                         .map(|s| plane_of(k, s))
                         .transpose()?
