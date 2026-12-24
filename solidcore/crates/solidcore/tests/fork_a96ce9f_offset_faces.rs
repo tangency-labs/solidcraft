@@ -966,6 +966,31 @@ fn a_cones_top_moved_past_a_shelf_two_flats_or_beside_a_hole() {
     assert_eq!(faces, 5, "a hole");
 }
 
+/// tangency-labs/solidcraft#38156: the same cone and flat with a pin of radius 3 on its top, which
+/// moves from 50 to 66. It closes over a pin 1, 3 or 10 high: the part is the one without a pin.
+/// A pin 20 high stands out of the new top by 4: 36 pi more.
+#[test]
+fn a_cones_top_moved_past_a_flat_closes_over_a_pin_it_passes() {
+    let radius = |z: f64| 25.0 - 0.3 * z;
+    let tip = 17.0 / 0.3;
+    let bare = swept_area(0.0, tip, |z| disc_behind(radius(z), 8.0))
+        + swept_area(tip, 66.0, |z| PI * radius(z) * radius(z));
+    for (high, want) in [
+        (1.0, bare),
+        (3.0, bare),
+        (10.0, bare),
+        (20.0, bare + 36.0 * PI),
+    ] {
+        let mut k = Kernel::default();
+        let cone = cut_cone(&mut k, &[[-40.0, 8.0, -5.0, 80.0, 80.0, 80.0]]);
+        let foot = Point3::new(0.0, -2.0, 45.0);
+        let pin = create_cylinder(&mut k, foot, 3.0, 5.0 + high).unwrap();
+        let mut b = boolean_union(&mut k, cone, pin).unwrap();
+        let (got, _) = plane_moved(&mut k, &mut b, 50.0, 16.0);
+        assert!(near(got, want, 1e-8), "{high} high: {got}, want {want}");
+    }
+}
+
 /// tangency-labs/solidcraft#38156, inward: a block of 80 x 80 from z = -20 to 50 with a pocket
 /// of radius 10 at z = 0 to 25 at z = 50, flat at y = 8, its floor sunk by 10. The radius at z
 /// is 10 + 0.3 z, so the floor leaves the flat at z = -2 / 0.3.

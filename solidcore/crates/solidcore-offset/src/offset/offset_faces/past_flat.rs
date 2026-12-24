@@ -17,7 +17,8 @@
 //! is only trimmed, and the local operation does that.
 //!
 //! **What is built.** The part of space M sweeps: the cone between M's two places, cut by the
-//! planes of all M's flat sides, less the round holes through M. It is joined to the body where
+//! planes of all M's flat sides, less the round holes through M and the pins on it that reach its
+//! new place (it closes over a pin that ends or is cut into before that). It is joined to the body where
 //! M moves out and cut from it where M moves in, and the joins it leaves on the sides are taken
 //! out. M must be covered by the piece's own end exactly: a piece of either left over means
 //! that M is not the plain outline this construction reads, and refuses the move, naming the
@@ -238,6 +239,8 @@ struct Rim {
     beside: Beside,
     /// Whether the face across stays.
     stays: bool,
+    /// How far in front of the plane the edges of a round face across lie.
+    heights: Vec<f64>,
 }
 
 /// The moved plane's outline, as read from the body.
@@ -271,12 +274,25 @@ impl Outline {
             } else {
                 Beside::Other
             };
+            let mut heights = Vec::new();
+            if matches!(beside, Beside::Round(_)) {
+                for side in face_edges(b, g)? {
+                    // (not its seam, which runs all along it)
+                    if face_across(b, side, g)?.is_none_or(|other| other == g) {
+                        continue;
+                    }
+                    if let Some((ends, _)) = points(k, b, side)? {
+                        heights.extend(ends.map(|x| (x - plane.origin).dot(plane.normal)));
+                    }
+                }
+            }
             let (s, t) = edge::start_end_vertices(b, e)?;
             rims.push(Rim {
                 ends: [s, t],
                 points: at,
                 beside,
                 stays: !moved.contains(&g),
+                heights,
             });
         }
         Ok(Some(Self { plane, rims, slack }))
@@ -421,6 +437,12 @@ impl Outline {
                     // would need its floor passed too
                     if distance < 0.0 || other.tan != 0.0 || !square(&other, reach) {
                         return Ok(None);
+                    }
+                    // a pin that ends, or is cut into, short of the new place: the piece closes
+                    // over it, where a hole drilled for it would be left open above it
+                    let short = |h: &f64| *h > self.slack && *h < height - self.slack;
+                    if rim.heights.iter().any(short) {
+                        continue;
                     }
                     let at = foot(&other);
                     let same = |d: &Round| {
