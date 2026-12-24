@@ -1546,10 +1546,11 @@ fn leader_marks(h: &Harness) -> Vec<Vec<egui::Pos2>> {
     marks_in(h, solidcraft_theme::Tokens::get().text)
 }
 
-/// The filled shapes `h` painted last in `ink`.
+/// The filled shapes `h` painted last in `ink` over the model: the timeline's buttons are not among them.
 fn marks_in(h: &Harness, ink: egui::Color32) -> Vec<Vec<egui::Pos2>> {
+    let view = h.app.viewport.rect.unwrap();
     let marks = h.shapes.iter().filter_map(|s| match &s.shape {
-        egui::Shape::Path(p) if p.closed && p.fill == ink => Some(p.points.clone()),
+        egui::Shape::Path(p) if p.closed && p.fill == ink && p.points.iter().all(|p| view.contains(*p)) => Some(p.points.clone()),
         _ => None,
     });
     marks.collect()
@@ -1578,7 +1579,7 @@ fn a_frames_leader_ends_with_a_dot_on_a_face_and_an_arrowhead_on_an_edge() {
     for (controls, at, characteristic) in [
         (json!({"face": [15, 0, 5]}), [24, 19], "flatness"),
         (json!({"face": [70, 20, 10]}), [60, 30], "flatness"),
-        (json!({"edge": [40, 0, 10]}), [30, 45], "straightness"),
+        (json!({"edge": {"edge": [40, 0, 10]}}), [30, 45], "straightness"),
     ] {
         let frame = json!({"plane": plane, "controls": controls, "at": at, "characteristic": characteristic, "tolerance_mm": 0.05});
         h.app.run("annotation.frame.add", frame).unwrap();
