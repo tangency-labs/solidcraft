@@ -85,7 +85,8 @@ const MAX_STALLED_HALVINGS: u32 = 4;
 /// budget. The certificate cannot prove any part of it, so its pieces only double each round: a
 /// variable round's run past its edge's end over a hole there spent the whole budget on one (1,641
 /// halvings, minutes; #29650). A span proved in even one piece goes on. A few wide first spans at
-/// a tight tolerance are first proved after more than four levels. Not upstream.
+/// a tight tolerance are first proved after more than four levels. Only for a round whose radius
+/// varies: a chamfer near the largest that fits needs more levels than this. Not upstream.
 const MAX_UNPROVED_LEVELS: u32 = 6;
 const OP: &str = "blend::fillet_section::GnSectionFsg";
 const OP_BUILD: &str = "blend::fillet_section::GnSectionFsg::build";
@@ -2681,6 +2682,9 @@ impl GnSectionFsg {
         // half the parent's
         let mut parents: Vec<Option<f64>> = vec![None; bounds.len()];
         let mut stalled: Vec<u32> = vec![0; bounds.len()];
+        // only a round whose radius varies runs on past its edge's end into what can't be proved:
+        // a chamfer near the largest that fits is first proved after more levels than that
+        let varies = matches!(law, Some(GnLaw::Curve { .. }));
         // for each span, the first span it is a piece of
         let mut origins: Vec<usize> = (0..bounds.len()).collect();
         // the halving rounds taken so far
@@ -2867,7 +2871,7 @@ impl GnSectionFsg {
             // ("the blend could not be certified within its tolerance")
             if halvings + over > budget
                 || stations.len() > GN_MAX_STATIONS
-                || unproved_throughout(&bounds, &origins, rounds)
+                || (varies && unproved_throughout(&bounds, &origins, rounds))
             {
                 return Err(SolidError::blend(
                     OP_CERTIFY,
