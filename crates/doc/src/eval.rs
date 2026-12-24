@@ -32152,14 +32152,32 @@ fn body_undo_motion(doc: &Document, st: &ModelState, src: &Feature, own: u64, fr
     crate::mat_inverse(&motion)
 }
 
-/// Bodies a copier `copier` actually modified (not new bodies it created) when neither the source
-/// nor `scope` explicitly names participants (#39643).
-fn copier_cut_scope(st: &ModelState, copier: &Feature, scope: &Feature) -> Vec<String> {
+/// Bodies the copies of untargeted source `g` inside `copier` act on when `scope` names no
+/// explicit participants (#39643): `g`'s own modified bodies that `copier` also modified (so a
+/// sibling source's body does not leak into `g`'s carry), falling back to `copier`'s modified
+/// bodies in `scope`'s default scope (as when `copier` mirrors a cut onto another body), or `g`'s
+/// own modified bodies when `copier` modified none.
+fn copier_cut_scope(st: &ModelState, copier: &Feature, g: &Feature, scope: &Feature) -> Vec<String> {
     let explicit = effective_participants(st, scope).into_owned();
     if !explicit.is_empty() {
         return explicit;
     }
-    st.feature_body_names(copier.id).into_iter().filter(|name| st.body(name).is_some_and(|b| b.feature != copier.id)).map(str::to_string).collect()
+    let copier_cuts: Vec<String> = st
+        .feature_body_names(copier.id)
+        .into_iter()
+        .filter(|name| st.body(name).is_some_and(|b| b.feature != copier.id && b.in_default_scope(scope)))
+        .map(str::to_string)
+        .collect();
+    let src_cuts: Vec<String> =
+        st.feature_body_names(g.id).into_iter().filter(|name| st.body(name).is_some_and(|b| b.in_default_scope(scope))).map(str::to_string).collect();
+    let shared: Vec<String> = src_cuts.iter().filter(|n| copier_cuts.contains(n)).cloned().collect();
+    if !shared.is_empty() {
+        shared
+    } else if !copier_cuts.is_empty() {
+        copier_cuts
+    } else {
+        src_cuts
+    }
 }
 
 /// The bodies a Mirror or Pattern of features changes when it is replayed: each source's own, as
@@ -32179,8 +32197,8 @@ fn copied_scope(doc: &Document, st: &ModelState, src: &Feature, depth: usize) ->
                 continue;
             }
             if targets.is_empty() {
-                // the copier's participants, else the bodies it actually modified, else every body ("*")
-                let all = copier_cut_scope(st, src, &scope);
+                // the copier's participants, else the bodies this source modified, else every body ("*")
+                let all = copier_cut_scope(st, src, g, &scope);
                 if all.is_empty() { vec!["*".to_string()] } else { all }
             } else {
                 targets
@@ -32213,7 +32231,7 @@ fn copy_part_scope(doc: &Document, st: &ModelState, copier: &Feature, g: &Featur
     if !targets.is_empty() {
         return targets;
     }
-    let all = copier_cut_scope(st, copier, &scope);
+    let all = copier_cut_scope(st, copier, g, &scope);
     if all.is_empty() { vec!["*".to_string()] } else { all }
 }
 

@@ -1221,4 +1221,32 @@ fn untargeted_hole_and_cut_copies_follow_the_moved_body_with_a_second_body_prese
     run(&mut one_moved, "solid.move", json!({"bodies": ["Top"], "translate": [-50, 0, 0]}));
     run(&mut one_moved, "solid.mirror", json!({"features": ["Through"], "plane": "YZ"}));
     assert_eq!(hole_centres(&mut one_moved), vec![[-30.0, 20.0], [-20.0, 20.0], [20.0, 20.0]]);
+
+    // Inner Mirror combining an untargeted hole on A with a separate hole on B (both untargeted
+    // and explicitly targeted): moving only A (-50) carries A's outer copy over X = 10 to +90
+    // (2*10 - (-70)), while B's outer copy stays with B at +40 (2*10 - (-20)).
+    for target_b in [false, true] {
+        let mut mixed = Session::default();
+        run(&mut mixed, "solid.box", json!({"corner": [-150, 0, 0], "length": 300, "width": 40, "height": 10, "body_name": "A"}));
+        run(
+            &mut mixed,
+            "solid.box",
+            json!({"corner": [-150, 100, 0], "length": 300, "width": 40, "height": 10, "body_name": "B", "operation": "new_body"}),
+        );
+        run(&mut mixed, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 10, "name": "HA"}));
+        let hb_params = if target_b {
+            json!({"position": [20, 120, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 10, "name": "HB", "participants": ["B"]})
+        } else {
+            json!({"position": [20, 120, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 10, "name": "HB"})
+        };
+        run(&mut mixed, "solid.hole", hb_params);
+        run(&mut mixed, "solid.mirror", json!({"features": ["HA", "HB"], "plane": "YZ", "name": "Inner"}));
+        run(&mut mixed, "solid.move", json!({"bodies": ["A"], "translate": [-50, 0, 0]}));
+        run(&mut mixed, "solid.mirror", json!({"features": ["Inner"], "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+        let all = hole_centres(&mut mixed);
+        let on_a: Vec<[f64; 2]> = all.iter().copied().filter(|c| c[1] == 20.0).collect();
+        let on_b: Vec<[f64; 2]> = all.iter().copied().filter(|c| c[1] == 120.0).collect();
+        assert_eq!(on_a, vec![[-70.0, 20.0], [-30.0, 20.0], [90.0, 20.0]], "target_b={target_b}");
+        assert_eq!(on_b, vec![[-20.0, 120.0], [20.0, 120.0], [40.0, 120.0]], "target_b={target_b}");
+    }
 }
