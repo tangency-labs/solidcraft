@@ -14,6 +14,9 @@
 //! | `EdgeBand::room_at` (private) | `EdgeSetup::room` (`band_fits`, `extension_fits`) |
 //! | `EdgeBand::end` (private) | `EdgeSetup::end_room` |
 //!
+//! [`face_widths`] is the kernel's own: how far each face goes at all, for choosing the sizes a
+//! search tries.
+//!
 //! A round of radius `r` between faces whose in-face directions away from the edge make the
 //! angle `phi` touches each face at `r / tan(phi / 2)` from the edge. At a station `p` of the
 //! edge, face `i` has room `s_i` along its direction `t_i` (square to the edge, into the face)
@@ -654,6 +657,38 @@ pub fn law_fits_band(
         }
     }
     Ok(())
+}
+
+/// How wide the two planar faces at the straight edge `e` are, square to it: how far the farthest
+/// corner of each lies from the edge's line, as the size of a blend that reaches there: the radius
+/// of a round (`round`, `tan(phi / 2)` times the distance), or the distance of a chamfer. `None`
+/// for an edge that is not straight, or not between two planar faces.
+///
+/// It tells a search for the largest blend that fits which sizes are worth a try
+/// (`fit_search::largest_that_fits_beside`), so it proves nothing, unlike [`band_room`], which
+/// stops at the first boundary a band meets. Only corners are read: a face whose curved side
+/// bulges past them is wider than this says, and the search tries less.
+///
+/// # Errors
+/// [`SolidError::Unsupported`] for an edge that bounds a face twice, or whose faces are tangent;
+/// those of the topology reads.
+pub fn face_widths(k: &Kernel, b: &mut Brep, e: EdgeId, round: bool) -> Result<Option<[f64; 2]>> {
+    let Some(band) = EdgeBand::of(k, b, e)? else {
+        return Ok(None);
+    };
+    let [per_distance, _] = if round { band.tan_half } else { [1.0; 2] };
+    let width = |side: &Side| -> Result<f64> {
+        let mut far = 0.0_f64;
+        for &x in &side.others {
+            let (from, to) = edge::start_end_vertices(b, x)?;
+            for v in [from, to].into_iter().flatten() {
+                far = far.max((b.vertex(v)?.point - band.p0).dot(side.t));
+            }
+        }
+        Ok(far * per_distance)
+    };
+    let [first, second] = &band.sides;
+    Ok(Some([width(first)?, width(second)?]))
 }
 
 /// The rounding of a rational radius law's evaluation, `x_h / w` with each sum evaluated by

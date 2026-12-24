@@ -2,7 +2,7 @@
 //! Then those of the sizes [`super::largest_that_fits`] tries past one that failed (#38284).
 
 use super::{candidate_under, fit_step};
-use super::{largest_that_fits, FitRefusal, FIT_CANDIDATES};
+use super::{largest_that_fits_beside, FitRefusal, FIT_CANDIDATES};
 
 /// The size a refusal builds to name the size a search for the largest ends on: the search's
 /// step next under the bound, where that is past the estimate and under the size asked.
@@ -29,19 +29,21 @@ fn the_candidate_under_a_bound_is_the_search_s_size_next_below_it() {
 }
 
 /// What a search for the largest size under `asked` finds and the sizes it tries, in units of
-/// its grid step, where the refusal of `asked` named `named` and `judge` says how the blend at
-/// each grid index fails.
+/// its grid step, where the refusal of `asked` named `named`, the faces beside each edge are
+/// `widths` wide and `judge` says how the blend at each grid index fails.
 fn searched(
     asked: f64,
     named: Option<f64>,
+    widths: &[[f64; 2]],
     judge: impl Fn(u64) -> Option<FitRefusal>,
 ) -> (Option<u64>, Vec<u64>) {
     let index = |size: f64| (size / fit_step(asked)).round() as u64;
     let tried = std::cell::RefCell::new(Vec::new());
-    let search = largest_that_fits(
+    let search = largest_that_fits_beside(
         asked,
         named,
         FIT_CANDIDATES,
+        || widths.to_vec(),
         |size| {
             tried.borrow_mut().push(index(size));
             judge(index(size)).map_or(Ok(()), Err)
@@ -59,16 +61,16 @@ fn searched(
 /// (#38284) A band of sizes that fail as an operation between sizes that build does not end the
 /// search: a round of a strip's top edge fails its check a hair past the strip's height, which
 /// the refusal names, and builds again up to the strip's width. Three strips as measured (the
-/// size asked, the one named, the band, the largest that builds). Before, the search settled
-/// under the band: 5.19, 2.197 and 6.59 mm.
+/// size asked, the one named, the strip's height and width, the band, the largest that builds).
+/// Before, the search settled under the band: 5.19, 2.197 and 6.59 mm.
 #[test]
 fn sizes_that_fail_between_sizes_that_build_do_not_end_the_search() {
-    for (asked, named, band, largest) in [
-        (16.8737, 5.17, 520..=520, 651),
-        (6.1489, 2.184, 2198..=2200, 3281),
-        (23.6217, 6.57, 660..=660, 889),
+    for (asked, named, faces, band, largest) in [
+        (16.8737, 5.17, [5.18, 6.548], 520..=520, 651),
+        (6.1489, 2.184, [2.186, 3.285], 2198..=2200, 3281),
+        (23.6217, 6.57, [6.58, 8.93], 660..=660, 889),
     ] {
-        let (found, tried) = searched(asked, Some(named), |n| {
+        let (found, tried) = searched(asked, Some(named), &[faces], |n| {
             if n > largest {
                 let named = Some(named);
                 Some(FitRefusal::TooLarge { named })
@@ -87,7 +89,7 @@ fn sizes_that_fail_between_sizes_that_build_do_not_end_the_search() {
 /// half way from 3.600 to 3.611 and settled at 3.604.
 #[test]
 fn the_sizes_between_a_failure_and_one_too_large_close_above_it_are_found() {
-    let (found, tried) = searched(4.3456, None, |n| match n {
+    let (found, tried) = searched(4.3456, None, &[[8.035, 3.621]], |n| match n {
         3605 => Some(FitRefusal::Failed),
         3609.. => Some(FitRefusal::TooLarge { named: Some(3.611) }),
         _ => None,
@@ -100,14 +102,15 @@ fn the_sizes_between_a_failure_and_one_too_large_close_above_it_are_found() {
 }
 
 /// What the tries past a failure cost: none under a size refused as too large, however the search
-/// came to it, and at most two under one that failed, where larger ones fail or are too large
-/// too. 5.19 is the largest that builds and the size asked named 5.17 each time.
+/// came to it, and at most three under one that failed, where larger ones fail or are too large
+/// too: a little past it, half way there, and the strip's width. 5.19 is the largest that builds
+/// and the size asked named 5.17 each time.
 #[test]
-fn only_a_size_that_failed_is_tried_past_and_twice_at_most() {
+fn only_a_size_that_failed_is_tried_past_and_three_times_at_most() {
     let too_large = FitRefusal::TooLarge { named: None };
     let after = |past: [FitRefusal; 2]| {
         let [at_520, larger] = past;
-        searched(16.8737, Some(5.17), |n| match n {
+        searched(16.8737, Some(5.17), &[[5.18, 6.548]], |n| match n {
             ..=519 => None,
             520 => Some(at_520),
             _ => Some(larger),
@@ -119,7 +122,81 @@ fn only_a_size_that_failed_is_tried_past_and_twice_at_most() {
     assert_eq!(after([too_large, FitRefusal::Failed]), with(&[]));
     assert_eq!(
         after([FitRefusal::Failed, FitRefusal::Failed]),
-        with(&[528])
+        with(&[528, 654])
     );
-    assert_eq!(after([FitRefusal::Failed, too_large]), with(&[528, 524]));
+    assert_eq!(
+        after([FitRefusal::Failed, too_large]),
+        with(&[528, 524, 654])
+    );
+}
+
+/// A wide band of sizes that fail or are too large, before sizes that build again. A strip 4.813
+/// wide and 8.172 high that ends in a lower round boss, asked at 11.8023 mm, as measured: up to
+/// 4.83 builds, 4.84 to 4.86 fail, 4.87 to 5.29 are too large with no size named, and 5.3 to 8.19
+/// build. The last size tried past the failure is the strip's height, the wider of the two faces,
+/// and it builds.
+#[test]
+fn the_width_of_the_wider_face_is_tried_past_a_wide_band_that_fails() {
+    let too_large = |named| Some(FitRefusal::TooLarge { named });
+    let (found, tried) = searched(11.8023, Some(4.81), &[[4.813, 8.172]], |n| match n {
+        ..=483 | 530..=819 => None,
+        484..=486 => Some(FitRefusal::Failed),
+        487..=529 => too_large(None),
+        _ => too_large(Some(4.81)),
+    });
+    assert_eq!(found, Some(817), "{tried:?}");
+    assert!(tried.len() <= 8, "{tried:?}");
+}
+
+/// #36093 review: past a size that failed, the search goes no further than the narrowest face
+/// still wider than it. A block 9.946 wide and 16.752 high with a pocket beside the edge: its
+/// round fails where it meets the pocket (3.53 to 3.56 mm) and builds at every size past that, up
+/// to those that leave nothing of the block. The search went on to the last of these, 0.01 mm
+/// under the size asked. Two edges end at the narrower of their faces, a face already crossed ends
+/// nothing, and past both faces, or where no width is known, nothing is tried: the size found is
+/// the one under the failure, after the four blends it took to come there.
+#[test]
+fn a_search_past_a_failure_ends_at_the_face_the_blend_rolls_on() {
+    let of = |widths: &[[f64; 2]]| {
+        searched(45.1394, Some(3.51), widths, |n| {
+            (353..=356).contains(&n).then_some(FitRefusal::Failed)
+        })
+    };
+    let (block, tried) = of(&[[9.946, 16.752]]);
+    assert_eq!(block, Some(994), "{tried:?}");
+    assert!(tried.iter().all(|n| *n <= 994), "{tried:?}");
+    assert_eq!(of(&[[16.752, 9.946], [7.25, 30.0]]).0, Some(725));
+    assert_eq!(of(&[[3.4, 9.946]]).0, Some(994));
+    for none in [&[][..], &[[3.4, 3.5]], &[[9.946, 16.752], [3.4, 3.5]]] {
+        let (found, tried) = of(none);
+        assert_eq!((found, tried), (Some(352), vec![351, 352, 354, 353]));
+    }
+}
+
+/// #36093 review: a size a refusal named and the search never tried is tried before it settles.
+/// Two rounds along the sides of a strip 17.7 wide, asked at 52.045 mm, as measured: 5.89 builds,
+/// then only 8.85, where they meet in the middle. The sizes between name 5.8902, those above
+/// 8.85, and from 20 mm on the strip's width, which the search tries first and which fails, so it
+/// follows no name until it has built 4.59 mm; by then the last name is 5.8902, where it settled.
+/// Where the strip's faces are narrower than the size named, it still does.
+#[test]
+fn a_size_named_by_a_refusal_is_tried_before_the_search_settles_under_it() {
+    let on = |widths: [f64; 2]| {
+        searched(52.045, Some(17.7), &[widths; 2], |n| {
+            let named = match n {
+                ..=589 | 885 => return None,
+                590..=884 => 5.8902,
+                886..=1770 => 8.85,
+                1771..=1999 => return Some(FitRefusal::Failed),
+                _ => 17.7,
+            };
+            Some(FitRefusal::TooLarge { named: Some(named) })
+        })
+    };
+    let (found, tried) = on([17.7, 19.634]);
+    assert_eq!(found, Some(885), "{tried:?}");
+    assert!(tried.len() <= 14, "{tried:?}");
+    let (found, narrow) = on([8.0, 19.634]);
+    assert_eq!(found, Some(589), "{narrow:?}");
+    assert!(!narrow.contains(&885), "{narrow:?}");
 }

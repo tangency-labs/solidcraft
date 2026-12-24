@@ -1,1 +1,1 @@
-blend: a fillet or chamfer reduced to fit goes on past a size that fails between sizes that build (#38284)
+blend: a fillet or chamfer reduced to fit goes on past a size that fails, up to the width of the face beside the edge, and tries a size that a refusal named (#38284)

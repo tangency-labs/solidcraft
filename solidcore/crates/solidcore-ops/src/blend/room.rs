@@ -2,13 +2,14 @@
 //! `blend::band_room`), for an application's taper (a variable radius following the room), and
 //! the kernel's round refusals ([`solidcore::blend::round_room::RoundRefusal`]) as [`Error`]s.
 
+use solidcore::blend::band_room::face_widths as kernel_face_widths;
 use solidcore::blend::band_room::{self as kernel, band_room as kernel_band_room};
 use solidcore::blend::round_room::RoundRefusal;
 use solidcore::{Brep, SolidError};
 
 use crate::error::status;
-use crate::session::measure_body;
-use crate::{Body, Error, Result};
+use crate::session::{measure_body, with_body};
+use crate::{Blend, Body, Error, Order, Result};
 
 /// A room as a radius: every radius at most `lower` is proved to have its band inside both
 /// faces, none above `upper` has (`upper` infinite where no boundary is proved to close it).
@@ -101,6 +102,41 @@ pub(crate) fn runs_back(
         (_, Some(t)) if t == v => Some(true),
         _ => None,
     })
+}
+
+/// How wide the two planar faces beside each of `edges` (indexed by `order`) are, square to the
+/// edge, as sizes of a `kind` blend that reaches as far (a round's radius, a chamfer's distance):
+/// what [`crate::largest_that_fits_beside`] asks for. `None` where an edge is not straight between
+/// two planar faces, or for a kind with other sizes.
+///
+/// # Errors
+/// [`Error::Argument`] for an index past the edges; those of [`Body::copy_with_order`]; the
+/// kernel's (an edge that bounds a face twice, or whose faces are tangent).
+pub fn face_widths_ordered(
+    body: &Body,
+    order: &Order,
+    edges: &[usize],
+    kind: Blend,
+) -> Result<Option<Vec<[f64; 2]>>> {
+    let round = match kind {
+        Blend::Round => true,
+        Blend::Chamfer => false,
+        Blend::Curvature | Blend::Chord => return Ok(None),
+    };
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("face_widths", &copy, |k, b| {
+        let mut widths = Vec::new();
+        for edge in edges {
+            let Some(&e) = mapped.edges.get(*edge) else {
+                return Ok(Err(Error::Argument));
+            };
+            match kernel_face_widths(k, b, e, round)? {
+                Some(both) => widths.push(both),
+                None => return Ok(Ok(None)),
+            }
+        }
+        Ok(Ok(Some(widths)))
+    })?
 }
 
 /// The room a round's band has along the straight edge of `body` at record index `edge`
