@@ -1847,13 +1847,14 @@ fn a_block_parted_along_its_notch_tip_is_two_bodies_in_designs_saved_by_0_69_0_a
     }
 }
 
-/// #38620: three more notched blocks SolidCraft 0.70.0 saved, in which the body the notch's tip parts
+/// #38620: four more notched blocks SolidCraft 0.70.0 saved, in which the body the notch's tip parts
 /// now is not the only one or was worked on since. `beside-another`: a slanted notch leaves `Block`
 /// and `Block (1)`, and the tip parts `Block (1)`, whose second piece is a piece of `Block` by name.
 /// `then-joined`: a box is joined to the parted block, after which its pieces name no body they
 /// come from. `and-renumbered`: the tip parts `Block`, and the new piece takes the name of the saved
-/// `Block (1)`, which is `Block (2)` now. Each opens with the bodies it was saved with and nothing beside them; Undo shows one
-/// body more, of the same volume in all.
+/// `Block (1)`, which is `Block (2)` now. `then-joined-and-moved`: a Move of `Block` after the join
+/// moves the saved whole, and only one of the two bodies it is now. Each opens with the bodies it was
+/// saved with and nothing beside them; Undo shows one body more, of the same volume in all.
 #[test]
 fn a_design_saved_before_a_notch_tip_parted_its_block_opens_without_a_piece_beside_it() {
     let volumes = |s: &Session| -> Vec<(String, f64)> {
@@ -1867,6 +1868,7 @@ fn a_design_saved_before_a_notch_tip_parted_its_block_opens_without_a_piece_besi
         ("notch-tip-parted-beside-another-0.70.0.sc", 2),
         ("notch-tip-parted-then-joined-0.70.0.sc", 1),
         ("notch-tip-parted-and-renumbered-0.70.0.sc", 2),
+        ("notch-tip-parted-then-joined-and-moved-0.70.0.sc", 1),
     ] {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };

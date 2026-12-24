@@ -942,8 +942,9 @@ fn with_pieces(saved: &ModelState, rebuilt: &ModelState, name: &str) -> BTreeSet
 /// - what a later step separates or copies from such a piece: that step had no body to work on;
 /// - a copy a step built then too, called otherwise now because a piece has its name;
 /// - a body a step built then too makes now and that lies in one of the bodies `differing` from their
-///   rebuild: that step parts the body now. Where it lies says whose it is, since the pieces of one
-///   body are named after another where it was parted before, and after none by a join (#38620).
+///   rebuild, or would had it been moved with it ([`moved_with`]): that step parts the body now.
+///   Where it lies says whose it is, since the pieces of one body are named after another where it
+///   was parted before, and after none by a join (#38620).
 fn made_of_saved(
     doc: &Document,
     built: &BTreeSet<u64>,
@@ -996,8 +997,10 @@ fn made_of_saved(
         found.extend(more);
     }
     for body in new.iter().filter(|body| built.contains(&body.feature)) {
-        let holds =
-            |whole: &&&ModelBody| lies_in(&body.body, &whole.body) && solidcraft_kernel::interiors_disjoint(&body.body, &whole.body) != Some(true);
+        let holds = |whole: &&&ModelBody| {
+            let Some(there) = moved_with(body, rebuilt.body(&whole.name).unwrap_or(whole)) else { return false };
+            lies_in(&there, &whole.body) && solidcraft_kernel::interiors_disjoint(&there, &whole.body) != Some(true)
+        };
         // The one it was found to be of, where that holds it too.
         let mut held_by = differing.iter().filter(holds);
         let Some(first) = held_by.next() else { continue };
@@ -1006,6 +1009,18 @@ fn made_of_saved(
         }
     }
     found
+}
+
+/// `piece` where it would be had each Move made of `whole` since moved it too: a Move names the
+/// bodies it moves, and the one that moved the saved whole leaves a piece the rebuild parts from it
+/// where it was. `None` where it can't be moved.
+fn moved_with(piece: &ModelBody, whole: &ModelBody) -> Option<solidcraft_kernel::Body> {
+    let (from, to) = (piece.support_frame(), whole.support_frame());
+    if from == to {
+        return Some(piece.body.clone());
+    }
+    let since = solidcraft_doc::mat_mul(&to, &solidcraft_doc::mat_inverse(&from)?);
+    solidcraft_kernel::transform_matrix(&piece.body, since).ok()
 }
 
 /// [`keep_saved_model`] for the design `s`, edited since it opened. Of the bodies that came out
