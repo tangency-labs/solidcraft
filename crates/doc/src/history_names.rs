@@ -1219,10 +1219,12 @@ pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Opti
     // A name saved as a shell's inner wall over a piece (`F4:inner(X#[…])`) finds the wall over the
     // face whole again since, or a piece of it, when the faces that told the piece apart still bound
     // it: the older form wrote the qualifier at the end of the name (`F4:inner:X#[…]`), where the
-    // check above read it as a piece's (#38864).
+    // check above read it as a piece's (#38864). Only a piece told apart by faces: a numbered one
+    // (`F4:inner(X#1)`) says nothing about which part of the face it was, whatever its number.
     if let Some(stem) = crate::naming::inner_stem(name)
         && let Some((_, around)) = crate::naming::inner_offset(name).and_then(|(_, x)| crate::piece_names::piece_parts(x))
-        && (crate::naming::parent_piece(current) == Some(stem.as_str()) || (current == stem && !around.is_empty() && name.ends_with("])")))
+        && !around.is_empty()
+        && (crate::naming::parent_piece(current) == Some(stem.as_str()) || (current == stem && name.ends_with("])")))
         && info.is_some_and(|i| {
             around.iter().all(|f| i.bounds.contains(*f) || own.contains(f) || i.bounds.iter().any(|bound| rounds_the_edge(bound, current, f)))
         })

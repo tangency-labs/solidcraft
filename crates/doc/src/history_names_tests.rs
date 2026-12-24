@@ -232,6 +232,24 @@ fn a_shell_wall_name_over_a_piece_finds_the_wall_over_the_face_whole_again() {
     assert!(lookup.matching_faces("F4:inner(F1:side#[F1:bottom])", names.faces.len()).is_empty());
 }
 
+/// A name saved as the wall over a numbered piece (`F4:inner(F1:side#1)`, a piece nothing around it
+/// told apart) says nothing about which part of the face it was: whatever its number, it finds no
+/// piece of the wall over the face whole again, nor that wall.
+#[test]
+fn a_shell_wall_name_over_a_numbered_piece_finds_no_wall_over_the_face_whole_again() {
+    let pieces = qualify(named(&["F4:inner(F1:side)#[F6:+x]", "F4:inner(F1:side)#[F6:-x]", "F6:+x", "F6:-x"]), &[(0, 2), (1, 3)]);
+    let whole = qualify(named(&["F4:inner(F1:side)", "F6:+x"]), &[(0, 1)]);
+    for saved in ["F4:inner(F1:side#1)", "F4:inner(F1:side#2)"] {
+        for names in [&pieces, &whole] {
+            for face in 0..names.faces.len() {
+                assert_eq!(matches(names, face, saved), None, "{saved} on {}", names.faces[face]);
+            }
+            let lookup = crate::name_lookup::FaceNameLookup::new(names);
+            assert!(lookup.matching_faces(saved, names.faces.len()).is_empty(), "{saved}");
+        }
+    }
+}
+
 #[test]
 fn a_merged_face_takes_the_shared_stem_or_the_first_name_and_answers_to_the_others() {
     let m = merged(named(&["top#[a]", "top#[b]"])).unwrap();
