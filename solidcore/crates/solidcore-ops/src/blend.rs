@@ -8416,6 +8416,9 @@ pub fn chamfer_first_faces_steady_ordered(
     chamfer_first_faces_by(body, order, edges, facing, faces_along_steady)
 }
 
+/// How far an edge's two faces lean along a direction, as [`faces_along`] gives it.
+type LeansOf = fn(&Kernel, &mut Brep, EdgeId, Vec3) -> solidcore::Result<[(FaceId, f64); 2]>;
+
 /// The first faces of [`chamfer_first_faces_ordered`], each edge's two leans as `leans_of` gives
 /// them.
 fn chamfer_first_faces_by(
@@ -8423,7 +8426,7 @@ fn chamfer_first_faces_by(
     order: &crate::Order,
     edges: &[usize],
     facing: [f64; 3],
-    leans_of: fn(&Kernel, &mut Brep, EdgeId, Vec3) -> solidcore::Result<[(FaceId, f64); 2]>,
+    leans_of: LeansOf,
 ) -> Result<Vec<(usize, bool)>> {
     if edges.is_empty() || !facing.iter().all(|x| x.is_finite()) || facing.iter().all(|&x| x == 0.0)
     {
