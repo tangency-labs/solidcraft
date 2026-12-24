@@ -1,10 +1,13 @@
 //! Contract and result types for `pointcloud.deviation` in `cmd/point_cloud_deviation.rs`.
 
+use std::borrow::Cow;
+
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use super::check::{located, whole};
 use super::types::IdOrName;
 
 /// Measure a point cloud or the vertices of a mesh body against the exact trimmed faces of
@@ -12,7 +15,7 @@ use super::types::IdOrName;
 /// Distances say nothing about parts of the body that no sample lies near.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = one_source)]
-pub struct PointCloudDeviationParams {
+pub struct PointCloudDeviationKeys {
     /// The point cloud, by id or name. Give exactly one of `cloud` and `mesh`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "IdOrName")]
@@ -55,7 +58,33 @@ pub struct PointCloudDeviationParams {
     pub per_point: Option<bool>,
 }
 
-/// The handler also enforces this for callers that skip parameter checks.
+/// `pointcloud.deviation` parameters: [`PointCloudDeviationKeys`] with exactly one of `cloud` and
+/// `mesh`. The handler also enforces this for callers that skip parameter checks.
+#[derive(Debug)]
+pub struct PointCloudDeviationParams(pub PointCloudDeviationKeys);
+
+impl<'de> Deserialize<'de> for PointCloudDeviationParams {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        let keys: PointCloudDeviationKeys = serde_path_to_error::deserialize(&value).map_err(|e| D::Error::custom(located(&e)))?;
+        // As the handler counts them: a key given as `null` is given.
+        let both = value.get("cloud").is_some() && value.get("mesh").is_some();
+        if both || (keys.cloud.is_none() && keys.mesh.is_none()) {
+            return Err(D::Error::custom(whole("give exactly one of `cloud` and `mesh`")));
+        }
+        Ok(PointCloudDeviationParams(keys))
+    }
+}
+
+impl JsonSchema for PointCloudDeviationParams {
+    fn schema_name() -> Cow<'static, str> {
+        "PointCloudDeviationParams".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        PointCloudDeviationKeys::json_schema(generator)
+    }
+}
+
 fn one_source(schema: &mut Schema) {
     schema.insert("anyOf".into(), serde_json::json!([{"required": ["cloud"]}, {"required": ["mesh"]}]));
     schema.insert("not".into(), serde_json::json!({"required": ["cloud", "mesh"]}));

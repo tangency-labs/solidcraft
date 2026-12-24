@@ -489,13 +489,17 @@ mod tests {
     }
 
     #[test]
-    fn the_schema_and_handler_require_one_source() {
+    fn the_schema_contract_and_handler_require_one_source() {
         use crate::schema::tests::conforms;
+        let issues = |p: &Value| crate::schema::issues("pointcloud.deviation", p);
         let schema = crate::schema::input_schema_for::<super::PointCloudDeviationParams>().to_value();
-        assert!(conforms(&schema, &schema, &json!({"mesh": "Scan", "body": "Box"})));
+        let mesh_only = json!({"mesh": "Scan", "body": "Box"});
+        assert!(conforms(&schema, &schema, &mesh_only));
+        assert!(issues(&mesh_only).is_empty());
         let mut s = box_and_cloud("one-source", &[[5.0, 5.0, 11.0]]);
         let params = json!({"cloud": "scan", "body": "Box"});
         assert!(conforms(&schema, &schema, &params));
+        assert!(issues(&params).is_empty());
         let r = s.execute("pointcloud.deviation", &params).unwrap();
         let output = crate::schema::output_schema_for::<super::PointCloudDeviationResult>().to_value();
         assert!(conforms(&output, &output, &r), "{r}");
@@ -507,10 +511,15 @@ mod tests {
             json!({"body": "Box", "cloud": "scan", "mesh": "Scan"}),
             json!({"body": "Box", "mesh": 1}),
             json!({"body": "Box", "mesh": null}),
+            json!({"body": "Box", "cloud": "scan", "mesh": null}),
         ] {
             assert!(!conforms(&schema, &schema, &p), "{p}");
+            assert_eq!(issues(&p).len(), 1, "{p}");
             assert!(s.execute("pointcloud.deviation", &p).is_err(), "{p}");
         }
+        assert_eq!(issues(&json!({"body": "Box"}))[0].message, "give exactly one of `cloud` and `mesh`");
+        // A field's own error keeps its place.
+        assert_eq!(issues(&json!({"body": "Box", "cloud": "scan", "tolerance": 0}))[0].path, "tolerance");
         for mesh in ["Box", "missing"] {
             assert!(s.execute("pointcloud.deviation", &json!({"body": "Box", "mesh": mesh})).is_err());
         }
