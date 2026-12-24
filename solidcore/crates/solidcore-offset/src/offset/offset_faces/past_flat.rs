@@ -524,7 +524,8 @@ impl Outline {
                         return None;
                     };
                     let meet = i != j && v.is_some() && next.ends.contains(&v);
-                    let next_far = next.points[if next.ends[0] == v { 2 } else { 0 }];
+                    let ([near, _, end], [starts, _]) = (next.points, next.ends);
+                    let next_far = if starts == v { end } else { near };
                     (meet && rim.stays && next.stays).then_some(Corner {
                         flat,
                         other: &next.beside,

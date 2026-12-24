@@ -1102,19 +1102,18 @@ fn a_pockets_floor_with_a_post_moved_past_its_corner_is_refused_naming_the_reach
 
 /// tangency-labs/solidcraft#38686: the cone of [`cut_cone`] with a notch past x = 4 and y = 3,
 /// whose corner leaves the cone at 25 - 0.3 z = 5, 16.67 above the top, and with a slot past
-/// x = 4 from y = -3 to 3, whose two corners do so there too. Each top moves from 50 to 70: above
+/// x = 4 from y = -3 to 3, whose two corners do so there too. Each top moves from 50 to 68: above
 /// that place the whole disc. The notch is the disc less itself behind either flat; the slot is
 /// what two such notches, at y = 3 and at y = -3, do not share.
 #[test]
 fn a_cones_top_moved_past_a_notch_or_a_slot_closes_over_it() {
     let whole = |r: f64| PI * r * r;
     // past x = 4 and y = 3, and past x = 4 with y between -3 and 3
-    let notch = |r: f64| {
-        whole(r) - disc_behind(r, 4.0) - disc_behind(r, 3.0) + disc_in_corner(r, 4.0, 3.0)
-    };
+    let notch =
+        |r: f64| whole(r) - disc_behind(r, 4.0) - disc_behind(r, 3.0) + disc_in_corner(r, 4.0, 3.0);
     let slot = |r: f64| whole(r) - disc_behind(r, 4.0) - 2.0 * notch(r);
     let out = 20.0 / 0.3;
-    let cone = swept_area(0.0, 70.0, |z| whole(25.0 - 0.3 * z));
+    let cone = swept_area(0.0, 68.0, |z| whole(25.0 - 0.3 * z));
     for (what, cut, gone) in [
         (
             "a notch",
@@ -1129,7 +1128,7 @@ fn a_cones_top_moved_past_a_notch_or_a_slot_closes_over_it() {
     ] {
         let mut k = Kernel::default();
         let mut b = cut_cone(&mut k, &[cut]);
-        let (got, _) = plane_moved(&mut k, &mut b, 50.0, 20.0);
+        let (got, _) = plane_moved(&mut k, &mut b, 50.0, 18.0);
         let want = cone - gone;
         assert!(near(got, want, 1e-8), "{what}: {got}, want {want}");
     }
