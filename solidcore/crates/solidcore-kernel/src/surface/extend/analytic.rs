@@ -838,6 +838,7 @@ fn extended_on(
         });
     }
     if !lies_on(&cur, &implicit)? {
+        eprintln!("PROBE38255 lies_on {implicit:?} {:?}", cur.gw_nurb());
         return Err(refused(ExtendRefusal::NotExact, None));
     }
     let mut surface = carrier.carry_round_on_continuation(Surface::from(cur));
@@ -1300,6 +1301,7 @@ fn extend_side(
             return Ok(Built::WeightVanishes);
         };
         if !g.is_finite() {
+            eprintln!("PROBE38255 not finite at {e}");
             return Ok(Built::NotExact);
         }
         let bound = g.bound();
@@ -1319,6 +1321,7 @@ fn extend_side(
             out
         };
         let Some(made) = super::extension_surface(net, &out) else {
+            eprintln!("PROBE38255 no surface at {e}: {net:?} {out:?}");
             return Ok(Built::NotExact);
         };
         Ok(Built::Surface(made, bound))
@@ -1601,6 +1604,7 @@ fn certify_iso(
         let height = f.axis.dot(x0) / w0;
         let d0 = least(w0, ww0);
         if d0.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+            eprintln!("PROBE38255 weight {w0} {ww0}");
             return Err(refused(ExtendRefusal::NotExact, None));
         }
         let a0 = lift(h0, ww0) + height.abs() * ww0;
@@ -1625,6 +1629,7 @@ fn certify_iso(
         if dk.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater)
             || reach.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater)
         {
+            eprintln!("PROBE38255 far {far:?} {wk} {wwk}");
             return Err(refused(ExtendRefusal::NotExact, None));
         }
         let turn = 2.0 * (g(8) * lift(hk, wwk) / dk / reach + gamma(12));
@@ -1642,6 +1647,7 @@ fn certify_iso(
         if off.abs() <= limit {
             continue;
         }
+        eprintln!("PROBE38255 off {off:e} limit {limit:e} {iso:?} {side:?} {f:?} {points:?}");
         return Err(refused(ExtendRefusal::NotExact, None));
     }
     Ok(())
