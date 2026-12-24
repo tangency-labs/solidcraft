@@ -9,6 +9,7 @@
 //! | [`Cone::drafted_about_plane`] | `drafted_cone` |
 //! | [`DraftDefinition`] | none: the drafted surface's definition (#2485's contract) |
 //! | [`DraftRefusal`] | the capi's `SMLIB_ERR_UNSUPPORTED` / `SMLIB_ERR_ARGUMENT` refusals in them |
+//! | [`run_out`] | none: a picked round whose drafted cone ends in its apex part way up (#37939) |
 //! | [`largest_clear_angle`], [`refuse_closing_wall`] | none: a draft into a cavity's wall refused naming the largest angle (#20767) |
 //!
 //! **A plane** parallel to the pull turns about its hinge, the line where it meets the
@@ -81,6 +82,8 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::face::p2::outer_faceuse;
 use crate::topology::{Brep, FaceId};
 use crate::{Result, SolidError};
+
+pub mod run_out;
 
 pub(crate) use definition::net_sense;
 #[cfg(test)]
@@ -934,14 +937,15 @@ fn drafted_through_bands(
         return Ok(None);
     }
     // what touches a drafted face: its edges' and vertices' other faces are trimmed or extended
-    let mut near_edges = Vec::new();
-    let mut near_vertices = Vec::new();
+    let face_set: std::collections::BTreeSet<FaceId> = faces.iter().copied().collect();
+    let mut near_edges = std::collections::BTreeSet::new();
+    let mut near_vertices = std::collections::BTreeSet::new();
     for &f in faces {
         near_edges.extend(edges(b, f, None, false, None)?);
         near_vertices.extend(vertices(b, f, None, false, None)?);
     }
     for g in crate::topology::brep::p1::faces(b, None)? {
-        if faces.contains(&g) {
+        if face_set.contains(&g) {
             continue;
         }
         let g_edges = edges(b, g, None, false, None)?;
