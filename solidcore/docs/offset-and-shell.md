@@ -1160,11 +1160,14 @@ the seam it had, and the turn's typed cause goes into the shell's `SeamReport`
 (`shell_brep_simple_reporting`). It does not refuse the shell, because a seam turn moves no point
 of the body. If a turn before the shell fails, the shell builds, or is refused, exactly as it
 would without that turn. If a turn back fails, the result is the same valid body, with that face's
-seam left on the turned ruling. An inward closed shell refused for a thin feature
+seam left on the turned ruling. An inward shell refused for a thin feature
 (`offset/thin_features.rs`) takes off together every feature with a face whose inset collapses,
 then each other feature on its own. Each cap's rim is taken out where the cap and the face beside
 it lie on one plane (`remove_cap_rims`), so that face runs on across the footprint; left in, a
 footprint touching the face's outer edge pinched the face, and the offset refused it (solidcraft#22785).
+With faces left open, only a feature clear of the opening comes off (`clear_of`): none of its faces
+is open and it stands on no open face, so it is still filled by the wall of its own sides and the
+face it stands on is kept. A feature on an open face leaves the refusal as it was.
 
 On a closed spline extrusion, a blind bore parallel to the rulings can break through the wall
 at its seam. The edge above the bore floor belongs to the spline and the bore; both uses of

@@ -3646,6 +3646,67 @@ fn a_feature_narrower_than_twice_the_wall_stays_solid() {
     assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
 }
 
+/// The same features on a block shelled with a face open (an enclosure standing on thin feet, a
+/// lid with a locating pin): the wall in front of the open face is gone, but the feature is
+/// still filled by the wall of its own sides, so it stays solid on the hollow of the block
+/// without it. Every pin's side collapses onto its axis, which refused the shell wherever a
+/// face was open.
+///
+/// Closed form on the 30 x 20 x 10 block with the wall t and its bottom open: 6000 and the
+/// features, less (30 - 2t)(20 - 2t)(10 - t). With its x = 0 side open: less
+/// (30 - t)(20 - 2t)(10 - 2t).
+///
+/// A pin on the open face itself has no wall under it to stand on: still refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_feature_narrower_than_twice_the_wall_stays_solid_beside_an_open_face() {
+    all_fixes();
+    let join = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    let bottom = |b: &Body| face(b, &order(b), |x| x.max.z.abs() < 1e-6);
+    let side = |b: &Body| face(b, &order(b), |x| x.max.x.abs() < 1e-6);
+    let open_below = |t: f64| ABC - (30.0 - 2.0 * t) * (20.0 - 2.0 * t) * (10.0 - t);
+    let pins = |at: &[[f64; 2]]| {
+        at.iter().fold(block(), |b, &[x, y]| {
+            join(b, make_cylinder([x, y, 10.0], 1.25, 5.0).unwrap())
+        })
+    };
+    let pin = PI * 1.25 * 1.25 * 5.0;
+
+    // one pin: thinner than the wall, and just as thin
+    for t in [1.25, 1.5, 2.0] {
+        let b = pins(&[[15.0, 10.0]]);
+        shells_to(&b, &[bottom(&b)], t, open_below(t) + pin, "a pin");
+    }
+    // four, and one side open instead of the bottom
+    let feet = [[4.0, 4.0], [26.0, 4.0], [4.0, 16.0], [26.0, 16.0]];
+    let b = pins(&feet);
+    shells_to(&b, &[bottom(&b)], 2.0, open_below(2.0) + 4.0 * pin, "feet");
+    let b = pins(&feet);
+    let want = ABC + 4.0 * pin - 28.0 * 16.0 * 6.0;
+    shells_to(&b, &[side(&b)], 2.0, want, "feet, a side open");
+    // the bottom and a side open: the cavity runs out through both
+    let b = pins(&feet);
+    let want = ABC + 4.0 * pin - 28.0 * 16.0 * 8.0;
+    shells_to(&b, &[bottom(&b), side(&b)], 2.0, want, "feet, two open");
+    // a half ball r 1.5 on the top
+    let b = join(block(), make_sphere([15.0, 10.0, 10.0], 1.5).unwrap());
+    let dome = 2.0 / 3.0 * PI * 1.5 * 1.5 * 1.5;
+    shells_to(&b, &[bottom(&b)], 2.0, open_below(2.0) + dome, "a dome");
+
+    // the pin on the face that is opened
+    let b = pins(&[[15.0, 10.0]]);
+    let top = face(&b, &order(&b), |x| {
+        (x.min.z - 10.0).abs() < 1e-6 && (x.max.z - 10.0).abs() < 1e-6
+    });
+    let before = volume(&b);
+    assert!(shell(&b, &order(&b), &[top], -2.0).is_err());
+    assert!(rel(volume(&b), before) < 1e-12);
+}
+
 /// Three pins r 0.5, 2 high, on the top of the 30 x 20 x 10 block, shelled closed with a wall
 /// of their radius (solidcore#3353, acid-8 stage 5's seven bosses): each pin's side collapses
 /// onto its axis, so all three come off together, what is left is shelled once (two shells in
