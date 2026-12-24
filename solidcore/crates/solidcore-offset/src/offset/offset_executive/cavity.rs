@@ -24,6 +24,7 @@ use super::consumed::plane;
 use super::p1::{solve_original_brep_point, OriginalKeys};
 use crate::error::offset::OffsetFailure;
 use crate::error::{ignored, EntityRef, Failure, Result, SM_ERR_NULL_POINTER};
+use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::geom::vector2d::Point2;
@@ -575,7 +576,31 @@ pub(super) fn points_along_rounds(
         else {
             continue;
         };
-        let domain = body.face(f)?.uv_domain;
+        // the box of the face's edges, not of its surface: a round's surface can go all the way
+        // about where the face is a quarter of it
+        let mut on_edges = Vec::new();
+        for e in face4::edges(&body, f, None, false, None)? {
+            let Some(curve) = edge::curve(&body, e)? else {
+                continue;
+            };
+            let along = edge::interval(&body, e)?;
+            let near = edge::tolerance(&body, e)?.max(body.tolerance()) * CLEAR;
+            for share in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let on = ignored(curve.evaluate_point(kernel, along.evaluate(share)))?;
+                on_edges.extend(on.map(|p| (p, near)));
+            }
+        }
+        let mut around: Option<Extent2d> = None;
+        for (p, near) in on_edges {
+            let uv = ignored(face_parameters_at_point(kernel, &mut body, f, p, near))?;
+            if let Some(uv) = uv.flatten() {
+                around
+                    .get_or_insert_with(|| Extent2d::from_point(uv))
+                    .add_point(uv);
+            }
+        }
+        let whole = body.face(f)?.uv_domain;
+        let domain = around.unwrap_or(whole);
         let (lo, hi) = (domain.min(), domain.max());
         for a in ALONG {
             for b in ALONG {
