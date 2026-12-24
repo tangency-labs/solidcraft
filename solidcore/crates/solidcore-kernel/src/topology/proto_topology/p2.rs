@@ -8807,8 +8807,7 @@ mod tests {
     fn a_face_split_twice_finds_the_definitions_the_first_split_moved() {
         let face = |i| H(i, ClassObjectKind::Face);
         let (first, second, third, across) = (face(30), face(31), face(32), face(33));
-        let part =
-            |u0: f64, u1: f64| Extent2d::from_min_max(Point2::new(u0, 0.0), Point2::new(u1, 1.0));
+        let part = |u0: f64, u1: f64| Extent2d::from_bounds(u0, 0.0, u1, 1.0);
         let split = |k: &Kernel| {
             let mut geo = Geo {
                 entity_brep: Some(Brep::new()),

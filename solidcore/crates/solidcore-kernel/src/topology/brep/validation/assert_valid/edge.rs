@@ -1859,6 +1859,7 @@ mod tests {
                 index,
                 edge_sets: EdgeSets::default(),
                 net_gaps: super::super::NetGapCache::default(),
+                face_surfaces: super::super::FaceSurfaceCache::default(),
             };
             format!("{:?}", edge(k, &mut b, &mut cx, e, pre))
         };

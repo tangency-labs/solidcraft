@@ -1194,7 +1194,7 @@ mod tests {
             face_surfaces: FaceSurfaceCache::default(),
         };
         for f in b.face_list().to_vec() {
-            face(k, b, &mut cx, f).unwrap();
+            face(k, b, &mut cx, f, None).unwrap();
         }
         reports
             .reports()
