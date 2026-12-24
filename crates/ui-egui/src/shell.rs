@@ -121,12 +121,14 @@ pub(crate) fn navigator_clears(app: &SolveApp) -> Vec<Rect> {
     app.viewport.dialog_rect.into_iter().chain(crate::end_plate_canvas::window_rect(app)).collect()
 }
 
-/// The collapsed panel in the top right corner of `view`, where the axis view (`extent` wide)
+/// The collapsed panel in the top right corner of `view`'s room, where the axis view (`extent` wide)
 /// goes when nothing is there. The axis view stays left of it, as while the panel is open,
 /// instead of under its header.
 pub(crate) fn collapsed_in_corner(app: &SolveApp, view: Rect, extent: f32) -> Option<Rect> {
-    let corner = Rect::from_min_max(pos2(view.right() - extent, view.top()), pos2(view.right(), view.top() + extent));
     let frame = app.universal_panel_frame()?;
+    // The view runs on behind the ribbon: the corner is that of the room the panels have.
+    let room = crate::panel_runtime::egui_rect(frame.layout.capacity).intersect(view);
+    let corner = Rect::from_min_max(pos2(room.right() - extent, room.top()), pos2(room.right(), room.top() + extent));
     let collapsed = frame.layout.sections.iter().filter(|section| section.collapsed).map(|section| crate::panel_runtime::egui_rect(section.outer));
     collapsed.filter(|bounds| bounds.intersect(corner).is_positive()).reduce(|a, b| if b.left() < a.left() { b } else { a })
 }
