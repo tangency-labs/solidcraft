@@ -2474,6 +2474,7 @@ mod fillet_thin_round_end_saved;
 mod flush_join_loft;
 mod flush_side_that_dips;
 mod flush_side_that_dips_saved;
+mod flush_slot_cut_saved;
 mod g2_setback_corner_saved;
 mod gltf_import;
 mod graze_corner_intersect_saved;
