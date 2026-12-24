@@ -21,6 +21,7 @@ use solidcraft_doc::drawing::dimension::{FlatFace, Status};
 use solidcraft_doc::model_ref::ModelFace;
 use solidcraft_doc::{Document, Model};
 use solidcraft_geom::gdt::{Characteristic, DatumReference};
+use solidcraft_kernel::midsurface::{OutwardPlane, planes_angle};
 
 use super::CommandSpec;
 use super::drawing_dimension::status_words;
@@ -212,13 +213,15 @@ impl Place<'_> {
     }
 }
 
-/// The angle a drawing shows between two flat faces, 0 to 90 degrees.
+/// The angle a drawing shows between two flat faces, 0 to 90 degrees: the kernel's, between their
+/// planes.
 fn angle_to(own: &FlatFace, datum: &FlatDatum) -> std::result::Result<f64, NoZone> {
-    let between = solidcraft_kernel::angle_between_deg(own.normal.into(), datum.face.normal.into());
-    if !between.is_finite() {
-        return Err(NoZone { status: "unmeasurable", why: format!("the angle to datum {} can't be told", datum.letters) });
-    }
-    Ok(between.min(180.0 - between))
+    let plane = |face: &FlatFace| OutwardPlane { point: face.middle.into(), outward: face.normal.into() };
+    planes_angle(&plane(own), &plane(&datum.face))
+        .ok()
+        .map(|between| between.angle.to_degrees())
+        .filter(|angle| angle.is_finite())
+        .ok_or_else(|| NoZone { status: "unmeasurable", why: format!("the angle to datum {} can't be told", datum.letters) })
 }
 
 /// What `datums` hold of a zone along `own`, and what they leave free (the module's list).
