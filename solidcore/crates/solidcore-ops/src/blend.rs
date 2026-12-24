@@ -8535,13 +8535,12 @@ impl CarriedFace {
     #[must_use]
     pub fn before_other(&self, room: f64) -> Option<solidcore::blend::carried_face::BehindOther> {
         let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
-        self.other.map(|[u, w]| {
-            solidcore::blend::carried_face::behind_other(
+        self.other.map(|other| {
+            solidcore::blend::carried_face::before_other(
                 v(self.along),
                 v(self.across),
                 self.length,
-                [-u, -w],
-                None,
+                other,
                 room,
             )
         })
