@@ -209,7 +209,8 @@ later in the same order, classifies it if its binormals decide there. The edges 
 with steps, as before, for the faces that no other edge classified. Beside a near miss a whole edge
 can run under 10°: where a cylinder passes a ball's wall by 2.6e-7 from inside, one such edge put
 the cylinder's outside in the ball, and the intersection was the whole cylinder. Coincident faces
-are not put off.
+are not put off, and none is where the intersection loop stays open (§8): a face can then lie on
+both sides, and no edge speaks for all of it.
 
 A sector whose faces coincide is the coincident case of §5.
 

@@ -19419,7 +19419,7 @@ fn crossing_cylinders_that_nearly_touch_are_cut_right_however_they_are_turned() 
 #[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
 fn a_ball_and_a_cylinder_that_nearly_touch_are_cut_right_however_they_are_turned() {
     all_fixes();
-    for (wide, [x, y], thin, common) in [
+    let pairs: [(f64, [f64; 2], f64, f64); 2] = [
         (
             4.061240360391915,
             [2.605851901037832, 1.1017365127947427],
@@ -19432,7 +19432,8 @@ fn a_ball_and_a_cylinder_that_nearly_touch_are_cut_right_however_they_are_turned
             10.383626174702455,
             9324.891483,
         ),
-    ] {
+    ];
+    for (wide, [x, y], thin, common) in pairs {
         let ball = 4.0 / 3.0 * PI * wide.powi(3);
         let rod = PI * thin * thin * 3.0 * wide;
         for (op, want) in [

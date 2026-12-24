@@ -4189,10 +4189,15 @@ fn editing_stages(
             .copied()
             .zip(state.other_edges.iter().copied())
             .collect();
-        let put_off_unclear = matches!(
-            operation,
-            BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
-        );
+        // only a closed loop cuts the boundary through, so that any common edge of a face may
+        // speak for it: with an open one a face can lie on both sides
+        let put_off_unclear = state.intersection_loop_closed
+            && matches!(
+                operation,
+                BooleanOperation::Union
+                    | BooleanOperation::Difference
+                    | BooleanOperation::Intersection
+            );
         let mut put_off = Vec::new();
         'pairs: for (e, oe) in edge_pairs {
             for reverse in [false, true] {
