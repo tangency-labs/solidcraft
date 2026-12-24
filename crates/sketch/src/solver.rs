@@ -3179,7 +3179,7 @@ fn solve_after_edit_now(sk: &mut Sketch, old: &DrivingValues, stored: Option<&[V
     let joints = before.as_ref().filter(|b| changed_values(b, &old).is_some()).map(smooth_joints).unwrap_or_default();
     let mut budget = Budget::full().for_edit(edit_work());
     let mut report = solve_from(sk, &Hold::default(), stored, analysis, Some(&old_values), &mut budget);
-    let mut doubled = joints_that(sk, &joints, |goes_on| goes_on == Some(false));
+    let mut doubled = doubled_joints(sk, &joints);
     if !doubled.is_empty() && before.as_ref().is_none_or(|b| !solved_for(b, &old)) {
         doubled.clear();
     }
@@ -3274,7 +3274,7 @@ pub fn keep_point_order(stored: &mut ConstraintKind, solved: &ConstraintKind) {
 /// values a step before still reaches them keeping every turn (the linkage family in
 /// `continuation_tests`). `None` when no try reaches the new values keeping every orientation,
 /// when nothing that can be stepped changed, or when the sketch is not solved for the old values.
-/// Each step keeps `joints` (the smooth joints of `start`, see [`smooth_joints`]) smooth as well.
+/// No step may make one of `joints` (the smooth joints of `start`, see [`smooth_joints`]) double back.
 fn solve_in_steps(
     start: &Sketch,
     old: &DrivingValues,
@@ -3306,7 +3306,7 @@ fn solve_in_steps(
             let mut step = Budget::full().for_edit(left_before);
             let report = solve_from(&mut at, &Hold::default(), None, step_analysis, Some(&from), &mut step);
             budget.charge_numeric(left_before - step.numeric_left().unwrap_or(0));
-            if !report.keeps_orientation() || !joints_that(&at, joints, |goes_on| goes_on != Some(true)).is_empty() {
+            if !report.keeps_orientation() || !doubled_joints(&at, joints).is_empty() {
                 continue 'tries;
             }
             values = at.driving_values();
@@ -3350,7 +3350,8 @@ const TOGETHER: f64 = 1e-5;
 
 impl SmoothJoint {
     /// Whether the curves go on through the joint (`true`) or double back at it in the state `s`;
-    /// `None` when they do not meet or one of them has no direction there.
+    /// `None` when they do not meet, one of them has no direction there, or they are not tangent
+    /// there (a pair whose ends only happen to meet may touch somewhere else).
     fn goes_on(&self, s: &State) -> Option<bool> {
         // The way the curve leaves the joint. Its tangent runs from its start to its end.
         let leaves = |(curve, p): (usize, usize)| -> Option<Vec2> {
@@ -3365,7 +3366,8 @@ impl SmoothJoint {
         if s.p(a.1).dist(s.p(b.1)) > TOGETHER {
             return None;
         }
-        Some(cad_geom::sketch::along(leaves(a)?, leaves(b)?) < 0.0)
+        let turn = cad_geom::sketch::along(leaves(a)?, leaves(b)?);
+        (turn.abs() > 0.5).then_some(turn < 0.0)
     }
 }
 
@@ -3387,15 +3389,18 @@ fn smooth_joints(sk: &Sketch) -> Vec<SmoothJoint> {
         .collect()
 }
 
-/// The constraints (by id) of the `joints` that are, where `sk` has their curves now, what `which`
-/// asks of [`SmoothJoint::goes_on`].
-fn joints_that(sk: &Sketch, joints: &[SmoothJoint], which: impl Fn(Option<bool>) -> bool) -> Vec<String> {
+/// The constraints (by id) of the `joints` whose curves double back where `sk` has them now.
+fn doubled_joints(sk: &Sketch, joints: &[SmoothJoint]) -> Vec<String> {
     if joints.is_empty() {
         return Vec::new();
     }
     let lay = as_it_stands(sk);
     let now = State { sk, lay: &lay, x: &[] };
-    joints.iter().filter(|j| which(j.goes_on(&now))).filter_map(|j| sk.constraints.get(j.constraint).map(|c| c.id.clone())).collect()
+    joints
+        .iter()
+        .filter(|joint| joint.goes_on(&now) == Some(false))
+        .filter_map(|joint| sk.constraints.get(joint.constraint).map(|c| c.id.clone()))
+        .collect()
 }
 
 /// The layout that reads every point and radius of `sk` where it is, with no variables.
