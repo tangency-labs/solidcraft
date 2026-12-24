@@ -328,7 +328,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::sketch_selection::equal)
         .contract(&EQUAL_CONTRACT)
         .output(output_schema_for::<EqualResult>)
-        .params(concat!("a, b: two lines, two circles/arcs or two ellipses (both half-axes alike) (in a 3D sketch, two drawn 3D lines or two drawn 3D arcs); or curves: [2 to 200 lines, circles/arcs or ellipses, all of one kind], each made equal to the first, in one step, with no check for redundancy", sketch_target_doc!(), model_operand_doc!(), redundant_doc!())),
+        .params(concat!("a, b: two lines, two circles/arcs or two ellipses (both half-axes alike) (in a 3D sketch, a drawn 3D line with any line or a drawn 3D arc with any circle or arc, 2D curves and model edges included); or curves: [2 to 200 lines, circles/arcs or ellipses, all of one kind], each made equal to the first, in one step, with no check for redundancy", sketch_target_doc!(), model_operand_doc!(), redundant_doc!())),
     CommandSpec::new("sketch.constraint.parallel", "Parallel", crate::checked!("sketch.constraint.parallel", c_parallel))
         .in_sketch_part()
         .at("SKETCH", "CONSTRAINTS")
