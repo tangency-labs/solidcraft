@@ -11744,8 +11744,9 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
 
 /// The holes of a flat pattern view's perforations never cost the sheet a view (#38911): drawn where the
 /// sheet has room for them, and all left out, with their number, where it hasn't. The other view then keeps
-/// its lines as they are, and the flat view the rest of its own. A hole is 3 records, so 1,000 holes beside
-/// 80,000 lines are 83,000 records, under the 90,000 a sheet with holes takes, and 10,000 are 110,000.
+/// its lines as they are, the flat view the rest of its own, and a smaller flat view under it still draws
+/// its holes. A hole is 3 records, so beside 80,000 lines, 1,000 holes and the smaller view's 1,000 are
+/// 86,000 records, under the 100,000 a sheet takes, and 10,000 holes are 110,000.
 #[test]
 fn a_flat_views_perforation_gives_way_to_the_sheets_other_views() {
     let (s, sheet, _) = front_and_top();
@@ -11770,23 +11771,24 @@ fn a_flat_views_perforation_gives_way_to_the_sheets_other_views() {
     let line = |i: usize| Seg2::Line { a: Vec2::new(i as f64 * 1e-3, 0.0), b: Vec2::new((i + 1) as f64 * 1e-3, 0.0) };
     let at = |i: usize| Vec2::new((i % 100) as f64, (i / 100) as f64);
     let half = |i: usize, start: f64| Seg2::Arc { center: at(i), radius: 0.25, start, sweep: std::f64::consts::PI };
+    let flat = |id: u64, count: usize| {
+        let items = (0..count).map(|i| stroke(vec![half(i, 0.0), half(i, std::f64::consts::PI)], true)).collect();
+        let circles = Some(Arc::new(Group { object: id, kind: ObjectKind::View, items }));
+        view(id, vec![stroke(vec![line(0)], false)], Holes { count, circles })
+    };
     let other = view(1, vec![stroke((0..80_000).map(line).collect(), false)], Holes::default());
-    let centre = Vec2::new(150.0, 150.0);
+    let (centre, under) = (Vec2::new(150.0, 150.0), Vec2::new(150.0, 100.0));
+    let small = flat(3, 1_000);
     for (count, drawn) in [(1_000, true), (10_000, false)] {
-        let mut items = vec![stroke(vec![line(0)], false)];
-        items.extend((0..count).map(|i| stroke(vec![half(i, 0.0), half(i, std::f64::consts::PI)], true)));
-        let flat = view(2, items, Holes { count, drawn: true });
-        let (scene, states, ..) =
-            assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], [(1, centre, &other), (2, centre, &flat)].into_iter())
-                .unwrap()
-                .finish()
-                .unwrap();
-        assert_eq!(states.iter().map(|v| v.status.name()).collect::<Vec<_>>(), ["drawn", "drawn"], "{count} holes");
+        let large = flat(2, count);
+        let views = [(1, centre, &other), (2, centre, &large), (3, under, &small)].into_iter();
+        let (scene, states, ..) = assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], views).unwrap().finish().unwrap();
+        assert_eq!(states.iter().map(|v| v.status.name()).collect::<Vec<_>>(), ["drawn"; 3], "{count} holes");
         let of = |id: u64| scene.groups.iter().find(|g| g.object == id && g.kind == ObjectKind::View).unwrap();
         assert!(matches!(&of(1).items[..], [Item::Stroke { path, .. }] if path.len() == 80_000), "{count} holes");
-        assert_eq!(of(2).items.len(), if drawn { 1 + count } else { 1 });
-        assert_eq!(states[1].records, Some(of(2).records()));
-        assert!(states[0].left_out.is_none());
+        assert_eq!((of(2).items.len(), of(3).items.len()), (if drawn { 1 + count } else { 1 }, 1_001));
+        assert_eq!((states[1].records, states[2].records), (Some(of(2).records()), Some(of(3).records())));
+        assert!(states[0].left_out.is_none() && states[2].left_out.is_none());
         let said = states[1].left_out.as_deref().is_some_and(|why| why.starts_with("10000 perforation holes are left out"));
         assert_eq!((states[1].left_out.is_some(), said), (!drawn, !drawn), "{:?}", states[1].left_out);
     }

@@ -215,7 +215,7 @@ pub struct ViewState {
     /// they are on the sheet or were refused at that limit.
     pub records: Option<usize>,
     /// What a drawn view leaves out, and why: the holes of a flat pattern view's perforations, when they
-    /// don't fit on its sheet ([`crate::drawing_view::holes_fit`]).
+    /// don't all fit on its sheet beside everything else ([`Assembly::add_holes`]).
     pub left_out: Option<String>,
 }
 
@@ -1476,33 +1476,19 @@ struct Drawn {
     chord_mm: Option<f64>,
     /// The fonts its group's text uses: a flat pattern view's bend notes'.
     fonts: Vec<Font>,
-    /// The holes of a flat pattern view's perforations.
+    /// The holes of a flat pattern view's perforations, apart from `group`: they join the sheet last.
     holes: Holes,
 }
 
-/// A flat pattern view's perforation holes: how many its flat has, and whether they are the last items of
-/// its group, one each. The view leaves them all out where they alone don't fit, and so does its sheet
-/// where they don't fit beside its other views ([`crate::drawing_view::holes_fit`]).
-#[derive(Clone, Copy, Debug, Default)]
+/// A flat pattern view's perforation holes: how many its flat has, and a circle for each, centred on the
+/// view as its lines are. No circles when they are too many to fit beside the view's own lines.
+#[derive(Clone, Debug, Default)]
 struct Holes {
     count: usize,
-    drawn: bool,
+    circles: Option<Arc<Group>>,
 }
 
 impl Drawn {
-    /// The records its lines take, with its perforations' holes or without.
-    fn records(&self, holes: bool) -> usize {
-        let all = self.group.as_ref().map_or(0, |group| group.records());
-        let left_out = if self.holes.drawn && !holes { self.holes.count.saturating_mul(crate::drawing_view::HOLE_RECORDS) } else { 0 };
-        all.saturating_sub(left_out)
-    }
-
-    /// `group`, its own, without its perforations' holes.
-    fn without_holes(&self, group: &Group) -> Group {
-        let kept = group.items.len().saturating_sub(self.holes.count);
-        Group { object: group.object, kind: group.kind, items: group.items.iter().take(kept).cloned().collect() }
-    }
-
     /// The optional original strokes kept for another break edit: capacity times element size,
     /// as the prepared stores count their buffers. `cut_to_breaks` admits solid strokes only.
     fn break_source_bytes(&self) -> usize {
@@ -2293,15 +2279,15 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
     if group.records() > MAX_RECORDS {
         return none(Status::Failed(format!("its lines are more than a paper scene's {MAX_RECORDS} records: choose a smaller scale")));
     }
-    // Its perforations' holes (#38911), after everything else it draws.
+    // Its perforations' holes (#38911), which join the sheet after everything else on it.
     let holes = match crate::cmd::flat_perforation(s, Some(&of.body), CMD) {
         Ok(holes) => holes,
         Err(e) => return none(Status::Failed(reason(e))),
     };
-    let drawn = crate::drawing_view::holes_fit(group.records(), holes.len());
-    if drawn {
-        group.items.extend(crate::drawing_view::hole_items(&holes, of, view.rotation, &frame, view.line_group.value));
-    }
+    let circles = (!holes.is_empty() && crate::drawing_view::holes_fit(group.records(), holes.len())).then(|| {
+        let items = crate::drawing_view::hole_items(&holes, of, view.rotation, &frame, view.line_group.value);
+        Arc::new(Group { object: id, kind: ObjectKind::View, items })
+    });
     Drawn {
         group: Some(Arc::new(group)),
         status: Status::Drawn,
@@ -2315,7 +2301,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         hatches: Vec::new(),
         chord_mm: Some(CHORD_MM),
         fonts,
-        holes: Holes { count: holes.len(), drawn },
+        holes: Holes { count: holes.len(), circles },
     }
 }
 
@@ -2968,6 +2954,9 @@ struct Assembly {
     objects: Vec<(u8, SheetObject)>,
     /// The frame and centre of each view whose lines are in the scene.
     placed: BTreeMap<u64, (ViewFrame, Vec2)>,
+    /// The centre and the perforation holes of each view in the scene that has some, until
+    /// [`Assembly::add_holes`].
+    holes: BTreeMap<u64, (Vec2, Holes)>,
     dimensions: Vec<DimensionState>,
     notes: Vec<NoteState>,
     annotation_failures: Vec<AnnotationFailure>,
@@ -3364,9 +3353,40 @@ impl Assembly {
         }
     }
 
-    /// The scene with its groups in paint order, checked whole, and its objects in the same order.
+    /// Adds the holes of the flat pattern views' perforations (#38911), once everything else is on the
+    /// sheet, so they never cost it anything else: view by view from the top of the sheet down, each
+    /// view's after its own lines, all of them where they fit and none where they don't, which it says.
+    fn add_holes(&mut self) {
+        let mut waiting = std::mem::take(&mut self.holes);
+        for (_, group) in self.groups.iter_mut().filter(|(_, group)| group.kind == ObjectKind::View) {
+            let Some((centre, holes)) = waiting.remove(&group.object) else { continue };
+            let Some(state) = self.states.iter_mut().find(|state| state.view == group.object) else { continue };
+            let circles = holes.circles.filter(|_| crate::drawing_view::holes_fit(self.records, holes.count));
+            let Some(circles) = circles else {
+                state.left_out = Some(crate::drawing_view::holes_left_out(holes.count));
+                continue;
+            };
+            // Checked alone, as each group is before it joins.
+            self.alone.groups.push(moved(&circles, centre));
+            let checked = self.alone.validate();
+            let joined = self.alone.groups.pop();
+            match checked {
+                Ok(()) => {
+                    group.items.extend(joined.into_iter().flat_map(|one| one.items));
+                    let more = holes.count.saturating_mul(crate::drawing_view::HOLE_RECORDS);
+                    self.records = self.records.saturating_add(more);
+                    state.records = state.records.map(|own| own.saturating_add(more));
+                }
+                Err(e) => state.left_out = Some(format!("its perforation holes are left out: {e}")),
+            }
+        }
+    }
+
+    /// The scene with its groups in paint order, checked whole, and its objects in the same order. The
+    /// views' perforation holes join here, the last of all ([`Assembly::add_holes`]).
     #[allow(clippy::type_complexity)]
-    fn finish(self) -> Result<(Scene, Vec<ViewState>, Vec<SheetObject>, Vec<DimensionState>, Vec<NoteState>, Vec<BalloonState>)> {
+    fn finish(mut self) -> Result<(Scene, Vec<ViewState>, Vec<SheetObject>, Vec<DimensionState>, Vec<NoteState>, Vec<BalloonState>)> {
+        self.add_holes();
         let mut scene = self.scene;
         scene.groups = in_paint_order(self.groups);
         scene.validate().map_err(|e| bad(CMD, e.to_string()))?;
@@ -3401,7 +3421,8 @@ fn projection_symbol_line_group(record: &Sheet, drawing_group: LineGroup) -> Opt
 /// in `projection` and its cells' text as [`block_text`] set it, which its band puts on top
 /// ([`Assembly::finish`]). A view that would take the scene past a paper scene's limits is left out
 /// and says why, and the views after it are still drawn when they fit. The views' labels join after
-/// their annotations ([`Assembly::add_labels`]), so each keeps clear of them.
+/// their annotations ([`Assembly::add_labels`]), so each keeps clear of them. A flat pattern view joins
+/// without its perforations' holes, which [`Assembly::finish`] adds.
 fn assemble<D: Borrow<Drawn>>(
     record: &Sheet,
     projection: Projection,
@@ -3460,6 +3481,7 @@ fn assemble<D: Borrow<Drawn>>(
         beside,
         objects,
         placed,
+        holes: BTreeMap::new(),
         dimensions,
         notes,
         balloons,
@@ -3474,14 +3496,8 @@ fn assemble<D: Borrow<Drawn>>(
     // Only when the sheet's views would exceed `MAX_RECORDS` do we decimate over-sampled polyline
     // runs (such as 720-segment torus silhouettes or collinear spline chords) to each view's paper
     // chord tolerance. Sheets that already fit within `MAX_RECORDS` stay byte-for-byte identical.
-    let total = |holes: bool| {
-        let of_view = |drawn: &Drawn| drawn.records(holes);
-        views.iter().map(|(_, _, d)| of_view(d.borrow())).fold(assembly.records, usize::saturating_add)
-    };
-    // The holes of a flat pattern view's perforations give way first, all of them, so they never cost
-    // the sheet another view or change its lines (#38911).
-    let with_holes = crate::drawing_view::holes_fit(total(true), 0);
-    let total_records = total(with_holes);
+    let total_records =
+        views.iter().filter_map(|(_, _, d)| d.borrow().group.as_ref().map(|g| g.records())).fold(assembly.records, usize::saturating_add);
     let compact_sheet = total_records > MAX_RECORDS;
     let (first_group, first_object) = (assembly.groups.len(), assembly.objects.len());
     let mut joined: Vec<ViewRun> = Vec::with_capacity(views.len());
@@ -3491,20 +3507,13 @@ fn assemble<D: Borrow<Drawn>>(
         let mut status = drawn.status.clone();
         let (mut lines, mut records) = (None, None);
         if let Some(group) = &drawn.group {
-            let bare;
-            let group = if drawn.holes.drawn && !with_holes {
-                bare = drawn.without_holes(group);
-                &bare
-            } else {
-                group.as_ref()
-            };
             let compacted;
             let group = match drawn.chord_mm.filter(|_| compact_sheet) {
                 Some(chord_mm) => {
                     compacted = simplify_view_group(group, chord_mm);
                     &compacted
                 }
-                None => group,
+                None => group.as_ref(),
             };
             records = Some(group.records());
             match assembly.add(group, &drawn.fonts, centre, DrawnFor::View) {
@@ -3512,6 +3521,9 @@ fn assemble<D: Borrow<Drawn>>(
                     lines = Some(bounds);
                     if let Some(frame) = drawn.frame {
                         assembly.placed.insert(view, (frame, centre));
+                    }
+                    if drawn.holes.count > 0 {
+                        assembly.holes.insert(view, (centre, drawn.holes.clone()));
                     }
                 }
                 Err(LeftOut::TooManyRecords) => {
@@ -3526,8 +3538,6 @@ fn assemble<D: Borrow<Drawn>>(
                 Err(LeftOut::Invalid(e)) => status = Status::Failed(refused_line(drawn, centre).unwrap_or(e)),
             }
         }
-        let left_out = status == Status::Drawn && drawn.holes.count > 0 && !(drawn.holes.drawn && with_holes);
-        let left_out = left_out.then(|| crate::drawing_view::holes_left_out(drawn.holes.count));
         let boundary_mm = drawn.boundary.map(|b| Aabb2 { min: b.min + centre, max: b.max + centre });
         assembly
             .objects
@@ -3541,11 +3551,12 @@ fn assemble<D: Borrow<Drawn>>(
             label: None,
             hatches: drawn.hatches.clone(),
             records,
-            left_out,
+            left_out: None,
         });
         // What tells two views at one centre apart without their ids: what they drew.
         let bounds = lines.map_or([0.0; 4], |b| [b.min.y, b.min.x, b.max.y, b.max.x]);
-        let key = [centre.y, centre.x, bounds[0], bounds[1], bounds[2], bounds[3], records.map_or(0.0, |n| n as f64)];
+        let count = |n: usize| n as f64;
+        let key = [centre.y, centre.x, bounds[0], bounds[1], bounds[2], bounds[3], records.map_or(0.0, count), count(drawn.holes.count)];
         joined.push(ViewRun { key, groups: assembly.groups.len() - groups_before, objects: assembly.objects.len() - objects_before });
     }
     paint_by_position(&mut assembly.groups, &mut assembly.objects, (first_group, first_object), &joined);
@@ -3555,7 +3566,7 @@ fn assemble<D: Borrow<Drawn>>(
 /// One view's place in the paint order: its centre and what it drew (see [`paint_by_position`]),
 /// and how many groups and objects it added to the sheet.
 struct ViewRun {
-    key: [f64; 7],
+    key: [f64; 8],
     groups: usize,
     objects: usize,
 }

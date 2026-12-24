@@ -206,22 +206,17 @@ fn circle_segs(center: Vec2, radius: f64, turn: &Turn) -> Vec<Seg2> {
 /// The records one perforation hole takes of a paper scene: its stroke and two half arcs.
 pub(crate) const HOLE_RECORDS: usize = 3;
 
-/// The most records a sheet's views and border take with their perforations' holes on it. The rest of
-/// [`MAX_RECORDS`](solidcraft_geom::paper::MAX_RECORDS) stays free for its dimensions, notes and tables,
-/// which join after its views.
-const MOST_WITH_HOLES: usize = solidcraft_geom::paper::MAX_RECORDS - 10_000;
-
-/// Whether `holes` perforation holes go on a sheet, or in a view, whose other lines take `records`:
-/// all of them or none, so a sheet never shows part of a perforation as if it were the whole.
+/// Whether a view's `holes` perforation holes fit a paper scene beside the `records` it holds. A view
+/// draws all of its holes or none, so it never shows part of a perforation as if it were the whole.
 pub(crate) fn holes_fit(records: usize, holes: usize) -> bool {
-    holes.saturating_mul(HOLE_RECORDS).saturating_add(records) <= MOST_WITH_HOLES
+    holes.saturating_mul(HOLE_RECORDS).saturating_add(records) <= solidcraft_geom::paper::MAX_RECORDS
 }
 
-/// What a flat pattern view says when its sheet leaves its perforations' `holes` out ([`holes_fit`]).
+/// What a flat pattern view says when its perforations' `holes` are left out ([`holes_fit`]).
 pub(crate) fn holes_left_out(holes: usize) -> String {
     let are = if holes == 1 { " is" } else { "s are" };
     format!(
-        "{holes} perforation hole{are} left out: with {HOLE_RECORDS} records for each, the sheet's views would take more than {MOST_WITH_HOLES} of a paper scene's {} records. The flat pattern's DXF has every hole",
+        "{holes} perforation hole{are} left out: at {HOLE_RECORDS} records each, they don't all fit on the sheet beside what else is on it, within the {} records a paper scene takes. The flat pattern's DXF has every hole",
         solidcraft_geom::paper::MAX_RECORDS
     )
 }
