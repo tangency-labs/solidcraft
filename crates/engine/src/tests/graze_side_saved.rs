@@ -76,6 +76,71 @@ fn a_cut_lost_past_a_shallow_crossing_saved_by_0_69_0_says_it_came_out_different
     assert!((rebuilt - cut).abs() < 1e-4, "rebuilt: {rebuilt} vs {cut}");
 }
 
+/// A plate 2 high (`P`) on the plane with origin `at` and x direction `x_dir`: its lower side is the
+/// cubic with the control `points`, its top the line y = `top`. A bar (`T`) from 1 below the plate to
+/// 1 above it takes y = `flat`.0 to `flat`.1, one of them 0, and is cut out of it.
+fn plate_cut_along_its_spline(
+    s: &mut Session,
+    at: [f64; 2],
+    x_dir: [f64; 2],
+    points: [[f64; 2]; 4],
+    top: f64,
+    flat: (f64, f64),
+) -> std::result::Result<(), String> {
+    let plane = |z: f64| json!({"origin": [at[0], at[1], z], "x_dir": [x_dir[0], x_dir[1], 0], "y_dir": [-x_dir[1], x_dir[0], 0]});
+    let ([left, last], long) = ([points[0], points[3]], points[3][0]);
+    run(s, "sketch.create", json!({"plane": plane(0.0), "name": "A"}));
+    run(s, "sketch.spline.control_point", json!({"points": points}));
+    run(s, "sketch.line", json!({"points": [last, [long, top], [0, top], left]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "A", "distance": 2, "operation": "new", "body_name": "P"}));
+    run(s, "sketch.create", json!({"plane": plane(-1.0), "name": "B"}));
+    let (low, high) = flat;
+    run(s, "sketch.line", json!({"points": [[-1, low], [long + 1.0, low], [long + 1.0, high], [-1, high]], "closed": true}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "B", "distance": 4, "operation": "new", "body_name": "T"}));
+    s.execute("solid.combine", &json!({"target": "P", "tools": ["T"], "operation": "cut"})).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// #38047, review: a side that misses a touch by nanometres, as a typed dimension gives, cuts as it
+/// did before. The cubic dips through the flat y = 0 between its parameters 0.203392 and 0.203493,
+/// lies below it before 0.203392 and past it to 0.643722, and above it from there on. The bar below the
+/// flat leaves the plate's part above it: 2 (29.6767 * 1.9275793 less the cubic's area above
+/// y = 0), 107.266997.
+#[test]
+fn a_side_that_misses_a_touch_by_nanometres_is_still_cut() {
+    let points = [
+        [0.0, -0.108_282_865_547_414_51],
+        [9.892_241_922_657_961, 0.302_623_626_365_573_4],
+        [19.784_483_845_315_922, -0.709_771_682_516_430_3],
+        [29.676_725_767_973_885, 0.918_758_590_692_025_1],
+    ];
+    let mut s = Session::default();
+    let (at, x_dir) = ([33.337_429_318_877_1, -37.469_552_978_218_24], [0.980_453_590_440_029_3, -0.196_750_494_264_322_8]);
+    plate_cut_along_its_spline(&mut s, at, x_dir, points, 1.927_579_321_719_494_3, (-2.5, 0.0)).unwrap();
+    let got = measured(&mut s).0;
+    assert!((got - 107.266_997).abs() < 1e-5, "{got}");
+}
+
+/// #38047, review: a cubic that lies below the flat y = 0 from x = 0 to 3.657305 and from 3.671839 to
+/// 16.142842. A bar above the flat leaves those two pieces, 2 * 0.037428 = 0.074856. The cut gives
+/// both or is refused with the plate as it was, never the first piece alone.
+#[test]
+fn a_cut_past_two_close_crossings_never_drops_a_piece() {
+    let points = [
+        [0.0, -0.003_574_078_158_874_046_4],
+        [9.408_177_400_804_071, 0.016_860_693_794_891_597],
+        [18.816_354_801_608_142, -0.065_463_873_320_128_24],
+        [28.224_532_202_412_213, 0.120_149_564_241_417_3],
+    ];
+    let mut s = Session::default();
+    let done = plate_cut_along_its_spline(&mut s, [0.0, 0.0], [1.0, 0.0], points, 3.171_977_902_476_912_4, (0.0, 4.2));
+    if done.is_ok() {
+        let got = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((got - 0.074_856).abs() < 1e-5, "{got}");
+    }
+}
+
 /// The volume the post of radius 2 and height 5 about the z axis shares with the ball of radius 3
 /// about (0, -2, 4), by Simpson's rule over z from the ball's pole at 1 to the post's top at 5. At each
 /// height the post's circle and the ball's, of radius `q` with `q² = 9 - (z - 4)²`, stand 2 apart and

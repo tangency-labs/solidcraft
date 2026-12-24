@@ -388,16 +388,11 @@ impl HeightProfile {
         Ok(self.height.evaluate_point(k, t)?.x.abs())
     }
 
-    /// Whether the profile leaves the plane between `from` and `to`: somewhere between them
-    /// it is farther from the plane than at either.
-    ///
-    /// On each knot span the height is a polynomial of degree `n`, read at the `2 n` Chebyshev
-    /// points. The largest of those readings is at least `cos(pi / 4)` of the polynomial's
-    /// largest value there (Ehlich and Zeller), so between two true contacts, where the
-    /// height is zero, no departure above the noise is missed by more than that factor.
-    fn leaves_between(&self, k: &Kernel, from: (f64, f64), to: (f64, f64)) -> Result<bool> {
-        let bar = from.1.max(to.1) + self.noise;
-        let (start, end) = (from.0.min(to.0), from.0.max(to.0));
+    /// The heights between `start` and `end`. On each knot span the height is a polynomial of
+    /// degree `n`, read at the `2 n` Chebyshev points. The largest of those readings is at least
+    /// `cos(pi / 4)` of the polynomial's largest value there (Ehlich and Zeller).
+    fn readings(&self, k: &Kernel, start: f64, end: f64) -> Result<Vec<f64>> {
+        let mut readings = Vec::new();
         let count = 2 * self.degree;
         for span in self.knots.windows(2) {
             let &[a, b] = span else {
@@ -410,14 +405,96 @@ impl HeightProfile {
             for i in 0..count {
                 let angle = PI * (2 * i + 1) as f64 / (2 * count) as f64;
                 let t = 0.5 * (a + b) + 0.5 * (b - a) * det::cos(angle);
-                if self.gap(k, t)? > bar {
-                    return Ok(true);
-                }
+                readings.push(self.height.evaluate_point(k, t)?.x);
             }
         }
-        Ok(false)
+        Ok(readings)
+    }
+
+    /// Whether the profile leaves the plane between `from` and `to`: somewhere between them
+    /// it is farther from the plane than at either. Between two true contacts, where the
+    /// height is zero, no departure above the noise is missed by more than the factor of
+    /// [`Self::readings`].
+    fn leaves_between(&self, k: &Kernel, from: (f64, f64), to: (f64, f64)) -> Result<bool> {
+        let bar = from.1.max(to.1) + self.noise;
+        let (start, end) = (from.0.min(to.0), from.0.max(to.0));
+        Ok(self.readings(k, start, end)?.iter().any(|h| h.abs() > bar))
+    }
+
+    /// The side of the plane the profile runs on between `start` and `end`: `Some(true)` above
+    /// it. `None` where it reads on both sides, or nowhere farther from it than the noise.
+    fn side_between(&self, k: &Kernel, start: f64, end: f64) -> Result<Option<bool>> {
+        let readings = self.readings(k, start, end)?;
+        let above = readings.iter().any(|&h| h > self.noise);
+        let below = readings.iter().any(|&h| h < -self.noise);
+        Ok((above != below).then_some(above))
+    }
+
+    /// Whether the profile truly touches the plane at the turning point of its height nearest
+    /// `at`, searched by Newton's method between `start` and `end`: its height there is zero
+    /// within the noise. A side that stops short of the plane, or dips through it and comes
+    /// back, by a few nanometres has a turning point too, but not on the plane.
+    fn touches(&self, k: &Kernel, at: f64, start: f64, end: f64) -> Result<bool> {
+        let mut t = at;
+        for _ in 0..TOUCH_STEPS {
+            let read = self.height.evaluate(k, t, 2, false, false)?;
+            let (Some(slope), Some(bend)) = (read.get(1), read.get(2)) else {
+                return Ok(false);
+            };
+            if bend.x == 0.0 {
+                break;
+            }
+            let next = t - slope.x / bend.x;
+            if !next.is_finite() || next <= start || next >= end {
+                return Ok(false);
+            }
+            if next == t {
+                break;
+            }
+            t = next;
+        }
+        Ok(self.gap(k, t)? <= self.noise)
+    }
+
+    /// Whether `places`, in the profile's order, are all its contacts with the plane between
+    /// `start` and `end`, with a true touch among them (#38047, review). The profile must stay on
+    /// one side of the plane between two neighbours, and where it is on the same side before and
+    /// after a place, it must truly touch the plane there ([`Self::touches`]). Then no contact is
+    /// missing. A side that misses a touch by a few nanometres has none, or two crossings close
+    /// together, and is left to the general intersector.
+    fn holds_a_touch(&self, k: &Kernel, start: f64, end: f64, places: &[f64]) -> Result<bool> {
+        let mut touched = false;
+        let mut from = start;
+        let mut before: Option<bool> = None;
+        for (i, &t) in places.iter().enumerate() {
+            let to = places.get(i + 1).copied().unwrap_or(end);
+            // (a place at the very end of the profile has one side only)
+            if t > from {
+                before = self.side_between(k, from, t)?;
+                if before.is_none() {
+                    return Ok(false);
+                }
+            }
+            if to > t {
+                let Some(after) = self.side_between(k, t, to)? else {
+                    return Ok(false);
+                };
+                if before == Some(after) {
+                    if !self.touches(k, t, from, to)? {
+                        return Ok(false);
+                    }
+                    touched = true;
+                }
+            }
+            from = t;
+        }
+        Ok(touched)
     }
 }
+
+/// The most Newton steps to a turning point ([`HeightProfile::touches`]): at a contact of
+/// fourth order each step takes a third off the distance, so these take it below 1e-11 of itself.
+const TOUCH_STEPS: usize = 64;
 
 /// Which rulings of a section to keep: one for each place the profile meets the plane.
 ///
@@ -467,7 +544,8 @@ fn separate_places(
 ///
 /// A plane within a few degrees of the wall is where the general march is weak: a profile
 /// that touches the plane and crosses it a little further on gave the touch alone (#38047).
-/// One contact gives one ruling ([`separate_places`]).
+/// One contact gives one ruling ([`separate_places`]), and the rulings are used only where they
+/// are shown to be all of them, with a true touch among them ([`HeightProfile::holds_a_touch`]).
 pub(crate) fn rulings(
     k: &Kernel,
     spline: &BSplineSurface,
@@ -548,6 +626,15 @@ pub(crate) fn rulings(
         return Ok(None);
     }
     let kept = separate_places(k, &heights, &places, &section.curve_types)?;
+    let mut contacts: Vec<f64> = kept
+        .iter()
+        .filter_map(|&i| places.get(i))
+        .copied()
+        .collect();
+    contacts.sort_by(f64::total_cmp);
+    if !heights.holds_a_touch(k, profile.min(), profile.max(), &contacts)? {
+        return Ok(None);
+    }
     let curves = section
         .curves_3d
         .into_iter()
@@ -571,9 +658,8 @@ mod tests {
     use super::*;
     use crate::geom::vector3d::Vec3;
 
-    /// The places kept of tangent solutions at `places`, for one Bezier span with the control
-    /// `heights` over the plane z = 0.
-    fn kept(heights: &[f64], places: &[f64]) -> Vec<usize> {
+    /// The height profile over the plane z = 0 of one Bezier span with the control `heights`.
+    fn over_the_plane(heights: &[f64]) -> HeightProfile {
         let degree = heights.len() - 1;
         let knots = [vec![0.0; degree + 1], vec![1.0; degree + 1]].concat();
         let net = Swept {
@@ -589,7 +675,12 @@ mod tests {
             by: Point3::new(0.0, 1.0, 0.0),
         };
         let plane = Plane::from_normal(Point3::new(0.0, 0.0, 0.0), Vec3::Z);
-        let profile = HeightProfile::new(&net, &plane).unwrap().unwrap();
+        HeightProfile::new(&net, &plane).unwrap().unwrap()
+    }
+
+    /// The places kept of tangent solutions at `places`, for the profile of `heights`.
+    fn kept(heights: &[f64], places: &[f64]) -> Vec<usize> {
+        let profile = over_the_plane(heights);
         let types = vec![TsectCurveType::Tangent; places.len()];
         separate_places(&Kernel::default(), &profile, places, &types).unwrap()
     }
@@ -621,5 +712,45 @@ mod tests {
         let (touch, top, crossing) = (0.516_265_2, 0.524_486, 0.528_6);
         assert_eq!(kept(&side, &[touch, crossing]), [0, 1]);
         assert_eq!(kept(&side, &[touch, top, crossing]), [0, 2]);
+        // both are all the contacts, and the touch alone is not: the crossing is missing
+        assert!(holds(&side, &[touch, crossing]));
+        assert!(!holds(&side, &[touch]));
+    }
+
+    /// Whether `places` are all the contacts of the profile of `heights`, a true touch among them.
+    fn holds(heights: &[f64], places: &[f64]) -> bool {
+        let profile = over_the_plane(heights);
+        profile
+            .holds_a_touch(&Kernel::default(), 0.0, 1.0, places)
+            .unwrap()
+    }
+
+    /// `(t - 1/2)^2` touches the plane at 1/2, found from 0.4999 too. Raised or lowered by 4e-9 it
+    /// misses the plane, or crosses it at `1/2 -+ sqrt(4e-9)`: neither is a touch, whether the
+    /// solver gives one place for the two crossings or both.
+    #[test]
+    fn a_near_miss_is_no_touch() {
+        let square = [0.25, -0.25, 0.25];
+        assert!(holds(&square, &[0.5]));
+        assert!(holds(&square, &[0.4999]));
+        assert!(!holds(&square.map(|h| h + 4e-9), &[0.5]));
+        let lowered = square.map(|h| h - 4e-9);
+        let apart = 4e-9_f64.sqrt();
+        assert!(!holds(&lowered, &[0.5]));
+        assert!(!holds(&lowered, &[0.5 - apart, 0.5 + apart]));
+    }
+
+    /// A plate's side that dips through the plane twice close together, at 0.129579 and
+    /// 0.130094, and again at 0.571944: between the first two it stands 1.09e-8 off the plane.
+    /// One place for the first two, and the last, are not all the contacts.
+    #[test]
+    fn two_crossings_close_together_are_no_touch() {
+        let side = [
+            -0.003_574_078_158_874_046_4,
+            0.016_860_693_794_891_597,
+            -0.065_463_873_320_128_24,
+            0.120_149_564_241_417_3,
+        ];
+        assert!(!holds(&side, &[0.129_84, 0.571_944]));
     }
 }
