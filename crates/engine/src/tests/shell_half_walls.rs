@@ -21,25 +21,27 @@ fn a_shell_wall_of_half_the_narrow_end_builds() {
     assert!((got - 8320.0).abs() < 1e-6, "{got}");
 }
 
-/// `shell-lost-hollow-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run --save`): a
-/// 24 x 16 x 14 block with a slot 2 high under its top and a small cut across the slot's corner,
-/// shelled by 2 with the top open. 0.69.0 left the hollow above the slot (20 * 12 * 2) solid:
-/// 4770 - 944 = 3826. Opened, it is shown as saved and said to come out differently; undo shows
-/// the rebuild, with that hollow.
+/// `shell-lost-hollow-0.69.0.sc` and `shell-lost-hollow-0.70.0.sc`, saved by SolidCraft 0.69.0 and
+/// 0.70.0 (`solidcraft-cli run --save`): a 24 x 16 x 14 block with a slot 2 high under its top and a
+/// small cut across the slot's corner, shelled by 2 with the top open. Both left the hollow above
+/// the slot (20 * 12 * 2) solid: 4770 - 944 = 3826. Opened, it is shown as saved and said to come
+/// out differently; undo shows the rebuild, with that hollow.
 #[test]
-fn a_shell_0_69_0_left_part_solid_says_so_when_opened() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-lost-hollow-0.69.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
-    let got = volume(&mut s);
-    assert!((got - 3826.0).abs() < 1e-6, "as saved: {got}");
-    let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Slotted") && said.contains("came out differently"), "{said}");
-    let got = volume(&mut s);
-    assert!((got - 3826.0).abs() < 1e-6, "kept: {got}");
-    run(&mut s, "edit.undo", json!({}));
-    let got = volume(&mut s);
-    assert!((got - 3346.0).abs() < 1e-6, "rebuilt: {got}");
+fn a_shell_left_part_solid_says_so_when_opened() {
+    for version in ["0.69.0", "0.70.0"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/shell-lost-hollow-{version}.sc"));
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let got = volume(&mut s);
+        assert!((got - 3826.0).abs() < 1e-6, "{version}, as saved: {got}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Slotted") && said.contains("came out differently"), "{version}: {said}");
+        let got = volume(&mut s);
+        assert!((got - 3826.0).abs() < 1e-6, "{version}, kept: {got}");
+        run(&mut s, "edit.undo", json!({}));
+        let got = volume(&mut s);
+        assert!((got - 3346.0).abs() < 1e-6, "{version}, rebuilt: {got}");
+    }
 }
 
 /// A 22 x 24 x 11 block with a closed hollow of 10 x 6 x 3 and a slot of 2 x 11 x 2 from the back
