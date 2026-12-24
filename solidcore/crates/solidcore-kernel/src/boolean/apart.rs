@@ -91,7 +91,7 @@ pub fn union_if_apart(k: &mut Kernel, mut a: Brep, mut b: Brep) -> Result<Apart>
 ///
 /// # Errors
 /// A cancellation.
-fn proved_apart(k: &Kernel, a: &Brep, b: &Brep) -> Result<bool> {
+pub fn proved_apart(k: &Kernel, a: &Brep, b: &Brep) -> Result<bool> {
     let manifold = |x: &Brep| probe(crate::topology::brep::p2::is_manifold_solid(x));
     if a.tolerance().partial_cmp(&b.tolerance()) != Some(core::cmp::Ordering::Equal)
         || manifold(a)? != Some(true)

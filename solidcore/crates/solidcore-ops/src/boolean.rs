@@ -52,6 +52,8 @@ use crate::measure::{locate_points_with_tolerances, Located};
 use crate::session::{read_locked, run_on, run_taking, BallReading};
 use crate::{Error, Order, PointLocation, Result};
 
+mod touching;
+
 /// Which boolean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BooleanOp {
@@ -285,6 +287,14 @@ pub fn boolean(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
 /// As [`boolean`]; under [`Contract::Proved`], [`Error::NotSolidBecause`] too for a result of
 /// proved solids that is not proved valid and facing out.
 pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result<Option<Body>> {
+    match touching::one_by_one(&a, &b, op, contract)? {
+        Some(done) => Ok(done),
+        None => boolean_as_one(a, b, op, contract),
+    }
+}
+
+/// [`boolean_with`] of the two bodies as they are.
+fn boolean_as_one(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result<Option<Body>> {
     let both = [a, b];
     usable("SmApiBoolean", &both)?;
     // (#33616) the operation whose solids met but none of whose intersection could be
@@ -366,6 +376,9 @@ pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
         return Err(Error::Internal(
             "SmApiBoolean: the body was left unfinished by an earlier panic".into(),
         ));
+    }
+    if let Some(done) = touching::one_by_one(a, b, BooleanOp::Union, Contract::Closed)? {
+        return Ok(done);
     }
     let d = run_on("SmApiBoolean", &inputs, |k| {
         let (ca, source_a) = read_locked(a, |a| brep_copy_with_source_map(k, a))?;
@@ -574,6 +587,9 @@ pub fn intersect_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
         return Err(Error::Internal(
             "SmApiBoolean: the body was left unfinished by an earlier panic".into(),
         ));
+    }
+    if let Some(done) = touching::one_by_one(a, b, BooleanOp::Intersect, Contract::Closed)? {
+        return Ok(done);
     }
     let d = run_on("SmApiBoolean", &inputs, |k| {
         let (ca, source_a) = read_locked(a, |a| brep_copy_with_source_map(k, a))?;
