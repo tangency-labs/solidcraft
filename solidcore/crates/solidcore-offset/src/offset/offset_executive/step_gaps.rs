@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::p1::{forget_seconds, OffsetExecutive, OffsetOperation};
+use super::p1::{forget_seconds, CornerSection, OffsetExecutive, OffsetOperation};
 use super::p2::OffsetNotifications;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::{Curve, CurveKind};
@@ -358,7 +358,13 @@ impl OffsetExecutive {
         let approx_tol = self.approximation_tol_3d();
         let mut segments: Vec<GapSegment> = Vec::new();
         // (WR-657) the corners whose offset planes no longer meet in one point
-        self.split_corner_vertices(kernel, original, b, approx_tol, notifications)?;
+        segments.extend(self.split_corner_vertices(
+            kernel,
+            original,
+            b,
+            approx_tol,
+            notifications,
+        )?);
         // (fork ccbf77a) each edge that closed to a point: its offset face, and the original
         // edge and the original face across it
         let mut closed_edges: Vec<(FaceId, Option<(EdgeId, FaceId)>)> = Vec::new();
@@ -1229,12 +1235,32 @@ impl OffsetExecutive {
         let ext_domain = ext.natural_uv_domain_with_nurb(kernel)?;
         let chord = BSplineCurve::create_line_segment(3, vertex_point, gap_end)?;
         let exact = self.create_offset_solid();
-        let straight = chord_on_surface(kernel, &ext, &ext_domain, &chord, tol, exact)?;
+        let section = match original_vertex.and_then(|v0| self.corner_sections.get(&v0)) {
+            Some(CornerSection { curve, .. }) => {
+                let ivl = curve.natural_interval();
+                let ends = [ivl.min(), ivl.max()];
+                let [from, to] = ends.map(|t| curve.evaluate_point(t));
+                let (from, to) = (from?, to?);
+                let near = |p: Point3, q: Point3| p.distance(q) <= tol;
+                if near(from, vertex_point) && near(to, gap_end) {
+                    Some(curve.clone())
+                } else if near(to, vertex_point) && near(from, gap_end) {
+                    reversed(Some(curve.clone()))?
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let straight =
+            section.is_none() && chord_on_surface(kernel, &ext, &ext_domain, &chord, tol, exact)?;
 
         // The segment, from the vertex to the gap end, joined at the gap end: straight
         // where that lies on the face's surface, else the face's section by the plane of
         // the offset face that holds both ends (#21215).
-        let (mut segment, bridge) = if straight {
+        let (mut segment, bridge) = if let Some(section) = section {
+            (section.clone(), Some(section))
+        } else if straight {
             (chord, None)
         } else if pinched {
             // a face's outline touches itself at the vertex: no section is sought there
@@ -3873,6 +3899,8 @@ struct CornerEdits {
     ends: Vec<(EdgeId, bool, Point3)>,
     curved_ends: Vec<(EdgeId, bool, Point3, FaceId, FaceId)>,
     vertices: Vec<(VertexId, Point3)>,
+    /// (#37063) the edges that become the section of two faces at the corner.
+    sections: Vec<(EdgeId, BSplineCurve, GapSegment)>,
     /// One of its edges cannot be moved to its split target: the corner is left as it is.
     unusable: bool,
 }
@@ -3915,7 +3943,7 @@ impl OffsetExecutive {
         b: &mut Brep,
         approx_tol: f64,
         notifications: &mut OffsetNotifications<'_>,
-    ) -> Result<()> {
+    ) -> Result<Vec<GapSegment>> {
         // the offset face of each original face
         let mut sheet_of: BTreeMap<FaceId, FaceId> = BTreeMap::new();
         for f in bp1::faces(b, None)? {
@@ -4004,7 +4032,7 @@ impl OffsetExecutive {
             }
         }
         if corners.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let mut plans: BTreeMap<VertexId, CornerEdits> = BTreeMap::new();
         let mut ends_of: BTreeMap<EdgeId, (Point3, Point3)> = BTreeMap::new();
@@ -4090,6 +4118,7 @@ impl OffsetExecutive {
                 }
             }
         }
+        self.plan_corner_sections(original, b, &sheet_of, &corners, &mut plans)?;
         plans.retain(|_, plan| !plan.unusable);
         // drop the corners whose edges would vanish until none is left
         let lines = loop {
@@ -4120,6 +4149,9 @@ impl OffsetExecutive {
                 break lines;
             }
         };
+        // the corners left as they are keep no section either
+        self.corner_sections.retain(|v, _| plans.contains_key(v));
+        let mut segments: Vec<GapSegment> = Vec::new();
         let mut moved: BTreeSet<EdgeId> = BTreeSet::new();
         let mut moved_curved: BTreeSet<(EdgeId, bool)> = BTreeSet::new();
         for plan in plans.values() {
@@ -4154,6 +4186,12 @@ impl OffsetExecutive {
                     notifications,
                 )?;
             }
+            for (e, curve, segment) in &plan.sections {
+                let ivl = curve.natural_interval();
+                set_edge_curve(kernel, b, *e, curve.clone(), notifications)?;
+                edge::set_interval(b, *e, &ivl)?;
+                segments.push(segment.clone());
+            }
             for &(v, point) in &plan.vertices {
                 if b.vertex(v)?.point.distance(point) <= tol {
                     continue;
@@ -4175,7 +4213,7 @@ impl OffsetExecutive {
         arcs.retain(|(_, ends)| ends.iter().all(|v| plans.contains_key(v)));
         let arcs: BTreeSet<EdgeId> = arcs.into_iter().map(|(arc, _)| arc).collect();
         if arcs.is_empty() {
-            return Ok(());
+            return Ok(segments);
         }
         for f in bp1::faces(b, None)? {
             for e in face4::edges(b, f, None, false, None)? {
@@ -4209,6 +4247,104 @@ impl OffsetExecutive {
                 };
                 NotifyState::from_kernel_stores(&mut stores)
                     .with_kernel_env(kernel, |kernel, env| squeeze_edge(kernel, b, env, e, v))?;
+            }
+        }
+        Ok(segments)
+    }
+
+    /// (#37063) The edits on the face across each corner of `corner_sections`: where it runs to
+    /// a point there, its offset has one more edge, the point moved along the face's many
+    /// normals, between its two edges at the corner. That edge lies wholly past the flat face:
+    /// it becomes the section of the two, and the edges beside it end where the section does.
+    /// A face without such an edge is left to `close_loop_gap`, which puts the section in.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries and the section's reversal.
+    fn plan_corner_sections(
+        &self,
+        original: &Brep,
+        b: &Brep,
+        sheet_of: &BTreeMap<FaceId, FaceId>,
+        corners: &BTreeMap<VertexId, CornerSplit>,
+        plans: &mut BTreeMap<VertexId, CornerEdits>,
+    ) -> Result<()> {
+        for (&v0, CornerSection { across, curve }) in &self.corner_sections {
+            let (Some(split), Some(&f)) = (corners.get(&v0), sheet_of.get(across)) else {
+                continue;
+            };
+            let Some(fu) = face2::upward_faceuse(b, f)? else {
+                continue;
+            };
+            for lu in b.faceuse(fu)?.loopuses.clone() {
+                let eus = eu::loopuse_edgeuses(b, lu)?;
+                let after = |by: usize| eus.iter().cycle().skip(by);
+                for ((&before, &tip), &next) in eus.iter().zip(after(1)).zip(after(2)) {
+                    if before == next || self.original_edge(original, b, tip)?.is_some() {
+                        continue;
+                    }
+                    let (Some(o1), Some(o2)) = (
+                        self.original_edge(original, b, before)?,
+                        self.original_edge(original, b, next)?,
+                    ) else {
+                        continue;
+                    };
+                    if common_vertex(original, o1, o2)? != Some(v0) {
+                        continue;
+                    }
+                    let edge_of = |u| eu::edge(b, u)?.ok_or_else(|| null("edge use without edge"));
+                    let from_b = edge::faces(original, o1, None)?.contains(&split.b);
+                    let (from, to) = if from_b {
+                        (split.t_b, split.t_d)
+                    } else {
+                        (split.t_d, split.t_b)
+                    };
+                    let plan = plans.entry(v0).or_default();
+                    let (v1, v2) = (edgeuse_vertex(b, tip)?, edgeuse_vertex(b, next)?);
+                    for (u, o, v, target) in [(before, o1, v1, from), (next, o2, v2, to)] {
+                        let [f1, f2] = edge::faces(original, o, None)?[..] else {
+                            plan.unusable = true;
+                            continue;
+                        };
+                        let (Some(&s1), Some(&s2)) = (sheet_of.get(&f1), sheet_of.get(&f2)) else {
+                            plan.unusable = true;
+                            continue;
+                        };
+                        let e = edge_of(u)?;
+                        let at_start = edge::start_vertex(b, e)? == Some(v);
+                        plan.curved_ends.push((e, at_start, target, s1, s2));
+                        plan.vertices.push((v, target));
+                    }
+                    let run = if from_b {
+                        curve.clone()
+                    } else {
+                        reversed(Some(curve.clone()))?.ok_or_else(|| null("no section"))?
+                    };
+                    let along = eu::orientation(b, tip)? == OrientType::Same;
+                    let of_edge = if along {
+                        run.clone()
+                    } else {
+                        reversed(Some(run.clone()))?.ok_or_else(|| null("no section"))?
+                    };
+                    let against = self.loops_against_input(original, f)?;
+                    let (from, to, bridge) = if against {
+                        (to, from, reversed(Some(run))?)
+                    } else {
+                        (from, to, Some(run))
+                    };
+                    let e = edge_of(tip)?;
+                    let tol = 10.0 * max2(b.edge(e)?.tolerance, self.approximation_tol_3d());
+                    let segment = GapSegment {
+                        face: f,
+                        from,
+                        to,
+                        bridge,
+                        tol,
+                        vertex: Some(v0),
+                        pinched: false,
+                    };
+                    plan.sections.push((e, of_edge, segment));
+                }
             }
         }
         Ok(())
@@ -4569,7 +4705,29 @@ impl OffsetExecutive {
                     }
                 }
                 if let [(fb, t_b), (_, t_d)] = ends[..] {
-                    if t_b.distance(t_d) > tol {
+                    let (Some(flat), Some(across)) = (exts.get(a), exts.get(c)) else {
+                        continue;
+                    };
+                    if t_b.distance(t_d) <= tol {
+                        continue;
+                    }
+                    let (curves, status) =
+                        crate::intersect::api_intersectors::intersect_surfaces_within(
+                            kernel,
+                            across,
+                            flat,
+                            Some(0.25 * tol),
+                        );
+                    match status {
+                        Err(e) if e.is_cancelled() => return Err(e),
+                        Err(_) => continue,
+                        Ok(()) => {}
+                    }
+                    let off = |p: Point3| (p - origin).dot(normal).abs();
+                    if let Held::One(curve) = held_section(kernel, &curves, [t_b, t_d], &off, tol)?
+                    {
+                        let section = CornerSection { across: fc, curve };
+                        self.corner_sections.insert(v0, section);
                         return Ok(Some(CornerSplit { b: fb, t_b, t_d }));
                     }
                 }

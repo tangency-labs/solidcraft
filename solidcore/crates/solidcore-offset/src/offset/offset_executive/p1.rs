@@ -238,6 +238,16 @@ pub struct EliminatedBand {
     pub pairs: Vec<(EdgeId, EdgeId)>,
 }
 
+/// Not upstream (#37063): the new edge at a flat face's corner that the face across it cuts
+/// off ([`OffsetExecutive::corner_sections`]).
+#[derive(Clone, Debug)]
+pub(super) struct CornerSection {
+    /// The original face across the corner.
+    pub(super) across: FaceId,
+    /// The section of the two moved faces, from the split's first end to its second.
+    pub(super) curve: crate::nurbs::b_spline_curve::BSplineCurve,
+}
+
 /// Topological offset state. Original ids and result ids belong to separate B-reps.
 /// Geometry-creator parameters are an immutable scalar snapshot; this executive does
 /// not retain a creator reference or implement its offset-geometry algorithms.
@@ -372,6 +382,9 @@ pub struct OffsetExecutive {
     /// closes to a point, and that point (`trim_extended_edge`); the gap search squeezes
     /// their offset edges out (`squeeze_edges_closed_at_points`).
     pub(super) closed_edgeuses: BTreeMap<EdgeuseId, crate::math::Point3>,
+    /// Not upstream (#37063): the corners of a flat face that a face across them cuts off, by
+    /// the original's vertex: the section of the two faces that is their new edge there.
+    pub(super) corner_sections: BTreeMap<VertexId, CornerSection>,
     /// Not upstream: the source uses whose mated offset reached no neighbour's offset at
     /// either end (the trim took the drop of both its vertices): where both edges of a
     /// face of two edges are such, the face's offset is empty (`eliminate_empty_lenses`).
@@ -485,6 +498,7 @@ impl OffsetExecutive {
             pending_periodic_mates: Vec::new(),
             mated_edgeuses: BTreeSet::new(),
             closed_edgeuses: BTreeMap::new(),
+            corner_sections: BTreeMap::new(),
             unreached_edgeuses: BTreeSet::new(),
             eliminated_lenses: BTreeSet::new(),
             dropped_ends: BTreeSet::new(),
@@ -1067,6 +1081,7 @@ impl OffsetExecutive {
         self.periodic_boundary_ends.clear();
         self.mated_edgeuses.clear();
         self.closed_edgeuses.clear();
+        self.corner_sections.clear();
         self.unreached_edgeuses.clear();
         self.wall_extensions.clear();
         self.walls_cut_through.clear();
