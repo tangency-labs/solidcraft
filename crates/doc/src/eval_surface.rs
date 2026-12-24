@@ -3006,17 +3006,30 @@ pub(crate) fn section_joins(ss: &SolvedSketch, chain: &[Seg2]) -> Vec<bool> {
         .collect()
 }
 
+/// The profiles a planar section takes: with neither profiles nor curves named, every one.
+fn section_profiles(sec: &SheetSection) -> Option<&ProfileSel> {
+    match (&sec.profiles, sec.curves.is_empty()) {
+        (None, true) => Some(&ProfileSel::All),
+        (p, _) => p.as_ref(),
+    }
+}
+
 /// Which pieces of a planar section's `chain` are the chord after the piece before on one drawn
 /// curve (piece 0 of a closed chain: after the last): one its sketch `ss` gives no exact pieces of
 /// ([`solidcraft_sketch::Sketch::exact_segs`]), only the lines between points on it. Those lines
-/// turn at their joints where the curve does not.
-fn section_chords(ss: &SolvedSketch, chain: &[Seg2]) -> Vec<bool> {
+/// turn at their joints where the curve does not. Only the curves section `sec` takes count: a line
+/// drawn over a chord of another curve is a line.
+fn section_chords(ss: &SolvedSketch, sec: &SheetSection, chain: &[Seg2]) -> Result<Vec<bool>> {
     let sketch = &ss.sketch;
+    let mut taken: std::collections::HashSet<String> = sec.curves.iter().cloned().collect();
+    if let Some(sel) = section_profiles(sec) {
+        taken.extend(super::selected_profiles(ss, sel)?.iter().flat_map(|p| p.outer_curves.iter().cloned()));
+    }
     // Each chord's ends, one way round, to its curve and its place along it.
     let key = |a: Vec2, b: Vec2| [a.x, a.y, b.x, b.y].map(f64::to_bits);
     let mut drawn = std::collections::HashMap::new();
     for (ci, curve) in sketch.curves.iter().enumerate() {
-        if curve.construction || !curve.kind.is_freeform() || sketch.exact_segs(ci).is_some() {
+        if !taken.contains(&curve.id) || !curve.kind.is_freeform() || sketch.exact_segs(ci).is_some() {
             continue;
         }
         for (i, s) in sketch.segs(ci).iter().enumerate() {
@@ -3024,7 +3037,7 @@ fn section_chords(ss: &SolvedSketch, chain: &[Seg2]) -> Vec<bool> {
         }
     }
     if drawn.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let place = |s: &Seg2| match s {
         Seg2::Line { a, b } => drawn.get(&key(*a, *b)).or_else(|| drawn.get(&key(*b, *a))).copied(),
@@ -3033,7 +3046,11 @@ fn section_chords(ss: &SolvedSketch, chain: &[Seg2]) -> Vec<bool> {
     let places: Vec<Option<(usize, usize)>> = chain.iter().map(place).collect();
     let before = places.iter().cycle().skip(places.len().saturating_sub(1));
     // The two ends of a drawn curve are not next to each other on it: where it closes it may turn.
-    places.iter().zip(before).map(|(here, before)| matches!((before, here), (Some((a, i)), Some((b, j))) if a == b && i.abs_diff(*j) == 1)).collect()
+    Ok(places
+        .iter()
+        .zip(before)
+        .map(|(here, before)| matches!((before, here), (Some((a, i)), Some((b, j))) if a == b && i.abs_diff(*j) == 1))
+        .collect())
 }
 
 /// A planar section before any sampling, in the consuming loft's component frame.
@@ -3044,10 +3061,7 @@ fn planar_loft_section(doc: &Document, raw: &SolvedSketch, f: &Feature, sec: &Sh
 /// [`planar_loft_section`] for a loft in `component`.
 pub(super) fn planar_loft_section_in(doc: &Document, raw: &SolvedSketch, component: u64, sec: &SheetSection) -> Result<(SolvedSketch, Vec<Seg2>)> {
     let ss = sketch_in_feature_frame(doc, raw, component)?;
-    let profiles = match (&sec.profiles, sec.curves.is_empty()) {
-        (None, true) => Some(&ProfileSel::All),
-        (p, _) => p.as_ref(),
-    };
+    let profiles = section_profiles(sec);
     let mut chains = sheet_chains(&ss, profiles, &sec.curves)?.into_iter();
     let (Some(chain), None) = (chains.next(), chains.next()) else {
         // One profile and nothing else is more than one chain only by its holes.
@@ -3294,7 +3308,7 @@ fn closed_edge_loft(
         let Some(name) = sec.body.as_deref() else {
             let (section, _) = space_loft_section(doc, st, f, i, sec)?;
             let chords = match &section {
-                kernel::SpaceLoftSection::Planar { segs, .. } => section_chords(loft_section_sketch(doc, st, sec)?, segs),
+                kernel::SpaceLoftSection::Planar { segs, .. } => section_chords(loft_section_sketch(doc, st, sec)?, sec, segs)?,
                 kernel::SpaceLoftSection::Space(_) => Vec::new(),
             };
             closed.push(kernel::space_loft_section_closed(&section));
@@ -3796,5 +3810,54 @@ mod tests {
         assert!(err.to_string().contains("the seam through [15, 0, 10] mm does not fit"), "{err}");
         assert_eq!(super::super::feature_failure_code(&err), None, "{err}");
         kernel::failure::clear();
+    }
+
+    /// Lines drawn over two chords of a spline known only by points keep their corner: the spline
+    /// is no part of the section. Picked itself, by curve or as a profile, its joints are none.
+    #[test]
+    fn only_a_section_s_own_curves_have_chords() {
+        use solidcraft_sketch::CurveKind;
+        let mut sketch = solidcraft_sketch::Sketch::default();
+        // a weighted cubic that is no conic has no exact pieces
+        let pts: Vec<usize> = (0..4)
+            .map(|i| {
+                let a = f64::from(i);
+                sketch.add_point(Vec2::new(40.0 * a.det_cos(), 40.0 * a.det_sin()), None).unwrap()
+            })
+            .collect();
+        let ends = (pts[0], pts[3]);
+        let nurbs = solidcraft_sketch::Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: vec![1.0, 2.0, 0.5, 1.0] };
+        let kind = CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: Some(nurbs), handles: Vec::new() };
+        let spline = sketch.add_curve(kind, Some("spline")).unwrap();
+        sketch.add_line_pts(ends.1, ends.0, Some("base")).unwrap();
+        let count = sketch.segs(spline).len();
+        assert!(sketch.exact_segs(spline).is_none() && count > 12, "{count} chords");
+        let solved = |sketch: &solidcraft_sketch::Sketch| SolvedSketch {
+            feature: 1,
+            name: "S".into(),
+            plane: Plane::XY,
+            sketch: sketch.clone(),
+            report: solidcraft_sketch::solve(&mut sketch.clone()),
+            profiles: solidcraft_sketch::find_profiles(sketch),
+            profiles_3d: Vec::new(),
+            ends: Default::default(),
+        };
+        let smooth = |ss: &SolvedSketch, profiles: Option<ProfileSel>, curves: &[&str]| {
+            let curves = curves.iter().map(|c| c.to_string()).collect();
+            let sec = SheetSection { sketch: crate::SketchId(1), profiles, curves, body: None, edges: Vec::new() };
+            let chains = sheet_chains(ss, section_profiles(&sec), &sec.curves).unwrap();
+            section_chords(ss, &sec, &chains[0]).unwrap().into_iter().filter(|c| *c).count()
+        };
+        let alone = solved(&sketch);
+        assert_eq!(smooth(&alone, None, &["spline", "base"]), count - 1);
+        assert_eq!(smooth(&alone, None, &[]), count - 1, "every profile");
+        assert_eq!(smooth(&alone, Some(ProfileSel::Indices { indices: vec![0] }), &[]), count - 1);
+
+        let (one, two) = (sketch.segs(spline)[5], sketch.segs(spline)[6]);
+        let corners = [one.start(), one.end(), two.end()].map(|p| sketch.add_point(p, None).unwrap());
+        for (i, id) in ["first", "second", "third"].into_iter().enumerate() {
+            sketch.add_line_pts(corners[i], corners[(i + 1) % 3], Some(id)).unwrap();
+        }
+        assert_eq!(smooth(&solved(&sketch), None, &["first", "second", "third"]), 0);
     }
 }
