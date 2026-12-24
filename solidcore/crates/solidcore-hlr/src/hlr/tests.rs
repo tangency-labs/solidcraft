@@ -9426,3 +9426,19 @@ fn a_ray_finds_on_a_spline_face_what_a_search_of_every_cell_finds() {
     assert!(found > rays / 2, "{found} hits of {rays} rays");
     assert!(near < 50 * rays, "{near} cells for {rays} rays");
 }
+
+/// A cell whose corners' hull has a side too short to square is kept while the ray is within its
+/// reach. The side's length came out 0, and the reach with it, so the cell was dropped.
+#[test]
+fn a_cell_with_a_side_too_short_to_square_is_kept_within_its_reach() {
+    let up = 6.25e-172;
+    let cell = [[1.4e-4, 0.], [9.2e-4, 0.], [9.2e-4, up], [1.4e-4, up]];
+    let turned = cell.map(|[x, y]| [y, -x]);
+    for pts in [cell, turned] {
+        assert!(!surface::apart(pts, 1e-3), "{pts:?} is within 1e-3");
+        assert!(surface::apart(pts, 1e-4), "{pts:?} is farther than 1e-4");
+    }
+    // A hull that is one point.
+    assert!(!surface::apart([[3., 4.]; 4], 5.1));
+    assert!(surface::apart([[3., 4.]; 4], 4.9));
+}

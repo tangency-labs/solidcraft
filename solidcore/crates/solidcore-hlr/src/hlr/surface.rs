@@ -1773,16 +1773,18 @@ impl Rev {
 
 /// Whether the origin is farther than `far` from the hull of four points of a plane: a line keeps
 /// them apart, square to a side of the hull or to the way to one of its corners.
-fn apart(pts: [[f64; 2]; 4], far: f64) -> bool {
+pub(super) fn apart(pts: [[f64; 2]; 4], far: f64) -> bool {
     let [a, b, c, d] = pts;
     let sides = [(a, b), (b, c), (c, d), (d, a), (a, c), (b, d)];
     let across = sides.map(|(p, q)| [p[1] - q[1], q[0] - p[0]]);
     across.iter().chain(&pts).any(|n| {
-        let len = (n[0] * n[0] + n[1] * n[1]).sqrt();
+        // Any direction may be tried. Its larger part is made 1, so that the squares of a very
+        // short side do not vanish and take the distance with them. A side of no length is NaN.
+        let most = n[0].abs().max(n[1].abs());
+        let n = [n[0] / most, n[1] / most];
+        let least = far * (n[0] * n[0] + n[1] * n[1]).sqrt();
         let along = pts.map(|p| p[0] * n[0] + p[1] * n[1]);
-        let least = along.iter().fold(f64::INFINITY, |m, x| m.min(*x));
-        let most = along.iter().fold(f64::NEG_INFINITY, |m, x| m.max(*x));
-        least > far * len || most < -far * len
+        along.iter().all(|x| *x > least) || along.iter().all(|x| *x < -least)
     })
 }
 
