@@ -6138,18 +6138,17 @@ fn is_exact_iso_trim(b: &crate::nurbs::b_spline_curve::BSplineCurve) -> bool {
 }
 
 /// The domain of `net`, an offset face's certified net, without its sliver ends (not upstream):
-/// `None` where no end of it is a sliver, or where `net` passes the check's internal pole test
-/// ([`crate::surface::surface::assert_valid::has_internal_pole`], at the check's own tolerance) and
-/// its kink test ([`crate::surface::surface::assert_valid::is_g1_across_knots`]). A sliver is fitted
-/// on its own: 1.2e-7 mm wide at a cube's corner patch, the fit's 5e-9 mm turned it by 2 degrees
-/// from the patch beside it (#37063).
+/// `None` where `net` passes the check's internal pole test
+/// ([`crate::surface::surface::assert_valid::has_internal_pole`], at the check's own tolerance), or
+/// where no end of it is a sliver.
 ///
 /// A sliver end is the span (or spans) at one end of a direction whose control points all lie
 /// within `tolerance` of the end row's: with positive weights the surface over it lies in their
 /// hull, so no point of it is further than that from the row, and the face ends where it did
 /// within `tolerance` without it. An extension a rounding wide, or a trim straying by rounding
-/// past the joint of one, leaves such a span in the base, which the net then carries. The body check
-/// refuses a face on a net that fails a test: a face whose net passes keeps it as it is.
+/// past the joint of one, leaves such a span in the base, which the net then carries. Only a net
+/// that fails the test is asked, and the body check refuses a face on such a net: a face whose
+/// net passes keeps it as it is.
 ///
 /// # Errors
 ///
@@ -6159,19 +6158,17 @@ fn domain_without_sliver_ends(
     net: &Surface,
     tolerance: f64,
 ) -> Result<Option<Extent2d>> {
-    use crate::surface::surface::assert_valid::{has_internal_pole, is_g1_across_knots};
+    use crate::surface::surface::assert_valid::has_internal_pole;
     let SurfaceKind::BSpline(part) = net.kind() else {
         return Ok(None);
     };
     let Some(nurb) = part.gw_nurb() else {
         return Ok(None);
     };
-    let Some(domain) = sliver_free_domain(nurb, tolerance) else {
+    if !has_internal_pole(kernel, net, part, crate::geom::tol::ZONE_TOL_3D / 10.0)? {
         return Ok(None);
-    };
-    let refused = has_internal_pole(kernel, net, part, crate::geom::tol::ZONE_TOL_3D / 10.0)?
-        || !is_g1_across_knots(kernel, net)?;
-    Ok(refused.then_some(domain))
+    }
+    Ok(sliver_free_domain(nurb, tolerance))
 }
 
 /// The domain of `nurb` without the end spans whose control points all lie within `tolerance` of
