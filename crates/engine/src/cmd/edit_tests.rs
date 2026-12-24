@@ -6803,7 +6803,7 @@ fn redefining_a_ruled_surface_keeps_the_handles_of_its_far_edge() {
     }
     let sections = json!([{"sketch": "S1", "curves": ["s1"]}, {"sketch": "S2", "curves": ["s1"]}]);
     run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Skin"}));
-    let handles = json!([[[8, -6, 8], [8, -6, 17]]]);
+    let handles = json!([[[8.0, -6.0, 8.0], [8.0, -6.0, 17.0]]]);
     let (left, right) = (json!([0, 1, 12.5]), json!([32, 1.5, 12.5]));
     let strip = json!({"body": "Skin", "edges": [left], "distance": 4, "mode": "normal"});
     let mut shaped = strip.clone();
@@ -6813,10 +6813,18 @@ fn redefining_a_ruled_surface_keeps_the_handles_of_its_far_edge() {
     let id = run(&mut s, "surface.ruled", shaped)["feature"].as_u64().unwrap();
     let area = |s: &Session| s.world_state().unwrap().body("Strip").unwrap().measure().unwrap().area;
     let far = |s: &Session| match &s.doc.feature(id).unwrap().kind {
-        FeatureKind::SurfaceRuled { far, .. } => json!(far),
+        solidcraft_doc::FeatureKind::SurfaceRuled { far, .. } => json!(far),
         other => panic!("{other:?}"),
     };
     let made = area(&s);
+    // The area of the same strip made anew, with `far` and `distance` as given.
+    let fresh = |s: &Session, distance: f64, far: &Value| {
+        let mut s = s.scratch();
+        let made =
+            run(&mut s, "surface.ruled", json!({"body": "Skin", "edges": [[0, 1, 12.5]], "distance": distance, "far": far, "body_name": "Fresh"}));
+        assert!(made["feature"].is_u64(), "{made}");
+        s.world_state().unwrap().body("Fresh").unwrap().measure().unwrap().area
+    };
     let edit = |s: &mut Session, params: &Value| {
         s.execute("timeline.redefine", &json!({"feature": "Strip1", "command": "surface.ruled", "params": params})).map_err(|e| e.to_string())
     };
@@ -6833,6 +6841,7 @@ fn redefining_a_ruled_surface_keeps_the_handles_of_its_far_edge() {
     wider["distance"] = json!(6);
     edit(&mut s, &wider).unwrap();
     assert_eq!(far(&s), handles, "a new distance keeps them");
+    assert!((area(&s) - fresh(&s, 6.0, &handles)).abs() < 1e-6, "6 mm wide with the same handles: {}", area(&s));
     edit(&mut s, &strip).unwrap();
 
     // On another edge they fit nothing: refused, and the strip is as it was.
@@ -6841,12 +6850,12 @@ fn redefining_a_ruled_surface_keeps_the_handles_of_its_far_edge() {
     let refused = edit(&mut s, &other).unwrap_err();
     assert!(refused.contains("handles on its far edge"), "{refused}");
     assert!((area(&s) - made).abs() < 1e-6);
-    // `null` takes them away: the far edge is the default one, and the strip much smaller.
+    // `null` takes them away: the strip is the plain one.
     let mut plain = strip.clone();
     plain["far"] = Value::Null;
     edit(&mut s, &plain).unwrap();
     assert_eq!(far(&s), json!([]));
-    assert!(area(&s) < made - 50.0, "{} mm² without the handles, {made} mm² with them", area(&s));
+    assert!((area(&s) - fresh(&s, 4.0, &Value::Null)).abs() < 1e-6 && area(&s) < made - 50.0, "{} mm², {made} mm² with them", area(&s));
 }
 
 #[test]
