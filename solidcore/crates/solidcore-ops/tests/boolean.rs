@@ -9489,6 +9489,10 @@ fn a_plane_a_hair_below_a_large_toruss_top_cuts_its_ring() {
 ///
 /// The bodies stand at the origin with the base's height as the block has it, so the circles are
 /// held to where that height puts them, h = sqrt(g (2 r - g)) either side of the tube's middle.
+///
+/// The ring's volume is that of the test above, pi R r^2 (x - sin x) with sin (x / 2) = h / r, 0.05
+/// to 4 of a torus of 2 pi^2 R r^2 = 2e9 to 4e13. Both volumes come from faces as large as the
+/// torus's, so they are held to a few roundings of its volume, at most 3 % of the ring.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_plane_just_past_the_tolerance_below_a_toruss_top_cuts_its_ring() {
@@ -9498,6 +9502,11 @@ fn a_plane_just_past_the_tolerance_below_a_toruss_top_cuts_its_ring() {
             let base: f64 = r - deep;
             let depth = r - base;
             let h = (depth * (2.0 * r - depth)).sqrt();
+            let x = 2.0 * det::asin(h / r);
+            // x - sin x as its series: x is under 0.002
+            let x_less_sin = x.powi(3) / 6.0 - x.powi(5) / 120.0;
+            let ring = PI * major * r * r * x_less_sin;
+            let whole = 2.0 * PI * PI * major * r * r;
             let reach = 2.0 * (major + r);
             for op in [BooleanOp::Intersect, BooleanOp::Subtract] {
                 let what = format!("{major} {r} {deep} {op:?}");
@@ -9512,6 +9521,19 @@ fn a_plane_just_past_the_tolerance_below_a_toruss_top_cuts_its_ring() {
                 assert_eq!(d.solid_count().unwrap(), 1, "{what}");
                 let kept = op == BooleanOp::Intersect;
                 assert_eq!(d.counts().unwrap()[0], if kept { 2 } else { 3 }, "{what}");
+                // the two circles, and round the rest the torus's own seam, each with one vertex;
+                // the other edges are the slit along a meridian in each of the torus's faces
+                let (circles, tube) = if kept { (2, 1) } else { (3, 2) };
+                assert_eq!(
+                    d.counts().unwrap()[1..],
+                    [circles + tube, circles],
+                    "{what}"
+                );
+                let got = if kept { volume(&d) } else { whole - volume(&d) };
+                assert!(
+                    (got - ring).abs() <= 2e-15 * whole,
+                    "{what}: {got}, closed form {ring}"
+                );
                 let (_, brep) = common::kernel_copy(&d);
                 let off: Vec<f64> = brep
                     .vertices()
