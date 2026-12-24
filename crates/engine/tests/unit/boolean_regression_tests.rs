@@ -8066,6 +8066,65 @@ fn a_ball_join_that_comes_out_without_a_volume_is_done_the_other_way() {
     assert!((got - want).abs() < 1e-6 * want, "{got} expected {want}");
 }
 
+/// The joins of #38360: balls of one size and centre, turned against each other, each with a
+/// wedge cut out through the poles, the wedges with nothing in common, so together they are the
+/// whole ball, 4/3 pi r^3. The joined body passed every check and held almost nothing (1e-8 mm3).
+/// A join can't hold less than its largest piece, so it is the whole ball, or it is refused.
+#[test]
+fn joined_ball_pieces_hold_the_whole_ball_or_are_refused() {
+    for (case, script, r) in [
+        ("two pieces", include_str!("../../../../examples/regressions/ball_pieces_join_1.json"), 120.0_f64),
+        ("two pieces turned otherwise", include_str!("../../../../examples/regressions/ball_pieces_join_2.json"), 120.0),
+        ("three pieces", include_str!("../../../../examples/regressions/ball_pieces_join_3.json"), 6.0),
+    ] {
+        let script: Value = serde_json::from_str(script).unwrap();
+        let (join, pieces) = script["commands"].as_array().unwrap().split_last().unwrap();
+        let mut s = crate::session();
+        for c in pieces {
+            s.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap_or_else(|e| panic!("{case}: {e}"));
+        }
+        if let Err(e) = s.execute(join["command"].as_str().unwrap(), &join["params"]) {
+            println!("{case}: refused: {e}");
+            continue;
+        }
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{case}");
+        let want = 4.0 / 3.0 * std::f64::consts::PI * (r * r * r);
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-6 * want, "{case}: {got} expected {want}");
+    }
+}
+
+/// Joins that hold exactly their largest piece, or all of them, stay joins: a ball inside a
+/// block (the block, 40^3) and inside a larger ball (4/3 pi 10^3), and a half ball standing on a
+/// block's top (40^3 + 2/3 pi 10^3).
+#[test]
+fn a_ball_inside_or_on_another_piece_joins() {
+    let ball = |r: f64| 4.0 / 3.0 * std::f64::consts::PI * (r * r * r);
+    let block = json!({"corner": [-20, -20, -20], "length": 40, "width": 40, "height": 40, "operation": "new", "body_name": "A"});
+    let sphere = |r: f64, z: f64, name: &str| json!({"center": [0, 0, z], "radius": r, "operation": "new", "body_name": name});
+    for (case, target, tool, half, want) in [
+        ("inside a block", ("solid.box", block.clone()), sphere(5.0, 0.0, "B"), false, 64000.0),
+        ("inside a ball", ("solid.sphere", sphere(10.0, 0.0, "A")), sphere(5.0, 0.0, "B"), false, ball(10.0)),
+        ("standing on a block", ("solid.box", block), sphere(10.0, 20.0, "B"), true, 64000.0 + ball(10.0) / 2.0),
+    ] {
+        let mut s = crate::session();
+        let mut run = |command: &str, params: Value| {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{case}: {command}: {e}"));
+        };
+        run(target.0, target.1);
+        run("solid.sphere", tool);
+        if half {
+            run("solid.box", json!({"corner": [-15, -15, 5], "length": 30, "width": 30, "height": 15, "operation": "new", "body_name": "C"}));
+            run("solid.combine", json!({"target": "B", "tools": ["C"], "operation": "cut"}));
+        }
+        run("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+        assert_eq!(s.model.state().bodies.len(), 1, "{case}");
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-6 * want, "{case}: {got} expected {want}");
+    }
+}
+
 /// Opens the STEP text `file`, cuts the cylinder of radius `r` along `y` through (`x`, 5) and returns
 /// the volume of the one body left, and whether it is valid.
 fn imported_wall_drilled(name: &str, file: &str, x: f64, r: f64) -> (f64, bool) {
@@ -8146,4 +8205,41 @@ fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() 
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(left > 0.0 && off > 0.0);
     assert!((left + off - 8707.0).abs() < 1e-3, "{left} + {off}");
+}
+
+/// #38238: a box intersected with an imported prism, whose edges lie 0.00819 mm off their faces,
+/// built only when the prism had been measured before. `combine-imported-part-0.69.0.sc` was
+/// saved by the 0.69.0 release CLI that way (`inspect.center_of_mass`, then the Combine): it
+/// opens with the shape it was saved with, rebuilds to it, and the same Combine builds in a new
+/// design with nothing measured.
+#[test]
+fn an_imported_part_combines_the_same_measured_or_not_and_as_saved_by_0_69_0() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // The prism's base (a parallelogram, given by two sides) by the 9.187 mm the box reaches up it.
+    let expected = (4.177784_f64 * 1.69846 + 19.558786 * 7.951541) * 9.187;
+    let path = crates.join("src/tests/fixtures/combine-imported-part-0.69.0.sc");
+    let (_, saved) = crate::io::read_design_with_stale_model(&std::fs::read(&path).unwrap()).expect("the file holds the bodies 0.69.0 made");
+    let volumes: Vec<f64> = saved.bodies.iter().map(|b| solidcraft_kernel::measure(b).unwrap().volume).collect();
+    assert!(volumes.iter().any(|v| (v - expected).abs() < 1e-5 * expected), "the saved Combine: {volumes:?}");
+    let mut opened = crate::session();
+    // Opened in a window: the rebuild runs beside it and is taken by `settle_recheck`.
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(opened.rechecking(), "the saved bodies are compared with a rebuild: {reply}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!opened.rechecking() && !said.contains("differently"), "{said}");
+    let rebuilt = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    let mut new = crate::session();
+    let part = crates.join("../kernel-solidcore/tests/fixtures/edges-off-their-faces.step");
+    new.execute("doc.open", &json!({"path": part, "reuse_import": false})).unwrap();
+    new.execute(
+        "solid.box",
+        &json!({"corner": [-13.952, -6.0, -8.0], "length": 24.129, "width": 33.257, "height": 17.187, "operation": "new", "body_name": "Tool"}),
+    )
+    .unwrap();
+    new.execute("solid.combine", &json!({"target": "Tool", "tools": ["Part"], "operation": "intersect"})).unwrap();
+    for (what, s) in [("opened", &opened), ("rebuilt", &rebuilt), ("new", &new)] {
+        let made = volume(s, "Tool");
+        assert!((made - expected).abs() < 1e-5 * expected, "{what}: {made} for {expected}");
+    }
 }

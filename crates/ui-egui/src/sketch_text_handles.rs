@@ -328,7 +328,10 @@ pub(crate) fn show(app: &SolveApp, ui: &egui::Ui, painter: &Painter, proj: &Proj
             }
             Grab::Rotate => format!("{:.1}°", f.angle.to_degrees()),
         };
-        painter.text(p + vec2(14.0, -14.0), Align2::LEFT_BOTTOM, label, FontId::proportional(solidcraft_theme::Tokens::get().font_body), tk.accent);
+        let galley = painter.layout_no_wrap(label, FontId::proportional(solidcraft_theme::Tokens::get().font_body), tk.accent);
+        let value = Align2::LEFT_BOTTOM.anchor_size(p + vec2(14.0, -14.0), galley.size());
+        let value = crate::tool_cursor::clear_of_badge(app, painter, proj.rect, value);
+        painter.galley(value.min, galley, tk.accent);
     }
 }
 
