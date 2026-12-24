@@ -61,7 +61,7 @@ mod smlib {
         let contacts =
             || solidcore_ops::session::settling_contacts(|| boolean_as_read(a, b, op), |r| stands(r.as_ref().map(Option::as_ref)) && !lost(r));
         let made = settled(&[a, b], contacts, |r| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r));
-        if lost(&made) { Err(lost_material()) } else { made }
+        if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
     }
 
     /// Whether `body` is a B-rep with a spherical face.
@@ -88,6 +88,23 @@ mod smlib {
         KernelError::Failed(
             "SMLib boolean: the joined body would hold less than its largest piece, so material was lost. Move or turn one of the pieces a little and join again".into(),
         )
+    }
+
+    /// `e`, with what to change where the kernel refused a union for lost material
+    /// ([`solidcore_ops::Error::UnionLostMaterial`]) and one of `operands` folds through itself:
+    /// the union is refused before its result is checked, where the fold is named otherwise.
+    fn naming_a_fold(e: KernelError, operands: &[&Body]) -> KernelError {
+        match e {
+            KernelError::Wrapper { call, error, note } if error.to_string().contains("the union lost material") => {
+                let folds = |b: &&Body| {
+                    let check = smlib_operand_ordered(b).ok().map(|(s, _)| s.try_clone().and_then(|c| c.check_owned(CheckLevel::All)));
+                    check.is_some_and(|c| crate::validation::folds(&c))
+                };
+                let note = if operands.iter().any(folds) { format!("{note}\n{}", crate::validation::FOLD_NOTE) } else { note };
+                KernelError::Wrapper { call, error, note }
+            }
+            e => e,
+        }
     }
 
     /// `attempt`, tried again with every latitude taken from the distance to the axis where one of
@@ -277,7 +294,7 @@ mod smlib {
         let lost = |r: &Result<Body>| guarded && r.as_ref().is_ok_and(|made| lost_a_piece(made, bodies));
         let contacts = || solidcore_ops::session::settling_contacts(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r));
         let made = settled(bodies, contacts, |r| passes(r.as_ref().map(Some), bodies) && !lost(r));
-        if lost(&made) { Err(lost_material()) } else { made }
+        if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
     }
 
     /// [`union_all`] with the contacts read as this thread's calls read them.
