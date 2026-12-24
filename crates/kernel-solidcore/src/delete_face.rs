@@ -2590,8 +2590,9 @@ fn on_gap(efaces: &HashMap<u32, Vec<usize>>, del: &BTreeSet<usize>, e: u32) -> b
 
 /// Per vertex of a deleted face, the faces that stay beside its gap: the deleted faces of `del`
 /// that hang together at their corners make one gap, and every other face at one of those corners
-/// is beside it. `vfaces` are the faces at each vertex, `n` the number of faces.
-fn beside_gaps(n: usize, vfaces: &HashMap<u32, Vec<usize>>, del: &BTreeSet<usize>) -> HashMap<u32, BTreeSet<usize>> {
+/// is beside it. The corners of one gap share its set. `vfaces` are the faces at each vertex, `n`
+/// the number of faces.
+fn beside_gaps(n: usize, vfaces: &HashMap<u32, Vec<usize>>, del: &BTreeSet<usize>) -> HashMap<u32, std::rc::Rc<BTreeSet<usize>>> {
     let mut gaps: Vec<usize> = (0..n).collect();
     let deleted = |fs: &[usize]| fs.iter().copied().filter(|f| del.contains(f)).collect::<Vec<_>>();
     for fs in vfaces.values() {
@@ -2608,7 +2609,8 @@ fn beside_gaps(n: usize, vfaces: &HashMap<u32, Vec<usize>>, del: &BTreeSet<usize
     for (v, gap) in &of {
         beside.entry(*gap).or_default().extend(vfaces.get(v).into_iter().flatten().filter(|f| !del.contains(f)));
     }
-    of.into_iter().filter_map(|(v, gap)| Some((v, beside.get(&gap)?.clone()))).collect()
+    let beside: HashMap<usize, std::rc::Rc<BTreeSet<usize>>> = beside.into_iter().map(|(gap, faces)| (gap, std::rc::Rc::new(faces))).collect();
+    of.into_iter().filter_map(|(v, gap)| Some((v, std::rc::Rc::clone(beside.get(&gap)?)))).collect()
 }
 
 /// The straight edges [`heal`] closes mover loop `l`'s gap stretches with, between the moved
@@ -3032,13 +3034,11 @@ impl Gap {
                 let met: Vec<&Cone> = cones.values().filter(|k| k.on_wall(c, tol)).collect();
                 let stay_planes: Vec<(Vec3, f64)> = vfaces.get(&stay).into_iter().flatten().filter_map(|f| planes.get(f).copied()).collect();
                 let by = match met[..] {
-                    [k, o] => corners
-                        .iter()
-                        .map(|(x, _)| *x)
-                        .filter(|x| {
-                            x.dist(c) > tol && k.on_wall(*x, tol) && o.on_wall(*x, tol) && stay_planes.iter().any(|pl| on_plane(*x, *pl, tol))
-                        })
-                        .min_by(|x, y| x.dist(c).total_cmp(&y.dist(c))),
+                    [k, o] => corners_at(stay, &|x| {
+                        x.dist(c) > tol && k.on_wall(x, tol) && o.on_wall(x, tol) && stay_planes.iter().any(|pl| on_plane(x, *pl, tol))
+                    })
+                    .into_iter()
+                    .min_by(|x, y| x.dist(c).total_cmp(&y.dist(c))),
                     _ => None,
                 };
                 slides.entry(stay).or_default().extend(by.into_iter().chain(std::iter::once(c)));
