@@ -114,16 +114,22 @@ impl FeatureKind {
         v
     }
 
+    /// The feature's typed values, as (label, expression): its inputs and placement coordinates in
+    /// a fixed order, and a Tab and Slot's seed, which is no parameter.
+    pub fn values(&self) -> Vec<(&'static str, &str)> {
+        let mut v = Vec::new();
+        self.walk_exprs(&mut |(label, e, ..)| v.push((label, e.as_str())));
+        if let FeatureKind::TabSlot { seed: Some(seed), .. } = self {
+            v.push(("Seed", seed.as_str()));
+        }
+        v
+    }
+
     /// The feature's values that `saved`, the same feature before an edit, does not hold in the same
     /// place, as (label, expression): inputs and placement coordinates. Where the edit gave the
     /// feature more or fewer values, one is held when `saved` has it under the same label.
     pub fn values_changed_from(&self, saved: &FeatureKind) -> Vec<(&'static str, &str)> {
-        fn values(kind: &FeatureKind) -> Vec<(&'static str, &str)> {
-            let mut v = Vec::new();
-            kind.walk_exprs(&mut |(label, e, ..)| v.push((label, e.as_str())));
-            v
-        }
-        let (now, before) = (values(self), values(saved));
+        let (now, before) = (self.values(), saved.values());
         let same_places = now.iter().map(|(label, _)| label).eq(before.iter().map(|(label, _)| label));
         now.into_iter()
             .enumerate()

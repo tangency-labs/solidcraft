@@ -3233,3 +3233,147 @@ fn an_edit_checks_positions_and_each_value_against_its_own_saved_one() {
     let solidcraft_doc::FeatureKind::Box { length, corner, .. } = &s.doc.features[0].kind else { panic!("not a box") };
     assert!(&**length == "2 500 mm" && &*corner[0] == "2 500 mm" && corner[1].starts_with('5'), "{length} {corner:?}");
 }
+
+/// `thousands-separator-0.70.0.sc`: a box 100 mm long (`1 100 mm`) with a hole at x 50
+/// (`1 050 mm`), a circular sketch pattern of 6 (`1 006`), and a Tab and Slot with tabs 20 mm wide
+/// (`1 020 mm`) and the seed 7 (`1 007`).
+fn saved_by_0_70_0() -> Session {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thousands-separator-0.70.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    s
+}
+
+fn body_volume(s: &Session, name: &str) -> f64 {
+    solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().volume
+}
+
+/// #38118: a dialog sends every value of the feature it edits. The ones it was saved with are not
+/// typed again: they stay, with the size they had, and only a changed one is checked.
+#[test]
+fn a_dialog_edit_keeps_the_separators_a_feature_was_saved_with() {
+    let mut s = saved_by_0_70_0();
+    let drilled = |length: f64, height: f64| length * 40.0 * height - body_volume_of_hole();
+    assert!((body_volume(&s, "Block") - drilled(100.0, 20.0)).abs() < 1e-3, "{}", body_volume(&s, "Block"));
+    let block = |length: &str, width: Value, height: Value| json!({"feature": "Block", "command": "solid.box", "params": {"length": length, "width": width, "height": height, "corner": [0, 0, 0]}});
+    run(&mut s, "timeline.redefine", block("1 100 mm", json!(40), json!(20)));
+    assert!((body_volume(&s, "Block") - drilled(100.0, 20.0)).abs() < 1e-3, "{}", body_volume(&s, "Block"));
+    run(&mut s, "timeline.redefine", block("1 100 mm", json!(50), json!(20)));
+    assert!((body_volume(&s, "Block") - (100.0 * 50.0 * 20.0 - body_volume_of_hole())).abs() < 1e-3, "{}", body_volume(&s, "Block"));
+    let before = s.doc.to_json();
+    for params in
+        [block("2 500 mm", json!(50), json!(20)), block("1 100 mm", json!("1 100 mm"), json!(20)), block("1 100 mm + 5", json!(50), json!(20))]
+    {
+        let why = err(&mut s, "timeline.redefine", params.clone());
+        assert!(why.contains("write the digits without a space"), "{params}: {why}");
+        assert_eq!(s.doc.to_json(), before, "{params}");
+    }
+    // What an edit let through is not let through afterwards.
+    let why = err(&mut s, "solid.box", json!({"length": "1 100 mm", "width": 10, "height": 10}));
+    assert!(why.contains("write the digits without a space"), "{why}");
+}
+
+/// The hole in the design of [`saved_by_0_70_0`]: 5 mm across, 10 mm deep with its default tip.
+fn body_volume_of_hole() -> f64 {
+    let s = saved_by_0_70_0();
+    100.0 * 40.0 * 20.0 - body_volume(&s, "Block")
+}
+
+/// #38118: `direction: null` reads the hole's saved position again.
+#[test]
+fn a_hole_saved_with_a_separator_in_its_position_can_be_edited() {
+    let mut s = saved_by_0_70_0();
+    let before = body_volume(&s, "Block");
+    run(&mut s, "timeline.edit", json!({"feature": "Hole", "set": {"direction": null}}));
+    assert!((body_volume(&s, "Block") - before).abs() < 1e-6, "{}", body_volume(&s, "Block"));
+    run(&mut s, "timeline.edit", json!({"feature": "Hole", "set": {"depth": 12}}));
+    let deeper = before - 2.0 * 2.5 * 2.5 * std::f64::consts::PI;
+    assert!((body_volume(&s, "Block") - deeper).abs() < 1e-3, "{} {deeper}", body_volume(&s, "Block"));
+    let why = err(&mut s, "timeline.edit", json!({"feature": "Hole", "set": {"depth": "1 012 mm"}}));
+    assert!(why.contains("write the digits without a space"), "{why}");
+}
+
+/// #38118: Tab and Slot reads all of its values on an edit, its seed too.
+#[test]
+fn a_tab_and_slot_saved_with_separators_can_be_edited() {
+    let mut s = saved_by_0_70_0();
+    let width = |s: &Session| {
+        let Some(solidcraft_doc::FeatureKind::TabSlot { tab_width, seed, .. }) = s.doc.features.iter().find(|f| f.name == "Joints").map(|f| &f.kind)
+        else {
+            panic!("no Tab and Slot")
+        };
+        (tab_width.as_ref().map(ToString::to_string), seed.as_ref().map(ToString::to_string))
+    };
+    let saved = (Some("1 020 mm".to_string()), Some("1 007".to_string()));
+    let wall = body_volume(&s, "Wall");
+    assert_eq!(width(&s), saved);
+    run(&mut s, "timeline.edit", json!({"feature": "Joints", "set": {"clearance": 0.2}}));
+    assert_eq!(width(&s), saved);
+    assert!((body_volume(&s, "Wall") - wall).abs() < 1e-6, "the tabs keep their width: {} was {wall}", body_volume(&s, "Wall"));
+    for set in [json!({"seed": "1 008"}), json!({"tab_width": "1 021 mm"}), json!({"end_distance": "1 020 mm"})] {
+        let why = err(&mut s, "timeline.edit", json!({"feature": "Joints", "set": set}));
+        assert!(why.contains("write the digits without a space"), "{set}: {why}");
+    }
+}
+
+/// #38118: so does a sketch pattern, whether the edit gives its saved count again or leaves it out.
+#[test]
+fn a_sketch_pattern_saved_with_a_separator_can_be_edited() {
+    let mut s = saved_by_0_70_0();
+    run(&mut s, "sketch.edit", json!({"sketch": "Dots"}));
+    let copies = |s: &Session| {
+        s.doc.features.iter().find_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::Sketch { sketch, .. } => sketch.patterns.iter().find(|p| p.id == "pat1").map(|p| p.instances.len()),
+            _ => None,
+        })
+    };
+    assert_eq!(copies(&s), Some(5));
+    for params in [json!({"pattern": "pat1", "angle": 180}), json!({"pattern": "pat1", "angle": 120, "count": "1 006"})] {
+        run(&mut s, "sketch.pattern.circular", params);
+        assert_eq!(copies(&s), Some(5));
+    }
+    for params in [
+        json!({"pattern": "pat1", "count": "1 007"}),
+        json!({"pattern": "pat2", "spacing": "1 012 mm"}),
+        json!({"pattern": "pat2", "extent1": "1 012 mm"}),
+    ] {
+        let cmd = if params["pattern"] == "pat1" { "sketch.pattern.circular" } else { "sketch.pattern.rectangular" };
+        let why = err(&mut s, cmd, params.clone());
+        assert!(why.contains("write the digits without a space"), "{params}: {why}");
+    }
+    run(&mut s, "sketch.pattern.rectangular", json!({"pattern": "pat2", "count": 3}));
+}
+
+/// #38118: in an inch design a dialog sends a value saved without a unit as `(1 004) * 1 in`, the
+/// size it already has.
+#[test]
+fn a_value_saved_without_a_unit_can_be_sent_with_the_design_unit() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "solid.box", json!({"length": "4 in", "width": "1 in", "height": "1 in", "name": "Block"}));
+    let saved = s.doc.to_json().replace("\"4 in\"", "\"1 004\"");
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    s.refresh();
+    let before = volume(&mut s);
+    let block = |length: &str| json!({"feature": "Block", "command": "solid.box", "params": {"length": length, "width": "1 in", "height": "1 in"}});
+    run(&mut s, "timeline.redefine", block("(1 004) * 1 in"));
+    assert!((volume(&mut s) - before).abs() < 1e-6 * before, "{} was {before}", volume(&mut s));
+    let why = err(&mut s, "timeline.redefine", block("(1 005) * 1 in"));
+    assert!(why.contains("write the digits without a space"), "{why}");
+}
+
+/// #38118: the plastic rule card sends its fields again too. `1 002 mm` in the rule is 2 mm.
+#[test]
+fn a_plastic_rule_saved_with_a_separator_can_be_edited() {
+    let mut s = Session::default();
+    run(&mut s, "plastic.manage_rules", json!({"name": "Housing", "thickness": "2 mm", "clearance": "0.2 mm"}));
+    let saved = s.doc.to_json().replace("\"2 mm\"", "\"1 002 mm\"");
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    s.refresh();
+    let edited = run(&mut s, "plastic.manage_rules", json!({"name": "Housing", "thickness": "1 002 mm", "clearance": "0.3 mm"}));
+    assert_eq!(edited["rule"]["expressions"]["thickness"], "1 002 mm", "{edited}");
+    for params in [json!({"name": "Housing", "thickness": "1 003 mm"}), json!({"name": "Housing", "clearance": "1 002 mm"})] {
+        let why = err(&mut s, "plastic.manage_rules", params.clone());
+        assert!(why.contains("write the digits without a space"), "{params}: {why}");
+    }
+}
