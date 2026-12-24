@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 
 /// #39608: `offset-crease-at-a-corner-0.71.0.sc`, saved by SolidCraft 0.71.0. Its walls y = 0 (x < 20)
 /// and y = -(x - 20) / 2 meet in an inside corner at x = 20, where both end faces change slope: the
@@ -25,4 +26,54 @@ fn a_wall_moved_beside_a_crease_by_0_71_0_is_kept_and_said() {
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!(rel(volume(&mut s), 63_672.025) < 1e-9, "rebuilt: {}", volume(&mut s));
+}
+
+/// The issue's own part (#39608): walls y = 0 and y = -6.92 (x - 19.714) / 24.117 in front, y = 40
+/// behind, x from 0 to 43.831, the end faces folded at x = 19.714, the corner rounded 0.347 and the
+/// first wall moved out 1.716.
+///
+/// By hand: at `t = x - 19.714` the part is `H + (g - 1) t` high before the fold and `H + t` after
+/// it, with `H` = 27.879138258 and `g` = 109.857 / 219.714 the upper face's slope there. The walls meet at
+/// `t = 1.716 / s` with `s` = 6.92 / 24.117, past the fold. Depth times height is quadratic in x
+/// between the fold and that corner, so Simpson's rule on each piece is exact. The round adds the
+/// area between the walls and its arc times the height over that area's centroid: with `h` half the
+/// angle the walls turn by, the kite between the corner, the arc's ends and its centre less the
+/// sector is `r² (tan h - h)`, with the moment `r³ (tan h (cos h + 1 / cos h) - 2 sin h) / 3` about
+/// the centre. 0.71.0 gave 20.46 mm³ too little, with no message.
+#[test]
+fn a_wall_beside_a_rounded_corner_moves_and_the_fold_stays() {
+    let (fold, high, r, d) = (19.714, 27.879_138_258, 0.347, 1.716);
+    let (far, left) = (43.831, -81.977_861_742);
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 0, "name": "Plan"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [fold, 0], [far, -6.92], [far, 40], [0, 40]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let block = json!({"sketch": "Plan", "profiles": "all", "distance": 1200, "direction": "symmetric", "operation": "new", "body_name": "Block"});
+    run(&mut s, "solid.extrude", block);
+    let side = json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Side"});
+    run(&mut s, "sketch.create", side);
+    let outline = json!([[-200, -219.714], [fold, 0], [200, -180.286], [200, high], [fold, high], [-200, left]]);
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let cut = json!({"sketch": "Side", "profiles": "all", "distance": 900, "direction": "symmetric", "operation": "new", "body_name": "Cut"});
+    run(&mut s, "solid.extrude", cut);
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Cut"], "operation": "intersect", "keep_tools": false}));
+    let middle = high / 2.0;
+    run(&mut s, "solid.fillet", json!({"edges": [[fold, 0, middle]], "radius": r}));
+    run(&mut s, "solid.offset_face", json!({"faces": [[fold / 2.0, 0, middle]], "distance": d}));
+
+    let slope: f64 = 6.92 / (far - fold);
+    let rise = (high - left) / (200.0 + fold);
+    let height = |t: f64| high + if t < 0.0 { (rise - 1.0) * t } else { t };
+    let section = |t: f64| (40.0 + f64::max(d, slope * t)) * height(t);
+    let piece = |a: f64, b: f64| (b - a) / 6.0 * (section(a) + 4.0 * section((a + b) / 2.0) + section(b));
+    let corner = d / slope;
+    let walls = piece(-fold, 0.0) + piece(0.0, corner) + piece(corner, far - fold);
+    let h = slope.det_atan() / 2.0;
+    let area = r * r * (h.det_tan() - h);
+    let moment = r * r * r * (h.det_tan() * (h.det_cos() + 1.0 / h.det_cos()) - 2.0 * h.det_sin()) / 3.0;
+    let centroid = corner - (r / h.det_cos() - moment / area) * h.det_sin();
+    let want = walls + area * height(centroid);
+    let got = volume(&mut s);
+    assert!(rel(got, want) < 1e-8, "{got}, not {want}");
 }
