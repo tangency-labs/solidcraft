@@ -21,7 +21,8 @@
 //! 3. A loop of free edges no pair explains is a missing face: Patch on that loop is offered (and
 //!    made, and sewn in, when asked), planar only where the faces around it are that plane; where
 //!    they are curved the patch meets them tangent (G1). Loops in one plane, one around the others,
-//!    are the edges of one flat face with holes. Extending the neighbours is not done.
+//!    are the edges of one flat face with holes. A patch that doubles a loose planar sheet is
+//!    refused with the part unchanged. Extending the neighbours is not done.
 //!
 //! Past step 0, nothing is moved: a face rebuilt keeps its surface, a sewn edge keeps its curve (SMLib keeps
 //! one of the pair), a patch is a new face. What was done comes back in [`RepairReport`].
@@ -965,7 +966,57 @@ fn patch_holes(body: Body, loops: &[Vec<u32>], holes: &mut [Hole], repair_gap: f
     let mut all: Vec<&Body> = vec![&body];
     all.extend(patches.iter());
     // A patch's edges are the hole's own: they meet within those edges' tolerances.
-    crate::surfaces::stitch_no_worse(&all, tol * 2.0, repair_gap, &TOLERANCE_BOUND_TESTS)
+    let (patched, gap) = crate::surfaces::stitch_no_worse(&all, tol * 2.0, repair_gap, &TOLERANCE_BOUND_TESTS)?;
+    check_patched_shells(&patched)?;
+    Ok((patched, gap))
+}
+
+/// A closed shell lying in one plane encloses no volume, even when another shell gives the
+/// part a positive volume. Test the supports independently of orientation: a cavity faces
+/// inward and a thin wall can be much thinner than the gap the user chose to sew.
+fn check_patched_shells(body: &Body) -> Result<()> {
+    use crate::history::FaceOrigin;
+
+    let r = body.record();
+    let bounds = body.outline_bounds();
+    let support = |f: &b::OrientedFace| {
+        let (point, normal) = plane_of(&r.faces.get(f.face as usize)?.surface)?;
+        Some(crate::FaceSurface::Plane { point, normal: normal.unit()? })
+    };
+    let open: std::collections::HashSet<_> = r
+        .edges
+        .iter()
+        .filter_map(|edge| match edge.uses.as_slice() {
+            [u] => Some(u.face),
+            _ => None,
+        })
+        .collect();
+    for (shell, boundary) in r.shells.iter().enumerate() {
+        let b::Shell::Faces { faces, .. } = boundary else { continue };
+        let Some((first, rest)) = faces.split_first() else { continue };
+        if rest.is_empty() || faces.iter().any(|f| open.contains(&f.face)) {
+            continue;
+        }
+        let Some(plane) = support(first) else { continue };
+        if !rest.iter().all(|f| support(f).is_some_and(|p| crate::same_surface(&plane, &p, r.tolerance, &bounds))) {
+            continue;
+        }
+        // Stitch can reorder the faces. Operand zero is the part just before patching.
+        // Never present a patch's index as a face the user can select on the part.
+        let mut source: Vec<_> = faces
+            .iter()
+            .filter_map(|f| body.history()?.faces.get(f.face as usize))
+            .flat_map(|prov| &prov.origins)
+            .filter_map(|origin| match *origin {
+                FaceOrigin::Face { operand: 0, face } => Some(face),
+                _ => None,
+            })
+            .collect();
+        source.sort_unstable();
+        source.dedup();
+        return Err(RepairRefusal::LooseFaces { shell, faces: source }.into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1691,6 +1742,49 @@ mod tests {
                 opt_pairs.len()
             );
         }
+    }
+
+    #[test]
+    fn patching_a_loose_lid_cannot_hide_behind_the_volume_of_the_box() {
+        let solid = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        let open = crate::surfaces::remove_faces(&solid, &[face_at_height(solid.record(), 10.0)]).unwrap();
+        let top = copy_faces(&solid, &[Vec3::new(10.0, 10.0, 10.0)]).unwrap();
+        let lid = transform(&top, Vec3::new(0.0, 0.0, 0.5), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        let part = stitch(&[&open, &lid], 0.001).unwrap();
+        let opts = RepairOptions { gap: 0.2, patch_holes: true, heal_first: true };
+        for input in [&part, &lid] {
+            let loose = face_at_height(input.record(), 10.5);
+            let before = input.record().clone();
+            let err = repair(input, &opts).unwrap_err();
+            assert!(err.to_string().contains(&format!("face {} before patching", loose + 1)), "{err}");
+            let KernelError::Repair(RepairRefusal::LooseFaces { faces, .. }) = err else { panic!("{err}") };
+            assert_eq!(faces, [loose]);
+            assert_eq!(input.record(), &before);
+        }
+        // Without the loose sheet the box really closes, with no doubled area.
+        let (fixed, report) = repair(&open, &opts).unwrap();
+        assert!(report.closed && report.modelling);
+        assert_eq!((fixed.face_count(), fixed.record().shells.len()), (6, 1));
+        let m = measure(&fixed).unwrap();
+        assert!((m.volume - 4000.0).abs() < 1e-6);
+        assert!((m.area - 1600.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_thin_box_and_a_real_inner_shell_are_not_loose_faces() {
+        let sheet = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 0.05)).unwrap();
+        let open = crate::surfaces::remove_faces(&sheet, &[face_at_height(sheet.record(), 0.05)]).unwrap();
+        let (fixed, report) = repair(&open, &RepairOptions { gap: 0.2, patch_holes: true, heal_first: true }).unwrap();
+        assert!(report.closed && report.modelling);
+        assert_eq!(fixed.face_count(), 6);
+        assert!((measure(&fixed).unwrap().volume - 20.0).abs() < 1e-6);
+
+        let outer = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        let inner = box_solid(Vec3::new(5.0, 5.0, 2.0), Vec3::new(15.0, 15.0, 8.0)).unwrap();
+        let hollow = cut(&outer, &inner);
+        assert_eq!(hollow.record().shells.len(), 2);
+        check_patched_shells(&hollow).unwrap();
+        assert!((measure(&hollow).unwrap().volume - 3400.0).abs() < 1e-6);
     }
 
     #[test]
