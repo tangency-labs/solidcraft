@@ -476,6 +476,105 @@ fn a_ball_written_as_a_cap_and_the_rest_round_it_imports_whole() {
     }
 }
 
+/// The ball of radius 5 about the origin with a round opening of radius 1.5 facing each of
+/// `openings` (unit axis directions), each closed by a flat disc √22.75 from the centre. The
+/// sphere is one face with a bound for each rim and no seam, its placement's axis along `axis`
+/// and its reference along `reference`.
+fn ball_with_openings(openings: &[[f64; 3]], axis: [f64; 3], reference: [f64; 3]) -> String {
+    let at = 22.75_f64.sqrt();
+    let point = |p: [f64; 3]| format!("({:.15},{:.15},{:.15})", p[0], p[1], p[2]);
+    let mut t = format!(
+        "{HEAD}#1=CARTESIAN_POINT('',(0.,0.,0.));\n#2=DIRECTION('',{});\n#3=DIRECTION('',{});\n#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n#5=SPHERICAL_SURFACE('',#4,5.);\n",
+        point(axis),
+        point(reference)
+    );
+    let (mut bounds, mut faces) = (Vec::new(), Vec::new());
+    for (k, &d) in openings.iter().enumerate() {
+        // Square to the opening's axis: the next coordinate axis round.
+        let x = [d[2].abs(), d[0].abs(), d[1].abs()];
+        let centre = d.map(|c| c * at);
+        let start: [f64; 3] = std::array::from_fn(|i| centre[i] + 1.5 * x[i]);
+        let n = 100 + 20 * k;
+        let id = |i: usize| n + i;
+        t += &format!("#{}=CARTESIAN_POINT('',{});\n#{}=VERTEX_POINT('',#{});\n", id(0), point(start), id(1), id(0));
+        t += &format!(
+            "#{}=CARTESIAN_POINT('',{});\n#{}=DIRECTION('',{});\n#{}=DIRECTION('',{});\n",
+            id(2),
+            point(centre),
+            id(3),
+            point(d),
+            id(4),
+            point(x)
+        );
+        t += &format!("#{}=AXIS2_PLACEMENT_3D('',#{},#{},#{});\n#{}=CIRCLE('',#{},1.5);\n", id(5), id(2), id(3), id(4), id(6), id(5));
+        t += &format!("#{}=EDGE_CURVE('',#{},#{},#{},.T.);\n", id(7), id(1), id(1), id(6));
+        t += &format!(
+            "#{}=ORIENTED_EDGE('',*,*,#{},.F.);\n#{}=EDGE_LOOP('',(#{}));\n#{}=FACE_BOUND('',#{},.T.);\n",
+            id(8),
+            id(7),
+            id(9),
+            id(8),
+            id(10),
+            id(9)
+        );
+        t += &format!(
+            "#{}=ORIENTED_EDGE('',*,*,#{},.T.);\n#{}=EDGE_LOOP('',(#{}));\n#{}=FACE_OUTER_BOUND('',#{},.T.);\n",
+            id(11),
+            id(7),
+            id(12),
+            id(11),
+            id(13),
+            id(12)
+        );
+        t += &format!("#{}=PLANE('',#{});\n#{}=ADVANCED_FACE('',(#{}),#{},.T.);\n", id(14), id(5), id(15), id(13), id(14));
+        bounds.push(format!("#{}", id(10)));
+        faces.push(format!("#{}", id(15)));
+    }
+    t += &format!("#6=ADVANCED_FACE('',({}),#5,.T.);\n", bounds.join(","));
+    t += &format!("#7=CLOSED_SHELL('',(#6,{}));\n", faces.join(","));
+    t += "#8=MANIFOLD_SOLID_BREP('Ball',#7);\n#9=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#8),#70);\n";
+    t += &context(70, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += TAIL;
+    t
+}
+
+/// A ball with round openings, its face bounded by their rims alone, imports as the sphere less
+/// the caps the discs cut off, whichever way the sphere's own axis points. Two openings facing
+/// each other made the face be taken for the small caps: every axis through a point of one rim
+/// ends on the other. By hand: each cap is h = 5 − √22.75 high and holds πh²(15 − h)/3, so the
+/// volume is 4π·5³/3 less that for each opening; the area is 4π·5² less 2π·5·h and plus the
+/// disc's 2.25π for each.
+#[test]
+fn a_ball_with_several_openings_imports_as_the_sphere_less_their_caps() {
+    use std::f64::consts::PI;
+    let h = 5.0 - 22.75_f64.sqrt();
+    let (x, back, z) = ([1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    for (what, openings) in [
+        ("three, two facing each other", vec![z, x, back]),
+        ("two facing each other", vec![x, back]),
+        ("two at 90 degrees", vec![z, x]),
+        ("one", vec![z]),
+    ] {
+        let n = openings.len() as f64;
+        let volume = 4.0 / 3.0 * PI * 125.0 - n * PI * h * h * (15.0 - h) / 3.0;
+        let area = 100.0 * PI - n * (10.0 * PI * h - 2.25 * PI);
+        for (along, axis) in [("y", [0.0, 1.0, 0.0]), ("z", z)] {
+            let what = format!("{what}, the sphere's axis along {along}");
+            let imp = step_import(&ball_with_openings(&openings, axis, x)).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(imp.bodies.len(), 1, "{what}: {:?}", imp.warnings);
+            assert!(
+                !imp.warnings.iter().any(|w| w.contains("turned") || w.contains("left out") || w.contains("surfaces")),
+                "{what}: {:?}",
+                imp.warnings
+            );
+            assert!(imp.bodies[0].closed, "{what}: {:?}", imp.warnings);
+            let m = measure(&imp.bodies[0].body).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(rel(m.volume, volume) < 1e-6, "{what}: volume {} vs {volume}", m.volume);
+            assert!(rel(m.area, area) < 1e-6, "{what}: area {} vs {area}", m.area);
+        }
+    }
+}
+
 /// A ring, a torus of radii 20 and 5 about z cut flat by the plane x = 23 (#25090): two faces
 /// sharing one closed spline edge, the flat inside it and the rest of the torus outside it. The
 /// torus face's one loop runs clockwise about the torus, so it bounds all of the torus but the
