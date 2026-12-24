@@ -3172,6 +3172,74 @@ fn leaning_slot_round_reports_its_curvature_limit_through_commands() {
     assert!(after > 0.0 && after < want, "{after}, original exact volume {want}");
 }
 
+/// #37602: a 24 × 24 × 18 block with a hole of radius 1.7 through it, 3 from the front, its back
+/// face taken off, and a round of 2.5 on the front bottom edge, which reaches into the hole
+/// (y from 1.3). Trimming that round took every face of the body. It is refused, and the sheet
+/// keeps its six faces: front, left and right 24 × 18 each, top and bottom 24 × 24 less the hole,
+/// and the hole's wall 2π·1.7 × 18, together 3·432 + 2·(576 − 2.89π) + 61.2π = 2448 + 55.42π.
+#[test]
+fn a_sheet_round_cutting_into_a_hole_keeps_the_faces() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 24, "width": 24, "height": 18, "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"base": [12, 3, -1], "radius": 1.7, "height": 20, "operation": "cut", "targets": ["A"]}));
+    run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[12, 24, 9]]}));
+    assert!(s.execute("solid.fillet", &json!({"edges": [[2, 0, 0]], "radius": 2.5, "body": "A"})).is_err());
+    let found = run(&mut s, "model.select", json!({"kind": "face"}));
+    let areas: Vec<f64> = found["matches"].as_array().unwrap().iter().filter(|f| f["body"] == "A").map(|f| f["area"].as_f64().unwrap()).collect();
+    assert_eq!(areas.len(), 6, "{found}");
+    let total: f64 = areas.iter().sum();
+    assert!(rel(total, 2448.0 + 55.42 * PI) < 1e-6, "{total}");
+}
+
+/// `sheet-round-into-a-hole-0.70.0.sc` was saved by SolidCraft 0.70.0 (`solidcraft-cli run
+/// --save`) from the sheet and the round above, `A` the sheet and `Body1` the face taken off it:
+/// the release built the round and kept nothing of the sheet but its two faces. Opened now (the
+/// blend family's pending result version), it is shown as saved, the rebuild says the sheet came
+/// out differently and keeps it, and Undo shows the round failed and the sheet's six faces,
+/// summed as above: 3 faces of 24 × 18 = 1296, 2 of 576 − π·1.7² = 1152 − 5.78π, and the hole's
+/// wall 61.2π, together 2448 + 55.42π.
+#[test]
+fn a_sheet_round_into_a_hole_saved_by_0_70_0_is_said_and_refused_when_rebuilt() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-round-into-a-hole-0.70.0.sc");
+    let areas = |s: &mut Session| -> Vec<f64> {
+        let found = run(s, "model.select", json!({"kind": "face"}));
+        found["matches"].as_array().unwrap().iter().filter(|f| f["body"] == "A").map(|f| f["area"].as_f64().unwrap()).collect()
+    };
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = areas(&mut opened);
+    assert_eq!(saved.len(), 2, "shown as 0.70.0 saved it: {saved:?}");
+    assert!(opened.rechecking(), "the saved round must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert_eq!(areas(&mut opened), saved, "kept as 0.70.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(feature_error(&opened, "Fillet1").is_some(), "{:?}", opened.model.results);
+    let rebuilt = areas(&mut opened);
+    assert_eq!(rebuilt.len(), 6, "{rebuilt:?}");
+    let total: f64 = rebuilt.iter().sum();
+    assert!(rel(total, 2448.0 + 55.42 * PI) < 1e-6, "{total}");
+}
+
+/// #37602: a bar of radius 12 and height 24 with a blind hole of radius 0.24, 1.06 deep, in its
+/// bottom, 6.22 from the axis. Rounds of 12 on both rims make the bar a ball centred 12 up, whose
+/// surface is at least 1.9 above the bottom as far out as the hole reaches (6.46:
+/// 12 − √(144 − 6.46²)), so the hole goes with what the rounds take off. Every face of the bar is
+/// used up, rightly, and the solid left is the ball, 4/3·π·12³ = 2304π.
+#[test]
+fn rounds_that_make_a_bar_a_ball_take_a_blind_hole_with_them() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 12, "height": 24, "operation": "new", "body_name": "A"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [3.431672368149989, 5.186705272574194, -1], "radius": 0.24, "height": 2.06, "operation": "cut", "targets": ["A"]}),
+    );
+    run(&mut s, "solid.fillet", json!({"body": "A", "edges": [[-12, 0, 0], [-12, 0, 24]], "radius": 12}));
+    let v = volume(&mut s);
+    assert!(rel(v, 2304.0 * PI) < 1e-6, "{v}");
+}
+
 /// The volume of a 60 x 30 x 10 block with a slot of `width` round the line `p0` to `p1` (x, z)
 /// cut through along y, its top front edge rounded or chamfered by `size` beside the slot. At
 /// height z the part is as long as the block less the slot's chord there, and as deep as the
