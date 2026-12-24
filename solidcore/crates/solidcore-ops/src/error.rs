@@ -2784,6 +2784,24 @@ pub fn is_no_answer(e: &SolidError) -> bool {
             .any(|c| c.is_cancelled() || c.is_not_certified())
 }
 
+/// The kernel's refusal of an extrusion within its tolerance, as [`Error::SweepDistanceTooSmall`]
+/// (#37262), for a caller that runs the kernel's drafted extrusion or sweep itself; `None` for
+/// any other error.
+#[must_use]
+pub fn sweep_too_small(e: &SolidError) -> Option<Error> {
+    use solidcore::error::primitive::PrimitiveFailure;
+    match e.primitive_failure() {
+        Some(&PrimitiveFailure::SweepDistanceTooSmall {
+            distance,
+            tolerance,
+        }) => Some(Error::SweepDistanceTooSmall {
+            distance,
+            tolerance,
+        }),
+        _ => None,
+    }
+}
+
 /// The status a caller whose own error still has a status variant passes on for the kernel
 /// error `e`, or `None` when it types `e` itself. This is the mapping SolidCraft's
 /// `smlib::core::blend::status` does with the kernel error in hand, so the caller reads it here
