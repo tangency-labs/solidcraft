@@ -1005,11 +1005,11 @@ struct Side {
 }
 
 /// What the corner's curved G1 fill is built from (`sm_SbGraphG1Curved`'s arguments).
-pub(super) struct CurvedInput<'a, 'r> {
+pub(super) struct CurvedInput<'a> {
     /// `crWorldFaces`.
     pub faces: &'a [Face],
-    /// `crRounds`.
-    pub rounds: &'a [Round<'r>],
+    /// Of `crRounds`, whether the corner lies above each one's end ([`super::Round::corner_above`]).
+    pub above: &'a [bool],
     /// `crWorldJets` (to order 2).
     pub jets: &'a [Vec<Vec<Hom>>],
     /// `crQIn`.
@@ -1032,12 +1032,12 @@ pub(super) struct CurvedInput<'a, 'r> {
 /// `sm_SbGraphG1Curved`: the G1 fill beside curved faces (module docs), least degree first.
 #[allow(clippy::too_many_lines)] // the fork's one function
 pub(super) fn graph_g1_curved(
-    input: &CurvedInput<'_, '_>,
+    input: &CurvedInput<'_>,
     stats: &mut FillStats,
 ) -> core::result::Result<Fill, Refusal> {
     let CurvedInput {
         faces: world_faces,
-        rounds,
+        above,
         jets: world_jets,
         qs: q_in,
         round: cycle_round,
@@ -1116,11 +1116,7 @@ pub(super) fn graph_g1_curved(
     for m in 0..n {
         let r = el(cycle_round, m)?;
         let q = el(&qs, r)?;
-        let sign = if el_ref(rounds, r)?.corner_above {
-            1.0
-        } else {
-            -1.0
-        };
+        let sign = if el(above, r)? { 1.0 } else { -1.0 };
         let jr = el_ref(&jets, r)?;
         let (j0, j1) = (el_ref(jr, 0)?, el_ref(jr, 1)?);
         let rev = el(cycle_rev, m)?;
