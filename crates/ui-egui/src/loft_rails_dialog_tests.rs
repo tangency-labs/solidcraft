@@ -904,6 +904,13 @@ fn guided_surface_loft_keeps_alignment_and_weights_through_an_edit() {
     let FeatureKind::SurfaceLoft { guide_alignment, crown, .. } = &h.app.session.doc.find_feature(&name).unwrap().kind else { panic!() };
     assert_eq!(*guide_alignment, Some([true, false]));
     assert_eq!(*crown, [-0.5, 0.0]);
+
+    edit(&mut h, &name);
+    click(&mut h, "dialog:loft:sections:reverse");
+    ok(&mut h);
+    let FeatureKind::SurfaceLoft { guide_alignment, crown, .. } = &h.app.session.doc.find_feature(&name).unwrap().kind else { panic!() };
+    assert_eq!(*guide_alignment, Some([false, true]));
+    assert_eq!(*crown, [0.0, -0.5]);
 }
 
 /// A loft with a section on a flat 3D sketch loop (#32026) opens no Loft dialog, which would
