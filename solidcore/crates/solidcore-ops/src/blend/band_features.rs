@@ -117,7 +117,7 @@ pub fn lost_beside(
     };
     let watched = watch(&copy, islands, chamfer)?;
     let closed = if chamfer {
-        covered(&over(made, &watched)?)
+        closed(made, &watched, &over(made, &watched)?)?
     } else {
         Vec::new()
     };
@@ -240,6 +240,7 @@ pub(super) fn round_over<T>(
     let (plain, plain_order, seen) = body.copy_counted_with_order(&order)?;
     // (what a blend thrown away again noted of its own is forgotten with it)
     let mut covers = Vec::new();
+    let mut shut = Vec::new();
     let mut lost = None;
     let made = noting_narrow_rims(|| {
         let made = normal(&plain, &plain_order).map_err(Some)?;
@@ -247,14 +248,14 @@ pub(super) fn round_over<T>(
         // bore should run on up through it (solidcraft#38840)
         if chamfer {
             covers = over(&plain, &watched).map_err(Some)?;
+            shut = closed(&plain, &watched, &covers).map_err(Some)?;
         }
-        lost = first_lost(&plain, &watched, &covered(&covers)).map_err(Some)?;
+        lost = first_lost(&plain, &watched, &shut).map_err(Some)?;
         if lost.is_some() {
             return Err(None);
         }
         Ok(made)
     });
-    let closed = &covered(&covers);
     let lost = match (made, lost) {
         (Ok(made), _) => return install(body, &plain, seen, made),
         (Err(Some(e)), _) => return Err(e),
@@ -277,7 +278,7 @@ pub(super) fn round_over<T>(
                 .any(|(was, now)| {
                     *was == Some(PointClass::Inside) && *now == Some(PointClass::Outside)
                 });
-            if opened || first_lost(&kept, &watched, closed).map_err(Some)?.is_some() {
+            if opened || first_lost(&kept, &watched, &shut).map_err(Some)?.is_some() {
                 return Err(None);
             }
             Ok(made)
@@ -338,6 +339,15 @@ impl Watch {
     /// # Errors
     /// A classification's cancellation, and running out of fuel.
     fn mouths_met(&self, made: &Body) -> Result<Vec<bool>> {
+        self.mouths(made, |sides| sides.contains(&Some(PointClass::Inside)))
+    }
+
+    /// By island with a run ([`Watched::run`]), whether `of` holds for the sides on `made` of the
+    /// points before its mouth: not for the others.
+    ///
+    /// # Errors
+    /// A classification's cancellation, and running out of fuel.
+    fn mouths(&self, made: &Body, of: impl Fn(&[Option<PointClass>]) -> bool) -> Result<Vec<bool>> {
         let run: std::collections::BTreeSet<usize> = self
             .probes
             .iter()
@@ -352,7 +362,7 @@ impl Watch {
                     return Ok(false);
                 }
                 let rim: Vec<[f64; 3]> = rim.iter().map(point).collect();
-                Ok(sides(made, &rim)?.contains(&Some(PointClass::Inside)))
+                Ok(of(&sides(made, &rim)?))
             })
             .collect()
     }
@@ -543,6 +553,33 @@ fn covered(over: &[Vec<Option<PointClass>>]) -> Vec<bool> {
     over.iter()
         .map(|top| !top.is_empty() && top.iter().all(|o| *o == Some(PointClass::Inside)))
         .collect()
+}
+
+/// Which islands the blend closes: those [`covered`], and the holes with a run ([`Watched::run`])
+/// whose whole mouth and whole run are in material. The points over such a hole lie a little outside
+/// its walls, so a blend that ends just past its mouth leaves some of them clear and covers it still.
+///
+/// # Errors
+/// A classification's cancellation, and running out of fuel.
+fn closed(made: &Body, watch: &Watch, over: &[Vec<Option<PointClass>>]) -> Result<Vec<bool>> {
+    let mut closed = covered(over);
+    let within = |sides: &[Option<PointClass>]| {
+        !sides.is_empty() && sides.iter().all(|s| *s == Some(PointClass::Inside))
+    };
+    let met = watch.mouths(made, within)?;
+    for (island, closed) in closed.iter_mut().enumerate() {
+        if *closed || !met.get(island).copied().unwrap_or(false) {
+            continue;
+        }
+        let run: Vec<[f64; 3]> = watch
+            .probes
+            .iter()
+            .filter(|w| w.run && w.island == island)
+            .map(|w| point(&w.probe))
+            .collect();
+        *closed = within(&sides(made, &run)?);
+    }
+    Ok(closed)
 }
 
 /// The first of `watch`'s probes that `made` has on the other side: a pocket's
