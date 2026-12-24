@@ -5183,6 +5183,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !p.joint_rotation_fine.is_finite() || !(0.001..=180.0).contains(&p.joint_rotation_fine) {
         p.joint_rotation_fine = 0.1;
     }
+    if !accepted::previous_versions_count(&p) {
+        p.previous_versions_count = Prefs::default().previous_versions_count;
+    }
     if !accepted::wheel_zoom_speed(&p) {
         p.wheel_zoom_speed = Prefs::default().wheel_zoom_speed;
     }
@@ -5593,6 +5596,9 @@ fn prepare_preferences(
     migrate_gruvbox(&mut new);
     if let Some(update) = p.get("theme_options") {
         merge_theme_options(&mut new, followed, update)?;
+    }
+    if !accepted::previous_versions_count(&new) {
+        return Err("`previous_versions_count` must be 1…32".into());
     }
     if !accepted::wheel_zoom_speed(&new) {
         return Err("`wheel_zoom_speed` must be 0.25…4".into());
@@ -9399,6 +9405,10 @@ mod tests {
         let mut a = SolveApp::new(Default::default(), Default::default());
         assert_eq!(version_limits(&a), (0, 0));
         assert_eq!(a.preferences.previous_versions_count, 8);
+        for invalid in [0, 33] {
+            assert!(control(&mut a, &serde_json::json!({"previous_versions_count":invalid})).is_err());
+            assert_eq!(a.preferences.previous_versions_count, 8);
+        }
         control(&mut a, &serde_json::json!({"open":"General"})).unwrap();
         a.preferences.previous_versions = true;
         assert_eq!(version_limits(&a), (0, 0));
