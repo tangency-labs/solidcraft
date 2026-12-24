@@ -356,6 +356,16 @@ pub(super) fn built_again(doc: &Document, model: &solidcraft_doc::Model, saved: 
     kept
 }
 
+/// What the saved body `k` was called when the design was saved. Opened with the rebuilt body in
+/// its place, it got another name (`Block (2)`), as the rebuilt one had taken its own.
+fn name_before_the_clash(k: &KeptBody, saved: &solidcraft_doc::SavedModel) -> String {
+    let state = saved.final_state().ok();
+    let then = state.as_ref().and_then(|s| s.bodies.iter().find(|b| b.feature == k.base && b.split_from.is_none()));
+    // One a later feature used up is not in the saved model.
+    let numbered = || k.body.strip_prefix(k.rebuilt.as_str()).is_some_and(|rest| rest.starts_with(" ("));
+    then.map(|b| b.name.clone()).unwrap_or_else(|| if numbered() { k.rebuilt.clone() } else { k.body.clone() })
+}
+
 /// Leave one body of each pair [`built_again`] finds in the design `s` just opened and rebuilt. A
 /// rebuilt body of the same shape as the saved one is used, and what was put on the saved one since
 /// moves to it. Where the shapes differ, or later work would fail on the rebuilt one, the saved body
@@ -371,13 +381,19 @@ pub(super) fn settle_built_again(s: &mut Session, saved: &solidcraft_doc::SavedM
     // What each is called before the features that kept it go.
     let named: Vec<(KeptBody, String, String)> = again
         .into_iter()
-        .map(|k| {
+        .map(|mut k| {
+            k.body = name_before_the_clash(&k, saved);
             let by = s.model.state_before(k.base).body(&k.rebuilt).map(|b| b.feature);
             let name = |id: u64| s.doc.feature(id).map_or_else(|| format!("F{id}"), |f| f.name.clone());
             let (by, base) = (by.map(name).unwrap_or_default(), name(k.base));
             (k, by, base)
         })
         .collect();
+    for (k, _, _) in &named {
+        if let Some(f) = s.doc_mut().feature_mut(k.base) {
+            f.body_names = vec![k.body.clone()];
+        }
+    }
     s.hide_rebuilt(named.iter().map(|(k, _, _)| (k.base, k.rebuilt.clone())).collect());
     let mut said = Vec::new();
     for (k, by, base) in named {

@@ -1119,3 +1119,30 @@ fn a_design_read_for_the_command_line_has_the_body_once() {
     assert_eq!(volumes(&s).len(), 1);
     assert!(s.undo.is_empty() && s.rebuilt_differently(&saved).is_empty());
 }
+
+/// What the older version did to its copy stays: moved and renamed, and joined into another body.
+#[test]
+fn what_an_older_version_did_to_its_copy_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |s| {
+        s.execute("solid.move", &json!({"bodies": ["Block"], "translate": [0, 0, 5]})).unwrap();
+        s.execute("body.rename", &json!({"bodies": ["Block"], "name": "Post"})).unwrap();
+    });
+    for (mut s, said) in opened_both_ways(&path) {
+        let now = volumes(&s);
+        assert!(now.len() == 1 && now[0].0 == "Post" && (now[0].1 - 6000.0).abs() < 1e-6, "{now:?}: {said}");
+        let low = s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["bbox"]["min"][2].as_f64().unwrap();
+        assert!((low - 5.0).abs() < 1e-6, "moved: {low}");
+    }
+    let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |s| {
+        let other = json!({"body_name": "Other", "corner": [10, 0, 0], "length": 10, "width": 20, "height": 30, "operation": "new"});
+        s.execute("solid.box", &other).unwrap();
+        s.execute("solid.combine", &json!({"operation": "join", "target": "Other", "tools": ["Block"]})).unwrap();
+    });
+    for (s, said) in opened_both_ways(&path) {
+        let now = volumes(&s);
+        assert!(now.len() == 1 && now[0].0 == "Other" && (now[0].1 - 12000.0).abs() < 1e-6, "{now:?}: {said}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    }
+    crate::wait_for_kept_designs();
+}
