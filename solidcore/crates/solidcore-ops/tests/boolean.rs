@@ -18811,7 +18811,7 @@ impl Knurl {
     fn about_axis(&self, p: [f64; 3]) -> [f64; 2] {
         let h = Self::dot(p, self.axis);
         let across = [0, 1, 2].map(|i| p[i] - h * self.axis[i]);
-        [Self::dot(across, across).sqrt(), h]
+        [det::sqrt(Self::dot(across, across)), h]
     }
 
     /// The disc's volume: the integral of pi r^2 along the axis over its outline, whose lines
