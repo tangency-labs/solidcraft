@@ -8121,6 +8121,66 @@ mod tests {
         assert!(DeleteFaceOptions::default().do_region_nesting);
     }
 
+    /// solidcraft#33240: the region an opening lies in. A block of 20 with a cavity of 8 has three
+    /// regions: the infinite one, the material and the cavity's void. No edge is open. With a wall
+    /// of the cavity deleted the material has joined the void, and the opening lies in that one:
+    /// two regions are left, and it is not the infinite one. With a face of the outside deleted
+    /// instead it is the infinite one. With one opening in each of two blocks, one in a cavity and
+    /// one outside, no single region holds them.
+    #[test]
+    fn an_opening_lies_in_the_region_of_the_shell_it_is_cut_in() {
+        use crate::boolean::api_brep::{boolean_difference, boolean_union};
+        use crate::primitive::api_primitives::create_box;
+
+        // the block, and a block of 5 beside it where `two`
+        let hollow_block = |k: &mut Kernel, two: bool| {
+            let block = create_box(k, Point3::ZERO, 20.0, 20.0, 20.0).unwrap();
+            let cavity = create_box(k, Point3::new(6.0, 6.0, 6.0), 8.0, 8.0, 8.0).unwrap();
+            let hollow = boolean_difference(k, block, cavity).unwrap();
+            if two {
+                let beside = create_box(k, Point3::new(30.0, 0.0, 0.0), 5.0, 5.0, 5.0).unwrap();
+                boolean_union(k, hollow, beside).unwrap()
+            } else {
+                hollow
+            }
+        };
+        // deletes the face square to x at `x`
+        let open_at = |k: &mut Kernel, b: &mut Brep, x: f64| {
+            let found = p1::faces(b, None).unwrap().into_iter().find(|&f| {
+                let bx = crate::query::api_queries::face_bounding_box(k, b, f, true).unwrap();
+                (bx.min().x - x).abs() < 1e-6 && (bx.max().x - x).abs() < 1e-6
+            });
+            let f = found.unwrap();
+            b.set_editing_enabled(true);
+            with_kernel_callbacks(k, b, |k, b, env| {
+                let mut marks = Marks::default();
+                delete_face(k, b, env, &mut marks, f, DeleteFaceOptions::default())
+            })
+            .unwrap();
+            b.set_editing_enabled(false);
+            b.refresh_cached_topology();
+        };
+
+        let mut k = Kernel::default();
+        let mut b = hollow_block(&mut k, false);
+        assert_eq!(p1::regions(&b, None).unwrap().len(), 3);
+        assert_eq!(opening_region(&b).unwrap(), None);
+        open_at(&mut k, &mut b, 14.0);
+        let opened = opening_region(&b).unwrap().unwrap();
+        assert_ne!(Some(opened), b.infinite_region());
+        assert_ne!(b.region(opened).unwrap().is_void(), 0);
+        assert_eq!(p1::regions(&b, None).unwrap().len(), 2);
+
+        let mut b = hollow_block(&mut k, false);
+        open_at(&mut k, &mut b, 20.0);
+        assert_eq!(opening_region(&b).unwrap(), b.infinite_region());
+
+        let mut b = hollow_block(&mut k, true);
+        open_at(&mut k, &mut b, 14.0);
+        open_at(&mut k, &mut b, 35.0);
+        assert_eq!(opening_region(&b).unwrap(), None);
+    }
+
     #[test]
     fn turn_to_nurbs_of_an_empty_brep_is_a_no_op() {
         let mut k = Kernel::default();

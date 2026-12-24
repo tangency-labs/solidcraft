@@ -18462,28 +18462,33 @@ impl Boss {
             - self.inside(r, f, t)
     }
 
-    /// The faces, edges and vertices of that shell. The plate has 6, 12 and 8. A boss of `n`
+    /// The faces, edges and vertices of the plate with the boss moved in by `t`: its own at
+    /// `t = 0`, its closed hollow's else. The plate has 6, 12 and 8. A boss of `n`
     /// corners, `m` rounded: `n + m` walls and as many foot faces, a top; `n + m` edges on each
     /// of its three rings, up its walls and down its foot; `n + m` vertices on each ring. The
     /// hollow has no upright rounds from `t = r` on (its walls and top have `n` sides), but
     /// keeps the `m` corners of the foot, three-sided: past `t = r` a mitre runs from the foot of
     /// each sharp upright down to the corner's apex, at `t = r` the two are one point.
-    fn counts(&self, r: f64, t: f64, open: bool) -> [usize; 3] {
+    fn inset_counts(&self, r: f64, t: f64) -> [usize; 3] {
         let n = self.outline.len();
         let m = self.rounded.iter().filter(|&&x| x).count();
         let s = n + m;
-        let outside = [6 + 2 * s + 1, 12 + 5 * s, 8 + 3 * s];
-        let hollow = if t < r {
-            outside
-        } else {
-            let mitres = if t > r { m } else { 0 };
-            // the floor's ring; down the foot; the mitres; the walls' feet; the uprights; the top
-            [
-                6 + 2 * n + m + 1,
-                12 + s + (n + m) + mitres + 3 * n,
-                8 + s + mitres + 2 * n,
-            ]
-        };
+        if t < r {
+            return [6 + 2 * s + 1, 12 + 5 * s, 8 + 3 * s];
+        }
+        let mitres = if t > r { m } else { 0 };
+        // the floor's ring; down the foot; the mitres; the walls' feet; the uprights; the top
+        [
+            6 + 2 * n + m + 1,
+            12 + s + (n + m) + mitres + 3 * n,
+            8 + s + mitres + 2 * n,
+        ]
+    }
+
+    /// The faces, edges and vertices of the shell by `t`: the boss's own and its hollow's
+    /// ([`Self::inset_counts`]).
+    fn counts(&self, r: f64, t: f64, open: bool) -> [usize; 3] {
+        let (outside, hollow) = (self.inset_counts(r, 0.0), self.inset_counts(r, t));
         let mut all = [0; 3];
         for (sum, (x, y)) in all.iter_mut().zip(outside.into_iter().zip(hollow)) {
             *sum = x + y;
@@ -18628,6 +18633,41 @@ fn a_boss_with_a_sharp_or_a_slanted_upright_shells_past_its_rounds() {
         let misses = footed_boss_misses(&boss, 4.0, 2.5, None, &[4.0, 5.5]);
         assert!(misses.is_empty(), "{name}: {}", misses.join("\n"));
     }
+}
+
+/// solidcraft#33240: the whole body moved in ([`offset_solid`]) by less than its uprights' radius
+/// and by more: the body left is the closed shell's hollow as a solid, so its volume is the plate's
+/// block less `t` on each of its six sides, and the boss's part over it ([`Boss::inside`]).
+#[test]
+fn a_boss_with_a_rounded_foot_moves_in_past_its_upright_rounds() {
+    all_fixes();
+    let (boss, r, f) = (Boss::block(true), 4.0, 2.5);
+    let made = footed_boss(&boss, r, f);
+    let first = order(&made);
+    let [l, w, h] = FOOT_PLATE;
+    let mut misses = Vec::new();
+    for t in [3.9, 4.1, 5.5] {
+        let (body, _) = made.copy_with_order(&first).unwrap();
+        if let Err(e) = offset_solid(&body, -t, false) {
+            misses.push(format!("by {t}: {e:?}"));
+            continue;
+        }
+        let want = (l - 2.0 * t) * (w - 2.0 * t) * (h - 2.0 * t) + boss.inside(r, f, t);
+        let counts = boss.inset_counts(r, t);
+        let (got, found) = (volume(&body), body.counts().unwrap());
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        if !body.is_manifold_solid().unwrap()
+            || report.failures != 0
+            || rel(got, want) >= 1e-8
+            || found != counts
+        {
+            misses.push(format!(
+                "by {t}: {got} for {want}, {found:?} for {counts:?}, {} failures {}",
+                report.failures, report.text
+            ));
+        }
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
 /// solidcraft#33240: a wall of 10.5 leaves no hollow in a boss 20 wide, but it does leave one in
