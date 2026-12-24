@@ -53,7 +53,7 @@ These are the shapes of the commands a part build needs, so an agent rarely has 
   - The `length` role of `slot.overall` is the overall length. The arc centres are at ±(length/2 - width/2).
   - After `length` and `width`, 3 dof remain. To remove them, dimension `origin` to `a1.center` horizontally and vertically, and `origin` to `a2.center` vertically. For a slot along Y the solver refuses that last dimension as over-constraining; dimension `a2.center` horizontally instead.
   - `sketch.slot.center_point` creates no centre point. Dimension an arc centre instead.
-- **Circles:** `sketch.circle.center` creates `c1` and `c1.center`, and no `p` point.
+- **Circles** in an empty sketch start at `c1`. With `center:[20,20]`, `sketch.circle.center` creates `c1.center` without using a numbered point. With `center:["W/2","20"]` and `W` a parameter, the centre is `p1` and the command creates no `c1.center`.
 - **Dimensions** share the `k` counter with constraints.
 - **Constraints can add curves:** a constraint about an axis, such as `sketch.constraint.symmetry` with `line:"y"`, adds a construction line and so takes the next `l` id. Read `created` before you count further.
 - **Symmetry of two lines:** pass `mode:"lines"` to mirror the lines while letting their endpoints slide. Pass `mode:"endpoints"` or omit `mode` to mirror the endpoints in pairs.
@@ -69,7 +69,7 @@ These are the shapes of the commands a part build needs, so an agent rarely has 
 {"command":"sketch.dimension","params":{"entities":["c1","c2"],"value":"3"}}
 ```
 
-A line, a point or another circle with a circle or arc measures to its edge (0 is tangent, or the point on the circle); two circles measure between their edges (the overlap when they cross, the thinnest wall when one is inside the other). Give the centre point (`c1.center`) for the distance to the centre.
+A line, a point or another circle with a circle or arc measures to its edge (0 is tangent, or the point on the circle); two circles measure between their edges (the overlap when they cross, the thinnest wall when one is inside the other). For the distance to the centre, give the centre point's id (such as `c1.center`).
 
 Distances are unsigned. Draw the geometry on the correct side first, and the dimension keeps it there.
 
@@ -210,7 +210,7 @@ solidcraft-cli commands --id solid.extrude                      # one command's 
 | Error text | Fix |
 |---|---|
 | `... is not available right now: no sketch is being edited` | Run `sketch.create` or `sketch.edit {sketch}` first, or name the sketch in the command's `sketch` parameter. |
-| `unknown sketch entity 'p1'` | Use the ids from `created`. A circle's centre is `c1.center`. |
+| `unknown sketch entity 'p1'` | Read new point ids from `created.points`. For a circle, check the curve's `center` id in `sketch.inspect`. |
 | `the corner must join exactly two lines` | The point is not a corner of exactly two lines (where more meet, construction lines are left out first). The message names any projected or construction lines it left out. Use the `{a, b}` form, or for a projected line `sketch.break_link` first. |
 | `` `cs_diameter` must be a number or an expression `` | Countersinks need `cs_diameter` and `cs_angle`, even with `clearance`. |
 | `unsupported dimension role for this creator` | Check the roles table above. |
