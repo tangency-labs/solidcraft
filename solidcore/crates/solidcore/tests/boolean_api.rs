@@ -3744,6 +3744,42 @@ fn a_wedge_whose_side_leaves_a_shared_corner_at_a_shallow_angle_joins_its_plate(
     }
 }
 
+/// tangency-labs/solidcraft#31837, the torus less the sphere: what is left of a torus of radii
+/// 30000 and 8000 is the ring outside a sphere of radius 37999.99998 about its centre, 2e-5
+/// thick, at the origin and moved to (100000, -200000, 50000).
+///
+/// Its volume to leading order: at height z the sphere is `g - z^2 (1/r - 1/(R + r)) / 2` inside
+/// the torus, g = 2e-5, which is 0 at h = 0.63666, so the section is `4 h g / 3` = 1.69775e-5
+/// mm^2, and on a circle of 38000 the ring is 4.0536 mm^3. (The next order is h^2 / r^2, 6e-9 of
+/// it.) The ring is a difference of two walls whose own flux is 1e9 times larger, so it is asked
+/// for to a hundredth, not to the integrator's share of a solid's volume.
+#[test]
+fn a_torus_less_a_sphere_just_inside_its_outer_equator_is_the_thin_ring() {
+    for centre in [
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(100_000.0, -200_000.0, 50_000.0),
+    ] {
+        let (major, minor, gap) = (30_000.0_f64, 8_000.0_f64, 2e-5_f64);
+        let h = (2.0 * gap / (1.0 / minor - 1.0 / (major + minor))).sqrt();
+        let expected = 2.0 * PI * (major + minor) * 4.0 * h * gap / 3.0;
+        assert!((expected - 4.0536).abs() < 1e-3, "{expected}");
+        let mut k = Kernel::default();
+        let torus = api::create_torus(&mut k, centre, major, minor).unwrap();
+        let sphere = api::create_sphere(&mut k, centre, major + minor - gap).unwrap();
+        let mut ring = boolean_difference(&mut k, torus, sphere)
+            .unwrap_or_else(|e| panic!("centre {centre:?}: {e}"));
+        assert!(
+            solidcore::topology::brep::p2::is_manifold_solid(&ring).unwrap(),
+            "centre {centre:?}: not a closed manifold solid"
+        );
+        let volume = volume_of(&k, &mut ring);
+        assert!(
+            (volume - expected).abs() <= 0.01 * expected,
+            "centre {centre:?}: volume {volume}, expected {expected}"
+        );
+    }
+}
+
 /// tangency-labs/solidcraft#31837: a torus about z (radii R and r) and a sphere of radius s on
 /// its centre, whose surface passes `gap` inside the torus's outer equator. They cross in two
 /// circles, z = h and z = -h, and between them each lies within `gap` of the other along a thin
