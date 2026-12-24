@@ -412,6 +412,32 @@ fn a_solid_that_passes_through_itself_is_not_taken_instead() {
     assert!(made.as_ref().is_err_and(|e| e.to_string().contains("loft walls cross")), "{made:?}");
 }
 
+/// Nor where the wall that passes through the others is nearly flat: through these five circles on
+/// one axis (height and radius in mm), 0.69.0 made a wall whose profile crosses itself at radius 5.730,
+/// height 16.344. It climbs by only about 0.025 mm in 1 mm there, so a level cut runs almost along
+/// it. The kernel's check refuses the new spacing's.
+#[test]
+fn a_solid_that_passes_through_itself_in_a_nearly_flat_wall_is_not_taken_instead() {
+    let mut s = crate::session();
+    let mut picked = vec![];
+    let rounds = [
+        (0.0, 16.679454973799757),
+        (0.8103700541571519, 20.10225646666727),
+        (13.601828178352466, 12.850492807803498),
+        (16.43892965753542, 4.9479790303660645),
+        (16.988303056577603, 27.920669402267638),
+    ];
+    for (i, (z, radius)) in rounds.into_iter().enumerate() {
+        let name = format!("Round{i}");
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+        run(&mut s, "sketch.finish", json!({}));
+        picked.push(json!({"sketch": name}));
+    }
+    let made = s.execute("solid.loft", &json!({"sections": picked, "body_name": "Flat"}));
+    assert!(made.as_ref().is_err_and(|e| e.to_string().contains("check refuses")), "{made:?}");
+}
+
 /// However little they do: between these slots (height, middle, half the length of the straight
 /// sides and the radius of the ends, mm), 0.69.0 made walls that turn back by 0.026 mm between the
 /// second and the third, 1 mm apart, and an edge runs through a wall there. The kernel's check

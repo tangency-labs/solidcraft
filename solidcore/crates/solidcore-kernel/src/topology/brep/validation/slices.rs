@@ -40,6 +40,11 @@ const LINES: [f64; 3] = [0.5, 0.21, 0.83];
 /// at a sharp edge can cross again a hair from it, each true to the edge within its tolerance.
 const LEAST_DEPTH: f64 = 1e-3;
 
+/// The cosine between a line and a face's normal up to which the line is taken to meet the face
+/// along a tangent. A wall that lies nearly in the plane of the cut is told: how far off the line
+/// may meet it, the tolerance over this cosine, is reckoned with ([`in_turn`]).
+const LEAST_LEAVING: f64 = 1e-3;
+
 /// Into how many pieces a curve is parted to be met with itself.
 const PARTS: u32 = 6;
 
@@ -273,7 +278,8 @@ fn in_turn(
     let far = d * far;
     let line = Curve::from(Line::from_points(p - far, p + far, 3));
     let over = line.natural_interval();
-    let mut hits: Vec<(f64, bool)> = Vec::new();
+    // Where the line meets a face, whether it leaves the solid there, and how far off that may be.
+    let mut hits: Vec<(f64, bool, f64)> = Vec::new();
     for c in cuts {
         let met = curve_contacts(k, &line, &over, &c.curve, &c.interval, tol)?;
         if !met.stretches.is_empty() {
@@ -290,10 +296,10 @@ fn in_turn(
                 return Ok(true);
             };
             let leaves = out.dot(d);
-            if leaves.abs() <= min_crossing_sin() {
+            if leaves.abs() <= LEAST_LEAVING {
                 return Ok(true);
             }
-            hits.push(((q - p).dot(d), leaves > 0.0));
+            hits.push(((q - p).dot(d), leaves > 0.0, tol / leaves.abs()));
         }
     }
     hits.sort_by(|x, y| x.0.total_cmp(&y.0));
@@ -302,14 +308,14 @@ fn in_turn(
     if hits.len() % 2 != 0
         || hits
             .windows(2)
-            .any(|w| matches!(w, [x, y] if y.0 - x.0 <= depth))
+            .any(|w| matches!(w, [x, y] if y.0 - x.0 <= depth.max(x.2 + y.2)))
     {
         return Ok(true);
     }
     Ok(hits
         .iter()
         .enumerate()
-        .all(|(i, (_, leaves))| *leaves == (i % 2 != 0)))
+        .all(|(i, (_, leaves, _))| *leaves == (i % 2 != 0)))
 }
 
 /// The unit normal out of the solid of face `f` at `at`; `None` where it is not told.
