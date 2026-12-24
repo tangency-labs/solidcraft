@@ -6616,6 +6616,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         {
             *normal = *kept;
         }
+        // A cut by sketch curves keeps how it cuts a spline through an edit: one saved with an
+        // edge per span keeps them, and so what is built on them.
+        if let (FeatureKind::SplitFace { sketch: Some(_), whole_curves: was, .. }, FeatureKind::SplitFace { whole_curves, .. }) =
+            (&old.kind, &mut kind)
+        {
+            *whole_curves = *was;
+        }
+        if let (FeatureKind::SurfaceTrim { curves: Some(was), .. }, FeatureKind::SurfaceTrim { curves: Some(now), .. }) = (&old.kind, &mut kind) {
+            now.whole_curves = was.whole_curves;
+        }
         // A split by a sketch saved before a closed 3D curve cut only where it lies keeps its
         // whole sweep, and so the pieces built on, until an edit gives it a direction.
         if let (FeatureKind::SplitFace { swept_through: true, .. }, FeatureKind::SplitFace { sketch: Some(_), direction: None, swept_through, .. }) =

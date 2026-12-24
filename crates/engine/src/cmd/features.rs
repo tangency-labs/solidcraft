@@ -7899,6 +7899,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             wires: Vec::new(),
             direction: None,
             drawn_polylines: false,
+            whole_curves: false,
             swept_through: false,
         }
     } else if p.get("sketch").is_some_and(|v| !v.is_null()) {
@@ -7938,6 +7939,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             wires,
             direction,
             drawn_polylines: false,
+            whole_curves: true,
             swept_through: false,
         }
     } else {
@@ -7953,6 +7955,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             wires: Vec::new(),
             direction: None,
             drawn_polylines: false,
+            whole_curves: false,
             swept_through: false,
         }
     };

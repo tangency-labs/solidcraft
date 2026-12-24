@@ -26,6 +26,7 @@
 //! Each changes the body it is given, as the kernel does; a refused or failed one leaves it as
 //! it came in ([`crate::session`]'s edit wrapper).
 
+use solidcore::curve::curve::CurveKind;
 use solidcore::error::offset::OffsetFailure;
 use solidcore::error::{ErrorKind, Reason};
 use solidcore::geom::attribute::{ids, Attribute, Behavior};
@@ -59,12 +60,13 @@ use solidcore::topology::brep::local_events::{
 use solidcore::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::sheet::turn_over_sheet;
-use solidcore::{Brep, EntityRef, FaceId, Kernel, SolidError, Vec3};
+use solidcore::{Brep, EdgeId, EntityRef, FaceId, Kernel, SolidError, Vec3};
 
 use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Proof};
 use crate::error::status as kernel_status;
 use crate::order::{self, Order};
 use crate::session::{read_body, with_body, with_body_proof};
+use crate::trim::{cut_edges, KernelCutAt};
 use crate::{EdgeCloses, Error, OffsetRefusal, RecordEntity, Result, Unsoundness};
 
 use solidcore::offset::draft::drafted_through;
@@ -1541,12 +1543,78 @@ fn faces_move_refused(exec: &OffsetFacesExecutive) -> Option<Error> {
 /// manifold solid; [`Error::NotSolid`] for a symmetric wall on a sheet with a cone's tip on its
 /// rim, or that half the thickness back folds onto one; the kernel's refusals; those of [`finish_closed`].
 pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
+    thicken_sheet(body, thickness, symmetric, false)
+}
+
+/// [`thicken`] with the sheet's rim edges first cut at their joints ([`has_rim_joints`]), so each
+/// stretch between two joints gets a side wall of its own: for a caller whose check refuses the
+/// one wall along the whole edge. That wall is ruled between the edge and its offset, which need
+/// not run at the same pace, and it can then turn sharply at a joint the edge itself passes
+/// smoothly.
+///
+/// # Errors
+/// Those of [`thicken`]; [`Error::NoEffect`] where no rim edge has a joint to cut at.
+pub fn thicken_by_joints(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
+    thicken_sheet(body, thickness, symmetric, true)
+}
+
+/// Whether a rim edge (one face only) of `body` is a B-spline of degree two or more with a
+/// joint inside it: a knot of multiplicity its degree or more, where one span's Bezier piece ends
+/// and the next begins.
+///
+/// # Errors
+/// The kernel's: edges or curves that cannot be read.
+pub fn has_rim_joints(body: &Body) -> Result<bool> {
+    read_body("has_rim_joints", body, |k, b| {
+        Ok(!rim_joints(k, b)?.is_empty())
+    })
+}
+
+/// The points of `b`'s rim edges at the joints [`has_rim_joints`] tells of, each with its edge.
+fn rim_joints(k: &Kernel, b: &Brep) -> solidcore::Result<Vec<(EdgeId, solidcore::math::Point3)>> {
+    let mut joints = Vec::new();
+    for e in solidcore::topology::brep::p1::edges(b, None)? {
+        if !solidcore::topology::edgeuse::p1::edge_is_lamina(b, e)? {
+            continue;
+        }
+        let Some(curve) = solidcore::topology::edge::curve(b, e)? else {
+            continue;
+        };
+        if !matches!(curve.kind(), CurveKind::BSpline(_)) {
+            continue;
+        }
+        let degree = curve.degree()?;
+        if degree < 2 {
+            continue;
+        }
+        let used = solidcore::topology::edge::interval(b, e)?;
+        let (knots, multiplicities) = curve.knots(k, None)?;
+        for (&t, &m) in knots.iter().zip(&multiplicities) {
+            if m >= degree && t > used.min() && t < used.max() {
+                joints.push((e, curve.evaluate_point(k, t)?));
+            }
+        }
+    }
+    Ok(joints)
+}
+
+/// [`thicken`], or (`by_joints`) [`thicken_by_joints`].
+fn thicken_sheet(body: &Body, thickness: f64, symmetric: bool, by_joints: bool) -> Result<()> {
     if !distance_ok(thickness) {
         return Err(Error::Argument);
     }
     with_body("SmApiShellBrepFull", body, |k, b| {
         if is_manifold_solid(b)? {
             return Ok(Err(Error::Argument));
+        }
+        if by_joints {
+            let joints: Vec<_> = rim_joints(k, b)?
+                .into_iter()
+                .map(|(e, p)| (e, KernelCutAt::Point(p)))
+                .collect();
+            if !cut_edges(k, b, &joints)?.made {
+                return Ok(Err(Error::NoEffect));
+            }
         }
         // a thickened sheet must be a closed solid, whatever the sheet
         let expect = Expect::SOLID;

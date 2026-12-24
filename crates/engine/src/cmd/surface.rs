@@ -1791,7 +1791,12 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
                     (Some(d), false)
                 }
             };
-            (xy(), None, None, Some(TrimCurves { sketch: SketchId(sketch), curves: ids, direction: direction.map(Dir), face_normal }))
+            (
+                xy(),
+                None,
+                None,
+                Some(TrimCurves { sketch: SketchId(sketch), curves: ids, direction: direction.map(Dir), face_normal, whole_curves: true }),
+            )
         }
         (None, None) => (plane_param(s, p.get("plane"), cmd)?, None, None, None),
     };

@@ -2525,6 +2525,11 @@ pub enum FeatureKind {
         /// splits leave it off.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         drawn_polylines: bool,
+        /// With `sketch`: each spline cuts flat faces as one edge where it can, not one per
+        /// span. Off in designs saved before this, so that what is built on a span's edge or
+        /// face still finds it; new splits turn it on, and an edit keeps what the split had.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole_curves: bool,
         /// With 3D curves and no `direction`: a closed curve lying on the faces cuts them
         /// everywhere its sweep meets them (the far side of a cylinder too), not along itself
         /// only. Only designs saved before that set it, so they rebuild as they were saved; new
@@ -5445,6 +5450,11 @@ pub struct TrimCurves {
     /// the sketch lies. `direction` then has no say.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub face_normal: bool,
+    /// Each spline cuts a flat sheet as one edge where it can, not one per span. Off in designs
+    /// saved before this, so that what is built on a span's edge or face still finds it; new
+    /// trims turn it on, and an edit keeps what the trim had.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_curves: bool,
 }
 
 /// What of the tool body cuts in a Split Body by a face (#9305).
