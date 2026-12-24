@@ -1670,8 +1670,10 @@ fn a_reduced_strip_round_saved_by_0_69_0_keeps_its_size() {
 
 /// `boss-foot-round-reduce-0.69.0.sc`, saved by SolidCraft 0.69.0: an 80 x 80 x 20 block with a
 /// boss of radius 10 on it and one of radius 4 joined 7 from its middle, 1 mm past its side, the
-/// foot of both rounded 1.5 with fit reduce, which gave 0.999. This version gives another size,
-/// still a reduced one, so what decides is not whether the size asked for builds.
+/// foot of the first rounded 1.5 with fit reduce, which gave 0.999. This version runs the round on
+/// behind the small boss, so a new one of 1.5 builds whole, and only one higher than the 10 mm boss
+/// is reduced, to 10. The saved round keeps its size beside both. The volumes are the exact ones:
+/// the round's section integrated round the big boss, less what lies inside the small one.
 #[test]
 fn a_reduced_foot_round_saved_by_0_69_0_keeps_its_size_though_a_new_one_is_reduced_too() {
     let (mut s, said) = opened_as_saved("boss-foot-round-reduce-0.69.0.sc");
@@ -1687,8 +1689,87 @@ fn a_reduced_foot_round_saved_by_0_69_0_keeps_its_size_though_a_new_one_is_reduc
     }
     let mut fresh = Session::new(doc);
     let now = volume(&mut fresh);
-    assert!(radii(&fresh, "Foot round").is_some_and(|r| r.iter().all(|r| *r > 0.9995 && *r < 1.5)), "{:?}", radii(&fresh, "Foot round"));
+    has_volume(&mut fresh, 131214.783408, "a new round of 1.5");
+    assert_eq!((radii(&fresh, "Foot round"), warning(&fresh, "Foot round").as_str()), (None, ""), "nothing reduced");
+    run(&mut fresh, "timeline.edit", json!({"feature": "Foot round", "set": {"radius": "12"}}));
+    has_volume(&mut fresh, 132802.816098, "a new round of 12, reduced to 10");
+    assert!(radii(&fresh, "Foot round").is_some_and(|r| !r.is_empty() && r.iter().all(|r| *r == 10.0)), "{:?}", radii(&fresh, "Foot round"));
+    let said = warning(&fresh, "Foot round");
+    assert!(said.contains("the radius is reduced to 10 mm") && said.contains("the largest that fits"), "{said}");
     stays_as_saved_until_its_size_changes("boss-foot-round-reduce-0.69.0.sc", "Foot round", 0.999, saved, now);
+}
+
+/// `boss-foot-round-reduce-turned-0.70.0.sc`, saved by SolidCraft 0.70.0: the body of
+/// `boss-foot-round-reduce-0.69.0.sc` with the small boss at 45 degrees and the foot picked opposite
+/// it, asked for 1.5 and rounded 0.999. The foot is then one edge whose round meets itself behind
+/// the small boss. Given 1.6 it builds whole, with its tangent chain and without, and still does
+/// with the big boss 2 mm taller, which adds pi 10^2 x 2.
+#[test]
+fn a_reduced_foot_round_saved_by_0_70_0_builds_at_another_radius_and_height() {
+    let (mut s, said) = opened_as_saved("boss-foot-round-reduce-turned-0.70.0.sc");
+    assert!(!said.contains("differently"), "{said}");
+    assert_eq!(radii(&s, "Foot round"), Some(vec![0.999]));
+    let errors = |s: &Session| s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+    let mut taller = opened_as_saved("boss-foot-round-reduce-turned-0.70.0.sc").0;
+    run(&mut taller, "timeline.edit", json!({"feature": "Boss", "set": {"height": "12"}}));
+    assert_eq!(errors(&taller), Vec::<String>::new(), "a taller boss");
+    has_volume(&mut taller, 131214.783408 + 200.0 * PI, "a taller boss, 1.5 whole");
+
+    let whole = 131218.901882;
+    run(&mut s, "timeline.edit", json!({"feature": "Foot round", "set": {"radius": "1.6"}}));
+    assert_eq!(errors(&s), Vec::<String>::new());
+    has_volume(&mut s, whole, "1.6, whole");
+    assert!(!warning(&s, "Foot round").contains("the radius is reduced to"), "{}", warning(&s, "Foot round"));
+    run(&mut s, "timeline.edit", json!({"feature": "Foot round", "set": {"tangent_chain": false}}));
+    has_volume(&mut s, whole, "1.6 without its tangent chain");
+    run(&mut s, "timeline.edit", json!({"feature": "Boss", "set": {"height": "12"}}));
+    assert_eq!(errors(&s), Vec::<String>::new(), "a taller boss at 1.6");
+    has_volume(&mut s, whole + 200.0 * PI, "a taller boss at 1.6");
+}
+
+/// `three-boss-foot-round-reduce-0.70.0.sc`, saved by SolidCraft 0.70.0: a big boss on a plate with
+/// two bosses of 4 and one of 2 standing out of it by 1.5, 1 and 1. The big boss's seam parts one
+/// arc of its foot in two, and one of the two pieces is picked with the other two arcs, without
+/// their tangent chain, asked for 1.425 and rounded 1. The round run on behind a small boss does not
+/// build there, so it is still reduced: made anew, and with the saved design edited. The big boss
+/// 1 mm taller adds what the small ones leave of its top, 80 x 20 x 2 of plate its own volume, and
+/// another radius past 1 nothing.
+#[test]
+fn a_reduced_round_of_part_of_a_foot_saved_by_0_70_0_is_still_reduced_when_edited() {
+    let saved = 136_550.049_627;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"operation": "new", "body_name": "Part", "corner": [-40, -40, 0], "length": 80, "width": 80, "height": 20}));
+    for (radius, height, x, y) in [
+        (10.0, 26.0, 0.0, 0.0),
+        (4.0, 26.0, -0.030301023286968813, 7.4999387896160705),
+        (4.0, 31.0, -6.260130352976669, -3.132214546250017),
+        (2.0, 31.0, 6.932813797003222, -5.738997548011478),
+    ] {
+        run(&mut s, "solid.cylinder", json!({"radius": radius, "height": height, "base": [x, y, 19], "operation": "join"}));
+    }
+    let edges = json!([
+        [-7.2133776363908675, 6.925834467760264, 20],
+        [-2.3912597732908343, -9.709885514085173, 20],
+        [9.604637409681699, 2.784051046324908, 20],
+    ]);
+    run(&mut s, "solid.fillet", json!({"name": "Foot round", "edges": edges, "radius": 1.425, "fit": "reduce", "tangent_chain": false}));
+    has_volume(&mut s, saved, "made anew");
+    assert!(warning(&s, "Foot round").contains("the radius is reduced to"), "{}", warning(&s, "Foot round"));
+
+    for (feature, set, want) in [
+        ("Boss", json!({"height": "27"}), 136_808.453_406),
+        ("Plate", json!({"length": "82"}), saved + 80.0 * 20.0 * 2.0),
+        ("Foot round", json!({"radius": "1.3"}), saved),
+        ("Foot round", json!({"radius": "2"}), saved),
+    ] {
+        let what = format!("{feature} {set}");
+        let (mut s, said) = opened_as_saved("three-boss-foot-round-reduce-0.70.0.sc");
+        assert!(!said.contains("differently"), "{said}");
+        run(&mut s, "timeline.edit", json!({"feature": feature, "set": set}));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert_eq!(errors, Vec::<String>::new(), "{what}");
+        has_volume(&mut s, want, &what);
+    }
 }
 
 /// `strip-round-reduce-mirrored-0.69.0.sc`, saved by SolidCraft 0.69.0: the block of
@@ -1821,8 +1902,8 @@ fn a_reduced_round_saved_by_0_69_0_follows_a_parameter_and_comes_back() {
 }
 
 /// `boss-foot-round-reduce-radius-parameter-0.69.0.sc`: the body of `boss-foot-round-reduce-0.69.0.sc`
-/// with the radius a parameter. Another radius asked for is reduced as a new fillet's is, with the
-/// usual message, and says what size the round was saved with.
+/// with the radius a parameter. Another radius asked for is built as a new fillet's is, 1.6 whole
+/// and 12 reduced to 10 with the usual message, and says what size the round was saved with.
 #[test]
 fn a_reduced_round_saved_by_0_69_0_whose_radius_parameter_changes_says_so() {
     let (mut s, said) = opened_as_saved("boss-foot-round-reduce-radius-parameter-0.69.0.sc");
@@ -1830,9 +1911,15 @@ fn a_reduced_round_saved_by_0_69_0_whose_radius_parameter_changes_says_so() {
     let saved = volume(&mut s);
     assert_eq!(radii(&s, "Foot round"), Some(vec![0.999, 0.999]));
     run(&mut s, "parameters.change", json!({"name": "rr", "expression": "1.6"}));
+    has_volume(&mut s, 131218.901882, "1.6, whole");
     let said = warning(&s, "Foot round");
-    assert!(said.contains("the radius is reduced to") && said.contains("the largest that fits"), "{said}");
-    assert!(said.contains("from 1.5 mm to 0.999 mm") && said.contains("worked out again"), "{said}");
+    assert!(!said.contains("the radius is reduced to"), "{said}");
+    assert!(said.contains("from 1.5 mm to 0.999 mm") && said.contains("worked out again, now 1.6 mm"), "{said}");
+    run(&mut s, "parameters.change", json!({"name": "rr", "expression": "12"}));
+    has_volume(&mut s, 132802.816098, "12, reduced to 10");
+    let said = warning(&s, "Foot round");
+    assert!(said.contains("the radius is reduced to 10 mm") && said.contains("the largest that fits"), "{said}");
+    assert!(said.contains("from 1.5 mm to 0.999 mm") && said.contains("worked out again, now 10 mm"), "{said}");
     run(&mut s, "parameters.change", json!({"name": "rr", "expression": "1.5"}));
     assert_eq!(radii(&s, "Foot round"), Some(vec![0.999, 0.999]));
     has_volume(&mut s, saved, "1.5 again");
