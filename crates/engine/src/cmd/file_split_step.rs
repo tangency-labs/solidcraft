@@ -18,9 +18,10 @@ use crate::{EngineError, Result, Session};
 const CMD: &str = "file.split_step";
 const STEM_MAX_BYTES: usize = 120;
 
-/// A STEP file the split option applies to (`.step` / `.stp`), not IGES or a native CAD path.
+/// A STEP file the split option applies to (`.step` / `.stp`, or one packed as `.stpZ` or
+/// `.step.gz`), not IGES or a native CAD path.
 pub(super) fn is_step_file(path: &str) -> bool {
-    Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("step") || e.eq_ignore_ascii_case("stp"))
+    solidcraft_io::is_step_file_path(path)
 }
 
 /// What [`write`] put on disk.
@@ -243,7 +244,10 @@ fn file_stem(path: &str, options: &StepOptions) -> String {
     if let Some(n) = options.split_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return sanitize_stem(n);
     }
-    Path::new(path).file_stem().map(|s| sanitize_stem(&s.to_string_lossy())).unwrap_or_else(|| "Part".into())
+    Path::new(solidcraft_io::step_package::unpacked_name(path))
+        .file_stem()
+        .map(|s| sanitize_stem(&s.to_string_lossy()))
+        .unwrap_or_else(|| "Part".into())
 }
 
 /// Safe file-name stem for a product: separators → `_`, drop controls/format/bidi, trim dots and
