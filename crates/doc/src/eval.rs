@@ -32429,9 +32429,9 @@ fn replay_planned(
             if *new_body {
                 tools_per_placement = 1;
             }
-            // Which way its two-sided walls narrow is the rib's own, as it was built.
-            let narrows = if more::rib_narrows_from_bodies(src) {
-                more::rib_narrows(vals, &*targets_as_shown(inputs.before(sources, src)?, src, &["*".to_string()])?, src)?
+            // The sides its walls took are the rib's own, as it was built.
+            let own = if more::rib_copies_keep_sides(src) {
+                more::rib_sides(vals, &*targets_as_shown(inputs.before(sources, src)?, src, &["*".to_string()])?, src)?
             } else {
                 Vec::new()
             };
@@ -32440,7 +32440,7 @@ fn replay_planned(
                     continue;
                 }
                 let m = transform(placement)?;
-                for (t, _) in more::rib_walls(vals, &shown, src, Some(&m), &narrows)? {
+                for (t, _) in more::rib_walls(vals, &shown, src, Some(&m), &own)? {
                     let source = if *new_body {
                         output_slots.push(placement.index);
                         output_seeds.push(seed_bodies.first().cloned().unwrap_or_default());
