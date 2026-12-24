@@ -162,6 +162,7 @@ mod issue_871_tests;
 #[cfg(test)]
 mod join_between_caps_tests;
 pub use solidcore_ops::joint_offset;
+pub use solidcore_ops::with_searched_sizes;
 pub use solidcore_ops::with_voids_kept;
 pub mod loft_blend;
 mod loft_centerline;
@@ -295,6 +296,7 @@ pub use blend::SETBACK_AT_LEAST;
 pub use blend::blend_edge_groups;
 pub use blend::blend_edge_middles;
 pub use blend::blend_edges;
+pub use blend::blend_too_large;
 pub use blend::built_fit_note;
 pub use blend::chamfer_max;
 pub use blend::chamfer_max_why;
@@ -337,7 +339,6 @@ pub use body::COLOUR_NAME_MAX;
 pub use body::CapSignature;
 pub use body::DISPLAY_ANGLE;
 pub use body::DisplayShare;
-pub use body::EdgeBox;
 pub use body::EdgeCurve;
 pub use body::EdgeInfo;
 pub use body::FaceInfo;
@@ -387,6 +388,7 @@ pub use bridge::chain_closes;
 pub use bridge::curve_chain_of_edges;
 pub use bridge::frames;
 pub use bridge::frames_across;
+pub use bridge::open_loop_of_edge;
 pub use bridge::sample_grid;
 pub use bridge::tangent_face_chain_of_faces;
 pub use build::BUILD_PARAMETER_LIMIT;
@@ -593,6 +595,7 @@ pub use point_path::face_section_along;
 pub use point_path::path_segs;
 pub use point_path::piece_points;
 pub use point_path::piece_spans;
+pub use point_path::point_path_outline;
 pub use point_path::point_path_points;
 pub use point_path::project_onto_face;
 pub use point_path::projection_folds;
@@ -638,6 +641,8 @@ pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
 /// What [`chamfers_as_before_scope`] holds.
 pub use solidcore_ops::ChamfersAsBeforeScope;
+/// `[width, asked]` of a chamfer this thread built narrower than asked, forgetting it.
+pub use solidcore_ops::blend::take_narrow_rim_chamfer;
 pub use solidcore_ops::boolean::trim_and_union;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
@@ -803,6 +808,8 @@ pub use surface_kind::FaceSurface;
 pub use surface_kind::FaceSurfaceKind;
 pub use surface_kind::RimCircle;
 pub use surface_kind::RoundFeature;
+pub use surface_kind::Terminal;
+pub use surface_kind::TerminalKind;
 pub use surface_kind::axial_face_section;
 pub use surface_kind::circle_edge_at;
 pub use surface_kind::common_axis;
@@ -826,6 +833,7 @@ pub use surface_kind::same_face_record_surface;
 pub use surface_kind::same_record_surface;
 pub use surface_kind::same_surface;
 pub use surface_kind::sweep_face_count;
+pub use surface_kind::terminals;
 pub use surface_kind::turns_about;
 pub use surface_kind::walls_draft_to;
 pub use surface_kind::weld_section_ends;
@@ -857,6 +865,7 @@ pub use surfaces::extrude_sheet;
 pub use surfaces::extrude_sheet_tapered;
 pub use surfaces::extrude_sheet_whole_curves;
 pub use surfaces::fill_closed_shells;
+pub use surfaces::flat_space_region;
 pub use surfaces::loft_section_closed;
 pub use surfaces::loft_section_spans_plane;
 pub use surfaces::loft_sheet;
@@ -892,6 +901,7 @@ pub use surfaces::sweep_sheet_with;
 pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
 pub use surfaces::{check_round_picks, faces_crossed_from, rounded_parts, sewn_along_whole_edges, sewn_seams};
+pub use surfaces::{loft_space_paired, loft_space_shown};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepOptions;
 pub use sweep_path::SweepOrientation;
@@ -988,9 +998,9 @@ fn offset_cause(refusal: &solidcore_ops::Error) -> Option<solidcraft_kernel_api:
     let solidcore_ops::Error::OffsetRefused { why, .. } = refusal else { return None };
     Some(match why {
         Why::FaceCloses { .. } => Cause::FaceCloses,
-        Why::EdgeVanishes => Cause::EdgeVanishes,
+        Why::EdgeVanishes { .. } => Cause::EdgeVanishes,
         Why::LoopsCross { .. } => Cause::LoopsCross,
-        Why::LoopGapUncertified => Cause::LoopGap,
+        Why::LoopGapUncertified | Why::LoopGapOpen { .. } => Cause::LoopGap,
         Why::Unsound { what: Unsoundness::Check { .. } } => Cause::FailsCheck,
         Why::Unsound { what: Unsoundness::NotManifoldSolid } => Cause::NotManifold,
         _ => return None,
