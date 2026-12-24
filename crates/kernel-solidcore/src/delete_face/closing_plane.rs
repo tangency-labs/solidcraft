@@ -408,7 +408,7 @@ impl<'a> Gap<'a> {
             };
             let named = here.iter().map(|(f, _)| *f).find(|f| self.goes_round(*f, walls, cuts));
             let mut to: Option<Vec3> = None;
-            for (f, wall) in &here {
+            for (_, wall) in &here {
                 let Wall::Round(w) = wall else { continue };
                 let foot = w.foot(arr(p), at, self.tol).map(Vec3::from).ok_or_else(|| named.map_or(Miss::Shape, |f| self.runs_beside(f, closing)))?;
                 if to.is_some_and(|t| t.dist(foot) > self.tol) {
