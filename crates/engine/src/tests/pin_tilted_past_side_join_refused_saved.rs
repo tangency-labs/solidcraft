@@ -141,7 +141,7 @@ fn a_block_a_hair_in_a_rounded_slab_joins_past_both_rounds() {
 /// = 100 long, 80 x 20, with a curvature-continuous round of 5 along one side of its top and a round of
 /// 2 over the end beside it, and a 40 x 40 x 15 tower joined to its top and split off again at its foot.
 /// 0.70.0 left a face 0.009 long and 0.00005 wide on the slab where the two rounds meet its top: 11
-/// faces. The slab built now has 10 and the same volume.
+/// faces, of which Measure leaves that one out. The slab built now has 10 and the same volume.
 ///
 /// The leftover is no change of shape: the design opens without a message, and the slab follows `L`. At
 /// 110 it holds 10 times its end's area more, 1594.634954566 mm² (measured by 0.70.0: 80 x 20 less the
@@ -152,7 +152,7 @@ fn a_slab_saved_with_a_leftover_face_still_follows_its_length() {
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
     let slab = 159_380.092_048_157_8;
-    holds(&mut s, "shown as saved", &[("A", 24_000.0, 6), ("A (1)", slab, 11)]);
+    holds(&mut s, "shown as saved", &[("A", 24_000.0, 6), ("A (1)", slab, 10)]);
     let said = s.settle_recheck(true).join(" ");
     assert!(!said.contains("came out differently"), "{said}");
     run(&mut s, "parameters.change", json!({"name": "L", "expression": "110 mm"}));

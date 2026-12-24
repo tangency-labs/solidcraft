@@ -58,6 +58,8 @@ const FOLLOWS_ITS_CURVE: &str = "a flat side now follows the curve it was drawn 
 /// How the difference starts that [`changed_size`] finds in the area, and the one in the volume.
 const CHANGED_AREA: &str = "its changed faces have an area of ";
 const CHANGED_VOLUME: &str = "volume ";
+/// The longest (mm) an edge of a leftover may be ([`only_leftovers`]).
+const SPECK: f64 = 0.1;
 /// How many rim points of a face its inside points are spread towards.
 const MAX_SPREAD: usize = 4;
 /// How many nearby members a point is put to the exact solve against, one at a time, before all.
@@ -116,20 +118,21 @@ fn changed_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> O
     ((ma.volume - mb.volume).abs() > volume_tol).then(|| format!("{CHANGED_VOLUME}{:.3} mm³ saved, {:.3} mm³ rebuilt", ma.volume, mb.volume))
 }
 
-/// The corners of `a` and of `b` that the other has not got, where the two bodies, with other counts
+/// The corners of `a` and of `b` that the other has not got, where the two solids, with other counts
 /// of faces, edges and corners, may still be one shape: without the faces of either that are
 /// [`leftover`] they have as many faces (the counts are of faces and shells), as many shells and the
-/// same volume ([`changed_volume`]), and every such corner lies on an edge of the other. A Join or a Split Body can leave
-/// such a face, or cut an edge in short pieces, where another build does not. That the edges and the
-/// faces lie on each other is looked at after this, as for any two bodies. `None` where they differ
-/// by more, or cannot be measured.
+/// same volume ([`changed_volume`]), and every such corner lies on an edge of the other and has
+/// another corner of its own body within [`SPECK`]. A Join or a Split Body can leave such a face, or
+/// a short piece of an edge, where another build does not. That the edges and the faces lie on each
+/// other is looked at after this, as for any two bodies. `None` where they differ by more, or cannot
+/// be measured, and for a surface, which has no volume to compare.
 fn only_leftovers(
     a: &solidcraft_kernel::Body,
     b: &solidcraft_kernel::Body,
     ca: (usize, usize),
     cb: (usize, usize),
 ) -> Option<(Vec<usize>, Vec<usize>)> {
-    if ca.1 != cb.1 || changed_volume(a, b).is_some() {
+    if a.is_surface() || b.is_surface() || ca.1 != cb.1 || changed_volume(a, b).is_some() {
         return None;
     }
     let tol = body_tolerance(a).max(body_tolerance(b));
@@ -146,16 +149,22 @@ fn only_leftovers(
         let of_mine: Vec<usize> =
             (0..mine.len()).filter(|v| mine.get(*v).is_some_and(|p| !theirs.iter().any(|q| dist(*p, *q) <= tol + BASE_TOL))).collect();
         let on = Target::edges(other);
-        of_mine.iter().all(|v| mine.get(*v).is_some_and(|p| on.holds(*p, tol))).then_some(of_mine)
+        let short = |v: usize, p: [f64; 3]| mine.iter().enumerate().any(|(i, q)| i != v && dist(p, *q) <= SPECK);
+        of_mine.iter().all(|v| mine.get(*v).is_some_and(|p| short(*v, *p) && on.holds(*p, tol))).then_some(of_mine)
     };
     Some((missing(&pa, &pb, b)?, missing(&pb, &pa, a)?))
 }
 
-/// Whether face `face` of `body` is too narrow to be a shape of its own: its area is no more than
-/// `tol` times the length of its rim, and it lies wholly within `tol` of the faces beside it.
+/// Whether face `face` of `body` is too small to be a shape of its own: no edge of it is longer than
+/// [`SPECK`], its area is no more than `tol` times the length of its rim, and it lies wholly within
+/// `tol` of the faces beside it. A strip as narrow along a whole side is one, and is reported.
 fn leftover(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usize>], tol: f64) -> bool {
     let Some(rim) = edges_of.get(face) else { return false };
-    let around: f64 = rim.iter().map(|e| edge_length(body, *e)).sum();
+    let lengths: Vec<f64> = rim.iter().map(|e| edge_length(body, *e)).collect();
+    if lengths.iter().any(|length| *length > SPECK) {
+        return false;
+    }
+    let around: f64 = lengths.iter().sum();
     let Some(area) = body.face_area(face).ok().flatten() else { return false };
     if area > tol * around {
         return false;
