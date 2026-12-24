@@ -1641,6 +1641,127 @@ fn a_copied_component_gives_its_cut_bodys_name_to_the_largest_piece() {
     }
 }
 
+/// #37253, the issue's wheel: a rim (a ring of radius 66 and 63, 3 high), a hub (radius 12), and
+/// filleted spokes from the hub to the rim, which touch the hub only along a line, patterned
+/// around the axis, then a Move on `Wheel`.
+fn spoked_wheel(s: &mut Session, count: u32) {
+    wheel_with_one_spoke(s, 3);
+    pattern_the_spoke(s, count);
+}
+
+/// [`spoked_wheel`] up to the join of its first spoke, `J`, with a hub `hub_height` high.
+fn wheel_with_one_spoke(s: &mut Session, hub_height: u32) {
+    run(s, "solid.cylinder", json!({"radius": 66, "height": 3, "axis": "Y", "body_name": "Wheel"}));
+    run(s, "solid.cylinder", json!({"radius": 63, "height": 3, "axis": "Y", "operation": "cut", "targets": ["Wheel"]}));
+    run(s, "solid.cylinder", json!({"radius": 12, "height": hub_height, "axis": "Y", "operation": "join", "targets": ["Wheel"]}));
+    run(s, "solid.box", json!({"corner": [12.0, 0.5, -1.25], "length": 52, "width": 2, "height": 2.5, "body_name": "Spoke", "name": "SpokeF"}));
+    let edges = json!([[42.0, 0.5, -1.25], [42.0, 2.5, -1.25], [42.0, 0.5, 1.25], [42.0, 2.5, 1.25]]);
+    run(s, "solid.fillet", json!({"edges": edges, "radius": 0.5}));
+    run(s, "solid.combine", json!({"target": "Wheel", "tools": ["Spoke"], "operation": "join", "name": "J"}));
+}
+
+/// The rest of [`spoked_wheel`]: the pattern `Spokes` and the Move.
+fn pattern_the_spoke(s: &mut Session, count: u32) {
+    run(s, "solid.pattern.circular", json!({"features": ["SpokeF", "J"], "axis": "Y", "count": count, "angle": "360 deg", "name": "Spokes"}));
+    run(s, "solid.move", json!({"bodies": ["Wheel"], "translate": [0, 10, 0], "name": "Lift"}));
+}
+
+fn named_body_volume(s: &mut Session, name: &str) -> f64 {
+    run(s, "inspect.measure", json!({"bodies": [name]}))["total"]["volume_mm3"].as_f64().unwrap()
+}
+
+/// What feature `name` saves of the piece that kept a body's name.
+fn kept_record(s: &Session, name: &str) -> Option<Vec<(u64, String)>> {
+    s.doc.features.iter().find(|f| f.name == name).and_then(|f| f.name_kept_by.clone())
+}
+
+/// The hub is π · 12² · 3. The ring is π (66² − 63²) · 3 = 1161π. A spoke adds, from the hub
+/// (x = 12) to the ring's inner face (x = √(63² − z²)), its section of area A = 2h − (4 − π)/4
+/// (2 by h with four corners of radius 0.5): 51 A less ∫z² dA / 126. For h = 2.5 that is
+/// 4.785398 · 51 − 0.018 = 244.037, for h = 2.4 4.585398 · 51 − 0.016 = 233.839. 31 spokes
+/// overlap each other near the hub, so their piece is only bounded: more than 19 spokes' 8284.
+const HUB: f64 = 144.0 * 3.0 * PI;
+const RING: f64 = 1161.0 * PI;
+
+/// #37253: the rim, the larger piece, keeps the name at every count, and the Move is on it.
+#[test]
+fn the_largest_piece_a_join_keeps_apart_keeps_the_name() {
+    for (count, spokes) in [(2, Some(2.0)), (4, Some(4.0)), (9, Some(9.0)), (16, Some(16.0)), (17, Some(17.0)), (19, Some(19.0)), (31, None)] {
+        let mut s = Session::default();
+        wheel_with_one_spoke(&mut s, 3);
+        let (wheel, hub) = (named_body_volume(&mut s, "Wheel"), named_body_volume(&mut s, "Wheel (1)"));
+        let record = kept_record(&s, "J");
+        assert!(
+            (wheel - (RING + 244.037)).abs() < 0.05 && (hub - HUB).abs() < 1e-3 && record.as_ref().map(Vec::len) == Some(1),
+            "after J: Wheel {wheel}, Wheel (1) {hub}, J keeps {record:?}"
+        );
+        pattern_the_spoke(&mut s, count);
+        let (wheel, hub) = (named_body_volume(&mut s, "Wheel"), named_body_volume(&mut s, "Wheel (1)"));
+        let record = kept_record(&s, "Spokes");
+        // `None` here: the pattern split nothing off, so it has no piece to record.
+        let pattern = s.doc.features.iter().find(|f| f.name == "Spokes").map(|f| f.id);
+        let apart = pattern.and_then(|id| s.model.state().kept_separate(id));
+        let said = format!("{count} spokes: Wheel {wheel}, Wheel (1) {hub}, Spokes keeps {record:?}, split off {apart:?}");
+        // The rim's least face name before the pattern, whatever the pattern calls its faces now:
+        // with 9 spokes, all of them are named as copy 7's (`F1:bottom@F7.7`).
+        assert!((hub - HUB).abs() < 1e-3 && record == Some(vec![(1, "F1:bottom".to_string())]), "{said}");
+        match spokes {
+            Some(n) => assert!((wheel - (RING + n * 244.037)).abs() < 0.05, "{said}"),
+            None => assert!(wheel > 8285.0, "{said}"),
+        }
+    }
+}
+
+/// #37253: it is the size that decides, not the order of the faces' names, which puts the rim first.
+/// A hub 30 high, 13571.68 mm³, is larger than the rim with 9 spokes (5843.72) or 16 (7551.98), so
+/// the hub is `Wheel` and the rim `Wheel (1)`.
+#[test]
+fn a_hub_larger_than_the_rim_keeps_the_name() {
+    for count in [9, 16] {
+        let mut s = Session::default();
+        wheel_with_one_spoke(&mut s, 30);
+        pattern_the_spoke(&mut s, count);
+        let (hub, rim) = (named_body_volume(&mut s, "Wheel"), named_body_volume(&mut s, "Wheel (1)"));
+        let record = kept_record(&s, "Spokes");
+        let said = format!("{count} spokes: Wheel {hub}, Wheel (1) {rim}, Spokes keeps {record:?}");
+        assert!((hub - 10.0 * HUB).abs() < 1e-3 && (rim - (RING + f64::from(count) * 244.037)).abs() < 0.05, "{said}");
+        assert_eq!(record, Some(vec![(1, "F3:bottom".to_string())]), "{said}");
+    }
+}
+
+/// #37253: the pattern saves which piece it gave the name to, and the name stays on the rim when
+/// the count and then the spoke's height change.
+#[test]
+fn a_joins_kept_name_stays_on_its_piece_when_count_and_size_change() {
+    let mut s = Session::default();
+    spoked_wheel(&mut s, 31);
+    let saved = kept_record(&s, "Spokes");
+    assert_eq!(saved.map(|k| k.len()), Some(1), "the pattern saves the piece that kept the name");
+    run(&mut s, "timeline.edit", json!({"feature": "Spokes", "set": {"pattern.count": 9}}));
+    let (wheel, hub) = (named_body_volume(&mut s, "Wheel"), named_body_volume(&mut s, "Wheel (1)"));
+    assert!((wheel - (RING + 9.0 * 244.037)).abs() < 0.05 && (hub - HUB).abs() < 1e-3, "9 spokes: {wheel} {hub}");
+    run(&mut s, "timeline.edit", json!({"feature": "SpokeF", "set": {"corner": [12.0, 0.5, -1.2], "height": 2.4}}));
+    let (wheel, hub) = (named_body_volume(&mut s, "Wheel"), named_body_volume(&mut s, "Wheel (1)"));
+    assert!((wheel - (RING + 9.0 * 233.839)).abs() < 0.05 && (hub - HUB).abs() < 1e-3, "2.4 high: {wheel} {hub}");
+}
+
+/// #37253: SolidCraft 0.69.0 saved `spoked-wheel-31-0.69.0.sc` from the wheel above with 31
+/// spokes, with the hub as `Wheel` and moved. It has no record of the piece, so its pieces are
+/// still named by their faces: after `J` the hub, which `J` left as it was, sorts before the piece
+/// with `J`'s faces and keeps `Wheel`; the pattern splits the body so named, so the hub holds its
+/// faces and keeps `Wheel` again, as saved. Nothing came out differently.
+#[test]
+fn a_spoked_wheel_saved_by_0_69_0_keeps_the_names_it_was_saved_with() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-31-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((named_body_volume(&mut opened, "Wheel") - HUB).abs() < 1e-3, "shown as 0.69.0 saved it");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    let (wheel, hub) = (named_body_volume(&mut opened, "Wheel"), named_body_volume(&mut opened, "Wheel (1)"));
+    assert!((wheel - HUB).abs() < 1e-3 && hub > 8285.0, "rebuilt: Wheel {wheel}, Wheel (1) {hub}");
+}
+
 /// #29393: an Extrude cut with `keep_removed` keeps the material it takes from the body as a new
 /// body, named by `body_name`: the part of the target inside the tool, not the whole tool. A
 /// 40 × 20 × 10 plate, a 10 × 10 square half over its end cut 10 deep: 5 × 10 × 10 = 500 mm³ is
@@ -2265,6 +2386,7 @@ mod bent_rod_saved;
 mod bent_tube_loop_reversed_saved;
 mod blend_fit;
 mod blend_surface_seam_saved;
+mod bore_rim_box_side;
 mod boundary_crown_saved;
 mod boundary_crown_thicken;
 mod chamfer_beside_a_seam_saved;
@@ -2289,6 +2411,8 @@ mod fillet_half_pocket_saved;
 mod fillet_inside_out_saved;
 mod fillet_leaves_narrow_round_sharp_saved;
 mod flush_join_loft;
+mod flush_side_that_dips;
+mod flush_side_that_dips_saved;
 mod g2_setback_corner_saved;
 mod gltf_import;
 mod graze_side_saved;
@@ -2306,6 +2430,7 @@ mod joined_pattern_names_saved;
 mod kernel_pool;
 mod kicad_import;
 pub(crate) mod large_step_import;
+mod leaning_loft_shell_saved;
 mod loft_ring;
 mod loft_spacing;
 mod match_surface_gap_saved;
@@ -2320,6 +2445,7 @@ mod offset_after_curvature_corner_saved;
 mod offset_behind_bend_saved;
 mod offset_blunt_rounds_saved;
 mod offset_face_ring_saved;
+mod offset_face_round_past_corner;
 mod offset_flanged_plate;
 mod offset_over_features;
 mod offset_two_bosses_saved;
@@ -2341,6 +2467,7 @@ mod rim_cut;
 mod robustness;
 mod round_both_pieces_saved;
 mod round_under_taller_wall_saved;
+mod rounded_boxes_join;
 mod rounded_loft_face;
 mod seam_point_follows_height_saved;
 mod shell_blind_beside_through_hole_saved;
@@ -2361,6 +2488,7 @@ mod thin_lens_saved;
 mod torus_junction_saved;
 mod torus_round_used_saved;
 mod transform_face_through_saved;
+mod tspline_sheets_saved;
 mod tube_under_a_fillet;
 mod window_round_saved;
 mod xz_plane;
@@ -9824,6 +9952,80 @@ fn a_hole_drills_its_picked_body_and_an_edit_keeps_its_scope() {
     assert!(vol(&s, "Upper") < small - 1.0);
 }
 
+/// #36994: `body` is the body a hole drills when `targets` names none, in two components or one.
+/// Two 20 x 30 x 10 mm blocks lie on each other, and a 5 mm hole goes through 10 mm: the drilled
+/// block is 20 * 30 * 10 - pi * 2.5^2 * 10 = 6000 - 196.35 = 5803.65 mm^3, the other stays 6000.
+#[test]
+fn a_hole_drills_only_the_body_it_names() {
+    let blocks = |components: bool| {
+        let mut s = Session::default();
+        for name in ["A", "B"] {
+            if components {
+                run(&mut s, "component.create", json!({"name": name, "parent": "root", "grounded": false}));
+                run(&mut s, "component.activate", json!({"component": name}));
+            }
+            run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 10, "operation": "new", "body_name": name}));
+        }
+        s
+    };
+    let vol = |s: &Session, name: &str| solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().volume;
+    let (full, drilled) = (6000.0, 6000.0 - PI * 2.5 * 2.5 * 10.0);
+    let hole = |key: &str, value: Value| {
+        let mut p = json!({"position": [10, 15, 10], "direction": [0, 0, -1], "diameter": 5, "name": "H"});
+        p[key] = value;
+        p
+    };
+    for components in [true, false] {
+        for (name, other) in [("A", "B"), ("B", "A")] {
+            // An empty or null `participants` names none: `targets`, holding `body`, decides.
+            let mut emptied = hole("body", json!(name));
+            emptied["targets"] = json!([name]);
+            emptied["participants"] = json!([]);
+            let mut nulled = emptied.clone();
+            nulled["participants"] = Value::Null;
+            for p in [hole("body", json!(name)), hole("targets", json!([name])), emptied, nulled] {
+                let mut s = blocks(components);
+                run(&mut s, "solid.hole", p);
+                assert!(rel(vol(&s, name), drilled) < 1e-9, "{components} {name}: {}", vol(&s, name));
+                assert!(rel(vol(&s, other), full) < 1e-9, "{components} {other}: {}", vol(&s, other));
+            }
+        }
+        // A name no body has, and `targets` that leave `body` out.
+        let mut s = blocks(components);
+        let before = s.doc.to_json();
+        let e = s.execute("solid.hole", &hole("body", json!("Nowhere"))).unwrap_err().to_string();
+        assert!(e.contains("Nowhere"), "{e}");
+        let mut both = hole("body", json!("A"));
+        both["targets"] = json!(["B"]);
+        let e = s.execute("solid.hole", &both).unwrap_err().to_string();
+        assert!(e.contains("leaves out"), "{e}");
+        assert_eq!(s.doc.to_json(), before);
+        // `targets` that hold `body` drill what they name.
+        both["targets"] = json!(["A", "B"]);
+        run(&mut s, "solid.hole", both);
+        assert!(rel(vol(&s, "A"), drilled) < 1e-9 && rel(vol(&s, "B"), drilled) < 1e-9);
+    }
+    // A hole through both, redefined with `body`, drills that one alone.
+    let mut s = blocks(false);
+    run(&mut s, "solid.hole", hole("type", json!("simple")));
+    assert!(rel(vol(&s, "A"), drilled) < 1e-9 && rel(vol(&s, "B"), drilled) < 1e-9);
+    run(&mut s, "timeline.redefine", json!({"feature": "H", "command": "solid.hole", "params": hole("body", json!("B"))}));
+    assert!(rel(vol(&s, "A"), full) < 1e-9, "{}", vol(&s, "A"));
+    assert!(rel(vol(&s, "B"), drilled) < 1e-9, "{}", vol(&s, "B"));
+
+    // B stands on A (z 10..20 on z 0..10) and both are drilled, with no `direction`: it is into
+    // the face of `body` at z = 10, so down into A's 10 mm or up into B's. The one entered loses
+    // pi * 2.5^2 * 10 = 196.35 mm^3 (5803.65 left), the other stays 6000.
+    for (name, other) in [("A", "B"), ("B", "A")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 10, "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 10], "length": 20, "width": 30, "height": 10, "operation": "new", "body_name": "B"}));
+        run(&mut s, "solid.hole", json!({"position": [10, 15, 10], "diameter": 5, "targets": ["A", "B"], "body": name}));
+        assert!(rel(vol(&s, name), drilled) < 1e-9, "{name}: {}", vol(&s, name));
+        assert!(rel(vol(&s, other), full) < 1e-9, "{other}: {}", vol(&s, other));
+    }
+}
+
 /// #7520 (history): a hole made with a body hidden stores the bodies it drills, so it replays
 /// the same way: volumes match exactly after a save and reopen, a rebuild from scratch, undo and
 /// redo, showing the hidden body, renaming bodies and editing an earlier feature.
@@ -16757,6 +16959,138 @@ fn undo_superseded_payload_budget_evicts_oldest_and_respects_sharing_and_min_ste
     assert_eq!(s.undo.len(), 4);
     assert_eq!(s.undo.first().unwrap().label, "rec-2");
     assert_eq!(s.undo.last().unwrap().label, "rec-5");
+}
+
+/// The undo history's byte budget, as it was worked out before each step's design was first
+/// compared with the one counted before it: what [`Session::trim_undo_history_with`] evicts.
+fn undo_evictions_counted_afresh(live: &Arc<Document>, undo: &[Snapshot], max_steps: usize, max_bytes: usize, min_steps: usize) -> usize {
+    let mut evict = undo.len().saturating_sub(max_steps);
+    let remaining = &undo[evict..];
+    if remaining.len() > min_steps && remaining.iter().any(|step| doc_has_import_payload(&step.doc)) {
+        let mut seen_docs = std::collections::HashSet::new();
+        let mut seen_steps = std::collections::HashSet::new();
+        let mut seen_records = std::collections::HashSet::new();
+        seen_docs.insert(Arc::as_ptr(live) as usize);
+        let _ = collect_doc_import_payloads(live, &mut seen_steps, &mut seen_records);
+        let mut retained = 0usize;
+        for (offset_from_end, step) in remaining.iter().rev().enumerate() {
+            let added = if seen_docs.insert(Arc::as_ptr(&step.doc) as usize) {
+                collect_doc_import_payloads(&step.doc, &mut seen_steps, &mut seen_records)
+            } else {
+                0
+            };
+            if offset_from_end + 1 > min_steps && added > 0 && retained.saturating_add(added) > max_bytes {
+                evict += remaining.len() - offset_from_end;
+                break;
+            }
+            retained = retained.saturating_add(added);
+        }
+    }
+    evict
+}
+
+/// Trimming the undo history keeps and drops the steps it did when every step's imports were
+/// hashed: for histories whose designs share their imports with the live design and with each
+/// other (as a drag's steps do), hold new ones, repeat a design, or have none, at every budget,
+/// least step count and depth tried.
+#[test]
+fn undo_trim_keeps_the_steps_it_did_when_every_design_was_hashed() {
+    let payload = |i: usize| -> Arc<str> { Arc::from(format!("P{i:03}{}", "A".repeat(100 + 50 * i))) };
+    let records = |i: usize| {
+        solidcraft_kernel::SharedRecords::new(solidcraft_kernel::ImportRecords::new(
+            Vec::new(),
+            Vec::new(),
+            vec![format!("R{i:03}{}", "B".repeat(80 + 40 * i))],
+            "synthetic".into(),
+        ))
+    };
+    let import = |doc: &mut Document, step: Arc<str>, records: Option<solidcraft_kernel::SharedRecords>| {
+        let name = format!("I{}", doc.features.len());
+        doc.add_feature(
+            solidcraft_doc::FeatureKind::Import {
+                file: format!("{name}.step"),
+                step,
+                components: Vec::new(),
+                skip: Vec::new(),
+                records,
+                body_index: None,
+            },
+            Some(&name),
+        )
+        .unwrap();
+    };
+    let steps: Vec<Arc<str>> = (0..6).map(payload).collect();
+    let recs: Vec<_> = (0..3).map(records).collect();
+    // The live design: three imports, one of them with its records.
+    let mut live = Document::new("live");
+    import(&mut live, steps[0].clone(), None);
+    import(&mut live, steps[1].clone(), Some(recs[0].clone()));
+    import(&mut live, Arc::from(""), None);
+    let live = Arc::new(live);
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let mut cases = 0;
+    for round in 0..240 {
+        let len = 1 + next(24);
+        let mut undo: Vec<Snapshot> = Vec::new();
+        for k in 0..len {
+            let doc = match next(6) {
+                // A drag's step: the live design's imports, in a design of its own.
+                0 | 1 => Arc::new((*live).clone()),
+                // The design of the step before (or the live one) again.
+                2 => undo.last().map_or_else(|| live.clone(), |s: &Snapshot| s.doc.clone()),
+                // No imports.
+                3 => Arc::new(Document::new("none")),
+                // The live design's imports and more, shared or new.
+                _ => {
+                    let mut doc = (*live).clone();
+                    for _ in 0..1 + next(2) {
+                        let step = if next(3) == 0 { payload(next(6)) } else { steps[next(steps.len())].clone() };
+                        let rec = match next(3) {
+                            0 => Some(recs[next(recs.len())].clone()),
+                            1 => Some(records(next(3))),
+                            _ => None,
+                        };
+                        import(&mut doc, step, rec);
+                    }
+                    Arc::new(doc)
+                }
+            };
+            let mut snap = Snapshot::with_doc(doc);
+            snap.label = format!("step-{k}");
+            undo.push(snap);
+        }
+        for (max_steps, max_bytes, min_steps) in
+            [(MAX_UNDO, 0, 0), (MAX_UNDO, 200, 1), (MAX_UNDO, 600, 2), (8, 900, 4), (MAX_UNDO, 2000, 3), (5, 1 << 20, 4)]
+        {
+            let expected = undo_evictions_counted_afresh(&live, &undo, max_steps, max_bytes, min_steps);
+            let mut s = Session { doc: live.clone(), undo: undo.clone(), ..Default::default() };
+            assert_eq!(s.trim_undo_history_with(max_steps, max_bytes, min_steps), expected, "round {round}: {max_steps} {max_bytes} {min_steps}");
+            let kept: Vec<&str> = s.undo.iter().map(|step| step.label.as_str()).collect();
+            let want: Vec<&str> = undo[expected..].iter().map(|step| step.label.as_str()).collect();
+            assert_eq!(kept, want, "round {round}");
+            cases += usize::from(expected > undo.len().saturating_sub(max_steps));
+        }
+    }
+    // Some of them evicted steps for their bytes.
+    assert!(cases > 50, "{cases}");
+    // A drag's history: every step shares the live design's imports. None is evicted, however
+    // small the budget, and none would be if every design were hashed.
+    let undo: Vec<Snapshot> = (0..MAX_UNDO).map(|_| Snapshot::with_doc(Arc::new((*live).clone()))).collect();
+    let mut s = Session { doc: live.clone(), undo: undo.clone(), ..Default::default() };
+    assert_eq!(undo_evictions_counted_afresh(&live, &undo, MAX_UNDO, 0, MIN_UNDO_STEPS), 0);
+    assert_eq!(s.trim_undo_history_with(MAX_UNDO, 0, MIN_UNDO_STEPS), 0);
+    // Once the live design has none of them, the newest step holds them all: the others add
+    // nothing, and the steps past the least count stay.
+    let mut s = Session { doc: Arc::new(Document::new("empty")), undo, ..Default::default() };
+    let expected = undo_evictions_counted_afresh(&s.doc.clone(), &s.undo, MAX_UNDO, 1, MIN_UNDO_STEPS);
+    assert_eq!(s.trim_undo_history_with(MAX_UNDO, 1, MIN_UNDO_STEPS), expected);
+    assert_eq!(s.undo.len(), MAX_UNDO);
 }
 
 /// Refs #7946: closing a rounded gasket path must keep every segment of the pipe.
