@@ -352,7 +352,7 @@ struct SketchBudget {
 
 impl Default for SketchBudget {
     fn default() -> Self {
-        Self { sampling: SamplingBudget::new(262_144, 2_097_152), fills: SamplingBudget::new(65_536, 524_288), curves: 0, profiles: 0 }
+        Self { sampling: SamplingBudget::new(262_144, 2_000_000), fills: SamplingBudget::new(65_536, 524_288), curves: 0, profiles: 0 }
     }
 }
 
