@@ -181,6 +181,14 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             f.profile_frame = if dest == f.component && is_identity(&updated) { None } else { Some(updated) };
         }
     }
+    // A Surface Chamfer's up turns with the surface whose frame it is in, whichever feature moves (#38421).
+    for f in &mut doc.features {
+        let FeatureKind::SurfaceChamfer { a, b, .. } = &f.kind else { continue };
+        let turned = s.model.state_before(f.id).seam_frame_body(a, b).and_then(|body| body_delta(&body.name));
+        if let Some(m) = turned {
+            f.kind.turn_chamfer_up(&m);
+        }
+    }
     // A Boundary Fill made of another component's tools or planes keeps its place by the components
     // its inputs end up in.
     let mut fill_frames = Vec::new();

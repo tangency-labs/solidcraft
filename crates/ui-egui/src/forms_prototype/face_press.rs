@@ -10,7 +10,7 @@ pub(super) fn enabled(app: &SolveApp) -> bool {
 pub(super) fn owns_pointer(app: &SolveApp) -> bool {
     enabled(app)
         && !tool_panel::active(app)
-        && (tools::edge_pick(app).is_some() || !tools::active(app) && matches!(app.forms_prototype.pick, Pick::All | Pick::Face))
+        && (tools::edge_pick(app).is_some() || !tools::active(app) && !cage::on(app) && matches!(app.forms_prototype.pick, Pick::All | Pick::Face))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -255,7 +255,7 @@ mod jobs {
 
     pub(crate) fn direct(app: &mut SolveApp, ui: &egui::Ui, projection: &Proj, input: &CameraInput) -> bool {
         let pick = app.forms_prototype.pick;
-        if !enabled(app) || !matches!(pick, Pick::All | Pick::Face) {
+        if !enabled(app) || cage::on(app) || !matches!(pick, Pick::All | Pick::Face) {
             return false;
         }
         let Some(press) = Sample::press(app, ui, projection, input) else { return true };
