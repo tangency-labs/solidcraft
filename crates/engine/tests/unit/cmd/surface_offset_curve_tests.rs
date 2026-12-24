@@ -1315,10 +1315,12 @@ fn an_edit_of_an_offset_curve_names_those_the_model_has_lost_since() {
 /// at B = (8, 0, 8) is the cubic whose inner control points are a third of |AB| = √(6² + 9² + 18²) = 21
 /// from the ends: 7 below A and 7 along +x from B.
 /// - With the notch from x = 5, B = (5, 0, 8) and |AB| = √(9² + 9² + 18²) = √486.
-/// - With nothing left of w1 the blend stays as it was at 8, and the sketch says that it no longer
+/// - With nothing left of w1 the Coincident that holds the blend to it has nothing to hold to: the
+///   sketch fails, nothing is built on it, and it says that w1 is gone and that the blend no longer
 ///   follows. Back at 8 it follows again and nothing is said.
 /// - An edit of the offset while w1 is gone gives up its id: it says so of the blend too, which no
-///   longer names a curve that is not there.
+///   longer names a curve that is not there, and the sketch builds again with the blend as it was at 8.
+/// - Without the Coincident the sketch builds with w1 gone, the blend as it was, and warns of the same.
 #[test]
 fn a_3d_blend_follows_the_offset_curve_it_is_made_on_or_says_it_does_not() {
     let mut s = crate::session();
@@ -1331,6 +1333,9 @@ fn a_3d_blend_follows_the_offset_curve_it_is_made_on_or_says_it_does_not() {
     let line = run(&mut s, "sketch.line3d", json!({"points": [[14, -9, 36], [14, -9, 26]]}))["curves"][0].as_str().unwrap().to_string();
     let r = run(&mut s, "sketch.blend_curve3d", json!({"a": format!("{line}.end"), "b": end, "continuity": "g1"}));
     let blend = r["curves"][0].as_str().unwrap().to_string();
+    let sk = s.doc.sketch(s.active_sketch.unwrap()).unwrap();
+    let held: Vec<String> = sk.wire_constraints.iter().filter(|c| c.kind.wires().contains(&"w1")).map(|c| c.id.clone()).collect();
+    assert_eq!(held.len(), 1, "{r}");
     run(&mut s, "sketch.finish", json!({}));
     let made_at = |s: &Session, x: f64| {
         let reach = ((14.0 - x) * (14.0 - x) + 81.0 + 324.0).sqrt() / 3.0;
@@ -1347,13 +1352,23 @@ fn a_3d_blend_follows_the_offset_curve_it_is_made_on_or_says_it_does_not() {
     change(&mut s, "n0", 8);
     made_at(&s, 8.0);
     let left = format!("no longer gives the 3D curve w1; the 3D blend {blend} no longer follows its curves");
+    let id = s.doc.find_feature("C").unwrap().id;
     change(&mut s, "n0", -1);
-    let said = sketch_warning(&s, "C");
-    assert!(said.contains(&left), "{said}");
-    made_at(&s, 8.0);
+    let said = s.model.result(id).unwrap().error.clone().expect("the sketch fails");
+    assert!(said.contains(&format!("{}: `w1` has no 3D point", held[0])) && said.contains(&left), "{said}");
+    assert!(s.model.state().sketch(id).is_none());
     change(&mut s, "n0", 8);
     made_at(&s, 8.0);
     assert_eq!(sketch_warning(&s, "C"), "");
+
+    let mut free = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut free, "sketch.edit", json!({"sketch": "C"}));
+    run(&mut free, "sketch.delete", json!({"entities": held}));
+    run(&mut free, "sketch.finish", json!({}));
+    change(&mut free, "n0", -1);
+    let said = sketch_warning(&free, "C");
+    assert!(said.contains(&left), "{said}");
+    made_at(&free, 8.0);
 
     change(&mut s, "n0", -1);
     run(&mut s, "sketch.edit", json!({"sketch": "C"}));
