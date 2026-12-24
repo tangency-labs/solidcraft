@@ -37190,7 +37190,9 @@ mod round_into_wall {
             0.358_295,
             None,
         );
-        // chamfers, with a round leg out of the ball under the post
+        // chamfers, with a round leg out of the ball under the post: at least what the chamfer of
+        // the ball alone takes clear of the leg and the post, and no more than it takes clear of
+        // the leg. In between, because a rim chamfer also takes what lies under the post (#39562)
         for (r, flat, (leg_r, leg_z, leg_at), foot, post_r, size) in [
             (
                 21.060_487_773_341_6,
@@ -37219,16 +37221,33 @@ mod round_into_wall {
                 [0.0, 0.0, leg_z, 1.0],
             ])
             .unwrap();
-            check(
-                &format!("chamfer {size}"),
-                boolean(ball(r, flat), leg, BooleanOp::Union)
-                    .unwrap()
-                    .unwrap(),
-                [0.0, 2.0 * size].map(|low| post([foot[0], foot[1], flat], post_r, low)),
-                ((r * r - flat * flat).sqrt(), flat),
-                Blend::Chamfer,
-                size,
-                None,
+            let [wall, held] =
+                [0.0, 2.0 * size].map(|low| post([foot[0], foot[1], flat], post_r, low));
+            let join = |a: Body, b: Body| boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+            let rho = (r * r - flat * flat).sqrt();
+            let part = join(join(ball(r, flat), leg.copy().unwrap()), wall);
+            let before = volume(&part);
+            let within = boolean(part.copy().unwrap(), held, BooleanOp::Intersect)
+                .unwrap()
+                .unwrap();
+            let alone = ball(r, flat);
+            let rim = round_the_rim(&alone, rho, flat);
+            blend(&alone, Blend::Chamfer, &rim, &[size], &[], Corners::Filled).unwrap();
+            let cut = join(alone, leg.copy().unwrap());
+            let most = volume(&join(ball(r, flat), leg)) - volume(&cut);
+            let least = before - volume(&join(cut, within));
+            let rim = round_the_rim(&part, rho, flat);
+            blend(&part, Blend::Chamfer, &rim, &[size], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("chamfer {size}: {e:?}"));
+            assert!(
+                part.check(CheckLevel::All).unwrap().is_valid(),
+                "chamfer {size}"
+            );
+            let got = before - volume(&part);
+            println!("chamfer {size}: took {got}, between {least} and {most}");
+            assert!(
+                got > least * (1.0 - 1e-6) && got < most * (1.0 + 1e-6),
+                "chamfer {size}: took {got}, not between {least} and {most}"
             );
         }
     }
