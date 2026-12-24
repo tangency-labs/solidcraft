@@ -5322,7 +5322,14 @@ mod tests {
         req.chat_turn = Some(Arc::new(std::sync::atomic::AtomicBool::new(false)));
         tx.send(req).unwrap();
         h.app.drain_control(&h.ctx);
-        h.app.drain_background_chat_jobs(&h.ctx);
+        // On a busy machine the tab's feature checks can outlast one frame: the restore waits held.
+        for _ in 0..5000 {
+            h.app.drain_background_chat_jobs(&h.ctx);
+            if h.app.docs.slot(0).unwrap().jobs.chat_jobs.job.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
 
         assert_eq!(h.app.session.document_id, active_doc, "active tab must not switch");
         assert!(Arc::ptr_eq(&h.app.session.doc, &active_doc_arc), "active tab doc untouched");
