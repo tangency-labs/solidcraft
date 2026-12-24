@@ -2343,3 +2343,28 @@ fn reconstruct_keeps_a_ball_cap_closed_at_the_pole() {
     let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
     assert!(notes.is_empty(), "{notes:?}");
 }
+
+/// #38379: `reconstruct-three-cones-0.70.0.sc`, saved by SolidCraft 0.70.0, holds the issue's three cones meshed 72
+/// round, inserted and converted with Reconstruct. 0.70.0 took the upper two bands as one curved face, not a cone each:
+/// a solid of 4 faces and 4360.04 mm³, its saved volume. The design is shown so, then the recheck says it came out
+/// differently, and Undo shows the cones.
+///
+/// Each frustum is `π h (R² + R r + r²) / 3`: 520.25, 586.51, and 2953.46, together 4060.22 mm³.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_stack_of_cones_0_70_0_converted_too_big_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/reconstruct-three-cones-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = volume(&mut s);
+    assert!((saved - 4_360.04).abs() < 0.01, "shown as saved: {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("cones came out differently"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_no_errors(&s);
+    let frustum = |h: f64, r: f64, big: f64| PI * h * (big * big + big * r + r * r) / 3.0;
+    let exact = frustum(3.147_357, 7.557_565, 6.945_479) + frustum(2.645_539, 6.945_479, 9.775_9) + frustum(7.753_677, 9.775_9, 12.202_003);
+    assert!((exact - 4_060.22).abs() < 0.01, "{exact}");
+    let got = volume(&mut s);
+    assert!((got - exact).abs() < 0.05, "after Undo: {got} against {exact}");
+}
