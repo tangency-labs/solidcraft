@@ -4327,6 +4327,15 @@ impl Session {
         false
     }
 
+    /// Wait for the checks of the model's imports still running to end, or for the caller's stop
+    /// (the checks then go on). What they found is taken by [`Session::settle_import_checks`].
+    fn wait_for_import_checks(&self) {
+        let stop = self.stop_token();
+        for (_, checks) in self.model.running_import_checks() {
+            let _ = checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled());
+        }
+    }
+
     /// The bodies that left this session's model let go of their kernel forms
     /// ([`solidcraft_doc::Model::release_left`], #19629): after a refresh, when an edit computed
     /// on a copy is adopted, and at the end of every command, which is when a copy a command
@@ -6139,6 +6148,12 @@ impl Session {
             && !(self.sheet_sketching() && spec.part == cmd::Part::Sketch)
             && !(spec.id == "selection.delete" && cmd::delete::in_drawing(self, params));
         let leaves_evaluation = self.leaves_evaluation.contains(&spec.id);
+        // A script's command reads its imports checked, so its answer does not depend on whether
+        // the checks beside it had ended (#38238). Not a window's: its model is evaluated again
+        // once they end ([`Session::settle_import_checks`]).
+        if reads_model && self.answers_import_checks() {
+            self.wait_for_import_checks();
+        }
         // What an import's SMLib check found since it was shown is in the model a command reads.
         self.model.settle_import_checks();
         if live.is_none() {

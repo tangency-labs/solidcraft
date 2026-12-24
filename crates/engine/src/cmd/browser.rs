@@ -4882,6 +4882,35 @@ mod tests {
     }
 
     #[cfg(feature = "solidcore")]
+    /// #38238: a script's command on a part `doc.open` read waits for the part's check, which
+    /// works on the body the command takes: a Combine built or was refused by which of the two
+    /// came first.
+    #[test]
+    fn a_scripts_command_waits_for_the_check_of_the_part_it_opened() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-open-waits-for-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block.step");
+        // A solid name of its own, so no other read's settled check is reused.
+        std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.replace("'Bloco'", "'BlocoOpened'")).unwrap();
+        let open = solidcraft_kernel::ImportChecks::hold_open_for_tests();
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!(s.model.checking_imports(), "the check is held open");
+        std::thread::scope(|threads| {
+            let command = threads.spawn(|| {
+                run(&mut s, "inspect.measure", json!({}));
+                s.model.checking_imports()
+            });
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let waited = !command.is_finished();
+            drop(open);
+            assert!(!command.join().unwrap(), "the check had ended when the command read the model");
+            assert!(waited, "the command waits for the check");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "solidcore")]
     /// Cancelling while `file.insert_step` waits for SMLib's check returns the import with a
     /// warning that waiting was stopped and the check is still running, without cancelling a
     /// check shared with another session.
