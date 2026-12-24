@@ -176,6 +176,56 @@ fn a_tab_as_high_as_the_open_block_stays_solid() {
     }
 }
 
+/// The boxes of `boxes` (corner and size) joined into one body.
+fn joined(boxes: &[([f64; 3], [f64; 3])]) -> Body {
+    let mut b: Option<Body> = None;
+    for &(corner, size) in boxes {
+        let next = make_box(corner, size).unwrap();
+        b = Some(match b {
+            Some(b) => boolean(b, next, BooleanOp::Union).unwrap().unwrap(),
+            None => next,
+        });
+    }
+    b.expect("a box")
+}
+
+/// A thin tab on the end of a wide ledge, all as high as the open block (tangency-labs/solidcraft
+/// #38443, review): the tab is solid, but the ledge, 4.385 wide, keeps its slot of
+/// 3.696 * (4.385 - 2t) * (18.205 - t) = 41.654 at t = 1.848. The ledge's near side and the
+/// tab's far side are 2.755 apart, less than two walls, but never face each other: the cut
+/// once took the whole ledge for it. The bodies' 25210.41627753 less the block's hollow and the
+/// slot is 7229.109484168.
+#[test]
+fn a_wide_ledge_under_a_thin_tab_keeps_its_slot() {
+    let b = joined(&[
+        ([0.0; 3], [36.535, 37.094, 18.205]),
+        ([36.535, 4.757, 0.0], [3.696, 4.385, 18.205]),
+        ([40.231, 5.875, 0.0], [8.168, 1.637, 18.205]),
+    ]);
+    let top = [18.0, 18.0, 18.205];
+    shells_to(&b, top, 1.848, 7_229.109_484_168, "ledge and tab");
+}
+
+/// A thin level tab beside a wide one that stands 0.976 out, shelled closed by 2.275: the
+/// hollow reaches 0.976 * 5.009 * 5.722 = 27.974 into the wide tab, 9287.385439666 in all. It is
+/// refused with the body as it was, or it has that volume: never the wide tab left solid.
+#[test]
+fn a_wide_tab_beside_a_thin_one_is_never_left_solid() {
+    let b = joined(&[
+        ([0.0; 3], [33.839, 36.432, 15.745]),
+        ([33.839, 3.393, 1.277], [0.976, 9.559, 10.272]),
+        ([33.839, 15.686, 0.0], [6.113, 4.181, 10.272]),
+    ]);
+    let whole = b.volume(1e-10).unwrap();
+    let order = b.to_record().unwrap().1;
+    let want = match shell(&b, &order, &[], -2.275) {
+        Ok(()) => 9_287.385_439_666,
+        Err(_) => whole,
+    };
+    let got = b.volume(1e-10).unwrap();
+    assert!((got - want).abs() < 1e-7, "{got} against {want}");
+}
+
 /// Two level tabs, on the sides x = 40 and y = 30: 18800 less the block's cavity.
 #[test]
 fn level_tabs_on_two_sides_stay_solid() {

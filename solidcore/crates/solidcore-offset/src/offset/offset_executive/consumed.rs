@@ -379,6 +379,9 @@ struct Candidate {
     /// The plane of one of the two opposing walls.
     wall: Plane,
     shoulder: Plane,
+    /// Whether the protrusion has a side wall of its own at one end only, the other end closed
+    /// by a face of the body's that runs on past the root ([`runs_on_past_root`]).
+    one_sided: bool,
 }
 
 /// Whether a face on `q` is square to a protrusion's opposing walls (one of them on `wall`) and
@@ -403,6 +406,29 @@ fn runs_on_past_root(
         return Ok(false);
     };
     Ok(across_an_end(q, wall, shoulder) && !beyond_shoulder(k, b, &[f], shoulder)?)
+}
+
+/// Whether the planar wall `f` starts farther out than `shoulder`, by more than the body's
+/// tolerance: a wall opposite it that stands on the shoulder itself then faces nothing there.
+fn starts_past(k: &Kernel, b: &Brep, f: FaceId, shoulder: Plane) -> Result<bool> {
+    // (the proof allows a tolerance either way, so the plane is moved out by two)
+    let past = Plane {
+        origin: shoulder.origin + shoulder.normal * (2.0 * b.tolerance()),
+        normal: shoulder.normal,
+    };
+    beyond_shoulder(k, b, &[f], past)
+}
+
+/// Whether `b` has a protrusion that a wall of `t` fills and that ends on one side only
+/// ([`Candidate::one_sided`]): a tab level with a side of the body.
+///
+/// # Errors
+///
+/// Those of the search for the protrusions.
+pub(in crate::offset) fn has_one_sided_tab(k: &Kernel, b: &Brep, t: f64) -> Result<bool> {
+    let mut work = b.clone_standing_for_self()?;
+    let found = candidates(k, &mut work, &[], t)?;
+    Ok(found.iter().any(|candidate| candidate.one_sided))
 }
 
 fn candidates(k: &Kernel, b: &mut Brep, open: &[FaceId], t: f64) -> Result<Vec<Candidate>> {
@@ -514,10 +540,18 @@ fn candidates(k: &Kernel, b: &mut Brep, open: &[FaceId], t: f64) -> Result<Vec<C
                 }
             }
             if let Some(shoulder) = concave_root {
+                // Not upstream (solidcraft#38443): walls that never face each other bound no
+                // protrusion between them. A wide ledge's side and the far side of a thin tab
+                // on the ledge's end can be less than two walls apart, but the tab only starts
+                // where the ledge ends: a cut at the ledge's root would take the ledge too.
+                if starts_past(k, b, persistent, shoulder)? {
+                    continue;
+                }
                 // A pillar, closed by side walls of its own, is not a rib that runs into
                 // persistent walls: its collapse is a wall meeting across it, which
                 // the offset reports by name instead.
                 let mut pillar = false;
+                let mut one_sided = false;
                 for &f in group.iter().filter(|&&f| f != seed) {
                     if let Some(q) = plane(b, f)? {
                         pillar |= across_an_end(q, a, shoulder);
@@ -531,6 +565,7 @@ fn candidates(k: &Kernel, b: &mut Brep, open: &[FaceId], t: f64) -> Result<Vec<C
                     for &f in around.iter().filter(|&&f| f != persistent) {
                         if runs_on_past_root(k, b, f, a, shoulder)? {
                             pillar = false;
+                            one_sided = true;
                             break;
                         }
                     }
@@ -545,6 +580,7 @@ fn candidates(k: &Kernel, b: &mut Brep, open: &[FaceId], t: f64) -> Result<Vec<C
                         persistent,
                         wall: a,
                         shoulder,
+                        one_sided,
                     });
                 }
             }
