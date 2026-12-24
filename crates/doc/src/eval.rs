@@ -6453,6 +6453,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         pattern_names_by_place,
         made_component,
         link_faces,
+        link_face_numbers,
         link_threads,
         touching,
         keep_removed,
@@ -6493,6 +6494,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *pattern_names_by_place == b.pattern_names_by_place
         && *made_component == b.made_component
         && *link_faces == b.link_faces
+        && *link_face_numbers == b.link_face_numbers
         && *link_threads == b.link_threads
         && *touching == b.touching
         && *keep_removed == b.keep_removed
@@ -39447,7 +39449,9 @@ fn eval_feature_kind(
                 });
                 let body = was.map_or(body, |was| &was.body);
                 let imported = kernel::rigor::with_fast_blend_faces(body.clone().with_import_certificate(&digest, f.id)?);
-                let b = crate::lineage::linked_tool_from(imported, f.id, carried, source);
+                let unmoved = crate::linked_face_numbers::FaceNumbers::default();
+                let numbers = f.link_face_numbers.get(k).unwrap_or(&unmoved);
+                let b = crate::lineage::linked_tool_from(imported, f.id, carried, numbers, source);
                 for record in f.link_threads.get(k).into_iter().flatten() {
                     if !record.axis_point.is_finite()
                         || !record.start.is_finite()

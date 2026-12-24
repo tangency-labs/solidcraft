@@ -1503,6 +1503,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         pattern_names_by_place,
         made_component,
         link_faces,
+        link_face_numbers,
         link_threads,
         profile_frame,
         kind,
@@ -1536,6 +1537,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *pattern_names_by_place == b.pattern_names_by_place
         && *made_component == b.made_component
         && *link_faces == b.link_faces
+        && *link_face_numbers == b.link_face_numbers
         && *link_threads == b.link_threads
         && match (kind, &b.kind) {
             (FeatureKind::MeshImport { file: a, meshes }, FeatureKind::MeshImport { file: b, meshes: other }) => {

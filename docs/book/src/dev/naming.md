@@ -79,6 +79,15 @@ it across Update Links exactly as it would inside the part, and says so when the
 the face. Every linked face still answers to `face:<k>`, so references made before keep finding
 their face by place; Update Links warns about joints that do.
 
+A linked STEP file has no such names, so its faces stay `F<import>:face:<k>`. A new version of the
+file may list the same faces in another order, so Update Links matches the faces of the two versions
+by their exact geometry (one surface, and a point inside one face lies on the other) and the Import
+feature keeps the number each face goes by (`Feature::link_face_numbers`): `<k>` is the face's place
+in the file only until the order changes. A face that is new gets a number no face had. A wall that
+moved is found by its place, if the face there is new too, of the same kind and faces the same way;
+the reply of Update Links names the features and joints on it. A face that is gone leaves its
+features without it: they fail, and the reply says so.
+
 ### Where there is no history
 
 A body made by an operation that does not report history yet (some kernel paths return none; see

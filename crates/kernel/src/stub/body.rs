@@ -503,6 +503,14 @@ impl Body {
         refused("the faces within reach of a point")
     }
 
+    /// For each point, the faces within `reach` of it.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn faces_within_each(&self, _points: &[Vec3], _reach: f64) -> Result<Vec<Vec<usize>>> {
+        refused("the faces within reach of points")
+    }
+
     /// The faces among `among` flush with face `face`: one plane, their outward sides the same way
     /// round.
     ///
@@ -1385,6 +1393,14 @@ impl Body {
     /// Always: the stub build numbers no faces.
     pub fn point_inside_face(&self, _face: usize) -> Result<Vec3> {
         refused("Body::point_inside_face")
+    }
+
+    /// A point inside every face.
+    ///
+    /// # Errors
+    /// Always: the stub build numbers no faces.
+    pub fn points_inside_faces(&self) -> Result<Vec<Vec3>> {
+        refused("Body::points_inside_faces")
     }
 
     /// The polylines of face `face`'s edges: none in the stub build.

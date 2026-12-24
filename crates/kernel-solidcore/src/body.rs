@@ -2838,6 +2838,34 @@ impl Body {
         Ok(found)
     }
 
+    /// For each of `points`, in order, the faces within `reach` of it by the exact distance to the
+    /// trimmed face, in face order: [`Body::faces_within`] for many points at once.
+    pub fn faces_within_each(&self, points: &[Vec3], reach: f64) -> Result<Vec<Vec<usize>>> {
+        if self.held_body().is_some() {
+            return points.iter().map(|p| Ok(self.faces_within(*p, reach)?.into_iter().map(|(face, _)| face).collect())).collect();
+        }
+        let mut found = vec![Vec::new(); points.len()];
+        if points.is_empty() {
+            return Ok(found);
+        }
+        let Some(form) = self.ops_body() else { return Ok(found) };
+        let (ops, order) = &*form;
+        // The kernel's answer is dense, one distance per face per point.
+        let batch = (65_536 / self.face_count().max(1)).clamp(1, 2048);
+        for (samples, near) in points.chunks(batch).zip(found.chunks_mut(batch)) {
+            let xyz: Vec<_> = samples.iter().map(|p| [p.x, p.y, p.z]).collect();
+            let distances = ops.face_distances_within(order, &xyz, reach).map_err(|e| KernelError::Failed(format!("faces near points: {e}")))?;
+            for (face, row) in distances.into_iter().enumerate() {
+                for (near, distance) in near.iter_mut().zip(row) {
+                    if distance.is_some_and(|d| d <= reach) {
+                        near.push(face);
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+
     /// Every face within `reach` of `p`, by its exact distance to the trimmed face, in face
     /// order. A point on an edge or corner is within reach of each face that meets there. A mesh
     /// body holds no B-rep face, so none. The kernel also answers the nearest face, and faces it
@@ -2997,6 +3025,17 @@ impl Body {
                 .ok_or_else(|| KernelError::Invalid("a point inside a face: the facet has no triangle".into()));
         }
         crate::surface_untrim::face_point(self, face)
+    }
+
+    /// [`Body::point_inside_face`] for every face of the body, in face order, read once for all.
+    ///
+    /// # Errors
+    /// For a mesh body, and when the kernel can't place a point in one of the faces.
+    pub fn points_inside_faces(&self) -> Result<Vec<Vec3>> {
+        if self.is_mesh() {
+            return Err(KernelError::Invalid("points inside faces: a mesh body".into()));
+        }
+        crate::surface_untrim::face_points(self)
     }
 
     /// Certify the two caps of a body built by [`crate::cylinder`]. Its wall stays uncertified.
