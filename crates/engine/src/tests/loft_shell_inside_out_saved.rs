@@ -29,8 +29,8 @@ fn a_loft_s_shell_saved_inside_out_by_0_71_0_opens_as_saved_and_undo_shows_it_ho
 
 /// The volume of the loft from a circle of radius `first` over a rectangle of `width` by `depth`
 /// to a circle of radius `last`, each `half` above the one before: solid without a `wall`, else
-/// hollowed with one, open at the heights of `open`.
-fn loft([first, width, depth, last, half]: [f64; 5], wall: Option<(f64, &[f64])>) -> f64 {
+/// hollowed with one, open at the heights of `open`; then the area of its faces.
+fn loft([first, width, depth, last, half]: [f64; 5], wall: Option<(f64, &[f64])>) -> (f64, f64) {
     let mut s = Session::default();
     let plane = |z: f64| json!({"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
     run(&mut s, "sketch.create", json!({"plane": plane(0.0), "name": "S0"}));
@@ -47,20 +47,29 @@ fn loft([first, width, depth, last, half]: [f64; 5], wall: Option<(f64, &[f64])>
         let faces: Vec<_> = open.iter().map(|z| json!([0, 0, z])).collect();
         run(&mut s, "solid.shell", json!({"thickness": wall, "faces": faces}));
     }
-    volume(&mut s)
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["bodies"].as_array().map(Vec::len), Some(1), "{m}");
+    let read = |what: &str| m["bodies"][0][what].as_f64().unwrap();
+    (read("volume_mm3"), read("area_mm2"))
 }
 
 /// Opening the top takes the slice of the hollow's height one wall thick under it, whether the
 /// bottom is open or not: `closed - top = bottom - both`. The other three shells came out hollow
 /// before.
+///
+/// That holds for any one wall, so the closed one is held against the wall asked for too: a skin
+/// `wall` thick under faces of the area `area` has `area * wall`, less what overlaps where the faces
+/// meet and bend, which is 4 to 11 percent for these three.
 #[track_caller]
 fn hollowed_from_the_top(sizes: [f64; 5], wall: f64) {
     let top = 2.0 * sizes[4];
-    let shell = |open: &[f64]| loft(sizes, Some((wall, open)));
+    let shell = |open: &[f64]| loft(sizes, Some((wall, open))).0;
     let (open_top, closed, bottom, both) = (shell(&[top]), shell(&[]), shell(&[0.0]), shell(&[0.0, top]));
     let want = closed - (bottom - both);
     assert!(rel(open_top, want) < 1e-6, "{sizes:?}: {open_top} against {want}");
-    let solid = loft(sizes, None);
+    let (solid, area) = loft(sizes, None);
+    let skin = closed / (area * wall);
+    assert!((0.88..1.0).contains(&skin), "{sizes:?}: {skin} of a skin {wall} thick");
     assert!(both < open_top && open_top < closed && closed < solid / 2.0, "{sizes:?}: {both}, {open_top}, {closed} of {solid}");
 }
 

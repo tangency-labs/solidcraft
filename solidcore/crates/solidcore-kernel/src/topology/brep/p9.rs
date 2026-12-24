@@ -414,7 +414,7 @@ pub fn find_infinite_region(
             };
             if meets_clearly(k, b, &hit, ray)? == Some(false) {
                 if let Some(region) =
-                    region_by_a_clear_ray(k, query, b, &edges, &parameters, ray_start)?
+                    region_by_clear_rays(k, query, b, &edges, &parameters, ray_start)?
                 {
                     return Ok(Some(region));
                 }
@@ -533,7 +533,7 @@ fn brep_edges(b: &Brep) -> Result<Vec<EdgeId>> {
     crate::topology::brep::p1::edges(b, None)
 }
 
-/// How many more rays [`region_by_a_clear_ray`] fires.
+/// How many more rays [`region_by_clear_rays`] fires.
 const CLEAR_RAYS: usize = 24;
 
 /// Not upstream (solidcraft#38764): whether `ray` meets the curved faces at its `hit` on `b` at
@@ -604,14 +604,16 @@ fn meets_clearly(k: &Kernel, b: &Brep, hit: &RayFireResult, ray: Vec3) -> Result
     Ok(Some(true))
 }
 
-/// Not upstream (solidcraft#38764): the region `start`, a point outside `b`, lies in, by the
-/// first of up to [`CLEAR_RAYS`] rays that meets `b` at a clear angle ([`meets_clearly`]). They
-/// aim at the points of `edges` at `parameters`, the nearest first. `None` where none does.
+/// Not upstream (solidcraft#38764): the region `start`, a point outside `b`, lies in, as most of
+/// up to [`CLEAR_RAYS`] rays that meet `b` at a clear angle ([`meets_clearly`]) read it. They aim
+/// at points spread evenly over those of `edges` at `parameters`. One alone does not decide: a few
+/// clear rays are read wrong too, at an edge whose faces meet almost flat, and their targets lie
+/// side by side. `None` where no region has more than half of the clear rays.
 ///
 /// # Errors
 ///
 /// A cancellation; those of the evaluations, and of the rays with no upstream status.
-fn region_by_a_clear_ray(
+fn region_by_clear_rays(
     k: &Kernel,
     query: &BrepQuery<'_>,
     b: &mut Brep,
@@ -619,28 +621,42 @@ fn region_by_a_clear_ray(
     parameters: &[f64],
     start: Point3,
 ) -> Result<Option<RegionId>> {
-    let mut rays = Vec::new();
-    for &e in edges {
-        let record = b.edge(e)?;
-        let curve = required(record.curve.as_ref(), "ray target edge without curve")?;
-        for &parameter in parameters {
-            rays.push(curve.evaluate_point(k, record.interval.evaluate(parameter))? - start);
-        }
-    }
-    rays.sort_by(|p, q| p.length_squared().total_cmp(&q.length_squared()));
+    let targets = edges.len() * parameters.len();
+    let fired = targets.min(CLEAR_RAYS);
     let tolerance = b.tolerance();
-    for ray in rays.into_iter().take(CLEAR_RAYS) {
+    let mut votes: Vec<(RegionId, usize)> = Vec::new();
+    let mut clear = 0;
+    for ray in 0..fired {
         k.check_cancelled(OP)?;
-        let Ok(ray) = ray.unitize() else { continue };
-        let fired = query.ray_fire_live(k, b, start, ray, tolerance, None);
-        let Some(hit) = crate::error::native_failure(fired)? else {
+        let target = ray * targets / fired;
+        let (Some(&e), Some(&parameter)) = (
+            edges.get(target / parameters.len()),
+            parameters.get(target % parameters.len()),
+        ) else {
             continue;
         };
-        if meets_clearly(k, b, &hit, ray)? == Some(true) {
-            return Ok(hit.region);
+        let record = b.edge(e)?;
+        let curve = required(record.curve.as_ref(), "ray target edge without curve")?;
+        let aim = curve.evaluate_point(k, record.interval.evaluate(parameter))? - start;
+        let Ok(aim) = aim.unitize() else { continue };
+        let hit = query.ray_fire_live(k, b, start, aim, tolerance, None);
+        let Some(hit) = crate::error::native_failure(hit)? else {
+            continue;
+        };
+        let Some(region) = hit.region else { continue };
+        if meets_clearly(k, b, &hit, aim)? != Some(true) {
+            continue;
+        }
+        clear += 1;
+        match votes.iter_mut().find(|(voted, _)| *voted == region) {
+            Some((_, count)) => *count += 1,
+            None => votes.push((region, 1)),
         }
     }
-    Ok(None)
+    Ok(votes
+        .into_iter()
+        .find(|&(_, count)| 2 * count > clear)
+        .map(|(region, _)| region))
 }
 
 /// `this->RayFire(start, direction, tolerance, pRegion, sPC)` (unit `topology.brep_p2`)
@@ -4066,7 +4082,7 @@ mod tests {
         let edges = brep_edges(&b).unwrap();
         let start = Point3::new(30.0, 30.0, 40.0);
         assert_eq!(
-            region_by_a_clear_ray(&k, &query, &mut b, &edges, &[0.12345, 0.56789], start).unwrap(),
+            region_by_clear_rays(&k, &query, &mut b, &edges, &[0.12345, 0.56789], start).unwrap(),
             outside
         );
     }

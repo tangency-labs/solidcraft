@@ -1,1 +1,1 @@
-boolean: the outside of a body is read by a ray that meets it at a clear angle, not by one that runs almost along a curved face, which could take the body inside out (#38764)
+boolean: the outside of a body is read by rays that meet it at a clear angle, not by one that runs almost along a curved face, which could take the body inside out (#38764)
