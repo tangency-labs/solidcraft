@@ -1,1 +1,0 @@
-make: where the outside space is split by a shell that lies inside the body, the outside is one of the two halves; the material beside that shell was taken for it, and a separate piece could be lost (#37077)

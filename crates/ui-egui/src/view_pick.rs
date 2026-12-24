@@ -18,7 +18,8 @@ use std::collections::HashMap;
 use egui::{Pos2, Rect, pos2, vec2};
 use serde_json::{Value, json};
 
-use cad_values::Vec3;
+use cad_geom::cover::Cover;
+use cad_values::{Plane, Vec3};
 use solidcraft_engine::SectionPlane;
 use solidcraft_engine::doc::{apply_point, is_identity};
 use solidcraft_engine::geom::Mesh;
@@ -206,7 +207,17 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
         let cap = section_cap(app, &st, &bounds, input, &section, kept.first().map(|c| c.t), include_ghosted, replaced, &active_bodies);
         // Only an enabled face hides edges and vertices: a disabled placement is see-through.
         let off = app.session.disabled_bodies();
-        let face_t = kept.iter().find(|c| !off.contains(&c.body)).map(|c| c.t).or(cap.as_ref().map(|c| c.t));
+        let cover = match (kept.iter().find(|c| !off.contains(&c.body)), &cap) {
+            (Some(c), _) => {
+                let (body, face) = (st.body(&c.body), c.face);
+                Some(Cover::new(input.o, input.d, c.t, move || crate::viewport::cover_plane(body?, face)))
+            }
+            (None, Some(cap)) => {
+                let plane = cap.plane;
+                Some(Cover::new(input.o, input.d, cap.t, move || Plane::from_normal(plane.origin, plane.normal)))
+            }
+            (None, None) => None,
+        };
         let (edge, vertex) = match (edges_on, input.pixel) {
             (true, Some(pos)) => near_edges(
                 app,
@@ -215,7 +226,7 @@ pub fn pick_command(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
                 &proj,
                 input,
                 pos,
-                face_t,
+                cover.as_ref(),
                 edge_px,
                 &active_bodies,
                 replaced,
@@ -430,7 +441,7 @@ pub(crate) fn body_keeps(scopes: &solidcraft_engine::SectionScopes, planes: &[Se
 
 /// Where the ray `o + d·t` comes into what the section keeps (inside every plane) ahead of `o`:
 /// `t` and the index of the plane it comes in through, where its cut face is.
-pub(crate) fn section_entry(planes: &[SectionPlane], o: Vec3, d: Vec3) -> Option<(f64, usize)> {
+fn section_entry(planes: &[SectionPlane], o: Vec3, d: Vec3) -> Option<(f64, usize)> {
     let (mut lo, mut hi, mut through) = (f64::NEG_INFINITY, f64::INFINITY, None);
     for (i, c) in planes.iter().enumerate() {
         // n·(o + d·t) <= n·origin: t·dn <= s.
@@ -639,7 +650,7 @@ fn near_edges(
     proj: &crate::viewport::Proj,
     input: &Input,
     pos: Pos2,
-    face_t: Option<f64>,
+    cover: Option<&Cover>,
     edge_px: f32,
     active_bodies: &Option<crate::viewport::ActiveBodyNames>,
     replaced: &[String],
@@ -666,9 +677,7 @@ fn near_edges(
         }
         // A frame member Ghost Frame Members draws see-through: its vertices, not its edges.
         let frame_ghosted = crate::viewport::frame_ghosted(app, b);
-        let visible = |p: Vec3, slack: f64| {
-            body_keeps(&scopes, section, &b.name, p) && (wireframe || face_t.is_none_or(|t| (p - input.o).dot(input.d) <= t + slack))
-        };
+        let visible = |p: Vec3, slack: f64| body_keeps(&scopes, section, &b.name, p) && (wireframe || cover.is_none_or(|c| !c.hides(p, slack)));
         let mut body_slack = slack;
         if let Some((_, bb)) = bounds.get(i) {
             if crate::viewport::screen_box(proj, bb, edge_px).is_some_and(|r| !r.contains(pos)) {

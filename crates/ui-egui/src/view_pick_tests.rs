@@ -120,6 +120,12 @@ fn section_pick_follows_the_front_bodys_own_planes() {
     assert_eq!(hit["body"], "Cover", "{hit}");
     assert!(hit["face"].is_u64(), "{hit}");
     assert_eq!(hit["point"][2].as_f64(), Some(22.0), "{hit}");
+    // The lower cut must not hide the uncut cover's top edge in either picker.
+    let near = proj.to_screen(Vec3::new(5.0, 0.2, 22.0)).unwrap();
+    let edge = &pick(&mut h, json!({"pixels":[[near.x, near.y]]}))["hits"][0]["edge"];
+    assert_eq!(edge["point"][2].as_f64(), Some(22.0), "{edge}");
+    let hits = crate::viewport::pick(&h.app, &proj, near);
+    assert!(hits.iter().any(|hit| matches!(hit, crate::viewport::Hit::Edge { body, .. } if body == "Cover")), "{hits:?}");
     let anchor = crate::viewport::surface_under(&mut h.app, &proj, rect.center()).unwrap();
     assert!((anchor.z - 22.0).abs() < 1e-6, "the wheel anchors on the uncut cover: {anchor:?}");
     h.app.run("inspect.section", json!({"plane":"XY","at":17,"add":true,"scope":{"include":["Cover"]}})).unwrap();
