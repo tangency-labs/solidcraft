@@ -3977,6 +3977,7 @@ fn vertex_clicks(annotation: &Value) -> (Vec<cad_values::Vec3>, Vec<cad_values::
     assert_eq!(points(&picks(&h)[0]), held, "Preview leaves the field as it was");
     let first = picks(&h)[0][0].clone();
     let taken = crate::dialogs_frame::take_out(&mut h.app, &first);
+    h.frames(2);
     (held, points(&previewed), (taken, points(&picks(&h)[0])))
 }
 
