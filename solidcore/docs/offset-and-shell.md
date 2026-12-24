@@ -490,6 +490,19 @@ The ball's seam may cross a rail, whose pieces are then mated one after the othe
 crosses one of the two ends, or the face itself, the face is offset as any other and the offset is
 refused as before: whether that happens depends on how the block is turned about the ball's axis.
 
+The end of a variable round is left out for another reason: it is not used up, the end's wall
+holds all of it (`offset_executive/round_end.rs`). A corner in the radius parts the round, and at
+a dip the ball's own zone lies between the pieces. With the corner nearer to the end plane E than
+the wall is thick, E' passes the whole last piece and the zone. A point at depth h under E with
+the outward normal n lies beyond E' where h < d (1 − n·e). The rule is linear in n·e between the
+zone's edges and the depth is greatest at the piece's inner edge, so it is read along the edges
+of both faces, with a margin of ten tolerances. The faces get no offset, the piece before them is
+mated to E across them, and the walls' edges along the piece are squeezed out as a strip's ends
+are (`a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds`). A corner that stands on E'
+itself leaves a sliver of the zone and is still refused
+(`a_shell_with_a_dip_on_the_hollows_end_wall_is_not_left_solid`), as is a piece whose corners
+touch a further face.
+
 ### 5.2 Mitres and the reach, as they run today
 
 ![A convex edge between faces F and G with sector angle α. Each face's offset by d is drawn; F's offset is extended past F's edge until it meets G's offset at M. The reach r from the edge to M's foot is marked, and one more d past it.](offset-and-shell/mitre-reach.svg)
@@ -719,6 +732,13 @@ joint and on from it. Walls tangent to each other through the vertex (a cylinder
 line) keep the one vertex: their offsets meet in one point. Parallel walls that stop just short of
 each other meet the moved face in no point; where their axes differ by a rounding, the reach
 proves that within a ball that must hold the extended face (`reach::corner_missed_near`).
+What stands on the face past its moved edge keeps an underside on the face's surface, as a boss
+over a drafted side does. Not so a round whose rail the face's moved outer edge crosses: it is tangent to the
+face there, so over such an underside it would thin to nothing along the rail. The moved face would
+have to run on and cut it, which the unmerged operation does not do, and the move is refused
+(`LoopCrossing::RoundPastEdge`, `round_at_crossing`; solidcraft#38858). A round on a boss whose
+sharp sides the edge crosses stays with the boss, and a hole widened under a round keeps the round
+whole.
 
 **Loops that come to touch.** A side drafted until its edge with the top touches a hole's rim
 leaves the top with two loops that touch at one point, T. The hole's wall and the drafted side
@@ -1130,18 +1150,28 @@ the face's area vector, which puts a plane rim on a parallel: the offset's rim n
 pole. This is done on a fresh copy, because a turn can run the sphere's seam across its face, pole to
 pole, and split it in two. That sphere is not put back, and that shell is kept only where it passes
 the full check. A shell made with the seam turned so keeps the poles on its rim, and stands only
-where the one with the sphere placed is refused. The second shell is the same solid as the first would be, and the first refusal stands where the
+where the one with the sphere placed is refused. After that, again on a fresh copy and kept only
+where it passes the full check, comes a band between a hole's ring and a plane that cuts it at a
+slant (a hole that widens into a taper until it breaks out through a leaning side wall, #36539):
+its seam goes where the band is longest, since on the short side the offset of the seam vanishes
+or turns round, and the vertex at which the boolean starts the ellipse is taken out. In a thick
+wall the offsets of the ring and the ellipse cross, on either side of the seam; the face is cut
+there like any other whose loop crosses itself, its seam being its own edge
+(`offset_executive/crossing_loops.rs`). The second shell is the same solid as the first would be, and the first refusal stands where the
 second is refused too. A face that is not such a band is left, and the reason is kept as
 a value (`Leave`), not as an error. A turn that is tried and fails is a failure: the face keeps
 the seam it had, and the turn's typed cause goes into the shell's `SeamReport`
 (`shell_brep_simple_reporting`). It does not refuse the shell, because a seam turn moves no point
 of the body. If a turn before the shell fails, the shell builds, or is refused, exactly as it
 would without that turn. If a turn back fails, the result is the same valid body, with that face's
-seam left on the turned ruling. An inward closed shell refused for a thin feature
+seam left on the turned ruling. An inward shell refused for a thin feature
 (`offset/thin_features.rs`) takes off together every feature with a face whose inset collapses,
 then each other feature on its own. Each cap's rim is taken out where the cap and the face beside
 it lie on one plane (`remove_cap_rims`), so that face runs on across the footprint; left in, a
 footprint touching the face's outer edge pinched the face, and the offset refused it (solidcraft#22785).
+With faces left open, only a feature clear of the opening comes off (`clear_of`): none of its faces
+is open and it stands on no open face, so it is still filled by the wall of its own sides and the
+face it stands on is kept. A feature on an open face leaves the refusal as it was.
 
 On a closed spline extrusion, a blind bore parallel to the rulings can break through the wall
 at its seam. The edge above the bore floor belongs to the spline and the bore; both uses of
