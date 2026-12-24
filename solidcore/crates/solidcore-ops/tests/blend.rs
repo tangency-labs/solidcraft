@@ -3822,6 +3822,154 @@ fn a_round_runs_through_lines_and_arcs_just_off_tangent() {
     }
 }
 
+/// #38459: a plate whose corner arcs run through points given to four decimals, so that each
+/// arc meets its sides thousandths of a degree off tangent: its whole rim takes a round of one
+/// chord length, as it takes a rolling ball, which it is where the walls stand square to the
+/// top. The chord's own rounds are refused at such a join: "Unable to Compute Geometry", and
+/// with the arcs' walls splines, as a sketch makes them, "Fillet Surface Computation Failure",
+/// the issue's. With the plate, a window of its outline, whose corners are all inside ones. A
+/// plate whose arcs meet its sides a whole degree off has real corners there: they are not
+/// taken as smooth, and the chord round's refusal stays, though a ball builds.
+///
+/// The volume taken off: the walls stand square to the top, so a chord `l` spans the quarter
+/// circle of radius `r = l / sqrt(2)`. Its spandrel has the area `(1 - pi/4) r^2` and the first
+/// moment about the wall `(5/6 - pi/4) r^3`; carried once round an outline of length `p`, a full
+/// turn, it takes the area times `p`, less the moment times `2 pi` (more round a window). A join
+/// `t` off tangent, mitred, departs from that by the moment times `t^3 / 12`: nothing here. A
+/// spline wall runs up to 1.2e-7 off its arc, which over the round's face (at most a quarter
+/// circle of `r` along `p`) is up to 2e-6 of the volume taken off.
+#[test]
+fn a_chord_round_runs_through_arcs_given_to_four_decimals() {
+    type Corner = [[f64; 2]; 3];
+    // each arc's start, middle and end, counter-clockwise round the plate
+    let issue: Vec<Corner> = vec![
+        [[42.446, 0.0], [44.266, 0.7538], [45.0198, 2.5738]],
+        [[45.0198, 12.2317], [44.266, 14.0516], [42.446, 14.8055]],
+        [[0.0, 14.8055], [-1.82, 14.0516], [-2.5738, 12.2317]],
+        [[-2.5738, 2.5738], [-1.82, 0.7538], [0.0, 0.0]],
+    ];
+    // the middles moved in, so that each arc turns 88 degrees, a degree short at each end: the
+    // arc over a chord `c` that turns `2 h` rises `c / 2 tan(h / 2)` over it
+    let sharp: Vec<Corner> = issue
+        .iter()
+        .map(|&[a, m, b]| {
+            let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+            let out = [m[0] - mid[0], m[1] - mid[1]];
+            let rise = det::hypot(b[0] - a[0], b[1] - a[1]) / 2.0 * det::tan(PI * 22.0 / 180.0);
+            let to = rise / det::hypot(out[0], out[1]);
+            [a, [mid[0] + out[0] * to, mid[1] + out[1] * to], b]
+        })
+        .collect();
+    let at = |p: [f64; 2]| [p[0], p[1], 0.0];
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: at(a),
+        end: at(b),
+    };
+    let apart = |a: [f64; 2], b: [f64; 2]| det::hypot(a[0] - b[0], a[1] - b[1]);
+    // the arc through a corner's three points, and its length
+    let arc = |[a, m, b]: Corner| {
+        let (u, v) = ([m[0] - a[0], m[1] - a[1]], [b[0] - a[0], b[1] - a[1]]);
+        let turn = u[0] * v[1] - u[1] * v[0];
+        let (uu, vv) = (u[0] * u[0] + u[1] * u[1], v[0] * v[0] + v[1] * v[1]);
+        let to = [
+            (v[1] * uu - u[1] * vv) / (2.0 * turn),
+            (u[0] * vv - v[0] * uu) / (2.0 * turn),
+        ];
+        let radius = det::hypot(to[0], to[1]);
+        let sweep =
+            2.0 * (det::asin(apart(a, m) / 2.0 / radius) + det::asin(apart(m, b) / 2.0 / radius));
+        let arc = Curve::Arc {
+            center: [a[0] + to[0], a[1] + to[1], 0.0],
+            axis: [0.0, 0.0, turn.signum()],
+            reference: [-to[0] / radius, -to[1] / radius, 0.0],
+            radius,
+            start: 0.0,
+            end: sweep,
+        };
+        (arc, radius * sweep)
+    };
+    // the same arc as a rational quadratic spline, a span on each side of its middle, as a
+    // sketch hands it over: a span of angle `2 h` has the weight `cos h` at its tangents' crossing
+    let spline = |[a, m, b]: Corner| {
+        let (Curve::Arc { center, radius, .. }, _) = arc([a, m, b]) else {
+            unreachable!()
+        };
+        let crossing = |p: [f64; 2], q: [f64; 2]| {
+            let out = [
+                (p[0] + q[0]) / 2.0 - center[0],
+                (p[1] + q[1]) / 2.0 - center[1],
+            ];
+            let cos = det::hypot(out[0], out[1]) / radius;
+            let to = 1.0 / (cos * cos);
+            [center[0] + out[0] * to, center[1] + out[1] * to, 0.0, cos]
+        };
+        let on = |p: [f64; 2]| [p[0], p[1], 0.0, 1.0];
+        Curve::Nurbs {
+            degree: 2,
+            points: vec![on(a), crossing(a, m), on(m), crossing(m, b), on(b)],
+            knots: vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+        }
+    };
+    let (height, chord) = (4.615, 0.533);
+    let r = chord / 2.0_f64.sqrt();
+    let (area, moment) = (
+        (1.0 - PI / 4.0) * r * r,
+        (5.0 / 6.0 - PI / 4.0) * det::powi(r, 3),
+    );
+    all_fixes();
+    for (case, corners, window, splines) in [
+        ("the issue's plate", &issue, false, false),
+        ("the issue's plate, its arcs splines", &issue, false, true),
+        ("a window", &issue, true, false),
+        ("real corners", &sharp, false, false),
+    ] {
+        let (mut profile, mut picks, mut length) = (Vec::new(), Vec::new(), 0.0);
+        let mut from = corners[corners.len() - 1][2];
+        for &corner in corners {
+            let [a, m, b] = corner;
+            let (mut bend, bend_length) = arc(corner);
+            if splines {
+                bend = spline(corner);
+            }
+            profile.extend([line(from, a), bend]);
+            picks.extend([[(from[0] + a[0]) / 2.0, (from[1] + a[1]) / 2.0], m]);
+            length += apart(from, a) + bend_length;
+            from = b;
+        }
+        if window {
+            let outer = [[-20.0, -20.0], [60.0, -20.0], [60.0, 35.0], [-20.0, 35.0]];
+            profile.extend((0..4).map(|i| line(outer[i], outer[(i + 1) % 4])));
+        }
+        let b = solidcore_ops::sweep::planar_faces(&profile).unwrap();
+        solidcore_ops::offset::thicken(&b, height, false).unwrap();
+        let edges: Vec<usize> = picks
+            .iter()
+            .map(|p| nearest_edge(&b, [p[0], p[1], height]))
+            .collect();
+        let before = volume(&b);
+        let made = blend(&b, Blend::Chord, &edges, &[chord], &[], Corners::Filled);
+        if case == "real corners" {
+            assert!(
+                matches!(made, Err(Error::BlendFailed { .. })),
+                "{case}: {made:?}"
+            );
+            blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+            continue;
+        }
+        made.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        // the top, the bottom, a wall and a round for each edge, and the outer walls
+        let faces = 2 + 2 * edges.len() + if window { 4 } else { 0 };
+        assert_eq!(b.counts().unwrap()[0], faces, "{case}");
+        let turn = if window { 2.0 * PI } else { -2.0 * PI };
+        let want = area * length + turn * moment;
+        let took = before - volume(&b);
+        let within = if splines { 2e-6 } else { 1e-8 };
+        assert!(rel(took, want) < within, "{case}: {took} off, want {want}");
+    }
+}
+
 /// A 40 x 30 x 10 plate with a 10 x 10 x 5 boss on it (x 15..25, y 10..20), the boss's four
 /// base edges rounded r 1: at each upright boss edge two concave rounds turn round the sharp
 /// convex edge. Each base edge gains the spandrel A = (1 - pi/4) r^2 along its 10, and each

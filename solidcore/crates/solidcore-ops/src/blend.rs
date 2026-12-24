@@ -43,6 +43,7 @@
 use std::collections::{HashMap, HashSet};
 
 use solidcore::blend::blend_corner::crossing_ends::{plan as crossing_end_plan, CrossingEndPlan};
+use solidcore::blend::blend_corner::join_gap;
 use solidcore::blend::blend_corner::mixed_saddle::{
     curved_rim_plan, leaning_rim_plan, mixed_saddle_plan, MixedSaddlePlan,
 };
@@ -3831,6 +3832,25 @@ fn blend_impl_tried(
         },
         made => made,
     };
+    // (not upstream, tangency-labs/solidcraft#38459) rounds of one chord length that the kernel
+    // fails to build, where they are a rolling ball's: the ball's
+    let made = match made {
+        Err(refused)
+            if kind == Blend::Chord
+                && setbacks.is_empty()
+                && (refused.is_generic_kernel_failure()
+                    || matches!(
+                        refused,
+                        Error::BlendFailed { .. } | Error::NotSolidBecause(_) | Error::NotSolid
+                    )) =>
+        {
+            match ball_radii(body, order, edges, sizes)? {
+                Some(radii) => chords_as_balls(body, order, edges, &radii, options, refused),
+                None => Err(refused),
+            }
+        }
+        made => made,
+    };
     let Err(Error::TooLarge {
         size: estimate,
         kind: fit,
@@ -3949,6 +3969,93 @@ fn blend_impl_tried(
     // the estimate does not build: the refusal keeps where and why, and names no size (0)
     // rather than one not shown to build
     Err(too_large(0.0, false))
+}
+
+/// (tangency-labs/solidcraft#38459) The radii of the rolling ball whose rounds are those of
+/// chord lengths `sizes` on the edges of `body` at `edges` (through `order`, or the body's own
+/// edge order), the kernel's ([`join_gap::chords_as_balls`]); `None` where they are not a
+/// ball's, stop at an edge that runs on from them ([`chain_runs_on`]), or the question cannot
+/// be asked: asked only of a blend that has failed, whose refusal then stands.
+///
+/// # Errors
+/// A cancellation, or the fuel run out.
+fn ball_radii(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    sizes: &[f64],
+) -> Result<Option<Vec<f64>>> {
+    let run = |k: &mut Kernel, b: &mut Brep, list: &[EdgeId]| {
+        let picked: Option<Vec<EdgeId>> = edges.iter().map(|&i| list.get(i).copied()).collect();
+        picked.map_or(Ok(None), |picked| {
+            join_gap::chords_as_balls(k, b, &picked, sizes)
+        })
+    };
+    let asked = match order {
+        Some(order) => body.copy_with_order(order).and_then(|(copy, mapped)| {
+            with_body("ball_radii", &copy, |k, b| run(k, b, &mapped.edges))
+        }),
+        None => measure_body("ball_radii", body, |k, b| {
+            let list = b.edge_list().to_vec();
+            run(k, b, &list)
+        }),
+    };
+    match asked {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        asked => Ok(asked
+            .unwrap_or(None)
+            .filter(|_| chain_runs_on(body, order, edges).is_none())),
+    }
+}
+
+/// (tangency-labs/solidcraft#38459) The rounds of one chord length, `refused` though they are a
+/// rolling ball's of `radii` ([`ball_radii`]), built as the ball's.
+///
+/// A chord's solver solves for the radius too, so its rounds share no section where two edges
+/// meet a hair off smoothly: they are mitred there, at a sliver of an angle, and that can fail
+/// in ways a ball's do not. The crossing of the rails is sought from offsets an earlier solve
+/// left at 0; the mitre's section is not found; and on a spline wall the traced skin, whose
+/// radius may vary, cannot be proved on the hair it runs past the wall's end. The ball's radius
+/// is given, so it is held to none of these.
+///
+/// # Errors
+/// The ball's cancellation, the session running out of fuel or `body` changing meanwhile; else
+/// `refused`, where the ball does not build either.
+fn chords_as_balls(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    radii: &[f64],
+    options: BlendOptions,
+    refused: Error,
+) -> Result<Blended> {
+    // a chord's rounds are mitred, whatever turn a ball's are asked
+    let options = BlendOptions {
+        turn: Turn::Mitre,
+        ..options
+    };
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    match crate::attempts::run("ops.blend.chord_as_ball", || {
+        blend_impl_tried(
+            body,
+            order,
+            Blend::Round,
+            edges,
+            radii,
+            &[],
+            &[],
+            Corners::Filled,
+            options,
+        )
+    }) {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+        made => made,
+    }
 }
 
 /// Not the kernel's: where one of the edges of `body` at record indices `edges` (through

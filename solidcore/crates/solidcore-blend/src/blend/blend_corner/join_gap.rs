@@ -13,6 +13,7 @@
 //! | [`overlap_gap`]          | none     |
 //! | [`rail_curvature`]       | none     |
 //! | [`sagitta`]              | none     |
+//! | [`chords_as_balls`]      | none     |
 //!
 //! A Join ends both blends on one section, the first blend's, in the plane `S` through the
 //! corner's vertex `v` square to its edge (`FilletBrep::calc_join_section`). On the face the
@@ -137,15 +138,16 @@ use crate::geom::certified::{
 };
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
-use crate::math::{Vec3, EFF_ZERO};
+use crate::math::{det, Vec3, EFF_ZERO, PI};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::math::{CPoint, NOW, NOZ};
+use crate::query::face_normal_angle::{normal_angle_past, NormalPast};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::face::p2 as face2;
-use crate::topology::{edge, Brep, EdgeuseId, FaceId, VertexId};
+use crate::topology::{edge, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
 /// One blend of a corner as [`join_tolerance_deg`] reads it: its edge use and, for each of
 /// its two faces, the face and the blend's offset off it (the solver's offset surfaces).
@@ -793,6 +795,85 @@ pub fn join_tolerance_deg(
     } else {
         Ok(behind_deg)
     }
+}
+
+/// The radii of the rolling balls whose rounds along `edges` are the rounds of chord lengths
+/// `chords` (one, or one an edge), each `chord / sqrt 2` (tangency-labs/solidcraft#38459);
+/// `None` where they are not proved to be a ball's. Each edge has to lie between a plane and a
+/// wall square to it ([`square_to`]), and wherever two of them meet they have to run on into
+/// each other smoothly, within the angle the kernel takes faces as smooth at
+/// ([`edge::CREASE_ANGLE`], half a degree).
+///
+/// The feet of a ball of radius `r` on faces square to each other stand `r sqrt 2` apart, at
+/// every section, so the two rounds have the same centres and the same sections.
+///
+/// # Errors
+///
+/// Those of the topology queries and the curve evaluation.
+pub fn chords_as_balls(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    chords: &[f64],
+) -> Result<Option<Vec<f64>>> {
+    let longest = chords.iter().copied().fold(0.0, f64::max);
+    let smooth = -det::cos((90.0 - edge::CREASE_ANGLE) * (PI / 180.0));
+    let mut ends: Vec<(VertexId, Vec3)> = Vec::new();
+    for &e in edges {
+        let faces = edge::faces(b, e, None)?;
+        let [one, two] = faces.as_slice() else {
+            return Ok(None);
+        };
+        let mut square = false;
+        for (flat, wall) in [(*one, *two), (*two, *one)] {
+            let normal = match face2::surface(b, flat)?.map(Surface::kind) {
+                Some(SurfaceKind::Plane(plane)) => unit(plane.is_planar().1),
+                _ => None,
+            };
+            if let Some(normal) = normal.filter(|_| !square) {
+                square = square_to(k, b, wall, normal, longest)?;
+            }
+        }
+        let Some(curve) = edge::curve(b, e)?.filter(|_| square) else {
+            return Ok(None);
+        };
+        let ivl = edge::interval(b, e)?;
+        let (start, end) = edge::start_end_vertices(b, e)?;
+        for (v, param, at_start) in [(start, ivl.min(), true), (end, ivl.max(), false)] {
+            let Some(v) = v else {
+                continue;
+            };
+            let derivs = curve.evaluate(k, param, 1, !at_start, true)?;
+            let Some(along) = derivs.get(1).copied().and_then(unit) else {
+                return Ok(None);
+            };
+            let leaving = if at_start { along } else { -along };
+            if ends
+                .iter()
+                .any(|&(w, other)| w == v && above(other.dot(leaving), smooth))
+            {
+                return Ok(None);
+            }
+            ends.push((v, leaving));
+        }
+    }
+    Ok(Some(chords.iter().map(|c| c / 2.0_f64.sqrt()).collect()))
+}
+
+/// Whether `wall` stands square to the plane of unit normal `normal`: its normals are proved
+/// ([`normal_angle_past`]) to stay everywhere within an angle of a right one to `normal` that,
+/// over `reach`, comes to the face's own tolerance.
+fn square_to(k: &Kernel, b: &mut Brep, wall: FaceId, normal: Vec3, reach: f64) -> Result<bool> {
+    let Some(side) = face2::faceuses(b, wall)?.0 else {
+        return Ok(false);
+    };
+    let past = 0.5 * PI + face2::tolerance(b, wall)? / reach;
+    for way in [normal, -normal] {
+        if normal_angle_past(k, b, wall, side, way, past)? != Some(NormalPast::Nowhere) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
