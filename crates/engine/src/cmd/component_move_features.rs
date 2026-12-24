@@ -25,7 +25,7 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`features` must list 1…1000 features"));
     }
     if s.doc.marker.is_some_and(|m| m < s.doc.features.len()) {
-        return Err(bad(cmd, "finish timeline rollback before moving features"));
+        return Err(bad(cmd, "finish timeline rollback before moving features: move the timeline marker to the end first (timeline.roll_to_end)"));
     }
     if !s.pending_moves.is_empty() {
         return Err(bad(cmd, "finish the component move in progress first"));
