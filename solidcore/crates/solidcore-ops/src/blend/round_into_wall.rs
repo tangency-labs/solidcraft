@@ -261,7 +261,7 @@ fn blend_through(
         Ok(made) => made.made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Err(Error::TooLarge { why, at, .. }) => return Ok(Through::TooLarge { why, at }),
-        Err(Error::NoRoom) => {
+        Err(e) if e.is_no_room() => {
             return Ok(Through::TooLarge {
                 why: None,
                 at: None,
