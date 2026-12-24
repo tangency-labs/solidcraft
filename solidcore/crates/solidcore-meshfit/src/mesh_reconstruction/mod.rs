@@ -601,7 +601,9 @@ fn close_strips(
             let length = along.length();
             tests = tests.saturating_add(corners.len());
             if tests > 8_000_000 {
-                return Err(invalid("vertex welding exceeds its work budget"));
+                return Err(invalid(
+                    "closing strips of zero-area triangles exceeds its work budget",
+                ));
             }
             let mut on: Vec<(f64, u32)> = corners
                 .iter()
