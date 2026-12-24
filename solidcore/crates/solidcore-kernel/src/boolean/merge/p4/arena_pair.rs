@@ -42,7 +42,7 @@ use crate::intersect::point_class::{
 };
 use crate::intersect::topology_solver::p1::TopologyObjects;
 use crate::kernel::Kernel;
-use crate::math::{Point2, Point3};
+use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::BrepQuery;
@@ -1213,7 +1213,7 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         k: &Kernel,
         edgeuse: H,
         param: f64,
-    ) -> crate::Result<crate::math::Vec3> {
+    ) -> crate::Result<Vec3> {
         if edgeuse.kind != K_EDGEUSE {
             return Err(invalid("not an edge use handle"));
         }
@@ -1367,6 +1367,12 @@ impl ProtoTopology<H> for ArenaPair<'_> {
             .into_iter()
             .map(|f| hd(edge.b, K_FACE, f.index()))
             .collect())
+    }
+    fn face_outward_plane(&self, k: &Kernel, face: H) -> crate::Result<Option<(Point3, Vec3)>> {
+        if face.kind != K_FACE {
+            return Err(invalid("not a face handle"));
+        }
+        crate::topology::proto_topology::p1::proto::outward_plane(k, self.brep_r(face)?, fid(face))
     }
 }
 
