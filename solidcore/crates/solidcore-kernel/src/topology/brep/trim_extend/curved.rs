@@ -388,7 +388,7 @@ fn tangents(k: &Kernel, s: &Surface, uv: Point2) -> Result<(Vec3, Vec3)> {
 }
 
 /// The unit normal `S_u x S_v` of `s` (over `dom`) at the foot of `p`.
-fn normal_at(k: &Kernel, s: &Surface, dom: &Extent2d, p: Point3) -> Result<Vec3> {
+pub(super) fn normal_at(k: &Kernel, s: &Surface, dom: &Extent2d, p: Point3) -> Result<Vec3> {
     let (uv, _) = foot(k, s, dom, p)?;
     let (su, sv) = tangents(k, s, uv)?;
     su.cross(sv)
@@ -401,7 +401,7 @@ fn normal_at(k: &Kernel, s: &Surface, dom: &Extent2d, p: Point3) -> Result<Vec3>
 /// primary use, read for the upward use's): the face then lies to the loop's left about it.
 /// `old_same`: the upward use runs with the surface's normal. A face is valid only with its
 /// outer loop counter-clockwise about its own normal (the upward use's); any other is refused.
-fn winds_left(k: &Kernel, b: &Brep, f: FaceId, old_same: bool) -> Result<bool> {
+pub(super) fn winds_left(k: &Kernel, b: &Brep, f: FaceId, old_same: bool) -> Result<bool> {
     let l = *fp2::outer_loops(b, f)?
         .first()
         .ok_or_else(|| SolidError::invalid_input(OP, "a face without an outer loop"))?;
@@ -1016,6 +1016,7 @@ mod tests {
     use crate::surface::cone::Cone;
     use crate::surface::surface::p2::SurfaceKind;
     use crate::topology::brep::side_extend::on_edge;
+    use crate::topology::brep::trim_extend::turn::{room_to_a_turn, TurnRoom};
 
     const TOL: f64 = 1e-6;
     const PI: f64 = std::f64::consts::PI;
@@ -1579,6 +1580,11 @@ mod tests {
     /// The face on the half cylinder `h` high bounded by the unrolled outline `pts` (each side
     /// along s an arc round the axis, each along z a ruling), run counter-clockwise.
     fn unrolled_face(k: &mut Kernel, h: f64, pts: &[(f64, f64)]) -> (Brep, FaceId) {
+        unrolled_face_on(k, 180.0, h, pts)
+    }
+
+    /// [`unrolled_face`] on the cylinder round `turn` degrees.
+    fn unrolled_face_on(k: &mut Kernel, turn: f64, h: f64, pts: &[(f64, f64)]) -> (Brep, FaceId) {
         let mut pts = pts.to_vec();
         let n = pts.len();
         let twice: f64 = (0..n)
@@ -1615,8 +1621,75 @@ mod tests {
                 ));
             }
         }
-        let s = cylinder(k, 180.0, h);
+        let s = cylinder(k, turn, h);
         face_on(k, s, curves)
+    }
+
+    /// The room round the turn of the edges of a face through `at`, moved out together.
+    fn turn_room(k: &Kernel, b: &Brep, f: FaceId, at: &[[f64; 3]]) -> Option<TurnRoom> {
+        let picked: Vec<_> = at.iter().map(|&p| (f, edge_at(k, b, p))).collect();
+        room_to_a_turn(k, b, &picked).unwrap()
+    }
+
+    /// The half tube of radius 10 trimmed out of the whole cylinder, 20 high, from s = 0 to
+    /// s = 10 pi (#38414): from either side the other is half a turn off, 10 pi = 31.4159 round,
+    /// less ten tolerances (1e-5) within which the two edges are one. Both moved out together
+    /// share it. The side at s = 10 pi goes out to the ruling the surface closes along, and
+    /// builds a tolerance short of the limit; the side at s = 0 lies on that ruling and crosses
+    /// it at once: no distance is named. The top is no ruling: it has no such limit.
+    #[test]
+    fn a_half_tubes_side_has_the_other_half_turn() {
+        let mut k = Kernel::default();
+        let half = [(0.0, 0.0), (10.0 * PI, 0.0), (10.0 * PI, 20.0), (0.0, 20.0)];
+        let (b, f) = unrolled_face_on(&mut k, 360.0, 20.0, &half);
+        let (far, near) = ([-10.0, 0.0, 10.0], [10.0, 0.0, 10.0]);
+        let room = turn_room(&k, &b, f, &[far]).unwrap();
+        assert!((room.limit - (10.0 * PI - 1e-5)).abs() < 1e-9, "{room:?}");
+        let builds = room.builds.unwrap();
+        assert!((builds - (10.0 * PI - 1.1e-5)).abs() < 1e-9, "{room:?}");
+        let room = turn_room(&k, &b, f, &[near]).unwrap();
+        assert!((room.limit - (10.0 * PI - 1e-5)).abs() < 1e-9, "{room:?}");
+        assert_eq!(room.builds, None);
+        let both = turn_room(&k, &b, f, &[far, near]).unwrap();
+        assert!((both.limit - (5.0 * PI - 0.5e-5)).abs() < 1e-9, "{both:?}");
+        assert_eq!(turn_room(&k, &b, f, &[[0.0, 10.0, 20.0]]), None);
+    }
+
+    /// A face that is all of a half cylinder keeps its surface's own limit. Trimmed to a quarter
+    /// (s = 5 pi) within it, its side has three quarters of a turn, 15 pi, and no distance is
+    /// named: the surface is not the whole turn.
+    #[test]
+    fn a_face_within_less_than_a_turn_names_no_distance() {
+        let mut k = Kernel::default();
+        let whole = [(0.0, 0.0), (10.0 * PI, 0.0), (10.0 * PI, 20.0), (0.0, 20.0)];
+        let (b, f) = unrolled_face(&mut k, 20.0, &whole);
+        assert_eq!(turn_room(&k, &b, f, &[[-10.0, 0.0, 10.0]]), None);
+        let quarter = [(0.0, 0.0), (5.0 * PI, 0.0), (5.0 * PI, 20.0), (0.0, 20.0)];
+        let (b, f) = unrolled_face(&mut k, 20.0, &quarter);
+        let room = turn_room(&k, &b, f, &[[0.0, 10.0, 10.0]]).unwrap();
+        assert!((room.limit - (15.0 * PI - 1e-5)).abs() < 1e-9, "{room:?}");
+        assert_eq!(room.builds, None);
+    }
+
+    /// A step cut into the half tube's far side: 10 high it ends at s = 10 pi, above that at
+    /// s = 5 pi. The lower side meets s = 0 half a turn on, 10 pi, the step beside it off its
+    /// heights. The upper one's lower corner turns back over the face, so its heights change as
+    /// it moves out: its room is not told.
+    #[test]
+    fn a_stepped_side_has_room_only_where_it_is_certain() {
+        let mut k = Kernel::default();
+        let stepped = [
+            (0.0, 0.0),
+            (10.0 * PI, 0.0),
+            (10.0 * PI, 10.0),
+            (5.0 * PI, 10.0),
+            (5.0 * PI, 20.0),
+            (0.0, 20.0),
+        ];
+        let (b, f) = unrolled_face_on(&mut k, 360.0, 20.0, &stepped);
+        let room = turn_room(&k, &b, f, &[[-10.0, 0.0, 5.0]]).unwrap();
+        assert!((room.limit - (10.0 * PI - 1e-5)).abs() < 1e-9, "{room:?}");
+        assert_eq!(turn_room(&k, &b, f, &[[0.0, 10.0, 15.0]]), None);
     }
 
     /// The way face `f` of `b` faces at `p`: its surface's normal there, turned where its upward

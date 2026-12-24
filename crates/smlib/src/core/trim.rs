@@ -14,7 +14,7 @@
 use super::Body;
 use super::blend::refused;
 use super::call::{ops_as, ops_on};
-use crate::trim::{Continuation, ExtendNote, Measure};
+use crate::trim::{Continuation, ExtendNote, Measure, TurnRoom};
 use crate::{Error, Result};
 
 /// `MAX_HOLE_POINTS`.
@@ -177,15 +177,7 @@ pub(crate) fn extend_distances_at_corners(sheet: &Body, points: &[[f64; 3]], tol
         return Err(Error::Argument);
     }
     let order = sheet.own_order();
-    let mut edges = Vec::new();
-    for (i, point) in points.iter().enumerate() {
-        let mut distances = Vec::new();
-        for e in 0..order.edges.len() {
-            let at = ops_as(CALL, &[("sheet", sheet)], corner_error, || sheet.edge_closest_point(&order, e, *point))?;
-            distances.push(at.map(|c| c.distance));
-        }
-        edges.push(nearest_within(distances, tol).ok_or(Error::NoMatch { point: i })?);
-    }
+    let edges = nearest_edges(CALL, sheet, &order, points, tol)?;
     let how = match how {
         Continuation::Natural => solidcore_ops::extend::Continuation::Natural,
         Continuation::Tangent => solidcore_ops::extend::Continuation::Tangent,
@@ -193,6 +185,32 @@ pub(crate) fn extend_distances_at_corners(sheet: &Body, points: &[[f64; 3]], tol
         Continuation::Ruled => solidcore_ops::extend::Continuation::Ruled,
     };
     ops_as(CALL, &[("sheet", sheet)], corner_error, || solidcore_ops::extend::extend_distances_at_corners(sheet, &order, &edges, distance, how))
+}
+
+/// The edge of `sheet` nearest each of `points`, within `tol`, by its index in `order`; a point
+/// near no edge is [`Error::NoMatch`] (its index).
+fn nearest_edges(call: &'static str, sheet: &Body, order: &solidcore_ops::Order, points: &[[f64; 3]], tol: f64) -> Result<Vec<usize>> {
+    let mut edges = Vec::new();
+    for (i, point) in points.iter().enumerate() {
+        let mut distances = Vec::new();
+        for e in 0..order.edges.len() {
+            let at = ops_as(call, &[("sheet", sheet)], corner_error, || sheet.edge_closest_point(order, e, *point))?;
+            distances.push(at.map(|c| c.distance));
+        }
+        edges.push(nearest_within(distances, tol).ok_or(Error::NoMatch { point: i })?);
+    }
+    Ok(edges)
+}
+
+/// [`solidcore_ops::extend::extend_room_to_a_turn`] of the edges of `sheet` nearest `points`.
+pub(crate) fn extend_room_to_a_turn(sheet: &Body, points: &[[f64; 3]], tol: f64) -> Result<Option<TurnRoom>> {
+    const CALL: &str = "smlib_extend_room_to_a_turn";
+    if points.is_empty() || !points.iter().flatten().all(|x| x.is_finite()) || !tol.is_finite() || !(tol > 0.0) {
+        return Err(Error::Argument);
+    }
+    let order = sheet.own_order();
+    let edges = nearest_edges(CALL, sheet, &order, points, tol)?;
+    ops_as(CALL, &[("sheet", sheet)], corner_error, || solidcore_ops::extend::extend_room_to_a_turn(sheet, &order, &edges))
 }
 
 /// solidcore-ops' refusal of a corner Extend as this crate words it: a sheet it cannot extend so
