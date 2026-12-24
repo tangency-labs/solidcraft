@@ -14,6 +14,7 @@
 //! SMLib's tags: the untrimmed face is the face it was, trimmed differently.
 
 use solidcore_record::Vec3;
+use solidcraft_smlib::history::Order;
 use solidcraft_smlib::trim::{Holes, Outer};
 
 use crate::body::Body;
@@ -67,7 +68,6 @@ pub fn untrim(body: &Body, face: usize, holes: UntrimHoles, outer: impl Into<Unt
         return Err(KernelError::Invalid("the face has no holes".into()));
     }
     let size = body.size().max(1e-6);
-    let at = face_point(body, face)?;
     let picks: Vec<[f64; 3]> = match holes {
         UntrimHoles::All => Vec::new(),
         UntrimHoles::At(points) => points.iter().map(|p| [p.x, p.y, p.z]).collect(),
@@ -79,15 +79,17 @@ pub fn untrim(body: &Body, face: usize, holes: UntrimHoles, outer: impl Into<Unt
     let in_place = in_place && body.is_surface();
     let (sb, ob) = smlib_operand_ordered(body)?;
     let tagged = sb.tagged(0).map_err(|e| failed("tag", e))?;
-    // A hole is picked within a twentieth of the body's size of its edges, the face by a point
-    // inside it.
+    // The face goes to SMLib by its index, never by a point of it: another face may lie on it there
+    // (one whose restored outer boundary covers it, #34052). A hole is picked within a twentieth of
+    // the body's size of its edges.
+    let at = smlib_face(ob.as_ref(), face);
     let reach = size * 0.05 + 1e-6;
     let outer = match outer {
         UntrimOuter::Kept => Outer::Kept,
         UntrimOuter::Span => Outer::Span,
         UntrimOuter::Full => Outer::Full,
     };
-    let r = tagged.untrim_face([at.x, at.y, at.z], reach, which, outer, in_place).map_err(|e| match e {
+    let r = tagged.untrim_face(at, reach, which, outer, in_place).map_err(|e| match e {
         solidcraft_smlib::Error::NoMatch { .. } => KernelError::Invalid("no hole of the face at a picked point".into()),
         solidcraft_smlib::Error::Unsupported => {
             KernelError::Failed("not supported yet: untrimming this face in place (another face uses its hole's edges)".into())
@@ -114,15 +116,17 @@ fn failed(what: &str, e: impl crate::Cause) -> KernelError {
     crate::smlib_error(format!("SMLib untrim: {what}"), e)
 }
 
+/// SMLib's index of the body's face `face`, in a body numbered by `order`.
+fn smlib_face(order: Option<&Order>, face: usize) -> usize {
+    order.and_then(|o| o.faces.iter().position(|&f| f == face)).unwrap_or(face)
+}
+
 /// A point inside face `face` of `body`: computed directly from SMLib's exact face internal point.
 pub(crate) fn face_point(body: &Body, face: usize) -> Result<Vec3> {
     let (sb, ob) = smlib_body_ordered(body)?;
-    let smlib_face = match &ob {
-        Some(order) if !order.faces.is_empty() => order.faces.iter().position(|&f| f == face).unwrap_or(face),
-        _ => face,
-    };
     let pts = sb.face_points().map_err(|e| failed("face_points", e))?;
-    let p = pts.get(smlib_face).copied().ok_or_else(|| KernelError::Failed(format!("untrim: face {face} has no internal point")))?;
+    let p =
+        pts.get(smlib_face(ob.as_ref(), face)).copied().ok_or_else(|| KernelError::Failed(format!("untrim: face {face} has no internal point")))?;
     Ok(Vec3::new(p[0], p[1], p[2]))
 }
 
@@ -331,6 +335,45 @@ mod tests {
         assert_eq!((whole.face_count(), inner_loops(&whole)), (2, 3));
         let want = 1600.0 - 3.0 * 4.0 * PI;
         assert!(rel(measure(&whole).unwrap().area, want) < 1e-3, "{} vs {want}", measure(&whole).unwrap().area); // (measured on meshes)
+    }
+
+    /// #34052: the face asked for is the one untrimmed where another lies on it. Triangle A, (0, 0)
+    /// (20, 0) (20, 20), and triangle B, (0, 0) (20, 20) (-6, 20), sewn along their diagonal, with a
+    /// wall 5 high on B's side from (0, 0) to (-6, 20), √436 long. Restored, A is the square 20 · 20
+    /// = 400 and lies over most of B, B's own inside point included; B's span is 26 · 20 = 520. Each
+    /// is asked for in turn, followed by the history: 920 + 5√436 in either order, with a hole of
+    /// radius 1 in A, in B, in both and in none (the holes change the order of the faces), and the
+    /// second copied out alone is its own span. Found by its inside point, B gave A's 400 again.
+    #[test]
+    fn a_face_another_lies_on_is_the_one_untrimmed() {
+        let holed = |outer: &[Vec2], hole: Option<Vec2>| {
+            let holes = hole.iter().map(|&c| Loop2::circle(c, 1.0).reversed()).collect();
+            crate::patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(outer), holes }).unwrap()
+        };
+        let foot = [Vec2::ZERO, Vec2::new(-6.0, 20.0)];
+        let wall = crate::extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: foot[0], b: foot[1] }]], 0.0, 5.0).unwrap();
+        for (in_a, in_b) in [(false, false), (true, false), (false, true), (true, true)] {
+            let a = holed(&[Vec2::ZERO, Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0)], in_a.then_some(Vec2::new(17.0, 4.0)));
+            let b = holed(&[Vec2::ZERO, Vec2::new(20.0, 20.0), foot[1]], in_b.then_some(Vec2::new(4.0, 17.0)));
+            let sheet = crate::stitch(&[&a, &b, &wall], 1e-3).unwrap();
+            assert_eq!((sheet.is_surface(), sheet.face_count()), (true, 3));
+            let (fa, fb) = (face_at(&sheet, Vec3::new(15.0, 5.0, 0.0)), face_at(&sheet, Vec3::new(-4.0, 19.0, 0.0)));
+            assert_ne!(fa, fb);
+            for (first, second, span) in [(fa, fb, 520.0), (fb, fa, 400.0)] {
+                let case = format!("holes in A {in_a}, in B {in_b}, face {first} first");
+                let once = untrim(&sheet, first, UntrimHoles::All, true, true).unwrap();
+                let from = FaceOrigin::Face { operand: 0, face: second };
+                let now: Vec<usize> =
+                    once.history().unwrap().faces.iter().enumerate().filter(|(_, p)| p.origins.contains(&from)).map(|(k, _)| k).collect();
+                assert_eq!(now.len(), 1, "{case}");
+                let copy = untrim(&once, now[0], UntrimHoles::All, true, false).unwrap();
+                assert!(rel(measure(&copy).unwrap().area, span) < 1e-9, "{case}: copied out {}", measure(&copy).unwrap().area);
+                let both = untrim(&once, now[0], UntrimHoles::All, true, true).unwrap();
+                assert_eq!((both.face_count(), inner_loops(&both)), (3, 0), "{case}");
+                let area = measure(&both).unwrap().area;
+                assert!(rel(area, 920.0 + 5.0 * 436f64.sqrt()) < 1e-9, "{case}: {area}");
+            }
+        }
     }
 
     /// The issue's quarter cylinder (radius 10, angles 0…π/2, height 20: area 100π) with its

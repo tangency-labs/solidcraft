@@ -1518,8 +1518,8 @@ struct UntrimAsk {
 
 /// Untrim's faces `picks` (its `face`, then its `additional_faces`, #34052), each untrimmed as
 /// [`UntrimAsk`] says. A surface body's faces are untrimmed where they are when asked, one after
-/// another on the body (each followed by the kernel's history of the untrims so far, else found
-/// again by its point), and the body replaced once; any other face is copied out as a new
+/// another on the body (each followed by the kernel's history of the untrims so far, refused where
+/// that doesn't lead to one face), and the body replaced once; any other face is copied out as a new
 /// surface body of its own, named in pick order. A pick on a face already picked untrims it once,
 /// said so. Every result is made before the model changes: a face that can't be untrimmed fails
 /// the feature, named, and nothing of it is kept.
