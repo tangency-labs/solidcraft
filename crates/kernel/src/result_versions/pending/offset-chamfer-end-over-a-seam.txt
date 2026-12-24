@@ -1,0 +1,1 @@
+offset: a chamfer put back by Move or Offset Faces on a rim that a seam splits, or whose end runs over one, has its set size there (#38020)

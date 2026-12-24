@@ -12,6 +12,7 @@ use super::paint::Painted;
 use super::surface::Surface;
 use super::watch::{Error, Stage, Watch};
 use cad_geom::det::DetMath;
+use cad_geom::facet_side::{facet_gap_on, rim_axis};
 use std::collections::HashMap;
 
 /// The solid: its bodies' faces, their edges and those edges' end vertices, every curve and surface with its
@@ -25,6 +26,9 @@ pub struct Brep {
     pub faces: Vec<Face>,
     /// Faces on a surface left as facets because their neighbours' surfaces do not meet them near the mesh.
     pub demoted: usize,
+    /// The volume the mesh encloses, and the most the solid's may differ from it (`volume_gap`).
+    pub mesh_volume: f64,
+    pub volume_gap: f64,
 }
 
 /// An edge from one vertex to another (they are the same on a closed one) along its curve.
@@ -261,7 +265,10 @@ pub fn build_watched(mesh: &Mesh, painted: &Painted, watch: &Watch) -> Result<Br
         }
     };
     step(3)?;
-    let brep = assemble(tol, &tv, &body, bodies, layout, keep.iter().filter(|k| !**k).count());
+    let mesh_volume: f64 = members.iter().map(|m| volume(&verts, &tv, m) / 6.0).sum();
+    let gap = volume_gap(&verts, &tv, &layout, tol);
+    let mut brep = assemble(tol, &tv, &body, bodies, layout, keep.iter().filter(|k| !**k).count());
+    (brep.mesh_volume, brep.volume_gap) = (mesh_volume, gap);
     step(4)?;
     Ok(brep)
 }
@@ -535,15 +542,11 @@ fn assemble(tol: f64, tv: &[[u32; 3]], body: &[usize], bodies: usize, l: Layout,
     for f in 0..nf {
         let (surface, same_sense) = match l.surfaces[f] {
             Some(s) => {
-                let along: f64 = tris_of[f]
-                    .iter()
-                    .map(|&t| {
-                        let [a, b, c] = corners(t);
-                        dot(cross(sub(b, a), sub(c, a)), s.normal(scale(add(add(a, b), c), 1.0 / 3.0)))
-                    })
-                    .sum();
-                let pts: Vec<V3> = tris_of[f].iter().flat_map(|&t| corners(t)).collect();
-                (placed(&s, &pts), along >= 0.0)
+                let facets: Vec<[V3; 3]> = tris_of[f].iter().map(|&t| corners(t)).collect();
+                let along: f64 =
+                    facets.iter().map(|&[a, b, c]| dot(cross(sub(b, a), sub(c, a)), s.normal(scale(add(add(a, b), c), 1.0 / 3.0)))).sum();
+                let surface = seated(&s, &facets, &l.loops[f], &l, tol).unwrap_or_else(|| placed(&s, facets.as_flattened()));
+                (surface, along >= 0.0)
             }
             None => {
                 // a facet with no height (a sliver of the mesh that could not be split away) takes any plane along it
@@ -560,7 +563,7 @@ fn assemble(tol: f64, tv: &[[u32; 3]], body: &[usize], bodies: usize, l: Layout,
         };
         faces.push(Face { surface, same_sense, loops: l.loops[f].clone(), body: body[tris_of[f][0]], fit: l.surfaces[f] });
     }
-    Brep { tolerance: tol, bodies, vertices, edges, faces, demoted }
+    Brep { tolerance: tol, bodies, vertices, edges, faces, demoted, mesh_volume: 0.0, volume_gap: 0.0 }
 }
 
 /// A facet no taller than this times the tolerance has no plane of its own: its corners are on one line as closely
@@ -846,6 +849,20 @@ fn turn_outward(verts: &[V3], tv: &mut [[u32; 3]], twin: &[usize]) -> (Vec<usize
     (body, turned)
 }
 
+/// The most volume between the mesh and the solid laid out as `l`: over each facet what its face's surface can stand
+/// off it (`facet_gap_on`), given how far that surface is from the facet's corners, how far those were moved onto the
+/// surfaces they share, and the tolerance the solid's faces and edges meet within. A solid whose volume differs by
+/// more has a face that is not where its facets are.
+fn volume_gap(verts: &[V3], tv: &[[u32; 3]], l: &Layout, tol: f64) -> f64 {
+    tv.iter()
+        .zip(&l.tri_face)
+        .map(|(t, &f)| {
+            let surface = l.surfaces[f].as_ref().map(Surface::analytic);
+            facet_gap_on(t.map(|i| verts[i as usize]), t.map(|i| l.pos[i as usize]), surface.as_ref(), tol)
+        })
+        .sum()
+}
+
 /// Six times the volume the facets enclose (about their first vertex, for precision).
 fn volume(verts: &[V3], tv: &[[u32; 3]], tris: &[usize]) -> f64 {
     let o = verts[tv[tris[0]][0] as usize];
@@ -946,6 +963,26 @@ fn placed(s: &Surface, pts: &[V3]) -> FaceSurface {
         Surface::Sphere { center, radius } => FaceSurface::Sphere { frame: Frame::new(center, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]), radius },
         Surface::Torus { axis, center, major, minor } => FaceSurface::Torus { frame: Frame::new(center, axis, perp(axis)), major, minor },
     }
+}
+
+/// A sphere under a face bounded by one loop, its axis through the loop where the axis z leaves open which side of the
+/// loop the face is: a face that holds both poles (the large part of a ball whose rim lies about x) reads as well as
+/// the small part turned over, and a ball beside it cannot tell. The facets the face replaces say which it is
+/// (`rim_axis`). None for any other face, and where the axis z tells.
+fn seated(s: &Surface, facets: &[[V3; 3]], loops: &[Vec<(usize, bool)>], l: &Layout, tol: f64) -> Option<FaceSurface> {
+    let (Surface::Sphere { center, radius }, [rim]) = (*s, loops) else { return None };
+    let points: Vec<&[V3]> = rim.iter().map(|&(e, _)| l.edges[e].as_slice()).collect();
+    let circles: Vec<V3> = rim
+        .iter()
+        .filter_map(|&(e, _)| match l.known[e] {
+            Some(Curve::Circle { axis, .. }) => Some(axis),
+            _ => None,
+        })
+        .take(8)
+        .collect();
+    let axis = rim_axis(center, radius, facets, &points, &circles, tol)?;
+    let start = l.edges[rim.first()?.0].first()?;
+    Some(FaceSurface::Sphere { frame: Frame::new(center, axis, sub(*start, center)), radius })
 }
 
 /// A known line or circle, run the way `p` goes along it, through both its end vertices exactly (they are on it to

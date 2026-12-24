@@ -22,6 +22,92 @@ fn near(a: f64, b: f64, tol: f64) -> bool {
     (a - b).abs() <= tol * b.abs().max(1.0)
 }
 
+/// #38453: the tip a block leaves of a cone (#32208's intersect) at size 1000 and 2000 measures.
+/// The cone of radius 15s and height 20s based at (30s, 20s, 0), the block 60s x 40s x 25s from
+/// z = 20s - d: the tip is a cone of height d = 0.00002 and radius 15d/20, volume pi/3 r^2 d
+/// (4.7e-15), its centroid a quarter of the way up from the disc. As built, turned by an exact
+/// rotation and turned and moved by (100000, -200000, 50000), as #32208's poses. The disc lies
+/// in the middle of the block face's plane, whose uv domain is as wide as the face: its trim
+/// points, 79000 out at size 2000, were rounded to half a millionth of the disc, the integral
+/// along its trim was no more exact than that, and the step control, held to 1e-9, halved its
+/// pieces past their limit (status 1022) in all three poses at size 2000 (the app's own tip,
+/// its cone's seam elsewhere, failed so at 1000 too). The bounds: every length was built at
+/// world points up to 2.4e5, each off by a few rounding units there (about 3e-11, 1.5e-6 of
+/// d), so the volume, a product of three of them, holds to 1e-5 with room, and the centroid,
+/// along each axis, to a thousandth of d.
+#[test]
+fn a_cone_tip_a_block_leaves_far_out_on_its_face_measures() {
+    all_fixes();
+    let rot = [
+        [1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0, 0.0],
+        [2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0, 0.0],
+        [2.0 / 3.0, -2.0 / 3.0, -1.0 / 3.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let mut far = rot;
+    far[3] = [100_000.0, -200_000.0, 50_000.0, 1.0];
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    // a point moved as `Body::transform` moves it: the row `[x, y, z, 1]` times the matrix
+    let moved = |m: &[[f64; 4]; 4], p: [f64; 3]| -> [f64; 3] {
+        let mut q = [0.0; 3];
+        for (j, out) in q.iter_mut().enumerate() {
+            *out = p[0] * m[0][j] + p[1] * m[1][j] + p[2] * m[2][j] + m[3][j];
+        }
+        q
+    };
+    let d = 0.00002_f64;
+    let mut failures = Vec::new();
+    for scale in [1000.0_f64, 2000.0] {
+        for (pose, m) in [("origin", identity), ("turned", rot), ("turned+far", far)] {
+            let label = format!("scale {scale} {pose}");
+            let (r0, h) = (15.0 * scale, 20.0 * scale);
+            let cone =
+                solidcore_ops::make_cone([30.0 * scale, 20.0 * scale, 0.0], r0, 0.0, h).unwrap();
+            let block = make_box(
+                [0.0, 0.0, h - d],
+                [60.0 * scale, 40.0 * scale, 25.0 * scale],
+            )
+            .unwrap();
+            cone.transform(&m).unwrap();
+            block.transform(&m).unwrap();
+            let tip = match solidcore_ops::boolean::boolean(
+                cone,
+                block,
+                solidcore_ops::boolean::BooleanOp::Intersect,
+            ) {
+                Ok(Some(tip)) => tip,
+                other => {
+                    failures.push(format!("{label}: intersect {other:?}"));
+                    continue;
+                }
+            };
+            let r = r0 / h * d;
+            let volume = PI / 3.0 * r * r * d;
+            let centroid = moved(&m, [30.0 * scale, 20.0 * scale, h - 0.75 * d]);
+            match tip.mass_properties(1e-8) {
+                Ok(p) => {
+                    let off = (0..3)
+                        .map(|i| (p.centroid[i] - centroid[i]).abs())
+                        .fold(0.0, f64::max);
+                    if (p.volume - volume).abs() > 1e-5 * volume || off > 1e-3 * d {
+                        failures.push(format!(
+                            "{label}: volume {:e} (want {volume:e}), centroid {:?} {off:e} off",
+                            p.volume, p.centroid
+                        ));
+                    }
+                }
+                Err(e) => failures.push(format!("{label}: {e:?}")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// #25627 (stress corpus S3569): the cylinder r 20 x 60, its top rim rounded 2, a notch r 2.4
 /// cut down through the round, and an unequal chamfer (4 by 2) on the notch's edge, as
 /// SolidCraft 0.54.0 builds it (its exact B-rep, exported with `export-snapshot --record`).
@@ -196,6 +282,73 @@ fn a_box_bounds_class_and_counts() {
     assert!(b.classify_point([f64::INFINITY, 0.0, 0.0]).is_err());
     assert!(b.is_manifold_solid().unwrap());
     assert_eq!(b.solid_count().unwrap(), 1);
+}
+
+/// #36483: a point above a turned body's flat top is outside, though the ray fired from it
+/// passes a rim within tolerance. The cylinder has radius 2 and height 1 and is turned 1.1 rad
+/// about the axis (2, -1, 3). In the cylinder's own frame the ray along world x has the
+/// direction d, the x axis turned back; d's z is about -0.004, so it falls slowly. Each point is
+/// 3.5 back along d from a point `over` above the rim where d leaves the wall radially, so it
+/// is `over` + 3.5 |d.z|, about 0.014, above the top plane, and so outside. The ray meets the
+/// top plane only after it has passed the rim, beyond the radius.
+#[test]
+#[allow(clippy::disallowed_methods)] // the ray's closed form, not ops geometry
+fn a_point_above_a_turned_top_is_outside_though_its_ray_passes_the_rim() {
+    all_fixes();
+    let axis = [2.0, -1.0, 3.0];
+    let turn = solidcore_ops::affine::rotation([0.0; 3], axis, 1.1).unwrap();
+    let back = solidcore_ops::affine::rotation([0.0; 3], axis, -1.1).unwrap();
+    let [dx, dy, dz] = solidcore_ops::affine::apply_point(&back, [1.0, 0.0, 0.0]);
+    assert!(dz < -0.004 && dz > -0.0041, "{dz}");
+    let radial = solidcore::math::det::sqrt(dx * dx + dy * dy);
+    let (qx, qy) = (2.0 * dx / radial, 2.0 * dy / radial);
+    let body = make_cylinder([0.0; 3], 2.0, 1.0).unwrap();
+    body.transform(&turn).unwrap();
+    for over in [5e-6, 1.2e-5, 1.5e-5, 1.8e-5, 5e-5, 1e-3] {
+        let p = [qx - 3.5 * dx, qy - 3.5 * dy, 1.0 + over - 3.5 * dz];
+        let turned = solidcore_ops::affine::apply_point(&turn, p);
+        assert_eq!(
+            body.classify_point(turned).unwrap(),
+            PointClass::Outside,
+            "{over}"
+        );
+    }
+    // the middle of the body is still inside
+    let middle = solidcore_ops::affine::apply_point(&turn, [0.0, 0.0, 0.5]);
+    assert_eq!(body.classify_point(middle).unwrap(), PointClass::Inside);
+}
+
+/// A point just before a turned block is outside, though the ray fired from it along world x
+/// passes an edge within tolerance. The block is 16 x 14 x 9 and turned 0.35 rad about y, which
+/// makes its edge at x = 8, z = -4.5 the lowest line of the block (checked below). Every point
+/// lies `under` that edge, lower than all of the block, and so outside it. The ray passes the
+/// edge farther off than the edge's tolerance, but near enough for the end face to take the hit.
+#[test]
+fn a_point_below_a_turned_block_is_outside_though_its_ray_passes_an_edge() {
+    all_fixes();
+    let turn = solidcore_ops::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], 0.35).unwrap();
+    let [ex, ey, ez] = solidcore_ops::affine::apply_point(&turn, [8.0, 1.25, -4.5]);
+    for corner in [[-8.0, 1.25, -4.5], [-8.0, 1.25, 4.5], [8.0, 1.25, 4.5]] {
+        assert!(solidcore_ops::affine::apply_point(&turn, corner)[2] > ez + 1.0);
+    }
+    let block = make_box([-8.0, -7.0, -4.5], [16.0, 14.0, 9.0]).unwrap();
+    block.transform(&turn).unwrap();
+    for back in [0.7, 24.0] {
+        for under in [5e-6, 1.1e-5, 1.3e-5, 1.5e-5, 1.7e-5, 5e-5, 1e-3] {
+            assert_eq!(
+                block.classify_point([ex - back, ey, ez - under]).unwrap(),
+                PointClass::Outside,
+                "{under} under the edge, {back} before it"
+            );
+        }
+        // the same ray over the edge starts under the block's slanted bottom, or before it
+        assert_eq!(
+            block.classify_point([ex - back, ey, ez + 1e-3]).unwrap(),
+            PointClass::Outside,
+            "{back}"
+        );
+    }
+    assert_eq!(block.classify_point([0.0; 3]).unwrap(), PointClass::Inside);
 }
 
 /// Many points at once classify as each does alone, in order, a point that is not finite

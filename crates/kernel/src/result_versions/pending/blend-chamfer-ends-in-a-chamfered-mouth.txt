@@ -1,0 +1,1 @@
+blend: a chamfer that ends in a chamfer's own face, as in a slanted hole's chamfered mouth, needs that face carried on only as far as the chamfer reaches, so it builds where it was refused as too large (#38632)

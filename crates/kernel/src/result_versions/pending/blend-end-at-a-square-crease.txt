@@ -1,0 +1,1 @@
+blend: a round that ends at a smooth vertex beside a square crease builds however the part is turned, where rounding could make it refused (#36015)

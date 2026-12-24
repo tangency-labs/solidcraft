@@ -5731,15 +5731,21 @@ mod tests {
             b.mesh_cell().upgrade().unwrap().set(Arc::new(mesh)).unwrap();
             for (z, expected, axis) in [(4.0, Vec3::new(20.0, 20.0, 0.0), -Vec3::Z), (7.0, Vec3::new(20.0, 20.0, 8.0), Vec3::Z)] {
                 let pick = Vec3::new(23.0, 20.0, z);
-                let nf = face::NamedFace { body: &b, face: wall, point: pick, offset: IDENTITY, pieces: Vec::new() };
+                let nf = face::NamedFace { body: &b, face: wall, point: pick, offset: IDENTITY, pieces: Vec::new(), whole_of_piece: false };
                 let end = nf.round(pick).unwrap();
                 assert_eq!(end.centre, expected, "chord {chord}, pick {z}");
                 assert_eq!(end.z, axis);
                 // Named-face lookup projects onto display triangles. Even if that
                 // projection shifts axially, the saved pick must choose the end.
                 for shift in [-0.01, 0.01] {
-                    let projected =
-                        face::NamedFace { body: nf.body, face: nf.face, point: pick + Vec3::Z * shift, offset: nf.offset, pieces: Vec::new() };
+                    let projected = face::NamedFace {
+                        body: nf.body,
+                        face: nf.face,
+                        point: pick + Vec3::Z * shift,
+                        offset: nf.offset,
+                        pieces: Vec::new(),
+                        whole_of_piece: false,
+                    };
                     let end = projected.round(pick).unwrap();
                     assert_eq!(end.centre, expected, "chord {chord}, pick {z}, shift {shift}");
                     assert_eq!(end.z, axis);

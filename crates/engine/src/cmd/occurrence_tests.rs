@@ -737,6 +737,33 @@ fn component_rename_carries_into_placement_names() {
     assert_eq!(run(&mut s, "component.list", json!({}))["components"][0]["children"][0]["name"], "box:1");
 }
 
+/// A component renamed to a name another part has already must not take that part's placement
+/// names: commands find a placement by its name, so each placement keeps a name of its own, as a
+/// part renamed in its linked design does and as a new placement does.
+#[test]
+fn component_rename_to_a_name_another_part_has_keeps_placement_names_apart() {
+    let mut s = Session::default();
+    let (nut, nut_first) = created(&mut s, "Nut");
+    let (washer, washer_first) = created(&mut s, "Washer");
+    let washer_second = run(&mut s, "occurrence.copy", json!({"component": washer, "translate": [20,0,0]}))["occurrence"].as_u64().unwrap();
+    let name = |s: &Session, id: u64| s.doc.occurrences.iter().find(|o| o.id == id).unwrap().name.clone();
+    run(&mut s, "component.rename", json!({"component": washer, "name": "Nut"}));
+    let mut names: Vec<String> = s.doc.occurrences.iter().map(|o| o.name.clone()).collect();
+    let all = names.len();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), all, "every placement has a name of its own: {names:?}");
+    assert_eq!(name(&s, nut_first), "Nut:1", "the part that had the name keeps its placement name");
+    assert_eq!([name(&s, washer_first), name(&s, washer_second)], ["Nut:2", "Nut:3"]);
+    // Each placement is still found by its name.
+    for (id, name) in [(nut_first, "Nut:1"), (washer_first, "Nut:2"), (washer_second, "Nut:3")] {
+        assert_eq!(crate::cmd::component::occurrence(&s, &json!({"occurrence": name}), "test").unwrap(), id);
+    }
+    assert!(s.doc.components.iter().any(|c| c.id == nut));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!([name(&s, washer_first), name(&s, washer_second)], ["Washer:1", "Washer:2"]);
+}
+
 #[test]
 fn instance_selection_delete_removes_only_selected_instance() {
     let mut s = Session::default();
@@ -5362,4 +5389,113 @@ fn move_until_contact_reports_no_travel_when_joints_put_it_back() {
     let r = run(&mut s, "occurrence.move", json!({"occurrence": plate, "translate": [0, 0, 5], "until_contact": {}}));
     assert_eq!(r["reverted"], true, "{r}");
     assert_eq!(r["until_contact"]["travel_mm"], 0.0, "{r}");
+}
+
+/// #34100: a shown exploded view that leaves a placement where the design has it (a zero move)
+/// does not block a pattern of that placement; one it moves away still does.
+#[test]
+fn a_shown_view_that_does_not_move_a_placement_lets_a_pattern_take_it() {
+    let mut s = Session::default();
+    let (_, a) = created(&mut s, "A");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let (_, b) = created(&mut s, "B");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let view = run(
+        &mut s,
+        "explode.create",
+        json!({"moves": [{"occurrence": a, "translate": [0, 0, 60]}, {"occurrence": b, "translate": [0, 0, 0]}]}),
+    )["view"]
+        .as_u64()
+        .unwrap();
+    run(&mut s, "explode.show", json!({"view": view}));
+    let pattern = |o: u64| json!({"occurrences": [[o]], "dir1": [0, 1, 0], "count1": 3, "spacing1": 20});
+    let moved = s.execute("solid.pattern.rectangular", &pattern(a)).unwrap_err().to_string();
+    assert!(moved.contains("is shown in an exploded view"), "{moved}");
+    s.execute("solid.pattern.rectangular", &pattern(b)).unwrap();
+}
+
+/// Where `path` is shown now, and its copies at `copies` one pattern step of 20 mm along Y apart.
+fn placed_one_step_apart(s: &Session, path: &[u64], copies: &[u64]) {
+    let from = s.occurrence_placement(path).unwrap().world;
+    let parent = &path[..path.len() - 1];
+    for (k, copy) in copies.iter().enumerate() {
+        let mut copy_path = parent.to_vec();
+        copy_path.push(*copy);
+        let at = s.occurrence_placement(&copy_path).unwrap().world;
+        let step = 20.0 * (k as f64 + 1.0);
+        for (row, (got, want)) in at.iter().zip(from).enumerate() {
+            let want = if row == 3 { [want[0], want[1] + step, want[2], want[3]] } else { want };
+            assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6), "copy {copy} of {path:?}: {at:?}, want {from:?} + {step} along Y");
+        }
+    }
+}
+
+/// #34100, the issue's own sequence: an automatic exploded view made at scale 0 (no `moves`),
+/// shown, leaves every placement where the design has it, so a pattern of a placement builds.
+/// Beside the issue's A and B: a part turned 37° about a skew axis and shifted by non-round
+/// amounts, and a part inside it turned and shifted again, so a shown pose that came out of the
+/// view's arithmetic not quite equal to the design's would be refused here.
+#[test]
+fn a_view_shown_at_scale_zero_lets_a_pattern_take_any_placement() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let b = run(&mut s, "component.create", json!({"name": "B"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let (_, c) = created(&mut s, "C");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0]}));
+    let (_, d) = created(&mut s, "D");
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [60, 20, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": d, "translate": [-3.21, 6.54, 0.987], "axis": [-2, 1, 5], "angle": "23.7 deg"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": c, "translate": [12.3, -45.6, 7.89], "axis": [1, 2, 3], "angle": "37 deg"}));
+    run(&mut s, "explode.create", json!({"name": "V0", "scale": 0}));
+    for (path, what) in [(vec![b], "the issue's placement"), (vec![c], "a skew-turned placement"), (vec![c, d], "a placement inside it")] {
+        // Shown again before each: every case is the issue's order, view shown then pattern.
+        run(&mut s, "explode.show", json!({"view": "V0"}));
+        assert!(s.exploded.contains_key(&path[0]), "{what}: the view is shown and lists {path:?}");
+        let r = s
+            .execute("solid.pattern.rectangular", &json!({"occurrences": [path], "dir1": [0, 1, 0], "count1": 3, "spacing1": 20}))
+            .unwrap_or_else(|e| panic!("{what} {path:?}: {e}"));
+        let copies: Vec<u64> = r["occurrences"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+        assert_eq!(copies.len(), 2, "{what}: {r}");
+        placed_one_step_apart(&s, &path, &copies);
+    }
+}
+
+/// #34100: a shown view that moves a placement by a small but real amount (0.01 mm) still blocks
+/// a pattern of it; one that moves it by far less than any placement is read to (1e-9 mm) does not.
+#[test]
+fn a_view_moving_a_placement_by_a_hundredth_blocks_a_pattern_and_a_rounding_move_does_not() {
+    let mut s = Session::default();
+    let (_, a) = created(&mut s, "A");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let (_, b) = created(&mut s, "B");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [12.3, -45.6, 7.89], "axis": [1, 2, 3], "angle": "37 deg"}));
+    let pattern = json!({"occurrences": [[b]], "dir1": [0, 1, 0], "count1": 3, "spacing1": 20});
+    for (step, accepted) in [(0.01, false), (1e-9, true)] {
+        run(
+            &mut s,
+            "explode.create",
+            json!({"name": format!("by {step}"), "moves": [{"occurrence": a, "translate": [0, 0, 0]}, {"occurrence": b, "translate": [0, 0, step]}]}),
+        );
+        run(&mut s, "explode.show", json!({"view": format!("by {step}")}));
+        let count = s.doc.occurrences.len();
+        let r = s.execute("solid.pattern.rectangular", &pattern);
+        if accepted {
+            let r = r.unwrap_or_else(|e| panic!("moved by {step}: {e}"));
+            assert_eq!(r["occurrences"].as_array().map(Vec::len), Some(2), "{r}");
+        } else {
+            let e = r.unwrap_err().to_string();
+            assert!(e.contains("is shown in an exploded view"), "moved by {step}: {e}");
+            assert_eq!(s.doc.occurrences.len(), count, "nothing placed");
+        }
+    }
 }

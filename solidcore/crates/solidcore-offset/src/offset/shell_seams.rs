@@ -114,6 +114,16 @@
 //! not (a frustum notched on its top rim), so the shell that already built keeps building
 //! as it did.
 //!
+//! Last, on another fresh copy, comes [`Clearance::SlantedRims`] (#36539). A hole that widens
+//! into a taper leaves a leaning side wall by an ellipse, so the cone's band is short on the
+//! side towards the wall and long on the other ([`slanted_band`]). In the offset the hole's
+//! ring and the ellipse come nearer to each other there, and past each other where the wall is
+//! thick. A seam on the short side shrinks to nothing or turns round, and so the shell is
+//! refused; on the long side it only gets shorter. The boolean also starts the ellipse at a
+//! vertex of its own, which bounds nothing and whose offset the merge cannot relate to the
+//! rims' crossings: its two edges are joined first ([`join_slanted_rims`]). Such a shell is
+//! kept only where the body passes the full check.
+//!
 //! A face the module meant to turn whose turn fails, or whose placement could not be found
 //! (a query on it failed), is a failure, kept as a [`SeamNotTurned`] with its typed cause in
 //! the shell's [`SeamReport`] (the turn is tried on a copy, so the face keeps its seam). It
@@ -121,6 +131,8 @@
 //! face only keeps the seam it had (the shell builds, or is refused, as without the turn),
 //! and after it the result is the same valid body with that face's seam at the turned azimuth.
 //! A cancellation or an unported step is passed on, as everywhere.
+
+use std::collections::BTreeMap;
 
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
@@ -139,7 +151,7 @@ use crate::surface::torus::Torus;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::seam_turn::{
     angle_about, control_points, covering_arc, edges_arc, edges_arc_off_axis, join_across_seam,
-    ruling_split, seam_split, turn_seam, turned_by, widest_gap, SeamSplit,
+    join_split_ends, ruling_split, seam_split, turn_seam, turned_by, widest_gap, SeamSplit,
 };
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face2;
@@ -246,6 +258,11 @@ pub(crate) enum Clearance {
     /// faces' seams are turned as with [`Clearance::Features`], and [`SeamsCleared::features`]
     /// counts the spheres only.
     SpherePoles,
+    /// The short side of a cone's or cylinder's band between a rim square to its axis and one
+    /// a plane cuts at a slant: the seam goes where the band is longest ([`slanted_band`]).
+    /// Where one is, the other faces' seams are turned as with [`Clearance::Features`], and
+    /// [`SeamsCleared::features`] counts the bands only.
+    SlantedRims,
 }
 
 /// Turn cone and cylinder seams clear of holes and rim features, and ring-torus meridians
@@ -266,6 +283,18 @@ pub(crate) fn seams_clear_of_loops(
     let mut out = SeamsCleared::default();
     if clearance == Clearance::Features {
         join_seam_splits(k, b, open, &mut out)?;
+    }
+    if clearance == Clearance::SlantedRims {
+        let mut placed = join_slanted_rims(k, b, &mut out)?;
+        placed.extend(turn_faces(k, b, clearance, &[], &mut out)?);
+        placed.sort_unstable();
+        placed.dedup();
+        if !placed.is_empty() {
+            join_seam_splits(k, b, open, &mut out)?;
+            turn_faces(k, b, Clearance::Features, &placed, &mut out)?;
+        }
+        out.features = placed.len();
+        return Ok(out);
     }
     let placed = turn_faces(k, b, clearance, &[], &mut out)?;
     if clearance == Clearance::SpherePoles && !placed.is_empty() {
@@ -514,6 +543,9 @@ fn placement_with(
 ) -> Result<(Placement, Rim)> {
     if clearance == Clearance::SpherePoles {
         return poles_clear_of_rims(k, b, f).map(|placed| (placed, Rim::Broken));
+    }
+    if clearance == Clearance::SlantedRims {
+        return seam_on_the_long_side(k, b, f).map(|placed| (placed, Rim::Broken));
     }
     let leave = |why| Ok((Placement::Leave(why), Rim::Whole));
     let Some(surface) = b.face(f)?.surface.as_ref() else {
@@ -861,6 +893,206 @@ fn poles_clear_of_rims(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Placement>
         }
     }
     Ok(Placement::Turn(Box::new(sphere_placed(k, &sphere, x, y)?)))
+}
+
+/// A band of a cone or cylinder closed round its axis, between a rim on one of its parallels
+/// and a rim a plane cuts at a slant ([`slanted_band`]).
+struct SlantedBand {
+    /// The placement of the band's surface.
+    position: Axis2Placement,
+    /// The seam's angle about the axis.
+    seam: f64,
+    /// The angle of the ruling on which the band is longest.
+    longest: f64,
+    /// The vertices of the slanted rim off the seam.
+    splits: Vec<VertexId>,
+}
+
+/// Face `f` as a [`SlantedBand`], or why it is not one.
+///
+/// The plane of the slanted rim meets the ruling at angle `a` at a height that depends on
+/// `cos(a - a0)` alone, `a0` the angle of the plane's normal about the axis, and monotonically
+/// (the rim closes round the axis, so the plane crosses every ruling once). The other rim has
+/// one height, so the band is longest at `a0` or opposite it.
+///
+/// # Errors
+///
+/// Those of the queries of `f`'s surface, loops, edges and vertices, and of its edges' trimmed
+/// B-splines.
+fn slanted_band(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+) -> Result<std::result::Result<SlantedBand, Leave>> {
+    let Some(SurfaceKind::Cone(cone)) = b.face(f)?.surface.as_ref().map(Surface::kind) else {
+        return Ok(Err(Leave::NotAClosedCone));
+    };
+    if cone.rev().anal_uv_domain.u_interval().length() < 360.0 {
+        return Ok(Err(Leave::NotAClosedCone));
+    }
+    let position = *cone.rev().position();
+    // its radius at a height along the axis: `foot + widening * height`
+    let (foot, widening) = (cone.radius(0.0), cone.tan_semi_angle());
+    let Some(fu) = face2::upward_faceuse(b, f)? else {
+        return Ok(Err(Leave::NotABand));
+    };
+    let [lu] = b.faceuse(fu)?.loopuses[..] else {
+        return Ok(Err(Leave::NotABand));
+    };
+    let mut seams: Vec<EdgeId> = Vec::new();
+    // the other edges, by the face across: one face across each rim
+    let mut rims: BTreeMap<FaceId, Vec<EdgeId>> = BTreeMap::new();
+    for u in eu::loopuse_edgeuses(b, lu)? {
+        let Some(e) = eu::edge(b, u)? else {
+            return Ok(Err(Leave::LoopNotEnclosed));
+        };
+        match edge::faces(b, e, None)?[..] {
+            [_] if edge::is_seam(k, b, e)? => {
+                if !seams.contains(&e) {
+                    seams.push(e);
+                }
+            }
+            [g, h] if g == f || h == f => {
+                rims.entry(if g == f { h } else { g }).or_default().push(e);
+            }
+            _ => return Ok(Err(Leave::NotABand)),
+        }
+    }
+    let ([seam], 2) = (&seams[..], rims.len()) else {
+        return Ok(Err(Leave::NotABand));
+    };
+    let (Some(from), Some(to)) = edge::start_end_vertices(b, *seam)? else {
+        return Ok(Err(Leave::NotABand));
+    };
+    let Some(seam) = angle_about(&position, b.vertex(from)?.point) else {
+        return Ok(Err(Leave::NotABand));
+    };
+    let axis = position.z_axis();
+    let mut level = None;
+    let mut slanted = None;
+    for (across, edges) in rims {
+        // each rim closes up: every vertex on it ends an even number of its edges
+        let mut ends: Vec<VertexId> = Vec::new();
+        let mut flat = true;
+        for &e in &edges {
+            let (Some(s), Some(z)) = edge::start_end_vertices(b, e)? else {
+                return Ok(Err(Leave::NotABand));
+            };
+            ends.extend([s, z]);
+            match on_a_parallel(k, b, &position, e)? {
+                Some(on) => flat &= on,
+                None => return Ok(Err(Leave::LoopNotEnclosed)),
+            }
+        }
+        ends.sort_unstable();
+        if ends.chunk_by(|a, z| a == z).any(|run| run.len() % 2 != 0) {
+            return Ok(Err(Leave::NotABand));
+        }
+        ends.dedup();
+        if flat {
+            let Some(&v) = ends.first() else {
+                return Ok(Err(Leave::NotABand));
+            };
+            level = Some((b.vertex(v)?.point - position.origin()).dot(axis));
+        } else {
+            let Some(SurfaceKind::Plane(plane)) =
+                b.face(across)?.surface.as_ref().map(Surface::kind)
+            else {
+                return Ok(Err(Leave::NotABand));
+            };
+            let (on, normal, _) = plane.is_planar();
+            ends.retain(|v| ![from, to].contains(v));
+            slanted = Some((on, normal, ends));
+        }
+    }
+    let (Some(level), Some((on, normal, splits))) = (level, slanted) else {
+        return Ok(Err(Leave::NotABand));
+    };
+    // the height at which the plane meets the ruling along the unit radial `out`
+    let height = |out: Vec3| {
+        let slope = normal.dot(axis) + widening * normal.dot(out);
+        let gap = (on - position.origin()).dot(normal) - foot * normal.dot(out);
+        gap / slope
+    };
+    let Ok(out) = (normal - axis * normal.dot(axis)).unitize() else {
+        return Ok(Err(Leave::NotABand));
+    };
+    let (there, opposite) = ((height(out) - level).abs(), (height(-out) - level).abs());
+    if !(there.is_finite() && opposite.is_finite()) {
+        return Ok(Err(Leave::NotABand));
+    }
+    let long = if there > opposite { out } else { -out };
+    let Some(longest) = angle_about(&position, position.origin() + long) else {
+        return Ok(Err(Leave::NotABand));
+    };
+    Ok(Ok(SlantedBand {
+        position,
+        seam,
+        longest,
+        splits,
+    }))
+}
+
+/// Face `f`'s surface turned about its axis so that its seam runs where the band is longest
+/// ([`slanted_band`]), or why the face is left.
+///
+/// # Errors
+///
+/// Those of [`slanted_band`] and of placing the turned surface.
+fn seam_on_the_long_side(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Placement> {
+    let band = match slanted_band(k, b, f)? {
+        Ok(band) => band,
+        Err(why) => return Ok(Placement::Leave(why)),
+    };
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(Placement::Leave(Leave::NotAClosedCone));
+    };
+    let by = (band.longest - band.seam).rem_euclid(TURN);
+    if by.min(TURN - by) <= 1.0e-3 * TURN {
+        return Ok(Placement::Leave(Leave::AlreadyClear));
+    }
+    let placed = turned_by(k, surface, &band.position, by)?;
+    Ok(Placement::Turn(Box::new(placed)))
+}
+
+/// The pieces of every [`slanted_band`]'s slanted rim joined where a vertex off the seam only
+/// splits one curve ([`join_split_ends`]: the boolean starts the plane's ellipse at a vertex of
+/// its own), each on a copy of `b` that replaces it: the faces a vertex was taken out of. The
+/// joins that fail go to `out.not_cleared`, each rim kept as it was.
+///
+/// # Errors
+///
+/// Those of listing `b`'s faces and copying it; a cancellation, or an unported step, of a
+/// query or a join.
+fn join_slanted_rims(k: &mut Kernel, b: &mut Brep, out: &mut SeamsCleared) -> Result<Vec<FaceId>> {
+    let mut joined = Vec::new();
+    for f in bp1::faces(b, None)? {
+        let splits = match slanted_band(k, b, f) {
+            Ok(Ok(band)) => band.splits,
+            Ok(Err(_)) => continue,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(cause) => {
+                out.not_cleared.push(SeamNotTurned { face: f, cause });
+                continue;
+            }
+        };
+        if splits.is_empty() {
+            continue;
+        }
+        let mut trial = b.clone_standing_for_self_keeping_definitions()?;
+        match join_split_ends(k, &mut trial, f, &splits) {
+            Ok(()) => {
+                let left = trial.vertex_list().len();
+                if left < b.vertex_list().len() {
+                    joined.push(f);
+                    *b = trial;
+                }
+            }
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(cause) => out.not_cleared.push(SeamNotTurned { face: f, cause }),
+        }
+    }
+    Ok(joined)
 }
 
 /// `sphere` with its x and y axes along `x` and `y` (unit, square to each other), about the
@@ -1301,6 +1533,54 @@ mod tests {
         let not_restored = seams_back(&mut k, &mut part, &cleared.turned).unwrap();
         assert!(not_restored.is_empty(), "{not_restored:?}");
         assert!(on_cone(&part, cyl_face, &input));
+    }
+
+    /// #36539: a drum r 5 about Z, its seam at +X, cut off by the plane z = 20 - x / 2, which
+    /// leans along X: its side is shortest at +X and longest at -X. The side has no hole and no
+    /// feature, so the seam stayed at +X. It is moved to -X, where the band is longest, and is
+    /// put back after. A drum with parallel rims is left.
+    #[test]
+    fn a_slanted_rims_band_has_its_seam_put_on_its_longest_ruling() {
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let drum = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 5.0, 30.0).unwrap();
+        let mut plain = drum.clone_standing_for_self().unwrap();
+        let mut cutter =
+            create_box(&mut k, Point3::new(-50.0, -50.0, 20.0), 100.0, 100.0, 50.0).unwrap();
+        let lean = crate::math::det::atan2(0.5, 1.0).to_degrees();
+        let turned = Some(TransformObject::Brep(&mut cutter));
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        api_rotate(&mut k, turned, Point3::new(0.0, 0.0, 20.0), y, lean).unwrap();
+        let mut part = boolean_difference(&mut k, drum, cutter).unwrap();
+        part.refresh_cached_topology();
+        let side = bp1::faces(&part, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| on_cylinder(&part, f, 5.0))
+            .unwrap();
+        let input = part.face(side).unwrap().surface.clone().unwrap();
+
+        let features = seams_clear_of_loops(&mut k, &mut part, &[], Clearance::Features).unwrap();
+        assert!(features.turned.is_empty());
+        let slanted = Clearance::SlantedRims;
+        let cleared = seams_clear_of_loops(&mut k, &mut part, &[], slanted).unwrap();
+        assert!(cleared.not_cleared.is_empty(), "{:?}", cleared.not_cleared);
+        assert_eq!((cleared.features, cleared.turned.len()), (1, 1));
+        let Some(SurfaceKind::Cone(turned)) =
+            part.face(side).unwrap().surface.as_ref().map(Surface::kind)
+        else {
+            panic!("a cylinder still");
+        };
+        let x = turned.rev().position().x_axis();
+        assert!(x.x < -1.0 + 1e-9, "the seam is at -X: {x:?}");
+
+        let not_restored = seams_back(&mut k, &mut part, &cleared.turned).unwrap();
+        assert!(not_restored.is_empty(), "{not_restored:?}");
+        assert!(on_cone(&part, side, &input));
+
+        let left = seams_clear_of_loops(&mut k, &mut plain, &[], slanted).unwrap();
+        assert_eq!((left.features, left.turned.len()), (0, 0));
     }
 
     /// A block with a ball's half standing on its side (solidcraft#31454): the ball's poles are

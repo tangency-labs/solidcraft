@@ -114,6 +114,7 @@ impl<T: Walk> Walk for Box<T> {
 impl Walk for ProfileSel {}
 impl Walk for std::collections::BTreeMap<String, String> {}
 impl Walk for std::collections::BTreeMap<String, f64> {}
+impl Walk for std::collections::BTreeMap<String, u64> {}
 impl Walk for crate::frame::Anchor {}
 impl Walk for crate::frame::UpAxis {}
 impl Walk for crate::frame::CornerType {}
@@ -175,6 +176,8 @@ impl Walk for crate::document::SharedNet {}
 // Its displacement vectors are [f64; 3], not walked: `FeatureKind::transform_geometry` turns them.
 impl Walk for crate::document::EditField {}
 impl Walk for crate::document::EditFaceBase {}
+// A point's index in the net and its weight: a frame change leaves both.
+impl Walk for crate::document::DrivenPoint {}
 impl Walk for crate::document::SplitSheet {}
 impl Walk for crate::document::RuledMode {}
 impl Walk for crate::document::RuledCorners {}

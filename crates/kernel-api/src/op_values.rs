@@ -1638,6 +1638,11 @@ pub const MAX_ISO_COUNT: usize = 100;
 
 /// Most points picking the edges of one curve of a boundary surface.
 pub const MAX_EDGE_PICKS: usize = 10_000;
+/// Most edges one fillet or chamfer blends in one step (#35335): SMLib's blend takes this many
+/// (`MAX_POINTS`, as for Shell's faces, #28161), and solidcore's adapter checks the two agree when
+/// it builds. A pattern of studs has thousands of edges to round; it stays a limit because input
+/// is hostile.
+pub const MAX_BLEND_EDGES: usize = 4096;
 /// Most sketch curves one curve of a boundary surface chains.
 pub const MAX_CHAIN_CURVES: usize = 1000;
 /// The smallest tangent strength of a G1 or G2 curve of a boundary network: solidcore's,

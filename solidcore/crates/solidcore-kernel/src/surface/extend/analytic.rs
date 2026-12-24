@@ -45,6 +45,10 @@
 //! proved on its form first ([`revolution_turned_on`]); its sides along the generator are
 //! left to [`Surface::extended_sides`], as any revolution's.
 //!
+//! A torus so extended is a B-spline, and its parameters past the source's box are not a
+//! torus's: it has no label again. A caller that carries it on once more reads the torus off
+//! its form ([`TorusForm`]) and extends it here from the same definition.
+//!
 //! A plane follows the same rule for a caller keeping its trims (owner, 2026-11-04;
 //! [`Surface::extended_sides_keeping_parameters`]): its bilinear net continued, a B-spline
 //! whose parameters over the source's box are the plane's own bit for bit, where widening the
@@ -111,8 +115,8 @@ use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::math::CPoint;
 use crate::nurbs::math::{gamma, NOW};
 use crate::nurbs::srf_basic::{Direction, Surface as Net};
-use crate::nurbs::srf_tool::p1::extract_iso_crv;
-use crate::surface::implicit::{lies_on, AnalyticSupport, Implicit};
+use crate::nurbs::srf_tool::p1::{decompose_to_bez, extract_iso_crv};
+use crate::surface::implicit::{lies_on, AnalyticSupport, Implicit, SupportKind};
 use crate::surface::offset_surface::{
     arc_spans, generator_is_circle, OffsetSurface, WeightedPoint, SS_UNKNOWN,
 };
@@ -443,6 +447,300 @@ pub(super) fn revolution_turned_on(
         (asked, distance),
     )
     .map(Some)
+}
+
+/// How far (mm) a form may be from the torus fitted to it for its spans to be read
+/// ([`torus_of_a_span`]): the torus taken is one the whole form is proved on ([`lies_on`]).
+const FITTED: f64 = 1e-6;
+
+/// The torus that one of `form`'s spans holds in its control circles
+/// ([`AnalyticSupport::derive`]) and that all of `form` is proved to lie on ([`lies_on`]). A form
+/// carried on keeps the spans it had, each an arc of equal end weights, and gets new ones of
+/// unequal end weights beside them, so that it is no longer read as a whole.
+///
+/// # Errors
+///
+/// Those of the Bezier decomposition and of the proof; a cancellation.
+fn torus_of_a_span(k: &Kernel, form: &BSplineSurface) -> Result<Option<Implicit>> {
+    let Some(net) = form.gw_nurb() else {
+        return Ok(None);
+    };
+    // The widest first: the shorter an arc, the more the rounding of its points moves the centre
+    // and radius read off it, which the proof here can take and that of the next extension not. A
+    // conic arc's middle weight squared over the product of its end weights is the squared cosine
+    // of half its angle, however the weights are scaled.
+    let short = |span: &Net| {
+        let net = span.cpts();
+        let w = |i: usize, j: usize| {
+            let point = net.get(i).and_then(|row| row.get(j));
+            point.map_or(f64::NAN, |c| c.w)
+        };
+        let u = w(1, 0) * w(1, 0) / (w(0, 0) * w(2, 0));
+        let v = w(0, 1) * w(0, 1) / (w(0, 0) * w(0, 2));
+        u.max(v)
+    };
+    let mut spans: Vec<Net> = decompose_to_bez(net)?.into_iter().flatten().collect();
+    spans.sort_by(|a, b| short(a).total_cmp(&short(b)));
+    for span in &spans {
+        let span = BSplineSurface::from_gw_nurb(span);
+        let implicit = match AnalyticSupport::derive(k, SupportKind::Torus, &span) {
+            Ok(support) => support.implicit(),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => continue,
+        };
+        if lies_on(form, &implicit)? {
+            return Ok(Some(implicit));
+        }
+    }
+    Ok(None)
+}
+
+/// A torus held as a B-spline without its label, or an offset surface of one, read off its form
+/// ([`TorusForm::read`]): what a torus is once it was carried on by its own net
+/// ([`Surface::extended_sides_keeping_parameters`]). A second extension then starts from a short span of unequal
+/// end weights, whose parameters no torus label has, so the label cannot be put back
+/// ([`AnalyticSupport::build`]); its points are still the torus's, and it is extended from them
+/// as the torus is ([`TorusForm::extended`]).
+#[derive(Debug, Clone, Copy)]
+pub struct TorusForm {
+    /// The torus the form is, proved on its net ([`lies_on`]).
+    implicit: Implicit,
+    centre: Vec3,
+    axis: Vec3,
+    major: f64,
+    minor: f64,
+    /// Whether the form's u runs round the axis, and its v round the tube.
+    u_round: bool,
+    /// The turn the form leaves open round the axis, radians.
+    open: f64,
+    /// The turn the form leaves open round the tube, radians.
+    tube_left: f64,
+}
+
+impl TorusForm {
+    /// The torus `s` is, where it is held as a B-spline (or is an offset surface of one) of
+    /// rational quadratic spans of positive weights proved to be one ([`analytic_of`], exact, or by
+    /// the numbers of one of its spans, [`torus_of_a_span`]).
+    /// `None` for any other surface, a labelled torus too, and for a torus that meets its axis
+    /// (its tube's circle passes over the axis there, and its turn is not read off the points'
+    /// distance from it).
+    ///
+    /// Each span of such a form is an arc of less than half a turn, so the turn between two
+    /// knots is the one its ends show; the sweeps are the sums over the spans, along the middle
+    /// of the form's box.
+    ///
+    /// # Errors
+    ///
+    /// Those of making the form, of [`analytic_of`] and of the evaluations.
+    ///
+    /// [`analytic_of`]: crate::surface::recognise::analytic_of
+    pub fn read(k: &Kernel, s: &Surface) -> Result<Option<Self>> {
+        let mut carrier = s;
+        while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
+            carrier = o.base_surface();
+        }
+        if !matches!(carrier.kind(), SurfaceKind::BSpline(_)) {
+            return Ok(None);
+        }
+        let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, carrier)? else {
+            return Ok(None);
+        };
+        let Some(net) = form.gw_nurb() else {
+            return Ok(None);
+        };
+        let arcs = net.degrees() == (2, 2)
+            && net.is_rational()
+            && net.cpts().iter().flatten().all(|c| c.w > 0.0);
+        if !arcs {
+            return Ok(None);
+        }
+        let within = |tol| crate::surface::recognise::analytic_of_form(k, &form, tol);
+        // the strict reading first: a wider one takes the first fit inside it, whose numbers the
+        // extension's proof need not take
+        let implicit = if let Some(found) = within(0.0)? {
+            found.implicit
+        } else {
+            // the numbers fitted to a form carried on can be a few last places off: a span the
+            // first extension left as it was has them
+            let near = within(FITTED)?
+                .is_some_and(|found| matches!(found.implicit, Implicit::Torus { .. }));
+            let read = if near {
+                torus_of_a_span(k, &form)?
+            } else {
+                None
+            };
+            let Some(implicit) = read else {
+                return Ok(None);
+            };
+            implicit
+        };
+        let Implicit::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        } = implicit
+        else {
+            return Ok(None);
+        };
+        if major.partial_cmp(&minor) != Some(core::cmp::Ordering::Greater) {
+            return Ok(None);
+        }
+        let mut read = Self {
+            implicit,
+            centre,
+            axis,
+            major,
+            minor,
+            u_round: true,
+            open: 0.0,
+            tube_left: 0.0,
+        };
+        let (u, v) = (
+            read.swept(&form, SurfParamType::U)?,
+            read.swept(&form, SurfParamType::V)?,
+        );
+        // one direction turns about the axis and the other round the tube
+        let (about, tube) = if u.0 > u.1 && v.1 > v.0 {
+            (u.0, v.1)
+        } else if v.0 > v.1 && u.1 > u.0 {
+            read.u_round = false;
+            (v.0, u.1)
+        } else {
+            return Ok(None);
+        };
+        read.open = (TURN - about).max(0.0);
+        read.tube_left = (TURN - tube).max(0.0);
+        Ok(Some(read))
+    }
+
+    /// How far `form` turns about the axis and round the tube, in radians, along `param` at the
+    /// middle of the other direction.
+    fn swept(&self, form: &BSplineSurface, param: SurfParamType) -> Result<(f64, f64)> {
+        let frame = self.frame();
+        let middle = knot_box(form)?.evaluate(0.5, 0.5);
+        // the tube's own plane: along the radius from its centre, and along the axis
+        let section = |x: Vec3| {
+            (
+                radial(&frame, x).length() - self.major,
+                self.axis.dot(x - self.centre),
+            )
+        };
+        let (mut about, mut tube) = (0.0_f64, 0.0_f64);
+        let mut before: Option<Vec3> = None;
+        for t in form.knots(param, None)?.0 {
+            let x = form.evaluate_point(if param == SurfParamType::U {
+                Point2::new(t, middle.y)
+            } else {
+                Point2::new(middle.x, t)
+            })?;
+            if let Some(from) = before {
+                about += turn_about_axis(&frame, from, x);
+                let ((a0, b0), (a1, b1)) = (section(from), section(x));
+                tube += det::atan2(a0 * b1 - b0 * a1, a0 * a1 + b0 * b1);
+            }
+            before = Some(x);
+        }
+        Ok((about.abs(), tube.abs()))
+    }
+
+    /// The torus's axis and what its form leaves open.
+    fn frame(&self) -> Frame {
+        Frame {
+            origin: self.centre,
+            axis: self.axis,
+            apex: None,
+            size: self.major + self.minor,
+            quarter: 0.25 * self.open,
+            tube_left: self.tube_left,
+        }
+    }
+
+    /// Whether `side` of the form runs on round the axis, not round the tube.
+    #[must_use]
+    pub fn round_the_axis(&self, side: BoxSide) -> bool {
+        side.is_u() == self.u_round
+    }
+
+    /// The radius of the tube.
+    #[must_use]
+    pub fn minor(&self) -> f64 {
+        self.minor
+    }
+
+    /// The length the tube leaves open, along its circle.
+    #[must_use]
+    pub fn tube_open_length(&self) -> f64 {
+        self.minor * self.tube_left
+    }
+
+    /// `s`, the surface this was read off (or that one with other sides extended by this), with
+    /// its sides `asked` extended `distance` as a labelled torus's are, Natural and keeping its
+    /// parameters ([`Surface::extended_sides_keeping_parameters`]): the new points are the
+    /// torus's own, whatever the surface was carried on by before, round the axis up to a
+    /// quarter of the turn left open, and round the tube up to all of it.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a distance not finite and positive or a surface with no B-spline form;
+    /// [`SolidError::ExtendRefused`] as for a labelled torus.
+    pub fn extended(
+        &self,
+        k: &Kernel,
+        s: &Surface,
+        asked: &[BoxSide],
+        distance: f64,
+    ) -> Result<Surface> {
+        if !(distance.is_finite() && distance > 0.0) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "the distance is not finite and positive",
+            ));
+        }
+        let mut grown = s.copy(k)?;
+        // round the tube first, as a labelled torus is carried on (`along` says how the asked
+        // sides run: an unlabelled form's cannot be read off its kind)
+        for (about, left, along) in [
+            (
+                false,
+                self.tube_left,
+                Iso::Tube {
+                    major: self.major,
+                    minor: self.minor,
+                },
+            ),
+            (true, self.open, Iso::Parallel),
+        ] {
+            let sides: Vec<BoxSide> = asked
+                .iter()
+                .copied()
+                .filter(|&side| self.round_the_axis(side) == about)
+                .collect();
+            if sides.is_empty() || left <= 0.0 {
+                continue;
+            }
+            let mut offsets = Vec::new();
+            let mut carrier = &grown;
+            while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
+                offsets.push(o.offset_distance());
+                carrier = o.base_surface();
+            }
+            let form = crate::blend::fillet_section::station::as_b_spline(k, carrier)?
+                .ok_or_else(|| SolidError::invalid_input(OP, "the surface has no B-spline form"))?
+                .into_owned();
+            grown = extended_on(
+                k,
+                &grown,
+                (carrier, &offsets),
+                form,
+                (self.implicit, self.frame(), Some(along)),
+                (self.open, &[]),
+                (&sides, distance),
+            )?
+            .surface;
+        }
+        Ok(grown)
+    }
 }
 
 /// `s` with its carrier's `form` (the carrier `s` is under its `offsets`, outermost first)
@@ -1229,10 +1527,16 @@ fn joint_removed(out: &Net, side: BoxSide, joint: f64) -> Result<Net> {
     }
 }
 
-/// Whether the iso across `side` of `s` at the side's middle `middle` is the closed form's
-/// curve: every homogeneous control point in a plane normal to the axis (a parallel) or
-/// through it (a meridian, a tube), within its rounding; a ruling is straight by its
-/// degree. Refused as not exact otherwise.
+/// Whether the iso across `side` of `s`, a net continued past that side, at the side's middle
+/// `middle` is the closed form's curve past the joint: every homogeneous control point of its
+/// last span (the joint's and the `deg` past it, `deg` the degree across the side) in a plane
+/// normal to the axis (a parallel) or through it (a meridian, a tube), within its rounding; a
+/// ruling is straight by its degree. Refused as not exact otherwise.
+///
+/// The points before the joint are the source's own and are not held to this: the length is
+/// measured from the joint on, and a source whose net a recogniser read as the analytic (a
+/// chamfer's cone) is off its label by what [`AnalyticSupport::check`] accepts, which is more
+/// than one iso's rounding. The whole result is still proved on the analytic by [`lies_on`].
 ///
 /// The limit is the rounding of the test, counted (definitions-and-certificates.md §4.4,
 /// §7.5). The iso's control point `c_j = (h_j, w_j)` is `L = q - m` de Boor levels of the
@@ -1284,7 +1588,7 @@ fn certify_iso(
     let weight = |w: f64| if w == NOW { 1.0 } else { w };
     let o = f.origin.x.abs().max(f.origin.y.abs()).max(f.origin.z.abs());
     // (x_j = h_j - o w_j, w_j, the stencil's (H_j, W_j))
-    let points: Vec<(Vec3, f64, (f64, f64))> = curve
+    let mut points: Vec<(Vec3, f64, (f64, f64))> = curve
         .cpts()
         .iter()
         .zip(&stencils.sizes)
@@ -1300,6 +1604,15 @@ fn certify_iso(
                 why: "the iso and the net's stencils differ in count, though both have one entry per row of the net across the side",
             },
         ));
+    }
+    // the span past the joint
+    let (p, q) = net.degrees();
+    let span = (if side.is_u() { p } else { q }) + 1;
+    if side.is_high() {
+        let before = points.len().saturating_sub(span);
+        points = points.into_iter().skip(before).collect();
+    } else {
+        points.truncate(span);
     }
     let Some(&(x0, w0, (h0, ww0))) = points.first() else {
         return Err(SolidError::surface(
@@ -1788,6 +2101,11 @@ mod tests {
     /// the turn's own points, so a limit taken at the rows' size would be about 1000 times
     /// the one at the iso's.
     fn long_cylinder() -> BSplineSurface {
+        cylinder(60.0)
+    }
+
+    /// The cylinder of radius 1 about z, 1000 long, `turn` degrees round.
+    fn cylinder(turn: f64) -> BSplineSurface {
         let k = Kernel::default();
         let s = Surface::from(Cone::new_cylinder_bounded(
             Vec3::new(0.0, 0.0, 0.0),
@@ -1795,7 +2113,7 @@ mod tests {
             Vec3::new(0.0, 1.0, 0.0),
             1.0,
             0.0,
-            60.0,
+            turn,
             1000.0,
             false,
             false,
@@ -1878,5 +2196,54 @@ mod tests {
             tested += 1;
         }
         assert!(tested > 0, "no side's iso is the parallel");
+    }
+
+    /// `certify_iso` holds the span past the joint to the parallel's plane, and not the
+    /// source's own spans before it: a cylinder of three arcs, one control point of a parallel
+    /// moved ten times the limit along the axis, is refused where the point is one of the last
+    /// arc's three at the side asked, and taken where it is one before them. A chamfer's cone
+    /// read off its net is off its label by that much, and was refused an extension.
+    #[test]
+    fn the_turn_certificate_leaves_the_source_before_the_joint() {
+        let form = cylinder(200.0);
+        let frame = Frame {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            apex: None,
+            size: 1.0,
+            quarter: 0.0,
+            tube_left: 0.0,
+        };
+        let dom = knot_box(&form).unwrap();
+        let mut tested = 0;
+        for side in BoxSide::ALL {
+            let middle = side.point(&dom, 0.5);
+            let (t, dir) = if side.is_u() {
+                (middle.y, Direction::U)
+            } else {
+                (middle.x, Direction::V)
+            };
+            let n = extract_iso_crv(form.gw_nurb().unwrap(), t, dir)
+                .unwrap()
+                .cpts()
+                .len();
+            // the parallel: three arcs of three points sharing their ends (the other side's
+            // iso is a ruling)
+            if n != 7 {
+                continue;
+            }
+            assert!(certify_iso(&form, side, middle, &frame, Iso::Parallel).is_ok());
+            for i in 0..n {
+                let bent = moved(&form, side, i, 10.0 * limit(&form, side, i, 500.0));
+                let past = if side.is_high() { i + 3 >= n } else { i < 3 };
+                assert_eq!(
+                    certify_iso(&bent, side, middle, &frame, Iso::Parallel).is_err(),
+                    past,
+                    "{side:?}, point {i}"
+                );
+            }
+            tested += 1;
+        }
+        assert_eq!(tested, 2, "the two sides round the axis");
     }
 }

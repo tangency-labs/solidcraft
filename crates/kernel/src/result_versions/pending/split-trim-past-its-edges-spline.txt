@@ -1,1 +1,0 @@
-split: a face's trim running past the end of its edge's spline is found on the edge by the distance along the trim, so a body within its edges' tolerances is made where it was refused (#32173)

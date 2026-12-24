@@ -101,8 +101,9 @@ struct Faces<'a> {
     /// The body, for what the kernel is asked of it.
     body: &'a Body,
     /// The vertices where a crease closes ([`crate::blend::crease_closings_read`]), asked the
-    /// first time one is; `None` where the query failed, which leaves the faces incomplete.
-    closings: OnceCell<Option<Vec<usize>>>,
+    /// first time one is; [`crate::blend::CreaseClosings::Interrupted`] leaves the faces
+    /// incomplete.
+    closings: OnceCell<crate::blend::CreaseClosings>,
     /// [`Faces::same`]'s answer for each pair of faces asked: the walks of a whole edge ask it
     /// again at every end, and for two free-form faces each answer compares their surfaces
     /// and recognises a revolution in each (#7961: 1.6 s of a ball screw's first hover).
@@ -146,15 +147,14 @@ impl<'a> Faces<'a> {
         }
     }
 
-    /// Whether every item a body another kernel holds was asked for so far was given: false
-    /// once its kernel gave no answer for one, or once the crease query failed. Otherwise
-    /// always true for a record.
+    /// Whether every item a body another kernel holds was asked for so far was given, and no
+    /// crease query was transiently interrupted (`Reentered`, `Cancelled`, `OutOfFuel`).
     fn complete(&self) -> bool {
         let given = match &self.shape {
             Shape::Record(_) => true,
             Shape::Held(h) => !h.missing.get(),
         };
-        given && !matches!(self.closings.get(), Some(None))
+        given && !matches!(self.closings.get(), Some(crate::blend::CreaseClosings::Interrupted))
     }
 
     fn face_count(&self) -> usize {
@@ -257,14 +257,13 @@ impl<'a> Faces<'a> {
         }
     }
 
-    /// Whether a crease closes at vertex `v` ([`crate::blend::crease_closings_read`]). Where the
-    /// query failed (cancelled mid-pick, #30729 review) the crease counts as closing, so the
-    /// pieces stay apart, and [`Self::complete`] is false: a table read from these faces is not
-    /// kept, and the next pick asks again.
+    /// Whether a crease closes at vertex `v` ([`crate::blend::crease_closings_read`]). When the
+    /// query was refused or interrupted, the crease counts as closing so the pieces stay apart;
+    /// only a transient interruption leaves [`Self::complete`] false so the next pick asks again.
     fn closes(&self, v: u32) -> bool {
         match self.closings.get_or_init(|| crate::blend::crease_closings_read(self.body)) {
-            Some(closings) => closings.binary_search(&(v as usize)).is_ok(),
-            None => true,
+            crate::blend::CreaseClosings::Known(closings) => closings.binary_search(&(v as usize)).is_ok(),
+            crate::blend::CreaseClosings::Refused | crate::blend::CreaseClosings::Interrupted => true,
         }
     }
 

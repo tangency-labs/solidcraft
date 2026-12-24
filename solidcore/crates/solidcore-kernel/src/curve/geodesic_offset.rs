@@ -44,7 +44,7 @@ use crate::error::SolidError;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
-use crate::math::{Point2, Point3, Vec3};
+use crate::math::{det, Point2, Point3, Vec3};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
@@ -490,6 +490,104 @@ pub fn geodesic_from(
             Ok((params, points))
         },
         &on,
+        tolerance,
+    )
+}
+
+/// The geodesic circle's arc of radius `radius` about `center` (its foot on `surface` over
+/// `domain`): every point the end of the geodesic of that length leaving the centre, its
+/// direction turning in the tangent plane there from `from` to `to` (each taken into the plane)
+/// the short way round, as a cubic B-spline on the angle turned from 0. The points of a face a
+/// given distance along it from a corner, as an inset's boundary rounds a corner the face turns
+/// in at. On a plane the circle's arc; on a cylinder or a cone the arc of the unrolled circle.
+///
+/// Stations at even steps of the angle, each geodesic's end settled to a tenth of `tolerance`
+/// as [`geodesic_offset`] settles its own, interpolated, the stations doubled until the fit is
+/// within `tolerance` of the geodesic shot at every span's middle (at most [`MAX_STATIONS`];
+/// [`GeodesicOffset::worst`] says how near).
+///
+/// # Errors
+/// `InvalidInput` for a radius or a tolerance not finite and positive, a centre with no foot,
+/// a direction with no part along the surface, directions the same or opposite (no short way
+/// round), a surface singular on the way, or a geodesic leaving the surface's parameter box;
+/// `NotConverged` where an end does not settle; those of the fit.
+#[allow(clippy::too_many_arguments)]
+pub fn geodesic_arc(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    center: Point3,
+    from: Vec3,
+    to: Vec3,
+    radius: f64,
+    tolerance: f64,
+) -> Result<GeodesicOffset> {
+    let shoot = Shoot::new(k, surface, domain, None, radius, Side::Left, tolerance)?;
+    let foot = surface
+        .drop_point::<NoObject>(k, center, domain, &DropPointOptions::default())
+        .map_err(GeodesicError::Kernel)?;
+    if !foot.success {
+        return Err(invalid("an arc's centre with no foot on the surface"));
+    }
+    let uv = foot.result_uv;
+    let d = shoot.derivs(uv, (0.0, 0.0))?;
+    let n =
+        d.su.cross(d.sv)
+            .unitize()
+            .map_err(|_| invalid("a surface singular on the offset's way"))?;
+    let flat = |v: Vec3| {
+        (v - n * v.dot(n))
+            .unitize()
+            .map_err(|_| invalid("an arc's direction with no part along the surface"))
+    };
+    let (a, b) = (flat(from)?, flat(to)?);
+    let turn = det::acos(a.dot(b).clamp(-1.0, 1.0));
+    // the direction square to `a` in the tangent plane toward `b`
+    let toward = (b - a * a.dot(b))
+        .unitize()
+        .map_err(|_| invalid("an arc's directions the same or opposite: no short way round"))?;
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
+    if !(turn > 0.0 && turn < std::f64::consts::PI) {
+        return Err(invalid(
+            "an arc's directions the same or opposite: no short way round",
+        ));
+    }
+    let end = |angle: f64| -> Result<Point3> {
+        let w = a * det::cos(angle) + toward * det::sin(angle);
+        let (du, dv) = Shoot::parameter_direction(&d, w)?;
+        let start = [uv.x, uv.y, du, dv];
+        let mut steps = FIRST_STEPS;
+        let mut last = shoot
+            .derivs(shoot.integrate(start, steps)?.0, (0.0, 0.0))?
+            .p;
+        while steps < MAX_STEPS {
+            steps *= 2;
+            let (at, (du, dv)) = shoot.integrate(start, steps)?;
+            let next = shoot.derivs(at, (-du, -dv))?.p;
+            if next.distance(last) <= shoot.settle {
+                return Ok(next);
+            }
+            last = next;
+        }
+        Err(GeodesicError::Kernel(SolidError::NotConverged {
+            operation: OP,
+            iterations: u32::try_from(MAX_STEPS).unwrap_or(u32::MAX),
+        }))
+    };
+    fitted(
+        k,
+        |count| {
+            #[allow(clippy::cast_precision_loss)] // at most MAX_STATIONS
+            let steps = (count - 1) as f64;
+            #[allow(clippy::cast_precision_loss)] // at most MAX_STATIONS
+            let params: Vec<f64> = (0..count).map(|i| turn * (i as f64 / steps)).collect();
+            let mut points = Vec::new();
+            for &t in &params {
+                points.push(end(t)?);
+            }
+            Ok((params, points))
+        },
+        &end,
         tolerance,
     )
 }
@@ -1130,6 +1228,61 @@ impl Shoot<'_> {
             iterations: u32::try_from(MAX_STEPS).unwrap_or(u32::MAX),
         }))
     }
+}
+
+/// How a face's boundary turns where one edge meets the next, for rounding an inset of it about
+/// the corner: the normal it turns about, the directions square to each edge into the face (each
+/// edge's inset leaves its end along these), and the angle between them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CornerTurn {
+    /// The unit normal the face's loop turns about (the face lies to its left about it).
+    pub normal: Vec3,
+    /// Unit, square to the incoming edge into the face.
+    pub from: Vec3,
+    /// Unit, square to the outgoing edge into the face.
+    pub to: Vec3,
+    /// Unit, square to `from` and `normal`, the way `from` turns to `to`: at angle t of the turn
+    /// the direction is `cos t * from + sin t * toward`.
+    pub toward: Vec3,
+    /// The angle from `from` to `to`, turning right about `normal`, in (0, π].
+    pub sweep: f64,
+}
+
+/// The turn at a corner where the face turns in (re-entrant), or `None` where it turns out, runs
+/// straight on within `smooth` radians, or the inputs are degenerate. `incoming` and `outgoing`
+/// are the loop's unit directions into and out of `corner`; `inward` is any point off `corner`
+/// on the face's side of the incoming edge (the end of its inset there), which fixes the normal:
+/// the face lies to the left of its loop about it. Turning right about it the face turns in.
+#[must_use]
+pub fn reentrant_corner_turn(
+    corner: Vec3,
+    inward: Vec3,
+    incoming: Vec3,
+    outgoing: Vec3,
+    smooth: f64,
+) -> Option<CornerTurn> {
+    let chord = (inward - corner).unitize().ok()?;
+    let normal = incoming.cross(chord).unitize().ok()?;
+    if incoming.cross(outgoing).dot(normal) >= 0.0 {
+        return None;
+    }
+    let from = normal.cross(incoming).unitize().ok()?;
+    let to = normal.cross(outgoing).unitize().ok()?;
+    let sweep = det::acos(from.dot(to).clamp(-1.0, 1.0));
+    (sweep > smooth).then_some(CornerTurn {
+        normal,
+        from,
+        to,
+        toward: from.cross(normal),
+        sweep,
+    })
+}
+
+/// Whether a path running along unit direction `a` and on along unit direction `b` runs
+/// straight on within `angle` radians.
+#[must_use]
+pub fn runs_straight_on(a: Vec3, b: Vec3, angle: f64) -> bool {
+    a.dot(b) >= det::cos(angle)
 }
 
 #[cfg(test)]

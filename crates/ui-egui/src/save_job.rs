@@ -42,6 +42,28 @@ struct ControlSave {
     /// The caller's folders, which what the save is taken up with stays within.
     scope: Option<solidcraft_engine::io::vfs::PathScope>,
     chat_turn: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// The batch this save is the last step of: answered as the batch once the save is taken up.
+    batch: Option<Box<crate::control::BatchTail>>,
+    /// True when the design's `also_export` formats were passed to the save worker itself.
+    exported_with_save: bool,
+}
+
+/// The agent's `engine.batch` request the window runs (`control::handle_saving_off_thread`):
+/// what a save as its last step is answered with when it is written on the worker.
+pub(crate) struct BatchCaller {
+    reply: Sender<Value>,
+    check: Option<solidcraft_engine::schema::ParamCheck>,
+    scope: Option<solidcraft_engine::io::vfs::PathScope>,
+    chat_turn: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl BatchCaller {
+    /// The caller of `req`; `None` when `control::handle` refuses it before it runs.
+    pub(crate) fn of(app: &SolveApp, req: &crate::control::ControlRequest) -> Option<Self> {
+        let scope = crate::control::request_scope_for_control(&app.session, req).ok()?;
+        let check = crate::control::request_param_check(&req.method, &req.params).ok()?;
+        Some(Self { reply: req.reply.clone(), check, scope, chat_turn: req.chat_turn.clone() })
+    }
 }
 
 enum SaveDone {
@@ -263,48 +285,78 @@ pub(crate) fn start_control(app: &mut SolveApp, command: &'static str, req: &cra
     }
     let Ok(execute) = crate::control_params::parse::<crate::control_params::Execute>(&given) else { return false };
     let params = execute.params();
-    solidcraft_engine::io::vfs::scoped(scope.clone(), || {
-        // What `control::dispatch` and `SolveApp::run` do before a save runs.
-        crate::render_workspace::sync_backend(app);
-        if crate::sketch_view::sync(app).is_err() {
-            return false;
+    let Some((rx, progress)) = solidcraft_engine::io::vfs::scoped(scope.clone(), || start_worker(app, command, &params, check)) else { return false };
+    let request =
+        ControlSave { reply: req.reply.clone(), params, check, scope, chat_turn: req.chat_turn.clone(), batch: None, exported_with_save: false };
+    app.saving = Some(Saving { command, done: SaveDone::Single(rx), progress, request: Some(Box::new(request)), save_as: None });
+    true
+}
+
+/// The last step of an agent's `engine.batch`, a save, written on the worker as [`start_control`]
+/// writes an agent's save sent alone; `control::batch_saved` makes the batch's reply once
+/// [`tick`] takes the save up. Runs within the caller's folders, as the batch does. Hands the
+/// batch back when the save does not start: it then runs here, as before.
+pub(crate) fn start_batch_save(
+    app: &mut SolveApp,
+    command: &'static str,
+    params: Value,
+    caller: BatchCaller,
+    batch: Box<crate::control::BatchTail>,
+) -> Result<(), Box<crate::control::BatchTail>> {
+    let BatchCaller { reply, check, scope, chat_turn } = caller;
+    let mut worker_params = params.clone();
+    let mut exported_with_save = false;
+    if worker_params.get("also_export").is_none_or(Value::is_null) {
+        let formats = app.session.doc.metadata.also_export();
+        if !formats.is_empty()
+            && let Some(given) = worker_params.as_object_mut()
+        {
+            given.insert("also_export".into(), serde_json::json!(formats));
+            exported_with_save = true;
         }
-        crate::plugins::sync_policy(app);
-        app.session.set_validation(app.preferences.validation);
-        if crate::workspace::command_receiver(app, command, &params).is_err() {
-            return false;
-        }
-        crate::print_face_ui::sync(&mut app.session, &app.preferences);
-        crate::dialogs_library::sync(&mut app.session, &app.preferences);
-        let mut copy = app.session.scratch();
-        // The copy has no file: the command saves to this session's, as the window's Save does.
-        copy.path.clone_from(&app.session.path);
-        copy.signing_allowed = app.session.signing_allowed;
-        if let Some(level) = check {
-            copy.param_check = level;
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
-        // An agent's save that names no `also_export` follows the design's: written after it.
-        let mut run = params.clone();
-        crate::also_export::not_in_the_save(&mut run);
-        let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
-        let watching = progress.clone();
-        let language = solidcraft_ui_text::language();
-        let files = solidcraft_engine::io::vfs::ThreadContext::current();
-        let job = std::thread::Builder::new().name("save".into()).spawn(move || {
-            #[cfg(feature = "usage-stats")]
-            let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
-            let _language = solidcraft_ui_text::scope(language);
-            let result = files.run(|| solidcraft_engine::doc::progress::watch(watching, || copy.execute(command, &run)));
-            let _ = tx.send((copy, result));
-        });
-        if job.is_err() {
-            return false;
-        }
-        let request = ControlSave { reply: req.reply.clone(), params, check, scope, chat_turn: req.chat_turn.clone() };
-        app.saving = Some(Saving { command, done: SaveDone::Single(rx), progress, request: Some(Box::new(request)), save_as: None });
-        true
-    })
+    }
+    let Some((rx, progress)) = start_worker(app, command, &worker_params, check) else { return Err(batch) };
+    let request = ControlSave { reply, params, check, scope, chat_turn, batch: Some(batch), exported_with_save };
+    app.saving = Some(Saving { command, done: SaveDone::Single(rx), progress, request: Some(Box::new(request)), save_as: None });
+    Ok(())
+}
+
+type Written = (Receiver<(Session, solidcraft_engine::Result<Value>)>, std::sync::Arc<solidcraft_engine::doc::progress::Progress>);
+
+/// Start writing an agent's save of the design on screen on the worker: where its outcome comes,
+/// and its progress. `None` when it does not start.
+fn start_worker(app: &mut SolveApp, command: &'static str, params: &Value, check: Option<solidcraft_engine::schema::ParamCheck>) -> Option<Written> {
+    // What `control::dispatch` and `SolveApp::run` do before a save runs.
+    crate::render_workspace::sync_backend(app);
+    crate::sketch_view::sync(app).ok()?;
+    crate::plugins::sync_policy(app);
+    app.session.set_validation(app.preferences.validation);
+    crate::workspace::command_receiver(app, command, params).ok()?;
+    crate::print_face_ui::sync(&mut app.session, &app.preferences);
+    crate::dialogs_library::sync(&mut app.session, &app.preferences);
+    let mut copy = app.session.scratch();
+    // The copy has no file: the command saves to this session's, as the window's Save does.
+    copy.path.clone_from(&app.session.path);
+    copy.signing_allowed = app.session.signing_allowed;
+    if let Some(level) = check {
+        copy.param_check = level;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    // An agent's save that names no `also_export` follows the design's: written after it.
+    let mut run = params.clone();
+    crate::also_export::not_in_the_save(&mut run);
+    let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    let watching = progress.clone();
+    let language = solidcraft_ui_text::language();
+    let files = solidcraft_engine::io::vfs::ThreadContext::current();
+    let job = std::thread::Builder::new().name("save".into()).spawn(move || {
+        #[cfg(feature = "usage-stats")]
+        let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
+        let _language = solidcraft_ui_text::scope(language);
+        let result = files.run(|| solidcraft_engine::doc::progress::watch(watching, || copy.execute(command, &run)));
+        let _ = tx.send((copy, result));
+    });
+    job.ok().map(|_| (rx, progress))
 }
 
 /// Take up an agent's save and answer it (#29137). On the design still on screen it is taken up
@@ -312,10 +364,15 @@ pub(crate) fn start_control(app: &mut SolveApp, command: &'static str, req: &cra
 /// file and reply. A tab left or closed meanwhile takes it up as it takes up the window's own
 /// Save, and so does a save stopped from its row in the operations panel.
 fn finish_control(app: &mut SolveApp, command: &'static str, outcome: Option<(Session, solidcraft_engine::Result<Value>)>, request: ControlSave) {
-    let ControlSave { reply, params, check, scope, chat_turn } = request;
+    let ControlSave { reply, params, check, scope, chat_turn, batch, exported_with_save } = request;
     let cancelled = matches!(&outcome, Some((_, Err(solidcraft_engine::EngineError::Cancelled(_)))));
-    let r = solidcraft_engine::io::vfs::scoped(scope, || {
-        crate::agent_chat::with_tool_request(app, chat_turn.as_ref(), |app| take_up_control(app, command, &params, outcome, cancelled))
+    let (r, batch_reply) = solidcraft_engine::io::vfs::scoped(scope, || {
+        crate::agent_chat::with_tool_request(app, chat_turn.as_ref(), |app| {
+            let r = take_up_control(app, command, &params, outcome, cancelled, exported_with_save);
+            // The batch it ends goes on as it goes on after a save run here.
+            let batch_reply = batch.map(|batch| crate::control::batch_saved(app, *batch, r.clone()));
+            (r, batch_reply)
+        })
     });
     let ended = match &r {
         Ok(_) => crate::operations::Outcome::Done,
@@ -323,7 +380,7 @@ fn finish_control(app: &mut SolveApp, command: &'static str, outcome: Option<(Se
         Err(e) => crate::operations::Outcome::Failed(crate::friendly_error(command, e)),
     };
     crate::operations::ended(app, &format!("save:{command}"), ended);
-    let _ = reply.send(crate::control::save_reply(r, check));
+    let _ = reply.send(crate::control::save_reply(batch_reply.map_or(r, Ok), check));
 }
 
 fn take_up_control(
@@ -332,6 +389,7 @@ fn take_up_control(
     params: &Value,
     outcome: Option<(Session, solidcraft_engine::Result<Value>)>,
     cancelled: bool,
+    exported_with_save: bool,
 ) -> Result<Value, String> {
     let (revision, selected) = (app.session.revision, app.session.selection.clone());
     let Some((copy, result)) = outcome else {
@@ -349,8 +407,10 @@ fn take_up_control(
                 let previous = app.session.path.clone();
                 app.session.adopt_save(&copy);
                 crate::control::post_design_saved(app, &copy.document_id, previous);
-                // An agent's save follows the preference too, unless it named its own formats.
-                crate::also_export::after_save(app, copy, Some(params));
+                // An agent's save follows the preference too, unless the save already wrote them.
+                if !exported_with_save {
+                    crate::also_export::after_save(app, copy, Some(params));
+                }
                 Ok(v)
             }
             Err(e) => Err(e.to_string()),
@@ -360,7 +420,9 @@ fn take_up_control(
     let (r, saved_path) = match result {
         Ok(v) => {
             let saved_path = adopt_off_screen(app, command, &copy);
-            crate::also_export::after_save(app, copy, Some(params));
+            if !exported_with_save {
+                crate::also_export::after_save(app, copy, Some(params));
+            }
             (Ok(v), saved_path)
         }
         Err(e) => (Err(e.to_string()), None),

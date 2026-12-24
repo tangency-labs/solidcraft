@@ -385,6 +385,22 @@ pub(crate) fn carried_from<T: Clone>(before: &[Option<T>], tool: &[Option<T>], b
         .collect()
 }
 
+/// [`carried_from`] for a union of two parts of one body, `before` the part the other is joined to:
+/// a face merged from faces of both keeps the part it has on the first, so that what was made on
+/// that face or its edges before the two were joined still finds it.
+pub(crate) fn carried_joined<T: Clone>(before: &[Option<T>], tool: &[Option<T>], body: &solidcraft_kernel::Body) -> Vec<Option<T>> {
+    use solidcraft_kernel::api::record::brep::history::FaceOrigin;
+    let n = body.face_count();
+    let Some(h) = body.history().filter(|h| h.faces.len() == n) else { return vec![None; n] };
+    let named = |origins: &[FaceOrigin], from: usize, parts: &[Option<T>]| {
+        origins.iter().find_map(|o| match o {
+            FaceOrigin::Face { operand, face } if *operand == from => parts.get(*face).cloned().flatten(),
+            _ => None,
+        })
+    };
+    h.faces.iter().map(|p| named(&p.origins, 0, before).or_else(|| named(&p.origins, 1, tool))).collect()
+}
+
 /// What made each straight edge of the outlines `own` of panel `i`'s material (in its chart), and
 /// the edge's place in them. On a panel a bend makes, an edge along the bend farthest from it is
 /// [`RimEdge::Far`], one across the bend's ends [`RimEdge::End`], and the stretches of one nearer

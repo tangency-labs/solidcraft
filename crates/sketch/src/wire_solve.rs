@@ -796,6 +796,10 @@ pub struct WireReport {
     /// The freedom count ran out of work: `dof` counts some groups as if unconstrained.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub uncounted: bool,
+    /// The 3D blends that follow their curves but could not be made again from them as they are
+    /// now ([`Sketch::follow_blends`]): each keeps the shape it had.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blends_kept: Vec<String>,
 }
 
 impl WireReport {
@@ -1255,6 +1259,11 @@ impl Sketch {
         }
         let id = self.fresh("k")?;
         let param = if driven || !kind.is_dimension() { None } else { param };
+        // A constraint on a blend's inner control point, or on the blend as a curve, takes it
+        // over for good: it no longer follows its curves. A driven dimension only measures.
+        if !driven {
+            self.release_blends_held_by(&kind);
+        }
         self.wire_constraints.push(WireConstraint { id: id.clone(), kind, param, driven, driven_param: None });
         Ok(id)
     }
@@ -1836,8 +1845,23 @@ impl Sketch {
     /// Solve the 3D constraints, moving drawn fit points. With `hold`, that point is kept at
     /// its position when the constraints allow (a drag); otherwise it moves like any other.
     /// With `count`, the freedoms left are counted (a rank pass the frames of a drag skip).
-    /// Planar geometry is never touched. A failed solve leaves every point where it was.
+    /// Planar geometry is never touched. A failed solve leaves every point where it was. The
+    /// blends that follow their curves are then made again from them
+    /// ([`Sketch::follow_blends`]); their inner control points still count as free, as any
+    /// drawn point no constraint names, so a constraint that takes a blend over removes the
+    /// freedoms it says.
     pub fn solve_wires_with(&mut self, hold: Option<&WirePoint>, count: bool) -> WireReport {
+        let mut rep = self.solve_wire_constraints(hold, count);
+        if self.wires.iter().any(|w| w.blend.is_some()) {
+            rep.blends_kept = self.follow_blends();
+            // A driven dimension measures the blends as they now are.
+            self.measure_driven();
+        }
+        rep
+    }
+
+    /// [`Sketch::solve_wires_with`] before the blends follow.
+    fn solve_wire_constraints(&mut self, hold: Option<&WirePoint>, count: bool) -> WireReport {
         let mut rep = WireReport::new();
         // Every fit point of every drawn curve, by curve.
         let mut first: HashMap<String, (usize, usize)> = HashMap::new();
@@ -2177,6 +2201,9 @@ impl Sketch {
             };
             let mut rebuilt = Vec::new();
             let mut broken = None;
+            // Blends that follow their curves whose solved points make no curve on their own:
+            // made again from their curves once these are written, and judged then.
+            let mut deferred = Vec::new();
             for (wi, w) in self.wires.iter().enumerate().filter(|(_, w)| w.link.is_none() && !w.fit.is_empty()) {
                 let Some((s, n)) = first.get(&w.id) else { continue };
                 let fit: Vec<Vec3> = (0..*n).map(|i| place(s + i).unwrap_or(Vec3::ZERO)).collect();
@@ -2189,7 +2216,12 @@ impl Sketch {
                         [a, b, c] => arc_from_3_points(*a, *b, *c).map(|arc| (Some(arc), arc_polyline(&arc, ARC_TOL))),
                         _ => None,
                     },
-                    None => w.samples_of(&fit).ok().map(|pts| (None, pts)),
+                    None => w.samples_of(&fit).ok().map(|pts| (None, pts)).or_else(|| {
+                        self.is_following_blend(&w.id).then(|| {
+                            deferred.push((wi, (*s, *n)));
+                            (None, w.pts.clone())
+                        })
+                    }),
                 };
                 match built {
                     Some((arc, pts)) => rebuilt.push((wi, fit, arc, pts)),
@@ -2199,16 +2231,30 @@ impl Sketch {
                     }
                 }
             }
-            let Some((s, n)) = broken else {
-                for (wi, fit, arc, pts) in rebuilt {
-                    if let Some(w) = self.wires.get_mut(wi) {
-                        w.fit = fit;
-                        w.arc = arc;
-                        w.pts = pts;
+            let (s, n) = match broken {
+                Some(slots) => slots,
+                None => {
+                    let saved = self.wires_before(rebuilt.iter().map(|r| r.0), !deferred.is_empty());
+                    for (wi, fit, arc, pts) in rebuilt {
+                        if let Some(w) = self.wires.get_mut(wi) {
+                            w.fit = fit;
+                            w.arc = arc;
+                            w.pts = pts;
+                        }
                     }
+                    if deferred.is_empty() {
+                        self.measure_driven();
+                        return rep;
+                    }
+                    self.follow_blends();
+                    let Some(slots) = self.first_unmade(deferred) else {
+                        self.measure_driven();
+                        return rep;
+                    };
+                    // A blend that cannot follow there breaks the solve as any curve would.
+                    self.restore_wires(saved);
+                    slots
                 }
-                self.measure_driven();
-                return rep;
             };
             rep.ok = false;
             for c in (s..s + n).filter_map(|i| class.get(i).copied()) {

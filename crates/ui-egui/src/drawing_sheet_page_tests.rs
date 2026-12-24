@@ -2559,11 +2559,12 @@ fn dimension_tool_reads_a_torus_outline_as_its_tube_radius() {
     assert_eq!(dims(&h), before);
 }
 
-/// A cone's or a sphere's outline picked after an edge makes no dimension with it: the second pick
-/// is refused with the reason, and the edge stays picked. Part of a cone (cut along its axis, one
-/// outline left) is refused by the engine as not a whole cone.
+/// A cone's outline picked after an edge makes no dimension with it: the second pick is refused
+/// with the reason, and the edge stays picked. A sphere's outline after a straight edge is taken
+/// (#35223): the dimension runs from the flat face beside the edge to the sphere's far side. Part
+/// of a cone (cut along its axis, one outline left) is refused by the engine as not a whole cone.
 #[test]
-fn dimension_tool_refuses_a_cone_or_sphere_outline_after_an_edge_and_part_of_a_cone() {
+fn dimension_tool_takes_a_sphere_outline_after_an_edge_but_refuses_a_cone_and_part_of_one() {
     use crate::drawing_workspace::dimension::{picked_shapes, refusal};
     let cone =
         ("solid.cone", json!({"radius": 6, "top_radius": 3, "height": 100, "base": [0, 0, 0], "axis": "X", "body_name": "Cone", "operation": "new"}));
@@ -2581,10 +2582,17 @@ fn dimension_tool_refuses_a_cone_or_sphere_outline_after_an_edge_and_part_of_a_c
     let mut h = side_on_dimensioning(&[block, ball], &[]);
     let edge = first_line(&mut h, (100.0, 180.0), (0.05, 0.0), 600, |s| s["kind"] == "edge");
     let outline = first_line(&mut h, (150.0, 180.0), (-0.05, 0.0), 600, |s| s["kind"] == "silhouette");
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
     click_paper(&mut h, edge.0, edge.1);
     click_paper(&mut h, outline.0, outline.1);
-    assert_eq!(picked_shapes(&h.app).len(), 1, "the edge stays picked, the sphere's outline is refused");
-    assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some(tr!("ui.drawing_dimension_tool.measures_nothing")));
+    let status = h.app.status.as_ref().map(|s| s.0.clone());
+    assert_eq!(picked_shapes(&h.app).len(), 2, "the sphere's outline is taken after the edge: {status:?}");
+    click_paper(&mut h, 140.0, 200.0);
+    assert_eq!(refusal(&h.app), None);
+    // The block's left face is at x = -40 and the ball of radius 10 at x = 0 reaches x = 10.
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["faces"].is_object(), "{read}");
+    assert!((read["value"].as_f64().unwrap() - 50.0).abs() < 1e-9, "{read}");
     // Half a cone: cut along its axis, its upper outline left.
     let cut = ("solid.box", json!({"corner": [-5, -10, -10], "length": 110, "width": 20, "height": 10, "operation": "cut"}));
     let mut h = side_on_dimensioning(&[cone, cut], &[(140.0, 180.75)]);
@@ -9525,6 +9533,177 @@ fn right_click_on_a_line_hides_its_body_in_that_view() {
     h.call("ui.menu", json!({"close": true}));
 }
 
+/// The automatic centre marks and lines sheet `Sheet 1` draws now, as `drawing.scene` lists them.
+fn auto_marks_drawn(h: &mut Harness) -> Vec<Value> {
+    let scene = h.app.run("drawing.scene", json!({"sheet": "Sheet 1"})).unwrap();
+    scene["auto_marks"].as_array().cloned().unwrap_or_default()
+}
+
+/// An automatic centre line can be picked on the sheet and hidden (#34859): a click picks it
+/// alone, not its view; Delete hides it in one undo step, and so does the right-click menu's Hide
+/// Center Line; the view's menu brings it back with Show Hidden Center Marks, in one more.
+#[test]
+fn an_automatic_centre_line_is_picked_hidden_and_shown_again() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.cylinder", json!({"radius": 10, "height": 80, "base": [0, 0, 0], "axis": "X", "body_name": "Shaft"})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [200, 150]})).unwrap();
+    let view = made["view"].as_str().unwrap().to_owned();
+    h.app.run("drawing.auto_center_mark.set", json!({"view": view, "enabled": true})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    let drawn = auto_marks_drawn(&mut h);
+    assert_eq!(drawn.len(), 1, "the shaft's one centre line: {drawn:?}");
+    assert_eq!(drawn[0]["line"], true);
+    let (min, max) = (&drawn[0]["bounds_mm"]["min"], &drawn[0]["bounds_mm"]["max"]);
+    let middle = |i: usize| (min[i].as_f64().unwrap() + max[i].as_f64().unwrap()) / 2.0;
+    let on_line = on_screen(middle(0), middle(1));
+
+    // A click on the line picks it, and the view is not selected.
+    h.step(&json!({"click": on_line})).unwrap();
+    h.frames(2);
+    assert!(auto_marks::picked(&h.app).is_some_and(|mark| mark.line), "the line is picked");
+    assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"key": "Delete"})).unwrap();
+    settle(&mut h);
+    assert!(auto_marks_drawn(&mut h).is_empty(), "Delete hides the line");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    assert!(auto_marks::picked(&h.app).is_none());
+
+    // The view's menu brings it back.
+    h.step(&json!({"click": on_screen(middle(0), middle(1) + 6.0), "button": "right"})).unwrap();
+    h.frames(3);
+    let rows = menu_labels(&h);
+    assert!(rows.iter().any(|row| row == "Show Hidden Center Marks"), "{rows:?}");
+    crate::context_menu::pick(&mut h.app, "Show Hidden Center Marks").unwrap();
+    settle(&mut h);
+    assert_eq!(auto_marks_drawn(&mut h).len(), 1, "the line is back");
+    assert_eq!(h.app.session.undo.len(), undo + 2);
+
+    // A right-click on the line is its own menu, whose Hide Center Line hides it; Undo shows it again.
+    h.step(&json!({"click": on_line, "button": "right"})).unwrap();
+    h.frames(3);
+    let rows = menu_labels(&h);
+    assert_eq!(rows.first().map(String::as_str), Some("Hide Center Line"), "{rows:?}");
+    assert!(!rows.iter().any(|row| row == "Edit View"), "the view is not picked: {rows:?}");
+    crate::context_menu::pick(&mut h.app, "Hide Center Line").unwrap();
+    settle(&mut h);
+    assert!(auto_marks_drawn(&mut h).is_empty());
+    h.app.run("edit.undo", json!({})).unwrap();
+    settle(&mut h);
+    assert_eq!(auto_marks_drawn(&mut h).len(), 1, "Undo draws the line again");
+
+    // Escape lets go of a picked line; a click on the view picks the view, not the line.
+    h.step(&json!({"click": on_line})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(auto_marks::picked(&h.app).is_none(), "Escape lets go");
+    h.step(&json!({"click": on_screen(middle(0), middle(1) + 6.0)})).unwrap();
+    h.frames(2);
+    assert!(auto_marks::picked(&h.app).is_none());
+    assert_eq!(h.app.session.selection.len(), 1, "the view: {:?}", h.app.session.selection);
+}
+
+/// A sheet with one side view of a shaft along X, its automatic centre line on, the view drawn to
+/// the shaft's own extents: the view and the line's ends on the paper, left then right.
+fn shaft_with_centre_line() -> (Harness, String, [Vec2; 2]) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.cylinder", json!({"radius": 10, "height": 80, "base": [0, 0, 0], "axis": "X", "body_name": "Shaft"})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [200, 150]})).unwrap();
+    let view = made["view"].as_str().unwrap().to_owned();
+    h.app.run("drawing.auto_center_mark.set", json!({"view": view, "enabled": true})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    let ends = line_ends(&mut h);
+    (h, view, ends)
+}
+
+/// The ends of the one automatic centre line drawn, which runs across the sheet.
+fn line_ends(h: &mut Harness) -> [Vec2; 2] {
+    let drawn = auto_marks_drawn(h);
+    assert_eq!(drawn.len(), 1, "{drawn:?}");
+    ["min", "max"].map(|end| {
+        let at: [f64; 2] = serde_json::from_value(drawn[0]["bounds_mm"][end].clone()).unwrap();
+        Vec2::new(at[0], at[1])
+    })
+}
+
+/// A right-click on the end of an automatic centre line that reaches past its view opens the
+/// line's menu, as a click there picks the line.
+#[test]
+fn the_end_of_an_automatic_centre_line_past_its_view_has_the_lines_menu() {
+    let (mut h, _, [_, end]) = shaft_with_centre_line();
+    // Close enough in that the line's 2 mm past the view is wider than the pointer's reach.
+    let page = &mut h.app.drawing_workspace.page;
+    (page.cam.target.x, page.cam.target.y) = (end.x, end.y);
+    page.scale = 12.0;
+    page.fitted_on = None;
+    h.frames(2);
+    let past = on_screen(end.x - 0.2, end.y);
+    h.step(&json!({"move": past})).unwrap();
+    h.frames(2);
+    assert!(super::hovered(&h.app).is_none(), "the end is off the view: {:?}", super::hovered(&h.app));
+    h.step(&json!({"click": past, "button": "right"})).unwrap();
+    h.frames(3);
+    let rows = menu_labels(&h);
+    assert_eq!(rows.first().map(String::as_str), Some("Hide Center Line"), "{rows:?}");
+}
+
+/// A picked automatic centre line stays lit where it is drawn when its view moves.
+#[test]
+fn a_picked_automatic_centre_line_follows_its_view() {
+    let (mut h, view, [start, end]) = shaft_with_centre_line();
+    h.step(&json!({"click": on_screen((start.x + end.x) / 2.0, start.y)})).unwrap();
+    h.frames(2);
+    assert!(auto_marks::picked(&h.app).is_some(), "the line is picked");
+    h.app.run("drawing.object.move", json!({"objects": [view], "by_mm": [15, 25]})).unwrap();
+    settle(&mut h);
+    let now = line_ends(&mut h);
+    let off = now[0] - start - Vec2::new(15.0, 25.0);
+    assert!(off.dot(off) < 1e-9, "the view moved: {now:?}");
+    let picked = auto_marks::picked(&h.app).expect("the line is still picked").bounds_mm;
+    assert!((picked.min - now[0]).dot(picked.min - now[0]) < 1e-9, "and is where the line is drawn: {picked:?} {now:?}");
+}
+
+/// Delete with an automatic centre line picked goes to what is selected since: a body in the model
+/// after leaving Drawing, or an object added to the selection before the next frame.
+#[test]
+fn a_picked_automatic_centre_line_does_not_take_delete_from_a_selection() {
+    let (mut h, view, [start, end]) = shaft_with_centre_line();
+    let on_line = on_screen((start.x + end.x) / 2.0, start.y);
+    h.step(&json!({"click": on_line})).unwrap();
+    h.frames(2);
+    assert!(auto_marks::picked(&h.app).is_some());
+
+    // Selected and deleted with no frame between: the view goes, and its line was not hidden first.
+    let object = solidcraft_engine::doc::ids::decode(&view).unwrap();
+    let drawing = h.app.session.open_drawing.unwrap();
+    crate::viewport::select(&mut h.app, Some(solidcraft_engine::Sel::Drawing { drawing, object }), true, false);
+    assert!(!auto_marks::hide_picked(&mut h.app), "the selection comes first");
+    crate::viewport::select(&mut h.app, None, false, false);
+    h.frames(2);
+    h.step(&json!({"click": on_line})).unwrap();
+    h.frames(2);
+    assert!(auto_marks::picked(&h.app).is_some(), "picked again");
+
+    // In the model the sheet's pick answers nothing, and Delete is the body's.
+    crate::drawing_workspace::enter(&mut h.app, false).unwrap();
+    h.frames(2);
+    assert!(crate::delete::nothing_to_delete(&h.app), "nothing is selected in the model");
+    h.app.run("select.set", json!({"items": [Sel::Body { name: "Shaft".into() }]})).unwrap();
+    let undo = h.app.session.undo.len();
+    assert!(!auto_marks::hide_picked(&mut h.app));
+    assert_eq!(h.app.session.undo.len(), undo, "no mark was hidden");
+    assert_eq!(auto_marks_drawn(&mut h).len(), 1, "the line is still drawn");
+}
+
 /// Edit View keeps a body that a view leaves out on its own when it is the only body of its
 /// component: unticking another body and Apply leaves both out, each on its own, and `hide` stays
 /// as it was.
@@ -10698,4 +10877,53 @@ fn balloon_tool_points_at_the_edge_drawn_on_a_section() {
     let balloons = h.app.session.drawing("drawing.inspect").unwrap().balloons.clone();
     assert_eq!(balloons.len(), 1, "{:?}", status(&h));
     assert_eq!(balloons[0].edge, bush_round_edge(&h, part, [0.0, 0.0, 8.0], 30.0), "it points at the flange's rim");
+}
+
+/// A circle or an arc picked with a straight edge is measured from its centre, or from the far side
+/// by the panel's choice (#35223). A doorstop 40 wide, 30 high and round above that with radius 20:
+/// from the bottom edge the centre reads 30 and the far side 50. The near side, the circle's lowest
+/// point, isn't on the arc, so it is refused before the click.
+#[test]
+fn dimension_tool_measures_to_the_far_side_of_a_round_top() {
+    use crate::drawing_workspace::dimension::{RoundEnd, picked_shapes, refusal, set_round_end};
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length": 40, "width": 10, "height": 30, "body_name": "Stop"})).unwrap();
+    let top = json!({"radius": 20, "height": 10, "base": [20, 0, 30], "axis": "Y", "operation": "join", "targets": ["Stop"]});
+    h.app.run("solid.cylinder", top).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [140, 150]})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    let click = |h: &mut Harness, x: f64, y: f64| {
+        let at = on_screen(x, y);
+        h.step(&json!({"move": at})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": at})).unwrap();
+        h.frames(2);
+    };
+    // At 1:1 the part (x 0..40, z 0..50) is centred on (140, 150): its bottom edge at y = 125 and the
+    // round top's centre at (140, 155). The arc is picked 60 degrees up from there.
+    for (end, value) in [(RoundEnd::Centre, 30.0), (RoundEnd::Far, 50.0)] {
+        assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+        h.frames(4);
+        click(&mut h, 130.0, 125.0);
+        click(&mut h, 150.0, 155.0 + 10.0 * 3.0_f64.sqrt());
+        assert_eq!(picked_shapes(&h.app).len(), 2, "{end:?}: {:?}", status(&h));
+        assert!(set_round_end(&mut h.app, RoundEnd::Near), "the choice is offered");
+        h.step(&json!({"move": on_screen(220.0, 150.0)})).unwrap();
+        h.frames(2);
+        assert!(refusal(&h.app).is_some(), "the arc doesn't reach its near side");
+        assert!(set_round_end(&mut h.app, end));
+        click(&mut h, 220.0, 150.0);
+        let added = h.app.session.drawing("drawing.inspect").unwrap().dimensions.clone();
+        let newest = added.iter().map(|d| d.id).find(|&id| {
+            let id = solidcraft_engine::doc::ids::encode(id);
+            let read = h.app.run("drawing.dimension.inspect", json!({"dimension": id})).unwrap();
+            (read["value"].as_f64().unwrap() - value).abs() < 1e-6
+        });
+        assert!(newest.is_some(), "{end:?}: a dimension reading {value} was placed: {:?}", status(&h));
+    }
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), 2);
 }

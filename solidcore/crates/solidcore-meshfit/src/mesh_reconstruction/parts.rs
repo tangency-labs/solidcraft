@@ -223,10 +223,10 @@ fn recover(
         let Some(high) = half(mesh, axis, height, true, epsilon)? else {
             continue;
         };
-        let Some(mut pieces) = components(&low)? else {
+        let Some(mut pieces) = components(&low, MAX_COMPONENTS)? else {
             continue;
         };
-        let Some(other) = components(&high)? else {
+        let Some(other) = components(&high, MAX_COMPONENTS)? else {
             continue;
         };
         pieces.extend(other);
@@ -571,8 +571,8 @@ fn closed(mesh: &TriMesh) -> bool {
         .values()
         .all(|v| matches!(v.as_slice(),[(a,b,_),(c,d,_)] if a==d && b==c))
 }
-/// Split edge-connected pieces with compact vertex indices, requiring two uses per edge and bounded component count.
-fn components(mesh: &TriMesh) -> Result<Option<Vec<TriMesh>>> {
+/// Split edge-connected pieces with compact vertex indices, requiring two uses per edge and at most `most` components.
+pub(super) fn components(mesh: &TriMesh, most: usize) -> Result<Option<Vec<TriMesh>>> {
     let edges = edge_map(mesh);
     let mut neighbours = vec![Vec::new(); mesh.triangles.len()];
     for uses in edges.values() {
@@ -594,7 +594,7 @@ fn components(mesh: &TriMesh) -> Result<Option<Vec<TriMesh>>> {
         if seen.get(seed).copied().unwrap_or(true) {
             continue;
         }
-        if out.len() >= MAX_COMPONENTS {
+        if out.len() >= most {
             return Ok(None);
         }
         let mut part = TriMesh::default();

@@ -34,11 +34,14 @@ use crate::query::api_queries::{
     closest_to_points, face_classify_uv, face_normal_at_uv, face_parameters_at_point,
 };
 use crate::query::brep::BrepClassifier;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep_cache::BrepCache;
+use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu;
+use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::face::p2 as face;
-use crate::topology::{Brep, BrepId, FaceId, RegionId};
+use crate::topology::{Brep, BrepId, EdgeId, EdgeuseId, FaceId, RegionId};
 
 const OP: &str = "offset::offset_executive::cavity::is_cavity_region";
 
@@ -203,6 +206,13 @@ const OP_SOLID: &str = "offset::offset_executive::cavity::solid_where_hollow";
 /// region of `cavity`, never on a boundary. A correct cavity has none, so it is never refused;
 /// the sampling only limits what is found.
 ///
+/// The second rule is asked of two walls that meet along a concave edge ([`concave_pairs`]) and of
+/// no others (solidcraft#36213). A mitre is left only there, and a point in one has its nearest
+/// points on that edge's own two walls at one place, so that pair drops it whatever walls stand
+/// around. Two walls that go on smoothly or meet along a convex edge leave none, yet their nearest
+/// points fall together as well: a ball's zone a few hundredths wide lies between the two pieces of
+/// a round, and dropped every point of the body.
+///
 /// The points: each wall (at most [`SAMPLED_WALLS`], spread evenly) gives its internal point and
 /// the points of a [`GRID`] by [`GRID`] grid over its UV box that classify inside it, each
 /// stepped `wall` and two margins into `body` along the face's normal. Every wall's nearest
@@ -236,7 +246,16 @@ pub(super) fn solid_where_hollow(
         return Ok(None);
     }
     let points = stepped_points(kernel, &mut body, &walls, wall + 2.0 * margin)?;
-    let points = clear_of_walls(kernel, &mut body, &walls, points, wall + margin, margin)?;
+    let pairs = concave_pairs(kernel, &mut body, &walls)?;
+    let points = clear_of_walls(
+        kernel,
+        &mut body,
+        &walls,
+        &pairs,
+        points,
+        wall + margin,
+        margin,
+    )?;
     let mut in_body = BrepClassifier::of_brep(&body);
     let mut in_cavity = BrepClassifier::of_brep(cavity);
     let body_zone = brep_zone_tol_3d(kernel, &body, SmallTopoType::NormalSize);
@@ -331,19 +350,115 @@ fn stepped_points(
     Ok(points)
 }
 
-/// The `points` whose nearest point on every one of `walls` is at least `clear` away, and no
-/// two of whose nearest points lie within `margin` of each other: each wall's nearest point
-/// solved on the exact trimmed face. A point whose solve fails is dropped.
+/// Where along an edge [`concave_pairs`] reads its two walls, as parts of its interval.
+const ALONG: [f64; 5] = [0.05, 0.28, 0.5, 0.72, 0.95];
+
+/// The sine of the turn at an edge up to which [`concave_pairs`] takes two walls as going on
+/// smoothly, 0.1 degrees: the mitre there reaches less than 4e-7 of the wall past the arc.
+const SMOOTH: f64 = 1.745e-3;
+
+/// The pairs of `walls` that meet along an edge concave at one of its points [`ALONG`], or along
+/// one that cannot be read there: at a concave edge each wall runs, from the edge, to the outer
+/// side of the other.
+fn concave_pairs(
+    kernel: &Kernel,
+    body: &mut Brep,
+    walls: &[FaceId],
+) -> Result<Vec<(FaceId, FaceId)>> {
+    let mut pairs = Vec::new();
+    for e in bp1::edges(body, None)? {
+        kernel.check_cancelled(OP_SOLID)?;
+        // the edge's uses on the outer sides of the walls
+        let mut uses = Vec::new();
+        for u in edge::edgeuses(body, e, None, None)? {
+            let (Some(f), on) = (eu::face(body, u)?, eu::faceuse(body, u)?) else {
+                continue;
+            };
+            if walls.contains(&f) && on.is_some() && on == face::outer_faceuse(body, f)? {
+                uses.push((f, u));
+            }
+        }
+        for (i, &(f, u)) in uses.iter().enumerate() {
+            for &(g, w) in uses.iter().skip(i + 1) {
+                if f != g && !pairs.contains(&(f, g)) && !no_mitre(kernel, body, e, u, w)? {
+                    pairs.push((f, g));
+                    pairs.push((g, f));
+                }
+            }
+        }
+    }
+    Ok(pairs)
+}
+
+/// Whether the walls of `u` and `w`, uses of edge `e` on their outer sides, go on smoothly or
+/// turn convexly at every point [`ALONG`] the edge. `false` where one cannot be read.
+fn no_mitre(
+    kernel: &Kernel,
+    body: &mut Brep,
+    e: EdgeId,
+    u: EdgeuseId,
+    w: EdgeuseId,
+) -> Result<bool> {
+    let span = edge::interval(body, e)?;
+    for part in ALONG {
+        let t = span.evaluate(part);
+        let options = BinormalOptions::default();
+        let (Some(a), Some(b)) = (
+            ignored(evaluate_binormal(kernel, body, u, t, false, &options))?,
+            ignored(evaluate_binormal(kernel, body, w, t, false, &options))?,
+        ) else {
+            return Ok(false);
+        };
+        let (over_b, over_a) = (a.binormal.dot(b.face_normal), b.binormal.dot(a.face_normal));
+        let flat_or_convex = over_a <= SMOOTH && over_b <= SMOOTH;
+        if !flat_or_convex {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `body` has a ball's zone between two pieces of a round: a face on a ball with one
+/// loop of two edges, as a dip in a variable round's radius leaves (solidcraft#36213).
+///
+/// # Errors
+///
+/// Those of the topology queries.
+pub(super) fn has_ball_zone(body: &Brep) -> Result<bool> {
+    for f in bp1::faces(body, None)? {
+        let on_ball = matches!(
+            body.face(f)?.surface.as_ref().map(Surface::kind),
+            Some(SurfaceKind::BallPatch(_))
+        );
+        if !on_ball {
+            continue;
+        }
+        let Some(fu) = face::upward_faceuse(body, f)? else {
+            continue;
+        };
+        if let &[lu] = body.faceuse(fu)?.loopuses.as_slice() {
+            if eu::loopuse_edgeuses(body, lu)?.len() == 2 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The `points` whose nearest point on every one of `walls` is at least `clear` away, and whose
+/// nearest points on no two walls of `pairs` lie within `margin` of each other: each wall's nearest
+/// point solved on the exact trimmed face. A point whose solve fails is dropped.
 fn clear_of_walls(
     kernel: &mut Kernel,
     body: &mut Brep,
     walls: &[FaceId],
+    pairs: &[(FaceId, FaceId)],
     points: Vec<Point3>,
     clear: f64,
     margin: f64,
 ) -> Result<Vec<Point3>> {
     let id = BrepId::from_index(0);
-    let mut tried: Vec<(Point3, Vec<Point3>)> =
+    let mut tried: Vec<(Point3, Vec<(FaceId, Point3)>)> =
         points.into_iter().map(|p| (p, Vec::new())).collect();
     for &g in walls {
         kernel.check_cancelled(OP_SOLID)?;
@@ -357,8 +472,11 @@ fn clear_of_walls(
             let Some(near) = ignored(one)? else {
                 continue;
             };
-            if near.distance >= clear && feet.iter().all(|f| f.distance(near.on_members) > margin) {
-                feet.push(near.on_members);
+            let apart = |&(f, foot): &(FaceId, Point3)| {
+                !pairs.contains(&(f, g)) || foot.distance(near.on_members) > margin
+            };
+            if near.distance >= clear && feet.iter().all(apart) {
+                feet.push((g, near.on_members));
                 kept.push((p, feet));
             }
         }

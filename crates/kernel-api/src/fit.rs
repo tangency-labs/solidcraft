@@ -40,6 +40,20 @@ pub fn names_largest_fit(why: &str) -> bool {
     why.contains("that fits is ") || why.contains(BUILDS_AT)
 }
 
+/// Whether a failure's words are a blend's refusal as too large for its faces
+/// ([`crate::KernelError::TooLarge`]): the kernel's limit there, not a failure of it.
+pub fn blend_too_large(why: &str) -> bool {
+    [
+        "larger than the faces beside its edges allow",
+        // a variable round's room
+        "the room for the blend runs out",
+        "close to a point at both ends",
+    ]
+    .iter()
+    .any(|words| why.contains(words))
+        || names_largest_fit(why)
+}
+
 /// `why` with the size it names ([`largest_fit_note`], [`built_fit_note`]) replaced by
 /// `largest`: a feature's search the largest it built. `why` itself where it names none.
 pub fn with_fit_note(why: &str, size: &str, largest: f64) -> String {

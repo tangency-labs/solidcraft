@@ -9,6 +9,11 @@ use solidcore_kernel::topology::face;
 
 use super::*;
 
+/// The mesh welded as [`reconstruct`] welds it, strips closed.
+fn weld(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<TriMesh> {
+    super::weld(positions, triangles, tolerance, Strips::Close)
+}
+
 fn convert(k: &mut Kernel, mesh: &TriMesh, tolerance: f64) -> Result<Brep> {
     reconstruct(k, &mesh.positions, &mesh.triangles, tolerance).map(|result| result.body)
 }
@@ -854,6 +859,195 @@ fn chained_collinear_slivers_are_resolved_in_either_order() {
         assert_eq!(result.body.face_list().len(), 4);
         assert_volume(&mut k, &mut { result.body }, 64. / 6., 1e-7);
     }
+}
+
+/// A 30 x 20 x 10 mm box whose edge `y = 0, z = 10` is split at `top` by the top face and at
+/// `front` by the front face, the two joined by the zero-area triangles of `strip`, each given by
+/// the `x` of its corners along that edge.
+fn box_with_split_edge(
+    top: &[f64],
+    front: &[f64],
+    strip: &[[f64; 3]],
+) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    let mut positions = Vec::new();
+    for z in [0., 10.] {
+        for (x, y) in [(0., 0.), (30., 0.), (30., 20.), (0., 20.)] {
+            positions.push(Vec3::new(x, y, z));
+        }
+    }
+    let mut at = |x: f64| -> u32 {
+        let p = Vec3::new(x, 0., 10.);
+        let i = positions.iter().position(|q| *q == p).unwrap_or_else(|| {
+            positions.push(p);
+            positions.len() - 1
+        });
+        u32::try_from(i).unwrap()
+    };
+    let mut triangles = vec![
+        [0, 3, 2],
+        [0, 2, 1],
+        [4, 6, 7],
+        [1, 2, 6],
+        [1, 6, 5],
+        [2, 3, 7],
+        [2, 7, 6],
+        [3, 0, 4],
+        [3, 4, 7],
+        [0, 1, 5],
+    ];
+    // `4, 6, 7` is the top's other half; the rest of the top fans from corner 6.
+    let top: Vec<u32> = [0.]
+        .iter()
+        .chain(top)
+        .chain(&[30.])
+        .map(|&x| at(x))
+        .collect();
+    triangles.extend(top.windows(2).map(|w| [6, w[0], w[1]]));
+    let front: Vec<u32> = [0.]
+        .iter()
+        .chain(front)
+        .chain(&[30.])
+        .map(|&x| at(x))
+        .collect();
+    triangles.extend(front.windows(2).map(|w| [0, w[1], w[0]]));
+    triangles.extend(strip.iter().map(|t| t.map(&mut at)));
+    (positions, triangles)
+}
+
+/// The box's volume is 30 x 20 x 10 = 6000 mm3 and it has six faces however its edge is split.
+/// In the first case the two middle slivers share the long side `6`-`24`, which no other
+/// triangle runs (#38555).
+#[test]
+fn a_strip_split_at_different_points_on_each_side_closes() {
+    type Case = (&'static [f64], &'static [f64], &'static [[f64; 3]]);
+    let cases: [Case; 5] = [
+        (
+            &[6., 12.],
+            &[18., 24.],
+            &[
+                [0., 18., 6.],
+                [6., 18., 24.],
+                [6., 24., 12.],
+                [12., 24., 30.],
+            ],
+        ),
+        (&[10.], &[20.], &[[0., 20., 10.], [10., 20., 30.]]),
+        (
+            &[8., 24.],
+            &[16., 20.],
+            &[
+                [0., 16., 8.],
+                [8., 16., 20.],
+                [8., 20., 24.],
+                [24., 20., 30.],
+            ],
+        ),
+        (&[6.], &[], &[[0., 30., 6.]]),
+        (
+            &[5., 10., 15., 20.],
+            &[],
+            &[
+                [0., 30., 5.],
+                [5., 30., 10.],
+                [10., 30., 15.],
+                [15., 30., 20.],
+            ],
+        ),
+    ];
+    for (top, front, strip) in cases {
+        let (positions, triangles) = box_with_split_edge(top, front, strip);
+        let mut k = Kernel::default();
+        let result = reconstruct(&mut k, &positions, &triangles, 0.05).unwrap();
+        assert_eq!(result.body.face_list().len(), 6, "{top:?} {front:?}");
+        assert_volume(&mut k, &mut { result.body }, 6000., 1e-6);
+    }
+}
+
+/// A strip joins sides, it fills nothing: the box split at 10 and 20 with the top's facet over 10
+/// to 30 missing stays open, though the strip runs along the gap. Open are that facet's sides to
+/// corner 6, from 10 and from 30, and the front's stretches 10 to 20 and 20 to 30, which no other
+/// facet with area runs: four edges.
+#[test]
+fn a_strip_beside_a_missing_facet_does_not_close_the_gap() {
+    let strip = [[0., 20., 10.], [10., 20., 30.]];
+    let (positions, mut triangles) = box_with_split_edge(&[10.], &[20.], &strip);
+    let corner = |x: f64| {
+        let p = Vec3::new(x, 0., 10.);
+        u32::try_from(positions.iter().position(|q| *q == p).unwrap()).unwrap()
+    };
+    let missing = [6, corner(10.), corner(30.)];
+    let before = triangles.len();
+    triangles.retain(|t| *t != missing);
+    assert_eq!(triangles.len(), before - 1);
+    let mut k = Kernel::default();
+    let error = reconstruct(&mut k, &positions, &triangles, 0.05).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SolidError::MeshTopology {
+                open: 4,
+                nonmanifold: 0,
+                inconsistent: 0,
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
+
+/// A repaired mesh's strips are left as they are: the box whose strip closes above is refused for
+/// its open edges, and one without a strip still converts.
+#[test]
+fn strips_left_open_refuse_the_mesh_for_its_open_edges() {
+    let strip = [
+        [0., 18., 6.],
+        [6., 18., 24.],
+        [6., 24., 12.],
+        [12., 24., 30.],
+    ];
+    let (positions, triangles) = box_with_split_edge(&[6., 12.], &[18., 24.], &strip);
+    let mut k = Kernel::default();
+    let refused = reconstruct_leaving_strips_open(&mut k, &positions, &triangles, 0.05);
+    assert!(
+        matches!(
+            refused,
+            Err(ReconstructionError::Kernel(SolidError::MeshTopology {
+                open: 1..,
+                nonmanifold: 0,
+                ..
+            }))
+        ),
+        "{refused:?}"
+    );
+    let (positions, triangles) = box_with_split_edge(&[], &[], &[]);
+    let made = reconstruct_leaving_strips_open(&mut k, &positions, &triangles, 0.05).unwrap();
+    assert_eq!(made.body.face_list().len(), 6);
+    assert_volume(&mut k, &mut { made.body }, 6000., 1e-6);
+}
+
+/// The same box with its corner at `x = 12` raised 1 mm: the triangles there have area, so they
+/// are faces, not a strip. Moving a corner up 1 mm adds a third of the area, seen from above, of
+/// the loop of its neighbours `(30, 20)`, `(6, 0)`, `(24, 0)`, `(30, 0)`, which is 240 mm2:
+/// 80 mm3 more than the box.
+#[test]
+fn a_bent_edge_keeps_its_triangles() {
+    let (mut positions, triangles) = box_with_split_edge(
+        &[6., 12.],
+        &[18., 24.],
+        &[
+            [0., 18., 6.],
+            [6., 18., 24.],
+            [6., 24., 12.],
+            [12., 24., 30.],
+        ],
+    );
+    let raised = Vec3::new(12., 0., 10.);
+    for p in positions.iter_mut().filter(|p| **p == raised) {
+        p.z = 11.;
+    }
+    let mut k = Kernel::default();
+    let result = reconstruct(&mut k, &positions, &triangles, 0.05).unwrap();
+    assert_volume(&mut k, &mut { result.body }, 6080., 1e-6);
 }
 
 /// A closed tetrahedron with a fin on one edge: two triangles on the same three corners, running
@@ -2986,4 +3180,95 @@ fn faceted_rebuilt_planar_face_splits_loops_sharing_a_vertex() {
         assert_eq!(result.kind, ReconstructionKind::Faceted, "{name}");
         assert_volume(&mut k, &mut { result.body }, want_vol, 1e-6);
     }
+}
+
+/// `part` raised by `lift` and added to `mesh` as a shell of its own.
+fn add_shell(mesh: &mut TriMesh, part: &TriMesh, lift: f64) {
+    let n = u32::try_from(mesh.positions.len()).unwrap();
+    mesh.positions
+        .extend(part.positions.iter().map(|p| *p + Vec3::new(0., 0., lift)));
+    mesh.triangles
+        .extend(part.triangles.iter().map(|t| t.map(|i| i + n)));
+}
+
+/// A 20 x 20 x 2 plate with a twelve-sided post of radius 6 through or on it. The post's section
+/// is 12 / 2 · 6² · sin 30° = 108 mm², so the plate (800 mm³) and a post of height `h` that
+/// shares `s` of it with the plate hold 800 + 108 h − 108 s.
+#[test]
+fn a_post_through_a_plate_is_united_with_it() {
+    let plate = prism(&[&rectangle(-10., -10., 20., 20.)], 2.);
+    let outline = circular_points(Vec2::ZERO, 6., 12, 0.);
+    for (what, lift, height, shared) in [
+        ("level with the plate's far side", 0., 8., 2.),
+        ("out of both sides", -1., 8., 2.),
+        ("flush with both sides", 0., 2., 2.),
+        ("ending inside the plate", 1., 8., 1.),
+        ("standing on the plate", 2., 8., 0.),
+    ] {
+        let mut mesh = plate.clone();
+        add_shell(&mut mesh, &prism(&[&outline], height), lift);
+        let mut k = Kernel::default();
+        let result = reconstruct(&mut k, &mesh.positions, &mesh.triangles, 0.05).unwrap();
+        assert!(!result.overlapping, "{what}");
+        let mut body = result.body;
+        assert_eq!(regions_and_shells(&mut k, &body), (2, 2), "{what}");
+        assert_volume(&mut k, &mut body, 800. + 108. * (height - shared), 1e-6);
+    }
+}
+
+/// A 20 x 20 x 2 plate (800 mm³) with a 6 x 6 x 5 box from half its height, which leaves
+/// 36 · 4 = 144 mm³ above it, and one more box that meets one of them along an edge alone:
+/// - 6 x 6 x 4.5 from z = 0.5, its corner on the first box's: 36 · 3 = 108 mm³ above the plate.
+///   The plate joins the two, so they are one solid with four faces on the edge x = y = 0 from
+///   z = 2 to 5.
+/// - 3 x 6 x 3 (54 mm³) below and beside the plate, on its lower edge x = 10 only: a solid of
+///   its own.
+#[test]
+fn united_parts_may_touch_along_an_edge() {
+    let mut boxed = prism(&[&rectangle(-10., -10., 20., 20.)], 2.);
+    add_shell(&mut boxed, &prism(&[&rectangle(-6., -6., 6., 6.)], 5.), 1.);
+    for (what, part, lift, regions, volume) in [
+        (
+            "two boxes corner to corner",
+            prism(&[&rectangle(0., 0., 6., 6.)], 4.5),
+            0.5,
+            2,
+            800. + 144. + 108.,
+        ),
+        (
+            "a box on the plate's edge",
+            prism(&[&rectangle(10., -3., 3., 6.)], 3.),
+            -3.,
+            3,
+            800. + 144. + 54.,
+        ),
+    ] {
+        let mut mesh = boxed.clone();
+        add_shell(&mut mesh, &part, lift);
+        let mut k = Kernel::default();
+        let result = reconstruct(&mut k, &mesh.positions, &mesh.triangles, 0.05).unwrap();
+        assert!(!result.overlapping, "{what}");
+        let mut body = result.body;
+        assert_eq!(regions_and_shells(&mut k, &body).0, regions, "{what}");
+        let got = native::volume(&mut k, &mut body).unwrap().unwrap();
+        assert!((got - volume).abs() < 1e-6, "{what}: {got} of {volume}");
+    }
+}
+
+/// A 10 mm cube with a 6 mm cubic cavity (1000 − 216 = 784 mm³) and a 2 x 2 post from 2 mm
+/// below it to 3 mm into the cavity: the post's 28 mm³ share 2 x 2 x 2 = 8 mm³ with the wall,
+/// and the cavity stays one.
+#[test]
+fn a_post_through_the_wall_of_a_hollow_part_is_united_with_it() {
+    let mut mesh = prism(&[&rectangle(0., 0., 10., 10.)], 10.);
+    let mut cavity = prism(&[&rectangle(2., 2., 6., 6.)], 6.);
+    for t in &mut cavity.triangles {
+        t.swap(1, 2);
+    }
+    add_shell(&mut mesh, &cavity, 2.);
+    add_shell(&mut mesh, &prism(&[&rectangle(4., 4., 2., 2.)], 7.), -2.);
+    let mut k = Kernel::default();
+    let result = reconstruct(&mut k, &mesh.positions, &mesh.triangles, 0.05).unwrap();
+    assert!(!result.overlapping);
+    assert_volume(&mut k, &mut { result.body }, 784. + 28. - 8., 1e-6);
 }

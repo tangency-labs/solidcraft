@@ -95,9 +95,9 @@ use crate::blend::fillet_exact::class::{
     inscribed_radius, lines_meet, meet, meridians_cross, pair_plane_form, point_and_normal, OP,
 };
 pub use crate::blend::fillet_exact::class::{
-    arc_section_implicit, chord_implicit, circle_chord_feet, circle_chord_implicit, class_surface,
-    classify_ball_on_collapsed_offset, classify_blend_spine, classify_supports, BlendQuadric,
-    BlendSpine, ClassInputs, ExactBlend, QuadricKind,
+    arc_section_implicit, chord_implicit, circle_chord_feet, circle_chord_implicit,
+    circle_chord_wedge, class_surface, classify_ball_on_collapsed_offset, classify_blend_spine,
+    classify_supports, BlendQuadric, BlendSpine, ClassInputs, ExactBlend, QuadricKind,
 };
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomId};
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType};
@@ -2211,7 +2211,7 @@ fn keep_circle_chord(
     inputs: ClassInputs,
     fillet_geom: Option<FilletGeomId>,
 ) -> Result<()> {
-    use crate::surface::procedural_blend::chamfer::ChamferDefinition;
+    use crate::surface::procedural_blend::chamfer::{ChamferDefinition, StationSize};
     let refused = |why| SolidError::invalid_input(OP_CIRCLE_CHORD, why);
     let (spine, feet) =
         circle_chord_feet(blend).ok_or_else(|| refused("the class gives the chamfer no feet"))?;
@@ -2233,14 +2233,21 @@ fn keep_circle_chord(
     };
     let s = ops.solver();
     let chamfer = match s.chamfer {
-        Some(c) if c.station_setbacks().is_some() => {
+        Some(c) if c.station_size().is_some() => {
             // A station-wise chamfer (equal setbacks or two) solves its offsets at the feet's
             // own tangent-plane wedge, which on curved supports differs from the edge's
             // reference wedge stored on `c`. Re-evaluate `c.size` at the circle's constant
             // feet wedge and verify the solved offsets match it within tolerance.
-            let local = ChamferDefinition::new(c.size, feet_wedge()?)?.at_every_station()?;
+            let wedge = if matches!(c.station_size(), Some(StationSize::Angle(_))) {
+                circle_chord_wedge(blend)
+                    .ok_or_else(|| refused("the class gives the chamfer's feet no wedge"))?
+            } else {
+                feet_wedge()?
+            };
+            let local = c.at_wedge(wedge)?;
             if !local.holds(offsets) {
-                let own = local.offsets()?;
+                // (lengths: the offset an angle's own face has is 0 or negative at a low angle)
+                let own = local.offsets()?.map(f64::abs);
                 if own.iter().zip(offsets).any(|(a, b)| {
                     !matches!(
                         (a - b).abs().partial_cmp(&inputs.tol),

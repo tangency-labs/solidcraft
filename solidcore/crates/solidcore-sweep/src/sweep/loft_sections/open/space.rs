@@ -33,11 +33,12 @@ use cad_geom::path::PathSpan;
 use cad_geom::space_section::span_beziers;
 use cad_values::Seg2 as SketchSeg;
 
-use super::super::points::{eval_at, nearest_on_curve, run_curve, spans_curve};
+use super::super::points::{eval_at, nearest_on_curve, run_curve, same_pass, spans_curve};
 use super::super::{runs, SectionPoint, ShownConnector, MIN_EDGE, OP};
 use super::{matched_open, OpenSection, OpenSeg};
 use crate::error::{Result, SolidError};
 use crate::math::Vec3;
+use crate::nurbs::crv_basic::Curve as NCurve;
 
 /// An open loft section in space: its pieces, end to end.
 #[derive(Clone, Debug, PartialEq)]
@@ -339,6 +340,43 @@ fn piece_curve(span: &PathSpan) -> Option<runs::SectionCurve> {
     spans_curve(&spans)
 }
 
+/// The unit direction `span` goes in at the fraction `t` of its parameter, `None` where it has
+/// none.
+fn direction_at(span: &PathSpan, t: f64) -> Option<Vec3> {
+    let d = if t <= 0.0 {
+        span.direction(false)
+    } else if t >= 1.0 {
+        span.direction(true)
+    } else {
+        span.halves(t)?.0.direction(true)
+    };
+    d.unitize().ok()
+}
+
+/// The domain of a run's curve.
+fn domain(c: &NCurve) -> Option<(f64, f64)> {
+    c.knots().first().copied().zip(c.knots().last().copied())
+}
+
+/// The unit direction of a run's curve at `t`, by the points a little either side of it.
+fn run_direction(c: &NCurve, t: f64) -> Option<Vec3> {
+    let (from, to) = domain(c)?;
+    let h = (to - from) * 1e-6;
+    (eval_at(c, (t + h).min(to))? - eval_at(c, (t - h).max(from))?)
+        .unitize()
+        .ok()
+}
+
+/// The place `found` of `p` on a run's curve, on the pass that goes along `along`
+/// ([`same_pass`]).
+fn on_pass(c: &NCurve, found: (f64, f64), p: Vec3, along: Option<Vec3>, within: f64) -> (f64, f64) {
+    let Some(ends) = domain(c) else { return found };
+    let mut breaks = c.knots().to_vec();
+    breaks.dedup();
+    let spans = breaks.len().saturating_sub(1);
+    same_pass(found, ends, spans, p, along, within, |t| eval_at(c, t))
+}
+
 /// The points a loft through open sections in space pairs with `point` on section `section`: one
 /// on every section, in loft order (`point` itself on its own). As for planar sections
 /// ([`super::super::points::paired_points`]), the sections are matched as
@@ -346,7 +384,8 @@ fn piece_curve(span: &PathSpan) -> Option<runs::SectionCurve> {
 /// made into runs as the skin takes them ([`runs::loft_runs`]): a spline is one run of several
 /// pieces, so the sections need not have as many pieces. The point is found on the run it lies on,
 /// and each other section's is its run of the same column at the same parameter, on a given piece
-/// that run is made of. `None` for a section or a piece that is not there, or runs refused (that
+/// that run is made of. Where a section crosses itself, the point's own pass is taken, told by its
+/// direction there, and so is the other section's ([`same_pass`]). `None` for a section or a piece that is not there, or runs refused (that
 /// cannot be brought to one count).
 ///
 /// # Errors
@@ -370,6 +409,8 @@ pub fn space_paired_points(
         return Ok(None);
     };
     let at = v3(own.point_at(point.fraction));
+    let within = MIN_EDGE * at.length().max(1.0);
+    let along = direction_at(own, point.fraction);
     let (matched, _) = matched_open(&given, joins, connectors, max_segments)?;
     let run_sections: Option<Vec<runs::RunSection>> = matched
         .iter()
@@ -390,17 +431,34 @@ pub fn space_paired_points(
         pieces.flatten().copied().collect()
     };
     // The run the point is on, of those made of its own piece, and its place there.
-    let mut best: Option<(usize, f64, f64)> = None;
+    let mut best: Option<(usize, f64, f64, f64)> = None;
     for (r, run) in columns.get(section).into_iter().flatten().enumerate() {
         if !pieces_of(section, run).contains(&point.piece) {
             continue;
         }
-        let near = run_curve(&run.curve).and_then(|c| nearest_on_curve(&c, at));
-        if let Some((t, gap)) = near.filter(|n| best.is_none_or(|b| n.1 < b.2)) {
-            best = Some((r, t, gap));
+        let Some(c) = run_curve(&run.curve) else {
+            continue;
+        };
+        let near = nearest_on_curve(&c, at).map(|found| on_pass(&c, found, at, along, within));
+        // (of two runs that cross at the point, the one that goes its way)
+        let turned = |t: f64| {
+            run_direction(&c, t)
+                .zip(along)
+                .map_or(0.0, |(d, a)| d.dot(a).abs())
+        };
+        let Some((t, gap)) = near else { continue };
+        let way = turned(t);
+        if best.is_none_or(|b| {
+            if gap <= within && b.2 <= within && (way - b.3).abs() > 1e-6 {
+                way > b.3
+            } else {
+                gap < b.2
+            }
+        }) {
+            best = Some((r, t, gap, way));
         }
     }
-    let Some((r, t, _)) = best.filter(|b| b.2 <= MIN_EDGE * at.length().max(1.0)) else {
+    let Some((r, t, _, _)) = best.filter(|b| b.2 <= within) else {
         return Ok(None);
     };
     Ok(given
@@ -412,11 +470,20 @@ pub fn space_paired_points(
                 return Some(point);
             }
             let run = runs.get(r)?;
-            let q = eval_at(&run_curve(&run.curve)?, t)?;
-            let q = cad_values::Vec3::new(q.x, q.y, q.z);
+            let c = run_curve(&run.curve)?;
+            let there = eval_at(&c, t)?;
+            let along = run_direction(&c, t);
+            let q = cad_values::Vec3::new(there.x, there.y, there.z);
             let mut near: Option<(SectionPoint, f64)> = None;
             for piece in pieces_of(k, run) {
-                let (fraction, gap) = sec.spans.get(piece)?.nearest(q);
+                let span = sec.spans.get(piece)?;
+                let mut found = span.nearest(q);
+                if !matches!(span, PathSpan::Line { .. }) {
+                    let within = MIN_EDGE * there.length().max(1.0);
+                    let on = |t: f64| Some(v3(span.point_at(t)));
+                    found = same_pass(found, (0.0, 1.0), 2, there, along, within, on);
+                }
+                let (fraction, gap) = found;
                 if near.is_none_or(|n| gap < n.1) {
                     near = Some((SectionPoint { piece, fraction }, gap));
                 }
@@ -796,6 +863,54 @@ mod tests {
                 .unwrap()
                 .is_none());
             assert!(space_paired_points(&both, &[], &[], 1, point(0, f64::NAN), 100).is_err());
+        }
+    }
+
+    /// The cubic with control points (24,-9), (-8,13), (-8,-13), (24,9) is at (6,0) at a quarter
+    /// and at three quarters of its parameter. Each pairs with its own share of a line beside it,
+    /// also turned round, and so does the line's with the curve's.
+    #[test]
+    fn a_point_where_a_section_crosses_itself_is_paired_on_its_own_pass() {
+        let ctrl = [(24., -9.), (-8., 13.), (-8., -13.), (24., 9.)]
+            .map(|(x, y)| HPoint::weighted(v(x, y, 0.), 1.));
+        let ring = PathSpan::Bezier(SpaceBezier::new(&ctrl).unwrap());
+        for t in [0.25, 0.75] {
+            assert!(near(ring.point_at(t), v(6., 0., 0.)), "{t}");
+        }
+        let beside = [v(0., 0., 50.), v(32., 0., 50.)];
+        for ring_back in [false, true] {
+            let curve = if ring_back { ring.reversed() } else { ring };
+            for line_back in [false, true] {
+                let [a, b] = beside;
+                let line = if line_back { line(b, a) } else { line(a, b) };
+                let both = [curve, line].map(|s| SpaceSection { spans: vec![s] });
+                for t in [0.25, 0.5, 0.75, 0.9] {
+                    let pair = space_paired_points(&both, &[], &[], 0, point(0, t), 100)
+                        .unwrap()
+                        .unwrap();
+                    let u = pair[1].fraction;
+                    let back = space_paired_points(&both, &[], &[], 1, point(0, u), 100)
+                        .unwrap()
+                        .unwrap();
+                    assert!(
+                        (back[0].fraction - t).abs() < 1e-6,
+                        "{t}: {pair:?} {back:?}"
+                    );
+                    // the ends pair one way round or the other, whichever way the match turns
+                    assert!(
+                        (u - t).abs() < 1e-6 || (u - (1.0 - t)).abs() < 1e-6,
+                        "{t}: {pair:?}"
+                    );
+                }
+                let quarter = |t: f64| {
+                    space_paired_points(&both, &[], &[], 0, point(0, t), 100)
+                        .unwrap()
+                        .unwrap()[1]
+                        .fraction
+                };
+                assert!((quarter(0.25) + quarter(0.75) - 1.0).abs() < 1e-6);
+                assert!((quarter(0.25) - quarter(0.75)).abs() > 0.49);
+            }
         }
     }
 

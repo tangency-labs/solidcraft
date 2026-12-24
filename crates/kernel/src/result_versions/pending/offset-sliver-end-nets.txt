@@ -1,1 +1,0 @@
-offset: an offset surface whose net collapses in a sliver span at an end is trimmed to the sound part and fitted again, so a shell, thicken or face move that kept the collapsed net gives another surface (#38282)

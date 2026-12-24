@@ -1,1 +1,0 @@
-split: a result with a face whose end row or column of control points is one point to rounding is not refused as a net that doubles back (#32234)

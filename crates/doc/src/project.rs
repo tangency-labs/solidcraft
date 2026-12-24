@@ -249,6 +249,8 @@ pub struct Resolved {
     /// one for edges. The link records them ([`Link::curve_edges`]) and is matched by them when
     /// it is read again (#18711).
     pub edge_names: Vec<String>,
+    /// Whether this resolution fitted a flat-shaded mesh section with [`ChainFit::Scan`].
+    pub scan_fit: bool,
 }
 
 impl Default for Resolved {
@@ -264,6 +266,7 @@ impl Default for Resolved {
             edge_index: None,
             vertex_index: None,
             edge_names: Vec::new(),
+            scan_fit: false,
         }
     }
 }
@@ -562,6 +565,9 @@ struct CacheLookup<'a> {
     /// An Include link that keeps its source in 3D space reads geometry the same source gives a
     /// planar link otherwise, so the two are not one cache entry (#27440).
     in_space: bool,
+    /// A newly linked flat-shaded mesh section uses [`ChainFit::Scan`], while one saved before
+    /// keeps the older fit so downstream features still follow edits (#34018).
+    scan_fit: bool,
     first: &'a crate::ModelBody,
     second: Option<&'a crate::ModelBody>,
     query: CacheQueryRef<'a>,
@@ -574,6 +580,7 @@ impl CacheLookup<'_> {
         self.plane.hash(&mut h);
         self.kind.hash(&mut h);
         self.in_space.hash(&mut h);
+        self.scan_fit.hash(&mut h);
         hash_body(self.first, &mut h);
         self.second.is_some().hash(&mut h);
         if let Some(second) = self.second {
@@ -588,6 +595,7 @@ impl CacheLookup<'_> {
             plane: self.plane,
             kind: self.kind,
             in_space: self.in_space,
+            scan_fit: self.scan_fit,
             first: BodyIdentity::of(self.first),
             second: self.second.map(BodyIdentity::of),
             query: self.query.to_owned_query(),
@@ -599,6 +607,7 @@ struct CacheKey {
     plane: [[u64; 3]; 3],
     kind: CacheKind,
     in_space: bool,
+    scan_fit: bool,
     first: BodyIdentity,
     second: Option<BodyIdentity>,
     query: CacheQuery,
@@ -613,6 +622,7 @@ impl CacheKey {
         self.plane == lookup.plane
             && self.kind == lookup.kind
             && self.in_space == lookup.in_space
+            && self.scan_fit == lookup.scan_fit
             && self.query.matches(&lookup.query)
             && self.first.matches(lookup.first)
             && match (&self.second, lookup.second) {
@@ -904,6 +914,7 @@ fn cache_lookup<'a>(
     plane: &Plane,
     kind: LinkKind,
     in_space: bool,
+    scan_fit: bool,
     src: &'a LinkSource,
     skip: &'a std::collections::BTreeSet<usize>,
 ) -> Option<CacheLookup<'a>> {
@@ -938,7 +949,8 @@ fn cache_lookup<'a>(
         }
         _ => return None,
     };
-    Some(CacheLookup { plane: plane_bits(plane), kind: kind.into(), in_space, first, second, query })
+    let scan_fit = scan_fit && kind == LinkKind::Intersect && shaded_flat(first);
+    Some(CacheLookup { plane: plane_bits(plane), kind: kind.into(), in_space, scan_fit, first, second, query })
 }
 
 /// Resolve a link source against the model state before the sketch.
@@ -959,7 +971,22 @@ pub fn resolve_at(
     src: &LinkSource,
     frame: Option<&(u64, crate::Mat)>,
 ) -> Result<Resolved> {
-    resolve_omitting(doc, vals, st, plane, kind, src, frame, &std::collections::BTreeSet::new())
+    resolve_at_fit(doc, vals, st, plane, kind, src, frame, true)
+}
+
+/// [`resolve_at`] choosing whether a flat-shaded mesh section uses [`ChainFit::Scan`] (`scan_fit`).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_at_fit(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    plane: &Plane,
+    kind: LinkKind,
+    src: &LinkSource,
+    frame: Option<&(u64, crate::Mat)>,
+    scan_fit: bool,
+) -> Result<Resolved> {
+    resolve_omitting_in_space(doc, vals, st, plane, kind, src, frame, &std::collections::BTreeSet::new(), false, scan_fit)
 }
 
 /// [`resolve_at`] leaving out the face edges `skip` (indices in the source body's mesh): the
@@ -975,13 +1002,14 @@ pub fn resolve_omitting(
     frame: Option<&(u64, crate::Mat)>,
     skip: &std::collections::BTreeSet<usize>,
 ) -> Result<Resolved> {
-    resolve_omitting_in_space(doc, vals, st, plane, kind, src, frame, skip, false)
+    resolve_omitting_in_space(doc, vals, st, plane, kind, src, frame, skip, false, true)
 }
 
 /// [`resolve_omitting`] for a link that keeps its source in 3D space (`in_space`): an Include
 /// link that already owns 3D wires stays 3D wherever its source goes, so a point a joint carries
 /// onto the sketch plane keeps its wire and its id (#27440). The source is read again at where it
-/// is now, so the wire moves with it.
+/// is now, so the wire moves with it. `scan_fit`: whether a flat-shaded mesh section uses
+/// [`ChainFit::Scan`] (`true` for newly linked sections, `Link::scan_fit` on refresh).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_omitting_in_space(
     doc: &Document,
@@ -993,14 +1021,15 @@ pub(crate) fn resolve_omitting_in_space(
     frame: Option<&(u64, crate::Mat)>,
     skip: &std::collections::BTreeSet<usize>,
     in_space: bool,
+    scan_fit: bool,
 ) -> Result<Resolved> {
-    let lookup = cache_lookup(st, plane, kind, in_space, src, skip);
+    let lookup = cache_lookup(st, plane, kind, in_space, scan_fit, src, skip);
     if let Some(lookup) = &lookup
         && let Some(hit) = cache_get(lookup)
     {
         return Ok(hit);
     }
-    let r = resolve_uncached(doc, vals, st, plane, kind, src, frame, skip, in_space)?;
+    let r = resolve_uncached(doc, vals, st, plane, kind, src, frame, skip, in_space, scan_fit)?;
     if let Some(lookup) = &lookup {
         cache_insert(lookup, r.clone());
     }
@@ -1018,9 +1047,11 @@ fn resolve_uncached(
     frame: Option<&(u64, crate::Mat)>,
     skip: &std::collections::BTreeSet<usize>,
     in_space: bool,
+    scan_fit: bool,
 ) -> Result<Resolved> {
     let lost = |what: &str| DocError::Invalid(format!("{what} no longer exists"));
     let mut section_mesh_faces = 0;
+    let mut used_scan_fit = false;
     let mut moved = false;
     let mut face_index = None;
     let mut edge_index = None;
@@ -1070,7 +1101,9 @@ fn resolve_uncached(
                     Some(exact) => exact,
                     None => {
                         section_mesh_faces = usize::from(st.bodies.get(bi).is_some_and(|b| !b.body.is_mesh()));
-                        section(plane, &mesh, Some(f), st.bodies.get(bi).is_some_and(shaded_flat))
+                        let flat = st.bodies.get(bi).is_some_and(shaded_flat);
+                        used_scan_fit = flat && scan_fit;
+                        section(plane, &mesh, Some(f), flat, scan_fit)
                     }
                 },
                 _ => {
@@ -1113,8 +1146,9 @@ fn resolve_uncached(
             let b = st.body(body).ok_or_else(|| lost(&format!("body {body}")))?;
             match kind {
                 LinkKind::Intersect => {
-                    let (geometry, fallback_faces) = body_section(b, plane, || b.mesh())?;
+                    let (geometry, fallback_faces) = body_section(b, plane, || b.mesh(), scan_fit)?;
                     section_mesh_faces = fallback_faces;
+                    used_scan_fit = scan_fit && shaded_flat(b);
                     geometry
                 }
                 _ => {
@@ -1398,6 +1432,7 @@ fn resolve_uncached(
         edge_index,
         vertex_index,
         edge_names,
+        scan_fit: used_scan_fit,
     })
 }
 
@@ -1829,11 +1864,12 @@ pub fn face_offset(st: &ModelState, src: &LinkSource) -> Result<(LinkSource, f64
             let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
             let pieces = match ss.sketch.curve_index(curve) {
                 Some(ci) => sketch_curves(ss, ci),
-                // A 3D curve of that sketch (a wire): its exact pieces.
+                // A 3D curve of that sketch (a wire): its stored exact pieces, else those of the curve
+                // drawn (a line, an arc or a spline).
                 None => {
                     let wi = ss.sketch.wire_index(curve).ok_or_else(|| lost(&format!("sketch curve {curve}")))?;
                     let wire = ss.sketch.wires.get(wi).ok_or_else(|| lost(&format!("sketch curve {curve}")))?;
-                    if wire.exact.is_empty() { wire.control_curve().into_iter().collect() } else { wire.exact.clone() }
+                    if wire.exact.is_empty() { wire_exact_curves(wire)? } else { wire.exact.clone() }
                 }
             };
             if pieces.is_empty() {
@@ -2127,6 +2163,112 @@ fn saved_arc_on_circle(sk: &Sketch, link: &Link, pick: Vec2, center: Vec2, radiu
         return (a.dist(b) > tol && (turn(pick) <= turn(b) || a.dist(pick) <= tol)).then_some(LinkGeom::Arc { c, a, b });
     }
     None
+}
+
+/// Whether nothing in the history up to sketch `sketch_id` (all of it without one) turns a body:
+/// the other features are sketches on fixed planes and extrusions, all in the root component. A
+/// Move, Mirror, pattern, component or plane at an angle can, and the line a sketch holds does not
+/// say how the body lay when it was read, so a line now running another way is then no sign of
+/// another edge (#37144). Suppressed features count: suppressing a Move turns its body back.
+fn history_turns_no_body(doc: &Document, sketch_id: Option<u64>) -> bool {
+    fn fixed(plane: &PlaneRef) -> bool {
+        match plane {
+            PlaneRef::Offset { base, .. } => fixed(base),
+            other => matches!(other, PlaneRef::Origin { .. } | PlaneRef::Custom { .. }),
+        }
+    }
+    let end = sketch_id.and_then(|id| doc.feature_index(id)).map_or(doc.features.len(), |i| i.saturating_add(1));
+    doc.features.iter().take(end).all(|f| {
+        f.component == 0
+            && (sketch_id == Some(f.id)
+                || matches!(&f.kind, crate::FeatureKind::Sketch { plane, .. } if fixed(plane))
+                || matches!(f.kind, crate::FeatureKind::Extrude { .. } | crate::FeatureKind::SurfaceExtrude { .. }))
+    })
+}
+
+/// What a numbered edge link of sketch `sketch_id` keeps to know that its source still lies as
+/// it did ([`solidcraft_sketch::Link::read_planes`]): a digest of the planes of that sketch and
+/// of the sketches extruded before it. Putting one of them on another plane turns a body, or the
+/// direction the link holds, without leaving anything that turns in the history. `None` when the
+/// history turns a body.
+pub fn unturned_planes(doc: &Document, sketch_id: Option<u64>) -> Option<String> {
+    if !history_turns_no_body(doc, sketch_id) {
+        return None;
+    }
+    let end = sketch_id.and_then(|id| doc.feature_index(id)).map_or(doc.features.len(), |i| i.saturating_add(1));
+    let extruded: std::collections::BTreeSet<u64> = doc
+        .features
+        .iter()
+        .take(end)
+        .filter_map(|f| match &f.kind {
+            crate::FeatureKind::Extrude { sketch, .. } | crate::FeatureKind::SurfaceExtrude { sketch, .. } => Some(sketch.0),
+            _ => None,
+        })
+        .collect();
+    let planes: Vec<&PlaneRef> = doc
+        .features
+        .iter()
+        .take(end)
+        .filter_map(|f| match &f.kind {
+            crate::FeatureKind::Sketch { plane, .. } if sketch_id == Some(f.id) || extruded.contains(&f.id) => Some(plane),
+            _ => None,
+        })
+        .collect();
+    serde_json::to_string(&planes).ok().map(|text| crate::config::payload_digest(&text))
+}
+
+/// The edge a numbered edge name meant when its number now finds edge `found`, which does not
+/// run the way the link's straight line does. Numbers follow the axis along which the pieces
+/// spread most, so a change of proportions renumbers them (#37144). It is the one edge with that
+/// number along another axis that runs the way the line does. `None`, keeping `found`, when
+/// `found` runs that way, when the link is not one straight line, or when no one edge does.
+#[allow(clippy::too_many_arguments)]
+fn edge_numbered_before_spread_turned(
+    st: &ModelState,
+    plane: &Plane,
+    sk: &Sketch,
+    link: &Link,
+    body: &str,
+    name: &str,
+    found: usize,
+    at: Vec3,
+) -> Option<usize> {
+    let wires: Vec<Vec<Vec3>> = sk.link_wires(&link.id).into_iter().filter_map(|i| sk.wires.get(i).map(|w| w.pts.clone())).collect();
+    let geom: Vec<LinkGeom> = sk.link_curves(&link.id).into_iter().filter_map(|i| sk.curve_link_geom(i)).collect();
+    let held = straight_direction(&wires, &geom)?;
+    let in_space = link.kind == LinkKind::Include && !wires.is_empty();
+    let runs_as_held = |edge: usize| {
+        resolve_named_edge(st, plane, link.kind, body, edge, at, in_space)
+            .ok()
+            .and_then(|r| straight_direction(&r.wires, &r.geom))
+            .is_some_and(|d| cad_geom::affine::directions_parallel(d.into(), held.into(), cad_geom::affine::PARALLEL_ANGLE))
+    };
+    if runs_as_held(found) {
+        return None;
+    }
+    let target = st.body(body)?;
+    let mut others = crate::naming::edges_numbered_along_any_axis(target, name).into_iter().filter(|e| *e != found && runs_as_held(*e));
+    let one = others.next()?;
+    others.next().is_none().then_some(one)
+}
+
+/// The direction of a link's reading that is one straight line: a 3D wire, or a line on the
+/// sketch plane (in its coordinates). `None` for anything else.
+fn straight_direction(wires: &[Vec<Vec3>], geom: &[LinkGeom]) -> Option<Vec3> {
+    let d = match (wires, geom) {
+        ([wire], []) => {
+            let (a, b) = (*wire.first()?, *wire.last()?);
+            let d = b - a;
+            let tol = 1e-9 * d.len() * (1.0 + d.len());
+            wire.iter().all(|p| cad_geom::vector::length(cad_geom::vector::cross((*p - a).into(), d.into())) <= tol).then_some(d)?
+        }
+        ([], [LinkGeom::Line(a, b)]) => {
+            let d = *b - *a;
+            Vec3::new(d.x, d.y, 0.0)
+        }
+        _ => return None,
+    };
+    (d.len() > 0.0).then_some(d)
 }
 
 /// A numbered revolve rim may have moved normal to the projection plane since it was
@@ -2695,6 +2837,7 @@ fn resolve_named_edge(st: &ModelState, plane: &Plane, kind: LinkKind, body: &str
         plane: plane_bits(plane),
         kind: kind.into(),
         in_space,
+        scan_fit: false,
         first: target,
         second: None,
         query: CacheQueryRef::NamedEdge { index, near: vec3_bits(near) },
@@ -2851,12 +2994,14 @@ fn resolve_named_face(
     at: Vec3,
     skip: &std::collections::BTreeSet<usize>,
     in_space: bool,
+    scan_fit: bool,
 ) -> Result<Resolved> {
     let target = st.body(body).ok_or_else(|| lost("named projection body"))?;
     let lookup = CacheLookup {
         plane: plane_bits(plane),
         kind: kind.into(),
         in_space,
+        scan_fit: scan_fit && kind == LinkKind::Intersect && shaded_flat(target),
         first: target,
         second: None,
         query: CacheQueryRef::NamedFace { index, at: vec3_bits(at), skip },
@@ -2871,6 +3016,7 @@ fn resolve_named_face(
     let face_index = Some(index);
     let index = u32::try_from(index).map_err(|_| DocError::Invalid("named projection face index exceeds limit".into()))?;
     let mut section_mesh_faces = 0;
+    let mut used_scan_fit = false;
     let mut edge_names = Vec::new();
     let mut wires = Vec::new();
     let mut exact = Vec::new();
@@ -2879,7 +3025,9 @@ fn resolve_named_face(
             Some(exact) => exact,
             None => {
                 section_mesh_faces = usize::from(!target.body.is_mesh());
-                section(plane, &mesh, Some(index), shaded_flat(target))
+                let flat = shaded_flat(target);
+                used_scan_fit = flat && scan_fit;
+                section(plane, &mesh, Some(index), flat, scan_fit)
             }
         }
     } else {
@@ -2911,6 +3059,7 @@ fn resolve_named_face(
         source: LinkSource::Face { body: body.into(), at },
         face_index,
         edge_names,
+        scan_fit: used_scan_fit,
         ..Default::default()
     };
     cache_insert(&lookup, resolved.clone());
@@ -3029,6 +3178,7 @@ pub fn resolve_face_indices(
         plane: plane_bits(plane),
         kind: kind.into(),
         in_space,
+        scan_fit: kind == LinkKind::Intersect && shaded_flat(body),
         first: body,
         second: None,
         query: CacheQueryRef::FaceIndices { indices, skip },
@@ -3062,7 +3212,7 @@ pub fn resolve_face_indices(
                 Some(exact) => geometry.extend(exact),
                 None => {
                     section_mesh_faces += usize::from(!body.body.is_mesh());
-                    geometry.extend(section(plane, &mesh, Some(*index), shaded_flat(body)));
+                    geometry.extend(section(plane, &mesh, Some(*index), shaded_flat(body), true));
                 }
             }
         }
@@ -3163,6 +3313,7 @@ pub fn resolve_face_indices(
         edge_index: None,
         vertex_index: None,
         edge_names,
+        scan_fit: kind == LinkKind::Intersect && shaded_flat(body),
     };
     if let Some(lookup) = &lookup {
         cache_insert(lookup, resolved.clone());
@@ -3343,11 +3494,14 @@ pub(crate) fn relay_path_texts(sk: &mut Sketch) -> Vec<String> {
                 warn.push(format!("{}: kept saved outlines: {}", source.describe(), note.reason()));
             }
             // (A missing font was told when the links were set, before the solve.)
-            Ok((geom, _)) => {
-                if let Err(e) = sk.update_link(&id, &geom) {
-                    warn.push(format!("{}: {e}", source.describe()));
+            Ok((geom, _)) => match sk.update_link(&id, &geom) {
+                Ok(_) => {
+                    if sk.is_closed_group_text_link(&id) {
+                        sk.recapture_group_text(&id);
+                    }
                 }
-            }
+                Err(e) => warn.push(format!("{}: {e}", source.describe())),
+            },
             Err(e) => warn.push(format!("{}: {e}", source.describe())),
         }
     }
@@ -3506,8 +3660,24 @@ pub fn resolve_placed(
     source: &LinkSource,
     placement: &LinkPlacement,
 ) -> Result<(Resolved, Mat)> {
+    resolve_placed_fit(doc, vals, placed, plane, kind, source, placement, true)
+}
+
+/// [`resolve_placed`] choosing whether a flat-shaded mesh section uses [`ChainFit::Scan`]
+/// (`scan_fit`).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_placed_fit(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    placed: Placed,
+    plane: &Plane,
+    kind: LinkKind,
+    source: &LinkSource,
+    placement: &LinkPlacement,
+    scan_fit: bool,
+) -> Result<(Resolved, Mat)> {
     let (source, relative) = placed_source(doc, placed, source, None, placement)?;
-    let mut r = resolve(doc, vals, placed.raw, &plane_in_source(&relative, plane)?, kind, &source)?;
+    let mut r = resolve_at_fit(doc, vals, placed.raw, &plane_in_source(&relative, plane)?, kind, &source, None, scan_fit)?;
     map_wires(&mut r, &relative);
     Ok((r, relative))
 }
@@ -3769,7 +3939,7 @@ pub(crate) fn refresh_sketch_links_with(
                 recovered_rim = resolve_split_edge(st, plane, body, name, *at).map(|edge| (edge, None));
             }
             if recovered_rim.is_none() {
-                let Some((body, hit)) = found else {
+                let Some((body, mut hit)) = found else {
                     // An edge between two pieces of a face its feature now builds whole (#25084)
                     // lies inside that face: no edge is taken for it, the projection keeps the
                     // curve it had, and the sketch builds.
@@ -3784,6 +3954,14 @@ pub(crate) fn refresh_sketch_links_with(
                     lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
                     continue;
                 };
+                if relative.is_none()
+                    && !hit.on_point
+                    && l.read_planes.is_some()
+                    && l.read_planes == unturned_planes(doc, sketch_id)
+                    && let Some(edge) = edge_numbered_before_spread_turned(st, plane, sk, l, &body, name, hit.edge, *at)
+                {
+                    hit.edge = edge;
+                }
                 // Recovery depends on the exact saved point, not the display chord's
                 // nearest point. Keep the old name and its evidence through edits.
                 keep_numbered_pick = l.kind == LinkKind::Project
@@ -3888,12 +4066,12 @@ pub(crate) fn refresh_sketch_links_with(
                         let LinkSource::Face { body, at } = &source else { return Err(error) };
                         let (index, at) = unchanged_face_at_saved_point(st, plane, l, sk, body, *at).ok_or(error)?;
                         warn.push("the outline of the face this sketch sits on was found again at its saved point, with the same edges".into());
-                        resolve_named_face(st, plane, l.kind, body, index, at, &skip, in_space)
+                        resolve_named_face(st, plane, l.kind, body, index, at, &skip, in_space, l.scan_fit)
                     }
                     found => found,
                 })
         } else if let Some((body, index, at)) = named_face {
-            resolve_named_face(st, plane, l.kind, &body, index, at, &skip, in_space)
+            resolve_named_face(st, plane, l.kind, &body, index, at, &skip, in_space, l.scan_fit)
         } else if let Some(edge) = recovered_edge {
             Ok(edge)
         } else if let Some((body, index, at, _)) = &named_edge {
@@ -3901,7 +4079,7 @@ pub(crate) fn refresh_sketch_links_with(
         } else if let Some((body, index, at)) = named_vertex {
             resolve_named_vertex(plane, l.kind, &body, index, at, in_space)
         } else {
-            resolve_omitting_in_space(doc, vals, st, plane, l.kind, &source, frame, &skip, in_space)
+            resolve_omitting_in_space(doc, vals, st, plane, l.kind, &source, frame, &skip, in_space, l.scan_fit)
         };
         match resolved {
             Ok(mut r) => {
@@ -3932,6 +4110,13 @@ pub(crate) fn refresh_sketch_links_with(
                     // Retain the arc's saved pick. The resolved point is on the display polyline.
                     if saved_arc.is_none() && !keep_numbered_pick {
                         sk.set_link_source(&l.id, r.source.clone());
+                    }
+                    // What is stored from here on was read with the planes as they are now. A link
+                    // without the digest keeps reading by its number.
+                    if l.read_planes.is_some()
+                        && let Some(link) = sk.links.iter_mut().find(|link| link.id == l.id)
+                    {
+                        link.read_planes = unturned_planes(doc, sketch_id);
                     }
                     if let Err(e) = sk.set_link_wires(&l.id, &r.wires).and_then(|()| sk.set_link_wire_curves(&l.id, &r.exact)) {
                         warn.push(format!("projected {}: {e}", l.source.describe_with(&|id| doc.feature_label(id))));
@@ -3995,6 +4180,9 @@ pub(crate) fn refresh_sketch_links_with(
                 }
                 match updated {
                     Ok(update) => {
+                        if l.kind == LinkKind::Text && sk.is_closed_group_text_link(&l.id) {
+                            sk.recapture_group_text(&l.id);
+                        }
                         warn.extend(section_mesh_warning(r.section_mesh_faces, &l.source, doc));
                         if let Some(m) = &motion {
                             for i in sk.link_points(&l.id) {
@@ -4072,7 +4260,9 @@ fn unchanged_face_at_saved_point(st: &ModelState, plane: &Plane, l: &Link, sk: &
         return None;
     }
     let unchanged = |index: usize, p: Vec3| {
-        let Ok(r) = resolve_named_face(st, plane, l.kind, body, index, p, &std::collections::BTreeSet::new(), false) else { return false };
+        let Ok(r) = resolve_named_face(st, plane, l.kind, body, index, p, &std::collections::BTreeSet::new(), false, l.scan_fit) else {
+            return false;
+        };
         let mut probe = sk.clone();
         let Ok(update) = probe.update_link_detail(&l.id, &r.geom) else { return false };
         let now: Vec<Vec2> = probe.link_points(&l.id).iter().filter_map(|i| probe.points.get(*i).map(|p| p.pos)).collect();
@@ -5774,9 +5964,14 @@ fn section_curve_links(
 /// Section of a whole body by `plane` (#29763), face by face from its exact geometry: the faces
 /// [`revolved_section`] knows, with the ends they share welded, then every other face
 /// ([`exact_face_section`]). Returns the number of exact faces cut from triangles as a fallback.
-fn body_section(body: &crate::ModelBody, plane: &Plane, mesh: impl FnOnce() -> std::sync::Arc<Mesh>) -> Result<(Vec<LinkGeom>, usize)> {
+fn body_section(
+    body: &crate::ModelBody,
+    plane: &Plane,
+    mesh: impl FnOnce() -> std::sync::Arc<Mesh>,
+    scan_fit: bool,
+) -> Result<(Vec<LinkGeom>, usize)> {
     if body.body.is_mesh() {
-        return Ok((section(plane, &mesh(), None, shaded_flat(body)), 0));
+        return Ok((section(plane, &mesh(), None, shaded_flat(body), scan_fit), 0));
     }
     let mut section_mesh_faces = 0;
     let (mut revolved, mut others) = (Vec::new(), Vec::new());
@@ -5818,7 +6013,7 @@ fn body_section(body: &crate::ModelBody, plane: &Plane, mesh: impl FnOnce() -> s
         }
         section_mesh_faces = from_mesh.len();
         if !from_mesh.is_empty() {
-            others.extend(section_with_faces(plane, &mesh(), SectionFaces::Within(&from_mesh), shaded_flat(body)));
+            others.extend(section_with_faces(plane, &mesh(), SectionFaces::Within(&from_mesh), shaded_flat(body), scan_fit));
         }
     }
     // The ends two faces' pieces share, found from each face's own edge, as one point.
@@ -5862,21 +6057,23 @@ const SMOOTH_TURN_DEGREES: f64 = 40.0;
 const STL_CHORD: f64 = 2e-4;
 
 /// `shaded_flat`: `m` is the display mesh of a mesh body without shading normals of its own
-/// ([`shaded_flat`]), whose section takes the surface's normals from its facets.
-pub(crate) fn section(plane: &Plane, m: &Mesh, face: Option<u32>, shaded_flat: bool) -> Vec<LinkGeom> {
+/// ([`shaded_flat`]), whose section takes the surface's normals from its facets. `scan_fit`: use
+/// [`ChainFit::Scan`] for the loose fit of a flat-shaded mesh (kept off for older saved links).
+pub(crate) fn section(plane: &Plane, m: &Mesh, face: Option<u32>, shaded_flat: bool, scan_fit: bool) -> Vec<LinkGeom> {
     let faces = match face {
         Some(f) => SectionFaces::Only(f),
         None => SectionFaces::All,
     };
-    section_with_faces(plane, m, faces, shaded_flat)
+    section_with_faces(plane, m, faces, shaded_flat, scan_fit)
 }
 
-fn section_with_faces(plane: &Plane, m: &Mesh, faces: SectionFaces<'_>, shaded_flat: bool) -> Vec<LinkGeom> {
+fn section_with_faces(plane: &Plane, m: &Mesh, faces: SectionFaces<'_>, shaded_flat: bool, scan_fit: bool) -> Vec<LinkGeom> {
     let size = m.bounds().diagonal().max(1e-9);
     let (segs, exact, sag) = section_segments(plane, m, faces, shaded_flat);
     let segs: Vec<(Vec2, Vec2)> = segs.into_iter().map(|(a, b, _)| (a, b)).collect();
     let refine = |v: Vec<LinkGeom>| -> Vec<LinkGeom> { refine_rounds(v, &exact, size) };
-    let lossy = refine(fit_segments_within(&segs, size, false, size * 2e-3, shaded_flat));
+    let loose = if shaded_flat && scan_fit { ChainFit::Scan } else { ChainFit::Standard };
+    let lossy = refine(fit_segments_within(&segs, size, loose, size * 2e-3, shaded_flat));
     // Lines and arcs that follow the section closely (the corners of a rounded profile stay
     // where they are) are kept when they take no more curves than the loose fit. Closely: to a
     // hundred-thousandth of the size, where a display mesh's normals are its surface's. A mesh
@@ -5886,7 +6083,7 @@ fn section_with_faces(plane: &Plane, m: &Mesh, faces: SectionFaces<'_>, shaded_f
     // normals make its sag look larger) the close fit would bend straight walls into wide arcs,
     // and the loose fit is the one to stand.
     let near = if shaded_flat { sag.min(size * STL_CHORD).max(size * 1e-5) } else { size * 1e-5 };
-    let close = refine(fit_segments_within(&segs, size, true, near, shaded_flat));
+    let close = refine(fit_segments_within(&segs, size, ChainFit::Close, near, shaded_flat));
     let plain = |v: &[LinkGeom]| v.iter().all(|g| matches!(g, LinkGeom::Line(..) | LinkGeom::Arc { .. } | LinkGeom::Circle(..)));
     // A loose fit with fewer curves can still be wrong: short faces beside a small round (2 mm
     // walls each side of an R2 corner) fit within its tolerance as one larger arc. The exact
@@ -6397,14 +6594,15 @@ fn fit_segments(segs: &[(Vec2, Vec2)], size: f64, preserve_arcs: bool) -> Vec<Li
     // Mesh chords stray from the surface by up to the display tolerance (1/1000 of the size).
     // A silhouette's vertices lie on the surface, so it is fitted tightly: a loose fit lets a line
     // swallow the start of a tangent arc, or an arc run on into the straight edge after it.
-    fit_segments_within(segs, size, preserve_arcs, if preserve_arcs { size * 1e-5 } else { size * 2e-3 }, false)
+    let (mode, tol) = if preserve_arcs { (ChainFit::Close, size * 1e-5) } else { (ChainFit::Standard, size * 2e-3) };
+    fit_segments_within(segs, size, mode, tol, false)
 }
 
 /// [`fit_segments`], the curves within `tol` of the segments' ends. `rejoin`: a closed chain
-/// that fits as several pieces is fitted again from where its first piece ends. A loop without
+/// that fits as several pieces is fitted again from a joint between them. A loop without
 /// corners starts wherever the walk met it first, and a piece is cut in two there: on a mesh
 /// body's section, the crossing furthest down and left, which can lie on a straight wall.
-fn fit_segments_within(segs: &[(Vec2, Vec2)], size: f64, preserve_arcs: bool, tol: f64, rejoin: bool) -> Vec<LinkGeom> {
+fn fit_segments_within(segs: &[(Vec2, Vec2)], size: f64, mode: ChainFit, tol: f64, rejoin: bool) -> Vec<LinkGeom> {
     let loose = Some(tol);
     let q = size * 1e-7;
     let key = |p: Vec2| ((p.x / q).round() as i64, (p.y / q).round() as i64);
@@ -6453,7 +6651,7 @@ fn fit_segments_within(segs: &[(Vec2, Vec2)], size: f64, preserve_arcs: bool, to
     for s in starts {
         while nodes.get(&s).is_some_and(|n| n.1.iter().any(|e| !used.get(*e).copied().unwrap_or(true))) {
             let c = walk(s, &mut used);
-            fit_chain_with_arcs(&c, loose, &mut out, preserve_arcs);
+            fit_chain_with_arcs(&c, loose, &mut out, mode);
         }
     }
     let keys: Vec<(i64, i64)> = nodes.keys().copied().collect();
@@ -6461,18 +6659,22 @@ fn fit_segments_within(segs: &[(Vec2, Vec2)], size: f64, preserve_arcs: bool, to
         while nodes.get(&s).is_some_and(|n| n.1.iter().any(|e| !used.get(*e).copied().unwrap_or(true))) {
             let c = walk(s, &mut used);
             let mut pieces = Vec::new();
-            fit_chain_with_arcs(&c, loose, &mut pieces, preserve_arcs);
+            fit_chain_with_arcs(&c, loose, &mut pieces, mode);
+            // The first run of a noisy loop can be a fragment of a wall or
+            // round. A wall between two arcs has a fitted joint at both ends.
+            let wall = |w: &[LinkGeom]| matches!(w, [LinkGeom::Arc { .. }, LinkGeom::Line(..), LinkGeom::Arc { .. }]);
+            let joint = if mode == ChainFit::Scan { pieces.windows(3).find(|w| wall(w)).and_then(|w| w.get(1)) } else { None };
             if rejoin
                 && pieces.len() > 1
-                && let Some(c) = from_first_joint(&c, pieces.first())
+                && let Some(c) = from_first_joint(&c, joint.or_else(|| pieces.first()))
             {
                 pieces.clear();
-                fit_chain_with_arcs(&c, loose, &mut pieces, preserve_arcs);
+                fit_chain_with_arcs(&c, loose, &mut pieces, mode);
             }
             out.append(&mut pieces);
         }
     }
-    if preserve_arcs {
+    if mode == ChainFit::Close {
         snap_tangent_arcs(&mut out, size * 1e-3);
     }
     out
@@ -6721,10 +6923,18 @@ fn arc_geom(p: &[Vec2], c: Vec2, r: f64, sweep: f64, tol: f64) -> Option<LinkGeo
 /// else greedy maximal pieces. `loose`: the points are approximate (within `loose` mm), and
 /// sharp corners always split the chain.
 pub(crate) fn fit_chain(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom>) {
-    fit_chain_with_arcs(raw, loose, out, false);
+    fit_chain_with_arcs(raw, loose, out, ChainFit::Standard);
 }
 
-fn fit_chain_with_arcs(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom>, preserve_arcs: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChainFit {
+    Standard,
+    Close,
+    /// Loose fit of a mesh body without shading normals.
+    Scan,
+}
+
+fn fit_chain_with_arcs(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom>, mode: ChainFit) {
     let mut p: Vec<Vec2> = Vec::with_capacity(raw.len());
     let scale = raw.iter().fold(0.0_f64, |m, q| m.max(q.x.abs()).max(q.y.abs())).max(1.0);
     let ext = match (
@@ -6763,23 +6973,208 @@ fn fit_chain_with_arcs(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom>
         // Split at corners (turns sharper than 30 degrees); a closed chain starts at one.
         let n = p.len();
         let closed = n > 3 && p.first().zip(p.last()).is_some_and(|(a, b)| a.dist(*b) <= tol);
-        let turn = |i: usize| -> f64 {
+        let angle = |a: Vec2, b: Vec2, c: Vec2| -> f64 {
+            match ((b - a).normalized(), (c - b).normalized()) {
+                (Some(u), Some(v)) => u.cross(v).det_atan2(u.dot(v)).abs(),
+                _ => 0.0,
+            }
+        };
+        let raw_turn = |i: usize| -> f64 {
             let prev = if i == 0 { if closed { n.saturating_sub(2) } else { return 0.0 } } else { i - 1 };
             let next = if i + 1 >= n { if closed { 1 } else { return 0.0 } } else { i + 1 };
             match (p.get(prev), p.get(i), p.get(next)) {
-                (Some(a), Some(b), Some(c)) => match ((*b - *a).normalized(), (*c - *b).normalized()) {
-                    (Some(u), Some(v)) => u.cross(v).det_atan2(u.dot(v)).abs(),
-                    _ => 0.0,
-                },
+                (Some(a), Some(b), Some(c)) => angle(*a, *b, *c),
                 _ => 0.0,
             }
         };
         // A coarsely tessellated round turns up to ~35 degrees per chord; keep those together.
-        let corner_turn = if preserve_arcs { 50f64 } else { 30f64 }.to_radians();
-        let corners: Vec<usize> = (0..n).filter(|i| turn(*i) > corner_turn).collect();
+        let corner_turn = if mode == ChainFit::Close { 50f64 } else { 30f64 }.to_radians();
+        let corners: Vec<usize> = if mode != ChainFit::Scan {
+            (0..n).filter(|&i| raw_turn(i) > corner_turn).collect()
+        } else {
+            let count = if closed { n.saturating_sub(1) } else { n };
+            let prev_idx = |i: usize| -> Option<usize> { if closed { (count > 1).then(|| (i + count - 1) % count) } else { i.checked_sub(1) } };
+            let next_idx =
+                |i: usize| -> Option<usize> { if closed { (count > 1).then(|| (i + 1) % count) } else { (i + 1 < count).then_some(i + 1) } };
+            let turn = |i: usize| -> f64 {
+                match (prev_idx(i).and_then(|k| p.get(k)), p.get(i), next_idx(i).and_then(|k| p.get(k))) {
+                    (Some(a), Some(b), Some(c)) => angle(*a, *b, *c),
+                    _ => 0.0,
+                }
+            };
+            // Walk along the chain until a sample lies at least `reach` away from `p[i]`.
+            let far = |i: usize, forward: bool, reach: f64| -> Option<Vec2> {
+                let here = *p.get(i)?;
+                if closed {
+                    if count == 0 {
+                        return None;
+                    }
+                    let base = i % count;
+                    for step in 1..=count / 2 {
+                        let k = if forward { (base + step) % count } else { (base + count - step) % count };
+                        let q = *p.get(k)?;
+                        if q.dist(here) >= reach {
+                            return Some(q);
+                        }
+                    }
+                    None
+                } else {
+                    let mut k = i;
+                    loop {
+                        k = if forward { k.checked_add(1)? } else { k.checked_sub(1)? };
+                        let q = *p.get(k)?;
+                        if q.dist(here) >= reach {
+                            return Some(q);
+                        }
+                    }
+                }
+            };
+            let chord_offset = |i: usize| -> Option<f64> {
+                let b = *p.get(i)?;
+                let prev = *p.get(prev_idx(i)?)?;
+                let next = *p.get(next_idx(i)?)?;
+                plain_distance(&LinkGeom::Line(prev, next), b)
+            };
+            // Subtract smooth arc curvature on bending vertices (`turn > 1°`) so curved or faceted
+            // rounds do not inflate the noise estimate on parts that also have small steps or notches.
+            // When immediate neighbours are flat facet-chord crossings (`turn < 0.5 * turn(i)`), fit
+            // the leave-one-out circle at stride 2 through the neighbouring facet vertices instead.
+            let bend_min = 1f64.to_radians();
+            let circle_residual = |i: usize| -> Option<f64> {
+                let ti = turn(i);
+                if count < 5 || ti <= bend_min {
+                    return None;
+                }
+                let (p1, n1) = (prev_idx(i)?, next_idx(i)?);
+                if turn(p1) > corner_turn || turn(n1) > corner_turn {
+                    return None;
+                }
+                let (p2, n2) = (prev_idx(p1)?, next_idx(n1)?);
+                let b = *p.get(i)?;
+                let (ring, q1, q2) = if count >= 9 && turn(p1) < 0.5 * ti && turn(n1) < 0.5 * ti {
+                    let (p4, n4) = (prev_idx(prev_idx(p2)?)?, next_idx(next_idx(n2)?)?);
+                    let (vp4, vp2, vn2, vn4) = (*p.get(p4)?, *p.get(p2)?, *p.get(n2)?, *p.get(n4)?);
+                    ([vp4, vp2, vn2, vn4], vp2, vn2)
+                } else {
+                    let (q0, q1, q2, q3) = (*p.get(p2)?, *p.get(p1)?, *p.get(n1)?, *p.get(n2)?);
+                    ([q0, q1, q2, q3], q1, q2)
+                };
+                let (c, r) = ls_circle(&ring)?;
+                if ring.iter().all(|q| (q.dist(c) - r).abs() <= tol) && b.dist(q1) < r && b.dist(q2) < r { Some((b.dist(c) - r).abs()) } else { None }
+            };
+            let median_of = |v: &mut [f64]| -> f64 {
+                if v.is_empty() {
+                    return 0.0;
+                }
+                v.sort_by(f64::total_cmp);
+                let mid = v.len() / 2;
+                if v.len().is_multiple_of(2) {
+                    0.5 * (v.get(mid.saturating_sub(1)).copied().unwrap_or(0.0) + v.get(mid).copied().unwrap_or(0.0))
+                } else {
+                    v.get(mid).copied().unwrap_or(0.0)
+                }
+            };
+            let smooth_far = |i: usize| -> bool {
+                let Some(b) = p.get(i).copied() else { return false };
+                let reach = 5.0 * tol;
+                let (Some(a), Some(c)) = (far(i, false, reach), far(i, true, reach)) else {
+                    return false;
+                };
+                angle(a, b, c) <= 25f64.to_radians()
+            };
+            // Reject a real corner whose neighbouring triangle-diagonal crossing lands very close to
+            // it (shrinking the immediate offset to `t * step_height`): stepping one vertex past a
+            // short leg recovers the full step height against `nt2`.
+            let passes_leg = |i: usize, nt1: f64, nt2: f64| -> bool {
+                let Some(b) = p.get(i).copied() else { return false };
+                let (Some(p1), Some(n1)) = (prev_idx(i), next_idx(i)) else { return false };
+                let (Some(pp1), Some(pn1)) = (p.get(p1).copied(), p.get(n1).copied()) else { return false };
+                if !plain_distance(&LinkGeom::Line(pp1, pn1), b).is_some_and(|d| d <= nt1) {
+                    return false;
+                }
+                if b.dist(pp1) <= 2.0 * nt1
+                    && let Some(p2) = prev_idx(p1)
+                    && p2 != n1
+                    && let Some(&pp2) = p.get(p2)
+                    && angle(pp2, b, pn1) > corner_turn
+                    && plain_distance(&LinkGeom::Line(pp2, pn1), b).is_some_and(|d| d > nt2)
+                {
+                    return false;
+                }
+                if b.dist(pn1) <= 2.0 * nt1
+                    && let Some(n2) = next_idx(n1)
+                    && n2 != p1
+                    && let Some(&pn2) = p.get(n2)
+                    && angle(pp1, b, pn2) > corner_turn
+                    && plain_distance(&LinkGeom::Line(pp1, pn2), b).is_some_and(|d| d > nt2)
+                {
+                    return false;
+                }
+                true
+            };
+            // Noise can turn two short segments sharply even on a flat wall, while a mesh cut crossing
+            // a triangle diagonal can place a sample very close to a real corner. Estimate the chain's
+            // noise from smooth vertices (`turn <= corner_turn`, using curvature-free circle residuals
+            // on smooth bends) so corner-only meshes do not measure real corners, then fold confirmed
+            // noise spikes back into a second pass so fine noisy scans are not right-truncated.
+            let mut offs1: Vec<f64> = Vec::new();
+            let mut d2_offs: Vec<f64> = Vec::new();
+            for i in 0..count {
+                if turn(i) > corner_turn {
+                    continue;
+                }
+                let Some(d1) = chord_offset(i) else { continue };
+                let cres = circle_residual(i);
+                offs1.push(cres.unwrap_or(d1));
+                if let Some(d2) = cres {
+                    d2_offs.push(d2);
+                } else if let (Some(p1), Some(n1)) = (prev_idx(i), next_idx(i))
+                    && turn(p1) <= bend_min
+                    && turn(n1) <= bend_min
+                    && let (Some(p2), Some(n2)) = (prev_idx(p1), next_idx(n1))
+                    && p2 != n2
+                    && let (Some(&b), Some(&pp2), Some(&pn2)) = (p.get(i), p.get(p2), p.get(n2))
+                    && let Some(d2) = plain_distance(&LinkGeom::Line(pp2, pn2), b)
+                {
+                    d2_offs.push(d2);
+                }
+            }
+            let (noise_tol, noise_tol2) = if offs1.is_empty() {
+                (0.0, 0.0)
+            } else {
+                let use_d2 = d2_offs.len() >= 10 && d2_offs.len() * 2 >= offs1.len();
+                let med1 = median_of(&mut offs1);
+                let med2 = if use_d2 { median_of(&mut d2_offs) } else { med1 };
+                if med1 > 0.0 {
+                    let gate1 = (12.0 * med1).min(tol);
+                    let gate2 = (12.0 * med1.max(med2)).min(tol);
+                    for i in 0..count {
+                        if turn(i) > corner_turn && passes_leg(i, gate1, gate2) && smooth_far(i) {
+                            if let Some(d1) = chord_offset(i) {
+                                offs1.push(d1);
+                            }
+                            if use_d2
+                                && let (Some(p1), Some(n1)) = (prev_idx(i), next_idx(i))
+                                && let (Some(p2), Some(n2)) = (prev_idx(p1), next_idx(n1))
+                                && p2 != n2
+                                && let (Some(&b), Some(&pp2), Some(&pn2)) = (p.get(i), p.get(p2), p.get(n2))
+                                && let Some(d2) = plain_distance(&LinkGeom::Line(pp2, pn2), b)
+                            {
+                                d2_offs.push(d2);
+                            }
+                        }
+                    }
+                }
+                let m1 = median_of(&mut offs1);
+                let m2 = if use_d2 { m1.max(median_of(&mut d2_offs)) } else { m1 };
+                ((8.0 * m1).min(tol), (8.0 * m2).min(tol))
+            };
+            let noise = |i: usize| passes_leg(i, noise_tol, noise_tol2) && smooth_far(i);
+            (0..count).filter(|&i| turn(i) > corner_turn && !noise(i)).collect()
+        };
         let cut = |a: usize, b: usize, out: &mut Vec<LinkGeom>| {
             if let Some(s) = p.get(a..=b) {
-                fit_piece(s, tol, exact, preserve_arcs, out);
+                fit_piece(s, tol, exact, mode, out);
             }
         };
         if closed && let Some(&c0) = corners.first() {
@@ -6793,7 +7188,7 @@ fn fit_chain_with_arcs(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom>
             let mut start = 0;
             for c in cs.into_iter().chain([m - 1]) {
                 if let Some(s) = q.get(start..=c) {
-                    fit_piece(s, tol, exact, preserve_arcs, out);
+                    fit_piece(s, tol, exact, mode, out);
                 }
                 start = c;
             }
@@ -6806,10 +7201,55 @@ fn fit_chain_with_arcs(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom>
         }
         return;
     }
-    fit_piece(&p, tol, exact, preserve_arcs, out);
+    fit_piece(&p, tol, exact, mode, out);
 }
 
-fn fit_piece(p: &[Vec2], tol: f64, exact: bool, preserve_arcs: bool, out: &mut Vec<LinkGeom>) {
+/// Require a bend that noise on a straight wall cannot explain. A long
+/// straight side can have both ends on a circle while its middle cuts
+/// far inside. Keep the whole segment within the circle fit's tolerance.
+fn scan_bend(run: &[Vec2], c: Vec2, r: f64, sweep: f64, tol: f64) -> bool {
+    sweep.abs() >= 20f64.to_radians()
+        && !fits_line(run, 2.0 * tol)
+        && run.windows(2).all(|w| {
+            let [a, b] = w else { return false };
+            plain_distance(&LinkGeom::Line(*a, *b), c).is_some_and(|d| d >= r - tol)
+        })
+}
+
+/// A greedy run on a scan can swallow the first few samples of the next
+/// curve. At a line/arc transition choose the split with the least combined
+/// squared error, keeping both runs within the original tolerance.
+fn scan_joint(p: &[Vec2], split: usize, line_first: bool, tol: f64) -> Option<(usize, LinkGeom, LinkGeom)> {
+    let mut best = None;
+    let mut score = f64::INFINITY;
+    // Only reconsider the halves next to the joint. The outer halves anchor
+    // the two fits and bound the work for a long wall between short arcs.
+    let last = p.len().checked_sub(1)?;
+    for j in split.div_ceil(2)..=split.midpoint(last) {
+        let (left, right) = (p.get(..=j)?, p.get(j..)?);
+        let (wall, round) = if line_first { (left, right) } else { (right, left) };
+        if !fits_line(wall, tol) {
+            continue;
+        }
+        let Some((c, r, sweep)) = fits_circle(round, tol, false, false) else { continue };
+        if !scan_bend(round, c, r, sweep, tol) {
+            continue;
+        }
+        let line = LinkGeom::Line(*wall.first()?, *wall.last()?);
+        let error = |g: &LinkGeom, samples: &[Vec2]| samples.iter().filter_map(|q| plain_distance(g, *q)).map(|d| d * d).sum::<f64>();
+        let cost = error(&line, wall) + error(&LinkGeom::Circle(c, r), round);
+        if cost < score
+            && let Some(arc @ LinkGeom::Arc { .. }) = arc_geom(round, c, r, sweep, tol)
+        {
+            score = cost;
+            best = Some(if line_first { (j, line, arc) } else { (j, arc, line) });
+        }
+    }
+    best
+}
+
+fn fit_piece(p: &[Vec2], tol: f64, exact: bool, mode: ChainFit, out: &mut Vec<LinkGeom>) {
+    let preserve_arcs = mode == ChainFit::Close;
     if p.len() < 2 {
         return;
     }
@@ -6838,16 +7278,28 @@ fn fit_piece(p: &[Vec2], tol: f64, exact: bool, preserve_arcs: bool, out: &mut V
         return;
     }
     // Greedy pieces.
+    let first = out.len();
+    let mut cuts = Vec::new();
     let mut i = 0;
     let n = p.len();
     let mut guard = 0;
     while i + 1 < n && guard < MAX_CHAIN * 2 {
         guard += 1;
         let mut jl = i + 1;
-        while jl + 1 < n && p.get(i..=jl + 1).is_some_and(|s| fits_line(s, tol)) {
-            jl += 1;
+        for j in i + 2..n {
+            let Some(run) = p.get(i..=j) else { break };
+            if fits_line(run, tol) {
+                jl = j;
+            } else if mode != ChainFit::Scan || j - jl > jl - i || !fits_line(run, 2.0 * tol) {
+                // On a scan the two endpoints can each be noisy. A later endpoint
+                // may restore the fit, but only while the chord is within two errors.
+                break;
+            }
         }
-        let mut jc = i + 1;
+        // A loose circle needs at least five samples. Starting at three stops the
+        // search before the first possible fit. On scans, also wait until the arc
+        // can beat the straight run by two samples: a short noisy prefix is unstable.
+        let mut jc = if mode == ChainFit::Scan { (i + 3).max(jl + 1) } else { i + 1 };
         let mut arc = None;
         while jc + 1 < n {
             match p.get(i..=jc + 1).and_then(|s| fits_circle(s, tol, exact, preserve_arcs)) {
@@ -6858,10 +7310,15 @@ fn fit_piece(p: &[Vec2], tol: f64, exact: bool, preserve_arcs: bool, out: &mut V
                 None => break,
             }
         }
+        if mode == ChainFit::Scan {
+            cuts.push(i);
+        }
         if jc >= jl + 2
             && jc - i >= 3
             && let Some((c, r, sw)) = arc.filter(|(_, _, sw)| curved(*sw))
-            && let Some(g) = p.get(i..=jc).and_then(|s| arc_geom(s, c, r, sw, tol))
+            && let Some(run) = p.get(i..=jc)
+            && (mode != ChainFit::Scan || scan_bend(run, c, r, sw, tol))
+            && let Some(g) = arc_geom(run, c, r, sw, tol)
         {
             out.push(g);
             i = jc;
@@ -6870,6 +7327,33 @@ fn fit_piece(p: &[Vec2], tol: f64, exact: bool, preserve_arcs: bool, out: &mut V
                 out.push(LinkGeom::Line(*a, *b));
             }
             i = jl;
+        }
+    }
+    if cuts.len() > 1
+        && let Some(pieces) = out.get_mut(first..)
+    {
+        cuts.push(i);
+        refine_scan_joints(p, pieces, &mut cuts, tol);
+    }
+}
+
+fn refine_scan_joints(p: &[Vec2], pieces: &mut [LinkGeom], cuts: &mut [usize], tol: f64) {
+    // First remove the greedy overshoot, then revisit each joint with
+    // the corrected far end of its neighbour.
+    for j in (1..pieces.len()).rev().chain(1..pieces.len()) {
+        let Some([a, mid, b]) = cuts.get_mut(j - 1..=j + 1) else { continue };
+        let Some([left, right]) = pieces.get_mut(j - 1..=j) else { continue };
+        let line_first = match (&*left, &*right) {
+            (LinkGeom::Line(..), LinkGeom::Arc { .. }) => true,
+            (LinkGeom::Arc { .. }, LinkGeom::Line(..)) => false,
+            _ => continue,
+        };
+        if let Some(pair) = p.get(*a..=*b)
+            && let Some((offset, l, r)) = scan_joint(pair, *mid - *a, line_first, tol)
+        {
+            *mid = *a + offset;
+            *left = l;
+            *right = r;
         }
     }
 }
@@ -7054,8 +7538,415 @@ mod exact_loop_tests {
             Vec2::new(9.8480775301221, 21.736481776669),
         ];
         let mut out = Vec::new();
-        fit_chain_with_arcs(&pts, Some(1e-4), &mut out, true);
+        fit_chain_with_arcs(&pts, Some(1e-4), &mut out, ChainFit::Close);
         assert!(matches!(out.as_slice(), [LinkGeom::Arc { .. }]), "expected 10-degree arc preserved, got {out:?}");
+    }
+
+    /// A sharp rectangle whose mesh section has a triangle-diagonal crossing 0.3 mm past a corner
+    /// must still treat the corner as a real corner in `ChainFit::Scan`: the three neighbouring
+    /// points fit a line within the loose tolerance, so only measuring the turn over a wider
+    /// stretch keeps the corner from being taken for noise.
+    #[test]
+    fn sharp_rectangle_with_point_near_corner_keeps_all_four_corners_in_scan_fit() {
+        let (w, h) = (147.4, 70.0);
+        let step = 1.8;
+        let side = |a: Vec2, b: Vec2, near_start: bool| -> Vec<Vec2> {
+            let len = a.dist(b);
+            let u = (b - a) / len;
+            let mut pts = vec![a];
+            if near_start {
+                pts.push(a + u * 0.3);
+            }
+            let mut t = step;
+            while t < len - 0.5 {
+                pts.push(a + u * t);
+                t += step;
+            }
+            pts
+        };
+        let mut pts = Vec::new();
+        pts.extend(side(Vec2::new(0., 0.), Vec2::new(w, 0.), false));
+        pts.extend(side(Vec2::new(w, 0.), Vec2::new(w, h), true));
+        pts.extend(side(Vec2::new(w, h), Vec2::new(0., h), true));
+        pts.extend(side(Vec2::new(0., h), Vec2::new(0., 0.), false));
+        pts.push(Vec2::new(0., 0.));
+        // Same tolerance scale as a ~165 mm box diagonal (`size * 2e-3`).
+        let tol = 0.33;
+        let mut out = Vec::new();
+        fit_chain_with_arcs(&pts, Some(tol), &mut out, ChainFit::Scan);
+        assert_eq!(out.len(), 4, "expected 4 straight sides, got {out:?}");
+        let corners = [Vec2::new(0., 0.), Vec2::new(w, 0.), Vec2::new(w, h), Vec2::new(0., h)];
+        for piece in &out {
+            let LinkGeom::Line(a, b) = piece else { panic!("expected line, got {piece:?}") };
+            for end in [a, b] {
+                assert!(corners.iter().any(|c| c.dist(*end) < 1e-6), "tilted corner end {end:?} in {out:?}");
+            }
+        }
+    }
+
+    /// A small real step or notch (0.5 mm) on a large plate (300 × 200 mm) with 0.002 mm noise
+    /// must not be flattened by the scan noise filter even though 0.5 mm is below the part-size
+    /// tolerance (`size * 2e-3 ≈ 0.72 mm`).
+    #[test]
+    fn small_step_and_notch_stay_sharp_at_low_noise_in_scan_fit() {
+        let jitter = |k: usize| -> f64 {
+            let h = (k as f64 * 12.9898 + 78.233).det_sin() * 43758.5453;
+            2.0 * (h - h.floor()) - 1.0
+        };
+        let sample = |verts: &[Vec2], amp: f64| -> Vec<Vec2> {
+            let mut pts = Vec::new();
+            let mut idx = 0usize;
+            for w in verts.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                let len = a.dist(b);
+                let n = (len / 2.0).round().max(1.0) as usize;
+                let d = (b - a) / len;
+                let normal = Vec2::new(d.y, -d.x);
+                for k in 0..n {
+                    let t = k as f64 / n as f64;
+                    let p = a.lerp(b, t) + normal * (amp * jitter(idx));
+                    idx += 1;
+                    pts.push(p);
+                }
+            }
+            if let Some(&first) = pts.first() {
+                pts.push(first);
+            }
+            pts
+        };
+        let tol = 360.555 * 2e-3;
+        // 300 × 200 mm plate with a 0.5 mm step in its lower edge.
+        let step_corners = [
+            Vec2::new(0., 0.),
+            Vec2::new(150., 0.),
+            Vec2::new(150., 0.5),
+            Vec2::new(300., 0.5),
+            Vec2::new(300., 200.),
+            Vec2::new(0., 200.),
+            Vec2::new(0., 0.),
+        ];
+        let step_pts = sample(&step_corners, 0.002);
+        let mut step_out = Vec::new();
+        fit_chain_with_arcs(&step_pts, Some(tol), &mut step_out, ChainFit::Scan);
+        assert_eq!(step_out.len(), 6, "expected 6 lines for 0.5 mm step, got {step_out:?}");
+        for corner in &step_corners[..6] {
+            assert!(
+                step_out.iter().any(|g| matches!(g, LinkGeom::Line(a, b) if a.dist(*corner) <= 0.01 || b.dist(*corner) <= 0.01)),
+                "missing step corner {corner:?} in {step_out:?}"
+            );
+        }
+
+        // 300 × 200 mm plate with a 0.5 mm deep, 20 mm wide notch in its lower edge.
+        let notch_corners = [
+            Vec2::new(0., 0.),
+            Vec2::new(140., 0.),
+            Vec2::new(140., 0.5),
+            Vec2::new(160., 0.5),
+            Vec2::new(160., 0.),
+            Vec2::new(300., 0.),
+            Vec2::new(300., 200.),
+            Vec2::new(0., 200.),
+            Vec2::new(0., 0.),
+        ];
+        let notch_pts = sample(&notch_corners, 0.002);
+        let mut notch_out = Vec::new();
+        fit_chain_with_arcs(&notch_pts, Some(tol), &mut notch_out, ChainFit::Scan);
+        assert_eq!(notch_out.len(), 8, "expected 8 lines for 0.5 mm notch, got {notch_out:?}");
+        for corner in &notch_corners[..8] {
+            assert!(
+                notch_out.iter().any(|g| matches!(g, LinkGeom::Line(a, b) if a.dist(*corner) <= 0.01 || b.dist(*corner) <= 0.01)),
+                "missing notch corner {corner:?} in {notch_out:?}"
+            );
+        }
+    }
+
+    /// Compares `section(..., shaded_flat = true, scan_fit = true)` directly against the 0.70.0
+    /// baseline (`scan_fit = false`) across the full plate/detail/noise/sampling matrix:
+    /// corner-only and 1–20 mm meshed walls on 60×40, 150×100 and 300×200 plates with 0.1–2 mm
+    /// steps, notches, ribs and rows of teeth across 0.000001–0.005 mm noise (both normal and 3D
+    /// noise, at multiple cut fractions), plus a mixed rounded-corner plate with a small notch and
+    /// noisy rounded rectangles and slots up to 0.05 mm noise.
+    #[test]
+    fn scan_section_matches_or_beats_baseline_across_corner_only_meshed_and_curved_matrix() {
+        let jitter = |x: f64, y: f64, z: f64, seed: u64| -> f64 {
+            let s = seed as f64 * 0.713;
+            let h = (x * 12.9898 + y * 78.233 + z * 37.719 + s).det_sin() * 43758.5453;
+            2.0 * (h - h.floor()) - 1.0
+        };
+        let extrude_mesh = |outline: &[([f64; 2], [f64; 2])], height: f64, layers: usize, amp: f64, noise_3d: bool, seed: u64| -> Mesh {
+            let n = outline.len();
+            let rings = layers + 1;
+            let mut positions = Vec::with_capacity(rings * n + 2);
+            let mut cx = 0.0;
+            let mut cy = 0.0;
+            for &(p, _) in outline {
+                cx += p[0];
+                cy += p[1];
+            }
+            cx /= n as f64;
+            cy /= n as f64;
+            for r in 0..rings {
+                let z = height * r as f64 / layers as f64;
+                for &(p, normal) in outline {
+                    if noise_3d {
+                        let dx = amp * jitter(p[0], p[1], z, seed);
+                        let dy = amp * jitter(p[0], p[1], z, seed + 17);
+                        let dz = amp * jitter(p[0], p[1], z, seed + 31);
+                        positions.push(Vec3::new(p[0] + dx, p[1] + dy, z + dz));
+                    } else {
+                        let off = amp * jitter(p[0], p[1], z, seed);
+                        positions.push(Vec3::new(p[0] + normal[0] * off, p[1] + normal[1] * off, z));
+                    }
+                }
+            }
+            let bottom = (rings * n) as u32;
+            let top = bottom + 1;
+            positions.push(Vec3::new(cx, cy, 0.0));
+            positions.push(Vec3::new(cx, cy, height));
+            let mut triangles = Vec::new();
+            for r in 0..layers {
+                let a = (r * n) as u32;
+                let b = ((r + 1) * n) as u32;
+                for k in 0..n {
+                    let k = k as u32;
+                    let j = ((k as usize + 1) % n) as u32;
+                    triangles.push([a + k, a + j, b + j]);
+                    triangles.push([a + k, b + j, b + k]);
+                }
+            }
+            let top_ring = (layers * n) as u32;
+            for k in 0..n {
+                let k = k as u32;
+                let j = ((k as usize + 1) % n) as u32;
+                triangles.push([bottom, j, k]);
+                triangles.push([top, top_ring + k, top_ring + j]);
+            }
+            let mut normals = vec![Vec3::ZERO; positions.len()];
+            for &[i0, i1, i2] in &triangles {
+                let (a, b, c) = (positions[i0 as usize], positions[i1 as usize], positions[i2 as usize]);
+                let fn_ = (b - a).cross(c - a);
+                normals[i0 as usize] += fn_;
+                normals[i1 as usize] += fn_;
+                normals[i2 as usize] += fn_;
+            }
+            for n_ in &mut normals {
+                *n_ = n_.normalized().unwrap_or(Vec3::Z);
+            }
+            let tri_face = vec![0u32; triangles.len()];
+            Mesh { positions, normals, triangles, tri_face, ..Mesh::default() }
+        };
+        let poly_outline = |corners: &[[f64; 2]], spacing: Option<f64>| -> Vec<([f64; 2], [f64; 2])> {
+            let mut out = Vec::new();
+            for w in corners.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                let len = dx.det_hypot(dy);
+                let normal = [dy / len, -dx / len];
+                let steps = match spacing {
+                    None => 1,
+                    Some(s) => (len / s).round().max(1.0) as usize,
+                };
+                for k in 0..steps {
+                    let t = k as f64 / steps as f64;
+                    out.push(([a[0] + dx * t, a[1] + dy * t], normal));
+                }
+            }
+            out
+        };
+        let poly_dist = |p: Vec2, corners: &[[f64; 2]]| -> f64 {
+            corners
+                .windows(2)
+                .filter_map(|w| plain_distance(&LinkGeom::Line(Vec2::new(w[0][0], w[0][1]), Vec2::new(w[1][0], w[1][1])), p))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let geom_dist = |p: Vec2, geoms: &[LinkGeom]| -> f64 { geoms.iter().filter_map(|g| plain_distance(g, p)).fold(f64::INFINITY, f64::min) };
+        let max_err = |geoms: &[LinkGeom], corners: &[[f64; 2]]| -> f64 {
+            let mut worst = 0.0_f64;
+            // Forward: sample each fitted curve against nominal outline.
+            for g in geoms {
+                match *g {
+                    LinkGeom::Line(a, b) => {
+                        for k in 0..=8 {
+                            let q = a.lerp(b, k as f64 / 8.0);
+                            worst = worst.max(poly_dist(q, corners));
+                        }
+                    }
+                    LinkGeom::Arc { c, a, b } => {
+                        let r = c.dist(a);
+                        let s0 = (a - c).angle();
+                        let sw = ((b - c).angle() - s0).rem_euclid(std::f64::consts::TAU);
+                        for k in 0..=12 {
+                            let ang = s0 + sw * k as f64 / 12.0;
+                            let q = c + Vec2::new(ang.det_cos(), ang.det_sin()) * r;
+                            worst = worst.max(poly_dist(q, corners));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Reverse: check every nominal corner and edge midpoint against fitted curves.
+            for w in corners.windows(2) {
+                let a = Vec2::new(w[0][0], w[0][1]);
+                let b = Vec2::new(w[1][0], w[1][1]);
+                worst = worst.max(geom_dist(a, geoms)).max(geom_dist(a.lerp(b, 0.5), geoms));
+            }
+            worst
+        };
+        #[derive(Clone, Copy, Debug)]
+        enum Detail {
+            Step,
+            Notch,
+            Rib,
+            Teeth,
+        }
+        let make_plate = |w: f64, h: f64, kind: Detail, d: f64| -> Vec<[f64; 2]> {
+            match kind {
+                Detail::Step => vec![[0., 0.], [w * 0.5, 0.], [w * 0.5, d], [w, d], [w, h], [0., h], [0., 0.]],
+                Detail::Notch => {
+                    let bw = (w * 0.1).min(20.0);
+                    vec![
+                        [0., 0.],
+                        [w * 0.5 - bw * 0.5, 0.],
+                        [w * 0.5 - bw * 0.5, d],
+                        [w * 0.5 + bw * 0.5, d],
+                        [w * 0.5 + bw * 0.5, 0.],
+                        [w, 0.],
+                        [w, h],
+                        [0., h],
+                        [0., 0.],
+                    ]
+                }
+                Detail::Rib => {
+                    let bw = (w * 0.1).min(20.0);
+                    vec![
+                        [0., 0.],
+                        [w * 0.5 - bw * 0.5, 0.],
+                        [w * 0.5 - bw * 0.5, -d],
+                        [w * 0.5 + bw * 0.5, -d],
+                        [w * 0.5 + bw * 0.5, 0.],
+                        [w, 0.],
+                        [w, h],
+                        [0., h],
+                        [0., 0.],
+                    ]
+                }
+                Detail::Teeth => {
+                    let mut c = vec![[0., 0.]];
+                    let x0 = w * 0.25;
+                    let pitch = (w * 0.5) / 8.0;
+                    for k in 0..8 {
+                        let xa = x0 + k as f64 * pitch;
+                        let xb = xa + pitch * 0.5;
+                        c.extend([[xa, 0.], [xa, d], [xb, d], [xb, 0.]]);
+                    }
+                    c.extend([[w, 0.], [w, h], [0., h], [0., 0.]]);
+                    c
+                }
+            }
+        };
+
+        // 1. Maintainer plate matrix: 60×40, 150×100, 300×200 × {step, notch, rib, teeth} ×
+        //    depths 0.1..2.0 mm × {corner-only, 2 mm, 10 mm} × noises 1e-6..5e-3 mm (normal + 3D).
+        let mut tested = 0usize;
+        for &(w, h) in &[(60.0, 40.0), (150.0, 100.0), (300.0, 200.0)] {
+            for kind in [Detail::Step, Detail::Notch, Detail::Rib, Detail::Teeth] {
+                for &d in &[0.1, 0.3, 0.5, 0.7, 1.0, 2.0] {
+                    let corners = make_plate(w, h, kind, d);
+                    for &spacing in &[None, Some(2.0), Some(10.0)] {
+                        let outline = poly_outline(&corners, spacing);
+                        for &amp in &[1e-6, 1e-5, 1e-4, 5e-4, 2e-3, 5e-3] {
+                            for &(z_cut, noise_3d) in &[(21.0, false), (20.1, true)] {
+                                let mesh = extrude_mesh(&outline, 40.0, 8, amp, noise_3d, tested as u64 + 1);
+                                let plane = Plane { origin: Vec3::new(0., 0., z_cut), ..Plane::XY };
+                                let base = section(&plane, &mesh, None, true, false);
+                                let scan = section(&plane, &mesh, None, true, true);
+                                let base_err = max_err(&base, &corners);
+                                let scan_err = max_err(&scan, &corners);
+                                assert!(
+                                    scan_err <= base_err + 0.005,
+                                    "regression on {w}x{h} {kind:?} d={d} spacing={spacing:?} amp={amp} z={z_cut} 3d={noise_3d}: scan_err={scan_err:.4} vs base_err={base_err:.4} (scan_n={}, base_n={})",
+                                    scan.len(),
+                                    base.len()
+                                );
+                                tested += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(tested > 2000);
+
+        // 2. Mixed curved + sharp: 200×100 R25 rounded plate with a 0.1 or 0.5 mm notch on a
+        //    corner-only straight wall at 0.001–0.005 mm noise must keep the notch.
+        for &nd in &[0.1, 0.5] {
+            for &amp in &[0.001, 0.005] {
+                let mut outline = Vec::new();
+                let mut add_seg = |a: [f64; 2], b: [f64; 2]| {
+                    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                    let len = dx.det_hypot(dy);
+                    outline.push((a, [dy / len, -dx / len]));
+                };
+                add_seg([25., 0.], [90., 0.]);
+                add_seg([90., 0.], [90., nd]);
+                add_seg([90., nd], [110., nd]);
+                add_seg([110., nd], [110., 0.]);
+                add_seg([110., 0.], [175., 0.]);
+                let arc = |out: &mut Vec<([f64; 2], [f64; 2])>, c: [f64; 2], from_deg: f64| {
+                    for k in 0..12 {
+                        let a = (from_deg + 90.0 * k as f64 / 12.0).to_radians();
+                        let (ca, sa) = (a.det_cos(), a.det_sin());
+                        out.push(([c[0] + 25.0 * ca, c[1] + 25.0 * sa], [ca, sa]));
+                    }
+                };
+                arc(&mut outline, [175., 25.], -90.);
+                outline.push(([200., 25.], [1., 0.]));
+                arc(&mut outline, [175., 75.], 0.);
+                outline.push(([175., 100.], [0., 1.]));
+                arc(&mut outline, [25., 75.], 90.);
+                outline.push(([0., 75.], [-1., 0.]));
+                arc(&mut outline, [25., 25.], 180.);
+                let mesh = extrude_mesh(&outline, 40.0, 8, amp, false, 77);
+                let plane = Plane { origin: Vec3::new(0., 0., 21.0), ..Plane::XY };
+                let scan = section(&plane, &mesh, None, true, true);
+                for corner in [[90., 0.], [90., nd], [110., nd], [110., 0.]] {
+                    let pt = Vec2::new(corner[0], corner[1]);
+                    assert!(geom_dist(pt, &scan) <= 0.02, "mixed rounded+notch lost corner {corner:?} (nd={nd}, amp={amp}) in {scan:?}");
+                }
+            }
+        }
+
+        // 3. Curved outlines (noisy rounded rectangle + noisy slot at 0.01 and 0.05 mm noise,
+        //    including fine 0.5 mm sampling) must still fit cleanly into arcs and straight walls.
+        for &(step, amp, noise_3d) in &[(2.0, 0.01, false), (2.0, 0.05, false), (2.0, 0.05, true), (0.5, 0.05, false)] {
+            let mut slot = Vec::new();
+            let straight = |out: &mut Vec<([f64; 2], [f64; 2])>, a: [f64; 2], b: [f64; 2], normal: [f64; 2]| {
+                let len = (b[0] - a[0]).det_hypot(b[1] - a[1]);
+                let steps = (len / step).round().max(1.0) as usize;
+                for k in 0..steps {
+                    let t = k as f64 / steps as f64;
+                    out.push(([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t], normal));
+                }
+            };
+            let semi = |out: &mut Vec<([f64; 2], [f64; 2])>, c: [f64; 2], r: f64, from_deg: f64| {
+                let steps = ((std::f64::consts::PI * r) / step).round().max(16.0) as usize;
+                for k in 0..steps {
+                    let a = (from_deg + 180.0 * k as f64 / steps as f64).to_radians();
+                    let (ca, sa) = (a.det_cos(), a.det_sin());
+                    out.push(([c[0] + r * ca, c[1] + r * sa], [ca, sa]));
+                }
+            };
+            straight(&mut slot, [25., 0.], [125., 0.], [0., -1.]);
+            semi(&mut slot, [125., 25.], 25.0, -90.);
+            straight(&mut slot, [125., 50.], [25., 50.], [0., 1.]);
+            semi(&mut slot, [25., 25.], 25.0, 90.);
+            let mesh = extrude_mesh(&slot, 40.0, 20, amp, noise_3d, 99);
+            let plane = Plane { origin: Vec3::new(0., 0., 21.0), ..Plane::XY };
+            let scan = section(&plane, &mesh, None, true, true);
+            let lines = scan.iter().filter(|g| matches!(g, LinkGeom::Line(..))).count();
+            let arcs = scan.iter().filter(|g| matches!(g, LinkGeom::Arc { .. })).count();
+            assert_eq!((lines, arcs, scan.len()), (2, 2, 4), "noisy slot regressed (step={step}, amp={amp}, 3d={noise_3d}): got {scan:?}");
+        }
     }
 }
 
@@ -7121,6 +8012,7 @@ mod projection_cache_tests {
                 Vec3::new(0., 5., 5.),
                 &BTreeSet::new(),
                 false,
+                true,
             )
             .unwrap();
             assert_eq!(named.section_mesh_faces, 1);
@@ -7153,7 +8045,7 @@ mod projection_cache_tests {
         // this tests the note's cache and refresh plumbing without a fragile failing surface.
         resolved.section_mesh_faces = 2;
         let skip = BTreeSet::new();
-        let lookup = cache_lookup(&state, &plane, LinkKind::Intersect, false, &source, &skip).unwrap();
+        let lookup = cache_lookup(&state, &plane, LinkKind::Intersect, false, false, &source, &skip).unwrap();
         cache_insert(&lookup, resolved);
         let expected = format!(
             "projected {}: 2 faces were cut from the display mesh because their exact section could not be made",
@@ -7180,7 +8072,7 @@ mod projection_cache_tests {
             let model = crate::ModelBody::new("B".into(), body.clone(), 1).with_reference_mesh_for_test(mesh);
             // On y = 6, x² + 6² = 10² gives x = ±8 exactly; caps give z = 0,20.
             let plane = Plane { origin: Vec3::new(0., 6., 0.), x: Vec3::X, y: Vec3::Z };
-            let (cut, fallback_faces) = body_section(&model, &plane, || model.mesh()).unwrap();
+            let (cut, fallback_faces) = body_section(&model, &plane, || model.mesh(), true).unwrap();
             assert_eq!(fallback_faces, 0);
             let mut ends = Vec::new();
             for piece in &cut {
@@ -7196,7 +8088,8 @@ mod projection_cache_tests {
             let mut state = crate::ModelState::default();
             state.bodies.push(model);
             let src = LinkSource::Iso { body: "B".into(), at: Vec3::new(10., 0., 10.), dir: "v".into() };
-            let iso = resolve_uncached(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Include, &src, None, &BTreeSet::new(), true).unwrap();
+            let iso =
+                resolve_uncached(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Include, &src, None, &BTreeSet::new(), true, false).unwrap();
             // Angular parameter zero: the exact generator is (10,0,z), 0 ≤ z ≤ 20.
             assert_eq!(iso.wires.len(), 1);
             let wire = &iso.wires[0];
@@ -7402,8 +8295,8 @@ mod projection_cache_tests {
                 out.push(resolve_omitting(&doc, &vals, st, plane, *kind, src, None, &empty_skip).unwrap());
             }
             out.push(resolve_named_edge(st, &Plane::XY, LinkKind::Project, "Body1", named_edge_idx, edge_at, false).unwrap());
-            out.push(resolve_named_face(st, &Plane::XY, LinkKind::Project, "Body1", top_face, face_at, &empty_skip, false).unwrap());
-            out.push(resolve_named_face(st, &Plane::XY, LinkKind::Project, "Body1", top_face, face_at, &omitted_one, false).unwrap());
+            out.push(resolve_named_face(st, &Plane::XY, LinkKind::Project, "Body1", top_face, face_at, &empty_skip, false, true).unwrap());
+            out.push(resolve_named_face(st, &Plane::XY, LinkKind::Project, "Body1", top_face, face_at, &omitted_one, false, true).unwrap());
             out.push(resolve_anchored_face(&doc, st, &picked, LinkKind::Project, &anchor).unwrap());
             out
         };
@@ -7478,7 +8371,7 @@ mod projection_cache_tests {
                 resolve(&doc, &vals, &updated, &Plane::XY, LinkKind::Project, &LinkSource::Edge { body: "Body1".into(), at: edge_at }).unwrap(),
                 resolve(&doc, &vals, &updated, &Plane::XY, LinkKind::Project, &LinkSource::Face { body: "Body1".into(), at: face_at }).unwrap(),
                 resolve_named_edge(&updated, &Plane::XY, LinkKind::Project, "Body1", updated_edge, edge_at, false).unwrap(),
-                resolve_named_face(&updated, &Plane::XY, LinkKind::Project, "Body1", updated_top, face_at, &empty_skip, false).unwrap(),
+                resolve_named_face(&updated, &Plane::XY, LinkKind::Project, "Body1", updated_top, face_at, &empty_skip, false, true).unwrap(),
                 resolve_face_indices(&updated, &Plane::XY, LinkKind::Project, "Body1", &[updated_top], &empty_skip, None, false).unwrap(),
             )
         });
@@ -7512,7 +8405,7 @@ mod projection_cache_tests {
                 resolve(&doc, &vals, &updated, &Plane::XY, LinkKind::Project, &LinkSource::Edge { body: "Body1".into(), at: edge_at }).unwrap(),
                 resolve(&doc, &vals, &updated, &Plane::XY, LinkKind::Project, &LinkSource::Face { body: "Body1".into(), at: face_at }).unwrap(),
                 resolve_named_edge(&updated, &Plane::XY, LinkKind::Project, "Body1", updated_edge, edge_at, false).unwrap(),
-                resolve_named_face(&updated, &Plane::XY, LinkKind::Project, "Body1", updated_top, face_at, &empty_skip, false).unwrap(),
+                resolve_named_face(&updated, &Plane::XY, LinkKind::Project, "Body1", updated_top, face_at, &empty_skip, false, true).unwrap(),
                 resolve_face_indices(&updated, &Plane::XY, LinkKind::Project, "Body1", &[updated_top], &empty_skip, None, false).unwrap(),
                 resolve_anchored_face(&doc, &updated, &picked, LinkKind::Project, &anchor).unwrap(),
             )
@@ -7677,7 +8570,15 @@ mod projection_cache_tests {
             dead_model.evaluate(&dead_doc);
             let dead_state = dead_model.state();
             let dead_body = dead_state.body("Body1").unwrap();
-            let lookup = CacheLookup { plane, kind: CacheKind::Project, in_space: false, first: dead_body, second: None, query: CacheQueryRef::Body };
+            let lookup = CacheLookup {
+                plane,
+                kind: CacheKind::Project,
+                in_space: false,
+                scan_fit: false,
+                first: dead_body,
+                second: None,
+                query: CacheQueryRef::Body,
+            };
             cache.insert(&lookup, make_resolved(128, 0.0));
             assert_eq!(cache.live, 1);
         }
@@ -7687,6 +8588,7 @@ mod projection_cache_tests {
             plane,
             kind: CacheKind::Project,
             in_space: false,
+            scan_fit: false,
             first: live_body,
             second: None,
             query: CacheQueryRef::Edge { at: vec3_bits(Vec3::X) },
@@ -7695,6 +8597,7 @@ mod projection_cache_tests {
             plane,
             kind: CacheKind::Project,
             in_space: false,
+            scan_fit: false,
             first: live_body,
             second: None,
             query: CacheQueryRef::Edge { at: vec3_bits(Vec3::Y) },
@@ -7703,6 +8606,7 @@ mod projection_cache_tests {
             plane,
             kind: CacheKind::Project,
             in_space: false,
+            scan_fit: false,
             first: live_body,
             second: None,
             query: CacheQueryRef::Edge { at: vec3_bits(Vec3::Z) },
@@ -7723,8 +8627,15 @@ mod projection_cache_tests {
         assert!(cache.get(&lookup_c).is_some());
 
         // Oversized entry larger than the entire budget is skipped without evicting live entries.
-        let lookup_huge =
-            CacheLookup { plane, kind: CacheKind::Project, in_space: false, first: live_body, second: None, query: CacheQueryRef::Body };
+        let lookup_huge = CacheLookup {
+            plane,
+            kind: CacheKind::Project,
+            in_space: false,
+            scan_fit: false,
+            first: live_body,
+            second: None,
+            query: CacheQueryRef::Body,
+        };
         cache.insert(&lookup_huge, make_resolved(4096, 9.0));
         assert!(cache.bytes <= cache.max_bytes);
         assert!(cache.get(&lookup_huge).is_none());

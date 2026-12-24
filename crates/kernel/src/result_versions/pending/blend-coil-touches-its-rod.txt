@@ -1,1 +1,0 @@
-blend: a coil that only touches a cylinder on its own axis meets it along one exact helix, not hundreds of short curves (#36481)

@@ -320,5 +320,12 @@ pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     }
     let healed = crate::boolean_record::healed(b)?.with_split_lines(b.splits.clone());
     let (moved, _) = crate::offset_backend::offset_faces(&healed, at, distance)?;
-    Ok(crate::record::after(moved, &healed, &crate::record::counts(&[b])).inherit_split_lines(&[b]))
+    // (an Offset Face of several faces can come here more than once: the rounds of each move)
+    let extended = match (&b.rounds_extended, &moved.rounds_extended) {
+        (Some(before), Some(now)) => Some(std::sync::Arc::new([before.as_slice(), now].concat())),
+        (before, now) => now.clone().or_else(|| before.clone()),
+    };
+    let mut moved = crate::record::after(moved, &healed, &crate::record::counts(&[b])).inherit_split_lines(&[b]);
+    moved.rounds_extended = extended;
+    Ok(moved)
 }

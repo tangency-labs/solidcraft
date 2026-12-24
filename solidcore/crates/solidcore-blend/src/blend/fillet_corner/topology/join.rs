@@ -403,8 +403,8 @@ fn unequal_blends(
         }
         (Some(SolverObject::ConstantDistance(a)), Some(SolverObject::ConstantDistance(b)))
             if cliff_join
-                && a.solver.station_setbacks().is_none()
-                && b.solver.station_setbacks().is_none() =>
+                && a.solver.station_size().is_none()
+                && b.solver.station_size().is_none() =>
         {
             ([a.distance(); 2], [b.distance(); 2], FitKind::Chord)
         }

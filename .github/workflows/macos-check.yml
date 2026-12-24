@@ -2,8 +2,8 @@
 # Linux and for Windows, so code under `#[cfg(target_os = "macos")]` was first compiled by the
 # release build.
 #
-# Only for an approved pull request (approved-for-ci) that changes something macOS: a file named for
-# it, a line of app, crate or vendored code or of a Cargo.toml that names it or its libraries, or
+# Only in a pull request's full run (the full-ci label, see ci.yml), when it changes something
+# macOS: a file named for it, a line of app, crate or vendored code or of a Cargo.toml that names it or its libraries, or
 # their versions in Cargo.lock. That is fewer than one merge a day. It needs a real Mac, since some
 # dependencies compile C against Apple's SDK.
 #
@@ -16,16 +16,18 @@ name: macOS check
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, labeled]
+    # A push starts nothing: it only stops the check of the commit before it.
+    types: [synchronize, labeled]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 # A push replaces the pull request's running check; on the same commit a second run waits for the
-# first. A label other than approved-for-ci starts a run that does nothing, in a group of its own.
+# first. A label other than full-ci, or full-ci added by anyone but the two accounts below, starts a
+# run that does nothing, in a group of its own.
 concurrency:
-  group: macos-check-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'approved-for-ci' && format('-ignored-{0}', github.run_id) || '' }}
+  group: macos-check-${{ github.ref }}${{ github.event.action == 'labeled' && !(github.event.label.name == 'full-ci' && contains(fromJSON('["bherbruck", "jyviko"]'), github.event.sender.login)) && format('-ignored-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event.action == 'synchronize' }}
 
 jobs:
@@ -33,5 +35,5 @@ jobs:
   # adds a skipped "macOS", and the real results are "macOS / ...", which it therefore never replaces.
   macos:
     name: macOS
-    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'approved-for-ci') && (github.event.action != 'labeled' || github.event.label.name == 'approved-for-ci'))
+    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.action == 'labeled' && github.event.label.name == 'full-ci' && contains(fromJSON('["bherbruck", "jyviko"]'), github.event.sender.login) && contains(github.event.pull_request.labels.*.name, 'approved-for-ci'))
     uses: ./.github/workflows/macos-check-jobs.yml

@@ -163,6 +163,9 @@ pub(crate) struct Unchecked {
     /// The bodies the step combined (to name one that already fails the check): let go once the
     /// check takes them.
     operands: std::sync::Mutex<Option<Vec<Operand>>>,
+    /// Why the step's result folds back through itself, where it does: said with the check's
+    /// refusal ([`folded`]).
+    pub(crate) fold: Option<String>,
 }
 
 /// Whose check an [`Unchecked`] is: a record's, or a body another kernel holds (its record not
@@ -204,7 +207,7 @@ impl Unchecked {
             crate::body::RecordCell::Held(h) => Of::Held(Arc::downgrade(h)),
             r => Of::Record(Arc::downgrade(r.arc())),
         };
-        Unchecked { of, what: what.to_string(), cut_target: None, proved: false, operands: std::sync::Mutex::new(Some(operands)) }
+        Unchecked { of, what: what.to_string(), cut_target: None, proved: false, operands: std::sync::Mutex::new(Some(operands)), fold: None }
     }
 
     /// The step's operands, taken (once), when this is `record`'s.
@@ -408,15 +411,19 @@ const FOLD_TEST: &str = "SmBSplineSurface::Test #5 Bad NonMonotonic CPts";
 /// it kept is trimmed back to its face before the check (`solidcore_ops::boolean`), so it never
 /// comes here. Any other refusal is `detail` as it is.
 pub(crate) fn with_fold_note(detail: &str, checks: &[solidcraft_smlib::Result<solidcraft_smlib::CheckReport>]) -> String {
-    let operand_folds = checks.iter().any(|c| c.as_ref().is_ok_and(|c| c.text.contains(FOLD_TEST)));
-    if !(detail.contains(FOLD_TEST) && operand_folds) {
+    if !(detail.contains(FOLD_TEST) && checks.iter().any(folds)) {
         return detail.to_string();
     }
-    format!(
-        "{}\nAn operand folds through itself (a sweep whose profile reaches past the tightest bend of its path does) and the fold stays in the result: make the profile smaller than that bend. A cut whose fold lies outside the part, such as inside a hole, builds.",
-        detail.trim_end()
-    )
+    format!("{}\n{FOLD_NOTE}", detail.trim_end())
 }
+
+/// Whether `check`, a body's, says that the body folds through itself ([`FOLD_TEST`]).
+pub(crate) fn folds(check: &solidcraft_smlib::Result<solidcraft_smlib::CheckReport>) -> bool {
+    check.as_ref().is_ok_and(|c| c.text.contains(FOLD_TEST))
+}
+
+/// What a refusal says of an operand that [`folds`], and what to change.
+pub(crate) const FOLD_NOTE: &str = "An operand folds through itself (a sweep whose profile reaches past the tightest bend of its path does) and the fold stays in the result: make the profile smaller than that bend. A cut whose fold lies outside the part, such as inside a hole, builds.";
 
 /// The names of the tests a check text says failed (`SmEdge::Test #7 Bad Edge Length`), cut where
 /// the values or the owner start; `None` when a line says something else than a test failed
@@ -887,6 +894,12 @@ pub fn kept_check_intact(body: &Body) -> bool {
     body.unchecked.as_deref().is_none_or(|u| u.operands.lock().is_ok_and(|o| o.is_some()))
 }
 
+/// The refusal of a sweep that folds back through itself for the reason `fold`, keeping what the
+/// sweep or its check said (`cause`): the fold may not be all that is wrong.
+pub(crate) fn folded(fold: &str, cause: &str) -> KernelError {
+    KernelError::Invalid(format!("{fold}; the sweep also failed: {cause}"))
+}
+
 /// What [`check_kept`] makes of SMLib's check of what step `what` made of `operands`.
 fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operands: &[Operand], cut_target: Option<usize>) -> Result<()> {
     #[cfg(test)]
@@ -929,6 +942,9 @@ fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operand
             });
             let detail = with_fold_note(&detail, &checks);
             let detail = format!("{what}: {}: {detail}", refuses(checks.into_iter()));
+            if let Some(fold) = body.and_then(|b| b.unchecked.as_deref()).and_then(|u| u.fold.as_deref()) {
+                return Err(folded(fold, &detail));
+            }
             Err(cut_refusal(detail, face))
         }
     }

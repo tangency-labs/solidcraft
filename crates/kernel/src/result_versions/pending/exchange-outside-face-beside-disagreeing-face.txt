@@ -1,1 +1,0 @@
-exchange: STEP import reads a face on a sphere or torus as the rest of its surface round its loops only where no face beside it, or beside a face of its kind it is joined to, runs an edge they share the same way, so a tube bent through torus faces, some of whose loops disagree with their same_sense, keeps its volume (#34575)

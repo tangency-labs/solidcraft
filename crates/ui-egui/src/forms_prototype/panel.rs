@@ -69,6 +69,7 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui) {
         // Keep picking and sculpting modes above asynchronous status rows.
         ui.add_enabled_ui(!busy, |ui| {
             selection(app, ui);
+            edited_points(app, ui);
             controls::transform_mode(app, ui);
             if let Some(form) = app.session.forms_prototype.as_ref()
                 && (form.isolated || !app.session.model.state().bodies.is_empty() || !form.parts.is_empty())
@@ -92,6 +93,12 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         });
     }
+    // An insertion tool's own options, under its switches and above the status rows, so they stay in
+    // view and don't move as the status changes; refining faces waits under More.
+    let inserting = !modal && !profile && tools::active(app) && app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_none());
+    if inserting {
+        ui.add_enabled_ui(!busy, |ui| tools::show_options(app, ui, true));
+    }
     header_status(app, ui);
     if !modal {
         diagnostics::show_status(app, ui);
@@ -105,9 +112,7 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui) {
             repair_settings(app, ui);
             return;
         }
-        // An insertion tool's own options; refining faces waits under More.
-        if !profile && tools::active(app) {
-            tools::show_options(app, ui, true);
+        if inserting {
             return;
         }
         if profile {
@@ -455,15 +460,31 @@ fn surface_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
         run(app, "form.prototype.detach_surface", json!({}));
     }
 }
-fn display(app: &mut SolveApp, ui: &mut egui::Ui) {
-    for (key, value) in [
-        ("forms.prototype.show_points", &mut app.forms_prototype.points),
-        ("forms.prototype.cage", &mut app.forms_prototype.cage),
-        ("forms.prototype.wire", &mut app.forms_prototype.wire),
-    ] {
-        let label = solidcraft_ui_text::tr_by_id(key);
-        crate::ui_kit::checkbox(ui, label, value);
+/// Surface or Cage: which points are drawn, picked and moved. Cage greys out, with the reason on
+/// hover, on a Form without a cage to edit.
+fn edited_points(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let reason = app.session.forms_prototype.as_ref().and_then(|form| cage::unavailable(form)).map(|key| app.tr(key).to_owned());
+    let label = tr!(app, "forms.cage.edit").to_owned();
+    let options = [msg!("forms.cage.surface"), msg!("forms.cage.cage")].map(|key| app.tr(key).to_owned());
+    let mut selected = usize::from(cage::on(app));
+    let changed = ui_kit::row(ui, &label, |ui| {
+        let segments = ui_kit::Segments {
+            disabled_reasons: &[None, reason.as_deref()],
+            targets: &["forms_edit_surface", "forms_edit_cage"],
+            compact: true,
+            ..Default::default()
+        };
+        ui_kit::segmented(ui, &mut selected, &[&options[0], &options[1]], segments)
+    });
+    if changed {
+        app.ui.forms_cage = selected == 1;
     }
+}
+fn display(app: &mut SolveApp, ui: &mut egui::Ui) {
+    // The cage always shows its points.
+    let surface = !cage::on(app);
+    ui.add_enabled_ui(surface, |ui| ui_kit::checkbox(ui, tr!("forms.prototype.show_points"), &mut app.forms_prototype.points));
+    ui_kit::checkbox(ui, tr!("forms.prototype.wire"), &mut app.forms_prototype.wire);
     let mut level = app.session.forms_prototype.as_ref().map_or(3, |f| f.levels);
     let old = level;
     let label = tr!(app, "forms.prototype.smoothness").to_owned();

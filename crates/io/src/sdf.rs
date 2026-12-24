@@ -115,9 +115,9 @@ pub struct SdfOptions {
     /// Scenery Gazebo never moves (`<static>`), the default; false gives the link the bodies'
     /// mass and inertia.
     pub is_static: bool,
-    /// Name each file as `model://<folder>/<file>`, as a model found through
-    /// `GZ_SIM_RESOURCE_PATH` is named; false names them relative to `model.sdf`.
-    pub model_uris: bool,
+    /// How `model.sdf` names the model folder's files: relative to itself, the default, or as
+    /// `model://` or `file://` URIs.
+    pub mesh_uris: MeshUris,
     /// The model folder's name, which a `model://` URI names.
     pub folder: String,
     pub quality: MeshQuality,
@@ -130,6 +130,82 @@ pub struct SdfOptions {
     pub component_decals: Vec<crate::urdf::UrdfDecal>,
     /// `model.config`'s description.
     pub description: String,
+    /// [`sdf_robot`] only: each closed body whose collision shape is Automatic collides as the
+    /// box, cylinder or sphere that fits it best, not as its mesh (#35273).
+    pub simple_collisions: bool,
+}
+
+/// How `model.sdf` names the meshes and images in the model folder (`mesh_uris`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum MeshUris {
+    /// Relative to `model.sdf`: `meshes/part.stl`.
+    #[default]
+    Relative,
+    /// `model://<folder>/meshes/part.stl`: Gazebo finds the model through its resource path
+    /// (`GZ_SIM_RESOURCE_PATH`).
+    Model,
+    /// `file://` and the model folder's full path, which it holds: RViz reads these.
+    File(String),
+    /// Both: `model.sdf` with `model://` names, and [`FILE_URIS_SDF`] beside it with `file://`
+    /// names for the model folder at the full path it holds.
+    Both(String),
+}
+
+/// The second SDF file of [`MeshUris::Both`]: the same model, its files named with `file://`.
+pub const FILE_URIS_SDF: &str = "model_file_uris.sdf";
+
+/// `file://` and the full path `folder` as a URI names a file in it, ending in `/` (RFC 8089): a
+/// Windows path's `\` written `/`, every byte but a letter, a digit and `-._~/:` written `%XX`, a
+/// drive path (`C:/…`) after a third `/`, and a share (`//server/share/…`) naming its server.
+fn file_uri_prefix(folder: &str) -> String {
+    // A drive (`C:\…`) or a share (`\\server\…`) separates its folders with `\`; elsewhere `\` is a
+    // character of a folder's name, written `%5C`.
+    let windows = matches!(folder.as_bytes(), [b'\\', ..] | [b'A'..=b'Z' | b'a'..=b'z', b':', ..]);
+    let path = if windows { folder.replace('\\', "/") } else { folder.to_string() };
+    // A Windows extended-length path (`\\?\C:\…`, `\\?\UNC\server\…`) without its marker.
+    let path = match (path.strip_prefix("//?/UNC/"), path.strip_prefix("//?/")) {
+        (Some(share), _) => format!("//{share}"),
+        (None, Some(drive)) => drive.to_string(),
+        (None, None) => path,
+    };
+    let mut encoded = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/:".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded += &format!("%{byte:02X}");
+        }
+    }
+    let lead = if encoded.starts_with("//") {
+        "file:"
+    } else if encoded.starts_with('/') {
+        "file://"
+    } else {
+        "file:///"
+    };
+    let end = if encoded.ends_with('/') { "" } else { "/" };
+    format!("{lead}{encoded}{end}")
+}
+
+/// `sdf` with `prefix` (written as XML text) before each file it names: the text of every
+/// `<uri>` and `<albedo_map>`, which [`sdf_model`] and [`sdf_robot`] write relative to
+/// `model.sdf`. Every name and description is written escaped, so neither tag appears elsewhere.
+fn with_uri_prefix(sdf: &str, prefix: &str) -> String {
+    let prefix = attr(prefix);
+    sdf.replace("<uri>", &format!("<uri>{prefix}")).replace("<albedo_map>", &format!("<albedo_map>{prefix}"))
+}
+
+/// The SDF files of a model whose files `sdf` names relative to itself, as `options.mesh_uris`
+/// names them: `model.sdf` last.
+fn sdf_files(sdf: &str, options: &SdfOptions) -> Vec<(String, Vec<u8>)> {
+    let model = || with_uri_prefix(sdf, &format!("model://{}/", options.folder)).into_bytes();
+    let file = |folder: &str| with_uri_prefix(sdf, &file_uri_prefix(folder)).into_bytes();
+    match &options.mesh_uris {
+        MeshUris::Relative => vec![("model.sdf".into(), sdf.as_bytes().to_vec())],
+        MeshUris::Model => vec![("model.sdf".into(), model())],
+        MeshUris::File(folder) => vec![("model.sdf".into(), file(folder))],
+        MeshUris::Both(folder) => vec![(FILE_URIS_SDF.into(), file(folder)), ("model.sdf".into(), model())],
+    }
 }
 
 /// A decal for [`sdf_model`]: an image on a quad, where the design shows it.
@@ -144,7 +220,8 @@ pub struct SdfDecal {
 }
 
 /// The model folder's files (path in the folder, `/` between folders, and bytes): meshes (in
-/// [`MESHES`]) and images (in [`TEXTURES`]) first, then `model.config`, and `model.sdf` last.
+/// [`MESHES`]) and images (in [`TEXTURES`]) first, then `model.config`, [`FILE_URIS_SDF`] when
+/// [`MeshUris::Both`] asks for it, and `model.sdf` last.
 #[derive(Clone, Debug, Default)]
 pub struct SdfPackage {
     pub files: Vec<(String, Vec<u8>)>,
@@ -174,13 +251,16 @@ pub fn sdf_model(doc: &Document, definitions: &ModelState, world: &ModelState, o
     if sel.is_empty() && options.decals.is_empty() {
         return Err(IoError::Empty);
     }
+    if options.simple_collisions {
+        return Err(IoError::Invalid("simple collision shapes are written for a model with its kinematics: export it with them".into()));
+    }
     // A model of decals alone has no bodies to mesh, which `per_placed_body` refuses as empty.
     let (meshed, mut warnings) = if sel.is_empty() {
         (Vec::new(), Vec::new())
     } else {
         crate::per_placed_body(&sel, crate::MeshFailures::KeepSuccessfulBodies, |b, body| crate::body_mesh(b, body, options.quality.into()))?
     };
-    let uri = |file: &str| if options.model_uris { format!("model://{}/{file}", options.folder) } else { file.to_string() };
+    // Each file is named relative to `model.sdf`: `sdf_files` names them as `mesh_uris` asks.
     let mut out = SdfPackage::default();
     let mut names = Names::default();
     let mut visuals = String::new();
@@ -199,7 +279,7 @@ pub fn sdf_model(doc: &Document, definitions: &ModelState, world: &ModelState, o
         let [r, g, bl] = b.body.color().unwrap_or(crate::GLB_DEFAULT_COLOR.map(|c| f32::from(c) / 255.0));
         let opacity = b.body.paint().map(|p| p.opacity).filter(|o| o.is_finite()).map_or(1.0, |o| o.clamp(0.0, 1.0));
         let colour = format!("{} {} {} 1", num(f64::from(r)), num(f64::from(g)), num(f64::from(bl)));
-        let geometry = format!("<geometry><mesh><uri>{}</uri></mesh></geometry>", attr(&uri(&file)));
+        let geometry = format!("<geometry><mesh><uri>{}</uri></mesh></geometry>", attr(&file));
         let transparency =
             if opacity < 1.0 { format!("\n        <transparency>{}</transparency>", num(f64::from(1.0 - opacity))) } else { String::new() };
         visuals += &format!(
@@ -254,8 +334,8 @@ pub fn sdf_model(doc: &Document, definitions: &ModelState, world: &ModelState, o
         visuals += &format!(
             "      <visual name=\"{}\">\n        <geometry><mesh><uri>{}</uri></mesh></geometry>\n        <material>\n          <ambient>1 1 1 1</ambient>\n          <diffuse>1 1 1 1</diffuse>\n          <specular>0 0 0 1</specular>\n          <emissive>0 0 0 1</emissive>\n          <pbr>\n            <metal>\n              <albedo_map>{}</albedo_map>\n              <metalness>0</metalness>\n              <roughness>1</roughness>\n            </metal>\n          </pbr>\n        </material>\n        <cast_shadows>false</cast_shadows>\n      </visual>\n",
             attr(&names.take(&format!("{}_visual", d.name))),
-            attr(&uri(&mesh)),
-            attr(&uri(&image)),
+            attr(&mesh),
+            attr(&image),
         );
         out.decals += 1;
     }
@@ -290,7 +370,7 @@ pub fn sdf_model(doc: &Document, definitions: &ModelState, world: &ModelState, o
         options.is_static
     );
     out.files.push(("model.config".into(), config.into_bytes()));
-    out.files.push(("model.sdf".into(), sdf.into_bytes()));
+    out.files.extend(sdf_files(&sdf, options));
     out.warnings = warnings;
     Ok(out)
 }
@@ -438,6 +518,7 @@ pub fn sdf_robot(doc: &Document, st: &ModelState, options: &SdfOptions, robot: &
         decals: options.component_decals.clone(),
         jointed_copies: true,
         decal_obj: true,
+        simple_collisions: options.simple_collisions,
         ..UrdfOptions::default()
     };
     let walked = walk(doc, st, name, &walk_options)?;
@@ -454,11 +535,11 @@ pub fn sdf_robot(doc: &Document, st: &ModelState, options: &SdfOptions, robot: &
     let value = |j: &UrdfJoint| j.source.and_then(|(id, k)| values.get(&id)?.get(k).copied()).unwrap_or(0.0);
     let frames = walked.model.link_frames(value);
     // Every mesh the walk names is written in `meshes/`, every image in `textures/`, each under
-    // the name of the file kept for its content.
+    // the name of the file kept for its content, relative to `model.sdf`: `sdf_files` names them
+    // as `mesh_uris` asks.
     let uri = |file: &str| {
         let file = kept(file);
-        let file = in_sub(if is_image(&file) { TEXTURES } else { MESHES }, &file);
-        if options.model_uris { format!("model://{}/{file}", options.folder) } else { file }
+        in_sub(if is_image(&file) { TEXTURES } else { MESHES }, &file)
     };
     let SdfNames { links: link_names, joints: joint_names, mut taken, notes: renamed } =
         sdf_names(walked.model.links.iter().map(|l| l.name.as_str()), walked.model.joints.iter().map(|j| j.name.as_str()));
@@ -596,7 +677,7 @@ pub fn sdf_robot(doc: &Document, st: &ModelState, options: &SdfOptions, robot: &
     let files = files.into_iter().map(|(file, bytes)| (in_sub(if is_image(&file) { TEXTURES } else { MESHES }, &file), bytes)).collect();
     let mut out = SdfPackage { files, bodies: drawn, decals: out_decals, links: walked.model.links.len(), joints: written, ..SdfPackage::default() };
     out.files.push(("model.config".into(), config.into_bytes()));
-    out.files.push(("model.sdf".into(), sdf.into_bytes()));
+    out.files.extend(sdf_files(&sdf, options));
     out.warnings = warnings;
     out.report = Some(walked.report);
     Ok(out)
@@ -637,13 +718,14 @@ mod tests {
             name: "Panel".into(),
             gravity: true,
             is_static: true,
-            model_uris: false,
+            mesh_uris: MeshUris::Relative,
             folder: "Panel".into(),
             quality: MeshQuality::Standard,
             bodies: Vec::new(),
             decals,
             component_decals: Vec::new(),
             description: "a <panel>".into(),
+            simple_collisions: false,
         }
     }
 
@@ -694,13 +776,37 @@ mod tests {
         assert_eq!(obj.lines().filter(|l| l.starts_with("f ")).count(), 4, "two triangles a side: {obj}");
 
         // Found through a model path: every file as model://Panel/….
-        let pkg = sdf_model(&doc, &world, &world, &SdfOptions { model_uris: true, ..options(vec![decal.clone()]) }).unwrap();
+        let pkg = sdf_model(&doc, &world, &world, &SdfOptions { mesh_uris: MeshUris::Model, ..options(vec![decal.clone()]) }).unwrap();
         let sdf = String::from_utf8(pkg.files[3].1.clone()).unwrap();
         assert!(
             sdf.contains("<uri>model://Panel/meshes/Aruco_13.obj</uri>")
                 && sdf.contains("<albedo_map>model://Panel/textures/Aruco_13.png</albedo_map>"),
             "{sdf}"
         );
+
+        // Read by RViz: every file as file:// and the model folder's full path.
+        let file = MeshUris::File("/home/me/models/Panel".into());
+        let pkg = sdf_model(&doc, &world, &world, &SdfOptions { mesh_uris: file, ..options(vec![decal.clone()]) }).unwrap();
+        let files: Vec<&str> = pkg.files.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(files, ["textures/Aruco_13.png", "meshes/Aruco_13.obj", "model.config", "model.sdf"]);
+        let sdf = String::from_utf8(pkg.files[3].1.clone()).unwrap();
+        assert!(
+            sdf.contains("<uri>file:///home/me/models/Panel/meshes/Aruco_13.obj</uri>")
+                && sdf.contains("<albedo_map>file:///home/me/models/Panel/textures/Aruco_13.png</albedo_map>"),
+            "{sdf}"
+        );
+
+        // Both: model.sdf with model:// for Gazebo, model_file_uris.sdf beside it with file://
+        // for RViz, and model.config naming model.sdf as before.
+        let both = MeshUris::Both("/home/me/models/Panel".into());
+        let pkg = sdf_model(&doc, &world, &world, &SdfOptions { mesh_uris: both, ..options(vec![decal.clone()]) }).unwrap();
+        let files: Vec<&str> = pkg.files.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(files, ["textures/Aruco_13.png", "meshes/Aruco_13.obj", "model.config", FILE_URIS_SDF, "model.sdf"]);
+        let text = |k: usize| String::from_utf8(pkg.files[k].1.clone()).unwrap();
+        assert!(text(2).contains("<sdf version=\"1.9\">model.sdf</sdf>"), "{}", text(2));
+        assert!(text(3).contains("<uri>file:///home/me/models/Panel/meshes/Aruco_13.obj</uri>"), "{}", text(3));
+        assert!(text(4).contains("<uri>model://Panel/meshes/Aruco_13.obj</uri>"), "{}", text(4));
+        assert_eq!(text(3).replace("file:///home/me/models/Panel/", ""), text(4).replace("model://Panel/", ""), "the same model");
 
         // Not static: a token mass, with a warning, when nothing gives it one.
         let pkg = sdf_model(&doc, &world, &world, &SdfOptions { is_static: false, ..options(vec![decal.clone()]) }).unwrap();
@@ -729,6 +835,30 @@ mod tests {
         for name in ["", "  ", "a/b", "a\\b", "c:", "x\ny"] {
             assert!(sdf_model(&doc, &world, &world, &SdfOptions { name: name.into(), ..options(Vec::new()) }).is_err(), "{name:?}");
         }
+        // Simple collision shapes are a kinematic model's: the one-link model refuses them.
+        let decal = SdfDecal { name: "Tag".into(), corners: [Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y], image: png() };
+        assert!(sdf_model(&doc, &world, &world, &SdfOptions { simple_collisions: true, ..options(vec![decal]) }).is_err());
+    }
+
+    /// A `file://` URI names the model folder by its full path as RFC 8089 writes it: `/` between
+    /// folders, a drive after a third `/`, a share naming its server, and a space or a letter
+    /// outside ASCII written `%XX`.
+    #[test]
+    fn a_file_uri_names_the_folder_by_its_full_path() {
+        assert_eq!(file_uri_prefix("/home/me/models/Panel"), "file:///home/me/models/Panel/");
+        assert_eq!(file_uri_prefix("/home/me/models/Panel/"), "file:///home/me/models/Panel/");
+        assert_eq!(file_uri_prefix("/home/me/my models/Grün"), "file:///home/me/my%20models/Gr%C3%BCn/");
+        assert_eq!(file_uri_prefix("/a/100%#?"), "file:///a/100%25%23%3F/");
+        // On Linux and macOS a `\` is part of a folder's name, not between two folders.
+        assert_eq!(file_uri_prefix("/tmp/a\\b/Panel"), "file:///tmp/a%5Cb/Panel/");
+        assert_eq!(file_uri_prefix("/:data/a\\b/Panel"), "file:///:data/a%5Cb/Panel/");
+        assert_eq!(file_uri_prefix("C:\\Users\\me\\Panel"), "file:///C:/Users/me/Panel/");
+        assert_eq!(file_uri_prefix("\\\\?\\C:\\Users\\me\\Panel"), "file:///C:/Users/me/Panel/");
+        assert_eq!(file_uri_prefix("\\\\server\\share\\Panel"), "file://server/share/Panel/");
+        assert_eq!(file_uri_prefix("\\\\?\\UNC\\server\\share\\Panel"), "file://server/share/Panel/");
+        // An `&` in the path is XML text in model.sdf: escaped there, as every name is.
+        assert_eq!(with_uri_prefix("<uri>meshes/a.stl</uri>", &file_uri_prefix("/x&y")), "<uri>file:///x%26y/meshes/a.stl</uri>");
+        assert_eq!(with_uri_prefix("<uri>meshes/a.stl</uri>", "model://a&b/"), "<uri>model://a&amp;b/meshes/a.stl</uri>");
     }
 
     /// SDFormat reserves `world` and the `__…__` names: a link of such a name is written as the name

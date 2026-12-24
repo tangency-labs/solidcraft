@@ -1032,9 +1032,10 @@ fn a_coil_with_a_straight_side_along_the_rod_is_no_single_touch() {
 ///
 /// Every layout of the walls is cut right, at every length: half-turn faces at 1 and 3 turns,
 /// joined walls at a quarter, a half, three quarters of a turn, 1, 3, 6 and 22 turns, and at a
-/// half, three quarters, 1 and 3 turns with the annulus turned a radian about the axis (its
-/// seams elsewhere; on main a radian left the bodies with sliver faces the check refuses). A
-/// quarter turn spun a radian is still refused by name, as on main (below). The flank's
+/// quarter, a half, three quarters, 1 and 3 turns with the annulus turned a radian about the axis
+/// (its seams elsewhere; before, a radian left the bodies with sliver faces the check refuses). A
+/// quarter turn is a half-turn piece's size, so it keeps the general intersection; spun a radian,
+/// its cut was refused with "keeps faces that bound no material" until #37598. The flank's
 /// walls meet the bore along the vertex's own helix (the screw section of a profile end on the
 /// cylinder, `surface::procedural_sweep::cylinder_section`); the general intersection traced
 /// helices about 5e-5 off it, and the merge then read the long joined flank as coincident with
@@ -1126,6 +1127,7 @@ fn a_joined_screw_wall_starting_on_the_other_body_is_cut_by_its_closed_form() {
         ("fine", &fine, fine_turn, 0.75, ScrewWalls::Joined, 1.0),
         ("fine", &fine, fine_turn, 0.5, ScrewWalls::Joined, 1.0),
         ("fine", &fine, fine_turn, 0.25, ScrewWalls::Joined, 0.0),
+        ("fine", &fine, fine_turn, 0.25, ScrewWalls::Joined, 1.0),
         (
             "straight",
             &straight,
@@ -1151,16 +1153,6 @@ fn a_joined_screw_wall_starting_on_the_other_body_is_cut_by_its_closed_form() {
             "{name} {turns} turns {walls:?} spun {spin}: removed {removed}, want {want}"
         );
     }
-    // A quarter turn spun a radian: a wall that short is a half-turn piece's size, so it keeps
-    // the general intersection (saved designs' face names), and that is refused by name, as on
-    // main; the closed form for it is a follow-up
-    assert!(
-        matches!(
-            cut(&fine, 0.25, ScrewWalls::Joined, 1.0),
-            Err(Error::ResultBoundsNoMaterial)
-        ),
-        "a quarter turn spun a radian: refused by name, not built"
-    );
 }
 
 /// A box and a short bar screwed about a rod's axis, everything they pass through
@@ -1379,6 +1371,44 @@ fn screw_sweep_pitch_within_tolerance_of_section_height_builds() {
         assert!(
             (got - want).abs() <= 1e-7 * want,
             "H=0.5 pitch {pitch}: volume {got} vs expected {want}"
+        );
+    }
+}
+
+/// Regression for #38452: a 1 x h section (r in [20, 21]) whose pitch p is well under h, coiled
+/// fewer turns than h / p, so the walls of the first and last turn are cut at different heights
+/// where they meet. Over N >= 1 turns, the half-plane at one angle holds n = floor(N) or
+/// floor(N) + 1 copies of the section, each p above the last: together one rectangle
+/// h + (n - 1) p tall. n averages N around a turn, so the union is h + (N - 1) p tall on average,
+/// and its volume is that height times 2 pi times the integral of r dr from 20 to 21 (20.5),
+/// which is 41 pi (h + (N - 1) p).
+#[test]
+fn screw_sweep_of_deeply_overlapping_turns_builds_their_union() {
+    for (h, pitch, turns) in [
+        (10.0_f64, 1.0_f64, 1.5_f64),
+        (10.0, 4.0, 1.0),
+        (10.0, 4.99, 1.5),
+        (10.0, 3.0, 2.0),
+        (1.0, 0.3, 1.0),
+    ] {
+        let section = polygon(&[
+            [20.0, 0.0, 0.0],
+            [21.0, 0.0, 0.0],
+            [21.0, 0.0, h],
+            [20.0, 0.0, h],
+        ]);
+        let body = screw_sweep(&section, [0.0; 3], Z, pitch, turns, None, 1e-4)
+            .unwrap_or_else(|e| panic!("h {h} pitch {pitch} turns {turns}: {e:?}"));
+        assert!(
+            body.is_manifold_solid().unwrap(),
+            "h {h} pitch {pitch} turns {turns}: not a manifold solid"
+        );
+        assert_eq!(body.solid_count().unwrap(), 1);
+        let want = 41.0 * PI * (h + (turns - 1.0) * pitch);
+        let got = body.volume(1e-9).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-7 * want,
+            "h {h} pitch {pitch} turns {turns}: volume {got} vs expected {want}"
         );
     }
 }
@@ -6993,6 +7023,46 @@ fn planar_faces_single_loop_off_origin_sliver_with_sub_tolerance_gap() {
         let body = planar_faces(&curves).unwrap_or_else(|e| panic!("{label}: {e:?}"));
         let chk = body.check(CheckLevel::All).unwrap();
         assert!(chk.is_valid(), "{label}: invalid:\n{}", chk.text);
+    }
+}
+
+/// The half-disc has area pi*r^2/2 and centroid radius g + 4*r/(3*pi).
+/// Pappus therefore gives 4*pi*r^3/3 + pi^2*r^2*g, independent of placement.
+#[test]
+fn revolve_half_disc_near_axis_is_translation_invariant() {
+    rig_fixes();
+    for origin in [[0.0; 3], [1000.0; 3], [100000.0, -200000.0, 50000.0]] {
+        for gap in [0.00002, 0.00003, 0.0001] {
+            let [x, y, z] = origin;
+            let radius = 15.0;
+            let profile = vec![
+                Curve::Arc {
+                    center: [x + gap, y, z + radius],
+                    axis: [0.0, -1.0, 0.0],
+                    reference: [0.0, 0.0, -1.0],
+                    radius,
+                    start: 0.0,
+                    end: PI,
+                },
+                line([x + gap, y, z + 2.0 * radius], [x + gap, y, z]),
+            ];
+            let body = revolve(&profile, origin, Z, TAU, true)
+                .unwrap_or_else(|e| panic!("origin={origin:?}, gap={gap}: {e:?}"));
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "origin={origin:?}, gap={gap}: {}",
+                report.text
+            );
+            assert!(body.is_manifold_solid().unwrap());
+            assert_eq!(body.solid_count().unwrap(), 1);
+            let expected = 4.0 * PI * radius.powi(3) / 3.0 + PI * PI * radius * radius * gap;
+            let volume = body.volume(1e-7).unwrap();
+            assert!(
+                rel(volume, expected) < 1e-9,
+                "origin={origin:?}, gap={gap}: volume={volume}, expected={expected}"
+            );
+        }
     }
 }
 

@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/ball-two-holes-touching-seam-0.71.0.sc` | SolidCraft | made for the test, not from anyone's model: `tests/step-regressions/ball_two_holes_one_touching_the_seam.step`, our own synthetic ball, inserted and saved with SolidCraft 0.71.0 |

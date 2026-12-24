@@ -1,1 +1,0 @@
-offset: a helical wall stored in half-turn faces moves, and so does the wall beside one, where the reach of the faces around it had no certified bound (#11377)

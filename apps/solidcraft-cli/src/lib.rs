@@ -843,7 +843,7 @@ fn load_with(path: &str, options: InputOptions, next: Next) -> Result<(Session, 
         return Err(import_warnings_stop(path));
     }
     // After the checks: a part one healed is another body, and the one the command goes on with.
-    let differs = other_build.map(|saved| note_rebuilt_differently(path, &s, &saved)).unwrap_or_default();
+    let differs = other_build.map(|saved| note_rebuilt_differently(path, &mut s, &saved)).unwrap_or_default();
     Ok((s, differs))
 }
 
@@ -890,9 +890,11 @@ fn read_session(
 /// Say on stderr, one line each, what came out differently in the design `s` as this build
 /// rebuilt it, against `saved`, the model another build saved in its file at `path`, and return
 /// the lines (#36738). `doc.open` keeps the bodies as they were saved and says so; the command
-/// line goes on with the rebuilt ones.
-fn note_rebuilt_differently(path: &str, s: &Session, saved: &solidcraft_engine::doc::SavedModel) -> Vec<String> {
-    let lines = s.rebuilt_differently(saved);
+/// line goes on with the rebuilt ones. A body an older version kept because it could not read its
+/// feature is left there once (#38762), which is said too.
+fn note_rebuilt_differently(path: &str, s: &mut Session, saved: &solidcraft_engine::doc::SavedModel) -> Vec<String> {
+    let mut lines = s.leave_out_doubled(saved);
+    lines.extend(s.rebuilt_differently(saved));
     for line in &lines {
         solidcraft_engine::note!("{path}: warning: {line}");
     }
@@ -2893,7 +2895,7 @@ pub(crate) fn cmd_bench_open(args: &[String]) -> Result<(), String> {
         &json!({"step": "evaluate", "ms": t.elapsed().as_secs_f64() * 1000.0, "adopted": adopted, "recomputed": s.model.last_recomputed}).to_string(),
     )?;
     for r in &s.model.results {
-        print_line(&json!({"step": "feature", "id": r.id, "name": r.name, "ms": r.ms, "error": r.error}).to_string())?;
+        print_line(&json!({"step": "feature", "id": r.id, "name": r.name, "ms": r.time_ms(), "error": r.error}).to_string())?;
     }
     let t = std::time::Instant::now();
     let st = s.world_state().map_err(|e| e.to_string())?;

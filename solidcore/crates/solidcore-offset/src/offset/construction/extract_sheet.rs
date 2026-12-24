@@ -54,11 +54,12 @@ use solidcore_kernel::geom::attribute::Behavior;
 use solidcore_kernel::geom::vector3d::{Point3, Vec3};
 use solidcore_kernel::kernel::Kernel;
 use solidcore_kernel::offset::construction::sheets::SheetClass;
+use solidcore_kernel::query::api_queries::edge_closest_point;
 use solidcore_kernel::topology::brep::p1 as bp1;
 use solidcore_kernel::topology::brep::p5 as bp5;
 use solidcore_kernel::topology::edgeuse::p1 as eu1;
 use solidcore_kernel::topology::face::p1 as face1;
-use solidcore_kernel::topology::{edge, Brep, EdgeId, FaceId, VertexId};
+use solidcore_kernel::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
 use super::arrangement::{build_arrangement, Arrangement};
 use super::extract::{
@@ -913,6 +914,49 @@ pub fn extract_sheet(
     finish_extracted(k, &mut brep, *options, Some(&keep_edges))?;
     brep.refresh_cached_topology();
     Ok(brep)
+}
+
+/// Gives each edge of `made` that lies on an edge of `source` (its two ends and its middle within
+/// the bodies' tolerance) that edge's lasting attributes, as a kernel edit hands an entity's
+/// attributes to what it keeps of it.
+///
+/// # Errors
+///
+/// Those of the topology queries, of evaluating an edge's curve and of adding an attribute.
+pub fn carry_edge_attributes(k: &Kernel, source: &Brep, made: &mut Brep) -> Result<()> {
+    let tolerance = source.tolerance().max(made.tolerance());
+    let edges = made.edge_list().to_vec();
+    for e in edges {
+        let (Some(curve), Some(start), Some(end)) = (
+            edge::curve(made, e)?,
+            edge::start_vertex(made, e)?,
+            edge::end_vertex(made, e)?,
+        ) else {
+            continue;
+        };
+        let points = [
+            vertex::point(made, start)?,
+            curve.evaluate_point(k, edge::interval(made, e)?.mid())?,
+            vertex::point(made, end)?,
+        ];
+        let Some(&on) = source.edge_list().iter().find(|&&s| {
+            points.iter().all(|&p| {
+                edge_closest_point(k, source, s, p).is_ok_and(|c| c.closest.distance <= tolerance)
+            })
+        }) else {
+            continue;
+        };
+        for (_, a) in source.entity_attributes(EntityRef::Edge(on)) {
+            let has = made
+                .entity_attributes(EntityRef::Edge(e))
+                .iter()
+                .any(|(_, held)| held.attribute_id() == a.attribute_id());
+            if !has && !matches!(a.behavior(), Behavior::Temp) {
+                made.add_attribute(EntityRef::Edge(e), a.make_copy())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

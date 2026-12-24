@@ -61,6 +61,22 @@ pub fn offset_field(
     })
 }
 
+/// `field` with the points `moves` names (net index, weight) displaced by `by` more, each by its
+/// weight of it ([`OffsetField::plus`]): the moves of an Edit Face that follow an expression.
+///
+/// # Errors
+/// The kernel's refusal (a point outside the field's net, a number that is not finite) as its
+/// status.
+pub fn field_plus(
+    field: &OffsetField,
+    moves: &[((usize, usize), f64)],
+    [x, y, z]: [f64; 3],
+) -> Result<OffsetField> {
+    field
+        .plus(moves, solidcore::math::Vec3::new(x, y, z))
+        .map_err(status)
+}
+
 /// The offset field of face `face` of `body` (on its net as [`face_sheet`] makes it) with the control points `moves` names (net
 /// index `(i, j)` and displacement) moved and every other point still
 /// ([`OffsetField::from_moves`] on the face's own surface): the field an Edit Face keeps.

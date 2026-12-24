@@ -1693,3 +1693,71 @@ fn a_rational_net_past_both_ranges_stays_refused_by_the_certified_pole_query() {
         Err(EvalError::OffRange(_))
     ));
 }
+
+/// A derivative read from the points of its parameter's span alone is the whole spline's to the
+/// last bit, value and rounding, and is refused where that is: inside spans, on simple and
+/// repeated knots, at both ends, just past them and out of range.
+#[test]
+fn a_derivative_from_its_own_span_is_the_whole_splines() {
+    let mut state = 1_u64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 11) as f64 / (1_u64 << 53) as f64
+    };
+    let mut compared = 0;
+    for p in 1..=5_usize {
+        for inner in 0..12_usize {
+            // clamped knots, every third inner one repeated up to the degree
+            let mut knots = vec![-0.7; p + 1];
+            let mut at = -0.7;
+            let mut asked = vec![-0.7, -0.7 - 1e-10, -0.8];
+            for i in 0..inner {
+                at += 0.05 + next();
+                let times = if i % 3 == 2 { 1 + i % p } else { 1 };
+                knots.extend(vec![at; times]);
+                asked.extend([at, at - 0.01, at + 0.01]);
+            }
+            let end = at + 0.3;
+            knots.extend(vec![end; p + 1]);
+            asked.extend([end, end + 1e-10, end + 0.1, end - 0.1]);
+            let n = knots.len() - p - 1;
+            let pts: Vec<Hom> = (0..n)
+                .map(|_| {
+                    let w = 0.5 + next();
+                    Hom::exact([w * 100.0 * next(), -w * next(), w * 1e-3 * next(), w])
+                })
+                .collect();
+            for &t in &asked {
+                for i in 0..=MAX_PARTIAL_ORDER {
+                    let near = derivative_at(p, &knots, &pts, i, t);
+                    let whole = derivative_of(p, &knots, &pts, i, t);
+                    match (near, whole) {
+                        (Ok(a), Ok(b)) => {
+                            let bits =
+                                |q: Hom| (q.h.map(f64::to_bits), q.ex.to_bits(), q.ew.to_bits());
+                            assert_eq!(
+                                bits(a),
+                                bits(b),
+                                "degree {p}, {n} points, order {i} at {t}"
+                            );
+                            compared += 1;
+                        }
+                        (Err(_), Err(_)) => {}
+                        (a, b) => panic!(
+                            "degree {p}, order {i} at {t}: {:?}, {:?}",
+                            a.is_ok(),
+                            b.is_ok()
+                        ),
+                    }
+                }
+            }
+        }
+    }
+    assert!(compared > 5000, "{compared} compared");
+    // of a long spline only the points of one span are read
+    let knots: Vec<f64> = (0..204).map(f64::from).collect();
+    let (first, count, own, at) = support(3, &knots, 200, 100.5);
+    assert_eq!((first, count, own.len(), at), (97, 4, 8, 100.5));
+}

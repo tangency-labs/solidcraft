@@ -390,6 +390,8 @@ fn turned(
     if !positive(d.abs()) || !positive(tol) {
         return Ok(None);
     }
+    let apart = super::poles_apart(s)?;
+    let s = apart.as_ref();
     let Some(rev) = recognise(s) else {
         return Ok(None);
     };

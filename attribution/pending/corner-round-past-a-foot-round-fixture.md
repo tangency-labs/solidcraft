@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/corner-round-past-a-foot-round-refused-0.69.0.sc | SolidCraft contributors | Original synthetic arm with a boss and two rounds, made for issue #33644 and saved by the SolidCraft 0.69.0 release CLI; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |

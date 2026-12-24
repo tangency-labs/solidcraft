@@ -1020,10 +1020,13 @@ fn prepare_copied_edge_trims(k: &Kernel, b: &mut Brep, candidate: EdgeId) -> Res
             return Ok(false);
         }
         // The candidate's trims enter the tightening proof below. A neighbour
-        // keeps its width, so prove that its new trims would raise nothing.
+        // keeps its width, so prove that the width covers its new trims. An
+        // imported edge's width is often twice its gap exactly: half of it would
+        // miss the proved gap by rounding, and only where the trims were not made
+        // before (#38238).
         if e != candidate
             && built_trim
-            && crate::query::api_queries::edge_trim_gap_bound(k, b, e, width / 2.0)?.is_none()
+            && crate::query::api_queries::edge_trim_gap_bound(k, b, e, width)?.is_none()
         {
             return Ok(false);
         }

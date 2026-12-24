@@ -1,0 +1,1 @@
+offset: a face moved or drafted until its edge touches a hole's rim at one point, where the hole's wall and the moved side meet only beyond the face, joins the two loops at that point instead of being refused as walls that meet along a line (#32232)

@@ -1,1 +1,0 @@
-split: preserve the tangent of a short trim span where flattening would create a cusp

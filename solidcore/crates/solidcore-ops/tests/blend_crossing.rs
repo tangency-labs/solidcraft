@@ -1409,37 +1409,68 @@ fn boss_on_disc() -> (Body, Vec<usize>) {
     (part, edges)
 }
 
-/// Both rounds of the 1 high boss wall at once: their bands on the wall meet at r 0.5. From
-/// there to the wall's height they are refused naming 0.5; at the wall's height each rail lies
-/// on the other round's edge, and the two are still refused, not built as an open body.
+/// Both rounds of the 1 high boss wall at once: their bands on the wall meet at r 0.5. Past
+/// that the two quarter rounds cross on the wall, and the body is the one at the wall's height:
+/// the top's round, then the foot's on the floor and on it ([`boss_rounded_top_then_foot`]).
+///
+/// At r 0.6, heights from the floor, the top's ball centre is at (9.4, 0.4) and the foot's at
+/// (9.4 + sqrt(1.4), 0.6), 1.2 apart: the two touch at height 0.5, on the top's round and past
+/// the 0.4 of wall it leaves. By discs the top takes off pi*1.524425 and the foot adds
+/// pi*1.395555 to the pi*3704 of the part: 11636.05. At r 0.99 the same body may be built, or
+/// the rounds refused naming 0.5.
 #[test]
-fn rounds_as_high_as_a_boss_wall_on_both_its_edges_are_refused() {
+fn rounds_that_overlap_on_a_boss_wall_lie_one_on_the_other() {
     all_fixes();
     let (part, edges) = boss_on_disc();
     let c = part.copy().unwrap();
     blend(&c, Blend::Round, &edges, &[0.5], &[], Corners::Filled).unwrap();
     assert!(c.check(CheckLevel::All).unwrap().is_valid());
-    for r in [0.6, 0.99, 0.999_99] {
-        let c = part.copy().unwrap();
-        match blend(&c, Blend::Round, &edges, &[r], &[], Corners::Filled) {
-            Err(Error::TooLarge {
-                size,
-                why: Some(RoomReason::BandsOverlap),
-                ..
-            }) if (size - 0.5).abs() < 1e-9 => {}
-            other => panic!("{r}: {other:?}"),
+    assert!((boss_rounded_top_then_foot(0.6, 0.6) - 11_636.05).abs() < 0.01);
+    for picks in [[edges[0], edges[1]], [edges[1], edges[0]]] {
+        for r in [0.6, 0.99] {
+            let c = part.copy().unwrap();
+            match blend(&c, Blend::Round, &picks, &[r], &[], Corners::Filled) {
+                Ok(_) => {
+                    let (got, want) = (volume(&c), boss_rounded_top_then_foot(r, r));
+                    assert!(c.check(CheckLevel::All).unwrap().is_valid(), "{r}");
+                    assert!(rel(got, want) < 1e-7, "{r}: {got} {want}");
+                }
+                Err(Error::TooLarge {
+                    size,
+                    why: Some(RoomReason::BandsOverlap),
+                    ..
+                }) if r > 0.6 && (size - 0.5).abs() < 1e-9 => {}
+                other => panic!("{r}: {other:?}"),
+            }
         }
     }
-    for r in [1.0, 1.000_01] {
+}
+
+/// At the wall's height the top's round takes the whole wall and the foot's lies on it, as on
+/// a straight step: a closed body of the volume [`low_boss_round_volumes`] gives, the disc and
+/// boss less the bore being pi*(20^2*10 + 10^2*1 - 6^2*11). A radius 0.00001 to either side may
+/// build that body too, or be refused; neither may leave an open one.
+#[test]
+fn rounds_as_high_as_a_boss_wall_on_both_its_edges_close() {
+    all_fixes();
+    let (part, edges) = boss_on_disc();
+    let base = std::f64::consts::PI * (4000.0 + 100.0 - 396.0);
+    let (off, added) = low_boss_round_volumes(10.0);
+    let want = base - off + added;
+    for r in [0.999_99, 1.0, 1.000_01] {
         let c = part.copy().unwrap();
         match blend(&c, Blend::Round, &edges, &[r], &[], Corners::Filled) {
+            Ok(_) => {
+                assert!(c.check(CheckLevel::All).unwrap().is_valid(), "{r}");
+                assert!(rel(volume(&c), want) < 1e-7, "{r}: {}", volume(&c));
+            }
             Err(
                 Error::NoRoom
                 | Error::TooLarge {
                     why: Some(RoomReason::BandsOverlap),
                     ..
                 },
-            ) => {}
+            ) if (r - 1.0).abs() > 1e-9 => {}
             other => panic!("{r}: {other:?}"),
         }
     }
@@ -1904,5 +1935,362 @@ fn rounds_meet_at_a_slight_turn_where_the_top_bends_into_a_round() {
                 "{what}: {corner}, not about {want}"
             );
         }
+    }
+}
+
+/// While a caller only searches for a size that fits, a size is not tried one side first: the
+/// wall's height, which builds when it is asked for, is refused there as too large, at once.
+#[test]
+fn a_size_search_does_not_round_a_boss_wall_one_side_first() {
+    all_fixes();
+    let (part, edges) = boss_on_disc();
+    for r in [0.6, 1.0] {
+        let c = part.copy().unwrap();
+        let _ = attempts::take_jsonl();
+        let refused = with_estimated_sizes(|| {
+            blend(&c, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap_err()
+        });
+        let log = attempts::take_jsonl();
+        assert!(
+            matches!(refused, Error::TooLarge { .. }),
+            "{r}: {refused:?}"
+        );
+        assert!(!log.contains("_first_in_turns"), "{r}");
+    }
+}
+
+/// Bar 90 x 9 x 10, with the X-axis ring spanning x = 50..62.
+/// Work in the ring's YZ section, with its centre translated to (0, 0).
+/// Its outer circle has R = 25, the bar top is z = 5, its near side y = 23.5.
+/// The unrounded union is the bar plus the annulus minus their overlap:
+/// 90*9*10 + 12*pi*(25^2-20^2)
+/// - 12*(5*sqrt(25^2-5^2) + 25^2*asin(5/25) - 10*23.5).
+fn bar_with_near_ring_foot() -> Body {
+    built(|k| {
+        let outer = create_cylinder(k, Vec3::ZERO, 25.0, 12.0)?;
+        let inner = create_cylinder(k, Vec3::new(0.0, 0.0, -1.0), 20.0, 14.0)?;
+        let mut ring = boolean_difference(k, outer, inner)?;
+        api_rotate(
+            k,
+            Some(TransformObject::Brep(&mut ring)),
+            Vec3::ZERO,
+            Vec3::new(0.0, 1.0, 0.0),
+            90.0,
+        )?;
+        api_translate(
+            k,
+            Some(TransformObject::Brep(&mut ring)),
+            Vec3::new(50.0, -23.5, 0.0),
+        )?;
+        let bar = create_box(k, Vec3::new(0.0, 0.0, -5.0), 90.0, 9.0, 10.0)?;
+        boolean_union(k, bar, ring)
+    })
+}
+
+/// The convex section removes a square minus a quadrant:
+/// (1-pi/4)*r^2 per mm along x = 0..50.
+///
+/// For the concave cove let P=(a,5) be the original circle/top intersection,
+/// a=sqrt(R^2-25). Its centre Q=(b,h), h=5+r, lies R+r from the ring centre,
+/// so b=sqrt((R+r)^2-h^2). Its plane contact is U=(b,5) and circle contact
+/// T=R*Q/(R+r). Write theta0=asin(5/R), theta1=asin(h/(R+r)).
+/// The added area is bounded by P->U (line), U->T (clockwise cove arc),
+/// T->P (clockwise ring arc). Integrating (y dz-z dy)/2 gives:
+/// [-5(b-a) + b(Tz-5)-h(Ty-b) + r^2(theta1-pi/2)
+///  + R^2(theta0-theta1)]/2. Multiply by the ring's 12 mm length.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn near_ring_round_volumes(r: f64) -> (f64, f64, f64) {
+    let pi = std::f64::consts::PI;
+    let a = (25.0_f64 * 25.0 - 25.0).sqrt();
+    let base = 90.0 * 9.0 * 10.0 + 12.0 * pi * (25.0 * 25.0 - 20.0 * 20.0)
+        - 12.0 * (5.0 * a + 25.0 * 25.0 * det::asin(5.0 / 25.0) - 10.0 * 23.5);
+    let h = 5.0 + r;
+    let b = ((25.0 + r) * (25.0 + r) - h * h).sqrt();
+    let ty = 25.0 * b / (25.0 + r);
+    let tz = 25.0 * h / (25.0 + r);
+    let theta0 = det::asin(5.0 / 25.0);
+    let theta1 = det::asin(h / (25.0 + r));
+    let cove = 12.0
+        * 0.5
+        * (-5.0 * (b - a) + b * (tz - 5.0) - h * (ty - b)
+            + r * r * (theta1 - pi / 2.0)
+            + 25.0 * 25.0 * (theta0 - theta1));
+    (base, cove, 50.0 * (1.0 - pi / 4.0) * r * r)
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn near_ring_foot_and_bar_round_in_both_pick_orders() {
+    all_fixes();
+    let part = bar_with_near_ring_foot();
+    let a = (25.0_f64 * 25.0 - 25.0).sqrt() - 23.5;
+    let picks = [
+        edge_at(&part, [25.0, 0.0, 5.0]),
+        edge_at(&part, [56.0, a, 5.0]),
+    ];
+    for r in [3.0, 1.1, 0.9] {
+        let (base, cove, removed) = near_ring_round_volumes(r);
+        assert!(rel(volume(&part), base) < 1e-7);
+        let mut volumes = Vec::new();
+        for edges in [picks, [picks[1], picks[0]]] {
+            let out = part.copy().unwrap();
+            let _ = attempts::take_jsonl();
+            blend(&out, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+            let log = attempts::take_jsonl();
+            if r == 0.9 {
+                assert!(!log.contains("ops.blend.concave_first_in_turns"));
+            }
+            let got = volume(&out);
+            assert!(rel(got, base + cove - removed) < 1e-7, "r={r}: {got}");
+            volumes.push(got);
+        }
+        assert!(rel(volumes[0], volumes[1]) < 1e-10);
+    }
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn near_ring_foot_and_bar_round_alone_keep_their_volumes() {
+    all_fixes();
+    let part = bar_with_near_ring_foot();
+    let a = (25.0_f64 * 25.0 - 25.0).sqrt() - 23.5;
+    let picks = [
+        edge_at(&part, [25.0, 0.0, 5.0]),
+        edge_at(&part, [56.0, a, 5.0]),
+    ];
+    for r in [3.0, 1.1, 0.9] {
+        let (base, cove, removed) = near_ring_round_volumes(r);
+        for (edge, want) in [(picks[0], base - removed), (picks[1], base + cove)] {
+            let out = part.copy().unwrap();
+            blend(&out, Blend::Round, &[edge], &[r], &[], Corners::Filled).unwrap();
+            assert!(rel(volume(&out), want) < 1e-7);
+        }
+    }
+}
+
+/// A 60 x 60 x 5 plate with a round boss of radius 12 standing 1 high on it.
+fn plate_with_low_boss() -> Body {
+    built(|k| {
+        let plate = create_box(k, Vec3::new(-30.0, -30.0, 0.0), 60.0, 60.0, 5.0)?;
+        let boss = create_cylinder(k, Vec3::ZERO, 12.0, 6.0)?;
+        boolean_union(k, plate, boss)
+    })
+}
+
+/// What the round of radius `r` = 1 on the top edge of a boss of this `radius`, 1 high, takes
+/// off, and what the foot's then adds, by Pappus: 2*pi times each section's first moment about the axis.
+///
+/// The top's ball centre is at c = `radius` - r, level with the foot (the boss is r high), so its
+/// round takes the whole wall. The section off is a square less a quadrant, both with their
+/// corner at c: (1 - pi/4)*r^2 of area, r^3/2 - r^3/3 of moment about c.
+///
+/// The foot's ball touches the floor and the top's round, so its centre is r up and 2*r from
+/// the top's: q = c + sqrt(3)*r. The section added is the triangle of (c, 0), (q, 0) and
+/// (q, r) less a 30 degree sector of the top's circle and a 60 degree one of the foot's, whose
+/// moments about their centres are r^3/6 and -r^3/6.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn low_boss_round_volumes(radius: f64) -> (f64, f64) {
+    let pi = std::f64::consts::PI;
+    let r = 1.0_f64;
+    let c = radius - r;
+    let q = c + 3.0_f64.sqrt() * r;
+    let off = (1.0 - pi / 4.0) * r * r * c + r * r * r / 6.0;
+    let triangle = 3.0_f64.sqrt() / 2.0 * r * r * (c + 2.0 * q) / 3.0;
+    let added = triangle - pi / 12.0 * r * r * c - pi / 6.0 * r * r * q;
+    (2.0 * pi * off, 2.0 * pi * added)
+}
+
+/// A low round step's top edge and its foot, rounded together by as much as the step is high:
+/// the top's round takes the wall and the foot's lies on it, as on a straight step.
+#[test]
+fn a_low_boss_top_and_foot_round_in_both_pick_orders() {
+    all_fixes();
+    let part = plate_with_low_boss();
+    let picks = [
+        edge_at(&part, [0.0, -12.0, 6.0]),
+        edge_at(&part, [0.0, -12.0, 5.0]),
+    ];
+    let base = 60.0 * 60.0 * 5.0 + std::f64::consts::PI * 144.0;
+    let (off, added) = low_boss_round_volumes(12.0);
+    assert!(rel(volume(&part), base) < 1e-7);
+    let mut volumes = Vec::new();
+    for edges in [picks, [picks[1], picks[0]]] {
+        let out = part.copy().unwrap();
+        blend(&out, Blend::Round, &edges, &[1.0], &[], Corners::Filled).unwrap();
+        let got = volume(&out);
+        assert!(rel(got, base - off + added) < 1e-7, "{got}");
+        volumes.push(got);
+    }
+    assert!(rel(volumes[0], volumes[1]) < 1e-10);
+}
+
+/// A size at which the foot's round cannot be built on the top's keeps its refusal and size,
+/// and one that leaves some of the wall never takes the two steps.
+#[test]
+fn a_low_boss_top_and_foot_keep_what_other_sizes_gave() {
+    all_fixes();
+    let part = plate_with_low_boss();
+    let picks = [
+        edge_at(&part, [0.0, -12.0, 6.0]),
+        edge_at(&part, [0.0, -12.0, 5.0]),
+    ];
+    let out = part.copy().unwrap();
+    let refused = blend(&out, Blend::Round, &picks, &[1.5], &[], Corners::Filled).unwrap_err();
+    assert!(matches!(refused, Error::TooLarge { .. }), "{refused:?}");
+    assert!(rel(volume(&out), volume(&part)) < 1e-12);
+
+    let _ = attempts::take_jsonl();
+    blend(&out, Blend::Round, &picks, &[0.4], &[], Corners::Filled).unwrap();
+    assert!(!attempts::take_jsonl().contains("ops.blend.convex_first_in_turns"));
+}
+
+/// The same step the other way up, a round pocket 1 deep: its rim's round takes the wall and
+/// the floor's lies on it. The rim's centre is at c = 12 + r and the floor's at
+/// q = c - sqrt(3)*r, so each moment of [`low_boss_round_volumes`] changes side.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_shallow_pocket_rim_and_floor_round_together() {
+    all_fixes();
+    let part = built(|k| {
+        let plate = create_box(k, Vec3::new(-30.0, -30.0, 0.0), 60.0, 60.0, 6.0)?;
+        let tool = create_cylinder(k, Vec3::new(0.0, 0.0, 5.0), 12.0, 4.0)?;
+        boolean_difference(k, plate, tool)
+    });
+    let pi = std::f64::consts::PI;
+    let r = 1.0_f64;
+    let c = 12.0 + r;
+    let q = c - 3.0_f64.sqrt() * r;
+    let off = (1.0 - pi / 4.0) * r * r * c - r * r * r / 6.0;
+    let triangle = 3.0_f64.sqrt() / 2.0 * r * r * (c + 2.0 * q) / 3.0;
+    let added = triangle - pi / 12.0 * r * r * c - pi / 6.0 * r * r * q;
+    let base = 60.0 * 60.0 * 6.0 - pi * 144.0;
+    assert!(rel(volume(&part), base) < 1e-7);
+    let picks = [
+        edge_at(&part, [0.0, -12.0, 6.0]),
+        edge_at(&part, [0.0, -12.0, 5.0]),
+    ];
+    blend(&part, Blend::Round, &picks, &[1.0], &[], Corners::Filled).unwrap();
+    let want = base + 2.0 * pi * (added - off);
+    assert!(rel(volume(&part), want) < 1e-7, "{}", volume(&part));
+}
+
+/// A 60 x 60 x 8 plate with a slot-shaped boss standing 2 high on it: straight sides 16 long at
+/// y = +-8 and half-turn ends of radius 8. With `pin`, a thin pin of radius 0.3 stands on the
+/// plate at (0, 9.5), where the foot's round along y = 8 would go.
+fn plate_with_slot_boss(pin: bool) -> Body {
+    let plate = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 8.0]).unwrap();
+    let line = |start: [f64; 2], end: [f64; 2]| Curve::Line {
+        start: [start[0], start[1], 7.0],
+        end: [end[0], end[1], 7.0],
+    };
+    let half_turn = |x: f64, start: f64| Curve::Arc {
+        center: [x, 0.0, 7.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 8.0,
+        start,
+        end: start + std::f64::consts::PI,
+    };
+    let profile = [
+        line([-8.0, -8.0], [8.0, -8.0]),
+        half_turn(8.0, -std::f64::consts::FRAC_PI_2),
+        line([8.0, 8.0], [-8.0, 8.0]),
+        half_turn(-8.0, std::f64::consts::FRAC_PI_2),
+    ];
+    let boss = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        3.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let part = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+    if !pin {
+        return part;
+    }
+    let post = make_cylinder([0.0, 9.5, 7.5], 0.3, 4.5).unwrap();
+    boolean(part, post, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// The top's and the foot's chains, each whole, as SolidCraft lists two picks on the y = -8
+/// side with their tangent chains (the picks first, then the rest), the top picked first and
+/// then the foot.
+fn slot_boss_chains(part: &Body) -> [Vec<usize>; 2] {
+    let at = |p: [f64; 2], z: f64| edge_at(part, [p[0], p[1], z]);
+    let [top, foot] =
+        [10.0, 8.0].map(|z| [[0.0, -8.0], [16.0, 0.0], [0.0, 8.0], [-16.0, 0.0]].map(|p| at(p, z)));
+    let order = |first: [usize; 4], second: [usize; 4]| {
+        let mut edges = vec![first[0], second[0]];
+        edges.extend_from_slice(&first[1..]);
+        edges.extend_from_slice(&second[1..]);
+        edges
+    };
+    [order(top, foot), order(foot, top)]
+}
+
+/// The boss's top and foot rounded at its height. In the section across the wall (at u = 8),
+/// with r = 2: the top's ball is centred at c = 8 - r, level with the foot, and the foot's at
+/// q = c + sqrt(3)*r, r up.
+///
+/// The top takes off a square less a quadrant: (1 - pi/4)*r^2 of area, and about the axis of an
+/// end (1 - pi/4)*r^2*c + r^3/6 of moment. The foot adds the triangle (c, 0), (q, 0), (q, r)
+/// less a 30 degree sector of the top's circle and a 60 degree one of the foot's:
+/// (sqrt(3)/2 - pi/4)*r^2 of area, and of moment that area times c, plus
+/// r^3*(1 - sqrt(3)*pi/6).
+///
+/// The two straight sides are 16 long each, and the two half-turn ends make one whole turn
+/// (Pappus): 32*(added - off area) + 2*pi*(added - off moment). The volumes without and with
+/// the rounds.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn slot_boss_volumes() -> (f64, f64) {
+    let pi = std::f64::consts::PI;
+    let root3 = 3.0_f64.sqrt();
+    let (r, c) = (2.0_f64, 6.0_f64);
+    let off_area = (1.0 - pi / 4.0) * r * r;
+    let off_moment = off_area * c + r * r * r / 6.0;
+    let added_area = (root3 / 2.0 - pi / 4.0) * r * r;
+    let added_moment = added_area * c + r * r * r * (1.0 - root3 * pi / 6.0);
+    let base = 60.0 * 60.0 * 8.0 + 2.0 * (16.0 * 16.0 + pi * 64.0);
+    let want = base + 32.0 * (added_area - off_area) + 2.0 * pi * (added_moment - off_moment);
+    (base, want)
+}
+
+#[test]
+fn a_slot_boss_top_and_foot_round_the_whole_of_both_chains() {
+    all_fixes();
+    let part = plate_with_slot_boss(false);
+    let (base, want) = slot_boss_volumes();
+    assert!(rel(volume(&part), base) < 1e-7);
+    for edges in slot_boss_chains(&part) {
+        let out = part.copy().unwrap();
+        blend(&out, Blend::Round, &edges, &[2.0], &[], Corners::Filled).unwrap();
+        assert!(out.check(CheckLevel::All).unwrap().is_valid());
+        assert!(rel(volume(&out), want) < 1e-7, "{}", volume(&out));
+    }
+}
+
+/// With the pin beside one straight side, in either pick order: refused with the part as it was,
+/// or both chains rounded whole, never the top with only some of the foot. Whole, the volume is
+/// the part's without the pin and at most the pin more, of which the foot's round may bury some;
+/// an end of the foot left sharp is 8.4 mm³ short of that.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_slot_boss_with_a_pin_beside_its_foot_is_not_rounded_in_part() {
+    all_fixes();
+    let part = plate_with_slot_boss(true);
+    for edges in slot_boss_chains(&part) {
+        let out = part.copy().unwrap();
+        let made = blend(&out, Blend::Round, &edges, &[2.0], &[], Corners::Filled);
+        let got = volume(&out);
+        if made.is_err() {
+            assert!(rel(got, volume(&part)) < 1e-12, "{got}");
+            continue;
+        }
+        let (_, whole) = slot_boss_volumes();
+        let pin = std::f64::consts::PI * 0.3 * 0.3 * 4.0;
+        assert!(out.check(CheckLevel::All).unwrap().is_valid());
+        assert!(got > whole - 1e-3 && got < whole + pin + 1e-3, "{got}");
     }
 }

@@ -2,6 +2,7 @@
 //! [`crate::SolidError::BlendRefused`]), and the queries the refusals rest on: the tangent
 //! chain of edges ([`tangent_chain`], [`chains_among`]), the edge a blended edge runs on into
 //! ([`continuation`]), a round too small to change the part or to build ([`round_too_small`]),
+//! an end where a chord round flattens out ([`chord_round_at_tangent_end`]),
 //! a variable round of a closed edge whose law ends at another radius ([`law_ends_apart`])
 //! or has a corner where the edge closes ([`law_corner_where_it_closes`])
 //! and a chamfer's or weld bead's setback below the body's resolution
@@ -627,6 +628,45 @@ pub fn round_too_small(
         tolerance,
         smallest_radius: (tolerance / reach).max(narrowest),
     }))
+}
+
+/// The first end of `edges` where the edge's two faces turn tangent (within
+/// [`edge::blend_edgeuse`]'s tangency angle), or `None` (#37786). A chord round keeps its width
+/// w, so where the faces' normals turn by a its ball's radius is w / (2 sin(a / 2)): towards
+/// such an end the round flattens out and the radius grows without bound. The round can still
+/// be a sound shape there, but the trace follows the ball's centre, to a radius of ten widths
+/// ([`crate::blend::fillet_standard_solver::p1::ConstantDistanceFs`]), and does not reach it.
+/// Edges without a blend edge use are passed over.
+///
+/// # Errors
+/// Those of [`edge::blend_edgeuse`], the binormal evaluations and the edge's curve.
+pub fn chord_round_at_tangent_end(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+) -> Result<Option<Point3>> {
+    let tangent = PI / 180.0 * (90.0 - edge::CREASE_ANGLE);
+    let options = BinormalOptions::default();
+    for &e in edges {
+        let Some(eu) = edge::blend_edgeuse(k, b, e)? else {
+            continue;
+        };
+        let Some(other) = eu1::radial(b, eu)? else {
+            continue;
+        };
+        let interval = b.edge(e)?.interval;
+        for t in [interval.min(), interval.max()] {
+            let n0 = evaluate_binormal(k, b, eu, t, false, &options)?.face_normal;
+            let n1 = evaluate_binormal(k, b, other, t, false, &options)?.face_normal;
+            if n0.angle_between(n1)? > tangent {
+                continue;
+            }
+            if let Some(curve) = edge::evaluation_curve(b, e)? {
+                return Ok(Some(curve.evaluate_point(k, t)?));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// [`BlendRefusal::LawEndsApart`] for a variable round of `e` by `law`, or `None` where `e` is

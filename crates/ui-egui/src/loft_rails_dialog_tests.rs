@@ -872,6 +872,31 @@ fn a_surface_loft_that_samples_its_3d_sections_keeps_that_through_an_edit() {
     }
 }
 
+/// A loft with a section on a flat 3D sketch loop (#32026) opens no Loft dialog, which would
+/// drop the section: the status line says so and names what edits it, and the design is as it
+/// was.
+#[test]
+fn editing_a_loft_through_a_3d_sketch_loop_says_what_edits_it() {
+    let mut h = Harness::new();
+    for (name, z) in [("Lo", 0), ("Hi", 30)] {
+        h.app.run("sketch.create3d", json!({"name": name})).unwrap();
+        h.app.run("sketch.line3d", json!({"points": [[-10, -10, z], [10, -10, z], [10, 10, z], [-10, 10, z], [-10, -10, z]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    h.app
+        .run("solid.loft", json!({"sections": [{"sketch": "Lo", "profiles_3d": [0]}, {"sketch": "Hi", "profiles_3d": [0]}], "operation": "new"}))
+        .unwrap();
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let before = h.app.session.doc.to_json();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none());
+    let (text, _, error) = h.app.status.as_ref().expect("a status explains the missing editor");
+    assert!(text.contains("3D sketch loop") && text.contains("timeline.redefine"), "{text}");
+    assert!(!error, "an informational notice");
+    assert_eq!(h.app.session.doc.to_json(), before);
+}
+
 /// Click a widget the dialog publishes by its handle, then let the dialog draw again.
 fn click(h: &mut Harness, handle: &str) {
     h.frames(2);

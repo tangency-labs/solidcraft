@@ -946,3 +946,130 @@ mod off_unrolled_chord_tests {
         assert!(off_unrolled_chord(&[helix[0], helix[0]], 150.0).is_none());
     }
 }
+
+/// How far inside the straight edge from `a` to `b` a segment parallel to it lies: the segment
+/// from `origin`, `length` along the unit `dir` (either way along the edge). Inside is the edge's
+/// left, seen from `a` toward `b`. The segment has a side of its own, its left along `dir` where
+/// `faces_left`, else its right: that side must face the edge. `None` unless it does, and unless
+/// the segment is parallel to the edge (the sine of the angle between them at most 1e-6), lies more
+/// than [`EPS`] inside it, and runs beside more than [`EPS`] of it, measured along the edge.
+/// SolidCraft's sheet metal measures with it how much flat a panel keeps between an edge and a bend
+/// parallel to it, whose flat is on that side.
+#[must_use]
+pub fn parallel_inside(
+    a: Vec2,
+    b: Vec2,
+    origin: Vec2,
+    dir: Vec2,
+    length: f64,
+    faces_left: bool,
+) -> Option<f64> {
+    let d = (b - a).normalized()?;
+    if !(dir.cross(d).abs() <= 1e-6 && length.is_finite()) {
+        return None;
+    }
+    // The segment lies left of the edge, so its left faces the edge where the two run opposite ways.
+    if (dir.dot(d) < 0.0) != faces_left {
+        return None;
+    }
+    let inside = d.cross(origin - a);
+    let (s0, s1) = ((origin - a).dot(d), (origin + dir * length - a).dot(d));
+    let beside = s0.max(s1).min(a.dist(b)) - s0.min(s1).max(0.0);
+    (inside > EPS && beside > EPS).then_some(inside)
+}
+
+#[cfg(test)]
+mod parallel_inside_tests {
+    use super::*;
+
+    /// An edge along x from 0 to 10, its inside up (+y). A line 3 up beside part of it is 3 inside,
+    /// whichever way it runs; one below, one past its end, one slanted and one on it are not.
+    #[test]
+    fn a_parallel_line_beside_the_edge_is_measured_inside_it() {
+        let p = Vec2::new;
+        let (a, b) = (p(0.0, 0.0), p(10.0, 0.0));
+        assert_eq!(
+            parallel_inside(a, b, p(-5.0, 3.0), p(1.0, 0.0), 8.0, false),
+            Some(3.0)
+        );
+        assert_eq!(
+            parallel_inside(a, b, p(12.0, 3.0), p(-1.0, 0.0), 4.0, true),
+            Some(3.0)
+        );
+        assert_eq!(
+            parallel_inside(a, b, p(2.0, -3.0), p(1.0, 0.0), 4.0, false),
+            None
+        );
+        assert_eq!(
+            parallel_inside(a, b, p(11.0, 3.0), p(1.0, 0.0), 4.0, false),
+            None
+        );
+        assert_eq!(
+            parallel_inside(a, b, p(-4.0, 3.0), p(1.0, 0.0), 4.0, false),
+            None
+        );
+        let slant = p(1.0, 1e-3).normalized().unwrap_or_else(|| p(1.0, 0.0));
+        assert_eq!(parallel_inside(a, b, p(2.0, 3.0), slant, 4.0, false), None);
+        assert_eq!(
+            parallel_inside(a, b, p(2.0, 0.0), p(1.0, 0.0), 4.0, false),
+            None
+        );
+        assert_eq!(
+            parallel_inside(a, a, p(2.0, 3.0), p(1.0, 0.0), 4.0, false),
+            None
+        );
+        assert_eq!(
+            parallel_inside(a, b, p(2.0, 3.0), p(1.0, 0.0), f64::NAN, false),
+            None
+        );
+    }
+
+    /// The same line 3 inside, by the side that faces the edge: its right where it runs the edge's
+    /// way, its left where it runs back. Turned away from the edge, it is not measured.
+    #[test]
+    fn a_parallel_line_counts_only_by_the_side_that_faces_the_edge() {
+        let p = Vec2::new;
+        let (a, b) = (p(0.0, 0.0), p(10.0, 0.0));
+        let inside = |origin, dir, left| parallel_inside(a, b, origin, dir, 4.0, left);
+        assert_eq!(inside(p(2.0, 3.0), p(1.0, 0.0), false), Some(3.0));
+        assert_eq!(inside(p(2.0, 3.0), p(1.0, 0.0), true), None);
+        assert_eq!(inside(p(6.0, 3.0), p(-1.0, 0.0), true), Some(3.0));
+        assert_eq!(inside(p(6.0, 3.0), p(-1.0, 0.0), false), None);
+    }
+}
+
+/// Stack nonnegative layer thicknesses upward from zero, retaining each layer's two faces.
+/// Refuse nonfinite values or a total exceeding `limit` before returning any bands.
+pub fn stacked_bands(thicknesses: &[f64], limit: f64) -> Option<Vec<(f64, f64)>> {
+    if !limit.is_finite() || limit <= 0.0 {
+        return None;
+    }
+    let mut z = 0.0;
+    let mut bands = Vec::with_capacity(thicknesses.len());
+    for &t in thicknesses {
+        if !t.is_finite() || t < 0.0 {
+            return None;
+        }
+        let top = z + t;
+        if !top.is_finite() || top > limit {
+            return None;
+        }
+        bands.push((z, top));
+        z = top;
+    }
+    Some(bands)
+}
+
+#[cfg(test)]
+mod stacked_band_tests {
+    #[test]
+    fn bands_accumulate_and_refuse_invalid_dimensions() {
+        assert_eq!(
+            super::stacked_bands(&[0.25, 0.0175, 1.0], 2.0),
+            Some(vec![(0.0, 0.25), (0.25, 0.2675), (0.2675, 1.2675)])
+        );
+        for values in [&[1.0, 2.0][..], &[-1.0], &[f64::NAN], &[f64::INFINITY]] {
+            assert!(super::stacked_bands(values, 2.0).is_none());
+        }
+    }
+}

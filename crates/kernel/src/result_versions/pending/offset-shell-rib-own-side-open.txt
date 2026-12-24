@@ -1,1 +1,0 @@
-offset: a shell with a protrusion's own short wall open, where the other wall's inset lands exactly on that open plane, takes the protrusion as solid and closes its opening, where it was refused as not manifold (#34359)

@@ -44,6 +44,8 @@ use crate::blend::fill_past_rim::{
     Ruling,
 };
 use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::math::Vec2;
+use crate::prism::profile::{Loop2, Seg2};
 use crate::query::api_queries::face_bounding_box;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::implicit::Implicit;
@@ -355,7 +357,15 @@ fn face_levels(k: &Kernel, b: &Brep, f: FaceId, origin: Point3, d: Vec3) -> Resu
 
 /// Whether `q` (in the frame) lies on the profile's boundary, within `tol`.
 fn on_profile(profile: &[Vec<Piece>], q: [f64; 2], tol: f64) -> bool {
-    profile.iter().flatten().any(|piece| match *piece {
+    profile
+        .iter()
+        .flatten()
+        .any(|piece| on_piece(piece, q, tol))
+}
+
+/// Whether `q` lies on the profile's piece `piece`, within `tol`.
+fn on_piece(piece: &Piece, q: [f64; 2], tol: f64) -> bool {
+    match *piece {
         Piece::Line { a, b } => {
             let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
             let len2 = dx * dx + dy * dy;
@@ -383,7 +393,122 @@ fn on_profile(profile: &[Vec<Piece>], q: [f64; 2], tol: f64) -> bool {
             let slack = if radius > 0.0 { tol / radius } else { 0.0 };
             along <= sweep.abs() + slack || along >= turn - slack
         }
-    })
+    }
+}
+
+/// Whether the profile holds `q`, by the even-odd rule over its loops; `None` where that is not
+/// decided (`q` on the boundary).
+fn in_profile(profile: &[Vec<Piece>], q: [f64; 2]) -> Option<bool> {
+    let v = |p: [f64; 2]| Vec2::new(p[0], p[1]);
+    let mut held = false;
+    for pieces in profile {
+        let ring = Loop2 {
+            segs: pieces
+                .iter()
+                .map(|piece| match *piece {
+                    Piece::Line { a, b } => Seg2::Line { a: v(a), b: v(b) },
+                    Piece::Arc {
+                        center,
+                        radius,
+                        start,
+                        sweep,
+                    } => Seg2::Arc {
+                        center: v(center),
+                        radius,
+                        start,
+                        sweep,
+                    },
+                })
+                .collect(),
+        };
+        held ^= ring.holds(v(q))?;
+    }
+    Some(held)
+}
+
+/// How far the line from the frame's origin along `dir` runs, in lengths of `dir`, before it next
+/// meets the profile's boundary, farther than `tol` from the origin; `None` where it does not.
+fn next_crossing(profile: &[Vec<Piece>], dir: [f64; 2], tol: f64) -> Option<f64> {
+    let len = crate::math::det::hypot(dir[0], dir[1]);
+    if !(len.is_finite() && len > 0.0) {
+        return None;
+    }
+    let unit = [dir[0] / len, dir[1] / len];
+    let mut first: Option<f64> = None;
+    for piece in profile.iter().flatten() {
+        let met = match *piece {
+            Piece::Line { a, b } => {
+                let (ex, ey) = (b[0] - a[0], b[1] - a[1]);
+                let across = unit[0] * ey - unit[1] * ex;
+                let least = crate::blend::fill_past_rim::SQUARE * crate::math::det::hypot(ex, ey);
+                // a piece along the line is left at the next piece's end
+                [
+                    (across.abs() > least).then(|| (a[0] * ey - a[1] * ex) / across),
+                    None,
+                ]
+            }
+            Piece::Arc { center, radius, .. } => {
+                let middle = center[0] * unit[0] + center[1] * unit[1];
+                let off = center[1] * unit[0] - center[0] * unit[1];
+                // half the chord the line cuts from the circle, squared
+                let half2 = (radius - off) * (radius + off);
+                if half2 > 0.0 {
+                    let half = half2.sqrt();
+                    [Some(middle - half), Some(middle + half)]
+                } else {
+                    [None, None]
+                }
+            }
+        };
+        for t in met.into_iter().flatten() {
+            if t > tol
+                && first.is_none_or(|f| t < f)
+                && on_piece(piece, [unit[0] * t, unit[1] * t], tol)
+            {
+                first = Some(t);
+            }
+        }
+    }
+    first.map(|t| t / len)
+}
+
+impl Support {
+    /// The other side of the same surface.
+    fn turned_over(self) -> Self {
+        match self {
+            // the frame's directions exchanged: `x` × `y` turns round
+            Self::Behind {
+                origin,
+                x,
+                y,
+                outline,
+                from,
+                to,
+            } => Self::Behind {
+                origin,
+                x: y,
+                y: x,
+                outline,
+                from,
+                to,
+            },
+            Self::Turned {
+                axis_from,
+                rim_from,
+                rim_to,
+                axis_to,
+                axis,
+                inside,
+            } => Self::Turned {
+                axis_from,
+                rim_from,
+                rim_to,
+                axis_to,
+                axis,
+                inside: !inside,
+            },
+        }
+    }
 }
 
 /// The faces across `f`'s boundary edges.
@@ -409,7 +534,7 @@ fn neighbours_of(b: &Brep, group: &[FaceId]) -> Result<Vec<FaceId>> {
 /// Whether two implicit surfaces are one: planes with parallel normals through one another's
 /// points, cones (cylinders) with one axis line and the same radius along it, within `tol` in
 /// length and `tol / size` in angle.
-fn same_implicit(p: &Implicit, q: &Implicit, tol: f64, size: f64) -> bool {
+pub fn same_implicit(p: &Implicit, q: &Implicit, tol: f64, size: f64) -> bool {
     let turn = tol / size;
     match (*p, *q) {
         (
@@ -690,8 +815,12 @@ fn plan_at(
                     if !on_profile(&profile, seen(&frame, mid), near) {
                         continue;
                     }
+                    // a ceiling (a blind cut's end, where the opening is let into one of the
+                    // round's faces) bounds the fill from above: its own material lies over it
+                    let (_, out) = outward(k, b, hu, t)?;
+                    let ceiling = out.dot(d) < -crate::blend::fill_past_rim::SQUARE;
                     match support(k, b, h, hu, t, &corners, reach)? {
-                        Some(sp) => lids.push(sp),
+                        Some(sp) => lids.push(if ceiling { sp.turned_over() } else { sp }),
                         None => return Ok(None),
                     }
                     lid_faces.push(h);
@@ -701,7 +830,21 @@ fn plan_at(
         // a step past the end along the edge, inside the opening; (T-7369) where the chain runs
         // on through the end, the opening's rim only touching it, a step down into the opening
         // over its outline's middle
-        let step = 0.25 * radius;
+        let mut step = 0.25 * radius;
+        if !runs_on {
+            // (#38092) the line of the edge can leave the opening again before that step (a
+            // hole that only nicks the edge): half way across it then. A floor the line does
+            // not run over at all (the ceiling of a hole let into one of the round's faces, seen
+            // from below) is not the opening the round ends in.
+            let along = seen(&frame, end + onward);
+            let inside = |s: f64| in_profile(&profile, [along[0] * s, along[1] * s]);
+            if inside(step) == Some(false) {
+                match next_crossing(&profile, along, near) {
+                    Some(across) if inside(0.5 * across) == Some(true) => step = 0.5 * across,
+                    _ => continue,
+                }
+            }
+        }
         let beyond = if runs_on {
             o + x * (0.5 * (plo[0] + phi[0])) + y * (0.5 * (plo[1] + phi[1])) - d * step
         } else {
@@ -824,4 +967,45 @@ pub fn plan(
         }
     }
     Ok((!plans.is_empty()).then_some(plans))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The circle of radius 1 whose centre lies 0.998 to the side of the line along x through
+    /// the origin, which is where the line enters it: the chord is 2 sqrt(1 - 0.998^2) =
+    /// 0.126428 long, and its middle, 0.998 from the centre, is inside.
+    #[test]
+    fn the_line_of_an_edge_leaves_a_hole_that_only_nicks_it_at_the_chord_s_end() {
+        let chord = 2.0 * (1.0_f64 - 0.998 * 0.998).sqrt();
+        let hole = [vec![Piece::Arc {
+            center: [0.5 * chord, -0.998],
+            radius: 1.0,
+            start: 0.0,
+            sweep: std::f64::consts::TAU,
+        }]];
+        // the direction's own length is the measure's unit
+        for len in [1.0, 0.5] {
+            let t = next_crossing(&hole, [len, 0.0], 1e-6).unwrap();
+            assert!((t * len - chord).abs() < 1e-12, "{t}");
+        }
+        assert_eq!(in_profile(&hole, [0.5 * chord, 0.0]), Some(true));
+        assert_eq!(in_profile(&hole, [0.75, 0.0]), Some(false));
+        // away from the hole the line meets nothing
+        assert_eq!(next_crossing(&hole, [-1.0, 0.0], 1e-6), None);
+    }
+
+    /// A 2 x 3 rectangle left through its far side, 2 along x, and never along its own side.
+    #[test]
+    fn a_line_leaves_a_rectangle_through_the_side_it_meets() {
+        let corners = [[0.0, -1.0], [2.0, -1.0], [2.0, 2.0], [0.0, 2.0]];
+        let sides: Vec<Piece> = corners
+            .iter()
+            .zip(corners.iter().cycle().skip(1))
+            .map(|(&a, &b)| Piece::Line { a, b })
+            .collect();
+        let t = next_crossing(&[sides], [1.0, 0.0], 1e-6).unwrap();
+        assert!((t - 2.0).abs() < 1e-12, "{t}");
+    }
 }

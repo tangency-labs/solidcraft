@@ -1,1 +1,0 @@
-split: a point on a sphere more than 1e-3 of the radius off the axis has 0.69.0's latitude to the bit, and a boolean on a ball face that fails its check is tried once with every latitude from the distance to the axis, so more parts of turned balls join (#37283)

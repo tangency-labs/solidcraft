@@ -1757,8 +1757,11 @@ pub struct ExtendResult {
 pub struct UsedUpLine {
     /// The line that was removed.
     pub line: String,
-    /// The construction line left where it was, which the arc stays tangent to. Left out when the
-    /// arc runs on into a curve that was already tangent to the line at its far end.
+    /// The construction line left where it was, which the arc stays tangent to. Constraints that
+    /// set the line's direction or held a point on it are now on this one; those holding points
+    /// are in `released` instead when they would stop the sketch from solving or move its geometry.
+    /// Left out when the arc runs on into a curve that was already tangent to the line at its far
+    /// end: every constraint left on the line then goes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub construction: Option<String>,
 }

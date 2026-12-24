@@ -309,6 +309,9 @@ pub struct Filled {
     pub sheet: AttachedSheet,
 }
 
+/// The refusal of islands the layout has no valid grid round.
+const PIECES_TOO_CLOSE: &str = "a fill can't lay its grid round the islands where they stand in this opening. Tip: move this feature before the islands in the timeline, so it fills the opening without them";
+
 fn declined(words: String) -> Error {
     Error::Declined { kind: KIND, words }
 }
@@ -1270,7 +1273,14 @@ fn laid_out_on(rim: &FillRim<'_>, face: Option<u32>, given: Option<&TSpline>) ->
             &mut plan, &record, &links, &bounds, &rim.pins, &order, tolerance,
         )?;
     }
-    let cage = plan.cage(&places).map_err(|e| cage_err(&e))?;
+    let cage = plan
+        .cage(&places)
+        .map_err(|e| match (&e, plan.layout.family) {
+            // Cut round several islands, regions can close a ring too short for the cage's functions,
+            // at any spans: the layout's limit, not a defect.
+            (SplineError::Invalid(_), Family::Pieces(_)) => declined(PIECES_TOO_CLOSE.into()),
+            _ => cage_err(&e),
+        })?;
     // 5. the ties
     let bisector_at = |pos: LoopPos| -> Result<Vec3> {
         if let (0.0, Some(&(_, b))) = (pos.at, folds.iter().find(|x| x.0 == pos.edge)) {

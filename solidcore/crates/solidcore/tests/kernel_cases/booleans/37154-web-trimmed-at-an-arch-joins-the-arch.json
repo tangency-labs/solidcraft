@@ -1,0 +1,56 @@
+{
+  "area": "booleans",
+  "bodies": {
+    "b10": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b15": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b10",
+        "b15"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b16"
+      ],
+      "params": {
+        "op": "union"
+      }
+    }
+  ],
+  "case": "37154-web-trimmed-at-an-arch-joins-the-arch",
+  "expected": {
+    "body_count": 1,
+    "method": "V = pad + web - overlap, integrated from the definitions, not read from the kernel. The arch's section is the cubic B-spline (knots 0 0 0 0 0.5 1 1 1 1) through (y, z) = (-50, 0), (-25, 7.5), (0, 10), (25, 7.5), (50, 0) at their chord-length parameters; solving the five equations gives its length L = 102.609031854 and its turning T = 0.770199199 rad (60-point Gauss-Legendre on each span). Pad: the band 4 thick on the arch's inner side has area 4 L - 4^2 T / 2, times 100 along x: 40427.453383. Web: its middle plane is y = 0.1 x for x in -50..50, sqrt(1.01) times 100 long, 4 thick, from the arch's height at the middle plane up to z = 40: 4 times the integral of 40 - z(y) along it = 12073.503473. Overlap: the web's foot is square to the middle plane, so at a distance s from it the foot keeps the height z(y0) of its middle point while the arch stands at z(y0 + s / sqrt(1.01)); the arch is higher where that point is nearer the crest than y0, between the two curves s = 0 and s = -2 y0 sqrt(1.01), cut at the web's sides s = +-2 and the pad's ends x = +-50. The integral of the height between them is 3.053931. V = 40427.453383 + 12073.503473 - 3.053931 = 52497.902925. Tolerance 1e-6 relative (0.05 mm3): the thickened faces are fitted within 2e-5 mm of their definitions over some 28000 mm2, errors of both signs.",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#37154"
+    ],
+    "tolerance": {
+      "rel": 1e-06
+    },
+    "volume_mm3": 52497.902925
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "37154-web-trimmed-at-an-arch-joins-the-arch.bodies.json.gz",
+  "result": [
+    {
+      "body": "Pad",
+      "made": "b16"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#37154"
+  ],
+  "ungraded": [],
+  "what": "a web trimmed at an arched sheet and thickened both ways, joined to the sheet thickened away from it. The web crosses the crest at a slant, so its foot meets the arch along two curves that nearly cross there, at under 2.3 degrees: the fitted foot stands 4e-6 mm under the arch at the crest, seven times the gap a contact may have, and the curves pass 0.06 mm apart. The trace of one curve was snapped to the start of the other, 2 mm away, and another ran straight through the near miss onto the wrong curve; the join was refused with 'the merge put a face in the wrong sector there'.",
+  "why_not": []
+}

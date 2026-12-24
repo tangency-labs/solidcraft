@@ -1,1 +1,0 @@
-make: an edge folded across a bend that starts and ends on the line the bend starts at (a hole in the flat that only just crosses it) builds, where rounding refused it

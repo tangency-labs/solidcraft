@@ -68,10 +68,10 @@
 //! corner where all its named edges meet, never the nearer of two, or of one named edge the one end
 //! of it no other edge of the body reaches, by the body's topology; a centre the centre of its one
 //! named edge, which must be a circle or an arc; an outermost point that point of the exact circle
-//! its one named edge is, along the dimension's direction as the view shows it now, where the edge
-//! still reaches it; a cylinder the faces its named face is now, all
-//! on one cylinder, with the silhouettes it measures on them; a flat face the faces its named face
-//! is now, all on one oriented plane and not split on purpose. What it can't decide it says
+//! its one named edge is, along the dimension's direction as the view shows it now, where the edge,
+//! or one that runs on from it round the same circle, still reaches it; a cylinder the faces its
+//! named face is now, all on one cylinder, with the silhouettes it measures on them; a flat face
+//! the faces its named face is now, all on one oriented plane and not split on purpose. What it can't decide it says
 //! ([`Status`]), and it never chooses: a lost one lists leads to what took its place (the face a
 //! fillet put where its edge was), which only a repair, the user's own pick, puts in.
 //! [`Document::edge_reference`], [`Document::corner_reference`] and [`Document::face_reference`]
@@ -79,7 +79,7 @@
 //! refuse a pick that doesn't name one thing.
 
 use cad_geom::det::DetMath;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
@@ -997,7 +997,16 @@ pub enum CornerPick {
     Intersection { a: LinePick, b: LinePick },
     /// The middle of a straight edge: the edge (#32542).
     Midpoint(EdgePick),
+    /// The outermost point of a circle or an arc along the dimension's direction, or against it:
+    /// the edge and the side (#35223). A point there may also be another body's corner, or lie on
+    /// two arcs; this keeps the one picked. Named by [`Document::corner_reference_along`] only,
+    /// which has the direction.
+    Extreme { edge: EdgePick, side: Extreme },
 }
+
+/// Why an outermost point can't be named where the pick is.
+const EXTREME_NEEDS_DIRECTION: &str = "a circle's or an arc's outermost point is named only by drawing.dimension.add or a set's new \
+                                       targets, on a dimension measured horizontally, vertically or along a direction";
 
 impl Document {
     /// The edge `pick` names on `model` (this design's), on a body placed through the occurrences
@@ -1118,6 +1127,49 @@ impl Document {
     pub fn edge_is_round(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> bool {
         let mut picker = Picker::new(self, model, path);
         picker.edge(pick).and_then(|(body, edge)| picker.round(body, edge)).is_ok()
+    }
+
+    /// The outermost point, on `side` along the unit direction `along` of the design's frame, of the
+    /// circle or arc edge `pick` names on a body placed through `path`: the point a dimension
+    /// measured that way ends at (#35223), found as the dimension finds it again. `None` when the
+    /// edge is no circle or arc, or neither it nor an edge that runs on from it round the same
+    /// circle reaches that point.
+    pub fn edge_extreme_point(&self, model: &Model, pick: &EdgePick, path: &[u64], along: Vec3, side: Extreme) -> Option<Vec3> {
+        let point = self.extreme_of(model, pick, path, along, side).ok()?;
+        Lookup::new(self, model).extreme(&point, side, Some(along)).ok().map(|(at, _)| at)
+    }
+
+    /// The record of the outermost point, on `side` along `along`, of the edge `pick` names.
+    fn extreme_of(&self, model: &Model, pick: &EdgePick, path: &[u64], along: Vec3, side: Extreme) -> Result<BodyPoint> {
+        let mut picker = Picker::new(self, model, path);
+        let (body, edge) = picker.edge(pick)?;
+        let (body, origin_feature, edges) = picker.names(body, &[edge])?;
+        Ok(BodyPoint {
+            body,
+            origin_feature,
+            edges,
+            centre: false,
+            end_of_first: None,
+            extreme: Some(side),
+            extreme_along: Some([along.x, along.y, along.z]),
+            path: path.to_vec(),
+        })
+    }
+
+    /// The flat face beside edge `pick` (on a body placed through `path`) that is square to the unit
+    /// direction `along` of the design's frame, by its index among the body's faces: what a
+    /// dimension from that edge to a round face's tangent measures from (#35223).
+    pub fn edge_face_square_to(&self, model: &Model, pick: &EdgePick, path: &[u64], along: Vec3) -> Option<usize> {
+        let mut picker = Picker::new(self, model, path);
+        let (body, edge) = picker.edge(pick).ok()?;
+        let b = picker.state.bodies.get(body)?;
+        let frame = self.body_frame_at(b, path).ok()?;
+        b.body.topology().edge_faces(edge).into_iter().find(|&face| {
+            b.body.planar_face(face).is_some_and(|plane| {
+                let normal = apply_vector(&frame, plane.normal());
+                solidcraft_kernel::direction_cosine(normal.into(), along.into()).is_some_and(|c| c.abs() > SAME_WAY)
+            })
+        })
     }
 
     /// Whether an edge whose stroke is a chord or an ellipse is an open model arc a centre
@@ -1725,6 +1777,7 @@ impl Document {
                 (body, vec![edge])
             }
             CornerPick::Intersection { .. } => return Err(DocError::Invalid("unexpected intersection pick".into())),
+            CornerPick::Extreme { .. } => return Err(DocError::Invalid(EXTREME_NEEDS_DIRECTION.into())),
         };
         let centre = matches!(pick, CornerPick::Centre(_));
         let midpoint = matches!(pick, CornerPick::Midpoint(_));
@@ -1768,6 +1821,8 @@ impl Document {
     /// against it: it is saved as that edge with `extreme` (#28247), never as the point. A corner
     /// at the point comes first, and otherwise the corner's refusal stands. A section's view, or a
     /// detail of one, names where its cut crosses an edge instead, so it finds no outermost point.
+    /// A pick that names the edge and the side ([`CornerPick::Extreme`]) is that edge's outermost
+    /// point, whatever else is there.
     pub fn corner_reference_along(
         &self,
         model: &Model,
@@ -1777,6 +1832,21 @@ impl Document {
         drawn: impl Fn(&str) -> bool,
         along: Option<Vec3>,
     ) -> Result<ModelPoint> {
+        if let CornerPick::Extreme { edge, side } = pick {
+            require(view.is_none_or(|v| v.cut.is_none()), || {
+                "a section view, or a detail of one, takes no outermost point: pick it on another view".into()
+            })?;
+            let along = along.ok_or_else(|| DocError::Invalid(EXTREME_NEEDS_DIRECTION.into()))?;
+            let point = self.extreme_of(model, edge, path, along, *side)?;
+            // It is found as it will be read, so an arc that stops short of that side is refused.
+            if let Err(status) = Lookup::new(self, model).extreme(&point, *side, Some(along)) {
+                return Err(DocError::Invalid(match status {
+                    Status::Lost(why, _) | Status::Unmeasurable(why) | Status::Failed(why) => why,
+                    _ => "its edge isn't found as one circle or arc".into(),
+                }));
+            }
+            return Ok(ModelPoint::Body(point));
+        }
         match (self.corner_reference_on(model, pick, path, view, &drawn), pick, along) {
             (Err(why), CornerPick::Point(at), Some(along)) if view.is_none_or(|v| v.cut.is_none()) => {
                 self.extreme_at(model, *at, path, &drawn, along).ok_or(why)
@@ -3160,24 +3230,18 @@ impl<'a> Lookup<'a> {
         let (first, rest) = found.pieces.split_first()?;
         let circle = edge_circle(&body.body, first.0)?;
         let tol = surface_tolerance(body);
-        let axis = Vec3::from(circle.axis);
-        let same = rest.iter().all(|&(index, _)| {
-            edge_circle(&body.body, index).is_some_and(|p| {
-                let p_axis = Vec3::from(p.axis);
-                p.center.dist(circle.center) <= tol
-                    && (p.radius - circle.radius).abs() <= tol
-                    && (axis.dist(p_axis) <= 1e-5 || axis.dist(-p_axis) <= 1e-5)
-            })
-        });
+        let same = rest.iter().all(|&(index, _)| edge_circle(&body.body, index).is_some_and(|piece| on_one_circle(&circle, &piece, tol)));
         same.then_some(circle)
     }
 
     /// The outermost point `point` names (#28247): of the circle or arc its one named edge is (or
     /// the one circle its pieces lie on), the point that lies least far (`Low`) or farthest
     /// (`High`) along the unit direction `along`, taken the way it was picked when the record saves
-    /// that (`extreme_along`, #36404), read from the exact curve. Unmeasurable where
-    /// there is no direction (a dimension measured aligned), where the direction runs along the
-    /// circle's axis (every point of it is as far), or where the edge doesn't reach that point.
+    /// that (`extreme_along`, #36404), read from the exact curve. Where the body splits the round
+    /// into several edges, the point may lie on one that runs on from the named one ([`runs_on`]):
+    /// the drawing shows them as one arc. Unmeasurable where there is no direction (a dimension
+    /// measured aligned), where the direction runs along the circle's axis (every point of it is as
+    /// far), or where none of those edges reaches that point.
     fn extreme(&mut self, point: &BodyPoint, side: Extreme, along: Option<Vec3>) -> std::result::Result<(Vec3, bool), Status> {
         let name = point.edges.first().ok_or_else(|| Status::lost("its outermost point names no edge"))?;
         let along = along.ok_or_else(|| {
@@ -3225,8 +3289,9 @@ impl<'a> Lookup<'a> {
             }
         }
         let tol = surface_tolerance(b);
-        let on = found.pieces.iter().any(|&(e, _)| solidcraft_kernel::edge_distance(&b.body, e, outermost).ok().flatten().is_some_and(|d| d <= tol));
-        if !on {
+        let holds = |e: usize| solidcraft_kernel::edge_distance(&b.body, e, outermost).ok().flatten().is_some_and(|d| d <= tol);
+        let named: Vec<usize> = found.pieces.iter().map(|&(e, _)| e).collect();
+        if !named.iter().any(|&e| holds(e)) && !runs_on(&b.body, &named, &circle, tol).into_iter().any(holds) {
             return Err(Status::Unmeasurable(format!("edge `{name}` doesn't reach its circle's outermost point along the direction measured")));
         }
         Ok((apply_point(&found.frame, outermost), found.exact))
@@ -4007,6 +4072,38 @@ fn lone_vertices(body: &solidcraft_kernel::Body, edges: &[usize]) -> Vec<usize> 
         }
     }
     lone.into_iter().filter_map(|v| usize::try_from(v).ok()).collect()
+}
+
+/// Whether round edges `a` and `b` of one body lie on one circle, within the body's `tol`.
+fn on_one_circle(a: &EdgeCircle, b: &EdgeCircle, tol: f64) -> bool {
+    let circle = |c: &EdgeCircle| -> ([f64; 3], [f64; 3], f64) { (c.center.into(), Vec3::from(c.axis).into(), c.radius) };
+    cad_geom::cylinder::circles_coincide(circle(a), circle(b), tol)
+}
+
+/// The edges of `body` that run on from `edges`, which lie on `circle`, end to end round that same
+/// circle: each shares a vertex with one of them or with another that does, by the body's topology.
+/// An arc of the circle across a gap shares none, so it isn't one of them.
+fn runs_on(body: &solidcraft_kernel::Body, edges: &[usize], circle: &EdgeCircle, tol: f64) -> Vec<usize> {
+    let topology = body.topology();
+    let mut seen: BTreeSet<usize> = edges.iter().copied().collect();
+    let mut ends: BTreeSet<u32> = edges.iter().filter_map(|&e| topology.edge_vertices(e)).flatten().collect();
+    let mut on = Vec::new();
+    loop {
+        let before = on.len();
+        for e in 0..topology.edge_count() {
+            let Some([a, b]) = topology.edge_vertices(e) else { continue };
+            if !(ends.contains(&a) || ends.contains(&b)) || !seen.insert(e) {
+                continue;
+            }
+            if edge_circle(body, e).is_some_and(|c| on_one_circle(circle, &c, tol)) {
+                on.push(e);
+                ends.extend([a, b]);
+            }
+        }
+        if on.len() == before {
+            return on;
+        }
+    }
 }
 
 /// One command's picks on the bodies placed through one occurrence path. Each body's edges are

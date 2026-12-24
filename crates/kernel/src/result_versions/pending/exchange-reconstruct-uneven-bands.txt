@@ -1,0 +1,1 @@
+exchange: Convert Mesh's Reconstruct takes two unevenly turning bands, the longer over twice a step round the axis, as their cylinders or cones, not as one torus or sphere through their three circles (#38379)
