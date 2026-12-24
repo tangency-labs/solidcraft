@@ -531,6 +531,31 @@ fn a_rebuild_with_no_body_to_keep_stores_the_names_of_the_pieces() {
     assert!(names_stored(&dropped) && !dropped.doc.pieces_named_before);
 }
 
+/// #37253: joins switched on again while the design is still rebuilt beside the window split no body in
+/// that rebuild. The one after it says the step to check, once, and stores their names.
+#[test]
+fn joins_switched_on_before_the_rebuild_ends_store_the_names_of_the_pieces() {
+    use crate::cmd::open_saved_model::Recheck;
+    let dir = tempfile::tempdir().unwrap();
+    let (_, path) = without_its_model(dir.path(), "spoked-wheel-9-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    s.drop_recheck();
+    let on = |s: &mut Session, on: bool| {
+        for join in ["J", "Pat"] {
+            run(s, "timeline.suppress", json!({"feature": join, "suppressed": !on}));
+        }
+    };
+    on(&mut s, false);
+    s.recheck = Recheck::start_named(s.doc.clone(), None, s.model.state(), s.validation());
+    assert!(s.rechecking() && s.doc.pieces_named_before);
+    on(&mut s, true);
+    let said = s.settle_recheck(true).join(" ");
+    assert_eq!(said.matches("check that Mv, made on one of them").count(), 1, "{said}");
+    assert!(names_stored(&s) && !s.doc.pieces_named_before);
+    assert!(s.undo.iter().all(|step| !step.doc.pieces_named_before));
+}
+
 /// #37253: a design the first build that stores the names saved without them is looked at again, and
 /// one it saved with them is left alone, with nothing said.
 #[test]
