@@ -450,7 +450,7 @@ impl Sketch {
                 let to_seed = rigid_motion(&back).ok_or_else(|| SketchError::Invalid("missing pattern copy".into()))?;
                 let cs: Vec<_> = t.curves.iter().filter_map(|id| self.curve_index(id)).collect();
                 let ps: Vec<_> = t.points.iter().filter_map(|(_, id)| self.resolve_point(id)).collect();
-                let (made, map) = copy_through(self, &cs, &ps, &|p| transform(to_seed(p)))?;
+                let (made, map) = copy_through(self, &cs, &ps, &[], &|p| transform(to_seed(p)))?;
                 let seed_of = |q: usize| {
                     let id = self.points.get(q).map(|p| p.id.as_str())?;
                     t.points.iter().find(|(_, copy)| copy == id).and_then(|(seed, _)| self.resolve_point(seed))
@@ -496,7 +496,10 @@ impl Sketch {
                 let mut seen: std::collections::BTreeSet<usize> = cs.iter().copied().collect();
                 cs.extend(helpers.filter(|index| seen.insert(*index)));
                 let ps: Vec<_> = entity_ids.iter().filter(|id| self.curve_index(id).is_none()).filter_map(|id| self.resolve_point(id)).collect();
-                let (made, map) = copy_through(self, &cs, &ps, &transform)?;
+                // With every copy rounded too there is no pristine copy: end the trimmed curves at the
+                // original's kept corners, so the new copy is sharp and closed (#34813).
+                let corners = self.trimmed_ends(&cs, &old);
+                let (made, map) = copy_through(self, &cs, &ps, &corners, &transform)?;
                 let mut cons = Vec::new();
                 for (p, q) in &map {
                     cons.push(
@@ -530,6 +533,14 @@ impl Sketch {
         let constraint_indices: std::collections::BTreeMap<_, _> = self.constraints.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
         for pattern in &self.patterns {
             for instance in &pattern.instances {
+                // Ends of the copy's own (a fillet or chamfer at its corner, #34813) move with
+                // its recorded points. Left behind, the solve would bend the original to them.
+                let own = self.instance_own_points(pattern, instance);
+                let before: Vec<_> = if own.is_empty() {
+                    Vec::new()
+                } else {
+                    instance.points.iter().filter_map(|(_, id)| self.resolve_point(id)).filter_map(|i| Some((i, self.point(i)?))).collect()
+                };
                 for cid in &instance.constraints {
                     let Some(kind) = constraint_indices.get(cid.as_str()).and_then(|i| self.constraints.get(*i)).map(|c| c.kind.clone()) else {
                         continue;
@@ -563,6 +574,14 @@ impl Sketch {
                             }
                         }
                         _ => {}
+                    }
+                }
+                let moved: Vec<_> = before.iter().filter_map(|(i, from)| Some((*from, self.point(*i)?))).collect();
+                if let Some(motion) = rigid_motion(&moved) {
+                    for i in own {
+                        if let Some(point) = self.points.get_mut(i) {
+                            point.pos = motion(point.pos);
+                        }
                     }
                 }
             }
@@ -603,6 +622,73 @@ impl Sketch {
             .filter_map(|id| self.curve_index(id))
             .filter_map(|i| self.curves.get(i))
             .any(|c| c.kind.point_ids().iter().any(|p| !recorded.contains(p)))
+    }
+
+    /// The ends a fillet or chamfer gave the seed curves `cs` of `pattern`, each with the corner
+    /// it was cut from: an end the copies do not record, and the recorded point kept on that
+    /// curve as a virtual sharp corner, on that end's side (#34813). A pattern of the original
+    /// alone records nothing: there it is an end no other seed curve shares, and a point kept
+    /// on two seed curves.
+    fn trimmed_ends(&self, cs: &[usize], pattern: &SketchPattern) -> Vec<(usize, usize)> {
+        let alone = matches!(pattern.kind, SketchPatternKind::Rectangular { count: 1, count2: 1, .. });
+        let mut trimmed = Vec::new();
+        if pattern.instances.is_empty() && !alone {
+            return trimmed;
+        }
+        let recorded: std::collections::HashSet<usize> = if alone {
+            let ends = cs.iter().filter_map(|c| self.curves.get(*c)).flat_map(|c| c.kind.point_ids());
+            let on = self.constraints.iter().filter_map(|k| match k.kind {
+                ConstraintKind::PointOnCurve { p, c } if cs.contains(&c) => Some(p),
+                _ => None,
+            });
+            let mut seen = std::collections::HashSet::new();
+            ends.chain(on).filter(|p| !seen.insert(*p)).collect()
+        } else {
+            pattern.instances.iter().flat_map(|i| &i.points).filter_map(|(seed, _)| self.resolve_point(seed)).collect()
+        };
+        for c in cs {
+            let Some((a, b)) = self.curves.get(*c).and_then(|c| c.kind.ends()) else { continue };
+            for (end, other) in [(a, b), (b, a)] {
+                if recorded.contains(&end) {
+                    continue;
+                }
+                let (Some(at), Some(far)) = (self.point(end), self.point(other)) else { continue };
+                let corner = self
+                    .constraints
+                    .iter()
+                    .filter_map(|k| match k.kind {
+                        ConstraintKind::PointOnCurve { p, c: on } if on == *c && recorded.contains(&p) => Some((p, self.point(p)?)),
+                        _ => None,
+                    })
+                    .map(|(p, pos)| (p, pos.dist(at) - pos.dist(far)))
+                    .filter(|(_, side)| *side < 0.0)
+                    .min_by(|x, y| x.1.total_cmp(&y.1));
+                if let Some((corner, _)) = corner {
+                    trimmed.push((end, corner));
+                }
+            }
+        }
+        trimmed
+    }
+
+    /// The virtual sharp corners of patterns' originals that go with the curves `cs`: every
+    /// curve such a corner was cut from is one of them (#34813).
+    pub fn pattern_corners_of(&self, cs: &[usize]) -> Vec<usize> {
+        let mut corners = Vec::new();
+        for pattern in &self.patterns {
+            let seeds: Vec<usize> = pattern.entities.iter().filter_map(|id| self.curve_index(id)).collect();
+            for (_, corner) in self.trimmed_ends(&seeds, pattern) {
+                let free = self.points.get(corner).is_some_and(|p| !p.fixed && p.link.is_none());
+                let whole = self.constraints.iter().all(|k| match k.kind {
+                    ConstraintKind::PointOnCurve { p, c } => p != corner || cs.contains(&c),
+                    _ => true,
+                });
+                if free && whole && !corners.contains(&corner) {
+                    corners.push(corner);
+                }
+            }
+        }
+        corners
     }
 
     /// The points copy `instance` of pattern `old` has of its own: its curves' ends that are not
@@ -955,18 +1041,29 @@ fn involved_points(sk: &Sketch, cs: &[usize], ps: &[usize]) -> Vec<usize> {
 }
 
 /// Copy seed curves and their points, returning curves and the original-to-copy point map.
-fn copy_through(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Vec2) -> Vec2) -> Result<(Vec<usize>, Vec<(usize, usize)>), SketchError> {
+/// A copied curve that ends at the first point of a pair in `ends` ends at the second instead.
+fn copy_through(
+    sk: &mut Sketch,
+    cs: &[usize],
+    ps: &[usize],
+    ends: &[(usize, usize)],
+    f: &dyn Fn(Vec2) -> Vec2,
+) -> Result<(Vec<usize>, Vec<(usize, usize)>), SketchError> {
     if sk.curves.len().saturating_add(cs.len()) > crate::limits::max_curves() {
         return Err(crate::SketchError::TooLarge);
     }
-    let pts = involved_points(sk, cs, ps);
+    let end = |q: usize| ends.iter().find(|x| x.0 == q).map(|x| x.1).unwrap_or(q);
     let mut map: Vec<(usize, usize)> = Vec::new();
-    for q in &pts {
+    for q in &involved_points(sk, cs, ps) {
+        let q = &end(*q);
+        if map.iter().any(|x| x.0 == *q) {
+            continue;
+        }
         let pos = sk.point(*q).unwrap_or_default();
         let n = sk.add_point(f(pos), None)?;
         map.push((*q, n));
     }
-    let m = |q: usize| map.iter().find(|x| x.0 == q).map(|x| x.1).unwrap_or(q);
+    let m = |q: usize| map.iter().find(|x| x.0 == end(q)).map(|x| x.1).unwrap_or(q);
     let mut clones = Vec::with_capacity(cs.len());
     let mut curve_map = std::collections::BTreeMap::new();
     for c in cs {
