@@ -3297,6 +3297,11 @@ impl SolveApp {
                 if id == "sketch.fillet" {
                     used_up_status(self, language, v);
                 }
+                if id == "sketch.extend" && v.get("offset_released").and_then(Value::as_array).is_some_and(|curves| !curves.is_empty()) {
+                    // Extending an offset's copy released the offset (#39342): say so, with Undo.
+                    self.set_status(tr!(language, "sketch.extend_offset_released"), false);
+                    self.status_undo = true;
+                }
                 if id == "occurrence.ground" {
                     unground_joint_status(self, language, v);
                 }

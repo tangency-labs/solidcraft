@@ -1742,6 +1742,10 @@ pub struct ExtendResult {
     pub moved: String,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// The curves of the offsets whose copy was extended: each offset was released, and its curves
+    /// keep their distance from their sources. Left out when none was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offset_released: Vec<String>,
     /// The projected curve the extended copy follows when the model changes (it stays, hidden, in
     /// its link).
     #[serde(default, skip_serializing_if = "Option::is_none")]
