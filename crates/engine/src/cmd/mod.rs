@@ -16,6 +16,34 @@ macro_rules! sketch_target_doc {
     };
 }
 
+/// The params-doc note of the options every feature command shares (`FeatureCommon`, read by
+/// `features::add_feature`). `participants` is left out on purpose: the engine writes it itself
+/// when a feature is redefined.
+///
+/// - `feature_common_doc!()`: `name`, `body_name` and `body_names`.
+/// - `feature_common_doc!(all_bodies_touched)`: those, and `all_bodies_touched`, for a command
+///   whose contract takes it.
+/// - `feature_common_doc!(body_names)`: `body_names` alone, for a note that describes `name` and
+///   `body_name` in its own words because the command uses them differently.
+macro_rules! feature_common_doc {
+    () => {
+        concat!(
+            "; name?: string (the feature's name in the timeline; default: a numbered name such as Fillet1); ",
+            "body_name?: string (the new body's name: the first of body_names)",
+            feature_common_doc!(body_names)
+        )
+    };
+    (all_bodies_touched) => {
+        concat!(
+            feature_common_doc!(),
+            "; all_bodies_touched?: bool (the window's All. True with no targets: a Join, Cut or Intersect takes no default of the command's own, such as the body a profile's face is on or only the shown bodies, and changes every body it touches at each rebuild, hidden or not; a command with no such default works as without it)"
+        )
+    };
+    (body_names) => {
+        "; body_names?: [string] or one string (the new bodies' names, in the order the feature makes them, after body_name when that is given too; an empty entry keeps the default name; a name another body already has stays with that body, and the new body takes a default name; with the history rolled back, a name a later feature's body has is numbered: `B (2)`; bodies past the last name take numbered names, for most features after the first name: `Rib`, `Rib (2)`, `Rib (3)`…; with keep_removed, the names go to the bodies of the removed material; a feature that makes no new body ignores them). A body name has at most 128 characters and no control character (a line break, a tab)"
+    };
+}
+
 /// A command that is designed and registered (id, toolbar place, icon, params doc) but not built
 /// yet. It is disabled with the reason, so the toolbar greys it and says why, and its `run`
 /// refuses too, however it is reached. `$issue` is the GitHub issue that tracks building it.
@@ -48,6 +76,7 @@ mod compare_picture;
 #[cfg(test)]
 mod compare_picture_tests;
 mod component;
+pub(crate) use clipboard_foreign::length_with_unit;
 pub(crate) use component::mirror::{MirrorAs, follow as follow_mirrors, mirror_as_form, mirror_symmetry_form};
 pub(crate) mod component_clone;
 mod component_clone_assembly;
@@ -55,10 +84,12 @@ mod construct;
 mod construct_auto;
 mod control_net;
 pub(crate) mod delete;
+mod design_notes;
 pub(crate) mod diagnostics;
 mod dogbone;
 mod drag_scope;
 mod drawing;
+pub(crate) use drawing::resolve_view_label;
 mod drawing_auto_mark;
 mod drawing_balloon;
 mod drawing_break;
@@ -95,6 +126,7 @@ mod face;
 mod face_dxf;
 mod fastener_rationalize;
 mod features;
+pub(crate) use features::with_welded;
 mod features_more;
 mod help_text;
 mod hole_stacks;
@@ -132,6 +164,7 @@ pub(crate) use construct::picked_plane_in;
 pub use construct::picked_plane_refs;
 pub(crate) use construct::picked_point_in;
 pub use construct::picked_point_refs;
+pub use construct::point_has_other_side;
 pub(crate) use construct::stored_axis_key;
 pub use construct_auto::construct_method;
 pub use construct_auto::construct_methods;
@@ -140,9 +173,14 @@ pub use control_net::NetOverlay;
 pub use design_link::LinkProblem;
 pub use design_link::LinkState;
 pub use design_link::component_link_open_warning;
+pub use drawing_dimension::DimensionDrag;
 pub use drawing_dimension::Outline as DrawingOutline;
+pub use drawing_dimension::ends_to_measure as drawing_ends_to_measure;
+pub use drawing_dimension::picked_extreme as drawing_picked_extreme;
+pub use drawing_dimension::picked_face_across as drawing_picked_face_across;
 pub use drawing_dimension::picked_outline as drawing_picked_outline;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
+pub use drawing_dimension::preview_snaps as drawing_dimension_preview_snaps;
 pub(crate) use drawing_note::alone_on_view as note_alone_on_view;
 pub(crate) use drawing_sketch::refuse_outside_drawing;
 pub use drawing_ui::{icon as drawing_icon, pending_icon as drawing_pending_icon};
@@ -187,6 +225,7 @@ pub(crate) use features::mixed_picks as mixed_profile_picks;
 pub(crate) use features::move_matrix_params;
 pub(crate) use features::plane_name_problem;
 pub(crate) use features::profiles as feature_profiles;
+pub use features::root_placements;
 pub use features::shown_scope;
 pub use features::shown_scope_for;
 pub use features::sketch_join_target;
@@ -202,6 +241,7 @@ pub(crate) use features_more::SidePoint;
 pub(crate) use features_more::SketchFrameId;
 pub(crate) use features_more::axes_mask;
 pub(crate) use features_more::coil_placed_edge;
+pub use features_more::coil_sizing_holds;
 pub(crate) use features_more::side_point;
 pub(crate) use features_more::sketch_frame_id;
 pub(crate) use file::GEOMETRY_MESSAGE;
@@ -226,8 +266,11 @@ pub use gears::gear_diameters;
 pub use inspect::color_param;
 pub use join_pieces::Addition;
 pub use join_pieces::addition;
+pub use joints::FRAME_BUDGET;
 pub use joints::MAX_REACH_JOINTS;
+pub use joints::automatic_joint_name;
 pub use joints::drive_preview;
+pub use joints::joint_name_for_kind;
 pub use joints::posed_joints;
 pub use joints::reach_from;
 pub use joints::reach_preview;
@@ -246,7 +289,7 @@ pub use shaft_spline::SplineRefusal;
 pub use shaft_spline::shaft_spline_preview;
 pub use sketch::dimension_roles;
 pub(crate) use sketch::face::face_pick_form;
-pub(crate) use sketch::finish_model_edit;
+pub(crate) use sketch::{finish_model_edit, qualify_selected_sketch_points};
 pub use sketch_3d::extend_wire_preview;
 pub use sketch_3d::trim_wire_piece;
 pub use sketch_construction::ConstructionLine;
@@ -302,7 +345,9 @@ pub(crate) mod inspect;
 mod intended_contacts;
 pub(crate) mod interference;
 pub(crate) mod joints;
+pub mod kept_body;
 mod libraries;
+mod library_copy;
 mod limit_warnings;
 mod machinability;
 mod markups;
@@ -332,6 +377,7 @@ pub(crate) mod open_saved_model;
 mod open_saved_model_pass_tests;
 mod parting_draft;
 mod parts;
+pub(crate) mod piece_names;
 mod plugin;
 #[cfg(test)]
 pub(crate) use plugin::shared_corners as plugin_shared_corners;
@@ -358,6 +404,7 @@ pub(crate) use measure_sel::measure_items;
 pub(crate) use measure_sel::{face_surface_of, shape_of};
 pub(crate) use measure_shape::Shape;
 pub(crate) use point_cloud::filters as point_cloud_filters;
+pub(crate) use script::recorded_step_params;
 pub(crate) use script::step_params;
 mod package_flatten;
 mod panels;
@@ -421,6 +468,7 @@ pub(crate) use sketch::collapse_reason;
 pub(crate) use sketch::conflict_probe;
 pub(crate) use sketch::created as sketch_created;
 pub(crate) use sketch::custom_plane_form;
+pub(crate) use sketch::fixed_in_conflict;
 pub(crate) use sketch::is_snap;
 pub(crate) use sketch::point_arg_form;
 mod canvas_sketch;
@@ -465,12 +513,16 @@ pub mod family_support {
     pub use super::sketch_store::{active as active_sketch, read as read_sketch};
 }
 mod socket_reach;
+mod solid_sweep;
 mod split_files;
 pub mod state;
 mod surface;
 mod surface_analysis;
 pub use surface_analysis::ThicknessJob;
-pub use surface_tspline::net as tspline_net;
+pub use surface_tspline::{
+    feature_after as tspline_feature_after, made_after as tspline_made_after, net as tspline_net, weight_range as tspline_weight_range,
+    whole as tspline_whole,
+};
 mod surface_boundary;
 mod surface_match;
 mod surface_morph;
@@ -485,7 +537,7 @@ mod vertex_chamfer;
 mod view_dxf;
 mod view_navigation;
 mod view_pick;
-mod weld;
+pub(crate) mod weld;
 mod weld_export;
 mod weld_import;
 mod where_used;
@@ -510,6 +562,29 @@ pub(crate) fn newly_failing_features(s: &Session, worked: &BTreeSet<u64>) -> Vec
             let error = r.error.as_ref()?;
             worked.contains(&r.id).then(|| FailingFeature { feature: r.name.clone(), error: error.clone() })
         })
+        .collect()
+}
+
+/// The joints (mates and constraints too) the solve cannot apply now, by id: a joint whose face,
+/// edge or origin no longer exists. Empty without joints, so a design without them pays nothing.
+pub(crate) fn failing_joint_ids(s: &Session) -> BTreeSet<u64> {
+    if s.doc.assembly.joints.is_empty() {
+        return BTreeSet::new();
+    }
+    solidcraft_doc::joints::solve(&s.doc, &s.model.state()).errors.into_iter().map(|(id, ..)| id).collect()
+}
+
+/// The joints the solve cannot apply now that it could before (`before`: [`failing_joint_ids`] from
+/// before the change), with why, as `joint.solve` reports them in `errors`.
+pub(crate) fn newly_failing_joints(s: &Session, before: &BTreeSet<u64>) -> Vec<crate::schema::joints::JointProblem> {
+    if s.doc.assembly.joints.is_empty() {
+        return Vec::new();
+    }
+    let sol = solidcraft_doc::joints::solve(&s.doc, &s.model.state());
+    sol.errors
+        .into_iter()
+        .filter(|(id, ..)| !before.contains(id))
+        .map(|(joint, name, why)| crate::schema::joints::JointProblem::plain(joint, name, why))
         .collect()
 }
 
@@ -783,6 +858,7 @@ impl CommandSpec {
             label: self.label,
             tab: self.tab,
             panel: self.panel,
+            ribbon: crate::ribbon::placements(self.id),
             icon: self.icon,
             shortcut: self.shortcut,
             params: self.params,
@@ -797,9 +873,13 @@ impl CommandSpec {
 #[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 pub struct CommandInfo {
     pub id: &'static str,
+    /// The command’s own label, not its ribbon caption.
     pub label: &'static str,
     pub tab: &'static str,
+    /// The command’s category, not its ribbon placement.
     pub panel: &'static str,
+    /// Default built-in ribbon placements; empty when absent from the ribbon.
+    pub ribbon: Vec<crate::ribbon::Placement>,
     pub icon: &'static str,
     pub shortcut: Option<&'static str>,
     pub params: &'static str,
@@ -934,6 +1014,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(family("cam"));
     v.extend(cell_grid::COMMANDS.iter());
     v.extend(living_hinge::COMMANDS.iter());
+    v.extend(solid_sweep::COMMANDS.iter());
     v.extend(tab_slot::COMMANDS.iter());
     v.extend(mesh::COMMANDS.iter());
     v.extend(construct_auto::COMMANDS.iter());
@@ -987,6 +1068,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(remove_history::COMMANDS.iter());
     v.extend(notes::COMMANDS.iter());
     v.extend(bend_notes::COMMANDS.iter());
+    v.extend(design_notes::COMMANDS.iter());
     v.extend(annotation::COMMANDS.iter());
     v.extend(annotation_check::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
@@ -995,6 +1077,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(markups::COMMANDS.iter());
     v.extend(delete::COMMANDS.iter());
     v.extend(edit::COMMANDS.iter());
+    v.extend(kept_body::COMMANDS.iter());
     v.extend(selection::COMMANDS.iter());
     v.extend(named_selection::COMMANDS.iter());
     v.extend(clipboard::COMMANDS.iter());
