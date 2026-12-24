@@ -285,6 +285,15 @@ pub fn draft(b: &Body, faces: &[Vec3], neutral: &solidcore_record::Plane, pull: 
     Ok(crate::offset_backend::draft(b, faces, neutral, pull, angle)?.inherit_split_lines(&[b]))
 }
 
+/// [`draft`] with the full rounds between the drafted walls kept as they are, not following the
+/// walls: a draft as builds before they followed made it, for a Draft saved then, so its design
+/// keeps its result (a later step on the creases beside the round).
+pub fn draft_keeping_full_rounds(b: &Body, faces: &[Vec3], neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "draft");
+    b.require_brep("draft")?;
+    Ok(crate::offset_backend::draft_rounds(b, faces, neutral, pull, angle, false)?.inherit_split_lines(&[b]))
+}
+
 /// [`draft`] of the faces given by their numbers in `b`'s face order (Parting Draft), handed to
 /// SMLib by index.
 ///

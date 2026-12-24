@@ -1793,9 +1793,35 @@ pub fn draft(
     )
 }
 
+/// [`draft`], with the full rounds between the drafted walls following them where `rounds`, or
+/// kept as they are ([`draft_with_rounds`]).
+///
+/// # Errors
+/// Those of [`draft_with_rounds`] under [`Contract::Closed`].
+pub fn draft_rounds(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    (neutral_origin, neutral_normal, pull, angle): ([f64; 3], [f64; 3], [f64; 3], f64),
+    rounds: bool,
+) -> Result<()> {
+    draft_with_rounds(
+        body,
+        order,
+        faces,
+        neutral_origin,
+        neutral_normal,
+        pull,
+        angle,
+        Contract::Closed,
+        rounds,
+    )
+}
+
 /// [`draft`] under `contract`: [`Contract::Proved`] takes only a body proved valid and facing
 /// out ([`Error::Argument`] otherwise) and proves the result
-/// ([`Error::NotSolidBecause`] naming the test it fails).
+/// ([`Error::NotSolidBecause`] naming the test it fails). The full rounds between the drafted
+/// walls follow them ([`draft_with_rounds`] with `rounds` true).
 ///
 /// # Errors
 /// Those of [`draft`], the result's under `contract`.
@@ -1812,6 +1838,84 @@ pub fn draft_with(
     pull: [f64; 3],
     angle: f64,
     contract: Contract,
+) -> Result<()> {
+    draft_with_rounds(
+        body,
+        order,
+        faces,
+        neutral_origin,
+        neutral_normal,
+        pull,
+        angle,
+        contract,
+        true,
+    )
+}
+
+/// [`draft_with`], with the full rounds between the drafted walls following them where `rounds`
+/// (tangency-labs/solidcore#3754), or kept as they are, as a draft did before they followed (a
+/// design saved before then keeps its result). Where the draft with the rounds fails for any
+/// reason but a stop ([`stops_the_fallback`]: a cancel, or a spent work budget), finding the
+/// rounds included, it runs once more without them, from the body as it came in: a draft that
+/// builds with the rounds kept, as it did before they followed, still builds.
+///
+/// # Errors
+/// Those of [`draft_with`]. Where the fallback runs and fails too, the first run's error, or
+/// the second's where that is a stop (a cancel, a spent budget).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the draft's own arguments, the contract every operation's _with call takes, and the rounds' switch"
+)]
+pub fn draft_with_rounds(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    neutral_origin: [f64; 3],
+    neutral_normal: [f64; 3],
+    pull: [f64; 3],
+    angle: f64,
+    contract: Contract,
+    rounds: bool,
+) -> Result<()> {
+    let tried = std::cell::Cell::new(false);
+    let once = |rounds: bool| {
+        draft_once(
+            body,
+            order,
+            faces,
+            (neutral_origin, neutral_normal, pull, angle),
+            contract,
+            rounds.then_some(&tried),
+        )
+    };
+    match once(rounds) {
+        Err(e) if tried.get() && !stops_the_fallback(&e) => match once(false) {
+            // a stop in the second run is passed on; any other failure there says less than
+            // the first, which is what the draft asked for
+            Err(again) if !stops_the_fallback(&again) => Err(e),
+            again => again,
+        },
+        done => done,
+    }
+}
+
+/// Whether a draft that failed with the full rounds following stops there, without the
+/// fallback that drafts again without them ([`draft_with_rounds`]): a cancel, and a spent work
+/// budget ([`crate::fuel`]), whose second run would spend as much again. Any other failure (a
+/// refusal, the kernel's own fault) runs the fallback.
+pub fn stops_the_fallback(e: &Error) -> bool {
+    matches!(e, Error::Cancelled | Error::OutOfFuel { .. })
+}
+
+/// One run of [`draft_with_rounds`]: the full rounds follow where `rounds` is given, which is
+/// set once they are looked for and found, or the looking fails.
+fn draft_once(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    (neutral_origin, neutral_normal, pull, angle): ([f64; 3], [f64; 3], [f64; 3], f64),
+    contract: Contract,
+    rounds: Option<&std::cell::Cell<bool>>,
 ) -> Result<()> {
     let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
     let Ok(the_draft) = Draft::new(v(neutral_origin), v(neutral_normal), v(pull), angle) else {
@@ -1858,19 +1962,28 @@ pub fn draft_with(
         // a draft the kernel builds
         let through = drafted_through(k, b, &picked, &surfaces).ok().flatten();
         // the full rounds between drafted walls follow them (tangency-labs/solidcore#3754): each
-        // given its new cylinder by the kernel and moved with the walls in the same call
+        // given its new cylinder by the kernel and moved with the walls in the same call; found
+        // (or failing to be looked for), the caller drafts again without them if this fails
         let (picked, surfaces) = {
             let (mut picked, mut surfaces) = (picked, surfaces);
-            match solidcore::offset::draft::full_round_followers(
-                k, b, &picked, &surfaces, &the_draft,
-            ) {
-                Ok(more) => {
-                    for (f, s) in more {
-                        picked.push(f);
-                        surfaces.push(s);
+            if let Some(tried) = rounds {
+                match solidcore::offset::draft::full_round_followers(
+                    k, b, &picked, &surfaces, &the_draft,
+                ) {
+                    Ok(more) => {
+                        if !more.is_empty() {
+                            tried.set(true);
+                        }
+                        for (f, s) in more {
+                            picked.push(f);
+                            surfaces.push(s);
+                        }
+                    }
+                    Err(e) => {
+                        tried.set(true);
+                        return Ok(Err(status(e, &in_order(order))));
                     }
                 }
-                Err(e) => return Ok(Err(status(e, &in_order(order)))),
             }
             (picked, surfaces)
         };

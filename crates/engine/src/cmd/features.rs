@@ -9017,6 +9017,7 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
             neutral,
             pull: Dir(pull),
             body: picked.body.clone().map(BodyName),
+            rounds_follow: true,
         },
     )
 }

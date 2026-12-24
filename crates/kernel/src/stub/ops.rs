@@ -101,6 +101,14 @@ pub fn draft(_b: &Body, _faces: &[Vec3], _neutral: &Plane, _pull: Vec3, _angle: 
     refused("draft")
 }
 
+/// [`draft`] with the full rounds between the drafted walls kept as they are.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn draft_keeping_full_rounds(_b: &Body, _faces: &[Vec3], _neutral: &Plane, _pull: Vec3, _angle: f64) -> Result<Body> {
+    refused("draft")
+}
+
 /// Tilt the faces of `b` at indices `faces` by `angle` about their line on the neutral plane, as
 /// [`draft`] tilts the faces near points.
 ///

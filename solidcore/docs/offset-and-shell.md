@@ -843,7 +843,14 @@ tangent line falls past a wall's far end, the local operation refuses the wall's
 (`OffsetRefusal::EdgeVanishes`). A hole through the tip along the pull (a cylinder or cone across
 one of the round's edges) must stay between the new tangent lines: where it is wider, the round is
 no follower and the draft builds as it would without it (`holes_fit`). A round that grows past its
-old half turn is extended by its own net, on its cylinder, and carried as a B-spline.
+old half turn is extended by its own net, on its cylinder, and carried as a B-spline. Where the draft
+with the rounds following fails for any other reason (a square hole or a slot through the tip, a
+face the drafted walls would cut through), it runs once more from the body as it came in with the
+rounds kept as they are, as a draft did before they followed (`draft_with_rounds`), unless it was
+cancelled or spent its work budget (`stops_the_fallback`): a draft that built then still builds.
+Where that run fails too, the first run's error is the one passed on, a stop excepted. An
+application keeps them as they are from the start for a design saved before then
+(`draft_rounds` with `rounds` false, the Draft feature's `rounds_follow` mark).
 
 **A complete radial wall drafted inward.** Where the one drafted face is a whole cylinder or cone
 about the pull (its UV box's four sides its whole boundary, bare planes across both rims, one

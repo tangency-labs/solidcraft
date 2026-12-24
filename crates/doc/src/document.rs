@@ -2268,6 +2268,13 @@ pub enum FeatureKind {
         pull: Dir,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
+        /// A full round between the drafted walls (a rib's half-round top) follows them, given a
+        /// new round tangent to both (tangency-labs/solidcore#3754). Set on a Draft when it is
+        /// made; one without it (saved before then) keeps its full rounds as they are, with a
+        /// crease each side, as older builds drafted it, so a later step on those creases still
+        /// finds them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rounds_follow: bool,
     },
     /// Draft every wall of a body away from a parting plane, on both sides, with no face picking
     /// (#12626). Walls are planes along the plane's normal and cylinders and cones around it;

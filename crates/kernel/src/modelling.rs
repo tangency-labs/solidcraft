@@ -673,6 +673,28 @@ pub fn draft(b: &Body, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64) 
     }
 }
 
+/// [`draft`] with the full rounds between the drafted walls kept as they are rather than
+/// following the walls (tangency-labs/solidcore#3754): the draft a Draft saved before they
+/// followed was made with, so its design keeps its result. A body another kernel holds is
+/// drafted as [`draft`] drafts it.
+///
+/// # Errors
+/// The kernel's refusal (a face it cannot tilt).
+pub fn draft_keeping_full_rounds(b: &Body, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64) -> Result<Body> {
+    if let Some(made) = held_body(b, OpKind::Draft, |k, h| k.draft(h, faces, neutral, pull, angle)) {
+        return made;
+    }
+    #[cfg(feature = "backend-occt")]
+    if let Some(made) = crate::foreign::asked(|| solidcraft_kernel_solidcore::occt_exchange::draft(b, faces, neutral, pull, angle)) {
+        return made;
+    }
+    match which(OpKind::Draft) {
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::Draft.name(), || solidcraft_kernel_solidcore::draft_keeping_full_rounds(b, faces, neutral, pull, angle))
+        }
+    }
+}
+
 /// [`draft`] of the faces given by their numbers in `b`'s face order, as a feature that sorts
 /// the faces itself has them (Parting Draft): solidcore hands them to SMLib by index, as
 /// [`draft`] hands the faces it picks, so the faces drafted are exactly these. A body another

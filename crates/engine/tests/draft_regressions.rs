@@ -36,3 +36,46 @@ fn a_drafted_notch_saved_by_0_67_1_says_it_came_out_differently() {
     let rebuilt = volume(&opened);
     assert!(near(rebuilt, 22.495725), "rebuilt: {rebuilt}");
 }
+
+/// `draft-rib-creases-rounded-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI from
+/// bherbruck's review of tangency-labs/solidcraft#34515: a 60 × 40 × 10 plate and a rib 10 wide
+/// with a half-round top (r 5 about z = 25), its sides drafted `a` = 2° about XY, then the two
+/// creases where the drafted sides meet the round rounded by `w` = 0.5 mm. 0.69.0 kept the round
+/// as it was, so a crease was left on each side, at 34551.94264414226 mm³. Its Draft has no mark
+/// (`rounds_follow`): opened now, it drafts as 0.69.0 did, the Fillet finds its creases, nothing
+/// came out differently, and a changed angle rebuilds without an error. A Draft made now has the
+/// mark, so its round follows.
+#[test]
+fn a_rib_with_its_creases_rounded_saved_by_0_69_0_opens_and_takes_a_new_angle() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/draft-rib-creases-rounded-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-6 * want;
+    let saved = volume(&opened);
+    assert!(near(saved, 34551.94264414226), "as 0.69.0 saved it: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    let marked = |s: &Session| {
+        s.doc
+            .features
+            .iter()
+            .filter_map(|f| match f.kind {
+                solidcraft_doc::FeatureKind::Draft { rounds_follow, .. } => Some(rounds_follow),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(marked(&opened), [false], "saved before the mark");
+    let all_built = |s: &Session| s.doc.features.iter().all(|f| s.model.result(f.id).is_some_and(|r| r.error.is_none()));
+    assert!(all_built(&opened));
+    assert!(near(volume(&opened), 34551.94264414226), "rebuilt as saved");
+    run(&mut opened, "parameters.change", json!({"name": "a", "expression": "3 deg"}));
+    assert!(all_built(&opened), "the creases are still there to round at 3°");
+    assert!(volume(&opened) < saved, "a steeper draft takes more off");
+    // a Draft made now has the mark
+    let mut fresh = crate::session();
+    run(&mut fresh, "solid.box", json!({"corner": [-30, -20, -10], "length": 60, "width": 40, "height": 10, "operation": "new", "body_name": "A"}));
+    run(&mut fresh, "solid.draft", json!({"faces": [[0, 20, -5]], "neutral": "XY", "angle": 2}));
+    assert_eq!(marked(&fresh), [true]);
+}

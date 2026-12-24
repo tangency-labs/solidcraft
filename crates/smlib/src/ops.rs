@@ -917,10 +917,22 @@ impl Brep {
     /// application that already knows which faces it means: no point is picked again, so a face
     /// that ends in a thin tip, where a point inside it can lie as near a neighbour, still drafts.
     pub fn draft_faces(&self, faces: &[usize], neutral_origin: [f64; 3], neutral_normal: [f64; 3], pull: [f64; 3], angle: f64) -> Result<Brep> {
+        self.draft_faces_rounds(faces, (neutral_origin, neutral_normal, pull, angle), true)
+    }
+
+    /// [`Brep::draft_faces`], with the full rounds between the drafted walls following them where
+    /// `rounds`, or kept as they are, as a draft did before they followed: a Draft saved before
+    /// then keeps its result.
+    pub fn draft_faces_rounds(
+        &self,
+        faces: &[usize],
+        (neutral_origin, neutral_normal, pull, angle): ([f64; 3], [f64; 3], [f64; 3], f64),
+        rounds: bool,
+    ) -> Result<Brep> {
         if faces.is_empty() {
             return Err(Error::Argument);
         }
-        let r = core::offset::draft_faces(self.core(), faces, neutral_origin, neutral_normal, pull, angle).map(Brep::made_core);
+        let r = core::offset::draft_faces(self.core(), faces, (neutral_origin, neutral_normal, pull, angle), rounds).map(Brep::made_core);
         trace::made(
             "draft",
             &[self],

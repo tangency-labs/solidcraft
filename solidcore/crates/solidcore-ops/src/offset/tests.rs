@@ -21061,3 +21061,216 @@ fn a_capsule_notched_at_its_rim_keeps_the_rim_bridged() {
         );
     }
 }
+
+/// bherbruck's review of tangency-labs/solidcraft#34515: a draft that builds with a full round
+/// kept (as `main` and 0.69.0 build it, with a crease on each side) still builds when the round
+/// can't follow, drafted again without it (`draft_with_rounds`), and a draft stopped by a cancel or
+/// a spent budget stops there.
+mod full_round_fallback {
+    use super::*;
+    use crate::fuel::{self, Fuel};
+    use crate::prism::extrude_planar_regions;
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+
+    /// 2° and 5°, radians (ops computes no trigonometry).
+    const TWO: f64 = 0.034_906_585_039_886_59;
+    const FIVE: f64 = 0.087_266_462_599_716_48;
+
+    /// The review's rib: a 60 × 40 × 10 plate (z −10 to 0) and a rib 10 wide along x from −20 to
+    /// 20, its sides y = ±5 up to z = 25 and a half-round top r 5 about z = 25, less `cut`.
+    fn rib_less(cut: Body) -> Body {
+        let v = Vec2::new;
+        // the rib's section on YZ (u = y, v = z), extruded along x; from z = −5, into the plate
+        let region = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Line {
+                        a: v(-5.0, -5.0),
+                        b: v(5.0, -5.0),
+                    },
+                    Seg2::Line {
+                        a: v(5.0, -5.0),
+                        b: v(5.0, 25.0),
+                    },
+                    Seg2::Arc {
+                        center: v(0.0, 25.0),
+                        radius: 5.0,
+                        start: 0.0,
+                        sweep: PI,
+                    },
+                    Seg2::Line {
+                        a: v(-5.0, 25.0),
+                        b: v(-5.0, -5.0),
+                    },
+                ],
+            },
+            holes: vec![],
+        };
+        let rib = extrude_planar_regions(&Plane::YZ, &[region], -20.0, 20.0).unwrap();
+        let plate = make_box([-30.0, -20.0, -10.0], [60.0, 40.0, 10.0]).unwrap();
+        let b = crate::boolean::boolean(plate, rib, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        crate::boolean::boolean(b, cut, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The review's rounded-slot rib (its slot.json): a block 10 wide, 20 long and 10 high
+    /// (x −5 to 5, y 0 to 20) and a half-round top r 5 about the line x = 0, z = 10 along y, less
+    /// a slot 4 wide from y = 8 to 12 with round ends r 2, all the way down.
+    fn slotted_rib() -> Body {
+        let block = make_box([-5.0, 0.0, 0.0], [10.0, 20.0, 10.0]).unwrap();
+        // XZ: sketch x = +X, sketch y = −Z, normal +Y; the circle about (x 0, z 10), y 0 to 20
+        let top = extrude_planar_regions(
+            &Plane::XZ,
+            &[Region2 {
+                outer: Loop2::circle(Vec2::new(0.0, -10.0), 5.0),
+                holes: vec![],
+            }],
+            0.0,
+            20.0,
+        )
+        .unwrap();
+        let mut b = crate::boolean::boolean(block, top, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        for cut in [
+            make_box([-2.0, 8.0, -1.0], [4.0, 4.0, 30.0]).unwrap(),
+            make_cylinder([0.0, 8.0, -1.0], 2.0, 30.0).unwrap(),
+            make_cylinder([0.0, 12.0, -1.0], 2.0, 30.0).unwrap(),
+        ] {
+            b = crate::boolean::boolean(b, cut, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        }
+        b
+    }
+
+    /// The faces of `b` through `at`, by number.
+    fn picked(b: &Body, at: &[[f64; 3]]) -> Vec<usize> {
+        let o = order(b);
+        at.iter().map(|&p| through(b, &o, p)).collect()
+    }
+
+    /// `build`'s walls through `at` drafted `angle` about XY, pull +z: with the rounds following
+    /// (the draft as made now), and with them kept (as a Draft saved before then).
+    fn drafted(
+        build: &dyn Fn() -> Body,
+        at: &[[f64; 3]],
+        angle: f64,
+        rounds: bool,
+    ) -> Result<Body, Error> {
+        let b = build();
+        let o = order(&b);
+        let walls = picked(&b, at);
+        let up = [0.0, 0.0, 1.0];
+        crate::offset::draft_rounds(&b, &o, &walls, ([0.0; 3], up, up, angle), rounds)?;
+        Ok(b)
+    }
+
+    /// Each of the review's shapes builds at 0.69.0's volume (its release CLI, the review's
+    /// scripts), the same body the draft with the round kept builds: the round can't follow (the
+    /// draft with it is refused, as the review reports and the release with #34515 at 60408c3e53
+    /// does: "the drafted face would cut through", "not a manifold solid", "no certified
+    /// bound"), so the draft runs again without it.
+    #[test]
+    fn a_draft_whose_full_round_cant_follow_builds_with_the_round_kept() {
+        // What it is, how it is built, the walls drafted, the angle, 0.69.0's volume.
+        type Case<'a> = (&'a str, &'a dyn Fn() -> Body, &'a [[f64; 3]], f64, f64);
+        all_fixes();
+        let walls = [[1.0, 5.0, 12.8], [1.0, -5.0, 12.8]];
+        let hole = || rib_less(make_box([2.0, -3.0, -20.0], [6.0, 6.0, 60.0]).unwrap());
+        let pocket = || rib_less(make_box([2.0, -3.0, 22.0], [6.0, 6.0, 10.0]).unwrap());
+        let across = || rib_less(make_box([7.5, -25.0, 27.0], [5.0, 50.0, 10.0]).unwrap());
+        let slot_walls = [[5.0, 1.0, 1.0], [-5.0, 1.0, 1.0]];
+        let cases: [Case; 4] = [
+            (
+                "a square hole through the top",
+                &hole,
+                &walls,
+                FIVE,
+                31_404.542_499_609_666,
+            ),
+            (
+                "a square pocket 8 deep",
+                &pocket,
+                &walls,
+                FIVE,
+                32_556.542_499_609_666,
+            ),
+            (
+                "a slot 3 deep across the top",
+                &across,
+                &walls,
+                FIVE,
+                32_741.625_690_625_024,
+            ),
+            (
+                "a rounded slot down through the top",
+                &slotted_rib,
+                &slot_walls,
+                TWO,
+                2_270.740_038_210_397,
+            ),
+        ];
+        for (what, build, at, angle, release) in cases {
+            let now = drafted(build, at, angle, true).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            let kept = drafted(build, at, angle, false)
+                .unwrap_or_else(|e| panic!("{what}, the round kept: {e:?}"));
+            let (got, want) = (volume(&now), volume(&kept));
+            assert!(
+                rel(got, want) < 1e-12,
+                "{what}: {got} against the round kept {want}"
+            );
+            assert!(
+                rel(got, release) < 1e-9,
+                "{what}: {got} against 0.69.0's {release}"
+            );
+            assert_eq!(
+                now.check(crate::CheckLevel::All).unwrap().failures,
+                0,
+                "{what}"
+            );
+        }
+    }
+
+    /// A cancel and a spent work budget stop the draft there: the fallback would run the whole
+    /// draft again, as long as it ran the first time (Bill: a long Parting Draft must stop when
+    /// its budget is spent). Any other failure, a refusal or the kernel's own fault, runs it.
+    #[test]
+    fn a_cancel_or_a_spent_budget_stops_the_fallback() {
+        use crate::offset::stops_the_fallback;
+        assert!(stops_the_fallback(&Error::Cancelled));
+        assert!(stops_the_fallback(&Error::OutOfFuel {
+            op: "Draft",
+            spent: 1,
+            limit: 1
+        }));
+        assert!(!stops_the_fallback(&Error::NoEffect));
+        assert!(!stops_the_fallback(&Error::Argument));
+        assert!(!stops_the_fallback(&Error::Refused {
+            operation: "draft",
+            reason: "the faces around the draft could not be extended to close the opening"
+        }));
+    }
+
+    /// The rounded slot drafted with almost no work budget: the draft stops with the budget
+    /// spent (`Error::OutOfFuel`), passed on as it is, never a result of a run made again.
+    #[test]
+    fn a_draft_out_of_its_budget_says_so() {
+        all_fixes();
+        let b = slotted_rib();
+        let o = order(&b);
+        let walls = picked(&b, &[[5.0, 1.0, 1.0], [-5.0, 1.0, 1.0]]);
+        let up = [0.0, 0.0, 1.0];
+        let got = fuel::within(Fuel::Limit(1), || {
+            crate::offset::draft_rounds(&b, &o, &walls, ([0.0; 3], up, up, TWO), true)
+        });
+        assert!(
+            matches!(got, Err(Error::OutOfFuel { .. })),
+            "{:?}",
+            got.as_ref().err()
+        );
+    }
+}
