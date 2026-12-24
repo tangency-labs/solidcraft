@@ -33106,7 +33106,7 @@ fn replay_planned(
                     *p = *q;
                 }
             }
-            if let FeatureKind::Draft { faces, angle, neutral, pull, body } = &found.kind {
+            if let FeatureKind::Draft { faces, angle, neutral, pull, tangent, body } = &found.kind {
                 let a = val(vals, angle, Kind::Angle)?;
                 let pl = doc.resolve_plane_in(vals, neutral, 0, src.component, Some(st))?;
                 let picked: Vec<Vec3> = crate::plain(faces);
@@ -33125,7 +33125,11 @@ fn replay_planned(
                     let neutral = placed_plane(&m, &pl)?;
                     let pull = crate::apply_vector(&m, pull.0);
                     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-                    let nb = Traced::step(kernel::draft(&mb.body, &moved, &neutral, pull, a)?, &[&mb.traced()]);
+                    let nb = if *tangent {
+                        crate::tangent_draft::draft(&mb, &moved, &neutral, pull, a)?
+                    } else {
+                        Traced::step(kernel::draft(&mb.body, &moved, &neutral, pull, a)?, &[&mb.traced()])
+                    };
                     if let Some(slot) = st.bodies.get_mut(i) {
                         *slot = mb.remade(nb);
                     }
@@ -37289,17 +37293,21 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::Draft { faces, angle, neutral, pull, body } => {
+        FeatureKind::Draft { faces, angle, neutral, pull, tangent, body } => {
             let a = val(vals, angle, Kind::Angle)?;
             let pl = doc.resolve_plane_in(vals, neutral, 0, f.component, Some(st))?;
             let i = body_at(st, body, &crate::plain(faces))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            // A face the kernel refuses is listed by the dialog and lit in the view.
-            let drafted = kernel::draft(&mb.body, &crate::plain(faces), &pl, pull.0, a).map_err(|e| {
-                let along = kernel::pull_side::Pull { origin: pl.origin, direction: pull.0, on_plane: (mb.body.size() * 1e-9).max(1e-9) };
-                crate::refused_faces::of_kernel(doc, &mb, e, crate::RefusedHead::Draft { degrees: a.to_degrees() }, &along)
-            })?;
-            let nb = Traced::step(drafted, &[&mb.traced()]);
+            let nb = if *tangent {
+                crate::tangent_draft::draft(&mb, &crate::plain(faces), &pl, pull.0, a)?
+            } else {
+                // A face the kernel refuses is listed by the dialog and lit in the view.
+                let drafted = kernel::draft(&mb.body, &crate::plain(faces), &pl, pull.0, a).map_err(|e| {
+                    let along = kernel::pull_side::Pull { origin: pl.origin, direction: pull.0, on_plane: (mb.body.size() * 1e-9).max(1e-9) };
+                    crate::refused_faces::of_kernel(doc, &mb, e, crate::RefusedHead::Draft { degrees: a.to_degrees() }, &along)
+                })?;
+                Traced::step(drafted, &[&mb.traced()])
+            };
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = mb.remade(nb);
             }

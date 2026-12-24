@@ -513,7 +513,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DRAFT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .from_selection(super::model_selection::body_faces)
-        .params(concat!("faces: [[x,y,z] points, or face names from model.faces]; angle: expr; neutral: XY|XZ|YZ|plane name|{origin, normal}; pull?: [x,y,z] (default: neutral plane normal); body?", feature_common_doc!())),
+        .params(concat!(
+            "faces: [[x,y,z] points, or face names from model.faces]; angle: expr; neutral: XY|XZ|YZ|plane name|{origin, normal}; ",
+            "pull?: [x,y,z] (default: neutral plane normal); body?; ",
+            "tangent?: bool (default false). Set true to fill undercuts from the reflect lines to the neutral plane. ",
+            "Select a sphere, a ring torus about the pull axis, or a cylindrical face of a convex extrusion across the pull. ",
+            "The pull must be perpendicular to the plane. Use 0° for the silhouette or a positive angle below 90° for a taper",
+            feature_common_doc!(),
+        )),
     CommandSpec::new("construct.plane.offset", "Offset Plane", crate::checked!("construct.plane.offset", plane_offset)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane")
@@ -9444,12 +9451,22 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.draft";
     let faces = face_points(s, p, cmd)?;
     let picked = faces_body(s, p, &faces);
+    let tangent = match p.get("tangent") {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`tangent` must be true or false"))?,
+    };
     let angle = req_expr(cmd, p, "angle")?;
-    check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
+    let radians = s.doc.eval(&angle, Kind::Angle).map_err(|e| bad(cmd, format!("angle: {e}")))?;
     let neutral = plane_param_named(s, p.get("neutral"), cmd, "neutral")?;
     let vals = s.doc.evaluation_values();
     let pl = s.doc.resolve_plane_in(&vals, &neutral, 0, s.active_component, Some(&s.model.state()))?;
-    let pull = p.get("pull").and_then(direction3).unwrap_or_else(|| pl.normal());
+    let pull = match p.get("pull") {
+        Some(v) if tangent && !v.is_null() => direction3(v).ok_or_else(|| bad(cmd, "`pull` must be a nonzero direction"))?,
+        v => v.and_then(direction3).unwrap_or_else(|| pl.normal()),
+    };
+    if tangent {
+        cad_geom::tangent_draft::direction(&pl, pull, radians).map_err(|why| bad(cmd, format!("invalid tangent draft `angle` or `pull`: {why}")))?;
+    }
     add_face_feature(
         &picked,
         s,
@@ -9459,6 +9476,7 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
             angle,
             neutral,
             pull: Dir(pull),
+            tangent,
             body: picked.body.clone().map(BodyName),
         },
     )
