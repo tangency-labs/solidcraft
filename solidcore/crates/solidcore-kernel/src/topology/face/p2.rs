@@ -2160,13 +2160,31 @@ pub struct OdeIsoCurveLength<'a> {
     straight: Option<StraightPiece>,
 }
 
+/// Scale from `v - v0` to `[0, 1]` along a [`StraightPiece`]: precomputed reciprocal
+/// `1 / (v1 - v0)` when finite, or the positive span `v1 - v0` directly when `1 / (v1 - v0)`
+/// overflows on a subnormal piece (#38455).
+#[derive(Debug, Clone, Copy)]
+enum PieceScale {
+    Reciprocal(f64),
+    Span(f64),
+}
+
+impl PieceScale {
+    fn fraction(self, along: f64) -> f64 {
+        match self {
+            Self::Reciprocal(per_v) => along * per_v,
+            Self::Span(span) => along / span,
+        }
+    }
+}
+
 /// A piece of an iso-u curve that is linear in v, as is the surface's `S_u` along it: what
 /// the surface's evaluation gives at any v of the piece, from its values at the two ends.
 #[derive(Debug, Clone, Copy)]
 struct StraightPiece {
-    /// the v at the start, and one over the piece's length in v
+    /// the v at the start, and the scale mapping `v - v0` into `[0, 1]`
     v0: f64,
-    per_v: f64,
+    scale: PieceScale,
     /// the point and `S_u` at the start, `S_v` (constant), and the change of `S_u` to the end
     point: Vec3,
     du: Vec3,
@@ -2178,10 +2196,12 @@ impl StraightPiece {
     /// The point and first partials at `v`, as `evaluate_simple_first_into` lays them out.
     fn at(&self, v: f64) -> [[Vec3; 2]; 2] {
         let along = v - self.v0;
-        [
-            [self.point + self.dv * along, self.dv],
-            [self.du + self.du_change * (along * self.per_v), Vec3::ZERO],
-        ]
+        let du = if self.du_change == Vec3::ZERO {
+            self.du
+        } else {
+            self.du + self.du_change * self.scale.fraction(along)
+        };
+        [[self.point + self.dv * along, self.dv], [du, Vec3::ZERO]]
     }
 
     /// Whether the normal `S_u x S_v`, linear in v along the piece, keeps its direction from
@@ -2239,6 +2259,10 @@ impl<'a> OdeIsoCurveLength<'a> {
     ///
     /// Those of the surface evaluation.
     pub fn with_straight_piece(mut self, v0: f64, v1: f64) -> Result<Self> {
+        let span = v1 - v0;
+        if !(span > 0.0 && span.is_finite()) {
+            return Ok(self);
+        }
         let at = |v: f64, v_side: Side| -> Result<[[Vec3; 2]; 2]> {
             let mut pv = [[Vec3::ZERO; 2]; 2];
             let mut flags = simple_flags();
@@ -2250,9 +2274,15 @@ impl<'a> OdeIsoCurveLength<'a> {
         };
         // (`Left`: the span above the v, `Right`: the span below it)
         let (start, end) = (at(v0, Side::Left)?, at(v1, Side::Right)?);
+        let per_v = 1.0 / span;
+        let scale = if per_v.is_finite() {
+            PieceScale::Reciprocal(per_v)
+        } else {
+            PieceScale::Span(span)
+        };
         self.straight = Some(StraightPiece {
             v0,
-            per_v: 1.0 / (v1 - v0),
+            scale,
             point: start[0][0],
             du: start[1][0],
             dv: start[0][1],
@@ -4625,6 +4655,84 @@ mod tests {
         let thick = OdeIsoCurveLength::new(&k, &p, 0.5, Vec3::ZERO, 0.1, &lay);
         thick.evaluate(0.25, &mut d).unwrap();
         assert_eq!(d[lay.area], 2.0);
+    }
+
+    #[test]
+    fn straight_piece_handles_subnormal_and_degenerate_v_spans() {
+        use crate::nurbs::b_spline_curve::KnotType;
+        use crate::nurbs::b_spline_surface::{
+            BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+        };
+
+        let p = Surface::from(Plane::new(
+            Vec3::new(0.0, 0.0, 2.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+        ));
+        // A linear-in-v ruled surface whose `S_u` varies linearly with `v` (`du_change != 0`).
+        let ruled = Surface::from(
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 1,
+                v_degree: 1,
+                control_points: &[
+                    Point3::new(0.0, 0.0, 2.0),
+                    Point3::new(0.0, 1.0, 2.0),
+                    Point3::new(1.0, 0.0, 2.0),
+                    Point3::new(3.0, 1.0, 2.0),
+                ],
+                form: BSplineSurfaceForm::default(),
+                u_multiplicities: &[2, 2],
+                v_multiplicities: &[2, 2],
+                u_knots: &[0.0, 1.0],
+                v_knots: &[0.0, 1.0],
+                knot_type: KnotType::default(),
+                weights: None,
+                uv_domain: None,
+            })
+            .unwrap(),
+        );
+        let lay = PrecisePropertyLayout::new(PPF_ALL);
+        let k = Kernel::default();
+        for (name, surface) in [("plane", &p), ("ruled", &ruled)] {
+            for v1 in [7.863_850_628_6e-314, f64::from_bits(1)] {
+                let v0 = 0.0;
+                let plain = OdeIsoCurveLength::new(&k, surface, 0.5, Vec3::ZERO, 0.0, &lay);
+                let straight = OdeIsoCurveLength::new(&k, surface, 0.5, Vec3::ZERO, 0.0, &lay)
+                    .with_straight_piece(v0, v1)
+                    .unwrap();
+                for v in [v0, 0.5 * (v0 + v1), v1] {
+                    let mut want = vec![0.0; lay.num_components + 1];
+                    let mut got = vec![0.0; lay.num_components + 1];
+                    plain.evaluate(v, &mut want).unwrap();
+                    straight.evaluate(v, &mut got).unwrap();
+                    assert!(
+                        got.iter().all(|x| x.is_finite()),
+                        "{name} v1={v1:e} v={v:e}: non-finite {got:?}"
+                    );
+                    for (g, w) in got.iter().zip(&want) {
+                        let scale = w.abs().max(1.0);
+                        assert!(
+                            (g - w).abs() <= 1e-12 * scale,
+                            "{name} v1={v1:e} v={v:e}: {g} vs {w}"
+                        );
+                    }
+                }
+            }
+            for (v0, v1) in [(1.0, 1.0), (2.0, 1.0)] {
+                let deg = OdeIsoCurveLength::new(&k, surface, 0.5, Vec3::ZERO, 0.0, &lay)
+                    .with_straight_piece(v0, v1)
+                    .unwrap();
+                assert!(!deg.is_polynomial(), "{name} ({v0}, {v1})");
+                let mut got = vec![0.0; lay.num_components + 1];
+                deg.evaluate(1.0, &mut got).unwrap();
+                assert!(
+                    got.iter().all(|x| x.is_finite()),
+                    "{name} ({v0}, {v1}): {got:?}"
+                );
+            }
+        }
     }
 
     #[test]

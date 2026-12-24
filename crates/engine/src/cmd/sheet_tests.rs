@@ -16545,3 +16545,31 @@ fn a_corner_whose_side_bows_into_the_plate_goes_with_the_bend() {
         assert!((got - expected).abs() < 1e-5, "{got}, expected {expected}");
     }
 }
+
+/// #38455: a sheet metal hem closed to a 0.000001 mm gap can create a subnormal v span on its bend
+/// cylinder during mass-property integration. Measuring all three reported hems succeeds and
+/// matches their closed-form volumes.
+#[test]
+fn a_hem_closed_to_a_submicron_gap_measures_its_volume() {
+    let cases = [(4.0, 6.0, 140.0, 80.0, 8.0), (4.0, 4.0, 140.0, 80.0, 12.0), (1.5, 1.5, 100.0, 80.0, 20.0)];
+    let gap = 1e-6;
+    for (t, bend_radius, width, depth, length) in cases {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "S", "thickness": t, "bend_radius": bend_radius, "k_factor": 0.44, "active": true}));
+        base(&mut s, width, depth);
+        run(&mut s, "sheet.hem", json!({"edges": [[width / 2.0, depth, 0.0]], "length": length, "gap": gap}));
+        assert!(no_errors_or_warnings(&s), "t={t} r={bend_radius} w={width} l={length}: {:?}", s.model.results);
+        let body = &s.model.state().bodies[0].body;
+        let measured = solidcraft_kernel::measure(body).unwrap_or_else(|e| panic!("t={t} r={bend_radius} w={width} l={length}: {e}"));
+        let inner = gap / 2.0;
+        let outer = t + inner;
+        let bend = 0.5 * PI * (outer * outer - inner * inner) * width;
+        let leg = (length - t) * width * t;
+        let expected = width * depth * t + leg + bend;
+        assert!(
+            (measured.volume - expected).abs() < 1e-2,
+            "t={t} r={bend_radius} w={width} l={length}: got {}, expected {expected}",
+            measured.volume
+        );
+    }
+}
