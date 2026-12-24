@@ -219,6 +219,7 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => return Err(bad(cmd, TOLERANCE)),
         given => expr(p, "tolerance").ok_or_else(|| bad(cmd, format!("`tolerance` {}", expr_problem(given))))?,
     };
+    super::features::typed(&tolerance).map_err(|e| bad(cmd, format!("tolerance: {e}")))?;
     let (model_name, picks) = picked_on_one_body(s, cmd, body, &faces, "rebuild")?;
     let model = s.model.state();
     let kind = FeatureKind::SurfaceRebuild {

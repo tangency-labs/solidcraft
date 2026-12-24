@@ -5287,7 +5287,7 @@
   "render.cpu_opaque_required": "O ray tracing em CPU precisa de um fundo opaco. Desmarque Fundo transparente para continuar.",
   "render.cpu_options_pending": "Este painel de CPU ainda não pode editar emissão, efeitos de superfície, vidro ou anisotropia. Limpe essas opções da API antes de usá-lo.",
   "render.cpu_path_depth": "Profundidade de caminho",
-  "render.cpu_path_help": "Adiciona luz que rebate entre superfícies opacas e através de formas de Vidro suportadas. Exige renderização progressiva e sombras traçadas. A profundidade de caminho conta superfícies sombreadas, contornos de Vidro e eventos de espalhamento, começando pelo primeiro impacto (1–16). Profundidade 1 dá iluminação direta em superfícies opacas; valores maiores permitem mais rebatidas ou travessias de Vidro e podem demorar mais. Desative Iluminação indireta para usar reflexos personalizados ou anisotropia.",
+  "render.cpu_path_help": "Adiciona luz que rebate entre superfícies opacas e através de formas de Vidro suportadas. Exige renderização progressiva e sombras traçadas. A profundidade de caminho conta superfícies sombreadas, contornos de Vidro e eventos de espalhamento, começando pelo primeiro impacto (1–64). Profundidade 1 dá iluminação direta em superfícies opacas; valores maiores permitem mais rebatidas ou travessias de Vidro e podem demorar mais. Desative Iluminação indireta para usar reflexos personalizados ou anisotropia.",
   "render.cpu_path_lighting": "Iluminação indireta",
   "render.cpu_path_optics_reason": "Suas configurações são mantidas. Desative Iluminação indireta para usar reflexos personalizados ou anisotropia.",
   "render.cpu_point": "Luz pontual",
