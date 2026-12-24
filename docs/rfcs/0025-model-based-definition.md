@@ -368,6 +368,7 @@ Everything is a command. Tools are thin. **Programmatic calls never open dialogs
 | `annotation.choices` | As `drawing.gdt.choices`: the options a pick allows, with the reason each one is refused. With `plane` and `controls`, what fits the picked face, edge or dimension itself ([rules](../drawing-gdt.md#which-tolerances-fit-a-model-pick)) |
 | `annotation.check { component? }` | What makes the annotations wrong, each finding with its fix, by the same rules |
 | `annotation.list { component?, plane?, kind? }` | The read API jubaumann23 and tholutz asked for. Each item comes with its kind, value, tolerance, modifiers, datum references, the persistent face and edge names (as `model.faces` gives them) and its status |
+| `annotation.query { on?, feature?, component?, plane?, kind?, status?, … }` | What is asked of a hole, a face or the design: each dimension, tolerance and datum once, with an id that lasts and its values as numbers ([ids](../drawing-gdt.md#what-is-asked-of-a-hole-or-a-face)) |
 | `annotation.move_to_model { drawing, frame or datum }` | S2: turns a #26104 drawing frame or datum into a model one |
 | `note.*` | **Existing.** Adds `component` and an optional linked anchor |
 | `weld.*` | **Existing.** Changing a weld changes its symbol. The placement command comes with AlexanderMech's weld-symbol PR (proposed name `weld.symbol.place { weld, plane?, offset?, along? }`) |

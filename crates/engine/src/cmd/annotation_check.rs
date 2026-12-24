@@ -18,7 +18,7 @@ use solidcraft_sketch::{ConstraintKind, Sketch};
 
 use super::CommandSpec;
 use super::annotation::{PlaneNow, plane_now, reference_status, standard_of};
-use super::annotation_rules::{Asked, RULES, datums_of, element, fix, judge, named};
+use super::annotation_rules::{Asked, Datum, RULES, datums_of, element, fix, judge, named};
 use crate::schema::annotation::{CheckCount, CheckFinding, CheckKind, CheckParams, CheckResult, CheckedRecord, UncheckedResult};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -37,85 +37,20 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CHECK, "Check Annotatio
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let request: CheckParams = crate::schema::read(CHECK, p)?;
     let wanted = |component: u64| request.component.is_none_or(|c| c == component);
-    let annotations = &s.doc.annotations;
-    let gdt = annotations.findings(&s.doc.units);
+    let gdt = s.doc.annotations.findings(&s.doc.units);
     let mut findings = Vec::new();
     let mut unchecked = Vec::new();
     // Each component's datum features on the model, read once.
     let mut datums = BTreeMap::new();
-    for plane in annotations.planes.iter().filter(|p| wanted(p.component)) {
-        let on = |kind: CheckKind, record: &str, id: Value, why: String, fix: String| CheckFinding {
-            kind,
-            object: CheckedRecord { kind: record.into(), id },
-            plane: Some(plane.id),
-            component: plane.component,
-            why,
-            fix,
-        };
-        let plane_status = s.doc.annotation_plane_status(&s.model, plane);
-        if let Some((kind, why)) = kind_of(plane_status, "what the plane lies on") {
-            findings.push(on(kind, "plane", plane.id.into(), why, status_fix(kind, "plane")));
+    for plane in s.doc.annotations.planes.iter().filter(|p| wanted(p.component)) {
+        if let Some(finding) = plane_finding(s, plane) {
             // What is on a plane that isn't found reads as its plane does: listed once, for the plane.
+            findings.push(finding);
             continue;
         }
-        let now = plane_now(s, plane);
-        for c in plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension() && now.is_lost(&c.id)) {
-            let why = "what it measures is gone from the model".to_owned();
-            findings.push(on(CheckKind::Lost, "dimension", c.id.clone().into(), why, status_fix(CheckKind::Lost, "dimension")));
-        }
-        for datum in &plane.datums {
-            let mut found = reference_findings(s, plane, &now, &datum.controls, "datum");
-            found.extend(gdt.iter().filter_map(|f| match f {
-                Attention::DuplicateDatum { datum: id, letters } if *id == datum.id => Some((
-                    CheckKind::DuplicateDatum,
-                    format!("another datum feature of component {} is lettered {letters} too", plane.component),
-                    "letter one of them differently with annotation.datum.edit {datum, set: {letters}}".to_owned(),
-                )),
-                _ => None,
-            }));
-            findings.extend(found.into_iter().map(|(kind, why, fix)| on(kind, "datum", datum.id.into(), why, fix)));
-        }
-        for frame in &plane.frames {
-            let mut found = reference_findings(s, plane, &now, &frame.controls, "frame");
-            found.extend(gdt.iter().filter_map(|f| match f {
-                Attention::MissingDatum { frame: id, letters } if *id == frame.id => Some((
-                    CheckKind::MissingDatum,
-                    format!("no datum feature of component {} is lettered {letters}", plane.component),
-                    format!(
-                        "add a datum feature lettered {letters} with annotation.datum.add, or take {letters} out of the frame with annotation.frame.edit {{frame, set: {{datums}}}}"
-                    ),
-                )),
-                Attention::InvalidFrame { frame: id, why } if *id == frame.id => Some((
-                    CheckKind::InvalidFrame,
-                    why.clone(),
-                    "change the frame with annotation.frame.edit, or the component's standard with annotation.standard; annotation.choices says what each pick allows".to_owned(),
-                )),
-                _ => None,
-            }));
-            // Whether it fits what it is on is asked of a frame that is found and that its standard
-            // can write.
-            if found.iter().all(|(kind, ..)| matches!(kind, CheckKind::MissingDatum | CheckKind::OtherComponent)) {
-                let known = datums.entry(plane.component).or_insert_with(|| datums_of(s, plane.component));
-                let asked = Asked {
-                    characteristic: frame.characteristic,
-                    zone: frame.zone.shape,
-                    on: &element(s, plane, &now, &frame.controls),
-                    datums: &named(known, frame.datums.iter().map(|d| d.identifier.as_str())),
-                };
-                let verdict = judge(RULES, standard_of(s, plane.component), &asked);
-                if found.is_empty() {
-                    unchecked.extend(verdict.unchecked.into_iter().map(|(rule, why)| UncheckedResult {
-                        rule,
-                        object: CheckedRecord { kind: "frame".into(), id: frame.id.into() },
-                        plane: plane.id,
-                        component: plane.component,
-                        why,
-                    }));
-                }
-                found.extend(verdict.mismatches.into_iter().map(|(kind, why)| (kind, why, fix(kind))));
-            }
-            findings.extend(found.into_iter().map(|(kind, why, fix)| on(kind, "frame", frame.id.into(), why, fix)));
-        }
+        let on = on_plane(s, plane, &plane_now(s, plane), &gdt, &mut datums);
+        findings.extend(on.0);
+        unchecked.extend(on.1);
     }
     for note in s.doc.bend_notes.iter().filter(|n| wanted(n.component)) {
         let status = s.doc.bend_note_shown(&s.model, note).err().unwrap_or(Status::Ok);
@@ -138,8 +73,93 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(CheckResult { findings, counts, unchecked }).map_err(EngineError::from)
 }
 
+/// A finding on record `id` of kind `record` on `plane`.
+fn finding(plane: &AnnotationPlane, kind: CheckKind, record: &str, id: Value, why: String, fix: String) -> CheckFinding {
+    CheckFinding { kind, object: CheckedRecord { kind: record.into(), id }, plane: Some(plane.id), component: plane.component, why, fix }
+}
+
+/// What is wrong with annotation plane `plane` itself: what it lies on isn't found.
+pub(super) fn plane_finding(s: &Session, plane: &AnnotationPlane) -> Option<CheckFinding> {
+    let (kind, why) = kind_of(s.doc.annotation_plane_status(&s.model, plane), "what the plane lies on")?;
+    Some(finding(plane, kind, "plane", plane.id.into(), why, status_fix(kind, "plane")))
+}
+
+/// What is wrong with the dimensions, datum features and frames on `plane` (`now`, as [`plane_now`]
+/// finds it), in that order, and what the rules couldn't judge. `gdt` is the design's grammar
+/// findings; `known` keeps each component's datum features on the model, read once.
+pub(super) fn on_plane(
+    s: &Session,
+    plane: &AnnotationPlane,
+    now: &PlaneNow,
+    gdt: &[Attention],
+    known: &mut BTreeMap<u64, Vec<Datum>>,
+) -> (Vec<CheckFinding>, Vec<UncheckedResult>) {
+    let mut findings = Vec::new();
+    let mut unchecked = Vec::new();
+    let on = |kind: CheckKind, record: &str, id: Value, why: String, fix: String| finding(plane, kind, record, id, why, fix);
+    for id in &now.lost {
+        if let Some((kind, why)) = kind_of(now.status(id), "the dimension") {
+            findings.push(on(kind, "dimension", id.clone().into(), why, status_fix(kind, "dimension")));
+        }
+    }
+    for datum in &plane.datums {
+        let mut found = reference_findings(s, plane, now, &datum.controls, "datum");
+        found.extend(gdt.iter().filter_map(|f| match f {
+            Attention::DuplicateDatum { datum: id, letters } if *id == datum.id => Some((
+                CheckKind::DuplicateDatum,
+                format!("another datum feature of component {} is lettered {letters} too", plane.component),
+                "letter one of them differently with annotation.datum.edit {datum, set: {letters}}".to_owned(),
+            )),
+            _ => None,
+        }));
+        findings.extend(found.into_iter().map(|(kind, why, fix)| on(kind, "datum", datum.id.into(), why, fix)));
+    }
+    for frame in &plane.frames {
+        let mut found = reference_findings(s, plane, now, &frame.controls, "frame");
+        found.extend(gdt.iter().filter_map(|f| match f {
+            Attention::MissingDatum { frame: id, letters } if *id == frame.id => Some((
+                CheckKind::MissingDatum,
+                format!("no datum feature of component {} is lettered {letters}", plane.component),
+                format!(
+                    "add a datum feature lettered {letters} with annotation.datum.add, or take {letters} out of the frame with annotation.frame.edit {{frame, set: {{datums}}}}"
+                ),
+            )),
+            Attention::InvalidFrame { frame: id, why } if *id == frame.id => Some((
+                CheckKind::InvalidFrame,
+                why.clone(),
+                "change the frame with annotation.frame.edit, or the component's standard with annotation.standard; annotation.choices says what each pick allows".to_owned(),
+            )),
+            _ => None,
+        }));
+        // Whether it fits what it is on is asked of a frame that is found and that its standard
+        // can write.
+        if found.iter().all(|(kind, ..)| matches!(kind, CheckKind::MissingDatum | CheckKind::OtherComponent)) {
+            let known = known.entry(plane.component).or_insert_with(|| datums_of(s, plane.component));
+            let asked = Asked {
+                characteristic: frame.characteristic,
+                zone: frame.zone.shape,
+                on: &element(s, plane, now, &frame.controls),
+                datums: &named(known, frame.datums.iter().map(|d| d.identifier.as_str())),
+            };
+            let verdict = judge(RULES, standard_of(s, plane.component), &asked);
+            if found.is_empty() {
+                unchecked.extend(verdict.unchecked.into_iter().map(|(rule, why)| UncheckedResult {
+                    rule,
+                    object: CheckedRecord { kind: "frame".into(), id: frame.id.into() },
+                    plane: plane.id,
+                    component: plane.component,
+                    why,
+                }));
+            }
+            found.extend(verdict.mismatches.into_iter().map(|(kind, why)| (kind, why, fix(kind))));
+        }
+        findings.extend(found.into_iter().map(|(kind, why, fix)| on(kind, "frame", frame.id.into(), why, fix)));
+    }
+    (findings, unchecked)
+}
+
 /// The finding a status makes, and why, when it is not ok. `what` names what the record depends on.
-fn kind_of(status: Status, what: &str) -> Option<(CheckKind, String)> {
+pub(super) fn kind_of(status: Status, what: &str) -> Option<(CheckKind, String)> {
     match status {
         Status::Ok | Status::Overridden => None,
         Status::Lost(why, _) => Some((CheckKind::Lost, why)),
@@ -179,7 +199,7 @@ fn reference_findings(
     record: &str,
 ) -> Vec<(CheckKind, String, String)> {
     let mut out = Vec::new();
-    if let Some((kind, why)) = kind_of(reference_status(s, plane, controls), "its reference") {
+    if let Some((kind, why)) = kind_of(reference_status(s, plane, now, controls), "its reference") {
         out.push((kind, why, status_fix(kind, record)));
     } else if let ModelControls::Dimension { constraint } = controls
         && let Some(why) = not_a_size(s, plane, now, constraint)

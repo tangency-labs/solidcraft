@@ -205,3 +205,37 @@ stacked frame, model evaluation, document persistence or UI/engine command is
 introduced. Tangent-plane/free-state modifiers, unequal profiles, common datums,
 auxiliary plane indicators and ISO 5459:2024's advanced datum operators also await
 separate validated grammar. Unknown variants fail rather than being approximated.
+
+## What is asked of a hole or a face
+
+`annotation.query` answers "what must this hole meet?" with each dimension, tolerance and
+datum feature once. Ask by a point on the model or a saved face or edge name (`on`), by the
+step that made it (`feature`), or by component, annotation plane, kind or state. Several
+conditions narrow the result. It reads the design and changes nothing.
+
+Asking for a hole's wall or its rim asks for the whole hole: its size on the rim, the
+tolerances on that size and on the wall, and every datum those name. A datum that comes in
+only because a tolerance names it says so in `through`. A flat face gives what is on that face
+and the distances to a flat face across from it, not the holes that open in it.
+
+Each entry has an `id` that lasts:
+
+| `id` | Is |
+|---|---|
+| `frame/7` | tolerance 7 |
+| `datum/5` | datum feature 5 |
+| `dimension/4/k1` | dimension `k1` on annotation plane 4 |
+
+It is made of the ids the design already saves. It stays the same when steps move, a body or
+datum letter gets another name, or the design is saved and opened, and a deleted one isn't given
+again. It holds inside one design.
+
+An entry whose face or edge is gone stays in the answer, with its `status` and the findings
+of `annotation.check`. `suppressed` means that a suppressed or rolled back step made it, so it
+comes back with the step, and `lost` that the model no longer has it.
+
+The numbers are millimetres or degrees whatever the design's unit, and `text` is what the window
+shows. A dimension's `upper` and `lower` are worked out from its tolerance, but not yet for a fit
+code such as H7. A dimension with a quantity (`4×`) is one entry, and the design saves only the
+one feature it measures. `standard` is a name and where it comes from, so another family of
+standards fits the same reply.

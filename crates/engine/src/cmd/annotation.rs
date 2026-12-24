@@ -12,8 +12,10 @@
 //! the model lost) never deletes or changes it: `annotation.list` says what needs attention, and a
 //! lost reference reads lost.
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
-use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, ModelDatum, ModelFrame, PlaneSource, check_name, is_size_dimension};
+use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, ModelDatum, ModelFrame, PlaneSource, check_name, is_size_dimension, missing};
 use solidcraft_doc::drawing::dimension::{EdgePick, Status};
 use solidcraft_doc::drawing::gdt::{Attention, check_letters, choices};
 use solidcraft_doc::expr::Expr;
@@ -80,7 +82,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("plane: id → removed, with its dimensions, frames, datums and the notes on it, and needs_attention: frames elsewhere in the component that name its datums' letters. One undo step."),
     CommandSpec::new(PLANE_LIST, "List Annotation Planes", crate::checked!("annotation.plane.list", plane_list))
         .icon("list").noundo().read_only().contract(&PLANE_LIST_CONTRACT).output(output_schema_for::<PlaneListResult>)
-        .params("component?: id → planes: [{plane, component, name, on, status (ok|lost), why?, frames, datums, dimensions, hidden}]. Read-only."),
+        .params("component?: id → planes: [{plane, component, name, on, status (ok|lost|suppressed|failed), why?, frames, datums, dimensions, hidden}]. Read-only."),
     CommandSpec::new(FRAME_ADD, "Add Model Feature Control Frame", crate::checked!("annotation.frame.add", frame_add))
         .at("SOLID", "INSPECT").icon("drawing_gdt").contract(&FRAME_ADD_CONTRACT).output(output_schema_for::<ItemResult>)
         .params("plane: id; controls: {face: a face} | {edge: an edge, along?: 0..1} | {dimension: a size dimension's constraint id on the plane}; at: [x, y] the frame's lower-left corner, mm on the plane; characteristic; tolerance_mm; diameter?; material?: none|maximum|least; projected_height_mm?; datums?: [{letters, material?}] letters of the component's datum features; dry_run? → the frame, its text, references and status. As drawing.gdt.frame.add: the component's standard (annotation.standard) and the pick decide what is allowed (annotation.choices). One undo step."),
@@ -120,7 +122,7 @@ fn json(value: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(value).map_err(EngineError::from)
 }
 
-fn has_component(doc: &Document, component: u64) -> bool {
+pub(super) fn has_component(doc: &Document, component: u64) -> bool {
     component == 0 || doc.components.iter().any(|c| c.id == component)
 }
 
@@ -452,7 +454,7 @@ fn frame_inspect(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The faces and edges `controls` references, by persistent name.
-fn references(controls: &ModelControls) -> Vec<ReferenceResult> {
+pub(super) fn references(controls: &ModelControls) -> Vec<ReferenceResult> {
     match controls {
         ModelControls::Face { face, .. } => {
             vec![ReferenceResult { kind: "face".into(), body: face.body.clone(), name: face.name.clone(), path: face.path.clone() }]
@@ -464,14 +466,15 @@ fn references(controls: &ModelControls) -> Vec<ReferenceResult> {
     }
 }
 
-/// Where what `controls` names on `plane` stands with the model now. A frame on a size dimension
-/// is lost with what the dimension measures.
-pub(super) fn reference_status(s: &Session, plane: &AnnotationPlane, controls: &ModelControls) -> Status {
-    match s.doc.resolve_model_controls(&s.model, plane, controls).0 {
-        Status::Ok if matches!(controls, ModelControls::Dimension { constraint } if plane_now(s, plane).is_lost(constraint)) => {
-            Status::Lost("what its dimension measures is gone from the model".into(), Vec::new())
-        }
-        status => status,
+/// Where what `controls` names on `plane` (`now`, as [`plane_now`] finds it) stands with the model
+/// now. A frame on a size dimension is lost, or suppressed, with what the dimension measures.
+pub(super) fn reference_status(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, controls: &ModelControls) -> Status {
+    match (s.doc.resolve_model_controls(&s.model, plane, controls).0, controls) {
+        (Status::Ok, ModelControls::Dimension { constraint }) => match now.status(constraint) {
+            Status::Lost(..) => Status::Lost("what its dimension measures is gone from the model".into(), Vec::new()),
+            status => status,
+        },
+        (status, _) => status,
     }
 }
 
@@ -484,7 +487,7 @@ fn attention(
     id: u64,
 ) -> (String, Vec<String>) {
     let mut out = Vec::new();
-    let status = reference_status(s, plane, controls);
+    let status = reference_status(s, plane, &plane_now(s, plane), controls);
     let lost = !matches!(status, Status::Ok);
     let (word, why, _) = status_words(status);
     if lost {
@@ -747,10 +750,11 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
             for c in sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
                 let links = dimension_links(sketch, c);
                 let gone = now.is_lost(&c.id);
+                let (word, why, _) = status_words(now.status(&c.id));
                 let measured = solidcraft_sketch::measure_dimension(sketch, &c.kind);
                 let mut attention = Vec::new();
                 if gone {
-                    attention.push("what it measures is gone from the model".to_owned());
+                    attention.push(why.unwrap_or_else(|| format!("what it measures is {word}")));
                 }
                 items.push(ItemResult {
                     kind: "dimension".into(),
@@ -760,7 +764,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
                     record: json(c)?,
                     text: measured.map(|v| dimension_text(c, v, scale)),
                     references: links.iter().filter_map(|l| link_reference(l)).collect(),
-                    status: if gone { "lost".into() } else { plane_status.into() },
+                    status: if gone { word.into() } else { plane_status.into() },
                     attention,
                     frames: plane
                         .frames
@@ -794,12 +798,29 @@ pub struct PlaneNow {
     pub sketch: solidcraft_sketch::Sketch,
     /// The ids of the dimensions whose links' names find nothing now.
     pub lost: Vec<String>,
+    /// The plane's links whose names find nothing now, each with how it stands: lost, or away with a
+    /// suppressed or failed feature.
+    links: BTreeMap<String, Status>,
 }
 
 impl PlaneNow {
     /// Dimension `constraint` measures geometry the model no longer has.
     pub fn is_lost(&self, constraint: &str) -> bool {
         self.lost.iter().any(|c| c == constraint)
+    }
+
+    /// Where what dimension `constraint` measures stands: ok while the model has it.
+    /// A dimension of two is lost when one is: the other coming back with its feature wouldn't bring
+    /// the dimension back.
+    pub fn status(&self, constraint: &str) -> Status {
+        let Some(c) = self.sketch.constraints.iter().find(|c| c.id == constraint) else { return Status::Ok };
+        let gone: Vec<&Status> = dimension_links(&self.sketch, c).into_iter().filter_map(|l| self.links.get(&l.id)).collect();
+        gone.iter().find(|status| matches!(status, Status::Lost(..))).or(gone.first()).map_or(Status::Ok, |status| (*status).clone())
+    }
+
+    /// Where the face or edge link `link` projects stands.
+    pub fn link_status(&self, link: &str) -> Status {
+        self.links.get(link).cloned().unwrap_or(Status::Ok)
     }
 }
 
@@ -822,18 +843,24 @@ pub fn plane_now(s: &Session, plane: &AnnotationPlane) -> PlaneNow {
             c.kind.set_value(v);
         }
     }
-    let lost_links: Vec<&str> = lost.iter().map(|l| l.link.as_str()).collect();
+    let links: BTreeMap<String, Status> = lost
+        .into_iter()
+        .map(|l| {
+            let status = missing(&s.model, &l.name, None, "what it measures is gone from the model".into());
+            (l.link, status)
+        })
+        .collect();
     let lost = sketch
         .constraints
         .iter()
-        .filter(|c| c.kind.is_dimension() && dimension_links(&sketch, c).iter().any(|l| lost_links.contains(&l.id.as_str())))
+        .filter(|c| c.kind.is_dimension() && dimension_links(&sketch, c).iter().any(|l| links.contains_key(&l.id)))
         .map(|c| c.id.clone())
         .collect();
-    PlaneNow { sketch, lost }
+    PlaneNow { sketch, lost, links }
 }
 
 /// The links (projected model geometry) dimension `c` of `sketch` measures.
-fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &solidcraft_sketch::Constraint) -> Vec<&'a solidcraft_sketch::Link> {
+pub(super) fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &solidcraft_sketch::Constraint) -> Vec<&'a solidcraft_sketch::Link> {
     let (points, curves) = c.kind.indices();
     let mut ids: Vec<&str> = curves.iter().filter_map(|i| sketch.curves.get(*i).and_then(|cu| cu.link.as_deref())).collect();
     ids.extend(points.iter().chain(sketch.constraint_points(&c.kind).iter()).filter_map(|i| sketch.points.get(*i).and_then(|p| p.link.as_deref())));
@@ -843,7 +870,7 @@ fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &solidcraft_ske
 }
 
 /// The face or edge `link` projects, by persistent name, when it names one.
-fn link_reference(link: &solidcraft_sketch::Link) -> Option<ReferenceResult> {
+pub(super) fn link_reference(link: &solidcraft_sketch::Link) -> Option<ReferenceResult> {
     use solidcraft_sketch::LinkSource;
     let (kind, body) = match &link.source {
         LinkSource::Edge { body, .. } => ("edge", body),
@@ -860,7 +887,7 @@ fn link_reference(link: &solidcraft_sketch::Link) -> Option<ReferenceResult> {
 /// A plane dimension's text: its measured number (in the design's length unit, `scale` per mm, as the
 /// window shows it, or degrees for an angle; Ø for a diameter, R for a radius), then its tolerance as
 /// the view shows it.
-fn dimension_text(c: &solidcraft_sketch::Constraint, value: f64, scale: f64) -> String {
+pub(super) fn dimension_text(c: &solidcraft_sketch::Constraint, value: f64, scale: f64) -> String {
     use solidcraft_sketch::ConstraintKind;
     let angle = c.kind.is_angle();
     let deg = move |v: f64| if angle { v.to_degrees() } else { v * scale };

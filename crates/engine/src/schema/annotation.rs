@@ -84,7 +84,8 @@ pub struct PlaneResult {
     pub name: String,
     /// What it lies on, as saved.
     pub on: Value,
-    /// `ok` or `lost` (its face or named plane is gone; it stays where it was last found).
+    /// `ok`, `lost` (its face or named plane is gone), or `suppressed` or `failed` (away with the
+    /// feature that made its face). It stays where it was last found.
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
@@ -392,7 +393,7 @@ pub struct ListParams {
 }
 
 /// An annotation kind.
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum KindParam {
     Frame,

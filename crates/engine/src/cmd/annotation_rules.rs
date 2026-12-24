@@ -17,7 +17,7 @@ use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
 use solidcraft_doc::drawing::dimension::{EdgePick, Reference, ReferencePart, ReferenceShape};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_geom::gdt::{Characteristic, Standard, ZoneShape};
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::record::{Plane, Vec3};
 use solidcraft_sketch::{ConstraintKind, CurveKind, DimFrame, LinkSource, Sketch};
 
 use super::annotation::{PlaneNow, plane_now};
@@ -453,13 +453,32 @@ fn size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) 
         }
         ConstraintKind::LinearDiameter { .. } => Some(Shape::Diameter(None)),
         _ => {
-            let [a, b] = linked_ends(sketch, kind)?;
-            let DimFrame::Linear { dir, .. } = solidcraft_sketch::dim_frame(sketch, kind)? else { return None };
-            let along = frame.dir_to_world(dir);
-            let ends = if a == b { edge_ends(s, source(sketch, a)?)? } else { [end(source(sketch, a)?)?, end(source(sketch, b)?)?] };
-            ends.iter().all(|(body, at)| ends_on_a_flat_face(s, body, *at, along)).then(|| Shape::Width(placed(along)))
+            let (along, faces) = width(s, sketch, kind, &frame)?;
+            faces.iter().all(|(_, at)| !at.is_empty()).then(|| Shape::Width(placed(along)))
         }
     }
+}
+
+/// The way the distance `kind` runs, square to `frame`'s normal, and at each of its two ends the
+/// body and its flat faces square to that way.
+fn width<'a>(s: &Session, sketch: &'a Sketch, kind: &ConstraintKind, frame: &Plane) -> Option<(Vec3, [(&'a str, Vec<usize>); 2])> {
+    let [a, b] = linked_ends(sketch, kind)?;
+    let DimFrame::Linear { dir, .. } = solidcraft_sketch::dim_frame(sketch, kind)? else { return None };
+    let along = frame.dir_to_world(dir);
+    let ends = if a == b { edge_ends(s, source(sketch, a)?)? } else { [end(source(sketch, a)?)?, end(source(sketch, b)?)?] };
+    Some((along, ends.map(|(body, at)| (body, flat_faces_at(s, body, at, along)))))
+}
+
+/// The faces, each by its body and index, that plane dimension `constraint` measures between: none
+/// unless it is the distance between two flat faces.
+pub(super) fn faces_between(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) -> Vec<(String, usize)> {
+    if !matches!(size(s, plane, now, constraint), Some(Shape::Width(_))) {
+        return Vec::new();
+    }
+    let kind = now.sketch.constraints.iter().find(|c| c.id == constraint).map(|c| &c.kind);
+    let frame = s.doc.annotation_plane_frame(&s.doc.evaluation_values(), &s.model.state(), plane).ok();
+    let ends = kind.zip(frame).and_then(|(kind, frame)| width(s, &now.sketch, kind, &frame));
+    ends.into_iter().flat_map(|(_, ends)| ends).flat_map(|(body, faces)| faces.into_iter().map(|f| (body.to_owned(), f))).collect()
 }
 
 fn source<'a>(sketch: &'a Sketch, link: &str) -> Option<&'a LinkSource> {
@@ -481,13 +500,11 @@ fn edge_ends<'a>(s: &Session, source: &'a LinkSource) -> Option<[(&'a str, Vec3)
     Some(ends.map(|p| (body.as_str(), p)))
 }
 
-/// Whether a flat face of `body` square to `along` passes through `at`.
-fn ends_on_a_flat_face(s: &Session, body: &str, at: Vec3, along: Vec3) -> bool {
+/// The flat faces of `body` square to `along` that pass through `at`.
+fn flat_faces_at(s: &Session, body: &str, at: Vec3, along: Vec3) -> Vec<usize> {
     let state = s.model.state();
-    let Some(b) = state.body(body) else { return false };
+    let Some(b) = state.body(body) else { return Vec::new() };
     let reach = (b.body.size() * 1e-9).max(1e-6);
-    let faces = solidcraft_kernel::query::Query::of(&b.body).faces_at(at, reach);
-    faces
-        .iter()
-        .any(|(_, face)| b.body.planar_face(*face).is_some_and(|plane| directions_parallel(plane.normal().into(), along.into(), PARALLEL_ANGLE)))
+    let square = |f: &usize| b.body.planar_face(*f).is_some_and(|plane| directions_parallel(plane.normal().into(), along.into(), PARALLEL_ANGLE));
+    solidcraft_kernel::query::Query::of(&b.body).faces_at(at, reach).into_iter().map(|(_, face)| face).filter(square).collect()
 }

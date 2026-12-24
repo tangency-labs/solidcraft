@@ -909,6 +909,244 @@ fn rules_fixture() -> (Session, u64, String, String) {
     (s, plane, diameter, height)
 }
 
+/// [`model_fixture`]'s box with datums A (bottom), B (left) and C (back), the hole's ⌀12 ±0.05, and
+/// five frames: the hole's position to A | B | C on that size, its cylindricity, the bottom's
+/// flatness, the top's parallelism to A and the right side's perpendicularity to A. The plane's id.
+fn query_fixture() -> (Session, u64) {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    for at in [[60, 20, 0], [0, 20, 15], [60, 40, 25]] {
+        run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": at}, "at": [0, -10]}));
+    }
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [46, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [60, 30], "tolerance": {"plus": 0.05, "minus": 0}}),
+    );
+    let size = s.doc.annotations.planes[0].sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+    let mut frame = |controls: Value, characteristic: &str, more: Value| {
+        let mut params = json!({"plane": plane, "controls": controls, "at": [90, 10], "characteristic": characteristic, "tolerance_mm": 0.1});
+        params.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        run(&mut s, "annotation.frame.add", params);
+    };
+    let to_a = json!({"datums": [{"letters": "A"}]});
+    frame(
+        json!({"dimension": size}),
+        "position",
+        json!({"diameter": true, "material": "maximum", "datums": [{"letters": "A"}, {"letters": "B"}, {"letters": "C"}]}),
+    );
+    frame(json!({"face": [46, 20, 15]}), "cylindricity", json!({}));
+    frame(json!({"face": [60, 20, 0]}), "flatness", json!({}));
+    frame(json!({"face": [60, 20, 30]}), "parallelism", to_a.clone());
+    frame(json!({"face": [80, 20, 15]}), "perpendicularity", to_a);
+    (s, plane)
+}
+
+fn ids(reply: &Value) -> Vec<String> {
+    reply["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap().to_owned()).collect()
+}
+
+/// #36555: a hole's size, position and form and the datums they use, each once, whichever part of
+/// the hole is asked about.
+#[test]
+fn a_query_for_a_hole_gives_its_size_its_tolerances_and_the_datums_they_use_each_once() {
+    let (mut s, plane) = query_fixture();
+    let (before, steps) = (s.doc.clone(), s.undo.len());
+    let id = |kind: &str, after: u64| format!("{kind}/{}", plane + after);
+    let size = format!("dimension/{plane}/k1");
+    let wanted = vec![size.clone(), id("datum", 1), id("datum", 2), id("datum", 3), id("frame", 4), id("frame", 5)];
+    // The wall, either rim, and each by the name the list gives it.
+    let hole = run(&mut s, "annotation.query", json!({"on": {"face": [46, 20, 15]}}));
+    assert_eq!(ids(&hole), wanted, "{hole}");
+    assert_eq!((hole["total"].as_u64(), hole["truncated"].as_bool()), (Some(6), Some(false)), "{hole}");
+    let list = run(&mut s, "annotation.list", json!({}));
+    let names: Vec<Value> = list["items"].as_array().unwrap().iter().map(|i| i["references"][0]["name"].clone()).collect();
+    for on in [json!({"edge": [46, 0, 15]}), json!({"edge": [46, 40, 15]}), json!({"name": names[0]}), json!({"name": names[5], "body": "Box"})] {
+        assert_eq!(run(&mut s, "annotation.query", json!({"on": on})), hole, "{on}");
+    }
+    // Every value is there as a number, with the datums in their order.
+    let items = hole["items"].as_array().unwrap();
+    let dimension = &items[0];
+    assert_eq!(
+        json!([dimension["measures"], dimension["nominal"], dimension["upper"], dimension["lower"], dimension["unit"], dimension["role"]]),
+        json!(["diameter", 12.0, 12.05, 12.0, "mm", "normal"]),
+        "{dimension}"
+    );
+    assert_eq!(dimension["used_by"], json!([id("frame", 4)]), "{dimension}");
+    let position = &items[4];
+    assert_eq!(
+        json!([position["characteristic"], position["tolerance_mm"], position["zone"], position["modifiers"], position["of"]]),
+        json!(["position", 0.1, "diameter", ["maximum"], size]),
+        "{position}"
+    );
+    let datums: Vec<(&str, &str)> =
+        position["datums"].as_array().unwrap().iter().map(|d| (d["letters"].as_str().unwrap(), d["id"].as_str().unwrap())).collect();
+    assert_eq!(datums, [("A", &*id("datum", 1)), ("B", &*id("datum", 2)), ("C", &*id("datum", 3))]);
+    assert_eq!(position["standard"], json!({"name": "iso", "from": "units"}), "{position}");
+    // A datum says which of the hole's tolerances brought it in, and all that use it.
+    assert_eq!(items[1]["through"], json!([id("frame", 4)]), "{}", items[1]);
+    assert_eq!(items[1]["used_by"], json!([id("frame", 4), id("frame", 7), id("frame", 8)]), "{}", items[1]);
+    assert!(items.iter().all(|i| i["status"] == "ok" && i.get("findings").is_none() && i.get("targets").is_none()), "{hole}");
+
+    // The bottom is datum A: it is there itself, and the frames that use A elsewhere aren't.
+    let bottom = run(&mut s, "annotation.query", json!({"on": {"face": [60, 20, 0]}, "members": true}));
+    assert_eq!(ids(&bottom), [id("datum", 1), id("frame", 6)], "{bottom}");
+    assert!(bottom["items"][0].get("through").is_none(), "{bottom}");
+    assert_eq!(bottom["items"][0]["targets"][0]["status"], "ok", "{bottom}");
+    // The rim lies on the front face too, and is the hole's.
+    assert_eq!(run(&mut s, "annotation.query", json!({"on": {"face": [10, 0, 10]}}))["total"], 0);
+    // What the hole's step made: the same as asking for the hole.
+    assert_eq!(run(&mut s, "annotation.query", json!({"feature": "Hole"})), hole);
+    assert_eq!((&s.doc, s.undo.len()), (&before, steps), "a query changes nothing");
+}
+
+/// #36555: the parts of a bore a keyway cuts still belong together, and a distance between two flat
+/// faces is each face's.
+#[test]
+fn a_query_finds_a_cut_bores_size_from_its_wall_and_a_height_from_the_faces_it_runs_between() {
+    let mut s = model_fixture();
+    run(&mut s, "solid.box", json!({"corner": [38, -1, 15], "length": 4, "width": 42, "height": 9, "operation": "cut", "targets": ["Box"]}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    for (entities, kind) in [
+        (json!([{"edge": [46, 0, 15], "body": "Box"}]), "diameter"),
+        (json!([{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [0, 0, 30], "body": "Box"}]), "vertical"),
+    ] {
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "type": kind, "text_at": [-20, 15]}));
+    }
+    let all = run(&mut s, "annotation.query", json!({"kind": "dimension"}));
+    let [bore, height] = <[String; 2]>::try_from(ids(&all)).unwrap();
+    assert_eq!((&all["items"][0]["measures"], &all["items"][1]["measures"]), (&json!("diameter"), &json!("distance")), "{all}");
+    for (at, wanted) in [([34, 20, 15], &bore), ([60, 20, 0], &height), ([60, 20, 30], &height)] {
+        assert_eq!(ids(&run(&mut s, "annotation.query", json!({"on": {"face": at}}))), std::slice::from_ref(wanted), "{at:?}");
+    }
+    assert_eq!(run(&mut s, "annotation.query", json!({"on": {"face": [80, 20, 10]}}))["total"], 0);
+}
+
+/// #36555: an id is made of saved ids alone, so nothing but a delete ends it, and it isn't given again.
+#[test]
+fn a_requirements_id_stays_when_steps_move_names_change_and_the_design_is_opened_again() {
+    let (mut s, plane) = query_fixture();
+    let hole = |s: &mut Session| ids(&run(s, "annotation.query", json!({"on": {"face": [46, 20, 15]}})));
+    let was = hole(&mut s);
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [70, 30, 25], "length": 11, "width": 11, "height": 6, "operation": "cut", "targets": ["Box"], "name": "Step"}),
+    );
+    run(&mut s, "timeline.reorder", json!({"feature": "Step", "position": 1}));
+    assert_eq!(s.doc.features[1].name, "Step");
+    assert_eq!(hole(&mut s), was);
+    let all = ids(&run(&mut s, "annotation.query", json!({})));
+    run(&mut s, "body.rename", json!({"body": "Box", "name": "Housing"}));
+    assert_eq!(ids(&run(&mut s, "annotation.query", json!({}))), all);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "annotation.datum.edit", json!({"datum": plane + 1, "set": {"letters": "D"}}));
+    run(&mut s, "annotation.datum.edit", json!({"datum": plane + 1, "set": {"letters": "A"}}));
+    assert_eq!(hole(&mut s), was);
+    let mut opened = Session::new(serde_json::from_str(&serde_json::to_string(&*s.doc).unwrap()).unwrap());
+    assert_eq!(hole(&mut opened), was);
+    // The last frame of all goes and another comes: a new id.
+    let last = plane + 8;
+    run(&mut opened, "annotation.frame.delete", json!({"frame": last}));
+    let added = run(
+        &mut opened,
+        "annotation.frame.add",
+        json!({"plane": plane, "controls": {"face": [10, 0, 10]}, "at": [90, 10], "characteristic": "flatness", "tolerance_mm": 0.1}),
+    );
+    assert!(added["id"].as_u64().unwrap() > last, "{added}");
+}
+
+/// #36555: what is on a suppressed step waits for it, and only what is on a deleted one is lost. Both
+/// stay in the list with the reason, and are found by the name they were saved with.
+#[test]
+fn a_query_keeps_what_is_not_found_and_tells_a_suppressed_step_from_a_lost_one() {
+    let (mut s, plane) = query_fixture();
+    let was = ids(&run(&mut s, "annotation.query", json!({})));
+    let wall = run(&mut s, "annotation.list", json!({"kind": "frame"}))["items"][1]["references"][0]["name"].clone();
+    let on_the_hole = [format!("dimension/{plane}/k1"), format!("frame/{}", plane + 4), format!("frame/{}", plane + 5)];
+    for (command, word, fix) in [("timeline.suppress", "suppressed", "unsuppress"), ("timeline.delete", "lost", "delete it")] {
+        run(&mut s, command, json!({"feature": "Hole"}));
+        assert_eq!(ids(&run(&mut s, "annotation.query", json!({}))), was, "{word}");
+        let gone = run(&mut s, "annotation.query", json!({"status": word}));
+        assert_eq!(ids(&gone), on_the_hole, "{gone}");
+        assert_eq!(run(&mut s, "annotation.query", json!({"needs_attention": true})), gone);
+        for item in gone["items"].as_array().unwrap() {
+            assert_eq!((&item["findings"][0]["kind"], &item["targets"][0]["status"]), (&json!(word), &json!(word)), "{item}");
+            assert!(item["findings"][0]["fix"].as_str().unwrap().contains(fix), "{item}");
+            assert!(!item["targets"][0]["why"].as_str().unwrap().is_empty(), "{item}");
+            assert_eq!(item["targets"][0]["made_by"], 2, "the hole's step: {item}");
+        }
+        assert_eq!(gone["items"][0]["nominal"], 12.0, "what it last read: {gone}");
+        // The other two readings say the same word.
+        let checked = run(&mut s, "annotation.check", json!({}));
+        assert_eq!(checked["counts"], json!([{"kind": word, "count": 3}]), "{checked}");
+        let listed = run(&mut s, "annotation.list", json!({}));
+        assert_eq!(listed["items"].as_array().unwrap().iter().filter(|i| i["status"] == word).count(), 3, "{listed}");
+        // By the name the wall had, and by its step.
+        let named = run(&mut s, "annotation.query", json!({"on": {"name": wall}}));
+        assert_eq!(ids(&named), [format!("frame/{}", plane + 5)], "{named}");
+        assert_eq!(run(&mut s, "annotation.query", json!({"feature": 2}))["total"], 6, "with their three datums");
+        run(&mut s, "edit.undo", json!({}));
+    }
+    // A hidden plane's are there and say so.
+    run(&mut s, "annotation.plane.edit", json!({"plane": plane, "set": {"hidden": true}}));
+    let hidden = run(&mut s, "annotation.query", json!({}));
+    assert!(ids(&hidden) == was && hidden["items"].as_array().unwrap().iter().all(|i| i["hidden"] == true), "{hidden}");
+}
+
+/// #36555: what is on a plane whose face went says so, each with the plane's finding.
+#[test]
+fn a_query_says_when_the_plane_is_what_is_gone() {
+    let mut s = model_fixture();
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [70, -1, 20], "length": 11, "width": 42, "height": 11, "operation": "cut", "targets": ["Box"], "name": "Step"}),
+    );
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"face": [75, 20, 20]}}))["plane"].as_u64().unwrap();
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [60, 20, 0]}, "at": [0, 0]}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Step"}));
+    let asked = run(&mut s, "annotation.query", json!({}));
+    let datum = &asked["items"][0];
+    assert_eq!((&datum["status"], &datum["findings"][0]["on_plane"]), (&json!("suppressed"), &json!(true)), "{asked}");
+    assert!(datum.get("targets").is_none(), "its own face is there: {asked}");
+    assert_eq!(run(&mut s, "annotation.plane.list", json!({}))["planes"][0]["status"], "suppressed");
+}
+
+/// #36555: a long answer stops at its limit and says so, and a condition that names nothing is refused.
+#[test]
+fn a_query_stops_at_its_limit_and_refuses_what_it_does_not_know() {
+    let (mut s, plane) = query_fixture();
+    let doc = s.doc_mut();
+    let first = doc.allocate_ids(1000).unwrap();
+    let on = doc.annotations.plane_mut(plane).unwrap();
+    let like = on.frames[2].clone();
+    on.frames.extend((0..1000).map(|i| solidcraft_doc::annotations::ModelFrame { id: first + i, ..like.clone() }));
+    let asked = run(&mut s, "annotation.query", json!({}));
+    assert_eq!((ids(&asked).len(), asked["total"].as_u64(), asked["truncated"].as_bool()), (200, Some(1009), Some(true)));
+    let rest = run(&mut s, "annotation.query", json!({"limit": 1000, "offset": 200}));
+    assert_eq!((ids(&rest).len(), rest["offset"].as_u64(), rest["truncated"].as_bool()), (809, Some(200), Some(false)));
+    assert_eq!(run(&mut s, "annotation.query", json!({"offset": 5000}))["items"], json!([]));
+    assert_eq!(run(&mut s, "annotation.query", json!({"kind": "datum", "plane": plane, "component": 0}))["total"], 3);
+    for (params, says) in [
+        (json!({"limit": 0}), "limit"),
+        (json!({"limit": 1001}), "limit"),
+        (json!({"component": 9}), "component 9"),
+        (json!({"plane": 9999}), "plane 9999"),
+        (json!({"feature": "Slot"}), "Slot"),
+        (json!({"feature": 9999}), "9999"),
+        (json!({"on": {}}), "one of"),
+        (json!({"on": {"face": [46, 20, 15], "name": "F1:+z"}}), "one of"),
+        (json!({"on": {"name": "F9:+z"}}), "F9:+z"),
+        (json!({"on": {"name": "F1:+z", "body": "Lid"}}), "F1:+z"),
+        (json!({"on": {"face": [500, 0, 0]}}), "annotation.query"),
+        (json!({"sheet": 1}), "sheet"),
+    ] {
+        let why = refused(&mut s, "annotation.query", params.clone());
+        assert!(why.contains(says), "{params}: {why}");
+    }
+}
+
 /// #36558: which tolerances fit which shapes and datums, one table for both standards. Each row is
 /// asked of `annotation.choices` and, as a frame, of `annotation.check`: they answer by the same
 /// rule with the same reason, and `annotation.frame.add` takes every row.

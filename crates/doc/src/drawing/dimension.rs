@@ -1289,6 +1289,45 @@ impl Document {
         if component == 0 { Vec::new() } else { path.to_vec() }
     }
 
+    /// The faces and edges that stand for the same thing as the one `reference` finds on `model`, that
+    /// one with them (#36555). Someone who asks about a hole's wall also means what is saved on its
+    /// rim, such as its diameter. Read off the body's exact surfaces, curves and topology:
+    ///
+    /// - a cylinder or cone face, with the circles and arcs that bound it (a keyed bore's too);
+    /// - a circle or an arc, with the cylinder and cone faces it bounds and their other circles;
+    /// - a wall or a rim of one whole round hole or boss, with all its walls and rims
+    ///   ([`solidcraft_kernel::like_features`]);
+    /// - any other face or edge, alone: a hole's rim on a flat face is the hole's, not the face's.
+    ///
+    /// Empty when `reference` isn't found as one face or edge, and for a point.
+    pub fn feature_parts(&self, model: &Model, reference: Reference<'_>) -> Vec<ReferencePart> {
+        let Some((asked, _)) = self.reference_shape(model, reference) else { return Vec::new() };
+        let state = model.state();
+        let Some(b) = state.bodies.get(asked.body) else { return vec![asked] };
+        let topology = b.body.topology();
+        let circle = |e: &usize| matches!(b.body.edge_curve_kind(*e), EdgeCurveKind::Circle { .. });
+        let round =
+            |f: &usize| matches!(face_surface_kind(&b.body, *f), FaceSurfaceKind::Analytic(FaceSurface::Cylinder { .. } | FaceSurface::Cone { .. }));
+        let mut faces: BTreeSet<usize> = match asked.edge {
+            true if circle(&asked.index) => topology.edge_faces(asked.index).into_iter().filter(round).collect(),
+            true => BTreeSet::new(),
+            false => Some(asked.index).into_iter().filter(round).collect(),
+        };
+        let bounds = |f: &usize| topology.face_edge_loops(*f).into_iter().flatten().flatten().map(|(e, _)| e as usize).filter(circle);
+        let mut edges: BTreeSet<usize> = faces.iter().flat_map(bounds).collect();
+        // A body the kernel can't group keeps what its own faces and edges say.
+        for whole in solidcraft_kernel::like_features(&b.body).into_iter().flatten().flatten() {
+            let held = if asked.edge { &whole.rims } else { &whole.faces };
+            if held.contains(&asked.index) {
+                faces.extend(whole.faces);
+                edges.extend(whole.rims);
+            }
+        }
+        if asked.edge { &mut edges } else { &mut faces }.insert(asked.index);
+        let part = |edge: bool, index: usize| ReferencePart { body: asked.body, path: asked.path.clone(), edge, index };
+        faces.iter().map(|f| part(false, *f)).chain(edges.iter().map(|e| part(true, *e))).collect()
+    }
+
     /// The flat face `pick` names, found as [`Document::face_reference`] finds it: a point of its
     /// plane and its normal, in the design's frame, exactly (the body's planar face, never its mesh).
     /// A face that isn't flat is refused.
@@ -2208,6 +2247,15 @@ pub struct ReferencePart {
     index: usize,
 }
 
+impl ReferencePart {
+    /// Whether this is the face or edge `asked` is: the same one, or the part's own where `asked` is
+    /// one of the part's placements. What is saved for a part holds wherever it is placed; what is
+    /// saved for one placement holds there only.
+    pub fn is_at(&self, asked: &ReferencePart) -> bool {
+        (self.body, self.edge, self.index) == (asked.body, asked.edge, asked.index) && (self.path == asked.path || self.path.is_empty())
+    }
+}
+
 /// A cylinder as a view shows it ([`Document::seen_cylinder`]), in the design's frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SeenCylinder {
@@ -2520,7 +2568,7 @@ fn untied(edge: &EdgeName) -> EdgeName {
 
 /// How a reference stands when what it names isn't found, by the features that made it: suppressed
 /// or rolled back, failed, or else lost, and why.
-fn gone(model: &Model, makers: &[FeatureId], lost: String) -> Status {
+pub(crate) fn gone(model: &Model, makers: &[FeatureId], lost: String) -> Status {
     let results = || model.results.iter().filter(|r| makers.iter().any(|m| m.0 == r.id));
     if results().any(|r| r.skipped) {
         return Status::Suppressed;
