@@ -87,6 +87,7 @@ use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ, PI};
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions, LazyBrep};
+use crate::surface::procedural_blend::NetScope;
 use crate::surface::surface::Surface;
 use crate::topology::brep::mirror::transform_matrix;
 use crate::topology::brep::p3::brep_copy;
@@ -167,7 +168,8 @@ pub struct MassPropertyBehavior {
     pub face_volume: u32,
     /// Not upstream: whether each volume-bounding face is closed onto its edges' curves and
     /// vertices (#16735), as every measure is. Off only for [`brep_clearly_encloses_volume`],
-    /// which still makes the UV trims the closure would.
+    /// which still makes the UV trims the closure would, and then integrates by the 5-point
+    /// rule ([`IsoLine::rough`]).
     pub close_gaps: bool,
 }
 impl Default for MassPropertyBehavior {
@@ -662,13 +664,14 @@ pub fn face_properties(
         thickness,
         flags,
         false,
+        false,
     )
 }
 
 /// [`face_properties`], or with `closed` as [`brep_properties`] integrates the faces it
 /// closes (#16735): over the loops closed ([`closed_boundary`]), on the surface continued
 /// past the domain its evaluation clamps to where its trims leave it and the continuation
-/// is certified ([`Unclamped`]).
+/// is certified ([`Unclamped`]). With `rough`, by [`rough_volume`]'s rule.
 #[allow(clippy::too_many_arguments)] // face_properties' inputs and the scope
 fn face_properties_in(
     k: &Kernel,
@@ -681,6 +684,7 @@ fn face_properties_in(
     thickness: f64,
     flags: u64,
     closed: bool,
+    rough: bool,
 ) -> Result<PreciseProperties> {
     valid_flags(flags)?;
     valid_accuracy(accuracy)?;
@@ -711,7 +715,7 @@ fn face_properties_in(
     } else {
         None
     };
-    boundary_properties(
+    boundary_properties_by(
         k,
         surface,
         &trims,
@@ -723,6 +727,7 @@ fn face_properties_in(
         estimated_area,
         thickness,
         flags,
+        rough,
     )
 }
 /// Not upstream: the move by whole periods that puts a face's `trims` onto its B-spline
@@ -939,7 +944,13 @@ struct IsoLine<'a> {
     /// the v range over which every iso-u line is straight between the surface's v knots
     /// ([`straight_iso_lines`]), each piece then read off its two ends
     straight_v: Option<(f64, f64)>,
+    /// whether both levels take the 5-point rule ([`rough_volume`]'s, whose accuracy one
+    /// piece of it meets on nearly every span), its estimate held to [`ROUGH_ESTIMATE`]
+    rough: bool,
 }
+
+/// [`kronrod_integrate_with`] by the 5-point rule ([`KRONROD5_NODES`]).
+const KRONROD5: KronrodRule = (&KRONROD5_NODES, &KRONROD5_WEIGHTS, &GAUSS2_WEIGHTS);
 
 impl<'a> IsoLine<'a> {
     /// The integrand up the iso-u line at `u` over its piece `v0..v1`, which has no v knot
@@ -1114,6 +1125,10 @@ fn trim_integrand(
         };
         if iso.polynomial || eval.is_polynomial() {
             gauss3_integrate(k, (v0, v1), dy, &mut integrand)?;
+        } else if iso.rough {
+            let ab = (v0, v1);
+            let (accuracy, scale) = (iso.accuracy, iso.scale);
+            kronrod_integrate_with(KRONROD5, k, ab, accuracy, scale, dy, &mut integrand)?;
         } else {
             kronrod15_integrate(k, v0, v1, iso.accuracy, iso.scale, dy, &mut integrand)?;
         }
@@ -1178,6 +1193,17 @@ const GAUSS7_WEIGHTS: [f64; 8] = [
     0.129_484_966_168_869_693_270_611_432_679_082,
     0.0,
 ];
+/// The 5-point Gauss-Kronrod rule on `[-1, 1]` and its embedded 2-point Gauss rule, laid out
+/// as [`KRONROD_NODES`] is: the nodes `0, ±1/sqrt(3), ±sqrt(6/7)` (the Gauss nodes the middle
+/// pair), their Kronrod weights `28/45, 27/55, 98/495`, and the Gauss weights. The Kronrod
+/// rule integrates polynomials of degree 7 exactly, the Gauss rule degree 3.
+const KRONROD5_NODES: [f64; 3] = [
+    0.0,
+    0.577_350_269_189_625_764_509_148_780_501_957,
+    0.925_820_099_772_551_461_566_566_776_583_999,
+];
+const KRONROD5_WEIGHTS: [f64; 3] = [28.0 / 45.0, 27.0 / 55.0, 98.0 / 495.0];
+const GAUSS2_WEIGHTS: [f64; 3] = [0.0, 1.0, 0.0];
 /// A Gauss-Kronrod rule as [`kronrod_integrate_with`] takes it: its nodes on `[0, 1]` (the
 /// first `0`, each other one used at `±x`), their Kronrod weights and their Gauss weights.
 type KronrodRule = (&'static [f64], &'static [f64], &'static [f64]);
@@ -1454,11 +1480,43 @@ pub fn boundary_properties(
     domain: &Extent2d,
     face_box: &Extent3d,
     orientation: OrientType,
+    accuracy: f64,
+    origin: Point3,
+    estimated_area: f64,
+    thickness: f64,
+    flags: u64,
+) -> Result<PreciseProperties> {
+    boundary_properties_by(
+        k,
+        surface,
+        trims,
+        domain,
+        face_box,
+        orientation,
+        accuracy,
+        origin,
+        estimated_area,
+        thickness,
+        flags,
+        false,
+    )
+}
+
+/// [`boundary_properties`], by [`rough_volume`]'s rule with `rough` ([`IsoLine::rough`]).
+#[allow(clippy::too_many_arguments)] // boundary_properties' inputs and the rule
+fn boundary_properties_by(
+    k: &Kernel,
+    surface: &Surface,
+    trims: &[Curve],
+    domain: &Extent2d,
+    face_box: &Extent3d,
+    orientation: OrientType,
     mut accuracy: f64,
     origin: Point3,
     estimated_area: f64,
     thickness: f64,
     flags: u64,
+    rough: bool,
 ) -> Result<PreciseProperties> {
     // the moment groups' extra length dimensions
     const POWERS: [u32; 8] = [1, 2, 2, 2, 2, 3, 3, 3];
@@ -1551,10 +1609,15 @@ pub fn boundary_properties(
         origin,
         thickness,
         layout: &layout,
-        accuracy: accuracy / 10.0,
+        accuracy: if rough {
+            ROUGH_ESTIMATE
+        } else {
+            accuracy / 10.0
+        },
         scale: &scale,
         polynomial: polynomial_iso_lines(surface, trims, base_v, thickness),
         straight_v: straight_iso_lines(k, surface, thickness)?,
+        rough,
     };
 
     let bands = Bands {
@@ -1713,6 +1776,9 @@ fn integrate_piece(
                 |t: f64, dy: &mut [f64]| trim_integrand(k, iso, trim, base, t, &mut scratch, dy);
             if iso.polynomial && straight(trim) {
                 gauss3_integrate(k, (a, b), out, &mut integrand)
+            } else if iso.rough {
+                let (accuracy, scale) = (iso.accuracy, iso.scale);
+                kronrod_integrate_with(KRONROD5, k, (a, b), accuracy, scale, out, &mut integrand)
             } else {
                 kronrod_integrate(k, a, b, iso.accuracy, iso.scale, out, &mut integrand)
             }
@@ -1783,7 +1849,13 @@ fn sum_pieces(
         // the integrand itself does. A step's error estimate is the leading term of an
         // expansion that holds only where the integrand is smooth across the step.
         // Also at its crossings of the bands' floors, where its iso-u base changes.
-        let knots = trim_curve_breaks(k, trim, iso.surface, v_lines)?;
+        let mut knots = trim_curve_breaks(k, trim, iso.surface, v_lines)?;
+        // (a straight trim of a plane is taken by one 3-point Gauss piece between its knots,
+        // `integrate_piece`: exact there, with no estimate that would halve a piece across a
+        // corner, so it keeps every knot)
+        if iso.rough && !banded && !(iso.polynomial && straight(trim)) {
+            knots = fewer_breaks(&knots);
+        }
         let mut u_at = Vec::new();
         if banded {
             for &t in &knots {
@@ -1895,6 +1967,37 @@ fn sum_pieces(
         }
     }
     Ok(y)
+}
+
+/// The estimate, as a share of a piece's value or its error scale, at which [`rough_volume`]
+/// takes a piece. The estimate is the 2-point rule's error, not the 5-point value's: over a
+/// quarter turn of a round (half a period of the cosine) the first is 3e-2 and the second
+/// 1e-4, far within [`ROUGH_ACCURACY`].
+const ROUGH_ESTIMATE: f64 = 5e-2;
+
+/// The most pieces [`rough_volume`] starts a trim with.
+const ROUGH_PIECES: usize = 4;
+
+/// The breaks [`rough_volume`] starts a trim's pieces at, of all its `breaks`: evenly many
+/// between each two, the ends included. Only for a trim whose pieces are halved by their
+/// estimate, never for one a fixed rule takes knot by knot. A fitted trim has a knot every few degrees, across
+/// which it is smooth, and a piece whose estimate is over the accuracy, at a break left out or
+/// anywhere else, is halved as any other.
+fn fewer_breaks(breaks: &[f64]) -> Vec<f64> {
+    let last = breaks.len().saturating_sub(1);
+    // the fewest breaks to a piece that cover them all in `ROUGH_PIECES`
+    let every = (1..=last)
+        .find(|n| n.saturating_mul(ROUGH_PIECES) >= last)
+        .unwrap_or(1);
+    let mut next = 0_usize;
+    let mut few = Vec::new();
+    for (i, &t) in breaks.iter().enumerate() {
+        if i == next || i == last {
+            few.push(t);
+            next = i.saturating_add(every);
+        }
+    }
+    few
 }
 
 /// The fewest pieces [`pieces_beside`] integrates beside each other.
@@ -3012,6 +3115,7 @@ fn face_summands(
             if separating { 0.0 } else { mass.y },
             PPF_ALL,
             true,
+            !behavior.close_gaps,
         )?;
         if !separating {
             summands.push(Summand::All(delta, mass.x));
@@ -3636,6 +3740,7 @@ fn face_area_in(k: &Kernel, b: &mut QueryTopology<'_>, f: FaceId, accuracy: f64)
         0.0,
         PPF_AREA,
         false,
+        false,
     )?
     .area
     .abs())
@@ -3716,6 +3821,7 @@ fn face_centroid_in(
         area_estimate(&bbox),
         0.0,
         PPF_AREA | PPF_AREA_FIRST_MOMENTS,
+        false,
         false,
     )?;
     if p.area.abs() < EFF_ZERO {
@@ -3900,25 +4006,51 @@ pub fn brep_volume(
     .volume)
 }
 
-/// The accuracy [`rough_volume`] integrates at.
+/// The accuracy [`rough_volume`] asks for; its faces' pieces are held to [`ROUGH_ESTIMATE`].
 const ROUGH_ACCURACY: f64 = 1e-2;
+
+/// How far [`rough_volume`] lets a round's net be from its surface, as a share of the body's
+/// box's shortest side. The faces then move by that much at most, and the volume by it times
+/// their area: for a body whose faces cover its box's sides a few times over, a share of the
+/// box's volume of about a thousandth, a tenth of what [`CLEARLY_ENCLOSES`] asks.
+const ROUGH_NET: f64 = 1e-4;
 
 /// Not upstream: about how much volume `b` encloses, integrated about the middle of `bbox`. Each
 /// face is integrated to its own trims, not closed onto its edges
 /// ([`MassPropertyBehavior::close_gaps`]): that is most of a measure's work on rounds. What lies
 /// between the faces and their edges is missing, so the error grows with the edges' tolerances
 /// and has no bound here: a value near zero, of either sign, decides nothing.
+///
+/// A round's exact surface solves a section of the round for every line the integration reads
+/// it along, most of the time this took; its spline net, within its certified bound of that
+/// surface, answers instead ([`NetScope`]) where the bound is at most [`ROUGH_NET`] of the
+/// box's shortest side. The body's UV trims are made before that, on the exact surfaces, as
+/// every measure makes them.
 fn rough_volume(k: &Kernel, b: &mut QueryTopology<'_>, bbox: &Extent3d) -> Result<f64> {
     let store = AttributeStore::default();
+    let behavior = MassPropertyBehavior {
+        close_gaps: false,
+        ..MassPropertyBehavior::default()
+    };
+    let size = bbox.size();
+    let mut nets = ROUGH_NET * size.x.min(size.y).min(size.z);
+    if let QueryTopology::Mutable(_) = b {
+        if !matches!(missing_uv_trim(b, None), Ok(None)) {
+            let mass = Vec3::new(behavior.density, behavior.face_thickness, 0.0);
+            let faces = faces(b)?;
+            if make_trims_in_face_order(k, b, &faces, mass, behavior).is_err() {
+                // (the integration then makes them face by face, and fails where that fails)
+                nets = 0.0;
+            }
+        }
+    }
+    let _nets = NetScope::within(k, nets);
     let properties = properties_in_box(
         k,
         b,
         ROUGH_ACCURACY,
         bbox.mid(),
-        MassPropertyBehavior {
-            close_gaps: false,
-            ..MassPropertyBehavior::default()
-        },
+        behavior,
         &PropertyAttributes {
             store: &store,
             key_of: &|_| ObjectKey(0),
@@ -4652,6 +4784,7 @@ fn faces_area_about(
             0.0,
             flags,
             false,
+            false,
         )?;
         // |area|, as `SmApiFaceComputeArea` takes it; the first moments flip with it
         area += p.area.abs();
@@ -4969,6 +5102,7 @@ mod tests {
                 scale: &[],
                 polynomial: false,
                 straight_v: Some((lo, hi)),
+                rough: false,
             };
             let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
             let mut breaks = vec![lo];
@@ -5263,6 +5397,7 @@ mod tests {
             scale: &scale,
             polynomial: false,
             straight_v: None,
+            rough: false,
         };
         let trim = Curve::from(crate::curve::line::Line::from_points(
             Point3::new(0.5, f64::NAN, 0.0),
@@ -5992,6 +6127,145 @@ mod tests {
             p::create_sphere(k, Point3::new(1.0, 2.0, -3.0), 2.0).unwrap(),
             p::create_torus(k, Point3::new(3.0, 0.0, -1.0), 4.0, 1.0).unwrap(),
         ]
+    }
+
+    /// The 5-point rule's one piece is exact to degree 7, and its 2-point rule to degree 3: on
+    /// `x^3` over `[0, 2]` it takes one piece at any accuracy, on `x^7` one at a loose one, and
+    /// it halves where the 2-point rule is off by more than the accuracy.
+    #[test]
+    fn the_five_point_rule_is_exact_to_degree_seven() {
+        let k = Kernel::default();
+        let take = |power: i32, accuracy: f64| {
+            let (mut y, mut reads) = ([0.0], 0);
+            let f = |x: f64, d: &mut [f64]| {
+                reads += 1;
+                d[0] = det::powf(x, f64::from(power));
+                Ok(())
+            };
+            kronrod_integrate_with(KRONROD5, &k, (0.0, 2.0), accuracy, &[1.0], &mut y, f).unwrap();
+            (y[0], reads)
+        };
+        for (power, accuracy) in [(0, 1e-12), (3, 1e-12), (7, 1.0)] {
+            let (value, reads) = take(power, accuracy);
+            let want = f64::from(2 << power) / f64::from(power + 1);
+            assert!((value - want).abs() <= 1e-13 * want, "{power}: {value}");
+            assert_eq!(reads, 5, "{power}");
+        }
+        assert!(take(7, 1e-6).1 > 5);
+        // half a period of the cosine, as over a quarter turn of a round
+        let (mut y, mut reads) = ([0.0], 0);
+        let f = |x: f64, d: &mut [f64]| {
+            reads += 1;
+            d[0] = det::cos(x);
+            Ok(())
+        };
+        let turn = (-0.5 * PI, 0.5 * PI);
+        kronrod_integrate_with(KRONROD5, &k, turn, ROUGH_ESTIMATE, &[0.0], &mut y, f).unwrap();
+        assert_eq!(reads, 5);
+        assert!((y[0] - 2.0).abs() < 2e-4, "{}", y[0]);
+    }
+
+    /// At most four pieces, ends kept, and no break moved or made.
+    #[test]
+    fn a_rough_volume_starts_a_trim_with_few_pieces() {
+        for n in 0..60_usize {
+            let breaks: Vec<f64> = (0..n).map(|i| (i * i) as f64).collect();
+            let few = fewer_breaks(&breaks);
+            assert_eq!((few.first(), few.last()), (breaks.first(), breaks.last()));
+            assert!(few.windows(2).all(|p| p[0] < p[1]) && few.iter().all(|t| breaks.contains(t)));
+            assert!(few.len() <= ROUGH_PIECES + 1, "{n} breaks: {few:?}");
+            if n <= ROUGH_PIECES + 1 {
+                assert_eq!(few, breaks);
+            }
+        }
+    }
+
+    /// A flat face whose one trim, of degree 1, goes round the whole outline: an L of six corners
+    /// and a comb of twenty. By [`rough_volume`]'s rule too, the area is the outline's (the
+    /// shoelace formula's), and so is the volume below the plane `z = 1`: a piece across a
+    /// corner would be read by a rule exact only between two knots (28 for the L's 51).
+    #[test]
+    fn a_rough_volume_keeps_every_corner_of_a_flat_faces_trim() {
+        use crate::nurbs::b_spline_curve::p1::{
+            BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+        };
+        use crate::surface::plane::p1::Plane;
+        let k = Kernel::default();
+        let mut plane = Plane::from_normal(Point3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, 1.0));
+        plane.set_out_of_bounds_enabled(true);
+        let surface = Surface::from(plane);
+        let l = [
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 3.0),
+            (3.0, 3.0),
+            (3.0, 10.0),
+            (0.0, 10.0),
+        ];
+        let mut comb = vec![(0.0, 0.0), (9.0, 0.0)];
+        for tooth in (0..5).rev() {
+            let x = 2.0 * f64::from(tooth);
+            comb.extend([(x + 1.0, 8.0), (x, 8.0)]);
+            if tooth > 0 {
+                comb.extend([(x, 1.0), (x - 1.0, 1.0)]);
+            }
+        }
+        for (outline, area) in [(l.to_vec(), 51.0), (comb, 44.0)] {
+            let mut points: Vec<Point3> = outline
+                .iter()
+                .map(|&(x, y)| Point3::new(x, y, 0.0))
+                .collect();
+            points.push(points[0]);
+            let shoelace: f64 = points
+                .windows(2)
+                .map(|p| 0.5 * (p[0].x * p[1].y - p[1].x * p[0].y))
+                .sum();
+            assert!((shoelace - area).abs() < 1e-12, "{shoelace}");
+            let knots: Vec<f64> = (0..points.len()).map(|i| i as f64).collect();
+            let mut multiplicities = vec![1; points.len()];
+            multiplicities[0] = 2;
+            multiplicities[points.len() - 1] = 2;
+            let trim = Curve::from(
+                BSplineCurve::create_canonical(&CanonicalData {
+                    dim: 2,
+                    degree: 1,
+                    control_points: &points,
+                    form: BSplineCurveForm::default(),
+                    knot_multiplicities: &multiplicities,
+                    knots: &knots,
+                    knot_type: KnotType::default(),
+                    weights: None,
+                    trim: None,
+                })
+                .unwrap(),
+            );
+            for rough in [false, true] {
+                let m = boundary_properties_by(
+                    &k,
+                    &surface,
+                    std::slice::from_ref(&trim),
+                    &Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0),
+                    &Extent3d::from_points(
+                        Point3::new(0.0, 0.0, 1.0),
+                        Point3::new(10.0, 10.0, 1.0),
+                    ),
+                    OrientType::Same,
+                    ROUGH_ACCURACY,
+                    Point3::ZERO,
+                    100.0,
+                    0.0,
+                    PPF_AREA | crate::topology::face::p2::PPF_VOLUME,
+                    rough,
+                )
+                .unwrap();
+                assert!((m.area.abs() - area).abs() < 1e-9, "{rough}: {}", m.area);
+                assert!(
+                    (m.volume.abs() - area).abs() < 1e-9,
+                    "{rough}: {}",
+                    m.volume
+                );
+            }
+        }
     }
 
     /// [`rough_volume`] of the primitives, whose faces meet their edges exactly, is their volume
