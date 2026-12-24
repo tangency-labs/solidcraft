@@ -8262,6 +8262,7 @@ fn a_step_export_to_an_stpx_path_is_refused_and_writes_nothing() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// #31153: `instance_suffix: false` omits the `:1`, `:2` occurrence index suffix on exported STEP
 /// assembly occurrence names while preserving clean base names (including component names that
 /// themselves contain `:n`), keeping `:n` as the default.
