@@ -124,32 +124,86 @@ impl Form {
     }
 
     /// The kept expressions, those of the accepted Form behind an open tool and of every Undo and
-    /// Redo state included, with each reference `lookup` knows renamed. Returns how many changed;
-    /// a refusal changes nothing.
-    pub(crate) fn rename_driven<'a>(&mut self, lookup: &dyn Fn(&str) -> Option<&'a str>) -> Result<usize> {
-        let mut renamed = self.clone();
-        let mut n = rename_shifts(&mut renamed.driven, lookup)?;
-        if let Some(original) = &mut renamed.tool_original {
-            n += std::sync::Arc::make_mut(original).rename_driven(lookup)?;
+    /// Redo state included, each as `rewrite` gives it (`None` leaves it). Returns how many
+    /// changed; a refusal changes nothing.
+    fn rewrite_driven(&mut self, rewrite: &dyn Fn(&Expr) -> Result<Option<Expr>>) -> Result<usize> {
+        let mut rewritten = self.clone();
+        let mut n = rewrite_shifts(&mut rewritten.driven, rewrite)?;
+        if let Some(original) = &mut rewritten.tool_original {
+            n += std::sync::Arc::make_mut(original).rewrite_driven(rewrite)?;
         }
-        for state in renamed.undo.iter_mut().chain(&mut renamed.redo).filter(|state| !state.driven.is_empty()) {
-            n += rename_shifts(&mut std::sync::Arc::make_mut(state).driven, lookup)?;
+        for state in rewritten.undo.iter_mut().chain(&mut rewritten.redo).filter(|state| !state.driven.is_empty()) {
+            n += rewrite_shifts(&mut std::sync::Arc::make_mut(state).driven, rewrite)?;
         }
         if n > 0 {
-            renamed.revision = renamed.revision.wrapping_add(1);
-            *self = renamed;
+            rewritten.revision = rewritten.revision.wrapping_add(1);
+            *self = rewritten;
         }
         Ok(n)
     }
 
+    /// Every kept expression with each reference `lookup` knows renamed. Returns how many changed;
+    /// a refusal changes nothing.
+    pub(crate) fn rename_driven<'a>(&mut self, lookup: &dyn Fn(&str) -> Option<&'a str>) -> Result<usize> {
+        self.rewrite_driven(&|by| {
+            let updated = doc::expr::rename_references(by, lookup);
+            if updated.len() > MAX_EXPRESSION {
+                return Err(error("renaming would make an expression of the open Edit Face longer than 4096 bytes"));
+            }
+            Ok((updated != by.as_str()).then(|| updated.into()))
+        })
+    }
+
+    /// Every kept expression with the size it had in `was`, now that the design is `now`, in
+    /// another unit: a number the design's unit gave its size gets that unit, as the features'
+    /// numbers do. Refused, with nothing changed, where it can't be written in (`max(w, 1)`).
+    pub(crate) fn keep_driven_units(&mut self, was: &doc::Document, now: &doc::Document) -> Result<()> {
+        use doc::expr::{Kind, eval_with_units_given, is_literal, length_unit_or_mm, unit_info};
+        let unit = length_unit_or_mm(&was.units);
+        let Some((_, scale)) = unit_info(unit).filter(|_| self.keeps_expressions()) else { return Ok(()) };
+        let (values, before, after) = (now.param_values().0, was.evaluation_values(), now.evaluation_values());
+        let look = |name: &str| values.get(name).copied().ok_or_else(|| doc::DocError::Expr(format!("unknown parameter `{name}`")));
+        self.rewrite_driven(&|by| {
+            // One that doesn't read is left for Finish to report.
+            let Some(size) = doc::Document::eval_as_features(&before, by, Kind::Length).ok().filter(|_| !is_literal(by)) else {
+                return Ok(None);
+            };
+            let written = crate::cmd::length_with_unit(by, unit, scale, &values);
+            let kept = written.as_deref().unwrap_or(by);
+            let same = |mm: f64| (mm - size).abs() <= 1e-9 * size.abs().max(1.0);
+            if eval_with_units_given(kept, &look).is_none() || !doc::Document::eval_as_features(&after, kept, Kind::Length).is_ok_and(same) {
+                return Err(error(format!(
+                    "the open Edit Face moves points by `{by}`, where a number is read in the design's unit: undo that move and give the number its unit, or finish or cancel Edit Face first"
+                )));
+            }
+            Ok(written.map(Expr::from))
+        })?;
+        Ok(())
+    }
+
+    /// A kept expression with a number read in the design's unit, where `next` has another unit
+    /// than `now`.
+    pub(crate) fn driven_unit_lost(&self, now: &doc::Document, next: &doc::Document) -> Option<String> {
+        use doc::expr::{eval_with_units_given, is_literal, length_unit_or_mm};
+        if !self.keeps_expressions() || length_unit_or_mm(&now.units) == length_unit_or_mm(&next.units) {
+            return None;
+        }
+        let values = next.param_values().0;
+        let look = |name: &str| values.get(name).copied().ok_or_else(|| doc::DocError::Expr(format!("unknown parameter `{name}`")));
+        self.find_driven(&|by| !is_literal(by) && eval_with_units_given(by, &look).is_none_or(|value| value.unitless()))
+    }
+
+    /// The first kept expression, in this state or one Undo or Redo brings back, that `test` holds for.
+    fn find_driven(&self, test: &dyn Fn(&Expr) -> bool) -> Option<String> {
+        let find = |shifts: &[DrivenShift]| shifts.iter().flat_map(|shift| &shift.by).find(|by| test(by)).map(|by| by.to_string());
+        find(&self.driven)
+            .or_else(|| self.undo.iter().chain(&self.redo).find_map(|state| find(&state.driven)))
+            .or_else(|| self.tool_original.as_deref().and_then(|form| form.find_driven(test)))
+    }
+
     /// Whether a kept expression, in this state or one Undo or Redo brings back, names `parameter`.
     pub(crate) fn driven_uses(&self, parameter: &str) -> bool {
-        let uses = |shifts: &[DrivenShift]| {
-            shifts.iter().flat_map(|shift| &shift.by).any(|by| doc::expr::references(by).iter().any(|name| name == parameter))
-        };
-        uses(&self.driven)
-            || self.undo.iter().chain(&self.redo).any(|state| uses(&state.driven))
-            || self.tool_original.as_deref().is_some_and(|form| form.driven_uses(parameter))
+        self.find_driven(&|by| doc::expr::references(by).iter().any(|name| name == parameter)).is_some()
     }
 
     /// A parameter the kept expressions name that `next` doesn't have, or has in another's place
@@ -191,15 +245,11 @@ impl Form {
 /// The most bytes of one kept expression.
 pub(super) const MAX_EXPRESSION: usize = 4096;
 
-fn rename_shifts<'a>(shifts: &mut [DrivenShift], lookup: &dyn Fn(&str) -> Option<&'a str>) -> Result<usize> {
+fn rewrite_shifts(shifts: &mut [DrivenShift], rewrite: &dyn Fn(&Expr) -> Result<Option<Expr>>) -> Result<usize> {
     let mut n = 0;
     for by in shifts.iter_mut().flat_map(|shift| &mut shift.by) {
-        let updated = doc::expr::rename_references(by, lookup);
-        if updated.len() > MAX_EXPRESSION {
-            return Err(error("renaming would make an expression of the open Edit Face longer than 4096 bytes"));
-        }
-        if updated != by.as_str() {
-            *by = updated.into();
+        if let Some(updated) = rewrite(by)? {
+            *by = updated;
             n += 1;
         }
     }

@@ -715,6 +715,76 @@ fn an_open_edit_face_follows_its_parameters_name() {
     box_is(&s, "rise 5", 1500.0);
 }
 
+/// The design's unit changed while Edit Face is open: a kept number keeps the size it had, in a
+/// move Undo took back and on a turned body too. The box's top goes up by `lift + 1`: 2 mm and 1
+/// mm (1300 mm3), or 2 mm and 1 inch (100 mm2 x 37.4 mm); with `lift` at 5 mm later, 3 more.
+#[test]
+fn an_open_edit_face_keeps_its_size_when_the_design_units_change() {
+    for (from, to, tall) in [("mm", "in", 13.0), ("mm", "cm", 13.0), ("in", "mm", 37.4), ("in", "ft", 37.4)] {
+        for undone in [false, true] {
+            let mut s = Session::default();
+            box_and_lift(&mut s);
+            run(&mut s, "document.units", json!({"units": from}));
+            run(&mut s, "form.edit_face", json!({"face": TOP, "body": "Box", "freeform": true}));
+            run(&mut s, "form.edit_face.move", json!({"vertices": [0, 1, 2, 3], "by": [0, 0, "lift + 1"], "points": "control"}));
+            if undone {
+                run(&mut s, "form.prototype.undo", json!({}));
+            }
+            run(&mut s, "document.units", json!({"units": to}));
+            if undone {
+                run(&mut s, "form.prototype.redo", json!({}));
+            }
+            let when = format!("{from} to {to}, undone {undone}");
+            assert_eq!(s.forms_prototype.as_ref().unwrap().driven[0].by[2].to_string(), format!("lift + 1 {from}"), "{when}");
+            run(&mut s, "form.prototype.commit", json!({}));
+            box_is(&s, &when, 100.0 * tall);
+            set_lift(&mut s, "5 mm");
+            box_is(&s, &when, 100.0 * (tall + 3.0));
+        }
+    }
+}
+
+/// A count is a length in the design's unit too. A number whose unit can't be written in refuses
+/// the change of units, and so does an Undo or Redo over one: nothing is changed by it.
+#[test]
+fn a_change_of_units_that_would_resize_an_open_edit_face_is_refused() {
+    let open = |s: &mut Session, by: &str| {
+        run(s, "form.edit_face", json!({"face": TOP, "body": "Box", "freeform": true}));
+        run(s, "form.edit_face.move", json!({"vertices": [0, 1, 2, 3], "by": [0, 0, by], "points": "control"}));
+    };
+    let kept = |s: &Session| s.forms_prototype.as_ref().unwrap().driven[0].by[2].to_string();
+    let mut s = Session::default();
+    box_and_lift(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "3", "unit": ""}));
+    open(&mut s, "n");
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "form.prototype.commit", json!({}));
+    box_is(&s, "n", 1300.0);
+
+    let mut s = Session::default();
+    box_and_lift(&mut s);
+    open(&mut s, "max(lift, 1)");
+    let changed = s.execute("document.units", &json!({"units": "in"}));
+    assert!(changed.is_err_and(|e| e.to_string().contains("`max(lift, 1)`")));
+    assert_eq!((s.doc.units.as_str(), kept(&s).as_str()), ("mm", "max(lift, 1)"));
+
+    // mm, then inches, then Edit Face: Undo would make the inch a millimetre.
+    let mut s = Session::default();
+    box_and_lift(&mut s);
+    run(&mut s, "document.units", json!({"units": "in"}));
+    open(&mut s, "lift + 1");
+    let undone = s.execute("edit.undo", &json!({}));
+    assert!(undone.is_err_and(|e| e.to_string().contains("`lift + 1`")));
+    assert_eq!((s.doc.units.as_str(), kept(&s).as_str()), ("in", "lift + 1"));
+    // With its unit written it reads the same either way, so Undo goes on.
+    run(&mut s, "form.prototype.close", json!({}));
+    open(&mut s, "lift + 1 in");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.units, "mm");
+    run(&mut s, "form.prototype.commit", json!({}));
+    box_is(&s, "undone", 3740.0);
+}
+
 /// A cage point half a millimetre from the farthest place one may be still moves back in by an
 /// expression, and a move past it is refused.
 #[test]
@@ -779,6 +849,23 @@ fn a_row_a_column_and_a_region_move_the_points_they_name() {
         assert!(refused(&mut s, json!({"face": ON_PANEL, "moves": [wrong]})).contains("`moves` must list"), "{wrong}");
     }
     assert_eq!((s.doc.features.len(), world_net(&s)), (features, before), "nothing was changed");
+}
+
+/// A net that closes to a point (a sphere, a cone with its tip) has a line of points tied into one,
+/// which lies on every column. Edit Face doesn't open it as a cage, so the window's Row, Column and
+/// Region never meet one.
+#[test]
+fn a_face_whose_net_closes_to_a_point_does_not_open_in_form_mode() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 10, "body_name": "Ball"}));
+    run(&mut s, "solid.cone", json!({"base": [50, 0, 0], "radius": 10, "height": 10, "body_name": "Tip"}));
+    for (body, at) in [("Ball", [10.0, 0.0, 0.0]), ("Tip", [55.0, 0.0, 5.0])] {
+        let points = edit_points(&mut s, body, at);
+        let (_, tip) = points.iter().find(|(_, p)| points.iter().filter(|(_, q)| near(*p, *q)).count() > 2).unwrap();
+        assert!(near(*tip, [if body == "Tip" { 50.0 } else { 0.0 }, 0.0, tip[2]]) && (tip[2].abs() - 10.0).abs() < 1e-9, "{body}: {tip:?}");
+        let opened = s.execute("form.edit_face", &json!({"face": at, "body": body, "freeform": true}));
+        assert!(opened.is_err_and(|e| e.to_string().contains("closes to a point")) && s.forms_prototype.is_none(), "{body}");
+    }
 }
 
 /// The line round the top of a cylinder's side moves with one pick, its seam's two points as one:
