@@ -760,6 +760,10 @@ pub struct SurfaceIntersector<'s> {
     pub(crate) start_points: Vec<TsectId>,
     /// `m_vThroughPoints`.
     pub(crate) through_points: Vec<TsectId>,
+    /// Not upstream (#38848): where the curves of a whole intersection start on the domains'
+    /// boundaries, for [`super::tangent_tracer::branches_pass_beside`]; `None` in every other
+    /// trace, which does not ask it.
+    pub(crate) boundary_starts: Option<Vec<Point3>>,
     /// Touching points [`SurfaceIntersector::find_boundary_start_points`] left out
     /// because a start point lies on them: added at the end of `DoIntersection` when
     /// no curve found covers them
@@ -990,6 +994,7 @@ impl<'s> SurfaceIntersector<'s> {
             curve_points: Vec::new(),
             start_points: Vec::new(),
             through_points: Vec::new(),
+            boundary_starts: None,
             deferred_touching: Vec::new(),
             advanced: false,
             knot_lines: None,

@@ -252,6 +252,7 @@ pub(crate) fn find_tangent_curves(
         tol,
         size,
     );
+    tr.starts = si.boundary_starts.clone().unwrap_or_default();
 
     // --- collect seeds (pairs: uv1, uv2)
     let mut seeds: Vec<[Point2; 2]> = Vec::new();

@@ -194,8 +194,12 @@ const ROUNDING_ULPS: f64 = 64.0;
 ///
 /// `false` where the two directions lie within 30 degrees of one line: the surfaces then run
 /// along each other, as a round does along its rail, and the point is one of that curve. `false`
-/// too where the gap is no more than rounding ([`ROUNDING_ULPS`]).
-pub(super) fn branches_pass_beside(e: &[TcSrfEval; 2], tol: f64) -> bool {
+/// too where the gap is no more than rounding ([`ROUNDING_ULPS`]), and where one of `starts`,
+/// the points where the curves start on the domains' boundaries, lies within the place where
+/// the surfaces are within `tol` of each other. There a surface's seam runs through the place (a
+/// sphere's, touched on it by a cylinder): its start points are put on the point itself or, a
+/// hair apart, on either branch, the traces end at them, and those say how the curves join.
+pub(super) fn branches_pass_beside(e: &[TcSrfEval; 2], tol: f64, starts: &[Vec3]) -> bool {
     let [first, second] = e;
     let normal = first.n;
     let e1 = unit(first.su);
@@ -232,7 +236,11 @@ pub(super) fn branches_pass_beside(e: &[TcSrfEval; 2], tol: f64) -> bool {
     // ulps of their coordinates and radii: 1e-12 at a radius of 10,000, which alone would part
     // the curves by 1e-4.
     let rounding = ROUNDING_ULPS * f64::EPSILON * (len(first.p) + 1.0 / across);
-    gap.abs() > rounding && 2.0 * gap.abs() > across * tol * tol
+    gap.abs() > rounding
+        && 2.0 * gap.abs() > across * tol * tol
+        && starts
+            .iter()
+            .all(|&s| (s - first.p).dot(s - first.p) * across > 2.0 * tol)
 }
 
 /// The constraints of [`TangentTracer::solve`] besides the contact rows
@@ -305,6 +313,9 @@ pub(crate) struct TangentTracer<'a> {
     pub sign: f64,
     /// `m_bTangent`: tangential curves (normals parallel), else crossing curves.
     pub tangent: bool,
+    /// Not the fork's (#38848): where the curves start on the domains' boundaries, for
+    /// [`branches_pass_beside`].
+    pub starts: Vec<Vec3>,
     /// `m_iFix2` / `m_dFix2`: a second parameter held on a domain boundary.
     fix2: Cell<Option<(usize, f64)>>,
     /// Not the fork's (#33606): [`Self::probe`] found a contact of higher order on the pair, so
@@ -341,6 +352,7 @@ impl<'a> TangentTracer<'a> {
             l: 0.05 * size,
             sign: 1.0,
             tangent: true,
+            starts: Vec::new(),
             fix2: Cell::new(None),
             higher_order: Cell::new(false),
             evals: Rc::new(RefCell::new(HashMap::new())),
@@ -534,7 +546,7 @@ impl<'a> TangentTracer<'a> {
         let (Some(e1), Some(e2)) = (self.eval(k, 0, u1, v1)?, self.eval(k, 1, u2, v2)?) else {
             return Ok(true);
         };
-        Ok(!branches_pass_beside(&[e1, e2], self.tol))
+        Ok(!branches_pass_beside(&[e1, e2], self.tol, &self.starts))
     }
 
     /// `Clamp`: both parameter pairs clamped to their domains.
