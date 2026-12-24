@@ -837,6 +837,7 @@ fn the_assistant_menu_deletes_the_saved_notes() {
     let (mut h, script) = shared_assistant_harness();
     let instance = InstanceId::new("assistant").unwrap();
     let action = ControlId::new("delete-notes").unwrap();
+    let show = ControlId::new("show-notes").unwrap();
     let find = |h: &crate::scenario::Harness, target: HostControlTarget| {
         let control = h.app.universal_panel_frame()?.controls.iter().find(|control| control.target == target)?.clone();
         let at = control.bounds.origin;
@@ -851,6 +852,10 @@ fn the_assistant_menu_deletes_the_saved_notes() {
         h.frames(3);
     };
 
+    // The notes open from the menu, with or without any; neither row is a header button.
+    let show_header = HostControlTarget::Pointer(HostPointerTarget::HeaderAction { instance: instance.clone(), action: show.clone() });
+    h.frames(3);
+    assert!(find(&h, show_header).is_none(), "not a header button");
     // Recording alone is nothing to delete.
     h.app.run("design_notes.record", json!({"on": true})).unwrap();
     h.frames(3);
@@ -858,6 +863,7 @@ fn the_assistant_menu_deletes_the_saved_notes() {
     let close = HostControlTarget::Shared { instance: instance.clone(), action: crate::panel_runtime::HostSharedAction::Close };
     assert!(find(&h, close).is_some(), "the menu is open");
     assert!(find(&h, row.clone()).is_none(), "no row without notes");
+    assert!(find(&h, HostControlTarget::Content { instance: instance.clone(), action: show }).is_some(), "the notes can be opened");
     toggle_menu(&mut h);
 
     save_notes(&mut h.app, 3);
@@ -880,7 +886,7 @@ fn the_assistant_menu_deletes_the_saved_notes() {
     assert!(script.calls().is_empty(), "the agent hears nothing of it");
 }
 
-/// The Assistant's own window has the same row, in a menu that is there only while there are notes.
+/// The Assistant's own window has the same rows: Design Notes always, the other with notes.
 #[test]
 fn the_popped_out_assistant_deletes_the_saved_notes() {
     use solidcraft_ui_registry::{handle_at, rect_of};
@@ -888,7 +894,13 @@ fn the_popped_out_assistant_deletes_the_saved_notes() {
     h.call("ui.agent_chat", json!({"popped": true}));
     h.frames(4);
     let window = rect_of("agent_chat:window").expect("the popped-out Assistant");
-    assert!(handle_at("agent_chat:more").is_none(), "no menu without notes");
+    let more = handle_at("agent_chat:more").expect("the header's menu");
+    click_at(&mut h, more, egui::PointerButton::Primary);
+    h.frames(3);
+    assert!(handle_at("agent_chat:delete_notes").is_none(), "nothing to delete");
+    click_handle(&mut h, "agent_chat:show_notes");
+    assert!(h.app.design_notes_window.is_some());
+    h.app.design_notes_window = None;
     save_notes(&mut h.app, 1);
     h.frames(3);
     let more = handle_at("agent_chat:more").expect("the header's menu");
@@ -898,7 +910,6 @@ fn the_popped_out_assistant_deletes_the_saved_notes() {
     assert!(any_drawn_contains(&h, "Delete saved notes (1)"));
     click_handle(&mut h, "agent_chat:delete_notes");
     assert!(h.app.session.doc.design_notes.entries.is_empty());
-    assert!(handle_at("agent_chat:more").is_none());
 }
 
 /// #33142 (review): the notes deleted while the agent works stay deleted: the turn's own note is

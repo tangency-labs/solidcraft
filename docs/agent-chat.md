@@ -616,7 +616,11 @@ load servers you configured for them:
   panel's header. Each note shows when it was made and by whom, the request, the reason, and what
   changed; a click on a feature's name selects the feature and brings it into view. **Show Notes**
   in a feature's menu lists only the notes that name it. **Add Note** writes one about the features
-  selected in the History, and each note can be edited or deleted. Each is one undo step.
+  selected in the History, or about that feature while **Show Notes** lists its notes, and each
+  note can be edited or deleted. Each is one undo step. A note you are writing waits when you
+  close the window or go to another design, until you keep or cancel it or close the design. If
+  the note you are editing is changed or deleted meanwhile, your text can be kept as a new note.
+  Cancelling a sketch, or the Assemble or Annotate mode, keeps the notes written in it.
 
 ## Custom instructions
 

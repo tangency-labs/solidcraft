@@ -30,7 +30,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("drawing_note")
         .contract(&ADD)
         .output(output_schema_for::<DesignNotesWritten>)
-        .params("text: what was decided and why, features?: [feature ids it is about] → entry. While the Assistant answers a message, the text becomes the reason in that message's own entry"),
+        .params("text: what was decided and why (may be empty with a request), request?: what was asked, features?: [feature ids it is about] → entry. While the Assistant answers a message, the text becomes the reason in that message's own entry"),
     CommandSpec::new("design_notes.clear", "Delete Saved Notes", crate::checked!("design_notes.clear", clear))
         .icon("delete")
         .contract(&CLEAR)
@@ -58,7 +58,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("edit")
         .contract(&UPDATE)
         .output(output_schema_for::<DesignNotesWritten>)
-        .params("id, text?: what was decided and why, request?: what was asked, features?: [feature ids it is about] → entry. What is left out stays; the features and parameters the turn changed always stay"),
+        .params("id, text?: what was decided and why (empty takes it out, of a note that still has a request, changes or features), request?: what was asked, features?: [feature ids it is about] → entry. What is left out stays; the features and parameters the turn changed always stay"),
 ];
 
 /// Turn recording on or off, or read it. Setting what it already is changes nothing (no undo step).
@@ -95,11 +95,13 @@ fn clear(s: &mut Session, p: &Value) -> Result<Value> {
 /// when its turn ends.
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "design_notes.add";
-    let DesignNotesAddParams { text, features } = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
-    let text = reason(CMD, &text)?;
+    let DesignNotesAddParams { text, request, features } = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    if text.trim().is_empty() && request.trim().is_empty() {
+        return Err(bad(CMD, "text is empty"));
+    }
     let about = linked(CMD, s, features, &[])?;
     let at = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    let id = s.doc_mut().design_notes.push(DesignNote { at, text, about, ..DesignNote::default() });
+    let id = s.doc_mut().design_notes.push(DesignNote { at, text, request, about, ..DesignNote::default() });
     written(CMD, s, id)
 }
 
@@ -110,7 +112,6 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
     let Some(was) = s.doc.design_notes.entries.iter().find(|e| e.id == id).cloned() else {
         return Err(bad(CMD, format!("there is no note {id}")));
     };
-    let text = text.map(|t| reason(CMD, &t)).transpose()?;
     // What the turn changed is listed as such already.
     let about = features.map(|f| linked(CMD, s, f.into_iter().filter(|id| !was.changed(*id)).collect(), &was.about)).transpose()?;
     let mut notes = s.doc.design_notes.clone();
@@ -120,6 +121,9 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
         note.about = about.unwrap_or_else(|| std::mem::take(&mut note.about));
     });
     if notes != s.doc.design_notes {
+        if notes.entries.iter().any(|e| e.id == id && says_nothing(e)) {
+            return Err(bad(CMD, "text is empty, and the note has nothing else: delete it with design_notes.delete"));
+        }
         s.doc_mut().design_notes = notes;
     }
     written(CMD, s, id)
@@ -140,10 +144,19 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(DesignNotesDeleted { deleted, entries: s.doc.design_notes.entries.len() }).map_err(|e| bad(CMD, e.to_string()))
 }
 
-/// A note's text, without the space around it: a note says something.
-fn reason(cmd: &str, text: &str) -> Result<String> {
-    let text = text.trim();
-    if text.is_empty() { Err(bad(cmd, "text is empty")) } else { Ok(text.to_owned()) }
+/// Whether a note has nothing to read: no text, no request, no change and no feature it is about.
+fn says_nothing(note: &DesignNote) -> bool {
+    note.text.is_empty() && note.request.is_empty() && note.about.is_empty() && !note.has_changes()
+}
+
+/// Put the design back to `doc` as a cancelled sketch or mode does, with the notes as they are now:
+/// a note is about the design's history, not part of what is cancelled (#33142). The step that
+/// Undo of the cancel goes back to holds the same notes.
+pub(super) fn restore_design(s: &mut Session, doc: std::sync::Arc<solidcraft_doc::Document>) {
+    let left = std::mem::replace(&mut s.doc, doc);
+    if left.design_notes != s.doc.design_notes {
+        s.doc_mut().design_notes = left.design_notes.clone();
+    }
 }
 
 /// The features a note is about, each once: ones the design has, or ones the note named already

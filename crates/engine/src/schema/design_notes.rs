@@ -39,8 +39,11 @@ pub struct DesignNotesClearParams {}
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DesignNotesAddParams {
-    /// What was decided and why (at most 4000 characters).
+    /// What was decided and why (at most 4000 characters); empty only with a request.
     pub text: String,
+    /// What was asked (at most 500 characters).
+    #[serde(default)]
+    pub request: String,
     /// The features it is about, by id.
     #[serde(default)]
     pub features: Vec<u64>,
@@ -53,7 +56,7 @@ pub struct DesignNotesAddParams {
 pub struct DesignNotesUpdateParams {
     /// The note's id, as `design_notes.list` gives it.
     pub id: u64,
-    /// What was decided and why.
+    /// What was decided and why; empty takes it out, of a note that still has something else.
     #[serde(default)]
     pub text: Option<String>,
     /// What was asked.
@@ -285,7 +288,7 @@ mod tests {
     #[test]
     fn a_design_note_is_added_changed_and_deleted_by_hand() {
         let mut s = Session::default();
-        assert_keys(input_schema_for::<DesignNotesAddParams>(), &["features", "text"]);
+        assert_keys(input_schema_for::<DesignNotesAddParams>(), &["features", "request", "text"]);
         assert_keys(input_schema_for::<DesignNotesUpdateParams>(), &["features", "id", "request", "text"]);
         assert_keys(input_schema_for::<DesignNotesDeleteParams>(), &["ids"]);
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
@@ -309,6 +312,16 @@ mod tests {
         assert_eq!(changed["entry"]["about"], json!(only_block), "what the turn changed is not listed twice");
         let changed = s.execute("design_notes.update", &json!({"id": id + 1, "request": ""})).unwrap();
         assert_eq!(changed["entry"]["request"], "", "a request can be taken out");
+        // An empty reason is taken out while the note has something else: changes, a request, features.
+        let emptied = s.execute("design_notes.update", &json!({"id": id + 1, "text": " "})).unwrap();
+        assert_eq!((&emptied["entry"]["text"], &emptied["entry"]["added"]), (&json!(""), &json!([4])));
+        s.execute("edit.undo", &json!({})).unwrap();
+        let emptied = s.execute("design_notes.update", &json!({"id": id, "text": ""})).unwrap();
+        assert_eq!((&emptied["entry"]["text"], &emptied["entry"]["about"]), (&json!(""), &json!([block])));
+        s.execute("edit.undo", &json!({})).unwrap();
+        let asked = s.execute("design_notes.add", &json!({"text": "", "request": "Make it stiffer"})).unwrap();
+        assert_eq!((&asked["entry"]["text"], &asked["entry"]["request"]), (&json!(""), &json!("Make it stiffer")));
+        s.execute("edit.undo", &json!({})).unwrap();
         let undo = s.undo.len();
         s.execute("design_notes.update", &json!({"id": id + 1, "text": "why"})).unwrap();
         assert_eq!(s.undo.len(), undo, "changing nothing adds no step");
@@ -319,7 +332,7 @@ mod tests {
             ("design_notes.add", json!({"text": "x", "features": [block + 1000]})),
             ("design_notes.update", json!({"id": 999, "text": "x"})),
             ("design_notes.update", json!({"id": id, "features": [block + 1000]})),
-            ("design_notes.update", json!({"id": id, "text": " "})),
+            ("design_notes.update", json!({"id": id, "text": " ", "features": []})),
             ("design_notes.delete", json!({"ids": [id, 999]})),
             ("design_notes.delete", json!({"ids": []})),
         ] {

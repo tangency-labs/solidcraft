@@ -1173,6 +1173,8 @@ pub struct SolveApp {
     pub sketch_report: Option<sketch_report::SketchReport>,
     /// The Design Notes window, when it is open (#33142).
     pub design_notes_window: Option<design_notes_window::DesignNotesWindow>,
+    /// The notes being written, each design's own (#33142).
+    pub design_note_drafts: design_notes_window::Drafts,
     /// The Inspect Design window, when it is open (#20662).
     pub design_report: Option<design_report::DesignReport>,
     /// The Bill of Materials window, when open.
@@ -1751,6 +1753,7 @@ impl SolveApp {
             pending_drawing_file: None,
             sketch_report: None,
             design_notes_window: None,
+            design_note_drafts: Default::default(),
             design_report: None,
             bom: None,
             material_card_review: None,
