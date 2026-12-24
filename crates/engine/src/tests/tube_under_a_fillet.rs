@@ -230,26 +230,28 @@ fn a_step_s_foot_is_not_rounded_only_as_high_as_its_flat_wall() {
     assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
 }
 
-/// A low step with a slot of 0.393 down behind its wall, 0.55 behind it, both long edges of the wall
-/// rounded by 8.378 at once. The slot starts beside the top edge's round, which leaves 0.18 of the
-/// flat wall. The round at the foot filled 6.19 mm³ of the slot with no message, because the check
-/// for that looked only as deep behind the wall as the top round ends.
+/// `fillet-filled-slot-behind-step-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run
+/// --save`): a low step with a slot 5.664 long and 0.393 wide down from 0.977 above the floor,
+/// 0.55 behind the wall, and both long edges of the wall rounded by 8.378 at once. The top edge's
+/// round leaves 0.18 of the flat wall, and the slot lies beside that round. The round at the foot
+/// filled 6.19 mm³ of it with no error: the check for that looked only as deep behind the wall as
+/// the top round ends. Opened, it is shown as saved, and the rebuild says it came out differently.
+/// Undo shows the rebuild: the fillet refused, and the part with its slot open.
 #[test]
 fn a_slot_beside_a_step_s_top_round_is_not_filled() {
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 10, "body_name": "A"}));
-    run(
-        &mut s,
-        "solid.box",
-        json!({"corner": [0, 1.973, 10], "length": 30, "width": 18.027, "height": 8.558, "operation": "join", "targets": ["A"]}),
-    );
-    run(
-        &mut s,
-        "solid.box",
-        json!({"corner": [10, 2.5267, 10.977], "length": 5.664, "width": 0.393, "height": 40, "operation": "cut", "targets": ["A"]}),
-    );
-    let before = volume(&mut s);
-    let said = s.execute("solid.fillet", &json!({"edges": [[5, 1.973, 10], [5, 1.973, 18.558]], "radius": 8.378})).unwrap_err().to_string();
-    assert!(said.contains("larger than the faces beside its edges allow"), "{said}");
-    assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-filled-slot-behind-step-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = volume(&mut s);
+    // the block and the step, less the slot from its floor to the step's top
+    let before = 30.0 * 20.0 * 10.0 + 30.0 * 18.027 * 8.558 - 5.664 * 0.393 * (18.558 - 10.977);
+    assert!(before - saved > 300.0, "saved with its fillet: {saved} against {before}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - saved).abs() < 1e-9, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    let errors: Vec<&String> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    assert_eq!(errors.len(), 1, "the fillet is refused: {errors:?}");
+    let rebuilt = volume(&mut s);
+    assert!((rebuilt - before).abs() < 1e-6, "{rebuilt} against {before}");
 }
