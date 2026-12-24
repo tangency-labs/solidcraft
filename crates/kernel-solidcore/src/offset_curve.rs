@@ -45,7 +45,7 @@ use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::tangent::across::SmoothFaces;
 use solidcore_record::Vec3;
 use solidcore_record::brep;
-use solidcraft_geom::Aabb3;
+use solidcraft_geom::{Aabb3, Vec3Geom};
 
 use crate::body::Body;
 use crate::iso::FaceTrims;
