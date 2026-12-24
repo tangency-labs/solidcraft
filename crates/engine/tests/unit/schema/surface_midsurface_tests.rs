@@ -343,6 +343,39 @@ fn a_wall_half_covered_by_a_pad_is_left_for_a_decision() {
     assert!(warning.contains("2 pairs need a decision"), "{warning}");
 }
 
+/// A bore of radius 0.33 runs along a whole wall 125.78 x 34.47, 2.43 thick, on a 125.78 x 67.71 x
+/// 3.86 plate: the wall is left for a decision, also where the bore breaks into a small recess. Only
+/// the plate's sheet beside the wall is built: 125.78 (67.71 - 2.43) = 8210.9184.
+#[test]
+fn a_bore_along_a_wall_is_seen_where_it_breaks_into_a_recess() {
+    let recess = (
+        "solid.box",
+        json!({"corner": [85.65, 31.64, 27.66], "length": 6.69, "width": 2.41, "height": 6.48, "operation": "cut", "targets": ["Part"]}),
+    );
+    let bore = (
+        "solid.cylinder",
+        json!({"base": [-1, 33.855, 33.25], "axis": "X", "radius": 0.33, "height": 127.78, "operation": "cut", "targets": ["Part"]}),
+    );
+    for changes in [vec![bore.clone()], vec![recess, bore]] {
+        let mut commands = vec![
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 125.78, "width": 67.71, "height": 3.86, "body_name": "Part"})),
+            (
+                "solid.box",
+                json!({"corner": [0, 32.64, 3.86], "length": 125.78, "width": 2.43, "height": 34.47, "operation": "join", "targets": ["Part"]}),
+            ),
+        ];
+        commands.extend(changes);
+        let mut s = design(&commands);
+        let reply = s.execute("surface.midsurface", &json!({"body": "Part", "body_name": "Mid"})).unwrap_or_else(|e| panic!("{e}"));
+        let warning = reply.get("warning").and_then(Value::as_str).unwrap_or_default();
+        assert!(warning.contains("a decision"), "{warning}");
+        let state = s.model.state();
+        let mid = state.body("Mid").unwrap_or_else(|| panic!("no midsurface: {reply}"));
+        let area = solidcraft_kernel::measure(&mid.body).unwrap_or_else(|e| panic!("{e}")).area;
+        assert!((area - 8_210.9184).abs() < 1e-6, "{area}, {warning}");
+    }
+}
+
 /// A tube of radii 8 and 10 standing on a plate 60 x 60 x 4, its bore on through the plate: the
 /// tube's sheet (radius 9) runs down to the plate's halfway plane z = 2, and the plate's sheet
 /// reaches in to radius 9. 3600 - 81 pi + 2 pi 9 (40 - 2) = 3600 + 603 pi.

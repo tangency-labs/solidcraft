@@ -1922,8 +1922,8 @@ fn patch_on(patch: &Pair, wall: &Pair, area: f64, sag: f64) -> bool {
 /// A recess that is a patch on flat pair `wall` has its floor and sides between the wall's two
 /// faces: that is the recess, not something else in the way. The wall's `blocked` note it made is
 /// dropped, and the edge test made again without the edges of the patches' own faces and of the
-/// faces round them, so that anything else between the faces is still seen. A face the ray met
-/// that is no patch's own keeps every note.
+/// faces between them and the wall's, so that anything else between the faces is still seen. A face
+/// the ray met that is no patch's own keeps every note.
 fn unblock_from_patches(q: &Query, a: &Flat, pairs: &mut [Pair], (wall, patches): (usize, &[usize]), samples: &[([f64; 3], usize)], tol: f64) {
     let Some(shared_faces) = pairs.get(wall).map(|p| p.faces) else { return };
     let own: Vec<usize> = patches.iter().filter_map(|i| pairs.get(*i)).flat_map(|r| r.faces).filter(|f| !shared_faces.contains(f)).collect();
@@ -1937,7 +1937,10 @@ fn unblock_from_patches(q: &Query, a: &Flat, pairs: &mut [Pair], (wall, patches)
     if another || !p.marks.iter().any(|(mark, _)| ours(mark)) {
         return;
     }
-    let skipped: HashSet<usize> = own.iter().flat_map(|f| neighbours(q, *f).into_iter().chain([*f])).flat_map(|f| face_edges(q, f)).collect();
+    // (a bore that breaks into a recess borders its floor, too, but not the wall's face)
+    let side = |f: &usize| neighbours(q, *f).iter().any(|g| shared_faces.contains(g));
+    let round_them = own.iter().flat_map(|f| neighbours(q, *f)).filter(side);
+    let skipped: HashSet<usize> = round_them.chain(own.iter().copied()).flat_map(|f| face_edges(q, f)).collect();
     let pool: Vec<([f64; 3], usize)> = samples.iter().filter(|(_, e)| !skipped.contains(e)).copied().collect();
     let found = edge_block(&mut HalfWalls::new(&pool, a, &p.mid, p.thickness, tol * 100.0), &p.shared, &p.bore_points, p.faces);
     let dropped: Vec<String> = p.marks.iter().filter(|(mark, _)| ours(mark)).map(|(_, note)| note.clone()).collect();
