@@ -1402,7 +1402,7 @@ fn browser_marks_the_source_row_when_a_hidden_copy_is_active() {
     };
     for (copy, source) in [(screw_copies[2], screw), (bracket_mirror, bracket)] {
         let component = h.app.session.doc.occurrences.iter().find(|o| o.id == copy).unwrap().component;
-        h.app.run("component.activate", json!({"component": component, "path": [copy]})).unwrap();
+        h.app.run("component.activate", json!({"component": component, "occurrence": copy, "path": [copy]})).unwrap();
         assert_eq!(h.app.session.active_occurrence_path.as_deref(), Some([copy].as_slice()), "the copy itself is active");
 
         assert_eq!(h.call("ui.prefs", json!({"browser_hide_pattern_copies": true}))["ok"], true);
