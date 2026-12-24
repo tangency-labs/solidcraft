@@ -164,6 +164,22 @@ impl HomeState {
         self.failed.remove(path);
     }
 
+    /// Ask again whether each recent design's file is there. A host whose files arrive after the
+    /// page first draws (the web build reads its browser storage, which takes a moment after
+    /// each reload) calls this once they are in: until then the answers were "missing", and
+    /// they were kept, so a design stored in the browser stayed marked missing and got no picture.
+    pub fn recheck_recent(&mut self) {
+        for path in &self.recent {
+            self.present.remove(path);
+            self.signed.remove(path);
+            self.thumbs.remove(path);
+            self.failed.remove(path);
+            *self.generation.entry(path.clone()).or_default() += 1;
+            #[cfg(not(target_arch = "wasm32"))]
+            self.present_asked.remove(path);
+        }
+    }
+
     /// Drop a design from the recent list and remember that the user did so, so a host that
     /// rebuilds the list from its stored designs (the web build) does not add it back.
     pub fn forget(&mut self, path: &str) {
@@ -1121,8 +1137,12 @@ fn texture(textures: Option<&PreviewTextures>) -> Option<crate::ui_kit::PreviewA
 /// Abbreviate only an actual home-directory ancestor; the source path is kept for actions.
 pub(crate) fn friendly_path(path: &str) -> String {
     let shown = crate::display_user_path(path);
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    abbreviated_path(shown, home.as_deref().map(std::path::Path::new))
+    abbreviated_path(shown, home_folder().as_deref())
+}
+
+/// The user's home folder, as the environment names it.
+pub(crate) fn home_folder() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from)
 }
 
 fn abbreviated_path(path: &str, home: Option<&std::path::Path>) -> String {
@@ -1135,7 +1155,9 @@ fn abbreviated_path(path: &str, home: Option<&std::path::Path>) -> String {
 
 /// Kind column for a recent file: Design for `.sc`/legacy, else STEP, STL, … (#9081).
 fn recent_kind(app: &SolveApp, path: &str) -> String {
-    let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("");
+    // A Creo version number (`plate.prt.3`) is not the extension.
+    let ext = solidcraft_engine::io::cad_extension(path).unwrap_or_default();
+    let ext = ext.as_str();
     // The Linked design file types say which they are; each is a design all the same.
     if ext.eq_ignore_ascii_case(solidcraft_engine::io::PART_EXT) {
         return tr!(app, "home.kind_part").to_string();
@@ -1149,20 +1171,12 @@ fn recent_kind(app: &SolveApp, path: &str) -> String {
     if solidcraft_engine::io::is_design_ext(ext) || ext.eq_ignore_ascii_case("json") {
         return tr!(app, "home.design_workspace").to_string();
     }
-    let label = match ext.to_ascii_lowercase().as_str() {
-        "step" | "stp" => "STEP",
-        "igs" | "iges" => "IGES",
-        "stl" => "STL",
-        "3mf" => "3MF",
-        "obj" => "OBJ",
-        "glb" | "gltf" => "glTF",
-        "fcstd" => "FreeCAD",
-        "3dm" => "Rhino",
-        "usd" | "usda" | "usdc" | "usdz" => "OpenUSD",
-        other if !other.is_empty() => return other.to_ascii_uppercase(),
-        _ => return tr!(app, "home.design_workspace").to_string(),
-    };
-    label.to_string()
+    // A CAD or mesh format by its name; any other file by its extension.
+    match solidcraft_engine::io::formats::import_for_path(path) {
+        Some(format) if solidcraft_engine::io::is_step_path(path) || solidcraft_engine::io::is_mesh_path(path) => format.label.to_string(),
+        _ if !ext.is_empty() => ext.to_ascii_uppercase(),
+        _ => tr!(app, "home.design_workspace").to_string(),
+    }
 }
 
 fn recent_time(app: &SolveApp, path: &str) -> String {
@@ -1454,6 +1468,8 @@ mod tests {
         assert_eq!(recent_kind(&app, "/tmp/plate.STL"), "STL");
         assert_eq!(recent_kind(&app, "/tmp/plate.3mf"), "3MF");
         assert_eq!(recent_kind(&app, "/tmp/plate.obj"), "OBJ");
+        assert_eq!(recent_kind(&app, "/tmp/plate.prt"), "Creo");
+        assert_eq!(recent_kind(&app, "/tmp/plate.prt.3"), "Creo");
     }
 
     #[test]
@@ -1521,6 +1537,33 @@ mod tests {
         open_recent(&mut h.app, "/disk/other/Bracket.solidcraft");
         assert_eq!(asked.borrow().len(), 1, "a file the host doesn't remember is not asked for");
         assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.contains("no longer there")));
+    }
+
+    /// The web build draws the start page before its browser storage has loaded, so a stored
+    /// design is first answered "missing"; once the files are in, asking again says it is there.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_recent_design_marked_missing_before_its_files_loaded_is_found_by_asking_again() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("solidcraft-recheck-{}-{nonce}.solidcraft", std::process::id()));
+        let key = path.to_string_lossy().into_owned();
+        let mut h = crate::scenario::Harness::new();
+        let ctx = egui::Context::default();
+        h.app.home.recent = vec![key.clone()];
+        let recent = h.app.home.recent.clone();
+        ask_present(&mut h.app.home, &ctx, &recent);
+        h.app.home.wait_for_existence_checks();
+        assert!(!available(&h.app, &key), "the file is not there yet");
+        std::fs::write(&path, b"not a design").unwrap();
+        // Nothing asks again by itself: the answer was kept.
+        ask_present(&mut h.app.home, &ctx, &recent);
+        h.app.home.wait_for_existence_checks();
+        assert!(!available(&h.app, &key));
+        h.app.home.recheck_recent();
+        ask_present(&mut h.app.home, &ctx, &recent);
+        h.app.home.wait_for_existence_checks();
+        assert!(available(&h.app, &key), "asked again, the file is found");
+        std::fs::remove_file(path).unwrap();
     }
 
     /// Rebuild the shipped pictures from the authoritative sample command scripts.
@@ -1592,7 +1635,7 @@ mod tests {
         let bytes = session.design_container(solidcraft_engine::io::DesignCompression::Fast, false, true).unwrap();
         let png = solidcraft_engine::io::read_design_thumbnail(&bytes).unwrap();
         let image = decode_thumbnail(png).unwrap();
-        assert_eq!(image.picture.size, THUMB);
+        assert_eq!(image.picture.resolution(), THUMB);
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("solidcraft-portable-thumb-{}-{nonce}.solidcraft", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
@@ -1663,7 +1706,7 @@ mod tests {
             std::fs::write(&cache, &blank).unwrap();
             let (_, image, _) = make(&key);
             let image = image.unwrap();
-            assert!(image.picture.pixels.iter().any(|pixel| pixel.a() != 0), "{name}: Home must show visible pixels");
+            assert!(image.picture.pixels().iter().any(|pixel| pixel.a() != 0), "{name}: Home must show visible pixels");
             assert_eq!(std::fs::read(&path).unwrap(), bytes, "recovering a picture must not change the design");
             if name == "visible" {
                 assert_eq!(image, decode_thumbnail(visible.clone()).unwrap());
@@ -2052,7 +2095,7 @@ mod tests {
         let (key, img, session) = make("sample:0");
         assert_eq!(key, "sample:0");
         let img = img.unwrap();
-        assert_eq!(img.picture.size, THUMB);
+        assert_eq!(img.picture.resolution(), THUMB);
         let s = session.unwrap();
         assert_eq!(s.doc.name, "Sample Plate");
         assert!(!s.is_dirty() && s.undo.is_empty());

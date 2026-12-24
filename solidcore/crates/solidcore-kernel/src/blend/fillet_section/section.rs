@@ -1684,11 +1684,16 @@ impl GnSectionFsg {
                 let cp = p.curve_parameter;
                 let w0 = uvs[0].evaluate_point(cp)?;
                 let w1 = uvs[1].evaluate_point(cp)?;
-                let t = p.user_doubles.first().copied().unwrap_or(f64::NAN);
+                let Some(&t) = p.user_doubles.first().filter(|t| t.is_finite()) else {
+                    return Err(SolidError::blend(
+                        OP,
+                        BlendFailure::SectionDegenerate(SectionDegeneracy::NoLength),
+                    ));
+                };
                 pts.push((t, [w0.x, w0.y, w1.x, w1.y, cp]));
             }
             // (std::sort by `<`)
-            pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal));
+            pts.sort_by(|a, b| a.0.total_cmp(&b.0));
             let (Some(&(t_front, _)), Some(&(t_back, _))) = (pts.first(), pts.last()) else {
                 // "the round's stations have no length"
                 return Err(SolidError::blend(
@@ -1737,7 +1742,7 @@ impl GnSectionFsg {
                     }
                 }
             }
-            at.sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+            at.sort_by(f64::total_cmp);
             for &aj in &at {
                 if ss.last().is_some_and(|&b| aj - b <= 1.0e-9 * law_scale) {
                     continue;
@@ -2227,8 +2232,14 @@ impl GnSectionFsg {
         let mut blend = ProceduralBlend::create(k, &surface, &input, |order, w| {
             Self::is_valid(order as usize, w)
         })?;
-        // its bound sampled, not proved ("Certify geometry" off): marked so a reader proves it
-        if k.uncertified() {
+        // its bound sampled, not proved ("Certify geometry" off): marked so a reader proves it.
+        // A chamfer held at every station is proved either way (T-7073): its stations are
+        // solved from the feet's normals, which sampling the rails does not check
+        if k.uncertified()
+            && chamfer
+                .and_then(ChamferDefinition::station_setbacks)
+                .is_none()
+        {
             blend.mark_uncertified();
         }
         Ok(Some((Surface::from(blend), new_center)))
@@ -2258,7 +2269,9 @@ impl GnSectionFsg {
         net_law: bool,
     ) -> Result<(Vec<GnStation>, f64, usize, [usize; 2])> {
         // "Certify geometry" off: each span is decided by its sampled error, not proved
-        let uncertified = k.uncertified();
+        // "Certify geometry" off does not skip the proof of a chamfer held at every station
+        // (T-7073): sampled, its section can stand off its feet's setbacks unseen
+        let uncertified = k.uncertified() && !matches!(law, Some(GnLaw::EqualSetback(_)));
         let sampled_sys = StationSystem {
             faces,
             leader: center,
