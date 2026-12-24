@@ -432,6 +432,17 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
             }
             return Err(flat_corner_refusal(Vec3::new(x, y, z), &boundary)?);
         }
+        // At a corner that opens past 180° (or beside a side that bends far into the loop) the
+        // blend between opposite sides runs out of the loop and folds back over itself: its area
+        // is too large, and the curves are measured to the wrong sheet of it. A loop of one
+        // sketch's curves is the flat face there too (#38273). Where that can't be made, the
+        // blend stays.
+        if let Some(turned) = folded_flat(&surface, &boundary)
+            && let Ok(Some(face)) = flat_loop(u.len() + v.len(), &boundary)
+        {
+            // the side the blend shows the most of, so a wall still grows the same way
+            return if turned { crate::surfaces::reverse_faces(&face, &[]) } else { Ok(face) };
+        }
         // (a record's tolerance is twice SMLib's: the import halves it into the zone tolerance
         // the validity check holds a gap to)
         let zone = tolerance / 2.0;
@@ -665,6 +676,19 @@ fn flat_corner_refusal(corner: Vec3, boundary: &[&BoundaryCurve]) -> Result<Kern
 fn meet(a: Vec3, b: Vec3) -> Result<bool> {
     solidcore_ops::measure::points_meet([a.x, a.y, a.z], [b.x, b.y, b.z], CROSS_TOLERANCE)
         .map_err(|e| KernelError::Failed(format!("boundary surface: the ends of the curves can't be compared: {e}")))
+}
+
+/// How far a flat patch may turn over anywhere before it is taken to fold, as a share of the most
+/// area it covers per unit of its parameters: past rounding beside a side collapsed to a point.
+const FOLDED_SHARE: f64 = 1e-4;
+
+/// Whether the surface through the sides `boundary`, seen along the normal of the plane of the
+/// first one drawn in a sketch, folds back over itself ([`NurbsSurface::seen_along`]), and if so
+/// whether most of it faces against that normal; `None` when it does not fold, or can't be told.
+fn folded_flat(surface: &NurbsSurface, boundary: &[&BoundaryCurve]) -> Option<bool> {
+    let plane = boundary.iter().find_map(|c| if let CurveSource::Sketch { plane, .. } = &c.source { Some(plane) } else { None })?;
+    let (area, [least, greatest]) = surface.seen_along(plane.normal())?;
+    (greatest.min(-least) > FOLDED_SHARE * greatest.max(-least)).then_some(area < 0.0)
 }
 
 /// The flat face of a network of only its sides `boundary` (no curves inside), each a chain of
@@ -1212,6 +1236,36 @@ mod tests {
         assert!((area - 5000.0).abs() < 1e-6 * 5000.0, "area {area}");
         let patch = network_patch(&pl, &[line([p, 0.0], [0.0, p]), line([n, 0.0], [0.0, n])], &[line([0.0, p], [n, 0.0]), line([0.0, n], [p, 0.0])]);
         assert_eq!(square.record().faces, patch.record().faces, "the square is the network's own patch");
+    }
+
+    /// #38273: four lines with the corner (12, 12) pointing inward, drawn either way round. The
+    /// blend between opposite sides folds over itself there (its area is 550 mm²); the face is the
+    /// flat one inside the loop, 480 mm² by the shoelace formula, facing the way the blend does.
+    /// At (19.9, 19.9) the corner opens to 180.6°, so the fold is tiny, and the face is flat still.
+    /// Moved out to (30, 30) the corner no longer points inward, and the blend stays.
+    #[test]
+    fn a_loop_with_an_inward_corner_is_its_flat_face() {
+        let pl = Plane::XY.offset(3.0);
+        let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+        for (k, area, own) in [(12.0, 480.0, false), (19.9, 796.0, false), (30.0, 1200.0, true)] {
+            for back in [false, true] {
+                let mut p = [[0.0, 0.0], [40.0, 0.0], [k, k], [0.0, 40.0]];
+                if back {
+                    p.reverse();
+                }
+                let sides = [line(p[0], p[1]), line(p[1], p[2]), line(p[2], p[3]), line(p[3], p[0])];
+                let (u, v) = ([sides[0], sides[2]], [sides[1], sides[3]]);
+                let name = |segs: [Seg2; 2]| segs.map(|s| sketch("side", pl, vec![s]));
+                let (body, got) = flat(&name(u), &name(v));
+                assert!((got - area).abs() < 1e-6 * area, "corner {k}, back {back}: area {got}");
+                assert_eq!(body.edge_count(), 4);
+                let blend = network_patch(&pl, &u, &v);
+                assert_eq!(body.record().faces == blend.record().faces, own, "corner {k}, back {back}: the blend itself");
+                // the outer corner (0, 0) is the same place on both, and the blend is not folded there
+                let normal = |b: &Body| b.face_normal_at(0, Vec3::new(2.0, 2.0, 3.0)).unwrap().unwrap();
+                assert!(normal(&body).dot(normal(&blend)) > 0.99, "corner {k}, back {back}: the side it faces");
+            }
+        }
     }
 
     /// #23407: the stadium of [`a_patch_with_straight_corners_measures_its_own_area`] (each

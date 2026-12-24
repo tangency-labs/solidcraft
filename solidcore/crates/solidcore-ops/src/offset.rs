@@ -910,9 +910,20 @@ pub fn offset_faces_with(
             _ => false,
         };
         if !ring {
+            // (not upstream) a wall that holes on its rim cut into arcs, for the retry below; where
+            // it cannot be read there is none, and only a stop ends the call
+            let cut = match solidcore::topology::brep::local_operation::cut_cylinder_wall(
+                k, b, &picked, distance,
+            ) {
+                Ok(found) => found,
+                Err(e) => match ring_failed(status(e, &in_order(order))) {
+                    Some(stop) => return Ok(Err(stop)),
+                    None => None,
+                },
+            };
             // (the general move leaves its B-rep unspecified where it fails: the rings' retry
             // below starts from this copy of the body as it was)
-            let before = if picked.len() > 1 {
+            let before = if picked.len() > 1 || cut.is_some() {
                 Some(b.clone_standing_for_self()?)
             } else {
                 None
@@ -937,7 +948,18 @@ pub fn offset_faces_with(
                             None => false,
                         },
                     };
-                if !rings {
+                // (not upstream) the wall moved past the holes that cut it: its ring is taken
+                // away, or added less the holes
+                let past_holes = !rings
+                    && match cut.map(|wall| wall.offset(k, b)) {
+                        Some(Ok(())) => true,
+                        Some(Err(e)) => match ring_failed(status(e, &in_order(order))) {
+                            Some(stop) => return Ok(Err(stop)),
+                            None => false,
+                        },
+                        None => false,
+                    };
+                if !rings && !past_holes {
                     return Ok(Err(refused));
                 }
             }

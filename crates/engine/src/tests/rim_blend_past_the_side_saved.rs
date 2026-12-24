@@ -60,3 +60,52 @@ fn a_round_past_the_side_refused_by_0_69_0_builds_on_open() {
     });
     a_refused_rim_blend_builds_on_open("rim-round-past-the-side-refused-0.69.0.sc", taken);
 }
+
+/// #32233: `large-round-into-hole-refused-0.69.0.sc`, saved by SolidCraft 0.69.0: a block
+/// 60000 x 25000 x 40000 with a hole of radius 5000 through its height, and an edge along y rounded
+/// 8000, whose round reaches 0.01 past the hole's rim. 0.69.0 refused the round and saved the block
+/// with the hole alone. The round takes `(1 - pi/4) 8000² 25000`. Where it overlaps the hole it is
+/// at most `0.01² / 16000` deep, so what both would take is under 1e-8 mm³.
+///
+/// The design opens as saved, the note says Block came out differently, and Undo shows the round.
+#[test]
+fn a_large_round_just_into_a_hole_refused_by_0_69_0_builds_when_opened() {
+    let saved = 6e13 - PI * 5000.0 * 5000.0 * 40000.0;
+    let rebuilt = saved - (1.0 - PI / 4.0) * 8000.0 * 8000.0 * 25000.0;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/large-round-into-hole-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently"), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(rel(volume(&mut s), rebuilt) < 1e-9, "rebuilt: {} against {rebuilt}", volume(&mut s));
+}
+
+/// #32233: `offset-round-just-into-hole-refused-0.70.0.sc`, saved by SolidCraft 0.70.0: a block
+/// 600 x 250 x 400 with a hole of radius 80 through its height, 31 short of the side `x = 600`, and
+/// that side's top edge rounded 30. Offset Face then moves the side in by `In`, made at 0.5 and
+/// edited to 1.0001, so the round put back on it reaches 0.0001 past the hole's rim. 0.70.0 refused
+/// that and saved the block as it is before the Offset Face.
+///
+/// The round takes `(1 - pi/4) 30² 250` before and after the move, and the move takes
+/// `1.0001 x 250 x 400`. Where the round overlaps the hole it is at most `0.0001² / 60` deep, so what
+/// both would take is under 1e-10 mm³.
+#[test]
+fn an_offset_face_whose_round_just_reaches_a_hole_refused_by_0_70_0_builds_when_opened() {
+    let saved = 6e7 - PI * 80.0 * 80.0 * 400.0 - (1.0 - PI / 4.0) * 30.0 * 30.0 * 250.0;
+    let rebuilt = saved - 1.0001 * 250.0 * 400.0;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-round-just-into-hole-refused-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as saved: {}", volume(&mut s));
+    assert_eq!(s.model.results.iter().filter(|r| r.error.is_some()).count(), 1, "0.70.0 refused the Offset Face: {:?}", s.model.results);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently"), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(rel(volume(&mut s), rebuilt) < 1e-9, "rebuilt: {} against {rebuilt}", volume(&mut s));
+}
