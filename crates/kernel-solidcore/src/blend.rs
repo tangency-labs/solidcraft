@@ -1169,7 +1169,8 @@ fn radius_step(radius: f64) -> f64 {
 
 /// The largest radius below `radius` (to three significant digits) at which the fillet of
 /// these edges works, with its result; `Ok(None)` when none does. Each candidate is a real fillet
-/// of the edges, so the radius returned is one that was built; the search runs up to 22 of
+/// of the edges, so the radius returned is one that was built, and one whose body can be measured
+/// where one is found; the search runs up to 22 of
 /// them, with up to 6 led by the sizes the refusals name (a refusal of a fillet feature's exact
 /// fit runs it to name the largest that fits, and so does `fit: reduce`). The budget is that
 /// count of candidates, never time, so the radius found is the same on every computer and
@@ -1183,7 +1184,7 @@ pub fn fillet_max(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) ->
 /// largest radius the refusal of `radius` named ([`named_fit`]), tried first.
 pub fn fillet_max_why(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<FitSearch> {
     let _span = solidcraft_profile::span("kernel", "fillet_max");
-    attempts::run("app.fit.fillet_max", || largest_that_fits(radius, hint, |r| fillet_turning(body, edges, r, turn)))
+    attempts::run("app.fit.fillet_max", || largest_that_measures(body, radius, hint, |r| fillet_turning(body, edges, r, turn)))
 }
 
 /// [`fillet_max`] for an equal-distance chamfer of these edges: the largest distance below
@@ -1196,7 +1197,7 @@ pub fn chamfer_max(body: &Body, edges: &[Vec3], distance: f64) -> Result<Option<
 /// for [`fillet_max_why`].
 pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<f64>) -> Result<FitSearch> {
     let _span = solidcraft_profile::span("kernel", "chamfer_max");
-    attempts::run("app.fit.chamfer_max", || largest_that_fits(distance, hint, |d| chamfer(body, edges, d)))
+    attempts::run("app.fit.chamfer_max", || largest_that_measures(body, distance, hint, |d| chamfer(body, edges, d)))
 }
 
 /// The largest scale below 1 (to three significant digits) of both of a two-sided chamfer's
@@ -1208,7 +1209,7 @@ pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<
 pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<FitSearch> {
     let _span = solidcraft_profile::span("kernel", "chamfer_sides_max");
     let a = attempts::begin("app.fit.chamfer_sides_max");
-    let out = largest_that_fits(1.0, None, |scale| {
+    let out = largest_that_measures(body, 1.0, None, |scale| {
         let side = match side {
             ChamferSide::Distance(d2) => ChamferSide::Distance(d2 * scale),
             angle => angle,
@@ -1219,7 +1220,7 @@ pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: Chamfer
     out
 }
 
-/// What [`largest_that_fits`] found (kernel-api's copy of [`solidcore_ops::FitSearch`]): the
+/// What `largest_that_measures` found (kernel-api's copy of [`solidcore_ops::FitSearch`]): the
 /// largest size it built, with its result, or (none built) the smallest size it tried and that
 /// candidate's own refusal.
 pub type FitSearch = solidcraft_kernel_api::op_values::FitSearch<Body, KernelError>;
@@ -1233,15 +1234,43 @@ pub type FitSearch = solidcraft_kernel_api::op_values::FitSearch<Body, KernelErr
 /// mode, and its refusal is read only for where to look next: solidcore's estimate, not a size it
 /// builds again for each candidate. A cancelled evaluation stops the search with an error,
 /// before its next candidate or as the candidate it stopped returns.
+///
+/// The size found is one whose body can be measured ([`crate::measure_mass`]): the largest that
+/// builds may not be, where a round's contact line runs beside a ball's pole
+/// (tangency-labs/solidcraft#38667), and the search then goes on under it
+/// ([`solidcore_ops::largest_that_serves`]). It costs one measurement, of the body about to be
+/// returned, which that body keeps for whoever measures it next; more only where that one fails.
+/// Where no smaller size measures either, or `body` itself can't be measured, so that no blend of
+/// it says anything of its size, the largest that builds is the one found.
+fn largest_that_measures(body: &Body, size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
+    let measures = |made: &Body| crate::measure_mass(made).is_ok() || crate::measure_mass(body).is_err();
+    solidcore_ops::with_estimated_sizes(|| largest_that_serves_within(size, hint, blend, FIT_CANDIDATES, measures))
+}
+
+/// [`largest_that_measures`] without the measuring: the largest size that builds.
+#[cfg(test)]
 fn largest_that_fits(size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch> {
     solidcore_ops::with_estimated_sizes(|| largest_that_fits_within(size, hint, blend, FIT_CANDIDATES))
 }
 
-/// The most candidates [`largest_that_fits`] builds ([`solidcore_ops::FIT_CANDIDATES`]).
+/// The most candidates [`largest_that_measures`] builds ([`solidcore_ops::FIT_CANDIDATES`]).
 const FIT_CANDIDATES: usize = solidcore_ops::FIT_CANDIDATES;
 
-/// The same search with a budget of `budget` candidates (blends built or refused).
+/// [`largest_that_fits`] with a budget of `budget` candidates (blends built or refused).
+#[cfg(test)]
 fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) -> Result<Body>, budget: usize) -> Result<FitSearch> {
+    largest_that_serves_within(size, hint, blend, budget, |_| true)
+}
+
+/// The search of [`largest_that_measures`] with a budget of `budget` candidates, for a body that
+/// `serves`.
+fn largest_that_serves_within(
+    size: f64,
+    hint: Option<f64>,
+    blend: impl Fn(f64) -> Result<Body>,
+    budget: usize,
+    serves: impl Fn(&Body) -> bool,
+) -> Result<FitSearch> {
     // Set when a candidate returns the cancel: that stops the search, whatever its words.
     let stopped = std::cell::Cell::new(false);
     let cancelled = || {
@@ -1273,7 +1302,12 @@ fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) ->
         // Not a size the blend could not take: bad input, or the kernel's own fault.
         _ => solidcore_ops::FitRefusal::Stop,
     };
-    let s = solidcore_ops::largest_that_fits(size, hint, budget, candidate, refusal)?;
+    let serves = |made: &Body| -> Result<bool> {
+        let serves = serves(made);
+        // Cancelled while it was asked: its answer says nothing of the body.
+        if crate::watch::cancelled() { Err(cancelled()) } else { Ok(serves) }
+    };
+    let s = solidcore_ops::largest_that_serves(size, hint, budget, candidate, refusal, serves)?;
     Ok(FitSearch { found: s.found, smallest_refused: s.smallest_refused, tried: s.tried })
 }
 
@@ -1286,10 +1320,12 @@ fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) ->
 /// large is the error. `hint`: the largest radius the refusal of `radius` for all the edges named
 /// ([`named_fit`]), tried first when they are searched together, as [`fillet_max_why`] takes it
 /// (T-5606: without it the search bisects from half the radius, each size refused above the
-/// largest that fits costing a whole blend).
+/// largest that fits costing a whole blend). Each reduced radius is one whose body can be measured
+/// where one is found ([`fillet_max_why`]); as the groups share no face, their rounds are the same
+/// in the blend of them all, which is not measured again here.
 pub fn fillet_max_each(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<Option<(Vec<f64>, Body)>> {
     let _span = solidcraft_profile::span("kernel", "fillet_max_each");
-    // A search of sizes: its refusals name solidcore's estimates ([`largest_that_fits`]).
+    // A search of sizes: its refusals name solidcore's estimates ([`largest_that_measures`]).
     attempts::run("app.fit.fillet_max_each", || solidcore_ops::with_estimated_sizes(|| fillet_max_each_estimated(body, edges, radius, turn, hint)))
 }
 
