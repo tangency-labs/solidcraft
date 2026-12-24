@@ -256,7 +256,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::FileExportResult>)
-        .params("path; format?: stl|stla|obj|osd|step|3mf|3mf-tagged|glb|usd|3dm|urdf|mjcf|sdf|json, or plugin_id.entry for an installed exporter plugin (plugin.list exporters), which writes the whole design with options?: the slot's declared options (output files: a .zip path keeps the archive, otherwise path is a folder; overwrite?: bool, default false, permits replacing files in that folder; reply files lists written paths; default from extension; an extension SolidCraft doesn't write goes to the exporter plugin that claims it; mjcf: the whole assembly as a MuJoCo model, as file.export_mjcf, named by format (a `.xml` path alone is not MJCF); sdf: a Gazebo model folder (model.config, model.sdf, meshes/, textures/), as file.export_sdf (the path is the folder, a `.sdf` ending dropped; name?, static?, gravity?, model_uris?, quality?); docs/sdf.md; 3mf-tagged: 3MF whose triangles carry their B-rep face, at full precision, for meshing and analysis tools; docs/formats/3mf-face-tags.md; obj: the colours of the bodies go in a material library (`.mtl`) written next to the mesh file; osd: SprutCAM's drawing, a mesh of each body with its normals and the colours of its faces; glb: binary glTF in metres with Y up, each body placed and named, its colours, metallic, roughness and opacity as materials (a look that is not opaque is alpha blended), and the Glass a render setup gives a body as glTF transmission; Glass with subsurface scattering, Glass two setups give a body differently, or a body a render setup gives an image texture, is refused; urdf: the whole assembly as a robot, with STL meshes written next to it, or where mesh_prefix points with place_meshes; docs/urdf.md; 3dm: Rhino 8, written by cadmpeg: each body where the design shows it (no components), named and in its colour, as its exact shape when every face is planar and every edge straight, else as its mesh, with warnings for what the file leaves out; fcstd is refused, as cadmpeg cannot write a new FreeCAD file yet); bodies?: [names] (JSON, URDF and MJCF export the complete design); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components exports flat when a body is hidden; refused with bodies, when no body is visible, for exporter plugins, and for JSON, URDF, MJCF and SDF); writer?: solidcraft|cadmpeg (STEP and IGES only, refused for the other formats; default solidcraft: SolidCraft's own writers; cadmpeg: written from the design by cadmpeg, STEP AP242 with the components and colours but no solid names, IGES 5.3 with each body where the design shows it, named and coloured; warnings say what the file leaves out); urdf only: mesh_prefix? (before each mesh file name, e.g. package://robot/meshes/), place_meshes? (default false: the meshes next to the .urdf whatever mesh_prefix says; true: written where mesh_prefix points, its folder made), effort? (default 1000), velocity? (default 10), mimic? (default false; true: motion links as <mimic>), images?: bool (URDF and OpenUSD, default false, true for OpenUSD with purpose: distribution; true: each shown canvas and decal is written as a textured quad, its image next to the URDF or, for OpenUSD, in the .usdz package, a .usda or .usdc file leaving them out with a warning; an OpenUSD export of chosen bodies writes none, with a warning); quality?: standard|fine|finest (STL, OBJ, 3MF, GLB, OpenUSD, Rhino, URDF and SDF: how closely the mesh follows curved faces, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size; default standard); chord?: mm, 0.001 to 1000 (instead of quality, for the same formats: one chord tolerance for every body; coarser gives fewer triangles); objects?: body|component (3MF only: one object per body, the default, or one object for each placed component with two or more bodies, with those bodies as its parts, so a slicer loads them as one object with parts); lay_on_print_faces?: bool (STL and 3MF only, default false: each body with a print face (body.print_face) is written laid on it, as a slicer export lays it → print_faces: the bodies laid, warnings: each body that has a print face but was written as it lies); solids?: body|face (ASCII STL, format stla only, default body: face writes one `solid <name>` block per B-rep face, named by the face's persistent name, for CFD meshers; docs/formats/stl-face-solids.md); physics?: bool (OpenUSD only, default false: true also writes the joints, gears and racks as PhysX couplings of their joints, the grounded placements, each placement as a rigid body and each component's mass as OpenUSD physics, for a simulator, for the whole design with its components only, else none with a warning; a jointed placement moved without capturing the move is written where its joints place it, with a warning); render_setup?: name (OpenUSD only, default none: the saved render setup whose image textures (base colour, roughness, metallic, and a normal map the file can show as the renderer does) a .usdz package holds on each body's mesh; a .usda or .usdc file is written without them, with a warning; and the optics it gives bodies, written as glass in every encoding: the index of refraction, and full transmission on the MaterialX OpenPBR shader); purpose?: interchange|distribution (OpenUSD only, default interchange: each body's exact shape beside its mesh, for another CAD program; distribution: meshes only, with the pictures shown on the model, for a viewer or a game engine); exact_brep?: bool (OpenUSD only, default true for interchange, false for distribution: each body's exact shape beside its mesh); a given images or exact_brep overrides the purpose's default; urdf, mjcf and sdf: expand_linked?: bool (default false: each linked component stays one welded block; true: the links, joints, motion links, joint dynamics and mass overrides of the designs linked components name are read through the folders you may use and put in the robot, every element named behind its placement path, a design that cannot be read, links back to one being expanded or is nested more than 8 levels deep staying welded with its reason in report; SDF: implies kinematics), pose?: current|reference (default current: the file's joints as the design has them now; reference: every joint at its zero moved into its limits; a URDF always has its joints at their zero, so it is the same file), stamp?: bool (STEP with SolidCraft's own writer only, default false: true adds the design's provenance stamp to the header's FILE_DESCRIPTION, for file.verify_export; the reply then holds stamp: {design, design_hash, provenance_head?, signer?, signer_fingerprint?, version}); model_threads?: none|all|[thread or tapped hole feature names] (default none: the cosmetic threads named, or all of them, are written modelled into the file only, from a scratch copy of the design, which keeps them cosmetic; a thread that cannot be modelled stays cosmetic in the file with a warning; refused for json → modelled_threads: how many thread features were modelled in the copy, those on bodies `bodies` leaves out included: a thread does not always record its body); kinematics?: bool (sdf only, default false: true writes every link and joint of the assembly, limits and dynamics, in model.sdf instead of one link, each copy of a sub-assembly with joints of its own, each mesh once, the decals on their links, as File > Export SDF Model does; static then defaults to false; not with bodies) → report: {expanded, skipped, welded}: the joints that came out of expanded linked designs, the joints left out with their reasons, and the components held as one welded block"),
+        .params("path; format?: stl|stla|obj|osd|step|3mf|3mf-tagged|glb|usd|3dm|urdf|mjcf|sdf|json, or plugin_id.entry for an installed exporter plugin (plugin.list exporters), which writes the whole design with options?: the slot's declared options (output files: a .zip path keeps the archive, otherwise path is a folder; overwrite?: bool, default false, permits replacing files in that folder; reply files lists written paths; default from extension; an extension SolidCraft doesn't write goes to the exporter plugin that claims it; mjcf: the whole assembly as a MuJoCo model, as file.export_mjcf, named by format (a `.xml` path alone is not MJCF); sdf: a Gazebo model folder (model.config, model.sdf, meshes/, textures/), as file.export_sdf (the path is the folder, a `.sdf` ending dropped; name?, static?, gravity?, mesh_uris?, model_uris?, simple_collisions?, quality?); docs/sdf.md; 3mf-tagged: 3MF whose triangles carry their B-rep face, at full precision, for meshing and analysis tools; docs/formats/3mf-face-tags.md; obj: the colours of the bodies go in a material library (`.mtl`) written next to the mesh file; osd: SprutCAM's drawing, a mesh of each body with its normals and the colours of its faces; glb: binary glTF in metres with Y up, each body placed and named, its colours, metallic, roughness and opacity as materials (a look that is not opaque is alpha blended), and the Glass a render setup gives a body as glTF transmission; Glass with subsurface scattering, Glass two setups give a body differently, or a body a render setup gives an image texture, is refused; urdf: the whole assembly as a robot, with STL meshes written next to it, or where mesh_prefix points with place_meshes; docs/urdf.md; 3dm: Rhino 8, written by cadmpeg: each body where the design shows it (no components), named and in its colour, as its exact shape when every face is planar and every edge straight, else as its mesh, with warnings for what the file leaves out; fcstd is refused, as cadmpeg cannot write a new FreeCAD file yet); bodies?: [names] (JSON, URDF and MJCF export the complete design); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components exports flat when a body is hidden; refused with bodies, when no body is visible, for exporter plugins, and for JSON, URDF, MJCF and SDF); writer?: solidcraft|cadmpeg (STEP and IGES only, refused for the other formats; default solidcraft: SolidCraft's own writers; cadmpeg: written from the design by cadmpeg, STEP AP242 with the components and colours but no solid names, IGES 5.3 with each body where the design shows it, named and coloured; warnings say what the file leaves out); urdf only: mesh_prefix? (before each mesh file name, e.g. package://robot/meshes/), place_meshes? (default false: the meshes next to the .urdf whatever mesh_prefix says; true: written where mesh_prefix points, its folder made), effort? (default 1000), velocity? (default 10), mimic? (default false; true: motion links as <mimic>), images?: bool (URDF and OpenUSD, default false, true for OpenUSD with purpose: distribution; true: each shown canvas and decal is written as a textured quad, its image next to the URDF or, for OpenUSD, in the .usdz package, a .usda or .usdc file leaving them out with a warning; an OpenUSD export of chosen bodies writes none, with a warning); quality?: standard|fine|finest (STL, OBJ, 3MF, GLB, OpenUSD, Rhino, URDF and SDF: how closely the mesh follows curved faces, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size; default standard); chord?: mm, 0.001 to 1000 (instead of quality, for the same formats: one chord tolerance for every body; coarser gives fewer triangles); objects?: body|component (3MF only: one object per body, the default, or one object for each placed component with two or more bodies, with those bodies as its parts, so a slicer loads them as one object with parts); lay_on_print_faces?: bool (STL and 3MF only, default false: each body with a print face (body.print_face) is written laid on it, as a slicer export lays it → print_faces: the bodies laid, warnings: each body that has a print face but was written as it lies); solids?: body|face (ASCII STL, format stla only, default body: face writes one `solid <name>` block per B-rep face, named by the face's persistent name, for CFD meshers; docs/formats/stl-face-solids.md); physics?: bool (OpenUSD only, default false: true also writes the joints, gears and racks as PhysX couplings of their joints, the grounded placements, each placement as a rigid body and each component's mass as OpenUSD physics, for a simulator, for the whole design with its components only, else none with a warning; a jointed placement moved without capturing the move is written where its joints place it, with a warning); render_setup?: name (OpenUSD only, default none: the saved render setup whose image textures (base colour, roughness, metallic, and a normal map the file can show as the renderer does) a .usdz package holds on each body's mesh; a .usda or .usdc file is written without them, with a warning; and the optics it gives bodies, written as glass in every encoding: the index of refraction, and full transmission on the MaterialX OpenPBR shader); purpose?: interchange|distribution (OpenUSD only, default interchange: each body's exact shape beside its mesh, for another CAD program; distribution: meshes only, with the pictures shown on the model, for a viewer or a game engine); exact_brep?: bool (OpenUSD only, default true for interchange, false for distribution: each body's exact shape beside its mesh); a given images or exact_brep overrides the purpose's default; urdf, mjcf and sdf: expand_linked?: bool (default false: each linked component stays one welded block; true: the links, joints, motion links, joint dynamics and mass overrides of the designs linked components name are read through the folders you may use and put in the robot, every element named behind its placement path, a design that cannot be read, links back to one being expanded or is nested more than 8 levels deep staying welded with its reason in report; SDF: implies kinematics), pose?: current|reference (default current: the file's joints as the design has them now; reference: every joint at its zero moved into its limits; a URDF always has its joints at their zero, so it is the same file), stamp?: bool (STEP with SolidCraft's own writer only, default false: true adds the design's provenance stamp to the header's FILE_DESCRIPTION, for file.verify_export; the reply then holds stamp: {design, design_hash, provenance_head?, signer?, signer_fingerprint?, version}); model_threads?: none|all|[thread or tapped hole feature names] (default none: the cosmetic threads named, or all of them, are written modelled into the file only, from a scratch copy of the design, which keeps them cosmetic; a thread that cannot be modelled stays cosmetic in the file with a warning; refused for json → modelled_threads: how many thread features were modelled in the copy, those on bodies `bodies` leaves out included: a thread does not always record its body); kinematics?: bool (sdf only, default false: true writes every link and joint of the assembly, limits and dynamics, in model.sdf instead of one link, each copy of a sub-assembly with joints of its own, each mesh once, the decals on their links, as File > Export SDF Model does; static then defaults to false; not with bodies) → report: {expanded, skipped, welded}: the joints that came out of expanded linked designs, the joints left out with their reasons, and the components held as one welded block"),
     // One command per format, so each File › Export item can have a key of its own; started
     // from a key or command search, the app opens the save picker (the mesh dialog for STL and
     // 3MF). Each takes `file.export`'s parameters for its format, without `format`.
@@ -363,7 +363,9 @@ pub static COMMANDS: &[CommandSpec] = &[
             "name? (default: the folder's name); ",
             "static?: bool (default true; false gives the link the bodies' mass and inertia); ",
             "gravity?: bool (default true; false writes <gravity>false</gravity> on every link, so Gazebo does not pull them down; File > Export SDF Model asks, unticked by default); ",
-            "model_uris?: bool (default false: files named relative to model.sdf; true: model://<name>/<file>); ",
+            "mesh_uris?: relative|model|file|both (how model.sdf names its meshes and images; default relative: relative to model.sdf; model: model://<folder>/<file>, as Gazebo finds a model through its resource path; file: file:// and the model folder's full path, as RViz reads them; both: model.sdf with model:// and model_file_uris.sdf beside it with file://); ",
+            "model_uris?: bool (older: true is mesh_uris: model, false relative; refused when it disagrees with mesh_uris); ",
+            "simple_collisions?: bool (with kinematics; default false: each closed body collides as its mesh; true: each closed body whose collision shape is Automatic collides as the box, cylinder or sphere of least volume round it, fitted along its principal axes or the component's axes; a body given a shape keeps it); ",
             "bodies?: [names] (default: every body; ",
             "quality?: standard|fine|finest; ",
             "chord?: mm, 0.001 to 1000 (instead of quality: the farthest a facet may stand off a curved face, the same for every body; coarser gives fewer triangles); ",
@@ -2671,7 +2673,8 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let mut doc = file.doc;
     // The model this build kept the last time it had to rebuild this design, when the file keeps
     // none it can take ([`OpenedEvaluation`]).
-    let kept = OpenedEvaluation::find(path, file.content.as_deref(), file.model.is_some() || file.signed || !reuse_kept(p)?, windowed);
+    let kept = OpenedEvaluation::find(path, file.content.as_deref(), file.model.is_some() || file.signed || !reuse_kept(p)?, windowed)
+        .map(|kept| kept.unless_doubled(&doc));
     let checked = OpenChecks {
         report: if verify { file.report } else { None },
         chain: file.chain,
@@ -2736,7 +2739,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     // The pieces a join of an older design split a body into, named as that design has them. One
     // taken as saved is looked at when its rebuild ends.
     let mut opened = opened;
-    if !rebuild && opened.doc.pieces_named_before {
+    if !rebuild && opened.doc.has_names_to_settle() {
         read_stale(&mut file.stale, &mut unread);
         linked.extend(super::piece_names::settle(&mut opened, file.stale.as_ref()));
     }
@@ -2831,6 +2834,14 @@ impl OpenedEvaluation {
             _ => (None, false),
         };
         Some(OpenedEvaluation { cache, key, model, current })
+    }
+
+    /// This, without a model that shows a body of `doc` twice ([`super::kept_body::holds_both`]).
+    pub(super) fn unless_doubled(mut self, doc: &Document) -> Self {
+        if self.model.as_ref().is_some_and(|model| super::kept_body::holds_both(doc, model)) {
+            (self.model, self.current) = (None, false);
+        }
+        self
     }
 
     /// The model of `opened` to keep, when it was evaluated here (it took no kept model, nor
@@ -4119,7 +4130,7 @@ impl Session {
             keep.write(&opened);
         }
         let mut opened = opened;
-        if opened.doc.pieces_named_before {
+        if opened.doc.has_names_to_settle() {
             // Only its pieces' names are taken from an older build's model (#37253).
             let stale = solidcraft_io::read_design_with_stale_model(bytes).map(|(_, model)| model);
             warnings.extend(super::piece_names::settle(&mut opened, stale.as_ref()));
@@ -4256,6 +4267,9 @@ impl Session {
         let dropped = session.has_dropped_link_names();
         if unpinned || dropped || !std::sync::Arc::ptr_eq(&before, &session.doc) || session.needs_rolled_back_body_name_pinning() {
             session.pin_rolled_back_body_names();
+        }
+        if !std::sync::Arc::ptr_eq(&before, &session.doc) && session.kept_as_saved().iter().any(|k| k.remove.is_none()) {
+            session.names_in_file = Some((before, session.doc.clone()));
         }
         session.follow_design_token();
         session.saved = session.doc.clone();
@@ -6280,6 +6294,29 @@ fn sdf_folder(path: &str) -> std::path::PathBuf {
     if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("sdf")) { p.with_extension("") } else { p.to_path_buf() }
 }
 
+/// The full path of the folder `path` reaches on Linux and macOS, where making it follows each
+/// link among its folders: each `..` goes up from where the folders before it lead, also after a
+/// folder still to be made (a `file://` URI names the model folder so). Windows, which works `..`
+/// out on the text, and the browser take the path as written, `..` worked out.
+fn folder_reached(path: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(unix)]
+    if let Ok(full) = std::path::absolute(path) {
+        let mut out = std::path::PathBuf::new();
+        for part in full.components() {
+            match part {
+                std::path::Component::ParentDir => {
+                    out = out.canonicalize().unwrap_or(out);
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                part => out.push(part),
+            }
+        }
+        return out.canonicalize().unwrap_or(out);
+    }
+    super::design_link::absolute(path)
+}
+
 /// The design as a Gazebo model folder (docs/sdf.md): bodies where the design places them (an
 /// exploded view is shown only), with their colours, and each shown decal where it is shown.
 /// Every path is checked and the package made before anything is written; the folder and its
@@ -6298,10 +6335,44 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     if !kinematic && robot.pose != solidcraft_io::urdf::Pose::Current {
         return Err(bad(cmd, "`pose` needs `kinematics: true` (or `expand_linked: true`): a model of one link has no joints to pose"));
     }
-    let (is_static, model_uris) = (flag("static", !kinematic)?, flag("model_uris", false)?);
+    let is_static = flag("static", !kinematic)?;
     // Every link under gravity unless told otherwise, as before; File > Export SDF Model asks.
     let gravity = flag("gravity", true)?;
+    // How model.sdf names its files: `mesh_uris`, or the older `model_uris` (true: model://,
+    // false: relative), refused when it says otherwise than a given `mesh_uris`.
+    let legacy = if flag("model_uris", false)? { "model" } else { "relative" };
+    let mesh_uris = match p.get("mesh_uris") {
+        None | Some(Value::Null) => legacy,
+        Some(Value::String(v)) if matches!(v.as_str(), "relative" | "model" | "file" | "both") => v.as_str(),
+        Some(v) => return Err(bad(cmd, format!("`mesh_uris` must be relative, model, file or both, not {v}"))),
+    };
+    let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
+    if given("model_uris") && given("mesh_uris") && mesh_uris != legacy {
+        return Err(bad(cmd, "`model_uris` and `mesh_uris` disagree: give `mesh_uris` alone"));
+    }
+    // Simple collision shapes stand in for the meshes of a model's links (#35273).
+    let simple_collisions = flag("simple_collisions", false)?;
+    if simple_collisions && !kinematic {
+        return Err(bad(cmd, "`simple_collisions` needs `kinematics: true` (or `expand_linked: true`): the shapes are written for a model's links"));
+    }
     let folder = sdf_folder(path);
+    // A file:// URI names the model folder by the full path the writes below reach. A browser's
+    // storage has no full path.
+    let full_folder = || {
+        let full = folder_reached(&folder);
+        let text = full.to_string_lossy().to_string();
+        if !cfg!(target_arch = "wasm32") && full.is_absolute() && !text.contains("://") {
+            Ok(text)
+        } else {
+            Err(bad(cmd, format!("`mesh_uris: {mesh_uris}` names the files by the model folder's full path, and {} has none", folder.display())))
+        }
+    };
+    let mesh_uris = match mesh_uris {
+        "model" => solidcraft_io::MeshUris::Model,
+        "file" => solidcraft_io::MeshUris::File(full_folder()?),
+        "both" => solidcraft_io::MeshUris::Both(full_folder()?),
+        _ => solidcraft_io::MeshUris::Relative,
+    };
     let name = match p.get("name") {
         None | Some(Value::Null) => folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
         Some(Value::String(n)) => n.trim().to_string(),
@@ -6342,13 +6413,14 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
         name: name.clone(),
         gravity,
         is_static,
-        model_uris,
+        mesh_uris,
         folder: folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| name.clone()),
         quality: quality.quality,
         bodies,
         decals,
         component_decals,
         description: format!("Exported by SolidCraft from the design {}", s.doc.name),
+        simple_collisions,
     };
     let pkg = if kinematic {
         warnings.extend(held.iter().map(|name| held_warning(name)));
@@ -6644,6 +6716,7 @@ fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
         robot: robot_options(s, cmd, p)?,
         jointed_copies: false,
         decal_obj: false,
+        simple_collisions: false,
     };
     // The pictures shown on the model are written only when asked for, so an export made the
     // usual way writes what it always has.
@@ -10698,6 +10771,31 @@ Shape { geometry Box { size 2 2 2 } }",
         }
     }
 
+    /// #39255: a design 0.71.0 saved with a STEP ball inserted, one hole touching the sphere's seam
+    /// and one across it, opens and rebuilds to the same ball, 3739.898 mm³ (√20 and 4 mm from the
+    /// centre to the holes' axes, integrated). It rebuilt as the walls of the two holes, with no volume.
+    #[test]
+    fn a_design_saved_with_a_ball_whose_hole_touches_its_seam_opens_as_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ball.sc");
+        std::fs::write(&path, include_bytes!("../tests/fixtures/ball-two-holes-touching-seam-0.71.0.sc")).unwrap();
+        let is_whole = |s: &Session, when: &str| {
+            let now = volumes(s);
+            assert!(now.len() == 1 && (now[0].1 - 3_739.897_664).abs() < 1e-5, "{when}: {now:?}");
+        };
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        is_whole(&opened, "as saved");
+        let said = opened.settle_recheck(true);
+        assert!(said.is_empty(), "{said:?}");
+        is_whole(&opened, "rebuilt beside the window");
+        opened.execute("timeline.compute_all", &json!({})).unwrap();
+        is_whole(&opened, "computed anew");
+        let mut scripted = Session::default();
+        scripted.execute("doc.open", &json!({"path": path, "reuse_import": false})).unwrap();
+        is_whole(&scripted, "by a script");
+    }
+
     /// An edit made before the rebuild beside the window lands keeps the model another build saved
     /// with its undo step. Once this build's rebuild is taken, undo and redo never bring that model
     /// back: the step is evaluated by this build, so a save never writes the other build's bodies
@@ -13536,6 +13634,34 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(volumes(&other), volumes(&first));
     }
 
+    /// `branched-elbow-import-0.69.0.sc`, saved by the 0.69.0 release with its STEP file: a
+    /// quarter elbow (ring radius 10, tube radius 6) with a branch of radius 3 entering it at the
+    /// outside of the bend and ending 20 from the bend's axis, the elbow's end circles starting
+    /// there too. That release left the torus face out and saved four open faces. Opened, they are
+    /// shown as saved; the rebuild reads all five, says the pipe came out differently and keeps it,
+    /// and Undo shows the closed solid.
+    ///
+    /// Its volume is the quarter torus, (π/2)·10·π·6² = 180π² = 1776.52879, and the branch outside
+    /// it: over the branch's section a² + b² ≤ 9, the integral of
+    /// 20 − √((10 + √(36 − b²))² − (10 + a)²), 223.85025 by a midpoint sum with a = 3 sin α.
+    #[test]
+    fn a_branched_elbow_imported_by_0_69_0_without_its_torus_says_it_came_out_differently() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/branched-elbow-import-0.69.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let body = |s: &mut Session| s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0].clone();
+        let saved = body(&mut opened);
+        assert_eq!((saved["faces"].as_u64(), saved["closed"].as_bool()), (Some(4), Some(false)), "{saved}");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{said}");
+        assert_eq!(body(&mut opened)["faces"], 4, "kept as saved");
+        opened.execute("edit.undo", &json!({})).unwrap();
+        let rebuilt = body(&mut opened);
+        assert_eq!((rebuilt["faces"].as_u64(), rebuilt["closed"].as_bool()), (Some(5), Some(true)), "{rebuilt}");
+        let volume = rebuilt["volume_mm3"].as_f64().unwrap();
+        assert!((volume - 2000.37904).abs() < 1e-3, "{volume}");
+    }
+
     /// #31265: `hole-to-split-cut-face-0.62.0.sc`, saved by the 0.62.0 release with its model: a
     /// hole To the point `Stop` on a slanted cut face both halves of a split keep, where the first
     /// half's axis meets a tunnel first. 0.62.0 built it 13 mm deep; this version ends it where the
@@ -13577,6 +13703,40 @@ Shape { geometry Box { size 2 2 2 } }",
         opened.execute("edit.undo", &json!({})).unwrap();
         assert!((vol(&opened, "Body1") - 16000.0).abs() < 1e-3, "rebuilt Body1");
         assert!((vol(&opened, "Body2") - (8000.0 - round)).abs() < 1e-3, "rebuilt Body2");
+    }
+
+    /// #33027: `sketch-face-plane-0.69.0.sc`, rebuilt and saved with its model by the unmodified
+    /// 0.69.0 CLI (`run --in old.sc --save`): a disc of radius 100 topped at z=10, a plate over
+    /// its edge topped at z=10.1, and a peg 5 high sketched on the disc's top, its face stored as
+    /// a point alone, as designs from before face names hold it. The point is 0.001 inside the
+    /// rim, on the exact disc, but outside the display triangles by up to the rim's sagitta, so
+    /// 0.69.0 found the plate, 0.1 above, nearer and built the peg from z=10.1 to 15.1. The exact
+    /// disc is at distance 0, so this version builds it from z=10 to 15. The open shows the saved
+    /// peg and says it came out differently. The peg's body is kept as saved while the sketch,
+    /// which is not a body, is on the disc at once; Undo shows the rebuilt peg.
+    #[test]
+    fn a_sketch_on_a_curved_edged_face_saved_by_0_69_0_says_its_plane_moved() {
+        use solidcraft_geom::PlaneGeom;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sketch-face-plane-0.69.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let check = |s: &Session, what: &str, sketch_z: f64, plane: f64| {
+            let state = s.model.state();
+            let sketch = s.doc.features.iter().find(|f| f.name == "Peg Sketch").unwrap().id;
+            let frame = state.sketch(sketch).unwrap().plane;
+            assert!((frame.origin.z - sketch_z).abs() < 1e-9 && frame.normal().z > 1.0 - 1e-12, "{what}: {frame:?}");
+            let bounds = |name: &str| state.bodies.iter().find(|b| b.name == name).unwrap().body.exact_bounds().unwrap();
+            let peg = bounds("Body3");
+            assert!((peg.min.z - plane).abs() < 1e-9 && (peg.max.z - plane - 5.0).abs() < 1e-9, "{what}: {peg:?}");
+            assert!((bounds("Body1").max.z - 10.0).abs() < 1e-9 && (bounds("Body2").max.z - 10.1).abs() < 1e-9, "{what}");
+        };
+        check(&opened, "shown as saved at first", 10.1, 10.1);
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+        check(&opened, "kept as saved", 10.0, 10.1);
+        opened.execute("edit.undo", &json!({})).unwrap();
+        check(&opened, "rebuilt", 10.0, 10.0);
+        check(&Session::new((*opened.doc).clone()), "evaluated afresh", 10.0, 10.0);
     }
 
     /// `slot-tangent-to-bore-0.60.2.sc`, saved by the 0.60.2 release with its model: a block with

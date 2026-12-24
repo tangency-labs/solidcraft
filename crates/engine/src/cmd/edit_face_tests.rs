@@ -503,6 +503,151 @@ fn form_mode_keeps_the_edit_face_through_a_whole_cage_scale_and_its_undo() {
     assert!((v - cylinder).abs() <= 1e-6 * cylinder, "{v} {cylinder}");
 }
 
+/// The net points of `body`'s face at `at`, sorted, to compare nets as sets of points.
+fn sorted_points(s: &mut Session, body: &str, at: [f64; 3]) -> Vec<[f64; 3]> {
+    let mut points: Vec<[f64; 3]> = edit_points(s, body, at).into_iter().map(|(_, p)| p).collect();
+    sort_points(&mut points);
+    points
+}
+
+fn sort_points(points: &mut [[f64; 3]]) {
+    // Rounded first, so that rounding noise cannot change the order.
+    // (adding 0.0 turns -0.0 into 0.0, which `total_cmp` orders apart)
+    let key = |p: &[f64; 3]| p.map(|c| (c * 1e6).round() + 0.0);
+    points.sort_by(|a, b| {
+        let (a, b) = (key(a), key(b));
+        a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])).then(a[2].total_cmp(&b[2]))
+    });
+}
+
+fn face_area(s: &mut Session, body: &str, face: &str) -> f64 {
+    let r = run(s, "model.faces", json!({"body": body}));
+    r["faces"].as_array().and_then(|f| f.iter().find(|f| f["name"] == face)).and_then(|f| f["area"].as_f64()).unwrap_or_else(|| panic!("{face}: {r}"))
+}
+
+/// A surface extruded 20 from the lines through `points` on XY, as body `Wall`.
+fn extruded_wall(s: &mut Session, points: Value, curves: Value) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(s, "sketch.line", json!({"points": points}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "surface.extrude", json!({"sketch": "S1", "curves": curves, "distance": 20, "body_name": "Wall"}));
+}
+
+/// Each corner of a flat 10 by 20 wall moved 1 along x, y and z, before and after Reverse
+/// Normal: the edges are recorded one way round or the other, and both take the edit. The moved
+/// point goes where asked and the others stay. In the wall's plane (x or z) the face is still a
+/// quadrilateral. Along z the two upright sides are 20 and 21 (or 19) long, 10 apart: area 205
+/// with a top corner raised, 195 with a bottom one. Along x the two level sides are 10 and 11
+/// (or 9) long, 20 apart: area 210 at x = 10, 190 at x = 0.
+#[test]
+fn a_flat_wall_takes_a_moved_corner_either_way_round() {
+    let on_wall = [5.0, 0.0, 10.0];
+    for reversed in [false, true] {
+        for corner in 0..4 {
+            for axis in 0..3 {
+                let mut s = Session::default();
+                extruded_wall(&mut s, json!([[0, 0], [10, 0]]), json!(["l1"]));
+                if reversed {
+                    run(&mut s, "surface.reverse_normal", json!({"body": "Wall"}));
+                }
+                let (at, p) = edit_points(&mut s, "Wall", on_wall)[corner];
+                let mut want = sorted_points(&mut s, "Wall", on_wall);
+                let mut by = [0.0; 3];
+                by[axis] = 1.0;
+                for q in &mut want {
+                    if near(*q, p) {
+                        *q = moved(by, p);
+                    }
+                }
+                sort_points(&mut want);
+                run(&mut s, "surface.edit_face", json!({"body": "Wall", "face": on_wall, "moves": [{"at": at, "by": by}], "freeform": true}));
+                let got: Vec<[f64; 3]> = world_points(&s, "Wall", 0);
+                assert!(got.len() == want.len() && got.iter().zip(&want).all(|(a, b)| near(*a, *b)), "{reversed} {p:?} {by:?}: {got:?}");
+                let area = match axis {
+                    0 => Some(if p[0] > 5.0 { 210.0 } else { 190.0 }),
+                    2 => Some(if p[2] > 10.0 { 205.0 } else { 195.0 }),
+                    _ => None,
+                };
+                if let Some(area) = area {
+                    let a = face_area(&mut s, "Wall", "F2:side:l1");
+                    assert!((a - area).abs() <= 1e-6, "{reversed} {p:?} {by:?}: {a} {area}");
+                }
+            }
+        }
+    }
+}
+
+/// The net points of face `face` of `body`, sorted.
+fn world_points(s: &Session, body: &str, face: usize) -> Vec<[f64; 3]> {
+    let world = s.world_state().unwrap();
+    let body = world.bodies.iter().find(|b| b.name == body).expect("the body");
+    let mut points = crate::kernel::nets::edit_net(&body.body, face, usize::MAX).unwrap().points;
+    sort_points(&mut points);
+    points
+}
+
+/// The same on either wall of two joined lines: each corner raised by 1. The edited wall's area
+/// is 205 for a top corner and 195 for a bottom one. The other wall shares the upright edge at
+/// x = 10, y = 0: a corner on it takes that wall's corner along, so it has the same area, and a
+/// corner off it leaves the other wall at 200.
+#[test]
+fn either_wall_of_two_joined_lines_takes_a_raised_corner() {
+    let walls = [([5.0, 0.0, 10.0], "F2:side:l1", "F2:side:l2"), ([10.0, 5.0, 10.0], "F2:side:l2", "F2:side:l1")];
+    for (on, edited, other) in walls {
+        for corner in 0..4 {
+            let mut s = Session::default();
+            extruded_wall(&mut s, json!([[0, 0], [10, 0], [10, 10]]), json!(["l1", "l2"]));
+            let (at, p) = edit_points(&mut s, "Wall", on)[corner];
+            run(&mut s, "surface.edit_face", json!({"body": "Wall", "face": on, "moves": [{"at": at, "by": [0, 0, 1]}], "freeform": true}));
+            let area = if p[2] > 10.0 { 205.0 } else { 195.0 };
+            let shared = (p[0] - 10.0).abs() < 1e-9 && p[1].abs() < 1e-9;
+            let a = face_area(&mut s, "Wall", edited);
+            assert!((a - area).abs() <= 1e-6, "{edited} {p:?}: {a} {area}");
+            let (a, want) = (face_area(&mut s, "Wall", other), if shared { area } else { 200.0 });
+            assert!((a - want).abs() <= 1e-6, "{other} beside {p:?}: {a} {want}");
+        }
+    }
+}
+
+/// A side wall of a solid box, a top corner moved 1 out square to the wall: the wall is the
+/// bilinear face y = -u v over 10 by 10, which adds 100 / 4 = 25 to the box's 1000.
+#[test]
+fn a_box_wall_corner_moved_square_to_the_wall_adds_its_bilinear_bulge() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Box"}));
+    let front = [5.0, 0.0, 5.0];
+    let (at, _) = edit_points(&mut s, "Box", front).into_iter().find(|(_, p)| p[0] > 5.0 && p[2] > 5.0).expect("a top corner");
+    run(&mut s, "surface.edit_face", json!({"body": "Box", "face": front, "moves": [{"at": at, "by": [0, -1, 0]}], "freeform": true}));
+    let v = volume(&s, "Box");
+    assert!((v - 1025.0).abs() <= 1e-6 * 1025.0, "{v}");
+}
+
+/// SolidCraft 0.69.0 saved `edit-face-flat-wall-refused-0.69.0.sc` from a flat 10 by 20 loft with
+/// an Edit Face raising its net point (1, 1) by 1, the loft then redefined with its sections the
+/// other way round, where that release refused the Edit Face (vertices out of canonical order)
+/// and left the wall flat, area 200. This build makes the edit: point (1, 1) is now the corner
+/// (0, 0, 0), so the left side is 19 long and the right 20, 10 apart: area 195. Opened, the
+/// design is shown as saved, its recheck says the wall came out differently, and Undo shows it
+/// rebuilt.
+#[test]
+fn a_refused_wall_edit_saved_by_0_69_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/edit-face-flat-wall-refused-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = face_area(&mut opened, "Wall", "F4:side:l1");
+    assert!((saved - 200.0).abs() <= 1e-6, "shown as 0.69.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Wall came out differently"), "{said}");
+    // Kept as saved, the wall is a base feature's body, whose one face has that feature's name.
+    let faces = run(&mut opened, "model.faces", json!({"body": "Wall"}));
+    assert_eq!(faces["faces"].as_array().map(Vec::len), Some(1), "{faces}");
+    let kept = faces["faces"][0]["area"].as_f64().unwrap();
+    assert!((kept - 200.0).abs() <= 1e-6, "kept as saved: {kept}");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = face_area(&mut opened, "Wall", "F4:side:l1");
+    assert!((rebuilt - 195.0).abs() <= 1e-6, "rebuilt with the edit: {rebuilt}");
+}
+
 /// A 10 x 10 x 10 box and the parameter `lift` (2 mm), with the four corner points of the box's
 /// top, on its exact form, as `[i, j]`.
 fn box_and_lift(s: &mut Session) -> Vec<[usize; 2]> {
