@@ -40540,7 +40540,8 @@ fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
         }
         let report = b.check(CheckLevel::All).unwrap();
         let got = volume(&b);
-        if !report.is_valid() || (got - want).abs() > 2e-3 {
+        let right = (got - want).abs() <= 2e-3;
+        if !report.is_valid() || !right {
             failures.push(format!("{case}: {got}, want {want}\n{}", report.text));
         }
     }
