@@ -39,7 +39,8 @@
 //! volume. A face is integrated on its surface as stored: a definition's net, which a
 //! certified face holds within its bound of the definition (that bound is not added here),
 //! except a round between NURBS faces, its section circular with a constant or linear
-//! radius, or G^n with constant radius and fixed thumbweight ([`section_enclosable`]), whose map
+//! radius, or G^n with constant radius and a fixed or the equal area thumbweight
+//! ([`section_enclosable`]), whose map
 //! takes its net onto its leader's knots ([`on_the_leader`]), whose feet stay on its supports'
 //! domains ([`feet_on_supports`]) and whose trims lie on its net's domain along s
 //! ([`FaceGeo::trims_on_domain`]), which is integrated on its

@@ -114,7 +114,7 @@ pub enum Mod {
     /// `distance2` is the other side's distance that Two Sides asks for. `instances` is how many
     /// offsets stand one behind the other, each the same distance again from the one before it:
     /// one, the offset by itself, by default.
-    Offset { distance: String, distance2: String, instances: String, mode: usize, chain: bool, flip: bool },
+    Offset { distance: String, distance2: String, instances: String, mode: usize, chain: bool, flip: bool, free_ends: bool },
     /// `sketch.mirror`: the entities and the line they reflect in. The command has no number of
     /// its own, so the window's whole job is to show what is picked and let a pick be changed
     /// before anything is committed.
@@ -334,6 +334,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             mode: 0,
             chain: true,
             flip: false,
+            free_ends: false,
         },
         "sketch.mirror" => Mod::Mirror,
         "sketch.transform" => Mod::Transform {
@@ -713,40 +714,34 @@ pub fn double_click_pattern(app: &mut SolveApp, pos: Pos2) -> bool {
 /// (#8390). The single-curve pick of the double-click's two clicks cancels itself out (each click
 /// toggles the same curve), so the chain toggle lands on the state before the double-click.
 pub fn double_click_entities(app: &mut SolveApp) -> bool {
+    // As for single picks and marquees, hold the submitted inputs until OK finishes.
+    if app.applying.is_some() {
+        return false;
+    }
     let Some(Hit::SketchCurve { sketch, id, .. }) = app.viewport.hover.clone() else {
         return false;
     };
     let Some(dialog) = app.dialog.as_mut() else {
         return false;
     };
-    // Sweep paths accept a chain from a sketch other than the profile sketch.
-    if matches!(dialog.kind, Kind::Sweep { .. } | Kind::Surface(crate::dialogs_surface::Surf::Sweep(_))) {
-        if dialog.active != 1 || app.viewport.hover.as_ref().and_then(|hit| dialog.candidate_on(&app.session, hit, None)).is_none() {
+    // A path, rail or open section can come from a finished sketch. The two clicks
+    // cancel each other, leaving the whole chain to toggle as one pick.
+    if dialog.accepts_sketch_path() {
+        if app.viewport.hover.as_ref().and_then(|hit| dialog.candidate_on(&app.session, hit, None)).is_none() {
             return false;
         }
-        // The sketch is finished, so the editing-only sketch.chain command is
-        // unavailable. Use the same chain traversal on the picked sketch.
-        let Ok(sk) = app.session.doc.sketch(sketch) else {
+        let Some(input) = dialog.inputs.get_mut(dialog.active) else { return false };
+        // Group only eligible curves by their solved endpoints. A construction line must
+        // never bridge two paths, even if the sketch editor would chain through it.
+        let mut curves = crate::dialogs::sketch_path_curves(&app.session, sketch);
+        curves.retain(|s| !input.rejects(s));
+        let Ok(groups) = crate::dialogs_surface::grouped(&app.session, &curves) else { return false };
+        let Some((_, indices)) =
+            groups.into_iter().find(|(chain, _)| matches!(chain, crate::dialogs_surface::Chain::Sketch { ids, .. } if ids.contains(&id)))
+        else {
             return false;
         };
-        let Some(index) = sk.curve_index(&id) else {
-            return false;
-        };
-        let Some(input) = dialog.inputs.get_mut(1) else {
-            return false;
-        };
-        let items: Vec<Sel> = sk
-            .chain(index)
-            .into_iter()
-            .filter_map(|c| sk.curves.get(c))
-            .filter(|c| !c.construction)
-            .map(|c| crate::selection::curve_pick(&c.id, sketch, app.session.active_sketch))
-            .filter(|s| !input.rejects(s))
-            .collect();
-        if items.is_empty() {
-            return false;
-        }
-        input.toggle(items);
+        input.toggle(indices.into_iter().filter_map(|i| curves.get(i)).cloned().collect());
         return true;
     }
     // Project takes the curves of the other sketches, never the one being edited: the chain
@@ -961,17 +956,18 @@ pub fn rows(
     let evaluate = |text: &str| doc.eval(text.trim(), ValueKind::Unitless).ok();
     match k {
         Mod::Scale { factor } => render(host, [Field::expr("factor", "Factor", factor, "")]),
-        Mod::Offset { distance, distance2, instances, mode, chain, flip } => {
+        Mod::Offset { distance, distance2, instances, mode, chain, flip, free_ends } => {
             let two_sides = *mode == TWO_SIDES;
             let mut options = Vec::new();
             if *mode != SYMMETRIC {
                 options.push(Field::toggle("flip", "Flip", flip));
             }
             options.push(Field::toggle("chain", "Chain", chain));
+            options.push(Field::toggle("free_ends", "ui.offset_free_ends", free_ends).with_help(tr!("ui.offset_free_ends_tip")));
             let mut fields = vec![
                 Field::control(
                     "direction",
-                    Control::Icons { leading: None, label: "Direction", labels: &OFFSET_MODES, icons: &OFFSET_MODE_ICONS, selected: mode },
+                    Control::Icons { leading: None, label: "Direction", labels: &OFFSET_MODES, icons: &OFFSET_MODE_ICONS, selected: mode, off: None },
                 ),
                 Field::expr("distance", "Distance", distance, ""),
             ];
@@ -1181,7 +1177,14 @@ pub fn rows(
             if *chamfer {
                 fields.push(Field::control(
                     "chamfer_type",
-                    Control::Icons { leading: None, label: "Chamfer Type", selected: ctype, labels: &CHAMFER_TYPES, icons: &CHAMFER_TYPE_ICONS },
+                    Control::Icons {
+                        leading: None,
+                        label: "Chamfer Type",
+                        selected: ctype,
+                        labels: &CHAMFER_TYPES,
+                        icons: &CHAMFER_TYPE_ICONS,
+                        off: None,
+                    },
                 ));
             }
             fields.push(Field::expr(if *chamfer { "first_distance" } else { "radius" }, size_label(*chamfer, mode), size, ""));
@@ -1659,7 +1662,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             let center = items(inputs, 1).first().and_then(|sel| point_id(&app.session, sel)).map_or_else(|| json!(middle), |id| json!(id));
             ("sketch.transform", json!({"entities": entities, "factor": f, "angle": turn, "center": center, "translate": [dx, dy]}))
         }
-        Mod::Offset { distance, distance2, instances, mode, chain, flip } => {
+        Mod::Offset { distance, distance2, instances, mode, chain, flip, free_ends } => {
             let curves = curve_ids(&app.session, inputs, 0);
             if curves.is_empty() {
                 return Err("Select the curves to offset first".into());
@@ -1672,6 +1675,9 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             let mut params =
                 json!({"curves": curves, "distance": distance.trim(), "flip": *flip && *mode != SYMMETRIC, "chain": chain, "instances": count});
             if let Value::Object(m) = &mut params {
+                if *free_ends {
+                    m.insert("free_ends".into(), json!(true));
+                }
                 if *mode == SYMMETRIC {
                     m.insert("symmetric".into(), json!(true));
                 }

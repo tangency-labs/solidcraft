@@ -60,7 +60,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::Projection;
-use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile};
+use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile, Margins, SheetLayout};
 use solidcraft_geom::drawing_view::Scale;
 use solidcraft_geom::paper::annotate::EndStyle;
 use solidcraft_geom::paper::line::LineGroup;
@@ -117,7 +117,7 @@ use by_id::ById;
 use centre_circle::CentreCircle;
 use centre_line::CentreLine;
 use centre_mark::CentreMark;
-use dimension::Dimension;
+use dimension::{Dimension, DimensionSpacing};
 use image::{ImageFile, SheetImage};
 use length_format::LengthFormat;
 use note::{Anchor, Note};
@@ -216,6 +216,11 @@ pub struct Drawing {
     /// every drawing made from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tangent_edges: Option<crate::drawing_view::TangentEdges>,
+    /// How far a new dimension sits from what it measures ([`Drawing::dimension_spacing`]). None: the
+    /// default, the 10 mm every new dimension has always taken. Saved only when set, so a drawing with
+    /// none saves as before, and a template can carry a spacing into every drawing made from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimension_spacing: Option<DimensionSpacing>,
     /// How its views' letters are given ([`Drawing::give_letter`]). Saved only when it isn't the default.
     #[serde(default, skip_serializing_if = "ViewLetters::is_default")]
     pub view_letters: ViewLetters,
@@ -256,7 +261,8 @@ pub struct Drawing {
     /// Where its symbols sit: each on a sheet, a view or a view's model, as a note is.
     #[serde(default, skip_serializing_if = "ById::is_empty")]
     pub placed_symbols: ById<PlacedSymbol>,
-    /// ISO or ASME for its GD&T, once chosen ([`Drawing::gdt_standard_in_use`]).
+    /// ISO or ASME for its dimensions and GD&T, once chosen, or kept when its paper changed
+    /// ([`Drawing::gdt_standard_in_use`], [`Drawing::keep_standard`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gdt_standard: Option<solidcraft_geom::gdt::Standard>,
     /// Its feature control frames, by id ([`gdt`]).
@@ -303,6 +309,7 @@ const RECORD_FIELDS: &[&str] = &[
     "line_group",
     "text_height",
     "tangent_edges",
+    "dimension_spacing",
     "view_letters",
     "sheets",
     "views",
@@ -400,6 +407,10 @@ pub struct Sheet {
     /// none is a filled arrow, as every drawing had before end styles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminator: Option<EndStyle>,
+    /// It was laid out before ASME's border had 6 mm zone labels, so it keeps its border as saved,
+    /// whatever zones the drawing's profile gives, until a standard or profile is set again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub saved_zones: bool,
 }
 
 /// A component of one of the drawing's designs.
@@ -448,10 +459,19 @@ impl Sheet {
 
     /// Its title block laid out on its drawing border (none without a block): each cell's place.
     pub fn title_block_layout(&self) -> Result<Option<TitleBlockLayout>> {
-        let border = self.border.as_ref().map(|border| border.layout(&self.sheet)).transpose().map_err(from_sheet)?;
+        self.title_block_on(self.border_layout()?.as_ref())
+    }
+
+    /// The border layout used for this sheet's drawing space, title block and printed marks.
+    pub fn border_layout(&self) -> Result<Option<SheetLayout>> {
+        self.border.as_ref().map(|border| border.layout(&self.sheet)).transpose().map_err(from_sheet)
+    }
+
+    /// Its title block on the resolved border layout.
+    pub fn title_block_on(&self, border: Option<&SheetLayout>) -> Result<Option<TitleBlockLayout>> {
         let Some(block) = &self.title_block else { return Ok(None) };
         let border = border.ok_or_else(|| DocError::Invalid("its title block sits on a drawing border, and it has none".into()))?;
-        Ok(Some(block.layout(&border).map_err(|e| DocError::Invalid(e.to_string()))?))
+        Ok(Some(block.layout(border).map_err(|e| DocError::Invalid(e.to_string()))?))
     }
 
     /// Gives the sheet `block` (`None`: no title block). Text typed over a cell stays while `block`
@@ -586,6 +606,7 @@ impl Drawing {
             excluded: Excluded::default(),
             line_group: None,
             terminator: None,
+            saved_zones: false,
         };
         let drawing = Drawing {
             format: DRAWING.format_string(DRAWING.current()),
@@ -604,6 +625,7 @@ impl Drawing {
             line_group: LineGroup::DEFAULT,
             text_height: DEFAULT_TEXT_MM,
             tangent_edges: None,
+            dimension_spacing: None,
             view_letters: ViewLetters::default(),
             sheets: vec![Arc::new(first)],
             views: Vec::new(),
@@ -1133,6 +1155,7 @@ impl Drawing {
             "a revision tag is on one of the drawing's sheets".into()
         })?;
         self.check_views()?;
+        self.check_dimension_spacing()?;
         self.check_dimensions()?;
         self.check_tables()?;
         self.check_balloons()?;
@@ -1164,11 +1187,98 @@ impl Drawing {
         self.sources.iter().find(|s| s.path.is_none()).map(|s| s.id)
     }
 
+    /// The zone dimensions supplied by the selected drafting profile, if any.
+    fn sheet_border_zones(&self) -> Option<crate::drafting_profile::BorderZones> {
+        use solidcraft_geom::gdt::Standard;
+
+        // A saved profile (even one with no zone override) takes precedence. Without it,
+        // use only an explicitly set standard. Paper size must not move existing borders.
+        let [default, _, asme] = DraftingProfile::built_ins();
+        let profile = self.drafting_profile.as_ref().unwrap_or(match self.gdt_standard {
+            Some(Standard::AsmeY14_5_2018) => asme,
+            Some(Standard::Iso1101_2017Iso5459_2024) => default,
+            None => default,
+        });
+        profile.border_zones
+    }
+
+    /// The sheet used for layout, with its drafting profile applied without changing its stored border.
+    /// Consumers should resolve once then use the sheet's ordinary layout methods.
+    pub fn resolved_sheet<'a>(&self, sheet: &'a Sheet) -> Result<Cow<'a, Sheet>> {
+        let replace = |border| {
+            if sheet.border == Some(border) { Cow::Borrowed(sheet) } else { Cow::Owned(Sheet { border: Some(border), ..(*sheet).clone() }) }
+        };
+        let Some(base) = sheet.border else { return Ok(Cow::Borrowed(sheet)) };
+        if sheet.saved_zones {
+            return Ok(Cow::Borrowed(sheet));
+        }
+        let layout = |border: &DrawingBorderProfile| border.layout(&sheet.sheet).map_err(from_sheet);
+        layout(&base)?;
+        if !base.zone_labels {
+            return Ok(Cow::Borrowed(sheet));
+        }
+
+        let Some(zones) = self.sheet_border_zones() else { return Ok(Cow::Borrowed(sheet)) };
+        zones.validate()?;
+        let border = DrawingBorderProfile { zone_label_cap_mm: zones.cap_mm, zone_label_min_cap_mm: zones.min_cap_mm, ..base };
+
+        // Keep the outside edge of the strip fixed when adding width. Only the resolved copy
+        // is inset; separately saved border settings never change.
+        let m = base.laid_out_margins();
+        let extra = (zones.strip_mm - base.grid_border_mm).max(0.0);
+        let preferred = DrawingBorderProfile {
+            margins: Margins { left_mm: m.left_mm + extra, right_mm: m.right_mm + extra, top_mm: m.top_mm + extra, bottom_mm: m.bottom_mm + extra },
+            filing_margin: false,
+            grid_border_mm: zones.strip_mm,
+            ..border
+        };
+        // If the title block needs the original drawing space, widen into the margin instead.
+        let tight = DrawingBorderProfile { grid_border_mm: zones.tight_strip_mm, ..border };
+        for candidate in [preferred, tight] {
+            if let Ok(placed) = layout(&candidate)
+                && sheet.title_block_on(Some(&placed)).is_ok()
+            {
+                return Ok(replace(candidate));
+            }
+        }
+        // A custom border can leave no room for either strip; never shrink its title block or
+        // print labels below the resolved minimum to try to make them fit.
+        layout(&border)?;
+        Ok(replace(border))
+    }
+
+    /// Whether a sheet keeps the border it had before ASME's zones ([`Sheet::saved_zones`]).
+    pub fn keeps_saved_zones(&self) -> bool {
+        self.sheets.iter().any(|sheet| sheet.saved_zones)
+    }
+
+    /// Every sheet takes its border zones from the profile: a standard or a profile was just set.
+    pub fn use_profile_zones(&mut self) {
+        for sheet in self.sheets.iter_mut().filter(|sheet| sheet.saved_zones) {
+            Arc::make_mut(sheet).saved_zones = false;
+        }
+    }
+
+    /// The sheet's border in drawing coordinates after applying its profile.
+    pub fn sheet_border_layout(&self, sheet: &Sheet) -> Result<Option<SheetLayout>> {
+        self.resolved_sheet(sheet)?.border_layout()
+    }
+
+    /// The sheet's drawing space, or the whole paper for a sheet without a border.
+    pub fn sheet_drawing_space(&self, sheet: &Sheet) -> Result<Aabb2> {
+        self.resolved_sheet(sheet)?.drawing_space()
+    }
+
+    /// The sheet's title block on its resolved drawing border.
+    pub fn sheet_title_block_layout(&self, sheet: &Sheet) -> Result<Option<TitleBlockLayout>> {
+        self.resolved_sheet(sheet)?.title_block_layout()
+    }
+
     /// A sheet's own rules, and that the source it documents is one of the drawing's.
     fn check_sheet(&self, sheet: &Sheet) -> Result<()> {
         check_name(&sheet.name, "its")?;
         sheet.sheet.size_mm().map_err(from_sheet)?;
-        sheet.title_block_outline()?;
+        self.sheet_title_block_layout(sheet)?;
         if let Some(block) = &sheet.title_block {
             fields::check_block(block)?;
         }
@@ -1429,6 +1539,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     tangent_edges: Option<crate::drawing_view::TangentEdges>,
     #[serde(default)]
+    dimension_spacing: Option<DimensionSpacing>,
+    #[serde(default)]
     view_letters: ViewLetters,
     sheets: Vec<Arc<Sheet>>,
     #[serde(default)]
@@ -1496,6 +1608,7 @@ impl DrawingWire<'_> {
             line_group: self.line_group,
             text_height: self.text_height,
             tangent_edges: self.tangent_edges,
+            dimension_spacing: self.dimension_spacing,
             view_letters: self.view_letters,
             sheets: self.sheets,
             views: self.views,
@@ -1556,42 +1669,42 @@ impl crate::Document {
 }
 
 impl Drawing {
-    /// Follow a body rename in every saved model reference, including closed drawings.
+    /// Follow simultaneous body renames in every saved model reference, including closed drawings.
     /// A view's hidden bodies (#22107) and a flat view's body stay as saved: neither follows a
     /// rename.
-    pub(crate) fn rename_body(&mut self, old: &str, new: &str) {
+    pub(crate) fn rename_bodies(&mut self, renames: &std::collections::HashMap<&str, &str>) {
         use dimension::{DimensionKind as K, ModelLine, ModelPoint};
         use note::{Anchor, Branch};
-        fn name(body: &mut String, old: &str, new: &str) {
-            if body == old {
+        fn name(body: &mut String, renames: &std::collections::HashMap<&str, &str>) {
+            if let Some(&new) = renames.get(body.as_str()) {
                 *body = new.to_string();
             }
         }
-        fn point(p: &mut ModelPoint, old: &str, new: &str) {
+        fn point(p: &mut ModelPoint, renames: &std::collections::HashMap<&str, &str>) {
             match p {
-                ModelPoint::Body(p) => name(&mut p.body, old, new),
+                ModelPoint::Body(p) => name(&mut p.body, renames),
                 ModelPoint::Intersection(p) => {
                     for line in [&mut p.intersection.a, &mut p.intersection.b] {
                         match line {
-                            ModelLine::Edge(e) => name(&mut e.body, old, new),
-                            ModelLine::Axis(f) => name(&mut f.body, old, new),
+                            ModelLine::Edge(e) => name(&mut e.body, renames),
+                            ModelLine::Axis(f) => name(&mut f.body, renames),
                         }
                     }
                 }
-                ModelPoint::Crossing(p) => name(&mut p.crossing.edge.body, old, new),
+                ModelPoint::Crossing(p) => name(&mut p.crossing.edge.body, renames),
             }
         }
-        fn anchor(a: &mut Anchor, old: &str, new: &str) {
+        fn anchor(a: &mut Anchor, renames: &std::collections::HashMap<&str, &str>) {
             match a {
-                Anchor::Edge { edge, .. } => name(&mut edge.body, old, new),
-                Anchor::Corner { point: p, .. } => point(p, old, new),
+                Anchor::Edge { edge, .. } => name(&mut edge.body, renames),
+                Anchor::Corner { point: p, .. } => point(p, renames),
                 Anchor::Sheet(_) | Anchor::View(_) => {}
             }
         }
-        fn controls(c: &mut gdt::Controls, old: &str, new: &str) {
+        fn controls(c: &mut gdt::Controls, renames: &std::collections::HashMap<&str, &str>) {
             match c {
-                gdt::Controls::Edge { edge, .. } => name(&mut edge.body, old, new),
-                gdt::Controls::Face { face, .. } => name(&mut face.body, old, new),
+                gdt::Controls::Edge { edge, .. } | gdt::Controls::Axis(gdt::AxisPick::Edge { edge, .. }) => name(&mut edge.body, renames),
+                gdt::Controls::Face { face, .. } | gdt::Controls::Axis(gdt::AxisPick::Face { face, .. }) => name(&mut face.body, renames),
                 gdt::Controls::Dimension(_) => {}
             }
         }
@@ -1599,78 +1712,78 @@ impl Drawing {
             let v = Arc::make_mut(view);
             if let Some(marks) = &mut v.centre_marks {
                 for e in &mut marks.exclude {
-                    name(&mut e.body, old, new);
+                    name(&mut e.body, renames);
                 }
             }
         }
         for d in &mut self.dimensions {
             match &mut Arc::make_mut(d).kind {
                 K::Linear { a, b, .. } => {
-                    point(a, old, new);
-                    point(b, old, new);
+                    point(a, renames);
+                    point(b, renames);
                 }
-                K::Length { edge, .. } | K::Radial { edge, .. } => name(&mut edge.body, old, new),
+                K::Length { edge, .. } | K::Radial { edge, .. } => name(&mut edge.body, renames),
                 K::Angle { a, b, .. } => {
-                    name(a.body_mut(), old, new);
-                    name(b.body_mut(), old, new);
+                    name(a.body_mut(), renames);
+                    name(b.body_mut(), renames);
                 }
                 K::Chain { points, .. } => {
                     for p in points {
-                        point(p, old, new);
+                        point(p, renames);
                     }
                 }
                 K::Baseline { origin, targets, .. } | K::Ordinate { origin, targets, .. } => {
-                    point(origin, old, new);
+                    point(origin, renames);
                     for p in targets {
-                        point(p, old, new);
+                        point(p, renames);
                     }
                 }
-                K::Cylinder { face } | K::Sphere { face } | K::Cone { face } | K::Torus { face } => name(&mut face.body, old, new),
+                K::Cylinder { face } | K::Sphere { face } | K::Cone { face } | K::Torus { face } => name(&mut face.body, renames),
                 K::Faces { a, b, .. } => {
-                    name(&mut a.body, old, new);
-                    name(&mut b.body, old, new);
+                    name(&mut a.body, renames);
+                    name(&mut b.body, renames);
                 }
                 K::Silhouettes { a, b, .. } => {
-                    name(&mut a.face.body, old, new);
-                    name(&mut b.face.body, old, new);
+                    name(&mut a.face.body, renames);
+                    name(&mut b.face.body, renames);
                 }
-                K::FlatDistance { body, .. } | K::FlatLength { body, .. } | K::FlatRadial { body, .. } => name(body, old, new),
+                K::FlatDistance { body, .. } | K::FlatLength { body, .. } | K::FlatRadial { body, .. } => name(body, renames),
             }
         }
         for b in self.balloons.iter_mut() {
-            name(&mut Arc::make_mut(b).edge.body, old, new);
+            name(&mut Arc::make_mut(b).edge.body, renames);
         }
         for m in self.centre_marks.iter_mut() {
-            name(&mut Arc::make_mut(m).edge.body, old, new);
+            name(&mut Arc::make_mut(m).edge.body, renames);
         }
         for c in self.centre_circles.iter_mut() {
             for hole in &mut Arc::make_mut(c).holes {
-                name(&mut hole.body, old, new);
+                name(&mut hole.body, renames);
             }
         }
         for l in self.centre_lines.iter_mut() {
             let l = Arc::make_mut(l);
-            point(&mut l.a, old, new);
-            point(&mut l.b, old, new);
+            point(&mut l.a, renames);
+            point(&mut l.b, renames);
         }
         for n in self.notes.iter_mut() {
             let n = Arc::make_mut(n);
-            anchor(&mut n.anchor, old, new);
+            anchor(&mut n.anchor, renames);
             for b in &mut n.branches {
                 match b {
-                    Branch::Edge(e) => name(&mut e.body, old, new),
-                    Branch::Corner(p) => point(p, old, new),
+                    Branch::Edge(e) => name(&mut e.body, renames),
+                    Branch::Corner(p) => point(p, renames),
                 }
             }
         }
         for s in self.placed_symbols.iter_mut() {
-            anchor(&mut Arc::make_mut(s).anchor, old, new);
+            anchor(&mut Arc::make_mut(s).anchor, renames);
         }
         for f in self.feature_frames.iter_mut() {
-            controls(&mut Arc::make_mut(f).controls, old, new);
+            controls(&mut Arc::make_mut(f).controls, renames);
         }
         for d in self.datum_features.iter_mut() {
-            controls(&mut Arc::make_mut(d).controls, old, new);
+            controls(&mut Arc::make_mut(d).controls, renames);
         }
     }
 }
@@ -1678,14 +1791,12 @@ impl Drawing {
 /// `drawing` with the bodies of `renames` (name to new name) renamed in its model references, all
 /// at once, so names may chain or swap. `None` when it refers to none of them.
 pub(crate) fn with_bodies_renamed(drawing: &Drawing, renames: &[(&str, &str)]) -> Option<Drawing> {
+    if renames.is_empty() {
+        return None;
+    }
+    let map: std::collections::HashMap<&str, &str> = renames.iter().copied().collect();
     let mut out = drawing.clone();
-    // A name no body can have holds each body while the others move.
-    for (i, (old, _)) in renames.iter().enumerate() {
-        out.rename_body(old, &format!("\0{i}"));
-    }
-    for (i, (_, new)) in renames.iter().enumerate() {
-        out.rename_body(&format!("\0{i}"), new);
-    }
+    out.rename_bodies(&map);
     (out != *drawing).then_some(out)
 }
 

@@ -627,7 +627,7 @@ fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
     // about 1.5 px wide, on the visible surface only (depth-correct).
     if (u.screen.w > 0.5 && length(i.n) > 0.5 && fw > 1e-6) {
         let a = 1.0 - smoothstep(fw * 0.8, fw * 2.0, abs(ndv));
-        return vec4<f32>(mix(c.rgb, out_color(vec4<f32>(0.07, 0.08, 0.10, 1.0)).rgb, a), c.a);
+        return vec4<f32>(mix(c.rgb, out_color(vec4<f32>(0.07, 0.08, 0.10, 1.0)).rgb, a * select(1.0, STUDIO_SILHOUETTE, in_studio())), c.a);
     }
     return c;
 }
@@ -1076,6 +1076,29 @@ fn only_finished() -> bool {
     return (u32(u.sky.w) & 4u) != 0u;
 }
 
+/// Whether every opaque face is lit by the studio (the modeling viewport): shading tells the faces
+/// apart, so the lines round them are drawn lighter than on plain shading.
+fn in_studio() -> bool {
+    return finishes() && !only_finished();
+}
+/// The model's own edges in the studio: this share of their width (under a pixel a line is drawn a
+/// pixel wide and fainter, see `line_vertex`), and the silhouettes' strength.
+const STUDIO_EDGE: f32 = 0.5;
+const STUDIO_SILHOUETTE: f32 = 0.3;
+/// The width that marks a model edge (`EDGE_WIDTH` in view.rs).
+const MODEL_EDGE: f32 = 1.3;
+
+/// What a face without a material of its own is made of in the studio: satin machined metal, in the
+/// body's colour. Metallic and perceptual roughness as in glTF, and what it reflects head on.
+const SATIN_METALLIC: f32 = 0.45;
+const SATIN_ROUGHNESS: f32 = 0.34;
+const SATIN_F0: f32 = 0.06;
+/// The studio's exposure, before the tone map.
+const STUDIO_EXPOSURE: f32 = 1.08;
+/// Without perspective every point of a flat face has the same view direction and would reflect one
+/// flat tone. For reflections only, the view leans outward by this much at the window's edges.
+const STUDIO_SPREAD: f32 = 0.4;
+
 // The studio finished faces are lit by (`Environment` in environment.rs), as is (exposure 1),
 // prefiltered for image-based lighting (split-sum). Mip k of the specular map is the studio
 // through a GGX lobe of perceptual roughness k / (mips - 1); the diffuse map is its
@@ -1272,15 +1295,30 @@ fn brushing(p: vec3<f32>, n: vec3<f32>, metallic: f32, roughness: f32, turn_at: 
 /// encoded as `lit_color` does.
 fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32> {
     let pbr = (i.h >> 24u) != 0u;
-    let metallic = select(0.0, f32((i.h >> 8u) & 255u) / 255.0, pbr);
-    let satin = select(0.5, f32((i.h >> 16u) & 255u) / 255.0, pbr);
+    // Metal reflects by its colour and scatters nothing, so a dark one would lose what little light
+    // it has: the darker the colour, the more it is paint.
+    let own = srgb_decode(base.rgb);
+    let light = smoothstep(0.02, 0.25, max(own.r, max(own.g, own.b)));
+    let metallic = select(SATIN_METALLIC * light, f32((i.h >> 8u) & 255u) / 255.0, pbr);
+    let satin = select(SATIN_ROUGHNESS, f32((i.h >> 16u) & 255u) / 255.0, pbr);
     let brush = brushing(i.wp, n, metallic, satin, i.turn_at, i.turn_along);
     let roughness = clamp(satin + BRUSH_ROUGHNESS * brush.grain, 0.045, 1.0);
     let a = roughness * roughness;
     // The view per pixel in perspective: a flat face then reflects a gradient, not one colour.
     let back = normalize(u.back.xyz);
     var v = back;
-    if (u.eye.w > 0.5) { v = normalize(u.eye.xyz - i.wp); }
+    // `seen` is the view reflections are looked up with, in a parallel view leaned outward
+    // (`STUDIO_SPREAD`); Fresnel and occlusion keep the true view.
+    var seen = v;
+    if (u.eye.w > 0.5) {
+        v = normalize(u.eye.xyz - i.wp);
+        seen = v;
+    } else {
+        let at = u.vp * vec4<f32>(i.wp, 1.0);
+        let right = normalize(vec3<f32>(u.vp[0].x, u.vp[1].x, u.vp[2].x));
+        let above = normalize(vec3<f32>(u.vp[0].y, u.vp[1].y, u.vp[2].y));
+        seen = normalize(back - STUDIO_SPREAD * (right * (at.x / at.w) + above * (at.y / at.w)));
+    }
     let nv = clamp(dot(n, v), 0.0, 1.0);
     let up = normalize(u.sky.xyz);
     var front = back - up * dot(back, up);
@@ -1289,12 +1327,12 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
     let side = cross(up, front);
     // Brushed metal reflects a streak across its grooves: Filament's bent normal for anisotropy
     // (getReflectedVector), along the grooves' cross direction.
-    let streak = cross(brush.across, v);
+    let streak = cross(brush.across, seen);
     // A scratch tilts the surface a little across the grooves, so it catches the light on its own.
     let scratched = normalize(n + brush.across * (BRUSH_TILT * brush.grain));
     let bent = normalize(mix(scratched, cross(streak, brush.across), BRUSH_ANISOTROPY * brush.strength));
     // Filament getSpecularDominantDirection, whose roughness is a (perceptual squared).
-    let r = normalize(mix(reflect(-v, bent), n, a * a));
+    let r = normalize(mix(reflect(-seen, bent), n, a * a));
     let rl = vec3<f32>(dot(r, side), dot(r, up), dot(r, front));
     let nl = vec3<f32>(dot(n, side), dot(n, up), dot(n, front));
     // Khronos getIBLRadianceGGX: lod = perceptual roughness × (mips - 1).
@@ -1302,12 +1340,12 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
     // Filament SpecularAO_Lagarde, whose roughness is a.
     let specular_ao = clamp(pow(nv + visibility, exp2(-16.0 * a - 1.0)) - 1.0 + visibility, 0.0, 1.0);
     let specular = textureSampleLevel(studio_specular, studio_s, studio_uv(rl), lod).rgb * specular_ao;
-    let albedo = srgb_decode(base.rgb) * (1.0 + BRUSH_SHADE * brush.grain);
+    let albedo = own * (1.0 + BRUSH_SHADE * brush.grain);
     let diffuse = textureSampleLevel(studio_diffuse, studio_s, studio_uv(nl), 0.0).rgb * albedo * visibility;
     // Khronos pbr.frag: a dielectric (F0 0.04, glTF's IOR 1.5) and a metal, mixed by metallic.
-    let dielectric = mix(diffuse, specular, ibl_ggx_fresnel(nv, roughness, vec3<f32>(0.04)));
+    let dielectric = mix(diffuse, specular, ibl_ggx_fresnel(nv, roughness, vec3<f32>(select(SATIN_F0, 0.04, pbr))));
     let metal = specular * ibl_ggx_fresnel(nv, roughness, albedo);
-    let mapped = pbr_neutral(mix(dielectric, metal, metallic));
+    let mapped = pbr_neutral(STUDIO_EXPOSURE * mix(dielectric, metal, metallic));
     if (u.back.w > 0.5) { return vec4<f32>(mapped, base.a); }
     return vec4<f32>(srgb_encode(mapped), base.a);
 }
@@ -1486,6 +1524,8 @@ fn line_vertex(vi: u32, local_a: vec3<f32>, local_b: vec3<f32>, c: u32, wbits: u
     let lifted = (wbits & 0x80000000u) != 0u;
     var wa = bitcast<f32>(wbits);
     if (lifted) { wa = f32((wbits >> 24u) & 127u) / 8.0; }
+    // Shaded styles only (`screen.w`): a wireframe is nothing but its edges.
+    if (wbits == bitcast<u32>(MODEL_EDGE) && u.screen.w > 0.5 && in_studio()) { wa *= STUDIO_EDGE; }
     let wd = max(wa, 1.0);
     let off = nrm * s * wd * 0.5 + dir * (t * 2.0 - 1.0) * wd * 0.5;
     var z = base.z;
@@ -1519,13 +1559,15 @@ struct IOut {
 @group(1) @binding(1) var img_s: sampler;
 
 @vertex
-fn vs_img(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) a: f32) -> IOut {
+fn vs_img(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) a: f32, @location(3) s: u32) -> IOut {
     var o: IOut;
-    // On a face it shows over it: the face is pushed back (`FACE_BIAS`).
-    o.pos = u.vp * vec4<f32>(p, 1.0);
+    // On a face it shows over it: the face is pushed back (`FACE_BIAS`). Moved with its body and
+    // placed like its scene, as the face is (`placed_by`).
+    let w = placed_by(placement_motion(s, vec2<u32>(0u)), p);
+    o.pos = u.vp * vec4<f32>(w, 1.0);
     o.uv = uv;
     o.a = a;
-    o.wp = p;
+    o.wp = w;
     return o;
 }
 
