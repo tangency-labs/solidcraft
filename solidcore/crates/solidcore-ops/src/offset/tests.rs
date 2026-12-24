@@ -13384,6 +13384,79 @@ mod drafts {
             assert_eq!(report.failures, 0, "{}", report.text);
         }
     }
+
+    /// #36571: half an ellipsoid of revolution, a = 40 across and c = 48 up, turned from a
+    /// quarter ellipse, under a round boss R = 10 from z = 38 to 58; the boss's wall drafted
+    /// about z = 48, or offset. The boss's seam is turned away from the dome's.
+    ///
+    /// The wall becomes the cone (or cylinder) r(z) = r0 - (z - 48) t about the dome's axis
+    /// (r0 = 10, t the draft's tangent; or r0 = 10 + d, t = 0). It crosses the dome, z =
+    /// c sqrt(1 - r^2 / a^2), on a circle: (z / c)^2 + ((k - t z) / a)^2 = 1 with k = r0 +
+    /// 48 t, so A z^2 - 2 B z + C = 0 with A = 1/c^2 + t^2/a^2, B = k t / a^2, C = k^2/a^2 - 1,
+    /// and z* = (B + sqrt(B^2 - A C)) / A, r* = k - t z*. Below z* the solid is the dome,
+    /// pi a^2 (z* - z*^3 / (3 c^2)); above it the frustum to z = 58, of height h = 58 - z* and
+    /// radii r* and r1 = r0 - 10 t: pi h (r*^2 + r* r1 + r1^2) / 3.
+    #[test]
+    #[allow(clippy::disallowed_methods, clippy::float_cmp)] // the test's own oracle and cases
+    fn a_boss_on_an_ellipsoid_dome_drafts_and_offsets() {
+        use crate::sweep::{revolve, Curve};
+        all_fixes();
+        let (a, c) = (40.0_f64, 48.0_f64);
+        let line = |start, end| Curve::Line { start, end };
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let quarter = Curve::Nurbs {
+            degree: 2,
+            points: vec![[a, 0.0, 0.0, 1.0], [a, 0.0, c, w], [0.0, 0.0, c, 1.0]],
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        };
+        let profile = [
+            quarter,
+            line([0.0, 0.0, c], [0.0; 3]),
+            line([0.0; 3], [a, 0.0, 0.0]),
+        ];
+        let tan_one = 0.017_455_064_928_217_585;
+        // (the boss's turn, the draft's angle and tangent, or the offset)
+        let drafts = [
+            (PI / 4.0, FIVE, TAN_FIVE, 0.0),
+            (PI, FIVE, TAN_FIVE, 0.0),
+            (PI, -FIVE, -TAN_FIVE, 0.0),
+            (PI / 4.0, PI / 180.0, tan_one, 0.0),
+            (PI / 4.0, 0.0, 0.0, 1.0),
+            (PI, 0.0, 0.0, -1.0),
+        ];
+        for (turn, angle, t, d) in drafts {
+            let dome = revolve(&profile, [0.0; 3], Z, 2.0 * PI, true).unwrap();
+            let boss = make_cylinder([0.0, 0.0, 38.0], 10.0, 20.0).unwrap();
+            let turned = crate::affine::rotation([0.0; 3], Z, turn).unwrap();
+            boss.transform(&turned).unwrap();
+            let b = crate::boolean::boolean(dome, boss, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            let o = order(&b);
+            let wall = face(&b, &o, |bx| {
+                bx.min().z > 40.0 && bx.max().z - bx.min().z > 1.0
+            });
+            let at = format!("turn {turn}, angle {angle}, offset {d}");
+            let done = if d == 0.0 {
+                draft(&b, &o, &[wall], [0.0, 0.0, 48.0], Z, Z, angle)
+            } else {
+                crate::offset::offset_faces(&b, &o, &[wall], d)
+            };
+            done.unwrap_or_else(|e| panic!("{at}: {e:?}"));
+            let r0 = 10.0 + d;
+            let k = r0 + 48.0 * t;
+            let qa = 1.0 / (c * c) + t * t / (a * a);
+            let qb = k * t / (a * a);
+            let qc = k * k / (a * a) - 1.0;
+            let z = (qb + (qb * qb - qa * qc).sqrt()) / qa;
+            let (r, r1, h) = (k - t * z, r0 - 10.0 * t, 58.0 - z);
+            let want = PI * a * a * (z - z * z * z / (3.0 * c * c))
+                + PI * h * (r * r + r * r1 + r1 * r1) / 3.0;
+            assert!(rel(volume(&b), want) < 1e-6, "{at}: {} {want}", volume(&b));
+            assert!(b.is_manifold_solid().unwrap(), "{at}");
+            assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0, "{at}");
+        }
+    }
 }
 
 /// Kernel diagnostics cross the application seam here; the app receives only ops
