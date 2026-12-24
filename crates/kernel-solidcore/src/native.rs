@@ -484,17 +484,15 @@ pub(crate) fn smlib_record_ordered(
     smlib_record_ordered_with(record, false)
 }
 
-/// [`smlib_record_ordered`], the blend faces `unchecked` (record face indices, sorted) taken as
-/// built with "Certify geometry" off: with their stated bounds, marked, never refused for want of
-/// a proof ([`solidcraft_smlib::Brep::from_record_unchecked`]). None: [`smlib_record_ordered`].
+/// [`smlib_record_ordered`] of a record whose faces `unchecked` (record face indices, sorted) are
+/// unproved ([`Body::unchecked_faces`]): they are taken with their stated bounds, not refused,
+/// and the results made of them are asked which they hold.
 pub(crate) fn smlib_record_ordered_unchecked(
     record: &solidcore_record::brep::Brep,
     unchecked: &[usize],
 ) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
-    if unchecked.is_empty() {
-        return smlib_record_ordered(record);
-    }
     let _span = solidcraft_profile::span("kernel", "smlib_record_ordered");
+    crate::rigor::carries(unchecked);
     let brep = solidcraft_smlib::Brep::from_record_unchecked(record, true, unchecked).map_err(|e| crate::smlib_error("SMLib", e))?;
     let order = numbering(record, &brep);
     Ok((brep, order))

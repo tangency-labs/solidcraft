@@ -3413,8 +3413,11 @@ fn a_value_saved_without_a_unit_can_be_sent_with_the_design_unit() {
     let block = |length: &str| json!({"feature": "Block", "command": "solid.box", "params": {"length": length, "width": "1 in", "height": "1 in"}});
     run(&mut s, "timeline.redefine", block("(1 004) * 1 in"));
     assert!((volume(&mut s) - before).abs() < 1e-6 * before, "{} was {before}", volume(&mut s));
-    let why = err(&mut s, "timeline.redefine", block("(1 005) * 1 in"));
-    assert!(why.contains("write the digits without a space"), "{why}");
+    // Another number, and the saved one in another unit than the design's (#38718).
+    for other in ["(1 005) * 1 in", "(1 004) * 1 mm"] {
+        let why = err(&mut s, "timeline.redefine", block(other));
+        assert!(why.contains("write the digits without a space"), "{other}: {why}");
+    }
 }
 
 /// #38118: the plastic rule card sends its fields again too. `1 002 mm` in the rule is 2 mm.
@@ -3430,5 +3433,108 @@ fn a_plastic_rule_saved_with_a_separator_can_be_edited() {
     for params in [json!({"name": "Housing", "thickness": "1 003 mm"}), json!({"name": "Housing", "clearance": "1 002 mm"})] {
         let why = err(&mut s, "plastic.manage_rules", params.clone());
         assert!(why.contains("write the digits without a space"), "{params}: {why}");
+    }
+}
+
+/// #38718: a new hole's counterbore and countersink sizes too. `1 003 mm` was built 3 mm deep.
+#[test]
+fn a_hole_seat_with_a_thousands_separator_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "corner": [0, 0, 0]}));
+    let hole = |sizes: Value| {
+        let mut p = json!({"position": [30, 20, 20], "diameter": 5, "depth": 10, "name": "Hole"});
+        for (key, value) in sizes.as_object().unwrap() {
+            p[key] = value.clone();
+        }
+        p
+    };
+    let bore = |diameter: &str, depth: &str| json!({"type": "counterbore", "cb_diameter": diameter, "cb_depth": depth});
+    let sink = |diameter: &str, angle: &str| json!({"type": "countersink", "cs_diameter": diameter, "cs_angle": angle});
+    let before = s.doc.to_json();
+    for (sizes, field) in [
+        (bore("9 mm", "1 003 mm"), "cb_depth"),
+        (bore("1 009 mm", "3 mm"), "cb_diameter"),
+        (sink("1 010 mm", "90 deg"), "cs_diameter"),
+        (sink("10 mm", "1 090"), "cs_angle"),
+    ] {
+        let why = err(&mut s, "solid.hole", hole(sizes));
+        assert!(why.contains(&format!("{field}: ")) && why.contains("write the digits without a space"), "{field}: {why}");
+        assert_eq!(s.doc.to_json(), before, "{field}");
+    }
+}
+
+/// #38718: `hole-seats-0.70.0.sc`, a 60 x 40 x 20 mm block with a counterbore of `1 009 mm` by
+/// `1 003 mm` and a countersink of `1 010 mm` at `1 090 deg`. 0.70.0 built them 9 by 3 mm and 10 mm
+/// at 90 degrees: they open that way, stay that way when their dialog sends them again, and the
+/// holes' other values can be edited.
+#[test]
+fn hole_seats_saved_with_thousands_separators_keep_their_size() {
+    use std::f64::consts::PI;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/hole-seats-0.70.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    // Both holes are 5 mm across and 10 mm deep with a flat bottom.
+    let bore = |radius: f64, depth: f64| PI * (radius * radius * depth + 2.5 * 2.5 * (10.0 - depth));
+    let sink = PI * (2.5 / 3.0 * (5.0 * 5.0 + 5.0 * 2.5 + 2.5 * 2.5) + 2.5 * 2.5 * 7.5);
+    let block = 60.0 * 40.0 * 20.0;
+    let is = |s: &mut Session, want: f64| {
+        let is = volume(s);
+        assert!((is - want).abs() < 1e-3, "{is} mm³, not {want}");
+    };
+    is(&mut s, block - bore(4.5, 3.0) - sink);
+    let redefine = |name: &str, x: f64, sizes: Value| {
+        let mut p = json!({"position": [x, 20, 20], "diameter": 5, "depth": 10});
+        for (key, value) in sizes.as_object().unwrap() {
+            p[key] = value.clone();
+        }
+        json!({"feature": name, "command": "solid.hole", "params": p})
+    };
+    let bored = |diameter: &str, depth: &str| redefine("Bore", 15.0, json!({"type": "counterbore", "cb_diameter": diameter, "cb_depth": depth}));
+    let sunk = |angle: &str| redefine("Sink", 45.0, json!({"type": "countersink", "cs_diameter": "1 010 mm", "cs_angle": angle}));
+    run(&mut s, "timeline.redefine", bored("1 009 mm", "1 003 mm"));
+    run(&mut s, "timeline.redefine", sunk("1 090 deg"));
+    is(&mut s, block - bore(4.5, 3.0) - sink);
+    run(&mut s, "timeline.redefine", bored("10 mm", "1 003 mm"));
+    is(&mut s, block - bore(5.0, 3.0) - sink);
+    for params in [bored("10 mm", "1 004 mm"), sunk("1 082 deg")] {
+        let why = err(&mut s, "timeline.redefine", params.clone());
+        assert!(why.contains("write the digits without a space"), "{params}: {why}");
+    }
+}
+
+/// #38718: a cylinder, cone or sphere saved in an inch design with the diameter `1 020` keeps the
+/// radius `(1 020) / 2`, and its dialog sends the diameter as `(1 020) * 1 in`: the same 20 in. In
+/// any other unit it is another size, and is refused.
+#[test]
+fn a_diameter_saved_without_a_unit_can_be_sent_with_the_design_unit_only() {
+    for (cmd, params) in [
+        ("solid.cylinder", json!({"diameter": "20 in", "height": "2 in"})),
+        ("solid.cone", json!({"diameter": "20 in", "top_diameter": "5 in", "height": "2 in"})),
+        ("solid.sphere", json!({"diameter": "20 in"})),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        let mut made = params.clone();
+        made["name"] = json!("Round");
+        run(&mut s, cmd, made);
+        let saved = s.doc.to_json().replace("(20 in) / 2", "(1 020) / 2");
+        assert!(saved.contains("(1 020) / 2"), "{cmd}: {saved}");
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+        s.refresh();
+        let before = volume(&mut s);
+        let redefine = |diameter: &str| {
+            let mut p = params.clone();
+            p["diameter"] = json!(diameter);
+            json!({"feature": "Round", "command": cmd, "params": p})
+        };
+        // Twice: the second edit finds the text the first one saved.
+        for _ in 0..2 {
+            run(&mut s, "timeline.redefine", redefine("(1 020) * 1 in"));
+            assert!((volume(&mut s) - before).abs() < 1e-6 * before, "{cmd}: {} was {before}", volume(&mut s));
+        }
+        for other in ["(1 021) * 1 in", "(1 020) * 1 mm"] {
+            let why = err(&mut s, "timeline.redefine", redefine(other));
+            assert!(why.contains("write the digits without a space"), "{cmd} {other}: {why}");
+        }
     }
 }

@@ -577,7 +577,7 @@ fn cross(a: I3, b: I3) -> I3 {
 /// ([`within_rounding`]). How far off the lines are is carried into the plane as a certified
 /// bound ([`Radical::allowance`]), so this only keeps that bound far below any modelling
 /// tolerance; it proves nothing itself.
-fn near_one_line(oa: Vec3, a: Vec3, ob: Vec3, b: Vec3, radius: f64) -> Option<Vec3> {
+pub(super) fn near_one_line(oa: Vec3, a: Vec3, ob: Vec3, b: Vec3, radius: f64) -> Option<Vec3> {
     const NEAR: f64 = 1e-9;
     let i = Ivl::from;
     let of = |x: Vec3| [i(x.x), i(x.y), i(x.z)];
