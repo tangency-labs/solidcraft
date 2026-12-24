@@ -2244,3 +2244,272 @@ fn transform_face_on_a_mesh_body_is_refused_naming_convert_mesh() {
     assert!(error.contains("the picked point is not on a body face"), "{error}");
     assert_eq!(s.doc.to_json(), before);
 }
+
+/// #38379: three cones on one axis, meshed 72 round, came back with the upper two bands as one torus through their
+/// three circles, 4360.04 mm³ and no warning.
+///
+/// Each frustum is `π h (R² + R r + r²) / 3`: 520.25, 586.51, and 2953.46, together 4060.22 mm³.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_takes_unevenly_turning_frusta_as_cones() {
+    let n = 72u32;
+    let rings: [(f64, f64); 4] = [(0.0, 7.557_565), (3.147_357, 6.945_479), (5.792_896, 9.775_9), (13.546_573, 12.202_003)];
+    let mut positions = Vec::new();
+    for (z, r) in rings {
+        for i in 0..n {
+            let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
+            positions.extend([r * cos, r * sin, z]);
+        }
+    }
+    positions.extend([0.0, 0.0, 0.0, 0.0, 0.0, 13.546_573]);
+    let (bottom, top) = (4 * n, 4 * n + 1);
+    let mut triangles = Vec::new();
+    for i in 0..n {
+        let k = (i + 1) % n;
+        for band in [0, n, 2 * n] {
+            let (a, b) = (band, band + n);
+            triangles.extend([a + i, a + k, b + k, a + i, b + k, b + i]);
+        }
+        triangles.extend([bottom, k, i, top, 3 * n + i, 3 * n + k]);
+    }
+    let mesh = MeshData {
+        name: "Mesh".into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    let mut doc = Document::default();
+    doc.add_feature(FeatureKind::MeshImport { file: "three-cones.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    let mut s = Session::new(doc);
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+    assert_no_errors(&s);
+    {
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh());
+        assert!(solid.validity().is_empty());
+        let measurement = solidcraft_kernel::measure(solid).unwrap();
+        let faces = &measurement.merged.face_types;
+        assert_eq!((faces.get("plane"), faces.get("cone"), faces.values().sum::<usize>()), (Some(&2), Some(&3), 5), "{faces:?}");
+    }
+    let frustum = |h: f64, r: f64, big: f64| PI * h * (big * big + big * r + r * r) / 3.0;
+    let exact: f64 = rings.windows(2).map(|w| frustum(w[1].0 - w[0].0, w[0].1, w[1].1)).sum();
+    assert!((exact - 4_060.22).abs() < 0.01, "{exact}");
+    let got = volume(&mut s);
+    assert!((got - exact).abs() < 0.05, "{got} against {exact}");
+    // the upper two bands' corners are on one torus too, and the conversion says so
+    let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+    assert!(notes.len() == 1 && notes[0].contains("in 1 place(s) could also be one round face"), "{notes:?}");
+}
+
+/// A ball cut by two planes, 24 steps round, rings at latitudes 45°, 60° and 65.4°: its rows turn 15° and 5.4°, uneven
+/// only because the upper plane cuts the last one short, so it stays a sphere.
+///
+/// Between heights `R s1` and `R s2` (`s` the sine of the latitude) a ball holds `π R³ ((s2 - s1) - (s2³ - s1³) / 3)`:
+/// with `R` 14.71, `s1` 0.707107 and `s2` 0.909236, 694.20 mm³.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_a_ball_with_a_short_last_row() {
+    let n = 24u32;
+    let radius = 14.71;
+    let latitudes: [f64; 3] = [45.0, 60.0, 65.4];
+    let mut positions = Vec::new();
+    for latitude in latitudes {
+        let (up, out) = latitude.to_radians().det_sin_cos();
+        for i in 0..n {
+            let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
+            positions.extend([radius * out * cos, radius * out * sin, radius * up]);
+        }
+    }
+    let [s1, s2] = [latitudes[0], latitudes[2]].map(|latitude| latitude.to_radians().det_sin_cos().0);
+    positions.extend([0.0, 0.0, radius * s1, 0.0, 0.0, radius * s2]);
+    let (bottom, top) = (3 * n, 3 * n + 1);
+    let mut triangles = Vec::new();
+    for i in 0..n {
+        let k = (i + 1) % n;
+        for band in [0, n] {
+            let (a, b) = (band, band + n);
+            triangles.extend([a + i, a + k, b + k, a + i, b + k, b + i]);
+        }
+        triangles.extend([bottom, k, i, top, 2 * n + i, 2 * n + k]);
+    }
+    let mesh = MeshData {
+        name: "Mesh".into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    let mut doc = Document::default();
+    doc.add_feature(FeatureKind::MeshImport { file: "cut-ball.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    let mut s = Session::new(doc);
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+    assert_no_errors(&s);
+    {
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh());
+        assert!(solid.validity().is_empty());
+        let measurement = solidcraft_kernel::measure(solid).unwrap();
+        let faces = &measurement.merged.face_types;
+        assert_eq!((faces.get("plane"), faces.get("sphere"), faces.values().sum::<usize>()), (Some(&2), Some(&1), 3), "{faces:?}");
+    }
+    let exact = PI * radius * radius * radius * ((s2 - s1) - (s2 * s2 * s2 - s1 * s1 * s1) / 3.0);
+    assert!((exact - 694.20).abs() < 0.01, "{exact}");
+    let got = volume(&mut s);
+    assert!((got - exact).abs() < 0.05, "{got} against {exact}");
+    let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+/// A cap of a ball of radius 10, 24 steps round, rings at latitudes 70.5° and 75° and the pole, on a flat face: the
+/// fan at the pole turns 15°, no more than a step round, so it stays a sphere.
+///
+/// The cap above height `10 - h` holds `π h² (3 · 10 - h) / 3`: with `h` 0.5725, 10.100 mm³.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_a_ball_cap_closed_at_the_pole() {
+    let n = 24u32;
+    let rings: [(f64, f64); 2] = [(9.4275, 3.335), (9.6593, 2.5882)];
+    let mut positions = Vec::new();
+    for (z, r) in rings {
+        for i in 0..n {
+            let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
+            positions.extend([r * cos, r * sin, z]);
+        }
+    }
+    positions.extend([0.0, 0.0, rings[0].0, 0.0, 0.0, 10.0]);
+    let (bottom, pole) = (2 * n, 2 * n + 1);
+    let mut triangles = Vec::new();
+    for i in 0..n {
+        let k = (i + 1) % n;
+        triangles.extend([i, k, n + k, i, n + k, n + i]);
+        triangles.extend([bottom, k, i, pole, n + i, n + k]);
+    }
+    let mesh = MeshData {
+        name: "Mesh".into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    let mut doc = Document::default();
+    doc.add_feature(FeatureKind::MeshImport { file: "cap.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    let mut s = Session::new(doc);
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+    assert_no_errors(&s);
+    {
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh());
+        assert!(solid.validity().is_empty());
+        let measurement = solidcraft_kernel::measure(solid).unwrap();
+        let faces = &measurement.merged.face_types;
+        assert_eq!((faces.get("plane"), faces.get("sphere"), faces.values().sum::<usize>()), (Some(&1), Some(&1), 2), "{faces:?}");
+    }
+    let h = 10.0 - rings[0].0;
+    let exact = PI * h * h * (30.0 - h) / 3.0;
+    assert!((exact - 10.100).abs() < 0.001, "{exact}");
+    let got = volume(&mut s);
+    assert!((got - exact).abs() < 0.01, "{got} against {exact}");
+    let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+/// #38379: `reconstruct-three-cones-0.70.0.sc`, saved by SolidCraft 0.70.0, holds the issue's three cones meshed 72
+/// round, inserted and converted with Reconstruct. 0.70.0 took the upper two bands as one curved face, not a cone each:
+/// a solid of 4 faces and 4360.04 mm³, its saved volume. The design is shown so, then the recheck says it came out
+/// differently, and Undo shows the cones.
+///
+/// Each frustum is `π h (R² + R r + r²) / 3`: 520.25, 586.51, and 2953.46, together 4060.22 mm³.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_stack_of_cones_0_70_0_converted_too_big_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/reconstruct-three-cones-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = volume(&mut s);
+    assert!((saved - 4_360.04).abs() < 0.01, "shown as saved: {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("cones came out differently"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_no_errors(&s);
+    let frustum = |h: f64, r: f64, big: f64| PI * h * (big * big + big * r + r * r) / 3.0;
+    let exact = frustum(3.147_357, 7.557_565, 6.945_479) + frustum(2.645_539, 6.945_479, 9.775_9) + frustum(7.753_677, 9.775_9, 12.202_003);
+    assert!((exact - 4_060.22).abs() < 0.01, "{exact}");
+    let got = volume(&mut s);
+    assert!((got - exact).abs() < 0.05, "after Undo: {got} against {exact}");
+}
+
+/// A shaft with a rounded top edge in two rows of 45°, 64 steps round, and the same upside down. The shaft and the
+/// first row are painted as one group, but the second row turns as far as the first about one centre, so they are the
+/// round and not two cones on the shaft (18844.72 mm³ read so).
+///
+/// The shaft and the first row are read as the torus through their circles (heights 0, 10.1488, 15.185; radii
+/// 19.4294, 19.4294, 17.3434). About its middle height 5.0744, its profile is `r(u) = c + √(S² - u²)`: equal
+/// distances to the second and third circle give `c` 0.0559 and `S` 20.0270. Then `π ∫ r² du` from -5.0744 to
+/// 10.1106 is 18017.92 mm³, and the last row's frustum, `π h (R² + R r + r²) / 3` with `h` 2.086, is 1454.21:
+/// 19472.13 mm³. The true round has 19262.63.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_leaves_a_shaft_running_into_a_round_without_two_cones() {
+    let n = 64u32;
+    let rings: [(f64, f64); 4] = [(0.0, 19.4294), (10.1488, 19.4294), (15.185, 17.3434), (17.271, 12.3072)];
+    for upside_down in [false, true] {
+        let height = |z: f64| if upside_down { rings[3].0 - z } else { z };
+        let mut positions = Vec::new();
+        for (z, r) in rings {
+            for i in 0..n {
+                let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
+                positions.extend([r * cos, r * sin, height(z)]);
+            }
+        }
+        positions.extend([0.0, 0.0, height(rings[0].0), 0.0, 0.0, height(rings[3].0)]);
+        let (bottom, top) = (4 * n, 4 * n + 1);
+        let mut triangles = Vec::new();
+        for i in 0..n {
+            let k = (i + 1) % n;
+            for band in [0, n, 2 * n] {
+                let (a, b) = (band, band + n);
+                triangles.extend([a + i, a + k, b + k, a + i, b + k, b + i]);
+            }
+            triangles.extend([bottom, k, i, top, 3 * n + i, 3 * n + k]);
+        }
+        if upside_down {
+            // mirrored, each facet faces in until two of its corners change places
+            for facet in triangles.as_chunks_mut::<3>().0 {
+                facet.swap(1, 2);
+            }
+        }
+        let mesh = MeshData {
+            name: "Mesh".into(),
+            positions: positions.into(),
+            triangles: triangles.into(),
+            color: None,
+            corner_normals: Default::default(),
+            fan_diagonals: Default::default(),
+        };
+        let mut doc = Document::default();
+        doc.add_feature(FeatureKind::MeshImport { file: "shaft.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+        let mut s = Session::new(doc);
+        run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+        assert_no_errors(&s);
+        {
+            let state = s.model.state();
+            let solid = &state.body("Mesh").unwrap().body;
+            assert!(!solid.is_mesh());
+            assert!(solid.validity().is_empty());
+            let measurement = solidcraft_kernel::measure(solid).unwrap();
+            let faces = &measurement.merged.face_types;
+            assert_eq!((faces.get("plane"), faces.get("cone"), faces.values().sum::<usize>()), (Some(&2), Some(&1), 4), "{faces:?}");
+        }
+        let got = volume(&mut s);
+        assert!((got - 19_472.13).abs() < 0.5, "upside down {upside_down}: {got}");
+        let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+}
