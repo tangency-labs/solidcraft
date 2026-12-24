@@ -200,9 +200,11 @@ fn rims(face: &super::FaceB) -> Option<Vec<Vec<(u32, bool)>>> {
 }
 
 /// The closed rings a loop is made of where edges it uses once each way join them, seams across the
-/// face from ring to ring, and the edges that join them. What the loop runs between a seam's two
-/// uses is a ring, or several, and it goes on after them with the ring the seam left. `None` for a
-/// loop of one ring, and for one whose seams end inside the face or cross.
+/// face from ring to ring, and those edges. What the loop runs between a seam's two uses is a
+/// ring, or several, and it goes on after them with the ring the seam left. A seam can be several
+/// edges end to end, with no ring where they meet, and can go on from a ring to a dead end and
+/// back, as a sphere's own does to its pole. `None` for a loop of one ring, and for one whose
+/// seams cross.
 fn rings_joined(es: &[(u32, bool)]) -> Option<(Vec<Vec<(u32, bool)>>, Vec<u32>)> {
     let ways: HashSet<(u32, bool)> = es.iter().copied().collect();
     let (mut rings, mut seams) = (Vec::new(), Vec::new());
@@ -221,7 +223,8 @@ fn rings_joined(es: &[(u32, bool)]) -> Option<(Vec<Vec<(u32, bool)>>, Vec<u32>)>
         }
     }
     rings.push(ring);
-    (left.is_empty() && rings.len() > 1 && rings.iter().all(|r| !r.is_empty())).then_some((rings, seams))
+    rings.retain(|r| !r.is_empty());
+    (left.is_empty() && rings.len() > 1).then_some((rings, seams))
 }
 
 /// The path a slit runs out along: a loop that runs out along a chain of edges and straight back
