@@ -55,6 +55,18 @@ const TOOL_IMAGE_FALLBACK_TEXT: &str = "[a picture of the view]";
 /// work and the user's answer, never a wait for the model, so a longer request timeout does not
 /// need a longer tool timeout.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(330);
+
+/// The longest `timeout_ms` a tool takes: `run_script`'s ten minutes.
+const MAX_ASKED_MS: u64 = 600_000;
+
+/// How long to wait for the reply to a request with these `params`: the time the call itself asks
+/// for (`run_script`'s `timeout_ms`), and [`TOOL_TIMEOUT`] on top. A call given up on goes on
+/// running, so an agent that sends it again would build the part twice.
+fn tool_wait(params: &Value) -> Duration {
+    let asked = params["arguments"]["timeout_ms"].as_u64().unwrap_or(0).min(MAX_ASKED_MS);
+    TOOL_TIMEOUT + Duration::from_millis(asked)
+}
+
 /// How often a waiting request or tool call looks at the cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(40);
 /// The Anthropic Messages API requires `max_tokens`; it caps one answer, which is plenty for a
@@ -1214,8 +1226,9 @@ impl Worker {
         let Some(m) = self.mcp.as_ref() else { return Err("no SolidCraft tools in this session".into()) };
         self.next += 1;
         let id = self.next;
+        let wait = tool_wait(&params);
         m.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
-        let deadline = std::time::Instant::now() + TOOL_TIMEOUT;
+        let deadline = std::time::Instant::now() + wait;
         loop {
             // Wait in short slices so Stop and Send now do not wait for a slow tool: its late
             // answer is skipped later (its id no longer matches).
@@ -3386,6 +3399,16 @@ mod tests {
         assert_eq!(t.len(), 2);
         assert_eq!(t[0]["function"]["name"], "batch");
         assert_eq!(t[1]["function"]["parameters"]["type"], "object");
+    }
+
+    /// A script that asks for ten minutes gets its answer read: the wait outlasts the script.
+    #[test]
+    fn a_tool_call_that_sets_its_own_time_limit_is_waited_for_longer() {
+        let call = |arguments: Value| tool_wait(&json!({"name": "run_script", "arguments": arguments}));
+        assert_eq!(call(json!({"source": "1"})), TOOL_TIMEOUT);
+        assert_eq!(call(json!({"timeout_ms": 600_000})), TOOL_TIMEOUT + Duration::from_secs(600));
+        assert_eq!(call(json!({"timeout_ms": u64::MAX})), TOOL_TIMEOUT + Duration::from_secs(600));
+        assert_eq!(tool_wait(&json!({})), TOOL_TIMEOUT);
     }
 
     #[test]

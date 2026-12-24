@@ -11317,6 +11317,37 @@ fn failed_script(s: &mut Server, args: Value) -> Value {
     serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
+/// `timeout_ms` sets how long a script may run, up to the runtime's ceiling. A script that runs
+/// longer is stopped and rolled back, and the error names the argument.
+#[test]
+fn run_script_takes_its_time_limit_from_the_caller() {
+    let mut s = Server::new(Box::new(plain_headless()));
+    let ceiling = craft_script::ts::TS_CEILING.wall_ms;
+    let tools = tool_definitions();
+    let schema = &tools.iter().find(|t| t["name"] == "run_script").unwrap()["inputSchema"]["properties"]["timeout_ms"];
+    assert_eq!(schema["maximum"], json!(ceiling), "{schema}");
+
+    let bx = "solid.box({ length: 10, width: 10, height: 10 });";
+    let r = failed_script(&mut s, json!({"source": format!("{bx}\nwhile (true) {{}}"), "timeout_ms": 2000}));
+    assert_eq!(r["error"]["type"], "cancelled", "{r}");
+    let message = r["error"]["message"].as_str().unwrap();
+    assert!(message.contains("longer than 2000 ms") && message.contains(&format!("`timeout_ms` sets this limit, up to {ceiling}")), "{r}");
+    assert_eq!(r["rolled_back"], true, "{r}");
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 0);
+
+    for bad in [json!(0), json!(-1), json!(ceiling + 1)] {
+        let r = raw_tool(&mut s, "run_script", json!({"source": bx, "timeout_ms": bad}));
+        assert_eq!(r["result"]["isError"], json!(true), "{bad}: {r}");
+        let e = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(e.contains(&format!("from 1 to {ceiling}")), "{bad}: {e}");
+    }
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 0, "a refused limit runs nothing");
+
+    let r = tool(&mut s, "run_script", json!({"source": bx, "timeout_ms": ceiling}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 1);
+}
+
 /// The run stops at the first wrong step, and no `catch` gets past it: an expectation that does not
 /// hold names the step, its line and the measured against the expected numbers, and the design goes
 /// back to where it was before the script.
