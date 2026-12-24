@@ -13657,3 +13657,144 @@ fn persistence_empty_meta_json_is_archived_on_typing_or_new_chat() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn persistence_user_item(text: &str) -> Item {
+    Item::User { text: text.into(), image: false, pictures: Vec::new(), context: Context::default(), files: Vec::new(), quotes: Vec::new() }
+}
+
+fn persistence_program(root: &std::path::Path, path: Option<&str>) -> SolveApp {
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app.agent_chat.store_root = Some(root.to_path_buf());
+    app.session.path = path.map(str::to_owned);
+    app.preferences.agent_shared_session = path.is_none();
+    restore_for_active(&mut app);
+    app
+}
+
+fn persistence_transcripts_on_disk(root: &std::path::Path, key: &store::StoreKey) -> String {
+    let dir = key.dir(root);
+    let mut folders = vec![dir.join("active")];
+    if let Ok(entries) = std::fs::read_dir(dir.join("archive")) {
+        folders.extend(entries.flatten().map(|e| e.path()));
+    }
+    folders.iter().map(|f| std::fs::read_to_string(f.join("transcript.jsonl")).unwrap_or_default()).collect()
+}
+
+fn second_program_keeps_the_firsts_message(tag: &str, shared: bool, second: impl Fn(&mut SolveApp)) {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-{tag}-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let part = dir.join("part.sc").to_string_lossy().into_owned();
+    let path = (!shared).then_some(part.as_str());
+    let key = path.map_or(store::StoreKey::Shared, |p| store::StoreKey::design(p).unwrap());
+
+    let mut seed = persistence_program(&dir, path);
+    seed.agent_chat.push(persistence_user_item("before"));
+    persist_active_now(&mut seed);
+
+    let (mut a, mut b) = (persistence_program(&dir, path), persistence_program(&dir, path));
+    assert_eq!((a.agent_chat.items.len(), b.agent_chat.items.len()), (1, 1));
+    assert_eq!(a.agent_chat.conv_id, b.agent_chat.conv_id);
+
+    a.agent_chat.push(persistence_user_item("only in a"));
+    persist_active_now(&mut a);
+    second(&mut b);
+    flush_all_chats(&mut a);
+
+    let all_on_disk = persistence_transcripts_on_disk(&dir, &key);
+    assert!(all_on_disk.contains("only in a"), "first program's message must remain on disk (active or archived)");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persistence_second_program_with_the_same_chat_sends_a_message() {
+    let send = |b: &mut SolveApp| {
+        b.agent_chat.push(persistence_user_item("only in b"));
+        persist_active_now(b);
+    };
+    second_program_keeps_the_firsts_message("same-send", false, send);
+}
+
+#[test]
+fn persistence_second_program_with_the_shared_chat_sends_a_message() {
+    let send = |b: &mut SolveApp| {
+        b.agent_chat.push(persistence_user_item("only in b"));
+        persist_active_now(b);
+    };
+    second_program_keeps_the_firsts_message("same-shared", true, send);
+}
+
+#[test]
+fn persistence_second_program_with_the_same_chat_starts_a_new_one() {
+    second_program_keeps_the_firsts_message("same-new", false, new_chat);
+}
+
+#[test]
+fn persistence_two_programs_taking_turns_fork_ids_and_keep_archive_concise() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-turns-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let part = dir.join("part.sc").to_string_lossy().into_owned();
+    let key = store::StoreKey::design(&part).unwrap();
+
+    let mut seed = persistence_program(&dir, Some(&part));
+    seed.agent_chat.push(persistence_user_item("initial"));
+    persist_active_now(&mut seed);
+
+    let (mut a, mut b) = (persistence_program(&dir, Some(&part)), persistence_program(&dir, Some(&part)));
+    for round in 1..=4 {
+        a.agent_chat.push(persistence_user_item(&format!("from a #{round}")));
+        persist_active_now(&mut a);
+        b.agent_chat.push(persistence_user_item(&format!("from b #{round}")));
+        persist_active_now(&mut b);
+    }
+    assert_ne!(a.agent_chat.conv_id, b.agent_chat.conv_id, "conflicting writer must fork to its own conversation id");
+    let store = store::Store::new(dir.clone());
+    let archives = store.list_archives(&key);
+    assert_eq!(archives.len(), 1, "alternating writers should replace their own archived version instead of accumulating copies");
+    let all_on_disk = persistence_transcripts_on_disk(&dir, &key);
+    assert!(all_on_disk.contains("from a #4"));
+    assert!(all_on_disk.contains("from b #4"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persistence_failed_save_retries_do_not_duplicate_archived_active_chat() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-fail-retry-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = store::Store::new(dir.clone());
+    let key = store::StoreKey::design(dir.join("part.sc").to_string_lossy().as_ref()).unwrap();
+
+    // Save an initial active conversation on disk.
+    let mut seed = persistence_program(&dir, Some(dir.join("part.sc").to_string_lossy().as_ref()));
+    seed.agent_chat.push(persistence_user_item("keep once"));
+    persist_active_now(&mut seed);
+
+    // Build an oversized draft snapshot from a foreign conversation so `save_active` fails after
+    // preserving the existing `active/` folder, and retry 4 times.
+    let oversized_draft = store::StoredDraft { input: "x".repeat(17 << 20), ..Default::default() };
+    let failing = store::ConversationSnapshot {
+        id: "conv-failing".into(),
+        expected_active: None,
+        created_at: 1_000,
+        updated_at: 2_000,
+        agent_id: None,
+        model: String::new(),
+        mode: String::new(),
+        config_choices: std::collections::BTreeMap::new(),
+        session_id: None,
+        session_cwd: None,
+        session_agent_id: None,
+        design_fingerprint: None,
+        items: Vec::new(),
+        times: Vec::new(),
+        draft: oversized_draft,
+    };
+    for _ in 0..4 {
+        assert!(store.save_active(&key, &failing).is_err());
+    }
+    let archives = store.list_archives(&key);
+    assert_eq!(archives.len(), 1, "moving active/ to archive/ prevents repeated retries from creating duplicate copies");
+    assert_eq!(archives[0].title, "keep once");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

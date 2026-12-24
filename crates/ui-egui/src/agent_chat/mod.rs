@@ -807,6 +807,9 @@ pub struct AgentChat {
     /// Stable identifier for the active conversation in the persistent store.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) conv_id: String,
+    /// Ownership stamp of the `active/` folder on disk this conversation last loaded or saved.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) disk_stamp: Option<store::ActiveStamp>,
     /// When this conversation started (ms since epoch).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) conv_created_at: u64,
@@ -3446,6 +3449,7 @@ fn new_chat_inner(app: &mut SolveApp, archive_existing: bool) {
         chat.history_open = false;
         chat.history_confirm_open = None;
         chat.conv_id = store::new_conversation_id();
+        chat.disk_stamp = None;
         chat.conv_created_at = store::unix_ms_now();
         chat.persist_dirty = false;
         chat.persist_failures = 0;
@@ -6262,6 +6266,7 @@ fn snapshot_chat(chat: &AgentChat) -> store::ConversationSnapshot {
     let draft = snapshot_draft(chat);
     store::ConversationSnapshot {
         id,
+        expected_active: chat.disk_stamp.clone(),
         created_at,
         updated_at: now,
         agent_id,
@@ -6284,6 +6289,7 @@ fn apply_loaded_chat(chat: &mut AgentChat, loaded: store::LoadedConversation) {
     chat.times = loaded.times;
     chat.evicted_items = 0;
     chat.conv_id = loaded.id;
+    chat.disk_stamp = Some(loaded.disk_stamp);
     chat.conv_created_at = loaded.created_at;
     if loaded.agent_id.is_some() {
         chat.agent_id = loaded.agent_id;
@@ -6387,20 +6393,20 @@ fn persist_draft_only(store: &store::Store, key: &store::StoreKey, chat: &mut Ag
     }
     if !chat_has_persistable_content(chat) {
         if chat.has_saved_on_disk {
-            let expected_id = (!chat.conv_id.is_empty()).then_some(chat.conv_id.as_str());
-            if let Err(e) = store.clear_active_draft(key, expected_id) {
+            if let Err(e) = store.clear_active_draft(key, chat.disk_stamp.as_ref()) {
                 log::warn!("agent_chat store: clear draft failed: {e}");
                 record_persist_failure(chat);
                 return Err(e);
             }
             chat.has_saved_on_disk = false;
+            chat.disk_stamp = None;
             record_persist_success(chat, cur_draft, true);
         }
         return Ok(());
     }
     if chat.has_saved_on_disk {
         let draft = snapshot_draft(chat);
-        match store.save_active_draft_only(key, &chat.conv_id, &draft) {
+        match store.save_active_draft_only(key, chat.disk_stamp.as_ref(), &draft) {
             Ok(true) => {
                 record_persist_success(chat, cur_draft, false);
                 return Ok(());
@@ -6434,13 +6440,13 @@ fn persist_chat(store: &store::Store, key: &store::StoreKey, chat: &mut AgentCha
     }
     if !chat_has_persistable_content(chat) {
         if chat.has_saved_on_disk {
-            let expected_id = (!chat.conv_id.is_empty()).then_some(chat.conv_id.as_str());
-            if let Err(e) = store.clear_active_draft(key, expected_id) {
+            if let Err(e) = store.clear_active_draft(key, chat.disk_stamp.as_ref()) {
                 log::warn!("agent_chat store: clear draft failed: {e}");
                 record_persist_failure(chat);
                 return Err(e);
             }
             chat.has_saved_on_disk = false;
+            chat.disk_stamp = None;
             record_persist_success(chat, cur_draft, true);
         }
         return Ok(());
@@ -6449,7 +6455,7 @@ fn persist_chat(store: &store::Store, key: &store::StoreKey, chat: &mut AgentCha
     // in place instead of re-encoding the transcript and rewriting assets.
     if chat.has_saved_on_disk && !chat.persist_dirty {
         let draft = snapshot_draft(chat);
-        match store.save_active_draft_only(key, &chat.conv_id, &draft) {
+        match store.save_active_draft_only(key, chat.disk_stamp.as_ref(), &draft) {
             Ok(true) => {
                 record_persist_success(chat, cur_draft, false);
                 return Ok(());
@@ -6467,10 +6473,18 @@ fn persist_chat(store: &store::Store, key: &store::StoreKey, chat: &mut AgentCha
         chat.conv_created_at = store::unix_ms_now();
     }
     let snapshot = snapshot_chat(chat);
-    if let Err(e) = store.save_active(key, &snapshot) {
-        log::warn!("agent_chat store: save failed: {e}");
-        record_persist_failure(chat);
-        return Err(e);
+    match store.save_active(key, &snapshot) {
+        Ok(stamp) => {
+            if let Some(stamp) = stamp {
+                chat.conv_id = stamp.id.clone();
+                chat.disk_stamp = Some(stamp);
+            }
+        }
+        Err(e) => {
+            log::warn!("agent_chat store: save failed: {e}");
+            record_persist_failure(chat);
+            return Err(e);
+        }
     }
     chat.has_saved_on_disk = true;
     record_persist_success(chat, cur_draft, true);
