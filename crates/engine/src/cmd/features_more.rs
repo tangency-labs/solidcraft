@@ -53,13 +53,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("rib")
         .contract(&RIB_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("sketch, curves: [open curve ids, in order]; thickness (across the sketch plane, or across the curves when normal); depth? (default: to the next face); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool (fill to the other side); direction?: in_plane|normal (grow across the sketch plane, the default, or along its normal); extend?: bool (run the curves' open ends on to the body; default false); whole_curves?: bool (default true: in the plane, the wall's side along the curves follows them exactly, one face per spline or ellipse, and the far side too with a depth the body does not cut short; along the normal, both sides are the curves' exact offsets, one face per spline or ellipse on each side; false: they follow samples of the curves, as ribs saved before it keep); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false)", feature_common_doc!())),
+        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids, in order]; thickness (across the sketch plane, or across the curves when normal); depth? (default: to the next face); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool (fill to the other side); direction?: in_plane|normal (grow across the sketch plane, the default, or along its normal); extend?: bool (run the curves' open ends on to the body; default false); whole_curves?: bool (default true: in the plane, the wall's side along the curves follows them exactly, one face per spline or ellipse, and the far side too with a depth the body does not cut short; along the normal, both sides are the curves' exact offsets, one face per spline or ellipse on each side; false: they follow samples of the curves, as ribs saved before it keep); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false)", feature_common_doc!())),
     CommandSpec::new("solid.web", "Web", crate::checked!("solid.web", web)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("web")
         .contract(&RIB_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("sketch, curves: [open curve ids] (one wall each); thickness; depth? (default: to the next face); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool; direction?: in_plane|normal; extend?: bool (default false); whole_curves?: bool (default true, as solid.rib); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false)", feature_common_doc!())),
+        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids] (one wall each); thickness; depth? (default: to the next face); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool; direction?: in_plane|normal; extend?: bool (default false); whole_curves?: bool (default true, as solid.rib); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false)", feature_common_doc!())),
     CommandSpec::new("solid.emboss", "Emboss", crate::checked!("solid.emboss", emboss)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("emboss")
@@ -169,7 +169,7 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
     if let (Some(n), Some(h), Some(pt)) = (&turns, &height, &pitch)
         && p.get("height_measure").and_then(Value::as_str).is_none_or(|m| matches!(m.to_ascii_lowercase().as_str(), "center_line" | "centre_line"))
         && let (Ok(n), Ok(h), Ok(pt)) = (
-            s.doc.eval(n, Kind::Unitless),
+            crate::cmd::features::typed_value(&s.doc, n, Kind::Unitless),
             built_length(s, &s.doc.with_design_unit(h, Kind::Length)),
             built_length(s, &s.doc.with_design_unit(pt, Kind::Length)),
         )
@@ -315,10 +315,31 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`whole_curves` must be true or false"))?,
     };
+    let new_body = match p.get("operation") {
+        None => false,
+        Some(Value::String(op)) if op.eq_ignore_ascii_case("join") => false,
+        Some(Value::String(op)) if op.eq_ignore_ascii_case("new") => true,
+        Some(Value::String(op)) => return Err(bad(cmd, format!("unknown operation `{}` (join or new)", op.to_ascii_lowercase()))),
+        Some(_) => return Err(bad(cmd, "operation must be join or new")),
+    };
     add_feature(
         s,
         p,
-        FeatureKind::Rib { sketch: SketchId(sketch), curves, thickness, depth, draft, pull, flip, web, normal, extend, whole_curves, symmetric },
+        FeatureKind::Rib {
+            new_body,
+            sketch: SketchId(sketch),
+            curves,
+            thickness,
+            depth,
+            draft,
+            pull,
+            flip,
+            web,
+            normal,
+            extend,
+            whole_curves,
+            symmetric,
+        },
     )
 }
 
@@ -510,7 +531,7 @@ impl EmbossPlacement {
     fn place(&self, s: &Session, regions: Vec<cad_values::Region2>) -> Result<Vec<cad_values::Region2>> {
         let cmd = "solid.emboss";
         let now = |e: &Option<Expr>, kind: Kind| match e {
-            Some(e) => s.doc.eval(&s.doc.with_design_unit(e, kind), kind).map_err(|err| bad(cmd, err.to_string())),
+            Some(e) => crate::cmd::features::typed_value(&s.doc, &s.doc.with_design_unit(e, kind), kind).map_err(|err| bad(cmd, err.to_string())),
             None => Ok(0.0),
         };
         let shift = cad_values::Vec2::new(now(&self.offset_x, Kind::Length)?, now(&self.offset_y, Kind::Length)?);

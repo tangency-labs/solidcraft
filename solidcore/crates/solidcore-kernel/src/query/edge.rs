@@ -781,13 +781,15 @@ pub fn radial_sector_classify_at_edge(
 }
 
 /// A point of an edge the sector classifications read at, with where the classified edge
-/// passes it: the parameters on both edges and the sum of their tolerances.
+/// passes it: the parameters on both edges, the sum of their tolerances and the distance within
+/// which two places on them are one.
 #[derive(Clone, Copy)]
 struct EdgePoint {
     start_point: Point3,
     this_param: f64,
     other_param: f64,
     tolerance: f64,
+    reach: f64,
 }
 
 /// The point of `edge` at `normalized_param` of its interval and its parameter on the edge of
@@ -827,6 +829,12 @@ fn edge_point(
         .as_ref()
         .ok_or_else(|| SolidError::query(OP_RADIAL, QueryFailure::EdgeWithoutCurve))?;
     let tolerance = other.tolerance + this.tolerance;
+    let size = start_point
+        .x
+        .abs()
+        .max(start_point.y.abs())
+        .max(start_point.z.abs());
+    let reach = crate::geom::tol::coincidence_reach_3d(k, this.tolerance, other.tolerance, size);
 
     // get the corresponding classify edge parameter value
     // 1. when the curves are the same - reuse param value
@@ -863,6 +871,7 @@ fn edge_point(
         this_param,
         other_param,
         tolerance,
+        reach,
     })
 }
 
@@ -913,6 +922,7 @@ pub fn lamina_side_classify_at_edge(
         this_param,
         other_param,
         tolerance,
+        reach,
     } = edge_point(
         k,
         brep,
@@ -961,6 +971,7 @@ pub fn lamina_side_classify_at_edge(
             this_param: other_param,
             other_param: this_param,
             tolerance,
+            reach,
         };
         let sector = sector_classify(
             k,
@@ -1034,6 +1045,55 @@ fn parting_step(last: (f64, f64), this: (f64, f64), tolerance: f64) -> Option<f6
     }
 }
 
+/// Whether the side of a sector face that the classified face is on is read from how their steps
+/// have parted, by `gap`, not from their binormals, `angle` apart ([`sector_classify`], not
+/// upstream): the two leave the edge close together, and the steps have parted by more than
+/// `reach`, within which two places on them are one
+/// ([`coincidence_reach_3d`](crate::geom::tol::coincidence_reach_3d), the points' rounding
+/// included).
+///
+/// Two faces that cross again run parallel where they are farthest apart, and turn back towards
+/// each other past it. There their binormals show no side, then the wrong one, while the points
+/// are still on the side the faces parted to. A ball of radius 40 dipped 2e-5 into a plane is
+/// the tolerance itself below it at its lowest point, so [`parting_step`] aims there: the
+/// binormals are 1e-7 rad apart or less and their side is rounding, where the points are 2e-5
+/// apart (solidcraft#29915).
+fn side_by_points(angle: f64, gap: f64, reach: f64) -> bool {
+    angle < SECTOR_CLEAR_ANGLE && gap > reach
+}
+
+/// Whether the classified face is inside the sector, read from how the steps have parted
+/// ([`side_by_points`]), or `None` where the binormals decide. `steps` and `binormals` are the
+/// sector face's, its radial partner's and the classified face's, square to the edge, and
+/// `normal` is the sector face's. A step within `reach` has no direction to read a side from: a
+/// zero one as a bound of the sector would put every face on one side.
+///
+/// The parting is the classified step's distance from the line of the step beside it, the
+/// quantity whose sign is the side. The distance between the two steps' ends also counts how far
+/// one step ran past the other: two spline faces that cross again 0.036 from the edge, never more
+/// than 4.5e-6 apart before it, end there 7e-5 apart along the face and on neither side of each
+/// other, and the side they part to beyond is their directions' (the kernel case
+/// `booleans/25632-synthetic-spline-flare`).
+fn inside_by_steps(
+    steps: [Vec3; 3],
+    binormals: [Vec3; 3],
+    normal: Vec3,
+    reach: f64,
+) -> Option<bool> {
+    if steps.iter().any(|step| step.length() <= reach) {
+        return None;
+    }
+    let ([to1, to2, to3], [bin1, bin2, bin3]) = (steps, binormals);
+    let (beside, along) = if (to3 - to1).length() <= (to3 - to2).length() {
+        (bin1, to1)
+    } else {
+        (bin2, to2)
+    };
+    let gap = along.cross(to3).length() / along.length();
+    let angle = beside.angle_between(bin3).ok()?;
+    side_by_points(angle, gap, reach).then(|| to3.is_inside_sector(to1, normal, to2))
+}
+
 /// The body of [`radial_sector_classify_between`] (`step` set) and
 /// [`radial_sector_classify_at_edge`] (`step` clear: `None` instead of the first step).
 #[allow(clippy::too_many_arguments)] // upstream's arguments and the step choice
@@ -1056,6 +1116,7 @@ fn sector_classify(
         this_param,
         other_param,
         tolerance,
+        reach,
     } = point;
 
     // locals for geometric classification
@@ -1092,6 +1153,8 @@ fn sector_classify(
     let mut s1 = StepOffVectors::default();
     let mut s2 = StepOffVectors::default();
     let mut s3 = StepOffVectors::default();
+    // Where the three faces' steps start, the points of the first round, which steps by 0.
+    let mut feet = [Point3::UNDEF; 3];
 
     // A sector face that a step has left while the classified face, tangent to the sector's
     // other face on another surface, is still followed: its last step is kept (not upstream).
@@ -1259,19 +1322,38 @@ fn sector_classify(
             }));
         }
 
+        if count == 0 {
+            feet = [s1.point, s2.point, s3.point];
+        }
+
+        // distances between the stepOff points
+        let diff2 = s1.point.distance(s3.point);
+        let diff3 = s2.point.distance(s3.point);
+        min_dist = diff2.min(diff3);
+
         // classify the binormal vector set
         inside = if lamina_edge {
             true
         } else {
-            bin3.is_inside_sector(s1.binormal, norm1, s2.binormal)
+            // Each step from its own face's edge, square to the edge as `bin3`: the classified
+            // edge may lie up to the tolerance off this one, and that offset is no side.
+            let square = |v: Vec3| s1.tangent.cross(v).cross(s1.tangent);
+            let steps = [
+                square(s1.point - feet[0]),
+                square(s2.point - feet[1]),
+                square(s3.point - feet[2]),
+            ];
+            // A face already left keeps an earlier, shorter step than the classified face's: the
+            // distance between the two is no parting, and the binormals decide.
+            let by_steps = if sector_left || radial_left {
+                None
+            } else {
+                inside_by_steps(steps, [s1.binormal, s2.binormal, bin3], norm1, reach)
+            };
+            by_steps.unwrap_or_else(|| bin3.is_inside_sector(s1.binormal, norm1, s2.binormal))
         };
 
         done = true;
-
-        // check distances between stepOff points to detect coincidence
-        let diff2 = s1.point.distance(s3.point);
-        let diff3 = s2.point.distance(s3.point);
-        min_dist = diff2.min(diff3);
 
         // after 2 iterations and given nicely separated stepoff points
         if count > 2 && min_dist > tolerance {
@@ -1980,6 +2062,65 @@ mod tests {
         );
         assert_eq!(RadialSectorClass::ZeroSectorMate.code(), 7);
         assert_eq!(CurveSectorClass::CoincidentRadial.code(), 3);
+    }
+
+    /// solidcraft#29915: a ball of radius R dipped d into a plane crosses it in a circle of
+    /// radius a = √(d (2R + d)). At s inside the circle the two are |a − s| / R off parallel (the
+    /// angle's sine) and s (2a − s) / (2R) apart, to second order: at the ball's lowest point,
+    /// s = a, no angle and d apart; past it still nearly d apart, the binormals turned back.
+    #[test]
+    fn a_balls_side_of_a_plane_is_read_where_its_point_is() {
+        let (r, d) = (40.0_f64, 2e-5);
+        let a = (d * (2.0 * r + d)).sqrt();
+        let angle = |s: f64| (a - s).abs() / r;
+        let gap = |s: f64| s * (2.0 * a - s) / (2.0 * r);
+        assert!((gap(a) - d).abs() < 1e-11);
+        // two places within 1e-5 of each other are one
+        for s in [0.02916, a, 1.1 * a, 1.5 * a] {
+            assert!(side_by_points(angle(s), gap(s), 1e-5), "{s}");
+        }
+        // at the edge, and where the two are still one place, the points show no side
+        assert!(!side_by_points(angle(0.0), 0.0, 1e-5));
+        assert!(gap(0.2 * a) < 1e-5 && !side_by_points(angle(0.2 * a), gap(0.2 * a), 1e-5));
+        // faces well apart in direction keep their binormals' reading
+        assert!(!side_by_points(0.5, 1e-3, 1e-5));
+    }
+
+    /// A sector of 180° between the directions x and −x, its inside where y > 0, and a face that
+    /// leaves x at a slope of 0.05: inside at +0.05 and outside at −0.05. Where the sector's face
+    /// or its partner was left at the first step, that face's step is zero and shows no side.
+    #[test]
+    fn a_step_of_no_length_shows_no_side() {
+        let normal = Vec3::Y;
+        let (x, back) = (Vec3::X, Vec3::new(-1.0, 0.0, 0.0));
+        let (step, reach) = (1e-2, 1e-5);
+        for (slope, inside) in [(0.05, true), (-0.05, false)] {
+            let face = Vec3::new(1.0, slope, 0.0);
+            let binormals = [x, back, face];
+            let read =
+                |a: Vec3, b: Vec3, c: Vec3| inside_by_steps([a, b, c], binormals, normal, reach);
+            assert_eq!(read(step * x, step * back, step * face), Some(inside));
+            assert_eq!(read(Vec3::ZERO, step * back, step * face), None);
+            assert_eq!(read(step * x, Vec3::ZERO, step * face), None);
+            assert_eq!(read(step * x, step * back, Vec3::ZERO), None);
+        }
+    }
+
+    /// Two faces that cross again where the steps end, one step 7e-5 longer than the other: the
+    /// ends are farther apart than the reach, but along the faces, which shows no side. As far
+    /// apart square to the face, they show one.
+    #[test]
+    fn a_longer_step_along_the_face_shows_no_side() {
+        let (x, back) = (Vec3::X, Vec3::new(-1.0, 0.0, 0.0));
+        let read = |across: f64| {
+            let face = Vec3::new(3.554e-2, across, 0.0);
+            let steps = [3.561e-2 * x, 3.561e-2 * back, face];
+            inside_by_steps(steps, [x, back, face], Vec3::Y, 1e-5)
+        };
+        for across in [1e-8, -1e-8, 5e-6, -5e-6] {
+            assert_eq!(read(across), None, "{across}");
+        }
+        assert_eq!((read(7e-5), read(-7e-5)), (Some(true), Some(false)));
     }
 
     #[test]
