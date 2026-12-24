@@ -505,12 +505,12 @@ fn a_batch_of_face_distances_matches_one_face_at_a_time_within_its_reach() {
     );
 }
 
-/// `nearest_distances` on a cylinder of radius 6 from z = 0 to 4, at 15° steps: a point at radius
+/// `surface_distances` on a cylinder of radius 6 from z = 0 to 4, at 15° steps: a point at radius
 /// r and height z beside its wall is |r - 6| away (inside, unless an end is nearer), one over an
 /// end within its disc |z| or |z - 4|, and one past both the root of the two squares. A stop ends
 /// the call as one, and an argument that is no length or point is refused.
 #[test]
-fn nearest_distances_to_a_cylinder_are_its_closed_form() {
+fn surface_distances_to_a_cylinder_are_its_closed_form() {
     all_fixes();
     let b = make_cylinder([0.0; 3], 6.0, 4.0).unwrap();
     let (_, order) = b.to_record().unwrap();
@@ -532,7 +532,7 @@ fn nearest_distances_to_a_cylinder_are_its_closed_form() {
             want.push(d);
         }
     }
-    let got = b.nearest_distances(&order, &points, 0.0).unwrap();
+    let got = b.surface_distances(&order, &points, 0.0).unwrap();
     assert_eq!(got.len(), points.len());
     for ((p, d), want) in points.iter().zip(&got).zip(&want) {
         let d = d.unwrap();
@@ -541,22 +541,22 @@ fn nearest_distances_to_a_cylinder_are_its_closed_form() {
             "{p:?}: {d}, not {want}"
         );
     }
-    assert!(b.nearest_distances(&order, &[], 0.0).unwrap().is_empty());
+    assert!(b.surface_distances(&order, &[], 0.0).unwrap().is_empty());
     let argument = |r: Result<Vec<Option<f64>>, Error>| matches!(r, Err(Error::Argument));
     for slack in [-1.0, f64::NAN, f64::INFINITY] {
         assert!(
-            argument(b.nearest_distances(&order, &points, slack)),
+            argument(b.surface_distances(&order, &points, slack)),
             "{slack}"
         );
     }
-    assert!(argument(b.nearest_distances(
+    assert!(argument(b.surface_distances(
         &order,
         &[[f64::NAN, 0.0, 0.0]],
         0.0
     )));
     let token = solidcore_ops::cancel::CancelToken::after_polls(20);
     let stopped =
-        solidcore_ops::cancel::within(&token, || b.nearest_distances(&order, &points, 0.0));
+        solidcore_ops::cancel::within(&token, || b.surface_distances(&order, &points, 0.0));
     assert!(matches!(stopped, Err(Error::Cancelled)), "{stopped:?}");
 }
 

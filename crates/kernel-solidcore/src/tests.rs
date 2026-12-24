@@ -4082,8 +4082,8 @@ fn nearest_distances_in_one_pass_are_each_points_nearest_face() {
 }
 
 /// Many points at once ([`Body::surface_distances`]), more than one part of them: a block's
-/// 40 × 30 top moved 3 up lies 3 from it, moved 5000 up 5000, in the points' own order; a mesh
-/// body and a slack that is no length are refused.
+/// 40 × 30 top moved 3 up lies 3 from it, moved 5000 up 5000, in the points' own order. A mesh
+/// body and a slack that is no length are refused, and a stop is a stop.
 #[test]
 fn surface_distances_of_many_points_keep_their_order() {
     let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
@@ -4096,6 +4096,12 @@ fn surface_distances_of_many_points_keep_their_order() {
     }
     assert!(block.surface_distances(&points, -1.0).is_err());
     assert!(block.surface_distances(&[], 0.0).unwrap().is_empty());
+    let mesh = crate::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y], &[[0, 1, 2]]).unwrap();
+    assert!(mesh.surface_distances(&points, 0.0).is_err());
+    let stop = Stop::new();
+    stop.stop();
+    let stopped = stop.within(|| block.surface_distances(&points, 0.0));
+    assert!(matches!(stopped, Err(KernelError::Stopped(_))), "{stopped:?}");
 }
 
 /// #24180 W6: asked at a growing reach, the nearest face and its distance are those of one ask

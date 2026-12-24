@@ -2647,29 +2647,30 @@ impl Body {
     }
 
     /// The distance from each of `points` to the nearest face, at most `slack` more than the exact
-    /// least ([`solidcore_ops::Body::nearest_distances`]), `None` where no face answers: for the
-    /// many points of another body's surface ([`Body::area_samples`]), wherever they lie, where
-    /// [`Body::nearest_distances`] is for a few and gives up far off. In parts on several threads,
-    /// each on a copy of the body, as the kernel holds a body for a whole call. Stops with the
-    /// work over this thread.
+    /// least ([`solidcore_ops::Body::surface_distances`]), `None` where the nearest face is not
+    /// known: for the many points of another body's surface ([`Body::area_samples`]), wherever they
+    /// lie, where [`Body::nearest_distances`] is for a few and gives up far off. In parts on several
+    /// threads, each on a copy of the body, as the kernel holds a body for a whole call; the parts
+    /// depend on the points alone, never on the threads. Stops with the work over this thread.
     ///
     /// # Errors
     /// [`KernelError::Invalid`] for a point or `slack` that is not finite or a `slack` below zero;
     /// [`KernelError::Stopped`] for a stop; [`KernelError::Failed`] for a mesh body and the
     /// kernel's failure.
     pub fn surface_distances(&self, points: &[Vec3], slack: f64) -> Result<Vec<Option<f64>>> {
-        /// Points a part holds, many enough that copying the body and boxing its faces is a
-        /// small share of the part's work.
+        /// The least points a part holds and the most parts: a part copies the body and boxes its
+        /// faces once, so a large ask is made of longer parts, not of more copies.
         const PART: usize = 4096;
+        const PARTS: usize = 32;
         const THREADS: usize = 8;
         let form = self.exact_form("surface distances")?;
         let (body, order) = &*form;
-        let parts: Vec<&[Vec3]> = points.chunks(PART).collect();
+        let parts: Vec<&[Vec3]> = points.chunks(points.len().div_ceil(PARTS).max(PART)).collect();
         let measured = crate::par::map_on_threads(&parts, THREADS, |part| {
             let xyz: Vec<[f64; 3]> = part.iter().map(|p| [p.x, p.y, p.z]).collect();
             crate::watch::under_stop(|| {
                 let (own, order) = body.copy_with_order(order)?;
-                own.nearest_distances(&order, &xyz, slack)
+                own.surface_distances(&order, &xyz, slack)
             })
             .map_err(|e| ops_failure("surface distances", e))
         });

@@ -2240,13 +2240,14 @@ impl Body {
     /// `slack` more than the exact least ([`solidcore::query::api_queries::nearest_face_distances`]):
     /// for many points at once, neighbours one after the other (a face's samples,
     /// [`Body::area_samples`]), each solved on the few faces that can be the nearest. `None` for a
-    /// point no face answers. One kernel call.
+    /// point whose nearest face is not known, as no face answers or one that may be nearer does
+    /// not. One kernel call.
     ///
     /// # Errors
     /// [`Error::Argument`] for a coordinate that is not finite, a `slack` that is not finite and
     /// at least zero, or an order that misses a face; [`Error::Cancelled`] when the token over the
     /// call stops it; any other kernel error.
-    pub fn nearest_distances(
+    pub fn surface_distances(
         &self,
         order: &Order,
         points: &[[f64; 3]],
@@ -2262,7 +2263,7 @@ impl Body {
             .iter()
             .map(|p| point(*p))
             .collect::<Result<Vec<_>>>()?;
-        with_body("nearest_distances", self, |k, b| {
+        with_body("surface_distances", self, |k, b| {
             q::nearest_face_distances(k, b, BrepId::from_index(0), &faces, &points, slack)
         })
     }
