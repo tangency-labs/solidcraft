@@ -129,6 +129,8 @@ mod issue_2953_drafted_peg;
 mod measure;
 #[path = "../normal_drop.rs"]
 mod normal_drop;
+#[path = "../offset_bent_sheet.rs"]
+mod offset_bent_sheet;
 #[path = "../offset_history.rs"]
 mod offset_history;
 #[path = "../offset_over_features.rs"]
@@ -171,10 +173,14 @@ mod round_on_noisy_cylinders;
 mod round_runs_out_past_its_side_edge;
 #[path = "../sheet_reverse.rs"]
 mod sheet_reverse;
+#[path = "../shell_leaning_loft.rs"]
+mod shell_leaning_loft;
 #[path = "../shell_narrow_faces.rs"]
 mod shell_narrow_faces;
 #[path = "../shell_rib_at_width.rs"]
 mod shell_rib_at_width;
+#[path = "../shell_slots_meet.rs"]
+mod shell_slots_meet;
 #[path = "../step_assembly_real.rs"]
 mod step_assembly_real;
 #[path = "../stitch.rs"]
