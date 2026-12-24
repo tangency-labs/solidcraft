@@ -48,6 +48,7 @@ use solidcore::curve::curve::Curve as KCurve;
 use solidcore::curve::from_parameters::RecordParameters;
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::are_same_to_tol;
+use solidcore::kernel::Grazes;
 use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::face_internal_point;
 use solidcore::topology::brep::p1 as brep_p1;
@@ -69,7 +70,7 @@ use crate::check::CheckLevel;
 use crate::error::status;
 use crate::history::{self, History, Made};
 use crate::order::{self, Order};
-use crate::session::{read_body, run_on, run_taking, with_body};
+use crate::session::{holding_grazes, read_body, run_on, run_taking, with_body};
 use crate::split::{copies_of, curve_ref, MAX_FACES};
 use crate::sweep::{dropped_on, kernel_curves, tolerance_ok, Curve};
 use crate::{Error, Result};
@@ -325,6 +326,8 @@ fn is_sheets_open_or_closed(k: &mut Kernel, b: &Brep) -> solidcore::Result<bool>
 /// two valid ones that whose widest vertex is narrower, the nearer to the exact crossings
 /// (#39190). Either way can be the poor one: one vertex for both can be too wide for the body's
 /// check, and two so near can grow into one that swallows the piece of the edge between them.
+/// Where neither is valid, the cut with a vertex for each is given as doubtful
+/// ([`SheetRegions::doubtful`]): what a caller keeps of it can still be.
 ///
 /// # Errors
 /// [`Error::Argument`] for the same operand twice or an operand that is not one or more sheets
@@ -336,20 +339,36 @@ fn sheet_regions(
     sheet: &Body,
     closed: bool,
 ) -> Result<SheetRegions> {
-    let (apart, grazed) = sheet_regions_by(name, body, sheet, closed, true);
-    if !grazed || stopped(&apart) {
+    let grazes = Grazes::default();
+    let apart = holding_grazes(grazes.clone(), || {
+        sheet_regions_once(name, body, sheet, closed)
+    });
+    if !grazes.kept_apart() || stopped(&apart) {
         return apart;
     }
-    let shared = sheet_regions_by(name, body, sheet, closed, false).0;
+    let shared = holding_grazes(Grazes::shared(), || {
+        sheet_regions_once(name, body, sheet, closed)
+    });
     if stopped(&shared) {
         return shared;
     }
     match (widest_if_valid(&apart)?, widest_if_valid(&shared)?) {
         (Some(a), Some(s)) if s < a => shared,
         (None, Some(_)) => shared,
-        _ => apart,
+        (Some(_), _) => apart,
+        (None, None) => {
+            let mut cut = apart?;
+            // (a sheet that fails the check itself says nothing about its cut)
+            cut.doubtful = body.check(CheckLevel::All)?.is_valid();
+            Ok(cut)
+        }
     }
 }
+
+/// Why a piece of a cut that fails the body's check either way is refused ([`sound`]).
+const GRAZED_EDGE: &str =
+    "the cutting surface only just crosses an edge of the sheet, and the cut \
+     there does not pass the body check: move the surface or the edge a little further apart";
 
 /// Whether a cut was stopped by the caller, not refused.
 fn stopped(regions: &Result<SheetRegions>) -> bool {
@@ -362,7 +381,7 @@ fn stopped(regions: &Result<SheetRegions>) -> bool {
 /// # Errors
 /// The check's errors.
 fn widest_if_valid(regions: &Result<SheetRegions>) -> Result<Option<f64>> {
-    let Ok((cut, ..)) = regions else {
+    let Ok(SheetRegions { cut, .. }) = regions else {
         return Ok(None);
     };
     if !cut.check(CheckLevel::All)?.is_valid() {
@@ -374,33 +393,28 @@ fn widest_if_valid(regions: &Result<SheetRegions>) -> Result<Option<f64>> {
     ))
 }
 
-/// [`sheet_regions`]' cut: the copy, its record order, the region of each record face, and the
-/// copy's tolerance.
-type SheetRegions = (Body, Order, Vec<usize>, f64);
-
-/// [`sheet_regions`] with two crossings of an edge that are nearly one kept `apart`, or sharing
-/// a vertex; and whether any were kept apart so
-/// ([`solidcore::kernel::Kernel::with_grazes_by_distance`]).
-fn sheet_regions_by(
-    name: &'static str,
-    body: &Body,
-    sheet: &Body,
-    closed: bool,
-    apart: bool,
-) -> (Result<SheetRegions>, bool) {
-    let mut grazed = false;
-    let regions = sheet_regions_noting(name, body, sheet, closed, apart, &mut grazed);
-    (regions, grazed)
+/// [`sheet_regions`]' cut.
+struct SheetRegions {
+    /// The copy of the sheet, cut.
+    cut: Body,
+    /// Its record order.
+    order: Order,
+    /// The region of each of its record faces.
+    region: Vec<usize>,
+    /// The cut copy's tolerance.
+    tolerance: f64,
+    /// Whether it fails the body's check, which the sheet passes, so that what is kept of it is
+    /// to be checked.
+    doubtful: bool,
 }
 
-/// [`sheet_regions_by`], setting `grazed` where two crossings were kept apart.
-fn sheet_regions_noting(
+/// [`sheet_regions`] made one way, as this thread's calls hold two crossings of an edge that are
+/// nearly one ([`Grazes`]).
+fn sheet_regions_once(
     name: &'static str,
     body: &Body,
     sheet: &Body,
     closed: bool,
-    apart: bool,
-    grazed: &mut bool,
 ) -> Result<SheetRegions> {
     fn root(region: &[usize], mut i: usize) -> Result<usize> {
         for _ in 0..=region.len() {
@@ -434,14 +448,7 @@ fn sheet_regions_noting(
         if let Err(error) = history::tag_edges(&mut a) {
             return Ok(Err(error));
         }
-        let imprint = |k: &mut Kernel| boolean_with_curves(k, a, t, BooleanOperation::Imprint);
-        let intersection = if apart {
-            let (made, kept) = k.with_grazes_by_distance(imprint);
-            *grazed = kept;
-            made?
-        } else {
-            imprint(k)?
-        };
+        let intersection = boolean_with_curves(k, a, t, BooleanOperation::Imprint)?;
         let mut cut = match finish(k, intersection.outcome.result, Expect::FACES)? {
             Ok(cut) => cut,
             Err(error) => return Ok(Err(error)),
@@ -494,7 +501,13 @@ fn sheet_regions_noting(
     if !separated {
         return Err(Error::CurveDoesNotCut);
     }
-    Ok((cut, order, region, tolerance))
+    Ok(SheetRegions {
+        cut,
+        order,
+        region,
+        tolerance,
+        doubtful: false,
+    })
 }
 
 /// A copy of sheet `body` trimmed by the complete bounded cutting `sheet`, retaining the
@@ -508,7 +521,8 @@ fn sheet_regions_noting(
 /// # Errors
 /// [`Error::Argument`] for an empty or excessive pick list, nonfinite coordinates, the same
 /// operand twice, or an operand that is not one or more sheets; [`Error::CurveDoesNotCut`] when the
-/// intersection does not separate the target; [`Error::Unsupported`] for an ambiguous pick;
+/// intersection does not separate the target; [`Error::Unsupported`] for an ambiguous pick,
+/// and for what is kept failing the body's check beside an edge the cutter only just crosses;
 /// the kernel's errors.
 pub fn trim_sheet(body: &Body, sheet: &Body, points: &[[f64; 3]]) -> Result<Body> {
     if points.is_empty()
@@ -517,7 +531,14 @@ pub fn trim_sheet(body: &Body, sheet: &Body, points: &[[f64; 3]]) -> Result<Body
     {
         return Err(Error::Argument);
     }
-    let (cut, order, region, tolerance) = sheet_regions("trim_sheet", body, sheet, false)?;
+    let regions = sheet_regions("trim_sheet", body, sheet, false)?;
+    let SheetRegions {
+        cut,
+        order,
+        region,
+        tolerance,
+        doubtful,
+    } = regions;
     // Each region's nearest face decides its distance. Two faces in the same region do not
     // make a pick ambiguous (a point can lie on an original face join). Only the two nearest
     // distinct regions matter. The second nearest distance never increases, so a discarded
@@ -561,11 +582,24 @@ pub fn trim_sheet(body: &Body, sheet: &Body, points: &[[f64; 3]]) -> Result<Body
         .enumerate()
         .filter_map(|(f, r)| (!kept.contains(r)).then_some(f))
         .collect();
-    if dropped.is_empty() {
-        Ok(cut)
+    let kept = if dropped.is_empty() {
+        cut
     } else {
-        remove_faces(&cut, &order, &dropped)
+        remove_faces(&cut, &order, &dropped)?
+    };
+    sound(kept, doubtful)
+}
+
+/// `piece`, kept of a cut that passes the body's check, or of a `doubtful` one
+/// ([`SheetRegions::doubtful`]), which is to pass that check itself.
+///
+/// # Errors
+/// [`Error::Unsupported`] for a piece of a doubtful cut that does not pass; the check's errors.
+fn sound(piece: Body, doubtful: bool) -> Result<Body> {
+    if doubtful && !piece.check(CheckLevel::All)?.is_valid() {
+        return Err(Error::Unsupported(GRAZED_EDGE));
     }
+    Ok(piece)
 }
 
 /// Sheet `body` split by the complete bounded cutting `sheet` into its connected regions, each
@@ -580,10 +614,17 @@ pub fn trim_sheet(body: &Body, sheet: &Body, points: &[[f64; 3]]) -> Result<Body
 /// # Errors
 /// [`Error::Argument`] for the same operand twice, a `sheet` that is not one or more sheets, or
 /// a `body` that is neither that nor a closed manifold body;
-/// [`Error::CurveDoesNotCut`] when the intersection does not separate the target; the kernel's
-/// errors.
+/// [`Error::CurveDoesNotCut`] when the intersection does not separate the target;
+/// [`Error::Unsupported`] for a region that fails the body's check beside an edge the cutter only
+/// just crosses; the kernel's errors.
 pub fn split_sheet(body: &Body, sheet: &Body) -> Result<Vec<Body>> {
-    let (cut, order, region, _) = sheet_regions("split_sheet", body, sheet, true)?;
+    let SheetRegions {
+        cut,
+        order,
+        region,
+        doubtful,
+        ..
+    } = sheet_regions("split_sheet", body, sheet, true)?;
     let mut roots: Vec<usize> = region.clone();
     roots.sort_unstable();
     roots.dedup();
@@ -595,7 +636,7 @@ pub fn split_sheet(body: &Body, sheet: &Body) -> Result<Vec<Body>> {
                 .enumerate()
                 .filter_map(|(f, x)| (x != r).then_some(f))
                 .collect();
-            remove_faces(&cut, &order, &others)
+            sound(remove_faces(&cut, &order, &others)?, doubtful)
         })
         .collect()
 }
@@ -749,6 +790,127 @@ fn cut_dropped(
     }
     // A chain that lands but bounds nothing anywhere: the cut asked for is not the one made.
     if cuts.contains(&false) {
+        return Ok(Err(Error::CurveDoesNotCut));
+    }
+    let lines = history::untagged_edges(&a);
+    if let Err(e) = history::clear(&mut a) {
+        return Ok(Err(e));
+    }
+    let tol = a.tolerance();
+    Ok(Ok((a, lines, tol)))
+}
+
+/// A copy of `body` with each face cut along its own `chains` (the face, by its place in the
+/// body's list of faces, and curves on it that meet end to end), without the regions no point of
+/// `points` picks: [`trim_by_dropped_curves`] for lines each made for one face, which a face bent
+/// back over another would otherwise be cut by too.
+///
+/// Each chain cuts every piece of its face it can: one that ends on another chain's line in some
+/// piece is tried again there once that line is cut in. A chain, or a part of one, that bounds
+/// nothing in the end is left out: whether what is kept is bounded as it should be is for the
+/// caller to check.
+///
+/// # Errors
+/// As [`trim_by_dropped_curves`], with [`Error::Argument`] too for a face past the body's, and
+/// [`Error::CurveDoesNotCut`] only where no chain bounds a region.
+pub fn trim_faces_by_curves(
+    body: &Body,
+    chains: &[(usize, Vec<Curve>)],
+    points: &[[f64; 3]],
+    tolerance: f64,
+) -> Result<Body> {
+    let curves = chains
+        .iter()
+        .map(|(_, c)| c.len())
+        .fold(0usize, usize::saturating_add);
+    if chains.is_empty()
+        || chains.iter().any(|(_, c)| c.is_empty())
+        || curves > MAX_CURVES
+        || !tolerance_ok(tolerance)
+        || points.is_empty()
+        || points.len() > MAX_PICKS
+        || points.iter().flatten().any(|x| !x.is_finite())
+    {
+        return Err(Error::Argument);
+    }
+    let (cut, lines, pick_tolerance) = run_on("trim_faces_by_curves", &[("brep", body)], |k| {
+        cut_faces(k, body, chains, tolerance)
+    })??;
+    let lines: HashSet<EdgeId> = lines.into_iter().collect();
+    keep_picked(Body::new(cut), &lines, points, pick_tolerance)
+}
+
+/// [`trim_faces_by_curves`]'s cut ([`DroppedCut`]), its lines found as [`cut_dropped`]'s are.
+fn cut_faces(
+    k: &mut Kernel,
+    body: &Body,
+    chains: &[(usize, Vec<Curve>)],
+    tolerance: f64,
+) -> solidcore::Result<Result<DroppedCut>> {
+    let mut a = {
+        let g = body.lock();
+        brep_copy(k, &g)?
+    };
+    if let Err(e) = history::tag_edges(&mut a) {
+        return Ok(Err(e));
+    }
+    let faces: Vec<FaceId> = a.face_list().to_vec();
+    // each face's chains, dropped onto it before a cut changes it
+    let mut drops: BTreeMap<usize, Vec<Vec<KCurve>>> = BTreeMap::new();
+    for (at, chain) in chains {
+        let Some(&f) = faces.get(*at) else {
+            return Ok(Err(Error::Argument));
+        };
+        let given = match kernel_curves(k, chain) {
+            Ok(c) => c,
+            Err(e) => return Ok(Err(e)),
+        };
+        let landed: Vec<KCurve> = match dropped_on(k, &a, f, &given, tolerance)? {
+            Ok(pieces) => pieces.into_iter().flatten().collect(),
+            Err(e) => return Ok(Err(e)),
+        };
+        if !landed.is_empty() {
+            drops.entry(*at).or_default().push(landed);
+        }
+    }
+    let mut any = false;
+    for (at, chains) in &drops {
+        let Some(&f) = faces.get(*at) else {
+            return Ok(Err(Error::Argument));
+        };
+        // the face and the pieces cut off it so far, each with the chains still to cut it
+        let mut pieces = vec![(f, (0..chains.len()).collect::<Vec<usize>>())];
+        let mut progress = true;
+        while progress {
+            progress = false;
+            for (c, chain) in chains.iter().enumerate() {
+                let mut i = 0;
+                while let Some((g, waiting)) = pieces.get(i).cloned() {
+                    i += 1;
+                    if !waiting.contains(&c) {
+                        continue;
+                    }
+                    let merged = a.with_rollback(
+                        |a| merge_on(k, a, g, chain, tolerance),
+                        |r| matches!(r, Ok(Ok(_))),
+                    )?;
+                    let made = match merged {
+                        Ok((made, _)) => made,
+                        Err(Error::CurveDoesNotCut) => continue,
+                        Err(e) => return Ok(Err(e)),
+                    };
+                    // no piece has this chain to cut it still
+                    let rest: Vec<usize> = waiting.into_iter().filter(|&w| w != c).collect();
+                    if let Some(slot) = pieces.get_mut(i - 1) {
+                        slot.1.clone_from(&rest);
+                    }
+                    pieces.extend(made.into_iter().map(|m| (m, rest.clone())));
+                    (progress, any) = (true, true);
+                }
+            }
+        }
+    }
+    if !any {
         return Ok(Err(Error::CurveDoesNotCut));
     }
     let lines = history::untagged_edges(&a);

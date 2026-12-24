@@ -176,7 +176,61 @@ pub struct ContactReadings {
     reading: ContactReading,
     node_ends: NodeEnds,
     given: Arc<AtomicU8>,
+    /// Whether an edge is split only at a vertex strictly within the tolerance of it
+    /// ([`Self::strict`]).
+    strict: bool,
     crossings: AddedCrossings,
+    grazes: Grazes,
+}
+
+/// Whether an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold
+/// both, by how far apart the edge's angles to the face show them to be, or only where the points
+/// are within half of that (not upstream, tangency-labs/solidcraft#37299 and #39190). Either can be
+/// the way that builds: kept apart they can leave an edge shorter than its tolerance, and one
+/// vertex for both can swallow the piece of the edge between them. So an operation that is refused
+/// with them apart, and kept some apart, is done again with them shared. A clone notes into the
+/// same record.
+#[derive(Clone, Debug, Default)]
+pub struct Grazes {
+    shared: bool,
+    kept_apart: Arc<AtomicBool>,
+}
+
+impl Grazes {
+    /// The two crossings share a vertex wherever one can hold both.
+    #[must_use]
+    pub fn shared() -> Self {
+        Self {
+            shared: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether these are [`Self::shared`].
+    #[must_use]
+    pub const fn are_shared(&self) -> bool {
+        self.shared
+    }
+
+    /// Whether two crossings that one vertex can hold are to share it; notes that they were kept
+    /// apart where they are not.
+    pub(crate) fn share_a_vertex(&self) -> bool {
+        if !self.shared {
+            self.note_kept_apart();
+        }
+        self.shared
+    }
+
+    /// Notes that two crossings one vertex could hold were kept apart.
+    pub fn note_kept_apart(&self) {
+        self.kept_apart.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether two crossings one vertex could hold were kept apart.
+    #[must_use]
+    pub fn kept_apart(&self) -> bool {
+        self.kept_apart.load(Ordering::Relaxed)
+    }
 }
 
 /// The crossings of a plane that a curve's solve left out and that are read from the curve's
@@ -275,6 +329,21 @@ impl ContactReadings {
         }
     }
 
+    /// These readings, with an edge's two crossings of a face it grazes held as `grazes` says and
+    /// noted there.
+    #[must_use]
+    pub fn with_grazes(self, grazes: &Grazes) -> Self {
+        Self {
+            grazes: grazes.clone(),
+            ..self
+        }
+    }
+
+    /// How an edge's two crossings of a face it grazes are held.
+    pub(crate) const fn grazes(&self) -> &Grazes {
+        &self.grazes
+    }
+
     /// What these do with the crossings a curve's solve left out.
     #[must_use]
     pub const fn crossings(&self) -> &AddedCrossings {
@@ -356,6 +425,44 @@ impl ContactReadings {
     #[must_use]
     pub fn turned_a_pair(&self) -> bool {
         self.given.load(Ordering::Relaxed) & Self::PAIR_TURNED != 0
+    }
+}
+
+/// Whether a vertex of one body exactly the tolerance off an edge of the other may split that
+/// edge (not upstream, tangency-labs/solidcraft#27209), and whether one did.
+impl ContactReadings {
+    /// (the top bit of the record, clear of the contacts' and nodes' above)
+    const SPLIT_AT_TOLERANCE: u8 = 1 << 7;
+
+    /// These readings with an edge split only at a vertex of the other body strictly within
+    /// the tolerance of it, never at one exactly the tolerance off. They note into the same
+    /// record.
+    #[must_use]
+    pub fn strict(&self) -> Self {
+        Self {
+            strict: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether an edge is split only at a vertex strictly within the tolerance of it
+    /// ([`Self::strict`]).
+    #[must_use]
+    pub const fn is_strict(&self) -> bool {
+        self.strict
+    }
+
+    /// Notes that an edge was split at a vertex exactly the tolerance off it, which
+    /// [`Self::strict`] readings would have left whole.
+    pub(crate) fn note_split_at_tolerance(&self) {
+        self.given
+            .fetch_or(Self::SPLIT_AT_TOLERANCE, Ordering::Relaxed);
+    }
+
+    /// Whether an edge was split at a vertex exactly the tolerance off it.
+    #[must_use]
+    pub fn split_at_tolerance(&self) -> bool {
+        self.given.load(Ordering::Relaxed) & Self::SPLIT_AT_TOLERANCE != 0
     }
 }
 
@@ -462,12 +569,6 @@ pub struct Caches {
     /// upstream's contact. A [`Cell`] as [`Self::refit_raising_trims`]. Crate-private: not a
     /// kernel option.
     pub(crate) loose_vertex_reach: Cell<bool>,
-    /// Not upstream (tangency-labs/solidcraft#39190): whether an edge's two crossings of a face
-    /// it grazes share a vertex only by the distance between the points, and whether two were
-    /// kept apart by that ([`Kernel::with_grazes_by_distance`]). [`Cell`]s as
-    /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
-    pub(crate) grazes_by_distance: Cell<bool>,
-    pub(crate) kept_graze_apart: Cell<bool>,
     /// Not upstream (tangency-labs/solidcraft#38310): whether a round is run on past an end
     /// where a curved side comes back, and whether one was ([`Kernel::with_rim_reach`]).
     /// [`Cell`]s as [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
@@ -496,8 +597,6 @@ impl Default for Caches {
             cover_spline_by_analytic: Cell::new(false),
             close_trim_proofs_at_largest_gap: Cell::new(false),
             loose_vertex_reach: Cell::new(false),
-            grazes_by_distance: Cell::new(false),
-            kept_graze_apart: Cell::new(false),
             no_rim_reach: Cell::new(false),
             took_rim_reach: Cell::new(false),
             contacts: ContactReadings::default(),
@@ -521,7 +620,6 @@ impl Caches {
                 self.close_trim_proofs_at_largest_gap.get(),
             ),
             loose_vertex_reach: Cell::new(self.loose_vertex_reach.get()),
-            grazes_by_distance: Cell::new(self.grazes_by_distance.get()),
             no_rim_reach: Cell::new(self.no_rim_reach.get()),
             contacts: self.contacts.clone(),
             ..Self::default()
@@ -530,7 +628,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 92;
+const COUNTERS: usize = 93;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -662,6 +760,7 @@ pub struct WorkCounters {
     moved_edges_unproved: Cell<u64>,
     trim_deviation_bounds: Cell<u64>,
     split_face_classifications: Cell<u64>,
+    split_face_definitions: Cell<u64>,
     fillet_split_face_classifications: Cell<u64>,
     face_intersections: Cell<u64>,
     same_parameter_bisections: Cell<u64>,
@@ -1142,6 +1241,15 @@ impl WorkCounters {
         self.split_face_classifications.get()
     }
 
+    /// Definitions still to be imprinted, or imprinted already, that a boolean's imprint
+    /// looks at to tell which of the two faces a face was just split into they lie on
+    /// (`ProtoTopologyManager::update_faces`): the ones that split can move, not every one of
+    /// the boolean (tangency-labs/solidcraft#35333). Not the fork's.
+    #[must_use]
+    pub fn split_face_definitions(&self) -> u64 {
+        self.split_face_definitions.get()
+    }
+
     /// Points a fillet's split-face update classifies on the two faces a target face was
     /// split into (`SmFilletVertex::UpdateSplitFace`, `SmFilletEdge::ShouldSwapFaces`): one
     /// for each vertex or rail the update reaches that is not proved apart from the
@@ -1519,6 +1627,7 @@ impl WorkCounters {
         self.moved_edges_unproved.set(0);
         self.trim_deviation_bounds.set(0);
         self.split_face_classifications.set(0);
+        self.split_face_definitions.set(0);
         self.fillet_split_face_classifications.set(0);
         self.face_intersections.set(0);
         self.same_parameter_bisections.set(0);
@@ -1716,6 +1825,12 @@ impl WorkCounters {
     pub(crate) fn add_split_face_classification(&self) {
         self.split_face_classifications
             .set(self.split_face_classifications.get().saturating_add(1));
+    }
+
+    /// Counts one definition looked at after a face was split into two.
+    pub(crate) fn add_split_face_definition(&self) {
+        self.split_face_definitions
+            .set(self.split_face_definitions.get().saturating_add(1));
     }
 
     /// Counts one point a fillet's split-face update classifies on the two faces a
@@ -2004,6 +2119,7 @@ impl WorkCounters {
             moved_edges_unproved,
             trim_deviation_bounds,
             split_face_classifications,
+            split_face_definitions,
             fillet_split_face_classifications,
             face_intersections,
             same_parameter_bisections,
@@ -2098,6 +2214,7 @@ impl WorkCounters {
             moved_edges_unproved,
             trim_deviation_bounds,
             split_face_classifications,
+            split_face_definitions,
             fillet_split_face_classifications,
             face_intersections,
             same_parameter_bisections,
@@ -3072,7 +3189,6 @@ impl Kernel {
                 ),
                 // (a boolean's workers classify as the boolean does)
                 loose_vertex_reach: Cell::new(k.caches.loose_vertex_reach.get()),
-                grazes_by_distance: Cell::new(k.caches.grazes_by_distance.get()),
                 no_rim_reach: Cell::new(k.caches.no_rim_reach.get()),
                 // (a boolean's workers read contacts as the boolean does, into its record)
                 contacts: k.caches.contacts.clone(),
@@ -3312,29 +3428,6 @@ impl Kernel {
         let out = f(self);
         self.caches.loose_vertex_reach.set(held);
         out
-    }
-
-    /// Runs `f` with an edge's two crossings of a face it grazes sharing a vertex only by the
-    /// distance between the points, not by how far apart the edge's angles to the face show the
-    /// crossings to be (tangency-labs/solidcraft#37299), and gives with its result whether two
-    /// were kept apart that would have shared one; then restores the previous mode
-    /// (tangency-labs/solidcraft#39190).
-    pub fn with_grazes_by_distance<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> (T, bool) {
-        let held = self.caches.grazes_by_distance.replace(true);
-        let kept = self.caches.kept_graze_apart.replace(false);
-        let out = f(self);
-        self.caches.grazes_by_distance.set(held);
-        (out, self.caches.kept_graze_apart.replace(kept))
-    }
-
-    /// Whether two crossings that would share a vertex by the edge's angles to the face are
-    /// kept apart ([`Self::with_grazes_by_distance`]), which is noted.
-    pub(crate) fn keeps_graze_apart(&self) -> bool {
-        let apart = self.caches.grazes_by_distance.get();
-        if apart {
-            self.caches.kept_graze_apart.set(true);
-        }
-        apart
     }
 
     /// Runs `f` with rounds run on past an end where a curved side comes back (`on`) or not,

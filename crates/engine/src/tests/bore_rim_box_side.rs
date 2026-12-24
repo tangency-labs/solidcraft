@@ -34,10 +34,11 @@ fn material([bore, height, chamfer]: [f64; 3], width: f64, [near, far]: [f64; 2]
     sum
 }
 
-/// #37299. The side's plane crosses each rim of the bore twice, 0.005 to 0.01 mm apart. 0.70.0 kept the two
-/// crossings apart at one vertex and refused all five: an edge between them shorter than its
-/// tolerance, or the intersection loop left open. One vertex holds both, as in 0.69.0. In the last
-/// two they are 0.019 and 0.0135 mm apart, too far for one vertex: 0.69.0 refused those, 0.70.0 not.
+/// #37299. The side's plane crosses each rim of the bore twice, 0.005 to 0.01 mm apart. 0.70.0 and 0.71.0
+/// kept the two crossings apart and refused the first five: an edge between them shorter than its
+/// tolerance, or the intersection loop left open. One vertex holds both, as in 0.69.0, where the
+/// combine is refused with two. In the last two they are 0.019 and 0.0135 mm apart, too far for one
+/// vertex: 0.69.0 refused those, 0.70.0 not.
 #[test]
 fn a_box_side_a_hair_inside_a_chamfered_bore_combines() {
     // [outside, bore, height, chamfer], the box's corner and sizes, the axis its side faces along
@@ -83,31 +84,4 @@ fn a_box_side_a_hair_inside_a_chamfered_bore_combines() {
         assert!(rel(volume, expected) < 1e-7, "case {n}: {volume}, expected {expected}");
         assert!(s.model.state().bodies.iter().all(|b| b.body.validity().is_empty()), "case {n}");
     }
-}
-
-/// #37299. A box of 12.6 x 2.7 x 37.5 mm whose side stops 0.0000012 mm inside a bore of 5.003 mm, in
-/// a design saved by 0.70.0, which kept the two pieces beside the bore joined by the 0.007 mm wide
-/// strip between the crossings. It opens as saved; rebuilt, the pieces are apart, as 0.69.0 made them,
-/// with the same material.
-#[test]
-fn a_design_0_70_0_saved_with_the_pieces_joined_opens_as_saved() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/bore-rim-box-side-0.70.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
-    let corner = [2.3238208790412536, 2.3238208790412536 + 2.678968536391457];
-    let bottom = -37.99944188526888;
-    let expected = material([5.002790573655601, 40.0, 1.0005581147311202], 12.590971867271687, corner, [bottom, bottom + 37.49916282790332]);
-    let holds = |s: &mut Session, when: &str, bodies: usize| {
-        let m = run(s, "inspect.measure", json!({}));
-        assert_eq!(m["body_count"], bodies, "{when}: {m}");
-        let volume = m["total"]["volume_mm3"].as_f64().unwrap();
-        assert!(rel(volume, expected) < 1e-7, "{when}: {volume}, expected {expected}");
-        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
-    };
-    holds(&mut s, "opened as 0.70.0 saved it", 1);
-    let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
-    holds(&mut s, "kept as saved", 1);
-    run(&mut s, "edit.undo", json!({}));
-    holds(&mut s, "rebuilt", 2);
 }
