@@ -705,7 +705,7 @@ pub(super) fn rails(
             return Ok(Some(Eliminated::Mated([e1, e2])));
         }
         // (solidcraft#37123) a piece of the hole's wall that no edge leads to
-        if let Some(side) = super::short_wall::cut_open(k, b, p, [ua, ub], d, parallel)? {
+        if let Some(side) = super::short_wall::cut_open(k, b, p, [ua, ub], d, parallel, unmoved)? {
             return Err(Failure::new(
                 "offset::offset_executive::short_wall",
                 OffsetFailure::LoopsCross {
