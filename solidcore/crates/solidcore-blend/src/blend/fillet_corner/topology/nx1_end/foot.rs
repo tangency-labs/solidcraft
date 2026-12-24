@@ -9,9 +9,10 @@
 use super::{constant_trim_coordinates, invalid, need};
 use crate::blend::fillet_executive::NoRoomReason;
 use crate::blend::fillet_geom::p2::corner_section_contact;
+use crate::blend::fillet_geom::p5::b_spline_part;
 use crate::blend::fillet_solver::p1::FilletSolverOps;
 use crate::blend::tangent_seam;
-use crate::curve::curve::{Curve, CurveKind};
+use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
 use crate::error::{Result, SolidError};
 use crate::geom::geom_utility::p2::ContinuityType;
@@ -84,6 +85,26 @@ fn distance_past(
         return Err(invalid("side edge without derivatives"));
     };
     reach(chord, if low { -velocity } else { velocity }, acceleration)
+}
+
+/// How many times as far as asked a seam is run on ([`run_past`]). The kernel stops at a
+/// length within 3 % of the one asked for, on either side, and [`reach`] is an estimate. The
+/// rail's solve looks for the crossing within the run only, so a run that ends just before it
+/// finds none.
+const RUN_ON: f64 = 1.1;
+
+/// `seam` run on past its end `at` by its own definition, by `distance` or more. `None` for a
+/// curve without a B-spline form.
+///
+/// # Errors
+/// Those of the extension.
+fn run_past(seam: &Curve, at: CurveEnd, distance: f64) -> Result<Option<Curve>> {
+    let Some(net) = b_spline_part(seam) else {
+        return Ok(None);
+    };
+    let longer =
+        net.create_extended_curve_by_distance(distance * RUN_ON, at, ContinuityType::CInfinity)?;
+    Ok(longer.map(Curve::from))
 }
 
 /// The trim of the continued seam `curve` on the rail's surface `base` and how far the two
@@ -178,21 +199,10 @@ pub(super) fn seam_run_on(
     };
     let mut seam = need(edge::curve(target, edge)?, "side edge without curve")?.clone();
     seam.trim(k, &mut trimmed, TrimMode::Notify)?;
-    let net = match seam.kind() {
-        CurveKind::BSpline(net) => net,
-        CurveKind::Line(line) => line.base(),
-        CurveKind::Ellipse(ellipse) => ellipse.base(),
-        CurveKind::Hyperbola(hyperbola) => hyperbola.base(),
-        CurveKind::Parabola(parabola) => parabola.base(),
-        _ => return Ok(None),
-    };
     let at = if low { CurveEnd::Start } else { CurveEnd::End };
-    let Some(longer) =
-        net.create_extended_curve_by_distance(distance + tol, at, ContinuityType::CInfinity)?
-    else {
+    let Some(curve) = run_past(&seam, at, distance + tol)? else {
         return Ok(None);
     };
-    let curve = Curve::from(longer);
     let base = need(
         target.face(support)?.surface.as_ref(),
         "side without surface",
@@ -326,4 +336,60 @@ pub(super) fn continuation(
         curve: iso.curve,
         trim,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_past;
+    use crate::curve::curve::Curve;
+    use crate::kernel::Kernel;
+    use crate::math::{det, Point3};
+    use crate::nurbs::crv_adv::p1::CurveEnd;
+    use crate::primitive::api_curves::create_arc;
+
+    /// The rail's solve looks for its crossing within the run only, so the run must reach the
+    /// distance asked for, however long the arc's last span is (#19788). The kernel's own
+    /// extension stops within 3 % of that distance, on either side, and on a slotted ball the
+    /// crossing lies only 0.04 to 1 % before the distance [`super::reach`] gives: without
+    /// [`super::RUN_ON`] an arc of 24 to 48 degrees ends before it. The run must also stay on
+    /// the arc's circle and keep the old span's parameters, since the rail's solve starts from
+    /// the edge's own parameter at the vertex.
+    #[test]
+    fn a_seam_runs_on_at_least_as_far_as_asked() {
+        let k = Kernel::default();
+        let radius = 46.0;
+        for degrees in [16.0, 24.0, 32.0, 40.0, 48.0, 60.0, 90.0, 123.0] {
+            let arc = Curve::from(create_arc(Point3::ZERO, radius, 0.0, degrees).unwrap());
+            let old = arc.natural_interval();
+            for distance in [0.3, 1.3, 4.0, 9.2] {
+                for at in [CurveEnd::Start, CurveEnd::End] {
+                    let run = run_past(&arc, at, distance).unwrap().unwrap();
+                    let new = run.natural_interval();
+                    let (vertex, end) = match at {
+                        CurveEnd::Start => (old.min(), new.min()),
+                        CurveEnd::End => (old.max(), new.max()),
+                    };
+                    for t in [old.min(), old.evaluate(0.3), old.max()] {
+                        let moved = run
+                            .evaluate_point(&k, t)
+                            .unwrap()
+                            .distance(arc.evaluate_point(&k, t).unwrap());
+                        assert!(moved <= 1.0e-9, "{degrees} deg, {at:?}: {t} moved {moved}");
+                    }
+                    let last = run.evaluate_point(&k, end).unwrap();
+                    let off = (last.distance(Point3::ZERO) - radius).abs();
+                    assert!(
+                        off <= 1.0e-9,
+                        "{degrees} deg, {at:?}: off the circle by {off}"
+                    );
+                    let chord = last.distance(run.evaluate_point(&k, vertex).unwrap());
+                    let length = 2.0 * radius * det::asin(chord / (2.0 * radius));
+                    assert!(
+                        length >= distance,
+                        "{degrees} deg, {at:?}: ran on {length}, asked for {distance}"
+                    );
+                }
+            }
+        }
+    }
 }

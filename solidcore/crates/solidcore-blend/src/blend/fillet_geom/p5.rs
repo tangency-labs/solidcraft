@@ -540,7 +540,7 @@ fn definition_section_in_plane(
     }))
 }
 /// The `SmBSplineCurve` of a curve that is one (`SM_CAST_PTR(SmBSplineCurve, ..)`).
-fn b_spline_part(c: &Curve) -> Option<&BSplineCurve> {
+pub(crate) fn b_spline_part(c: &Curve) -> Option<&BSplineCurve> {
     match c.kind() {
         CurveKind::BSpline(c) => Some(c),
         CurveKind::Line(c) => Some(&c.base),
