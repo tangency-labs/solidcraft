@@ -43,7 +43,14 @@ fn units_schemas_and_the_key_check_agree() {
 
 #[test]
 fn units_strict_keeps_todays_errors() {
-    assert_strict_keeps_todays_errors(&[("document.units", json!({})), ("document.units", json!({"units": "furlong"}))]);
+    assert_strict_keeps_todays_errors(&[
+        ("document.units", json!({})),
+        ("document.units", json!({"units": "furlong"})),
+        ("document.units", json!({"units": "MM"})),
+        ("document.units", json!({"units": null})),
+        ("document.units", json!({"units": 5})),
+        ("document.units", json!({"units": ["in"]})),
+    ]);
 }
 
 /// A change that keeps a parameter's value with the old unit, one that keeps none, and the same
@@ -639,7 +646,7 @@ fn the_check_reads_each_key_as_the_handler_does() {
     for fov in [-1.0, std::f64::consts::PI, 4.0] {
         assert_eq!(
             issues("view.apply", json!({"camera": cam(json!({ "fov": fov }))})),
-            ["camera `fov` must be a number from 0 up to, but not including, π radians (0 is orthographic)"],
+            [format!("camera `fov` is {fov}, but must be a number from 0 up to, but not including, π radians (0 is orthographic)")],
             "fov {fov}"
         );
     }

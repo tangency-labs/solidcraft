@@ -1579,7 +1579,9 @@ impl ConstantDistanceFs {
     /// appended, and `surface2_index` becomes the old guess count. Then always:
     /// the radius is nonnegative, bounded above by `10 L` for a chord and free to
     /// take any finite value for equal setbacks. A `false` periodicity is appended
-    /// and the initial radius `L sqrt(2) / 2` sets both offsets (with orientations).
+    /// and the initial radius (`L sqrt(2) / 2`, or the local station offset from the
+    /// base normals at `(uv0, uv1)` when station-wise setbacks are active) sets both
+    /// offsets (with orientations).
     ///
     /// # Errors
     ///
@@ -1648,7 +1650,46 @@ impl ConstantDistanceFs {
         *interval_mut(intervals, add(surface2_index, 2, OP)?, OP)? =
             Extent1d::from_min_max(0.0, upper);
         periodicities.push(false);
-        let approx_radius = self.distance * 2.0_f64.sqrt() / 2.0;
+        let mut approx_radius = self.distance * 2.0_f64.sqrt() / 2.0;
+        if let Some(setbacks) = self.solver.station_setbacks() {
+            let uv0_idx = if rail_index == 0 {
+                surface1_index
+            } else {
+                surface2_index
+            };
+            let uv1_idx = if rail_index == 0 {
+                surface2_index
+            } else {
+                surface1_index
+            };
+            if let (Ok(uv0), Ok(uv1)) = (uv_at(guess_t, uv0_idx, OP), uv_at(guess_t, uv1_idx, OP)) {
+                let mut inward = [Vec3::ZERO; 2];
+                let mut ok = true;
+                for (rail, (n_slot, uv)) in inward.iter_mut().zip([uv0, uv1]).enumerate() {
+                    let orient = self.solver.orientation(rail)?;
+                    let surf = &mut self.solver.rail_mut(rail)?.surface;
+                    match surf.evaluate_normal_extending(k, uv, Side::Left, Side::Left) {
+                        Ok(n) => *n_slot = orient * n,
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    let p = inward[0].dot(inward[1]);
+                    if let Ok(([r0, r1], _)) =
+                        crate::surface::procedural_blend::chamfer::ChamferDefinition::station_offsets(
+                            setbacks, p,
+                        )
+                    {
+                        approx_radius = r0;
+                        self.solver.station_ratio = r1 / r0;
+                    }
+                }
+            }
+        }
         self.solver.set_offsets(approx_radius)?;
 
         guess_t.push(approx_radius);
@@ -3738,6 +3779,7 @@ impl CircularCrossSectionFsg {
             deriv_surfs: Some([d0.as_ref(), d1.as_ref()]),
             degree: 3,
             section_params: None,
+            homogeneous_spacing: false,
         };
         let fillet_surface = BSplineSurface::create_skinned_surface(k, &sections, opts)?;
 
@@ -4991,6 +5033,89 @@ mod tests {
         assert!(
             rails_match_linear_param(&under1, &under2, tol).expect("under-tol check"),
             "whole-span Bernstein bound must accept a cubic proved within tol everywhere"
+        );
+    }
+
+    /// For a station-wise chamfer (`station_setbacks`), [`ConstantDistanceFs::load_initial_values`]
+    /// seeds the radius unknown from the local base normals at `(uv0, uv1)` instead of the
+    /// middle-wedge constant, and [`FilletSolverOps::first_offset_rate`] supplies the radius
+    /// column of the plane equation so [`FilletSphereSolveEnfo::evaluate`] has an exact Jacobian
+    /// (tangency-labs/solidcraft#32149).
+    #[test]
+    fn constant_distance_station_setbacks_seed_from_local_normals_and_report_offset_rate() {
+        use crate::blend::fillet_solver::p1::FilletSolverOps;
+        use crate::surface::plane::Plane;
+        use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
+
+        let k = Kernel::default();
+        let setback = 4.5;
+        let tilt = 29.0_f64.to_radians();
+        // Reference wedge is 90 degrees (mid-arc), while the local planes meet at 119 degrees
+        // (inward normals dot = -sin(29 deg)).
+        let chamfer = ChamferDefinition::new(ChamferSize::Distances([setback; 2]), PI / 2.0)
+            .unwrap()
+            .at_every_station()
+            .unwrap();
+        let distance = chamfer.offsets().unwrap()[0] * std::f64::consts::SQRT_2;
+
+        let domain = Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0);
+        let mut solver = FilletSolver::new(1e-7, 0.35, 0.175);
+        solver.chamfer = Some(chamfer);
+        solver.orientations = [-1.0, 1.0];
+        // Rail 0 inward normal -Y (normal +Y via Z x X, orient -1);
+        // rail 1 inward normal (0, -sin 29, cos 29) -> dot p = +sin 29 (119 deg convex wedge).
+        let p0 = Plane::new(Vec3::ZERO, Vec3::Z, Vec3::X, Vec2::new(1.0, 1.0), &domain);
+        let p1 = Plane::new(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::new(0.0, det::cos(tilt), det::sin(tilt)),
+            Vec2::new(1.0, 1.0),
+            &domain,
+        );
+        for (i, plane) in [p0, p1].into_iter().enumerate() {
+            solver.surfaces[i] = Some(OffsetSurfaceSlot {
+                key: i as u64,
+                surface: OffsetSurface::new(
+                    &k,
+                    0.0,
+                    Surface::from(plane),
+                    SurfaceId::Free(i as u32),
+                    SS_UNKNOWN,
+                )
+                .unwrap(),
+            });
+        }
+        let mut fs = ConstantDistanceFs { solver, distance };
+
+        // `first_offset_rate` reports the last unknown column with rail 0's orientation.
+        assert_eq!(
+            fs.first_offset_rate(&k, &[0.0; 5], 5).unwrap(),
+            Some((4, -1.0))
+        );
+
+        // `load_initial_values` seeds r = d * tan((90 + 29) / 2), not d * sqrt(2) / 2.
+        let mut intervals = ExtentNd::new(5);
+        let mut periodicities = vec![false; 4];
+        let mut guess_t = vec![0.0, 0.0, 0.0, 0.0];
+        fs.load_initial_values(
+            &k,
+            None,
+            false,
+            0,
+            InitialSurface::Rail(0),
+            0,
+            2,
+            &mut intervals,
+            &mut periodicities,
+            &mut guess_t,
+        )
+        .unwrap();
+        let expected_r = setback * det::tan(0.5 * (PI / 2.0 + tilt));
+        assert!(
+            (guess_t[4] - expected_r).abs() < 1e-12,
+            "seeded radius {} != expected {}",
+            guess_t[4],
+            expected_r
         );
     }
 }
