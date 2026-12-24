@@ -78,9 +78,9 @@ impl<'a> NativeSupport<'a> {
         }
         let hull = curve.hull_points_over(interval)?;
         if hull.len() != 2
-            || !hull.iter().all(|(p, e)| {
-                [p.x, p.y, p.z, *e].iter().all(|v| v.is_finite()) && *e >= 0.0
-            })
+            || !hull
+                .iter()
+                .all(|(p, e)| [p.x, p.y, p.z, *e].iter().all(|v| v.is_finite()) && *e >= 0.0)
         {
             return None;
         }
