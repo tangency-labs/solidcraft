@@ -2954,6 +2954,28 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             );
         }
     }
+    // A hem's or a path flange's edges picked anew: their names now, or the old edge's name would
+    // go on deciding where they are built. A pick left where it was keeps its name: the edit window
+    // sends the saved point back, where another edge may lie by now.
+    if let (Some((now, body)), Some((was, was_body))) = (sheet_edge_picks(&nf.kind), sheet_edge_picks(&f.kind))
+        && (now != was || body != was_body)
+    {
+        if unbuilt_before {
+            return Err(picks_past_marker(cmd, &f.name, "picked edges"));
+        }
+        s.flush_deferred_edits();
+        let points = solidcraft_doc::plain(&now);
+        let fresh = solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state_before(id), body, nf.component, &points);
+        let names: Vec<String> = now
+            .iter()
+            .enumerate()
+            .map(|(k, point)| {
+                let old = was.iter().position(|w| body == was_body && w == point).and_then(|k| f.edge_names.get(k));
+                old.filter(|n| !n.is_empty()).or_else(|| fresh.get(k)).cloned().unwrap_or_default()
+            })
+            .collect();
+        nf.edge_names = if names.iter().all(String::is_empty) { Vec::new() } else { names };
+    }
     // A hole's `direction: null` (#24113): back to the way a hole made without a `direction` drills, against the
     // outward normal of the face its position lies on, kept as numbers like any direction.
     if clear_direction && let FeatureKind::Hole { position, at, direction, .. } = &mut nf.kind {
@@ -4798,6 +4820,17 @@ fn surface_edge_picks(kind: &FeatureKind) -> Option<SurfaceEdgePicks> {
             Some((false, u.iter().chain(v).map(|c| (c.body.as_ref().map(|b| b.0.clone()), solidcraft_doc::plain(&c.edges))).collect()))
         }
         FeatureKind::SurfaceExtend { body, edges, .. } => Some((false, vec![(Some(body.to_string()), solidcraft_doc::plain(edges))])),
+        _ => None,
+    }
+}
+
+/// The sheet edges a hem or a path flange is picked on, and its body. `None` for every other kind.
+type SheetEdgePicks<'a> = (Vec<solidcraft_doc::Position>, &'a Option<solidcraft_doc::BodyName>);
+
+fn sheet_edge_picks(kind: &FeatureKind) -> Option<SheetEdgePicks<'_>> {
+    match kind {
+        FeatureKind::SheetHem { edges, body, .. } => Some((edges.clone(), body)),
+        FeatureKind::SheetPath { edge, body, .. } => Some((vec![*edge], body)),
         _ => None,
     }
 }
