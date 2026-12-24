@@ -9857,19 +9857,17 @@ fn floor_web_and_set_back_wall(floor: f64, right: bool, wall: bool, ends: Value)
 /// floor 14.9 deep (shorter than the web) left the web set back past the rip and built. The web
 /// on the right edge has the rip at the other end of its free edge.
 ///
-/// By hand: the corner's rip keeps each of the two walls (g/2)·√2 = 1.767767 off its mitre line,
-/// whose corner lies T = 2.5 past the base's edge (the outer sharps), so the web runs on
-/// T − (g/2)·√2 = 0.732233 below the base's bottom edge, and the wall's bend along its free edge
-/// is L = 81.732233 long. The wall adds its bend, a ring sector L·(π/2)·(R + T/2)·T, and its leg,
-/// 33.5 − (R + T) = 28.5 out from the bend, L·28.5·T: 85.976216·L = 7027.028087, whatever the
-/// floor reaches under it. The part has the same faces, edges and vertices with either floor,
+/// By hand: the floor's face toward the wall lies T = 2.5 past the base's edge, and the wall's bend
+/// and its leg end the gap g = 2.5 short of it, level with the base's edge: L = 81 long. The wall
+/// adds its bend, a ring sector L·(π/2)·(R + T/2)·T, and its leg, 33.5 − (R + T) = 28.5 out from
+/// the bend, L·28.5·T: 85.976216·L = 6964.073461, whatever the floor reaches under it. The part has the same faces, edges and vertices with either floor,
 /// with the wall and without it, on either side.
 #[test]
 fn a_wall_on_a_web_mitred_to_a_floor_builds_whatever_the_floor_reaches_under_it() {
     let (t, r, g) = (2.5, 2.5, 2.5);
-    let l = 81.0 + t - (g / 2.0) * 2.0_f64.sqrt();
+    let l = 81.0 + t - g;
     let want = l * t * (FRAC_PI_2 * (r + t / 2.0) + (33.5 - (r + t)));
-    assert!((want - 7027.028087).abs() < 1e-5, "{want}");
+    assert!((want - 6964.073461).abs() < 1e-5, "{want}");
     for right in [false, true] {
         let (deep, deep_counts, deep_bend) = floor_web_and_wall(92.0, right, true);
         let (deep_without, deep_without_counts, _) = floor_web_and_wall(92.0, right, false);
@@ -9885,24 +9883,23 @@ fn a_wall_on_a_web_mitred_to_a_floor_builds_whatever_the_floor_reaches_under_it(
     }
 }
 
-/// The same wall set back at the end where the corner's rip runs up the web: the rip's lap
-/// already holds the wall's bend (g/2)·√2 = 1.767767 off the web's end there, so a set-back up to
-/// that changes nothing, and a longer one shortens the bend by what it reaches past the lap. A
-/// short set-back used to start the strip on the rip's edge, past the lap, and the sew refused it
-/// as #23534 did ("sew: ambiguous edge contact").
+/// The same wall set back at the end beside the floor: the gap already holds the wall's bend 2.5 off
+/// its edge's end there, so a set-back up to that changes nothing, and a longer one shortens the
+/// bend by what it reaches past the gap. A short set-back used to start the strip on the rip's edge,
+/// and the sew refused it as #23534 did ("sew: ambiguous edge contact").
 #[test]
-fn a_set_back_shorter_than_a_rips_lap_starts_the_wall_on_the_lap() {
-    let lap = (2.5 / 2.0) * 2.0_f64.sqrt();
+fn a_set_back_shorter_than_the_gap_starts_the_wall_the_gap_off_the_floor() {
+    let gap = 2.5;
     for right in [false, true] {
         let key = if right { "start_setback" } else { "end_setback" };
         let (none, none_counts, none_bend) = floor_web_and_wall(92.0, right, true);
-        for by in [0.1, 1.7] {
+        for by in [0.1, 1.7, 2.4] {
             let (v, counts, bend) = floor_web_and_set_back_wall(92.0, right, true, json!({ key: format!("{by} mm") }));
             assert!(rel(v, none) < 1e-9 && (bend - none_bend).abs() < 1e-6, "right {right}, {by}: {v} {bend} vs {none} {none_bend}");
             assert_eq!(counts, none_counts, "right {right}, {by}");
         }
         let (_, _, bend) = floor_web_and_set_back_wall(92.0, right, true, json!({ key: "3 mm" }));
-        assert!((bend - (none_bend - (3.0 - lap))).abs() < 1e-6, "right {right}: {bend} vs {none_bend}");
+        assert!((bend - (none_bend - (3.0 - gap))).abs() < 1e-6, "right {right}: {bend} vs {none_bend}");
     }
 }
 
@@ -10044,7 +10041,6 @@ fn returns_on_leaning_walls_stay_inside_the_walls() {
 
 #[test]
 fn a_return_alone_on_a_leaning_wall_keeps_out_of_the_walls_beside_it() {
-    use std::f64::consts::SQRT_2;
     // The tray with walls at 110° and a level return on the wall on y = 0 only. It used to take
     // that wall's bend length (120 − 2·3·tan 55° = 111.431) from where the wall's far edge starts
     // and came out through the wall on x = 120: the part reached x = 120.504 where its walls end
@@ -10058,13 +10054,14 @@ fn a_return_alone_on_a_leaning_wall_keeps_out_of_the_walls_beside_it() {
             assert!((a - b).abs() < 1e-6, "{with} vs {without}");
         }
     }
-    // By hand (the doc tests): the walls beside it lean in over it and come nearest at its top,
-    // 20·sin 110° up, where their inner faces are 2/sin 110° + 20·cos 70° in from the base's edges.
-    // The return stops square g/√2 short of them at both ends: 120 − 2·9.322312 = 101.355376.
+    // By hand: the walls beside it lean in over it, and the edges their inner faces end on, 20 up
+    // their outer faces and 2 in square to them, come nearest: 20·cos 70° + 2·sin 110° in from the
+    // base's edges, level with the return's own thickness. The return stops square the gap short
+    // of them at both ends: 120 − 2·9.219788 = 101.560424.
     let th = 110f64.to_radians();
-    let want = 120.0 - 2.0 * (0.5 / SQRT_2 + 2.0 / th.det_sin() - 20.0 * th.det_cos());
+    let want = 120.0 - 2.0 * (0.5 + 2.0 * th.det_sin() - 20.0 * th.det_cos());
     let lengths = bend_lengths(&mut s);
-    assert!(lengths.len() == 5 && (lengths[4] - want).abs() < 1e-6 && (want - 101.355376).abs() < 1e-6, "{lengths:?} vs {want}");
+    assert!(lengths.len() == 5 && (lengths[4] - want).abs() < 1e-6 && (want - 101.560424).abs() < 1e-6, "{lengths:?} vs {want}");
     // One outline in the flat, and the folded part holds its material.
     let f = flat(&mut s);
     assert_eq!(f["outline"].as_array().map(Vec::len), Some(1), "{f}");
@@ -10073,9 +10070,10 @@ fn a_return_alone_on_a_leaning_wall_keeps_out_of_the_walls_beside_it() {
 }
 
 /// A return turned outward on a wall's far edge ends with the wall, the rule's gap off the wall
-/// beside, as one turned inward does (#31196). 100 x 80 base, 2 mm sheet, walls 25 high, the
-/// return on the front wall turned outward and the one on the back wall inward: at a gap of 3 mm
-/// the wall and the inward return start after x = 4, the outward one used to start at 2.
+/// beside (#31196). 100 x 80 base, 2 mm sheet, walls 25 high, the return on the front wall turned
+/// outward and the one on the back wall inward: at a gap of 3 mm the walls and the outward return
+/// start at x = 2 + 3/√2 = 4.121 (it used to start at 2), and the inward one, which runs along the
+/// wall beside it, the whole gap off that wall's inner face, at x = 5.
 #[test]
 fn an_outward_return_keeps_the_rules_gap_from_the_wall_beside() {
     let mut s = Session::default();
@@ -10095,12 +10093,127 @@ fn an_outward_return_keeps_the_rules_gap_from_the_wall_beside() {
     );
     run(&mut s, "sheet.flange", json!({"type": "edge", "height": 10, "angle": "90 deg", "edges": [[50, 0, 25]]}));
     run(&mut s, "sheet.flange", json!({"type": "edge", "height": 10, "angle": "90 deg", "edges": [[50, 78, 25]]}));
-    // 0.2 mm past the neighbouring wall's inner face (x = 2): in the front wall, the outward
-    // return and the inward return; then in the inward return past its start.
-    let points = json!([[2.2, 1, 12], [2.2, -5, 24], [2.2, 75, 24], [4.5, 75, 24]]);
+    // Before and past the start of the front wall, the outward return and the inward return.
+    let points = json!([[4.0, 1, 12], [4.2, 1, 12], [4.0, -5, 24], [4.2, -5, 24], [4.9, 75, 24], [5.1, 75, 24]]);
     let got = s.execute("inspect.classify_points", &json!({"body": "Body1", "points": points})).unwrap_or_default();
     let classes: Vec<&str> = got["results"].as_array().into_iter().flatten().filter_map(|r| r["class"].as_str()).collect();
-    assert_eq!(classes, ["outside", "outside", "outside", "inside"], "{got}");
+    assert_eq!(classes, ["outside", "inside", "outside", "inside", "outside", "inside"], "{got}");
+}
+
+/// A tray on a regular base of `n` sides 100 long in 1 mm sheet (R 1, K 0.5, a gap of 1 mm), walls
+/// 20 high at `deg` on every edge and a level return 10 high on the first wall alone, turned in
+/// over the base or `out` from it; and the least distance between the return's metal and each of
+/// the two walls beside it, measured face to face on the folded body. With `lap`, the first wall
+/// and the second close their corner by a full overlap, the first covering the second or covered.
+fn return_beside_walls(n: usize, deg: f64, out: bool, lap: Option<bool>) -> (Session, [f64; 2]) {
+    let mut s = Session::default();
+    let rule = json!({"name": "G", "thickness": "1 mm", "k_factor": 0.5, "bend_radius": "1 mm", "gap": "1 mm", "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    let pts = regular_base(n);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.line", json!({"points": pts.iter().map(|p| [p.0, p.1]).collect::<Vec<_>>(), "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    // The middle of edge `k`, `into` in from it and `z` up; and `up` a wall's outer or inner face.
+    let at = |k: usize, (into, z): (f64, f64)| {
+        let (a, b) = (pts[k], pts[(k + 1) % n]);
+        json!([(a.0 + b.0) / 2.0 - (b.1 - a.1) / 100.0 * into, (a.1 + b.1) / 2.0 + (b.0 - a.0) / 100.0 * into, z])
+    };
+    let (sin, cos) = deg.to_radians().det_sin_cos();
+    let outer = |h: f64| (-h * cos, h * sin);
+    let inner = |h: f64| (outer(h).0 + sin, outer(h).1 + cos);
+    let walls: Vec<Value> = (0..n).map(|k| at(k, (0.0, 1.0))).collect();
+    run(&mut s, "sheet.flange", json!({"edges": walls, "height": 20, "angle": format!("{deg} deg")}));
+    if let Some(covers) = lap {
+        let rim = |k: usize| format!("F3:bend.inner:F2:side:l{k}|F3:top:F2:side:l{k}");
+        let (covering, covered) = if covers { (rim(1), rim(2)) } else { (rim(2), rim(1)) };
+        run(&mut s, "sheet.corner_join", json!({"covering": covering, "covered": covered, "kind": "full_overlap"}));
+    }
+    let (pick, angle) = if out { (outer(20.0), deg) } else { (inner(20.0), 180.0 - deg) };
+    run(&mut s, "sheet.flange", json!({"edges": [at(0, pick)], "height": 10, "angle": format!("{angle} deg")}));
+    let made = format!("F{}", s.doc.features.last().map_or(0, |f| f.id));
+    let faces = run(&mut s, "model.faces", json!({"body": "Body1"}))["faces"].as_array().cloned().unwrap_or_default();
+    let own: Vec<&Value> = faces.iter().filter(|f| maker(f["name"].as_str().unwrap_or_default()).split('.').next() == Some(&made)).collect();
+    assert!(own.len() > 5, "the return's faces are named after {made}: {faces:?}");
+    let least = [1, n - 1].map(|k| {
+        let wall = json!({"type": "face", "body": "Body1", "point": at(k, inner(10.0))});
+        own.iter()
+            .map(|f| {
+                let got = run(&mut s, "inspect.measure", json!({"items": [{"type": "face", "body": "Body1", "index": f["index"]}, wall]}));
+                assert!(got.get("closest_exact").is_none(), "{got}");
+                got["distance_mm"].as_f64().unwrap_or(f64::NAN)
+            })
+            .fold(f64::INFINITY, f64::min)
+    });
+    (s, least)
+}
+
+/// The gap is the gap: a return alone on a tray's wall is the rule's gap from the walls beside it,
+/// no nearer and no farther, where their metal comes closest, whatever the corner's angle and
+/// however the walls lean. It used to keep the share of the gap its own wall's end keeps from
+/// their faces, 1/√2 at a square corner, and from six sides up its panel ran on past its bend's
+/// end to within 0.29 to 0.47 of it.
+#[test]
+fn a_return_is_the_gap_from_the_walls_beside_it_at_any_angle() {
+    let upright = [3, 4, 5, 6, 8, 12, 16].map(|n| (n, 90.0, false, None));
+    let leaning = [(4, 70.0), (3, 110.0), (4, 110.0)].map(|(n, deg)| (n, deg, false, None));
+    let outward = [3, 4, 6].map(|n| (n, 90.0, true, None));
+    let lapped = [(false, true), (false, false), (true, true), (true, false)].map(|(out, covers)| (4, 90.0, out, Some(covers)));
+    for (n, deg, out, lap) in upright.into_iter().chain(leaning).chain(outward).chain(lapped) {
+        let (mut s, least) = return_beside_walls(n, deg, out, lap);
+        let case = format!("{n} sides at {deg} deg, out {out}, lap {lap:?}");
+        assert!(no_errors_or_warnings(&s), "{case}: {:?}", s.model.results);
+        assert!(least.iter().all(|d| (d - 1.0).abs() < 1e-6), "{case}: {least:?} from the walls beside, not 1");
+        // One valid solid that holds its flat's material (K 0.5), and one outline.
+        let (valid, shells) = s.model.state().bodies.first().map_or((false, 0), |b| (b.body.validity().is_empty(), b.body.shell_count()));
+        assert!(valid && shells == 1, "{case}");
+        let f = flat(&mut s);
+        assert_eq!(f["outline"].as_array().map(Vec::len), Some(1), "{case}: {f}");
+        let area = polygon_area(&outline_points(&f));
+        assert!(rel(exact_volume(&s), area) < 1e-9, "{case}: {} vs {area}", exact_volume(&s));
+    }
+}
+
+/// A gap wider than the rule's bend relief leaves nothing of the wall loose beside a return's bend.
+/// 2 mm sheet with a gap of 3, so the bend relief is 2 wide. The return's bend stops short of the
+/// wall's drawn end by more than the relief, but not of what the corner's gap leaves of the wall, so
+/// no relief is cut there: one would leave a sliver of the wall beside the bend's end, held by nothing.
+#[test]
+fn a_gap_wider_than_the_bend_relief_leaves_no_loose_piece_beside_a_return() {
+    let (t, h) = (2.0, 25.0f64);
+    let trays = [(90.0f64, 105.0, 60.0, false), (75.0, 105.0, 60.0, false), (105.0, 120.0, 105.0, false), (120.0, 135.0, 120.0, false)];
+    for (front, left, back, inner) in trays.into_iter().chain([(45.0, 135.0, 120.0, true)]) {
+        let mut s = Session::default();
+        let rule = json!({"name": "G", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "2 mm", "gap": "3 mm", "active": true});
+        run(&mut s, "sheet.manage_rules", rule);
+        base(&mut s, 80.0, 60.0);
+        run(&mut s, "sheet.flange", json!({"edges": [[40, 0, t]], "height": h, "angle": format!("{front} deg")}));
+        run(&mut s, "sheet.flange", json!({"edges": [[0, 30, t]], "height": h, "angle": format!("{left} deg")}));
+        // The return on the front wall's far edge, turned in over the base or out from it.
+        let (sin, cos) = front.to_radians().det_sin_cos();
+        let thick = if inner { t } else { 0.0 };
+        let edge = [40.0, thick * sin - h * cos, h * sin + thick * cos];
+        run(&mut s, "sheet.flange", json!({"edges": [edge], "height": 14, "angle": format!("{back} deg")}));
+        let case = format!("walls at {front} and {left}, return at {back}");
+        assert!(no_errors_or_warnings(&s), "{case}: {:?}", s.model.results);
+        let shells = s.model.state().bodies.first().map_or(0, |b| b.body.shell_count());
+        let f = flat(&mut s);
+        assert_eq!((shells, f["outline"].as_array().map(Vec::len)), (1, Some(1)), "{case}");
+        let area = polygon_area(&outline_points(&f));
+        assert!(rel(exact_volume(&s), area * t) < 1e-6, "{case}: {} vs {area}", exact_volume(&s));
+    }
+}
+
+/// A tray 0.69.1 saved with a return 0.707 of its 1 mm gap from the walls beside says it came out
+/// differently when it opens: the return is the whole gap from them now.
+#[test]
+fn a_return_saved_with_less_than_the_gap_says_it_came_out_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("return-gap.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-return-gap-0.69.1.sc")).unwrap();
+    let mut s = Session::default();
+    let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(opened.to_string().contains("came out differently"), "{opened}");
 }
 
 /// An equilateral triangle tray, 120 on a side, made as [`tray_with_returns`] makes its tray (2 mm
@@ -10138,14 +10251,14 @@ fn triangle_tray(with_return: bool) -> Session {
 #[test]
 fn a_return_alone_on_a_wall_between_acute_corners_keeps_clear_of_the_walls_beside_it() {
     // By hand: at a corner of angle α the wall beside has its inner face T = 2 in from the base's
-    // edge, and the return keeps g·cos(α/2) clear of it (half the gap g = 0.5 off the mitre
-    // between the two). The return's start, R + T = 3 in from its wall's outer face, comes
-    // nearest that face, so its bend stops (T + g·cos(α/2) + (R + T)·cos α) / sin α along the edge
-    // from each corner, and the bend is 120 less twice that long: 110.917 096 at α = 60° (the
-    // triangle) and 113.770 021 at α = atan(90 / 20) (the trapezoid, 77.47°).
+    // edge, and the return keeps the gap g = 0.5 clear of it. The return's start, R + T = 3 in from
+    // its wall's outer face, comes nearest that face, so its bend stops
+    // (T + g + (R + T)·cos α) / sin α along the edge from each corner, and the bend is 120 less
+    // twice that long: 110.762 396 at α = 60° (the triangle) and 113.544 698 at α = atan(90 / 20)
+    // (the trapezoid, 77.47°).
     let cases = [
-        ("triangle", triangle_tray(true), triangle_tray(false), 110.917_096_231_345_24),
-        ("trapezoid", tray_with_returns(80.0, 90.0, "0.5 mm", &[0]), tray_with_returns(80.0, 90.0, "0.5 mm", &[]), 113.770_021_333_771_17),
+        ("triangle", triangle_tray(true), triangle_tray(false), 110.762_395_692_966),
+        ("trapezoid", tray_with_returns(80.0, 90.0, "0.5 mm", &[0]), tray_with_returns(80.0, 90.0, "0.5 mm", &[]), 113.544_697_523_726),
     ];
     for (name, mut s, mut without, want) in cases {
         assert!(no_errors_or_warnings(&s), "{name}: {:?}", s.model.results);
@@ -16363,7 +16476,7 @@ fn a_return_flange_on_a_slightly_skewed_upstand_builds_and_unfolds() {
         let body = &state.bodies[0].body;
         assert!(body.validity().is_empty(), "skew {skew}: {:?}", body.validity());
         let folded_topo = (body.face_count(), body.edge_count(), body.vertex_count(), body.shell_count());
-        let expected_topo = if skew == 0.0 { (32, 66, 36, 1) } else { (34, 72, 40, 1) };
+        let expected_topo = (32, 66, 36, 1);
         assert_eq!(folded_topo, expected_topo, "folded skew {skew}");
         // Verify the 13 mm return flange panel sits in one horizontal plane at the top of the
         // 80 mm upstand, extends 13 mm from the upstand's inner face (y = 2001.2 at x = 600),
@@ -16495,7 +16608,8 @@ fn outside_edge_flange_on_mitred_flange_far_edge_leaves_one_solid() {
 /// results retagged at this build's kernel result numbers, where only the `SheetFlange`
 /// `"sheet-mitred-flange-overhang-34871"` fingerprint salt triggers a rebuild — shows the saved
 /// two-shell body, reports that the part came out differently, and `edit.undo` switches to the
-/// rebuilt single-shell solid (`82490.965 mm³`, `7.8125 mm³` less) without the loose prism.
+/// rebuilt single-shell solid (`82431.590 mm³`) without the loose prism, `7.8125 mm³`, or the `59.375 mm³` its
+/// last flange ran on past its own bend's end.
 #[test]
 fn a_mitred_edge_flange_overhang_saved_by_0_69_0_says_it_came_out_differently() {
     use std::io::{Read as _, Write as _};
@@ -16528,6 +16642,8 @@ fn a_mitred_edge_flange_overhang_saved_by_0_69_0_says_it_came_out_differently() 
     let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or_default();
     let saved = 82498.7771;
     let loose_prism = 2.5 * (0.5 * 2.5 * 2.5);
+    // The flange ran on 2.5 past its own bend's end: 9.5 of it is flat (14.5 less R + T), 2.5 thick.
+    let step = 9.5 * 2.5 * 2.5;
     let loose_pt = json!([[1.25, -29.6, -34.17]]);
     let loose_class = |s: &mut Session| {
         run(s, "inspect.classify_points", json!({"body": "Body1", "points": loose_pt}))["results"][0]["class"]
@@ -16549,7 +16665,8 @@ fn a_mitred_edge_flange_overhang_saved_by_0_69_0_says_it_came_out_differently() 
         let rebuilt = volume(&mut s);
         assert_eq!(s.model.state().bodies[0].body.shell_count(), 1, "{file:?} rebuilt as 1 shell");
         assert_eq!(loose_class(&mut s), "outside", "{file:?} rebuilt loose prism removed");
-        assert!((rebuilt - (saved - loose_prism)).abs() < 0.01, "{file:?} rebuilt volume {rebuilt} vs expected {}", saved - loose_prism);
+        let want = saved - loose_prism - step;
+        assert!((rebuilt - want).abs() < 0.01, "{file:?} rebuilt volume {rebuilt} vs expected {want}");
     }
 }
 

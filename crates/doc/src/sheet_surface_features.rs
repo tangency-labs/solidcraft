@@ -16,6 +16,7 @@
 //!
 //! Not built yet: flanges on a curved edge or a roll's edge.
 
+use cad_geom::clearance::{Past, in_chart, in_plane};
 use cad_geom::det::DetMath;
 
 pub(crate) use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -973,12 +974,20 @@ impl SurfaceSheet {
     /// Keeps the flanges of the bends `made` (a feature's, its corners closed) clear of the panel
     /// beside their own at each end no other flange closed: where a rip parts their panel from
     /// another at that end, and the flange lies on that panel's side of its own. A wall leaning in
-    /// over the base leans in over a return on the wall beside it. The wall's own end keeps half
-    /// the gap off the mitre between the two, which leaves it |n_q − n_p|·gap/2 from the other's
-    /// face (n_p, n_q: the faces' normals toward the flange); the flange is cut back until it keeps
-    /// that much too. Its bend stops square, and its panel's side becomes one line in the flat
-    /// through what the panel's start and its far edge need, neither less than nothing; it is
-    /// never run on. A flange of an earlier feature is left as it is.
+    /// over the base leans in over a return on the wall beside it. The flange is cut back until the
+    /// two are the gap apart where their metal comes closest. That is read off a plane between
+    /// them, the gap from the farthest the panel beside reaches toward it: whichever way the plane
+    /// faces, no metal of the flange past it is nearer than the gap, and the one that cuts least
+    /// faces along the shortest way across. That way runs square off the panel's face; or, where
+    /// the panel leans in and ends below the flange's top, along the flange from the panel's far
+    /// edge; or, round an obtuse corner, along the flange's own edge from the panel's near end. A
+    /// flange turned away from the panel beside is nearest it at its wall's own end, and ends square
+    /// there: across the corner (n_q − n_p, the two faces' normals toward each other's panel), or
+    /// along the flange's edge where the panel beside laps over that end. Where its wall laps over
+    /// the panel's end instead, the whole wall is the gap from it already, and so is the flange.
+    /// The flange's bend stops square, and its panel's side becomes one line in the flat through
+    /// what the panel's start and its far edge need, neither less than nothing; it is never run on.
+    /// A flange of an earlier feature is left as it is.
     pub fn clear_of_neighbours(&mut self, made: &[usize]) -> Result<()> {
         let t = self.sheet.thickness;
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
@@ -1043,52 +1052,78 @@ impl SurfaceSheet {
                 if sp == 0.0 || sq == 0.0 {
                     continue;
                 }
-                let (n_p, n_q) = (pp.z * sp, pq.z * sq);
-                let face_q = pq.shift + if sq > 0.0 { pq.z * t } else { Vec3::ZERO };
-                let keep = (n_q - n_p).len() * self.reliefs.gap.max(0.0) / 2.0;
-                let clear = |x: Vec3| n_q.dot(x - face_q) - keep;
-                // The bend, cut back square along its edge from the corner.
-                let way = if end == 0.0 { on_p.dir } else { -on_p.dir };
                 let v = pp.point(vp.extend(0.0));
-                let d = pp.vector(way.extend(0.0));
-                let Some(u_bend) =
-                    crate::sheet_surface_convert::bend_cut(v, d, n_q, (-pp.z, -pf.z), nb.toward_material, nb.radius, t, 2.0 * -clear(v))
-                else {
-                    continue;
+                let d = pp.vector((if end == 0.0 { on_p.dir } else { -on_p.dir }).extend(0.0));
+                // The panel beside as its rips leave it, in the flat, and what is the gap or more past
+                // the farthest it reaches along a way, at either face.
+                let Some((metal, laid)) = dev.panels.get(q).and_then(Option::as_ref).zip(dev.placements.get(q).copied().flatten()) else { continue };
+                let folded = |x: Vec2, z: f64| pq.point(laid.inverse().point(x).extend(z));
+                let past = |way: Vec3| {
+                    let flat = laid.vector(in_chart(&pq, way));
+                    let ends = metal.region.outer.segs.iter().flat_map(|s| crate::sheet_surface_cuts::extremes(s, &[flat]));
+                    Past::farthest(ends.flat_map(|x| [0.0, t].map(|z| folded(x, z))), way, self.reliefs.gap.max(0.0))
                 };
-                // The panel: how far back each of its faces is clear, at its start (the bend's
-                // tangent line) and at its far edge.
-                let (along, into) = (if end == 0.0 { on_f.dir } else { -on_f.dir }, -on_f.dir.perp());
-                let at = |u: f64, y: f64| {
-                    let x = vf + along * u + into * y;
-                    let (c0, c1) = (clear(pf.point(x.extend(0.0))), clear(pf.point(x.extend(t))));
-                    c0.min(c1)
-                };
-                let per_u = at(1.0, 0.0) - at(0.0, 0.0);
-                if !(per_u > 1e-9) {
+                // A flange along the rip itself (on the wall's end, where a notch left it free) runs
+                // beside that panel as its wall does: no end of it comes nearer.
+                let n_q = pq.z * sq;
+                let Some(square) = past(n_q).filter(|x| x.run_from(v, d).is_some()) else { continue };
+                let bounds = crate::sheet_surface_cuts::loop_box(&metal.region.outer);
+                let (faces, away) = (side(&pp, folded(bounds.min.lerp(bounds.max, 0.5), 0.0)) * sp > 0.0, pp.z * sp);
+                let back = pp.point(vp.extend(if sp > 0.0 { 0.0 } else { t }));
+                if !faces && past(away).is_some_and(|x| x.depth(back) >= -tol) {
                     continue;
                 }
+                let ways = if faces { vec![Some(square), past(in_plane(n_q, pf.z)), past(d)] } else { vec![past(n_q + away), past(d)] };
+                let (along, into) = (if end == 0.0 { on_f.dir } else { -on_f.dir }, -on_f.dir.perp());
                 let start = nb.setback(t).min(height);
-                let need = |y: f64| (-at(0.0, y) / per_u).max(0.0);
-                let (u0, u1) = (need(start), need(height));
+                let mut least: Option<(f64, f64, f64)> = None;
+                for past in ways.into_iter().flatten() {
+                    // The bend, cut back square along its edge from the corner; and the panel, at its
+                    // start (the bend's tangent line) and at its far edge, each of its faces.
+                    let bend = crate::sheet_surface_convert::bend_cut(
+                        v,
+                        d,
+                        past.way(),
+                        (-pp.z, -pf.z),
+                        nb.toward_material,
+                        nb.radius,
+                        t,
+                        -2.0 * past.depth(v),
+                    );
+                    let need = |y: f64| {
+                        let [a, b] = [0.0, t].map(|z| past.run_from(pf.point((vf + into * y).extend(z)), d));
+                        Some(a?.max(b?))
+                    };
+                    let (Some(bend), Some(a), Some(b)) = (bend, need(start), need(height)) else { continue };
+                    let cut = if faces { (bend, a, b) } else { [bend.max(a).max(b); 3].into() };
+                    // The bend's cut first: a panel cut with it, square, leaves one straight edge.
+                    if least.is_none_or(|x| cut.0 < x.0 - 1e-9 || (cut.0 < x.0 + 1e-9 && cut.1 + cut.2 < x.1 + x.2)) {
+                        least = Some(cut);
+                    }
+                }
+                let Some((u_bend, u0, u1)) = least else { continue };
                 if !(u_bend > 1e-9 || u0 > 1e-9 || u1 > 1e-9) {
                     continue;
                 }
                 // Panel and bend ending together stay one straight edge.
                 let u0 = if (u0 - u_bend).abs() < 1e-9 { u_bend } else { u0 };
-                let side = (u0 > 1e-9 || u1 > 1e-9).then(|| (vf + along * u0 + into * start, vf + along * u1 + into * height));
-                cuts.push((j, end, u_bend, side));
+                cuts.push((j, end, u_bend, (vf + along * u0 + into * start, vf + along * u1 + into * height), u0 > 1e-9 || u1 > 1e-9));
             }
         }
         // The panels first, along their anchors as they are; then the bends.
-        for &(j, end, u_bend, side) in &cuts {
-            let (Some((a, b)), Some(Joint { b: on_f, .. })) = (side, self.sheet.joints.get(j).cloned()) else { continue };
+        for &(j, end, u_bend, (a, b), moves) in &cuts {
+            let Some(Joint { b: on_f, .. }) = self.sheet.joints.get(j).cloned() else { continue };
             let Some(m) = (b - a).normalized() else { continue };
             let Some(s) = cross_lines((on_f.origin, on_f.dir), (a, m)).map(|c| (c - on_f.origin).dot(on_f.dir)) else { continue };
             let Some(region) = self.sheet.panels.get(on_f.panel).map(|x| x.region.clone()) else { continue };
             let cant = "a flange runs into the panel beside its own, and its side can't be cut back";
-            let Some(MovedSide { region, origins, .. }) = to_line(&region, self.panel_origins(on_f.panel), &on_f, -1.0, end, s, m, 0.0)? else {
-                return err(cant);
+            let (region, origins) = if moves {
+                let Some(MovedSide { region, origins, .. }) = to_line(&region, self.panel_origins(on_f.panel), &on_f, -1.0, end, s, m, 0.0)? else {
+                    return err(cant);
+                };
+                (region, origins)
+            } else {
+                (region, self.panel_origins(on_f.panel))
             };
             // Between the anchor and the panel's start the metal is the bend's. Where the side
             // would pass the bend's square end there (a wall beside running in across the panel
@@ -1098,16 +1133,18 @@ impl SurfaceSheet {
             let (foot, past) = (on_f.origin + on_f.dir * s, |p: Vec2| (p - vf).dot(along) < u_bend - 1e-9);
             let (region, origins) = if past(foot) || past(a) {
                 let p0 = vf + along * u_bend;
-                let Some(result) = foot_moved(&region, origins, foot, &[p0, p0 + into * (a - vf).dot(into), a], (on_f.origin, on_f.dir), tol) else {
-                    return err(cant);
-                };
-                result
+                let path = [p0, p0 + into * (a - vf).dot(into), a];
+                match foot_moved(&region, origins.clone(), foot, &path, (on_f.origin, on_f.dir), tol) {
+                    Some(result) => result,
+                    None if moves => return err(cant),
+                    None => (region, origins),
+                }
             } else {
                 (region, origins)
             };
             self.set_panel_region(on_f.panel, region, origins)?;
         }
-        for &(j, end, u, _) in cuts.iter().rev() {
+        for &(j, end, u, ..) in cuts.iter().rev() {
             if let Some(Joint { a, b, kind: JointKind::Bend(bend) }) = self.sheet.joints.get_mut(j) {
                 if !(bend.length - u > 1e-6) {
                     return err("a flange runs into the panel beside its own: keeping clear of it would cut its bend away");
