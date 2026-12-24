@@ -143,6 +143,8 @@ fn a_corner_no_setback_builds_is_named_with_the_cause() {
         Err(KernelError::TooLarge(why)) => why,
         other => panic!("{:?}", other.map(|b| b.face_count())),
     };
+    // the first words the Fillet dialog and the search for a smaller radius read
+    assert!(why.starts_with("the fillet with corner setbacks is larger than the faces beside its edges allow"), "{why}");
     assert!(why.contains("the corner at (40.000, 30.000, 3.550)"), "{why}");
     assert!(why.contains("the setback the patch needs does not fit on the corner's edges"), "{why}");
 }
