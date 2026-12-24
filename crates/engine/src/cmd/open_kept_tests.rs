@@ -1104,3 +1104,18 @@ fn an_edit_before_the_rebuild_ended_leaves_one_body_of_the_two() {
     assert_eq!(names, ["Block", "Other"], "{said}");
     crate::wait_for_kept_designs();
 }
+
+/// The command line's `--in` goes on with one body too, with nothing to undo.
+#[test]
+fn a_design_read_for_the_command_line_has_the_body_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |_| {});
+    let file = solidcraft_io::read_design_file_to_open(path.to_str().unwrap(), None, false, false).unwrap();
+    let saved = file.0.stale.or_else(|| file.1.and_then(|unread| unread.read())).unwrap();
+    let mut s = Session::opened(file.0.doc, None);
+    assert_eq!(volumes(&s).len(), 2);
+    let said = s.leave_out_doubled(&saved);
+    assert!(said.len() == 1 && said[0].contains("Box1 builds Block again"), "{said:?}");
+    assert_eq!(volumes(&s).len(), 1);
+    assert!(s.undo.is_empty() && s.rebuilt_differently(&saved).is_empty());
+}

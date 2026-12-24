@@ -675,6 +675,18 @@ fn hardware_differing(saved: &ModelState, rebuilt: &ModelState, doc: &Document, 
 }
 
 impl Session {
+    /// Leave one of the two where `saved`, the model an older version saved in this design's file,
+    /// kept a body whose feature it could not read and this build makes again
+    /// ([`super::kept_body::settle_built_again`]), for a caller that goes on with the rebuild (the
+    /// command line's `--in`). To be asked before [`Session::rebuilt_differently`]. Returns what to
+    /// say. It is part of reading the design: no undo step.
+    pub fn leave_out_doubled(&mut self, saved: &SavedModel) -> Vec<String> {
+        let steps = self.undo.len();
+        let said = super::kept_body::settle_built_again(self, saved);
+        self.undo.truncate(steps);
+        said
+    }
+
     /// What came out differently in this design as this build rebuilt it, against `saved`, the
     /// model another build saved in its file, for a caller that goes on with the rebuild (the
     /// command line's `--in`), where `doc.open` keeps the saved bodies ([`keep_saved_model`]). To
