@@ -11715,6 +11715,7 @@ fn outside_and_inside_the_cone(
 /// valid and of the volumes by hand. The cone's rim has the radius `r`. Outside it the cut
 /// leaves a ring round the rim, thinned to nothing at each flat the rim meets (within the
 /// tolerance, 1e-5): as many solids as such flats, or one.
+#[allow(clippy::panic)] // a test helper: the failure names its case
 fn check_prism_and_cone(flats: &[(f64, f64)], height: f64, r: f64, slope: f64, label: &str) {
     let (outside, inside) = outside_and_inside_the_cone(flats, height, r, slope);
     let met = flats.iter().filter(|(_, d)| d - r <= 1e-5).count();
