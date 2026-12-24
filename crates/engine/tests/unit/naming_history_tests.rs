@@ -1285,6 +1285,36 @@ fn a_design_saved_rolled_back_keeps_its_numbered_pieces_at_their_corners() {
     assert_pieces_at_their_corners(&mut s, [120.0, 100.0, 50.0], [0, 1, 2], "rolled to the end");
 }
 
+/// #38805: a pasted copy counts its pieces as its original does, also where that is no longer their longest spread.
+#[test]
+fn a_pasted_copy_counts_its_numbered_pieces_as_the_original() {
+    let mut s = tube_with_corner_pieces();
+    change(&mut s, "d3", "120 mm");
+    let copied: Vec<String> = s.doc.features.iter().filter(|f| (5..=8).contains(&f.id)).map(|f| f.name.clone()).collect();
+    run(&mut s, "timeline.copy", json!({"features": copied}));
+    let pasted = run(&mut s, "timeline.paste", json!({"translate": [300, 0, 0]}));
+    assert_eq!(pasted["errors"], json!([]));
+    let id = |i: usize| pasted["pasted"][i]["id"].as_u64().unwrap();
+    let last = pasted["pasted"].as_array().unwrap().len() - 1;
+    let kept = |id: u64| -> solidcraft_doc::PieceAxis {
+        let [kept] = s.doc.feature(id).unwrap().piece_axes.as_slice() else { panic!("feature {id}") };
+        kept.clone()
+    };
+    let (original, copy) = (kept(8), kept(id(last)));
+    assert_eq!(copy.along, original.along);
+    assert_ne!(copy.pieces, original.pieces);
+    // Each of the copy's corner pieces lies 300 mm along x from the original's of the same number.
+    let bodies: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    let faces: Vec<_> = bodies.iter().flat_map(|body| listed(&mut s, body)).collect();
+    let at = |name: String| faces.iter().find(|(n, _, _)| *n == name).unwrap_or_else(|| panic!("no {name} in {faces:?}")).2;
+    for k in 1..=4 {
+        let (from, to) = (at(format!("{}#{k}", original.pieces)), at(format!("{}#{k}", copy.pieces)));
+        for (axis, by) in [300.0, 0.0, 0.0].into_iter().enumerate() {
+            assert!((to[axis] - from[axis] - by).abs() < 1e-6, "#{k}: {from:?} {to:?}");
+        }
+    }
+}
+
 /// #38805: a face picked in this session keeps its corner too, and only pieces a feature refers to are kept: the
 /// tube without the two copied faces keeps none.
 #[test]

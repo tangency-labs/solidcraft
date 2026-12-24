@@ -450,6 +450,11 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let new_name = doc.feature(id).map(|x| x.name.clone()).unwrap_or_default();
         sketches.insert(f.id, id);
+        // Picks pasted with it keep their numbers, so the copy counts its pieces as it does (#38805).
+        if let Some(nf) = doc.feature_mut(id).filter(|_| !f.piece_axes.is_empty()) {
+            nf.piece_axes = f.piece_axes.clone();
+            nf.piece_axes.iter_mut().for_each(|kept| kept.remap(&sketches, &bodies));
+        }
         names.insert(f.name.clone(), new_name.clone());
         made.push(Pasted { id, name: new_name, from: f.name.clone() });
     }
