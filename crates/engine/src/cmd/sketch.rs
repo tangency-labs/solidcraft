@@ -573,9 +573,9 @@ pub(super) fn report_json(rep: &SolveReport) -> Value {
 pub(super) enum Left {
     /// The sketch, solved from where it is.
     Unsolved,
-    /// The sketch, solved keeping the orientation of these positions (the last solved ones,
-    /// before a drag left a step placed but unsolved).
-    MovedFrom(Vec<Vec2>),
+    /// The sketch, solved keeping the orientation of this geometry (the last solved one, before
+    /// a drag left a step placed but unsolved), which is put back if that solve fails.
+    MovedFrom(drag::Geometry),
     /// The sketch, solved with the dimensions' values (from the parameters) applied.
     Solved,
 }
@@ -733,19 +733,39 @@ impl EditSteps {
             Left::Solved if !offsets => None,
             // A drag left a step placed but unsolved: solve it keeping the orientation of the last
             // solved positions. A drag changes no values, so there is nothing to continue.
-            Left::MovedFrom(reference) => {
+            Left::MovedFrom(last) => {
                 doc.apply_dimension_values(&doc.param_values_with(live_driven.as_ref()).0, sk)?;
                 sk.refresh_offsets()?;
-                let unsolved = sk.clone();
-                let first_analysis = if offsets { Analysis::StatusOnly } else { analysis };
-                let mut rep = counted_solve(sk, &Hold::default(), Some(&reference), first_analysis, None);
-                if offsets {
-                    sk.refresh_offsets()?;
-                    rep = counted_solve(sk, &Hold::default(), Some(&reference), analysis, None);
-                }
-                // The 3D curves' report too, so every reply counts their freedoms alike.
-                if sk.wires.iter().any(|w| w.link.is_none() && !w.fit.is_empty()) {
-                    rep.wires = Some(sk.solve_wires_with(None, analysis != Analysis::StatusOnly));
+                let solve = |sk: &mut Sketch| -> Result<SolveReport> {
+                    let first_analysis = if offsets { Analysis::StatusOnly } else { analysis };
+                    let mut rep = counted_solve(sk, &Hold::default(), Some(&last.pos), first_analysis, None);
+                    if offsets {
+                        sk.refresh_offsets()?;
+                        rep = counted_solve(sk, &Hold::default(), Some(&last.pos), analysis, None);
+                    }
+                    // The 3D curves' report too, so every reply counts their freedoms alike.
+                    if sk.wires.iter().any(|w| w.link.is_none() && !w.fit.is_empty()) {
+                        rep.wires = Some(sk.solve_wires_with(None, analysis != Analysis::StatusOnly));
+                    }
+                    Ok(rep)
+                };
+                // Whether `settle` keeps what the solve made of `before`.
+                let keeps =
+                    |rep: &SolveReport, before: &Sketch, sk: &Sketch| rep.keeps_orientation() && !flung(before, sk) && shrunk(before, sk).is_none();
+                let mut unsolved = sk.clone();
+                let mut rep = solve(sk)?;
+                // `settle` would store the placed step as it is. The last solved state, solved, goes
+                // back instead; a sketch that already failed before the drag doesn't solve from it
+                // either, and keeps the step.
+                if !keeps(&rep, &unsolved, sk) {
+                    let mut back = unsolved.clone();
+                    last.restore(&mut back);
+                    back.refresh_offsets()?;
+                    let before = back.clone();
+                    let again = solve(&mut back)?;
+                    if keeps(&again, &before, &back) {
+                        (*sk, unsolved, rep) = (back, before, again);
+                    }
                 }
                 Some(settle(strictness, rep, sk, unsolved, &pre)?)
             }
@@ -1655,7 +1675,7 @@ fn expressed_plane(s: &Session, v: &Value, cmd: &str) -> Result<PlaneRef> {
     let origin = super::features::point_param(s, v, "origin", cmd)?.unwrap_or_default();
     let mut at = [0.0; 3];
     for (slot, e) in at.iter_mut().zip(&origin) {
-        *slot = s.doc.eval(e, Kind::Length).map_err(|err| bad(cmd, format!("plane origin: {err}")))?;
+        *slot = crate::cmd::features::typed_value(&s.doc, e, Kind::Length).map_err(|err| bad(cmd, format!("plane origin: {err}")))?;
     }
     let mut numbers = v.clone();
     numbers["origin"] = json!(at);
@@ -3135,7 +3155,9 @@ pub(super) fn drawn_unit(doc: &solidcraft_doc::Document, e: &str) -> String {
 /// the expression when it names a parameter (then a dimension driven by them). A bare number
 /// reads in the design's unit, and an expression naming no parameter is just the number.
 pub(super) fn length_expr(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<(f64, Option<String>)> {
-    let e = s.doc.with_design_unit(req_expr(cmd, p, key)?.as_str(), Kind::Length);
+    let given = req_expr(cmd, p, key)?;
+    crate::cmd::features::typed(given.as_str()).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
+    let e = s.doc.with_design_unit(given.as_str(), Kind::Length);
     let v = drawn_value(&s.doc, &e, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
     let driven = !solidcraft_doc::expr::references(&e).is_empty();
     Ok((v, driven.then_some(e)))
@@ -3149,7 +3171,9 @@ pub(super) fn length_expr(s: &Session, p: &Value, key: &str, cmd: &str) -> Resul
 pub(super) fn slot_width(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<String>)> {
     let (w, driven) = match p.get("width") {
         Some(Value::String(_)) => {
-            let e = s.doc.with_design_unit(req_expr(cmd, p, "width")?.as_str(), Kind::Length);
+            let given = req_expr(cmd, p, "width")?;
+            crate::cmd::features::typed(given.as_str()).map_err(|e| bad(cmd, format!("width: {e}")))?;
+            let e = s.doc.with_design_unit(given.as_str(), Kind::Length);
             let w = drawn_value(&s.doc, &e, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("width: {e}")))?;
             let driven = !solidcraft_doc::expr::references(&e).is_empty();
             (w, driven.then_some(e))
@@ -3207,7 +3231,7 @@ fn size_dimension(
     if solidcraft_doc::expr::definition(e).is_some() {
         return Err(bad(cmd, "a sheet dimension cannot define source parameters; use a paper expression or a read-only source parameter"));
     }
-    let wanted = doc.eval(e, Kind::Length).map_err(|err| bad(cmd, format!("value: {err}")))?;
+    let wanted = crate::cmd::features::typed_value(doc, e, Kind::Length).map_err(|err| bad(cmd, format!("value: {err}")))?;
     Ok(sk.add_constraint(mk(wanted), Some(e.to_string()))?)
 }
 
@@ -3517,7 +3541,7 @@ fn sides_expr(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
         return sides(p, cmd);
     }
     let e = req_expr(cmd, p, "sides")?;
-    let n = s.doc.eval(&e, Kind::Unitless).map_err(|e| bad(cmd, format!("sides: {e}")))?;
+    let n = crate::cmd::features::typed_value(&s.doc, &e, Kind::Unitless).map_err(|e| bad(cmd, format!("sides: {e}")))?;
     sides_count(n, cmd)
 }
 
@@ -5652,6 +5676,9 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     // when explicitly supplied, must parse: an overlong/invalid expression must
     // not silently become an omitted value and drive the current measurement.
     let value = if s.sheet_sketching() && p.get("value").is_some() { Some(crate::params::req_expr(cmd, p, "value")?) } else { expr(p, "value") };
+    if let Some(e) = &value {
+        crate::cmd::features::typed(e.as_str()).map_err(|why| bad(cmd, format!("value: {why}")))?;
+    }
     let text_at = p.get("text_at").and_then(vec2);
     // An explicit offset that does not parse is refused, never read as left out.
     let text_offset = crate::params::opt_vec2(cmd, p, "text_offset")?;
@@ -6129,7 +6156,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
             // eval uses paper-mm / degree defaults, not the model's display units.
             // Source names are read-only; the same authored expression is persisted
             // on the sheet dimension and re-resolved whenever the drawing is read.
-            let wanted = doc.eval(&authored, kind).map_err(|e| bad(cmd, format!("value: {e}")))?;
+            let wanted = crate::cmd::features::typed_value(doc, &authored, kind).map_err(|e| bad(cmd, format!("value: {e}")))?;
             if let Some((alternate, alternate_value)) = alt
                 && (wanted - alternate_value).abs() < (wanted - cur).abs()
             {
@@ -7375,11 +7402,20 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
                 ));
             }
         }
-        let mut left = Left::Unsolved;
+        // While a move's step is left unsolved, the last solved state is the one before the first
+        // such move: a later move starts from the unsolved sketch.
+        let mut solved_before = None;
         for (q, to) in &picked {
-            left = drag_entity(sk, Ent::Point(*q), &[], *to, *to, false, last).1.solve_again();
+            match drag_entity(sk, Ent::Point(*q), &[], *to, *to, false, last).1 {
+                Left::MovedFrom(geometry) => {
+                    solved_before.get_or_insert(geometry);
+                }
+                Left::Solved => solved_before = None,
+                // The point didn't move.
+                Left::Unsolved => {}
+            }
         }
-        Ok((picked, left))
+        Ok((picked, solved_before.map_or(Left::Unsolved, Left::MovedFrom)))
     })?;
     let solved = sketch_store::read(&s.doc, id).ok();
     let moved: Vec<MovedPoint> = picked

@@ -13894,6 +13894,51 @@ fn a_thread_with_cone_tips_is_salted_and_one_without_is_not() {
     }
 }
 
+/// #6307: a Pattern or Mirror that replays a Hole starts a copy in the hole's own bore on the
+/// floor, which no result number covers, so a saved one rebuilds once; a Mirror or Pattern of
+/// anything but a hole keeps its key.
+#[test]
+fn a_mirror_or_pattern_that_replays_a_hole_is_salted_and_one_of_a_box_cut_is_not() {
+    let copied = |source: FeatureKind, mirror: bool| {
+        let mut doc = Document::new("copy of a source");
+        block(&mut doc, "Plate", Vec3::new(-40.0, -40.0, 0.0), [80.0, 80.0, 10.0]);
+        let src = doc.add_feature(source, None).unwrap();
+        let kind = if mirror {
+            FeatureKind::Mirror {
+                features: vec![crate::FeatureId(src)],
+                plane: PlaneRef::Origin { name: "YZ".into() },
+                bodies: Vec::new(),
+                combine: false,
+                placements: Vec::new(),
+            }
+        } else {
+            pattern_along_x(src)
+        };
+        let id = doc.add_feature(kind, None).unwrap();
+        let model = built(&doc);
+        (model.result(id).unwrap().fingerprint, mirror_fingerprint_before_salt(&doc, id, &model))
+    };
+    let hole = || m8_hole(Vec3::new(10.0, 0.0, 10.0), false);
+    let (now, old) = copied(hole(), true);
+    assert_eq!(now, old ^ super::copy_hole_salt());
+    assert_ne!(now, old);
+    let (now, old) = copied(hole(), false);
+    assert_eq!(now, old ^ super::copy_hole_salt());
+    let cutter = || FeatureKind::Box {
+        corner: point_expr(Vec3::new(10.0, 0.0, 5.0)),
+        length: "5".into(),
+        width: "5".into(),
+        height: "10".into(),
+        operation: Operation::Cut,
+        centred: false,
+        turn: None,
+    };
+    for mirror in [true, false] {
+        let (now, old) = copied(cutter(), mirror);
+        assert_eq!(now, old, "a copy of a box cut keeps its key (mirror: {mirror})");
+    }
+}
+
 /// Feature `id`'s chain fingerprint without the salts that read the model, after the result of
 /// the feature before it in `model`.
 fn fingerprint_before_salts(doc: &Document, id: u64, model: &Model) -> u64 {
