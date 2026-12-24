@@ -3354,6 +3354,10 @@ fn two_3d_lines_are_dimensioned_by_how_far_apart_they_are() {
     let d = run(&mut s, "sketch.dimension", json!({"entities": [a, b], "type": "distance", "value": 15}));
     assert_eq!((d["type"].as_str(), d["measured"].as_f64()), (Some("distance"), Some(15.0)), "{d}");
     near(fit(&s, &b, 0), Vec3::new(20.0, -30.0, 15.0));
+    // Lines that cross can be set apart.
+    let c = draw(&mut s, json!([[5, -5, 0], [5, 5, 0]]));
+    let d = run(&mut s, "sketch.dimension", json!({"entities": [a, c], "type": "distance", "value": 12}));
+    assert_eq!(d["measured"].as_f64(), Some(12.0), "{d}");
     // Left to itself, two lines still give their angle.
     let d = run(&mut s, "sketch.dimension", json!({"entities": [a, b], "driven": true}));
     assert_eq!(d["type"].as_str(), Some("angle"), "{d}");

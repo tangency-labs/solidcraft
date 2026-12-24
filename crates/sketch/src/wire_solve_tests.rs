@@ -1086,6 +1086,28 @@ fn two_lines_are_dimensioned_apart_whether_parallel_or_skew() {
 }
 
 #[test]
+fn skew_lines_made_parallel_are_as_far_apart_as_parallel_lines() {
+    for driven in [false, true] {
+        let mut sk = Sketch::new();
+        let a = line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0));
+        fix_all(&mut sk, &format!("{a}.start"));
+        fix_all(&mut sk, &format!("{a}.end"));
+        let b = line(&mut sk, v(0.0, 3.0, 4.0), v(9.0, 5.0, 3.0));
+        let mut k = sk.lines_distance_kind(&a, &b).unwrap();
+        k.set_value(6.0);
+        let d = sk.add_wire_dimension(k, None, driven).unwrap();
+        sk.add_wire_constraint(WireConstraintKind::Parallel { a: b.clone(), b: a.clone() }).unwrap();
+        let rep = sk.solve_wires(None);
+        assert!(rep.ok, "{rep:?}");
+        let start = at(&sk, &format!("{b}.start"));
+        let apart = start.dist(v(start.x, 0.0, 0.0));
+        let kept = sk.wire_constraints.iter().find(|c| c.id == d).unwrap();
+        assert!((kept.kind.value().unwrap() - apart).abs() < 1e-7 && apart > 1.0, "{driven}: {:?} {apart}", kept.kind);
+        assert!(driven || (apart - 6.0).abs() < 1e-7);
+    }
+}
+
+#[test]
 fn a_drawn_point_is_held_on_a_model_plane_once_it_is_resolved() {
     let mut sk = Sketch::new();
     let q = sk.add_drawn_wire_in(&[v(10.0, 0.0, 10.0)], WireSpace::Component).unwrap();

@@ -279,17 +279,28 @@ pub fn point_on_circle<T: Num>(p: V<T>, a: V<T>, b: V<T>, c: V<T>) -> [T; 2] {
     [h, (d - n.scale(h)).len() - (a - center).len()]
 }
 
-/// Signed shortest distance from the infinite line `a0`-`a1` to the infinite line `b0`-`b1`, along
-/// the direction square to both (`a` cross `b`). Lines that are parallel have no such direction and
-/// give 0: see [`are_parallel`].
-pub fn skew_distance<T: Num>(a0: V<T>, a1: V<T>, b0: V<T>, b1: V<T>) -> T {
-    (b0 - a0).dot(unit((a1 - a0).cross(b1 - b0)))
+/// How far the infinite line `b0`-`b1` is from the infinite line `a0`-`a1`. Lines measured as
+/// `parallel`, or that are ([`are_parallel`]), give the distance of `b0` from `a`. Others give the
+/// shortest distance between the two along `a` cross `b`, signed, the other way round when
+/// `reversed`.
+pub fn lines_distance<T: Num>([a0, a1, b0, b1]: [V<T>; 4], parallel: bool, reversed: bool) -> T {
+    // Of unit directions, so the points the lines are given by do not matter.
+    let n = unit(a1 - a0).cross(unit(b1 - b0));
+    if parallel || n.len().val() <= PARALLEL {
+        let [x, y, z] = point_on_line(b0, a0, a1);
+        return V { x, y, z }.len();
+    }
+    let d = (b0 - a0).dot(unit(n));
+    if reversed { -d } else { d }
 }
 
-/// Whether two directions are parallel, either way round, to within a millionth of a radian. A
-/// vector of nothing is parallel to everything.
-pub fn are_parallel(u: V<f64>, v: V<f64>) -> bool {
-    u.cross(v).len() <= 1e-6 * u.len() * v.len()
+/// The sine of the angle up to which two directions count as parallel.
+const PARALLEL: f64 = 1e-6;
+
+/// Whether the lines `a0`-`a1` and `b0`-`b1` are parallel, either way round. A line of no length is
+/// parallel to every other.
+pub fn are_parallel([a0, a1, b0, b1]: [V<f64>; 4]) -> bool {
+    unit(a1 - a0).cross(unit(b1 - b0)).len() <= PARALLEL
 }
 
 /// Signed distance of `m` from the perpendicular bisector plane of `s` and `e`:
@@ -848,17 +859,28 @@ mod tests {
     }
 
     #[test]
-    fn skew_lines_are_as_far_apart_as_where_they_pass() {
+    fn lines_are_as_far_apart_as_where_they_pass() {
         // Along X at z = 0, and in the plane z = 7 at an angle, passing over it well past its end.
         let at = |x, y, z| V::<f64>::of([x, y, z]);
         let (a0, a1) = (at(0.0, 0.0, 0.0), at(10.0, 0.0, 0.0));
         let (b0, b1) = (at(50.0, 3.0, 7.0), at(54.0, 6.0, 7.0));
-        assert!((skew_distance(a0, a1, b0, b1) - 7.0).abs() < 1e-12);
+        let apart = |lines| lines_distance(lines, false, false);
+        assert!((apart([a0, a1, b0, b1]) - 7.0).abs() < 1e-12);
         assert!(
-            (skew_distance(a0, a1, b1, b0) + 7.0).abs() < 1e-12,
+            (apart([a0, a1, b1, b0]) + 7.0).abs() < 1e-12,
             "the other side"
         );
-        assert!(!are_parallel(a1 - a0, b1 - b0) && are_parallel(a1 - a0, at(-3.0, 0.0, 0.0)));
+        assert!((lines_distance([a0, a1, b1, b0], false, true) - 7.0).abs() < 1e-12);
+        // However short the pieces that give the lines.
+        let short = [a0, at(1e-7, 0.0, 0.0), b0, b0 + (b1 - b0).scale(1e-8)];
+        assert!((apart(short) - 7.0).abs() < 1e-6, "{}", apart(short));
+        // Parallel to within rounding, whichever way it tilts.
+        for tilt in [at(0.0, 0.0, 0.0), at(0.0, 1e-7, 0.0), at(0.0, 0.0, 1e-7)] {
+            let c0 = at(4.0, 3.0, 4.0);
+            let lines = [a0, a1, c0, c0 + at(-3.0, 0.0, 0.0) + tilt];
+            assert!(are_parallel(lines) && (apart(lines) - 5.0).abs() < 1e-12);
+        }
+        assert!(!are_parallel([a0, a1, b0, b1]));
     }
 
     #[test]

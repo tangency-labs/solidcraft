@@ -304,8 +304,9 @@ pub enum WireConstraintKind {
         value: f64,
     },
     /// The distance between the infinite lines through two lines, at least one of them drawn in 3D.
-    /// `parallel`, as they were when it was made: how far `b`'s start is from `a`'s line. Else the
-    /// shortest distance between the two, on the side `b` was on (`reversed`).
+    /// `parallel`, as they were when it was made or as a Parallel holds them: how far `b`'s start is
+    /// from `a`'s line. Else the shortest distance between the two, on the side `b` was on
+    /// (`reversed`).
     LinesDistance {
         a: String,
         b: String,
@@ -559,7 +560,7 @@ impl WireConstraintKind {
                 u.cross(v).len().det_atan2(u.dot(v))
             }
             WireConstraintKind::LinesDistance { parallel, reversed, .. } => {
-                lines_distance::<f64>([p(0), p(1), p(2), p(3)].map(dual::of), *parallel, *reversed)
+                constraint::lines_distance::<f64>([p(0), p(1), p(2), p(3)].map(dual::of), *parallel, *reversed)
             }
             WireConstraintKind::Radius { .. } => {
                 let (a, b, c) = (p(0), p(1), p(2));
@@ -608,7 +609,7 @@ impl WireConstraintKind {
                 out.push(if *reversed { -d } else { d } - T::num(*value));
             }
             WireConstraintKind::LinesDistance { parallel, reversed, value, .. } => {
-                out.push(lines_distance([p(0), p(1), p(2), p(3)], *parallel, *reversed) - T::num(*value));
+                out.push(constraint::lines_distance([p(0), p(1), p(2), p(3)], *parallel, *reversed) - T::num(*value));
             }
             WireConstraintKind::Angle { a_reversed, b_reversed, value, .. } => {
                 // Weighed by the lines' size (a constant of the step, so shrinking a line gains
@@ -770,16 +771,6 @@ impl WireConstraintKind {
 /// leaves out, see `WireConstraintKind::resolved`) reads as no plane.
 fn plane_frame(plane: &PlaneOf) -> (Vec3, Vec3) {
     plane.frame().unwrap_or((Vec3::ZERO, Vec3::ZERO))
-}
-
-/// What a [`WireConstraintKind::LinesDistance`] measures between the lines `a0`-`a1` and `b0`-`b1`.
-fn lines_distance<T: Num>([a0, a1, b0, b1]: [V<T>; 4], parallel: bool, reversed: bool) -> T {
-    if parallel {
-        let [x, y, z] = constraint::point_on_line(b0, a0, a1);
-        return V { x, y, z }.len();
-    }
-    let d = constraint::skew_distance(a0, a1, b0, b1);
-    if reversed { -d } else { d }
 }
 
 /// A line's direction from `a` to `b`, or from `b` to `a` when `reversed`.
@@ -1295,8 +1286,34 @@ impl Sketch {
         if !driven {
             self.release_blends_held_by(&kind);
         }
+        let on_lines = matches!(kind, WireConstraintKind::Parallel { .. } | WireConstraintKind::LinesDistance { .. });
         self.wire_constraints.push(WireConstraint { id: id.clone(), kind, param, driven, driven_param: None });
+        if on_lines {
+            self.measure_parallel_lines_as_such();
+        }
         Ok(id)
+    }
+
+    /// A distance between two lines that a Parallel holds is measured as between parallel lines,
+    /// whichever of the two was added first: the solve then never sees a direction square to both,
+    /// which parallel lines do not have.
+    fn measure_parallel_lines_as_such(&mut self) {
+        let held: Vec<(String, String)> = self
+            .wire_constraints
+            .iter()
+            .filter_map(|c| match &c.kind {
+                WireConstraintKind::Parallel { a, b } => Some((a.clone(), b.clone())),
+                _ => None,
+            })
+            .collect();
+        for c in &mut self.wire_constraints {
+            if let WireConstraintKind::LinesDistance { a, b, parallel, reversed, .. } = &mut c.kind
+                && !*parallel
+                && held.iter().any(|(x, y)| (x == a && y == b) || (x == b && y == a))
+            {
+                (*parallel, *reversed) = (true, false);
+            }
+        }
     }
 
     /// An Angle between two drawn 3D lines, value unset: lines that meet at an end (or are
@@ -1501,11 +1518,12 @@ impl Sketch {
             return None;
         }
         let ids = Ids::of(self);
-        let run = |id: &str| match self.curve_operand(&ids, id)?.as_slice() {
-            [p, q] => Some(dual::of::<f64>(q.at() - p.at())),
+        let ends = |id: &str| match self.curve_operand(&ids, id)?.as_slice() {
+            [p, q] => Some([p.at(), q.at()].map(dual::of::<f64>)),
             _ => None,
         };
-        let parallel = constraint::are_parallel(run(a)?, run(b)?);
+        let ([a0, a1], [b0, b1]) = (ends(a)?, ends(b)?);
+        let parallel = constraint::are_parallel([a0, a1, b0, b1]);
         Some(WireConstraintKind::LinesDistance { a: a.to_string(), b: b.to_string(), parallel, reversed: false, value: 0.0 })
     }
 
@@ -1524,7 +1542,7 @@ impl Sketch {
                 let (o, n) = plane.frame()?;
                 constraint::plane_distance(p(0)?, dual::of(o), dual::of(n)) < -1e-9
             }
-            WireConstraintKind::LinesDistance { parallel: false, .. } => constraint::skew_distance(p(0)?, p(1)?, p(2)?, p(3)?) < -1e-9,
+            WireConstraintKind::LinesDistance { parallel, .. } => constraint::lines_distance([p(0)?, p(1)?, p(2)?, p(3)?], *parallel, false) < -1e-9,
             WireConstraintKind::PlaneAngle { plane, .. } => constraint::plane_reversed(p(0)?, p(1)?, dual::of(plane.frame()?.1)),
             _ => false,
         })
