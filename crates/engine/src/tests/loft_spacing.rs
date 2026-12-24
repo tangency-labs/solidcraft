@@ -136,6 +136,89 @@ fn a_loft_returning_to_its_start_plane_has_mass_properties() {
     );
 }
 
+/// The sections of #36268, each a fitted spline through these points closed by a straight line.
+const IRREGULAR: [&[[f64; 2]]; 4] = [
+    &[[0.0, 0.0], [51.0, -75.0], [82.0, -89.0], [109.0, -69.0], [164.0, -108.0], [187.0, -97.0], [276.0, -42.0], [300.0, 0.0]],
+    &[[30.0, 0.0], [83.0, -65.0], [114.0, -71.0], [137.0, -71.0], [161.0, -87.0], [186.0, -84.0], [242.0, -44.0], [270.0, 0.0]],
+    &[[60.0, 0.0], [84.0, -45.0], [111.0, -66.0], [132.0, -64.0], [193.0, -68.0], [210.0, -53.0], [240.0, 0.0]],
+    &[[90.0, 0.0], [124.0, -64.0], [139.0, -66.0], [161.0, -67.0], [166.0, -42.0], [191.0, -35.0], [210.0, 0.0]],
+];
+
+/// The volume of the loft through all four [`IRREGULAR`] sections at z = 0, 2, 4, 6, worked out
+/// apart from the kernel: each section is the natural cubic spline through its points at their
+/// chord lengths, closed by its line; the four are written on the union of their knots, and the
+/// wall is the cubic in u through them at u = 0, 0.38285523, 0.67991324, 1 (the chord lengths
+/// between their control points, averaged). The volume is the integral over u of the section's
+/// area times dz/du, by an 8-point Gauss rule on each span. The same sum gives what 0.69.1 builds
+/// through the first three sections, 58780.757083810226, and through all four 4 mm apart,
+/// 147697.32097434576, to ten figures.
+const IRREGULAR_VOLUME: f64 = 73836.7810526168;
+
+/// The loft through these of the [`IRREGULAR`] sections, each at its own height, 2 mm apart.
+fn irregular_loft(s: &mut Session, sections: &[usize]) {
+    let mut list = Vec::new();
+    for (i, &section) in sections.iter().enumerate() {
+        let points = IRREGULAR[section];
+        let name = format!("S{i}");
+        run(s, "sketch.create", json!({"plane": "XY", "offset": 2 * section, "name": name}));
+        run(s, "sketch.spline.fit_point", json!({"points": points}));
+        run(s, "sketch.line", json!({"points": [points[points.len() - 1], points[0]]}));
+        run(s, "sketch.finish", json!({}));
+        list.push(json!({"sketch": name}));
+    }
+    run(s, "solid.loft", json!({"sections": list}));
+}
+
+/// #36268: 2 mm apart, the four sections were refused with a gap of 0.296 between an edge and
+/// the wall it bounds: the drop onto the shallow wall stopped at a neighbouring stretch. Every
+/// three of them built, and build the same (the volumes are 0.69.1's).
+#[test]
+fn a_loft_through_four_irregular_sections_close_together_builds() {
+    let mut s = Session::default();
+    irregular_loft(&mut s, &[0, 1, 2, 3]);
+    let got = volume(&mut s);
+    assert!(rel(got, IRREGULAR_VOLUME) < 1e-9, "{got} vs {IRREGULAR_VOLUME}");
+    {
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let bad = state.bodies[0].body.validity();
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+    // the first and last sections close the body at their planes
+    let (lo, hi) = bounds(&mut s, "Body1");
+    assert!(lo[2].abs() < 1e-9 && (hi[2] - 6.0).abs() < 1e-9, "z from {} to {}", lo[2], hi[2]);
+    for (sections, want) in
+        [([1, 2, 3], 38923.99790265087), ([0, 2, 3], 74581.26397077666), ([0, 1, 3], 73705.68566525952), ([0, 1, 2], 58780.757083810226)]
+    {
+        let mut s = Session::default();
+        irregular_loft(&mut s, &sections);
+        let got = volume(&mut s);
+        assert!(rel(got, want) < 1e-10, "{sections:?}: {got} vs {want}");
+    }
+}
+
+/// `loft-four-irregular-sections-refused-0.69.1.sc`, saved by 0.69.1: a block of 100 x 40 x 5
+/// under z = 0, inside the first section of [`IRREGULAR`], and the loft through the four sections
+/// joined to it, built 4 mm apart and the spacing then set to 2 mm. 0.69.1 refused that loft, so
+/// the block was saved alone. This build makes it (`make-loft-edge-on-a-shallow-wall.txt`).
+/// Opened, the block is shown as saved, the rebuild says it came out differently and keeps it,
+/// and Undo shows it with the loft on it: they share only the block's top.
+#[test]
+fn a_loft_refused_by_0_69_1_builds_when_opened() {
+    let block = 100.0 * 40.0 * 5.0;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-four-irregular-sections-refused-0.69.1.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - block).abs() < 1e-7, "as 0.69.1 saved it: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Base came out differently") && said.contains("Undo"), "{said}");
+    assert!((volume(&mut opened) - block).abs() < 1e-7, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    let want = block + IRREGULAR_VOLUME;
+    assert!(rel(volume(&mut opened), want) < 1e-9, "with the loft: {} against {want}", volume(&mut opened));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+}
+
 /// Six elliptic spline sections on parallel planes, the first a small loop only 0.5 mm before the
 /// next (#15863). With that loop centred on the others the loft builds. Moved 3 mm or more off
 /// their centre line, it used to build a closed body of the wrong shape: its surface swung out

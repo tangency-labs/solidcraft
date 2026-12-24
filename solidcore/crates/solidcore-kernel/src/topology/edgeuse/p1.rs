@@ -101,7 +101,9 @@ use crate::geom::matrix::Matrix;
 use crate::geom::object::ObjectRef;
 use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject};
 use crate::geom::tol::{context_xsect_tol_3d, SmallTopoType, ZONE_TOL_3D};
-use crate::heal::gap::{EdgeEdgeGap, EdgeFaceGap, GapFunction};
+use crate::heal::gap::{
+    boundary_curves, nearer_on_boundary, EdgeEdgeGap, EdgeFaceGap, GapFunction,
+};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -1261,7 +1263,9 @@ pub fn blend_rail_gap(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Result<Option<Blen
 
 /// The largest-gap sample (edge parameter, face parameters) of `curve` over `interval` on
 /// `surface`: the longest of an `SmCrvSrfGapFunction` with 20 samples, as
-/// [`calc_max_edge_face_gap`] takes it.
+/// [`calc_max_edge_face_gap`] takes it. Not upstream: on a B-spline surface, a sample out of
+/// tolerance is measured to the surface's boundary too ([`nearer_on_boundary`]), so an edge on
+/// a shallow wall's boundary has no gap to it where the drop stopped at a neighbouring stretch.
 fn max_gap_sample_at(
     k: &Kernel,
     xsect_tol: f64,
@@ -1272,7 +1276,30 @@ fn max_gap_sample_at(
     let mut gf = GapFunction::crv_srf(xsect_tol, curve, interval, surface, 20);
     // get max gap sample - forces lazy evaluation
     let sample = *gf.max_gap_sample(k, false)?;
-    Ok((sample.this_param().x, sample.other_param()))
+    let longest = (sample.this_param().x, sample.other_param());
+    let crate::surface::surface::SurfaceKind::BSpline(net) = surface.kind() else {
+        return Ok(longest);
+    };
+    // (a swept wall's exact surface is its definition, which its net only stands for)
+    if sample.length() <= xsect_tol || surface.procedural_sweep().is_some() {
+        return Ok(longest);
+    }
+    // (not upstream: the samples out of tolerance are measured to the net's boundary as well,
+    // where the edges of its faces lie, and the longest is taken of what is left)
+    let sides = boundary_curves(k, net)?;
+    let mut largest: Option<(f64, (f64, Point2))> = None;
+    for sample in gf.samples() {
+        let t = sample.this_param().x;
+        let (mut uv, mut gap) = (sample.other_param(), sample.length());
+        if gap > xsect_tol {
+            let nearer = nearer_on_boundary(k, &sides, sample.this_pos(), gap, xsect_tol)?;
+            (uv, gap) = nearer.unwrap_or((uv, gap));
+        }
+        if largest.is_none_or(|(g, _)| gap > g) {
+            largest = Some((gap, (t, uv)));
+        }
+    }
+    Ok(largest.map_or(longest, |(_, at)| at))
 }
 
 /// Not upstream: a largest-gap sample [`calc_max_edge_face_gap`] takes of an edge on a
