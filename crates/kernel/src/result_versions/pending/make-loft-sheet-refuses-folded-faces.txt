@@ -1,1 +1,1 @@
-make: refuse loft/skin faces that fold or self-cross in their interior (#33629)
+make: a loft whose only side wall folds or crosses itself is refused (#33629)
