@@ -10,6 +10,7 @@
 use cad_values::{MAX_BEZIER_CTRL, Plane, Seg2, Vec2, Vec3};
 
 use crate::bezier::{HPoint, SpaceBezier};
+use crate::profile::Seg2Geom as _;
 use crate::sketch::{
     cross3, len3, plane_dir_to_world, plane_new, plane_normal, plane_to_world, seg_end,
     seg_end_tangent, seg_polyline, seg_reversed, seg_start, seg_start_tangent, unit3,
@@ -548,6 +549,94 @@ pub fn runs_square_to(path: &[PathSpan], normal: Vec3, samples: usize, tol: f64)
                     .is_some_and(|(_, t)| crate::vector::dot(n.into(), t.into()).abs() < tol)
             })
         })
+}
+
+/// Where a path bends more tightly than a section swept along it allows ([`folding_bend`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FoldingBend {
+    /// The point on the path.
+    pub at: Vec3,
+    /// The path's radius of curvature there.
+    pub radius: f64,
+    /// How far the section reaches from the path there towards the inside of the bend.
+    pub reach: f64,
+}
+
+/// Stations a free-form span's curvature is read at by [`folding_bend`].
+const BEND_STATIONS: u32 = 256;
+
+/// The free-form bend of `path` at which a section swept along it, turning with it, folds back
+/// through itself, the worst of them. The section lies on a plane with normal `normal` at the
+/// path's start, and `extent(d)` is the farthest it reaches from the start along `d`, never more
+/// than it really does.
+///
+/// Along a path in one plane the section keeps its offsets along the direction of travel `T` and
+/// across it, `N = up × T`. A point carried at offsets `a` and `b` moves at `(1 − κb) T + κa N`,
+/// which passes through the section's plane (normal `n`) as `n_T (1 − κ (b − a n_N / n_T))`: it
+/// turns back where `κ` times its offset along `d = N − T n_N / n_T` exceeds one. The section
+/// folds where that holds for part of it and not for the rest.
+///
+/// Curvature is read at 257 stations of each free-form span lying in a plane; lines
+/// and arcs are not looked at (the sweep turns a section about an arc's own axis). `None` when no
+/// station folds, when the path leaves a plane, or when the section lies along the path.
+#[must_use]
+pub fn folding_bend(
+    path: &[PathSpan],
+    normal: Vec3,
+    extent: impl Fn(Vec3) -> f64,
+) -> Option<FoldingBend> {
+    let curve = |s: &PathSpan| match s.flat().unwrap_or(*s) {
+        PathSpan::Curve {
+            plane,
+            seg: seg @ (Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. }),
+        } => Some((plane, seg)),
+        PathSpan::Curve { .. }
+        | PathSpan::Line { .. }
+        | PathSpan::Arc { .. }
+        | PathSpan::Bezier(_) => None,
+    };
+    let up = plane_normal(&path.iter().find_map(curve)?.0);
+    if !runs_square_to(path, up, 64, 1e-6) {
+        return None;
+    }
+    let dot = |a: Vec3, b: Vec3| crate::vector::dot(a.into(), b.into());
+    let t = path.first()?.tangents()?.0;
+    let across = cross3(up, t);
+    let n = unit3(normal)?;
+    let through = dot(n, t);
+    if through.abs() < 1e-6 {
+        return None;
+    }
+    let d = across - t * (dot(n, across) / through);
+    let (most, least) = (extent(d), -extent(d * -1.0));
+    let mut worst: Option<(f64, FoldingBend)> = None;
+    for (plane, seg) in path.iter().filter_map(curve) {
+        for i in 0..=BEND_STATIONS {
+            let u = f64::from(i) / f64::from(BEND_STATIONS);
+            let ds = seg.derivatives(u, 2)?;
+            let first = plane_dir_to_world(&plane, *ds.first()?);
+            let second = plane_dir_to_world(&plane, *ds.get(1)?);
+            let speed = len3(first);
+            if speed <= 1e-9 {
+                continue;
+            }
+            let k = dot(cross3(first, second), up) / (speed * speed * speed);
+            let (far, near, reach) = if k > 0.0 {
+                (k * most, k * least, most)
+            } else {
+                (k * least, k * most, -least)
+            };
+            if far > 1.0 + 1e-6 && near < 1.0 && worst.is_none_or(|(w, _)| far > w) {
+                let bend = FoldingBend {
+                    at: plane_to_world(&plane, seg.point_at(u)),
+                    radius: 1.0 / k.abs(),
+                    reach,
+                };
+                worst = Some((far, bend));
+            }
+        }
+    }
+    worst.map(|(_, b)| b)
 }
 
 #[cfg(test)]

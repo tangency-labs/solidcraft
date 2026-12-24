@@ -1195,7 +1195,11 @@ mod imp {
     /// jumping) the path is swept piece by piece ([`cornered`]). A profile drawn away from the
     /// path's start is first carried there ([`at_path_start`]).
     pub(crate) fn sweep(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], translate: bool) -> Result<Body> {
-        sweep_from_start(&at_path_start(plane, pieces, path, translate)?, pieces, path, translate)
+        let plane = at_path_start(plane, pieces, path, translate)?;
+        sweep_from_start(&plane, pieces, path, translate).map_err(|e| match e {
+            KernelError::Wrapper { .. } | KernelError::Failed(_) if !translate => folding_refusal(&plane, pieces, path).unwrap_or(e),
+            e => e,
+        })
     }
 
     /// [`sweep`] of a profile already where the sweep starts.
@@ -1262,6 +1266,34 @@ mod imp {
             ));
         }
         Ok(())
+    }
+
+    /// Why a sweep that failed cannot be made, where the profile, turning with a free-form path,
+    /// reaches further towards the inside of a bend than the bend's radius: it folds back through
+    /// itself there, which SMLib's check refuses in its own words (#30862). Names the place and
+    /// the sizes; `None` where no bend folds it. Asked only after the failure, so no sweep the
+    /// check passes is refused.
+    fn folding_refusal(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg]) -> Option<KernelError> {
+        let start = path.first().map(crate::PathSeg::start)?;
+        // Never further than the profile does: a free-form piece by points on it.
+        let extent = |d: Vec3| {
+            pieces.iter().fold(f64::MIN, |most, x| match x.seg {
+                Seg2::Line { .. } | Seg2::Arc { .. } => most.max(reach_along(plane.origin, plane.x, plane.y, std::slice::from_ref(x), start, d)),
+                Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
+                    (0..=64).map(|i| (plane.to_world(x.seg.point_at(f64::from(i) / 64.0)) - start).dot(d)).fold(most, f64::max)
+                }
+            })
+        };
+        let bend = cad_geom::path::folding_bend(path, plane.normal(), extent)?;
+        let mm = crate::blend::trimmed_mm;
+        Some(KernelError::Invalid(format!(
+            "the profile reaches too far into a bend in the path: at ({}, {}, {}) the path's radius is {} mm and the profile reaches {} mm towards the inside of the bend: keep it within the radius there, or widen the bend",
+            mm(bend.at.x),
+            mm(bend.at.y),
+            mm(bend.at.z),
+            mm(bend.radius),
+            mm(bend.reach)
+        )))
     }
 
     /// Whether `start`, a point of `plane` (to the sweep's tolerance), lies inside the profile
