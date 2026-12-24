@@ -36160,6 +36160,38 @@ fn listed_bodies(kind: &mut FeatureKind) -> Option<&mut Vec<crate::BodyName>> {
     }
 }
 
+/// The name today of the edge `name` that was picked on a joined mirror's piece, on the body
+/// `b` it merged into: the one edge between a face that is still the piece's own and a face the
+/// piece's other one was joined into. `None` when an edge has that very name, when both faces were
+/// joined (that edge runs on along the source), and when several edges answer.
+fn merged_piece_edge(b: &ModelBody, name: &str) -> Option<String> {
+    use crate::history_names::Match;
+    if name.is_empty() || b.body.is_mesh() {
+        return None;
+    }
+    let edges = crate::naming::edge_name_index(b);
+    if edges.find_exact(name).is_some() {
+        return None;
+    }
+    let read = crate::persistent_name::EdgeName::parse(name).ok()?;
+    let [first, second] = read.faces.as_slice() else { return None };
+    let (first, second) = (first.to_string(), second.to_string());
+    let faces = crate::naming::names(b);
+    let own = |face: usize, name: &str| matches!(crate::history_names::matches(&faces, face, name), Some(Match::Exact | Match::Piece));
+    let joined = |face: usize, name: &str| crate::history_names::matches(&faces, face, name) == Some(Match::Alias);
+    let topology = b.body.topology();
+    let mut found = (0..topology.edge_count()).filter(|&edge| {
+        let around = topology.edge_faces(edge);
+        let &[p, q] = around.as_slice() else { return false };
+        [(p, q), (q, p)].into_iter().any(|(p, q)| (own(p, &first) && joined(q, &second)) || (joined(p, &first) && own(q, &second)))
+    });
+    let edge = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    edges.names.get(edge).cloned()
+}
+
 /// `f` with every body it names that is a joined mirror's piece merged into its source
 /// ([`merged_piece_now`]) named as the body the piece is part of now. `None` when it names none.
 ///
@@ -36198,6 +36230,12 @@ fn merged_pieces_resolved(doc: &Document, st: &ModelState, f: &Feature) -> Optio
     }
     let mut seen = std::collections::BTreeSet::new();
     g.participants.retain(|name| !sources.contains(name.as_str()) || seen.insert(name.clone()));
+    let merged_into: Vec<&ModelBody> = sources.iter().filter_map(|source| st.body(source)).collect();
+    for name in &mut g.edge_names {
+        if let Some(today) = merged_into.iter().find_map(|b| merged_piece_edge(b, name)) {
+            *name = today;
+        }
+    }
     Some(g)
 }
 
