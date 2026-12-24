@@ -2680,15 +2680,29 @@ fn walls_closing_at_apexes(
                 return Ok(refuse(TaperCornerRefusal::WallCloses, q + f * h));
             }
         } else if let Some(split) = split {
-            // (corners that all meet at one point where the whole section closes, a star's: no
-            // split, but that closure)
+            // Corners that all come to one point where the whole section closes, a star's, reach
+            // each other there by rounding only: no split, but that closure. All walls then pass
+            // through that point, so the section only shrinks toward it, and nothing splits it
+            // lower.
             let in_loop = loop_of(&live, &next, split.corner)?;
-            if sections.closed_at(&in_loop, f_cur, split.f, split.point, tol)? == Closure::Open {
+            let closes = |f: f64, q: Point3| -> Result<bool> {
+                Ok(sections.closed_at(&in_loop, f_cur, f, q, tol)? != Closure::Open)
+            };
+            let mut shrinks = false;
+            if at(&in_loop, w_event)? && within(1.0, f_event) {
+                let f_top = min2(f_event, 1.0);
+                let start = sections.at(at(&sections.ins, w_event)?, f_top)?;
+                let end = sections.at(at(&sections.outs, w_event)?, f_top)?;
+                if let (Some(xa), Some(xb)) = (start, end) {
+                    shrinks = closes(f_top, 0.5 * (xa + xb))?;
+                }
+            }
+            if !shrinks && !closes(split.f, split.point)? {
                 sections.split(&mut live, &mut prev, &mut next, &split, n)?;
                 f_cur = split.f;
                 continue;
             }
-            if !within(f_event, split.f) {
+            if !shrinks {
                 f_event = split.f;
                 w_event = split.corner;
             }

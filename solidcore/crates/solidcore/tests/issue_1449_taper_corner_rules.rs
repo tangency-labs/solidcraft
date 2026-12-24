@@ -956,3 +956,32 @@ fn a_web_closing_between_two_slots_is_refused_where_it_closes() {
     let at = Vec3::new(15.0, 12.0, 2.0 / det::tan(20.0_f64.to_radians()));
     assert!(at.distance(refusal.corner) <= 1e-6, "{refusal:?}");
 }
+
+/// #38852: a star of five points, 30 to its tips and 12 to its inside corners, its corners given
+/// to six decimals, drafted in to its middle. Every wall lies as far from the middle as any other,
+/// `a`, so the star only shrinks and is a pyramid of height a / tan(angle). The inside corners all
+/// come to the middle together, to the rounding of the decimals: that is no split.
+#[test]
+fn a_star_drafted_to_its_middle_is_a_pyramid() {
+    let mut k = kernel();
+    let six = |v: f64| (v * 1e6).round() / 1e6;
+    let tenth = std::f64::consts::PI / 5.0;
+    let points: Vec<Vec3> = (0..10)
+        .map(|i| {
+            let r = if i % 2 == 0 { 30.0 } else { 12.0 };
+            let turn = tenth * f64::from(i);
+            p(six(r * det::cos(turn)), six(r * det::sin(turn)))
+        })
+        .collect();
+    let curves = outline(&k, &points, &[]);
+    // ten triangles between the middle, a tip and an inside corner
+    let area = 5.0 * 30.0 * 12.0 * det::sin(tenth);
+    let side = (30.0_f64 * 30.0 + 12.0 * 12.0 - 2.0 * 30.0 * 12.0 * det::cos(tenth)).sqrt();
+    let a = area / (5.0 * side);
+    let degrees = 60.0_f64;
+    let height = a / det::tan(degrees.to_radians());
+    assert!(height < 10.0);
+    let (faces, v) = built(&mut k, &curves, degrees, OffsetCornerType::LinearExtension);
+    assert_eq!(faces, 11);
+    assert_rel(v, area * height / 3.0, 1e-6);
+}
