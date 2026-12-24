@@ -701,7 +701,9 @@ pub(super) fn rails(
             continue;
         }
         // (solidcraft#37004) one of its corners is reentrant
-        if super::short_wall::closes(k, b, p, [ua, ub], d, parallel)? {
+        if !k.short_walls.left_alone() && super::short_wall::closes(k, b, p, [ua, ub], d, parallel)?
+        {
+            k.short_walls.note();
             return Ok(Some(Eliminated::Mated([e1, e2])));
         }
         // (solidcraft#37123) a piece of the hole's wall that no edge leads to
