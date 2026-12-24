@@ -32756,21 +32756,26 @@ fn a_concave_round_never_drops_a_boss_of_many_faces() {
     }
 }
 
-/// #37977: a chamfer of 6 at the wall's foot keeps the tube too (3 high at its middle), cut as the
-/// half-space it takes.
+/// #37977: a chamfer of 6 at the wall's foot keeps the tube too (3 high at its middle), or is
+/// refused with the part unchanged. The kernel's own chamfer refuses it as main does: the faces its
+/// rails enclose run on over the tube. The app builds it (its test
+/// `a_chamfer_at_a_walls_foot_keeps_what_stands_beside_a_tube`).
 #[test]
 fn a_concave_chamfer_keeps_a_tube_in_its_band() {
     all_fixes();
     let b = wall_and_tube(3.0, 12.0, false);
     let foot = edge_at(&b, [0.0, 15.0, 0.0]);
-    blend(&b, Blend::Chamfer, &[foot], &[6.0], &[], Corners::Filled).unwrap();
-    assert!(b.check(CheckLevel::All).unwrap().is_valid());
-    let want = filled_beside_a_tube(3.0, 12.0, false, true);
-    assert!(
-        (volume(&b) - want).abs() < 1e-4,
-        "{} for {want}",
-        volume(&b)
-    );
+    let before = volume(&b);
+    match blend(&b, Blend::Chamfer, &[foot], &[6.0], &[], Corners::Filled) {
+        Ok(_) => {
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            let want = filled_beside_a_tube(3.0, 12.0, false, true);
+            let got = volume(&b);
+            assert!((got - want).abs() < 1e-4, "{got} for {want}");
+        }
+        Err(Error::Argument | Error::Internal(_)) => panic!("not a refusal of this chamfer"),
+        Err(_) => assert_eq!(volume(&b).to_bits(), before.to_bits()),
+    }
 }
 
 /// #37977: a tube beside a plain hole, both in the band: the hole goes on up through the round
