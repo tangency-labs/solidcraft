@@ -146,8 +146,18 @@ pub fn islands_in_band<S: Copy + Into<BandSize>>(
                             Err(e) if e.is_cancelled() => return Err(e),
                             Err(_) => Vec::new(),
                         };
+                        let mouth = if below.is_empty() {
+                            Vec::new()
+                        } else {
+                            match before_the_mouth(k, b, &rim, face) {
+                                Ok(mouth) => mouth,
+                                Err(e) if e.is_cancelled() => return Err(e),
+                                Err(_) => Vec::new(),
+                            }
+                        };
                         found.push(BandIsland {
                             below,
+                            mouth,
                             fills,
                             ..island
                         });
@@ -282,6 +292,9 @@ pub struct BandIsland {
     /// it on the way back to the hole's mouth. All of the first in material mean that the cut
     /// comes out of a tube standing there, and this hole is where it nicked the face above.
     pub below: Vec<RunOn>,
+    /// Where [`BandIsland::below`] holds points, more of them round the hole's rim, just clear of the
+    /// face it is on: a blend that covers none of them leaves the hole's mouth as it is.
+    pub mouth: Vec<Point3>,
     /// Whether the band is a concave edge's, whose blend adds material.
     pub fills: bool,
     /// Its far face, which the probe was stepped off.
@@ -471,6 +484,32 @@ fn below(
     Ok(points)
 }
 
+/// [`BandIsland::mouth`] of an island whose `rim` is on `face`.
+///
+/// # Errors
+/// A failed read, and a cancellation.
+fn before_the_mouth(k: &Kernel, b: &mut Brep, rim: &[EdgeId], face: FaceId) -> Result<Vec<Point3>> {
+    let clear = 4.0 * brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let Some(fu) = crate::topology::face::p2::outer_faceuse(b, face)? else {
+        return Ok(Vec::new());
+    };
+    let mut points = Vec::new();
+    for &r in rim {
+        let span = edge::interval(b, r)?;
+        for i in 0..MOUTH_SAMPLES {
+            let Some(curve) = b.edge(r)?.curve.as_ref() else {
+                break;
+            };
+            #[allow(clippy::cast_precision_loss)]
+            let p = curve.evaluate_point(k, span.evaluate(i as f64 / MOUTH_SAMPLES as f64))?;
+            if let Some(out) = face_normal_at_point(k, b, face, p, b.tolerance(), fu)? {
+                points.push(p + out.value * clear);
+            }
+        }
+    }
+    Ok(points)
+}
+
 /// The direction out of the flat-bottomed cut `island` is, along its walls: the normal of the flat
 /// face of it that most of the walls at its `rim` run along, toward the rim. `None` where it has
 /// no flat face, or no wall runs so.
@@ -531,6 +570,10 @@ const RUNS_TO: f64 = 0.1;
 
 /// How many steps along each edge of a hole's rim [`below`] reads.
 const BELOW_SAMPLES: usize = 4;
+
+/// How many points along each edge of a hole's rim [`before_the_mouth`] reads: on a round hole the
+/// blend covers less than a two-hundredth of its radius before it reaches one.
+const MOUTH_SAMPLES: usize = 32;
 
 /// How far above the other face [`BandIsland::below`]'s first points lie, as a share of the way
 /// from it to the hole.
@@ -669,6 +712,7 @@ fn probe(
         over,
         pockets,
         below: Vec::new(),
+        mouth: Vec::new(),
         fills: false,
         far: f,
         off,

@@ -311,6 +311,34 @@ struct Watch {
     /// tube stands under, over that tube ([`BandIsland::below`]): none for a plain hole, and none
     /// outside a fill.
     tops: Vec<Vec<solidcore::math::Point3>>,
+    /// By island, the points clear of the body before a hole's mouth ([`BandIsland::mouth`]).
+    rims: Vec<Vec<solidcore::math::Point3>>,
+}
+
+impl Watch {
+    /// By island, whether `made` covers some of the mouth of a hole whose run is watched.
+    ///
+    /// # Errors
+    /// A classification's cancellation, and running out of fuel.
+    fn mouths_met(&self, made: &Body) -> Result<Vec<bool>> {
+        let run: std::collections::BTreeSet<usize> = self
+            .probes
+            .iter()
+            .filter(|w| w.run)
+            .map(|w| w.island)
+            .collect();
+        self.rims
+            .iter()
+            .enumerate()
+            .map(|(i, rim)| {
+                if !run.contains(&i) {
+                    return Ok(false);
+                }
+                let rim: Vec<[f64; 3]> = rim.iter().map(point).collect();
+                Ok(sides(made, &rim)?.contains(&Some(PointClass::Inside)))
+            })
+            .collect()
+    }
 }
 
 /// `p` as [`Body::classify_points`] takes it.
@@ -363,12 +391,14 @@ fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> 
                 .chain(pockets)
                 .chain(&i.over)
                 .chain(below)
+                .chain(&i.mouth)
         })
         .map(point)
         .collect();
     let mut read = sides(body, &asked)?.into_iter();
     let mut probes = Vec::new();
     let mut tops = Vec::new();
+    let mut rims = Vec::new();
     for (index, island) in islands.into_iter().enumerate() {
         let (at, fills) = (island.at, island.fills);
         let first = read.next().flatten();
@@ -411,6 +441,13 @@ fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> 
                 ends &= read.next().flatten() == Some(PointClass::Inside);
             }
         }
+        rims.push(
+            island
+                .mouth
+                .into_iter()
+                .filter(|_| read.next().flatten() == Some(PointClass::Outside))
+                .collect(),
+        );
         if first == Some(PointClass::Outside) && (standing || (bare && ends)) {
             top.extend(above);
             // (no tube there: the hole ends on the bare face)
@@ -466,7 +503,7 @@ fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> 
             });
         }
     }
-    Ok(Watch { probes, tops })
+    Ok(Watch { probes, tops, rims })
 }
 
 /// The sides on `made` of the points over each island's top ([`Watch::tops`]).
@@ -506,6 +543,7 @@ fn first_lost<'a>(made: &Body, watch: &'a Watch, closed: &[bool]) -> Result<Opti
         .filter_map(|w| w.mouth.as_ref().map(point))
         .collect();
     let mut over = sides(made, &mouths)?.into_iter();
+    let met_mouths = watch.mouths_met(made)?;
     // whether the island's own first probe, which comes before its others, is still in void
     let mut empty = (usize::MAX, false);
     // how many of the probes on that island's run are in material
@@ -517,6 +555,10 @@ fn first_lost<'a>(made: &Body, watch: &'a Watch, closed: &[bool]) -> Result<Opti
         }
         let shut = closed.get(w.island).copied().unwrap_or(false);
         if w.run {
+            // (a hole whose mouth stays clear needs no way out through the blend)
+            if !met_mouths.get(w.island).copied().unwrap_or(false) {
+                continue;
+            }
             met += usize::from(now == Some(PointClass::Inside));
             let all = watch
                 .probes

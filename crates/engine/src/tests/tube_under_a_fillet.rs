@@ -259,6 +259,27 @@ fn a_chamfer_over_a_blind_hole_up_into_the_wall_leaves_no_space() {
     assert!((built - expected).abs() < 1e-6, "{built} against {expected}");
 }
 
+/// A blind hole of radius 0.25 straight up into a wall that leans over the floor at 45 degrees, 1.75
+/// from the foot and closed at height 3, beside a chamfer of 2. The chamfer ends 2 up the wall and the
+/// hole's mouth starts at 2.12, so it stays clear, though straight down from it the chamfer is in the
+/// way. The part is the chamfered one less the hole, 1.25 long on its axis: 24095.4818, as 0.69.0,
+/// 0.70.0 and main built it. It was once refused, for losing the hole.
+#[test]
+fn a_chamfer_that_ends_short_of_a_blind_hole_up_into_the_wall_is_built() {
+    let part = |hole: bool| {
+        let mut s = Session::default();
+        leaning(&mut s, 45.0);
+        if hole {
+            run(&mut s, "solid.cylinder", json!({"radius": 0.25, "height": 2.9, "base": [12, -1.75, 0.1], "axis": [0, 0, 1], "operation": "cut"}));
+        }
+        run(&mut s, "solid.chamfer", json!({"edges": [[3, 0, 0]], "distance": 2}));
+        volume(&mut s)
+    };
+    let (built, expected) = (part(true), part(false) - PI * 0.0625 * 1.25);
+    assert!((built - expected).abs() < 1e-6, "{built} against {expected}");
+    assert!((built - 24095.4818).abs() < 1e-4, "{built}");
+}
+
 /// A hole 4 deep in the floor, 0.4 from the foot of a wall that leans over it at 70 degrees, whose cut
 /// goes on 1 above the floor and nicks the wall. It lies wholly under a chamfer of 2 and runs on up
 /// through it: the chamfer adds its triangle less what of that lies over the hole, below the wall and
