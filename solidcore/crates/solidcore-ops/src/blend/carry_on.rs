@@ -9,7 +9,7 @@
 //! itself; this module holds the order of the steps and what each keeps. It computes no
 //! geometry of its own.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use cad_geom::Aabb3;
 use solidcore::blend::carried_face::BehindOther;
@@ -348,7 +348,10 @@ fn lacks_blend_of<O: CarryOnOps>(
 /// loses the carried face, or whose blend adds material behind the other face
 /// ([`fills_behind_other`]), gives way to the next. After that last kind, the next face's blend is
 /// taken only where it has all of the blend that the one before it has in front of its other face
-/// ([`lacks_blend_of`]). `Ok(None)` where no face builds and none failed at a later step.
+/// ([`lacks_blend_of`]). And where a face's blend fails that would have rolled on over a round the
+/// other face runs into ([`CarriedFace::past_turn`]), the other face isn't tried: its blend would
+/// be cut off at that round's edge, a flat ledge between the two (solidcraft#38739). `Ok(None)`
+/// where no face builds and none failed at a later step.
 ///
 /// # Errors
 /// The first face's failed step, where every face failed and one did so at a later step.
@@ -360,6 +363,7 @@ pub fn carry_on<O: CarryOnOps>(
     blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
 ) -> Result<Option<Carried<O::Body>>, StepFailure<O::Error>> {
     let filled = RefCell::new(None::<FilledBehind<O::Body>>);
+    let rolls_on = Cell::new(false);
     // `Err(None)`: the face does not apply.
     let carry = |c: &CarriedFace| -> Result<Carried<O::Body>, Option<StepFailure<O::Error>>> {
         let plane = Plane {
@@ -385,7 +389,10 @@ pub fn carry_on<O: CarryOnOps>(
             .boolean(body, &slab, CarryOnBool::Union)
             .map_err(failed(what))?
             .ok_or_else(nothing(what))?;
-        let rounded = blend(&carried).map_err(|_| None)?;
+        let rounded = blend(&carried).map_err(|_| {
+            rolls_on.set(rolls_on.get() || c.past_turn);
+            None
+        })?;
         let rolled_onto_other = ops
             .rolled_off_other_face(c, &carried, &rounded)
             .map_err(failed("checking the rolled face"))?;
@@ -515,6 +522,9 @@ pub fn carry_on<O: CarryOnOps>(
     };
     let mut first = None;
     for c in found {
+        if rolls_on.get() {
+            break;
+        }
         match carry(c) {
             Ok(b) => return Ok(Some(b)),
             Err(None) => {}

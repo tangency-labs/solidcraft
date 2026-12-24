@@ -14,11 +14,16 @@
 //! face: in a hole's void, in a boss's material, where no round on the face its rim is on
 //! reaches. The round is made as before; a probe that changed side means the island was lost.
 //!
+//! An island on a face the round's faces run on into smoothly, as far as its band reaches, is
+//! watched too: the round rolls on over that face ([`islands_rolled_onto`], solidcraft#38739).
+//!
 //! Only rounds of one size along each edge (constant radius, chord length, and
 //! curvature-continuous, solidcraft#36692) without setbacks or edge turns are watched, and only
 //! when an island reaches into a band. Every round that keeps its islands, and every refusal, is as before.
 
-use solidcore::blend::band_islands::{chord_radius, holds_more, islands_in_band};
+use solidcore::blend::band_islands::{
+    chord_radius, holds_more, islands_in_band, islands_rolled_onto, may_roll_onto_islands,
+};
 use solidcore::query::api_queries::face_get_boundary_loops;
 use solidcore::topology::{edge, EdgeId};
 
@@ -69,7 +74,7 @@ pub(super) fn round_over(
                 faces
                     .iter()
                     .any(|&f| face_get_boundary_loops(b, f).is_ok_and(|l| holds_more(&l)))
-            })
+            }) || may_roll_onto_islands(b, e).unwrap_or(false)
         })
     });
     if !inner {
@@ -101,7 +106,8 @@ pub(super) fn round_over(
                 *size = chord_radius(k, b, *e, *size)?;
             }
         }
-        let found = islands_in_band(k, b, &picked)?;
+        let mut found = islands_in_band(k, b, &picked)?;
+        found.extend(islands_rolled_onto(k, b, &picked, &found)?);
         Ok((!found.is_empty()).then_some(found))
     });
     let islands = match islands {

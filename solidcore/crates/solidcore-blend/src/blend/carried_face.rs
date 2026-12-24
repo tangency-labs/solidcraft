@@ -89,6 +89,10 @@ pub struct CarriedFace {
     /// plane (a round of the wall's top edge): how far from the edge's line the first such face
     /// starts, and how far behind the plane the furthest of them reaches.
     pub other_turns: Option<[f64; 2]>,
+    /// Whether the round's contact line on the other face, were it to run on flat, lies past where
+    /// `other_turns` starts by more than [`TURN_PAST`]: the round then rolls on over the face that turns back, and one built
+    /// with the other face carried on instead is cut off where that face ends.
+    pub past_turn: bool,
 }
 
 /// Whether `face`'s surface is a plane within `tol`, and then its unit normal (either way).
@@ -381,7 +385,12 @@ fn end_trace(
 
 /// How far from 1 the cosine between two faces' normals may be for one to run on smoothly into
 /// the other: half the kernel's angle tolerance (0.25 degrees).
-const SMOOTH: f64 = 1e-5;
+pub(crate) const SMOOTH: f64 = 1e-5;
+
+/// How far past the start of a round, as a share of its distance from the edge, a contact line may
+/// lie and the blend still end there as good as smoothly: cut off a share `s` short of its contact
+/// line, a round of radius `r` stands `r s² / 2` proud of the face, 0.002 for a radius of 4.
+const TURN_PAST: f64 = 0.03;
 
 /// Where the flat face `face` of the edge `e` runs on smoothly into faces that turn back behind
 /// its plane ([`CarriedFace::other_turns`]): `normal` is its outward unit normal, `off` the unit
@@ -552,6 +561,8 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
             other_side,
             other: flat.then(|| [other.dot(across), other.dot(normal)]),
             other_turns,
+            past_turn: other_turns
+                .is_some_and(|[from, _]| from < radius * half_tan * (1.0 - TURN_PAST)),
         });
     }
     Ok(out)

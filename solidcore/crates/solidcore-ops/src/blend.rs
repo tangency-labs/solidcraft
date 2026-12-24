@@ -8987,6 +8987,9 @@ pub struct CarriedFace {
     /// Where that plane runs on smoothly into a face that turns back behind it: how far from the
     /// edge's line, and how far back.
     pub other_turns: Option<[f64; 2]>,
+    /// Whether the round rolls on over that face that turns back: with the other face carried on
+    /// instead of this one, it is cut off where the plane ends.
+    pub past_turn: bool,
 }
 
 impl CarriedFace {
@@ -9129,6 +9132,7 @@ fn carried_face_indices(
             other_side: c.other_side,
             other: c.other,
             other_turns: c.other_turns,
+            past_turn: c.past_turn,
         });
     }
     Ok(Ok(out))
@@ -9178,6 +9182,7 @@ pub fn raised_ordered(
             other_side: c.other_side,
             other: None,
             other_turns: None,
+            past_turn: false,
         };
         let raised = solidcore::blend::carried_face::raised(k, b, &carried, e)?;
         Ok(raised
