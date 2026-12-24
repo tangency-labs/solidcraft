@@ -1,12 +1,14 @@
-//! Not upstream: a convex blend whose bands swallow small faces whole, built as the blend of the
+//! Not upstream: a convex round whose bands swallow small faces whole, built as the round of the
 //! part with those faces taken out.
 //!
-//! Where a round or chamfer is asked on two or more edges of one face (a narrow strip between
-//! two picked edges, a small corner cut whose top and both uprights are picked) and is wider than
-//! that face, the face lies wholly in what the blend takes off: the ball rolls off it onto the
-//! faces beyond. The executives refuse that (the bands overlap, a corner is not built). Built as
-//! a rolling ball would leave it, the result is the blend of the part as if the face were not
-//! there:
+//! Where a round is asked on two or more edges of one face (a narrow strip between two picked
+//! edges, a small corner cut whose top and both uprights are picked) and is wider than that face,
+//! the face lies wholly in what the round takes off: the ball rolls off it onto the faces beyond.
+//! The executives refuse that (the bands overlap, a corner is not built). Built as a rolling ball
+//! would leave it, the result is the round of the part as if the face were not there. A chamfer's
+//! is not: it cuts back from each picked edge, so the chamfer of the healed part is another shape
+//! (both edges of a 3 mm corner cut chamfered 3 mm would give the cut itself, the part unchanged,
+//! #36478), and its refusal stands. For a round:
 //!
 //! 1. the faces with two or more picked edges are taken out and their neighbours extended to
 //!    meet ([`crate::trim::remove_extending_neighbours`], Delete Face's heal);
@@ -31,11 +33,12 @@ use crate::history::FaceOrigin;
 use crate::session::with_body;
 use crate::{Body, BooleanOp, Error, Result};
 
-/// The convex blend `kind` of `each` (one size) on the edges at `edges` of `body` (through
+/// The convex round `kind` of `each` (one size) on the edges at `edges` of `body` (through
 /// `order`), refused where its bands swallow a face with two or more of the edges, built as the
 /// module says. `body` takes the result; the faces the blend made, by index in its face list.
-/// `None`, `body` untouched, where no face has two picked edges, the heal or the blend gives
-/// nothing, or the blend does not lie within the part.
+/// `None`, `body` untouched, where a pick would go unanswered (a strip's end edge picked besides
+/// its sides), `kind` is not a round of circular section, no face has two picked edges, the heal or the blend gives
+/// nothing, the blend runs on past an opening on to edges nobody picked, or the blend does not lie within the part.
 ///
 /// # Errors
 /// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
@@ -52,7 +55,7 @@ pub(super) fn blend_consuming_faces(
     let Some(&size) = each.first() else {
         return Ok(None);
     };
-    if each.iter().any(|&r| r != size) || !matches!(kind, Blend::Round | Blend::Chamfer) {
+    if each.iter().any(|&r| r != size) || kind != Blend::Round {
         return Ok(None);
     }
     let (snapshot, copied_order, seen) = if let Some(o) = order {
@@ -79,7 +82,9 @@ pub(super) fn blend_consuming_faces(
     let Some(Consume {
         swallowed,
         beyond,
+        answer,
         kept,
+        sharp,
         tolerance,
         outside: within,
     }) = planned
@@ -89,7 +94,8 @@ pub(super) fn blend_consuming_faces(
     let index = |f: &solidcore::FaceId| record_order.faces.iter().position(|g| g == f);
     let swallowed: Option<Vec<usize>> = swallowed.iter().map(index).collect();
     let beyond: Option<BTreeSet<usize>> = beyond.iter().map(index).collect();
-    let (Some(swallowed), Some(beyond)) = (swallowed, beyond) else {
+    let answer: Option<BTreeSet<usize>> = answer.iter().map(index).collect();
+    let (Some(swallowed), Some(beyond), Some(mut answer)) = (swallowed, beyond, answer) else {
         return Ok(None);
     };
     let (healed, history) =
@@ -119,17 +125,23 @@ pub(super) fn blend_consuming_faces(
                 }
             }
         }
-        let from_beyond = |f: solidcore::FaceId| -> bool {
+        // the faces across picked edges of the swallowed faces a face of the healed part comes from
+        let from_beyond = |f: solidcore::FaceId| -> Vec<usize> {
             healed_order
                 .faces
                 .iter()
                 .position(|&g| g == f)
                 .and_then(|i| history.faces.get(i))
-                .is_some_and(|h| {
+                .map(|h| {
                     h.origins
                         .iter()
-                        .any(|o| matches!(o, FaceOrigin::Face(x) if beyond.contains(x)))
+                        .filter_map(|o| match o {
+                            FaceOrigin::Face(x) if beyond.contains(x) => Some(*x),
+                            _ => None,
+                        })
+                        .collect()
                 })
+                .unwrap_or_default()
         };
         for e in native {
             let Some(i) = record_index(e) else {
@@ -139,9 +151,18 @@ pub(super) fn blend_consuming_faces(
                 continue;
             }
             let faces = edge::faces(b, e, None)?;
-            if faces.len() == 2 && faces.iter().all(|&f| from_beyond(f)) {
+            let from: Vec<Vec<usize>> = faces.iter().map(|&f| from_beyond(f)).collect();
+            if from.len() == 2 && from.iter().all(|x| !x.is_empty()) {
+                for x in from.iter().flatten() {
+                    answer.remove(x);
+                }
                 at.insert(i);
             }
+        }
+        // a picked edge that went with its face and that no edge blended here answers: the pick
+        // would be left out without a word
+        if !answer.is_empty() {
+            return Ok(Ok(None));
         }
         Ok(Ok(Some(at.into_iter().collect::<Vec<usize>>())))
     })??;
@@ -169,6 +190,18 @@ pub(super) fn blend_consuming_faces(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Err(_) => return Ok(None),
     };
+    // past an opening the edges in line with a picked one were not picked: they are still there
+    let still_sharp = with_body("blend_consuming_faces", &healed, |k, b| {
+        for &m in &sharp {
+            if edges_through(k, b, m, tolerance)?.is_empty() {
+                return Ok(Ok::<_, Error>(false));
+            }
+        }
+        Ok(Ok(true))
+    })??;
+    if !still_sharp {
+        return Ok(None);
+    }
     // the blend within the part as it was: what the heal added all taken off again
     let outside =
         match crate::boolean::boolean(healed.copy()?, snapshot.copy()?, BooleanOp::Subtract) {

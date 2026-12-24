@@ -79,10 +79,11 @@ pub(crate) struct Draft {
 }
 
 pub(crate) use imp::{
-    body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrusion_sources, face_section, loft,
-    loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point, loft_sections_to_point_with_rails,
-    loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin,
-    revolve, screw, screw_holds_axis, screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
+    at_path_start, body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrusion_sources,
+    face_section, loft, loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point,
+    loft_sections_to_point_with_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve,
+    project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial, sheet_curves, skin_sections, sphere, sweep,
+    sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
@@ -364,34 +365,26 @@ mod imp {
         Ok(if step == Step::Defer { body.left_unchecked(&format!("SMLib {what}"), &[]) } else { body })
     }
 
-    /// [`body_of`] for a result valid by construction ([`crate::validation::step_certified`]):
-    /// checked only where the evaluation checks every step, and never left for the feature's end.
-    /// Its SMLib form is made now, from its record, as the check at the feature's end made it
-    /// (and kept it for the operations after): only the check is skipped, not the form. A record
-    /// SMLib's import refuses is not taken as proved: it goes to the check as [`body_of`]'s does.
+    /// [`body_of`] for a result valid by construction (a straight prism over a region proven
+    /// simple): checked at once where every step is ([`crate::validation::Step::Check`]: the rig
+    /// and the tests that ask for it keep proving the construction), and otherwise left to the
+    /// feature's end as proved ([`Body::left_proved`]), which makes its SMLib form there, beside
+    /// the evaluation, as the check made it, without the check.
     fn body_of_certified(brep: Brep, what: &str) -> Result<Body> {
         use crate::validation::Step;
+        let step = crate::validation::step();
         let body = crate::native::body_from_smlib(&brep)?;
         drop(brep);
-        if body.smlib().is_err() {
-            let step = crate::validation::step();
-            if step == Step::Check
-                && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), body.record())?
-            {
-                return Err(failed(what, format!("SMLib's check refuses the result: {detail}")));
-            }
-            return Ok(if step == Step::Defer { body.left_unchecked(&format!("SMLib {what}"), &[]) } else { body });
-        }
-        let step = crate::validation::step_certified();
         if step == Step::Check
             && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), body.record())?
         {
             return Err(failed(what, format!("SMLib's check refuses the result: {detail}")));
         }
-        // Valid by construction, its SMLib form the one every later operation takes: a blend of it
-        // takes it as checked instead of running the check this step skipped (check-once).
+        // Valid by construction: a blend of it takes it as checked instead of running the check this
+        // step skipped (check-once). Known before its SMLib form is made: a blend asks for that form
+        // first, and a record SMLib's import refuses gives it none.
         crate::validation::know(&body, |k| k.constructed = true);
-        Ok(body)
+        Ok(if step == Step::Defer { body.left_proved(&format!("SMLib {what}")) } else { body })
     }
 
     /// The body (a solid or a sheet) a schema 4 record describes, taken by SMLib as a
@@ -1203,7 +1196,7 @@ mod imp {
     /// jumping) the path is swept piece by piece ([`cornered`]). A profile drawn away from the
     /// path's start is first carried there ([`at_path_start`]).
     pub(crate) fn sweep(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], translate: bool) -> Result<Body> {
-        sweep_from_start(&at_path_start(plane, pieces, path, translate)?, pieces, path, translate)
+        sweep_from_start(&at_path_start(plane, pieces.iter().map(|x| &x.seg), path, translate)?, pieces, path, translate)
     }
 
     /// [`sweep`] of a profile already where the sweep starts.
@@ -1978,15 +1971,16 @@ mod imp {
     /// only, when `translate`), so the swept body follows the whole path and passes through the
     /// profile where it lies. SMLib sweeps from the path's start only. A profile whose plane misses
     /// the path altogether is carried back the same way from the point of the path nearest it: it
-    /// travels beside the whole path, square to it, keeping its distance and side.
-    fn at_path_start(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], translate: bool) -> Result<Plane> {
+    /// travels beside the whole path, square to it, keeping its distance and side. `segs` are the
+    /// profile's segments on `plane`: the solid sweep's outlines, or the surface sweep's chains.
+    pub(crate) fn at_path_start<'a>(plane: &Plane, segs: impl Iterator<Item = &'a Seg2>, path: &[crate::PathSeg], translate: bool) -> Result<Plane> {
         let Some(start) = path.first().map(crate::PathSeg::start) else { return Ok(*plane) };
         let lens: Vec<f64> = path.iter().map(seg_len).collect();
         let total: f64 = lens.iter().sum();
         if !(total > 0.0 && total.is_finite()) || plane.height(start).abs() <= (total * 1e-9).max(1e-9) {
             return Ok(*plane);
         }
-        let mids: Vec<Vec3> = pieces.iter().map(|x| plane.to_world(x.seg.point_at(0.5))).collect();
+        let mids: Vec<Vec3> = segs.map(|s| plane.to_world(s.point_at(0.5))).collect();
         let centre = mids.iter().fold(Vec3::ZERO, |s, q| s + *q) * (1.0 / mids.len().max(1) as f64);
         // Each crossing as (its point, the length along the path to it).
         let mut crossings: Vec<(Vec3, f64)> = Vec::new();
@@ -2234,7 +2228,7 @@ mod imp {
         // A profile drawn away from the path's start is carried there as it is: it is the start
         // section, and the twist and the scale run from there.
         let parallel = ctl.orientation == crate::SweepOrientation::Parallel;
-        let plane = &at_path_start(plane, &pieces, path, parallel)?;
+        let plane = &at_path_start(plane, pieces.iter().map(|x| &x.seg), path, parallel)?;
         if !parallel {
             turning_check(plane, &pieces, path)?;
         }
