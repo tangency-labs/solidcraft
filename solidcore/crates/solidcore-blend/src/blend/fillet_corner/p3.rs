@@ -329,6 +329,10 @@ pub struct FilletCorner {
     /// meets the face beyond that vertex there: they bound the round's face, not the cap, so
     /// they are not among [`FilletCorner::edges`].
     pub(crate) foot_ribs: Vec<EdgeId>,
+    /// Not upstream (#33644): for each of `foot_ribs`, the body's vertex where the end face stops
+    /// and the rail's end. The body's own edge between them bounds what the blend takes off: the
+    /// round's edge there is joined to it only by the last stitch.
+    pub(crate) foot_ends: Vec<(VertexId, Point3)>,
     /// The cap follows this boundary of the continued end face, up to the rail crossing.
     pub(crate) continued_foot: Option<Box<(EdgeId, Curve)>>,
     /// Not upstream (#10876): the corner is made by the second pass of the blend corner's
@@ -749,6 +753,7 @@ impl FilletCorner {
             met_at: None,
             turned_back_arcs: [None, None],
             foot_ribs: Vec::new(),
+            foot_ends: Vec::new(),
             continued_foot: None,
             roll_over: false,
             split_at_notch: false,

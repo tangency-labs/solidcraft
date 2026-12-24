@@ -2491,6 +2491,7 @@ impl FilletCorner {
 
         // delete all corner edges (not rails)
         let feet = std::mem::take(&mut self.foot_ribs);
+        self.foot_ends.clear();
         for e in std::mem::take(&mut self.edges).into_iter().chain(feet) {
             pseudo.remove_edge(e);
             remove_topo_edge(e);

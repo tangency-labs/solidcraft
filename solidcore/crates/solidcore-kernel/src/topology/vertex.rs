@@ -1540,6 +1540,8 @@ pub(crate) fn cover_merged_ends(k: &Kernel, b: &mut Brep, v: VertexId) -> Result
 ///
 /// Grow-only, and at most doubles the tolerance. A distance past the tolerance is no rounding,
 /// and is left for the check to report; so is a tolerance the check would refuse as too wide.
+/// (Measuring a face's gap can itself grow the vertex, to cover a face it does not reach; that
+/// is undone, or such a distance would go unreported.)
 ///
 /// # Errors
 ///
@@ -1561,6 +1563,7 @@ pub fn cover_ends_and_faces(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<()>
             }
         }
     }
+    set_tolerance(b, v, own, false, true)?;
     let cover = up(2.0 * reach);
     let limit = tol::LARGE_SMALL_SIZE_RATIO * b.tolerance();
     if reach <= own && cover > own && cover < limit {

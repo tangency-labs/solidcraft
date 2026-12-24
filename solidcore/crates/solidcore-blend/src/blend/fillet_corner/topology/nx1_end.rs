@@ -497,9 +497,9 @@ pub(crate) struct PastEnd {
     /// How far past W along E the rail meets the end face's surface.
     pub past: f64,
     /// Where the end face stops at W and the round meets the face beyond S's next edge from
-    /// there on ([`short_top_end`]): the point of the round's end nearest W. `None` where the
-    /// cap runs on to the rail's end along E's continuation.
-    pub short: Option<Point3>,
+    /// there on ([`short_top_end`]): the point of the round's end nearest W, and the rail's end.
+    /// `None` where the cap runs on to the rail's end along E's continuation.
+    pub short: Option<[Point3; 2]>,
 }
 
 /// [`TurnedBack`] for the rail rolled onto `rolled` whose corner side edge use is `side` at the
@@ -886,6 +886,7 @@ pub(crate) fn rail_passes_side_edge_end(
                 fit,
             ))?
             .flatten()
+            .map(|at| [at, r])
         }
         _ => None,
     };
@@ -1803,8 +1804,8 @@ pub(crate) struct Nx1End<'a> {
     /// edge's vertex ([`TurnedBack`]); `None` for every other rail.
     pub turned_back: [Option<TurnedBack>; 2],
     /// Where the end face stops at that rail's side edge's far vertex, the point of the round's
-    /// end there ([`PastEnd::short`]); `None` for every other rail.
-    pub short_end: [Option<Point3>; 2],
+    /// end there and the rail's end ([`PastEnd::short`]); `None` for every other rail.
+    pub short_end: [Option<[Point3; 2]>; 2],
     /// Largest distance past its side edge's far vertex reached by a [`TurnedBack`] rail from
     /// [`rail_passes_side_edge_end`] (`0.0` when none).
     pub turned_back_past: f64,
@@ -2381,11 +2382,14 @@ impl FilletCorner {
         // vertex W is split where it passes W: from the rail's end to there the round meets the
         // face beyond, not the cap, so that piece is no edge of the cap (`foot_ribs`)
         self.foot_ribs.clear();
+        self.foot_ends.clear();
         let mut short_vertices = [None, None];
         if seam.is_none() {
-            for (slot, at) in short_vertices.iter_mut().zip(short_end) {
-                if let Some(at) = at {
+            for ((slot, short), turned) in short_vertices.iter_mut().zip(short_end).zip(turned_back)
+            {
+                if let (Some([at, rail_end]), Some(turned)) = (short, turned) {
                     *slot = Some(precomputed_vertex(k, pseudo, corner, at)?);
+                    self.foot_ends.push((turned.far, rail_end));
                 }
             }
         }
