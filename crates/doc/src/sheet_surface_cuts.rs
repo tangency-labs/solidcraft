@@ -2057,15 +2057,40 @@ pub(crate) fn cut(
     }
     let built = out.build().map_err(|e| e.to_string())?;
     kept_bends(&read.stretches, now, &built, &out.regions)?;
+    let moved = ends_moved(sk, &out);
     if weigh {
-        weighed(sk, &out, &built, now, read.shadowed)?;
+        weighed(sk, &out, &built, now, read.shadowed, 0.0)?;
+    } else if moved > 0.0 {
+        weighed(sk, &out, &built, now, read.shadowed, moved)?;
     }
     Ok((out, built))
 }
 
+/// How far (mm³) the bends whose ends the cut of `sk` to `out` moved may weigh off the cut itself:
+/// 0 where it moved none. Where a bend ends is read off its panels' outlines again after a cut, and
+/// each panel's band stops within a few thousandths of a millimetre of what bounds it there, so each
+/// end moved may be off by that much of the bend's section. A bend that takes more than that, or
+/// leaves it behind, was read wrong (#36777), so such a cut is weighed whatever the checking asked for.
+fn ends_moved(sk: &SurfaceSheet, out: &SurfaceSheet) -> f64 {
+    const OFF: f64 = 4e-3;
+    let t = sk.sheet.thickness;
+    sk.sheet
+        .joints
+        .iter()
+        .zip(&out.sheet.joints)
+        .filter_map(|(was, now)| match (&was.kind, &now.kind) {
+            (JointKind::Bend(a), JointKind::Bend(b)) if a.ends != b.ends || a.relief != b.relief => {
+                Some(OFF * t * (b.allowance(t, sk.sheet.k_factor).abs() + 2.0 * (b.setback(t).abs() + t)))
+            }
+            _ => None,
+        })
+        .sum()
+}
+
 /// Whether `built`, the sheet `out` that the cut of `sk` to `now` was read into, weighs what `now`
-/// does. A shadow takes more than the cut did, and all the cut made lies in panels read.
-fn weighed(sk: &SurfaceSheet, out: &SurfaceSheet, built: &Body, now: &Body, shadowed: bool) -> std::result::Result<(), String> {
+/// does, to a rounding and `slack` (mm³). A shadow takes more than the cut did, and all the cut made
+/// lies in panels read.
+fn weighed(sk: &SurfaceSheet, out: &SurfaceSheet, built: &Body, now: &Body, shadowed: bool, slack: f64) -> std::result::Result<(), String> {
     let weigh = |b: &Body| solidcraft_kernel::measure_mass(b).map(|m| m.volume).map_err(|e| e.to_string());
     let (v, w) = (weigh(built)?, weigh(now)?);
     // What the cut's new tabs weigh more flat than they did bent. Unfolded, a tab lay flat
@@ -2082,11 +2107,12 @@ fn weighed(sk: &SurfaceSheet, out: &SurfaceSheet, built: &Body, now: &Body, shad
             .sum()
     };
     let v = v - flat_more;
+    let slack = slack + 1e-6 * w.abs().max(1.0);
     if shadowed {
-        if v > w + 1e-6 * w.abs().max(1.0) {
+        if v > w + slack {
             return Err(format!("can't be kept in the sheet yet: its shadow keeps {:.4} mm³ the cut took", v - w));
         }
-    } else if (v - w).abs() > 1e-6 * w.abs().max(1.0) {
+    } else if (v - w).abs() > slack {
         return Err(format!("can't be kept in the sheet yet: it reaches a bend or a seam ({:.4} mm³ the sheet's panels don't show)", (v - w).abs()));
     }
     Ok(())

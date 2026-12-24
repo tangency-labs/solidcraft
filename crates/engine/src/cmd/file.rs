@@ -14037,6 +14037,31 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!((vol - 28984.071852553825).abs() < 1e-3, "volume {vol}: {measured}");
     }
 
+    /// #36777: what a plate with a tear-relieved flange has in common with a slanted tool drawn from
+    /// the slit's corner is the tool's part in the plate, 340 mm^2 by 2 mm. The bend goes whole, but the
+    /// sheet kept a sliver of it (689.7655 mm^3): it is refused, or it comes out right.
+    #[test]
+    fn an_intersect_from_a_tear_reliefs_corner_keeps_no_sliver_of_the_bend() {
+        let mut s = Session::default();
+        s.execute("sheet.manage_rules", &json!({"name":"Sheet","thickness":2,"bend_radius":1,"k_factor":0.44,"active":true})).unwrap();
+        s.execute("sketch.create", &json!({"plane":"XY","name":"Plate"})).unwrap();
+        s.execute("sketch.line", &json!({"points":[[-250,-39],[250,-39],[250,39],[-250,39],[-250,-39]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("sheet.flange", &json!({"type":"base","sketch":"Plate","flip":true,"name":"Base"})).unwrap();
+        s.execute("sheet.flange", &json!({"type":"edge","edges":[[0,-39,-2]],"height":12,"position":"material_outside","start_setback":50,"end_setback":50,"bend_relief_shape":"tear","name":"Flange"})).unwrap();
+        s.execute("sketch.create", &json!({"plane":"XY","name":"C"})).unwrap();
+        s.execute("sketch.line", &json!({"points":[[200,-39],[200,-20.5],[230,-20.5],[210,-37],[200,-39]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"sketch":"C","operation":"new","distance":1,"two_sided":true,"distance2":9,"name":"Tool"})).unwrap();
+        match s.execute("solid.combine", &json!({"target":"Body1","tools":["Body2"],"operation":"intersect"})) {
+            Ok(_) => {
+                let v = s.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+                assert!((v - 680.0).abs() < 1e-3, "{v}");
+            }
+            Err(e) => assert!(e.to_string().contains("can't be kept in the sheet yet"), "{e}"),
+        }
+    }
+
     /// #33496 / PR #33586 review: `tear-relief-overhanging-cut-0.69.0.sc`, saved by the 0.69.0
     /// release with its model: a 500 x 78 x 2 sheet-metal plate with a tear-relieved edge flange
     /// and an overhanging 20 mm cut ending on the slit at x = -200 (y in [-45, -29]). Opening and
@@ -14086,10 +14111,13 @@ Shape { geometry Box { size 2 2 2 } }",
         // Slanted cuts starting at the slit corner (200, -39) must keep the bend (1 shell,
         // 2 bend cylinders, bend volume ~2513.27 mm^3 intact rather than dropped into 2 shells).
         let slanted_cases: &[(&str, &[[f64; 2]], bool, f64)] = &[
-            ("slanted_1_extrude", &[[200.0, -39.0], [200.0, -20.5], [230.0, -20.5], [210.0, -37.0], [200.0, -39.0]], false, 86233.27),
-            ("slanted_2_extrude", &[[200.0, -39.0], [200.0, -25.0], [229.9, -25.0], [214.8, -37.0], [200.0, -39.0]], false, 86347.27),
-            ("slanted_2_combine", &[[200.0, -39.0], [200.0, -25.0], [229.9, -25.0], [214.8, -37.0], [200.0, -39.0]], true, 86347.27),
-            ("slanted_3_combine", &[[200.0, -39.0], [200.0, -25.0], [209.5, -27.0], [200.0, -39.0]], true, 86780.27),
+            ("slanted_1_extrude", &[[200.0, -39.0], [200.0, -20.5], [230.0, -20.5], [210.0, -37.0], [200.0, -39.0]], false, 86233.27412257234),
+            ("slanted_2_extrude", &[[200.0, -39.0], [200.0, -25.0], [229.9, -25.0], [214.8, -37.0], [200.0, -39.0]], false, 86347.27412257234),
+            ("slanted_2_combine", &[[200.0, -39.0], [200.0, -25.0], [229.9, -25.0], [214.8, -37.0], [200.0, -39.0]], true, 86347.27412257234),
+            ("slanted_3_combine", &[[200.0, -39.0], [200.0, -25.0], [209.5, -27.0], [200.0, -39.0]], true, 86780.27412257234),
+            // A triangle, and the same at the other end of the bend: 59.85 mm^2 each.
+            ("triangle_combine", &[[200.0, -39.0], [200.0, -32.0], [217.1, -32.0], [200.0, -39.0]], true, 86793.57412257234),
+            ("triangle_other_end", &[[-200.0, -39.0], [-200.0, -32.0], [-217.1, -32.0], [-200.0, -39.0]], true, 86793.57412257234),
         ];
         for &(label, pts, use_combine, exact_vol) in slanted_cases {
             let mut s = Session::default();
@@ -14118,7 +14146,7 @@ Shape { geometry Box { size 2 2 2 } }",
             assert_eq!(body["kernel"]["shells"], 1, "{label}: {m}");
             assert_eq!(body["face_types"]["cylinder"].as_u64(), Some(2), "{label}: bend cylinders lost: {m}");
             let v = body["volume_mm3"].as_f64().unwrap();
-            assert!((v - exact_vol).abs() < 10.0, "{label}: vol {v} vs {exact_vol} (bend lost?): {m}");
+            assert!((v - exact_vol).abs() < 1e-3, "{label}: vol {v} vs {exact_vol}: {m}");
         }
 
         // PR #33586 review (`piece.json`): triangular cut [[200,-39],[200,-30],[258.195,-30]]
