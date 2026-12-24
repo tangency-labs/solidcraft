@@ -1470,8 +1470,13 @@ mod tests {
             let message = solidcraft_engine::doc::DocError::reselect(reference).in_feature("Sheet").to_string();
             assert!(message.contains(". Tip: "), "{message}");
             assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+            // Saved before there was a tip, it is read as the same message; with other words after it, not.
+            let saved = message.split_once(". Tip: ").map(|(saved, _)| saved).unwrap_or_default();
+            assert_eq!(solidcraft_engine::doc::reselect_parts(saved), Some(("Sheet", reference)));
+            assert_eq!(solidcraft_engine::doc::reselect_parts(&format!("{saved} later")), None);
             for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
                 let locale = Locale::for_language(language);
+                assert_eq!(locale.diagnostic(saved), locale.diagnostic(&message), "{language}");
                 let plain = tr!(locale, "diagnostic.reselect_reference", feature = "Sheet", reference = reference);
                 let translated = locale.diagnostic(&message);
                 assert!(translated.contains(reference) && translated.chars().count() > plain.chars().count() + 10, "{language}: {translated}");

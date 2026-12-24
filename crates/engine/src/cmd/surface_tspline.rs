@@ -1449,7 +1449,21 @@ fn detach(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let definition = kept(s, &at_touch).or_else(|_| kept(s, &f.attached)).unwrap_or_else(|_| f.definition.clone());
     let attached: Vec<Attachment> = f.attached.iter().filter(|a| !detached(a)).cloned().collect();
-    write_fitted(s, cmd, &f, definition, &attached, true, &Besides::default().on(chart, side))
+    let besides = Besides::default().on(chart, side);
+    let failing = s.model.result(f.id).is_some_and(|r| r.error.is_some());
+    // Another side may have lost its edges too: a sheet that failed already is saved without this
+    // side and fails still, so its lost sides are detached one by one. An edit of the feature is
+    // refused where it fails after, so this one is written straight into it. A sheet that builds is
+    // never left failing.
+    if failing && !attached.is_empty() && build(s, cmd, &f, &definition, &attached).is_err() {
+        if let Some(FeatureKind::SurfaceTspline { definition: saved, attached: sides, .. }) = s.doc_mut().feature_mut(f.id).map(|x| &mut x.kind) {
+            **saved = definition.clone();
+            *sides = attached;
+        }
+        s.refresh();
+        return reply(cmd, &f, &definition, &besides);
+    }
+    write_fitted(s, cmd, &f, definition, &attached, true, &besides)
 }
 
 /// `surface.tspline.continue`: pin (or unpin) the face an attached edge with two faces continues.

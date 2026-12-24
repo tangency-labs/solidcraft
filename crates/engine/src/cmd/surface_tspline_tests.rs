@@ -555,6 +555,44 @@ fn a_side_whose_edge_is_gone_asks_for_its_edges_again() {
     assert_eq!(sheet(&s).map(|(_, k)| k), Some(kind), "the sheet keeps its attachment and cage as saved");
 }
 
+/// Two sides, each on its own block, both edges filleted away: each is detached by itself. The
+/// first leaves the other attached, as saved, and the sheet asking for that one's edges; with the
+/// second the sheet builds again, free on all sides.
+#[test]
+fn two_sides_whose_edges_are_gone_are_detached_one_by_one() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 120, 0], "length": 120, "width": 120, "height": 20, "body_name": "Other"}));
+    block_then_sheet(&mut s, 3);
+    for (side, at) in [("t0", [60, 0, 20]), ("t1", [60, 120, 20])] {
+        run(&mut s, "surface.tspline.attach", json!({"feature": "Sheet", "side": side, "edges": [at], "order": "g0"}));
+    }
+    let sheet = |s: &Session| {
+        let x = s.doc.features.iter().find(|x| x.name == "Sheet");
+        let Some((id, solidcraft_doc::FeatureKind::SurfaceTspline { attached, .. })) = x.map(|x| (x.id, x.kind.clone())) else { panic!("no sheet") };
+        (attached, s.model.result(id).and_then(|r| r.error.clone()).unwrap_or_default())
+    };
+    let (both, error) = sheet(&s);
+    assert!(both.len() == 2 && error.is_empty(), "{error}");
+    run(&mut s, "timeline.roll_to", json!({"position": 2}));
+    run(&mut s, "solid.fillet", json!({"edges": [[60, 0, 20]], "radius": 5}));
+    run(&mut s, "solid.fillet", json!({"edges": [[60, 120, 20]], "radius": 5}));
+    run(&mut s, "timeline.roll_to", json!({}));
+    assert!(sheet(&s).1.contains("no longer exists"), "{}", sheet(&s).1);
+
+    run(&mut s, "surface.tspline.detach", json!({"feature": "Sheet", "side": "t0"}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(sheet(&s).0, both, "one Undo step");
+    run(&mut s, "edit.redo", json!({}));
+    let (left, error) = sheet(&s);
+    assert_eq!(left, both[1..], "side t1 stays attached as saved");
+    let lost = solidcraft_doc::reselect_parts(&error);
+    assert!(lost.is_some_and(|(_, reference)| reference.starts_with("side t1's edge ")), "{error}");
+
+    run(&mut s, "surface.tspline.detach", json!({"feature": "Sheet", "side": "t1"}));
+    let (left, error) = sheet(&s);
+    assert!(left.is_empty() && error.is_empty(), "{left:?}: {error}");
+}
+
 /// A body made after the sheet in the timeline is not in the model the sheet is built in: the
 /// net's `attachable` leaves it out, and attaching side t1 (along y = 120) to its top edge along
 /// y = 120, z = 20 is refused, picked by its point alone or named with `body`, naming the body,

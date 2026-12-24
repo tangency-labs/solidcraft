@@ -152,7 +152,7 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Tspline, picks: &m
         *picks = inputs(k.start);
         forget_marks(k);
     }
-    if k.start == OPENING && !k.marks.is_empty() && picks.first().is_none_or(|i| i.items.is_empty()) {
+    if k.start == OPENING && picks.first().is_none_or(|i| i.items.is_empty()) {
         forget_marks(k);
     }
     if k.start == OPENING {

@@ -610,11 +610,12 @@ fn reselect_tip(reference: &str) -> String {
 }
 
 /// The feature and the reference of a [`DocError::Reselect`] message, read back from its text
-/// (a feature's error is kept as text): `None` for any other message.
+/// (a feature's error is kept as text): `None` for any other message. The tip may be missing: a
+/// design saved before there was one keeps its message as it was.
 pub fn reselect_parts(text: &str) -> Option<(&str, &str)> {
     let (feature, rest) = text.split_once(": the reference `")?;
     let (reference, after) = rest.split_once(RESELECT)?;
-    (after == reselect_tip(reference)).then_some((feature, reference))
+    (after.is_empty() || after == reselect_tip(reference)).then_some((feature, reference))
 }
 
 const LOST_ONE: &str = " is lost; delete the projection or project it again";
