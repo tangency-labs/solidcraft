@@ -5052,6 +5052,84 @@ fn a_round_wider_than_a_step_rolls_on_the_step_s_sharp_rim() {
     );
 }
 
+/// A disc (radius 5, height 5) with a boss (radius 2.5, height 10) on it: a ledge `w` = 2.5 wide.
+fn boss_on_a_disc() -> Body {
+    boolean(
+        make_cylinder([0.0, 0.0, 0.0], 5.0, 5.0).unwrap(),
+        make_cylinder([0.0, 0.0, 5.0], 2.5, 10.0).unwrap(),
+        BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+/// #22150: a round at the boss's foot a little wider than the ledge rolls on the disc's rim, the
+/// ball only a few degrees past the ledge (2.2 at r 2.6, 9.6 at r 3, both within the tangency
+/// tolerance; 30 at r 5). By Pappus: the ball's centre is `c = 2.5 + r` from the axis and
+/// `s = sqrt(r^2 - (r - w)^2)` above the ledge; with `u = c - x`, `u` from `d = r - w` to `r`,
+/// the fill is `2 pi ∫ (c - u) (s - sqrt(r^2 - u^2)) du`, which is
+/// `2 pi (c w s - s^3 / 6 - c (pi r^2 / 4 - d s / 2 - r^2 asin(d / r) / 2))`, on the disc's
+/// `125 pi` and the boss's `62.5 pi`. Upright, and turned a quarter about x and moved.
+#[test]
+fn a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim() {
+    let quarter_about_x_and_moved = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [20.0, -30.0, 7.0, 1.0],
+    ];
+    // on the foot's circle, away from the seam
+    let p = 2.5 * std::f64::consts::FRAC_1_SQRT_2;
+    for r in [2.6_f64, 3.0, 5.0] {
+        let (w, c, d) = (2.5, 2.5 + r, r - 2.5);
+        let s = (r * r - d * d).sqrt();
+        let below = PI * r * r / 4.0 - d * s / 2.0 - r * r * (d / r).asin() / 2.0;
+        let fill = 2.0 * PI * (c * w * s - s * s * s / 6.0 - c * below);
+        let closed = 187.5 * PI + fill;
+        for moved in [false, true] {
+            fixes();
+            let b = boss_on_a_disc();
+            let at = if moved {
+                b.transform(&quarter_about_x_and_moved).unwrap();
+                [p + 20.0, -35.0, p + 7.0]
+            } else {
+                [p, p, 5.0]
+            };
+            let e = edge_at(&b, at);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("r {r}, moved {moved}: {err:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "r {r}, moved {moved}: {report}");
+            let volume = b.volume(1e-10).unwrap();
+            assert!(
+                (volume - closed).abs() < 1e-6,
+                "r {r}, moved {moved}: volume {volume}, closed form {closed}"
+            );
+        }
+    }
+}
+
+/// [`boss_on_a_disc`] at r 2.51: the ball would touch the rim 0.23 degrees past the ledge,
+/// within the angle tolerance (0.5 degrees) of the ledge's own plane: still refused.
+#[test]
+fn a_boss_foot_round_a_hair_wider_than_its_ledge_is_refused() {
+    fixes();
+    let b = boss_on_a_disc();
+    let p = 2.5 * std::f64::consts::FRAC_1_SQRT_2;
+    let e = edge_at(&b, [p, p, 5.0]);
+    match blend(&b, Blend::Round, &[e], &[2.51], &[], Corners::Filled) {
+        Err(Error::TooLarge {
+            size,
+            kind: FitKind::Radius,
+            ..
+        }) => assert!(
+            size > 0.0 && size <= 2.5,
+            "a size that fits the ledge of 2.5: {size}"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The step of [`a_round_wider_than_a_step_rolls_on_the_step_s_sharp_rim`] built from cylinders
 /// turned about their axis by every quarter turn, with the lower one also upright or turned over
 /// (half a turn about x, its axis down, z still 0..10), so the two seams meet or sit a quarter or
@@ -9111,17 +9189,18 @@ mod strip_step {
     /// clear of the section is not certified there, the end is not planned, and the outcome is
     /// main's. 1e-4 past the radius the arc is 1.06e-4 off, the end is planned, and the body is
     /// the definition's.
+    ///
+    /// With the strip held as one face (own1u) main's outcome was `CornerEdgesNotComputed`. That
+    /// corner now waits for the round's end, which is then solved, so the body is the
+    /// definition's here too. Its volume is own1's 1e-4 past the radius, 30298.43512, and what
+    /// the round takes off between the two radii (9.9e-5 apart): the volume falls about as the
+    /// radius squared, by 0.21943 from there to radius 1 (30298.21570), so by 3.54 to 3.65 for
+    /// each mm there, 0.00035 to 0.00036 here: 30298.43548.
     #[test]
     fn an_end_face_within_the_tolerance_of_a_ball_section_at_the_smooth_edge_is_built_as_on_main() {
         use solidcore::error::ErrorKind;
         for (what, part, r, class) in [
             ("own1", &OWN1, 0.939_828_097_923_006_6, ErrorKind::TrimLeaks),
-            (
-                "own1u",
-                &OWN1U,
-                0.939_828_097_923_006_6,
-                ErrorKind::CornerEdgesNotComputed,
-            ),
             ("own2", &OWN2, 1.459_160_173_662, ErrorKind::TrimLeaks),
         ] {
             let got = round(part, Side::Convex, B, ORDER, None, r);
@@ -9131,6 +9210,10 @@ mod strip_step {
                 got.err()
             );
         }
+        let r = 0.939_828_097_923_006_6;
+        let made = round(&OWN1U, Side::Convex, B, ORDER, None, r).unwrap();
+        assert_definition("own1u", &made, Side::Convex, 30298.43548, 1e-4, &[]);
+        no_gouge("own1u", &OWN1U, Side::Convex, B, r, &made);
         let made = round(&OWN1, Side::Convex, B, ORDER, None, 0.939_927_097_923_006_5).unwrap();
         assert_definition(
             "own1 B 0.9399270979230065",
@@ -9424,5 +9507,322 @@ fn partway_chained_tangent_rollover_refuses_too_large() {
             ),
             "tail_sign={tail_sign}: expected TooLarge(Radius), got {err:?}"
         );
+    }
+}
+
+/// SolidCraft #38477: a round along the foot of a wall that runs on tangentially, across the
+/// upright seam x = 20, y = 0, into another wall, on a part cut off by a slanted plane just
+/// before the seam, so the round's rail crosses the seam within the round's own reach of the
+/// cut.
+mod seam_beside_a_slanted_end {
+    use super::*;
+    use solidcore_ops::prism::extrude_planar_regions;
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+
+    /// The part's height.
+    const HEIGHT: f64 = 10.0;
+
+    /// The outline's wall on either side of the seam (20, 0), the material above it.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Walls {
+        /// An arc of radius 24 (centre (20, 24)) for x > 20, one of radius 40 (centre (20, 40))
+        /// for x < 20.
+        Arcs,
+        /// The cubic Bezier (20, 0), (24, 0), (28, 1), (32, 3) for x > 20, the flat y = 0 for
+        /// x < 20.
+        SplineAndFlat,
+    }
+
+    /// The end angles of the two arcs, from the seam.
+    const NEAR: f64 = PI / 6.0;
+    const FAR: f64 = 0.4;
+
+    const CUBIC: [[f64; 2]; 4] = [[20.0, 0.0], [24.0, 0.0], [28.0, 1.0], [32.0, 3.0]];
+
+    /// The cubic's point, first and second derivative at `t`.
+    fn cubic(t: f64) -> [[f64; 2]; 3] {
+        let s = 1.0 - t;
+        let at = |i: usize| {
+            let [a, b, c, d] = [CUBIC[0][i], CUBIC[1][i], CUBIC[2][i], CUBIC[3][i]];
+            [
+                s * s * s * a + 3.0 * s * s * t * b + 3.0 * s * t * t * c + t * t * t * d,
+                3.0 * (s * s * (b - a) + 2.0 * s * t * (c - b) + t * t * (d - c)),
+                6.0 * (s * (c - 2.0 * b + a) + t * (d - 2.0 * c + b)),
+            ]
+        };
+        let (x, y) = (at(0), at(1));
+        [[x[0], y[0]], [x[1], y[1]], [x[2], y[2]]]
+    }
+
+    /// A piece of a wall: its point, unit normal into the material, length and curvature
+    /// (positive where the wall is convex).
+    struct Step {
+        at: [f64; 2],
+        normal: [f64; 2],
+        length: f64,
+        curvature: f64,
+    }
+
+    impl Walls {
+        /// Both walls in `n` steps each, at the steps' middles.
+        fn steps(self, n: u32) -> Vec<Step> {
+            let middles = move || (0..n).map(move |i| (f64::from(i) + 0.5) / f64::from(n));
+            let arc = |radius: f64, side: f64, angle: f64| {
+                middles().map(move |u| {
+                    let (s, c) = (det::sin(u * angle), det::cos(u * angle));
+                    Step {
+                        at: [20.0 + side * radius * s, radius * (1.0 - c)],
+                        normal: [-side * s, c],
+                        length: radius * angle / f64::from(n),
+                        curvature: 1.0 / radius,
+                    }
+                })
+            };
+            match self {
+                Self::Arcs => arc(24.0, 1.0, NEAR).chain(arc(40.0, -1.0, FAR)).collect(),
+                Self::SplineAndFlat => middles()
+                    .map(|t| {
+                        let [at, d, dd] = cubic(t);
+                        let speed = det::hypot(d[0], d[1]);
+                        Step {
+                            at,
+                            normal: [-d[1] / speed, d[0] / speed],
+                            length: speed / f64::from(n),
+                            curvature: (d[0] * dd[1] - d[1] * dd[0]) / (speed * speed * speed),
+                        }
+                    })
+                    .chain(middles().map(|u| Step {
+                        at: [20.0 - 12.0 * u, 0.0],
+                        normal: [0.0, 1.0],
+                        length: 12.0 / f64::from(n),
+                        curvature: 0.0,
+                    }))
+                    .collect(),
+            }
+        }
+
+        /// A point of the wall x > 20's foot, away from its ends.
+        fn pick(self) -> [f64; 3] {
+            match self {
+                Self::Arcs => {
+                    let half = 0.5 * NEAR;
+                    [
+                        20.0 + 24.0 * det::sin(half),
+                        24.0 * (1.0 - det::cos(half)),
+                        0.0,
+                    ]
+                }
+                Self::SplineAndFlat => {
+                    let [[x, y], ..] = cubic(0.5);
+                    [x, y, 0.0]
+                }
+            }
+        }
+
+        /// The outline 0 <= z <= [`HEIGHT`] stands on, its far end square to the wall there,
+        /// cut off by the plane x + y + z = 20 + `gap`: eight faces, the foot's edge ending
+        /// `gap` before the seam, measured along the plane's height on it.
+        fn part(self, gap: f64) -> Body {
+            let v = Vec2::new;
+            let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+            let segs = match self {
+                Self::Arcs => {
+                    let arc = |radius: f64, start: f64, sweep: f64| Seg2::Arc {
+                        center: v(20.0, radius),
+                        radius,
+                        start,
+                        sweep,
+                    };
+                    let on = |radius: f64, side: f64, angle: f64| {
+                        v(
+                            20.0 + side * radius * det::sin(angle),
+                            radius - radius * det::cos(angle),
+                        )
+                    };
+                    let (far, near) = (on(40.0, -1.0, FAR), on(24.0, 1.0, NEAR));
+                    // half way to the arc's centre
+                    let inner = v(0.5 * (near.x + 20.0), 0.5 * (near.y + 24.0));
+                    let back = v(far.x, inner.y);
+                    vec![
+                        arc(40.0, -0.5 * PI - FAR, FAR),
+                        arc(24.0, -0.5 * PI, NEAR),
+                        line(near, inner),
+                        line(inner, back),
+                        line(back, far),
+                    ]
+                }
+                Self::SplineAndFlat => {
+                    let [p0, p1, p2, p3] = CUBIC.map(|[x, y]| v(x, y));
+                    let (start, back) = (v(8.0, 0.0), v(8.0, 13.0));
+                    // square to the cubic's end, whose direction is (4, 2)
+                    let inner = v(27.0, 13.0);
+                    vec![
+                        line(start, p0),
+                        Seg2::Cubic { p0, p1, p2, p3 },
+                        line(p3, inner),
+                        line(inner, back),
+                        line(back, start),
+                    ]
+                }
+            };
+            let region = |segs| Region2 {
+                outer: Loop2 { segs },
+                holes: vec![],
+            };
+            let whole = extrude_planar_regions(&Plane::XY, &[region(segs)], 0.0, HEIGHT).unwrap();
+            // the plane's frame, its normal (1, 1, 1) / sqrt 3
+            let (a, b) = (0.5_f64.sqrt(), (1.0_f64 / 6.0).sqrt());
+            let slant = Plane {
+                origin: Vec3::new(20.0 + gap, 0.0, 0.0),
+                x: Vec3::new(a, -a, 0.0),
+                y: Vec3::new(b, b, -2.0 * b),
+            };
+            let square = Region2 {
+                outer: Loop2::polygon(&[
+                    v(-80.0, -80.0),
+                    v(80.0, -80.0),
+                    v(80.0, 80.0),
+                    v(-80.0, 80.0),
+                ]),
+                holes: vec![],
+            };
+            let cutter = extrude_planar_regions(&slant, &[square], -80.0, 0.0).unwrap();
+            boolean(whole, cutter, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        }
+
+        /// The material the round `r` takes off [`Self::part`], as the definition gives it.
+        /// The bottom z = 0 is square to the walls, so in the section square to the wall at
+        /// each of its points the round takes what lies between the foot and the quarter circle
+        /// touching both: at depth `d = r (1 - sin f)` from the wall, `0 <= f <= pi / 2`, the
+        /// heights up to `r (1 - cos f)`. Of these the part has the ones above the plane,
+        /// `z >= 20 + gap - x - y`. A length `ds` of a wall of curvature `c` is `(1 - c d) ds`
+        /// at that depth. The far end is square to the wall, so it cuts at a whole section.
+        /// The midpoint sum below is within 2e-5 of the integral: halving both steps up to
+        /// these moves it by less than 6e-5, of which a sum of second order has a third left.
+        fn removed(self, gap: f64, r: f64) -> f64 {
+            const ACROSS: u32 = 400;
+            let steps = self.steps(3000);
+            let df = 0.5 * PI / f64::from(ACROSS);
+            let mut total = 0.0;
+            for i in 0..ACROSS {
+                let f = (f64::from(i) + 0.5) * df;
+                let (d, top) = (r * (1.0 - det::sin(f)), r * (1.0 - det::cos(f)));
+                let along: f64 = steps
+                    .iter()
+                    .map(|s| {
+                        let (x, y) = (s.at[0] + d * s.normal[0], s.at[1] + d * s.normal[1]);
+                        let from = (20.0 + gap - x - y).max(0.0);
+                        (top - from).max(0.0) * (1.0 - s.curvature * d) * s.length
+                    })
+                    .sum();
+                total += along * r * det::cos(f) * df;
+            }
+            total
+        }
+
+        /// The round `r`'s three vertices past the seam: its rail's crossing of the seam, `r`
+        /// up; its rail's end on the wall x < 20, where the plane at height `r` leaves
+        /// `x + y = 20 + gap - r`; and its other rail's end on the bottom, where the wall moved
+        /// in by `r` meets `x + y = 20 + gap`. On a circle about (20, `radius`) a point `a`
+        /// before the seam has `x + y = 20 + radius - rho (sin a + cos a)`, `rho` its radius.
+        fn vertices(self, gap: f64, r: f64) -> [[f64; 3]; 3] {
+            let (on_wall, on_bottom) = match self {
+                Self::Arcs => {
+                    let on = |rho: f64, sum: f64| {
+                        let a = ((60.0 - sum) / (rho * 2.0_f64.sqrt())).asin() - 0.25 * PI;
+                        [20.0 - rho * det::sin(a), 40.0 - rho * det::cos(a)]
+                    };
+                    (on(40.0, 20.0 + gap - r), on(40.0 - r, 20.0 + gap))
+                }
+                Self::SplineAndFlat => ([20.0 + gap - r, 0.0], [20.0 + gap - r, r]),
+            };
+            [
+                [20.0, 0.0, r],
+                [on_wall[0], on_wall[1], r],
+                [on_bottom[0], on_bottom[1], 0.0],
+            ]
+        }
+    }
+
+    /// The part and its picked edge, reflected in y = 0 where `mirrored`
+    /// (the foot's edge then runs the other way).
+    fn placed(walls: Walls, gap: f64, mirrored: bool) -> (Body, usize) {
+        fixes();
+        let b = walls.part(gap);
+        let [x, y, z] = walls.pick();
+        if mirrored {
+            let m = solidcore_ops::affine::reflection([0.0; 3], [0.0, 1.0, 0.0]).unwrap();
+            b.transform(&m).unwrap();
+        }
+        let e = edge_at(&b, [x, if mirrored { -y } else { y }, z]);
+        (b, e)
+    }
+
+    fn faces(b: &Body) -> usize {
+        common::kernel_copy(b).1.face_list().len()
+    }
+
+    /// The cut's edge on the wall x > 20 is curved (an ellipse's arc, a spline) and ends half a
+    /// unit up, at the seam. The round 0.3 ends on it: one new face. The rounds 1 and 1.5 roll
+    /// over the seam, wholly before the cut: the ball's section at the seam comes nearest it at
+    /// `x + y + z = 20 + (2 - sqrt 2) r`, past 20.5. They end on the wall beyond, one new face
+    /// on each wall. Before the fix they failed with `CornerEdgesNotComputed`: the rail missed
+    /// the short curved edge, and the end rib was computed before the roll-over had found the
+    /// rail's end.
+    #[test]
+    fn a_round_that_rolls_over_a_seam_beside_a_curved_side_edge_ends_on_the_wall_beyond() {
+        for walls in [Walls::Arcs, Walls::SplineAndFlat] {
+            for (r, new_faces) in [(0.3, 1), (1.0, 2), (1.5, 2)] {
+                for mirrored in [false, true] {
+                    let what = format!("{walls:?} r {r} mirrored {mirrored}");
+                    let (b, e) = placed(walls, 0.5, mirrored);
+                    assert_eq!(faces(&b), 8, "{what}");
+                    let v0 = b.volume(1e-9).unwrap();
+                    blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                        .unwrap_or_else(|err| panic!("{what}: {err:?}"));
+                    let report = b.check(CheckLevel::All).unwrap();
+                    assert!(report.is_valid(), "{what}: {report}");
+                    assert_eq!(faces(&b), 8 + new_faces, "{what}");
+                    let (taken, want) = (v0 - b.volume(1e-9).unwrap(), walls.removed(0.5, r));
+                    // the round's faces within the fit tolerance 1e-5 of the ball's, over
+                    // less than 13.5 by a quarter circle, and the sum's own 2e-5
+                    let allowed = 1e-5 * (13.5 * 0.5 * PI * r + 2.0);
+                    assert!(
+                        (taken - want).abs() <= allowed,
+                        "{what}: takes {taken}, not {want}"
+                    );
+                    if new_faces == 2 {
+                        for [x, y, z] in walls.vertices(0.5, r) {
+                            let at = [x, if mirrored { -y } else { y }, z];
+                            let near = nearest_vertex(&b, at);
+                            assert!(near <= 1e-5, "{what}: no vertex at {at:?} ({near})");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same part cut through the foot's own end of the seam: the wall x > 20 meets the cut
+    /// in that vertex only, and no edge of it is there for the round to end on. That end is not
+    /// built: the round is refused at every size, and the part is left as it was.
+    #[test]
+    fn a_round_whose_edge_ends_where_the_seam_meets_the_slanted_end_is_refused_part_unchanged() {
+        for walls in [Walls::Arcs, Walls::SplineAndFlat] {
+            for r in [0.3, 1.0] {
+                let (b, e) = placed(walls, 0.0, false);
+                let (v0, n) = (b.volume(1e-9).unwrap(), faces(&b));
+                let got = blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled);
+                assert!(
+                    matches!(got, Err(Error::BlendFailed { status: 1001, .. })),
+                    "{walls:?} r {r}: {:?}",
+                    got.err()
+                );
+                assert_eq!(b.volume(1e-9).unwrap().to_bits(), v0.to_bits());
+                assert_eq!(faces(&b), n);
+            }
+        }
     }
 }
