@@ -86,7 +86,9 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW};
 use crate::offset::offset_executive::p1::{EliminatedBand, OffsetExecutive, OffsetOperation};
 use crate::offset::offset_executive::p2::OffsetNotifications;
-use crate::offset::offset_executive::reach::{lengthens_a_net, reach_uncertified};
+use crate::offset::offset_executive::reach::{
+    edges_pass, lengthens_a_net, moved_edge_points, reach_uncertified,
+};
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::implicit::{self, AnalyticSupport};
 use crate::surface::plane::Plane;
@@ -1693,7 +1695,8 @@ enum Attempt<'a> {
     TrimsOffTheirSeam,
     /// As given, the reach of a face held as a net that is a torus read off that torus
     /// ([`OffsetExecutive::read_tori`]); not tried where the move makes another net longer
-    /// ([`lengthens_a_net`]).
+    /// ([`lengthens_a_net`]), and its result kept only where the moved edges are where they must be
+    /// on their tori ([`moved_edge_points`]).
     NetsReadAsTori,
 }
 
@@ -1781,7 +1784,8 @@ fn away_from_axis(
 
 /// [`local_operation`] on the copy of `b` it edits. [`Attempt::SeamsTurnedClear`] turns
 /// periodic cone, cylinder and torus seams clear first and returns `Ok(None)` without running
-/// the executive if no seam was turned, [`Attempt::NetsReadAsTori`] where it is not tried.
+/// the executive if no seam was turned, [`Attempt::NetsReadAsTori`] where it is not tried or its
+/// result not kept.
 fn local_operation_on(
     k: &mut Kernel,
     b: &mut Brep,
@@ -2033,6 +2037,7 @@ fn local_operation_on(
         executive.set_thread_reach(reach, rounded_seam_joined);
     }
     // (another wall may still run on straight, which the refusals before kept out)
+    let mut meets = Vec::new();
     if attempt == Attempt::NetsReadAsTori {
         let moves: Vec<(FaceId, &Surface)> = all_faces
             .iter()
@@ -2043,6 +2048,10 @@ fn local_operation_on(
         if lengthens_a_net(k, b, &moves)? {
             return Ok(None);
         }
+        let Some(points) = moved_edge_points(k, b, &moves)? else {
+            return Ok(None);
+        };
+        meets = points;
     }
     executive.set_local_surfaces(&all_faces, new_list, &moved);
     executive.find_carries_round(k, b)?;
@@ -2142,6 +2151,10 @@ fn local_operation_on(
     // material: its void flag is read from the faces again (`p5::set_alternating_void_flags`)
     p5::set_alternating_void_flags(b)?;
     refuse_unsound(k, b, &mut input)?;
+    // (a leaning wall's lip cut off, or a wall that left its torus, is no result)
+    if !edges_pass(k, b, &meets)? {
+        return Ok(None);
+    }
     Ok(Some(()))
 }
 
