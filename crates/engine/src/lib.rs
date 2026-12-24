@@ -1976,8 +1976,8 @@ pub struct Session {
     /// The bodies each feature made, by name, with the state they were read from
     /// ([`Session::pin_body_names`]).
     made_bodies: MadeBodies,
-    /// The numbered face pieces whose counting was looked up and not found ([`Session::piece_axes_to_keep`]).
-    piece_axes_missed: cmd::piece_axes::PieceAxesMissed,
+    /// The numbered face pieces whose counting was looked up ([`Session::piece_axes_to_keep`]).
+    piece_axes_asked: cmd::piece_axes::PieceAxesAsked,
     removed_later_cache: std::sync::Mutex<Option<occurrences::RemovedLaterCache>>,
     occurrence_bodies_cache: std::sync::Mutex<Option<occurrences::OccurrenceBodiesCache>>,
     placement_index_cache: std::sync::Mutex<Option<occurrences::PlacementIndex>>,
@@ -3035,7 +3035,7 @@ impl Session {
             consumed_sketches_cache: Default::default(),
             hardware_holes_cache: Default::default(),
             made_bodies: MadeBodies::new(),
-            piece_axes_missed: Default::default(),
+            piece_axes_asked: Default::default(),
             removed_later_cache: Default::default(),
             occurrence_bodies_cache: Default::default(),
             placement_index_cache: Default::default(),
@@ -7094,7 +7094,7 @@ impl Session {
             // Read again by the copy: handing it these references measured more peak memory on a
             // large design (the rover, evaluated ahead) for no change in what it pins.
             made_bodies: MadeBodies::new(),
-            piece_axes_missed: Default::default(),
+            piece_axes_asked: Default::default(),
             names_pinned: None,
             noted_patterns: self.noted_patterns.clone(),
             occurrence_visibility_cache: Default::default(),
@@ -7381,7 +7381,7 @@ impl Session {
             joint_issues: Default::default(),
             hold_after_body_move: std::collections::BTreeSet::new(),
             made_bodies: MadeBodies::new(),
-            piece_axes_missed: Default::default(),
+            piece_axes_asked: Default::default(),
             names_pinned: None,
             noted_patterns: Default::default(),
             occurrence_visibility_cache: Default::default(),

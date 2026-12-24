@@ -777,11 +777,8 @@ impl crate::Feature {
         for n in &mut self.face_names {
             *n = remap_frozen_faces(n, ids, bodies, frozen_faces)?;
         }
-        // The copy's pieces are counted as the original's are, so names copied with it find them.
         for kept in &mut self.piece_axes {
-            for n in std::iter::once(&mut kept.pieces).chain(&mut kept.faces) {
-                *n = remap_topology(n, ids, bodies);
-            }
+            kept.remap(ids, bodies);
         }
         for (i, n) in self.edge_names.iter_mut().enumerate() {
             let faces = frozen_faces.edges.get(i).map_or(frozen_faces, |body| frozen_faces.on(body));
@@ -1142,15 +1139,15 @@ mod clone_tests {
         let pieces = "F8:blend(F6:side:l4|F6:top)#[F6:top]";
         feature.piece_axes = vec![crate::PieceAxis {
             pieces: pieces.into(),
-            faces: ["F6:side:l1".into(), "F6:side:l2".into()],
             along: [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            faces: vec![("F6:side:l1".into(), [0.0, -1.0, 0.0]), ("F6:side:l2".into(), [1.0, 0.0, 0.0])],
         }];
         feature.face_names = vec![format!("{pieces}#2")];
         let ids = BTreeMap::from([(6, 16), (8, 18)]);
         feature.remap_references_in_place(&ids, &BTreeMap::new(), &BTreeMap::new()).unwrap();
         let [kept] = feature.piece_axes.as_slice() else { panic!("{:?}", feature.piece_axes) };
         assert_eq!(kept.pieces, "F18:blend(F16:side:l4|F16:top)#[F16:top]");
-        assert_eq!(kept.faces, ["F16:side:l1", "F16:side:l2"]);
+        assert_eq!(kept.faces.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["F16:side:l1", "F16:side:l2"]);
         assert_eq!(feature.face_names, [format!("{}#2", kept.pieces)]);
     }
 

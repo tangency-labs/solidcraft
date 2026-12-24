@@ -117,7 +117,7 @@ pub mod persistent_name;
 pub mod physical_material;
 mod piece_axes;
 mod piece_names;
-pub use piece_axes::{PieceAxis, counted_along, has_numbered_pieces, numbered_pieces_of};
+pub use piece_axes::{NumberedPieces, PieceAxis, counted_along, has_numbered_pieces, numbered_pieces_of};
 pub mod plugin_data;
 pub mod point_cloud;
 mod point_cloud_complex;

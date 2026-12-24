@@ -773,6 +773,81 @@ impl GeoRef {
     }
 }
 
+/// The persistent names of the faces, edges and vertices a pick stands on, at any depth
+/// ([`PlaneRef::picks_named`] asks about one).
+impl PlaneRef {
+    pub(crate) fn walk_names<'a>(&'a self, f: &mut dyn FnMut(&'a str), depth: usize) {
+        if depth >= 64 {
+            return;
+        }
+        match self {
+            Self::Offset { base, .. } | Self::Flipped { base, .. } => base.walk_names(f, depth + 1),
+            Self::ThroughPoint { base, point } => {
+                base.walk_names(f, depth + 1);
+                point.walk_names(f, depth + 1);
+            }
+            Self::AtAngle { base, line, pivot, .. } => {
+                base.walk_names(f, depth + 1);
+                for g in [line, pivot].into_iter().flatten() {
+                    g.walk_names(f, depth + 1);
+                }
+            }
+            Self::Midplane { a, b, .. }
+            | Self::TwoEdges { a, b }
+            | Self::AxisPoint { axis: a, point: b }
+            | Self::Perpendicular { plane: a, line: b }
+            | Self::SquareToLine { line: a, point: b } => {
+                a.walk_names(f, depth + 1);
+                b.walk_names(f, depth + 1);
+            }
+            Self::ThreePoints { a, b, c } => {
+                for g in [a, b, c] {
+                    g.walk_names(f, depth + 1);
+                }
+            }
+            Self::Tangent { face, reference, point, .. } => {
+                face.walk_names(f, depth + 1);
+                for g in [reference, point].into_iter().flatten() {
+                    g.walk_names(f, depth + 1);
+                }
+            }
+            Self::AlongPath { path, .. } => path.walk_names(f, depth + 1),
+            Self::Face { name, anchor, .. } => name.iter().chain(anchor.as_ref().map(|a| &a.target.name)).for_each(|name| f(name)),
+            Self::Origin { .. }
+            | Self::Custom { .. }
+            | Self::Datum { .. }
+            | Self::Placed { .. }
+            | Self::Construction { .. }
+            | Self::Sketch { .. } => {}
+        }
+    }
+}
+
+impl GeoRef {
+    /// See [`PlaneRef::walk_names`].
+    pub(crate) fn walk_names<'a>(&'a self, f: &mut dyn FnMut(&'a str), depth: usize) {
+        if depth >= 64 {
+            return;
+        }
+        match self {
+            Self::Edge { name, .. } | Self::Face { name, .. } => name.iter().for_each(|name| f(name)),
+            Self::PlacedEdge { name, .. } => f(name),
+            Self::Vertex { edges, .. } => edges.iter().flatten().for_each(|name| f(name)),
+            Self::Plane { plane } => plane.walk_names(f, depth + 1),
+            Self::Snap { of, .. } => of.walk_names(f, depth + 1),
+            Self::Point { .. }
+            | Self::Datum { .. }
+            | Self::Origin
+            | Self::World { .. }
+            | Self::Axis { .. }
+            | Self::ConstructPoint { .. }
+            | Self::SketchPoint { .. }
+            | Self::SketchCurve { .. }
+            | Self::SketchPlane { .. } => {}
+        }
+    }
+}
+
 /// Construction axes and points: the expressions of the planes they are built from (and a point
 /// along a path's distance), and their feature and geometry references. Copies still remap
 /// sketch ids and persistent topology names through their geometry (`Feature::remap_clone`).

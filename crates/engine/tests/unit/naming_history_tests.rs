@@ -1217,15 +1217,13 @@ fn numbered_pieces_keep_their_numbers_when_a_dimension_changes() {
     }
 }
 
-/// Which way each session's numbered pieces are counted: the feature that keeps it, the pieces, and the two flat
-/// faces it is held against.
-fn kept_counts(s: &Session) -> Vec<(u64, String, [String; 2])> {
-    s.doc.features.iter().flat_map(|f| f.piece_axes.iter().map(|a| (f.id, a.pieces.clone(), a.faces.clone()))).collect()
+/// The numbered pieces whose direction is kept: the feature that keeps it, and the pieces.
+fn kept_counts(s: &Session) -> Vec<(u64, String)> {
+    s.doc.features.iter().flat_map(|f| f.piece_axes.iter().map(|a| (f.id, a.pieces.clone()))).collect()
 }
 
-/// #38805: the direction the pieces are counted along is held against two flat faces of the body, so it turns with
-/// it. The tube's sketch goes from XY onto YZ (its x along y, its y along z, its height along x), is resized there,
-/// and comes back.
+/// #38805: the direction the pieces are counted along turns with the body. The tube's sketch goes from XY onto YZ
+/// (its x along y, its y along z, its height along x), is resized there, and comes back.
 #[test]
 fn numbered_pieces_keep_their_numbers_when_the_body_turns_and_changes_size() {
     let (upright, turned) = ([0, 1, 2], [1, 2, 0]);
@@ -1248,8 +1246,7 @@ fn numbered_pieces_keep_their_numbers_when_the_body_turns_and_changes_size() {
 #[test]
 fn the_way_numbered_pieces_are_counted_is_saved_and_survives_undo() {
     let upright = [0, 1, 2];
-    let corner = "F8:blend(F6:side:l4|F6:top)#[F6:top]".to_string();
-    let count = vec![(8, corner, ["F6:side:l1".to_string(), "F6:side:l2".to_string()])];
+    let count = vec![(8, "F8:blend(F6:side:l4|F6:top)#[F6:top]".to_string())];
     let mut s = tube_with_corner_pieces();
     assert_eq!(kept_counts(&s), count);
     assert!(!s.is_dirty(), "opening is no change");
