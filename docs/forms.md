@@ -478,7 +478,8 @@ to Points, Edges or Faces (with All it stays on All), so the other tools work on
 on the star points for example. Points that cannot be picked, such as the fixed rim of a Form
 Surface, are left out, and are not marked either, so a count can be higher than the marks you
 see. While the check is on and its section open, the counts and marks follow every edit (a drag
-when it ends). Folding the section stops the check and takes the marks away until it is opened
+when it ends; while a Shift-drag extrudes, the marks wait for its end, as the new faces change
+what they mark). Folding the section stops the check and takes the marks away until it is opened
 again, so a large cage costs nothing while you do not look; **Hide cage check** turns it off.
 The check adds no Undo step.
 

@@ -51,8 +51,8 @@ fn pickable(app: &SolveApp, form: &solidcraft_engine::forms_prototype::Form, id:
 }
 
 /// Runs the check again when the Form changed since the report (`source_revision`, which every
-/// edit raises), while it is on; `show` calls it, so only while the section is open. A drag only
-/// moves points, so it waits for the drag to end.
+/// edit raises), while it is on; `show` calls it, so only while the section is open. It waits for
+/// a drag to end, which would otherwise run it every frame.
 fn refresh(app: &mut SolveApp) {
     if !app.forms_prototype.cage_check.on {
         return;
@@ -89,13 +89,14 @@ fn refresh(app: &mut SolveApp) {
 
 /// The marks to draw, while the check is on, its section drawn in this pass or the last (the view
 /// may be drawn before the card) and its report good and made for the Form as it is. A closed
-/// section's report is not kept up to date, so it marks nothing; a drag only moves points, so the
-/// report it outdates still marks the right ones.
+/// section's report is not kept up to date, so it marks nothing. A drag that moves points leaves
+/// the report it outdates marking the right ones; an extrusion adds faces and edges while the drag
+/// goes on, so its marks wait for the report after it.
 pub(super) fn marks<'a>(app: &'a SolveApp, ctx: &egui::Context) -> Option<&'a Marks> {
     let state = &app.forms_prototype.cage_check;
     let stamp = app.session.forms_prototype.as_ref()?.source_revision();
-    let dragging = app.forms_prototype.drag.is_some() || app.forms_prototype.gizmo_drag.is_some();
-    let current = matches!(&state.report, Some((at, Ok(_))) if *at == stamp || dragging);
+    let moving = (app.forms_prototype.drag.is_some() || app.forms_prototype.gizmo_drag.is_some()) && !extrusion::active(app);
+    let current = matches!(&state.report, Some((at, Ok(_))) if *at == stamp || moving);
     let shown = state.shown_at.is_some_and(|at| at + 1 >= ctx.cumulative_pass_nr());
     (state.on && shown && current).then_some(&state.marks)
 }
@@ -198,8 +199,10 @@ fn select(app: &mut SolveApp, kind: Kind) {
         Kind::NGons => (Pick::Face, report.n_gons.iter().map(|n_gon| Element::Face(n_gon.face)).collect()),
         Kind::Free => (Pick::Edge, report.free_edges.iter().map(|&edge| Element::Edge(edge)).collect()),
     };
+    // A region still being worked out was drawn before this click: it must not replace the set,
+    // also when Select leaves the selection and the filter as they were.
+    selection::cancel_region_work(app);
     if app.forms_prototype.pick != Pick::All && app.forms_prototype.pick != pick {
-        selection::cancel_region_work(app);
         app.forms_prototype.selection = Default::default();
         app.forms_prototype.pick = pick;
     }
@@ -412,5 +415,116 @@ mod tests {
         assert!(!marked.stars.contains(&corner));
         select(&mut h.app, Kind::Stars);
         assert_eq!(h.app.forms_prototype.selected.len(), 7);
+    }
+
+    #[test]
+    fn marks_stay_while_a_point_is_dragged_and_wait_while_an_extrusion_drag_changes_the_cage() {
+        // A flat sheet of 2 by 2 faces without subdivision: its 8 rim edges are free, in one rim.
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[20,20,1],"segments":[2,2,1],"levels":0})).unwrap();
+        fit(&mut app);
+        let proj = crate::viewport::projection(&app, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0)));
+        let ctx = egui::Context::default();
+        app.forms_prototype.cage_check.on = true;
+        app.forms_prototype.cage_check.shown_at = Some(ctx.cumulative_pass_nr());
+        refresh(&mut app);
+        let Some((_, Ok(report))) = &app.forms_prototype.cage_check.report else { panic!("no report") };
+        assert_eq!((report.free_edges.len(), report.open_rims), (8, 1));
+        let before: BTreeSet<[usize; 2]> = report.free_edges.iter().copied().collect();
+        let edge = report.free_edges[0];
+        let stamp = |app: &SolveApp| app.session.forms_prototype.as_ref().unwrap().source_revision();
+
+        // Dragging a point only moves it: the report it outdates still marks the right edges.
+        app.forms_prototype.pick = Pick::Vertex;
+        let start = proj.to_screen(app.session.forms_prototype.as_ref().unwrap().surface.vertices[edge[0]]).unwrap();
+        assert_eq!(surface::nearest(&app, &proj, start), Some(Element::Vertex(edge[0])));
+        let reported = stamp(&app);
+        begin_drag(&mut app, &proj, start, egui::Modifiers::NONE);
+        pull(&mut app, start + egui::vec2(30.0, -20.0));
+        assert!(app.forms_prototype.drag.is_some());
+        assert_ne!(stamp(&app), reported, "the point moved");
+        assert_eq!(marks(&app, &ctx).map(|marks| marks.free.len()), Some(8));
+        app.forms_prototype.drag = None;
+        refresh(&mut app);
+
+        // Shift-dragging a free edge extrudes it: the worker installs the new wall while the drag
+        // goes on, which the report from before does not know.
+        app.forms_prototype.pick = Pick::Edge;
+        app.forms_prototype.elements = [Element::Edge(edge)].into();
+        selection::sync(&mut app);
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let start = proj.to_screen((form.surface.vertices[edge[0]] + form.surface.vertices[edge[1]]) * 0.5).unwrap();
+        let faces = form.cage.faces.len();
+        begin_drag_hit(&mut app, &proj, start, egui::Modifiers::SHIFT, Element::Edge(edge));
+        assert!(app.forms_prototype.drag.as_ref().unwrap().extrude);
+        pull_with_modifiers(&mut app, start + egui::vec2(30.0, -20.0), egui::Modifiers::SHIFT);
+        extrusion::flush_for_test(&mut app, &ctx).unwrap();
+        assert!(app.forms_prototype.drag.is_some() && extrusion::active(&app));
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().cage.faces.len(), faces + 1, "{:?}", app.status);
+        assert!(marks(&app, &ctx).is_none(), "the report from before the extrusion marks the cage before it");
+
+        // Released, the gesture finishes and the next run marks the free edges as they are now:
+        // the extruded edge has two faces, the wall three free edges of its own (8 - 1 + 3).
+        app.forms_prototype.drag = None;
+        assert!(extrusion::release(&mut app));
+        extrusion::flush_for_test(&mut app, &ctx).unwrap();
+        assert!(!extrusion::active(&app));
+        refresh(&mut app);
+        let Some((_, Ok(report))) = &app.forms_prototype.cage_check.report else { panic!("no report") };
+        let after: BTreeSet<[usize; 2]> = report.free_edges.iter().copied().collect();
+        assert_eq!((after.len(), report.open_rims), (10, 1));
+        assert_ne!(after, before);
+        assert_eq!(marks(&app, &ctx).map(|marks| &marks.free), Some(&after));
+    }
+
+    #[test]
+    fn select_drops_a_region_selection_still_being_worked_out() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("form.prototype.create", &json!({"primitive":"box","levels":1})).unwrap();
+        fit(&mut app);
+        live_cad::install_for_test(&mut app);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+        let proj = crate::viewport::projection(&app, rect);
+        app.viewport.rect = Some(rect);
+        let ctx = egui::Context::default();
+        app.forms_prototype.cage_check.on = true;
+        app.forms_prototype.cage_check.shown_at = Some(ctx.cumulative_pass_nr());
+        refresh(&mut app);
+        app.forms_prototype.pick = Pick::Vertex;
+        select(&mut app, Kind::Stars);
+        let stars = app.forms_prototype.elements.clone();
+        assert_eq!(stars.len(), 8);
+
+        // A box drawn over an empty corner of the view and released: its query waits for the
+        // region worker, with the star points as the selection it started from.
+        let start = rect.left_top() + egui::vec2(5.0, 5.0);
+        assert!(selection::begin_region(&mut app, &proj, start, egui::Modifiers::NONE));
+        let end = start + egui::vec2(60.0, 50.0);
+        let raw = egui::RawInput {
+            screen_rect: Some(rect),
+            focused: true,
+            events: vec![
+                egui::Event::PointerMoved(end),
+                egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ],
+            ..Default::default()
+        };
+        let _ = crate::test_support::frame(&ctx, raw, |ui| {
+            let response = ui.interact(rect, ui.scope_id().with("cage_check_test_view"), egui::Sense::click());
+            let input = crate::navigation::handle(&mut app, ui, rect, &response, crate::navigation::NavCaps::MODEL);
+            assert!(selection::region_pointer(&mut app, ui, &proj, &input, false));
+        });
+        assert!(selection::region_busy(&app));
+
+        // Select on the star points again, before the worker answers: the selection and the
+        // filter stay as they were, and the region, drawn earlier, must not replace them.
+        select(&mut app, Kind::Stars);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while selection::region_busy(&app) {
+            assert!(std::time::Instant::now() < deadline, "the region worker did not answer");
+            selection::poll_region(&mut app, &ctx, &proj, false);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(app.forms_prototype.elements, stars);
     }
 }
