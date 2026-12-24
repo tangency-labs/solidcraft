@@ -1480,16 +1480,20 @@ fn rail_edgeuse_intersect(
 /// The side edge parameters the search for a rail's end tries, in order. `defaults` are the
 /// radius-based guess and then the fixed fractions of the side edge; `corner_guess` is where the
 /// corner's section touches the side edge ([`corner_section_on_side_edge`]), tried first. At the
-/// corner's own side edge (`at_corner`) it takes the radius-based guess's place. On a side edge
-/// further along a chain every default stays after it, so the radius-based guess, which looked
-/// for the end there before the corner's section did, is still tried.
+/// corner's own side edge (`at_corner`) it takes the radius-based guess's place, where it is the
+/// section in the vertex's own plane ([`CornerContact::in_plane`]). On a side edge further along a
+/// chain every default stays after it, so the radius-based guess, which looked for the end there
+/// before the corner's section did, is still tried; so does it after a section the solve found off
+/// that plane, which can lie anywhere along the edge (#37468: 11 mm from a chamfer of 0.15, and
+/// from no other guess was the end found).
 fn rail_end_guesses(
-    corner_guess: Option<f64>,
+    corner_guess: Option<CornerGuess>,
     at_corner: bool,
     defaults: &[f64],
 ) -> impl Iterator<Item = f64> + '_ {
-    let skip = usize::from(at_corner && corner_guess.is_some());
+    let skip = usize::from(at_corner && corner_guess.is_some_and(|guess| guess.in_plane));
     corner_guess
+        .map(|guess| guess.t)
         .into_iter()
         .chain(defaults.iter().skip(skip).copied())
 }
@@ -1521,6 +1525,26 @@ fn rail_surface_point(
     with_out_of_bounds_enabled_in_place(base, || base.evaluate_point(k, uv))
 }
 
+/// Where a corner's section touches a support ([`corner_section_contact`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CornerContact {
+    /// The contact.
+    pub(crate) point: Point3,
+    /// Whether it lies in the plane through the vertex normal to the edge there, within the
+    /// solver's tolerance. The solve lets that plane move where it finds no section in it
+    /// (`FilletSolver::point_on_plane_solve`), and the section is then another station's.
+    pub(crate) in_plane: bool,
+}
+
+/// Where a corner's section touches a side edge ([`corner_section_on_side_edge`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CornerGuess {
+    /// The side edge's parameter there.
+    t: f64,
+    /// [`CornerContact::in_plane`].
+    in_plane: bool,
+}
+
 /// Where the rolling ball in the normal section at the vertex touches one support.
 /// The end topology also needs this point to size a continuation along a tangent seam.
 pub(crate) fn corner_section_contact(
@@ -1529,7 +1553,7 @@ pub(crate) fn corner_section_contact(
     target: &mut Brep,
     vertex: Option<VertexId>,
     rail_index: usize,
-) -> Result<Option<Point3>> {
+) -> Result<Option<CornerContact>> {
     let (Some(vertex), Some(edgeuse)) = (vertex, ops.solver().edgeuse(0)?) else {
         return Ok(None);
     };
@@ -1571,11 +1595,19 @@ pub(crate) fn corner_section_contact(
     } else {
         SrfIndex::Second
     };
-    let contact = rail
+    let point = rail
         .surface
         .base_surface()
         .evaluate_point(k, section.uv_pos(srf))?;
-    Ok(Some(contact))
+    // (the section's own point and tangent: `edge_section`)
+    let jet = curve.evaluate(k, t, 1, true, false)?;
+    let in_plane = match (jet.first(), jet.get(1)) {
+        (Some(&at), Some(&tangent)) => {
+            (point - at).dot(tangent.unitize()?).abs() <= ops.solver().approx_tol_3d
+        }
+        _ => false,
+    };
+    Ok(Some(CornerContact { point, in_plane }))
 }
 
 /// Where the round of `ops`'s edge touches `side_edge` at the corner `vertex`: the rail
@@ -1596,7 +1628,7 @@ fn corner_section_on_side_edge(
     rail_index: usize,
     side_edge: EdgeId,
     interval: &Extent1d,
-) -> Result<Option<f64>> {
+) -> Result<Option<CornerGuess>> {
     let Some(contact) = corner_section_contact(k, ops, target, vertex, rail_index)? else {
         return Ok(None);
     };
@@ -1607,7 +1639,7 @@ fn corner_section_on_side_edge(
         k,
         interval,
         SolverOperation::Minimize,
-        contact,
+        contact.point,
         ops.solver().approx_tol_3d,
         SolutionRequested::Single,
         &GlobalPointSolveOptions::<ObjectHandle>::default(),
@@ -1615,7 +1647,11 @@ fn corner_section_on_side_edge(
     if sols.len() != 1 {
         return Ok(None);
     }
-    sols.get(0).map(|sol| sol.start.param(0)).transpose()
+    let t = sols.get(0).map(|sol| sol.start.param(0)).transpose()?;
+    Ok(t.map(|t| CornerGuess {
+        t,
+        in_plane: contact.in_plane,
+    }))
 }
 
 // ---- sm_SrfSrfIntersection --------------------------------------------------------------
@@ -7349,17 +7385,21 @@ mod tests {
     #[test]
     fn a_side_edge_chain_keeps_every_default_guess_after_the_corner_section() {
         let defaults = [0.4, 0.05, 0.1, 0.23, 0.5, 0.77, 0.9, 0.95, 0.99];
+        let corner = |in_plane| Some(CornerGuess { t: 0.7, in_plane });
         // further along a chain: the corner's guess first, then all nine defaults, the
         // radius-based one included
-        let chain: Vec<f64> = rail_end_guesses(Some(0.7), false, &defaults).collect();
+        let chain: Vec<f64> = rail_end_guesses(corner(true), false, &defaults).collect();
         assert_eq!(chain.len(), 10);
         assert_eq!(chain[0], 0.7);
         assert_eq!(chain[1..], defaults);
         // at the corner's own side edge it takes the radius-based guess's place
-        let at_corner: Vec<f64> = rail_end_guesses(Some(0.7), true, &defaults).collect();
+        let at_corner: Vec<f64> = rail_end_guesses(corner(true), true, &defaults).collect();
         assert_eq!(at_corner.len(), 9);
         assert_eq!(at_corner[0], 0.7);
         assert_eq!(at_corner[1..], defaults[1..]);
+        // a section found off the vertex's own plane can lie anywhere: the radius-based guess stays
+        let off_plane: Vec<f64> = rail_end_guesses(corner(false), true, &defaults).collect();
+        assert_eq!(off_plane, chain);
         // without a corner guess the defaults are tried as they are, on either edge
         for edge in [false, true] {
             let none: Vec<f64> = rail_end_guesses(None, edge, &defaults).collect();

@@ -2542,6 +2542,7 @@ mod shell_blind_beside_through_hole_saved;
 mod shell_lost_pocket_saved;
 mod shelled_ball_saved;
 mod short_pin_under_a_blend;
+mod small_chamfer_on_a_steep_flat_saved;
 mod solid_sweep_saved;
 mod sphere_lens;
 mod spiral_join;
