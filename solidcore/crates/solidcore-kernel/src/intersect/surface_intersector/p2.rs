@@ -817,13 +817,23 @@ impl SurfaceIntersector<'_> {
                     )?;
                 }
 
+                let mut parallel = false;
                 if let Some([a, b, c, d]) = found {
                     // the values of the parallel point (no previous point: no
                     // further recursion)
                     let uvs_found = [Point2::new(a, b), Point2::new(c, d)];
+                    let traced = point.clone();
                     point.point_type = IntersectionPointType::Unknown;
                     self.compute_point_values(k, uvs_found, point, None, None)?;
+                    // Not upstream (#38848): not one two curves pass on either side
+                    if curves_pass_beside(point, self.this_approx_tol_3d) {
+                        *point = traced;
+                    } else {
+                        parallel = true;
+                    }
+                }
 
+                if parallel {
                     // opposite tangents: invert and recompute the UV tangents
                     if prev.crv_deriv().dot(point.crv_deriv()) < 0.0 {
                         point.curve_pv[1] = -point.curve_pv[1];
@@ -2112,6 +2122,71 @@ fn set3<T>(a: &mut [T; 3], i: usize, v: T) {
 fn is_tangent_refusal(e: &SolidError) -> bool {
     e.intersect_failure() == Some(&IntersectFailure::Tangent)
         && e.cause().is_none_or(is_tangent_refusal)
+}
+
+/// The least ratio of the two curvatures below which [`curves_pass_beside`] takes the
+/// contact for one curve: `tan^2 15`, two lines meeting at 30 degrees, the angle below which
+/// the tangent curve pass takes two directions for one line.
+const ONE_CURVE_RATIO: f64 = 0.071_796_769_724_490_8;
+
+/// Not upstream (#38848): whether the surfaces only come near each other at `point`, where
+/// their normals are parallel, and their intersection is two curves that pass it on either
+/// side, each farther from it than `tol`.
+///
+/// Near such a point the gap between the surfaces is `g + (k1 x^2 + k2 y^2) / 2`, with `k1` and
+/// `k2` of opposite sign, so they meet in the two halves of a hyperbola, `sqrt(2 |g| / |k|)`
+/// from the point (`k` the one whose sign is not `g`'s). A gap far inside the tolerance leaves
+/// them far apart: two cylinders of radius 7 that miss touching by 3e-6 cross in curves
+/// 0.013 apart. A trace that takes the point for one of its curve goes straight on to the
+/// other curve, and which traces do depends on where they start.
+///
+/// `false` where the two directions lie within 30 degrees of one line: the surfaces then run
+/// along each other, as a round does along its rail, and the point is one of that curve.
+fn curves_pass_beside(point: &TsectPnt, tol: f64) -> bool {
+    if point.point_type != IntersectionPointType::Singularity {
+        return false;
+    }
+    let normal = point.srf_norm(SrfIndex::First);
+    let e1 = point.srf_du(SrfIndex::First).unitize_or_z();
+    let e2 = normal.cross(e1);
+    // each surface's second derivatives of its height along `normal` over that tangent plane
+    let bend = |s: SrfIndex| -> Option<[f64; 3]> {
+        let (du, dv) = (point.srf_du(s), point.srf_dv(s));
+        let (a, b, c, d) = (du.dot(e1), dv.dot(e1), du.dot(e2), dv.dot(e2));
+        let det = a * d - b * c;
+        if det.abs() <= EFF_ZERO * (du.length_squared() + dv.length_squared()) {
+            return None;
+        }
+        let (l, m, n) = (
+            point.srf_duu(s).dot(normal),
+            point.srf_duv(s).dot(normal),
+            point.srf_dvv(s).dot(normal),
+        );
+        // the parameter steps of a unit step along `e1` and along `e2`
+        let (u1, v1, u2, v2) = (d / det, -c / det, -b / det, a / det);
+        Some([
+            l * u1 * u1 + 2.0 * m * u1 * v1 + n * v1 * v1,
+            l * u1 * u2 + m * (u1 * v2 + u2 * v1) + n * v1 * v2,
+            l * u2 * u2 + 2.0 * m * u2 * v2 + n * v2 * v2,
+        ])
+    };
+    let (Some(first), Some(second)) = (bend(SrfIndex::First), bend(SrfIndex::Second)) else {
+        return false;
+    };
+    let [xx, xy, yy] = [
+        first[0] - second[0],
+        first[1] - second[1],
+        first[2] - second[2],
+    ];
+    let mean = (xx + yy) / 2.0;
+    let spread = ((xx - yy) * (xx - yy) / 4.0 + xy * xy).sqrt();
+    let (low, high) = (mean - spread, mean + spread);
+    if !(low < 0.0 && high > 0.0 && (-low).min(high) >= ONE_CURVE_RATIO * (-low).max(high)) {
+        return false;
+    }
+    let gap = (point.srf_pos(SrfIndex::First) - point.srf_pos(SrfIndex::Second)).dot(normal);
+    let across = if gap > 0.0 { -low } else { high };
+    2.0 * gap.abs() > across * tol * tol
 }
 
 /// `ComputeSingularityPoint` (virtual) on points outside the arena: the basic
