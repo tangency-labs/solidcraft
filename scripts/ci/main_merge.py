@@ -33,7 +33,8 @@ With --linted it prints `linted=<url>` instead: the run in which this very commi
 adding approved-for-ci again need not lint it a second time. With --full-ci (the
 label full-ci was added) a pass of another commit counts only where the merge tooling can see it too:
 not for another commit with the same tree, and not for a merge of main on which Clippy passed by
-itself, whose skipped tests then read as tests still due. Reads GH_TOKEN from the environment for the API.
+itself, whose skipped tests then read as tests still due; that one also prints `again=<url>`, the
+pass not used. Reads GH_TOKEN from the environment for the API.
 """
 import argparse
 import json
@@ -209,13 +210,13 @@ def main():
             sha, carried = same_tree_run(a.repo, a.head, token, a.pr, a.head_repo, a.head_ref)
             if carried:
                 print(f"{a.head} has the tree of {sha}, which passed: {carried}", file=sys.stderr)
-        own_lint = token and not carried and a.full_ci and passing_run(a.repo, a.head, token, a.pr, a.head_repo, a.head_ref, LINT_PREFIX, "")
-        if own_lint:
-            print(f"{a.head} passed Clippy by itself, so its tests run too: {own_lint}", file=sys.stderr)
-        for change in merge_chain(a.base, a.head) if token and not carried and not own_lint else []:
+        for change in merge_chain(a.base, a.head) if token and not carried else []:
             carried = passing_run(a.repo, change, token, a.pr, a.head_repo, a.head_ref)
             if carried:
                 print(f"{a.head} merges main into {change}, which passed: {carried}", file=sys.stderr)
+                if a.full_ci and passing_run(a.repo, a.head, token, a.pr, a.head_repo, a.head_ref, LINT_PREFIX, ""):
+                    print(f"again={carried}")
+                    carried = ""
                 break
     except (subprocess.CalledProcessError, OSError, ValueError, KeyError) as e:
         print(f"not carried ({e})", file=sys.stderr)
