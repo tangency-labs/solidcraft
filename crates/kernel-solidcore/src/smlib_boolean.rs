@@ -75,12 +75,17 @@ mod smlib {
     const LOST: f64 = 1e-4;
 
     /// Whether `body`, the union of `pieces`, holds less than the largest of them, which no union
-    /// can: its faces were put together wrongly, however valid each is (#38360). A piece or a
-    /// union that cannot be measured says nothing here, nor do sheets, which have no volume.
+    /// can: its faces were put together wrongly, however valid each is (#38360). A union that
+    /// cannot be measured, though a piece of it can, encloses no volume and holds none of them
+    /// (solidcore#3780); a measurement that was stopped says nothing. A piece that cannot be
+    /// measured says nothing either, nor do sheets, which have no volume.
     fn lost_a_piece(body: &Body, pieces: &[&Body]) -> bool {
-        let Ok(volume) = body.measured_volume() else { return false };
         let largest = pieces.iter().filter_map(|p| p.measured_volume().ok()).fold(0.0, f64::max);
-        volume < largest * (1.0 - LOST)
+        match body.measured_volume() {
+            Ok(volume) => volume < largest * (1.0 - LOST),
+            Err(KernelError::Stopped(_)) => false,
+            Err(_) => largest > 0.0,
+        }
     }
 
     /// The refusal of a union that [`lost_a_piece`].
