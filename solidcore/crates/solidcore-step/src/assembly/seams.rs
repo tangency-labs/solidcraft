@@ -205,8 +205,7 @@ fn rims(face: &super::FaceB) -> Option<Vec<Vec<(u32, bool)>>> {
 /// centre `(ρ² + h² − b²) / 2ρ` from the axis, towards the arc: below zero here, zero for a
 /// sphere. An ellipse gives another value at each point.
 fn spindle_inner_sheet(profile: &BCurve, ax: &Axis, tol: f64) -> bool {
-    let ([Some(first), Some(last)], Ok(c), solidcore_record::brep::Natural::Range(a, b)) =
-        (ax.poles, CurveEval::new(profile), profile.natural())
+    let ([Some(first), Some(last)], Ok(c), solidcore_record::brep::Natural::Range(a, b)) = (ax.poles, CurveEval::new(profile), profile.natural())
     else {
         return false;
     };
@@ -2593,19 +2592,9 @@ impl Assembly<'_> {
             (false, true) => -1.0,
             _ => return Ok(false),
         };
-        let round_wall = |gi: usize| {
-            gi == fi
-                || self.faces.get(gi).is_some_and(|g| {
-                    matches!(g.surface, BSurface::Cylinder { .. } | BSurface::Cone { .. })
-                })
-        };
-        let holes_only = loops.iter().flatten().all(|(e, _)| {
-            users
-                .get(e)
-                .into_iter()
-                .flatten()
-                .all(|&(gi, _)| round_wall(gi))
-        });
+        let round_wall =
+            |gi: usize| gi == fi || self.faces.get(gi).is_some_and(|g| matches!(g.surface, BSurface::Cylinder { .. } | BSurface::Cone { .. }));
+        let holes_only = loops.iter().flatten().all(|(e, _)| users.get(e).into_iter().flatten().all(|&(gi, _)| round_wall(gi)));
         if spindle_inner_sheet(profile, &ax, self.tol) && !holes_only {
             return Ok(false);
         }

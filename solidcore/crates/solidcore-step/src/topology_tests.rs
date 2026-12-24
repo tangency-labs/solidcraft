@@ -3120,120 +3120,41 @@ fn a_spindle_torus_a_hair_from_a_horn_ends_its_form_where_its_tube_crosses_the_a
 /// through the axis and two square to it. The meridian is `ρ(z) = √(64 − z²) − 3` out from the
 /// axis. On this sheet ∂u × ∂v points towards the axis, so the curved face of the solid, facing
 /// away from it, has `.F.`; `same_sense` is what the file says.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the quarter's radius, worked out apart from the reader"
-)]
+#[allow(clippy::disallowed_methods, reason = "the quarter's radius, worked out apart from the reader")]
 fn barrel_quarter(same_sense: bool) -> Solid {
     let (big, small, h) = (3.0_f64, 8.0_f64, 2.0_f64);
     let rho = (small * small - h * h).sqrt() - big;
     let mut w = W::default();
-    let points = [
-        [0.0, 0.0, -h],
-        [0.0, 0.0, h],
-        [rho, 0.0, -h],
-        [rho, 0.0, h],
-        [0.0, rho, -h],
-        [0.0, rho, h],
-    ];
+    let points = [[0.0, 0.0, -h], [0.0, 0.0, h], [rho, 0.0, -h], [rho, 0.0, h], [0.0, rho, -h], [0.0, rho, h]];
     let [a0, a1, b0, b1, c0, c1] = points.map(|p| (w.vertex(p), p));
     let axis_line = w.line_edge(a0, a1, true, 1.0);
-    let (low_b, high_b) = (
-        w.line_edge(a0, b0, true, 1.0),
-        w.line_edge(a1, b1, true, 1.0),
-    );
-    let (low_c, high_c) = (
-        w.line_edge(a0, c0, true, 1.0),
-        w.line_edge(a1, c1, true, 1.0),
-    );
+    let (low_b, high_b) = (w.line_edge(a0, b0, true, 1.0), w.line_edge(a1, b1, true, 1.0));
+    let (low_c, high_c) = (w.line_edge(a0, c0, true, 1.0), w.line_edge(a1, c1, true, 1.0));
     let mut arc = |from: (u64, V), to: (u64, V), centre: V, z: V, x: V, r: f64| {
         let k = w.circle(centre, z, x, r);
         w.add(format!("EDGE_CURVE('',#{},#{},#{k},.T.)", from.0, to.0))
     };
-    let low_arc = arc(
-        b0,
-        c0,
-        [0.0, 0.0, -h],
-        [0.0, 0.0, 1.0],
-        [1.0, 0.0, 0.0],
-        rho,
-    );
+    let low_arc = arc(b0, c0, [0.0, 0.0, -h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], rho);
     let high_arc = arc(b1, c1, [0.0, 0.0, h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], rho);
-    let side_b = arc(
-        b0,
-        b1,
-        [-big, 0.0, 0.0],
-        [0.0, -1.0, 0.0],
-        [1.0, 0.0, 0.0],
-        small,
-    );
-    let side_c = arc(
-        c0,
-        c1,
-        [0.0, -big, 0.0],
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        small,
-    );
+    let side_b = arc(b0, b1, [-big, 0.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], small);
+    let side_c = arc(c0, c1, [0.0, -big, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], small);
     let placement = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
-    let torus = w.add(format!(
-        "TOROIDAL_SURFACE('',#{placement},{},{})",
-        real(big),
-        real(small)
-    ));
+    let torus = w.add(format!("TOROIDAL_SURFACE('',#{placement},{},{})", real(big), real(small)));
     let top = w.plane([0.0, 0.0, h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
     let bottom = w.plane([0.0, 0.0, -h], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
     let at_b = w.plane([0.0; 3], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
     let at_c = w.plane([0.0; 3], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
     let faces = [
-        (
-            torus,
-            same_sense,
-            vec![
-                (low_arc, true),
-                (side_c, true),
-                (high_arc, false),
-                (side_b, false),
-            ],
-        ),
-        (
-            top,
-            true,
-            vec![(high_b, true), (high_arc, true), (high_c, false)],
-        ),
-        (
-            bottom,
-            true,
-            vec![(low_c, true), (low_arc, false), (low_b, false)],
-        ),
-        (
-            at_b,
-            true,
-            vec![
-                (low_b, true),
-                (side_b, true),
-                (high_b, false),
-                (axis_line, false),
-            ],
-        ),
-        (
-            at_c,
-            true,
-            vec![
-                (axis_line, true),
-                (high_c, true),
-                (side_c, false),
-                (low_c, false),
-            ],
-        ),
+        (torus, same_sense, vec![(low_arc, true), (side_c, true), (high_arc, false), (side_b, false)]),
+        (top, true, vec![(high_b, true), (high_arc, true), (high_c, false)]),
+        (bottom, true, vec![(low_c, true), (low_arc, false), (low_b, false)]),
+        (at_b, true, vec![(low_b, true), (side_b, true), (high_b, false), (axis_line, false)]),
+        (at_c, true, vec![(axis_line, true), (high_c, true), (side_c, false), (low_c, false)]),
     ];
     let faces: Vec<u64> = faces
         .into_iter()
         .map(|(surface, sense, path)| {
-            let oes: Vec<u64> = path
-                .into_iter()
-                .map(|(e, forward)| w.oe(e, forward))
-                .collect();
+            let oes: Vec<u64> = path.into_iter().map(|(e, forward)| w.oe(e, forward)).collect();
             let bound = w.bound(&oes, true, true);
             w.face(&[bound], surface, sense)
         })
@@ -3249,33 +3170,17 @@ fn barrel_quarter(same_sense: bool) -> Solid {
 /// a quarter turn of `ρ(z)² / 2`: `V = π/4 ∫ (√(64 − z²) − 3)² dz` over −2…2, where
 /// `∫ (64 − z² + 9) dz = 292 − 16/3` and `∫ √(64 − z²) dz = 2√60 + 64 asin(1/4)`.
 #[test]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the closed form of the volume, worked out apart from the reader"
-)]
+#[allow(clippy::disallowed_methods, reason = "the closed form of the volume, worked out apart from the reader")]
 fn a_patch_of_a_spindle_torus_with_its_sense_from_out_of_the_tube_is_not_its_outside() {
-    let exact = std::f64::consts::FRAC_PI_4
-        * (292.0 - 16.0 / 3.0 - 6.0 * (2.0 * 60.0_f64.sqrt() + 64.0 * 0.25_f64.asin()));
+    let exact = std::f64::consts::FRAC_PI_4 * (292.0 - 16.0 / 3.0 - 6.0 * (2.0 * 60.0_f64.sqrt() + 64.0 * 0.25_f64.asin()));
     for same_sense in [false, true] {
         let s = barrel_quarter(same_sense);
         assert_eq!(s.brep.faces.len(), 5, "{same_sense}");
-        assert_eq!(
-            s.notes.iter().any(|n| n.contains("1 faces turned over")),
-            same_sense,
-            "{:?}",
-            s.notes
-        );
-        assert!(
-            !s.notes.iter().any(|n| n.contains("outside of their loops")),
-            "{:?}",
-            s.notes
-        );
+        assert_eq!(s.notes.iter().any(|n| n.contains("1 faces turned over")), same_sense, "{:?}", s.notes);
+        assert!(!s.notes.iter().any(|n| n.contains("outside of their loops")), "{:?}", s.notes);
         let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
         let volume = body.mass_properties(1e-6).unwrap().volume;
-        assert!(
-            (volume - exact).abs() < 1e-6 * exact,
-            "{same_sense}: {volume} vs {exact}"
-        );
+        assert!((volume - exact).abs() < 1e-6 * exact, "{same_sense}: {volume} vs {exact}");
     }
 }
 
