@@ -5132,71 +5132,92 @@ fn mitred_elbow(upright: &Body, level: &Body) -> Body {
 /// another vertex on it, or revolved with each tube's seam at one of those points. Each half,
 /// rounded or chamfered alone or with the other in one blend, is one face (the tubes' seams
 /// turned through one end of the half, its pieces joined), and Delete Face takes each off,
-/// both together giving back the elbow.
-#[test]
-fn a_mitred_elbows_halves_are_blended_and_deleted_as_one_face_each() {
+/// both together giving back the elbow. One elbow and one size: its 6 cases (the inner half, the
+/// outer and both, each rounded and chamfered). The four tests below are the 24 cases together.
+fn check_mitred_elbow_halves(revolved: bool, size: f64) {
     let rect = |u0: f64, u1: f64, v0: f64, v1: f64| Region2 {
         outer: Loop2::polygon(&[Vec2::new(u0, v0), Vec2::new(u1, v0), Vec2::new(u1, v1), Vec2::new(u0, v1)]),
         holes: vec![],
     };
     let up = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
     let flat = Plane { origin: Vec3::new(0.0, 0.0, 80.0), x: Vec3::X, y: -Vec3::Y };
-    let elbows = [
-        (
-            "cylinders",
-            mitred_elbow(&cylinder(Vec3::ZERO, Vec3::Z, 40.0, 120.0).unwrap(), &cylinder(Vec3::new(80.0, 0.0, 80.0), -Vec3::X, 40.0, 120.0).unwrap()),
-        ),
+    let (name, elbow) = if revolved {
         (
             "seams at the tangent points",
             mitred_elbow(
                 &revolve(&up, &[rect(0.0, 40.0, 0.0, 120.0)], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap(),
                 &revolve(&flat, &[rect(-40.0, 80.0, 0.0, 40.0)], Vec2::ZERO, Vec2::X, 2.0 * PI).unwrap().pop().unwrap(),
             ),
-        ),
-    ];
-    for (name, elbow) in &elbows {
-        assert!(elbow.validity().is_empty(), "{name}: {:?}", elbow.validity());
-        let r = elbow.record();
-        let mitre: Vec<usize> =
-            (0..r.edges.len()).filter(|e| crate::heal::edge_points(r, *e as u32).iter().all(|p| (p.x + p.z - 80.0).abs() < 1e-6)).collect();
-        // vertices at both tangent points
-        for y in [40.0, -40.0] {
-            let tip = Vec3::new(0.0, y, 80.0);
-            assert!(r.vertices.iter().any(|v| Vec3::from(v.point).dist(tip) < 1e-6), "{name}: no vertex at {tip:?}");
-        }
-        let mids: Vec<Vec3> = mitre.iter().map(|&e| crate::heal::edge_points(r, e as u32)[2]).collect();
-        let volume = measure(elbow).unwrap().volume;
-        for size in [5.0, 12.0] {
-            for (what, picks, rounds) in [
-                ("inner", mids.iter().copied().filter(|p| p.x > 1e-6).collect::<Vec<_>>(), 1),
-                ("outer", mids.iter().copied().filter(|p| p.x < -1e-6).collect(), 1),
-                ("both", mids.clone(), 2),
-            ] {
-                for (kind, blended) in [("fillet", fillet(elbow, &picks, size)), ("chamfer", chamfer(elbow, &picks, size / 2.0))] {
-                    let at = format!("{name}, {what} {kind} of {size}");
-                    let b = blended.unwrap_or_else(|e| panic!("{at}: {e}"));
-                    assert!(b.validity().is_empty(), "{at}: {:?}", b.validity());
-                    let made: Vec<usize> = b
-                        .history()
-                        .unwrap_or_else(|| panic!("{at}: no history"))
-                        .faces
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, f)| f.change == crate::history::Change::Generated)
-                        .map(|(i, _)| i)
-                        .collect();
-                    assert_eq!(made.len(), rounds, "{at}: {made:?}");
-                    for f in &made {
-                        let healed = delete_faces(&b, &[*f]).unwrap_or_else(|e| panic!("{at}, deleting face {f}: {e}"));
-                        assert!(healed.validity().is_empty(), "{at}, deleting face {f}: {:?}", healed.validity());
-                    }
-                    let healed = delete_faces(&b, &made).unwrap_or_else(|e| panic!("{at}, deleting all: {e}"));
-                    let got = measure(&healed).unwrap().volume;
-                    assert!(rel(got, volume) < 1e-6, "{at}, deleting all: volume {got}, the elbow's {volume}");
-                }
+        )
+    } else {
+        (
+            "cylinders",
+            mitred_elbow(&cylinder(Vec3::ZERO, Vec3::Z, 40.0, 120.0).unwrap(), &cylinder(Vec3::new(80.0, 0.0, 80.0), -Vec3::X, 40.0, 120.0).unwrap()),
+        )
+    };
+    let elbow = &elbow;
+    let mut cases = 0;
+    assert!(elbow.validity().is_empty(), "{name}: {:?}", elbow.validity());
+    let r = elbow.record();
+    let mitre: Vec<usize> =
+        (0..r.edges.len()).filter(|e| crate::heal::edge_points(r, *e as u32).iter().all(|p| (p.x + p.z - 80.0).abs() < 1e-6)).collect();
+    // vertices at both tangent points
+    for y in [40.0, -40.0] {
+        let tip = Vec3::new(0.0, y, 80.0);
+        assert!(r.vertices.iter().any(|v| Vec3::from(v.point).dist(tip) < 1e-6), "{name}: no vertex at {tip:?}");
+    }
+    let mids: Vec<Vec3> = mitre.iter().map(|&e| crate::heal::edge_points(r, e as u32)[2]).collect();
+    let volume = measure(elbow).unwrap().volume;
+    for (what, picks, rounds) in [
+        ("inner", mids.iter().copied().filter(|p| p.x > 1e-6).collect::<Vec<_>>(), 1),
+        ("outer", mids.iter().copied().filter(|p| p.x < -1e-6).collect(), 1),
+        ("both", mids.clone(), 2),
+    ] {
+        for (kind, blended) in [("fillet", fillet(elbow, &picks, size)), ("chamfer", chamfer(elbow, &picks, size / 2.0))] {
+            let at = format!("{name}, {what} {kind} of {size}");
+            let b = blended.unwrap_or_else(|e| panic!("{at}: {e}"));
+            assert!(b.validity().is_empty(), "{at}: {:?}", b.validity());
+            let made: Vec<usize> = b
+                .history()
+                .unwrap_or_else(|| panic!("{at}: no history"))
+                .faces
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.change == crate::history::Change::Generated)
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(made.len(), rounds, "{at}: {made:?}");
+            for f in &made {
+                let healed = delete_faces(&b, &[*f]).unwrap_or_else(|e| panic!("{at}, deleting face {f}: {e}"));
+                assert!(healed.validity().is_empty(), "{at}, deleting face {f}: {:?}", healed.validity());
             }
+            let healed = delete_faces(&b, &made).unwrap_or_else(|e| panic!("{at}, deleting all: {e}"));
+            let got = measure(&healed).unwrap().volume;
+            assert!(rel(got, volume) < 1e-6, "{at}, deleting all: volume {got}, the elbow's {volume}");
+            cases += 1;
         }
     }
+    assert_eq!(cases, 6);
+}
+
+#[test]
+fn a_mitred_elbows_halves_are_blended_by_5_and_deleted_as_one_face_each() {
+    check_mitred_elbow_halves(false, 5.0);
+}
+
+#[test]
+fn a_mitred_elbows_halves_are_blended_by_12_and_deleted_as_one_face_each() {
+    check_mitred_elbow_halves(false, 12.0);
+}
+
+#[test]
+fn a_revolved_mitred_elbows_halves_are_blended_by_5_and_deleted_as_one_face_each() {
+    check_mitred_elbow_halves(true, 5.0);
+}
+
+#[test]
+fn a_revolved_mitred_elbows_halves_are_blended_by_12_and_deleted_as_one_face_each() {
+    check_mitred_elbow_halves(true, 12.0);
 }
 
 /// A round built fast and not proved stays unchecked through a boolean whose result has its
