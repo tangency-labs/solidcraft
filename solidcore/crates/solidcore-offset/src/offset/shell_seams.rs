@@ -811,11 +811,9 @@ fn poles_clear_of_rims(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Placement>
     if surface.procedural_definition().is_some() {
         return leave(Leave::NotAClosedCone);
     }
+    let sphere = sphere.clone();
     let position = *sphere.base.position();
     let (centre, radius) = (position.origin(), sphere.radius());
-    // its normal points out exactly when the flags agree (`Sphere::evaluate_normal`), and the
-    // canonical sphere does not swap
-    let inside_out = sphere.base.swap_uv() != sphere.inside_out();
     let Some(fu) = face2::upward_faceuse(b, f)? else {
         return leave(Leave::NotABand);
     };
@@ -862,9 +860,50 @@ fn poles_clear_of_rims(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Placement>
             }
         }
     }
+    Ok(Placement::Turn(Box::new(sphere_placed(k, &sphere, x, y)?)))
+}
+
+/// `sphere` with its x and y axes along `x` and `y` (unit, square to each other), about the
+/// same centre and facing the same way: the same point set.
+fn sphere_placed(k: &Kernel, sphere: &Sphere, x: Vec3, y: Vec3) -> Result<Surface> {
+    // its normal points out exactly when the flags agree (`Sphere::evaluate_normal`), and the
+    // canonical sphere does not swap
+    let inside_out = sphere.base.swap_uv() != sphere.inside_out();
+    let radius = sphere.radius();
     let signed = if inside_out { -radius } else { radius };
-    let placed = Sphere::create_canonical(k, &Axis2Placement::new(centre, x, y), signed)?;
-    Ok(Placement::Turn(Box::new(Surface::from(placed))))
+    let at = Axis2Placement::new(sphere.base.position().origin(), x, y);
+    Ok(Surface::from(Sphere::create_canonical(k, &at, signed)?))
+}
+
+/// The surface of `face`, a sphere, placed about the axis through its centre along `axis`;
+/// `None` where it is no sphere, where it has a procedural definition, which it keeps, or where
+/// its axis is along `axis` already (within the kernel's angular tolerance).
+///
+/// # Errors
+///
+/// Those of the face and of the sphere's construction.
+pub(super) fn sphere_about(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    axis: Vec3,
+) -> Result<Option<Surface>> {
+    let Some(surface) = b.face(face)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let SurfaceKind::Sphere(sphere) = surface.kind() else {
+        return Ok(None);
+    };
+    let Ok([axis, x, y]) = axis.make_unit_ortho_vectors(None) else {
+        return Ok(None);
+    };
+    let sine = det::sin(k.tolerances.ang_tol_deg.to_radians());
+    if surface.procedural_definition().is_some()
+        || axis.cross(sphere.base.position().z_axis()).length() <= sine
+    {
+        return Ok(None);
+    }
+    sphere_placed(k, sphere, x, y).map(Some)
 }
 
 /// Whether restoring this chart by surface equality could also turn another toroidal
