@@ -573,7 +573,7 @@ pub struct ExportParams {
     /// The file to write. A multi-file plugin writes a zip for a .zip ending, otherwise a folder.
     #[serde(default)]
     pub path: Option<String>,
-    /// The format: stl, stla, obj, step, 3mf, 3mf-tagged, glb, usd, 3dm, urdf, mjcf, sdf or json,
+    /// The format: stl, stla, obj, osd, step, 3mf, 3mf-tagged, glb, usd, 3dm, urdf, mjcf, sdf or json,
     /// or a file name whose extension names it (a `.xml` path alone is not MJCF), or an installed
     /// exporter plugin as `plugin_id.entry` (`plugin.list`'s `exporters`). Default: from the path's
     /// extension; an extension SolidCraft does not write goes to the exporter plugin that claims it.
@@ -1505,7 +1505,7 @@ fn kicad_representation_schema(_: &mut SchemaGenerator) -> Schema {
 /// Open a file as the design: a SolidCraft design (`.sc`, or a `.solidcraft` design from an
 /// earlier release), a `.dxf` or `.svg` drawing (a new, unsaved design with an XY sketch, with
 /// the units and defaults of `sketch.insert_dxf` and `sketch.insert_svg`), a STEP, IGES,
-/// FreeCAD, Rhino, 3MF, STL, OBJ or glTF file (a new design holding the file as a component
+/// FreeCAD, Rhino, 3MF, STL, OBJ, SprutCAM OSD or glTF file (a new design holding the file as a component
 /// named after it, as `file.insert_step` and `file.insert_mesh` make), or a `.ply`, `.pcd`,
 /// `.e57`, `.xyz`, `.pts` or `.asc` point cloud (a new design holding it, as `pointcloud.insert`
 /// makes). The open design is replaced, unless it is not empty: the window opens the file in a
@@ -1556,6 +1556,11 @@ pub struct OpenParams {
     /// past the last, or a file or reader that cannot select, is refused. Default: every body.
     #[serde(default)]
     pub body_index: Option<usize>,
+    /// For a STEP file (`.step`, `.stp`) read by SolidCraft's own reader (ignored for other files):
+    /// true brings in its semantic PMI, datums and geometric tolerances, as model annotations on a
+    /// new annotation plane, as `file.insert_step` does. Default: false.
+    #[serde(default)]
+    pub pmi: Option<bool>,
     /// For an OpenUSD file only (refused for any other): what it brings in, `meshes` (its meshes
     /// as mesh bodies) or `exact` (its exact B-rep where it has one as B-rep bodies of an Import
     /// feature, its other meshes as mesh bodies). Default: meshes.
@@ -1969,6 +1974,9 @@ pub struct OpenedFile {
     /// saved-model cache, false when the file was imported afresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_reused: Option<bool>,
+    /// A STEP file opened with `pmi: true`: what of its semantic PMI came in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmi: Option<super::insert_step::PmiRead>,
     /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt;
     /// `"sketches"` when its sketches came in beside its solids, or alone when it has none;
     /// absent when its solids came in alone as one Import feature.
