@@ -1971,9 +1971,9 @@ fn chamfered_box_rounded(d: f64, r: f64) -> f64 {
 /// which reaches y = d, and the Mitre Turn at their shared vertex builds them in one session.
 /// Past it the rail runs past that edge's end onto the top face, where the round's end is cut
 /// by the chamfer and the top both: no side face holds the mitre's end there (a bare status
-/// 1001, "CalcFilletIntSideFace", before). The corner is refused for it, naming R = d, and
-/// noted as a pair of bands crossing past an end of the side edge, so the two rounds are built
-/// in turns. Each order builds the same solid, the closed form of
+/// 1001, `CalcFilletIntSideFace`, before). The session still fails there, and notes the two
+/// blends as a pair of bands crossing past an end of the side edge, so the two rounds are
+/// built in turns. Each order builds the same solid, the closed form of
 /// [`chamfered_box_rounded`], and so does the session up to R = d: the volume runs on
 /// continuously across R = d.
 #[test]
