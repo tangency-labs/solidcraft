@@ -21,8 +21,8 @@ use cad_geom::affine::{IDENTITY, translation_of};
 use cad_geom::travel_bound::{box_over_slide, gap_ceiling, gap_floor, moved_apart};
 use solidcraft_doc::joints::JointKind;
 use solidcraft_doc::{Mat, ModelBody, mat_inverse, mat_mul};
-use solidcraft_geom::Aabb3;
 use solidcraft_geom::mesh_distance::{TriangleSet, box_gap};
+use solidcraft_geom::{Aabb3, Vec3Geom};
 use solidcraft_kernel::PointClass;
 use solidcraft_kernel::api::record::Vec3;
 
@@ -306,7 +306,8 @@ fn may_leave_the_course(s: &Session, sweep: &Sweep) -> bool {
 
 /// A pair at one position.
 struct Point {
-    x: f64,
+    /// The position.
+    at: f64,
     /// The gap is at least and at most this.
     lo: f64,
     hi: f64,
@@ -322,7 +323,7 @@ impl Point {
             Seen::Gap(g) => (g.distance - g.off - SLACK, g.distance + g.off + SLACK),
             Seen::Unchecked => (f64::NEG_INFINITY, f64::INFINITY),
         };
-        Point { x, lo, hi, seen: Some(seen) }
+        Point { at: x, lo, hi, seen: Some(seen) }
     }
 
     fn close(&self, threshold: f64) -> Option<bool> {
@@ -390,7 +391,7 @@ impl Track {
 
     /// Adds a position in its place. A pair not followed past its first contact ends there.
     fn add(&mut self, point: Point, forward: bool, threshold: f64) {
-        let before = |p: &Point| if forward { p.x < point.x } else { p.x > point.x };
+        let before = |p: &Point| if forward { p.at < point.at } else { p.at > point.at };
         let at = self.points.partition_point(before);
         self.points.insert(at, point);
         if self.ignored
@@ -403,20 +404,20 @@ impl Track {
     /// The least the gap is between the positions `p` and `q`, below 0 where the two may overlap.
     fn floor(&self, course: &Course, p: &Point, q: &Point) -> f64 {
         let Some(rate) = self.rate else { return f64::NEG_INFINITY };
-        let floor = gap_floor(p.lo, q.lo, rate * (q.x - p.x).abs());
-        course.apart(&self.a, &self.b, p.x, q.x).map_or(floor, |apart| floor.max(apart - SLACK))
+        let floor = gap_floor(p.lo, q.lo, rate * (q.at - p.at).abs());
+        course.apart(&self.a, &self.b, p.at, q.at).map_or(floor, |apart| floor.max(apart - SLACK))
     }
 
     fn stretch(&self, course: &Course, aim: Aim, least: f64, p: &Point, q: &Point) -> Stretch {
         let Some(rate) = self.rate else { return Stretch::Open };
-        let travel = rate * (q.x - p.x).abs();
-        let mid = (p.x + q.x) / 2.0;
-        let fine = travel <= aim.tolerance || mid == p.x || mid == q.x;
+        let travel = rate * (q.at - p.at).abs();
+        let mid = (p.at + q.at) / 2.0;
+        let fine = travel <= aim.tolerance || mid == p.at || mid == q.at;
         let floor = self.floor(course, p, q);
         // Whether the pair may come too close in here, and whether the least gap may be in here by
         // more than the tolerance; it is never below 0.
         let near = floor < aim.threshold - 2.0 * SLACK;
-        let lower = floor.max(0.0) < least - aim.tolerance - p.off().max(q.off()) - 2.0 * SLACK;
+        let lower = floor.max(0.0) < least - aim.tolerance - 2.0 * SLACK;
         match (p.close(aim.threshold), q.close(aim.threshold)) {
             (None, None) => Stretch::Open,
             (None, _) | (_, None) if !near && !lower => Stretch::Settled,
@@ -438,14 +439,14 @@ impl Track {
         for two in self.points.windows(2) {
             let [p, q] = two else { continue };
             if let Stretch::Halve(why) = self.stretch(course, aim, least, p, q) {
-                out.push((why, (p.x + q.x) / 2.0));
+                out.push((why, (p.at + q.at) / 2.0));
             }
         }
         let first = self.first_least(least);
         if let Some([p, q]) = first.and_then(|k| self.points.get(k.checked_sub(1)?..=k))
-            && self.rate.is_some_and(|rate| rate * (q.x - p.x).abs() > aim.tolerance)
+            && self.rate.is_some_and(|rate| rate * (q.at - p.at).abs() > aim.tolerance)
         {
-            out.push((Halve::First, (p.x + q.x) / 2.0));
+            out.push((Halve::First, (p.at + q.at) / 2.0));
         }
         out
     }
@@ -473,8 +474,8 @@ impl Track {
                 continue;
             }
             // Each end is the position beside the last one too close: the true end lies between.
-            let beside = |k: Option<usize>| k.and_then(|k| self.points.get(k)).map_or(p.x, |p| p.x);
-            let end = if self.ignored { p.x } else { beside(Some(i + 1)) };
+            let beside = |k: Option<usize>| k.and_then(|k| self.points.get(k)).map_or(p.at, |p| p.at);
+            let end = if self.ignored { p.at } else { beside(Some(i + 1)) };
             run = Some([run.map_or_else(|| beside(i.checked_sub(1)), |[start, _]| start), end]);
         }
         too_close.extend(run);
@@ -485,15 +486,16 @@ impl Track {
             Some("some positions could not be measured")
         } else if open {
             Some("the measurements or the time ran out before every stretch was settled")
-        } else if off > aim.tolerance {
-            Some("measured on triangles that stand off the faces by more than the tolerance")
+        } else if off > aim.tolerance / 2.0 {
+            // The other half is left to the travel between two positions.
+            Some("measured on triangles that stand off the faces by more than half the tolerance")
         } else {
             None
         };
         Between {
             least: least.and_then(|least| {
                 let p = self.points.get(self.first_least(least)?)?;
-                Some((least, p.x, if let Some(Seen::Gap(g)) = p.seen { g.near } else { None }))
+                Some((least, p.at, if let Some(Seen::Gap(g)) = p.seen { g.near } else { None }))
             }),
             at_least: least.map(|least| if floor.is_nan() { 0.0 } else { floor.clamp(0.0, least) }),
             too_close,
@@ -557,7 +559,7 @@ impl Search<'_> {
             let Some(track) = tracks.get_mut(i) else { continue };
             let apart = self.course.apart(&track.a, &track.b, x, x).unwrap_or(0.0);
             if apart < MAX_CLEARANCE && track.least().is_some_and(|least| apart > threshold.max(least) + 2.0 * SLACK) {
-                track.add(Point { x, lo: apart - SLACK, hi: f64::INFINITY, seen: None }, forward, threshold);
+                track.add(Point { at: x, lo: apart - SLACK, hi: f64::INFINITY, seen: None }, forward, threshold);
             } else {
                 pairs.push((i, (track.a.clone(), track.b.clone())));
             }
@@ -709,9 +711,9 @@ fn state_of(track: Track, threshold: f64) -> PairState {
     for p in track.points {
         match p.seen {
             Some(seen) => {
-                st.observe(p.x, seen, threshold);
+                st.observe(p.at, seen, threshold);
             }
-            None => st.observe_clear(p.x),
+            None => st.observe_clear(p.at),
         }
     }
     st
@@ -766,8 +768,8 @@ impl MeshSides {
         if d.distance <= SLACK {
             return Seen::Overlap;
         }
-        for (outer, inner) in [((a, &of_a), &of_b), ((b, &of_b), &of_a)] {
-            match holds(outer, inner) {
+        for ((outer, bounds), inner) in [((a, &of_a), &of_b), ((b, &of_b), &of_a)] {
+            match holds(outer, bounds, inner) {
                 Some(true) => return Seen::Overlap,
                 Some(false) => {}
                 None => return Seen::Unchecked,
@@ -783,18 +785,15 @@ impl MeshSides {
         {
             return Some((set.clone(), *off));
         }
-        let (set, off) = if b.body.is_mesh() {
-            let (mesh, placed) = b.mesh_in_place();
-            (TriangleSet::try_from_indexed(&mesh.positions, &mesh.triangles, &mesh.tri_face, Some(&placed)).ok()?, 0.0)
-        } else {
-            if b.body.unmeshed_faces() > 0 {
-                return None;
-            }
-            let shown = b.display_tol();
-            let chord = (self.tolerance / 2.0).clamp(shown / 20.0, shown);
-            (TriangleSet::new(&b.body.mesh(&solidcraft_kernel::MeshTolerance::chord(chord)).ok()?), chord)
-        };
-        let set = Arc::new(set);
+        let own = b.body.is_mesh();
+        if !own && b.body.unmeshed_faces() > 0 {
+            return None;
+        }
+        // A mesh body gives its own triangles, whatever the tolerance.
+        let shown = b.display_tol();
+        let chord = (self.tolerance / 2.0).clamp(shown / 20.0, shown);
+        let set = Arc::new(TriangleSet::new(&b.body.mesh(&solidcraft_kernel::MeshTolerance::chord(chord)).ok()?));
+        let off = if own { 0.0 } else { chord };
         self.kept.insert(b.name.clone(), (b.body.clone(), set.clone(), off));
         Some((set, off))
     }
@@ -802,7 +801,7 @@ impl MeshSides {
 
 /// Whether the body `outer`, whose triangles are clear of `inner`'s, holds them. `None`: it cannot
 /// be told, since an open body has no inside.
-fn holds((outer, bounds): (&ModelBody, &TriangleSet), inner: &TriangleSet) -> Option<bool> {
+fn holds(outer: &ModelBody, bounds: &TriangleSet, inner: &TriangleSet) -> Option<bool> {
     let (out, within) = (bounds.bounds(), inner.bounds());
     if out.union(&within) != out {
         return Some(false);

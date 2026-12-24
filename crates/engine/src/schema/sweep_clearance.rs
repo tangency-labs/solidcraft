@@ -144,7 +144,8 @@ pub struct SweepClearanceParams {
     /// Follow every pair between the positions too, until its least gap over the whole sweep, and
     /// every stretch where it is closer than `clearance`, are known to this, in mm. More positions
     /// are measured where the gaps at two of them and the travel between do not rule a closer pass
-    /// out, so `step` may be coarse. Mesh bodies are then checked too, on their triangles. Left
+    /// out, so `step` may be coarse. The pair that comes nearest is then listed even when it stays
+    /// farther apart than `clearance`, and mesh bodies are checked too, on their triangles. Left
     /// out: only the positions `step` names are measured.
     #[serde(default, deserialize_with = "gap_tolerance")]
     #[schemars(schema_with = "gap_tolerance_schema")]
@@ -281,7 +282,10 @@ pub struct SweepPair {
     pub min_clearance_at_least: Option<f64>,
     /// With `gap_tolerance`: every stretch of the sweep where they overlap or are closer than
     /// `clearance`, `[first, last]` in sweep order. Each end is the clear position next to it, at
-    /// most `gap_tolerance` of travel outside the true one.
+    /// most `gap_tolerance` of travel outside the true one. Two with a short free stretch between
+    /// them may be given as one. One no longer than `gap_tolerance`, in which the gap goes below
+    /// `clearance` by less than half of it, may be missing: `min_clearance_at_least` is then below
+    /// `clearance`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub too_close: Option<Vec<[f64; 2]>>,
     /// With `gap_tolerance`: whether the least gap and the stretches are known to it.

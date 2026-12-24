@@ -408,6 +408,21 @@ fn a_gap_tolerance_finds_the_least_gap_between_the_positions() {
     assert_eq!(before, s.doc.to_json(), "the design is not changed");
 }
 
+/// Without `gap_tolerance` the reply says what it always said, no more: these keys and this note.
+#[test]
+fn without_a_gap_tolerance_the_reply_has_nothing_new() {
+    let mut s = carriage_past_a_post();
+    let r = past_the_post(&mut s, 30.0, json!({"clearance": 20}));
+    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<std::collections::BTreeSet<_>>();
+    let set = |names: &[&str]| names.iter().map(|n| (*n).to_string()).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(keys(&r), set(&["pairs", "steps", "pairs_tested", "pairs_culled", "measurements", "elapsed_ms", "sampling"]), "{r}");
+    let pair_keys = ["a", "b", "min_clearance", "at", "from", "to", "overlap_intervals", "first_contact", "unchecked_steps"];
+    assert_eq!(keys(&r["pairs"][0]), set(&pair_keys), "{r}");
+    let note = "Measured only at the 5 positions tried, at most 30 mm apart: a closer pass between two positions is not ruled out.";
+    assert_eq!(r["sampling"], note);
+    assert_eq!(past_the_post(&mut s, 30.0, json!({"clearance": 20, "gap_tolerance": null}))["pairs"], r["pairs"]);
+}
+
 /// With a clearance of 0 nothing is too close, and the pair's boxes never meet: its least gap is
 /// given all the same, when it is asked for. Without `gap_tolerance` there is no pair, as before.
 #[test]
@@ -515,17 +530,34 @@ fn a_mesh_body_is_measured_on_its_triangles() {
     let mut s = crate::session();
     block(&mut s, "Carriage", "Block", 0.0);
     run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Scan"}));
     run(&mut s, "file.insert_mesh", json!({"path": path.to_string_lossy()}));
+    run(&mut s, "component.activate", json!({"component": 0}));
     let _ = std::fs::remove_dir_all(&dir);
     let mesh = s.world_state().unwrap().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).unwrap();
     assert_eq!(past_the_post(&mut s, 30.0, json!({"clearance": 20}))["pairs"], json!([]));
-    let r = past_the_post(&mut s, 25.0, json!({"clearance": 4, "gap_tolerance": 0.01}));
-    let p = pair(&r, "Block", &mesh);
-    assert!((f(&p["min_clearance"]) - 3.0).abs() <= 0.01 && f(&p["min_clearance_at_least"]) >= 2.98, "{p}");
-    assert_eq!((&p["exact"], &p["certain"]), (&json!(false), &json!(true)), "{p}");
     // Within 4 mm while the cubes are within √(4² - 3²) = 2.646 of each other along x: from
-    // 40 - 2.646 - 10 to 46 + 2.646.
+    // 40 - 2.646 - 10 to 46 + 2.646. So it is with the mesh body slid the other way.
     let half = 7.0_f64.sqrt();
-    let close = stretches(p);
-    assert!(close.len() == 1 && (close[0][0] - (30.0 - half)).abs() <= 0.03 && (close[0][1] - (46.0 + half)).abs() <= 0.03, "{p}");
+    for (moved, direction) in [("Carriage", 1), ("Scan", -1)] {
+        let o = occurrence(&s, moved);
+        let p = json!({"occurrence": o, "direction": [direction, 0, 0], "from": 0, "to": 100, "step": 25, "clearance": 4, "gap_tolerance": 0.01});
+        let r = run(&mut s, SWEEP, p);
+        let p = pair(&r, if moved == "Scan" { &mesh } else { "Block" }, if moved == "Scan" { "Block" } else { &mesh });
+        assert!((f(&p["min_clearance"]) - 3.0).abs() <= 0.005 && (2.99 - 1e-5..=3.0).contains(&f(&p["min_clearance_at_least"])), "{p}");
+        assert_eq!((&p["exact"], &p["certain"]), (&json!(false), &json!(true)), "{p}");
+        let close = stretches(p);
+        assert!(close.len() == 1 && (close[0][0] - (30.0 - half)).abs() <= 0.03 && (close[0][1] - (46.0 + half)).abs() <= 0.03, "{p}");
+    }
+}
+
+/// Only a slide is followed between its positions so far: a joint that turns is refused rather
+/// than answered with a sweep that is never certain.
+#[test]
+fn a_gap_tolerance_on_a_joint_that_turns_is_refused() {
+    let mut s = hinge();
+    let b = occurrence(&s, "B");
+    let p = json!({"occurrence": b, "joint": "Hinge", "from": 0, "to": 40, "step": 20, "gap_tolerance": 0.01});
+    let e = s.execute(SWEEP, &p).unwrap_err().to_string();
+    assert!(e.contains("this joint turns"), "{e}");
 }
