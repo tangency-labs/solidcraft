@@ -16660,7 +16660,7 @@ fn a_flange_on_a_lapped_wall_saved_by_0_70_0_stays_on_that_wall() {
         std::fs::write(&path, file).unwrap();
         let mut opened = Session::default();
         run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
-        let mut rebuilt = Session::new(opened.doc.clone());
+        let mut rebuilt = Session::new((*opened.doc).clone());
         for (how, s) in [("as saved", &mut opened), ("built again", &mut rebuilt)] {
             assert!(s.model.results.iter().all(|r| r.error.is_none()), "{name} {how}: {:?}", s.model.results);
             let read = run(s, "inspect.measure", json!({}));
