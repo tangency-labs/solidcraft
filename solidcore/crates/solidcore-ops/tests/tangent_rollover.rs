@@ -8667,17 +8667,18 @@ mod strip_step {
     /// clear of the section is not certified there, the end is not planned, and the outcome is
     /// main's. 1e-4 past the radius the arc is 1.06e-4 off, the end is planned, and the body is
     /// the definition's.
+    ///
+    /// With the strip held as one face (own1u) main's outcome was `CornerEdgesNotComputed`. That
+    /// corner now waits for the round's end, which is then solved, so the body is the
+    /// definition's here too. Its volume is own1's 1e-4 past the radius, 30298.43512, and what
+    /// the round takes off between the two radii (9.9e-5 apart): the volume falls about as the
+    /// radius squared, by 0.21943 from there to radius 1 (30298.21570), so by 3.54 to 3.65 for
+    /// each mm there, 0.00035 to 0.00036 here: 30298.43548.
     #[test]
     fn an_end_face_within_the_tolerance_of_a_ball_section_at_the_smooth_edge_is_built_as_on_main() {
         use solidcore::error::ErrorKind;
         for (what, part, r, class) in [
             ("own1", &OWN1, 0.939_828_097_923_006_6, ErrorKind::TrimLeaks),
-            (
-                "own1u",
-                &OWN1U,
-                0.939_828_097_923_006_6,
-                ErrorKind::CornerEdgesNotComputed,
-            ),
             ("own2", &OWN2, 1.459_160_173_662, ErrorKind::TrimLeaks),
         ] {
             let got = round(part, Side::Convex, B, ORDER, None, r);
@@ -8687,6 +8688,10 @@ mod strip_step {
                 got.err()
             );
         }
+        let r = 0.939_828_097_923_006_6;
+        let made = round(&OWN1U, Side::Convex, B, ORDER, None, r).unwrap();
+        assert_definition("own1u", &made, Side::Convex, 30298.43548, 1e-4, &[]);
+        no_gouge("own1u", &OWN1U, Side::Convex, B, r, &made);
         let made = round(&OWN1, Side::Convex, B, ORDER, None, 0.939_927_097_923_006_5).unwrap();
         assert_definition(
             "own1 B 0.9399270979230065",
