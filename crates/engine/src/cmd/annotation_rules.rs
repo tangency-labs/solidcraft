@@ -12,7 +12,7 @@
 
 use std::fmt::Write as _;
 
-use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel, line_plane_angle_deg, lines_angle_deg};
+use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel, line_plane_angle_deg, lines_angle_deg, on_body_tolerance};
 use cad_geom::loop_lines::{foot, parallel};
 use solidcraft_doc::Mat;
 use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
@@ -506,7 +506,7 @@ fn centre_line_axis(s: &Session, plane: &AnnotationPlane, sketch: &Sketch, frame
     let (LinkSource::Edge { body, .. } | LinkSource::Face { body, .. }) = &link.source else { return None };
     let own = own_place(s, link, body)?;
     let seen = into_plane(s, plane, link, &own)?;
-    let reach = reach(&s.model.state().body(body)?.body);
+    let reach = on_body_tolerance(s.model.state().body(body)?.body.size());
     let shown = |(at, axis): &(Vec3, Vec3)| {
         let at = frame.to_local(solidcraft_doc::apply_point(&seen, solidcraft_doc::apply_point(&own, *at)));
         let axis = solidcraft_doc::apply_vector(&seen, solidcraft_doc::apply_vector(&own, *axis));
@@ -629,7 +629,7 @@ fn end<'a>(s: &Session, plane: &AnnotationPlane, sketch: &'a Sketch, frame: &Pla
         Taken::Point(p) if across.is_empty() && !others.is_empty() => {
             let measured = sketch.point(p)?;
             let seen = into_plane(s, plane, link, &own)?;
-            let reach = reach(&s.model.state().body(body)?.body);
+            let reach = on_body_tolerance(s.model.state().body(body)?.body.size());
             let here = |corner: &Vec3| frame.to_local(solidcraft_doc::apply_point(&seen, *corner)).dist(measured) <= reach;
             others.iter().filter_map(|curve| edge_points(s, sketch, link, body, *curve)?.ends).flatten().find(here)?
         }
@@ -680,17 +680,12 @@ fn model_edge(s: &Session, sketch: &Sketch, link: &Link, body: &str, curve: usiz
     Some(ModelEdge { body: body.to_owned(), origin_feature, name: name.clone(), path: link_path(link).to_vec() })
 }
 
-/// How near a point of `body` is on it: a billionth of its size, but at least 1e-6 mm.
-fn reach(body: &solidcraft_kernel::Body) -> f64 {
-    (body.size() * 1e-9).max(1e-6)
-}
-
 /// Whether a flat face square to `along`, a direction of the design's frame, passes through `end`.
 fn ends_on_a_flat_face(s: &Session, end: &End<'_>, along: Vec3) -> bool {
     let state = s.model.state();
     let Some(b) = state.body(end.body) else { return false };
     let way = solidcraft_doc::apply_vector(&end.own, along);
-    let faces = solidcraft_kernel::query::Query::of(&b.body).faces_at(end.at, reach(&b.body));
+    let faces = solidcraft_kernel::query::Query::of(&b.body).faces_at(end.at, on_body_tolerance(b.body.size()));
     faces
         .iter()
         .any(|(_, face)| b.body.planar_face(*face).is_some_and(|plane| directions_parallel(plane.normal().into(), way.into(), PARALLEL_ANGLE)))
