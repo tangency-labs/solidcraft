@@ -3977,6 +3977,10 @@ fn crossing_sine<O: ClassObject>(
 /// that size off the sliver, whose edges no longer order the faces round them. A longer
 /// stretch that starts beside a corner is a crossing.
 ///
+/// The length does not settle every such corner: some curves of 2e-5 need their vertex, and some
+/// of 2e-4 build only without. So an operation that is refused may read these ends the other way
+/// ([`crate::kernel::CornerEnds`]).
+///
 /// The curve is taken as the surface intersection gave it. Where the two faces touch at
 /// that point (a twisted face through the plane of the other face), a face moved within its
 /// tolerance meets the other in another curve, which need not end on the edges at all: the
@@ -4040,9 +4044,27 @@ fn crosses_edges_clear<O: ClassObject>(
         };
         edges.push((edge, interval));
     }
-    // a stretch of the curve that only cuts off a corner is no crossing
+    let crossing = !only_cuts_a_corner(k, curve, at, stretch, &edges, limit)?;
+    Ok(k.contact_readings().is_crossing(crossing))
+}
+
+/// Not upstream (#38274): whether `curve` only cuts off a corner between the ends of its
+/// `stretch`, one of them `at`: an end of one of `edges` lies within `limit` of `at`, and the
+/// whole stretch is proved no longer than `limit`.
+///
+/// # Errors
+///
+/// An unported or cancelled evaluation.
+fn only_cuts_a_corner(
+    k: &Kernel,
+    curve: &Curve,
+    at: Point3,
+    stretch: Option<Extent1d>,
+    edges: &[(&Curve, Extent1d)],
+    limit: f64,
+) -> Result<bool> {
     let Some(stretch) = stretch else {
-        return Ok(true);
+        return Ok(false);
     };
     let mut beside_corner = false;
     for (edge, interval) in edges {
@@ -4057,12 +4079,12 @@ fn crosses_edges_clear<O: ClassObject>(
     }
     if beside_corner {
         match curve.proved_length_at_most(k, &stretch, limit, CORNER_STRETCH_PIECES) {
-            Ok(Some(true)) => return Ok(false),
+            Ok(Some(true)) => return Ok(true),
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Ok(_) | Err(_) => {}
         }
     }
-    Ok(true)
+    Ok(false)
 }
 
 /// Not upstream (solidcraft#22787): whether `pc` lies on an edge whose curve is `curve`.

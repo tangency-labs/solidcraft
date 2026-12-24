@@ -414,7 +414,9 @@ its own (`crosses_edges_clear`): `Curve::crossing_reach` encloses a stretch abou
 every tangent of the curve makes at least 10° with each edge, so a curve that bends to run along the
 pair near its end is not taken. Nor is an end within tol / sin 10° of a corner of either edge where
 the whole stretch of the curve is proved no longer than that (#38274): the curve then only cuts off
-the corner, the one point where the two faces meet. A face that holds one edge of the pair and passes
+the corner, the one point where the two faces meet. The length does not settle every corner, so
+a sweep of a solid whose union is refused runs it again with such ends read the other way
+(`kernel::CornerEnds`, `settling_corners`). A face that holds one edge of the pair and passes
 through the other edge's face plane along that curve (a twisted face above a cut whose edge lies on
 the body's edge) is then split along it, and the curve's end gets its vertex on both edges. The rule reads the curve the
 surface intersection gave. Two such faces touch at that point, so with the faces a little apart
