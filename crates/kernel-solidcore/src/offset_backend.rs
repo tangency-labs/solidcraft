@@ -361,12 +361,19 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
                 // largest radius that fits: trying thinner walls instead cost a whole shell
                 // each, minutes on a dense body (T-5017: 16 minutes after a 4 s refusal).
                 Some(f) if fold_bound(&f, thickness).is_some() => first,
-                // Two faces whose offsets are measured apart at a corner (#37063): refused at once,
-                // as proofs do not bring them together.
-                Some(f) if gap_left_open(&f).is_some() => gap_refusal(thickness, &f, first, |t| attempt(t).is_ok()),
                 Some(f) if shell_may_be_thinner(&f) && crate::rigor::certified_retry_follows() => {
                     crate::rigor::worded_by_rigor();
                     first
+                }
+                // Two faces whose offsets are measured apart at a corner (#37063). Only once no certified
+                // run follows: it draws the faces' extensions its own way, and can close a gap the fast
+                // run measured open (a thin wall of a rectangle-to-circle loft). A live preview's fast
+                // run says so too: its certified pass comes later.
+                Some(f) if gap_left_open(&f).is_some() => {
+                    if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+                        crate::rigor::worded_by_rigor();
+                    }
+                    gap_refusal(thickness, &f, first, |t| attempt(t).is_ok())
                 }
                 Some(f) if shell_may_be_thinner(&f) => {
                     if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
@@ -403,7 +410,8 @@ pub(crate) fn fold_bound(e: &SmError, thickness: f64) -> Option<f64> {
 
 /// A refusal a thinner wall can cure: a fold, or a result that is not a solid.
 fn shell_may_be_thinner(e: &SmError) -> bool {
-    matches!(e, SmError::WallFolds { .. } | SmError::NotSolid | SmError::Refused(_) | SmError::RefusedWithDiagnostic { .. } | SmError::Status(_))
+    matches!(e, SmError::WallFolds { .. } | SmError::NotSolid | SmError::Refused(_) | SmError::RefusedWithDiagnostic { .. })
+        || e.is_generic_kernel_failure()
 }
 
 /// The walls tried under a refused one of `thickness`: from just under the wall the kernel
@@ -602,19 +610,27 @@ fn shell_refusal_cause(failure: &SmError) -> String {
 
 /// [`crate::offset_faces`] through SMLib: the faces picked at `at`, and those on one surface
 /// with them ([`picked_faces`]), moved `distance` along their outward normals. The moved faces
-/// are the faces themselves, moved (Modified); they are returned too, in `b`'s face order.
+/// are the faces themselves, moved (Modified); they are returned too, in `b`'s face order. The body holds the axes of the rounds the move extended
+/// beside them ([`Body::rounds_extended`]).
 pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body, Vec<usize>)> {
     const NAME: &str = "offset faces";
     b.require_brep(NAME)?;
     let (sb, order) = smlib_operand_ordered(b)?;
     let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, true)?;
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
-    let r = tagged.offset_faces_by_index(&picked.smlib, distance).map_err(|e| refused(NAME, None, e))?;
+    let (r, extended) = match tagged.offset_faces_by_index(&picked.smlib, distance).map_err(|e| refused(NAME, None, e)) {
+        Ok(r) => r,
+        Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
+        // (no round is told of here: the kernel extended none)
+        Err(e) => return crate::swept_face::instead(NAME, b, &picked.input, distance)?.map(|moved| (moved, picked.input)).ok_or(e),
+    };
     let (r, h) = finish_run(NAME, b, &sb, order, r)?;
     let mut moved = moved_faces(r, h, b, &picked.input);
     if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
         moved = settled;
     }
+    // (on the settled body too: the same faces moved, beside the same rounds)
+    moved.rounds_extended = (!extended.is_empty()).then(|| std::sync::Arc::new(extended));
     Ok((moved, picked.input))
 }
 

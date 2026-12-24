@@ -2267,6 +2267,7 @@ fn split_to_files_writes_metadata_from_step() {
             author: "Jane Doe".into(),
             organization: "ACME".into(),
             description: "A bracket".into(),
+            ..Default::default()
         },
     );
     patch_product(
