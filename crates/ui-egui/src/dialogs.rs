@@ -7038,6 +7038,13 @@ fn value_field_in_use(d: &Dialog, fields: &[(egui::Id, usize)]) -> Option<(egui:
     fields.iter().find(|(id, _)| Some(*id) == d.value_focus).or_else(|| fields.first()).copied()
 }
 
+/// The value field a message under the form leaves in view: the one that had the keyboard, else the
+/// one whose value the box in the view shows.
+fn value_field_to_keep(d: &Dialog, fields: &[(egui::Id, usize)]) -> Option<egui::Id> {
+    let typed = fields.iter().find(|(id, _)| Some(*id) == d.value_focus);
+    typed.or_else(|| fields.get(crate::dialogs_move::value_editor(d, fields.len()))).map(|(id, _)| *id)
+}
+
 fn refusal_shown_id() -> egui::Id {
     egui::Id::unique("sc_dialog_refusal_shown")
 }
@@ -7107,10 +7114,18 @@ pub(crate) fn note_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
     // preview's error once no field is being typed in (so the field never moves away while it is
     // typed in).
     let typing = ui.ctx().memory(|m| m.focused().is_some());
-    if reveal_refusal(d.error.as_ref() == Some(&error), typing, ui.data(|m| m.get_temp::<String>(shown_id)).as_deref(), &error) {
-        if let Some((remedy, align)) = remedy_in_form(d, &error) {
+    let shown = ui.data(|m| m.get_temp::<String>(shown_id));
+    let reveal = reveal_refusal(d.error.as_ref() == Some(&error), typing, shown.as_deref(), &error);
+    if (reveal || shown.as_ref() == Some(&error))
+        && let Some((remedy, align)) = remedy_in_form(d, &error)
+    {
+        if reveal {
             ui.scroll_to_rect(remedy, align);
         }
+        // The message is drawn after this and takes its room from the form in the next pass.
+        crate::ui_kit::note_remedy(ui.ctx(), remedy, align);
+    }
+    if reveal {
         ui.data_mut(|m| m.insert_temp(shown_id, error));
     }
 }
@@ -8785,7 +8800,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 };
                 let (accepted, fields) = crate::tool_form::value_fields(ctx, unknown, || dense::rows(app, ctx, d, ui));
                 enter |= accepted;
-                if let Some((field, _)) = value_field_in_use(d, &fields).filter(|_| keeps_value_in_view(app, d, ui)) {
+                if let Some(field) = value_field_to_keep(d, &fields).filter(|_| keeps_value_in_view(app, d, ui)) {
                     crate::ui_kit::note_field_in_use(ctx, field);
                 }
                 value_fields = fields;

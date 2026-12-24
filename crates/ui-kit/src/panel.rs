@@ -384,15 +384,21 @@ pub struct StackSlot {
 }
 
 /// Scroll the form just enough to show the field in use, when a message under the form has taken
-/// the room it was in: the field being typed in, else the one the host names
+/// the room it was in: the message's remedy in the form, if the host names one
+/// ([`crate::note_remedy`]), else the field being typed in, else the one the host names
 /// ([`crate::note_field_in_use`]) if it shows in `whole`, the form's room without the message. One
 /// the user scrolled away from stays away.
 fn keep_field_in_view(ui: &Ui, whole: egui::Rect) {
+    let margin = Tokens::get().space_4;
+    if let Some((remedy, align)) = crate::value_focus::remedy(ui.ctx()) {
+        ui.scroll_to_rect(remedy.expand(margin), align);
+        return;
+    }
     let in_form = |id| ui.ctx().read_response(id).filter(|field| field.layer_id == ui.layer_id() && ui.min_rect().contains_rect(field.rect));
     let typed_in = ui.ctx().memory(|m| m.focused()).and_then(in_form);
     let field = typed_in.or_else(|| crate::value_focus::field_in_use(ui.ctx()).and_then(in_form).filter(|field| whole.intersects(field.rect)));
     if let Some(field) = field {
-        ui.scroll_to_rect(field.rect.expand(Tokens::get().space_4), None);
+        ui.scroll_to_rect(field.rect.expand(margin), None);
     }
 }
 

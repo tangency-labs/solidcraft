@@ -2012,6 +2012,14 @@ fn fields(d: &Dialog) -> &'static [usize] {
     }
 }
 
+/// Which of the form's `editors` value fields, in the order they are drawn, holds the value the box
+/// shows: a move's rows stand in the box's Tab order. The first where a joint holds some of them, as
+/// those take no text and are not counted.
+pub(crate) fn value_editor(d: &Dialog, editors: usize) -> usize {
+    let fields = fields(d);
+    if editors < fields.len() { 0 } else { fields.iter().position(|f| *f == value_field(d)).unwrap_or(0) }
+}
+
 /// Show the next (`step` 1) or previous (`step` -1) value in the box, round the type's values.
 pub fn step_value_field(d: &mut Dialog, step: i64) {
     let fields = fields(d);

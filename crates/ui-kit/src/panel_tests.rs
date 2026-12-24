@@ -2635,12 +2635,19 @@ fn another_feature_notice_starts_at_its_top() {
 
 /// A value typed in its box in the view leaves the form without the keyboard. A message then keeps
 /// the field the host names in view, if the message is what covers it (#39149): a field below the
-/// form's room, or none named, scrolls nothing.
+/// form's room, or none named, scrolls nothing. A remedy the host names shows wherever it is.
 #[test]
 fn a_feature_notice_keeps_the_field_typed_elsewhere_in_view() {
     const ROW: f32 = 28.0;
     let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 400.0));
-    for (named, scrolls) in [(Some(8), true), (Some(15), false), (None, false)] {
+    // The named row, whether it is a remedy, and whether it shows without the message and with it.
+    for (named, remedy, before, scrolls) in [
+        (Some(8), false, true, true),
+        (Some(15), false, false, false),
+        (None, false, false, false),
+        (Some(8), true, true, true),
+        (Some(15), true, false, true),
+    ] {
         let ctx = crate::test_support::context();
         let draw = |message: f32| {
             let field = std::cell::Cell::new(egui::Rect::NOTHING);
@@ -2672,7 +2679,10 @@ fn a_feature_notice_keeps_the_field_typed_elsewhere_in_view() {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             for row in 0..20 {
                                 let (rect, _) = ui.allocate_exact_size(egui::vec2(100.0, ROW), egui::Sense::hover());
-                                if named == Some(row) {
+                                if named == Some(row) && remedy {
+                                    note_remedy(ui.ctx(), rect, None);
+                                    field.set(rect);
+                                } else if named == Some(row) {
                                     let response = ui.interact(rect, egui::Id::unique("named_field"), egui::Sense::click());
                                     note_field_in_use(ui.ctx(), response.id);
                                     field.set(rect);
@@ -2693,7 +2703,7 @@ fn a_feature_notice_keeps_the_field_typed_elsewhere_in_view() {
             (registry::rect_of("dialog:body:viewport").unwrap(), field.get(), registry::count_of("dialog:body:scroll_y").unwrap())
         };
         let (form, field, offset) = draw(0.0);
-        assert_eq!((form.contains_rect(field), offset), (scrolls, 0.0), "row {named:?} without a message: {field:?} in {form:?}");
+        assert_eq!((form.contains_rect(field), offset), (before, 0.0), "row {named:?} without a message: {field:?} in {form:?}");
         let (form, field, offset) = draw(100.0);
         assert_eq!((form.contains_rect(field), offset > 0.0), (scrolls, scrolls), "row {named:?} with one: {field:?} in {form:?}");
     }
