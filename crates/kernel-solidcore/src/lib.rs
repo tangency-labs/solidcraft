@@ -860,6 +860,7 @@ pub use surfaces::extrude_sheet;
 pub use surfaces::extrude_sheet_tapered;
 pub use surfaces::extrude_sheet_whole_curves;
 pub use surfaces::fill_closed_shells;
+pub use surfaces::flat_space_region;
 pub use surfaces::loft_section_closed;
 pub use surfaces::loft_section_spans_plane;
 pub use surfaces::loft_sheet;
@@ -992,7 +993,7 @@ fn offset_cause(refusal: &solidcore_ops::Error) -> Option<solidcraft_kernel_api:
     let solidcore_ops::Error::OffsetRefused { why, .. } = refusal else { return None };
     Some(match why {
         Why::FaceCloses { .. } => Cause::FaceCloses,
-        Why::EdgeVanishes => Cause::EdgeVanishes,
+        Why::EdgeVanishes { .. } => Cause::EdgeVanishes,
         Why::LoopsCross { .. } => Cause::LoopsCross,
         Why::LoopGapUncertified => Cause::LoopGap,
         Why::Unsound { what: Unsoundness::Check { .. } } => Cause::FailsCheck,
