@@ -1493,6 +1493,32 @@ pub fn point_3d_classify(
     .map(|_| ())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn point_3d_classify_cached(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    point: Point3,
+    src_zone_tol_3d: f64,
+    do_boundary_intersections: bool,
+    pc: &mut PointClassification<EntityRef>,
+    opts: Point3dClassifyOptions<'_>,
+    point_cache: Option<&super::p2::FacePointCache>,
+) -> Result<()> {
+    point_3d_classify_edit_cached(
+        k,
+        b.into(),
+        f,
+        point,
+        src_zone_tol_3d,
+        do_boundary_intersections,
+        pc,
+        opts,
+        point_cache,
+    )
+    .map(|_| ())
+}
+
 /// [`point_3d_classify`], also giving the face's (u, v) the point was dropped to and classified
 /// at: `None` where the drop found none or fell outside the UV domain (`pc` stays unknown).
 ///
@@ -1537,7 +1563,7 @@ pub fn point_3d_classify_at(
 #[allow(clippy::too_many_arguments)]
 pub fn point_3d_classify_edit(
     k: &Kernel,
-    mut b: BrepEdit<'_>,
+    b: BrepEdit<'_>,
     f: FaceId,
     point: Point3,
     src_zone_tol_3d: f64,
@@ -1545,11 +1571,38 @@ pub fn point_3d_classify_edit(
     pc: &mut PointClassification<EntityRef>,
     opts: Point3dClassifyOptions<'_>,
 ) -> Result<Option<Point2>> {
+    point_3d_classify_edit_cached(
+        k,
+        b,
+        f,
+        point,
+        src_zone_tol_3d,
+        do_boundary_intersections,
+        pc,
+        opts,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn point_3d_classify_edit_cached(
+    k: &Kernel,
+    mut b: BrepEdit<'_>,
+    f: FaceId,
+    point: Point3,
+    src_zone_tol_3d: f64,
+    do_boundary_intersections: bool,
+    pc: &mut PointClassification<EntityRef>,
+    opts: Point3dClassifyOptions<'_>,
+    point_cache: Option<&super::p2::FacePointCache>,
+) -> Result<Option<Point2>> {
     // HANG-29: refuse coordinates the point classification cannot handle
     // (nothing below is read before it but the face's domain, whose lookup fails first)
     fp2::uv_domain(&b, f)?;
-    crate::query::face::p3::check_face_coordinates(k, &b, f, OP_POINT)?;
-    point_3d_classify_checked(
+    if !point_cache.is_some_and(|c| c.coords_verified_fresh(&b)) {
+        crate::query::face::p3::check_face_coordinates(k, &b, f, OP_POINT)?;
+    }
+    point_3d_classify_with(
         k,
         b.reborrow(),
         f,
@@ -1558,6 +1611,7 @@ pub fn point_3d_classify_edit(
         do_boundary_intersections,
         pc,
         opts,
+        point_cache,
         None,
     )
 }
@@ -1573,6 +1627,34 @@ pub fn point_3d_classify_edit(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn point_3d_classify_checked(
     k: &Kernel,
+    b: BrepEdit<'_>,
+    f: FaceId,
+    point: Point3,
+    src_zone_tol_3d: f64,
+    do_boundary_intersections: bool,
+    pc: &mut PointClassification<EntityRef>,
+    opts: Point3dClassifyOptions<'_>,
+    index: Option<&super::p2::FaceClassifyIndex>,
+) -> Result<Option<Point2>> {
+    point_3d_classify_with(
+        k,
+        b,
+        f,
+        point,
+        src_zone_tol_3d,
+        do_boundary_intersections,
+        pc,
+        opts,
+        None,
+        index,
+    )
+}
+
+/// The body of [`point_3d_classify_edit`] after its coordinate check, with what the caller
+/// keeps of the face: a `point_cache` or an `index`.
+#[allow(clippy::too_many_arguments)]
+fn point_3d_classify_with(
+    k: &Kernel,
     mut b: BrepEdit<'_>,
     f: FaceId,
     point: Point3,
@@ -1580,6 +1662,7 @@ pub(crate) fn point_3d_classify_checked(
     do_boundary_intersections: bool,
     pc: &mut PointClassification<EntityRef>,
     opts: Point3dClassifyOptions<'_>,
+    point_cache: Option<&super::p2::FacePointCache>,
     index: Option<&super::p2::FaceClassifyIndex>,
 ) -> Result<Option<Point2>> {
     let uv_domain = fp2::uv_domain(&b, f)?;
@@ -1660,7 +1743,7 @@ pub(crate) fn point_3d_classify_checked(
 
     // else pass the call along to PointClassify to classify the UVPoint (`point_classify`
     // on the lent B-rep: the same call, no kept face cache)
-    super::p2::point_classify_by_index(
+    super::p2::point_classify_live_cached(
         k,
         b.reborrow(),
         f,
@@ -1678,6 +1761,8 @@ pub(crate) fn point_3d_classify_checked(
                 .as_mut()
                 .and_then(|l| l.trimmed.then_some(&mut l.cache)),
         },
+        None,
+        point_cache,
         index,
     )?;
 
