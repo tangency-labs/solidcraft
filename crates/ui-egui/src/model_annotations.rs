@@ -26,9 +26,9 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 
-use cad_values::{Vec2, Vec3};
+use cad_values::{Seg2, Vec2, Vec3};
 use egui::{Pos2, Rect, Stroke, pos2, vec2};
-use solidcraft_engine::doc::annotations::{ModelControls, PlaneSource};
+use solidcraft_engine::doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
 use solidcraft_engine::doc::drawing::dimension::Status;
 use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::{Document, ModelState};
