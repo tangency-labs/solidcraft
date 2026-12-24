@@ -177,6 +177,8 @@ mod sheet_reverse;
 mod shell_narrow_faces;
 #[path = "../shell_rib_at_width.rs"]
 mod shell_rib_at_width;
+#[path = "../shell_slots_meet.rs"]
+mod shell_slots_meet;
 #[path = "../step_assembly_real.rs"]
 mod step_assembly_real;
 #[path = "../stitch.rs"]

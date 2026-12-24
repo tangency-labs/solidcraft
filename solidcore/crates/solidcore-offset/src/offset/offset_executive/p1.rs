@@ -2989,6 +2989,17 @@ impl OffsetExecutive {
                                         )? {
                                             continue;
                                         }
+                                        if self.inset()
+                                            && kernel.inset_crossings.cut()
+                                            && self.planes_cross_again(
+                                                original,
+                                                result,
+                                                [(face, offset_face), (beside, radial_face)],
+                                            )?
+                                        {
+                                            kernel.inset_crossings.note();
+                                            continue;
+                                        }
                                         relate_surface_pair(
                                             result,
                                             &mut no_ssi,
@@ -3167,8 +3178,8 @@ impl OffsetExecutive {
     /// its plane and the edge the two share lies in it, where the other's offset ends; so
     /// an offset with vertices on both sides of the plane crosses it elsewhere too (the
     /// far side of a cylinder lying through an opening's plane), and that cut is not the
-    /// edge the two already share. A plane meets a plane in one line only, so two plane
-    /// faces stay related.
+    /// edge the two already share. Two plane faces are
+    /// [`Self::planes_cross_again`]'s.
     ///
     /// # Errors
     ///
@@ -3197,6 +3208,41 @@ impl OffsetExecutive {
             }
         }
         Ok(false)
+    }
+
+    /// (not upstream, solidcraft#37129) Whether the insets of two plane faces of `original` that
+    /// share an edge, each given with its face, can cross on another stretch of that edge's
+    /// line: each passes through the other's plane ([`passes_plane`]). The planes meet in one
+    /// line only, but a face that is not convex can lie on one side of it along the shared edge
+    /// and on both sides further on, as the inset of a slot's floor does past the corner of an
+    /// outer wall's inset. Taken for a pair that needs no intersection, the two stay uncut there
+    /// and the hollow they bound does not close.
+    ///
+    /// The insets' planes are the faces' own, moved in by the wall (an open face's stays): the
+    /// surface of a face that grows in the inset is a net.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::NotFound`] for a dangling id.
+    fn planes_cross_again(
+        &self,
+        original: &Brep,
+        offset: &Brep,
+        [(a, inset_a), (b, inset_b)]: [(FaceId, FaceId); 2],
+    ) -> Result<bool> {
+        let moved = |f: FaceId| -> Result<Option<super::consumed::Plane>> {
+            let Some(mut plane) = super::consumed::plane(original, f)? else {
+                return Ok(None);
+            };
+            if !self.shell_faces.contains(&f) {
+                plane.origin -= plane.normal * self.offset_distance();
+            }
+            Ok(Some(plane))
+        };
+        let (Some(on_a), Some(on_b)) = (moved(a)?, moved(b)?) else {
+            return Ok(false);
+        };
+        Ok(passes_plane(offset, inset_a, on_b)? && passes_plane(offset, inset_b, on_a)?)
     }
 
     /// Builds a face from the supplied offset surface (`BuildOffsetOfFaceuse`).
