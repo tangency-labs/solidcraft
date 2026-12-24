@@ -42,7 +42,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             feature_common_doc!(),
             ". Keeps the moves as an offset field over the face, added again whenever the design is evaluated, so the edit \
          follows the face through upstream changes, and fails naming what changed where it cannot (the face gone, \
-         split, merged, reversed, trimmed, or its net changed under a moved side: net_changed). An analytic face \
+         split, merged, reversed, trimmed, or its net changed under a moved side another face shares: net_changed). An analytic face \
          (plane, cylinder, cone, sphere, torus) needs freeform: true (Convert to freeform, the user's choice; else \
          refused not_spline) and is then edited on its exact NURBS form (model.control_net with edit: true reads its \
          points), which the face keeps. A neighbour follows a moved \
@@ -218,6 +218,8 @@ fn open_in_form(s: &mut Session, p: &Value) -> Result<Value> {
         symmetry: None,
         hierarchy: None,
         frozen: Default::default(),
+        // Finish makes an Edit Face, not a Form: there is no Solid or Surface to choose.
+        result: None,
     };
     let mut form = crate::forms_prototype::Form::from_definition(definition, 2, None).map_err(|e| bad(cmd, e.to_string()))?;
     form.authoring_component = s.active_component;

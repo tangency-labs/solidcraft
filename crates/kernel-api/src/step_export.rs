@@ -11,6 +11,9 @@
 pub struct RoundFeature {
     /// Its faces (record face indices), ascending.
     pub faces: Vec<usize>,
+    /// Its rims (record edge indices), ascending: the circles at its two ends, as many pieces as
+    /// they are split into. Seams and edges between two of its faces are not rims.
+    pub rims: Vec<usize>,
     /// The axis point at its lower level along `axis`.
     pub origin: [f64; 3],
     /// The unit axis.
@@ -76,7 +79,7 @@ pub struct StepExport {
     /// A face used by no shell has id 0.
     pub face_ids: Vec<Vec<u64>>,
     /// `EDGE_CURVE` ids indexed by input body, then source record edge, 0 for an edge no written
-    /// face uses.
+    /// face uses and for a whole sphere's seam no PMI is on (its face is bounded by a pole instead).
     pub edge_ids: Vec<Vec<u64>>,
     /// `VERTEX_POINT` ids indexed by input body, then source record vertex, 0 for a vertex no
     /// written edge ends at.
