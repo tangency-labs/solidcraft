@@ -326,7 +326,14 @@ fn direction_params(effect: &StatusItem, direction: Vec3) -> Option<Value> {
 fn selected_direction(app: &SolveApp) -> Option<Vec3> {
     let [sel] = app.session.selection.as_slice() else { return None };
     Some(match sel {
-        Sel::Plane { name, feature } => crate::dialogs::plane_of_pick(&app.session, name, *feature)?.normal(),
+        // A part's origin plane picked by its Browser row counts while the part's Origin folder is
+        // off, as its origin axes do.
+        Sel::Plane { name, feature } => crate::dialogs::plane_of_pick(&app.session, name, *feature)
+            .or_else(|| {
+                let origin = feature.is_none() && app.session.doc.find_feature(name).is_none();
+                origin.then(|| app.session.origin_plane(name)).flatten()
+            })?
+            .normal(),
         Sel::Face { body, index, .. } => match crate::dialogs::planar_face(&app.session, body, *index) {
             Some((_, normal)) => normal,
             None => crate::dialogs::axis_of(app, sel)?.1,
