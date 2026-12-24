@@ -42,7 +42,7 @@ use crate::blend::fillet_geom::p1::{
 use crate::blend::fillet_solver::edge_section::edge_section;
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps};
 use crate::blend::fillet_standard_solver::p1::VariableRadiusFs;
-use crate::blend::fillet_tangent_rollover::planar_section;
+use crate::blend::fillet_tangent_rollover::{contact_beside_rolled_rail, planar_section};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, CornerInput, CornerShape, CornerStep};
 use crate::error::{EntityRef, Result, SolidError, SM_ERR_NULL_POINTER};
@@ -598,7 +598,9 @@ pub(crate) fn rolled_rail_turns_back(
 /// - the blend is a constant round or chamfer (`constant`, circular or linear section) between
 ///   two planes along a straight edge, and E is a line: the rail is then the line along the edge
 ///   through the section's contact on S, in closed form ([`planar_section`]), and it crosses E's
-///   line at R;
+///   line at R. Where the other rail rolled onto the face beyond its own, a plane or a cylinder
+///   along the edge, the contact is that of the ball on S and that face
+///   ([`contact_beside_rolled_rail`]): the ball between the two planes is not the round's;
 /// - R lies past W along E, by more than the body's tolerance;
 /// - at W, an open edge N with a tangent there, between P and a face other than S, leaves W,
 ///   and every such N leaves it more than 45 degrees from running on along E's arriving
@@ -703,7 +705,24 @@ pub(crate) fn rail_passes_side_edge_end(
     let Some(section) = planar_section(k, target, filleted, faces, offsets)? else {
         return Ok(None);
     };
-    let Some(contact) = section.contact(rail, offset) else {
+    let other = 1 - rail;
+    let rolled_onto = match solver.rolled_edges.get(other) {
+        // a rail on the sharp edge itself touches no face there
+        Some(Some(_)) => None,
+        _ => solver.rolled_faces.get(other).copied().flatten(),
+    };
+    let beside_rolled = match (rolled_onto, faces.get(other), offsets.get(other)) {
+        (Some(onto), Some(&from), Some(&rolled_offset)) => contact_beside_rolled_rail(
+            k,
+            target,
+            &section,
+            (s_face, offset),
+            ([from, onto], rolled_offset),
+            solver.tangency_tolerance,
+        )?,
+        _ => None,
+    };
+    let Some(contact) = beside_rolled.or_else(|| section.contact(rail, offset)) else {
         return Ok(None);
     };
     let Some(e_curve) = edge::curve(target, e)?.cloned() else {
