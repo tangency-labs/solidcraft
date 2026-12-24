@@ -268,9 +268,7 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
 
 /// Union copies of two bodies under [`Contract::Closed`]. For a failed radial search at a
 /// shared edge between solid operands, retry in reverse order and, if needed, with rebuilt native
-/// operands. For an intersection loop left open between solid operands, try the constrained
-/// union ([`boolean`]'s) in either order. The inputs and the attributes that carry their
-/// provenance are kept.
+/// operands. The inputs and the attributes that carry their provenance are kept.
 pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
     let inputs = [("a", a), ("b", b)];
     if inputs.iter().any(|(_, body)| body.is_poisoned()) {
@@ -295,22 +293,6 @@ pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
                 other_order(k, done, &ca, &cb, expect)
             });
         };
-        if expect.solid() && loop_left_open(&original) {
-            // This first try was unconstrained; the constrained union can close the loop.
-            // A result is taken only where it is proved valid and holds both operands'
-            // vertices.
-            for (x, y) in [(a, b), (b, a)] {
-                let cx = read_locked(x, |x| brep_copy(k, x))?;
-                let cy = read_locked(y, |y| brep_copy(k, y))?;
-                match union_pair_constrained(k, cx, cy, expect, Contract::Proved) {
-                    done @ (Ok(Done::Body(..))
-                    | Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
-                        return done
-                    }
-                    Ok(Done::Empty | Done::Refused(_)) | Err(_) => {}
-                }
-            }
-        }
         if !expect.solid() || !radial_sector_failure(&original) {
             return Err(crossing_in_source_faces(original, &source_a, &source_b));
         }
@@ -387,18 +369,6 @@ fn radial_sector_failure(error: &SolidError) -> bool {
                 )
             })
     })
-}
-
-/// Either refusal of an intersection loop left open across the cut
-/// ([`BooleanFailure::LOOP_LEFT_OPEN`]).
-fn loop_left_open(error: &SolidError) -> bool {
-    matches!(
-        error.root_cause().boolean_failure(),
-        Some(
-            BooleanFailure::EdgeMergeOverreaches { .. }
-                | BooleanFailure::LoopLeftOpenAcrossCut { .. }
-        )
-    )
 }
 
 /// A refusal from the first copy attempt names the input faces, as a refusal after retries does.

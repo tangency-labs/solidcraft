@@ -71,3 +71,28 @@ fn four_nearly_coplanar_rods_joined_in_turn_keep_their_material() {
         assert!(rel(got, want) < 1e-6, "{i}: {got} vs {want}");
     }
 }
+
+/// #38227: three level rods of radius 2.36 and length 15.4, about 30 degrees from one to the next,
+/// their heights less than 0.0001 mm apart, joined in one command: united as a list they lose
+/// material, so the join was refused; united one body at a time they are whole. At each height
+/// the rods cut three rectangles 15.4 long; the area of their union, integrated over the height
+/// (Simpson's rule in the angle of the circle, 1000 and 4000 steps agree to 1e-6), is 528.407645.
+#[test]
+fn three_nearly_level_rods_joined_in_one_command_keep_their_material() {
+    let rods: [([f64; 3], [f64; 3]); 3] = [
+        ([7.613_029_085_872_556, 1.154_031_255_061_349_4, 2.447_617_830_554_981e-5], [-0.988_705_076_087_344_9, -0.149_874_188_969_006_42, 0.0]),
+        ([6.016_060_960_584_783, 4.805_934_926_580_645, 9.892_255_192_294_024e-5], [-0.781_306_618_257_763_9, -0.624_147_393_062_421_4, 0.0]),
+        ([2.807_094_159_291_912_7, 7.170_092_215_646_13, 2.644_936_524_806_236_2e-5], [-0.364_557_683_024_923_75, -0.931_180_807_226_770_1, 0.0]),
+    ];
+    let mut session = Session::default();
+    for (i, (base, axis)) in rods.iter().enumerate() {
+        run(
+            &mut session,
+            "solid.cylinder",
+            json!({"radius": 2.36, "height": 15.4, "base": base, "axis": axis, "operation": "new", "body_name": format!("Rod{i}")}),
+        );
+    }
+    run(&mut session, "solid.combine", json!({"target": "Rod0", "tools": ["Rod1", "Rod2"], "operation": "join"}));
+    let got = volume(&mut session);
+    assert!(rel(got, 528.407_645) < 1e-6, "{got}");
+}
