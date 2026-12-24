@@ -550,6 +550,22 @@ fn nothing(s: &Session, what: &str) -> EngineError {
 /// opens or closes a drawing: a drawing's steps are taken while it is open, and the model's with a
 /// drawing open or not.
 fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
+    // An open Edit Face is no part of the step, so its moves would name a parameter that is gone.
+    if snap.part.is_none()
+        && let Some(form) = &s.forms_prototype
+        && let Some(name) = form.driven_name_lost(&s.doc, &snap.doc)
+    {
+        return Err(bad(cmd, format!("the open Edit Face uses the parameter `{name}`, which this step adds or renames: finish or cancel it first")));
+    }
+    if snap.part.is_none()
+        && let Some(form) = &s.forms_prototype
+        && let Some(by) = form.driven_unit_lost(&s.doc, &snap.doc)
+    {
+        return Err(bad(
+            cmd,
+            format!("the open Edit Face moves points by `{by}`, and this step changes the unit it is read in: finish or cancel it first"),
+        ));
+    }
     // The model's evaluation as it is now goes with the step back: redoing what this undoes (or
     // undoing it again) takes the results it has.
     let was = Snapshot {
