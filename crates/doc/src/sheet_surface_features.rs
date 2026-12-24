@@ -9,8 +9,9 @@
 //! at its own angle and height, to its own side: the stretches' bends butt where they meet. A
 //! flange on a hole's edge (an internal flange, or tongue) is laid out in the hole, narrower than
 //! the edge by the rule's relief width at each corner of the hole, where its bend reliefs lie
-//! inside the hole and leave the hole's sides as drawn (a hem there likewise); one whose flat does
-//! not lie clear in the hole is refused when the sheet is built (see
+//! inside the hole and leave the hole's sides as drawn (a hem there likewise). With no relief width
+//! the flange takes the edge's whole width, and the blank is cut with no width along its sides. One
+//! whose flat does not lie clear in the hole is refused when the sheet is built (see
 //! `sheet_surface::refuse_overlaps`).
 //!
 //! Not built yet: flanges on a curved edge or a roll's edge.
@@ -877,6 +878,25 @@ impl SurfaceSheet {
             return err("that edge is the bend line of a flange; pick a free edge of the sheet");
         }
         Ok(best.map(|(_, e)| e))
+    }
+
+    /// Whether the sheet closes a corner at the point `p` (the body's coordinates): a rip runs along
+    /// an edge of a planar panel within twice the thickness of `p`, as [`SurfaceSheet::free_edge_at`]
+    /// reads a pick, so that edge isn't free.
+    pub fn closes_corner_at(&self, p: Vec3) -> bool {
+        let Ok(dev) = self.develop() else { return false };
+        let Ok(folded) = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places) else { return false };
+        let t = self.sheet.thickness;
+        let panels = self.sheet.panels.iter().zip(&folded.places).enumerate();
+        panels.filter(|(_, (panel, _))| matches!(panel.surface, Surface::Plane)).any(|(i, (panel, place))| {
+            let Some(q) = place.as_ref().map(|place| place.inverse().point(p)) else { return false };
+            let at = Vec2::new(q.x, q.y);
+            let ripped = |a: Vec2, b: Vec2| self.joint_along(i, a, b, true).is_some_and(|j| matches!(j.kind, JointKind::Rip(_)));
+            (-t..=2.0 * t).contains(&q.z)
+                && panel.region.outer.segs.iter().any(|s| {
+                    matches!(*s, Seg2::Line { a, b } if ripped(a, b)) && s.point_at(s.closest_param(at).clamp(0.0, 1.0)).dist(at) <= t * 2.0 + 1e-3
+                })
+        })
     }
 
     /// Whether the edge of the sheet's outline nearest the point `p` (the body's coordinates),
@@ -3994,8 +4014,9 @@ impl SurfaceSheet {
     /// no panel's outline shows them) is the free edge nearest `p` (the body's coordinates, see
     /// [`SurfaceSheet::free_edge_at`]), takes what those cuts take from that panel into its
     /// outline, so that the edge is one of the outline's, and returns the panel. The sheet builds
-    /// the same: the cuts still take that material from the flat. None where the nearest edge is
-    /// one of the outline as it is (or a part of one), or the cuts would part the panel in pieces
+    /// the same: the cuts still take that material from the flat. So it does where the edge is one
+    /// of the outline that the cuts shortened. None where the nearest edge is one of the outline
+    /// that they leave whole, or the cuts would part the panel in pieces
     /// (#25042). An outline edge a cut runs through still runs on in the outline, so a pick on
     /// the cut's edge near its end can lie nearer that edge than the reach; the edge the cut left
     /// is the one there.
@@ -4014,14 +4035,14 @@ impl SurfaceSheet {
     /// [`SurfaceSheet::take_cuts_into_panel_at`] at `p`, where `found` is the free edge of the
     /// outline as it is nearest `p`.
     fn take_cuts_into_panel_near(&mut self, p: Vec3, found: Option<FreeEdge>) -> Result<Option<usize>> {
-        // Whether the edge `e` of panel `i` lies on the edge found before: taking cuts in only
-        // shortens an outline's edges.
+        // Whether the edge `e` of panel `i` is the edge found before, as long as it was. One the
+        // cuts shortened is taken as they left it, or a flange on it would run on past the sheet.
         let along = |i: usize, e: &FreeEdge| {
             found.is_some_and(|f| {
                 let s = Seg2::Line { a: f.a, b: f.b };
                 let tol = AT_CORNER.max(1e-9 * f.a.dist(f.b));
                 let on = |q: Vec2| s.point_at(s.closest_param(q)).dist(q) <= tol;
-                f.panel == i && on(e.a) && on(e.b)
+                f.panel == i && on(e.a) && on(e.b) && f.a.dist(f.b) - e.a.dist(e.b) <= tol
             })
         };
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
@@ -5251,6 +5272,11 @@ impl LapBand {
     /// The point of the band's inner line `s` along the rip from its start.
     pub(crate) fn inner(&self, s: f64) -> Vec2 {
         self.start + self.way * s + self.into * self.cut
+    }
+
+    /// The band's part from `lo` to `hi` along the rip from its start.
+    pub(crate) fn stretch(&self, lo: f64, hi: f64) -> Region2 {
+        cad_geom::loop_lines::band_beside(self.start, self.way, (lo, hi), self.into * self.cut)
     }
 
     /// Whether both ends of the edge `a`–`b` lie in the band, within a rounding.
