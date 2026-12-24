@@ -40,13 +40,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("sketch_dxf")
         .contract(&INSERT_DXF_CONTRACT)
         .output(output_schema_for::<DrawingInserted>)
-        .params(concat!("path | text: DXF, ASCII or (by `path`) binary (blocks expanded); at?: [x,y] offset, scale? | width? | height?: mm, the size of the drawn geometry's bounds before rotation, aspect kept (win over scale); angle?: degrees, about the drawing's origin (or its centre); align?: \"origin\" (default: `at` is where the file's origin goes) | \"center\" (`at` is where the drawing's middle goes and it turns and scales about it); tolerance?: mm within which ends join (default 0.0001); simplify?: mm on the drawing as it is drawn, at any scale, 0 to 100 (default 0: every edge as drawn) — runs of lines that meet end to end are replaced by fewer lines that follow them within this distance, so a dense drawing comes in with fewer curves (arcs, circles, splines and text stay as drawn); group?: bool (default false: the curves it adds become one group, as sketch.group.make makes one, with Fixed scale: its origin where `at` puts the file's origin (or the drawing's middle with align center), its axis along `angle` and about the drawing's size; text stays outside the group; the reply's `group` gives its id, axis and origin); fixed?: bool (a Fix constraint on every point the drawing adds, as sketch.constraint.fix puts one; a circle's or ellipse's radius stays free; with group, only the group's two axis ends and the points no curve holds, so Ungroup then leaves its curves free and only the axis line fixed; default false); plane?: (when no sketch is active, a new sketch on it; default XY)", created_doc!())),
+        .params(concat!("path | text: DXF, ASCII or (by `path`) binary (blocks expanded); at?: [x,y] offset, scale? | width? | height?: mm, the size of the drawn geometry's bounds before rotation, aspect kept (win over scale); angle?: degrees, about the drawing's origin (or its centre); align?: \"origin\" (default: `at` is where the file's origin goes) | \"center\" (`at` is where the drawing's middle goes and it turns and scales about it); tolerance?: mm within which ends join (default 0.0001); simplify?: mm on the drawing as it is drawn, at any scale, 0 to 100 (default 0: every edge as drawn) — runs of lines that meet end to end are replaced by fewer lines that follow them within this distance, so a dense drawing comes in with fewer curves (arcs, circles, splines and text stay as drawn); group?: bool (default false: the curves it adds become one group, as sketch.group.make makes one, with Fixed scale: its origin where `at` puts the file's origin (or the drawing's middle with align center), its axis along `angle` and about the drawing's size; imported text joins the group; the reply's `group` gives its id, axis and origin); fixed?: bool (a Fix constraint on every point the drawing adds, as sketch.constraint.fix puts one; a circle's or ellipse's radius stays free; with group, only the group's two axis ends and the points no curve holds, so Ungroup then leaves its curves free and only the axis line fixed; default false); plane?: (when no sketch is active, a new sketch on it; default XY)", created_doc!())),
     CommandSpec::new("sketch.insert_svg", "Insert SVG", crate::checked!("sketch.insert_svg", insert_svg))
         .at("SKETCH", "INSERT")
         .icon("svg")
         .contract(&INSERT_SVG_CONTRACT)
         .output(output_schema_for::<DrawingInserted>)
-        .params(concat!("path | text: SVG; at?: [x,y] offset, scale? | width? | height?: mm, the drawing's size before rotation, aspect kept (win over scale); dpi?: the dots per inch the file's pixels are read at, 1 to 10000 (default 96; a file drawn at 72 dpi comes in at its drawn size with 72; lengths with a unit such as mm keep it); size_from?: \"geometry\" (default: width and height are the bounds of the drawn geometry) | \"viewbox\" (the SVG sheet: its viewBox, else its width and height; a drawing smaller than its sheet then comes out smaller than width or height say); angle?: degrees, about the drawing's origin (or its centre); align?: \"origin\" (default: `at` is where the file's origin goes) | \"center\" (`at` is where the drawing's (or sheet's) middle goes and it turns and scales about it); tolerance?: mm within which ends join (default 0.0001); simplify?: mm on the drawing as it is drawn, at any scale, 0 to 100 (default 0: every edge as drawn) — runs of lines that meet end to end are replaced by fewer lines that follow them within this distance, so a dense drawing comes in with fewer curves (arcs, circles, splines and text stay as drawn); group?: bool (default false: the curves it adds become one group, as sketch.group.make makes one, with Fixed scale: its origin where `at` puts the file's origin (or the drawing's middle with align center, the sheet's middle with size_from viewbox too), its axis along `angle` and about the drawing's size; text stays outside the group; the reply's `group` gives its id, axis and origin); fixed?: bool (every point it adds gets a Fix constraint, so the drawing stays where it is put; with group, only the group's two axis ends and the points no curve holds, so Ungroup then leaves its curves free and only the axis line fixed); plane?: (when no sketch is active, a new sketch on it; default XY)", created_doc!())),
+        .params(concat!("path | text: SVG; at?: [x,y] offset, scale? | width? | height?: mm, the drawing's size before rotation, aspect kept (win over scale); dpi?: the dots per inch the file's pixels are read at, 1 to 10000 (default 96; a file drawn at 72 dpi comes in at its drawn size with 72; lengths with a unit such as mm keep it); size_from?: \"geometry\" (default: width and height are the bounds of the drawn geometry) | \"viewbox\" (the SVG sheet: its viewBox, else its width and height; a drawing smaller than its sheet then comes out smaller than width or height say); angle?: degrees, about the drawing's origin (or its centre); align?: \"origin\" (default: `at` is where the file's origin goes) | \"center\" (`at` is where the drawing's (or sheet's) middle goes and it turns and scales about it); tolerance?: mm within which ends join (default 0.0001); simplify?: mm on the drawing as it is drawn, at any scale, 0 to 100 (default 0: every edge as drawn) — runs of lines that meet end to end are replaced by fewer lines that follow them within this distance, so a dense drawing comes in with fewer curves (arcs, circles, splines and text stay as drawn); group?: bool (default false: the curves it adds become one group, as sketch.group.make makes one, with Fixed scale: its origin where `at` puts the file's origin (or the drawing's middle with align center, the sheet's middle with size_from viewbox too), its axis along `angle` and about the drawing's size; imported text joins the group; the reply's `group` gives its id, axis and origin); fixed?: bool (every point it adds gets a Fix constraint, so the drawing stays where it is put; with group, only the group's two axis ends and the points no curve holds, so Ungroup then leaves its curves free and only the axis line fixed); plane?: (when no sketch is active, a new sketch on it; default XY)", created_doc!())),
     CommandSpec::new("sketch.insert_airfoil", "Insert Airfoil", crate::checked!("sketch.insert_airfoil", insert_airfoil))
         .at("SKETCH", "INSERT")
         .icon("airfoil")
@@ -771,6 +771,9 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     // before adding so the message names the cap and what reduces it (#10874). Scale alone does
     // not shrink the count; `simplify` does.
     let fixed = bool_(p, "fixed").unwrap_or(false);
+    let want_own = !svg && bool_(p, "text_sketch").unwrap_or(false);
+    // Text that gets a sketch of its own stays out of the group too.
+    let own_text = want_own && created.is_some();
     let place = |s: &mut Session, geom: &[Geom2]| -> Result<_> {
         let limit = solidcraft_sketch::limits::max_points();
         // A group adds its axis: one line and its two points.
@@ -790,11 +793,41 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         edit_solved(s, target, false, Analysis::Freedom, |sk, _| {
             let first = sk.points.len();
             let (cs, texts) = add_geometry(sk, geom, &f, k, tol)?;
-            let added = first..sk.points.len();
             let ids = ids_of(sk, &cs);
-            // As a group: the curves keep their shape about an origin where the placement puts the
-            // file's origin (or the drawing's middle), its axis along the insert angle.
-            if group && !ids.is_empty() {
+            let mut group_ids = ids.clone();
+            let (remaining_texts, n_text_in_group) = if group && !own_text {
+                let mut n = 0usize;
+                for t in texts {
+                    let Geom2::Text { text, at, height, angle: own } = t else { continue };
+                    let mark = sk.added_mark();
+                    let source = LinkSource::Text {
+                        text,
+                        at,
+                        height,
+                        angle: own + angle,
+                        font: None,
+                        color: None,
+                        style: Default::default(),
+                        exprs: Default::default(),
+                    };
+                    if let Ok(text_geom) = sk.text_source_geometry(&source)
+                        && !text_geom.is_empty()
+                        && let Ok(link) = sk.add_link(LinkKind::Text, source, &text_geom)
+                    {
+                        group_ids.extend(ids_of(sk, &sk.link_curves(&link)));
+                        n += 1;
+                    } else {
+                        sk.drop_added(mark);
+                    }
+                }
+                (Vec::new(), n)
+            } else {
+                (texts, 0)
+            };
+            let added = first..sk.points.len();
+            // As a group: the curves (and text) keep their shape about an origin where the placement
+            // puts the file's origin (or the drawing's middle), its axis along the insert angle.
+            if group && !group_ids.is_empty() {
                 let (points, curves) = (solidcraft_sketch::limits::max_points(), solidcraft_sketch::limits::max_curves());
                 if sk.points.len() + 2 > points || sk.curves.len() + 1 > curves {
                     return Err(EngineError::Other(format!(
@@ -802,8 +835,8 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
                     )));
                 }
             }
-            let made = if group && !ids.is_empty() {
-                Some(sk.make_group_at(&ids, GroupScale::Fixed, off, angle, None).map_err(|e| bad(cmd, e.to_string()))?)
+            let made = if group && !group_ids.is_empty() {
+                Some(sk.make_group_at(&group_ids, GroupScale::Fixed, off, angle, None).map_err(|e| bad(cmd, e.to_string()))?)
             } else {
                 None
             };
@@ -835,10 +868,10 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
                     batch.add_constraint(ConstraintKind::Fix { p: *q }, None)?;
                 }
             }
-            Ok(((ids, texts, to_fix.len(), made), Left::Unsolved))
+            Ok(((ids, remaining_texts, n_text_in_group, to_fix.len(), made), Left::Unsolved))
         })
     };
-    let ((curves, texts, n_fixed, made), report) = match place(s, &geom) {
+    let ((curves, texts, n_text_in_group, n_fixed, made), report) = match place(s, &geom) {
         // The drawing could not be added with its long splines kept whole (#10875), whatever the reason:
         // too many points or curves for the sketch, no room left for a group's axis. Nothing the drawing
         // imported before may be refused, so it is read as it was before, each SPLINE past the point cap
@@ -866,9 +899,8 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     let info = report.map(|rep| SketchSolve { solved: rep.keeps_orientation(), dof: rep.shown_dof() });
     // Text becomes sketch text.
     let id = sketch_store::active(s).ok_or_else(|| bad(cmd, "no sketch"))?;
-    let want_own = !svg && bool_(p, "text_sketch").unwrap_or(false);
     let mut text_sketch = None;
-    let n_text = if want_own && created.is_some() {
+    let n_text = if own_text {
         // The drawing's own sketch is finished first: only one sketch is edited at a time.
         (super::find_command("sketch.finish").ok_or_else(|| bad(cmd, "sketch.finish"))?.run)(s, &json!({}))?;
         let plane = p.get("plane").cloned().unwrap_or(json!("XY"));
@@ -883,11 +915,8 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         if want_own {
             warnings.push("`text_sketch` needs a new sketch: the drawing went into the sketch being edited, text included".into());
         }
-        add_texts(s, id, texts, angle)?
+        if group { n_text_in_group } else { add_texts(s, id, texts, angle)? }
     };
-    if made.is_some() && n_text > 0 {
-        warnings.push(format!("the drawing's text ({n_text}) is not part of the group: groups of text are not supported yet"));
-    }
     reply(
         cmd,
         DrawingInserted {
@@ -1865,6 +1894,14 @@ mod tests {
             assert!(sk.points.len() > 3, "the text has outlines (three_d {three_d})");
             assert!(!r.to_string().contains("TEXT entities are not read"), "text is read: {r}");
         }
+        // As a group: the lines are the group, and the text still goes to its own sketch.
+        let mut s = Session::default();
+        let r = s.execute("sketch.insert_dxf", &json!({"text": dxf, "group": true, "text_sketch": true})).unwrap();
+        let own = r["text_sketch"].as_u64().unwrap_or_else(|| panic!("a Text sketch beside the group: {r}"));
+        assert_eq!((r["texts"].as_u64(), r["group"].is_object()), (Some(1), true), "{r}");
+        let lines = super::sketch_store::read(&s.doc, r["sketch"].as_u64().unwrap()).unwrap();
+        assert!(lines.links.is_empty() && lines.groups.len() == 1, "no text in the group's sketch");
+        assert!(super::sketch_store::read(&s.doc, own).unwrap().groups.is_empty(), "the text is not grouped");
         // With Keep Z the Text sketch lies at the height of the file's points (else the middle of
         // the placed heights) and follows `at_z`: a file whose lines run far above its points
         // keeps the labels with the points.
@@ -3335,25 +3372,33 @@ EOF
         assert_eq!(r["info"]["dof"], json!(3), "{r}");
     }
 
-    /// The drawing's text is not part of its group (groups of text are not supported yet): it
-    /// comes in beside it, and the reply says so.
+    /// The drawing's text joins its group alongside the outline curves, and a text-only drawing
+    /// inserted with `group: true` makes a text group on its own (#34470).
     #[test]
-    fn an_inserted_groups_text_stays_outside_it() {
+    fn an_inserted_groups_text_joins_it() {
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" viewBox="0 0 40 40"><path d="M0 0 H40 V40 H0 Z"/><text x="5" y="20" font-size="10">Hi</text></svg>"#;
         let mut s = Session::default();
         s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
         let r = s.execute("sketch.insert_svg", &json!({"text": svg, "group": true})).unwrap();
         assert_eq!((r["curves"].as_u64(), r["texts"].as_u64()), (Some(4), Some(1)), "{r}");
-        assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("text")), "{r}");
+        assert!(r["group"]["id"].is_string(), "{r}");
+        let warnings = r.get("warnings").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+        assert!(!warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("not supported yet"))), "{r}");
         let sk = solved_sketch(&s);
-        assert_eq!(sk.groups[0].curves.len(), 4, "the outline only");
-        assert!(sk.groups[0].curves.iter().all(|c| !sk.is_text_curve(sk.curve_index(c).unwrap())));
-        // Only text: nothing to make a group of, and the reply says so.
+        assert_eq!(sk.groups.len(), 1);
+        assert_eq!(sk.groups[0].texts.len(), 1, "drawing text is tracked in the group");
+        assert!(sk.groups[0].curves.len() > 4, "outline and text curves join together");
+        assert!(sk.curves.iter().filter(|c| sk.is_text_curve(sk.curve_index(&c.id).unwrap())).all(|c| sk.groups[0].curves.contains(&c.id)));
+        assert_eq!(r["info"]["dof"], json!(3), "{r}");
+        // Text-only SVG inserted with `group: true` forms a group on its own.
         s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
         let only = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" viewBox="0 0 40 40"><text x="5" y="20" font-size="10">Hi</text></svg>"#;
         let r = s.execute("sketch.insert_svg", &json!({"text": only, "group": true})).unwrap();
-        assert!(r.get("group").is_none(), "{r}");
-        assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("no curves to make a group")), "{r}");
+        assert!(r["group"]["id"].is_string(), "text-only drawing makes a group: {r}");
+        let sk = solved_sketch(&s);
+        assert_eq!(sk.groups.len(), 1);
+        assert_eq!(sk.groups[0].texts.len(), 1);
+        assert_eq!(r["info"]["dof"], json!(3), "{r}");
     }
 
     /// What an SVG holds that is not outlines is named in the reply, with a count, instead of
