@@ -2172,6 +2172,59 @@ mod tests {
         }
     }
 
+    /// A click on the rim marks it whichever of the click's frames the preview of the mark before
+    /// comes with. Where that preview moved a turn from under the pointer just as the button went
+    /// down, the turn's drag had the press and the click made no mark.
+    #[test]
+    fn a_click_on_the_rim_marks_it_when_the_preview_comes_during_the_click() {
+        let marks = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::Tspline(k)) => k.marks.clone(),
+            _ => Vec::new(),
+        };
+        let r = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let at = [(r, r), (-r, r), (-r, -r), (r, -r)];
+        // The click's frames: the pointer moves there (0, 1), the button goes down (2) and up (3).
+        for (click, frame) in (1..at.len()).flat_map(|c| (0..4).map(move |f| (c, f))) {
+            let mut h = crate::scenario::Harness::new();
+            for (id, p) in [
+                ("sketch.create", json!({"plane": "XY", "name": "Round"})),
+                ("sketch.circle.center", json!({"center": [0, 0], "radius": 10})),
+                ("sketch.finish", json!({})),
+                ("surface.extrude", json!({"sketch": "Round", "distance": "10 mm", "name": "Pipe", "body_name": "Pipe"})),
+            ] {
+                h.app.run(id, p).unwrap();
+            }
+            h.call("ui.view", json!({"view": "home"}));
+            h.app.start("surface.tspline");
+            h.settle();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.start"}})).unwrap();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.start:ui.tspline.start_opening"}})).unwrap();
+            h.step(&json!({"click": {"world": [10, 0, 10]}})).unwrap();
+            for (x, y) in at.into_iter().take(click) {
+                h.frames_after_preview(12);
+                h.step(&json!({"click": {"world": [x, y, 10]}})).unwrap();
+            }
+            assert_eq!(marks(&h).len(), click, "the clicks before: {:?}", h.app.status);
+            let (x, y) = at[click];
+            let [sx, sy] = h.at(&json!({"world": [x, y, 10]})).unwrap();
+            for method in ["ui.move", "ui.click"] {
+                let (req, _rx) = crate::control::ControlRequest::new(method, json!({"x": sx, "y": sy}));
+                let _ = crate::control::handle(&mut h.app, &h.ctx, &req);
+            }
+            for f in 0..4 {
+                if f == frame {
+                    h.app.preview.wait_for_worker();
+                }
+                h.frame();
+            }
+            h.frames_after_preview(12);
+            let m = marks(&h);
+            assert_eq!(m.len(), click + 1, "click {click}, preview at frame {frame}: {m:?}, {:?}", h.app.status);
+            let (p, corner) = m[click];
+            assert!(corner && (p.x - x).abs() < 1e-3 && (p.y - y).abs() < 1e-3, "marked where clicked: {m:?}");
+        }
+    }
+
     /// While a fill is being made, a right-click on a marker of its rim opens the marker's menu, as
     /// in the fill's cage editor: the marker's drag took the click, and nothing opened. On a round
     /// rim, Remove takes a mark away and Corner pins a turn the layout chose; on a square one,

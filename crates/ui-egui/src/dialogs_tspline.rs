@@ -546,7 +546,7 @@ pub(crate) fn overlay(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter
     if !(k.start == OPENING || k.start == FACE) {
         return;
     }
-    let markers = shown_markers(app, proj, k);
+    let mut markers = shown_markers(app, proj, k);
     let Some(k) = marking(app, d) else {
         // A Face's layout, or OK computing: shown, not handled.
         tspline_rim::draw(painter, proj, &markers, None, None, "tspline_fill:");
@@ -558,7 +558,19 @@ pub(crate) fn overlay(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter
     };
     let rim = rim_polylines(app, d);
     let (pointer, press) = ui.input(|i| (i.pointer.hover_pos(), i.pointer.primary_down().then(|| i.pointer.press_origin()).flatten()));
-    let hovered = if k.drag.is_none() { press.or(pointer).and_then(|p| tspline_rim::under(proj, &markers, p)) } else { None };
+    let mut hovered = if k.drag.is_none() { press.or(pointer).and_then(|p| tspline_rim::under(proj, &markers, p)) } else { None };
+    // The drag's handle takes a press on the marker the last frame showed. Where the preview that
+    // comes with this frame moves the layout's turns, that marker is gone from `markers`: the press
+    // is still its, or the click would be lost.
+    if hovered.is_none()
+        && k.drag.is_none()
+        && let Some(m) = k.hover.filter(|m| m.origin == Origin::Turn)
+        && ui.input(|i| i.pointer.primary_pressed())
+        && press.or(pointer).is_some_and(|p| tspline_rim::under(proj, &[m], p).is_some())
+    {
+        hovered = Some(markers.len());
+        markers.push(m);
+    }
     let id = egui::Id::unique("sc_tspline_fill_rim_drag");
     let (drag, moved, escaped) = tspline_rim::drag(ui, proj, id, &markers, &rim, k.drag, hovered);
     // Where a plain click would mark the rim: the rim point under the pointer, off the markers.
