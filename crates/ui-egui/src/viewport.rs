@@ -1121,7 +1121,12 @@ pub fn projection(app: &SolveApp, rect: Rect) -> Proj {
     let cam = drawn_camera(app);
     let aspect = rect.width() as f64 / rect.height().max(1.0) as f64;
     let bounds = scene_bounds(app);
-    Proj { cam, vp: cam.view_proj_bounds(aspect, &solidcraft_engine::render::view_bounds(&bounds)), rect, bounds: Some(bounds) }
+    Proj {
+        cam,
+        vp: cam.view_proj_bounds(aspect, &solidcraft_engine::render::view_bounds(&bounds)),
+        rect,
+        bounds: Some(bounds.union(&crate::forms_prototype::bounds(app))),
+    }
 }
 
 /// The far plane the picture's projection uses: the grid's fade ends before that plane cuts the
@@ -1533,6 +1538,7 @@ fn base_scene_key_with_names(
     app.session.visibility.hidden_occurrences.hash(&mut h);
     app.session.visibility.disabled_occurrences.hash(&mut h);
     app.session.visibility.hidden_sketches.hash(&mut h);
+    app.session.visibility.hidden_sketch_copies.hash(&mut h);
     app.session.visibility.shown_sketches.hash(&mut h);
     app.session.visibility.hidden_folders.hash(&mut h);
     app.session.visibility.hidden_profiles.hash(&mut h);
@@ -1895,6 +1901,7 @@ struct SketchHosts {
     open_sketch: Option<u64>,
     feature_edit: Option<u64>,
     hidden_sketches: Vec<u64>,
+    hidden_sketch_copies: std::collections::BTreeMap<u64, std::collections::BTreeSet<Vec<u64>>>,
     shown_sketches: Vec<u64>,
     hidden_occurrences: Vec<Vec<u64>>,
     hidden_folders: Vec<String>,
@@ -1927,6 +1934,7 @@ fn sketch_host_names(app: &SolveApp) -> std::sync::Arc<std::collections::HashSet
             && c.open_sketch == s.active_sketch
             && c.feature_edit == s.feature_edit_sketch
             && c.hidden_sketches == s.visibility.hidden_sketches
+            && c.hidden_sketch_copies == s.visibility.hidden_sketch_copies
             && c.shown_sketches == s.visibility.shown_sketches
             && c.hidden_occurrences == s.visibility.hidden_occurrences
             && c.hidden_folders == s.visibility.hidden_folders
@@ -1979,6 +1987,7 @@ fn sketch_host_names(app: &SolveApp) -> std::sync::Arc<std::collections::HashSet
             open_sketch: s.active_sketch,
             feature_edit: s.feature_edit_sketch,
             hidden_sketches: s.visibility.hidden_sketches.clone(),
+            hidden_sketch_copies: s.visibility.hidden_sketch_copies.clone(),
             shown_sketches: s.visibility.shown_sketches.clone(),
             hidden_occurrences: s.visibility.hidden_occurrences.clone(),
             hidden_folders: s.visibility.hidden_folders.clone(),
@@ -7462,6 +7471,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
     app.session.visibility.hidden_occurrences.hash(&mut h);
     app.session.visibility.hidden_sketches.hash(&mut h);
+    app.session.visibility.hidden_sketch_copies.hash(&mut h);
     app.session.visibility.shown_sketches.hash(&mut h);
     app.session.visibility.hidden_folders.hash(&mut h);
     display_opacity_key(app).hash(&mut h);
@@ -9975,6 +9985,22 @@ fn double_click_group_member(app: &mut SolveApp) -> bool {
     let Some(active) = crate::sketch_view::active_sketch(app) else { return false };
     let id = match app.viewport.hover.clone() {
         Some(Hit::SketchCurve { sketch, id, .. } | Hit::SketchPoint { sketch, id, .. }) if sketch == active => id,
+        Some(Hit::Profile { sketch, index }) if sketch == active => {
+            if !crate::sketch_text::is_letter(&app.session, sketch, index) {
+                return false;
+            }
+            let state = crate::open_meshing::session_world(&app.session);
+            let Some(ss) = state.sketch(sketch) else { return false };
+            let Some(profile) = ss.profiles.get(index) else { return false };
+            let found = profile
+                .curve_ids()
+                .into_iter()
+                .find(|cid| ss.sketch.curve_index(cid).is_some_and(|ci| ss.sketch.is_text_curve(ci)) && ss.sketch.closed_group_with(cid).is_some());
+            match found.or_else(|| crate::sketch_text::selected_entity(app)) {
+                Some(entity) => entity,
+                None => return false,
+            }
+        }
         _ => return false,
     };
     let Some(group) = app.session.doc.sketch(active).ok().and_then(|sk| sk.closed_group_with(&id)).map(|b| b.id.clone()) else { return false };
@@ -14461,7 +14487,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // must not open the feature's window over it (#6642).
                 || crate::feature_dims::at(p)
                 || crate::dim_view::model_double_click(app, p));
-        // Double-click a text (an outline or inside a letter; the first click selected it): edit it.
+        // Double-click a text (an outline or inside a letter; the first click selected it): edit it,
+        // unless it belongs to a closed group (a double-click on a closed group opens Edit Group Contents).
         if resp.double_clicked()
             && hover_glyph.is_none()
             && !held
@@ -14469,6 +14496,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && app.tool.is_none()
             && app.dialog.is_none()
             && let Some(entity) = crate::sketch_text::selected_entity(app)
+            && app.session.active_sketch.and_then(|s| app.session.doc.sketch(s).ok()).is_none_or(|sk| sk.closed_group_with(&entity).is_none())
         {
             crate::sketch_text::open(app, &entity);
         }
@@ -14757,6 +14785,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 app.viewport.hover = None;
                 crate::drag_snap::reset_drag();
                 let link = crate::sketch_view::active_sketch(app).and_then(|sid| app.session.doc.sketch(sid).ok()).and_then(|sk| {
+                    if sk.closed_group_with(id).is_some() || !crate::sketch_text::in_edit_scope(sk, id) {
+                        return None;
+                    }
                     let link = sk
                         .curve_index(id)
                         .and_then(|i| sk.curves.get(i))
@@ -15597,7 +15628,7 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
     // fit must not take away the only control the toast and the chip still give.
     let panel = app.preferences.operations_panel && app.operations.rect.is_some();
     let computing_since = app.computing_shown_since().filter(|_| !panel);
-    let agent_computing = app.agent_computing().is_some() && !panel;
+    let agent_computing = app.agent_computing().is_some() && !panel && !app.agent_quiet();
     // weld beads built off the window thread after a change: the welds drawn meanwhile are the old ones
     let welds_rebuilding = computing_since.is_none() && app.session.weld_beads_building();
     // Nothing to show or time: an idle window skips the layout. The offer is checked too, as its clock
@@ -15926,8 +15957,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         return;
     }
     if crate::tspline_edit::active(app) {
-        let size = egui::Vec2::splat(2.0 * crate::tspline_edit::POINT_REACH);
-        let handles = crate::tspline_edit::boxed(app, proj, |at| bx.takes_rect(Rect::from_center_size(at, size)));
+        let handles = crate::tspline_edit::boxed(app, proj, &bx);
         crate::tspline_edit::apply_picks(app, handles.into_iter(), add, allow_toggle);
         return;
     }

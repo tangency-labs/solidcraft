@@ -85,3 +85,16 @@ fn a_fillet_on_the_neck_of_balls_joined_by_0_70_0_reopens_as_saved() {
     assert!(said.is_empty() && !s.is_dirty(), "the same body: {said:?}");
     holds(&mut s, "rebuilt", 1_578.408_675_485_820_6, 5);
 }
+
+/// Joins that build only with a pole kept off the merged face (#38337): the first ball turned
+/// about z, y and z.
+///
+/// - By 120, 30 and 40 degrees, quarters from 45 and 135 degrees: they lie apart, so the whole
+///   ball, one face.
+/// - By 220, 200 and 290 degrees, quarters from 130 and 180 degrees: both lack 180 to 220, 40
+///   degrees, so the ball's face and the wedge's two.
+#[test]
+fn turned_ball_parts_joined_beside_a_pole_by_0_70_0_reopen_as_saved() {
+    reopens("pole-whole-0.70.0", ball_without(0.0), 1);
+    reopens("pole-cut-0.70.0", ball_without(40.0), 3);
+}
