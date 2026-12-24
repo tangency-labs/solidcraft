@@ -1648,6 +1648,13 @@ fn normal_control(section: &Curve, u: f64, at: Vec3, outward: Vec3, n: Vec3) -> 
 /// change and `s` of the second. The same relation holds between the control points, weights
 /// included, so the turn adds no crease across the joint. The first and last control points of
 /// a closed section are one joint.
+///
+/// From degree 2 on, no joint reads a change that another joint here has set. A joint `j` has its
+/// `p` knots `j + 1 ..= j + p` equal, so two joints side by side would share a knot and need one of
+/// multiplicity `p + 1`, which no valid knot vector has inside. Both ends of a closed section read
+/// the same two neighbours, which are not joints either. At degree 1 every control point is one:
+/// on a polyline of unequal weights (equal ones never come here), a joint in a straight run reads
+/// the change already set at the joint before it.
 fn join_turns(turns: &mut [(Vec3, Vec3)], joints: &[usize], points: &[Vec3]) {
     let last = points.len().saturating_sub(1);
     for &j in joints {
