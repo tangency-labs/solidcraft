@@ -406,9 +406,24 @@ impl Body {
     /// body is as it was where the supports can't be carried: an offset that was built is never
     /// refused for them.
     pub(crate) fn with_unmoved_planar_sources(self, input: &Body, landed: &[Plane]) -> Self {
+        #[allow(clippy::print_stderr)]
         match self.clone().map_planar_sources(&[input], None, None, &[], false, landed) {
-            Ok(named) => named,
-            Err(_) => self,
+            Ok(named) => {
+                eprintln!(
+                    "PROBE mapped: at {:?} of {:?}\n input {:?}\n in {:?}\n out {:?}\n named {:?}",
+                    Resolution::of(&self),
+                    Resolution::of(input),
+                    input.face_sources(),
+                    actual_planes(input),
+                    actual_planes(&self),
+                    named.face_sources()
+                );
+                named
+            }
+            Err(e) => {
+                eprintln!("PROBE unmapped: {e:?} for {:?}", input.face_sources());
+                self
+            }
         }
     }
 
