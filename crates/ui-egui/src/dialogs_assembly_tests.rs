@@ -4927,6 +4927,12 @@ fn find_limits_fills_the_limits_from_where_the_door_meets_the_block() {
     let id = app.session.doc.assembly.joints[0].id;
     app.dialog = edit_joint(&app, id);
     let before = app.session.doc.clone();
+    if let Some(Kind::Assembly(Asm::Joint(f))) = app.dialog.as_mut().map(|d| &mut d.kind) {
+        let before_limits = f.limits.clone();
+        let incomplete = json!({"values": [{"index": 0, "value": 0, "min": 0, "max": 0, "min_by": "budget", "max_by": "budget"}]});
+        fill_limits(&before, f, Ok(incomplete));
+        assert_eq!(f.limits, before_limits, "the last checked values are not joint limits");
+    }
     let ctx = crate::fonts::test_context();
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
     let frame = |app: &mut SolveApp, events: Vec<egui::Event>| {

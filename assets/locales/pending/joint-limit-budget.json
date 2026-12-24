@@ -1,0 +1,8 @@
+{
+  "en": {
+    "joint.limit_budget": "{side}: search ran out of work after checking to {value}"
+  },
+  "de": {
+    "joint.limit_budget": "{side}: Suche nach der Prüfung bis {value} abgebrochen, da das Arbeitsbudget verbraucht war"
+  }
+}
