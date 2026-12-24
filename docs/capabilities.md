@@ -89,6 +89,7 @@ and help is welcome: see [CONTRIBUTING.md](../CONTRIBUTING.md).
   one drawing, that drawing becomes one mesh. If the file would produce more than 2,048 bodies,
   SolidCraft keeps one mesh per drawing or, if that still exceeds the limit, one mesh for the
   whole file. SolidCraft warns when it drops colours or combines drawings.
+  An export writes each body as a drawing of its own.
 - **Render:** opaque surfaces can use metal fraction, roughness and dielectric IOR in the
   integrated product viewport and CPU preview PNGs. Existing simple colors remain supported.
   Fixed direct lighting is a preview; HDRI, refraction and texture maps are not implemented.
