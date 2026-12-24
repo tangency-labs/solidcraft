@@ -11,9 +11,9 @@ const THREADS: usize = 16;
 const STEP: usize = 1 << 20;
 
 /// Whether a part of `length` bytes is worth deflating in pieces. A smaller one is one stream, as
-/// is one a plain ZIP entry has no room for (4 GiB).
+/// is one a plain ZIP entry has no room for (`u32::MAX`, which stands for a ZIP64 size, or more).
 pub(super) fn in_pieces(length: usize) -> bool {
-    length > 2 * PIECE && u32::try_from(length).is_ok()
+    length > 2 * PIECE && u32::try_from(length).is_ok_and(|n| n < u32::MAX)
 }
 
 /// `bytes` as one raw Deflate stream at `level`, in pieces to be put one after another. The
@@ -103,6 +103,7 @@ mod tests {
     #[test]
     fn only_a_large_part_is_deflated_in_pieces() {
         assert!(!in_pieces(0) && !in_pieces(2 * PIECE) && in_pieces(2 * PIECE + 1));
-        assert!(!in_pieces(u32::MAX as usize + 1), "an entry of 4 GiB needs the ZIP64 form");
+        let most = u32::MAX as usize;
+        assert!(in_pieces(most - 1) && !in_pieces(most) && !in_pieces(most + 1), "u32::MAX bytes or more need the ZIP64 form");
     }
 }

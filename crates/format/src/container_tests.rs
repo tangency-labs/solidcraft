@@ -265,3 +265,25 @@ fn a_part_deflated_by_the_caller_is_a_plain_entry() {
     };
     assert_eq!(facts(&written), facts(&plain));
 }
+
+/// A save the user cancelled does not write a part the caller deflated, as it does not write one
+/// the writer deflates; also when Cancel comes while the part is being copied.
+#[test]
+fn a_cancelled_part_deflated_by_the_caller_is_not_written() {
+    use std::cell::Cell;
+    thread_local!(static LEFT: Cell<u32> = const { Cell::new(0) });
+    let limits = Limits { cancelled: Some(|| LEFT.with(|left| left.replace(left.get().saturating_sub(1)) == 0)), ..LIMITS };
+    // An empty stream's bytes: one last block with nothing in it.
+    let pieces = [vec![3], vec![0]];
+    let written = |questions| {
+        LEFT.with(|left| left.set(questions));
+        let mut writer = Writer::new(limits);
+        writer.track_parts(|_| true);
+        let result = writer.deflated_part("cache/a.bin", b"", &pieces);
+        (result, writer.take_parts().unwrap().len(), writer.names.contains("cache/a.bin"))
+    };
+    for questions in 0..3 {
+        assert_eq!(written(questions), (Err(FormatError::Cancelled), 0, false), "Cancel at question {questions}");
+    }
+    assert_eq!(written(3), (Ok(()), 1, true));
+}
