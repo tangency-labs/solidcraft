@@ -17,8 +17,8 @@ pub type VertexAt = ([f64; 3], f64);
 
 /// Those of `points`, the vertices of an operand of a boolean, that its result, with the vertices
 /// `result`, still has: a vertex of the result lies within the operand's vertex's tolerance of
-/// it in each coordinate. With `near`, only those in the box of one of its faces, all of them
-/// where a face has no box.
+/// it in each coordinate. With `near`, only those in the box of that body, all of them where
+/// a face of it has no box.
 ///
 /// Each comes with the sum of the two vertices' tolerances. The result's vertex lies on or in the
 /// other operand to its own tolerance, so one farther from it than that sum is a vertex the
@@ -53,12 +53,10 @@ pub fn kept_vertices(
         return Ok(kept);
     };
     let boxes = face_boxes(k, near, None, usize::MAX)?;
-    if boxes.len() == near.face_list().len() {
-        kept.retain(|&([x, y, z], tol)| {
-            boxes
-                .iter()
-                .any(|b| b.contains_point(Point3::new(x, y, z), tol))
-        });
+    // the box of the whole body: a vertex deep inside it lies in the box of none of its faces
+    let whole = boxes.iter().copied().reduce(|a, b| a.union(&b));
+    if let Some(whole) = whole.filter(|_| boxes.len() == near.face_list().len()) {
+        kept.retain(|&([x, y, z], tol)| whole.contains_point(Point3::new(x, y, z), tol));
     }
     Ok(kept)
 }
