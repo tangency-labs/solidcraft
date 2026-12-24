@@ -42,6 +42,7 @@ pub mod crown_rise;
 pub mod form_fill;
 pub mod interpolation;
 pub mod knot_cut;
+pub mod layout;
 pub mod loop_dome;
 pub mod net;
 pub mod ordered_solve;
