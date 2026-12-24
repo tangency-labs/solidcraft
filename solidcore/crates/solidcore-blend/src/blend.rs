@@ -6,18 +6,25 @@
 //! `SmFilletRemoval`, `SmCurveFilletExecutive`, `SmFeatureExecutive` in `source/SMLib`, and
 //! `SM_API/SmApiFillets`.
 
+pub mod apex_cone;
+pub mod ball_filled;
+pub mod band_islands;
 pub mod band_room;
 pub mod blend_corner;
 pub mod blend_refusal;
+pub mod bore_cone;
 pub use solidcore_kernel::blend::blend_setback;
 pub mod carried_face;
 pub mod chain_seams;
 pub mod chamfer_section;
 pub mod chamfer_side;
+pub mod consume;
+pub mod contact_crossings;
 pub use solidcore_kernel::blend::definition_check;
 pub mod edge_support;
 pub mod exact_round;
 pub mod feature_executive;
+pub mod fill_past_flat;
 pub mod fill_past_rim;
 pub use solidcore_kernel::blend::fillet_classification;
 pub use solidcore_kernel::blend::fillet_cliff_overflow;
@@ -41,12 +48,16 @@ pub use solidcore_kernel::blend::hcr;
 pub mod identify_fillet;
 pub use solidcore_kernel::blend::ids;
 pub mod law_corners;
+pub mod paired_riser;
 pub mod past_opening;
 pub mod pinched_wall;
 pub mod rim_cone;
+pub mod rim_run_out;
 pub mod round_chain;
 pub mod round_into_wall;
 pub use solidcore_kernel::blend::round_room;
+pub mod rounds_run_into;
+pub mod run_on;
 pub mod run_out;
 pub mod seam_pieces;
 pub mod straight_wedge;

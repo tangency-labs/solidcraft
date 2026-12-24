@@ -1,0 +1,1 @@
+exchange: a STEP face going once round a closed spline starts the surface at its seam, so its volume is right
