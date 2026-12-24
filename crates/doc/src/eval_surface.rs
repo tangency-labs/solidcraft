@@ -380,7 +380,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
                 super::chamfer_with(vals, body, &seams.concat(), d, distance2, angle, *flip)
             };
-            round_seam_where_shown(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &bevel)
+            // what an earlier chamfer on this thread noted is not this one's
+            let _ = kernel::take_narrow_rim_chamfer();
+            round_seam_where_shown(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &bevel)?;
+            if let Some([width, asked]) = kernel::take_narrow_rim_chamfer() {
+                append_warning(warning, narrow_chamfer_note(width, asked));
+            }
+            Ok(())
         }
         FeatureKind::SurfaceTrim {
             body,
@@ -559,9 +565,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // Saved before #32918, every point is kept in the frame of the feature's component.
             let saved_in = |b: &ModelBody| -> Result<Option<crate::Mat>> { if *picks_on_bodies { Ok(None) } else { from_feature(b) } };
             let into_sheet = saved_in(&mb)?;
+            // The picks where their edges are now (#37145).
             let edges: Vec<Vec3> = match into_sheet {
                 Some(m) => edges.iter().map(|p| crate::apply_point(&m, p.0)).collect(),
-                None => crate::plain(edges),
+                None => followed(&[&mb], &f.edge_names, edges),
             };
             let target = |name: &str| -> Result<(ModelBody, ModelBody, Option<crate::Mat>)> {
                 let own = st.body(name).cloned().ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
@@ -713,10 +720,75 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             push_sheet(st, f, numbered(body));
             Ok(())
         }
-        FeatureKind::SurfaceTspline { definition } => {
-            // The saved T-spline is checked as it is read (the file is untrusted), then built
-            // exactly as one face: its grid lines carried across give one tensor B-spline.
-            push_sheet(st, f, numbered(definition.sheet()?));
+        FeatureKind::SurfaceTspline { definition, attached, sewn, start: Some(start) } => {
+            // A fill: its sides follow its rim, so it saves no attached sides of its own.
+            if !attached.is_empty() {
+                return Err(DocError::Invalid(format!("{}: a fill's sides follow its rim, so it saves no attached sides", f.name)));
+            }
+            // The start worked out again from the rim, each free point moved by its saved offset,
+            // the locked points fitted to the rim; with Join, sewn into the rim's body.
+            let made = crate::tspline_surface::build_fill(doc, st, f.component, &f.name, definition, start, sewn.as_ref())?;
+            if let Some(note) = crate::tspline_surface::fill_note(&made, start) {
+                *warning = Some(note);
+            }
+            if !made.joined {
+                push_sheet(st, f, numbered(made.form));
+                return Ok(());
+            }
+            // Joined: the sewn body takes the rim's body's place under its name, its faces named
+            // through the fill's history (the body's kept, the fill's made by this feature). It was
+            // built where the body is shown from the feature's component, so that must be where
+            // the body is.
+            let target = start
+                .target(sewn.as_ref())
+                .ok_or_else(|| DocError::Invalid(format!("{}: the saved start names no body: it is malformed", f.name)))?;
+            let i = st.bodies.iter().position(|b| &b.name == target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
+            let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
+            let frame = doc.component_transform(f.component);
+            let inv = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
+            if !crate::is_identity(&super::body_frame_in(doc, f.component, &frame, &inv, &[], &mb)) {
+                return Err(DocError::Invalid(format!(
+                    "{}: the fill is in another component than `{target}`, so it can't be joined to it. Tip: set Join off, or fill the opening in the component that holds `{target}`.",
+                    f.name
+                )));
+            }
+            let closed = made.closed;
+            let nb = crate::lineage::Traced::step(made.form, &[&mb.traced()]);
+            if let Some(slot) = st.bodies.get_mut(i) {
+                *slot = mb.remade(nb);
+                // A fill that closes a sheet makes it a solid, as a stitch that closes one does.
+                if closed {
+                    slot.sheet = false;
+                }
+            }
+            Ok(())
+        }
+        FeatureKind::SurfaceTspline { definition, attached, sewn, .. } => {
+            // Only a fill is sewn into a body: `sewn` without its `start` is malformed.
+            if sewn.is_some() {
+                return Err(DocError::Invalid(format!("{}: the saved T-spline is sewn into a body but has no fill start: it is malformed", f.name)));
+            }
+            if attached.is_empty() {
+                // The saved T-spline is checked as it is read (the file is untrusted), then built
+                // exactly as one face: its grid lines carried across give one tensor B-spline.
+                // A star point whose ring is degenerate has no certified tangent plane: the sheet
+                // builds, and the feature's note says so, from the same build.
+                let (sheet, note) = definition.sheet_noted()?;
+                push_sheet(st, f, numbered(sheet));
+                if let Some(note) = note {
+                    *warning = Some(note);
+                }
+            } else {
+                // Attached sides meet their chains, found where their bodies are shown from this
+                // feature's component; the locked rows are fitted again, so the sheet follows a
+                // chain that moved. A side met only as measured, or whose thin
+                // band has no room, says so in the feature's note.
+                let made = crate::tspline_surface::build_attached(doc, st, f.component, definition, attached)?;
+                if let Some(note) = crate::tspline_surface::attached_note(attached, &made.seams) {
+                    *warning = Some(note);
+                }
+                push_sheet(st, f, numbered(made.form));
+            }
             Ok(())
         }
         FeatureKind::SurfaceNetwork { u, v, operation } => {
@@ -1228,37 +1300,23 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 if secs.iter().all(|(_, chain)| kernel::loft_section_spans_plane(chain)) {
                     let body = kernel::loft_sheet_square_ends(&secs, &joins, *faced, *continuity, *crown, homogeneous_spacing)?;
                     let loops: Vec<cad_values::Loop2> = secs.iter().map(|(_, c)| cad_values::Loop2 { segs: c.clone() }).collect();
-                    let traced =
-                        crate::lineage::SectionRoles { sections: sketches.iter().zip(&loops).map(|(s, lp)| (s, vec![lp])).collect() }.tool(body);
+                    let traced = crate::lineage::SectionRoles {
+                        sections: sketches.iter().zip(&loops).map(|(s, lp)| (crate::lineage::SectionCurves::Sketch(s), vec![lp])).collect(),
+                    }
+                    .tool(body);
                     push_sheet(st, f, traced);
                     stays_a_surface(st, *stays_surface);
                     return Ok(());
                 }
             }
-            // Sections drawn in a 3D sketch or picked from a body's edges, both ends g0: the loft
-            // runs through their own curves, exactly, with guide rails or without (#32055, #36112),
-            // open or closed (#32025). A loft saved before that, with no rails, keeps its sampled
-            // blend (`sampled_sections`), so what refers to its faces and edges still finds them;
-            // closed 3D sketch sections the blend never built, so they are lofted exactly however
-            // the loft was saved.
-            let by_curves = *continuity == [G0, G0] && if sketch_only { in_space } else { !*sampled_sections && rails.is_empty() };
-            // Why a loft through a body's edges is blended after all.
-            let mut blended = None;
-            let space = if by_curves {
-                match space_loft_sections(doc, st, f, sections) {
-                    Ok(space) => Some(space),
-                    Err(e) if sketch_only => return Err(e),
-                    // An edge with no exact curve (an intersection): the blend still builds it.
-                    Err(e) => {
-                        blended = Some(space_loft_blend_note(e)?);
-                        None
-                    }
-                }
-            } else {
-                None
-            };
+            // Sections drawn in a 3D sketch, both ends g0: the loft runs through their own curves,
+            // exactly, with guide rails or without (#32055), open or closed (#32025). A loft saved
+            // before that, with no rails, keeps its sampled blend (`sampled_sections`), so what
+            // refers to its faces and edges still finds them; closed sections the blend never
+            // built, so they are lofted exactly however the loft was saved.
+            let space = if in_space && sketch_only && *continuity == [G0, G0] { Some(space_loft_sections(doc, st, f, sections)?) } else { None };
             let closed = space.as_ref().is_some_and(|(secs, _)| secs.iter().any(kernel::space_loft_section_closed));
-            let space_exact = space.is_some() && (!sketch_only || !rails.is_empty() || !*sampled_sections || closed);
+            let space_exact = space.is_some() && (!rails.is_empty() || !*sampled_sections || closed);
             let tangent_end = match *continuity {
                 [G1, G0] if planar && sections.len() == 2 => Some((0, crown[0])),
                 [G0, G1] if planar && sections.len() == 2 => Some((1, crown[1])),
@@ -1296,14 +1354,18 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     Ok(body) => body,
                     // With rails main refused what the exact loft refuses, and still does. The
                     // blend refuses closed sections: theirs is the exact loft's answer.
-                    Err(e) if !unrailed || (closed && sketch_only) => return Err(e),
-                    // Without rails main blended open sections and a body's edges: wherever the
-                    // exact loft has no answer, the blend still builds them, saying why. A stop is
-                    // passed on.
+                    Err(e) if !unrailed || closed => return Err(e),
+                    // Without rails main blended open sections: wherever the exact loft has no
+                    // answer, the blend still builds them, saying why. A stop is passed on.
                     Err(e) => {
                         let note = space_loft_blend_note(e)?;
                         loft_blend(st, f, sections, *continuity, *crown, doc)?;
-                        append_warning(warning, blend_warning(&note));
+                        append_warning(
+                            warning,
+                            format!(
+                                "{note}: the surface is blended through {BLEND_STATIONS} points sampled along each section and may round its corners"
+                            ),
+                        );
                         stays_a_surface(st, *stays_surface);
                         return Ok(());
                     }
@@ -1315,9 +1377,6 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             if !plain && tangent_end.is_none() {
                 loft_blend(st, f, sections, *continuity, *crown, doc)?;
-                if let Some(note) = blended {
-                    append_warning(warning, blend_warning(&note));
-                }
                 stays_a_surface(st, *stays_surface);
                 return Ok(());
             }
@@ -1360,7 +1419,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             };
             // Each wall named by the section curves it runs between, as a loft's sides are.
             let loops: Vec<cad_values::Loop2> = secs.iter().map(|(_, c)| cad_values::Loop2 { segs: c.clone() }).collect();
-            let traced = crate::lineage::SectionRoles { sections: sketches.iter().zip(&loops).map(|(s, lp)| (s, vec![lp])).collect() }.tool(body);
+            let traced = crate::lineage::SectionRoles {
+                sections: sketches.iter().zip(&loops).map(|(s, lp)| (crate::lineage::SectionCurves::Sketch(s), vec![lp])).collect(),
+            }
+            .tool(body);
             push_sheet(st, f, traced);
             stays_a_surface(st, *stays_surface);
             Ok(())
@@ -1888,7 +1950,7 @@ fn names_at(bodies: &[&ModelBody], picks: &[crate::Position]) -> Vec<String> {
     picks.iter().map(|p| bodies.iter().find_map(|b| named(b, p.0)).unwrap_or_default()).collect()
 }
 
-/// The names a patch on a loop of edges, or a boundary surface through edges, keeps of the edges
+/// The names a patch on a loop of edges, a boundary surface through edges or an extension keeps of the edges
 /// picked for it in `st` (the model before it), so they are found again when a change before it
 /// moves them (#33103; `Feature::edge_names`). A patch: its loop's edges, then the edges with a
 /// continuity of their own. A boundary surface: the edges of its U curves, then of its V curves.
@@ -1914,6 +1976,8 @@ pub fn surface_edge_names(doc: &Document, st: &ModelState, component: u64, kind:
                 None => vec![String::new(); c.edges.len()],
             })
             .collect(),
+        // Only picks kept on the sheet itself: older ones are in the component's frame (#32918).
+        FeatureKind::SurfaceExtend { body, edges, picks_on_bodies: true, .. } => st.body(body).map(|b| names_at(&[b], edges)).unwrap_or_default(),
         _ => Vec::new(),
     };
     if names.iter().all(String::is_empty) { Vec::new() } else { names }
@@ -3021,7 +3085,10 @@ fn surface_loft_along_centerline(
     // new to a surface loft, so no design main builds changes).
     let path = super::centerline_segments(doc, st, line, f.component, start, true)?;
     let body = kernel::loft_sheet_along_centerline(&outlines, &path, homogeneous_spacing)?;
-    let traced = crate::lineage::SectionRoles { sections: sketches.iter().zip(&outlines).map(|(s, (_, lp))| (s, vec![lp])).collect() }.tool(body);
+    let traced = crate::lineage::SectionRoles {
+        sections: sketches.iter().zip(&outlines).map(|(s, (_, lp))| (crate::lineage::SectionCurves::Sketch(s), vec![lp])).collect(),
+    }
+    .tool(body);
     push_sheet(st, f, traced);
     stays_a_surface(st, stays_surface);
     Ok(())
@@ -3058,12 +3125,6 @@ fn space_loft_blend_note(e: DocError) -> Result<String> {
         }
         e => Ok(format!("the loft through the sections' own curves failed ({e})")),
     }
-}
-
-/// What a Surface Loft blended instead of lofted through its sections' own curves says, `note`
-/// being why.
-fn blend_warning(note: &str) -> String {
-    format!("{note}: the surface is blended through {BLEND_STATIONS} points sampled along each section and may round its corners")
 }
 
 /// A multi-section blend: every section as frames, a body's end held past G0 read off the face its
@@ -3175,9 +3236,8 @@ fn loft_blend(
 }
 
 /// A loft's sections as the loft through 3D sketch curves takes them: a 3D sketch chain as its
-/// path, a body's edge chain as a path of its edges' own curves, a planar one as its chain in its
-/// sketch's plane, with which of its pieces come from the drawn curve of the piece before (a
-/// path's are its own).
+/// path, a planar one as its chain in its sketch's plane, with which of its pieces come from the
+/// drawn curve of the piece before (a 3D chain's are its path's own).
 fn space_loft_sections(
     doc: &Document,
     st: &ModelState,
@@ -3187,11 +3247,6 @@ fn space_loft_sections(
     let mut secs = Vec::with_capacity(sections.len());
     let mut joins = Vec::with_capacity(sections.len());
     for (i, sec) in sections.iter().enumerate() {
-        if let Some(name) = sec.body.as_deref() {
-            secs.push(kernel::SpaceLoftSection::Space(edge_section_path(doc, st, f.component, name, &crate::plain(&sec.edges))?));
-            joins.push(Vec::new());
-            continue;
-        }
         let raw = loft_section_sketch(doc, st, sec)?;
         if section_in_space(st, sec) {
             if sec.profiles.is_some() {
@@ -3210,22 +3265,6 @@ fn space_loft_sections(
         }
     }
     Ok((secs, joins))
-}
-
-/// The chain of the edges of body `name` picked at `at`, as a path of the edges' own curves, one
-/// piece an edge, where the body is shown from component `component`.
-fn edge_section_path(doc: &Document, st: &ModelState, component: u64, name: &str, at: &[Vec3]) -> Result<kernel::PointPath> {
-    let shown = crate::eval::state_in_frame(doc, st, component)?;
-    let body = &shown.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?.body;
-    let mut pieces = Vec::new();
-    for (edge, forward) in kernel::chain(body, at)? {
-        let mut spans = kernel::edge_path(body, edge)?;
-        if !forward {
-            spans = spans.into_iter().rev().map(|s| s.reversed()).collect();
-        }
-        pieces.push(kernel::PointPiece::Spans(spans));
-    }
-    Ok(kernel::PointPath { pieces })
 }
 
 /// A loft section drawn in a 3D sketch as the loft through 3D sketch curves takes it, in the
