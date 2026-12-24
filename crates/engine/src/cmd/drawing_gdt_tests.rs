@@ -1180,17 +1180,24 @@ fn each_inserted_step_file_has_its_own_datums_on_its_own_component() {
     }
 }
 
-/// A file that doesn't tie its datum features to its `DATUM`s says which is which by their letters
+/// A file that doesn't tie its datum features to its `DATUM`s, or whose tolerances name another
+/// `DATUM` of the same letter that no feature is tied to, says which is which by their letters
 /// alone: its tolerances still name the datums of their own part, for each insert of the file.
 #[test]
 fn a_step_files_datums_without_a_relationship_go_by_their_letters() {
     let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/formats/samples/pmi-block.step");
-    let text: String =
-        std::fs::read_to_string(sample).unwrap().split_inclusive('\n').filter(|l| !l.contains("=SHAPE_ASPECT_RELATIONSHIP(")).collect();
+    let text = std::fs::read_to_string(sample).unwrap();
+    let untied: String = text.split_inclusive('\n').filter(|l| !l.contains("=SHAPE_ASPECT_RELATIONSHIP(")).collect();
+    // The tolerances name a second A, #9216, in place of the feature's #216.
+    let own = "#216=DATUM('A','',#17,.F.,'A');";
+    assert!(text.contains(own) && !text.contains("#9216"));
+    let second = text.replace(".F.,#216,", ".F.,#9216,").replace(own, &format!("{own}\n#9216=DATUM('A','',#17,.F.,'A');"));
     let path = std::env::temp_dir().join(format!("solidcraft-pmi-letters-{}.step", std::process::id()));
-    std::fs::write(&path, text).unwrap();
     let mut s = Session::default();
-    let replies = [(); 2].map(|()| run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": true})));
+    let replies = [&untied, &untied, &second, &second].map(|text| {
+        std::fs::write(&path, text).unwrap();
+        run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": true}))
+    });
     std::fs::remove_file(&path).unwrap();
     assert_eq!(run(&mut s, "annotation.check", json!({}))["findings"], json!([]));
     for reply in &replies {
