@@ -3314,6 +3314,17 @@ fn exact_stackup_keeps_inner_foils_inside_a_thinner_typed_board() {
 }
 
 #[test]
+fn exact_stackup_says_nothing_of_a_fallback_thickness_it_does_not_use() {
+    let source = exact_stack_board(EXACT_FOUR, 5000.0);
+    let (meshes, warnings) = exact_stack_meshes(&source, true, None);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!((z_range(&meshes[0]).1 - 1.4525).abs() < 0.001);
+    let (meshes, warnings) = exact_stack_meshes(&source, false, None);
+    assert!(warnings.iter().any(|w| w.contains("so 1.6 mm is used")), "{warnings:?}");
+    assert!((z_range(&meshes[0]).1 - 1.6).abs() < 0.001);
+}
+
+#[test]
 fn exact_stackup_invalid_input_falls_back_once_with_a_reason() {
     for (stack, reason) in [
         ("", "no setup stackup"),
