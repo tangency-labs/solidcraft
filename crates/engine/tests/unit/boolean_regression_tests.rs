@@ -8147,3 +8147,38 @@ fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() 
     assert!(left > 0.0 && off > 0.0);
     assert!((left + off - 8707.0).abs() < 1e-3, "{left} + {off}");
 }
+
+/// #38422: a plate 3 thick whose lower edge is a degree-4 spline that leaves (0, 0) along y = 0 and
+/// dips below it, cut by a box that reaches up to y = 0. The wall and the box face stay within the
+/// tolerance of each other near x = 0 and part further along. The cut may be refused; it must not
+/// answer with the whole plate.
+///
+/// The control points are 2.25 apart in x, so x = 9t, and y = a 4t³(1 - t) + b t⁴ with
+/// a = 0.01288497645967777 and b = -0.18038967043548876, which is zero at t₀ = 4a / (4a - b) = 2/9
+/// (x = 2). Each degree-4 Bernstein polynomial integrates to 1/5, so the plate's area is
+/// 36 - 9(a + b)/5 = 36.301508449, and the part of it below y = 0 is
+/// 9 ∫ -y dt from t₀ to 1 = 9 ((4a - b)(1 - t₀⁵)/5 - a (1 - t₀⁴)) = 0.301565009. Times 3, the plate
+/// is 108.904525 mm³ and the cut leaves 108.904525 - 0.904695 = 107.999830 mm³.
+#[test]
+fn a_spline_edge_dipping_into_a_box_is_cut_or_refused() {
+    let mut s = crate::session();
+    let points = [[0.0, 0.0], [2.25, 0.0], [4.5, 0.0], [6.75, 0.012_884_976_459_677_77], [9.0, -0.180_389_670_435_488_76]];
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "XY", "name": "SP"})),
+        ("sketch.spline.control_knots", json!({"points": points, "degree": 4, "knots": [0, 0, 0, 0, 0, 1, 1, 1, 1, 1]})),
+        ("sketch.line", json!({"points": [points[0], [0, 4], [9, 4], points[4]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "SP", "distance": 3, "operation": "new", "body_name": "P"})),
+        ("solid.box", json!({"corner": [-1, -3, -1], "length": 11, "width": 3, "height": 5, "operation": "new", "body_name": "Z"})),
+    ] {
+        s.execute(command, &params).unwrap();
+    }
+    let (whole, left) = (108.904_525, 107.999_830);
+    assert!((volume(&s, "P") - whole).abs() < 1e-4, "{}", volume(&s, "P"));
+    let r = s.execute("solid.combine", &json!({"target": "P", "tools": ["Z"], "operation": "cut"}));
+    let got = volume(&s, "P");
+    match r {
+        Ok(_) => assert!((got - left).abs() < 1e-4, "{got}, expected {left}"),
+        Err(e) => assert!((got - whole).abs() < 1e-4, "refused ({e}), yet the plate is {got}"),
+    }
+}
