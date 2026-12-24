@@ -4040,7 +4040,7 @@ fn space_match_input(sections: &[SpaceLoftSection], joins: &[Vec<bool>], connect
             let length: f64 = sec.spans.iter().filter_map(crate::PathSeg::length).sum();
             let near = space_connector_gap(length);
             // The place the point says it is at, where that is the point; else the nearest one.
-            if let Some(point) = space_span_point(places, p.piece, p.fraction)
+            if let Some(point) = space_span_point(places, &sec.spans, p.piece, p.fraction)
                 && let Some(span) = sec.spans.get(point.piece)
                 && let Some(there) = solidcore_ops::sweep::space_loft_curve_point(std::slice::from_ref(span), point.fraction)
                 && Vec3::from(there).dist(p.at) <= near
@@ -4083,38 +4083,87 @@ fn space_connected_match(
     Ok((given, matched))
 }
 
-/// Each span of each section (`given`, `sections` as solidcore takes them): the piece it is part
-/// of, its place there and that piece's number of spans.
-fn space_span_places(sections: &[SpaceLoftSection], given: &[solidcore_ops::sweep::LoftSpaceSection]) -> Result<Vec<Vec<(usize, usize, usize)>>> {
+/// Where a span of a section lies on the section as drawn.
+#[derive(Clone, Copy)]
+struct SpanPlace {
+    /// The piece it is part of.
+    piece: usize,
+    /// Its place among that piece's spans, and how many those are.
+    at: usize,
+    of: usize,
+    /// The line it is drawn as, where its start was moved to meet the curve before it.
+    drawn: Option<[Vec3; 2]>,
+}
+
+/// The fraction of a line as long as `to` at the point that is as far from its end as the point at
+/// `fraction` of the line `from` is from its own: a line whose start was moved keeps its end. An
+/// end, to within the rounding of a point found again, stays that end. With the lines exchanged
+/// this is its own inverse.
+fn fraction_on([a, b]: [Vec3; 2], [c, d]: [Vec3; 2], fraction: f64) -> f64 {
+    const ROUNDING: f64 = 1e-9;
+    let (from, to) = (a.dist(b), c.dist(d));
+    if fraction <= ROUNDING || fraction >= 1.0 - ROUNDING || !(to > 0.0) { fraction } else { (1.0 - (1.0 - fraction) * (from / to)).clamp(0.0, 1.0) }
+}
+
+/// A span as a line's two ends.
+fn line_ends(span: &crate::PathSeg) -> Option<[Vec3; 2]> {
+    match span {
+        crate::PathSeg::Line { a, b } => Some([*a, *b]),
+        _ => None,
+    }
+}
+
+/// Each span of each section (`given`, `sections` as solidcore takes them): its [`SpanPlace`].
+fn space_span_places(sections: &[SpaceLoftSection], given: &[solidcore_ops::sweep::LoftSpaceSection]) -> Result<Vec<Vec<SpanPlace>>> {
     sections
         .iter()
         .zip(given)
         .map(|(sec, spans)| {
-            let pieces: Vec<usize> = match sec {
-                SpaceLoftSection::Planar { .. } => (0..spans.spans.len()).collect(),
-                SpaceLoftSection::Space(path) => crate::point_path::path_segs_by_piece(path)?.into_iter().map(|(_, k)| k).collect(),
+            let path = match sec {
+                SpaceLoftSection::Planar { .. } => None,
+                SpaceLoftSection::Space(path) => Some(path),
             };
-            Ok(pieces.chunk_by(|a, b| a == b).flat_map(|run| run.iter().enumerate().map(|(i, k)| (*k, i, run.len()))).collect())
+            let pieces: Vec<usize> = match path {
+                None => (0..spans.spans.len()).collect(),
+                Some(path) => crate::point_path::path_segs_by_piece(path)?.into_iter().map(|(_, k)| k).collect(),
+            };
+            let mut out = Vec::with_capacity(pieces.len());
+            for run in pieces.chunk_by(|a, b| a == b) {
+                let Some(&piece) = run.first() else { continue };
+                // The piece alone, so with nothing before it to meet.
+                let alone = match path.and_then(|p| p.pieces.get(piece)) {
+                    Some(p) => crate::point_path::path_segs(&crate::PointPath { pieces: vec![p.clone()] })?,
+                    None => Vec::new(),
+                };
+                let first = spans.spans.get(out.len()).and_then(line_ends);
+                let drawn = alone.first().filter(|_| alone.len() == run.len()).and_then(line_ends).filter(|d| first.is_some_and(|f| f != *d));
+                out.extend((0..run.len()).map(|at| SpanPlace { piece, at, of: run.len(), drawn: drawn.filter(|_| at == 0) }));
+            }
+            Ok(out)
         })
         .collect()
 }
 
-/// The point at the fraction `fraction` of piece `piece` of a section whose spans have the
+/// The point at the fraction `fraction` of piece `piece` of a section whose `spans` have the
 /// `places` of [`space_span_places`], as solidcore takes it: the piece's spans take equal shares
 /// of its fraction. `None` for a piece the section does not have.
-fn space_span_point(places: &[(usize, usize, usize)], piece: usize, fraction: f64) -> Option<solidcore_ops::sweep::LoftSectionPoint> {
-    let first = places.iter().position(|(k, _, _)| *k == piece)?;
-    let (_, _, count) = places.get(first)?;
-    let along = fraction.clamp(0.0, 1.0) * *count as f64;
+fn space_span_point(places: &[SpanPlace], spans: &[crate::PathSeg], piece: usize, fraction: f64) -> Option<solidcore_ops::sweep::LoftSectionPoint> {
+    let first = places.iter().position(|p| p.piece == piece)?;
+    let count = places.get(first)?.of;
+    let along = fraction.clamp(0.0, 1.0) * count as f64;
     let i = (along.floor() as usize).min(count.saturating_sub(1));
-    Some(solidcore_ops::sweep::LoftSectionPoint { piece: first + i, fraction: (along - i as f64).clamp(0.0, 1.0) })
+    let fraction = (along - i as f64).clamp(0.0, 1.0);
+    let moved = places.get(first + i)?.drawn.zip(spans.get(first + i).and_then(line_ends));
+    let fraction = moved.map_or(fraction, |(drawn, now)| fraction_on(drawn, now, fraction));
+    Some(solidcore_ops::sweep::LoftSectionPoint { piece: first + i, fraction })
 }
 
-/// solidcore's `points`, one on every section, in space and as pieces of the sections' paths.
+/// solidcore's `points`, one on every section, in space and as pieces of the sections' paths as
+/// they are drawn.
 fn space_loft_points(
     points: &[solidcore_ops::sweep::LoftSectionPoint],
     given: &[solidcore_ops::sweep::LoftSpaceSection],
-    places: &[Vec<(usize, usize, usize)>],
+    places: &[Vec<SpanPlace>],
 ) -> Result<Vec<SpaceLoftPoint>> {
     points
         .iter()
@@ -4122,11 +4171,12 @@ fn space_loft_points(
         .map(|(p, (sec, places))| {
             let no_piece = || failed("a shown loft connector lies on no piece of its section");
             let span = sec.spans.get(p.piece).ok_or_else(no_piece)?;
-            let (piece, i, n) = places.get(p.piece).copied().ok_or_else(no_piece)?;
+            let place = places.get(p.piece).copied().ok_or_else(no_piece)?;
             let at = solidcore_ops::sweep::space_loft_curve_point(std::slice::from_ref(span), p.fraction)
                 .map(Vec3::from)
                 .ok_or_else(|| failed("a shown loft connector's point does not evaluate"))?;
-            Ok(SpaceLoftPoint { at, piece, fraction: (i as f64 + p.fraction) / n as f64 })
+            let fraction = place.drawn.zip(line_ends(span)).map_or(p.fraction, |(drawn, now)| fraction_on(now, drawn, p.fraction));
+            Ok(SpaceLoftPoint { at, piece: place.piece, fraction: (place.at as f64 + fraction) / place.of as f64 })
         })
         .collect()
 }
@@ -4170,10 +4220,18 @@ pub fn loft_space_paired(
 ) -> Result<Option<Vec<SpaceLoftPoint>>> {
     let SpaceMatchInput { given, flags, points } = space_match_input(sections, joins, connectors)?;
     let places = space_span_places(sections, &given)?;
-    let Some(at) = places.get(section).and_then(|places| space_span_point(places, piece, fraction)) else { return Ok(None) };
+    let found = places.get(section).zip(given.get(section)).and_then(|(places, sec)| space_span_point(places, &sec.spans, piece, fraction));
+    let Some(at) = found else { return Ok(None) };
     solidcore_ops::sweep::space_loft_paired_points(&given, &flags, &points, section, at, crate::build::MAX_SEGS)
         .map_err(|e| crate::body::ops_failure("loft pairing", e))?
-        .map(|pair| space_loft_points(&pair, &given, &places))
+        .map(|pair| {
+            let mut points = space_loft_points(&pair, &given, &places)?;
+            // The point asked for is named as it was asked.
+            if let Some(own) = points.get_mut(section) {
+                own.fraction = fraction.clamp(0.0, 1.0);
+            }
+            Ok(points)
+        })
         .transpose()
 }
 
@@ -5198,6 +5256,47 @@ mod tests {
     use cad_geom::det::DetMath;
     use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::Loop2;
+
+    /// A curve drawn 0.0009 mm past the end of the one before it is lofted from that end. A point on
+    /// it is still named by its place on the curve as drawn: at the fraction given for it, the drawn
+    /// curve is at the point shown. Both ways: the middle of the drawn curve is (15.00045, 0, 0).
+    #[test]
+    fn a_connector_point_after_a_small_gap_is_named_on_the_curve_as_drawn() {
+        let line = |a: f64, b: f64, z: f64| crate::PointPiece::Polyline(vec![Vec3::new(a, 0.0, z), Vec3::new(b, 0.0, z)]);
+        let section = |from: f64, z: f64| SpaceLoftSection::Space(crate::PointPath { pieces: vec![line(0.0, 10.0, z), line(from, 20.0, z)] });
+        let both = [section(10.0009, 0.0), section(10.0, 20.0)];
+        let joins = [vec![], vec![]];
+        for (k, x) in [(1, 15.0), (0, 15.00045)] {
+            let pair = loft_space_paired(&both, &joins, &[], (k, 1, 0.5)).unwrap().unwrap();
+            let [low, high] = pair.as_slice() else { panic!("{pair:?}") };
+            assert_eq!((low.piece, high.piece), (1, 1));
+            assert!((low.at.x - x).abs() < 1e-9 && (high.at.x - x).abs() < 1e-9, "{pair:?}");
+            assert!((10.0009 + (20.0 - 10.0009) * low.fraction - x).abs() < 1e-9, "{pair:?}");
+            assert!((10.0 + 10.0 * high.fraction - x).abs() < 1e-9, "{pair:?}");
+        }
+    }
+
+    /// The same where the gap runs across the curve: the drawn curve starts 0.0009 mm beside the
+    /// end before it and is only 0.02 mm long. The fraction asked for comes back as it was, and the
+    /// other section's names the same pair when it is asked for in turn.
+    #[test]
+    fn a_connector_point_after_a_gap_across_the_curve_comes_back_as_asked() {
+        let line = |a: (f64, f64), b: (f64, f64), z: f64| crate::PointPiece::Polyline(vec![Vec3::new(a.0, a.1, z), Vec3::new(b.0, b.1, z)]);
+        let section = |y: f64, z: f64| {
+            SpaceLoftSection::Space(crate::PointPath { pieces: vec![line((0.0, 0.0), (10.0, 0.0), z), line((10.0, y), (10.02, 0.0), z)] })
+        };
+        let both = [section(0.0009, 0.0), section(0.0, 20.0)];
+        let joins = [vec![], vec![]];
+        for k in [0, 1] {
+            for asked in [0.0, 0.1, 0.25, 0.5, 0.9, 1.0] {
+                let pair = loft_space_paired(&both, &joins, &[], (k, 1, asked)).unwrap().unwrap();
+                assert_eq!((pair[k].piece, pair[k].fraction), (1, asked), "{pair:?}");
+                let back = loft_space_paired(&both, &joins, &[], (1 - k, pair[1 - k].piece, pair[1 - k].fraction)).unwrap().unwrap();
+                assert_eq!(back[k].piece, 1, "{back:?}");
+                assert!((back[k].fraction - asked).abs() < 1e-6, "{asked}: {pair:?} {back:?}");
+            }
+        }
+    }
 
     /// The nearest parameter is the same, bit for bit, as the search that measured each sample
     /// again at every comparison gave, which measured twice the curve points (T-7072): a spline of
