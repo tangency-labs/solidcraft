@@ -8,6 +8,10 @@
 //! does ([`solidcraft_doc::Feature::name_kept_by`]): it holds from then on, whatever is undone or
 //! edited. Where that cannot be told, the join stores the names as this build gives them, so no later
 //! edit moves them, and the later steps to check are named.
+//!
+//! 0.71.0 stores the names, but opened some of those designs without looking and saved them with the
+//! names it gave the pieces itself (#38829). A step with no record there was never looked at, and its
+//! saved bodies can't tell: the later steps to check are named for it too.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -54,7 +58,7 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
             }
             for split in bodies {
                 let body = whole(&split).to_string();
-                if !stored && !name_as_saved(s, *id, &split, states.get(at).and_then(Option::as_deref)) {
+                if !stored && (s.doc.pieces_never_asked || !name_as_saved(s, *id, &split, states.get(at).and_then(Option::as_deref))) {
                     unsure.push((*id, split));
                 } else {
                     // Its pieces are as they were saved here, so what was done to it before is too.
@@ -70,7 +74,9 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
     for (id, split) in unsure.iter().chain(&sure) {
         keep_as_named(s, *id, split);
     }
-    s.doc_mut().pieces_named_before = false;
+    let never_asked = s.doc.pieces_never_asked;
+    let doc = s.doc_mut();
+    (doc.pieces_named_before, doc.pieces_never_asked) = (false, false);
     if clean {
         s.saved = s.doc.clone();
         s.forget_dirty_answer();
@@ -84,7 +90,7 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
     if unsure.is_empty() {
         return Vec::new();
     }
-    if saved.is_some_and(same) {
+    if !never_asked && saved.is_some_and(same) {
         // So the pieces have the names they were saved with too.
         return Vec::new();
     }

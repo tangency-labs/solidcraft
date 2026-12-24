@@ -646,3 +646,44 @@ fn a_wheel_saved_while_its_checks_ran_keeps_the_name_and_the_move_on_the_rim() {
         }
     }
 }
+
+/// #38829: 0.71.0 could open the wheel without looking at the names of its pieces, and save it again.
+/// `spoked-wheel-9-unasked-0.71.0.sc` is that wheel as 0.71.0 saved it, less the join's and the
+/// pattern's `name_kept_by`: the hub is `Wheel` and moved, though 0.69.0 moved the rim. Its saved bodies
+/// agree with the rebuild, so only the missing records tell. The step to check is said once, in a
+/// window's `doc.open`, in its steps and with no window, and the names are stored.
+#[test]
+fn a_wheel_0_71_0_saved_again_without_asking_names_the_step_to_check() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-9-unasked-0.71.0.sc");
+    let dir = tempfile::tempdir().unwrap();
+    for (window, stepped) in [(true, false), (true, true), (false, false)] {
+        let when = format!("window {window}, stepped {stepped}");
+        let mut s = Session::default();
+        if window {
+            s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        }
+        let reply = if stepped {
+            let mut steps = crate::OpenSteps::start(&json!({"path": path}), Default::default()).unwrap().expect("a design");
+            while steps.step() {}
+            steps.finish(&mut s).unwrap()
+        } else {
+            run(&mut s, "doc.open", json!({"path": path}))
+        };
+        let said = format!("{} {}", reply["warnings"], s.settle_recheck(true).join(" "));
+        assert_eq!(said.matches("check that Mv, made on one of them").count(), 1, "{when}: {said}");
+        assert!(names_stored(&s) && !s.is_dirty() && s.undo.is_empty(), "{when}");
+        let again = dir.path().join(format!("{window}-{stepped}.sc"));
+        run(&mut s, "file.save_as", json!({"path": again}));
+        let mut reopened = Session::default();
+        let reply = run(&mut reopened, "doc.open", json!({"path": again}));
+        assert!(reply.get("warnings").is_none(), "{when}: {reply}");
+        for count in [10, 8] {
+            run(&mut reopened, "timeline.edit", json!({"feature": "Pat", "set": {"pattern.count": count}}));
+            let [(hub, up), (rim, low)] = hub_and_rim(&reopened);
+            assert!(
+                hub == "Wheel" && (up - 10.0).abs() < 1e-6 && rim == "Wheel (1)" && low.abs() < 1e-6,
+                "{when}, {count}: {hub} at {up}, {rim} at {low}"
+            );
+        }
+    }
+}
