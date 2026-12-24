@@ -1356,34 +1356,79 @@ fn face_point_solution<O: SolutionObject>(
     Ok(solutions.as_slice().first().copied())
 }
 
-/// The distance from `point` to a point of face `face` and that point's parameters, by a local
-/// solve from `start` (not upstream): `Some` only for a point of the face, so the face comes at
-/// least that near, though it may come nearer elsewhere. That is a point in `rectangle`, for a
-/// face trimmed to a rectangle of its parameters, else one inside its trims, away from its
-/// edges. `None` says nothing about the face.
+/// The parameters of `surface` in `domain` where it comes within `within` of `point`, with the
+/// distance, by a few steps along its tangent planes from `start` (not upstream): for a point on
+/// the surface near one there, for which [`Surface::local_point_solve`]'s full minimum is not
+/// needed. `None` where the steps do not get there.
+fn point_on_surface_near(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    point: Point3,
+    start: Point2,
+    within: f64,
+) -> Result<Option<(f64, Point2)>> {
+    /// Steps taken at most: from a neighbour each squares the error, so more do not help.
+    const STEPS: usize = 8;
+    let mut uv = domain.clamp_point(start);
+    for _ in 0..STEPS {
+        let (at, du, dv) = surface.evaluate_1st_derivatives(k, uv, true, true)?;
+        let off = point - at;
+        if off.length() <= within {
+            return Ok(Some((off.length(), uv)));
+        }
+        let (a, b, c) = (du.dot(du), du.dot(dv), dv.dot(dv));
+        let det = a * c - b * b;
+        // (a singular point, or a derivative that is no number)
+        if det.is_nan() || det <= 0.0 {
+            return Ok(None);
+        }
+        let (x, y) = (off.dot(du), off.dot(dv));
+        let step = Vec2::new((c * x - b * y) / det, (a * y - b * x) / det);
+        uv = domain.clamp_point(uv + step);
+    }
+    Ok(None)
+}
+
+/// The distance from `point` to a point of face `n` and that point's parameters, by a local solve
+/// from `start` (not upstream): `Some` only for a point of the face, so the face comes at least
+/// that near, though it may come nearer elsewhere. That is a point in its rectangle, for a face
+/// trimmed to a rectangle of its parameters, else one inside its trims, away from its edges. `None` says nothing about the face. A `point` that may lie on the face, within `on`, is
+/// looked for there first ([`point_on_surface_near`]).
 fn face_point_near<O: SolutionObject>(
     k: &Kernel,
     objects: &dyn TopologyObjects<O>,
-    face: FaceKey,
-    rectangle: Option<Extent2d>,
+    id: BrepId,
+    n: &NearFace,
     point: Point3,
     start: Point2,
+    on: Option<f64>,
 ) -> Result<Option<(f64, Point2)>> {
-    let face = objects.shape_member_object(ShapeMember::Face(face))?;
+    let face = objects.shape_member_object(ShapeMember::Face((id, n.face)))?;
     let surface = objects.surface(objects.face_surface(face)?)?;
-    let domain = rectangle.map_or_else(|| objects.face_uv_domain(face), Ok)?;
-    let op = SolverOperation::Minimize;
-    let solved = surface.local_point_solve::<NoObject>(k, &domain, op, point, start)?;
-    if !solved.found {
-        return Ok(None);
-    }
-    let end = &solved.solution.start;
-    let uv = Point2::new(end.param(0)?, end.param(1)?);
-    let distance = point.distance(surface.evaluate_point(k, uv)?);
+    let domain = n
+        .rectangle
+        .map_or_else(|| objects.face_uv_domain(face), Ok)?;
+    let there = match on {
+        Some(within) => point_on_surface_near(k, surface, &domain, point, start, within)?,
+        None => None,
+    };
+    let (distance, uv) = if let Some(there) = there {
+        there
+    } else {
+        let op = SolverOperation::Minimize;
+        let solved = surface.local_point_solve::<NoObject>(k, &domain, op, point, start)?;
+        if !solved.found {
+            return Ok(None);
+        }
+        let end = &solved.solution.start;
+        let uv = Point2::new(end.param(0)?, end.param(1)?);
+        (point.distance(surface.evaluate_point(k, uv)?), uv)
+    };
     if !(distance.is_finite() && domain.contains_point(uv, 0.0)) {
         return Ok(None);
     }
-    if rectangle.is_some() {
+    if n.rectangle.is_some() {
         return Ok(Some((distance, uv)));
     }
     let tol = crate::geom::tol::ZONE_TOL_3D;
@@ -2154,13 +2199,14 @@ pub fn nearest_face_distances(
         Ok(FaceAnswer::At(found.start.solution_value, uv))
     };
     let mut out = Vec::new();
-    // The face nearest the last point, with the parameters there where they are known.
-    let (mut last, mut start) = (0, None);
+    // The face nearest the last point, with the parameters there where they are known, and
+    // whether that point lay on it.
+    let (mut last, mut start, mut on) = (0, None, false);
     for (j, &p) in points.iter().enumerate() {
         k.check_cancelled(OP)?;
         let mut best: Nearest = None;
         if let (Some(uv), Some(n)) = (start, near.get(last)) {
-            let found = face_point_near(k, &objects, (id, n.face), n.rectangle, p, uv);
+            let found = face_point_near(k, &objects, id, n, p, uv, on.then_some(slack));
             if let Some((d, uv)) = probe(found)?.flatten() {
                 best = Some((d, last, Some(uv)));
             }
@@ -2209,7 +2255,7 @@ pub fn nearest_face_distances(
                 material = probe(material_beside(k, &objects, id, n, uv, p))?.flatten();
             }
             start = uv.or_else(|| start.filter(|_| at == last));
-            last = at;
+            (last, on) = (at, d <= slack);
         }
         let known = unanswered >= least(best) - slack;
         out.push(
