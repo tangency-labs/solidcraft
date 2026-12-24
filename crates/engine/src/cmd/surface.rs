@@ -4620,6 +4620,24 @@ mod tests {
         assert_eq!(filleted, 8);
     }
 
+    /// #38412: `stitched-floors-one-over-0.71.0.sc`, the four sheets of the test above picked A, B,
+    /// W1, W2, stitched and the two floors offset by 1, saved by SolidCraft 0.71.0: B faces down,
+    /// so `Up` reaches from z = -1 to 1. It opens showing what it saved; the rebuild has both
+    /// floors facing up, says so, and Undo shows it, both at z = 1.
+    #[test]
+    fn stitched_floors_saved_by_0_71_with_one_turned_over_rebuild_facing_one_way() {
+        let mut s = opened_0_62_0("stitched-floors-one-over-0.71.0.sc");
+        let shown = bbox(&s, "Up");
+        assert!((shown.min.z + 1.0).abs() < 1e-9 && (shown.max.z - 1.0).abs() < 1e-9, "shown as saved: {shown:?}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{said}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let rebuilt = bbox(&s, "Up");
+        assert!((rebuilt.min.z - 1.0).abs() < 1e-9 && (rebuilt.max.z - 1.0).abs() < 1e-9, "rebuilt: {rebuilt:?}");
+        assert!((area(&s, "Up") - 5000.0).abs() < 1e-6, "{}", area(&s, "Up"));
+    }
+
     /// Two 10 × 10 sheets side by side, A in the root (x 0…10) and B in a part moved 7 mm along
     /// x: B is drawn at x 3…13 so that it is shown at x 10…20, beside A. They are sewn where they
     /// are shown, along their shared side: one sheet of two faces and 7 edges, 200 in area, as
