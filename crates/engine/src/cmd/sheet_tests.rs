@@ -3420,14 +3420,14 @@ fn a_flange_sketch_saved_by_0_71_0_is_saved_as_it_was_until_the_design_is_edited
     std::fs::write(&path, include_bytes!("../tests/fixtures/flange-sketch-0.71.0.sc")).unwrap();
     let open = || {
         let mut s = Session::default();
-        run(&mut s, "file.open", json!({"path": path}));
+        run(&mut s, "doc.open", json!({"path": path}));
         s
     };
     let copy = dir.path().join("copy.sc");
     let saved = |s: &mut Session| -> Value {
         run(s, "file.save_as", json!({"path": copy}));
         let mut again = Session::default();
-        run(&mut again, "file.open", json!({"path": copy}));
+        run(&mut again, "doc.open", json!({"path": copy}));
         serde_json::from_str(&again.doc.to_json()).unwrap()
     };
     let unheld = |s: &mut Session, what: &str| {
