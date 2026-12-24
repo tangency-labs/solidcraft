@@ -4980,7 +4980,7 @@ fn measure_items_gives_the_area_inside_a_loop_of_edges() {
     run(&mut s, "file.new", json!({}));
     run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [-30, -30, 0], "body_name": "Plate"}));
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
-    let on = |degrees: f64, r: f64| [r * degrees.to_radians().cos(), r * degrees.to_radians().sin()];
+    let on = |degrees: f64, r: f64| [r * degrees.to_radians().det_cos(), r * degrees.to_radians().det_sin()];
     for start in [0.0, 120.0, 240.0] {
         run(&mut s, "sketch.arc.three_point", json!({"start": on(start, 10.0), "through": on(start + 60.0, 14.0), "end": on(start + 120.0, 10.0)}));
     }
