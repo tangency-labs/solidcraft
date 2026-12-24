@@ -72,7 +72,7 @@ pub fn level_ends(
         raised.extend(run.first());
     }
     let count = raised.len().saturating_sub(degree + 2);
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::new();
     for i in 0..count {
         // The knots its blossom is read at, and the support of its basis function.
         let window = raised
