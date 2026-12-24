@@ -674,7 +674,7 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
                 if spec.corner_radius > 0.0 {
                     count(&pieces);
                 }
-                push(&mut out, spec, (i, j, c), CellKind::Whole, loops, area);
+                push(&mut out, spec, (i, j, c, 0.0), CellKind::Whole, loops, area);
             }
             continue;
         }
@@ -726,7 +726,7 @@ pub(crate) fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan,
                     if spec.corner_radius > 0.0 {
                         count(&pieces);
                     }
-                    push(&mut out, spec, (i, j, c), CellKind::Free, pieces.into_iter().map(|p| p.0).collect(), area);
+                    push(&mut out, spec, (i, j, c, 0.0), CellKind::Free, pieces.into_iter().map(|p| p.0).collect(), area);
                 }
             }
             None => out.warnings.push(format!("cell ({i}, {j}) could not be trimmed to the field and was left solid")),
