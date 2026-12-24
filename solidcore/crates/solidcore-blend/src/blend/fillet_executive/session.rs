@@ -4543,6 +4543,16 @@ impl<'target> FilletSession<'target> {
         self.executive.fit_open_limit()
     }
 
+    /// Not the fork's: where the blend built has a round carried on behind a notch to the one
+    /// facing it, the largest radius that builds without that, which the round would have been
+    /// refused with, and the middle of its edge as it was: for a caller that finds the result
+    /// unusable. `None` where no round was carried on.
+    #[must_use]
+    pub fn size_carried_past(&self) -> Option<(f64, Option<crate::math::Point3>)> {
+        let held = self.executive.held_end.as_ref()?;
+        Some((held.refusal.fit, held.at))
+    }
+
     /// Not the fork's: whether the blends were refused for taking polygon faces whole
     /// exactly at their limit ([`FilletExecutive::polygons_at_their_limit`]): every such face
     /// a point or a segment within the edges' tolerance, none taken past it.
@@ -5118,22 +5128,23 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 }
                 crate::blend::blend_corner::end::EndEdges::Refused(refusal) => Some(refusal),
             };
+            let fit_edge = |refusal: &crate::blend::blend_corner::end::EndRefusal| {
+                refusal
+                    .edge
+                    .map(|e| FilletObject::Topology(FilletBody::Target, EntityRef::Edge(e)))
+            };
+            if let Some(held) = corner.refusal_carried_past.take() {
+                let edge = fit_edge(&held);
+                // the edge's middle; one that cannot be read leaves the size without a point
+                let at = held.edge.and_then(|e| {
+                    let rec = target.edge(e).ok()?;
+                    let t = rec.interval.evaluate(0.5);
+                    rec.curve.as_ref()?.evaluate_point(k, t).ok()
+                });
+                executive.hold_end(held, edge, at);
+            }
             if let Some(refusal) = refusal {
-                executive.error.note_error(
-                    crate::blend::fillet_geom::p1::FilletErrorType::NoRoom,
-                    Some(&refusal.comment),
-                );
-                // the refusal's typed reason, for an application to answer (not the fork's)
-                if refusal.reason.is_some() {
-                    executive.error.no_room = refusal.reason;
-                }
-                executive.note_fit_radius(
-                    refusal.fit,
-                    refusal
-                        .edge
-                        .map(|e| FilletObject::Topology(FilletBody::Target, EntityRef::Edge(e))),
-                    crate::blend::fillet_executive::p3::FitKind::Radius,
-                );
+                executive.note_end_refusal(&refusal, fit_edge(&refusal));
                 return Err(SolidError::blend(
                     "SmBlendCorner::CalcEndEdgeGeom",
                     crate::error::blend::BlendFailure::CornerRefused,

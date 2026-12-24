@@ -8653,6 +8653,731 @@ fn a_round_picked_either_side_of_a_bore_builds_alike_in_either_order() {
     }
 }
 
+/// A cylinder of radius 20, 20 high, with round notches of radius 1.5, 8 deep from the top, cut
+/// into its rim, and the rim rounded 2: the round is deeper than the notch, so its rail on the
+/// top never meets the notch's edge, and its two ends meet behind it. It was refused naming
+/// 1.49, below the notch's depth. One notch, turned about the axis so that the seams of the rim
+/// and of the notch lie elsewhere, and two, which leave two arcs of the rim.
+///
+/// At `rho` from the axis the round is `h(rho) = 2 - sqrt(4 - (rho - 18)^2)` deep below the top,
+/// and a notch spans the angle `2 acos((rho^2 + 20^2 - 1.5^2) / (40 rho))` from `rho` = 18.5 out.
+/// The rim's round is its section `4 - pi` turned about the axis (Pappus), less, for each
+/// notch, `h` over it. One notch leaves 25001.77146.
+#[test]
+fn a_rim_round_deeper_than_a_round_notch_in_the_rim_meets_itself_behind_it() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let (big_r, r, c, height) = (20.0_f64, 2.0_f64, 1.5_f64, 20.0_f64);
+    // `f` over a notch's part of the top, by the midpoint rule in v, rho = R - c + v^2: the
+    // notch's span starts as a square root of the distance, smooth in v
+    let over_notch = |f: &dyn Fn(f64) -> f64| {
+        let n = 20_000;
+        let step = c.sqrt() / f64::from(n);
+        (0..n)
+            .map(|i| {
+                let v = step * (f64::from(i) + 0.5);
+                let rho = big_r - c + v * v;
+                let half = ((rho * rho + big_r * big_r - c * c) / (2.0 * rho * big_r)).acos();
+                f(rho) * rho * 2.0 * half * 2.0 * v
+            })
+            .sum::<f64>()
+            * step
+    };
+    let depth = |rho: f64| r - (r * r - (rho - (big_r - r)).powi(2)).max(0.0).sqrt();
+    let centroid = big_r - r * (10.0 - 3.0 * PI) / (3.0 * (4.0 - PI));
+    let rounded = PI * big_r * big_r * height - (4.0 - PI) * centroid * 2.0 * PI;
+    let notch = 8.0 * over_notch(&|_| 1.0) - over_notch(&depth);
+    let rim_at = |degrees: f64| {
+        let a = degrees.to_radians();
+        [big_r * a.cos(), big_r * a.sin(), height]
+    };
+    for notches in [&[0.0][..], &[90.0], &[180.0], &[250.0], &[40.0, 200.0]] {
+        let mut b = make_cylinder([0.0; 3], big_r, height).unwrap();
+        for &at in notches {
+            let [x, y, _] = rim_at(at);
+            let drill = make_cylinder([x, y, 12.0], c, 10.0).unwrap();
+            b = boolean(b, drill, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        // every piece of the rim, whatever its seam parts it into
+        let mut rim: Vec<usize> = (0..12)
+            .map(|i| edge_at(&b, rim_at(15.0 + 30.0 * f64::from(i))))
+            .collect();
+        rim.sort_unstable();
+        rim.dedup();
+        blend(&b, Blend::Round, &rim, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("notches at {notches:?}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "notches at {notches:?}: {report}");
+        let want = notches.iter().fold(rounded, |v, _| v - notch);
+        let left = volume(&b);
+        assert!(
+            (left - want).abs() <= 1e-4,
+            "notches at {notches:?}: {left}, not {want}"
+        );
+    }
+}
+
+/// The cylinder of [`a_rim_round_deeper_than_a_round_notch_in_the_rim_meets_itself_behind_it`]
+/// with its rim chamfered `a` along the top and `b` down the wall, past the notches' depth: the
+/// chamfer's ends meet behind each notch as the round's do, with two distances too, on one arc
+/// of the rim and on two. Two arcs blended unlike each other do not meet behind the notch and
+/// stay refused: two sizes, and the same two distances turned over from one arc to the next.
+///
+/// At `rho` from the axis the chamfer is `b (rho - (20 - a)) / a` deep; it takes off its section
+/// `a b / 2` turned about the axis (Pappus), less, for each notch, that depth over it.
+#[test]
+fn a_rim_chamfer_deeper_than_a_round_notch_meets_itself_and_two_unlike_blends_do_not() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let (big_r, c, height) = (20.0_f64, 1.5_f64, 20.0_f64);
+    let rim_at = |degrees: f64| {
+        let a = degrees.to_radians();
+        [big_r * a.cos(), big_r * a.sin(), height]
+    };
+    // the notched cylinder and every piece of its rim, in the order they run round it
+    let notched = |notches: &[f64]| {
+        let mut b = make_cylinder([0.0; 3], big_r, height).unwrap();
+        for &at in notches {
+            let [x, y, _] = rim_at(at);
+            let drill = make_cylinder([x, y, 12.0], c, 10.0).unwrap();
+            b = boolean(b, drill, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        let mut rim: Vec<usize> = Vec::new();
+        for i in 0..12 {
+            let e = edge_at(&b, rim_at(15.0 + 30.0 * f64::from(i)));
+            if !rim.contains(&e) {
+                rim.push(e);
+            }
+        }
+        (b, rim)
+    };
+    // the midpoint rule in v, rho = R - c + v^2, as in the round's test
+    let expected = |a: f64, b: f64, notches: usize| {
+        let n = 20_000;
+        let step = c.sqrt() / f64::from(n);
+        let notch = (0..n)
+            .map(|i| {
+                let v = step * (f64::from(i) + 0.5);
+                let rho = big_r - c + v * v;
+                let half = ((rho * rho + big_r * big_r - c * c) / (2.0 * rho * big_r)).acos();
+                (8.0 - b * (rho - (big_r - a)) / a) * rho * 2.0 * half * 2.0 * v
+            })
+            .sum::<f64>()
+            * step;
+        let whole = PI * big_r * big_r * height - 0.5 * a * b * 2.0 * PI * (big_r - a / 3.0);
+        (0..notches).fold(whole, |v, _| v - notch)
+    };
+    let up = [0.0, 0.0, 1.0];
+    for (a, b) in [(2.0, 2.0), (2.0, 3.0), (3.0, 2.0)] {
+        for notches in [&[0.0][..], &[90.0], &[0.0, 180.0]] {
+            let (body, rim) = notched(notches);
+            chamfer_sides_facing(&body, &rim, a, ChamferSecond::Distance(b), up)
+                .unwrap_or_else(|e| panic!("{a} x {b}, notches at {notches:?}: {e:?}"));
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{a} x {b}, {notches:?}: {report}");
+            let (left, want) = (volume(&body), expected(a, b, notches.len()));
+            assert!(
+                (left - want).abs() <= 1e-4,
+                "{a} x {b}, notches at {notches:?}: {left}, not {want}"
+            );
+        }
+    }
+
+    let (body, rim) = notched(&[0.0, 180.0]);
+    assert_eq!(rim.len(), 2, "one arc each side");
+    let before = volume(&body);
+    // the face of a piece that faces up the most, or the least: the top, or the wall
+    let face = |e: usize, top: bool| {
+        let [f, g] = edge_faces_along(&body, e, up).unwrap();
+        if (f.1 > g.1) == top {
+            f.0
+        } else {
+            g.0
+        }
+    };
+    let turned_over = chamfer_sides(
+        &body,
+        &rim,
+        &[face(rim[0], true), face(rim[1], false)],
+        2.0,
+        ChamferSecond::Distance(3.0),
+    );
+    assert!(
+        matches!(turned_over, Err(Error::NoRoom | Error::TooLarge { .. })),
+        "2 x 3 facing 3 x 2: {turned_over:?}"
+    );
+    assert_eq!(volume(&body), before, "2 x 3 facing 3 x 2");
+    for kind in [Blend::Round, Blend::Chamfer] {
+        let (body, rim) = notched(&[0.0, 180.0]);
+        let made = blend(&body, kind, &rim, &[2.0, 2.5], &[], Corners::Filled);
+        assert!(
+            matches!(made, Err(Error::NoRoom | Error::TooLarge { .. })),
+            "{kind:?} of 2 facing 2.5: {:?}",
+            made.err()
+        );
+        assert_eq!(volume(&body), before, "{kind:?} of 2 facing 2.5");
+    }
+}
+
+/// Two notches cut through the whole height part a cylinder's wall into two faces of one
+/// cylinder, and the round of radius 2 still meets itself behind each notch: it is one surface on
+/// both arcs of the rim. Where one half of the wall is a cone instead, meeting the top in the same
+/// circle, the two arcs share the top and the size but not the wall. Their rails lie 2 and
+/// `2 tan((90 - atan(1/5)) / 2)` = 1.64 inside the rim, so the rounds do not meet, and the pair is
+/// refused in either order. Each notch takes the round's own depth less over its part of the top,
+/// as in [`a_rim_round_deeper_than_a_round_notch_in_the_rim_meets_itself_behind_it`].
+#[test]
+fn a_rim_round_meets_itself_behind_a_notch_only_where_both_walls_are_one_cylinder() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let (big_r, r, c, height) = (20.0_f64, 2.0_f64, 1.5_f64, 20.0_f64);
+    // the first notch takes the walls' seams away with it, so each arc is one edge
+    let cut = |b: Body, from: f64| {
+        [big_r, -big_r].into_iter().fold(b, |b, x| {
+            let drill = make_cylinder([x, 0.0, from], c, height + 4.0 - from).unwrap();
+            boolean(b, drill, BooleanOp::Subtract).unwrap().unwrap()
+        })
+    };
+    let arcs = |b: &Body| {
+        [
+            edge_at(b, [0.0, big_r, height]),
+            edge_at(b, [0.0, -big_r, height]),
+        ]
+    };
+
+    let b = cut(make_cylinder([0.0; 3], big_r, height).unwrap(), -2.0);
+    let rim = arcs(&b);
+    assert_ne!(rim[0], rim[1], "one arc each side");
+    blend(&b, Blend::Round, &rim, &[r], &[], Corners::Filled).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "one cylinder: {report}");
+    // the midpoint rule in v, rho = R - c + v^2, as in the round's test
+    let n = 20_000;
+    let step = c.sqrt() / f64::from(n);
+    let notch = (0..n)
+        .map(|i| {
+            let v = step * (f64::from(i) + 0.5);
+            let rho = big_r - c + v * v;
+            let half = ((rho * rho + big_r * big_r - c * c) / (2.0 * rho * big_r)).acos();
+            let depth = r - (r * r - (rho - (big_r - r)).powi(2)).max(0.0).sqrt();
+            (height - depth) * rho * 2.0 * half * 2.0 * v
+        })
+        .sum::<f64>()
+        * step;
+    let centroid = big_r - r * (10.0 - 3.0 * PI) / (3.0 * (4.0 - PI));
+    let rounded = PI * big_r * big_r * height - (4.0 - PI) * centroid * 2.0 * PI;
+    let (left, want) = (volume(&b), rounded - 2.0 * notch);
+    assert!(
+        (left - want).abs() <= 1e-4,
+        "one cylinder: {left}, not {want}"
+    );
+
+    // the cone's half stands on y > 0; the notches, 8 deep, take the ends of its step
+    let cone = make_cone([0.0; 3], big_r + 4.0, big_r, height).unwrap();
+    let side = make_box([-30.0, 0.0, -1.0], [60.0, 30.0, 30.0]).unwrap();
+    let half = boolean(cone, side, BooleanOp::Intersect).unwrap().unwrap();
+    let cylinder = make_cylinder([0.0; 3], big_r, height).unwrap();
+    let b = cut(
+        boolean(cylinder, half, BooleanOp::Union).unwrap().unwrap(),
+        12.0,
+    );
+    let before = volume(&b);
+    let [on_cone, on_cylinder] = arcs(&b);
+    assert_ne!(on_cone, on_cylinder, "one arc on each wall");
+    for rim in [[on_cone, on_cylinder], [on_cylinder, on_cone]] {
+        let b = b.copy().unwrap();
+        let made = blend(&b, Blend::Round, &rim, &[r], &[], Corners::Filled);
+        assert!(
+            matches!(made, Err(Error::NoRoom | Error::TooLarge { .. })),
+            "a cone facing a cylinder: {:?}",
+            made.err()
+        );
+        assert_eq!(volume(&b), before, "a cone facing a cylinder");
+    }
+}
+
+/// `h(rho)` over `turn(rho)` radians of each circle round an axis from radius `ends[0]` to the
+/// last, smooth between any two of `ends`: the midpoint rule in t, rho = mid - half cos(t), smooth
+/// at both ends of each.
+fn over_turns(ends: &[f64], turn: &dyn Fn(f64) -> f64, h: &dyn Fn(f64) -> f64) -> f64 {
+    let n = 20_000;
+    let step = PI / f64::from(n);
+    ends.windows(2)
+        .map(|w| {
+            let (mid, half) = ((w[0] + w[1]) / 2.0, (w[1] - w[0]) / 2.0);
+            (0..n)
+                .map(|i| {
+                    let t = step * (f64::from(i) + 0.5);
+                    let rho = mid - half * t.cos();
+                    h(rho) * rho * turn(rho) * half * t.sin() * step
+                })
+                .sum::<f64>()
+        })
+        .sum()
+}
+
+/// Half the angle, seen from an axis, of the part of the circle of radius `rho` round it inside a
+/// circle of radius `c`, `d` from the axis.
+fn half_inside(rho: f64, [d, c]: [f64; 2]) -> f64 {
+    ((rho * rho + d * d - c * c) / (2.0 * rho * d))
+        .clamp(-1.0, 1.0)
+        .acos()
+}
+
+/// [`over_turns`] of the whole circles from radius `lo` to `hi`, less the parts inside `count`
+/// circles of radius `c`, `d` from the axis, none on another.
+fn over_circles(lo: f64, hi: f64, [d, c]: [f64; 2], count: f64, h: &dyn Fn(f64) -> f64) -> f64 {
+    let mut ends = vec![lo];
+    ends.extend([d - c, d + c].into_iter().filter(|&x| lo < x && x < hi));
+    ends.push(hi);
+    let turn = |rho: f64| 2.0 * (PI - count * half_inside(rho, [d, c]));
+    over_turns(&ends, &turn, h)
+}
+
+/// A rim a notch or a small boss interrupts, where the rim's seam does not part it: one edge, whose
+/// round runs on past both its ends and meets itself, one surface that closes on its own seam.
+/// Picked opposite the notch, alone and with its tangent chain: the foot of a boss of radius 10,
+/// with one of radius 4 joined 7 from its middle; the rim of a bore of radius 10 in a block; and
+/// the top rim of a cone that leaves it with a slope of 4, both notched 8 deep with radius 1. The
+/// turns and sizes are ones that lost the round's end at that seam and failed.
+///
+/// At `rho` from the axis the round is `h(rho)` thick; it adds (the foot) or takes off (the rims)
+/// `h` over every circle it covers, less the part of the circle in the notch or the small boss.
+#[test]
+fn a_round_of_one_edge_that_meets_itself_joins_up_at_its_own_seam() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::sweep::{extrude, revolve, Curve, DraftCorner};
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    // seamed at 0.6131, as the app draws its circles
+    let post = |center: [f64; 3], radius: f64, height: f64| {
+        let circle = [Curve::Arc {
+            center,
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: 0.6131,
+            end: 0.6131 + 2.0 * PI,
+        }];
+        let up = [0.0, 0.0, 1.0];
+        extrude(&circle, up, height, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let at = |rho: f64, degrees: f64, z: f64| {
+        let a = degrees.to_radians();
+        [rho * a.cos(), rho * a.sin(), z]
+    };
+    let block = || make_box([-40.0, -40.0, 0.0], [80.0, 80.0, 20.0]).unwrap();
+    let with = |b: Body, tool: Body, op| boolean(b, tool, op).unwrap().unwrap();
+    let foot = |degrees: f64| {
+        let big = with(
+            block(),
+            post([0.0, 0.0, 20.0], 10.0, 10.0),
+            BooleanOp::Union,
+        );
+        with(
+            big,
+            post(at(7.0, degrees, 20.0), 4.0, 10.0),
+            BooleanOp::Union,
+        )
+    };
+    let notched = |b: Body, degrees: f64| {
+        with(
+            b,
+            post(at(10.0, degrees, 12.0), 1.0, 8.0),
+            BooleanOp::Subtract,
+        )
+    };
+    let bore = |degrees: f64| {
+        let b = with(block(), post([0.0; 3], 10.0, 20.0), BooleanOp::Subtract);
+        notched(b, degrees)
+    };
+    let cone = |degrees: f64| {
+        let line = |start, end| Curve::Line { start, end };
+        let section = [
+            line([0.0; 3], [15.0, 0.0, 0.0]),
+            line([15.0, 0.0, 0.0], [10.0, 0.0, 20.0]),
+            line([10.0, 0.0, 20.0], [0.0, 0.0, 20.0]),
+            line([0.0, 0.0, 20.0], [0.0; 3]),
+        ];
+        let down = [0.0, 0.0, -1.0];
+        notched(
+            revolve(&section, [0.0; 3], down, 2.0 * PI, true).unwrap(),
+            degrees,
+        )
+    };
+    let over = |lo, hi, small, h: &dyn Fn(f64) -> f64| over_circles(lo, hi, small, 1.0, h);
+    // a foot's and a bore's round: tangent to the wall at 10 and to the flat face at 10 + r
+    let flat = |r: f64, small: [f64; 2]| {
+        over(10.0, 10.0 + r, small, &|rho| {
+            r - (r * r - (10.0 + r - rho).powi(2)).max(0.0).sqrt()
+        })
+    };
+    // a cone's: the ball r below the top and r inside the wall 4 (rho - 10) + (z - 20) = 0
+    let sloped = |r: f64| {
+        let root = 17.0_f64.sqrt();
+        let c = 10.0 + (r - root * r) / 4.0;
+        let h = |rho: f64| {
+            let ball = 20.0 - r + (r * r - (rho - c).powi(2)).max(0.0).sqrt();
+            (20.0 - 4.0 * (rho - 10.0)).min(20.0) - ball
+        };
+        let small = [10.0, 1.0];
+        over(c, 10.0, small, &h) + over(10.0, c + 4.0 * r / root, small, &h)
+    };
+    let cases = [
+        ("foot", foot(45.0), 45.0, 1.6, flat(1.6, [7.0, 4.0])),
+        ("foot", foot(0.0), 0.0, 3.0, flat(3.0, [7.0, 4.0])),
+        ("bore", bore(35.0), 35.0, 1.6, -flat(1.6, [10.0, 1.0])),
+        ("cone", cone(0.0), 0.0, 1.6, -sloped(1.6)),
+    ];
+    for (name, body, degrees, r, more) in cases {
+        let want = volume(&body) + more;
+        if (name, degrees) == ("foot", 45.0) {
+            assert!((want - 131_218.901_882).abs() <= 1e-5, "{want}");
+        }
+        for chain in [true, false] {
+            let what = format!("{name} at {degrees}, {r}, tangent chain {chain}");
+            let b = body.copy().unwrap();
+            let mut edges = vec![edge_at(&b, at(-10.0, degrees, 20.0))];
+            if chain {
+                edges = tangent_chain(&b, None, &edges, &[], 0.0349)
+                    .unwrap()
+                    .members;
+            }
+            blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}: {report}");
+            let got = volume(&b);
+            assert!((got - want).abs() <= 1e-5, "{what}: {got}, not {want}");
+        }
+    }
+}
+
+/// A round refused for its size at a notch, where rolling it on behind the notch does not build
+/// either, or covers a small hole beside it: the refusal still names the size that fits without
+/// rolling on, the kernel's margin of 0.01 under how far the notch reaches in past the rim, and
+/// the round builds at that size.
+///
+/// Two tilted cylinders far from the origin: one of radius 9.98 with a notch that reaches 0.193
+/// in, 9.04 above its foot, and a hole of radius 0.116 through it 9.6551 from its axis; one of
+/// radius 18.24 with three notches 1.556 deep all the way down. And the foot of a boss of radius
+/// 10 on a block, with one of radius 4 joined 7 from its middle that reaches 1 out, and a hole of
+/// radius 0.2 through the block 11.4 from the axis, which the round of 1.6 rolled on covers.
+///
+/// The round takes off (the rims) or adds (the foot) r - sqrt(r^2 - x^2) at x in from its rail on
+/// the flat face, over every circle it covers, less the part of the circle in the notches or the
+/// small boss; the holes are clear of it.
+#[test]
+fn a_round_not_built_behind_a_notch_names_the_size_that_fits_before_it() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use solidcore_ops::BooleanOp;
+    use std::f64::consts::FRAC_1_SQRT_2;
+    all_fixes();
+    let unit = |a: [f64; 3]| {
+        let l = a.iter().map(|x| x * x).sum::<f64>().sqrt();
+        a.map(|x| x / l)
+    };
+    // seamed at 0.6131, as the app draws its circles
+    let post = |center: [f64; 3], axis: [f64; 3], radius: f64, height: f64| {
+        let [x, y, z] = axis;
+        // square to the axis: its cross product with x
+        let reference = if x.abs() < 0.8 {
+            unit([0.0, z, -y])
+        } else {
+            unit([-z, 0.0, x])
+        };
+        let circle = [Curve::Arc {
+            center,
+            axis,
+            reference,
+            radius,
+            start: 0.6131,
+            end: 0.6131 + 2.0 * PI,
+        }];
+        extrude(&circle, axis, height, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let with = |b: Body, tool: Body, op| boolean(b, tool, op).unwrap().unwrap();
+    let cut = |b, tool| with(b, tool, BooleanOp::Subtract);
+
+    let n = unit([0.943_921_745_1, 0.327_934_492_3, -0.038_349_809_4]);
+    let beside_a_hole = [
+        post(
+            [21.349_602_779_3, -59.906_342_016_1, -30.908_503_960_7],
+            n,
+            9.98,
+            12.92,
+        ),
+        post(
+            [17.261_252_004_4, -51.489_877_044_3, -33.490_890_483_8],
+            n,
+            0.116,
+            14.92,
+        ),
+        post(
+            [26.279_148_641_4, -46.853_153_568_1, -33.680_453_624],
+            n,
+            1.197,
+            4.88,
+        ),
+    ]
+    .into_iter()
+    .reduce(cut)
+    .unwrap();
+    let n = unit([-0.076_400_678_7, 0.668_700_210_1, 0.739_596_488_2]);
+    let three_notches = [
+        post(
+            [-51.691_470_818_9, -1.325_258_018_4, 15.962_718_567_2],
+            n,
+            18.24,
+            26.42,
+        ),
+        post(
+            [-38.242_322_265_5, 10.553_987_529_8, 5.259_409_340_9],
+            n,
+            4.186,
+            28.42,
+        ),
+        post(
+            [-71.938_234_84, -6.363_971_136_3, 17.074_841_217_7],
+            n,
+            4.186,
+            28.42,
+        ),
+        post(
+            [-39.719_145_512_1, -14.084_215_014_9, 27.383_285_239_3],
+            n,
+            4.186,
+            28.42,
+        ),
+    ]
+    .into_iter()
+    .reduce(cut)
+    .unwrap();
+    let up = [0.0, 0.0, 1.0];
+    let boss = with(
+        make_box([-40.0, -40.0, 0.0], [80.0, 80.0, 20.0]).unwrap(),
+        post([0.0, 0.0, 20.0], up, 10.0, 10.0),
+        BooleanOp::Union,
+    );
+    let small = [7.0 * FRAC_1_SQRT_2, 7.0 * FRAC_1_SQRT_2, 20.0];
+    let boss = with(boss, post(small, up, 4.0, 10.0), BooleanOp::Union);
+    let covered_hole = cut(boss, post([-11.4, 0.0, -1.0], up, 0.2, 22.0));
+
+    // x in from the rail, on the way in to a rim at `rim` or out from a foot there
+    let rim = |rim: f64, r: f64, small: [f64; 2], count: f64| {
+        -over_circles(rim - r, rim, small, count, &|rho| {
+            r - (r * r - (rho - rim + r).powi(2)).max(0.0).sqrt()
+        })
+    };
+    let foot = |r: f64| {
+        over_circles(10.0, 10.0 + r, [7.0, 4.0], 1.0, &|rho| {
+            r - (r * r - (10.0 + r - rho).powi(2)).max(0.0).sqrt()
+        })
+    };
+    let cases = [
+        (
+            "beside a hole",
+            beside_a_hole,
+            vec![[36.819_197_454_9, -64.835_928_118_2, -29.200_399_328_4]],
+            vec![0.251, 0.22],
+            0.183,
+            rim(9.98, 0.183, [10.984, 1.197], 1.0),
+        ),
+        (
+            "three notches",
+            three_notches,
+            vec![
+                [-63.133_359_061_1, 27.429_451_336_5, 24.504_608_485],
+                [-60.335_212_837_9, 3.401_245_449_5, 46.518_567_252_5],
+                [-35.541_454_950_1, 16.670_886_174_8, 37.082_135_737_6],
+            ],
+            vec![1.587],
+            1.546,
+            rim(18.24, 1.546, [20.87, 4.186], 3.0),
+        ),
+        (
+            "a covered hole",
+            covered_hole,
+            vec![[-10.0 * FRAC_1_SQRT_2, -10.0 * FRAC_1_SQRT_2, 20.0]],
+            vec![1.6],
+            0.99,
+            foot(0.99),
+        ),
+    ];
+    for (name, body, picks, refused, fits, more) in cases {
+        let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&body, p)).collect();
+        let edges = tangent_chain(&body, None, &edges, &[], 0.0349)
+            .unwrap()
+            .members;
+        let round = |b: &Body, r: f64| blend(b, Blend::Round, &edges, &[r], &[], Corners::Filled);
+        let before = volume(&body);
+        for r in refused {
+            match round(&body, r) {
+                Err(Error::TooLarge { size, builds, .. }) => {
+                    assert!(builds, "{name}, {r}: {size} is only an estimate");
+                    assert!((size - fits).abs() <= 1e-6, "{name}, {r}: {size}");
+                }
+                other => panic!("{name}, {r}: {other:?}"),
+            }
+            assert_eq!(volume(&body), before, "{name}, {r}: the body changed");
+        }
+        round(&body, fits).unwrap_or_else(|e| panic!("{name}, {fits}: {e:?}"));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{name}, {fits}: {report}");
+        let (got, want) = (volume(&body), before + more);
+        assert!((got - want).abs() <= 1e-5, "{name}: {got}, not {want}");
+    }
+}
+
+/// The foot of a boss of radius 10 with two of radius 4 and one of 2 joined to it, reaching 1.5, 1
+/// and 1 out: the big one's seam, at 0.6131, parts one of the foot's three arcs, and its piece up
+/// to the seam is picked with the other two arcs, without the tangent chain (the round runs on
+/// past the seam all the same, to the small boss). Run on behind the small bosses the round does not
+/// build, and it is refused naming 0.99, 0.01 under the least reach, which builds.
+///
+/// The round adds r - sqrt(r^2 - (10 + r - rho)^2) over each circle of radius rho, less its parts
+/// in the small bosses.
+#[test]
+fn a_round_of_one_piece_of_an_arc_parted_by_its_seam_names_the_size_that_fits() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let seam = 0.6131;
+    let small = [
+        (
+            [-0.030_301_023_286_968_813, 7.499_938_789_616_070_5],
+            4.0,
+            26.0,
+        ),
+        ([-6.260_130_352_976_669, -3.132_214_546_250_017], 4.0, 31.0),
+        ([6.932_813_797_003_222, -5.738_997_548_011_478], 2.0, 31.0),
+    ];
+    let mut body = make_box([-40.0, -40.0, 0.0], [80.0, 80.0, 20.0]).unwrap();
+    for ([x, y], radius, height) in std::iter::once(([0.0, 0.0], 10.0, 26.0)).chain(small) {
+        let circle = [Curve::Arc {
+            center: [x, y, 19.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: seam,
+            end: seam + 2.0 * PI,
+        }];
+        let up = [0.0, 0.0, 1.0];
+        let post = extrude(&circle, up, height, 0.0, DraftCorner::default(), true).unwrap();
+        body = boolean(body, post, BooleanOp::Union).unwrap().unwrap();
+    }
+    let edges = [
+        [-7.213_377_636_390_867_5, 6.925_834_467_760_264, 20.0],
+        [-2.391_259_773_290_834_3, -9.709_885_514_085_173, 20.0],
+        [9.604_637_409_681_699, 2.784_051_046_324_908, 20.0],
+    ]
+    .map(|p| edge_at(&body, p));
+    let round = |r: f64| blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled);
+    let before = volume(&body);
+    for r in [1.3, 1.425, 2.0] {
+        match round(r) {
+            Err(Error::TooLarge { size, builds, .. }) => {
+                assert!(builds, "{r}: {size} is only an estimate");
+                assert!((size - 0.99).abs() <= 1e-6, "{r}: {size}");
+            }
+            other => panic!("{r}: {other:?}"),
+        }
+        assert_eq!(volume(&body), before, "{r}: the body changed");
+    }
+    let r = 0.99;
+    round(r).unwrap();
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let turn = |rho: f64| {
+        let inside = small.map(|([x, y], c, _)| 2.0 * half_inside(rho, [x.hypot(y), c]));
+        2.0 * PI - inside.iter().sum::<f64>()
+    };
+    let added = over_turns(&[10.0, 10.0 + r], &turn, &|rho| {
+        r - (r * r - (10.0 + r - rho).powi(2)).max(0.0).sqrt()
+    });
+    let (got, want) = (volume(&body), before + added);
+    assert!((got - want).abs() <= 1e-5, "{got}, not {want}");
+}
+
+/// The top rim of a cone cut by three notches, radius 1 and reaching 0.5 in: all three arcs
+/// rounded, each round run on past both its ends to the next. One that does not build so is
+/// refused as too large, not as a step that failed, so that a caller after a size that fits
+/// goes on to a smaller one; 0.55, past the notches' depth too, builds.
+///
+/// The cone leaves its rim of radius 10 with a slope of 4: the ball of the round is r below the
+/// top and r inside the wall 4 (rho - 10) + (z - 20) = 0, and the round takes off what is
+/// above it, over every circle it covers, less the part of the circle in the notches.
+#[test]
+fn a_round_run_on_past_three_notches_of_a_cone_is_refused_as_too_large() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::sweep::{extrude, revolve, Curve, DraftCorner};
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let line = |start, end| Curve::Line { start, end };
+    let section = [
+        line([0.0; 3], [15.0, 0.0, 0.0]),
+        line([15.0, 0.0, 0.0], [10.0, 0.0, 20.0]),
+        line([10.0, 0.0, 20.0], [0.0, 0.0, 20.0]),
+        line([0.0, 0.0, 20.0], [0.0; 3]),
+    ];
+    let mut cone = revolve(&section, [0.0; 3], [0.0, 0.0, -1.0], 2.0 * PI, true).unwrap();
+    let at = |rho: f64, sixths: f64, z: f64| {
+        let a = sixths * PI / 3.0;
+        [rho * a.cos(), rho * a.sin(), z]
+    };
+    for sixths in [0.0, 2.0, 4.0] {
+        // seamed at 0.6131 past y: the seam decides which of these sizes build
+        let circle = [Curve::Arc {
+            center: at(10.5, sixths, 12.0),
+            axis: [0.0, 0.0, 1.0],
+            reference: [0.0, 1.0, 0.0],
+            radius: 1.0,
+            start: 0.6131,
+            end: 0.6131 + 2.0 * PI,
+        }];
+        let up = [0.0, 0.0, 1.0];
+        let notch = extrude(&circle, up, 9.0, 0.0, DraftCorner::default(), true).unwrap();
+        cone = boolean(cone, notch, BooleanOp::Subtract).unwrap().unwrap();
+    }
+    let arcs: Vec<usize> = [1.0, 3.0, 5.0]
+        .iter()
+        .map(|&sixths| edge_at(&cone, at(10.0, sixths, 20.0)))
+        .collect();
+    let arcs = tangent_chain(&cone, None, &arcs, &[], 0.0349)
+        .unwrap()
+        .members;
+    let round = |r: f64| blend(&cone, Blend::Round, &arcs, &[r], &[], Corners::Filled);
+    let before = volume(&cone);
+    for r in [0.65, 1.0] {
+        let refused = round(r);
+        assert!(
+            matches!(refused, Err(Error::NoRoom | Error::TooLarge { .. })),
+            "{r}: {refused:?}"
+        );
+        assert_eq!(volume(&cone), before, "{r}: the body changed");
+    }
+    let r = 0.55;
+    round(r).unwrap();
+    let report = cone.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let root = 17.0_f64.sqrt();
+    let c = 10.0 + (r - root * r) / 4.0;
+    let h = |rho: f64| {
+        let ball = 20.0 - r + (r * r - (rho - c).powi(2)).max(0.0).sqrt();
+        (20.0 - 4.0 * (rho - 10.0)).min(20.0) - ball
+    };
+    let notches = [10.5, 1.0];
+    let off = over_circles(c, 10.0, notches, 3.0, &h)
+        + over_circles(10.0, c + 4.0 * r / root, notches, 3.0, &h);
+    let (got, want) = (volume(&cone), before - off);
+    assert!((got - want).abs() <= 1e-5, "{got}, not {want}");
+}
+
 /// The kernel rig's fix set (SolidCraft's preset, `solidcraft_fixes.rs`), as the rig runs its
 /// entries.
 fn rig_fixes() {
