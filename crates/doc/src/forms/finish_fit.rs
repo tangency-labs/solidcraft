@@ -2,9 +2,10 @@
 //! settled before the Form is saved (#23996), so the saved mark says what the body has.
 use super::{ConversionReport, Definition, Result};
 use crate::kernel::{self, Body, result_versions};
+use std::cell::Cell;
 use std::sync::{Mutex, PoisonError};
 
-/// The body [`Definition::settle_star_points`] made, for the evaluation right after it.
+/// A body [`Definition::settle_star_points`] made, for the evaluation right after it.
 struct Settled {
     definition: Definition,
     tolerance: f64,
@@ -14,42 +15,74 @@ struct Settled {
     /// The kernel families making it used, which the saved result names.
     used: result_versions::Used,
 }
-static SETTLED: Mutex<Option<Settled>> = Mutex::new(None);
+/// Each is taken by the evaluation it is for. A few, so Forms finished at once keep their own;
+/// the oldest goes first.
+static SETTLED: Mutex<Vec<Settled>> = Mutex::new(Vec::new());
+const SETTLED_KEPT: usize = 8;
+
+thread_local! {
+    static FITS: Cell<usize> = const { Cell::new(0) };
+}
+/// How often this thread has fitted a Form to settle its mark or to evaluate it. Finish does it
+/// once, which a test of the command reads here.
+#[doc(hidden)]
+pub fn fits_on_this_thread() -> usize {
+    FITS.get()
+}
+fn fitted(definition: &Definition, tolerance: f64) -> Result<(Body, ConversionReport)> {
+    FITS.set(FITS.get() + 1);
+    super::convert(definition, tolerance)
+}
 
 impl Definition {
     /// This definition as Finish saves it: marked smooth at its star points only where that fit
     /// holds at `tolerance`. A Form without a star point, or whose fit falls back to each patch on
     /// its own, has no mark. The body this makes is kept for [`convert_settled`], so finishing
-    /// fits the Form once.
-    pub fn settle_star_points(mut self, tolerance: f64) -> Result<Self> {
+    /// fits the Form once: call it at the rigor the design is evaluated at
+    /// ([`kernel::rigor::for_design`]), as a body made at another is not used again.
+    ///
+    /// It refuses nothing. A Form that cannot be fitted here has no mark, and its evaluation, which
+    /// may try once more with the proofs, builds it or says why not.
+    #[must_use]
+    pub fn settle_star_points(mut self, tolerance: f64) -> Self {
         self.smooth_star_points &= self.has_its_own_cage_fit() && !matches!(self.cage.star_fit_counts(), Ok(None));
         if !self.smooth_star_points {
-            return Ok(self);
+            return self;
         }
         let before = result_versions::take_used();
-        let made = super::convert(&self, tolerance);
+        let made = kernel::guard("Finish Form", || Ok(fitted(&self, tolerance)));
         let used = result_versions::take_used();
         result_versions::mark_used(before);
-        let made = made?;
+        let Ok(Ok(made)) = made else {
+            self.smooth_star_points = false;
+            return self;
+        };
         self.smooth_star_points = made.1.shared_star_planes;
         let settled =
             Settled { definition: self.clone(), tolerance, rigor: kernel::rigor::rigor(), heals: kernel::heals_tolerance_defects(), made, used };
-        let dropped = SETTLED.lock().unwrap_or_else(PoisonError::into_inner).replace(settled);
+        let mut kept = SETTLED.lock().unwrap_or_else(PoisonError::into_inner);
+        let dropped = (kept.len() >= SETTLED_KEPT).then(|| kept.remove(0));
+        kept.push(settled);
+        // Dropped after the lock.
+        drop(kept);
         drop(dropped);
-        Ok(self)
+        self
     }
 }
 
 /// [`super::convert`], or the body Finish has just made of the same definition the same way.
 pub(crate) fn convert_settled(definition: &Definition, tolerance: f64) -> Result<(Body, ConversionReport)> {
-    let kept = SETTLED.lock().unwrap_or_else(PoisonError::into_inner).take_if(|s| {
-        s.tolerance == tolerance && s.rigor == kernel::rigor::rigor() && s.heals == kernel::heals_tolerance_defects() && s.definition == *definition
-    });
+    let (rigor, heals) = (kernel::rigor::rigor(), kernel::heals_tolerance_defects());
+    let kept = {
+        let mut kept = SETTLED.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = kept.iter().position(|s| s.tolerance == tolerance && s.rigor == rigor && s.heals == heals && s.definition == *definition);
+        at.map(|at| kept.remove(at))
+    };
     match kept {
         Some(settled) => {
             result_versions::mark_used(settled.used);
             Ok(settled.made)
         }
-        None => super::convert(definition, tolerance),
+        None => fitted(definition, tolerance),
     }
 }

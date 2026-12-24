@@ -1,6 +1,8 @@
 //! Editable Forms source data and conversion through the existing kernel boundary.
 use crate::{DocError, Result};
 pub(crate) use finish_fit::convert_settled;
+#[doc(hidden)]
+pub use finish_fit::fits_on_this_thread;
 use serde::{Deserialize, Serialize};
 pub(crate) use solidcraft_feature_forms::fitting::StarFit;
 use solidcraft_feature_forms::{Cage, primitives::Parameters};
@@ -4164,7 +4166,7 @@ mod tests {
         // The mark is saved only where the body has that fit, and an older file has none. The
         // evaluation after Finish gets the same body and the same tag as one that makes it.
         let settled = |definition: &Definition| {
-            let saved = definition.clone().settle_star_points(0.05).unwrap();
+            let saved = definition.clone().settle_star_points(0.05);
             let _ = crate::kernel::result_versions::take_used();
             let kept = format!("{:?}", convert_settled(&saved, 0.05).unwrap().0.record());
             let kept_used = crate::kernel::result_versions::take_used();

@@ -1005,7 +1005,7 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
         .or_else(|| form.finish_options.tolerance.as_ref().map(|text| text.clone().into()))
         .unwrap_or_else(|| previous.as_ref().map_or_else(|| crate::forms_prototype::DEFAULT_FINISH_TOLERANCE.into(), |p| p.0.clone()));
     let kind = crate::doc::FeatureKind::Form {
-        definition: Box::new(definition.settle_star_points(tolerance)?),
+        definition: Box::new(super::sheet::at_design_rigor(s, || definition.settle_star_points(tolerance))),
         tolerance: fit_tolerance.clone(),
         operation,
         targets: if p.get("targets").is_none() {
@@ -1050,8 +1050,9 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
     };
     let mut made = Vec::new();
     for part in parts.values() {
+        let definition = super::sheet::at_design_rigor(s, || part.definition.as_ref().clone().settle_star_points(tolerance));
         let kind = crate::doc::FeatureKind::Form {
-            definition: Box::new(part.definition.as_ref().clone().settle_star_points(tolerance)?),
+            definition: Box::new(definition),
             tolerance: fit_tolerance.clone(),
             operation: crate::doc::Operation::NewBody,
             targets: Vec::new(),
@@ -9218,6 +9219,37 @@ mod tests {
         let wall = measured["bodies"].as_array().unwrap().iter().find(|b| b["closed"] == true).cloned().unwrap_or_default();
         // Five patches, their offsets and the four strips round the rim.
         assert_eq!(wall["kernel"], json!({"faces": 14, "edges": 28, "vertices": 16, "shells": 1}), "{measured}");
+    }
+
+    /// #23996: whether the smooth star point fit holds is settled at the design's rigor, so the
+    /// evaluation takes the body made then: Finish fits a Form once, with "Certify geometry" off,
+    /// as a new design has it, and on, and whether the fit holds (the boxes) or not (the sphere).
+    #[test]
+    fn finish_fits_a_form_once_at_the_rigor_of_its_design() {
+        solidcraft_kernel::rigor::following_designs(|| {
+            for certify in [false, true] {
+                for (primitive, segments, smooth) in [("box", [1, 1, 1], true), ("box", [2, 1, 1], true), ("sphere", [4, 4, 2], false)] {
+                    let mut s = Session::default();
+                    s.doc_mut().certify_geometry = certify;
+                    let form = json!({"primitive":primitive,"dimensions":[41,42,43],"segments":segments});
+                    s.execute("form.prototype.create", &form).unwrap();
+                    let before = crate::doc::forms::fits_on_this_thread();
+                    s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap();
+                    let fits = crate::doc::forms::fits_on_this_thread() - before;
+                    assert_eq!(fits, 1, "{primitive} {segments:?}, certify {certify}");
+                    let Some(crate::doc::FeatureKind::Form { definition, .. }) = s.doc.features.first().map(|f| &f.kind) else { panic!("Form") };
+                    assert_eq!(definition.smooth_star_points, smooth, "{primitive} {segments:?}, certify {certify}");
+                    let id = s.doc.features[0].id;
+                    s.execute("form.edit", &json!({"feature":id})).unwrap();
+                    let p = s.forms_prototype.as_ref().unwrap().cage.points[0] * 1.02;
+                    s.execute("form.prototype.set_vertices", &json!({"vertices":[0],"positions":[[p.x, p.y, p.z]]})).unwrap();
+                    let before = crate::doc::forms::fits_on_this_thread();
+                    s.execute("form.prototype.commit", &json!({})).unwrap();
+                    let fits = crate::doc::forms::fits_on_this_thread() - before;
+                    assert_eq!(fits, 1, "{primitive} {segments:?} finished again, certify {certify}");
+                }
+            }
+        });
     }
 
     /// A Form is an ordinary feature: made solid, joined with a box and filleted, then its cage
