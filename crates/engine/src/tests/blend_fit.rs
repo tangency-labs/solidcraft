@@ -2903,6 +2903,40 @@ fn a_floor_round_a_hair_smaller_than_the_upright_ones_builds() {
     }
 }
 
+/// The pocket of #32353 at 1000 times the size, turned and moved 230 m off, its uprights rounded
+/// 0.0001 wider than its floor. At one corner the straight round's end lies 1.5e-3 off the section
+/// of the torus beside it, which only the blend's second, looser try takes, its trims meeting at
+/// the vertex as the releases up to 0.70.0 had them (#38397).
+#[test]
+fn a_huge_pocket_whose_rounds_miss_each_other_still_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 80000, "width": 60000, "height": 30000, "operation": "new", "body_name": "A"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [15000, 15000, 12000], "length": 50000, "width": 30000, "height": 18000, "operation": "cut", "targets": ["A"]}),
+    );
+    run(&mut s, "solid.move", json!({"bodies": ["A"], "origin": [0, 0, 0], "axis": [0.3, 0.5, 0.8], "angle": "33.7 deg"}));
+    run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [100000.0, -200000.0, 50000.0]}));
+    let uprights = [
+        [113120.14289805247, -181856.72080743624, 69740.39691787798],
+        [100440.32188795453, -155612.03175166322, 76842.39913680655],
+        [155489.4882396917, -158151.55500688925, 57786.16378942138],
+        [142809.6672295938, -131906.86595111623, 64888.16600834997],
+    ];
+    run(&mut s, "solid.fillet", json!({"edges": uprights, "radius": 4000.0001, "body": "A"}));
+    let floor = [131412.27994003939, -169108.1600176684, 55287.995033527965];
+    run(&mut s, "solid.fillet", json!({"edges": [floor], "radius": 4000, "tangent_chain": true, "body": "A"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    // as `KnifeEdgePocket::volume`, the pocket and floor rounds the same, in a block of 80 x 60 x 30 m
+    let (w, l, h, r, big) = (50000.0_f64, 30000.0_f64, 18000.0_f64, 4000.0_f64, 4000.0001_f64);
+    let pocket = (w * l - (4.0 - PI) * big * big) * h;
+    let left = (2.0 * (w + l) - 2.0 * (4.0 - PI) * big) * (1.0 - PI / 4.0) * r * r - PI * (5.0 / 3.0 - PI / 2.0) * r.powi(3);
+    let want = 1.44e14 - pocket + left;
+    let got = volume(&mut s);
+    assert!(rel(got, want) < 1e-9, "{got}, expected {want}");
+}
+
 /// `floor-round-beside-wider-rounds-0.70.0.sc`, the report's pocket (#38397) saved by SolidCraft
 /// 0.70.0, which built it: it opens and rebuilds as saved.
 #[test]
