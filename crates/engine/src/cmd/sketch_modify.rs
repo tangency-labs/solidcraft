@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 use solidcraft_doc::ProfileSel;
 use solidcraft_kernel::planar;
 use solidcraft_sketch::{
-    ConstraintKind, ConvexOffsetFit, Curve, CurveKind, END_TOL, OffsetEnd, Shape, Sketch, TwoCircles, Wire, WireSpace, intersections, intersections_within,
+    ConstraintKind, ConvexOffsetFit, Curve, CurveKind, END_TOL, OffsetEnd, Shape, Sketch, TwoCircles, Wire, WireSpace, intersections,
+    intersections_within,
 };
 
 use super::sketch::{add_c, coincident_points, dof_now, edit, ids_of, line_or_axis_ref, mark_construction, solve_current};
