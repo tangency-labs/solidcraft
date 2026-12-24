@@ -957,20 +957,14 @@ pub fn split_faces_where_crossed(body: &Body, faces: &[usize], tool: &SplitTool)
     let (b, map, made) = split(body, faces, tool)?;
     let missed: Vec<usize> = faces.iter().zip(&made).filter(|(_, m)| **m == 0).map(|(f, _)| *f).collect();
     if missed.len() == faces.len() {
-        return Err(invalid("the tool does not cross the selected faces"));
+        return Err(misses_the_faces());
     }
     Ok((b, map, missed))
 }
 
-/// Split where the tool meets the listed faces (missing some is fine; missing all is an error,
-/// and so is stopping inside them without cutting any through), with the body face each face of
-/// the result came from.
-pub(crate) fn split_any(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>)> {
-    split(body, faces, tool).map(|(b, map, _)| (b, map))
-}
-
-/// [`split_any`], `None` where the tool misses every listed face instead of that refusal; a tool
-/// that stops inside the faces, and every other failure, is still an error.
+/// Split where the tool meets the listed faces (missing some is fine; stopping inside them
+/// without cutting any through is an error), with the body face each face of the result came
+/// from: `None` where the tool misses every listed face; every other failure is an error.
 pub(crate) fn split_if_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Option<(Body, Vec<usize>)>> {
     split_or_none(body, faces, tool, true).map(|s| s.map(|(b, map, _)| (b, map)))
 }
@@ -990,7 +984,14 @@ pub(crate) fn split_counted_if_crossed(body: &Body, faces: &[usize], tool: &Spli
 /// The split, the body face each result face came from, and for each listed face how many faces
 /// it became besides itself.
 fn split(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {
-    split_or_none(body, faces, tool, true)?.ok_or_else(|| invalid("the tool does not cross the selected faces"))
+    split_or_none(body, faces, tool, true)?.ok_or_else(misses_the_faces)
+}
+
+/// The refusal of a tool that misses every listed face. A caller that goes on where the tool
+/// misses asks [`split_if_crossed`] or [`split_counted_if_crossed`] and reads their `None`,
+/// never these words (#32938).
+pub(crate) fn misses_the_faces() -> KernelError {
+    invalid("the tool does not cross the selected faces")
 }
 
 /// [`split`], `None` where the tool misses every listed face; a face tool continued where its cut
@@ -1534,9 +1535,9 @@ fn whole_sheet(sheet: &Body, face: usize) -> Result<Vec<usize>> {
 /// cross the body cuts nothing.
 fn split_by_sheet(body: &Body, sheet: &Body, face: usize, faces: &[usize]) -> Result<Vec<Body>> {
     let picked: Vec<(usize, bool)> = faces.iter().map(|f| (*f, false)).collect();
-    let c = crate::surfaces::Parts::of(sheet.record(), &picked)?.canonical()?;
+    let c = crate::surfaces::Parts::of_body(sheet, sheet.record(), &picked)?.canonical()?;
     let at = c.faces.iter().position(|p| faces.get(*p) == Some(&face)).ok_or_else(|| failed(SPLIT_BODY, "the tool face is not in its sheet"))?;
-    let (tool, order) = crate::native::smlib_record_ordered(&c.brep)?;
+    let (tool, order) = crate::native::smlib_record_ordered_unchecked(&c.brep, &c.unchecked)?;
     let order = order.ok_or_else(|| failed(SPLIT_BODY, "SMLib numbers the tool sheet's faces unlike its record"))?;
     // SMLib's face `i` is the record's `order.faces[i]` (the same where none is given).
     let k = if order.faces.is_empty() { Some(at) } else { order.faces.iter().position(|f| *f == at) };
