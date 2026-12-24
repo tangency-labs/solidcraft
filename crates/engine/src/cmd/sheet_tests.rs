@@ -10169,6 +10169,7 @@ fn a_flange_on_a_corner_join_saved_by_0_66_0_rebuilds_with_the_joins_gap() {
         assert!(opened.len() == 3 && (opened[2] - 95.732_233).abs() < 1e-6, "{file:?}: as saved {opened:?}");
         let said = s.settle_recheck(true).join(" ");
         assert!(said.contains("Body1 came out differently"), "{file:?}: {said:?}");
+        run(&mut s, "timeline.use_rebuilt", json!({}));
         let lengths = bend_lengths(&mut s);
         assert!(no_errors_or_warnings(&s), "{file:?}: {:?}", s.model.results);
         assert_eq!(lengths.len(), 3, "{file:?}: {lengths:?}");
