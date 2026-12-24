@@ -1641,6 +1641,127 @@ fn a_copied_component_gives_its_cut_bodys_name_to_the_largest_piece() {
     }
 }
 
+/// #37253, the issue's wheel: a rim (a ring of radius 66 and 63, 3 high), a hub (radius 12), and
+/// filleted spokes from the hub to the rim, which touch the hub only along a line, patterned
+/// around the axis, then a Move on `Wheel`.
+fn spoked_wheel(s: &mut Session, count: u32) {
+    wheel_with_one_spoke(s, 3);
+    pattern_the_spoke(s, count);
+}
+
+/// [`spoked_wheel`] up to the join of its first spoke, `J`, with a hub `hub_height` high.
+fn wheel_with_one_spoke(s: &mut Session, hub_height: u32) {
+    run(s, "solid.cylinder", json!({"radius": 66, "height": 3, "axis": "Y", "body_name": "Wheel"}));
+    run(s, "solid.cylinder", json!({"radius": 63, "height": 3, "axis": "Y", "operation": "cut", "targets": ["Wheel"]}));
+    run(s, "solid.cylinder", json!({"radius": 12, "height": hub_height, "axis": "Y", "operation": "join", "targets": ["Wheel"]}));
+    run(s, "solid.box", json!({"corner": [12.0, 0.5, -1.25], "length": 52, "width": 2, "height": 2.5, "body_name": "Spoke", "name": "SpokeF"}));
+    let edges = json!([[42.0, 0.5, -1.25], [42.0, 2.5, -1.25], [42.0, 0.5, 1.25], [42.0, 2.5, 1.25]]);
+    run(s, "solid.fillet", json!({"edges": edges, "radius": 0.5}));
+    run(s, "solid.combine", json!({"target": "Wheel", "tools": ["Spoke"], "operation": "join", "name": "J"}));
+}
+
+/// The rest of [`spoked_wheel`]: the pattern `Spokes` and the Move.
+fn pattern_the_spoke(s: &mut Session, count: u32) {
+    run(s, "solid.pattern.circular", json!({"features": ["SpokeF", "J"], "axis": "Y", "count": count, "angle": "360 deg", "name": "Spokes"}));
+    run(s, "solid.move", json!({"bodies": ["Wheel"], "translate": [0, 10, 0], "name": "Lift"}));
+}
+
+fn named_body_volume(s: &mut Session, name: &str) -> f64 {
+    run(s, "inspect.measure", json!({"bodies": [name]}))["total"]["volume_mm3"].as_f64().unwrap()
+}
+
+/// What feature `name` saves of the piece that kept a body's name.
+fn kept_record(s: &Session, name: &str) -> Option<Vec<(u64, String)>> {
+    s.doc.features.iter().find(|f| f.name == name).and_then(|f| f.name_kept_by.clone())
+}
+
+/// The hub is π · 12² · 3. The ring is π (66² − 63²) · 3 = 1161π. A spoke adds, from the hub
+/// (x = 12) to the ring's inner face (x = √(63² − z²)), its section of area A = 2h − (4 − π)/4
+/// (2 by h with four corners of radius 0.5): 51 A less ∫z² dA / 126. For h = 2.5 that is
+/// 4.785398 · 51 − 0.018 = 244.037, for h = 2.4 4.585398 · 51 − 0.016 = 233.839. 31 spokes
+/// overlap each other near the hub, so their piece is only bounded: more than 19 spokes' 8284.
+const HUB: f64 = 144.0 * 3.0 * PI;
+const RING: f64 = 1161.0 * PI;
+
+/// #37253: the rim, the larger piece, keeps the name at every count, and the Move is on it.
+#[test]
+fn the_largest_piece_a_join_keeps_apart_keeps_the_name() {
+    for (count, spokes) in [(2, Some(2.0)), (4, Some(4.0)), (9, Some(9.0)), (16, Some(16.0)), (17, Some(17.0)), (19, Some(19.0)), (31, None)] {
+        let mut s = Session::default();
+        wheel_with_one_spoke(&mut s, 3);
+        let (wheel, hub) = (named_body_volume(&mut s, "Wheel"), named_body_volume(&mut s, "Wheel (1)"));
+        let record = kept_record(&s, "J");
+        assert!(
+            (wheel - (RING + 244.037)).abs() < 0.05 && (hub - HUB).abs() < 1e-3 && record.as_ref().map(Vec::len) == Some(1),
+            "after J: Wheel {wheel}, Wheel (1) {hub}, J keeps {record:?}"
+        );
+        pattern_the_spoke(&mut s, count);
+        let (wheel, hub) = (named_body_volume(&mut s, "Wheel"), named_body_volume(&mut s, "Wheel (1)"));
+        let record = kept_record(&s, "Spokes");
+        // `None` here: the pattern split nothing off, so it has no piece to record.
+        let pattern = s.doc.features.iter().find(|f| f.name == "Spokes").map(|f| f.id);
+        let apart = pattern.and_then(|id| s.model.state().kept_separate(id));
+        let said = format!("{count} spokes: Wheel {wheel}, Wheel (1) {hub}, Spokes keeps {record:?}, split off {apart:?}");
+        // The rim's least face name before the pattern, whatever the pattern calls its faces now:
+        // with 9 spokes, all of them are named as copy 7's (`F1:bottom@F7.7`).
+        assert!((hub - HUB).abs() < 1e-3 && record == Some(vec![(1, "F1:bottom".to_string())]), "{said}");
+        match spokes {
+            Some(n) => assert!((wheel - (RING + n * 244.037)).abs() < 0.05, "{said}"),
+            None => assert!(wheel > 8285.0, "{said}"),
+        }
+    }
+}
+
+/// #37253: it is the size that decides, not the order of the faces' names, which puts the rim first.
+/// A hub 30 high, 13571.68 mm³, is larger than the rim with 9 spokes (5843.72) or 16 (7551.98), so
+/// the hub is `Wheel` and the rim `Wheel (1)`.
+#[test]
+fn a_hub_larger_than_the_rim_keeps_the_name() {
+    for count in [9, 16] {
+        let mut s = Session::default();
+        wheel_with_one_spoke(&mut s, 30);
+        pattern_the_spoke(&mut s, count);
+        let (hub, rim) = (named_body_volume(&mut s, "Wheel"), named_body_volume(&mut s, "Wheel (1)"));
+        let record = kept_record(&s, "Spokes");
+        let said = format!("{count} spokes: Wheel {hub}, Wheel (1) {rim}, Spokes keeps {record:?}");
+        assert!((hub - 10.0 * HUB).abs() < 1e-3 && (rim - (RING + f64::from(count) * 244.037)).abs() < 0.05, "{said}");
+        assert_eq!(record, Some(vec![(1, "F3:bottom".to_string())]), "{said}");
+    }
+}
+
+/// #37253: the pattern saves which piece it gave the name to, and the name stays on the rim when
+/// the count and then the spoke's height change.
+#[test]
+fn a_joins_kept_name_stays_on_its_piece_when_count_and_size_change() {
+    let mut s = Session::default();
+    spoked_wheel(&mut s, 31);
+    let saved = kept_record(&s, "Spokes");
+    assert_eq!(saved.map(|k| k.len()), Some(1), "the pattern saves the piece that kept the name");
+    run(&mut s, "timeline.edit", json!({"feature": "Spokes", "set": {"pattern.count": 9}}));
+    let (wheel, hub) = (named_body_volume(&mut s, "Wheel"), named_body_volume(&mut s, "Wheel (1)"));
+    assert!((wheel - (RING + 9.0 * 244.037)).abs() < 0.05 && (hub - HUB).abs() < 1e-3, "9 spokes: {wheel} {hub}");
+    run(&mut s, "timeline.edit", json!({"feature": "SpokeF", "set": {"corner": [12.0, 0.5, -1.2], "height": 2.4}}));
+    let (wheel, hub) = (named_body_volume(&mut s, "Wheel"), named_body_volume(&mut s, "Wheel (1)"));
+    assert!((wheel - (RING + 9.0 * 233.839)).abs() < 0.05 && (hub - HUB).abs() < 1e-3, "2.4 high: {wheel} {hub}");
+}
+
+/// #37253: SolidCraft 0.69.0 saved `spoked-wheel-31-0.69.0.sc` from the wheel above with 31
+/// spokes, with the hub as `Wheel` and moved. It has no record of the piece, so its pieces are
+/// still named by their faces: after `J` the hub, which `J` left as it was, sorts before the piece
+/// with `J`'s faces and keeps `Wheel`; the pattern splits the body so named, so the hub holds its
+/// faces and keeps `Wheel` again, as saved. Nothing came out differently.
+#[test]
+fn a_spoked_wheel_saved_by_0_69_0_keeps_the_names_it_was_saved_with() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-31-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((named_body_volume(&mut opened, "Wheel") - HUB).abs() < 1e-3, "shown as 0.69.0 saved it");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    let (wheel, hub) = (named_body_volume(&mut opened, "Wheel"), named_body_volume(&mut opened, "Wheel (1)"));
+    assert!((wheel - HUB).abs() < 1e-3 && hub > 8285.0, "rebuilt: Wheel {wheel}, Wheel (1) {hub}");
+}
+
 /// #29393: an Extrude cut with `keep_removed` keeps the material it takes from the body as a new
 /// body, named by `body_name`: the part of the target inside the tool, not the whole tool. A
 /// 40 × 20 × 10 plate, a 10 × 10 square half over its end cut 10 deep: 5 × 10 × 10 = 500 mm³ is
@@ -2257,6 +2378,8 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
     assert!(rel(got, want) < 1e-3, "{got} vs {want}");
 }
 
+mod turned_ball_parts_saved;
+
 mod ball_corner_delete_saved;
 mod barrel_join;
 mod bent_rod_saved;
@@ -2283,6 +2406,7 @@ mod dogbone_corner_off_square_saved;
 mod drafted_off_xy_saved;
 mod elliptic_shell_far_out_saved;
 mod fillet_cone_run_out_saved;
+mod fillet_half_pocket_saved;
 mod fillet_inside_out_saved;
 mod fillet_leaves_narrow_round_sharp_saved;
 mod flush_join_loft;
@@ -2297,6 +2421,7 @@ mod import_kept;
 mod import_loose_edge_saved;
 mod imported_band_rims_wind_alike_saved;
 mod imported_face_with_branched_slit_saved;
+mod imported_strips_on_two_rounds_saved;
 mod join_copies_saved;
 mod joined_pattern_names_saved;
 mod kernel_pool;
@@ -2316,6 +2441,8 @@ mod offset_after_curvature_corner_saved;
 mod offset_behind_bend_saved;
 mod offset_blunt_rounds_saved;
 mod offset_face_ring_saved;
+mod offset_face_round_past_corner;
+mod offset_flanged_plate;
 mod offset_over_features;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
@@ -9820,6 +9947,80 @@ fn a_hole_drills_its_picked_body_and_an_edit_keeps_its_scope() {
     assert!(vol(&s, "Upper") < small - 1.0);
 }
 
+/// #36994: `body` is the body a hole drills when `targets` names none, in two components or one.
+/// Two 20 x 30 x 10 mm blocks lie on each other, and a 5 mm hole goes through 10 mm: the drilled
+/// block is 20 * 30 * 10 - pi * 2.5^2 * 10 = 6000 - 196.35 = 5803.65 mm^3, the other stays 6000.
+#[test]
+fn a_hole_drills_only_the_body_it_names() {
+    let blocks = |components: bool| {
+        let mut s = Session::default();
+        for name in ["A", "B"] {
+            if components {
+                run(&mut s, "component.create", json!({"name": name, "parent": "root", "grounded": false}));
+                run(&mut s, "component.activate", json!({"component": name}));
+            }
+            run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 10, "operation": "new", "body_name": name}));
+        }
+        s
+    };
+    let vol = |s: &Session, name: &str| solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().volume;
+    let (full, drilled) = (6000.0, 6000.0 - PI * 2.5 * 2.5 * 10.0);
+    let hole = |key: &str, value: Value| {
+        let mut p = json!({"position": [10, 15, 10], "direction": [0, 0, -1], "diameter": 5, "name": "H"});
+        p[key] = value;
+        p
+    };
+    for components in [true, false] {
+        for (name, other) in [("A", "B"), ("B", "A")] {
+            // An empty or null `participants` names none: `targets`, holding `body`, decides.
+            let mut emptied = hole("body", json!(name));
+            emptied["targets"] = json!([name]);
+            emptied["participants"] = json!([]);
+            let mut nulled = emptied.clone();
+            nulled["participants"] = Value::Null;
+            for p in [hole("body", json!(name)), hole("targets", json!([name])), emptied, nulled] {
+                let mut s = blocks(components);
+                run(&mut s, "solid.hole", p);
+                assert!(rel(vol(&s, name), drilled) < 1e-9, "{components} {name}: {}", vol(&s, name));
+                assert!(rel(vol(&s, other), full) < 1e-9, "{components} {other}: {}", vol(&s, other));
+            }
+        }
+        // A name no body has, and `targets` that leave `body` out.
+        let mut s = blocks(components);
+        let before = s.doc.to_json();
+        let e = s.execute("solid.hole", &hole("body", json!("Nowhere"))).unwrap_err().to_string();
+        assert!(e.contains("Nowhere"), "{e}");
+        let mut both = hole("body", json!("A"));
+        both["targets"] = json!(["B"]);
+        let e = s.execute("solid.hole", &both).unwrap_err().to_string();
+        assert!(e.contains("leaves out"), "{e}");
+        assert_eq!(s.doc.to_json(), before);
+        // `targets` that hold `body` drill what they name.
+        both["targets"] = json!(["A", "B"]);
+        run(&mut s, "solid.hole", both);
+        assert!(rel(vol(&s, "A"), drilled) < 1e-9 && rel(vol(&s, "B"), drilled) < 1e-9);
+    }
+    // A hole through both, redefined with `body`, drills that one alone.
+    let mut s = blocks(false);
+    run(&mut s, "solid.hole", hole("type", json!("simple")));
+    assert!(rel(vol(&s, "A"), drilled) < 1e-9 && rel(vol(&s, "B"), drilled) < 1e-9);
+    run(&mut s, "timeline.redefine", json!({"feature": "H", "command": "solid.hole", "params": hole("body", json!("B"))}));
+    assert!(rel(vol(&s, "A"), full) < 1e-9, "{}", vol(&s, "A"));
+    assert!(rel(vol(&s, "B"), drilled) < 1e-9, "{}", vol(&s, "B"));
+
+    // B stands on A (z 10..20 on z 0..10) and both are drilled, with no `direction`: it is into
+    // the face of `body` at z = 10, so down into A's 10 mm or up into B's. The one entered loses
+    // pi * 2.5^2 * 10 = 196.35 mm^3 (5803.65 left), the other stays 6000.
+    for (name, other) in [("A", "B"), ("B", "A")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 10, "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 10], "length": 20, "width": 30, "height": 10, "operation": "new", "body_name": "B"}));
+        run(&mut s, "solid.hole", json!({"position": [10, 15, 10], "diameter": 5, "targets": ["A", "B"], "body": name}));
+        assert!(rel(vol(&s, name), drilled) < 1e-9, "{name}: {}", vol(&s, name));
+        assert!(rel(vol(&s, other), full) < 1e-9, "{other}: {}", vol(&s, other));
+    }
+}
+
 /// #7520 (history): a hole made with a body hidden stores the bodies it drills, so it replays
 /// the same way: volumes match exactly after a save and reopen, a rebuild from scratch, undo and
 /// redo, showing the hidden body, renaming bodies and editing an earlier feature.
@@ -13347,6 +13548,45 @@ fn default_extrude_profiles_keep_even_depth_islands_and_separate_outlines() {
     assert!(rel(actual, expected) < 1e-6, "{actual} vs {expected}");
 }
 
+/// The two step corners in #31336 cover the little triangles twice, not zero times.
+#[test]
+fn default_extrude_profiles_fill_self_crossing_letter_corners() {
+    // We also reverse the outline: nonzero filling must not depend on its direction.
+    for reverse in [false, true] {
+        let mut points = vec![
+            [-2.36266, -1.90039],
+            [-2.36266, 1.90039],
+            [-1.70186, 1.90039],
+            [1.8141, -1.05957],
+            [1.61357, -1.05957],
+            [1.61357, 1.90039],
+            [2.35186, 1.90039],
+            [2.35186, -1.90039],
+            [1.69105, -1.90039],
+            [-1.8249, 1.08464],
+            [-1.62438, 1.08464],
+            [-1.62438, -1.90039],
+        ];
+        if reverse {
+            points.reverse();
+        }
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":12,"width":10,"height":3,"center":[0,0,1.5],"body_name":"Block"}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","offset":2.4,"name":"Letter"}));
+        run(&mut s, "sketch.line", json!({"points":points,"closed":true}));
+        run(&mut s, "sketch.solve", json!({}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch":"Letter","distance":0.9,"operation":"new","body_name":"Tool"}));
+        // Union area of the outline: the no-crossing outline in the report, to its
+        // quoted five decimal places. The tool and pocket have depths 0.9 and 0.6.
+        let tool = solidcraft_kernel::measure(&s.model.state().body("Tool").unwrap().body).unwrap().volume;
+        assert!((tool - 7.76324).abs() < 1e-5, "reverse={reverse}: {tool}");
+        run(&mut s, "solid.combine", json!({"target":"Block","tools":["Tool"],"operation":"cut"}));
+        let actual = volume(&mut s);
+        assert!((actual - 354.82451).abs() < 1e-5, "reverse={reverse}: {actual}");
+    }
+}
+
 /// Four closed strips laid out as a # cross each other and close off a square in the middle that
 /// lies inside none of them. A cut with `profiles` left out takes the strips and keeps the middle
 /// (#19963); four separate cuts give the same block.
@@ -13410,7 +13650,7 @@ fn default_extrude_profiles_on_an_ellipse_follow_a_deleted_hole() {
     let hole = run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}))["curves"].clone();
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "Oval", "distance": 5, "name": "Disc"}));
-    assert_eq!(saved_profiles(&s, "Disc"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    assert_eq!(saved_profiles(&s, "Disc"), solidcraft_doc::ProfileSel::DrawnMaterialFilled);
     assert!(rel(volume(&mut s), PI * (200.0 - 9.0) * 5.0) < 1e-6);
     run(&mut s, "sketch.edit", json!({"sketch": sk}));
     let items: Vec<_> = hole.as_array().unwrap().iter().map(|id| json!({"type": "sketch_curve", "id": id})).collect();
@@ -13445,14 +13685,14 @@ fn timeline_errors(s: &Session) -> Vec<String> {
 }
 
 /// An extrude made with `profiles` left out, from a square with a round hole, saves that default
-/// as a rule worked out again from the sketch (`drawn_material`), not as the square's curve ids.
+/// as a rule worked out again from the sketch (`drawn_material_filled`), not as the square's curve ids.
 /// So it keeps building, hole kept, after the square is deleted and drawn again bigger with new
 /// curves, and so does a cut after it (#33362). Before, the new curves bounded "no profile".
 #[test]
 fn default_extrude_profiles_follow_a_redrawn_outline() {
     let mut s = Session::default();
     let (sk, square) = holed_slab(&mut s);
-    assert_eq!(saved_profiles(&s, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    assert_eq!(saved_profiles(&s, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterialFilled);
     run(&mut s, "solid.cylinder", json!({"base": [5, 5, -1], "radius": 1, "height": 10, "operation": "cut", "name": "Pin"}));
     let hole = std::f64::consts::PI * 25.0;
     let pin = std::f64::consts::PI * 5.0;
@@ -13475,10 +13715,10 @@ fn default_extrude_profiles_follow_a_redrawn_outline() {
     let path = dir.join("slab.json");
     run(&mut s, "file.save", json!({"path": path.to_string_lossy()}));
     let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.contains(r#""drawn_material""#), "the saved design names the rule");
+    assert!(text.contains(r#""drawn_material_filled""#), "the saved design names the rule");
     let mut opened = Session::default();
     run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
-    assert_eq!(saved_profiles(&opened, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    assert_eq!(saved_profiles(&opened, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterialFilled);
     let actual = volume(&mut opened);
     assert!(rel(actual, expected) < 1e-6, "reopened: {actual} vs {expected}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -13551,7 +13791,7 @@ fn drawn_material_is_taken_only_where_it_is_the_default() {
     assert!(refused(s.execute("timeline.edit", &json!({"feature": "Skin", "set": {"profiles": given}}))));
     let wall = json!({"curves": ["l1"], "thickness": "1", "outline": true});
     assert!(refused(s.execute("timeline.edit", &json!({"feature": "Slab", "set": {"thin": wall}}))));
-    assert_eq!(saved_profiles(&s, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    assert_eq!(saved_profiles(&s, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterialFilled);
     // Nor hide it in a mixed list, or in the profiles a thin wall along curves leaves unread.
     let mixed = json!({"type": "mixed", "picks": [given]});
     assert!(refused(s.execute("timeline.edit", &json!({"feature": "Again", "set": {"profiles": mixed}}))));
@@ -13611,7 +13851,7 @@ fn the_default_pick_keeps_its_hole_once_a_projected_edge_cuts_the_plate() {
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 15], "p1": [40, 25]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "Top", "distance": 5, "name": "Slab"}));
-    assert_eq!(saved_profiles(&s, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    assert_eq!(saved_profiles(&s, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterialFilled);
     assert!(rel(volume(&mut s), 60.0 * 40.0 * 20.0 + 600.0 * 5.0) < 1e-6);
     run(&mut s, "timeline.edit", json!({"feature": "Base", "set": {"length": "45"}}));
     assert_eq!(timeline_errors(&s), Vec::<String>::new());
@@ -13714,6 +13954,68 @@ fn default_extrude_profiles_keep_a_cell_another_crossing_loop_holds() {
     assert_eq!(m["total"]["faces"].as_u64(), Some(6), "{m}");
 }
 
+/// A five-pointed star drawn as one closed line, extruded 2 mm with the default pick and one
+/// point filleted, saved by 0.69.0, rebuilds as it was: five points, the pentagon between them,
+/// which the line goes round twice, left out. A star made now fills it, and so does the old one
+/// once its profiles are picked again (#31336).
+///
+/// The points are on a circle of R = 10, so the inner corners are on r = R cos 72 / cos 36 =
+/// 3.819660. The outline holds 5 R r sin 36 = 112.256994 mm² and the pentagon (5/2) r² sin 72 =
+/// 34.689319 mm². The fillet of 0.5 on a point of 36 degrees takes 0.25 (cot 18 - 2 pi / 5) =
+/// 0.455262 mm².
+#[test]
+fn a_saved_star_keeps_its_points_and_a_new_one_is_filled() {
+    const STAR: f64 = 224.513_988;
+    const POINTS: f64 = 155.135_350;
+    const FILLET: f64 = 0.910_523;
+    let measured = |s: &mut Session, bodies: u64, expected: f64| {
+        assert_eq!(timeline_errors(s), Vec::<String>::new());
+        let m = run(s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"].as_u64(), Some(bodies), "{m}");
+        let actual = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(actual, expected) < 1e-5, "{actual} vs {expected}");
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/drawn-material-star-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(saved_profiles(&s, "Points"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    measured(&mut s, 5, POINTS - FILLET);
+    // An edit that leaves the profiles alone adds no mark: 3 mm high, the points and the fillet
+    // are half as large again.
+    run(&mut s, "timeline.edit", json!({"feature": "Points", "set": {"extent": {"distance": "3"}}}));
+    assert_eq!(saved_profiles(&s, "Points"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    measured(&mut s, 5, (POINTS - FILLET) * 1.5);
+    // Picked again, without the point's fillet: the whole star.
+    run(&mut s, "timeline.suppress", json!({"feature": "Tip", "suppressed": true}));
+    run(&mut s, "timeline.redefine", json!({"feature": "Points", "command": "solid.extrude", "params": {"sketch": "Star", "distance": 2}}));
+    measured(&mut s, 1, STAR);
+
+    let line =
+        json!({"points": [[0, 10], [5.877853, -8.090170], [-9.510565, 3.090170], [9.510565, 3.090170], [-5.877853, -8.090170]], "closed": true});
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Star"}));
+    run(&mut s, "sketch.line", line.clone());
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Star", "distance": 2}));
+    measured(&mut s, 1, STAR);
+
+    // With a hole of radius 1 the default is saved as a rule, which carries the mark. The same
+    // rule without it, as 0.69.0 saved it, keeps the pentagon out.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Star"}));
+    run(&mut s, "sketch.line", line);
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Star", "distance": 2, "name": "Holed"}));
+    assert_eq!(saved_profiles(&s, "Holed"), solidcraft_doc::ProfileSel::DrawnMaterialFilled);
+    measured(&mut s, 1, STAR - 2.0 * std::f64::consts::PI);
+    run(&mut s, "timeline.edit", json!({"feature": "Holed", "set": {"profiles": {"type": "drawn_material"}}}));
+    measured(&mut s, 5, POINTS);
+    run(&mut s, "timeline.edit", json!({"feature": "Holed", "set": {"profiles": {"type": "drawn_material_filled"}}}));
+    measured(&mut s, 1, STAR - 2.0 * std::f64::consts::PI);
+}
+
 /// The face of `body` whose normal points along +x, as a plane pick.
 fn side_face_pick(s: &Session, body: &str) -> Value {
     let world = s.world_state().unwrap();
@@ -13791,7 +14093,7 @@ fn the_default_pick_is_what_was_drawn_around_a_projected_rim() {
         run(&mut s, "solid.extrude", json!({"sketch": id, "distance": 5, "operation": "new", "body_name": "Pad", "name": "Pad"}));
         let material = if drawn_hole { 400.0 - 9.0 } else { 400.0 };
         let saved = saved_profiles(&s, "Pad");
-        let expected = if drawn_hole { solidcraft_doc::ProfileSel::DrawnMaterial } else { solidcraft_doc::ProfileSel::All };
+        let expected = if drawn_hole { solidcraft_doc::ProfileSel::DrawnMaterialFilled } else { solidcraft_doc::ProfileSel::All };
         assert_eq!(saved, expected);
         let state = s.model.state();
         let ss = state.sketch(id).unwrap();
@@ -17066,4 +17368,28 @@ fn a_tetrahedron_pocket_saved_by_0_67_1_at_a_small_gap_reopens_at_steiners_volum
         let rebuilt = volume(&mut s);
         assert!(rel(rebuilt, want) < 1e-9, "rebuilt here: {rebuilt} vs {want}");
     }
+}
+
+/// A set screw picked on the rim of a hole that opens into a cross bore is joined to that rim by
+/// name, as one picked on a plain hole is, so it follows the plate's thickness (#34468).
+#[test]
+fn a_set_screw_in_a_hole_into_a_cross_bore_follows_the_plate() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "t", "expression": "6 mm"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 40, "width": 20, "height": "t", "corner": [0, 0, 0], "operation": "new_component", "component_name": "plate", "body_name": "plate"}),
+    );
+    run(&mut s, "solid.hole", json!({"position": [10, 10, "t"], "direction": [0, 0, -1], "diameter": 2.5, "depth": 3, "name": "plain"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 0, "t/2"], "direction": [0, 1, 0], "diameter": 3.1, "depth": 15, "name": "cross"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 10, "t"], "direction": [0, 0, -1], "diameter": 2.5, "depth": 3, "name": "into_cross"}));
+    let pick = json!({"type": "edge", "body": "plate", "index": 5, "point": [28.97759283796279, 9.280845221795033, 5.999999999999999]});
+    run(&mut s, "parts.insert", json!({"family": "set_screw", "size": "M3", "length": 3, "name": "INTO_CROSS", "picks": [pick]}));
+    run(&mut s, "parameters.change", json!({"name": "t", "expression": "8 mm"}));
+    let joints = run(&mut s, "joint.inspect", json!({}));
+    let joint = joints["joints"].as_array().into_iter().flatten().find(|j| j["name"] == "INTO_CROSS seat").unwrap_or_else(|| panic!("{joints}"));
+    assert_eq!(joint["a"]["snap"]["type"], "circle_center", "{joint}");
+    let z = joint["a"]["frame"]["origin"][2].as_f64().unwrap_or(f64::NAN);
+    assert!((z - 8.0).abs() < 1e-6, "the screw stays at z = {z}");
 }
