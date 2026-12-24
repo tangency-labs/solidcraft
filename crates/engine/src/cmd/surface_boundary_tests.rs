@@ -788,3 +788,32 @@ fn an_out_of_order_boundary_surface_saved_by_0_69_0_proves_its_far_end_when_rebu
         assert!(t >= proved, "rebuilt, the z = 20 end carries its curve's proved gap: {t} vs {proved} in order");
     }
 }
+
+/// A tapered Surface Loft of two edges a side that meet at a corner, thickened (#38581): from
+/// (0,0)-(40,0)-(40,30) at z = 0 to (0,0)-(56,0)-(56,42) at z = 20, the walls y = 0 and
+/// x = 40 + 0.8 z, their corner leaning 16 in 20. A wall of 0.6 holds 0.6 times the two walls'
+/// areas half way through it: 960 and 36 L, L = sqrt(16² + 20²) = sqrt(656), each longer by 0.3 L
+/// half way out from the corner and shorter by it half way in. A negative thickness grows out.
+#[test]
+fn a_tapered_lofts_corner_thickens_into_a_closed_wall() {
+    let l = cad_geom::det::sqrt(656.0);
+    for (thickness, symmetric, volume) in
+        [(-0.6, false, 0.6 * (960.0 + 36.6 * l)), (0.6, false, 0.6 * (960.0 + 35.4 * l)), (0.6, true, 0.6 * (960.0 + 36.0 * l))]
+    {
+        let mut s = Session::default();
+        let mut sections = Vec::new();
+        for (name, x, y, z) in [("A", 40.0, 30.0, 0.0), ("B", 56.0, 42.0, 20.0)] {
+            run(&mut s, "sketch.create3d", json!({"name": name}));
+            let along = line3d(&mut s, [0.0, 0.0, z], [x, 0.0, z]);
+            let up = line3d(&mut s, [x, 0.0, z], [x, y, z]);
+            run(&mut s, "sketch.finish", json!({}));
+            sections.push(json!({"sketch": name, "curves": [along, up]}));
+        }
+        let skin = first(&run(&mut s, "surface.loft", json!({"sections": sections}))["created_bodies"]);
+        run(&mut s, "surface.thicken", json!({"bodies": [skin], "thickness": thickness, "symmetric": symmetric, "body_name": "Wall"}));
+        let m = run(&mut s, "inspect.measure", json!({"bodies": ["Wall"]}));
+        let got = m["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+        assert!((got - volume).abs() < 1e-6 * volume, "{thickness} {symmetric}: {got} vs {volume}");
+        assert_eq!(m["bodies"][0]["closed"].as_bool(), Some(true), "{m}");
+    }
+}
