@@ -3964,7 +3964,7 @@ fn a_sheet_note_paints_over_view_annotations_whatever_order_they_join_in() {
     let (record, on) = (sheet_of(&d, sheet).unwrap(), views_on(&s, &d, sheet).unwrap());
     let shown = crate::drawing_view::shown(&s);
     let lettering = Lettering::of(&s, &d);
-    let (text, _) = block_text(record, &lettering, d.dates, &[], true).unwrap();
+    let (text, _) = block_text(record, &lettering, (d.dates, d.prints_as_saved), &[], true).unwrap();
     let (notes, _) = sheet_texts(&s, &d, sheet, &lettering, true);
     let mut prepared = PreparedBodies::default();
     let drawn = on.iter().map(|(id, view, centre)| (*id, *centre, draw(&s, &[], &shown, &[], &mut prepared, None, *id, view)));

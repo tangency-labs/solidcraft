@@ -1067,7 +1067,7 @@ fn built_sheet(
         drawn.push((*id, *centre, lines, shows));
     }
     let lettering = Lettering::of(s, drawing);
-    let (text, _) = block_text(record, &lettering, drawing, &cell_texts(s, drawing, sheet), true)?;
+    let (text, _) = block_text(record, &lettering, (drawing.dates, drawing.prints_as_saved), &cell_texts(s, drawing, sheet), true)?;
     let (texts, _) = sheet_texts(s, drawing, sheet, &lettering, true);
     let (labels, _) = view_labels(drawing, drawing.views.iter().map(|v| &**v).filter(|v| labels_on(drawing, v, sheet)), &lettering, true);
     let tables = sheet_tables(s, drawing, record, &lettering, true);
@@ -3600,15 +3600,15 @@ fn cell_texts(s: &Session, d: &Drawing, sheet: u64) -> Vec<CellText> {
 }
 
 /// Sheet `record`'s title block text, its cells as `cells` gives them, set on paper in `lettering`'s
-/// font and language, a date's hint in `d`'s format (kept out of the lettering, as no dimension or note shows
+/// font and language, a date's hint in the drawing's `dates` format (kept out of the lettering, as no dimension or note shows
 /// a date and a change of it draws none of them again): nothing without a block. Also whether a text
 /// waits for a font to fall back to, which only the window's sheet leaves to the search's thread
 /// (`wait` false).
-fn block_text(record: &Sheet, lettering: &Lettering, d: &Drawing, cells: &[CellText], wait: bool) -> Result<(Set, bool)> {
+fn block_text(record: &Sheet, lettering: &Lettering, (dates, as_saved): (DateFormat, bool), cells: &[CellText], wait: bool) -> Result<(Set, bool)> {
     let fonts = PaperFonts::new(&lettering.font, &lettering.language, wait);
     let (mut set, mut pending) = match (&record.title_block, record.title_block_layout().map_err(|e| bad(CMD, e.to_string()))?) {
         (Some(block), Some(placed)) => {
-            let laid = title_block_text::lay(block, &placed, &fonts, cells, &lettering.language, d.dates, d.prints_as_saved);
+            let laid = title_block_text::lay(block, &placed, &fonts, cells, &lettering.language, dates, as_saved);
             (laid.set(), laid.pending)
         }
         _ => (Set::default(), false),
@@ -4652,7 +4652,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
         Some(last) => (last.cells.clone(), last.text.clone(), last.notes.clone(), last.labels.clone(), last.tables.clone(), false),
         None => {
             let cells = cell_texts(s, &d, sheet);
-            let (text, block_pending) = block_text(record, &lettering, &d, &cells, false)?;
+            let (text, block_pending) = block_text(record, &lettering, (d.dates, d.prints_as_saved), &cells, false)?;
             let (notes, notes_pending) = sheet_texts(s, &d, sheet, &lettering, false);
             let (labels, labels_pending) = view_labels(&d, d.views.iter().map(|v| &**v).filter(|v| labels_on(&d, v, sheet)), &lettering, false);
             let tables = sheet_tables(s, &d, record, &lettering, false);
