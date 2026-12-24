@@ -117,7 +117,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CORNER_JOIN_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "covering, covered: central edge names <face>|<face>, e.g. F3:bend.inner:F2:side:l1|F3:bottom:F2:side:l1; kind?: miter (default), butt, partial_overlap or full_overlap; \
+            "covering, covered: central edge names <face>|<face>, e.g. F3:bend.inner:F2:side:l1|F3:bottom:F2:side:l1; kind?: butt (default, a rip: both flanges cut back square by half the gap), partial_overlap or full_overlap; \
              overlap: length expression for partial_overlap only; gap?: length expression (default: sheet rule); body?: sheet body",
             feature_common_doc!(),
         )),
@@ -1681,12 +1681,12 @@ fn recognize(s: &mut Session, p: &Value) -> Result<Value> {
     add_feature(s, p, FeatureKind::SheetRecognize { body: BodyName(body), face, skip, bends, rule })
 }
 
-/// Body `body` measured as sheet metal, as Recognize reads it (see `measure_sheet_body`): the
-/// side of the face at `face`, or its larger side, less the faces at `skip`.
+/// Body `body` measured for a rule made from it, as Recognize reads it and refused where Recognize
+/// would refuse it (see `measure_sheet_to_recognize`): the side of the face at `face`, or its larger side, less the faces at `skip`.
 fn measure(s: &Session, cmd: &str, body: &str, face: Option<Vec3>, skip: &[Vec3]) -> Result<solidcraft_doc::SheetMeasure> {
     let state = s.model.state();
     let mb = state.body(body).ok_or_else(|| bad(cmd, format!("no body `{body}`")))?;
-    solidcraft_doc::measure_sheet_body(mb, face, skip, &solidcraft_doc::IDENTITY).map_err(|e| bad(cmd, e.to_string()))
+    solidcraft_doc::measure_sheet_to_recognize(mb, face, skip, &solidcraft_doc::IDENTITY).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// The rule `name` made from body `body` for Recognize (#6748), added to the design's rules: the
@@ -1771,6 +1771,14 @@ pub(super) fn typed_rule_units<'a>(
     now: &str,
 ) -> std::result::Result<(String, Vec<(&'static str, String)>), String> {
     use solidcraft_doc::expr::{self, Kind, Value as Quantity};
+    let typed = |k: &str| {
+        self::expr(p, k).is_some_and(|given| before.iter().find(|(name, _)| *name == k).is_none_or(|(_, was)| was.trim() != given.as_str().trim()))
+    };
+    let fields: Vec<_> = fields.into_iter().collect();
+    // A typed value is checked as one typed anywhere else (#37974); one the rule had stays.
+    if let Some((k, why)) = fields.iter().filter(|(k, ..)| typed(k)).find_map(|(k, e, _)| Some((k, expr::thousands_separator(e)?))) {
+        return Err(format!("{k}: {why}"));
+    }
     let design = s.doc.rule_units();
     if now == design {
         return Ok((design, Vec::new()));
@@ -1782,9 +1790,6 @@ pub(super) fn typed_rule_units<'a>(
         } else {
             vals.get(n).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{n}`")))
         }
-    };
-    let typed = |k: &str| {
-        self::expr(p, k).is_some_and(|given| before.iter().find(|(name, _)| *name == k).is_none_or(|(_, was)| was.trim() != given.as_str().trim()))
     };
     let (mut kept, mut retyped) = (Vec::new(), false);
     for (k, e, kind) in fields {
@@ -2255,8 +2260,8 @@ pub(crate) fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, 
     if !beads.is_empty() {
         out["beads"] = Value::Array(beads);
     }
-    // Where stretches of a split edge bend to opposite sides, the blank is cut along their
-    // junction: a cut with no width, from the bend line out, beside the outline.
+    // Cuts with no width, beside the outline: along the junction of stretches of a split edge that
+    // bend to opposite sides, and along the sides of a flange that fills its hole's edge.
     if !sk.slits.is_empty() {
         out["slits"] = Value::Array(sk.slits.iter().map(|[a, b]| json!([pt(a), pt(b)])).collect());
     }
@@ -2554,8 +2559,8 @@ fn surface_dxf_at(
 
 /// What a flat pattern's DXF draws: the flat material, the pockets machined in it, which of its
 /// loops are text, the perforation's holes, the bends, their notes' angles read as `display`, the
-/// rolls' lines (where each starts and ends, and its middle), the cuts with no width along the
-/// junctions of split edges whose stretches bend to opposite sides, and the formed beads.
+/// rolls' lines (where each starts and ends, and its middle), the cuts with no width (see
+/// `SurfaceSheet::slits`), and the formed beads.
 struct FlatDrawing {
     body: String,
     regions: Vec<cad_values::Region2>,
@@ -2696,7 +2701,7 @@ impl FlatDrawing {
                 }
             }
         }
-        // Each junction's cut is cut with the outline, on its layer: out along the junction and
+        // Each cut with no width is cut with the outline, on its layer: out along it and
         // back, as the outline would run round a cut with no width.
         for (a, b) in &self.slits {
             let layer = dxf_layer(&mut file, "OUTLINE", o.one_layer)?;

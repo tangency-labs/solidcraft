@@ -690,13 +690,13 @@ fn a_collar_closed_at_its_corners_is_recognized_with_its_corners_cut_on_the_diag
 /// … is not between two faces of the sheet". The tops are only the walls' ends (rims 2 wide), and
 /// the walls' insides run on through the opening to the plate's outside face: the walls are read
 /// as walls of the sheet. From this face a bend's sharp is its inside one, R tan 45° = 1 from its
-/// tangent line, so a wall lies BA − 2 R = 0.953097 further out laid flat than unfolded about it
-/// (BA = (π/2)(R + K T) = 2.953097), and each corner's slit, the gap (T) and 2 · 0.953097 · cos 45°
-/// wide, crosses each bend a = 2 / √2 + 0.953097 = 2.367311 from the corner: the bends are
-/// 104 − 2 a = 99.265379 and 84 − 2 a = 79.265379 long. Each wall's end, 20 high above this face,
-/// gives up 20 a + 20² / 2 of its area: 8 T (20 a + 200) = 3957.539 mm³, as the note says. One
-/// shell; laid flat, (π/2) T² (½ − K) of the bends' length less, 134.609020 mm³; it folds back as
-/// it was.
+/// tangent line, and folded, the outside of the bend (3 from its axis) gets furthest past the side
+/// it ends on a = 66.738° round, where 3 cos a sin² a = 1: by 3 sin a − 2 + cot a = 1.186008 (laid
+/// flat, BA − 2 R = 0.953097). So each corner's slit, the gap (T) and 2 · 1.186008 · cos 45° wide,
+/// crosses each bend a = 2 / √2 + 1.186008 = 2.600221 from the corner: the bends are 104 − 2 a =
+/// 98.799558 and 84 − 2 a = 78.799558 long. Each wall's end, 20 high above this face, gives up
+/// 20 a + 20² / 2 of its area: 8 T (20 a + 200) = 4032.071 mm³, as the note says. One shell; laid
+/// flat, (π/2) T² (½ − K) of the bends' length less, 133.906578 mm³; it folds back as it was.
 #[test]
 fn a_collar_closed_at_its_corners_is_recognized_from_the_face_its_walls_stand_on() {
     let mut s = Session::default();
@@ -710,7 +710,7 @@ fn a_collar_closed_at_its_corners_is_recognized_from_the_face_its_walls_stand_on
     let bends = json!([[0, -42, 2], [0, 42, 2], [-52, 0, 2], [52, 0, 2]]);
     let r = run(&mut s, "sheet.recognize", json!({"body": "Part", "face": [-80, 0, 2], "bends": bends, "rule": "Collar"}));
     let note = r["warning"].as_str().unwrap_or_default();
-    assert!(note.contains("4 corners where walls round an opening meet") && note.contains("3957.539 mm³ less"), "{r}");
+    assert!(note.contains("4 corners where walls round an opening meet") && note.contains("4032.071 mm³ less"), "{r}");
     let m = run(&mut s, "inspect.measure", json!({}));
     assert_eq!(m["bodies"][0]["kernel"]["shells"], 1, "{m}");
     let folded = volume(&mut s);
@@ -720,11 +720,11 @@ fn a_collar_closed_at_its_corners_is_recognized_from_the_face_its_walls_stand_on
     assert!(made.iter().all(|b| (num(b, "angle_deg") - 90.0).abs() < 1e-6 && (num(b, "radius") - 1.0).abs() < 1e-9), "{made:?}");
     let mut lengths: Vec<f64> = made.iter().map(|b| num(b, "length")).collect();
     lengths.sort_by(f64::total_cmp);
-    let want = [79.265378686505, 79.265378686505, 99.265378686505, 99.265378686505];
+    let want = [78.799557730443, 78.799557730443, 98.799557730443, 98.799557730443];
     assert!(lengths.len() == 4 && lengths.iter().zip(want).all(|(l, w)| (l - w).abs() < 1e-6), "{lengths:?}");
     run(&mut s, "sheet.unfold", json!({}));
     let laid = volume(&mut s);
-    assert!((folded - laid - 134.609019793).abs() < 1e-6, "folded {folded}, flat {laid}");
+    assert!((folded - laid - 133.906578340).abs() < 1e-6, "folded {folded}, flat {laid}");
     run(&mut s, "sheet.refold", json!({}));
     assert!((volume(&mut s) - folded).abs() < 1e-6, "{} vs {folded}", volume(&mut s));
 }
@@ -1110,6 +1110,7 @@ fn a_fold_following_a_bend_refuses_without_changing_the_solid() {
             let error = s.execute("sheet.recognize", &params).unwrap_err().to_string();
             assert!(error.contains("a hem or fold follows a bend at face `"), "{error}");
             assert!(error.contains("at (") && error.contains("cannot be unfolded"), "{error}");
+            assert!(error.contains("Pick this face in Skip Faces to leave it out."), "one face, its two sides named once: {error}");
             assert!((volume(&mut s) - expected).abs() < 1e-5, "{error}");
             assert_eq!(s.doc.features.len(), features);
             assert!(s.doc.sheet.rules.is_empty(), "no rule created on refusal");
@@ -1233,4 +1234,61 @@ fn sheet_recognition_can_still_skip_a_flange() {
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
         assert!(same_size(flat_size(&mut s), (60.0, 100.0), 1e-6), "{:?}", flat_size(&mut s));
     }
+}
+
+/// The way out the refusal names: with the outer side of the fold on the bend skipped, the rest of
+/// the part is the sheet, 880 + 159π = 1379.513 mm³ (see the test of the refusal, less the fold's
+/// 2.75π²). Asking only how thick the body is makes no sheet, and is answered as before.
+#[test]
+fn the_fold_a_refusal_names_can_be_skipped_and_the_thickness_still_read() {
+    let mut s = wall_with_fold(true, true, true, true);
+    assert_eq!(run(&mut s, "sheet.measure_body", json!({"body": "Part"}))["thickness_mm"].as_f64(), Some(1.0));
+    // On the outer side of the fold, half way round the bend: 1.5 out from the middle of the
+    // section, which turns 5.5 from the axis.
+    let turned = 5.5 * FRAC_1_SQRT_2;
+    run(&mut s, "sheet.recognize", json!({"body": "Part", "new_rule": "Read", "skip": [[-1.5, turned, turned - 6.0]]}));
+    assert_eq!(s.model.state().surface_sheets.len(), 1);
+    let expected = 880.0 + 159.0 * std::f64::consts::PI;
+    assert!((volume(&mut s) - expected).abs() < 1e-5, "{} vs {expected}", volume(&mut s));
+}
+
+/// A 60 x 40 x 20 box 2 thick, open at the top, its upright edges and the edges round its floor
+/// rounded R 5 outside, and the upright rounds cut away above Z 5. Its four corners stay: each an
+/// eighth of a ball between R 3 and R 5, which can't be laid flat. All four are named at once, and
+/// with all four skipped the rest is the sheet.
+///
+/// The floor is 50 x 30 x 2, the walls above the bends 15 x 2 on a length of 2 (50 + 30), and the
+/// bends π/4 (5² - 3²) on the same length: 3000 + 4800 + 640π. The corners are 4 · π/6 (5³ - 3³).
+#[test]
+fn a_drawn_box_names_all_its_corners_at_once() {
+    let mut s = Session::default();
+    rule(&mut s, "Two", 2.0, 0.44, 3.0, 0.5);
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "body_name": "Box"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10], [60, 0, 10], [0, 40, 10], [60, 40, 10]], "radius": 5, "body": "Box"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[30, 0, 0]], "radius": 5, "body": "Box"}));
+    run(&mut s, "solid.shell", json!({"faces": [[30, 20, 20]], "thickness": 2}));
+    for corner in [[-1, -1, 5], [55, -1, 5], [-1, 35, 5], [55, 35, 5]] {
+        run(&mut s, "solid.box", json!({"corner": corner, "length": 6, "width": 6, "height": 20, "operation": "cut"}));
+    }
+    let pi = std::f64::consts::PI;
+    let sheet = 7800.0 + 640.0 * pi;
+    let whole = sheet + 4.0 * pi / 6.0 * 98.0;
+    assert!((volume(&mut s) - whole).abs() < 1e-5, "{} vs {whole}", volume(&mut s));
+    assert_eq!(run(&mut s, "sheet.measure_body", json!({"body": "Box"}))["thickness_mm"].as_f64(), Some(2.0));
+
+    // The middle of each corner's outer side.
+    let q = 5.0 - 5.0 / 3.0_f64.sqrt();
+    let corners = [[q, q, q], [60.0 - q, q, q], [q, 40.0 - q, q], [60.0 - q, 40.0 - q, q]];
+    // With one of them skipped the other three are named.
+    for (skip, others) in [(&corners[..0], 3), (&corners[..1], 2)] {
+        let error = s.execute("sheet.recognize", &json!({"body": "Box", "rule": "Two", "skip": skip})).unwrap_err().to_string();
+        let (first, rest) = error.split_once(" The same goes for: ").unwrap_or_else(|| panic!("{error}"));
+        assert!(first.contains("Cannot recognise sheet metal: face `"), "{error}");
+        assert_eq!(rest.matches("` (").count(), others, "{error}");
+        assert!(rest.ends_with("Pick all of these faces in Skip Faces to leave them out."), "{error}");
+        assert!((volume(&mut s) - whole).abs() < 1e-5, "{}", volume(&mut s));
+    }
+    run(&mut s, "sheet.recognize", json!({"body": "Box", "rule": "Two", "skip": corners}));
+    assert_eq!(s.model.state().surface_sheets.len(), 1);
+    assert!((volume(&mut s) - sheet).abs() < 1e-5, "{} vs {sheet}", volume(&mut s));
 }

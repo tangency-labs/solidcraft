@@ -6,7 +6,11 @@
 //! format and its parts) and a `PENDING` list, both prefixed by the family's `list_prefix`, then a
 //! module per change file. It names the app's `Part` type, which the including module has in scope
 //! (`type Part = solidcraft_format::Part<AppError>;`), and a change file's step as `step` (a
-//! `pub fn step(v: &mut Value) -> Result<(), AppError>`, when the file has one).
+//! `pub fn step(v: &mut Value) -> Result<(), AppError>`, when the file has one), with its
+//! `pub const EACH_FEATURE: &[&str]` when it rewrites each feature by itself
+//! ([`crate::Part::each_feature`]). A change file with a `pub fn text_step(text: &str, applied:
+//! Option<&[String]>) -> Result<Option<String>, AppError>` and its `pub const TEXT_WORDS: &[&str]` takes
+//! the file's text instead ([`crate::Part::text_step`]).
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -92,9 +96,14 @@ fn parts(dir: &Path, prefix: &str, out: &mut String, mods: &mut String) -> Resul
         if !text.trim_start().starts_with("//!") {
             return Err(format!("{}: start a format change with a `//!` note", path.display()));
         }
+        if text.contains("fn step(") && text.contains("pub fn text_step(") {
+            return Err(format!("{}: a format change has a `step` or a `text_step`, not both", path.display()));
+        }
         let module = format!("{prefix}_{}", name.replace('-', "_"));
         let step = if text.contains("fn step(") { format!("Some({module}::step)") } else { "None".into() };
-        let _ = writeln!(out, "        Part {{ name: {name:?}, step: {step} }},");
+        let each = if text.contains("pub const EACH_FEATURE:") { format!("Some({module}::EACH_FEATURE)") } else { "None".into() };
+        let on_text = if text.contains("pub fn text_step(") { format!("Some(({module}::text_step, {module}::TEXT_WORDS))") } else { "None".into() };
+        let _ = writeln!(out, "        Part {{ name: {name:?}, step: {step}, each_feature: {each}, text_step: {on_text} }},");
         let _ = writeln!(mods, "#[path = {:?}]\nmod {module};", path.display().to_string());
     }
     Ok(())

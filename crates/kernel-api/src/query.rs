@@ -74,6 +74,32 @@ pub trait TrimmedFace {
     fn boundary_samples(&mut self, samples_per_curve: u16) -> Option<Vec<[f64; 2]>>;
 }
 
+/// A point of a face with the area of the face it stands for (the router's
+/// `Body::area_samples`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AreaSample {
+    /// The face, by its index in the body's faces.
+    pub face: usize,
+    /// The point, on the face's own surface inside its trims, in model coordinates (mm).
+    pub point: [f64; 3],
+    /// The area of the face it stands for (mm²); 0 for a point of the face's trims, read so
+    /// that the edges and vertices are too.
+    pub area: f64,
+}
+
+/// Points on every face of a body, each with the area it stands for (the router's
+/// `Body::area_samples`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AreaSamples {
+    /// The spacing the points were placed at (mm): the one asked for, or coarser, to keep to
+    /// about as many points as asked for at most.
+    pub spacing: f64,
+    /// The points, face by face.
+    pub points: Vec<AreaSample>,
+    /// The faces that gave no point: the kernel could not open, cut or evaluate them.
+    pub unsampled: Vec<usize>,
+}
+
 /// Where a ray meets a face of a body (the router's `Body::face_hits_by_ray`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FaceHit {
@@ -298,6 +324,10 @@ pub trait Queries: Backend {
         radius: f64,
         accept: f64,
     ) -> (Option<(f64, usize, Vec3)>, Vec<usize>);
+    /// Whether manifold edge `edge` meets its two adjacent faces outward (`Some(true)`, convex) or
+    /// inward (`Some(false)`, concave) by more than `min_angle_rad` radians; `None` when it cannot
+    /// be classified.
+    fn query_sharp_edge_side(&self, query: &Self::Query<'_>, edge: usize, min_angle_rad: f64, accept: f64) -> Option<bool>;
     /// Parameter spans `[t_lo, t_hi]` along manifold edges whose adjacent faces meet convexly by
     /// more than `min_angle_rad` radians.
     fn query_sharp_convex_edges(&self, query: &Self::Query<'_>, min_angle_rad: f64, accept: f64) -> Vec<(usize, [f64; 2])>;
