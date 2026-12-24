@@ -296,10 +296,10 @@ pub static COMMANDS: &[CommandSpec] = &[
             curves?: exact|arcs (default exact: an ellipse as ELLIPSE, splines, text outlines and other Béziers as SPLINE; arcs: tangent arcs and lines within 0.001 mm, for machines that read only those), \
              text?: cut|etch (default cut: letters that text cut through the sheet are cut contours on layer TEXT; etch: single contours on layer ETCH and the sheet keeps its material there; text machined to a depth is always on ETCH), \
              bend_notes?: bool (default false: a note beside each bend line on layer BEND_NOTES, `B1 UP 90° R1`, its angle the included angle \
-              when the body's rule has angle_display: included), note_height?: mm (default 3), \
+              when the body's rule has angle_display: included, and beside each formed bead), note_height?: mm (default 3), \
              hardware_notes?: bool (default false: the file is the sheet and its mounting holes, with no mention of the press-in hardware; true: a note beside each press-in hardware hole on layer HARDWARE, `M3 nut`, as high as note_height, with layers: roles), \
              bend_lines?: bool (default true; false leaves BEND_UP and BEND_DOWN out, for a cutter that would cut them), \
-             markings?: bool (default true; false leaves the letter contours on TEXT/ETCH and the bend notes out, for a cutter that would etch them), \
+             markings?: bool (default true; false leaves the letter contours on TEXT/ETCH and the notes of bends and formed beads out, for a cutter that would etch them; hardware_notes has its own switch), \
              layers?: roles|single (default roles, the layers below; single: every entity on layer 0), \
              profile?: a DXF profile file's path, or the profile as an object (which layer, colour and linetype each role is written with, and the roles left out; docs/formats/dxf-profiles.md; default: the layers below; not with layers: single), \
              per_body?: bool (a file for every sheet body, `<path>-<body>.dxf`, or their DXF texts without a path → files: [{body, path | dxf, bends}]; not with `body`) \
@@ -2359,6 +2359,18 @@ pub(crate) fn flat_sheet(s: &Session, body: Option<&str>, cmd: &str) -> Result<s
     Ok(at_design_rigor(s, || sk.shown()))
 }
 
+/// The perforation holes of the sheet metal body `body` in the flat [`flat_reply`] gives, each as its centre
+/// and radius, as `sheet.export_dxf` draws them: the reply only counts them. Refused when `flat_reply` is.
+pub(crate) fn flat_perforation(s: &Session, body: Option<&str>, cmd: &str) -> Result<Vec<(Vec2, f64)>> {
+    let st = s.model.state();
+    let sk = sheet_named(&st, body, cmd)?;
+    sk.flat_matches_body()?;
+    if sk.perforations.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(at_design_rigor(s, || sk.shown().perforation_circles()))
+}
+
 /// The press-in hardware holes (#20112) [`flat_reply`] lists for the sheet metal body `body` (else the last
 /// one), each as its feature and copy, in its order, without working out the rest of the flat (its outlines,
 /// bends, pockets, perforations and beads), which a drawing view's panel asks for on every frame. Refused
@@ -2439,8 +2451,8 @@ pub struct DxfOptions {
     pub bend_notes: Option<f64>,
     /// Leave the bend lines out (BEND_UP, BEND_DOWN), for a cutter that would cut them (#4314).
     pub no_bend_lines: bool,
-    /// Leave the markings out (the letters on TEXT/ETCH and the bend notes), for a cutter that
-    /// would etch them.
+    /// Leave the markings out (the letters on TEXT/ETCH and the notes of bends and formed beads),
+    /// for a cutter that would etch them.
     pub no_markings: bool,
     /// Everything on layer 0 instead of a layer for each role (#4314).
     pub one_layer: bool,
@@ -2550,7 +2562,7 @@ fn surface_dxf_at(
         regions: sk.regions.clone(),
         pockets: sk.pockets.clone(),
         letters: sheet::Letters::of(&sk.labels),
-        perforation: sk.perforations.iter().flat_map(|p| sk.perforation_holes(p).into_iter().map(|c| (c, p.diameter / 2.0))).collect(),
+        perforation: sk.perforation_circles(),
         bends: sk.bend_infos(),
         rolls: sk.roll_lines.iter().map(|l| (l.start, l.end)).collect(),
         slits: sk.slits.iter().map(|[a, b]| (*a, *b)).collect(),
@@ -2747,7 +2759,9 @@ impl FlatDrawing {
                 let next = b.footprint.get((i + 1) % 4).copied().unwrap_or(*corner);
                 push(&mut file, layer, DxfShape::Line(*corner, next))?;
             }
-            if let (Some(height), Some((at, angle))) = (o.bend_notes, b.note) {
+            if let (Some(height), Some((at, angle))) = (o.bend_notes, b.note)
+                && !o.no_markings
+            {
                 // Depth and width in the file's units, as a bend note's radius.
                 let digits = match o.units {
                     DxfUnits::Millimetres => 3,

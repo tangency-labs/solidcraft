@@ -89,6 +89,7 @@ and segments, or **CAD diagnostics** to run a CAD check.
    control point holds. The choice lasts for the session and is not saved in the design.
 4. Use Insert Edge, Insert Point or Refine Selected Faces for local detail.
    In Insert Point, use Undo or Backspace to take back the last pick and continue the chain.
+   Insert Point needs symmetry off; on a symmetric Form its card has a button for that.
    The panel shows the active insertion tool's options until you cancel it.
    Tools with an Apply/Cancel preview stage their result before accepting it.
    Delete faces, Delete edges, Delete points and Dissolve edge act immediately and can be undone.
