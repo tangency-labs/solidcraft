@@ -2943,13 +2943,11 @@ const CROSSING_HALVINGS: usize = 50;
 /// trace's first steps ([`with_long_ends`]), as for the trims dropped from a trace.
 const SHORT_SPAN: f64 = 1e-3;
 
-/// The share of an edge's own tolerance [`with_long_ends`] may move its curve by.
-const LONG_END_SHARE: f64 = 0.25;
-
 /// `curve`, a cubic as an intersection is traced, with the spans within
 /// [`SHORT_SPAN`] of its interval from either end replaced by one cubic up to the next knot
 /// where two pieces join (three times in the knots): the cubic through the curve's points at
-/// that stretch's ends and thirds. `None` where neither end holds a knot that near, there is no
+/// that stretch's ends and at the third next to the curve's end, leaving the joint as the rest
+/// of the curve does, or through the points at both thirds where that is nearer. `None` where neither end holds a knot that near, there is no
 /// such joint, or the cubic leaves the curve by more than `room`, measured at the replaced
 /// knots and midway between them.
 ///
@@ -2988,36 +2986,71 @@ fn with_long_ends(curve: &BSplineCurve, room: f64) -> Result<Option<BSplineCurve
     let (Some(head_at), Some(tail_at)) = (place(from), place(to)) else {
         return Ok(None);
     };
-    // the inner control points of the cubic over the joints `i..=j`
-    let one_span = |i: usize, j: usize| -> Result<Option<[Point3; 2]>> {
-        let (Some(&t0), Some(&t1), Some(joints)) = (at.get(i), at.get(j), at.get(i..=j)) else {
-            return Ok(None);
+    // the inner control points of the cubic over the joints `i..=j`: with `along`, the step from
+    // the joint to the control point beside it on this side, else through both thirds
+    let one_span =
+        |i: usize, j: usize, along: Option<Vec3>| -> Result<Option<([Point3; 2], f64)>> {
+            let (Some(&t0), Some(&t1), Some(joints)) = (at.get(i), at.get(j), at.get(i..=j)) else {
+                return Ok(None);
+            };
+            let point = |s: f64| curve.evaluate_point(t0 + s * (t1 - t0));
+            let (p0, a, b, p3) = (
+                point(0.0)?,
+                point(1.0 / 3.0)?,
+                point(2.0 / 3.0)?,
+                point(1.0)?,
+            );
+            let [q1, q2] = match along {
+                Some(step) if i == 0 => {
+                    let q2 = p3 + step * (t1 - t0);
+                    [(a * 27.0 - p0 * 8.0 - q2 * 6.0 - p3) / 12.0, q2]
+                }
+                Some(step) => {
+                    let q1 = p0 + step * (t1 - t0);
+                    [q1, (b * 27.0 - p3 * 8.0 - q1 * 6.0 - p0) / 12.0]
+                }
+                None => [
+                    (a * 18.0 - b * 9.0 - p0 * 5.0 + p3 * 2.0) / 6.0,
+                    (b * 18.0 - a * 9.0 - p3 * 5.0 + p0 * 2.0) / 6.0,
+                ],
+            };
+            let mut off = 0.0_f64;
+            for (&x, &y) in joints.iter().zip(joints.iter().skip(1)) {
+                for t in [x, 0.5 * (x + y)] {
+                    let s = (t - t0) / (t1 - t0);
+                    let r = 1.0 - s;
+                    let new = p0 * (r * r * r)
+                        + q1 * (3.0 * r * r * s)
+                        + q2 * (3.0 * r * s * s)
+                        + p3 * (s * s * s);
+                    off = off.max(new.distance(curve.evaluate_point(t)?));
+                }
+            }
+            Ok(Some(([q1, q2], off)))
         };
-        let point = |s: f64| curve.evaluate_point(t0 + s * (t1 - t0));
-        let (p0, a, b, p3) = (
-            point(0.0)?,
-            point(1.0 / 3.0)?,
-            point(2.0 / 3.0)?,
-            point(1.0)?,
-        );
-        let q1 = (a * 18.0 - b * 9.0 - p0 * 5.0 + p3 * 2.0) / 6.0;
-        let q2 = (b * 18.0 - a * 9.0 - p3 * 5.0 + p0 * 2.0) / 6.0;
-        for (&x, &y) in joints.iter().zip(joints.iter().skip(1)) {
-            for t in [x, 0.5 * (x + y)] {
-                let s = (t - t0) / (t1 - t0);
-                let r = 1.0 - s;
-                let new = p0 * (r * r * r)
-                    + q1 * (3.0 * r * r * s)
-                    + q2 * (3.0 * r * s * s)
-                    + p3 * (s * s * s);
-                if new.distance(curve.evaluate_point(t)?) > room {
-                    return Ok(None);
+    let in_room = |i: usize, j: usize, along: Option<Vec3>| -> Result<Option<[Point3; 2]>> {
+        for along in [along, None] {
+            if let Some((inner, off)) = one_span(i, j, along)? {
+                if off <= room {
+                    return Ok(Some(inner));
                 }
             }
         }
-        Ok(Some([q1, q2]))
+        Ok(None)
     };
-    let (Some(head), Some(tail)) = (one_span(0, from)?, one_span(to, ends_at)?) else {
+    // the step per unit of parameter, back from the first joint and on from the last, that runs
+    // on in the direction and at the speed of the piece kept beside it
+    let step = |knot: usize, beside: usize, p: usize, q: usize| -> Option<Vec3> {
+        let span = (at.get(knot)? - at.get(beside)?).abs();
+        (span > 0.0).then_some((*polygon.get(p)? - *polygon.get(q)?) / span)
+    };
+    let back = (from < to)
+        .then(|| step(from, from + 1, head_at, head_at + 1))
+        .flatten();
+    let on = (from < to)
+        .then(|| step(to, to.saturating_sub(1), tail_at, tail_at.saturating_sub(1)))
+        .flatten();
+    let (Some(head), Some(tail)) = (in_room(0, from, back)?, in_room(to, ends_at, on)?) else {
         return Ok(None);
     };
     let (Some(kept), Some(&start), Some(&end)) = (
@@ -4369,7 +4402,7 @@ impl OffsetExecutive {
     /// (#37063) The edges of a shell with a corner of `corner_sections`, whose other corners run
     /// to a point too and need no section there, with one cubic in place of the
     /// tiny steps their curves start or end with ([`with_long_ends`]), within `tol`, as near as
-    /// a curve's own end lies to its corner, or [`LONG_END_SHARE`] of the edge's tolerance. The edges are intersections as traced, and the check reads the control points of
+    /// a curve's own end lies to its corner, or within the edge's tolerance where that is wider. The edges are intersections as traced, and the check reads the control points of
     /// those steps, and of the trims dropped from them, as kinks.
     ///
     /// # Errors
@@ -4394,7 +4427,7 @@ impl OffsetExecutive {
                 let CurveKind::BSpline(traced) = trimmed.kind() else {
                     continue;
                 };
-                let room = tol.max(LONG_END_SHARE * b.edge(e)?.tolerance);
+                let room = tol.max(b.edge(e)?.tolerance);
                 if let Some(curve) = with_long_ends(traced, room)? {
                     let ivl = curve.natural_interval();
                     set_edge_curve(kernel, b, e, curve, notifications)?;
