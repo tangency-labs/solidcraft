@@ -288,7 +288,7 @@ pub fn offer(app: &mut SolveApp, path: &str, before: &[String], result: Option<&
     if cfg!(not(target_arch = "wasm32")) && crate::open_meshing::active(app) {
         app.stand_up_later = Some(Later {
             asked,
-            revision: app.session.revision,
+            revision: app.session.authoring_revision(),
             #[cfg(not(target_arch = "wasm32"))]
             worker: None,
         });
@@ -336,7 +336,8 @@ impl Asked {
 /// An offer waiting for its estimate, made on a thread of its own (see [`offer`]).
 pub(crate) struct Later {
     asked: Asked,
-    /// The design's revision when it was asked: a design changed meanwhile drops the offer.
+    /// The design's authoring revision when it was asked: a design changed meanwhile drops the
+    /// offer, one whose tab was only left and shown again does not.
     revision: u64,
     #[cfg(not(target_arch = "wasm32"))]
     worker: Option<crate::starting::Worker<Upright>>,
@@ -348,7 +349,7 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     #[cfg(test)]
     let meshing = crate::open_meshing::active(app);
     let Some(later) = app.stand_up_later.as_mut() else { return };
-    if later.revision != app.session.revision {
+    if later.revision != app.session.authoring_revision() {
         app.stand_up_later = None;
         return;
     }
@@ -436,7 +437,9 @@ pub fn leave(app: &mut SolveApp) {
     clear_offer(app);
 }
 
-fn clear_offer(app: &mut SolveApp) {
+/// Drops the offer, made or still waiting for its estimate: it was answered, or the design it was
+/// for was closed or replaced in its tab.
+pub(crate) fn clear_offer(app: &mut SolveApp) {
     app.stand_up_digest = None;
     app.stand_up = None;
     app.stand_up_reason = false;
@@ -444,6 +447,59 @@ fn clear_offer(app: &mut SolveApp) {
     app.stand_up_assembly = false;
     app.stand_up_note = false;
     app.stand_up_note_since = None;
+    app.stand_up_later = None;
+}
+
+/// A design's offer, made or still waiting for its estimate, parked with the design in its tab
+/// slot while another design is shown (#6990). It names bodies and a placement by names and
+/// numbers every design reuses, so another design must never show it or be turned by it.
+#[derive(Default)]
+pub(crate) struct Parked {
+    session: Option<u64>,
+    bodies: Option<Vec<String>>,
+    occurrence: Option<u64>,
+    digest: Option<String>,
+    reason: bool,
+    assembly: bool,
+    note: bool,
+    note_since: Option<f64>,
+    later: Option<Later>,
+}
+
+/// The offer of the design shown until now, leaving none. The note has its whole time again when
+/// its design is next shown, but not after a swap that only draws a view window (`presenting`):
+/// that happens at every frame.
+pub(crate) fn take_offer(app: &mut SolveApp, presenting: bool) -> Parked {
+    let parked = Parked {
+        session: Some(app.session.uid),
+        bodies: app.stand_up.take(),
+        occurrence: app.stand_up_occurrence,
+        digest: app.stand_up_digest.take(),
+        reason: app.stand_up_reason,
+        assembly: app.stand_up_assembly,
+        note: app.stand_up_note,
+        note_since: app.stand_up_note_since.filter(|_| presenting),
+        later: app.stand_up_later.take(),
+    };
+    clear_offer(app);
+    parked
+}
+
+/// Puts back the offer parked with the design now shown. One parked with another session (the
+/// slot's design was replaced meanwhile) is dropped, as is any once offers are turned off ("Don't
+/// ask again" in another tab).
+pub(crate) fn restore_offer(app: &mut SolveApp, parked: Parked) {
+    if parked.session != Some(app.session.uid) || !app.preferences.offer_stand_up {
+        return;
+    }
+    app.stand_up = parked.bodies;
+    app.stand_up_occurrence = parked.occurrence;
+    app.stand_up_digest = parked.digest;
+    app.stand_up_reason = parked.reason;
+    app.stand_up_assembly = parked.assembly;
+    app.stand_up_note = parked.note;
+    app.stand_up_note_since = parked.note_since;
+    app.stand_up_later = parked.later;
 }
 
 /// The offer is waiting as the note (drawn by the shared toast). No side effects.
