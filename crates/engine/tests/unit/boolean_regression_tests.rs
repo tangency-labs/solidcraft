@@ -8207,6 +8207,46 @@ fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() 
     assert!((left + off - 8707.0).abs() < 1e-3, "{left} + {off}");
 }
 
+/// #38065: the same, crossing so that the curve turns on one wall's lines 5e-6 mm from the other's.
+/// One corner in place of the two on the first leaves its trim a turn the check refuses beside the
+/// second, and the cut was refused. With both corners kept, the curve is divided there.
+#[test]
+fn two_imported_walls_crossing_with_one_s_two_knots_beside_the_other_s_are_cut() {
+    let dir = std::env::temp_dir().join(format!("sc-walls-crossing-beside-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (part, tool) = (dir.join("part.step"), dir.join("tool.step"));
+    let text = include_str!("../../../../examples/regressions/spline_walls_crossing_beside_their_breaks_part.step");
+    std::fs::write(&part, text).unwrap();
+    let text = include_str!("../../../../examples/regressions/spline_walls_crossing_beside_their_breaks_tool.step");
+    std::fs::write(&tool, text).unwrap();
+    let volume = |operation: &str| {
+        let mut s = crate::session();
+        s.execute("doc.open", &json!({"path": part.to_string_lossy()})).unwrap();
+        s.execute("file.insert_step", &json!({"path": tool.to_string_lossy()})).unwrap();
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        let [target, tool] = &names[..] else { panic!("{names:?}") };
+        s.execute(
+            "solid.move",
+            &json!({
+                "bodies": [tool],
+                "axis": [-0.45919909801333997, -0.44738085391658405, 0.7674545979617317],
+                "angle": "64.02486245948288 deg",
+                "origin": [20.25, 20.25, 5.0],
+                "translate": [8.551235758053407e-07, 9.697899171743973e-07, 6.533835227227846e-07],
+            }),
+        )
+        .unwrap();
+        s.execute("solid.combine", &json!({"target": target, "tools": [tool], "operation": operation})).unwrap();
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume
+    };
+    let (left, off) = (volume("cut"), volume("intersect"));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(left > 0.0 && off > 0.0);
+    assert!((left + off - 8707.0).abs() < 1e-3, "{left} + {off}");
+}
+
 /// #38238: a box intersected with an imported prism, whose edges lie 0.00819 mm off their faces,
 /// built only when the prism had been measured before. `combine-imported-part-0.69.0.sc` was
 /// saved by the 0.69.0 release CLI that way (`inspect.center_of_mass`, then the Combine): it

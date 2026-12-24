@@ -50,18 +50,19 @@ mod smlib {
 
     /// `a` and `b` combined by `op` in SMLib, with the history SMLib's tags give (none where a
     /// body's face and edge order cannot be matched to SMLib's). `None`: the result is empty.
-    /// Where it fails and a contact of the two could be read otherwise, it is tried again with
-    /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), and where a body with
-    /// a spherical face still fails, once more with the latitudes on it found the other way
-    /// ([`settled`]). A union of a body with a spherical face that holds less than one of its
-    /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]).
+    /// Where it fails and a contact of the two could be read otherwise, or a curve's corners a hair
+    /// apart be kept two, it is tried again so ([`solidcore_ops::session::settling_contacts`],
+    /// #36480, #38065), and where a body with a spherical face still fails, once more with the
+    /// latitudes on it found the other way ([`settled`]). A union of a body with a spherical face
+    /// that holds less than one of its pieces is tried again too, and refused where no try holds
+    /// them ([`lost_a_piece`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
         let contacts = || {
             solidcore_ops::session::settling_contacts_held(
                 || boolean_as_read(a, b, op),
-                |r| stands(r.as_ref().map(Option::as_ref)) && !lost(r),
+                |r| stands(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r),
                 |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips).map(Err),
             )
         };
@@ -133,22 +134,14 @@ mod smlib {
         if operands.iter().any(|b| has_ball_face(b)) { solidcore_ops::session::settling_latitudes(attempt, passes) } else { attempt() }
     }
 
-    /// Whether the feature takes the answer of a boolean of `operands`: a body the full check
-    /// accepts or that fails only what `operands` already fail
-    /// ([`would_keep`](crate::validation::would_keep)), an empty result, or stopped work. The
-    /// check of a step that leaves it to the end of the feature is made here and kept with the
-    /// body, so the feature's end does not check the body again. A solid turned inside out can
-    /// pass the check, so the body is to measure as well ([`measures`]).
+    /// Whether the feature takes the answer of a boolean of `operands`: one that [`stands`], and a
+    /// body that measures ([`measures`]), as a solid turned inside out can pass the check.
     fn passes(r: std::result::Result<Option<&Body>, &KernelError>, operands: &[&Body]) -> bool {
-        match r {
-            Ok(Some(body)) => {
-                let kept = crate::validation::step() != Step::Defer
-                    || crate::validation::would_keep("SMLib boolean", body, operands).unwrap_or_else(|e| stopped(&e));
-                kept && measures(body)
+        stands(r, operands)
+            && match r {
+                Ok(Some(body)) => measures(body),
+                _ => true,
             }
-            Ok(None) => true,
-            Err(e) => stopped(e),
-        }
     }
 
     /// Whether `body` has a measure: a solid of positive volume, or a sheet, which has none and
@@ -158,16 +151,17 @@ mod smlib {
         crate::blend::clearly_encloses_volume(body) || body.measured_volume().map_or_else(|e| stopped(&e), |_| true)
     }
 
-    /// Whether the answer of a boolean stands, asked where a contact in it was in doubt: a body
-    /// the full check accepts, an empty result, or stopped work. A step that leaves its check to
-    /// the end of the feature is checked here, while the operation can still be done another way.
-    fn stands(r: std::result::Result<Option<&Body>, &KernelError>) -> bool {
+    /// Whether the answer of a boolean of `operands` stands: a body the full check accepts or that
+    /// fails only what `operands` already fail ([`would_keep`](crate::validation::would_keep)), an
+    /// empty result, or stopped work. The check of a step that leaves it to the end of the feature
+    /// is made here, while the operation can still be done another way, and kept with the body, so
+    /// the feature's end does not check the body again.
+    fn stands(r: std::result::Result<Option<&Body>, &KernelError>, operands: &[&Body]) -> bool {
         match r {
             // (at [`Step::Check`] the operation has checked its result already)
-            Ok(Some(body)) if crate::validation::step() == Step::Defer => match crate::validation::check_decoded("SMLib boolean", body.record()) {
-                Ok(check) => matches!(check, crate::validation::DecodedCheck::Valid),
-                Err(e) => stopped(&e),
-            },
+            Ok(Some(body)) if crate::validation::step() == Step::Defer => {
+                crate::validation::would_keep("SMLib boolean", body, operands).unwrap_or_else(|e| stopped(&e))
+            }
             Ok(_) => true,
             Err(e) => stopped(e),
         }
@@ -306,7 +300,8 @@ mod smlib {
     pub(crate) fn union_all(bodies: &[&Body]) -> Result<Body> {
         let guarded = bodies.iter().any(|b| has_ball_face(b));
         let lost = |r: &Result<Body>| guarded && r.as_ref().is_ok_and(|made| lost_a_piece(made, bodies));
-        let contacts = || solidcore_ops::session::settling_contacts(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r));
+        let contacts =
+            || solidcore_ops::session::settling_contacts(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some), bodies) && !lost(r));
         let made = settled(bodies, contacts, |r| passes(r.as_ref().map(Some), bodies) && !lost(r));
         if lost(&made) { Err(lost_material()) } else { made }
     }
