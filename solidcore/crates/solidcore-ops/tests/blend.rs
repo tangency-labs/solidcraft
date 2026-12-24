@@ -17619,6 +17619,7 @@ fn a_chamfer_of_a_cylinder_meeting_a_sphere_is_measured_along_both_faces() {
 /// `2 r sin^3 u / (3 (u - sin u cos u))` from the circle's centre. By Pappus the volume is `2 pi`
 /// times the first moment about the axis.
 #[allow(clippy::needless_range_loop)] // each ring beside the other
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn rings_chamfer_changes(
     rings: [([f64; 2], f64); 2],
     at: [f64; 2],
@@ -17677,6 +17678,7 @@ fn rings_chamfer_changes(
 /// edge, it was right. Every way of making and turning the second ring takes the volume by hand
 /// ([`rings_chamfer_changes`]; the issue's six values, worked out apart, check it).
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn an_equal_chamfer_where_two_rings_meet_is_its_size_wherever_their_seams_are() {
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::sweep::revolve;
@@ -17767,6 +17769,7 @@ fn an_equal_chamfer_where_two_rings_meet_is_its_size_wherever_their_seams_are() 
 /// is built as before. The volumes are by hand ([`rings_chamfer_changes`]), at the corner
 /// `(9 - r^2 + g^2) / 2g` out from the first centre, `g` between the centres.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn an_equal_chamfer_past_the_middle_of_a_thin_lens_is_never_another_size() {
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::sweep::revolve;
