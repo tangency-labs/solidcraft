@@ -1973,14 +1973,13 @@ pub(crate) fn absorb(
         }
         // An end face moved across a bend stays on the body, one face as it was picked: built again
         // from the sheet, the end is in pieces, one per panel and bend, and later picks of it are lost.
+        // The sheet takes the move for its flat pattern only (see `SurfaceSheet::side_moved`).
         // A rounded corner of the outline is no bend: the sheet takes a side moved beside it. So it
         // does where the move extended only such a corner, beside a bend that it cut shorter.
-        if moved_a_bends_end(sk, &was.body, &now.body) {
-            out.push((i, Absorbed::Refused(format!("`{}`: {} moved the end of a bend", sk.body, f.name))));
-            continue;
-        }
+        let end = moved_a_bends_end(sk, &was.body, &now.body);
         match cut(sk, &was.body, &now.body, weigh, drawn) {
-            Ok((cut, built)) => {
+            Ok((mut cut, built)) => {
+                cut.side_moved |= end;
                 let drilled_tip = matches!(
                     &f.kind,
                     FeatureKind::Hole { hole: crate::HoleKind::Drilled { .. } | crate::HoleKind::Counterbore { tip_angle: Some(_), .. }, .. }
@@ -1997,6 +1996,10 @@ pub(crate) fn absorb(
                 // went with it), is moved in the sheet's own outlines.
                 if let Some(moved) = sides.map(|s| s.on_sheet(sk, &was.body, &now.body)).transpose()?.flatten() {
                     out.push((i, Absorbed::Read(Box::new(moved))));
+                    continue;
+                }
+                if end {
+                    out.push((i, Absorbed::Refused(format!("`{}`: {} moved the end of a bend", sk.body, f.name))));
                     continue;
                 }
                 let why = e.starts_with(NOT_SQUARE).then(|| outline_edge(&sk.body, f)).flatten();

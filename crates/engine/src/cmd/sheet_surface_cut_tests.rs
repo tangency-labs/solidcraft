@@ -3070,8 +3070,8 @@ fn a_chamfer_on_a_moved_end_stays_on_the_body() {
 }
 
 /// `sheet-side-moved-0.70.0.sc`, saved by 0.70.0: [`flanged`]'s 2 mm plate with its end moved out
-/// 10 mm and a hole of radius 3 through it, which left no flat pattern. It opens as saved, says that
-/// it came out differently, and Undo shows the rebuilt one: the same solid, with its flat pattern.
+/// 10 mm and a hole of radius 3 through it, which left no flat pattern. It opens as saved, and computed
+/// again it is the same solid, with its flat pattern.
 #[test]
 fn a_moved_side_saved_by_0_70_0_opens_as_saved() {
     let (_, [plate, bend, flange]) = flanged(2.0, 30.0);
@@ -3082,9 +3082,9 @@ fn a_moved_side_saved_by_0_70_0_opens_as_saved() {
     let right = |s: &Session| assert!((exact_volume(s) - want).abs() < 1e-6 * want, "{} of {want}", exact_volume(s));
     right(&s);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!(!said.contains("came out differently"), "{said:?}");
     right(&s);
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "timeline.compute_all", json!({}));
     right(&s);
     let got = flat_sides(&mut s);
     assert!((got[0] - (plate + bend + flange)).abs() < 1e-5 && (got[1] - 110.0).abs() < 1e-5, "{got:?}");
@@ -3107,4 +3107,67 @@ fn a_leaning_hole_beside_a_moved_end_keeps_its_shape() {
     assert!((off - PI * 4.0 * 5f64.sqrt() / 2.0 * 2.0).abs() < 1e-5, "{off}");
     let e = s.execute("sheet.flat_pattern", &json!({})).unwrap_err().to_string();
     assert!(e.contains("can't include Leaning"), "{e}");
+}
+
+/// How many faces of the plate's body lie square to X at `x`.
+fn faces_at_x(s: &Session, x: f64) -> usize {
+    let state = s.model.state();
+    let b = &state.bodies.iter().find(|b| b.name == "Plate").unwrap().body;
+    (0..b.face_count())
+        .filter(|&f| match solidcraft_kernel::face_surface(b, f) {
+            Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) => normal.vec().x.abs() > 0.999 && (point.x - x).abs() < 1e-6,
+            _ => false,
+        })
+        .count()
+}
+
+/// The end the plate, the bend and the flange share stays one face on the body when Offset Face moves
+/// it, and after a hole, so that a later step still picks it whole, while the flat pattern follows
+/// both. All its edges round by 0.4: (1 - pi / 4) r^2 along each, twice the strip's middle line and
+/// twice its thickness, which the flat pattern can't show.
+#[test]
+fn a_moved_end_stays_one_face_and_has_its_flat_pattern() {
+    for by in [-1.0, 10.0] {
+        let (mut s, [plate, bend, flange]) = flanged(2.0, 30.0);
+        let end = 100.0 + by;
+        run(&mut s, "solid.offset_face", json!({"faces": [[100, 30, 1]], "distance": by}));
+        assert_eq!(faces_at_x(&s, end), 1, "moved by {by}");
+        run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 10, "base": [90, 30, -4], "axis": "Z", "operation": "cut"}));
+        assert_eq!(faces_at_x(&s, end), 1, "moved by {by}, with a hole");
+        let got = flat_sides(&mut s);
+        assert!((got[0] - (plate + bend + flange)).abs() < 1e-5 && (got[1] - end).abs() < 1e-5, "{by}: {got:?}");
+        let whole = exact_volume(&s);
+        run(&mut s, "solid.fillet", json!({"faces": [[end, 30, 1]], "radius": 0.4, "name": "Soft"}));
+        let middle = plate + flange + std::f64::consts::FRAC_PI_2 * 3.0;
+        let want = (1.0 - std::f64::consts::FRAC_PI_4) * 0.16 * 2.0 * (middle + 2.0);
+        let off = whole - exact_volume(&s);
+        assert!((off - want).abs() < 0.05 * want, "{by}: the rounds take {off}, not {want}");
+        let e = s.execute("sheet.flat_pattern", &json!({})).unwrap_err().to_string();
+        assert!(e.contains("can't include Soft"), "{e}");
+    }
+}
+
+/// Two sides that share a corner, moved in one Offset Face or one after the other: the sheet's faces
+/// have the same names once a flange builds the body from it again.
+#[test]
+fn two_sides_moved_together_keep_the_names_they_get_moved_apart() {
+    let names = |moves: &[Value]| {
+        let mut s = session();
+        rule(&mut s, "Q", 2.0, 0.44, 2.0, 0.5);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+        for faces in moves {
+            run(&mut s, "solid.offset_face", json!({"faces": faces, "distance": 1}));
+        }
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20}));
+        let state = s.model.state();
+        let mut names = solidcraft_doc::naming::face_names(state.bodies.iter().find(|b| b.name == "Plate").unwrap()).to_vec();
+        names.sort();
+        names
+    };
+    let apart = names(&[json!([[100, 30, 1]]), json!([[50, 60, 1]])]);
+    assert_eq!(names(&[json!([[100, 30, 1], [50, 60, 1]])]), apart);
+    assert_eq!(names(&[]), apart, "as if they had not moved");
 }

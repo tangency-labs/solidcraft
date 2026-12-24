@@ -1,7 +1,9 @@
 //! A side of a sheet metal body moved in the plane of its sheet (Offset Face, Press Pull), read
 //! back onto the sheet: the same lines of its panels' outlines are moved, with the ends of the
 //! bends there, and the sheet is built again. It is kept only where that body is the one the
-//! feature left, so the flat pattern is never another part's.
+//! feature left, so the flat pattern is never another part's. The body itself stays as the feature
+//! left it: built from the sheet, an end across a bend would be in pieces, one for each panel and
+//! bend, and later picks of it would be lost.
 
 use cad_values::{Loop2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{Anchor, JointKind, Query, Surface};
@@ -58,7 +60,7 @@ impl MovedSides {
                 continue;
             }
             let mut region = panel.region.clone();
-            let mut corners: Vec<(Vec2, Vec2)> = Vec::new();
+            let mut found = false;
             for (on, out_of) in &planes {
                 let way = frame.inverse().vector(*out_of);
                 // Square to the sheet: a face along it is its thickness.
@@ -75,7 +77,7 @@ impl MovedSides {
                     let there = frame.point(Vec3::new(p.x, p.y, sk.sheet.thickness / 2.0)) + *out_of * self.by;
                     !after.faces_at(there, tol * 10.0).is_empty()
                 };
-                let mut found = false;
+                let mut corners: Vec<(Vec2, Vec2)> = Vec::new();
                 for l in std::iter::once(&mut region.outer).chain(&mut region.holes) {
                     // An outline runs on under a bend, to where the two panels would meet, off the
                     // body: its side is known by the stretch that is on the body.
@@ -92,20 +94,22 @@ impl MovedSides {
                             .filter(|(p, q)| p != q),
                     );
                     *l = Loop2 { segs };
-                    found = true;
                 }
-                if found {
-                    sides.push(Side { panel: i, on: at, out: way });
+                if corners.is_empty() {
+                    continue;
+                }
+                sides.push(Side { panel: i, on: at, out: way });
+                found = true;
+                // The sketch lines that made the outline go with it, so its sides keep their names:
+                // side by side, for a corner between two that move goes with each.
+                for (_, _, a, b) in out.sketch_curves.iter_mut().filter(|c| c.0 == panel.name) {
+                    for p in [a, b] {
+                        *p = cad_geom::sketch::with_corner(*p, &corners, tol * 10.0);
+                    }
                 }
             }
-            if corners.is_empty() {
+            if !found {
                 continue;
-            }
-            // The sketch lines that made the outline go with it, so its sides keep their names.
-            for (_, _, a, b) in out.sketch_curves.iter_mut().filter(|c| c.0 == panel.name) {
-                for p in [a, b] {
-                    *p = cad_geom::sketch::with_corner(*p, &corners, tol * 10.0);
-                }
             }
             let origins = sk.panel_origins(i);
             out.set_panel_region(i, region, origins)?;

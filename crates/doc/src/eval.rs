@@ -15828,9 +15828,11 @@ fn absorb_sheet_cuts(
         _ => None,
     };
     for (i, absorbed) in crate::sheet_surface_cuts::absorb(before, after, f, weigh || !cuts, drawn.as_ref(), sides.as_ref())? {
-        let stays = after.surface_sheets.get(i).is_some_and(|sk| sk.side_moved);
-        // On a sheet whose side was moved a cut the sheet would hold as another shape (a leaning
-        // hole, which a sheet has square to it) stays on the body as well.
+        // The body of a sheet whose side was moved stays as its features leave it, the moved end one
+        // face: the sheet follows for the flat pattern alone, where it is the same solid. A cut it
+        // would hold as another shape (a leaning hole, which a sheet has square to it) it doesn't take.
+        let stays = after.surface_sheets.get(i).is_some_and(|sk| sk.side_moved)
+            || matches!(&absorbed, crate::sheet_surface_cuts::Absorbed::Read(read) if read.0.side_moved);
         let same = match (&absorbed, after.surface_sheets.get(i).and_then(|sk| after.body(&sk.body))) {
             (crate::sheet_surface_cuts::Absorbed::Read(read), Some(cut)) if stays => {
                 crate::sheet_surface_sides::same_solid(&read.1, &cut.body, crate::sheet_surface_cuts::tolerance(&cut.body))?
@@ -15863,6 +15865,12 @@ fn absorb_sheet_cuts(
         // The sheet remembers where the cut's letters went.
         if let Some(flat) = letters.as_ref().and_then(|(plane, regions)| sk.flat_of(plane, regions)) {
             sk.labels.extend(flat);
+        }
+        if stays {
+            // What the sheet says of the faces of a body built from it is not this body's.
+            sk.parts.clear();
+            after.surface_sheets.set(i, sk);
+            continue;
         }
         // Its faces named from what the sheet says each was made for, and what it said of the body
         // the feature found (see `lineage::sheet_lineage`).

@@ -4307,9 +4307,10 @@ pub struct SurfaceSheet {
     /// feature builds the body from the sheet again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub altered_by: Option<String>,
-    /// A side of it was moved with its body (see [`crate::sheet_surface_sides`]). Before sheets
-    /// followed such a move it stayed on the body, and so did every cut after it. A later cut the
-    /// sheet can't hold still does, and only refuses the flat pattern (see `altered_by`).
+    /// A side of it was moved with its body (see [`crate::sheet_surface_sides`]). The sheet follows
+    /// the move, and what is cut later, for its flat pattern; the body stays as those features leave
+    /// it, its moved end one face, until a sheet metal feature builds it from the sheet again. What
+    /// the sheet can't hold only refuses the flat pattern (see `altered_by`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub side_moved: bool,
     /// What Scale did to the body while the sheet could not follow it (see `altered_by`): a map
