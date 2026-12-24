@@ -184,6 +184,10 @@ const NO_READ_BACK: &[&str] = &[];
 /// whose circle is now measured from the sphere's equator (solidcore#3780). That writes one more
 /// DIRECTION, the circle's reference direction, and numbers the lines after it one higher. The
 /// circle's centre, axis and radius, and every point and surface, are the same text.
+/// `ball_through_hole_and_flat_axes_turned.step`, `ball_through_hole_beside_flat_axes_turned.step`
+/// and `ball_two_flats_seam_runs_on_to_a_pole.step` each have one such arc too. Theirs was measured
+/// from the equator already, and its axis and reference direction are now worked out from the sphere's
+/// frame: of all their lines only those two DIRECTIONs differ, by at most 2.3e-16 in a number.
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/ball-seam-in-two-arcs.step", "49e061c0f07fcd59"),
@@ -230,10 +234,10 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-conformance/torus_ring_nurbs.step", "07abc558d865feb7"),
     ("tests/step-conformance/washer.step", "3c03e85536ca0fb7"),
     ("tests/step-regressions/ball_screw_flank.step", "15ea1277b7339f02"),
-    ("tests/step-regressions/ball_through_hole_and_flat_axes_turned.step", "f7782d6c77101166"),
-    ("tests/step-regressions/ball_through_hole_beside_flat_axes_turned.step", "181beb71c36cec65"),
+    ("tests/step-regressions/ball_through_hole_and_flat_axes_turned.step", "19f8697f6afc0a90"),
+    ("tests/step-regressions/ball_through_hole_beside_flat_axes_turned.step", "269544dbc5ace452"),
     ("tests/step-regressions/ball_through_hole_seams_in_two_and_three_edges.step", "8c11e609432bf566"),
-    ("tests/step-regressions/ball_two_flats_seam_runs_on_to_a_pole.step", "8af2bc7e0866eb6c"),
+    ("tests/step-regressions/ball_two_flats_seam_runs_on_to_a_pole.step", "822ab99e97d14f8b"),
     ("tests/step-regressions/bar_stepped_end_sloped.step", "9321edb557e6fba3"),
     ("tests/step-regressions/bent_strip_micrometre_cuts.step", "8874302889a04b64"),
     ("tests/step-regressions/block_bore_rim_edge_without_curve.step", "7614453f81959c23"),
