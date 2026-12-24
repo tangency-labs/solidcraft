@@ -246,6 +246,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     // Every parameter the paste makes for a dimension: two dimensions of a copy can share one
     // original parameter (an offset's instances), and each gets its own.
     let mut fresh_params: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // Undo takes the counter back but not what was copied, so a deleted source's id can be free here.
+    let left_out = s.doc_mut().ids_for_left_out_sources(&feats, true)?;
     let mut made = Vec::new();
     for f in feats {
         let mut kind = f.kind.clone();
@@ -460,7 +462,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             nf.closed_surface_models = f.closed_surface_models;
             // The copies a copied Pattern or Mirror makes are numbered as its original's are (#39109).
-            nf.copy_places = f.copy_places_with(&sketches);
+            nf.copy_places = f.copy_places_with(&sketches, &left_out);
             // A copied Frame Member names its faces as its original does (by line), so a face
             // picked on the original's is found on the copy's.
             nf.section_face_order = f.section_face_order;

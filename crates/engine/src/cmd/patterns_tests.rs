@@ -10763,6 +10763,54 @@ fn chamfers_on_copies_of_pasted_patterns_stay_when_a_count_changes() {
     }
 }
 
+/// #39109: a component copied into another design brings the places its patterns had through a
+/// deleted pattern, but no pattern made there later takes them over. The deleted pattern's id became
+/// the next free one there, so the first new pattern got its copies' numbers, and the suppressed
+/// chamfer came back on one of them.
+#[test]
+fn a_new_pattern_beside_a_copied_one_gets_no_numbers_of_a_deleted_pattern() {
+    let mut source = Session::default();
+    run(&mut source, "parameters.add", json!({"name": "along", "expression": "2", "unit": ""}));
+    run(&mut source, "parameters.add", json!({"name": "across", "expression": "2", "unit": ""}));
+    let part = run(&mut source, "component.create", json!({"name": "Part"}))["component"].as_u64().unwrap();
+    run(&mut source, "component.activate", json!({"component": "Part"}));
+    run(&mut source, "solid.box", json!({"length": 240, "width": 240, "height": 10, "corner": [0, 0, 0], "name": "Plate"}));
+    run(&mut source, "solid.cylinder", json!({"base": [15, 15, 6], "radius": 5, "height": 4, "operation": "cut", "name": "Pocket"}));
+    rows_of_a_row(&mut source);
+    chamfer_pocket(&mut source, "Rim", [55.0, 35.0]);
+    run(&mut source, "timeline.suppress", json!({"feature": "Rim", "suppressed": true}));
+    run(&mut source, "timeline.edit", json!({"feature": "Rows", "set": {"features": ["Pocket"]}}));
+    run(&mut source, "timeline.delete", json!({"feature": "Row"}));
+
+    let placed = source.doc.occurrence_of(part).unwrap().id;
+    let copy = crate::ForeignCopy::of(&source, Vec::new(), vec![vec![placed]]).unwrap();
+    let mut s = Session { foreign_copy: Some(Arc::new(copy)), ..Session::default() };
+    run(&mut s, "component.paste_from_design", json!({}));
+    run(&mut s, "component.activate", json!({"component": "Part"}));
+    let rows = s.doc.features.iter().position(|f| f.name == "Rows").unwrap();
+    let kept: Vec<u64> = s.doc.features[rows].copy_places.iter().flatten().map(|level| level.0.0).filter(|id| *id != 0).collect();
+    assert!(!kept.is_empty(), "the places through the deleted pattern come along");
+    assert!(kept.iter().all(|id| *id < s.doc.next_model_id() && s.doc.feature(*id).is_none()), "{kept:?}");
+
+    // A new pattern before `Rows`, with its copy at x = 95 instead of 55, and `Rows` repeats it too.
+    run(&mut s, "timeline.rollback", json!({"position": rows}));
+    let wide = json!({"features": ["Pocket"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 80, "name": "Wide"});
+    run(&mut s, "solid.pattern.rectangular", wide);
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Rows", "set": {"features": ["Pocket", "Wide"]}}));
+    chamfer_pocket(&mut s, "New rim", [95.0, 35.0]);
+    for count in [3, 2] {
+        set_count(&mut s, "across", count);
+        assert_eq!(feature_errors(&s), [""; 0], "across = {count}");
+        assert_eq!(faces_made_by(&mut s, "New rim"), [[95.0, 35.0]], "across = {count}");
+    }
+    // The copy the old chamfer was on is gone.
+    run(&mut s, "timeline.suppress", json!({"feature": "Rim", "suppressed": false}));
+    assert_eq!(feature_errors(&s).len(), 1);
+    assert_eq!(faces_made_by(&mut s, "Rim"), [[0.0; 2]; 0]);
+    assert_eq!(faces_made_by(&mut s, "New rim"), [[95.0, 35.0]]);
+}
+
 /// `grid-count-raised-0.71.0.sc` was saved by the SolidCraft 0.71.0 release CLI from
 /// [`grid_of_pockets`] (2 by 2) and a chamfer picked on the copy at (55, 15), after `across`
 /// went from 2 to 3: that build moved the chamfer to the copy at (15, 55), and saved it there
