@@ -6322,6 +6322,94 @@ mod tests {
         }
     }
 
+    /// #36862: a spline side runs flush with a plane, rises off it by about 1.6e-4 and dips
+    /// through it, all in one span. The solve of its edges with the plane reached the contact at
+    /// x = 0 and lost the crossing beside it, so the two surfaces did not cross at all where the
+    /// plane reaches past the side at both ends (nothing else gave the curve a start). The
+    /// crossings' places are the ones the plane's own edge gives where it lies on the side.
+    #[test]
+    fn a_flush_side_that_dips_through_a_plane_crosses_it() {
+        for (y3, x) in [
+            (0.04, 1.057_762_087_264_62),
+            (0.05, 1.219_570_725_610_172),
+            (0.06, 1.358_879_251_921_654),
+        ] {
+            for (z, top) in [([-1.0, 3.0], 2.0), ([-1.0, 1.5], 1.5)] {
+                for swapped in [false, true] {
+                    let crossings = flush_side_that_dips(y3, z, swapped);
+                    let what = format!("y {y3}, z {z:?}, swapped {swapped}: {crossings:?}");
+                    let [ends] = crossings.as_slice() else {
+                        panic!("one crossing: {what}");
+                    };
+                    let (low, high) = (ends[0].z.min(ends[1].z), ends[0].z.max(ends[1].z));
+                    assert!(low.abs() < 1e-6 && (high - top).abs() < 1e-6, "{what}");
+                    for end in ends {
+                        assert!((end.x - x).abs() < 1e-6 && end.y.abs() < 1e-9, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The spline side of #36862 (control points (i, y), degree 5, simple knots, heights 0 but
+    /// the fourth, `y3`, and the fifth, -1) swept 2 up, and the plane y = 0 over -1 <= x <= 16 and `z`: the
+    /// ends of the curves they cross in.
+    fn flush_side_that_dips(y3: f64, z: [f64; 2], swapped: bool) -> Vec<[Point3; 2]> {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::surface::plane::Plane;
+        let k = Kernel::default();
+        let net: Vec<Vec<CPoint>> = (0..16)
+            .map(|i| {
+                let y = match i {
+                    3 => y3,
+                    4 => -1.0,
+                    _ => 0.0,
+                };
+                [0.0, 2.0]
+                    .iter()
+                    .map(|&z| CPoint::new(f64::from(i), y, z, 1.0))
+                    .collect()
+            })
+            .collect();
+        let mut knots = vec![0.0; 6];
+        knots.extend((1..11).map(f64::from));
+        knots.extend([11.0; 6]);
+        let net = NlSurface::new(net, 5, 1, knots, vec![0.0, 0.0, 2.0, 2.0]).expect("net");
+        let sheet = Surface::from(BSplineSurface::from_nurb(net, false));
+        let plane = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-1.0, z[0], 16.0, z[1]),
+        ));
+        let (d0, d1) = (
+            sheet.natural_uv_domain_with_nurb(&k).expect("d0"),
+            plane.natural_uv_domain_with_nurb(&k).expect("d1"),
+        );
+        let (a, da, b, db) = if swapped {
+            (&plane, &d1, &sheet, &d0)
+        } else {
+            (&sheet, &d0, &plane, &d1)
+        };
+        let r = a
+            .global_surface_intersect(&k, da, b, db, [true, true], Some(1e-5), Some(0.35))
+            .expect("intersect");
+        r.curves_3d
+            .iter()
+            .zip(&r.curve_types)
+            .filter(|(_, &kind)| {
+                matches!(kind, TsectCurveType::Crossing | TsectCurveType::NearTangent)
+            })
+            .map(|(c, _)| {
+                let i = c.natural_interval();
+                [i.min(), i.max()].map(|t| c.evaluate_point(&k, t).expect("end"))
+            })
+            .collect()
+    }
+
     /// #37162: two `C0` knot lines so close together that the curve between them would be a point.
     /// Where the strip between them is as fast as the sheet after it, the curve turns one corner
     /// there, not two with a span of coincident control points between them. Where it is not, the

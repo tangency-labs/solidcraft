@@ -1248,6 +1248,24 @@ fn thickness_in_a_rule_is_the_rules_even_beside_a_parameter_of_that_name() {
     assert!(rel(w, v) < 1e-9, "{w} against {v}");
 }
 
+/// A hem closed to a millionth of a millimetre has a volume (#38455): the plate, 80 deep, half a
+/// ring from r = gap / 2 to r + t for the bend, and a leg of what is left of the hem's length:
+/// 50558.584 mm3 for the first, 52798.584 mm3 and 15128.429 mm3 for the others.
+#[test]
+fn a_hem_closed_to_a_millionth_of_a_millimetre_is_measured() {
+    let gap = 1e-6;
+    for (t, bend, width, length) in [(4.0, 6.0, 140.0, 8.0), (4.0, 4.0, 140.0, 12.0), (1.5, 1.5, 100.0, 20.0)] {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "S", "thickness": t, "bend_radius": bend, "k_factor": 0.44, "active": true}));
+        base(&mut s, width, 80.0);
+        run(&mut s, "sheet.hem", json!({"edges": [[width / 2.0, 80, 0]], "length": length, "gap": gap}));
+        let r = gap / 2.0;
+        let want = width * (80.0 * t + PI / 2.0 * t * (t + 2.0 * r) + (length - r - t) * t);
+        let got = exact_volume(&s);
+        assert!((got - want).abs() < 1e-3, "{t} thick, {length} long: {got} vs {want}");
+    }
+}
+
 #[test]
 fn contour_flange_hem_and_tray() {
     // Oracle 72.

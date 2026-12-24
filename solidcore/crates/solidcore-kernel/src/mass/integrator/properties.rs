@@ -5684,6 +5684,82 @@ mod tests {
         }
     }
 
+    /// #38455: a trim that rises off `v = 0` by less than `1 / f64::MAX` makes iso-u pieces so
+    /// short that one over their length is not finite: they are measured as any other. A
+    /// cylinder of radius 2 and height 3, turned about x by the 3-4-5 rotation so its side has
+    /// volume moments, its bottom circle's trim on the side drawn from `v = 0` to `v = rise`:
+    /// its volume is still `pi r^2 h` and its area `2 pi r (r + h)`.
+    #[test]
+    fn a_trim_that_rises_by_next_to_nothing_is_measured() {
+        use crate::surface::surface::SurfaceKind;
+        let (r, h) = (2.0, 3.0);
+        for rise in [f64::from_bits(1), 1e-309, 1e-300, 1e-24] {
+            let mut k = Kernel::default();
+            let mut b =
+                crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, r, h)
+                    .unwrap();
+            let about_x = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.6, -0.8, 0.0],
+                [0.0, 0.8, 0.6, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            transform_matrix(&mut k, &mut b, &about_x, false).unwrap();
+            let mut raised = 0;
+            for f in faces(&b).unwrap() {
+                let surface = crate::topology::face::p2::surface(&b, f).unwrap().unwrap();
+                if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+                    continue;
+                }
+                boundary(&k, &mut QueryTopology::Mutable((&mut b).into()), f).unwrap();
+            }
+            let uses: Vec<_> = b.edgeuses().ids().collect();
+            for u in uses {
+                let Some(trim) = b.edgeuse(u).unwrap().uv_trim_curve.as_ref() else {
+                    continue;
+                };
+                let ivl = trim.natural_interval();
+                let from = trim.evaluate_point(&k, ivl.min()).unwrap();
+                let to = trim.evaluate_point(&k, ivl.max()).unwrap();
+                let mid = trim
+                    .evaluate_point(&k, 0.5 * (ivl.min() + ivl.max()))
+                    .unwrap();
+                if [from, mid, to].iter().any(|p| p.y != 0.0) {
+                    continue;
+                }
+                let line = crate::nurbs::b_spline_curve::BSplineCurve::create_line_segment(
+                    2,
+                    Vec3::new(from.x, 0.0, 0.0),
+                    Vec3::new(to.x, rise, 0.0),
+                )
+                .unwrap();
+                b.edgeuse_mut(u).unwrap().uv_trim_curve = Some(line.into());
+                raised += 1;
+            }
+            assert!(raised > 0, "a trim along v = 0 on the side");
+            let store = no_attributes();
+            let attrs = PropertyAttributes {
+                store: &store,
+                key_of: &|_| ObjectKey(0),
+            };
+            let c = brep_mass_properties_estimated(
+                &k,
+                &mut b,
+                1e-8,
+                &MassPropertyRequest::centroidal(),
+                &attrs,
+            )
+            .unwrap_or_else(|e| panic!("rise {rise:e}: {e}"));
+            let volume = PI * r * r * h;
+            assert!(
+                (c.volume - volume).abs() <= 1e-7 * volume,
+                "rise {rise:e}: {c:?}"
+            );
+            let area = 2.0 * PI * r * (r + h);
+            assert!((c.area - area).abs() <= 1e-7 * area, "rise {rise:e}: {c:?}");
+        }
+    }
+
     /// #27205: a body far from the origin holding a curve of a kind with no transform is not
     /// moved to be measured: it is measured where it stands, as it was before far bodies were
     /// moved. A 2 mm cube at (1e5, -2e5, 5e4), 1e5 of its sizes out, with one edge's curve

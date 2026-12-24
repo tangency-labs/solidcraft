@@ -337,6 +337,25 @@ impl Motion {
         }
     }
 
+    /// Whether this is a screw about the line through `origin` along the unit `axis`, rising
+    /// `pitch` a turn, to rounding: a surface that screw sweeps then slides along itself.
+    #[must_use]
+    pub fn is_screw(&self, origin: V, axis: V, pitch: f64) -> bool {
+        let Ok(Motion::Screw {
+            point,
+            axis: own,
+            angle,
+            rise,
+        }) = self.checked()
+        else {
+            return false;
+        };
+        norm(sub(own, axis)) <= SMALL
+            && norm(cross(own, sub(origin, point))) <= SMALL * (norm(origin) + norm(point))
+            && (rise * core::f64::consts::TAU - pitch * angle).abs()
+                <= SMALL * (pitch * angle).abs()
+    }
+
     /// The motion's end as an affine matrix in the row form a body's transform takes: rows 0-2
     /// the images of x, y and z, row 3 the move of the origin (`p' = p·A + t`).
     ///

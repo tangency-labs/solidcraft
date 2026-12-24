@@ -409,8 +409,8 @@ impl FilletSurfaceGenerator {
     /// round between NURBS faces is its definition, the rails and uv curves rebuilt on its
     /// stations ([`CircularCrossSectionFsg::definition_surface`], the fork's cc08236).
     /// With it, a round whose centre line or a
-    /// rail turns at a knot (a corner of its radius law) is skinned piece by piece between
-    /// the turns and the pieces joined there
+    /// rail turns at a knot, or whose radius law has a corner there however slight, is skinned
+    /// piece by piece between the corners and the pieces joined there
     /// ([`CircularCrossSectionFsg::piecewise_surface`], the fork's 6eecf04); for a ball
     /// whose radius varies the pieces are returned too, for the solver to keep (the fork's
     /// `AddLawCornerPieces`, 7babe17).
@@ -429,9 +429,7 @@ impl FilletSurfaceGenerator {
         ball: Option<&crate::blend::fillet_standard_solver::p2::CircleBall>,
     ) -> Result<(Surface, Option<crate::blend::law_corners::LawCornerPieces>)> {
         use crate::blend::fillet_standard_solver::p1::RailSurface;
-        use crate::blend::fillet_standard_solver::touch_circle::{
-            corner_angle, fillet_curve_corners,
-        };
+        use crate::blend::fillet_standard_solver::touch_circle::round_corners;
         if let Self::GnSection(g) = self {
             let center =
                 center_line.ok_or_else(|| SolidError::invalid_input(OP, "NULL centre line"))?;
@@ -458,9 +456,9 @@ impl FilletSurfaceGenerator {
                 return Ok((s, None));
             }
             // the fork's `SmGnSectionFSG::CircleSurface` (6eecf04, 5fbffc9): where the
-            // centre line or a rail turns, the round skinned piece by piece and joined
-            let corners =
-                fillet_curve_corners(center, rail1, rail2, corner_angle(ball.ang_tol_rad))?;
+            // centre line or a rail turns, or the radius law has a corner, the round skinned
+            // piece by piece and joined
+            let corners = round_corners(center, rail1, rail2, points, ball)?;
             if !corners.is_empty() {
                 // (each piece by its definition where it is one, #430)
                 let definition = crate::blend::fillet_standard_solver::p2::PieceDefinitionInputs {
