@@ -85,15 +85,12 @@ fn flat_area(f: &Value) -> f64 {
     loops("outline") - loops("cutouts")
 }
 
-/// Three returns on the lips of a guard. The two outside lips are two degrees
-/// flatter than the middle one. Intersecting the return planes alone leaves
-/// one leg taking almost the whole cut near the coplanar position.
-#[test]
-fn nearly_coplanar_returns_share_the_mitre_in_either_order() {
-    use solidcraft_feature_sheet_metal::{JointKind, Lap};
-    use solidcraft_geom::prelude::*;
-
+/// The outside lips of a guard are two degrees flatter than the middle one.
+fn guard_lips(gap: Option<f64>) -> (Session, [[f64; 3]; 3]) {
     let mut s = crate::session();
+    if let Some(gap) = gap {
+        run(&mut s, "sheet.manage_rules", json!({"name":"Guard","gap":gap,"active":true}));
+    }
     run(&mut s, "sketch.create", json!({"plane":"XZ","name":"Section"}));
     run(&mut s, "sketch.line", json!({"points":[[-80,51.961524227],[-50,0],[50,0],[80,51.961524227]]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -106,8 +103,19 @@ fn nearly_coplanar_returns_share_the_mitre_in_either_order() {
             "angle":45, "height":16
         }),
     );
-    let parents = s.model.state().surface_sheets[0].sheet.panels.len();
     let points = [[-58.191001, 49.996663, -34.667945], [0.0, 49.545942, -10.581475], [58.191001, 49.996663, -34.667945]];
+    (s, points)
+}
+
+/// Intersecting the return planes alone leaves one leg taking almost the
+/// whole cut near the coplanar position.
+#[test]
+fn nearly_coplanar_returns_share_the_mitre_in_either_order() {
+    use solidcraft_feature_sheet_metal::{JointKind, Lap};
+    use solidcraft_geom::prelude::*;
+
+    let (s, points) = guard_lips(None);
+    let parents = s.model.state().surface_sheets[0].sheet.panels.len();
     for angle in [47.5, 43.0, 52.0] {
         let mut area = None;
         for order in [[0, 1, 2], [2, 1, 0]] {
@@ -177,6 +185,78 @@ fn nearly_coplanar_returns_share_the_mitre_in_either_order() {
             }
         }
     }
+}
+
+#[test]
+fn nearly_coplanar_returns_keep_the_edited_gap_through_the_stock() {
+    use solidcraft_feature_sheet_metal::{EdgeFrom, JointKind};
+    use solidcraft_geom::prelude::*;
+
+    let (mut s, edges) = guard_lips(Some(0.5));
+    run(&mut s, "sheet.flange", json!({"edges":edges,"angle":47.5,"height":12}));
+    let state = s.model.state();
+    let sheet = &state.surface_sheets[0];
+    let joints = &sheet.sheet.joints;
+    let pair = joints.iter().find(|j| matches!(&j.kind, JointKind::Rip(r) if r.divider.is_some())).unwrap();
+    let panels = [pair.a.panel, pair.b.panel];
+    let [covering, covered] = panels.map(|i| {
+        let bend = joints.iter().position(|j| j.b.panel == i && matches!(j.kind, JointKind::Bend(_))).unwrap();
+        sheet.bend_source_edge(bend, &state.bodies[0]).unwrap()
+    });
+    // Fold the actual cut edges from the blank back into space. At each
+    // end the nearer of the two skins must clear the divider by half the gap.
+    let check = |s: &Session, gap: f64| {
+        assert!(no_errors(s));
+        let sheet = &s.model.state().surface_sheets[0];
+        let dev = sheet.develop().unwrap();
+        let frames = sheet.folded_places().unwrap();
+        let (j, joint) = sheet.sheet.joints.iter().enumerate().find(|(_, j)| [j.a.panel, j.b.panel] == panels).unwrap();
+        let JointKind::Rip(rip) = &joint.kind else { panic!() };
+        let divider = rip.divider.as_ref().unwrap();
+        let frame = frames[panels[0]].unwrap();
+        let (origin, normal) = (frame.point(divider.point), frame.vector(divider.normal));
+        for (i, side) in [(panels[0], 1.0), (panels[1], -1.0)] {
+            let panel = dev.panels[i].as_ref().unwrap();
+            let chart = dev.placements[i].unwrap().inverse();
+            let ends = panel
+                .region
+                .outer
+                .segs
+                .iter()
+                .zip(&panel.origins[0])
+                .find_map(|(seg, source)| match *seg {
+                    cad_values::Seg2::Line { a, b } if *source == EdgeFrom::Rip(j) && a.dist(b) > 5.0 => Some([a, b]),
+                    _ => None,
+                })
+                .unwrap();
+            for p in ends {
+                let depths = [0.0, sheet.sheet.thickness].map(|z| {
+                    let point = frames[i].unwrap().point(chart.point(p).extend(z));
+                    side * normal.dot(point - origin)
+                });
+                assert!((depths[0].min(depths[1]) - gap * 0.5).abs() < 1e-7, "panel {i}, gap {gap}: {depths:?}");
+            }
+        }
+    };
+    check(&s, 0.5);
+    let mut inline = s.scratch();
+    let id = s.doc.features.last().unwrap().id;
+    let corner = json!({"covering":covering,"covered":covered,"kind":"butt","gap":0.8});
+    run(&mut s, "sheet.corner_join", corner.clone());
+    check(&s, 0.8);
+    let mut restored = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    restored.refresh();
+    check(&restored, 0.8);
+    assert!(rel(flat_area(&flat(&mut s)), flat_area(&flat(&mut restored))) < 1e-7);
+    run(&mut restored, "sheet.export_dxf", json!({}));
+    // Editing the gap inside the flange dialog uses the same sources.
+    run(
+        &mut inline,
+        "timeline.redefine",
+        json!({"feature":id,"command":"sheet.flange","params":{"edges":edges,"angle":47.5,"height":12,"corners":[corner]}}),
+    );
+    check(&inline, 0.8);
+    assert!(rel(flat_area(&flat(&mut s)), flat_area(&flat(&mut inline))) < 1e-7);
 }
 
 fn flat_size(s: &mut Session) -> (f64, f64) {

@@ -935,7 +935,7 @@ fn tear(
         if end == 0 { v.first().zip(v.get(1)).map(|(p, q)| (*p, *q - *p)) } else { v.last().zip(v.iter().rev().nth(1)).map(|(p, q)| (*p, *p - *q)) }
     };
     let turn = if end == 0 { rip.turns.first() } else { rip.turns.last() };
-    let cut = rip.lap.cuts(turn.copied().unwrap_or_default(), t);
+    let cut = rip.cuts(turn.copied().unwrap_or_default(), t);
     let mut out = [(0.0, 0.0, Relief::None); 2];
     for ((slot, (b, wall)), corner_at) in out.iter_mut().zip([(bi, wi), (bj, wj)]).zip(k.at) {
         // The wall's edge at the corner, cut back into its material (on the left of the rip's

@@ -219,27 +219,24 @@ pub fn return_mitre(ends: [ReturnEnd; 2], gap: f64, thickness: f64, reach: f64) 
     use solidcraft_math::prelude::*;
 
     let [a, b] = &ends;
+    let frames = [a.frame, b.frame];
     let away = |e: &ReturnEnd| if e.end == 0.0 { e.anchor.dir } else { -e.anchor.dir };
     // Only returns lying within 15 degrees of the same plane qualify.
     // A conventional seam still handles intersecting walls and exact coplanarity.
-    let cut =
-        cad_geom::rigid::bisect_rays([a.frame, b.frame], [away(a), away(b)], [-a.anchor.dir.perp(), -b.anchor.dir.perp()], 15_f64.to_radians())?;
-    let foot = |e: &ReturnEnd| e.anchor.origin + e.anchor.dir * e.corner;
-    let middle = a.frame.point(foot(a).extend(0.0)).lerp(b.frame.point(foot(b).extend(0.0)), 0.5);
-    let normal = cut.normal;
-    let (ca, cb) = Lap::Miter { gap }.cuts(cut.turn, thickness);
+    let cut = cad_geom::rigid::bisect_rays(frames, [away(a), away(b)], [-a.anchor.dir.perp(), -b.anchor.dir.perp()], 15_f64.to_radians())?;
+    let lines = ends.map(|e| (e.anchor.origin, e.anchor.dir, e.corner));
+    let trims = Lap::Miter { gap }.cuts(cut.turn, thickness);
     // After the ordinary lap trim, the nearest skin clears the divider by half the gap.
-    let along = |e: &ReturnEnd, n: Vec3, trim: f64| {
-        let delta = e.frame.offset_to_plane((foot(e), e.anchor.dir), (middle, n), thickness, gap * 0.5, trim)?;
-        let at = e.corner + delta;
-        ((at - e.end).abs() <= reach).then_some(at)
-    };
+    let (corners, middle, insets) = cut.offset_lines(frames, lines, thickness, gap * 0.5, trims)?;
+    if !corners.iter().zip(&ends).all(|(at, e)| (*at - e.end).abs() <= reach) {
+        return None;
+    }
     let chart = a.frame.inverse();
     Some(ReturnMitre {
         directions: cut.directions,
-        corners: [along(a, normal, ca)?, along(b, -normal, cb)?],
+        corners,
         line: cut.line,
-        divider: MitrePlane { normal: chart.vector(normal), point: chart.point(middle) },
+        divider: MitrePlane { normal: chart.vector(cut.normal), point: chart.point(middle), insets },
     })
 }
 

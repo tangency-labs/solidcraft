@@ -129,6 +129,8 @@ pub enum JointKind {
 pub struct MitrePlane {
     pub normal: Vec3,
     pub point: Vec3,
+    /// Offsets from the original edges for any later change to the gap.
+    pub insets: cad_geom::rigid::PlaneInsets,
 }
 
 /// How a rip parts two panels along the edge they share, whatever the edge's course and the

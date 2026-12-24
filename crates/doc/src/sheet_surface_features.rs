@@ -695,8 +695,8 @@ impl SurfaceSheet {
             CornerJoinKind::FullOverlap => Lap::Overlap { covering_a, amount: None, gap },
         };
         let turn = rip.turns.first().copied().ok_or_else(|| DocError::Invalid("the corner has no turn".into()))?;
-        let (old_a, old_b) = rip.lap.cuts(turn, self.sheet.thickness);
-        let (new_a, new_b) = lap.cuts(turn, self.sheet.thickness);
+        let (old_a, old_b) = rip.cuts(turn, self.sheet.thickness);
+        let (new_a, new_b) = rip.cuts_for(lap, turn, self.sheet.thickness);
         let mut next_origins = self.panel_origin_seeds();
         let rips = self.rip_origin_seeds();
         let mut history_work = crate::sheet::FlatWork::new();
@@ -5096,7 +5096,7 @@ fn part_rip(
     let (e0, e1, o0, o1) = (*e0, *e1, *o0, *o1);
     let straight = |c: &[Seg2]| c.is_empty() || matches!(c, [Seg2::Line { .. }]);
     let cut = |turn: f64| {
-        let (a, b) = rip.lap.cuts(turn, t);
+        let (a, b) = rip.cuts(turn, t);
         if on_a { a } else { b }
     };
     let c = cut(*t0);
@@ -5380,7 +5380,7 @@ pub(crate) fn lap_band(rip: &Rip, on_a: bool, t: f64) -> Option<LapBand> {
     let ([start, end], [t0, t1]) = (edge.as_slice(), rip.turns.as_slice()) else { return None };
     let straight = |c: &[Seg2]| c.is_empty() || matches!(c, [Seg2::Line { .. }]);
     let cut = |turn: f64| {
-        let (a, b) = rip.lap.cuts(turn, t);
+        let (a, b) = rip.cuts(turn, t);
         if on_a { a } else { b }
     };
     let c = cut(*t0);
