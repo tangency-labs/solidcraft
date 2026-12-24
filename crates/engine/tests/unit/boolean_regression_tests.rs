@@ -8773,7 +8773,7 @@ fn a_ring_a_hair_off_the_axis_of_the_ball_round_it_keeps_its_sliver() {
         [(150.0, 50.0, 0.01, 0.0, 5.382293), (1690.161, 184.863, 0.1, 0.0, 2798.581389), (273.0, 39.0, 0.003, 0.000453, 1.128142)]
     {
         let radius: f64 = major + minor;
-        let ball = 4.0 / 3.0 * PI * radius.powi(3);
+        let ball = 4.0 / 3.0 * PI * radius * radius * radius;
         let ring = 2.0 * PI * PI * major * minor * minor;
         for (operation, expected) in [("cut", ball - ring + sliver), ("intersect", ring - sliver), ("join", ball + sliver)] {
             let mut s = crate::session();
