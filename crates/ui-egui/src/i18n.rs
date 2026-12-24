@@ -532,6 +532,9 @@ impl LocaleNames for Locale {
         if let Some(message) = save_warning(self, text) {
             return message;
         }
+        if let Some(message) = translated_detail(self, text, "error.emboss_plane_orientation") {
+            return message;
+        }
         if let Some(message) = revolve_axis_hint(self, text) {
             return message;
         }
@@ -621,6 +624,7 @@ impl LocaleNames for Locale {
             "diagnostic.pattern_circular_coordinate_range",
             "diagnostic.pattern_spacing_coordinate_range",
             "diagnostic.blend_open_rim",
+            "diagnostic.emboss_across_axis",
             "diagnostic.thread_flat_face",
             "diagnostic.drawing_dimension_reads_zero_horizontal",
             "diagnostic.drawing_dimension_reads_zero_vertical",
@@ -703,9 +707,13 @@ pub fn tr_engine_error(error: &str) -> String {
     // `EngineError::BadParams` carries `invalid parameters for `<command>`: ` in front.
     let text = error.strip_prefix("invalid parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(error, |(_, text)| text);
     let locale = solidcraft_ui_text::locale();
+    if let Some(message) = translated_detail(locale, text, "error.emboss_plane_orientation") {
+        return message;
+    }
     if let Some(message) = airfoil_binary_hint(locale, text)
         .or_else(|| revolve_axis_hint(locale, text))
         .or_else(|| translated_detail(locale, text, "diagnostic.blend_open_rim"))
+        .or_else(|| translated_detail(locale, text, "diagnostic.emboss_across_axis"))
         .or_else(|| translated_detail(locale, text, "diagnostic.thread_flat_face"))
     {
         return message;

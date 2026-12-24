@@ -1065,3 +1065,49 @@ fn a_modelled_thread_in_a_shackle_bore_builds_on_the_app_stack() {
         .join()
         .expect("the shackle script panicked on an 8 MiB stack");
 }
+
+/// Two bores with one counterbore, narrowest diameter and depth, told apart by their middle
+/// steps (#37750). The plate is z = 0 to 12 and the holes are entered on top, so a cut from
+/// z = a to b lies at depths 12 − b to 12 − a. All have Ø16 over z = 9..12 (depth 0..3). The
+/// left one has Ø10 over z = 4..9 (depth 3..8) and Ø6 below (8..12); the right one Ø14 over
+/// z = 7..9 (depth 3..5) and Ø6 below (5..12).
+#[test]
+fn bores_that_differ_only_in_a_middle_step_are_grouped_apart() {
+    let plate_with = |middle: Value| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 80, "width": 30, "height": 12, "corner": [0, 0, 0], "body_name": "Plate"}));
+        let cut = |s: &mut Session, base: [f64; 3], d: f64, h: f64| {
+            run(s, "solid.cylinder", json!({"base": base, "diameter": d, "height": h, "operation": "cut", "targets": ["Plate"]}));
+        };
+        cut(&mut s, [20.0, 15.0, 0.0], 6.0, 12.0);
+        cut(&mut s, [20.0, 15.0, 4.0], 10.0, 8.0);
+        cut(&mut s, [20.0, 15.0, 9.0], 16.0, 3.0);
+        cut(&mut s, [60.0, 15.0, 0.0], 6.0, 12.0);
+        let z = middle[0].as_f64().unwrap_or_default();
+        cut(&mut s, [60.0, 15.0, z], middle[1].as_f64().unwrap_or_default(), 12.0 - z);
+        cut(&mut s, [60.0, 15.0, 9.0], 16.0, 3.0);
+        run(&mut s, "inspect.holes", json!({}))
+    };
+    let step = |from: f64, to: f64, d: f64| json!({"kind": "cylinder", "from": from, "to": to, "diameter": d});
+
+    let r = plate_with(json!([7.0, 14.0]));
+    assert_eq!(r["groups"].as_array().map(Vec::len), Some(2), "{r}");
+    let left = at(&r, 20.0, 15.0);
+    assert_eq!(left["stages"], json!([step(0.0, 3.0, 16.0), step(3.0, 8.0, 10.0), step(8.0, 12.0, 6.0)]), "{r}");
+    let right = at(&r, 60.0, 15.0);
+    assert_eq!(right["stages"], json!([step(0.0, 3.0, 16.0), step(3.0, 5.0, 14.0), step(5.0, 12.0, 6.0)]), "{r}");
+    assert_eq!(r["groups"][0]["stages"], left["stages"], "{r}");
+    assert_eq!(r["groups"][1]["stages"], right["stages"], "{r}");
+
+    // The same middle step on both: one specification.
+    let r = plate_with(json!([4.0, 10.0]));
+    assert_eq!(r["groups"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(r["groups"][0]["quantity"], 2, "{r}");
+
+    // A plain counterbored hole is described by its counterbore: no stages.
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [30, 20, 10], "diameter": 5, "type": "counterbore", "cb_diameter": 9, "cb_depth": 4}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert!(at(&r, 30.0, 20.0).get("stages").is_none() && r["groups"][0].get("stages").is_none(), "{r}");
+}
