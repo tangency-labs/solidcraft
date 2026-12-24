@@ -845,6 +845,12 @@ impl Context {
         Self::with_lent_notifications(k, k.context.metadata_copy(), action)
     }
 
+    /// Whether a crate edit has the callbacks and identity domain on loan
+    /// ([`Context::lend_notify`]): another lend is refused until it ends.
+    pub(crate) const fn notify_is_lent(&self) -> bool {
+        self.identities.lent
+    }
+
     /// Lend the callbacks to the given stand-in, returning them on unwind as well.
     pub(crate) fn with_lent_notifications<T>(
         k: &mut Kernel,
