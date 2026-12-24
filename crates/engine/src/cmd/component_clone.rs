@@ -1794,7 +1794,13 @@ fn build_to(
         }
         // A component copied into (Break Link) is left as it is.
         if into.is_none() {
-            bring_motion_parameters(&mut scratch, source, (links_before, studies_before), &mut parameters, other_units.as_ref().map(|(_, values)| values))?;
+            bring_motion_parameters(
+                &mut scratch,
+                source,
+                (links_before, studies_before),
+                &mut parameters,
+                other_units.as_ref().map(|(_, values)| values),
+            )?;
         }
     }
     notices.extend(left_out_images.into_iter().map(|name| format!("image {name} stays with the original: what it is placed on could not be copied")));
@@ -2538,7 +2544,8 @@ fn bring_motion_parameters(
         read.push(key.name.clone());
         if text_params::is_built(&key.value) {
             read.extend(text_params::references(&key.value));
-        } else {
+        } else if source.text_param(&key.name).is_none() {
+            // A text parameter's plain value is words, whatever they say.
             read.push(key.value.clone());
         }
     }
@@ -2550,8 +2557,7 @@ fn bring_motion_parameters(
         }
     }
     // A parameter's own unit goes with it, so its name alone reads the same in any units.
-    let follows =
-        |e: &str| comes(e, parameters) && other_units.is_none_or(|values| values.get(e.trim()).is_some_and(|v| !v.unitless()));
+    let follows = |e: &str| comes(e, parameters) && other_units.is_none_or(|values| values.get(e.trim()).is_some_and(|v| !v.unitless()));
     let rename = |e: &str| solidcraft_doc::clone_expression(e, parameters);
     let mut curve_names = parameters.clone();
     curve_names.retain(|old, _| old != "step" && old != "t");
@@ -2589,10 +2595,14 @@ fn bring_motion_parameters(
             }
         }
         for key in &mut study.params {
+            if text_params::is_built(&key.value) {
+                key.value = renamed_words(&key.value, parameters);
+            } else if source.text_param(&key.name).is_none() {
+                key.value = rename(&key.value);
+            }
             if let Some(new) = parameters.get(&key.name) {
                 key.name = new.clone();
             }
-            key.value = if text_params::is_built(&key.value) { renamed_words(&key.value, parameters) } else { rename(&key.value) };
         }
     }
     Ok(())

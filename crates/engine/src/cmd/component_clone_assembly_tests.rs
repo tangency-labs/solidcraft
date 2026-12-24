@@ -523,6 +523,7 @@ fn pasted_gear_sizes_and_study_keys_read_the_parameters_that_come_with_them() {
     for (name, value) in [("Teeth", "10 mm"), ("Swing", "30 deg"), ("Lift", "5 deg"), ("Sweep", "1"), ("Amp", "3")] {
         run(&mut s, "parameters.add", json!({"name":name,"expression":value}));
     }
+    run(&mut s, "parameters.add", json!({"name":"Caption","expression":"ABC","unit":"text"}));
     let made = run(&mut s, "component.create", json!({"name":"Mechanism"}));
     let (parent, placed) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
     let fixed = run(&mut s, "component.create", json!({"name":"Support"}))["occurrence"].as_u64().unwrap();
@@ -540,7 +541,7 @@ fn pasted_gear_sizes_and_study_keys_read_the_parameters_that_come_with_them() {
         "motion.study",
         json!({"name":"Turn","steps":10,
             "keys":[{"joint":"Driver pin","points":[[0,0],[10,"Swing"]],"curves":["Lift * t"]}],
-            "params":[{"step":0,"name":"Sweep","value":"Amp * 2"}]}),
+            "params":[{"step":0,"name":"Sweep","value":"Amp * 2"},{"step":0,"name":"Caption","value":"Teeth"}]}),
     );
     run(&mut s, "component.activate", json!({"component":"root"}));
     let ratio = s.doc.assembly.links[0].ratio;
@@ -558,6 +559,8 @@ fn pasted_gear_sizes_and_study_keys_read_the_parameters_that_come_with_them() {
     assert_eq!(study.keys[0].expr(1), Some("Swing_2"));
     assert_eq!(study.keys[0].curve(0), Some("Lift_2 * t"));
     assert_eq!((study.params[0].name.as_str(), study.params[0].value.as_str()), ("Sweep_2", "Amp_2 * 2"));
+    let words = study.params.iter().find(|k| k.name == "Caption").map(|k| k.value.as_str());
+    assert_eq!(words, Some("Teeth"), "a text parameter's words stay as typed");
     let own: Vec<_> = target.doc.params.iter().filter(|p| !p.model).map(|p| (p.name.as_str(), p.expr.as_str())).collect();
     for added in [("Teeth_2", "10 mm"), ("Swing_2", "30 deg"), ("Lift_2", "5 deg"), ("Sweep_2", "1"), ("Amp_2", "3")] {
         assert!(own.contains(&added), "{own:?}");
@@ -576,10 +579,11 @@ fn pasted_gear_sizes_and_study_keys_read_the_parameters_that_come_with_them() {
     let dimension = s.doc.features.last().unwrap().param_names[0].clone();
     run(&mut s, "parameters.change", json!({"name":"Teeth","expression":dimension}));
     let mut bare = crate::Session::default();
+    run(&mut bare, "parameters.add", json!({"name":"Teeth","expression":"40 mm"}));
     bare.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![placed]]).unwrap()));
     run(&mut bare, "component.paste_from_design", json!({}));
     let link = &bare.doc.assembly.links[0];
     assert_eq!(link.ratio, ratio, "{link:?}");
     assert_eq!(serde_json::to_value(&link.coupling).unwrap()["ra"], json!(10.0));
-    assert!(!bare.doc.params.iter().any(|p| p.name == "Teeth"), "{:?}", bare.doc.params);
+    assert!(!bare.doc.params.iter().any(|p| p.name == "Teeth_2"), "{:?}", bare.doc.params);
 }
