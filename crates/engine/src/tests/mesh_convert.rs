@@ -402,6 +402,196 @@ fn a_closed_nonprismatic_mesh_converts_to_a_faceted_solid() {
     }
 }
 
+/// A closed 30 x 20 x 10 mm box whose edge `y = 0, z = 10` the top splits at x = 6 and 12 and the
+/// front at x = 18 and 24, the sides joined by four zero-area facets. It converts to the box, 6000
+/// mm3 and six planes, with Repair mesh first and without (#38555).
+#[test]
+fn a_box_with_a_strip_of_zero_area_facets_converts_with_and_without_repair() {
+    for repair in [false, true] {
+        let mut doc = Document::default();
+        // The eight corners, then x = 6, 12, 18 and 24 along the split edge.
+        let positions = vec![
+            0., 0., 0., 30., 0., 0., 30., 20., 0., 0., 20., 0., 0., 0., 10., 30., 0., 10., 30., 20., 10., 0., 20., 10., 6., 0., 10., 12., 0., 10.,
+            18., 0., 10., 24., 0., 10.,
+        ];
+        let triangles = vec![
+            0, 3, 2, 0, 2, 1, 4, 6, 7, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7, 0, 1, 5, 0, 5, 11, 0, 11, 10, 0, 10, 4, 6, 4, 8, 6, 8,
+            9, 6, 9, 5, 4, 10, 8, 8, 10, 11, 8, 11, 9, 9, 11, 5,
+        ];
+        doc.add_feature(
+            FeatureKind::MeshImport {
+                file: "strip-box.stl".into(),
+                meshes: vec![MeshData {
+                    name: "Mesh".into(),
+                    positions: positions.into(),
+                    triangles: triangles.into(),
+                    color: None,
+                    corner_normals: Default::default(),
+                    fan_diagonals: Default::default(),
+                }],
+            },
+            None,
+        )
+        .unwrap();
+        let mut s = Session::new(doc);
+        run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": repair}));
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh(), "repair {repair}");
+        assert!(solid.validity().is_empty(), "repair {repair}");
+        let measurement = solidcraft_kernel::measure(solid).unwrap();
+        assert_eq!(measurement.merged.face_types.get("plane"), Some(&6), "repair {repair}");
+        assert!((measurement.volume - 6000.).abs() < 1e-6, "repair {repair}: {}", measurement.volume);
+    }
+}
+
+/// A mesh body "Mesh" of `facets`, each given by its corners, as an STL file of them reads: the
+/// coordinates to single precision, and the corners numbered where they first come.
+fn mesh_of_facets(facets: &[[[f64; 3]; 3]]) -> Session {
+    let mut corners: Vec<[f64; 3]> = Vec::new();
+    let mut triangles = Vec::new();
+    for corner in facets.iter().flatten().map(|corner| corner.map(|c| f64::from(c as f32))) {
+        let at = corners.iter().position(|c| *c == corner).unwrap_or_else(|| {
+            corners.push(corner);
+            corners.len() - 1
+        });
+        triangles.push(u32::try_from(at).unwrap());
+    }
+    let mut doc = Document::default();
+    doc.add_feature(
+        FeatureKind::MeshImport {
+            file: "public-safe-facets.stl".into(),
+            meshes: vec![MeshData {
+                name: "Mesh".into(),
+                positions: corners.into_iter().flatten().collect(),
+                triangles: triangles.into(),
+                color: None,
+                corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
+            }],
+        },
+        Some("Imported mesh"),
+    )
+    .unwrap();
+    Session::new(doc)
+}
+
+/// A closed 30 x 20 x 10 mm box whose edge `y = 20, z = 10` the top splits at x = 4.35, 13.8,
+/// 16.95 and 27.45 and the back at x = 4.35, 4.8 and 13.5: the two sides share the split point at
+/// 4.35, so the stretch from 0 to it has four facets, two of them of no area. The repair takes the
+/// two with area off it and fills the hole with a notch, the tetrahedron of that stretch,
+/// `(15, 10, 10)` and `(30, 20, 0)`. The order of the facets matters.
+const BOX_THE_REPAIR_NOTCHES: [[[f64; 3]; 3]; 28] = [
+    [[13.8, 20., 10.], [0., 20., 10.], [4.35, 20., 10.]],
+    [[30., 20., 10.], [13.5, 20., 10.], [4.8, 20., 10.]],
+    [[30., 20., 0.], [0., 20., 0.], [0., 20., 10.]],
+    [[0., 0., 0.], [30., 0., 0.], [30., 0., 10.]],
+    [[15., 10., 10.], [13.8, 20., 10.], [4.35, 20., 10.]],
+    [[30., 20., 0.], [13.5, 20., 10.], [30., 20., 10.]],
+    [[16.95, 20., 10.], [0., 20., 10.], [13.8, 20., 10.]],
+    [[0., 20., 0.], [0., 0., 10.], [0., 20., 10.]],
+    [[27.45, 20., 10.], [0., 20., 10.], [16.95, 20., 10.]],
+    [[15., 10., 10.], [0., 20., 10.], [0., 0., 10.]],
+    [[30., 0., 0.], [30., 20., 10.], [30., 0., 10.]],
+    [[15., 10., 10.], [16.95, 20., 10.], [13.8, 20., 10.]],
+    [[15., 10., 10.], [30., 20., 10.], [27.45, 20., 10.]],
+    [[15., 10., 10.], [0., 0., 10.], [30., 0., 10.]],
+    [[15., 10., 10.], [30., 0., 10.], [30., 20., 10.]],
+    [[0., 0., 0.], [30., 0., 10.], [0., 0., 10.]],
+    [[30., 0., 0.], [30., 20., 0.], [30., 20., 10.]],
+    [[0., 0., 0.], [0., 20., 0.], [30., 20., 0.]],
+    [[30., 20., 0.], [0., 20., 10.], [4.35, 20., 10.]],
+    [[30., 20., 0.], [4.8, 20., 10.], [13.5, 20., 10.]],
+    [[27.45, 20., 10.], [4.35, 20., 10.], [0., 20., 10.]],
+    [[0., 20., 0.], [0., 0., 0.], [0., 0., 10.]],
+    [[15., 10., 10.], [4.35, 20., 10.], [0., 20., 10.]],
+    [[15., 10., 10.], [27.45, 20., 10.], [16.95, 20., 10.]],
+    [[30., 20., 10.], [4.8, 20., 10.], [27.45, 20., 10.]],
+    [[30., 20., 0.], [4.35, 20., 10.], [4.8, 20., 10.]],
+    [[27.45, 20., 10.], [4.8, 20., 10.], [4.35, 20., 10.]],
+    [[0., 0., 0.], [30., 20., 0.], [30., 0., 0.]],
+];
+
+/// The solid "Mesh" of `s` is the closed 30 x 20 x 10 mm box: 6000 mm3 on six planes.
+fn assert_box_of_6000(s: &Session, case: &str) {
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{case}: {:?}", s.model.results);
+    let state = s.model.state();
+    let solid = &state.body("Mesh").unwrap().body;
+    assert!(!solid.is_mesh(), "{case}");
+    assert!(solid.validity().is_empty(), "{case}");
+    assert_eq!(solid.face_count(), 6, "{case}");
+    let measurement = solidcraft_kernel::measure(solid).unwrap();
+    assert_eq!(measurement.merged.face_types.get("plane"), Some(&6), "{case}");
+    assert!((measurement.volume - 6000.).abs() < 1e-6, "{case}: {}", measurement.volume);
+}
+
+/// #38555: the repair cuts a notch of 1/3 x (4.35 x 10 / 2) x 10 = 72.5 mm3 into this box and the
+/// repaired mesh is refused for its open edges, so the mesh is converted as it was given: the
+/// whole box, 30 x 20 x 10 = 6000 mm3, as without the repair, never 5927.5 mm3 on nine faces.
+/// Reopened, the saved step gives the same.
+#[test]
+fn a_box_the_repair_would_notch_converts_whole_with_and_without_repair() {
+    for repair in [false, true] {
+        let mut s = mesh_of_facets(&BOX_THE_REPAIR_NOTCHES);
+        run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": repair}));
+        assert_box_of_6000(&s, &format!("repair {repair}"));
+        let cold = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+        assert_box_of_6000(&cold, &format!("repair {repair}, reopened"));
+    }
+}
+
+/// The repaired mesh is still the one converted where it converts: a 30 x 20 x 10 mm box, 6000 mm3
+/// on six planes, whose edge `y = 0, z = 10` the top splits at x = 10 and the front at x = 20, with
+/// two facets of no area between them and a facet of its bottom given twice. As given it is
+/// refused for the doubled facet, so only the repaired mesh can give the box.
+#[test]
+fn a_repaired_mesh_that_converts_is_the_one_converted() {
+    let [a, b, c, d] = [[0., 0., 0.], [30., 0., 0.], [30., 20., 0.], [0., 20., 0.]];
+    let [e, f, g, h] = [[0., 0., 10.], [30., 0., 10.], [30., 20., 10.], [0., 20., 10.]];
+    let (top, front) = ([10., 0., 10.], [20., 0., 10.]);
+    let facets = [
+        [a, d, c],
+        [a, c, b],
+        [e, g, h],
+        [g, e, top],
+        [g, top, f],
+        [b, c, g],
+        [b, g, f],
+        [c, d, h],
+        [c, h, g],
+        [d, a, e],
+        [d, e, h],
+        [a, b, f],
+        [a, f, front],
+        [a, front, e],
+        [e, front, top],
+        [top, front, f],
+        [a, c, b],
+    ];
+    let mut s = mesh_of_facets(&facets);
+    assert!(s.execute("mesh.convert", &json!({"body": "Mesh"})).is_err(), "the doubled facet is refused as given");
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": true}));
+    assert_box_of_6000(&s, "repaired");
+}
+
+/// The box the repair notches, with a facet of its bottom given twice. The repair drops the second
+/// copy, which leaves that box, so the repaired mesh is refused for its open edges; the mesh as
+/// given is refused too, for the three edges of the doubled facet, which three facets share. The
+/// refusal is the repaired mesh's: it counts open edges, and the given mesh has none.
+#[test]
+fn a_mesh_refused_repaired_and_as_given_keeps_the_repaired_refusal() {
+    let mut facets = BOX_THE_REPAIR_NOTCHES.to_vec();
+    facets.push(facets[27]);
+    let mut s = mesh_of_facets(&facets);
+    let before = s.doc.to_json();
+    let refused = s.execute("mesh.convert", &json!({"body": "Mesh", "repair": true})).unwrap_err().to_string();
+    assert!(refused.contains("mesh must be closed") && refused.contains("open edges"), "{refused}");
+    assert!(!refused.contains("found 0 open edges"), "{refused}");
+    assert_eq!(s.doc.to_json(), before, "a refused conversion leaves the design as it was");
+    let as_given = s.execute("mesh.convert", &json!({"body": "Mesh"})).unwrap_err().to_string();
+    assert!(as_given.contains("found 0 open edges, 3 non-manifold edges"), "{as_given}");
+}
+
 /// A 10 x 20 x 30 mm box mesh with its top missing, one side facet given twice and a stray
 /// facet beside it: what downloaded STL files often look like (#22922).
 fn damaged_box() -> Session {
