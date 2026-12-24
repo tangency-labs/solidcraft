@@ -2650,29 +2650,230 @@ fn a_fillet_names_the_line_its_radius_uses_up() {
     assert_eq!(non_construction_counts(&sketch(&s)), (6, 0));
 }
 
-/// #35963: of the constraints on a line a fillet uses up, one that sets its direction moves to the
-/// construction line in its place, and the others go with the line. The reply names those.
+/// #35963: of the constraints on a line a fillet uses up, one that sets its direction or holds a
+/// point on it moves to the construction line in its place, and the others go with the line. The
+/// reply names only those: here the distance of a point from the wall. With the constraint that
+/// holds a point, the sketch keeps as many degrees of freedom as one where that point stays on the
+/// wall: the arc brings its centre and its end on the floor (4), held by its two ends' one radius,
+/// two tangencies, the radius and the old corner on the floor's line (5), and the lost distance
+/// gives 1 back.
 #[test]
 fn a_fillet_names_the_constraints_that_go_with_a_line_it_uses_up() {
     let mut s = new_sketch();
     let l = outline_with_a_short_wall(&mut s);
     let vertical = run(&mut s, "sketch.constraint.vertical", json!({"line": l[1]}))["constraint"].as_str().unwrap().to_string();
     let held = run(&mut s, "sketch.point", json!({"point": format!("on:{}:30,2", l[1])}));
+    let point = held["point"].as_str().unwrap().to_string();
     let held = ids(&held["created"]["constraints"]);
     assert_eq!(held.len(), 1, "the point is held on the wall");
+    let beside = run(&mut s, "sketch.point", json!({"point": [26, 3]}))["point"].clone();
+    let distance = run(&mut s, "sketch.dimension", json!({"entities": [beside, l[1]], "value": 4}));
+    let distance = ids(&distance["created"]["dimensions"]);
+    assert_eq!(distance.len(), 1, "one distance");
+    let before = sketch(&s);
+    let dof = run(&mut s, "sketch.solve", json!({}))["dof"].as_u64().unwrap();
     let f = run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": 5}));
-    assert_eq!(f["released"], json!([{"id": held[0], "kind": "Coincident"}]), "{f}");
+    assert_eq!(f["released"], json!([{"id": distance[0], "kind": "LinearDimension"}]), "{f}");
+    assert_eq!(f["sketch"], json!({"solved": true, "dof": dof + 4 - 5 + 1}), "{f}");
     let sk = sketch(&s);
-    assert!(!sk.constraints.iter().any(|c| c.id == held[0]), "it went with the wall");
-    let on = sk.constraints.iter().find(|c| c.id == vertical).map(|c| c.kind.clone());
+    assert!(!sk.constraints.iter().any(|c| c.id == distance[0]), "it went with the wall");
+    let on = |id: &str| sk.constraints.iter().find(|c| c.id == id).map(|c| c.kind.clone());
     let copy = sk.curve_index(f["used_up_lines"][0]["construction"].as_str().unwrap()).unwrap();
-    assert_eq!(on, Some(ConstraintKind::Vertical { l: copy }), "the direction stays, on the construction line");
+    assert_eq!(on(&vertical), Some(ConstraintKind::Vertical { l: copy }), "the direction stays, on the construction line");
+    let p = sk.resolve_point(&point).unwrap();
+    assert_eq!(on(&held[0]), Some(ConstraintKind::PointOnCurve { p, c: copy }), "and so does the point");
+    for was in &before.points {
+        let now = sk.points.iter().find(|q| q.id == was.id).unwrap_or_else(|| panic!("{} is gone", was.id));
+        assert!(now.pos.dist(was.pos) < 1e-6, "{} moved from {:?} to {:?}", was.id, was.pos, now.pos);
+    }
+    // One undo puts every constraint back on the wall.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(sketch(&s).constraints, before.constraints);
+}
+
+/// The outline with its floor held level and its wall upright, `width` wide from a fixed corner at
+/// the origin: the ids of its sides and of the width's parameter.
+fn outline_of_a_set_width(s: &mut Session) -> (Vec<String>, String) {
+    let l = outline_with_a_short_wall(s);
+    run(s, "sketch.constraint.fix", json!({"entities": [format!("{}.start", l[0])]}));
+    run(s, "sketch.constraint.horizontal", json!({"line": l[0]}));
+    run(s, "sketch.constraint.vertical", json!({"line": l[1]}));
+    let ends = json!([format!("{}.start", l[0]), format!("{}.end", l[1])]);
+    let width = run(s, "sketch.dimension", json!({"entities": ends, "type": "horizontal", "value": 30}));
+    (l, width["param"].as_str().unwrap().to_string())
+}
+
+/// #35963: a point held on a line a fillet uses up follows the construction line afterwards. The
+/// wall stands at the outline's width and the point 2 above the floor, so 34 wide puts it at
+/// (34, 2).
+#[test]
+fn a_point_on_a_line_a_fillet_uses_up_follows_the_construction_line() {
+    let mut s = new_sketch();
+    let (l, width) = outline_of_a_set_width(&mut s);
+    let point = run(&mut s, "sketch.point", json!({"point": format!("on:{}:30,2", l[1])}))["point"].as_str().unwrap().to_string();
+    let height = json!([format!("{}.start", l[0]), point]);
+    run(&mut s, "sketch.dimension", json!({"entities": height, "type": "vertical", "value": 2}));
+    let f = run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": 5}));
+    assert!(f.get("released").is_none(), "everything on the wall stays: {f}");
+    run(&mut s, "parameters.change", json!({"name": width, "expression": "34 mm"}));
+    let sk = sketch(&s);
+    let at = sk.point(sk.resolve_point(&point).unwrap()).unwrap();
+    assert!(at.dist(Vec2::new(34.0, 2.0)) < 1e-6, "{at:?}");
+}
+
+/// #35963: the points Divide Curve puts on a line keep their shares of its length on the
+/// construction line. The wall now ends where the arc does, r above the floor, so in quarters the
+/// points stand at r/4, r/2 and 3r/4: also at the radius of 6 set later.
+#[test]
+fn the_points_dividing_a_line_a_fillet_uses_up_keep_their_shares() {
+    let mut s = new_sketch();
+    let (l, _) = outline_of_a_set_width(&mut s);
+    let points = ids(&run(&mut s, "sketch.point.divide", json!({"curve": l[1], "segments": 4}))["points"]);
+    assert_eq!(points.len(), 3);
+    let f = run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": 5}));
+    assert!(f.get("released").is_none(), "everything on the wall stays: {f}");
+    for r in [5.0, 6.0] {
+        run(&mut s, "parameters.change", json!({"name": f["param"], "expression": format!("{r} mm")}));
+        let sk = sketch(&s);
+        for (id, share) in points.iter().zip([0.25, 0.5, 0.75]) {
+            let at = sk.point(sk.resolve_point(id).unwrap()).unwrap();
+            assert!(at.dist(Vec2::new(30.0, share * r)) < 1e-6, "r = {r}, {id}: {at:?}");
+        }
+    }
+}
+
+/// #35963: a radius within the sketch's 1e-4 join tolerance of the wall's 5 mm uses it up too, and
+/// the corner moves by the difference. With a fixed point on the wall and its far end fixed the
+/// corner cannot: that point is let go and named, and the sketch solves. At 5 mm it stays held.
+#[test]
+fn a_point_that_would_stop_the_fillet_from_solving_is_let_go() {
+    for (r, goes) in [(4.99991, true), (5.0, false), (5.00009, true)] {
+        let mut s = new_sketch();
+        let l = outline_with_a_short_wall(&mut s);
+        run(&mut s, "sketch.constraint.horizontal", json!({"line": l[0]}));
+        let held = run(&mut s, "sketch.point", json!({"point": format!("on:{}:30,2", l[1])}));
+        let fixed = json!([held["point"], format!("{}.start", l[0]), format!("{}.end", l[1])]);
+        run(&mut s, "sketch.constraint.fix", json!({"entities": fixed}));
+        let held = ids(&held["created"]["constraints"]);
+        let f = run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": r}));
+        assert_eq!(f["sketch"]["solved"], true, "{r}: {f}");
+        let released = if goes { json!([{"id": held[0], "kind": "Coincident"}]) } else { Value::Null };
+        assert_eq!(f["released"], released, "{r}: {f}");
+        assert_eq!(sketch(&s).constraints.iter().any(|c| c.id == held[0]), !goes, "{r}");
+    }
+}
+
+/// #35963: the same on a drawing's sheet, whose dimensions are expressions and whose edits are
+/// refused when they do not solve: the fillet still works, and lets the point go.
+#[test]
+fn a_point_that_would_stop_a_sheets_fillet_from_solving_is_let_go() {
+    for (r, goes) in [(4.99991, true), (5.0, false)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 5}));
+        let made = run(&mut s, "drawing.create", json!({}));
+        run(&mut s, "drawing.sketch.create", json!({"owner": made["sheets"][0]["id"]}));
+        run(&mut s, "sketch.line", json!({"points": [[20, 20], [50, 20], [50, 25]], "ids": ["floor", "wall"]}));
+        run(&mut s, "sketch.constraint.horizontal", json!({"line": "floor"}));
+        let point = run(&mut s, "sketch.point", json!({"point": [50, 22]}))["point"].clone();
+        let id = run(&mut s, "sketch.constraint.coincident", json!({"a": point, "b": "wall"}))["constraint"].clone();
+        run(&mut s, "sketch.constraint.fix", json!({"entities": [point, "floor.start", "wall.end"]}));
+        let f = run(&mut s, "sketch.fillet", json!({"a": "floor", "b": "wall", "radius": r}));
+        assert_eq!(f["sketch"]["solved"], true, "{r}: {f}");
+        let released = if goes { json!([{"id": id, "kind": "Coincident"}]) } else { Value::Null };
+        assert_eq!(f["released"], released, "{r}: {f}");
+    }
+}
+
+/// #35963: a point on the wall stands at x = `run`, the length of a block's edge that another
+/// sketch measures. The block's own sketch is then dragged from 30 to 28 wide, which leaves the
+/// measuring sketch as it was stored, at 30: the fillet decides with the 28 its own solve uses. The
+/// wall's far end is fixed at x = 30, so the point at 28 cannot be on it: it is let go and named, and
+/// the sketch solves. With the block left at 30 the point stays held.
+#[test]
+fn a_fillet_lets_a_point_go_by_the_values_its_own_solve_uses() {
+    for (width, goes) in [(28.0, true), (30.0, false)] {
+        let mut s = new_sketch();
+        let block = s.active_sketch.unwrap();
+        let base = json!({"points": [[0, 0], [30, 0], [30, 20], [0, 20]], "closed": true, "ids": ["b1", "b2", "b3", "b4"]});
+        run(&mut s, "sketch.line", base);
+        run(&mut s, "sketch.constraint.horizontal", json!({"line": "b1"}));
+        run(&mut s, "sketch.constraint.vertical", json!({"line": "b2"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": block, "distance": 5}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        let measuring = s.active_sketch.unwrap();
+        let run_length = run(&mut s, "sketch.dimension", json!({"entities": [{"edge": [15, 0, 0]}], "driven": true, "name": "run"}));
+        assert!(close(run_length["measured"].as_f64().unwrap(), 30.0), "{run_length}");
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        let outline = s.active_sketch.unwrap();
+        let l = outline_with_a_short_wall(&mut s);
+        run(&mut s, "sketch.constraint.vertical", json!({"line": l[1]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entities": [format!("{}.end", l[1])]}));
+        run(&mut s, "sketch.point", json!({"point": ["run", "2"], "id": "held"}));
+        let held = run(&mut s, "sketch.constraint.coincident", json!({"a": "held", "b": l[1]}))["constraint"].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        if goes {
+            run(&mut s, "sketch.edit", json!({"sketch": block}));
+            run(&mut s, "sketch.move_point", json!({"point": "b2.start", "to": [width, 0]}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "sketch.edit", json!({"sketch": outline}));
+        // What makes the case: the measurement stored with the design is not the model's.
+        let kept = s.doc.sketch(measuring).unwrap().driven_dimensions()[0].2.unwrap();
+        let live = s.model.state().driven_params()["run"].v;
+        assert!(close(kept, 30.0) && close(live, width), "stored {kept}, live {live}");
+        let f = run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": 5}));
+        assert_eq!(f["sketch"]["solved"], true, "{width}: {f}");
+        let released = if goes { json!([{"id": held, "kind": "Coincident"}]) } else { Value::Null };
+        assert_eq!(f["released"], released, "{width}: {f}");
+        let sk = sketch(&s);
+        let at = sk.point(sk.resolve_point("held").unwrap()).unwrap();
+        assert!(at.dist(Vec2::new(width, 2.0)) < 1e-6, "{width}: {at:?}");
+    }
+}
+
+/// #35963: the end of the floor's offset, 3 below it, is held on the wall's line. The fillet cuts
+/// the floor back to x = 25 and the offset with it, so holding that end at the wall would tilt the
+/// wall, or conflict where the wall is fixed upright. It is let go and named, the offset ends at
+/// (25, -3), and nothing else moves. A point on the wall that the offset does not take along stays
+/// held.
+#[test]
+fn an_offsets_end_held_on_a_line_a_fillet_uses_up_does_not_pull_the_sketch() {
+    for (offset_end, upright) in [(true, false), (true, true), (false, false)] {
+        let mut s = new_sketch();
+        let l = outline_with_a_short_wall(&mut s);
+        let below = run(&mut s, "sketch.offset", json!({"curves": [l[0]], "distance": 3, "side": [15, -5], "chain": false}));
+        let end = format!("{}.end", below["curves"][0].as_str().unwrap());
+        let held = if offset_end {
+            run(&mut s, "sketch.constraint.coincident", json!({"a": end, "b": l[1]}))["constraint"].clone()
+        } else {
+            run(&mut s, "sketch.point", json!({"point": format!("on:{}:30,2", l[1])}))["created"]["constraints"][0].clone()
+        };
+        if upright {
+            run(&mut s, "sketch.constraint.fix", json!({"entities": [format!("{}.end", l[1])]}));
+            run(&mut s, "sketch.constraint.vertical", json!({"line": l[1]}));
+        }
+        let before = sketch(&s);
+        let end = before.points[before.resolve_point(&end).unwrap()].id.clone();
+        let f = run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": 5}));
+        let case = format!("offset end {offset_end}, upright {upright}: {f}");
+        assert_eq!(f["sketch"]["solved"], true, "{case}");
+        let released = if offset_end { json!([{"id": held, "kind": "Coincident"}]) } else { Value::Null };
+        assert_eq!(f["released"], released, "{case}");
+        let sk = sketch(&s);
+        for was in &before.points {
+            let now = sk.points.iter().find(|q| q.id == was.id).unwrap_or_else(|| panic!("{} is gone", was.id));
+            let to = if was.id == end { Vec2::new(25.0, -3.0) } else { was.pos };
+            assert!(now.pos.dist(to) < 1e-6, "{case}: {} is at {:?}, not {to:?}", was.id, now.pos);
+        }
+    }
 }
 
 /// #35963: a 20 x 10 rectangle rounded with r = 5 at all four corners in one call is a slot: both
 /// 10 mm ends are used up, each by the second of its two rounds, so the arcs run into each other
-/// and no construction line is left. The reply names both ends and the Vertical each had, and lists
-/// no tangency that an end took with it.
+/// and no construction line is left. The reply names both ends, the Vertical each had and the
+/// constraint holding a point on one of them, and lists no tangency that an end took with it.
 #[test]
 fn a_slot_made_by_filleting_names_both_ends_it_uses_up() {
     let mut s = new_sketch();
@@ -2684,6 +2885,8 @@ fn a_slot_made_by_filleting_names_both_ends_it_uses_up() {
         sk.constraints.iter().filter(|c| on(&c.kind)).map(|c| json!({"id": c.id, "kind": "Vertical"})).collect()
     };
     assert_eq!(on_ends.len(), 2, "each end is held vertical");
+    let held = run(&mut s, "sketch.point", json!({"point": format!("on:{}:20,7", l[1])}));
+    let on_ends = [on_ends[0].clone(), json!({"id": held["created"]["constraints"][0], "kind": "Coincident"}), on_ends[1].clone()].to_vec();
     let f = run(&mut s, "sketch.fillet", json!({"points": ["l1.start", "l1.end", "l2.end", "l3.end"], "radius": 5}));
     assert_constraints_exist(&s, &f);
     assert_eq!(f["used_up_lines"], json!([{"line": l[1]}, {"line": l[3]}]), "{f}");
@@ -2694,7 +2897,7 @@ fn a_slot_made_by_filleting_names_both_ends_it_uses_up() {
 
 /// #35963: a later corner of the same call may name, as `a`, the construction line an earlier one
 /// leaves. When it uses that line up too, the reply names only the user's own line, with the
-/// construction line that is in the sketch at the end.
+/// construction line that is in the sketch at the end, and a point held on the line is held there.
 #[test]
 fn a_used_up_lines_construction_line_is_one_the_sketch_has() {
     // The id the construction line gets, from the same first corner alone.
@@ -2704,6 +2907,7 @@ fn a_used_up_lines_construction_line_is_one_the_sketch_has() {
     let first = f["used_up_lines"][0]["construction"].as_str().unwrap().to_string();
     let mut s = new_sketch();
     let l = outline_with_a_short_wall(&mut s);
+    let held = run(&mut s, "sketch.point", json!({"point": format!("on:{}:30,2", l[1])}));
     let f = run(&mut s, "sketch.fillet", json!({"points": [{"a": l[0], "b": l[1]}, {"a": first, "b": l[2]}], "radius": 5}));
     let sk = sketch(&s);
     assert!(sk.curve_index(&first).is_none(), "the second corner used it up: {f}");
@@ -2713,6 +2917,11 @@ fn a_used_up_lines_construction_line_is_one_the_sketch_has() {
     let left = used[0]["construction"].as_str().unwrap();
     assert!(sk.curve_index(left).is_some_and(|c| sk.curves[c].construction), "`{left}` is in the sketch: {f}");
     assert!(!f["warning"].as_str().unwrap().contains(&first), "{f}");
+    // The point held on the wall is held on the line left at the end, and is not named as gone.
+    assert!(f.get("released").is_none(), "{f}");
+    let on = sk.constraints.iter().find(|c| held["created"]["constraints"][0] == json!(c.id)).map(|c| c.kind.clone());
+    let p = sk.resolve_point(held["point"].as_str().unwrap()).unwrap();
+    assert_eq!(on, Some(ConstraintKind::PointOnCurve { p, c: sk.curve_index(left).unwrap() }));
 }
 
 /// A radius refused for a square 25.4 mm (1 in) on a side, in a design of `units`: by a rounded rectangle on a copy of
@@ -4778,6 +4987,58 @@ fn ellipse_radii_dimensions() {
     run(&mut s, "sketch.dimension", json!({"entities": [e], "value": 5}));
     let a = profiles(&s)[0];
     assert!((a - std::f64::consts::PI * 60.0).abs() < 1e-6, "{a}");
+}
+
+/// A centre-point arc given a `sweep` ended where the sweep says and dropped an `end` that lies
+/// elsewhere, or a `clockwise` against the sweep's sign, without a word. They are refused now; an
+/// `end` on the sweep's ray, a negative sweep with `clockwise`, and either one alone still draw.
+#[test]
+fn an_arc_whose_end_or_direction_disagrees_with_its_sweep_is_refused() {
+    let mut s = new_sketch();
+    let arc = json!({"center": [0, 0], "start": [10, 0]});
+    let with = |extra: Value| {
+        let mut p = arc.clone();
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            p[k] = v.clone();
+        }
+        p
+    };
+    let err = s.execute("sketch.arc.center_point", &with(json!({"end": [0, 10], "sweep": 180}))).unwrap_err().to_string();
+    assert!(err.contains("`sweep` 180") && err.contains("`end` [0, 10]"), "{err}");
+    let err = s.execute("sketch.arc.center_point", &with(json!({"sweep": 90, "clockwise": true}))).unwrap_err().to_string();
+    assert!(err.contains("`clockwise`") && err.contains("`sweep` 90"), "{err}");
+    // An end on the centre names no direction, so it cannot agree with the sweep's (also one a hair off it).
+    for end in [json!([0, 0]), json!([1e-10, 0])] {
+        let err = s.execute("sketch.arc.center_point", &with(json!({"end": end, "sweep": 90}))).unwrap_err().to_string();
+        assert!(err.contains("is at the centre") && err.contains("names no direction"), "{err}");
+    }
+    assert!(sketch(&s).curves.is_empty(), "nothing was drawn");
+    for extra in [
+        json!({"end": [0, 20], "sweep": 90}),
+        json!({"end": [0, -3], "sweep": -90, "clockwise": true}),
+        json!({"sweep": 90}),
+        json!({"end": [0, 10]}),
+        // `clockwise: false` beside a negative sweep is accepted (the sweep decides).
+        json!({"sweep": -90, "clockwise": false}),
+    ] {
+        run(&mut s, "sketch.arc.center_point", with(extra));
+    }
+    assert_eq!(sketch(&s).curves.len(), 5);
+    // An end rounded to everyday precision agrees with the sweep: radius 10, sweep 30 ends at
+    // (8.660254, 5), and [8.6603, 5] and [8.66, 5] draw; an end 0.01 rad off its ray does not.
+    let mut s = new_sketch();
+    let ten = json!({"center": [0, 0], "start": [10, 0], "sweep": 30});
+    for end in [json!([8.6603, 5]), json!([8.66, 5]), json!([17.3, 10])] {
+        let mut p = ten.clone();
+        p["end"] = end;
+        run(&mut s, "sketch.arc.center_point", p);
+    }
+    assert_eq!(sketch(&s).curves.len(), 3);
+    let mut p = ten.clone();
+    p["end"] = json!([8.6, 5.1]);
+    let err = s.execute("sketch.arc.center_point", &p).unwrap_err().to_string();
+    assert!(err.contains("`sweep` 30"), "{err}");
+    assert_eq!(sketch(&s).curves.len(), 3, "nothing more was drawn");
 }
 
 /// A `minor` point and a `minor_radius` that name different ellipses are refused: the radius used to
@@ -7420,6 +7681,247 @@ fn fillet_releases_an_offset_with_an_arc() {
     run(&mut s, "parameters.change", json!({"name": rounded["param"], "expression": "8 mm"}));
     let (source, output) = radii(&s);
     assert!((source - 8.0).abs() < 1e-7 && ((source - output).abs() - 2.0).abs() < 1e-7, "{source} {output}");
+}
+
+/// #35955: a fillet at the end of an offset arc that a line is joined to left the arc's ends fixed
+/// where they were, so no other offset distance could be given any more ("its constraints would
+/// conflict"). The arcs keep one centre, so each radius is the source's less the distances.
+#[test]
+fn fillet_at_an_offset_arcs_joined_end_keeps_the_offset_distances_editable() {
+    let mut s = new_sketch();
+    // The source's ends are (-2.5172989, ±3) from its centre: at its radius along (-ux, ±uy).
+    let (cx, x, r1, ux, uy) = (-17.5837781_f64, -20.101077_f64, 3.916_221_872_f64, 0.642_787_611_f64, 0.766_044_442_f64);
+    let arc = json!({"center": [cx, 3], "start": [x, 6], "end": [x, 0], "construction": true});
+    let a1 = ids(&run(&mut s, "sketch.arc.center_point", arc)["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.fix", json!({"entities": [a1, format!("{a1}.center")]}));
+    let inside = [cx, 3.0];
+    let a2 =
+        ids(&run(&mut s, "sketch.offset", json!({"curves": [a1], "distance": "0.3 mm", "side": inside, "param": "clearance"}))["curves"])[0].clone();
+    let a3 = ids(&run(&mut s, "sketch.offset", json!({"curves": [a2], "distance": "1.2 mm", "side": inside, "param": "gap"}))["curves"])[0].clone();
+    let at = |s: &Session, p: &str| {
+        let sk = sketch(s);
+        sk.point(sk.resolve_point(p).unwrap()).unwrap()
+    };
+    // A 5 mm horizontal line from each arc's end, joined at the far side, and one between the starts.
+    let (end2, end3) = (at(&s, &format!("{a2}.end")), at(&s, &format!("{a3}.end")));
+    let infer = |points: Value, id: &str| json!({"points": points, "ids": [id], "infer": true});
+    run(&mut s, "sketch.line", infer(json!([format!("{a2}.end"), [end2.x + 5.0, end2.y]]), "low"));
+    run(&mut s, "sketch.dimension", json!({"entities": ["low"], "type": "length", "value": "5 mm"}));
+    run(&mut s, "sketch.line", infer(json!([format!("{a3}.end"), [end2.x + 5.0, end3.y]]), "high"));
+    run(&mut s, "sketch.line", infer(json!(["low.end", "high.end"]), "side"));
+    run(&mut s, "sketch.line", json!({"points": [format!("{a2}.start"), format!("{a3}.start")], "ids": ["cap"]}));
+    let free = dof(&mut s);
+    let before = s.doc.to_json();
+    let construction = |s: &Session| sketch(s).curves.iter().filter(|c| c.construction).count();
+    let drawn = construction(&s);
+    let f = run(&mut s, "sketch.fillet", json!({"point": format!("{a3}.start"), "radius": "0.8 mm"}));
+    assert_eq!(f["sketch"]["solved"], json!(true), "{f}");
+    assert_eq!(ids(&f["offset_released"]), std::slice::from_ref(&a3), "{f}");
+    let round = ids(&f["curves"])[0].clone();
+    // The cap holds the start; no line joins a3's other end to a2's, so a construction line does.
+    assert_eq!(construction(&s), drawn + 1);
+    let check = |s: &mut Session, clearance: f64, gap: f64, r: f64| {
+        let sk = sketch(s);
+        let radius = |id: &str| sk.radius(sk.curve_index(id).unwrap()).unwrap();
+        let what = format!("clearance {clearance}, gap {gap}");
+        assert!((radius(&a2) - (r1 - clearance)).abs() < 1e-6, "{what}: {}", radius(&a2));
+        assert!((radius(&a3) - (r1 - clearance - gap)).abs() < 1e-6, "{what}: {}", radius(&a3));
+        assert!((radius(&round) - r).abs() < 1e-6, "{what}: {}", radius(&round));
+        // The far ends stay on the radius through the source arc's end, and nothing comes free.
+        for (id, r) in [(&a2, r1 - clearance), (&a3, r1 - clearance - gap)] {
+            let end = at(s, &format!("{id}.end"));
+            assert!(end.dist(Vec2::new(cx - ux * r, 3.0 - uy * r)) < 1e-6, "{what}: {id} ends at {end:?}");
+        }
+        assert_eq!(dof(s), free, "{what}");
+        // The round still runs from the arc to the line, and the outline is still closed.
+        let area = profiles(s);
+        assert!(area.len() == 1 && area[0] > 0.0, "{what}: {area:?}");
+        assert!((at(s, "low.end").x - at(s, "low.start").x - 5.0).abs() < 1e-6, "{what}: the 5 mm line");
+        assert!((at(s, "high.start").y - at(s, "high.end").y).abs() < 1e-6, "{what}: the upper line is horizontal");
+    };
+    check(&mut s, 0.3, 1.2, 0.8);
+    let set = |s: &mut Session, name: &str, value: &str| run(s, "parameters.change", json!({"name": name, "expression": value}));
+    for (value, gap) in [("1.19 mm", 1.19), ("1.3 mm", 1.3), ("2 mm", 2.0), ("1.2 mm", 1.2)] {
+        set(&mut s, "gap", value);
+        check(&mut s, 0.3, gap, 0.8);
+    }
+    set(&mut s, "clearance", "0.4 mm");
+    check(&mut s, 0.4, 1.2, 0.8);
+    // Five changed values and the fillet: undone, the offset and its joined ends are back.
+    for _ in 0..6 {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// The degrees of freedom of the sketch being edited.
+fn dof(s: &mut Session) -> u64 {
+    run(s, "sketch.solve", json!({}))["dof"].as_u64().unwrap()
+}
+
+/// The two ends of a line.
+fn both_ends(s: &Session, id: &str) -> (Vec2, Vec2) {
+    let sk = sketch(s);
+    match sk.shape(sk.curve_index(id).unwrap()).unwrap() {
+        Shape::Line { a, b } => (a, b),
+        other => panic!("{id}: {other:?}"),
+    }
+}
+
+/// #35955 with lines: a strip between an L and its offset, closed by a line at each end. Rounding
+/// the offset's corner frees its ends where the closing lines meet them, so its distance still
+/// moves both lines. The strip's other ends stay straight across from the L's ends, on x = 0 and
+/// y = 20. At distance d it is a 20 by d and a d by 20 - d rectangle; cutting the inner corner adds
+/// 4 - pi (2 mm fillet: a 2 by 2 square less a quarter disc) or 2 (2 mm chamfer: half that square).
+#[test]
+fn fillet_at_the_corner_of_a_closed_strip_keeps_the_offset_distance_editable() {
+    for (cut, corner) in [("sketch.fillet", 4.0 - std::f64::consts::PI), ("sketch.chamfer.equal_distance", 2.0)] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]], "ids": ["l1", "l2"]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1", "l2"]}));
+        let offset = run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2"], "distance": "3 mm", "side": [10, 10], "param": "strip"}));
+        assert_eq!(ids(&offset["curves"]), ["l3", "l4"], "{offset}");
+        run(&mut s, "sketch.line", json!({"points": ["l1.start", "l3.start"], "ids": ["c1"]}));
+        run(&mut s, "sketch.line", json!({"points": ["l2.end", "l4.end"], "ids": ["c2"]}));
+        let size = if cut == "sketch.fillet" { "radius" } else { "distance" };
+        let f = run(&mut s, cut, json!({"point": "l3.end", size: 2}));
+        assert_eq!(f["sketch"]["solved"], json!(true), "{cut}: {f}");
+        assert_eq!(dof(&mut s), 0, "{cut}");
+        for (value, d) in [("4 mm", 4.0), ("1 mm", 1.0)] {
+            run(&mut s, "parameters.change", json!({"name": "strip", "expression": value}));
+            let ((a, b), (c, e)) = (both_ends(&s, "l3"), both_ends(&s, "l4"));
+            assert!((a.y - d).abs() < 1e-6 && (b.y - d).abs() < 1e-6, "{cut} {value}: l3 along y = {d}: {a:?} {b:?}");
+            assert!((c.x - 20.0 + d).abs() < 1e-6 && (e.x - 20.0 + d).abs() < 1e-6, "{cut} {value}: l4 along x = {}: {c:?} {e:?}", 20.0 - d);
+            assert!(a.x.abs() < 1e-6 && (e.y - 20.0).abs() < 1e-6, "{cut} {value}: the ends stay on x = 0 and y = 20: {a:?} {e:?}");
+            let area = profiles(&s);
+            let expected = 20.0 * d + (20.0 - d) * d + corner;
+            assert!(area.len() == 1 && (area[0] - expected).abs() < 1e-5, "{cut} {value}: {area:?}, expected {expected}");
+            assert_eq!(dof(&mut s), 0, "{cut} {value}");
+        }
+    }
+}
+
+/// #35955 between two arcs: a quarter band inside a 20 mm arc round the origin, closed by a line on
+/// each axis, with a 1 mm fillet where the inner arc meets the line on the x axis. With R = 20 - d
+/// and the round's centre at (c, 1), c = sqrt((R + 1)^2 - 1), t = asin(1 / (R + 1)), the area is
+/// pi/4 (400 - R^2) less the cut corner c/2 - R^2 t/2 - (pi/2 - t)/2: 137.2502824 at d = 5 and
+/// 59.4927548 at d = 2. The line on the x axis then starts under the centre, at x = c.
+#[test]
+fn fillet_at_the_end_of_a_band_between_two_arcs_keeps_its_ends_square() {
+    let mut s = new_sketch();
+    let outer = ids(&run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [20, 0], "end": [0, 20]}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.fix", json!({"entities": [outer]}));
+    let offset = run(&mut s, "sketch.offset", json!({"curves": [outer], "distance": "3 mm", "side": [5, 5], "param": "band"}));
+    let inner = ids(&offset["curves"])[0].clone();
+    run(&mut s, "sketch.line", json!({"points": [format!("{outer}.start"), format!("{inner}.start")], "ids": ["low"]}));
+    run(&mut s, "sketch.line", json!({"points": [format!("{outer}.end"), format!("{inner}.end")], "ids": ["high"]}));
+    let free = dof(&mut s);
+    run(&mut s, "sketch.fillet", json!({"point": format!("{inner}.start"), "radius": "1 mm"}));
+    assert_eq!(dof(&mut s), free);
+    for (value, d, start, area) in [("5 mm", 5.0, 15.968_719_4, 137.250_282_4), ("2 mm", 2.0, 18.973_666_0, 59.492_754_8)] {
+        run(&mut s, "parameters.change", json!({"name": "band", "expression": value}));
+        let (a, b) = both_ends(&s, "low");
+        assert!(a.dist(Vec2::new(20.0, 0.0)) < 1e-6 && b.dist(Vec2::new(start, 0.0)) < 1e-6, "{value}: {a:?} {b:?}");
+        let (a, b) = both_ends(&s, "high");
+        assert!(a.dist(Vec2::new(0.0, 20.0)) < 1e-6 && b.dist(Vec2::new(0.0, 20.0 - d)) < 1e-6, "{value}: {a:?} {b:?}");
+        let found = profiles(&s);
+        assert!(found.len() == 1 && (found[0] - area).abs() < 1e-5, "{value}: {found:?}, expected {area}");
+        assert_eq!(dof(&mut s), free, "{value}");
+    }
+}
+
+/// #35955: an offset made with free ends keeps them free when a fillet releases it. One end was slid
+/// to x = -2, with a line joined to it; the other is straight across, with a line to its source.
+#[test]
+fn fillet_at_the_corner_of_an_offset_with_free_ends_leaves_them_free() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]], "ids": ["l1", "l2"]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1", "l2"]}));
+    let offset =
+        run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2"], "distance": "3 mm", "side": [10, 10], "param": "wall", "free_ends": true}));
+    assert_eq!(ids(&offset["curves"]), ["l3", "l4"], "{offset}");
+    run(&mut s, "sketch.move_point", json!({"point": "l3.start", "to": [-2, 3]}));
+    assert!(both_ends(&s, "l3").0.dist(Vec2::new(-2.0, 3.0)) < 1e-6, "{:?}", both_ends(&s, "l3"));
+    run(&mut s, "sketch.line", json!({"points": ["l3.start", [-10, 10]], "ids": ["tail"]}));
+    run(&mut s, "sketch.line", json!({"points": ["l2.end", "l4.end"], "ids": ["cap"]}));
+    // Each end slides (1 + 1) and the tail's far end moves both ways (2).
+    assert_eq!(dof(&mut s), 4);
+    run(&mut s, "sketch.fillet", json!({"point": "l3.end", "radius": 2}));
+    assert_eq!(dof(&mut s), 4, "the fillet holds neither end");
+    assert!(sketch(&s).curves.iter().all(|c| !c.construction));
+    run(&mut s, "parameters.change", json!({"name": "wall", "expression": "4 mm"}));
+    let ((a, b), (c, e)) = (both_ends(&s, "l3"), both_ends(&s, "l4"));
+    assert!((a.y - 4.0).abs() < 1e-6 && (b.y - 4.0).abs() < 1e-6, "l3 along y = 4: {a:?} {b:?}");
+    assert!((c.x - 16.0).abs() < 1e-6 && (e.x - 16.0).abs() < 1e-6, "l4 along x = 16: {c:?} {e:?}");
+    assert!(a.x < -1.0, "the slid end is not brought back over the source's end: {a:?}");
+}
+
+/// Free ends are the chain's two outer ends only: where a line meets an arc tangent, the offset's
+/// joint still has to be held when the offset is released.
+#[test]
+fn an_offset_with_free_ends_still_lists_its_tangent_joint_as_sliding() {
+    for (free, ends) in [(false, vec!["l2.start", "l2.end", "a2.end"]), (true, vec!["l2.end"])] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [40, 12], "start": [40, 0], "end": [52, 12]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1", "a1"], "fixed": true}));
+        let offset = run(&mut s, "sketch.offset", json!({"curves": ["l1", "a1"], "distance": 2, "free_ends": free}));
+        assert_eq!(ids(&offset["curves"]), ["l2", "a2"], "{offset}");
+        let sk = sketch(&s);
+        let found: Vec<usize> = sk.offset_sliding_ends(0).iter().map(|e| e.end).collect();
+        let expected: Vec<usize> = ends.iter().map(|p| sk.resolve_point(p).unwrap()).collect();
+        assert_eq!(found, expected, "free ends: {free}");
+    }
+}
+
+/// #35955: a corner cut at an offset arc's own end, with no line to the source's end, gets no
+/// construction line. A chamfer there is refused for the fixed end, as before, not for a line nobody
+/// drew; a fillet rounds it.
+#[test]
+fn a_cut_at_an_offset_arcs_end_adds_no_construction_line_there() {
+    let mut s = new_sketch();
+    let outer = ids(&run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [20, 0], "end": [0, 20]}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.fix", json!({"entities": [outer]}));
+    let offset = run(&mut s, "sketch.offset", json!({"curves": [outer], "distance": "3 mm", "side": [5, 5]}));
+    let corner = format!("{}.start", ids(&offset["curves"])[0]);
+    run(&mut s, "sketch.line", json!({"points": [corner, [10, -5]]}));
+    let before = s.doc.to_json();
+    let e = s.execute("sketch.chamfer.equal_distance", &json!({"point": corner, "distance": 1})).unwrap_err().to_string();
+    assert!(e.contains("it is fixed"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+    let f = run(&mut s, "sketch.fillet", json!({"point": corner, "radius": 1}));
+    assert_eq!(f["sketch"]["solved"], json!(true), "{f}");
+    assert!(sketch(&s).curves.iter().all(|c| !c.construction));
+}
+
+/// #35955 on a U of three lines, 30 wide and 20 high, closed at the top by a line at each end. At
+/// distance d the band is two 20 by d legs and a 30 - 2d by d base. A 2 mm fillet at an inner corner
+/// adds 4 - pi; a second fillet, 0.5 mm at the end of the released line, takes (4 - pi)/16 away.
+#[test]
+fn fillets_at_a_corner_and_an_end_of_a_closed_u_keep_its_ends_square() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 20], [0, 0], [30, 0], [30, 20]], "ids": ["l1", "l2", "l3"]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1", "l2", "l3"]}));
+    let offset = run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2", "l3"], "distance": "3 mm", "side": [15, 10], "param": "wall"}));
+    assert_eq!(ids(&offset["curves"]), ["l4", "l5", "l6"], "{offset}");
+    run(&mut s, "sketch.line", json!({"points": ["l1.start", "l4.start"], "ids": ["c1"]}));
+    run(&mut s, "sketch.line", json!({"points": ["l3.end", "l6.end"], "ids": ["c2"]}));
+    let round = 4.0 - std::f64::consts::PI;
+    let mut corners = 0.0;
+    for (point, radius, added) in [("l4.end", 2.0, round), ("l4.start", 0.5, -round / 16.0)] {
+        run(&mut s, "sketch.fillet", json!({"point": point, "radius": radius}));
+        corners += added;
+        for (value, d) in [("4 mm", 4.0), ("1 mm", 1.0)] {
+            run(&mut s, "parameters.change", json!({"name": "wall", "expression": value}));
+            for (id, x) in [("c1", 0.0), ("c2", 30.0)] {
+                let (a, b) = both_ends(&s, id);
+                assert!(a.dist(Vec2::new(x, 20.0)) < 1e-6 && (b.y - 20.0).abs() < 1e-6, "{point} {value}: {id} along y = 20: {a:?} {b:?}");
+            }
+            let (area, expected) = (profiles(&s), 40.0 * d + (30.0 - 2.0 * d) * d + corners);
+            assert!(area.len() == 1 && (area[0] - expected).abs() < 1e-5, "{point} {value}: {area:?}, expected {expected}");
+            assert_eq!(dof(&mut s), 0, "{point} {value}");
+        }
+    }
 }
 
 /// #34674: an outline with rounded corners, offset inward by more than its corner radius, has

@@ -81,10 +81,12 @@ use super::p1::{
     EliminatedBand, OffsetExecutive, OffsetOperation, EDGE_NO_VERTEX, NO_NEW_FACE, NO_OFFSET,
     OFFSET_FACE_NO_SURFACE,
 };
+use super::step_gaps::LoopGaps;
 use crate::boolean::merge::p4::{
     BooleanKernels, KernelManifoldIntersector, ManifoldKernelAdapter, ManifoldNotificationKeys,
     ManifoldState,
 };
+use crate::error::boolean::BooleanFailure;
 use crate::error::offset::OffsetFailure;
 use crate::error::{
     EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER,
@@ -2566,6 +2568,17 @@ impl OffsetExecutive {
             && self.operation() != OffsetOperation::LocalOperation
         {
             self.eliminate_closed_bands(kernel, original, notifications)?;
+            // (not upstream, solidcraft#38694) the last piece of a round, within the end's wall
+            let open = self.shell_faces().to_vec();
+            self.round_ends = super::round_end::RoundEnds::find(
+                kernel,
+                original,
+                self.offset_distance(),
+                &open,
+                self.tangency_tol_degrees(),
+            )?;
+            self.collapsed_faces
+                .extend(self.round_ends.faces.iter().copied());
         }
         // Not upstream (#18239): an inset whose opposite planar walls meet (a square boss
         // inset by half its width) is refused, as a round's collapse is below, unless the
@@ -3136,13 +3149,16 @@ impl OffsetExecutive {
                 self.set_merge_results(true);
             }
             // (not upstream) stitched, not merged, a local operation's faces keep their ids
-            let moved_skin = if self.operation() == OffsetOperation::LocalOperation
+            let (moved_skin, void_sides) = if self.operation() == OffsetOperation::LocalOperation
                 && !self.merge_results()
                 && brep_is_manifold_solid(original)?
             {
-                super::breakthrough::skin_of_moved(self, original)?
+                (
+                    super::breakthrough::skin_of_moved(self, original)?,
+                    super::breakthrough::void_sides(self, original)?,
+                )
             } else {
-                BTreeMap::new()
+                (BTreeMap::new(), BTreeMap::new())
             };
 
             let mut result = self.piecewise_merge(kernel, original, Some(&mut *notifications))?;
@@ -3195,6 +3211,18 @@ impl OffsetExecutive {
             // among them, which filled the cavity in. The regions kept are the material
             // ones, read from the faces ([`p5::alternating_void_flags`]); the cavity's
             // walls stay, between a kept region and one that is not.
+            // (not upstream, #37378) where a skin moved over another whole, the material is what
+            // the winding says; the caller asks for it once the body with every skin passed
+            let nested = super::breakthrough::material_past_swallowed_skins(
+                kernel,
+                &mut result,
+                &void_sides,
+            )?;
+            if nested.is_some() {
+                self.set_skin_swallowed();
+            }
+            let nested = nested.filter(|_| self.drop_swallowed());
+            let dropped = nested.is_some();
             let (material, has_winding) = if !select
                 && self.operation() == OffsetOperation::LocalOperation
             {
@@ -3203,6 +3231,8 @@ impl OffsetExecutive {
                         super::breakthrough::material_regions_by_winding(&result, notifications);
                     super::breakthrough::clear_void_side_orientations(&result, notifications)?;
                     (winding?, true)
+                } else if let Some(material) = nested {
+                    (material, true)
                 } else {
                     let alt = crate::topology::brep::p5::alternating_void_flags(&result)?
                         .filter(|flags| flags.values().filter(|&&v| v).count() > 1)
@@ -3269,8 +3299,8 @@ impl OffsetExecutive {
                 }
                 // (not upstream) the outer skin did not close and was dropped, and the hollows
                 // of the body or its other pieces were kept as the body: refused as the same skin
-                // alone is
-                if super::breakthrough::moved_skin_lost(&result, &moved_skin)? {
+                // alone is (not one that closed and lies inside another piece's material now)
+                if !dropped && super::breakthrough::moved_skin_lost(&result, &moved_skin)? {
                     let what = crate::error::offset::Unsoundness::NotManifoldSolid;
                     return Err(SolidError::offset(
                         OP_EXTENDED,
@@ -3283,8 +3313,14 @@ impl OffsetExecutive {
             // the open face's copy comes out with a wrong outline, the pocket stays solid and
             // nothing else says so. Points that every correct shell hollows are tried against
             // the regions kept (`cavity::solid_where_hollow`); where one is solid, the body is
-            // refused, as it was before such a face was rebuilt.
-            if self.rebuilt_with_seam
+            // refused, as it was before such a face was rebuilt. (solidcraft#36213) So is an inset
+            // of a body with a ball's zone in a round: where the round's corner stands on the
+            // cavity's own end wall, that wall cuts a sliver off the zone, the merge closes only
+            // the sliver, and the difference gave the body back unhollowed.
+            if (self.rebuilt_with_seam
+                || (self.inset()
+                    && (!self.round_ends.faces.is_empty()
+                        || super::cavity::has_ball_zone(original)?)))
                 && manifold_ok
                 && self.operation() == OffsetOperation::SolidOffset
                 && brep_is_manifold_solid(original)?
@@ -4413,7 +4449,8 @@ impl OffsetExecutive {
         // (`eliminate_closed_bands`)
         if self.is_collapsed_face(id)
             && (self.operation() == OffsetOperation::LocalOperation
-                || self.eliminated_bands.iter().any(|&(f, _)| f == id))
+                || self.eliminated_bands.iter().any(|&(f, _)| f == id)
+                || self.round_ends.faces.contains(&id))
         {
             return Ok(());
         }
@@ -5500,6 +5537,17 @@ pub fn local_operation_simple(
     faces: &[FaceId],
     surfaces: Vec<crate::surface::surface::Surface>,
 ) -> Result<()> {
+    local_operation_simple_for_thread(kernel, b, faces, surfaces, false).map(drop)
+}
+
+/// [`local_operation_simple`], and whether it moved a skin of the body over another whole
+/// ([`OffsetExecutive::skin_swallowed`]): the faces moved may then be gone.
+pub(crate) fn local_operation_simple_swallowing(
+    kernel: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    surfaces: Vec<crate::surface::surface::Surface>,
+) -> Result<bool> {
     local_operation_simple_for_thread(kernel, b, faces, surfaces, false)
 }
 
@@ -5509,11 +5557,11 @@ pub(crate) fn local_operation_simple_for_thread(
     faces: &[FaceId],
     surfaces: Vec<crate::surface::surface::Surface>,
     rounded_seam_joined: bool,
-) -> Result<()> {
+) -> Result<bool> {
     if crate::topology::brep::local_operation::contract_complete_cone(kernel, b, faces, &surfaces)?
         .is_some()
     {
-        return Ok(());
+        return Ok(false);
     }
     let saved_key = b.key();
     b.set_key(attributes::original_key(EntityRef::Brep(BrepId::from_index(0))).key);
@@ -6106,13 +6154,29 @@ fn shell_cutting_necks(
     else {
         return Ok(None);
     };
-    match super::isolated::shell_offset(kernel, &mut source, options, &open, false, notifications) {
+    match super::isolated::shell_offset(
+        kernel,
+        &mut source,
+        options,
+        &open,
+        false,
+        LoopGaps::default(),
+        notifications,
+    ) {
         Ok(made) if brep_is_manifold_solid(&made)? => Ok(Some(made)),
         Err(e) if e.is_cancelled() => Err(e),
         _ => Ok(None),
     }
 }
 
+/// The offset of a shell ([`run_shell_offset_closing`]). (Not upstream, solidcraft#37182) A
+/// sharp inward shell of a solid whose offset faces do not merge, a corner needing a tolerance
+/// that reaches another one, is offset again with the narrow gaps in their loops closed too
+/// ([`LoopGaps::PastTolerance`]). Where that does not make a solid, the first refusal stands.
+///
+/// # Errors
+///
+/// Those of the first offset; a cancellation, or the work budget spent, of the second.
 fn run_shell_offset(
     kernel: &mut Kernel,
     original: &mut Brep,
@@ -6120,6 +6184,53 @@ fn run_shell_offset(
     faces: &[FaceId],
     notifications: &mut OffsetNotifications<'_>,
     splits: OpenSplits,
+) -> Result<Brep> {
+    let refused = match run_shell_offset_closing(
+        kernel,
+        original,
+        options,
+        faces,
+        notifications,
+        splits,
+        LoopGaps::default(),
+    ) {
+        Err(e)
+            if options.offset.distance < 0.0
+                && options.offset.extend_convex_edges
+                && matches!(
+                    e.boolean_failure(),
+                    Some(BooleanFailure::MergedVertexReaches { .. })
+                )
+                && brep_is_manifold_solid(original)? =>
+        {
+            e
+        }
+        made => return made,
+    };
+    match run_shell_offset_closing(
+        kernel,
+        original,
+        options,
+        faces,
+        notifications,
+        splits,
+        LoopGaps::PastTolerance,
+    ) {
+        Ok(made) if brep_is_manifold_solid(&made)? => Ok(made),
+        Err(e) if e.is_cancelled() => Err(e),
+        _ => Err(refused),
+    }
+}
+
+/// One run of [`run_shell_offset`], closing the `gaps` in the offset faces' loops.
+fn run_shell_offset_closing(
+    kernel: &mut Kernel,
+    original: &mut Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+    notifications: &mut OffsetNotifications<'_>,
+    splits: OpenSplits,
+    gaps: LoopGaps,
 ) -> Result<Brep> {
     // Both a consumed protrusion and a chart seam crossed by an expanding bore
     // change the cavity's boundary, not the skin shell_difference subtracts from.
@@ -6153,7 +6264,9 @@ fn run_shell_offset(
         })?;
         let seams = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
         let triangles = !open.is_empty() && chart_planar_triangles(kernel, &mut source, &open)?;
-        (was_clipped || joined || sharpened || seams || triangles)
+        // (a second run is made apart from the caller's stores, which the first one wrote to)
+        let again = gaps != LoopGaps::default();
+        (was_clipped || joined || sharpened || seams || triangles || again)
             .then_some((source, open, triangles))
     } else {
         None
@@ -6185,6 +6298,7 @@ fn run_shell_offset(
         options,
         &open,
         triangles,
+        gaps,
         notifications,
     )
 }

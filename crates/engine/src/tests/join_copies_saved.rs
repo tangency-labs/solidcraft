@@ -78,6 +78,35 @@ fn a_bored_ring_shelled_by_0_69_0_takes_a_thicker_wall() {
     assert!(rel(volume(&mut s), 1_758.538_541_355) < 1e-9, "thicker: {}", volume(&mut s));
 }
 
+/// #37901: `patterned-combine-skip-refused-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli
+/// run --save --allow-errors`): a 40 x 50 x 3 plate (6000 mm³), a 30 x 2 x 12 wall (720 mm³) joined
+/// to it by a Combine that does not keep its tools, and both patterned four times with the second
+/// copy skipped. 0.69.0 refused the pattern, as the Combine had taken the wall it looked for, so
+/// the file keeps the plate with its own wall: 6720 mm³. Opened, it is shown as saved, the rebuild
+/// says the plate came out differently and keeps it, and Undo shows the pattern: the plate with its
+/// wall and copies 3 and 4 joined, 6000 + 3 x 720 = 8160 mm³, and those two copies of the wall,
+/// 720 mm³ each, as bodies of their own.
+#[test]
+fn a_patterned_combine_with_a_skipped_copy_refused_by_0_69_0_builds_when_opened() {
+    let error = |s: &Session| s.model.results.iter().find_map(|r| r.error.clone());
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/patterned-combine-skip-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let refused = error(&s);
+    assert!(refused.as_deref().is_some_and(|e| e.contains("a tool of K")), "0.69.0 refused it: {refused:?}");
+    let plate = |s: &mut Session| volumes(s).last().copied().unwrap();
+    assert!(rel(plate(&mut s), 6720.0) < 1e-9, "shown as saved: {}", plate(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Base came out differently"), "{said}");
+    assert_eq!(error(&s), None, "the pattern builds now");
+    assert!(rel(plate(&mut s), 6720.0) < 1e-9, "kept as saved: {}", plate(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(error(&s), None);
+    let rebuilt = volumes(&mut s);
+    let want = [720.0, 720.0, 8160.0];
+    assert!(rebuilt.len() == 3 && rebuilt.iter().zip(want).all(|(got, want)| rel(*got, want) < 1e-9), "{rebuilt:?} against {want:?}");
+}
+
 /// Where the hub and the rim of a spoked wheel are: the name each has and how far up it was moved.
 fn hub_and_rim(s: &Session) -> [(String, f64); 2] {
     let state = s.model.state();
@@ -187,24 +216,138 @@ fn a_wheel_saved_by_0_69_0_without_its_model_names_the_step_to_check() {
 }
 
 /// #37253: `spoked-wheel-19-0.69.0.sc`, the same wheel with 19 spokes. 0.69.0 missed that they touch the
-/// hub, kept hub and rim as one body and moved both; here they are two, so no piece has the shape
-/// `Wheel` was saved with. The body is kept as saved, the join and the pattern store the names the
-/// rebuild gives the pieces, and the step to check is said. The spokes' height then changes behind the kept body, which is said too.
+/// hub, and kept hub and rim as one body, which the move takes along whole. The join and the pattern
+/// store that they keep one body, so it opens as it was saved, says so, and follows an edit as 0.69.0
+/// did. Use Rebuilt Body makes them two, as in a new design, in one undo step.
 #[test]
-fn a_wheel_0_69_0_saved_as_one_body_is_kept_and_names_the_step_to_check() {
+fn a_wheel_0_69_0_saved_as_one_body_stays_one_until_it_is_separated() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-19-0.69.0.sc");
     let mut window = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut window, "doc.open", json!({"path": path}));
     let said = window.settle_recheck(true).join(" ");
-    assert!(said.contains("Wheel came out differently") && said.contains("check that Mv, made on one of them"), "{said}");
-    for f in window.doc.features.iter().filter(|f| ["J", "Pat"].contains(&f.name.as_str())) {
-        assert_eq!(f.name_kept_by.as_ref().map(Vec::len), Some(1), "{}: {:?}", f.name, f.name_kept_by);
-    }
-    let wheels: Vec<f64> = window.model.state().bodies.iter().filter(|b| b.name.starts_with("Wheel")).filter_map(|b| b.volume()).collect();
+    assert!(said.contains(&format!("Wheel {}", crate::cmd::KEPT_AS_ONE)) && !said.contains("came out differently"), "{said}");
+    assert!(window.kept_as_saved().is_empty() && !window.document_differs(), "nothing to save");
+    let wheels =
+        |s: &Session| -> Vec<f64> { s.model.state().bodies.iter().filter(|b| b.name.starts_with("Wheel")).filter_map(|b| b.volume()).collect() };
+    let is = |s: &Session, want: &[f64]| {
+        let got = wheels(s);
+        assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| rel(*a, *b) < 1e-6), "{got:?} against {want:?}");
+    };
     // Hub and rim as one: pi 12^2 3 and the rim with its 19 spokes.
-    assert!(wheels.len() == 1 && rel(wheels[0], 9641.257) < 1e-6, "{wheels:?}");
-    let reply = run(&mut window, "timeline.edit", json!({"feature": "SpokeF", "set": {"height": 2.4}}));
-    assert!(reply["warnings"].to_string().contains("Wheel is kept as it was saved"), "{reply}");
+    is(&window, &[9641.257]);
+    // 0.69.0 gives 9447.497 for the same edit of the same file.
+    run(&mut window, "timeline.edit", json!({"feature": "SpokeF", "set": {"height": 2.4}}));
+    is(&window, &[9447.497]);
+    run(&mut window, "edit.undo", json!({}));
+    is(&window, &[9641.257]);
+
+    // Saved and opened again it is one body still, with nothing more to say.
+    let dir = tempfile::tempdir().unwrap();
+    let again = dir.path().join("wheel.sc");
+    run(&mut window, "file.save_as", json!({"path": again}));
+    let mut second = Session::default();
+    let reply = run(&mut second, "doc.open", json!({"path": again}));
+    assert!(!reply.to_string().contains(crate::cmd::KEPT_AS_ONE) && second.settle_recheck(true).is_empty(), "{reply}");
+    is(&second, &[9641.257]);
+
+    // Turned off, the hub is a body of its own: pi 12^2 3 less what the spokes' ends take of it. The rim,
+    // the larger piece, keeps the name, as in a new design.
+    let steps = second.undo.len();
+    assert_eq!(second.rebuilt_to_use(), ["Wheel"]);
+    let reply = run(&mut second, "timeline.use_rebuilt", json!({"bodies": ["Wheel"]}));
+    assert_eq!((&reply["bodies"], &reply["deleted"]), (&json!(["Wheel"]), &json!([])), "{reply}");
+    is(&second, &[8284.0894, 1357.168]);
+    assert!(second.rebuilt_to_use().is_empty());
+    assert_eq!(second.undo.len(), steps + 1, "one undo step");
+    // The pieces keep their names when only the count changes, then and once saved.
+    let named = hub_and_rim(&second).map(|(name, _)| name);
+    let apart = dir.path().join("apart.json");
+    run(&mut second, "file.save_as", json!({"path": apart}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": apart}));
+    for s in [&mut second, &mut reopened] {
+        for count in [20, 18] {
+            run(s, "timeline.edit", json!({"feature": "Pat", "set": {"pattern.count": count}}));
+            assert_eq!(hub_and_rim(s).map(|(name, _)| name), named, "{count} spokes");
+            run(s, "edit.undo", json!({}));
+        }
+    }
+    run(&mut second, "edit.undo", json!({}));
+    is(&second, &[9641.257]);
+}
+
+/// #37253: joins the user asked for one body in an older build, which stored no record, are not taken for
+/// ones kept so because they were saved so: Use Rebuilt Body refuses alone, and beside a wheel that
+/// is kept as one, separates only the wheel. Neither is one whose Touching was changed and set back.
+#[test]
+fn joins_the_user_asked_for_one_body_stay_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let boxes = |s: &mut Session| {
+        run(s, "solid.box", json!({"corner": [100, 0, 100], "length": 10, "width": 10, "height": 10, "body_name": "A"}));
+        run(s, "solid.box", json!({"corner": [110, 10, 100], "length": 10, "width": 10, "height": 10, "body_name": "B"}));
+        run(s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join", "touching": "one_body", "name": "Edge"}));
+    };
+    let volumes = |s: &Session, name: &str| -> Vec<f64> {
+        s.model.state().bodies.iter().filter(|b| b.name.starts_with(name)).filter_map(|b| b.volume()).map(f64::round).collect()
+    };
+    // As an older build saved it: no record, and no word that its joins are settled.
+    let mut made = Session::default();
+    boxes(&mut made);
+    let mut doc = (*made.doc).clone();
+    doc.feature_mut(3).unwrap().name_kept_by = None;
+    doc.pieces_named_before = true;
+    let path = dir.path().join("boxes.json");
+    std::fs::write(&path, doc.to_json()).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(volumes(&s, "A"), [2000.0]);
+    assert!(s.rebuilt_to_use().is_empty() && s.one_body_as_saved(3).is_empty());
+    let refused = s.execute("timeline.use_rebuilt", &json!({})).unwrap_err().to_string();
+    assert!(refused.contains("no body of this design is kept as it was saved"), "{refused}");
+    assert_eq!(volumes(&s, "A"), [2000.0]);
+
+    let wheel = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-19-0.69.0.sc");
+    let mut window = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut window, "doc.open", json!({"path": wheel}));
+    window.settle_recheck(true);
+    boxes(&mut window);
+    let edge = window.doc.features.iter().find(|f| f.name == "Edge").unwrap().id;
+    window.doc_mut().feature_mut(edge).unwrap().name_kept_by = None;
+    let both = dir.path().join("both.sc");
+    run(&mut window, "file.save_as", json!({"path": both}));
+    let mut again = Session::default();
+    run(&mut again, "doc.open", json!({"path": both}));
+    assert_eq!(again.rebuilt_to_use(), ["Wheel"], "saved and opened again");
+    run(&mut again, "timeline.use_rebuilt", json!({}));
+    assert_eq!((volumes(&again, "Wheel").len(), volumes(&again, "A")), (2, vec![2000.0]));
+
+    // The user's own choice from then on.
+    for touching in ["separate", "one_body"] {
+        for join in ["J", "Pat"] {
+            run(&mut window, "timeline.edit", json!({"feature": join, "set": {"touching": touching}}));
+        }
+    }
+    assert!(volumes(&window, "Wheel").len() == 1 && window.rebuilt_to_use().is_empty());
+}
+
+/// The same wheel is one body as a script reads it. Linked into an assembly, a body of several pieces
+/// is a body for each, as in 0.69.0, and the move has taken both along.
+#[test]
+fn a_wheel_0_69_0_saved_as_one_body_moves_whole_in_a_script_and_in_an_assembly() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-19-0.69.0.sc");
+    let (script, said) = Session::opened_container_at(&std::fs::read(&path).unwrap(), path.to_str().unwrap(), Default::default(), true).unwrap();
+    assert!(said.iter().any(|w| w.contains(crate::cmd::KEPT_AS_ONE)), "{said:?}");
+    let mut assembly = Session::default();
+    let reply = run(&mut assembly, "component.insert_design", json!({"path": path}));
+    assert!(!reply.to_string().contains("Wheel into") && !reply.to_string().contains(crate::cmd::KEPT_AS_ONE), "{reply}");
+    for (read, s, want) in [("script", &script, vec![9641.257]), ("assembly", &assembly, vec![1357.168, 8284.0894])] {
+        let state = s.model.state();
+        let wheels: Vec<(f64, f64)> =
+            state.bodies.iter().filter(|b| b.name.starts_with("Wheel")).map(|b| (b.volume().unwrap(), b.measure().unwrap().bbox.min.y)).collect();
+        assert_eq!(wheels.len(), want.len(), "{read}: {wheels:?}");
+        // Lifted by 10 from y = 0.
+        assert!(wheels.iter().zip(want).all(|((v, y), want)| rel(*v, want) < 1e-6 && (y - 10.0).abs() < 1e-6), "{read}: {wheels:?}");
+    }
 }
 
 /// #37253: a file with no room for the state after the pattern doesn't say which piece had which name
@@ -442,6 +585,224 @@ fn a_wheel_whose_names_could_not_be_told_keeps_them_when_only_the_count_changes(
                 run(&mut opened, "edit.undo", json!({}));
                 same(&opened, "undone");
             }
+        }
+    }
+}
+
+/// The document of a fixture alone, as a `.json` design in `dir`, and that fixture's path.
+fn without_its_model(dir: &std::path::Path, fixture: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(&path).unwrap())).unwrap();
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("document.json").unwrap(), &mut text).unwrap();
+    let plain = dir.join("wheel.json");
+    std::fs::write(&plain, text).unwrap();
+    (plain, path)
+}
+
+/// Whether the join and the pattern of a wheel both store which piece keeps the name.
+fn names_stored(s: &Session) -> bool {
+    let mut splits = s.doc.features.iter().filter(|f| ["J", "Pat"].contains(&f.name.as_str()));
+    splits.all(|f| f.name_kept_by.as_ref().is_some_and(|kept| kept.len() == 1))
+}
+
+/// #37253: a design with no saved bodies, opened a second time, takes the model this build kept at the
+/// first. The step to check is said again and the names are stored, in a window's steps and by
+/// `doc.open`, so once saved they stay when the count changes.
+#[test]
+fn a_wheel_opened_again_from_the_model_kept_here_stores_its_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let (plain, _) = without_its_model(dir.path(), "spoked-wheel-9-0.69.0.sc");
+    let mut first = Session::default();
+    run(&mut first, "doc.open", json!({"path": plain}));
+    assert!(names_stored(&first));
+    crate::wait_for_kept_designs();
+    for stepped in [true, false] {
+        let mut s = Session::default();
+        let reply = if stepped {
+            let steps = crate::OpenSteps::start(&json!({"path": plain}), Default::default()).unwrap().expect("a design");
+            assert!(steps.done(), "the kept model is taken");
+            steps.finish(&mut s).unwrap()
+        } else {
+            run(&mut s, "doc.open", json!({"path": plain}))
+        };
+        assert!(reply["warnings"].to_string().contains("check that Mv, made on one of them"), "stepped {stepped}: {reply}");
+        assert!(names_stored(&s) && !s.is_dirty() && s.undo.is_empty(), "stepped {stepped}");
+        let again = dir.path().join(format!("again-{stepped}.json"));
+        run(&mut s, "file.save_as", json!({"path": again}));
+        let mut reopened = Session::default();
+        let reply = run(&mut reopened, "doc.open", json!({"path": again}));
+        assert!(reply.get("warnings").is_none(), "{reply}");
+        let before = hub_and_rim(&reopened).map(|(name, _)| name);
+        for count in [10, 8] {
+            run(&mut reopened, "timeline.edit", json!({"feature": "Pat", "set": {"pattern.count": count}}));
+            assert_eq!(hub_and_rim(&reopened).map(|(name, _)| name), before, "stepped {stepped}, {count} spokes");
+        }
+    }
+}
+
+/// #37253: a design rebuilt beside the window that has no saved body to keep. The file's model
+/// that only says the names (as one saved while its checks ran does) gives them, with nothing to say. With none, the step to check is said. The names are stored each time, and by a save when
+/// the rebuild was dropped.
+#[test]
+fn a_rebuild_with_no_body_to_keep_stores_the_names_of_the_pieces() {
+    use crate::cmd::open_saved_model::Recheck;
+    let dir = tempfile::tempdir().unwrap();
+    let (_, path) = without_its_model(dir.path(), "spoked-wheel-9-0.69.0.sc");
+    let bytes = std::fs::read(&path).unwrap();
+    let stale = || solidcraft_io::read_design_with_stale_model(&bytes).unwrap().1;
+    let mut unchecked = stale();
+    unchecked.records["unchecked"] = json!(true);
+    for (names, sure) in [(Some(stale()), true), (Some(unchecked), true), (None, false)] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        s.recheck = Recheck::start_named(s.doc.clone(), names.map(std::sync::Arc::new), s.model.state(), s.validation());
+        let said = s.settle_recheck(true).join(" ");
+        assert_eq!(said.contains("check that Mv, made on one of them"), !sure, "{said}");
+        let records: Vec<_> = s.doc.features.iter().map(|f| (&f.name, &f.name_kept_by)).collect();
+        assert!(names_stored(&s) && !s.doc.pieces_named_before, "sure {sure}, before {}: {records:?}", s.doc.pieces_named_before);
+        if sure {
+            let [(hub, low), (rim, up)] = hub_and_rim(&s);
+            assert!(said.is_empty() && !s.is_dirty(), "{said}");
+            assert!(hub == "Wheel (1)" && low.abs() < 1e-6 && rim == "Wheel" && (up - 10.0).abs() < 1e-6, "hub {hub} at {low}, rim {rim} at {up}");
+        }
+    }
+    let mut dropped = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut dropped, "doc.open", json!({"path": path}));
+    dropped.drop_recheck();
+    run(&mut dropped, "file.save_as", json!({"path": dir.path().join("dropped.sc")}));
+    assert!(names_stored(&dropped) && !dropped.doc.pieces_named_before);
+}
+
+/// #37253: joins switched on again while the design is still rebuilt beside the window split no body in
+/// that rebuild. The one after it says the step to check, once, and stores their names.
+#[test]
+fn joins_switched_on_before_the_rebuild_ends_store_the_names_of_the_pieces() {
+    use crate::cmd::open_saved_model::Recheck;
+    let dir = tempfile::tempdir().unwrap();
+    let (_, path) = without_its_model(dir.path(), "spoked-wheel-9-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    s.drop_recheck();
+    let on = |s: &mut Session, on: bool| {
+        for join in ["J", "Pat"] {
+            run(s, "timeline.suppress", json!({"feature": join, "suppressed": !on}));
+        }
+    };
+    on(&mut s, false);
+    s.recheck = Recheck::start_named(s.doc.clone(), None, s.model.state(), s.validation());
+    assert!(s.rechecking() && s.doc.pieces_named_before);
+    on(&mut s, true);
+    let said = s.settle_recheck(true).join(" ");
+    assert_eq!(said.matches("check that Mv, made on one of them").count(), 1, "{said}");
+    assert!(names_stored(&s) && !s.doc.pieces_named_before);
+    assert!(s.undo.iter().all(|step| !step.doc.pieces_named_before));
+}
+
+/// #37253: a design the first build that stores the names saved without them is looked at again, and
+/// one it saved with them is left alone, with nothing said.
+#[test]
+fn a_wheel_saved_without_its_names_by_the_first_build_that_stores_them_gets_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (plain, _) = without_its_model(dir.path(), "spoked-wheel-9-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": plain}));
+    let saved = dir.path().join("saved.json");
+    run(&mut s, "file.save_as", json!({"path": saved}));
+    let mut design: serde_json::Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    // Format 101 while it was pending, as that build wrote it: with every change but the one that
+    // settles the names (`join-piece-names-settled`). It says so before and after a release numbers it.
+    design["format"] = json!(solidcraft_doc::format::format_string(101));
+    design["format_pending"] = json!([
+        "design-notes",
+        "edit-face-driven",
+        "hole-reference-length-in-design-unit",
+        "joins-saved-as-one",
+        "kicad-stackup-dimensions",
+        "loft-section-loop-3d",
+        "numbered-edge-link-planes",
+        "rib-copy-side",
+        "scale-turned-directions",
+        "sketch-3d-blend-follows",
+        "sketch-copy-visibility",
+        "sketch-group-text",
+        "surface-chamfer-up",
+        "tangent-draft",
+    ]);
+    // With both records, with the pattern's alone (the join's came out of the later one), with none.
+    for (without, stored) in [(None, true), (Some("J"), true), (Some("Pat"), false)] {
+        for f in design["features"].as_array_mut().unwrap() {
+            if without.is_some_and(|name| f["name"] == name) {
+                f.as_object_mut().unwrap().remove("name_kept_by");
+            }
+        }
+        let first = dir.path().join(format!("first-{}.json", without.unwrap_or("both")));
+        std::fs::write(&first, design.to_string()).unwrap();
+        let mut opened = Session::default();
+        let reply = run(&mut opened, "doc.open", json!({"path": first}));
+        assert_eq!(reply["warnings"].to_string().contains("check that Mv, made on one of them"), !stored, "{reply}");
+        assert!(names_stored(&opened) && !opened.is_dirty());
+    }
+}
+
+/// #37253: a design saved while its checks still ran (right after a STEP file was inserted, say) keeps
+/// the names it was saved with as any other does, in a window's `doc.open` and in its steps: nothing is
+/// said or unsaved, and once saved the Move stays on the rim when the count changes.
+#[test]
+fn a_wheel_saved_while_its_checks_ran_keeps_the_name_and_the_move_on_the_rim() {
+    use std::io::{Read as _, Write as _};
+    let dir = tempfile::tempdir().unwrap();
+    let (_, path) = without_its_model(dir.path(), "spoked-wheel-9-0.69.0.sc");
+    let mut from = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(path).unwrap())).unwrap();
+    let mut to = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut marked = false;
+    for i in 0..from.len() {
+        let mut entry = from.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if name == "cache/model.json" {
+            let mut manifest: serde_json::Value = serde_json::from_slice(&data).unwrap();
+            manifest["model"]["unchecked"] = json!(true);
+            data = serde_json::to_vec(&manifest).unwrap();
+            marked = true;
+        }
+        to.start_file(name, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
+        to.write_all(&data).unwrap();
+    }
+    assert!(marked);
+    let bytes = to.finish().unwrap().into_inner();
+    let (_, stale) = solidcraft_io::read_design_with_stale_model(&bytes).unwrap();
+    assert!(stale.is_unchecked());
+    let path = dir.path().join("early.sc");
+    std::fs::write(&path, bytes).unwrap();
+    let on_the_rim = |s: &Session, when: &str| {
+        let [(hub, low), (rim, up)] = hub_and_rim(s);
+        assert!(
+            hub == "Wheel (1)" && low.abs() < 1e-6 && rim == "Wheel" && (up - 10.0).abs() < 1e-6,
+            "{when}: hub {hub} at {low}, rim {rim} at {up}"
+        );
+    };
+    for stepped in [false, true] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        if stepped {
+            let mut steps = crate::OpenSteps::start(&json!({"path": path}), Default::default()).unwrap().expect("a design");
+            while steps.step() {}
+            steps.finish(&mut s).unwrap();
+        } else {
+            run(&mut s, "doc.open", json!({"path": path}));
+        }
+        assert!(s.rechecking(), "stepped {stepped}: rebuilt beside the window");
+        let said = s.settle_recheck(true);
+        assert!(said.is_empty() && !s.is_dirty() && s.undo.is_empty(), "stepped {stepped}: {said:?}");
+        on_the_rim(&s, "opened");
+        let again = dir.path().join(format!("again-{stepped}.json"));
+        run(&mut s, "file.save_as", json!({"path": again}));
+        let mut reopened = Session::default();
+        run(&mut reopened, "doc.open", json!({"path": again}));
+        for count in [10, 8] {
+            run(&mut reopened, "timeline.edit", json!({"feature": "Pat", "set": {"pattern.count": count}}));
+            on_the_rim(&reopened, &format!("stepped {stepped}, {count} spokes"));
         }
     }
 }

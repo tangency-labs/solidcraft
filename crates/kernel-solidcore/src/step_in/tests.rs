@@ -504,6 +504,73 @@ fn a_ring_cut_flat_imports_as_the_torus_less_the_cap_its_one_loop_bounds() {
     assert!((m.volume - volume).abs() < 0.06, "volume {} vs {volume}", m.volume);
 }
 
+/// The same ring with its flat's plane a hair off the edge round it (#39138), further than the
+/// 1e-5 mm the file states allows an exact pcurve: moved along x either way, or turned about y.
+/// The flat's loop still runs the way it did, so the ring is still the rest of the torus; from
+/// 5e-6 mm on it came in as the piece ground off, 131.04 mm³. The flat lies in a box of 19.6 × 8
+/// mm, so moving it by `off` changes the volume by less than 160 × `off`, on top of the 0.06 mm³
+/// the file's spline is off by.
+///
+/// Written with the torus's loop the other way round, the faces disagree about the edge they
+/// share, and the ring is still read as the piece.
+#[test]
+fn a_ring_whose_flat_lies_a_hair_off_its_edge_is_still_the_ring() {
+    use std::f64::consts::PI;
+    let file = include_str!("../../../../tests/step-regressions/torus_ring_flat_one_loop.step");
+    let piece = 131.036_361_658_9;
+    let ring = 2.0 * PI * PI * 20.0 * 25.0 - piece;
+    let volume = |what: &str, text: &str| {
+        let imp = step_import(text).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(imp.bodies.len(), 1, "{what}: {:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "{what}: {:?}", imp.warnings);
+        let turned = imp.warnings.iter().any(|w| w.contains("turned over"));
+        (measure(&imp.bodies[0].body).unwrap_or_else(|e| panic!("{what}: {e}")).volume, turned)
+    };
+    let (at, along) = ("#138=CARTESIAN_POINT('',(23.0,0.0,0.0));", "#139=DIRECTION('',(1.0,0.0,0.0));");
+    let backwards = ("#144=ORIENTED_EDGE('',*,*,#134,.F.);", "#144=ORIENTED_EDGE('',*,*,#134,.T.);");
+    assert!([at, along, backwards.0].iter().all(|line| file.contains(line)));
+    for off in [1e-6, 5e-6, 1e-5, 1e-4, 1e-3, 3e-3] {
+        for x in [23.0 - off, 23.0 + off] {
+            let moved = file.replace(at, &format!("#138=CARTESIAN_POINT('',({x:?},0.0,0.0));"));
+            let near = 0.06 + 160.0 * off;
+            let (got, turned) = volume(&format!("flat at {x}"), &moved);
+            assert!((got - ring).abs() < near && !turned, "flat at {x}: {got} for {ring}");
+            let (got, _) = volume(&format!("flat at {x}, backwards"), &moved.replace(backwards.0, backwards.1));
+            assert!((got - piece).abs() < near, "flat at {x}, its loop backwards on the ring: {got} for {piece}");
+        }
+    }
+    for lean in [1e-5, 1e-4] {
+        let leaning = file.replace(along, &format!("#139=DIRECTION('',(1.0,0.0,{lean:?}));"));
+        let (got, turned) = volume(&format!("flat leaning {lean}"), &leaning);
+        assert!((got - ring).abs() < 0.06 + 160.0 * 4.0 * lean && !turned, "flat leaning {lean}: {got} for {ring}");
+    }
+}
+
+/// So is a ball's flat (#39138): the ball of radius 5 cut at z = 3 with its axis along x or y,
+/// where only the flat tells which side of the circle the ball is on, its plane up to 3e-3 mm off
+/// the circle. It came in as the cap, 52π/3 mm³, for 448π/3. Moving the flat by `off` changes the
+/// volume by its area times that, 16π × `off`.
+#[test]
+fn a_ball_whose_flat_lies_a_hair_off_its_edge_is_still_the_ball() {
+    use std::f64::consts::PI;
+    let ball = 448.0 * PI / 3.0;
+    for (what, axis, reference) in [("x", "1.,0.,0.", "0.,0.,1."), ("y", "0.,1.,0.", "1.,0.,0."), ("z", "0.,0.,1.", "1.,0.,0.")] {
+        let text = ball_cut_flat("0.,0.,1.", ".T.", ".F.", axis, reference);
+        let plane = "#5=PLANE('',#4);";
+        assert!(text.contains(plane));
+        for off in [-3e-3_f64, -1e-4, -1e-5, 1e-5, 1e-4, 3e-3] {
+            let moved = text.replace(
+                plane,
+                &format!("#90=CARTESIAN_POINT('',(0.,0.,{:?}));\n#91=AXIS2_PLACEMENT_3D('',#90,#2,#3);\n#5=PLANE('',#91);", 3.0 + off),
+            );
+            let imp = step_import(&moved).unwrap_or_else(|e| panic!("{what}, {off}: {e}"));
+            assert!(imp.bodies.len() == 1 && imp.bodies[0].closed, "{what}, {off}: {:?}", imp.warnings);
+            let got = measure(&imp.bodies[0].body).unwrap_or_else(|e| panic!("{what}, {off}: {e}")).volume;
+            assert!((got - ball).abs() < 1e-3 + 16.0 * PI * off.abs() * 1.01, "{what}, {off}: {got} for {ball}");
+        }
+    }
+}
+
 /// The same on a sphere (#25090): a ball of radius 5 cut flat by the plane z = 3, written as the
 /// flat disc of radius 4 and the rest of the sphere sharing the disc's circle. With the sphere's
 /// axis along x or y the circle winds round neither its axis nor a pole, so the sphere face is
@@ -1695,6 +1762,79 @@ fn a_ball_with_holes_clear_of_its_seam_written_with_a_pole_vertex_loop_imports_w
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// #38243: a whole ball of radius 6 joined from two parts, its wide face bounded by a loop through
+/// both poles of its sphere and by a `VERTEX_LOOP` at a point that is no pole of it (the pole of
+/// the sphere of the face beside it, whose axis is x). The point has no extent and takes nothing
+/// from the face, but the face was read as the rest of the ball, and the body had no volume.
+///
+/// The wide face runs from the meridian at longitude 0, through (6, 0, 0), to the one at 210° or
+/// 225°; the rest of the ball is one face, or two that meet along the great circle through
+/// (6, 0, 0) square to (0, −√3/2, 1/2). That circle's plane is z = √3·y, and the meridian at 225°
+/// has x = y, so they cross at (−a, −a, −√3·a) with 5a² = 36: a = 6/√5. Whatever the cuts, the
+/// ball is 4/3·π·6³ = 288π and its surface 4π·6² = 144π. Longitudes 90° and 180° are both on the
+/// wide face, so the point may be at either; without it the file reads the same.
+///
+/// The area is held to the file's precision, 1e-3 mm. Every edge is a meridian of its faces'
+/// spheres, whose trim is exact, but for the far one on the sphere beside, whose axis x it does not
+/// meet. Its trim there is fitted to within that precision, so along its length, 6π, it can give or
+/// take 1e-3·6π = 0.0188 mm² of the surface, 4.2e-5 of it.
+#[test]
+fn a_ball_whose_face_has_a_point_off_its_poles_for_a_bound_imports_whole() {
+    use std::f64::consts::{FRAC_1_SQRT_2, PI};
+    let (r, half, root) = (6.0_f64, 0.5_f64, 3.0_f64.sqrt() / 2.0);
+    let a = r / 5.0_f64.sqrt();
+    let file = |split: bool, point: Option<[f64; 3]>| {
+        let mut w = Entities::default();
+        let (north, south, east) = (w.vertex([0.0, 0.0, r]), w.vertex([0.0, 0.0, -r]), w.vertex([r, 0.0, 0.0]));
+        let circle = |w: &mut Entities, z: [f64; 3], x: [f64; 3]| {
+            let at = w.axis([0.0; 3], z, x);
+            w.add(format!("CIRCLE('',#{at},{r:?})"))
+        };
+        let edge = |w: &mut Entities, from: usize, to: usize, c: usize| w.add(format!("EDGE_CURVE('',#{from},#{to},#{c},.T.)"));
+        // The meridian at longitude 0, up from the south pole.
+        let near = circle(&mut w, [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+        let (low, high) = (edge(&mut w, south, east, near), edge(&mut w, east, north, near));
+        // The far one, down from the north pole: placed from the longitude across from it.
+        let (c, s) = if split { (FRAC_1_SQRT_2, FRAC_1_SQRT_2) } else { (root, half) };
+        let far = circle(&mut w, [s, -c, 0.0], [c, s, 0.0]);
+        let at = w.axis([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let beside = w.add(format!("SPHERICAL_SURFACE('',#{at},{r:?})"));
+        let at = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let sphere = w.add(format!("SPHERICAL_SURFACE('',#{at},{r:?})"));
+        let (mut faces, wide) = if split {
+            let corner = w.vertex([-a, -a, -2.0 * root * a]);
+            let across = circle(&mut w, [0.0, -root, half], [0.0, -half, -root]);
+            let cut = edge(&mut w, corner, east, across);
+            let (upper, lower) = (edge(&mut w, north, corner, far), edge(&mut w, corner, south, far));
+            let faces =
+                vec![w.face(&[(upper, true), (cut, true), (high, true)], beside), w.face(&[(lower, true), (low, true), (cut, false)], beside)];
+            (faces, vec![(lower, false), (upper, false), (high, false), (low, false)])
+        } else {
+            let down = edge(&mut w, north, south, far);
+            (vec![w.face(&[(down, true), (low, true), (high, true)], beside)], vec![(low, false), (down, false), (high, false)])
+        };
+        let uses: Vec<String> =
+            wide.iter().map(|&(e, o)| format!("#{}", w.add(format!("ORIENTED_EDGE('',*,*,#{e},.{}.)", if o { "T" } else { "F" })))).collect();
+        let l = w.add(format!("EDGE_LOOP('',({}))", uses.join(",")));
+        let mut bounds = format!("#{}", w.add(format!("FACE_OUTER_BOUND('',#{l},.T.)")));
+        if let Some(p) = point {
+            let v = w.vertex(p);
+            let l = w.add(format!("VERTEX_LOOP('',#{v})"));
+            bounds = format!("{bounds},#{}", w.add(format!("FACE_BOUND('',#{l},.T.)")));
+        }
+        faces.push(w.add(format!("ADVANCED_FACE('',({bounds}),#{sphere},.T.)")));
+        (w.solid(&faces), faces.len())
+    };
+    for split in [false, true] {
+        for point in [None, Some([-r, 0.0, 0.0]), Some([0.0, r, 0.0])] {
+            let (text, faces) = file(split, point);
+            assert_closed_solid(&text, faces, 288.0 * PI);
+            let area = measure(&step_import(&text).unwrap().bodies[0].body).unwrap().area;
+            assert!((area - 144.0 * PI).abs() < 1e-3 * PI * r, "in two: {split}, the point {point:?}: area {area}");
+        }
+    }
+}
+
 /// #34324: the same ball with neither a seam nor a vertex loop, its sphere's face bounded by the
 /// rims of its holes alone, each run clockwise about the outward normal. Such a face was taken for
 /// what one rim encloses, and the solid came in as the pieces cut out of the ball. One rim bounds
@@ -1846,6 +1986,101 @@ fn a_ball_with_holes_written_without_a_seam_imports_whole() {
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// #37949: a ball cut flat and with a hole right through it, its sphere's own axes turned away from
+/// the hole. A seam joins the hole's two rims into one loop, and which side of it the face is on
+/// was not found: the solid came in closed as the rest of the ball, 24,086 of 41,364 mm³ where the
+/// flat just clips one end of the hole and 0.147 of 2.936 mm³ where it misses it. It is the ball
+/// less the hole through its middle, (4/3) π (R² − r²)^(3/2), less the flat's cap, π h² (3R − h) / 3,
+/// whichever way the axes are turned (the 0.2 mm³ where the hole and the first flat overlap are
+/// within the tolerance here).
+#[test]
+fn a_ball_with_a_through_hole_and_a_flat_whose_axes_are_turned_imports_whole() {
+    use std::f64::consts::PI;
+    let whole = |ball: f64, hole: f64, flat: f64| {
+        let (inner, h) = (ball * ball - hole * hole, ball - flat);
+        4.0 / 3.0 * PI * inner * inner.sqrt() - PI * h * h * (3.0 * ball - h) / 3.0
+    };
+    let read = |text: &str, whole: f64, what: &str| {
+        let imp = step_import(text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{what}: {:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|w| w.contains("turned")), "{what}: {:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap();
+        assert!(imp.bodies[0].closed && rel(m.volume, whole) < 1e-4, "{what}: {} vs {whole}", m.volume);
+    };
+    let clipped = include_str!("../../../../tests/step-regressions/ball_through_hole_and_flat_axes_turned.step");
+    read(clipped, whole(25.0, 7.5, 9.214), "the flat clips the hole");
+    let beside = include_str!("../../../../tests/step-regressions/ball_through_hole_beside_flat_axes_turned.step");
+    let volume = whole(1.0, 0.3, 0.481);
+    read(beside, volume, "the flat misses the hole");
+    let (axis, x_axis) = (
+        "#115=DIRECTION('',(-0.5790056249621937,-0.22803613785108062,-0.7827847763568876));",
+        "#116=DIRECTION('',(0.26209627724066037,-0.9611894115803594,0.08614207173262904));",
+    );
+    assert!(beside.contains(axis) && beside.contains(x_axis));
+    for k in 0..24 {
+        // Axes all round the ball, each with an x axis square to it.
+        let (s, c) = (0.13 + 0.117 * f64::from(k)).det_sin_cos();
+        let (t, u) = (2.4 * f64::from(k)).det_sin_cos();
+        let turned = beside
+            .replace(axis, &format!("#115=DIRECTION('',({:?},{:?},{c:?}));", s * u, s * t))
+            .replace(x_axis, &format!("#116=DIRECTION('',({:?},{:?},{:?}));", c * u, c * t, -s));
+        read(&turned, volume, &format!("axes {k}"));
+    }
+}
+
+/// #39255: a ball of radius 10 with two holes of radius 2 side by side, one touching the sphere's
+/// seam and one across it. The seam runs from pole to pole, so it is the sphere's own; taken for a
+/// seam between rims, it was left out, and the ball came in as the two hole walls alone. A hole
+/// whose axis lies w from the centre takes 2√(R² − ρ²) at each distance ρ from the parallel through
+/// it, integrated over its disc: w = √20 and w = 4.
+#[test]
+fn a_ball_with_one_hole_touching_its_seam_and_one_across_it_imports_whole() {
+    let imp = step_import(include_str!("../../../../tests/step-regressions/ball_two_holes_one_touching_the_seam.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed && imp.warnings.is_empty(), "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(rel(m.volume, 3739.897664) < 1e-6, "{}", m.volume);
+    assert_eq!(m.faces, 3);
+}
+
+/// Balls whose seams between rims are more than one edge each: one seam in two edges end to end and
+/// one in three (a hole of radius 8.863 through a ball of radius 12.5, cut flat too), and one running on
+/// from the second rim to a dead end at the pole the sphere was drawn about (two flats facing each
+/// other). Both came in closed as the wrong side of the ball. By hand: the ball less the hole,
+/// (4/3) π (R² − r²)^(3/2), or the whole ball, less π h² (3R − h) / 3 for each flat, h = R −
+/// √(R² − r²) for a flat with a rim of radius r. The same wherever the file starts the loop.
+#[test]
+fn a_ball_whose_rims_are_joined_by_seams_of_several_edges_imports_whole() {
+    use std::f64::consts::PI;
+    let cap = |ball: f64, rim: f64| {
+        let h = ball - (ball * ball - rim * rim).sqrt();
+        PI * h * h * (3.0 * ball - h) / 3.0
+    };
+    let inner: f64 = 12.5 * 12.5 - 8.863207988483653 * 8.863207988483653;
+    let hole = 4.0 / 3.0 * PI * inner * inner.sqrt() - cap(12.5, 3.8318898139938735);
+    let flats = 4.0 / 3.0 * PI - cap(1.0, 0.5540088262701404) - cap(1.0, 0.8279239644406157);
+    for (what, text, whole) in [
+        (
+            "seams in two and three edges",
+            include_str!("../../../../tests/step-regressions/ball_through_hole_seams_in_two_and_three_edges.step"),
+            hole,
+        ),
+        ("a seam that runs on to a pole", include_str!("../../../../tests/step-regressions/ball_two_flats_seam_runs_on_to_a_pole.step"), flats),
+    ] {
+        // The sphere's loop is the longest.
+        let list = text.split("EDGE_LOOP('',(").skip(1).filter_map(|l| l.split(')').next()).max_by_key(|l| l.len()).unwrap();
+        let mut edges: Vec<&str> = list.split(',').collect();
+        for start in 0..edges.len() {
+            let imp = step_import(&text.replace(list, &edges.join(","))).unwrap();
+            assert_eq!(imp.bodies.len(), 1, "{what} from {start}: {:?}", imp.warnings);
+            assert!(!imp.warnings.iter().any(|w| w.contains("turned")), "{what} from {start}: {:?}", imp.warnings);
+            let m = measure(&imp.bodies[0].body).unwrap();
+            assert!(imp.bodies[0].closed && rel(m.volume, whole) < 1e-6, "{what} from {start}: {} vs {whole}", m.volume);
+            edges.rotate_left(1);
+        }
+    }
 }
 
 /// A ball of radius 5 squashed to 3/5 along its axis, a revolved ellipse, cut flat by planes
@@ -7596,6 +7831,25 @@ fn a_refused_solid_with_a_cavity_comes_in_as_surfaces() {
     kept.sort_unstable();
     assert_eq!(kept[..2], [15, 20], "{kept:?}");
     assert!(kept[2] > 1000, "the cavity's face: {kept:?}");
+}
+
+/// A ring of an elliptic tube (half-axes 1 and 0.6 mm, 3 mm from the axis) as two half-turn
+/// faces on one closed rational spline surface, each closed round the tube on a seam it uses
+/// twice. The seam runs half a turn round the tube from where the spline starts, once below and
+/// once above it. 0.69.1 read a trim one period off the spline's knots, and the ring came in
+/// closed with 32.3996 or 30.8401 mm³. By Pappus it has 2π · 3 · π · 1 · 0.6 mm³.
+#[test]
+fn an_elliptic_ring_whose_seam_is_opposite_its_splines_start_keeps_its_volume() {
+    let want = 3.6 * std::f64::consts::PI * std::f64::consts::PI;
+    for text in [
+        include_str!("../../../../tests/step-regressions/elliptic_ring_seam_opposite_spline_start.step"),
+        include_str!("../../../../tests/step-regressions/elliptic_ring_seam_opposite_spline_start_above.step"),
+    ] {
+        let imp = step_import(text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap();
+        assert!(rel(m.volume, want) < 1e-6, "volume {} vs {want}: {:?}", m.volume, imp.warnings);
+    }
 }
 
 /// A sector of a cylinder (radius 5, height 10) about z, `sweep` radians from `start` on the

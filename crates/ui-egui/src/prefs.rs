@@ -17505,6 +17505,9 @@ mod settings_search_tests {
                     (_, Some(row)) => row,
                 };
                 assert!(role != Role::CheckBox || node.label().is_none(), "page {page}: the checkbox \"{name}\" has no tooltip");
+                // The reselect-modifier drop-down is named by its choice, and a Mac names that choice
+                // "Cmd + modifiers": the same control as the listed "Ctrl + modifiers".
+                let name = if name == "Cmd + modifiers" { "Ctrl + modifiers" } else { name };
                 missing.insert((page, name.to_owned()));
             }
             // A build without usage statistics has only a note on the Privacy page.
