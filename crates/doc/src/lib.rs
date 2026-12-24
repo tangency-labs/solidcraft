@@ -22,6 +22,8 @@ pub use body_transfer::validate_body_transfer;
 pub mod canvas;
 mod clipboard;
 pub use clipboard::ClonePlacements;
+pub use clipboard::FaceMap;
+pub use clipboard::FrozenFaces;
 pub use clipboard::clone_expression;
 pub use clipboard::plane_expressions;
 pub use clipboard::remap_plane_clone;
@@ -100,6 +102,7 @@ pub use metadata::Metadata;
 pub mod motion;
 pub mod notes;
 pub use notes::Note;
+pub mod bump_note;
 mod name_lookup;
 mod names;
 pub mod naming;
@@ -107,6 +110,8 @@ pub mod occurrence_mirror;
 mod occurrence_tree;
 mod params;
 pub mod parting_draft;
+mod pattern_pieces;
+pub use pattern_pieces::{PatternPieces, names_follow_copies, pattern_pieces, pattern_with_names_followed};
 pub mod persistent_name;
 pub mod physical_material;
 mod piece_names;
@@ -314,10 +319,10 @@ pub use eval::map_wire;
 pub use eval::mesh_content_digest;
 pub use eval::object_height;
 pub use eval::on_a_face_exactly;
-pub use eval::pattern_edge_solves;
 pub use eval::pattern_instance_markers;
 pub use eval::pattern_matrices;
 pub use eval::pattern_row;
+pub use eval::pattern_row_shown;
 pub use eval::reconcile_component_patterns;
 pub use eval::refined_symmetric_uses_half_walls;
 pub use eval::resolve_sketch_pattern_rows;
@@ -360,13 +365,16 @@ pub use eval::world_state_reusing;
 pub use eval::{BlendPick, blend_picks};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
 #[doc(hidden)]
+pub use eval::{SpoiledImports, with_spoiled_imports};
+#[doc(hidden)]
 pub use eval::{edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
-pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size};
+pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, records_kept_piece};
 pub use eval::{installation_now, solved_shape};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
 pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
+pub use lineage::SplitBody;
 pub use name_lookup::pick_reach;
 pub use names::BodyName;
 pub use names::FeatureId;
@@ -580,9 +588,18 @@ impl DocError {
     }
 }
 
+/// How the edge a round or chamfer beside a patch asks for is named in an upgraded design, before the
+/// patches' names and a `)` (`format/v99/patch-3d-loop-arc-names.rs`).
+pub(crate) const LOST_CHAIN: &str = "lost-tangent-chain(";
+
 /// What a feature that lost a reference says ([`DocError::Reselect`]).
 fn reselect_message(feature: &str, reference: &str) -> String {
     let feature = if feature.is_empty() { "this feature" } else { feature };
+    if let Some(patches) = reference.split_once(LOST_CHAIN).and_then(|(_, rest)| rest.strip_suffix(')')) {
+        return format!(
+            "{feature}: it was saved with a side of `{patches}` and with other edges it followed round their outlines, and can't keep both; edit it and select the rest of those outlines"
+        );
+    }
     format!("{feature}: the reference `{reference}` no longer exists as it was picked; reselect it")
 }
 
