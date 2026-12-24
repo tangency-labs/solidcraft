@@ -789,8 +789,12 @@ fn measuring_a_placed_copy_leaves_its_record_unmoved() {
     for (what, body) in rounded_bodies() {
         let before = crate::measure_mass(&body).unwrap();
         let placed = transform_matrix(&body, turn).unwrap();
-        let after = crate::measure_mass(&placed).unwrap();
+        let after = crate::measure(&placed).unwrap();
         assert!(placed.record.pending(), "{what}: measured without moving the record");
+        // The merged counts are the ones the moved record gives.
+        placed.record();
+        assert!(!placed.record.pending(), "{what}");
+        assert_eq!(after.merged, crate::merged_topology(&placed).unwrap(), "{what}");
         assert!((after.volume - before.volume).abs() < 1e-7 * before.volume, "{what}: {} against {}", after.volume, before.volume);
         assert!((after.area - before.area).abs() < 1e-7 * before.area, "{what}: {} against {}", after.area, before.area);
         let c = [before.centroid.x, before.centroid.y, before.centroid.z];

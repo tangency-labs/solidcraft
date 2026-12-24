@@ -184,6 +184,17 @@ impl RecordCell {
         }
     }
 
+    /// For a record moved lazily and not moved yet: a copy of it moved now, each offset face's
+    /// bound as it was, not proved for the moved numbers, and the record itself still unmoved.
+    /// For what reads surfaces, curves and points only, never a bound (#26513); its numbers are
+    /// the moved record's bit for bit. `None` for any other record.
+    pub(crate) fn moved_to_look_at(&self) -> Option<Brep> {
+        match self {
+            RecordCell::Moved(m) if m.made.get().is_none() => crate::placement::moved_record(&m.source, &m.motion),
+            _ => None,
+        }
+    }
+
     /// The very same record: the same `Arc`, or the same part's record by the same motion,
     /// decided without moving either.
     pub(crate) fn same(&self, other: &RecordCell) -> bool {
@@ -3603,6 +3614,14 @@ impl Body {
             return Some(std::sync::Arc::as_ptr(lazy.source_bounds()) as usize);
         }
         Some(std::sync::Arc::as_ptr(&self.bounds) as usize)
+    }
+
+    /// The part a lazily moved body not moved yet is a copy of, where it was made: the same faces,
+    /// edges and vertices in the same order, for what a rigid motion leaves as it is (#26513).
+    /// `None` for any other body.
+    pub(crate) fn before_its_move(&self) -> Option<Body> {
+        let lazy = self.record.lazy().filter(|_| self.record.pending())?;
+        Some(Body::bare(lazy.source().as_ref().clone(), None).with_unchecked_faces(self.unchecked_faces()))
     }
 
     /// The SMLib form of `lazy.source()`: the source body's own while it is alive, else one made
