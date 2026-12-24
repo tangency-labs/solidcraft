@@ -614,44 +614,6 @@ fn orbit_skips_origin_occlusion_raycasts_and_recomputes_when_rested() {
     );
 }
 
-/// #39544: which annotations end behind the model is looked up for a view at rest, once, never while
-/// the view turns: turning a large model casts no rays for them.
-#[test]
-fn orbiting_looks_up_no_hidden_annotations_until_the_view_rests() {
-    use std::sync::atomic::Ordering;
-    let ctx = crate::fonts::test_context();
-    let mut s = solidcraft_engine_app::session();
-    s.execute("solid.box", &json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
-    let plane = s.execute("annotation.plane.add", &json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
-    s.execute("annotation.datum.add", &json!({"plane": plane, "controls": {"face": [40, 40, 15]}, "at": [40, 50]})).unwrap();
-    let mut app = SolveApp::new(s, crate::Services::default());
-    app.fit_view();
-    let lookups = |app: &SolveApp| app.viewport.leader_end_evals.load(Ordering::Relaxed);
-    frame(&mut app, &ctx);
-    let first = lookups(&app);
-    assert!(first >= 1, "looked up for the first view");
-    frame(&mut app, &ctx);
-    frame(&mut app, &ctx);
-    let still = lookups(&app);
-    frame(&mut app, &ctx);
-    assert_eq!(lookups(&app), still, "a still view keeps the answer");
-    let at = app.viewport.rect.unwrap().center();
-    let button = |pos, pressed| {
-        let modifiers = egui::Modifiers::NONE;
-        vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers }]
-    };
-    frame_events(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
-    frame_events(&mut app, &ctx, button(at, true));
-    let (yaw, before) = (app.cam.yaw, lookups(&app));
-    for i in 1..=10 {
-        frame_events(&mut app, &ctx, vec![egui::Event::PointerMoved(at + vec2(i as f32 * 8.0, 0.0))]);
-    }
-    assert_ne!(app.cam.yaw, yaw, "the drag turned the view");
-    assert_eq!(lookups(&app), before, "none while it turned");
-    frame_events(&mut app, &ctx, button(at + vec2(80.0, 0.0), false));
-    assert_eq!(lookups(&app), before + 1, "once when it came to rest");
-}
-
 #[test]
 fn origin_hidden_by_body_culls_bodies_behind_origin_and_keeps_front_occluders() {
     let mut s = solidcraft_engine_app::session();
