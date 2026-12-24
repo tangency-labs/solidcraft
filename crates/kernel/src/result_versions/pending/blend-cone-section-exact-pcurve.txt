@@ -1,0 +1,1 @@
+blend: a plane section of a cone gets its exact curve on the cone instead of a fitted one, and starts on the seam where it starts within the tolerances of it (#34987)
