@@ -339,8 +339,6 @@ fn use_rebuilt_leaves_a_plate_sketch_as_0_71_0_reads_it() {
             ("sheet.flange", json!({"edges": [[100, 30, 0]], "height": height})),
             ("sketch.create", json!({"plane": {"face": [100, 30, -10]}, "name": "K"})),
             ("sketch.finish", json!({})),
-            ("sketch.create", json!({"plane": {"face": [50, 30, 0]}, "name": "Q"})),
-            ("sketch.finish", json!({})),
         ] {
             s.execute(command, &params).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
         }
@@ -355,6 +353,8 @@ fn use_rebuilt_leaves_a_plate_sketch_as_0_71_0_reads_it() {
     let mut s = Session::default();
     s.execute("doc.open", &json!({"path": path})).unwrap();
     let kept = volume(&s, "U");
+    s.execute("sketch.create", &json!({"plane": {"face": [50, 30, 0]}, "name": "Q"})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
     assert!(!held(&s, "Q"));
     s.execute("timeline.use_rebuilt", &json!({})).unwrap();
     assert!(volume(&s, "U") < kept - 100.0, "the 20 mm flange, not the saved one of 25 mm");
