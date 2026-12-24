@@ -13391,6 +13391,9 @@ impl Model {
                 // feature names, when it names one and the face is there).
                 let renamed;
                 let mut frame_error: Option<String> = None;
+                // A body it names that merged into another is that body, where its faces are now.
+                let merged = if cached.is_some() { None } else { merged_pieces_resolved(eval_doc, &state, f) };
+                let f = merged.as_ref().unwrap_or(f);
                 let f = match if cached.is_some() { Ok(None) } else { with_named_face_points(eval_doc, vals, &state, f) } {
                     Ok(Some((g, notes))) => {
                         if !notes.is_empty() {
@@ -36118,6 +36121,86 @@ pub(crate) fn effective_participants<'a>(st: &ModelState, f: &'a Feature) -> std
     }
 }
 
+/// The body that `name`, a joined mirror's piece no longer in the model, is part of now: the
+/// source it merged into ([`record_merged_pieces`]), or the body an earlier Combine joined that
+/// source into since ([`joined_into`]). `None` for a body still there, and for any other name.
+fn merged_piece_now(doc: &Document, st: &ModelState, f: &Feature, name: &str) -> Option<String> {
+    if st.body(name).is_some() {
+        return None;
+    }
+    let source = st.merged_mirror_pieces.get(name)?;
+    if st.body(source).is_some() { Some(source.clone()) } else { joined_into(doc, st, f, source).map(str::to_string) }
+}
+
+/// The bodies `kind` works on one after another, where it takes a list of them: a body listed
+/// twice would be worked on twice.
+fn listed_bodies(kind: &mut FeatureKind) -> Option<&mut Vec<crate::BodyName>> {
+    match kind {
+        FeatureKind::Move { bodies, .. }
+        | FeatureKind::Scale { bodies, .. }
+        | FeatureKind::Mirror { bodies, .. }
+        | FeatureKind::Pattern { bodies, .. }
+        | FeatureKind::Align { bodies, .. }
+        | FeatureKind::BodyTransfer { bodies, .. }
+        | FeatureKind::BoundingSolid { bodies, .. }
+        | FeatureKind::Stitch { bodies, .. }
+        | FeatureKind::Thicken { bodies, .. } => Some(bodies),
+        FeatureKind::Form { targets, .. }
+        | FeatureKind::Extrude { targets, .. }
+        | FeatureKind::Revolve { targets, .. }
+        | FeatureKind::Loft { targets, .. }
+        | FeatureKind::Sweep { targets, .. }
+        | FeatureKind::Pipe { targets, .. }
+        | FeatureKind::Emboss { targets, .. }
+        | FeatureKind::CellGrid { targets, .. }
+        | FeatureKind::LivingHinge { targets, .. }
+        | FeatureKind::Coil { targets, .. } => Some(targets),
+        FeatureKind::Thread { target_bodies, .. } => Some(target_bodies),
+        _ => None,
+    }
+}
+
+/// `f` with every body it names that is a joined mirror's piece merged into its source
+/// ([`merged_piece_now`]) named as the body the piece is part of now. `None` when it names none.
+///
+/// A list that then holds the body twice keeps it once. A feature that names the piece and its
+/// source for two different parts (a split and its tool) stays as it is and is refused, as one
+/// body can't be both. So does Remove: the piece it took away was a copy, and the source with
+/// the rest of the part is not. A Combine's target and tools are read in [`eval_feature`].
+fn merged_pieces_resolved(doc: &Document, st: &ModelState, f: &Feature) -> Option<Feature> {
+    if st.merged_mirror_pieces.is_empty() || matches!(f.kind, FeatureKind::Combine { .. } | FeatureKind::Remove { .. }) {
+        return None;
+    }
+    let named = f.kind.input_bodies();
+    let now: BTreeMap<String, String> =
+        named.iter().chain(&f.participants).filter_map(|name| Some((name.clone(), merged_piece_now(doc, st, f, name)?))).collect();
+    if now.is_empty() {
+        return None;
+    }
+    let sources: std::collections::BTreeSet<&str> = now.values().map(String::as_str).collect();
+    let mut g = f.clone();
+    g.kind.remap_bodies(&now);
+    if let Some(list) = listed_bodies(&mut g.kind) {
+        let mut seen = std::collections::BTreeSet::new();
+        list.retain(|name| !sources.contains(name.0.as_str()) || seen.insert(name.0.clone()));
+    }
+    // Split Face names the body of each face it splits, so one body stands there many times.
+    if !matches!(g.kind, FeatureKind::SplitFace { .. }) {
+        let after = g.kind.input_bodies();
+        if sources.iter().any(|source| after.iter().filter(|name| name.as_str() == *source).count() > 1) {
+            return None;
+        }
+    }
+    for name in &mut g.participants {
+        if let Some(source) = now.get(name) {
+            name.clone_from(source);
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    g.participants.retain(|name| !sources.contains(name.as_str()) || seen.insert(name.clone()));
+    Some(g)
+}
+
 /// Evaluate one feature into its scratch state; the caller commits it only after validation.
 #[allow(clippy::too_many_arguments)]
 fn eval_feature(
@@ -36154,43 +36237,42 @@ fn eval_feature(
     };
     // Resolve only names a joined mirror actually absorbed, never arbitrary numbered copies.
     // Keep the saved feature untouched so a later edit that separates the pieces restores it.
-    let mut resolved = f.clone();
-    let resolve = |name: &mut crate::BodyName| {
-        if st.body(name).is_none()
-            && let Some(base) = st.merged_mirror_pieces.get(name.0.as_str())
-            && st.body(base).is_some()
-        {
-            *name = base.clone().into();
-        }
-    };
-    match &mut resolved.kind {
-        FeatureKind::OffsetFace { body: Some(body), .. } => resolve(body),
-        FeatureKind::Combine { target, tools, tool_features, operation, .. } => {
-            resolve(target);
-            for tool in tools.iter_mut() {
-                resolve(tool);
-            }
-            if matches!(operation, Operation::Join | Operation::NewBody)
-                && matches!(&f.kind, FeatureKind::Combine { target: old_target, tools: old_tools, .. } if old_tools.iter().all(|tool| tool != old_target) && (old_target != target || old_tools != tools))
-            {
-                tools.retain(|tool| tool != target);
-                // A feature picked as a tool may hold live bodies of its own, and the body the
-                // pieces merged into: resolve them all here, leaving out the target.
-                if !tool_features.is_empty() && st.body(target).is_some() {
-                    let mut inputs = vec![target.clone()];
-                    inputs.append(tools);
-                    *tools = resolve_body_inputs(doc, st, f, &inputs, tool_features, warning)?;
+    let merged = merged_pieces_resolved(doc, st, f);
+    let f = merged.as_ref().unwrap_or(f);
+    let combined;
+    let f = match &f.kind {
+        FeatureKind::Combine { target: old_target, tools: old_tools, .. } if !st.merged_mirror_pieces.is_empty() => {
+            let mut g = f.clone();
+            if let FeatureKind::Combine { target, tools, tool_features, operation, .. } = &mut g.kind {
+                for name in std::iter::once(&mut *target).chain(tools.iter_mut()) {
+                    if let Some(now) = merged_piece_now(doc, st, f, name) {
+                        *name = now.into();
+                    }
+                }
+                if matches!(operation, Operation::Join | Operation::NewBody)
+                    && old_tools.iter().all(|tool| tool != old_target)
+                    && (old_target != target || old_tools != tools)
+                {
                     tools.retain(|tool| tool != target);
-                    tool_features.clear();
-                }
-                if tools.is_empty() && tool_features.is_empty() {
-                    return Ok(());
+                    // A feature picked as a tool may hold live bodies of its own, and the body the
+                    // pieces merged into: resolve them all here, leaving out the target.
+                    if !tool_features.is_empty() && st.body(target).is_some() {
+                        let mut inputs = vec![target.clone()];
+                        inputs.append(tools);
+                        *tools = resolve_body_inputs(doc, st, f, &inputs, tool_features, warning)?;
+                        tools.retain(|tool| tool != target);
+                        tool_features.clear();
+                    }
+                    if tools.is_empty() && tool_features.is_empty() {
+                        return Ok(());
+                    }
                 }
             }
+            combined = g;
+            &combined
         }
-        _ => {}
-    }
-    let f = &resolved;
+        _ => f,
+    };
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
     // What a Fillet's rounds do at the far edge of a face they are bigger than (#30466): keep it
     // or roll past it, as the feature says, for a constant round of the radius asked (a radius

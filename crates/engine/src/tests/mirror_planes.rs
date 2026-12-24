@@ -1127,7 +1127,7 @@ fn a_replayed_mirror_still_knows_the_piece_it_merged() {
 fn a_mirror_listing_a_body_twice_records_the_piece_it_merged() {
     let mut s = Session::default();
     two_piece_mirror(&mut s);
-    run(&mut s, "solid.offset_face", json!({"body": "Block (2)", "faces": [[-4, 2, 1]], "distance": 1, "name": "Grow"}));
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Block (2)"], "operation": "join", "name": "Together"}));
     // The command refuses a body listed twice; a saved design can hold one.
     let mut doc = (*s.doc).clone();
     for f in &mut doc.features {
@@ -1138,8 +1138,114 @@ fn a_mirror_listing_a_body_twice_records_the_piece_it_merged() {
     }
     let mut s = Session::new(doc);
     merge_the_pieces(&mut s);
-    // 6 x 4 x 3 = 72, and the 4 x 3 wall pushed 1 mm adds 12.
-    assert_one_block(&s, 84.0);
+    // The one block of 6 x 4 x 3, which `Together` finds in one piece already.
+    assert_one_block(&s, 72.0);
+}
+
+/// Every feature of `s` builds, and its body `name` holds `volume`.
+fn assert_builds(s: &Session, name: &str, volume: f64) {
+    for f in &s.doc.features {
+        assert_eq!(s.model.result(f.id).unwrap().error, None, "{}", f.name);
+    }
+    let state = s.model.state();
+    let body = &state.body(name).unwrap().body;
+    let measured = solidcraft_kernel::measure(body).unwrap();
+    assert!((measured.volume - volume).abs() < 1e-6, "{name}: {}", measured.volume);
+}
+
+#[test]
+fn a_sketch_on_a_mirrored_piece_keeps_its_face_when_the_piece_merges() {
+    let mut s = Session::default();
+    two_piece_mirror(&mut s);
+    // The wall at x = -4 of the piece, which is at x = -3 once the pieces merge.
+    run(&mut s, "sketch.create", json!({"plane": {"face": [-4, 2, 1]}, "project_edges": false, "name": "OnWall"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [1, 1]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "OnWall", "distance": 2, "operation": "new", "body_name": "Post"}));
+    merge_the_pieces(&mut s);
+    // 1 x 1 mm, 2 mm out from the wall: x = -5..-3, never out of the wall across the plane.
+    assert_builds(&s, "Post", 2.0);
+    let state = s.model.state();
+    let post = solidcraft_kernel::measure(&state.body("Post").unwrap().body).unwrap();
+    assert!((post.centroid.x + 4.0).abs() < 1e-6, "{:?}", post.centroid);
+}
+
+#[test]
+fn an_extrude_that_names_a_mirrored_piece_works_on_the_body_it_merged_into() {
+    // 0.5 x 1 mm in the piece before and after: x = -2.75..-2.25, y = 1..2, from z = 0.
+    // Cut 3 mm deep it takes 1.5 of the 72 mm³; joined 4 mm high it stands 1 mm out, 0.5 mm³.
+    for (operation, distance, volume) in [("cut", 3, 70.5), ("join", 4, 72.5)] {
+        let mut s = Session::default();
+        two_piece_mirror(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Flat"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-2.75, 1], "p1": [-2.25, 2]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Flat", "distance": distance, "operation": operation, "targets": ["Block (2)"]}));
+        merge_the_pieces(&mut s);
+        assert_one_block(&s, volume);
+    }
+}
+
+#[test]
+fn a_fillet_on_a_mirrored_piece_rounds_the_body_it_merged_into() {
+    let mut s = Session::default();
+    two_piece_mirror(&mut s);
+    run(&mut s, "solid.fillet", json!({"body": "Block (2)", "edges": [[-4, 0, 1.5]], "radius": 1}));
+    merge_the_pieces(&mut s);
+    // A 1 mm round along the 3 mm edge takes 3 (1 - pi / 4) of the 72 mm³.
+    assert_one_block(&s, 72.0 - 3.0 * (1.0 - std::f64::consts::FRAC_PI_4));
+}
+
+#[test]
+fn a_body_listed_beside_its_merged_piece_is_scaled_and_moved_once() {
+    let mut s = Session::default();
+    two_piece_mirror(&mut s);
+    run(&mut s, "solid.scale", json!({"bodies": ["Block", "Block (2)"], "factor": 2}));
+    merge_the_pieces(&mut s);
+    // 72 mm³ twice as large each way once, not twice: 72 x 8.
+    assert_one_block(&s, 576.0);
+
+    let mut s = Session::default();
+    two_piece_mirror(&mut s);
+    run(&mut s, "solid.move", json!({"bodies": ["Block", "Block (2)"], "translate": [0, 0, 10]}));
+    merge_the_pieces(&mut s);
+    assert_one_block(&s, 72.0);
+    // z = 0..3 has its middle at 1.5, and one move puts it 10 mm higher.
+    let state = s.model.state();
+    let whole = solidcraft_kernel::measure(&state.body("Block").unwrap().body).unwrap();
+    assert!((whole.centroid.z - 11.5).abs() < 1e-6, "{:?}", whole.centroid);
+}
+
+#[test]
+fn removing_a_mirrored_piece_never_removes_the_body_it_merged_into() {
+    let mut s = Session::default();
+    two_piece_mirror(&mut s);
+    run(&mut s, "solid.remove", json!({"bodies": ["Block (2)"], "name": "Gone"}));
+    merge_the_pieces(&mut s);
+    assert!(s.model.state().body("Block").is_some());
+}
+
+/// The order of steps in #19104: a joined mirror, Offset Face on the piece, a sketch on a cap
+/// of the source, and an extrude from it. Offset Face now works on the source, and moves another
+/// face than the sketch's.
+#[test]
+fn a_sketch_on_the_source_keeps_its_cap_after_an_offset_face_on_the_merged_piece() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 2], "length": 4, "width": 2, "height": 3, "body_name": "Block", "name": "Seed"}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Block"], "plane": "XY", "combine": true, "name": "Twin"}));
+    run(&mut s, "solid.offset_face", json!({"body": "Block (2)", "faces": [[2, 1, -5]], "distance": 1, "name": "Grow"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [2, 1, 5]}, "project_edges": false, "name": "OnCap"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [1, 1]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "OnCap", "distance": 1, "operation": "new", "body_name": "Post"}));
+    // The seed is z = -1..3 now, one block of z = -3..3 with its image, and Grow adds 1 mm below.
+    run(&mut s, "timeline.edit", json!({"feature": "Seed", "set": {"corner": [0, 0, -1], "height": "4"}}));
+    assert_builds(&s, "Block", 4.0 * 2.0 * 7.0);
+    // 1 x 1 x 1 mm on the cap, which is at z = 3.
+    assert_builds(&s, "Post", 1.0);
+    let state = s.model.state();
+    let post = solidcraft_kernel::measure(&state.body("Post").unwrap().body).unwrap();
+    assert!((post.centroid.z - 3.5).abs() < 1e-6, "{:?}", post.centroid);
 }
 
 /// #32727: a Mirror of a Mirror of a body Pattern whose seed alone is moved between the two
