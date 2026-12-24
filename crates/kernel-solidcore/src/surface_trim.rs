@@ -1019,12 +1019,12 @@ const STEP: f64 = 1e-3;
 /// narrower than its floor, or a quarter arch whose top end runs level). Main's
 /// result stands, unchanged, whenever every line is met or no other side is found. Where a side
 /// is found but `x` can't be grown there too (the extension refused, or grown it still misses its
-/// line, or comes to no line of its own), or the lines and sides can't be measured, or the result
-/// cut again or checked, main's result stands as well, grown at its one side: a valid sheet, only incomplete, and a design
-/// that built on main (a Surface Fillet or Chamfer reaching here too) still builds. That is never
-/// silent: the [`FurtherSide`] returned with it names the side not grown, where one was found, and
-/// why. With [`ShortSides::Nearest`] no other side is looked for. Only a stop or a kernel failure
-/// inside ([`halted`]) is passed on.
+/// line, or comes to no line of its own: [`still_short`]), or the lines and sides can't be
+/// measured, or the result cut again or checked, main's result stands as well, grown at its one
+/// side: a valid sheet, only incomplete, and a design that built on main (a Surface Fillet or
+/// Chamfer reaching here too) still builds. That is never silent: the [`FurtherSide`] returned with
+/// it names the side not grown, where one was found, and why. With [`ShortSides::Nearest`] no other
+/// side is looked for. Only a stop or a kernel failure inside ([`halted`]) is passed on.
 fn every_short_side(
     x: &Body,
     grown: &Grown,
@@ -1145,15 +1145,31 @@ fn other_short_sides<'a>(x: &Body, grown: &Grown, target: &Target<'a>, other: &B
     Ok(first.map(|first| OtherSides { rim, record, gap, at, first, count, reached }))
 }
 
-/// Of the lines `regrown` (`x` grown at every side found, [`every_short_side`]) still misses in
-/// `cut`, the first whose side of `x` heads toward the target and wasn't the side `grown` grew at
-/// first: that side's middle, and why it is short. With none, the first side found where `regrown`
-/// doesn't reach as many lines more than `grown` did as sides were found.
+/// Why `regrown` (`x` grown at every side found, [`every_short_side`]) is no answer to `cut`, with
+/// the middle of the side that is short; `None` where it is one:
+/// - a line it still misses, whose side of `x` heads toward the target, wasn't the side `grown`
+///   grew at first, and came down on no other line that `grown` misses. A line can be in several
+///   pieces (the other has a hole or a slot across it), and the side that came down on one of them
+///   is as wide as it is: a piece beside it is left as a cut wider than `x` is;
+/// - `regrown` doesn't reach as many lines more than `grown` did as sides were found: the first of
+///   these is told.
 fn still_short(x: &Body, found: &OtherSides, grown: &Grown, regrown: &Body, other: &Body, cut: &Body) -> Result<Option<(Vec3, &'static str)>> {
+    let facing = |line: &[usize]| -> Result<Option<Vec<Vec3>>> {
+        let run = short_side_facing(x, &found.rim, &found.record, &found.gap, cut, line, &grown.at)?;
+        Ok(run.filter(|run| !run.iter().any(|p| grown.at.contains(p))))
+    };
     let (unmet, reached) = unmet_cuts(regrown, other, cut)?;
-    for line in unmet {
-        if let Some(run) = short_side_facing(x, &found.rim, &found.record, &found.gap, cut, &line, &grown.at)?
-            && !run.iter().any(|p| grown.at.contains(p))
+    let mut came_down: Vec<Vec3> = Vec::new();
+    if !unmet.is_empty() {
+        for line in unmet_cuts(&grown.body, other, cut)?.0 {
+            if !unmet.contains(&line) {
+                came_down.extend(facing(&line)?.into_iter().flatten());
+            }
+        }
+    }
+    for line in &unmet {
+        if let Some(run) = facing(line)?
+            && !run.iter().any(|p| came_down.contains(p))
         {
             return Ok(run.first().map(|side| (*side, "extended, it still doesn't reach the line the other is cut along there")));
         }
@@ -2948,6 +2964,37 @@ mod tests {
             let sewn = stitch(&[&tf, &ta], 0.0).unwrap();
             assert_eq!(crate::sewn_seams(&sewn).unwrap().len(), 2, "{what}: sewn under both ends");
             assert!(rel(area(&sewn), floor_area + arch_area) < 1e-6, "{what}: {}", area(&sewn));
+        }
+    }
+
+    /// A line in two pieces is one side's (#36215): the half arch over a floor with a slot, y
+    /// 8.5…9.5 from x = 4 out to x = 10, or its mirror image. The slot lies beside the arch (y 2…8)
+    /// and parts the line the floor is cut along under one end, x = √24, into y 0…8.5 and 9.5…10.
+    /// The end that came down on the longer piece can't reach the shorter one, and both ends
+    /// were taken for left short because of it (one grown: 100.289).
+    ///
+    /// The arch comes down at both, 5 (π + 2 asin(1/5)) × 6 as without the slot; the floor keeps
+    /// 2√24 × 10 less the slot's (√24 − 4) × 1. In either order.
+    #[test]
+    fn an_arch_comes_down_at_both_ends_beside_a_slot_in_the_floor() {
+        let (root, a) = (24.0_f64.sqrt(), arch(1.0, &[(0.0, PI)]));
+        let (floor_area, arch_area) = (20.0 * root - (root - 4.0), 30.0 * (PI + 2.0 * 0.2_f64.det_asin()));
+        let (on_floor, top) = (TrimKeep::Side(Vec3::new(0.0, 5.0, 0.0)), TrimKeep::Side(Vec3::new(0.0, 5.0, 6.0)));
+        for side in [1.0, -1.0] {
+            let outline = [(-10.0, 0.0), (10.0, 0.0), (10.0, 8.5), (4.0, 8.5), (4.0, 9.5), (10.0, 9.5), (10.0, 10.0), (-10.0, 10.0)];
+            let mut corners = outline.map(|(x, y)| Vec2::new(side * x, y));
+            if side < 0.0 {
+                corners.reverse();
+            }
+            let outer = Loop2::polygon(&corners);
+            let floor = patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap();
+            let (ta, tf, further) = mutual_trim_noted(&a, &floor, top, on_floor, true, ShortSides::Every).unwrap();
+            let (sf, sa, also) = mutual_trim_noted(&floor, &a, on_floor, top, true, ShortSides::Every).unwrap();
+            for (tf, ta, further) in [(tf, ta, further), (sf, sa, also)] {
+                assert!(rel(area(&tf), floor_area) < 1e-6, "slot at {side}: floor {} against {floor_area}", area(&tf));
+                assert!(rel(area(&ta), arch_area) < 1e-6, "slot at {side}: arch {} against {arch_area}", area(&ta));
+                assert!(matches!(further.as_slice(), [one] if one.left_short.is_none()), "slot at {side}: {further:?}");
+            }
         }
     }
 
