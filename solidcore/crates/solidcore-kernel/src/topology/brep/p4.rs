@@ -601,9 +601,9 @@ fn surface_of(b: &Brep, f: FaceId) -> Result<Option<FaceId>> {
 
 /// Not upstream (tangency-labs/solidcraft#37090): whether two distinct faces hold the
 /// same surface parameterisation (e.g. two pieces split from one face, where upstream's
-/// `pDelF->GetSurface() == pSurvF->GetSurface()` held by pointer identity). Checks
-/// identical concrete kind, equal natural UV domains, and exact point agreement across
-/// `del_dom`.
+/// `pDelF->GetSurface() == pSurvF->GetSurface()` held by pointer identity). Proves identity
+/// from the defining surface data (never by point sampling), plus equal natural UV domains
+/// and containment of `del_dom` inside `surv_nat`.
 fn faces_share_parameterization(
     k: &Kernel,
     b: &Brep,
@@ -611,6 +611,8 @@ fn faces_share_parameterization(
     surv_f: FaceId,
     del_dom: &Extent2d,
 ) -> Result<bool> {
+    use crate::surface::surface::SurfaceKind;
+
     let (Some(del_s), Some(surv_s)) = (
         b.face(del_f)?.surface.as_ref(),
         b.face(surv_f)?.surface.as_ref(),
@@ -642,34 +644,38 @@ fn faces_share_parameterization(
     {
         return Ok(false);
     }
-    let u0 = u.min().clamp(nu.min(), nu.max());
-    let u1 = u.max().clamp(nu.min(), nu.max());
-    let v0 = v.min().clamp(nv.min(), nv.max());
-    let v1 = v.max().clamp(nv.min(), nv.max());
-    let samples = [
-        Point2::new(u0, v0),
-        Point2::new(u1, v0),
-        Point2::new(u0, v1),
-        Point2::new(u1, v1),
-        Point2::new(0.5 * (u0 + u1), 0.5 * (v0 + v1)),
-    ];
-    for uv in samples {
-        let p_del = match del_s.evaluate_point(k, uv) {
-            Ok(p) => p,
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(_) => return Ok(false),
-        };
-        let p_surv = match surv_s.evaluate_point(k, uv) {
-            Ok(p) => p,
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(_) => return Ok(false),
-        };
-        let tol = EFF_ZERO * (1.0 + p_del.length().max(p_surv.length()));
-        if p_del.distance(p_surv) > tol {
-            return Ok(false);
+    match (del_s.kind(), surv_s.kind()) {
+        (SurfaceKind::Plane(a), SurfaceKind::Plane(b)) => Ok(a.position().approx_eq(b.position())
+            && a.step_uv_domain().are_same(&b.step_uv_domain())
+            && a.uv_scale().approx_eq(b.uv_scale())
+            && a.base_for_query().approx_eq(&b.base_for_query())),
+        (SurfaceKind::Cone(a), SurfaceKind::Cone(b)) => {
+            Ok(a.approx_eq(b) && a.rev().approx_eq(k, b.rev())?)
         }
+        (SurfaceKind::Sphere(a), SurfaceKind::Sphere(b)) => {
+            Ok(a.approx_eq(b) && a.base().approx_eq(k, b.base())?)
+        }
+        (SurfaceKind::Torus(a), SurfaceKind::Torus(b)) => {
+            Ok(a.approx_eq(b) && a.base().approx_eq(k, b.base())?)
+        }
+        (SurfaceKind::BSpline(a), SurfaceKind::BSpline(b)) => {
+            Ok(a.gw_nurb().is_some() && a.approx_eq(b))
+        }
+        (SurfaceKind::ProceduralBlend(a), SurfaceKind::ProceduralBlend(b)) => {
+            Ok(a.net().gw_nurb().is_some()
+                && a.net().approx_eq(b.net())
+                && a.same_definition(k, b)?)
+        }
+        (SurfaceKind::BallPatch(a), SurfaceKind::BallPatch(b)) => {
+            Ok(a.net().gw_nurb().is_some() && a.approx_eq(b))
+        }
+        (SurfaceKind::SurfOfRevolution(a), SurfaceKind::SurfOfRevolution(b)) => a.approx_eq(k, b),
+        (SurfaceKind::SurfOfExtrusion(a), SurfaceKind::SurfOfExtrusion(b)) => a.approx_eq(k, b),
+        (SurfaceKind::OffsetSurface(a), SurfaceKind::OffsetSurface(_)) => a.approx_eq(k, surv_s),
+        (SurfaceKind::Step(a), SurfaceKind::Step(_)) => a.approx_eq(k, surv_s),
+        (SurfaceKind::SrfInVolume(a), SurfaceKind::SrfInVolume(b)) => a.approx_eq(k, b),
+        _ => Ok(false),
     }
-    Ok(true)
 }
 
 fn set_ccw(b: &mut Brep, eu: EdgeuseId, to: Option<EdgeuseId>) -> Result<()> {
@@ -3518,5 +3524,94 @@ mod tests {
             got.are_equal(&expected_union, 1e-9),
             "surviving face UV domain {got:?} must union both halves {expected_union:?}"
         );
+    }
+
+    /// Two distinct B-spline surfaces on `[0, 1]^2` that agree identically at the four
+    /// corners and midpoint of `[0.5, 1] x [0, 1]` (`S0(u,v) = (u,v,0)` and
+    /// `S1(u,v) = (u,v,(u - 0.5)(u - 1)(v - 0.5))`, differing by `0.015625` at `(0.75, 0.25)`)
+    /// must be rejected by `faces_share_parameterization`.
+    #[test]
+    fn faces_share_parameterization_rejects_distinct_bsplines_matching_at_five_samples() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::primitive::api_primitives::create_box;
+        use crate::surface::surface::Surface;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, crate::Point3::ZERO, 1.0, 1.0, 1.0).unwrap();
+        let faces: Vec<FaceId> = b.faces().ids().collect();
+        let (f0, f1) = (faces[0], faces[1]);
+
+        let s0_pw = vec![
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, NOW),
+                CPoint::new(0.0, 1.0, 0.0, NOW),
+            ],
+            vec![
+                CPoint::new(1.0, 0.0, 0.0, NOW),
+                CPoint::new(1.0, 1.0, 0.0, NOW),
+            ],
+        ];
+        let s0 = BSplineSurface::from_data(
+            1,
+            1,
+            1,
+            1,
+            3,
+            3,
+            &s0_pw,
+            &[0.0, 0.0, 1.0, 1.0],
+            &[0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+
+        // Exact Bezier net for S1(u, v) = (u, v, (u - 0.5)(u - 1)(v - 0.5)) on [0, 1]^2:
+        // (u - 0.5)(u - 1) = 0.5*(1-u)^2 + (-0.25)*2u(1-u) + 0*u^2; (v - 0.5) = -0.5*(1-v) + 0.5*v.
+        let s1_pw = vec![
+            vec![
+                CPoint::new(0.0, 0.0, -0.25, NOW),
+                CPoint::new(0.0, 1.0, 0.25, NOW),
+            ],
+            vec![
+                CPoint::new(0.5, 0.0, 0.125, NOW),
+                CPoint::new(0.5, 1.0, -0.125, NOW),
+            ],
+            vec![
+                CPoint::new(1.0, 0.0, 0.0, NOW),
+                CPoint::new(1.0, 1.0, 0.0, NOW),
+            ],
+        ];
+        let s1 = BSplineSurface::from_data(
+            2,
+            1,
+            2,
+            1,
+            5,
+            3,
+            &s1_pw,
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            &[0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+
+        let surf0 = Surface::from(s0);
+        let surf1 = Surface::from(s1);
+        // Confirm the two surfaces agree at the 5 sample points of [0.5, 1] x [0, 1]
+        // while differing at (0.75, 0.25).
+        for (u, v) in [(0.5, 0.0), (1.0, 0.0), (0.5, 1.0), (1.0, 1.0), (0.75, 0.5)] {
+            let p0 = surf0.evaluate_point(&k, Point2::new(u, v)).unwrap();
+            let p1 = surf1.evaluate_point(&k, Point2::new(u, v)).unwrap();
+            assert!(p0.distance(p1) < 1e-12);
+        }
+        let d_off = surf0
+            .evaluate_point(&k, Point2::new(0.75, 0.25))
+            .unwrap()
+            .distance(surf1.evaluate_point(&k, Point2::new(0.75, 0.25)).unwrap());
+        assert!((d_off - 0.015_625).abs() < 1e-12);
+
+        b.face_mut(f0).unwrap().surface = Some(surf0);
+        b.face_mut(f1).unwrap().surface = Some(surf1);
+        let del_dom = Extent2d::from_bounds(0.5, 0.0, 1.0, 1.0);
+        assert!(!faces_share_parameterization(&k, &b, f0, f1, &del_dom).unwrap());
     }
 }

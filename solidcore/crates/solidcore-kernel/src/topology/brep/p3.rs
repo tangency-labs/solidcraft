@@ -6388,12 +6388,25 @@ fn collapse_closed_edge_in(
         b.edgeuse_mut(eu_ccw)?.cw = Some(eu_cw);
     }
 
+    let mut destroy_err: Option<SolidError> = None;
     for &eu in &edgeuses {
         let vu = eu1::vertexuse(b, eu)?.ok_or(null_deref("edge use without vertex use"))?;
         let v = vertexuse::vertex(b, vu)?.ok_or(null_deref("vertex use without vertex"))?;
         edge_remove_edgeuse(b, e, eu)?;
         vertex_remove_vertexuse(b, v, vu)?;
-        b.remove_edgeuse_record(eu)?;
+        {
+            let rec = b.edgeuse_mut(eu)?;
+            rec.ccw = None;
+            rec.cw = None;
+        }
+        if let Err(err) = crate::topology::edgeuse::p2::destroy(k, b, eu, env) {
+            if b.edgeuse(eu).is_ok() {
+                let _ = b.remove_edgeuse_record(eu);
+            }
+            if destroy_err.is_none() {
+                destroy_err = Some(err);
+            }
+        }
         b.remove_vertexuse_record(vu)?;
     }
 
@@ -6415,6 +6428,9 @@ fn collapse_closed_edge_in(
         b.set_geometry_owner_key(EntityRef::Edge(e), None);
     }
     b.remove_edge_record(e)?;
+    if let Some(err) = destroy_err {
+        return Err(err);
+    }
     Ok(())
 }
 

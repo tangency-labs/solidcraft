@@ -2601,13 +2601,20 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                                 continue;
                             };
                             let curve = curve_of(brep, curve_handle)?;
-                            let len = curve.approximate_length(k, &ivl, 5, false)?.0;
-                            let c0 = curve.evaluate_point(k, ivl.min())?;
-                            let c1 = curve.evaluate_point(k, ivl.max())?;
-                            let end_slack =
-                                (keep_pt.distance(c0) + keep_pt.distance(c1)).min(2.0 * keep_tol);
-                            let loop_limit = (max2(2.0 * keep_tol, max_span) + end_slack) * 1.05;
-                            if len >= loop_limit {
+                            let Some(curve_box) = (match curve.certified_bounding_box(k, &ivl) {
+                                Ok(b) => b,
+                                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                                Err(_) => None,
+                            }) else {
+                                continue;
+                            };
+                            let reach = (max2(2.0 * keep_tol, max_span) + keep_tol) * 1.05;
+                            let enclosed = curve_box.corners().into_iter().all(|c| {
+                                c.distance(keep_pt)
+                                    + crate::nurbs::math::gamma(8) * (c.length() + keep_pt.length())
+                                    <= reach
+                            });
+                            if !enclosed {
                                 continue;
                             }
                             let edge_mate = mates
