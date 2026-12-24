@@ -3,6 +3,7 @@
 //! names).
 
 use solidcraft_derive::json;
+use solidcraft_kernel::PointClass;
 
 use super::run;
 use crate::*;
@@ -179,6 +180,126 @@ fn mirror_a_hole_and_its_previous_mirror() {
     assert_eq!(bodies[0]["closed"], json!(true), "{report}");
     let volume = bodies[0]["volume_mm3"].as_f64().unwrap();
     assert!((volume - (36000.0 - 160.0 * std::f64::consts::PI)).abs() < 1e-6, "{report}");
+}
+
+/// Refs #6307: a blind hole mirrored across YZ, then the hole and that mirror mirrored across YZ
+/// again. Each copy lands on the other hole, so both stay 6 mm deep: a 60 x 60 x 20 block loses
+/// 2 x pi x 2^2 x 6 = 48 pi mm^3 (not 96 pi, the volume of two 12 mm deep holes).
+#[test]
+fn mirror_a_blind_hole_and_its_mirror_across_the_same_plane_keeps_the_depth() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 20}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 20], "diameter": 4, "depth": 6}));
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
+    let one = run(&mut s, "inspect.measure", json!({}));
+    let expected = 72000.0 - 48.0 * std::f64::consts::PI;
+    let got = one["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    assert!((got - expected).abs() < 1e-6, "after the first mirror {one}");
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1", "Mirror1"], "plane": "YZ"}));
+    let report = run(&mut s, "inspect.measure", json!({}));
+    let bodies = report["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 1, "{report}");
+    assert_eq!(bodies[0]["closed"], json!(true), "{report}");
+    let got = bodies[0]["volume_mm3"].as_f64().unwrap();
+    assert!((got - expected).abs() < 1e-6, "expected {expected}, got {got}: {report}");
+}
+
+/// A counterbored or countersunk hole mirrored together with its own mirror, in one Mirror: both
+/// copies land on the bores already there, so the block loses two holes and no more (review of
+/// #35065: the second copy of the same Mirror drilled its bore again from the floor).
+#[test]
+fn mirror_a_counterbored_or_countersunk_hole_and_its_mirror_keeps_the_depth() {
+    let pi = std::f64::consts::PI;
+    // The bore is r 2 down to 5: below a counterbore of r 4, 2 deep, or a 90 degree cone from r 4
+    // to r 2, also 2 deep.
+    let cases = [
+        (json!({"type": "counterbore", "cb_diameter": 8, "cb_depth": 2}), pi * (16.0 * 2.0 + 4.0 * 3.0)),
+        (json!({"type": "countersink", "cs_diameter": 8, "cs_angle": "90 deg"}), pi * (2.0 / 3.0 * (16.0 + 8.0 + 4.0) + 4.0 * 3.0)),
+    ];
+    for (kind, hole) in cases {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 20}));
+        let mut p = json!({"position": [10, 10, 20], "diameter": 4, "depth": 5});
+        p.as_object_mut().unwrap().extend(kind.as_object().unwrap().clone());
+        run(&mut s, "solid.hole", p);
+        run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
+        assert_removed(&mut s, 2.0 * hole, &format!("{kind} after the first mirror"));
+        run(&mut s, "solid.mirror", json!({"features": ["Hole1", "Mirror1"], "plane": "YZ"}));
+        assert_removed(&mut s, 2.0 * hole, &format!("{kind} after the second mirror"));
+    }
+}
+
+/// A plain hole through three mirrors across one plane, the last of the hole and both mirrors
+/// before it: its four copies all land on the two bores already there.
+#[test]
+fn mirror_a_hole_with_both_its_mirrors_keeps_the_depth() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 20}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 20], "diameter": 4, "depth": 5}));
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1", "Mirror1"], "plane": "YZ"}));
+    assert_removed(&mut s, 40.0 * std::f64::consts::PI, "after the second mirror");
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1", "Mirror1", "Mirror2"], "plane": "YZ"}));
+    assert_removed(&mut s, 40.0 * std::f64::consts::PI, "after the third mirror");
+}
+
+/// Two copies of one Mirror that land on the same new spot: Hole1 mirrored twice across YZ, then
+/// all three mirrored across XZ. The copies of Mirror1 and Mirror2 drill one bore at (-10, -10).
+#[test]
+fn mirror_a_hole_mirrored_twice_drills_each_new_bore_once() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 20}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 20], "diameter": 4, "depth": 5}));
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
+    assert_removed(&mut s, 40.0 * std::f64::consts::PI, "after the second mirror");
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1", "Mirror1", "Mirror2"], "plane": "XZ"}));
+    assert_removed(&mut s, 80.0 * std::f64::consts::PI, "after the third mirror");
+}
+
+/// The 60 x 60 x 20 block is still one closed body, `removed` mm^3 smaller.
+fn assert_removed(s: &mut Session, removed: f64, when: &str) {
+    let report = run(s, "inspect.measure", json!({}));
+    let bodies = report["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 1, "{when}: {report}");
+    assert_eq!(bodies[0]["closed"], json!(true), "{when}: {report}");
+    let got = 72000.0 - bodies[0]["volume_mm3"].as_f64().unwrap();
+    assert!((got - removed).abs() < 1e-6, "{when}: expected {removed} removed, got {got}");
+}
+
+/// A Move between the hole and its second mirror is folded into the copies' transforms, so the
+/// copies' spots are not in the model before the hole: they keep the depth they were given and
+/// start on the moved top (CodeRabbit on #35065). The block's top is at z 20 and moves to 30.
+#[test]
+fn mirror_a_hole_and_its_mirror_again_after_a_move_keeps_the_depth() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 20], "diameter": 4, "depth": 6}));
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Block"], "translate": [0, 0, 10]}));
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1", "Mirror1"], "plane": "YZ"}));
+    let report = run(&mut s, "inspect.measure", json!({}));
+    let bodies = report["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 1, "{report}");
+    assert_eq!(bodies[0]["closed"], json!(true), "{report}");
+    let expected = 72000.0 - 48.0 * std::f64::consts::PI;
+    let got = bodies[0]["volume_mm3"].as_f64().unwrap();
+    assert!((got - expected).abs() < 1e-6, "expected {expected}, got {got}: {report}");
+    // The volume alone can't tell bores that start on the moved top from copies that drill
+    // nothing past the existing bores: both bores span z 24 to 30 (the Ø4 hole, 6 deep from the
+    // moved top at z 30), so there is no material at z 24.5 and 29.5 and there is at z 23.5.
+    assert_holes_span_the_moved_top(&s, "Block");
+}
+
+/// The Ø4 bores at x = +-10, y = 10 of `body`, whose top is at z 30, are empty at z 24.5 and
+/// 29.5 and filled at z 23.5.
+fn assert_holes_span_the_moved_top(s: &Session, body: &str) {
+    let b = s.model.state().body(body).map(|b| b.body.clone()).unwrap();
+    for x in [10.0, -10.0] {
+        let inside = |z: f64| matches!(b.classify_point(Vec3::new(x, 10.0, z)), Ok(PointClass::Inside));
+        assert!(!inside(24.5) && !inside(29.5), "x {x}: the bore runs from the moved top, z 24 to 30");
+        assert!(inside(23.5), "x {x}: material below the bore");
+    }
 }
 
 /// Refs #4937: mirror the boss across XZ, then mirror both features across YZ.
