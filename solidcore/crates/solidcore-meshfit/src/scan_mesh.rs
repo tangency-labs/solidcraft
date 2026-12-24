@@ -188,7 +188,7 @@ pub fn mesh_heights(
             return Err(ScanMeshError::ConflictingHeights { rows });
         }
     }
-    let mesh = collect_patches(k, &planar, points, normal, max_edge, duplicates)?;
+    let mesh = collect_patches(k, &planar, points, origin, normal, max_edge, duplicates)?;
     k.check_cancelled(OP)?;
     Ok(mesh)
 }
@@ -204,6 +204,7 @@ fn collect_patches(
     k: &Kernel,
     planar: &Planar,
     points: &[Vec3],
+    origin: Vec3,
     normal: Vec3,
     limit: f64,
     duplicates: Vec<u32>,
@@ -215,10 +216,8 @@ fn collect_patches(
     // A straight outer row can round to a line that isn't quite straight in an oblique projection.
     // The triangles between that line and the hull cover nothing but rounding, and there is no
     // surface there: they are left out before any patch or outline is followed. The projection and
-    // the products round by a few units of the largest coordinate times an edge.
-    let size = points
-        .iter()
-        .fold(0.0_f64, |size, p| size.max(p.max_dimension()));
+    // the products round by a few units of the distance from the projection's origin times an edge,
+    // wherever in the world the scan is.
     // The outer face and the triangles left out are outside the mesh.
     let mut kept = vec![false; planar.num_all_faces()];
     for face in planar.inner_faces() {
@@ -227,6 +226,9 @@ fn collect_patches(
         let (p, q, r) = (point(points, a)?, point(points, b)?, point(points, c)?);
         let longest = p.distance(q).max(q.distance(r)).max(r.distance(p));
         let covered = (q - p).cross(r - p).dot(normal);
+        let size = [p, q, r]
+            .iter()
+            .fold(0.0_f64, |size, &at| size.max((at - origin).max_dimension()));
         if covered <= 16.0 * f64::EPSILON * size * longest {
             continue;
         }
@@ -463,6 +465,21 @@ mod tests {
         assert_eq!(mesh.patches[0].triangles.len(), 2);
         assert_eq!(mesh.patches[0].area, 2.5);
         assert_eq!(mesh.patches[0].boundaries[0].len(), 4);
+    }
+
+    /// Where the scan is in the world changes nothing, as long as its coordinates are exact there:
+    /// at 1e15 mm they still hold every eighth of a millimetre.
+    #[test]
+    fn a_small_face_far_from_the_origin_is_kept() {
+        for away in [0., 1e6, 1e15] {
+            for offset in [Vec3::X, Vec3::Z, Vec3::splat(1.)].map(|along| along * away) {
+                let points = [Vec3::ZERO, Vec3::X, Vec3::Y].map(|p| p + offset);
+                let mesh = mesh_heights(&Kernel::default(), &points, Vec3::Z, 2.).unwrap();
+                assert_eq!((mesh.patches.len(), mesh.discarded), (1, 0), "{offset:?}");
+                assert_eq!(mesh.patches[0].area, 0.5, "{offset:?}");
+                assert!(mesh.unused.is_empty(), "{offset:?}");
+            }
+        }
     }
 
     #[test]
