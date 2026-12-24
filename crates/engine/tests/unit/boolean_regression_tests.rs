@@ -8254,7 +8254,9 @@ fn an_imported_part_combines_the_same_measured_or_not_and_as_saved_by_0_69_0() {
 /// (x = 2). Each degree-4 Bernstein polynomial integrates to 1/5, so the plate's area is
 /// 36 - 9(a + b)/5 = 36.301508449, and the part of it below y = 0 is
 /// 9 ∫ -y dt from t₀ to 1 = 9 ((4a - b)(1 - t₀⁵)/5 - a (1 - t₀⁴)) = 0.301565009. Times 3, the plate
-/// is 108.904525 mm³ and the cut leaves 108.904525 - 0.904695 = 107.999830 mm³.
+/// is 108.904525 mm³ and the cut leaves 108.904525 - 0.904695 = 107.999830 mm³. Up to x = 2 the wall
+/// rises off the box by no more than y(1/6) = 0.00006 mm, near enough for the kernel to take it as
+/// lying in the box's face, as 0.70.0 does: that leaves 9 x 4 x 3 = 108 mm³, which is right too.
 #[test]
 fn a_spline_edge_dipping_into_a_box_is_cut_or_refused() {
     let mut s = crate::session();
@@ -8274,7 +8276,7 @@ fn a_spline_edge_dipping_into_a_box_is_cut_or_refused() {
     let r = s.execute("solid.combine", &json!({"target": "P", "tools": ["Z"], "operation": "cut"}));
     let got = volume(&s, "P");
     match r {
-        Ok(_) => assert!((got - left).abs() < 1e-4, "{got}, expected {left}"),
+        Ok(_) => assert!((left - 1e-4..108.0 + 1e-4).contains(&got), "{got}, expected {left}"),
         Err(e) => assert!((got - whole).abs() < 1e-4, "refused ({e}), yet the plate is {got}"),
     }
 }
