@@ -6,7 +6,7 @@
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::drawing::Drawing;
-use solidcraft_doc::drawing::dimension::{ModelEdge, Reference};
+use solidcraft_doc::drawing::dimension::{EdgePick, ModelEdge, Reference};
 use solidcraft_doc::project::resolve_at;
 use solidcraft_doc::{Document, FeatureKind};
 use solidcraft_geom::prelude::*;
@@ -14,6 +14,7 @@ use solidcraft_sketch::{ConstraintKind, CurveKind, LinkGeom, LinkKind, LinkPlace
 
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
+use crate::drawing_view::ViewSessions;
 use crate::params::{bad, bool_, direction3, str_, vec3};
 use crate::schema::drawing_dimension::EdgeParam;
 use crate::schema::sketch_project::{
@@ -86,7 +87,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&FIT_SECTION_CONTRACT).output(output_schema_for::<FitSectionResult>).params(concat!("body: name (a mesh or solid body): its section with the sketch plane, fitted with lines and arcs, as normal (unlinked) geometry", created_doc!())),
     CommandSpec::new("sketch.break_link", "Break Link", crate::checked!("sketch.break_link", break_link)).icon("sketch_break")
         .enabled(in_sketch)
-        .contract(&BREAK_LINK_CONTRACT).output(output_schema_for::<SketchBreakLinkResult>).params("link?: link id (j1) | entities?: [curve or point ids]: linked geometry becomes normal sketch geometry"),
+        .in_sketch_part()
+        .contract(&BREAK_LINK_CONTRACT).output(output_schema_for::<SketchBreakLinkResult>).params("link?: link id (j1) | entities?: [curve or point ids]: linked geometry becomes normal sketch geometry, in a drawing's sketch too"),
     CommandSpec::new("sketch.auto_project", "Auto-Project Edges on Reference", crate::checked!("sketch.auto_project", auto_project)).icon("project")
         .noundo()
         .contract(&AUTO_PROJECT_CONTRACT).output(output_schema_for::<AutoProjectResult>).params("value?: bool (default toggles): project a face's edges when a sketch is created on it"),
@@ -1554,11 +1556,27 @@ fn project_view_edges(s: &mut Session, refs: &[Value], construction: bool, proje
 /// view `view` of `d`: read on the session the view draws from, and refused where the view doesn't
 /// draw it.
 fn view_edges(s: &Session, d: &Drawing, view: u64, picks: &[EdgeParam], cmd: &str) -> Result<Vec<(ModelEdge, Vec<LinkGeom>)>> {
-    let mut sessions = crate::drawing_view::ViewSessions::new(s);
-    let from = super::drawing_sketch::link_source(s, &mut sessions, d, view).map_err(|why| bad(cmd, why))?;
+    let mut sessions = ViewSessions::kept(s);
+    let edges = view_edges_on(s, &mut sessions, d, view, picks, cmd);
+    sessions.keep();
+    edges
+}
+
+fn view_edges_on(
+    s: &Session,
+    sessions: &mut ViewSessions<'_>,
+    d: &Drawing,
+    view: u64,
+    picks: &[EdgeParam],
+    cmd: &str,
+) -> Result<Vec<(ModelEdge, Vec<LinkGeom>)>> {
+    let from = super::drawing_sketch::link_source(s, sessions, d, view).map_err(|why| bad(cmd, why))?;
     let mut edges = Vec::new();
     for pick in picks {
-        let edge = s.doc.edge_reference(&s.model, &pick.pick, &pick.path).map_err(|e| bad(cmd, e.to_string()))?;
+        // A point is given on the design as it places its parts; an index counts the edges of the body
+        // the view draws, which another configuration can build with others.
+        let on = if matches!(pick.pick, EdgePick::Index { .. }) { from } else { s };
+        let edge = on.doc.edge_reference(&on.model, &pick.pick, &pick.path).map_err(|e| bad(cmd, e.to_string()))?;
         super::drawing_view::check_drawn(s, d, view, [Reference::Edge(&edge)], cmd)?;
         let curves = from.doc.view_edge_curves(&from.model, d, view, &edge).map_err(|status| {
             let (word, why, _) = super::drawing_dimension::status_words(status);
@@ -2072,38 +2090,56 @@ fn fit_section(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn break_link(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.break_link";
-    let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
-    let links = sketch_store::update(s, id, |s, doc, sk| {
-        let mut links: Vec<String> = Vec::new();
-        if let Some(l) = str_(p, "link") {
-            if sk.link(l).is_none() {
-                return Err(bad(cmd, format!("no link `{l}`")));
+    let links = if s.sheet_sketching() {
+        // A view sketch's links already stand where the view draws their edges.
+        let (links, _) = sketch_store::edit_sheet(s, p, cmd, |sk, _| {
+            let links = links_to_break(sk, p, cmd)?;
+            for l in &links {
+                sk.break_link(l)?;
             }
-            links.push(l.to_string());
-        }
-        for e in crate::params::string_list(cmd, p, "entities")? {
-            let l = sk
-                .curves
-                .iter()
-                .find(|c| c.id == e)
-                .and_then(|c| c.link.clone())
-                .or_else(|| sk.points.iter().find(|q| q.id == e).and_then(|q| q.link.clone()))
-                .or_else(|| sk.wires.iter().find(|w| w.id == e).and_then(|w| w.link.clone()))
-                .ok_or_else(|| bad(cmd, format!("`{e}` is not linked geometry")))?;
-            if !links.contains(&l) {
-                links.push(l);
+            Ok(links)
+        })?;
+        links
+    } else {
+        let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
+        sketch_store::update(s, id, |s, doc, sk| {
+            let links = links_to_break(sk, p, cmd)?;
+            refresh(s, doc, id, sk);
+            for l in &links {
+                sk.break_link(l)?;
             }
-        }
-        if links.is_empty() {
-            return Err(bad(cmd, "give `link` or `entities`"));
-        }
-        refresh(s, doc, id, sk);
-        for l in &links {
-            sk.break_link(l)?;
-        }
-        Ok(links)
-    })?;
+            Ok(links)
+        })?
+    };
     reply(cmd, SketchBreakLinkResult { broken: links, created: None, param_warnings: Vec::new() })
+}
+
+/// The links `link` and `entities` name, each once, in the order given.
+fn links_to_break(sk: &Sketch, p: &Value, cmd: &str) -> Result<Vec<String>> {
+    let mut links: Vec<String> = Vec::new();
+    if let Some(l) = str_(p, "link") {
+        if sk.link(l).is_none() {
+            return Err(bad(cmd, format!("no link `{l}`")));
+        }
+        links.push(l.to_string());
+    }
+    for e in crate::params::string_list(cmd, p, "entities")? {
+        let l = sk
+            .curves
+            .iter()
+            .find(|c| c.id == e)
+            .and_then(|c| c.link.clone())
+            .or_else(|| sk.points.iter().find(|q| q.id == e).and_then(|q| q.link.clone()))
+            .or_else(|| sk.wires.iter().find(|w| w.id == e).and_then(|w| w.link.clone()))
+            .ok_or_else(|| bad(cmd, format!("`{e}` is not linked geometry")))?;
+        if !links.contains(&l) {
+            links.push(l);
+        }
+    }
+    if links.is_empty() {
+        return Err(bad(cmd, "give `link` or `entities`"));
+    }
+    Ok(links)
 }
 
 fn auto_project(s: &mut Session, p: &Value) -> Result<Value> {

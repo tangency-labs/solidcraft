@@ -9944,6 +9944,10 @@ fn save_sketch_drag(app: &mut SolveApp, params: &serde_json::Value) {
         && open
     {
         app.set_status(error.to_string(), true);
+        // A refused end leaves a drawing sketch's drag open, showing what couldn't be saved.
+        if app.session.sheet_sketch_drag().is_some() {
+            let _ = app.session.execute("sketch.drag_end", &json!({"cancel": true}));
+        }
     }
     start.fold(&mut app.session.undo);
 }

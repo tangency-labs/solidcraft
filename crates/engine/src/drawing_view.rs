@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, PoisonError, Weak};
 
 use cad_values::{Plane, Vec2};
 use solidcraft_doc::config::RowKey;
@@ -22,7 +22,7 @@ use solidcraft_doc::drawing::cutting_line::SectionKind;
 use solidcraft_doc::drawing::view::{Cut, ResolvedView, SetBy, View, ViewKind};
 use solidcraft_doc::drawing::{Drawing, Sheet};
 use solidcraft_doc::drawing_view::{Exploded, HiddenBody, Pose, Shows, StudyStep, ViewConfiguration};
-use solidcraft_doc::{MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, ModelBody, ModelState, ids};
+use solidcraft_doc::{Document, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, ModelBody, ModelState, ids};
 use solidcraft_geom::drawing_detail::{Boundary, Shape};
 use solidcraft_geom::drawing_view::{Scale, ViewFrame};
 use solidcraft_geom::paper::line::LineGroup;
@@ -564,10 +564,41 @@ pub struct ViewSessions<'a> {
     copies: BTreeMap<Choice, std::result::Result<ViewCopy, Unmeasured>>,
 }
 
+/// The copies the last read for a sketch being edited on a view made, and the design they are of
+/// ([`ViewSessions::kept`]).
+pub(crate) struct KeptCopies {
+    doc: Arc<Document>,
+    state: Arc<ModelState>,
+    copies: BTreeMap<Choice, std::result::Result<ViewCopy, Unmeasured>>,
+}
+
 impl<'a> ViewSessions<'a> {
     /// The views' sessions, where `placed` is the design as it places its parts.
     pub fn new(placed: &'a Session) -> ViewSessions<'a> {
         ViewSessions { placed, matches: OnceCell::new(), copies: BTreeMap::new() }
+    }
+
+    /// The views' sessions for work in a sketch on a view (#19046), which reads the same copies for each
+    /// edge the pointer comes onto and in each command: it starts with those the last such read left
+    /// ([`ViewSessions::keep`]), while the design is as it was but for its drawings, which are never read
+    /// from a copy.
+    pub(crate) fn kept(placed: &'a Session) -> ViewSessions<'a> {
+        let last = placed.drawing_scenes.view_copies.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let same = |last: &KeptCopies| {
+            Arc::ptr_eq(&last.state, &placed.model.state()) && (Arc::ptr_eq(&last.doc, &placed.doc) || last.doc.differs_only_in_drawings(&placed.doc))
+        };
+        let copies = last.filter(same).map(|last| last.copies).unwrap_or_default();
+        ViewSessions { copies, ..ViewSessions::new(placed) }
+    }
+
+    /// Leaves the copies for the next read of [`ViewSessions::kept`], while a sketch of a drawing is being
+    /// edited: they go with the edit.
+    pub(crate) fn keep(self) {
+        if self.placed.active_sheet_sketch.is_none() || self.copies.is_empty() {
+            return;
+        }
+        let kept = KeptCopies { doc: self.placed.doc.clone(), state: self.placed.model.state(), copies: self.copies };
+        *self.placed.drawing_scenes.view_copies.lock().unwrap_or_else(PoisonError::into_inner) = Some(kept);
     }
 
     /// The key of the session saved view `view` draws from: what it draws ([`Choice::of`]), less a row
@@ -600,7 +631,11 @@ impl<'a> ViewSessions<'a> {
             return Ok((self.placed, &[]));
         }
         let placed = self.placed;
-        let copy = self.copies.entry(choice.clone()).or_insert_with(|| copy_for(placed, choice));
+        let copy = self.copies.entry(choice.clone()).or_insert_with(|| {
+            #[cfg(test)]
+            placed.drawing_scenes.copies_made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            copy_for(placed, choice)
+        });
         copy.as_ref().map(|copy| (&copy.session, copy.failing.as_slice())).map_err(|why| *why)
     }
 

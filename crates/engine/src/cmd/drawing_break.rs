@@ -59,6 +59,12 @@ fn set_breaks(s: &mut Session, value: &Value) -> Result<Value> {
     let at = drawing.view_index(id).ok_or_else(|| bad(SAVE, format!("the drawing has no view {}", ids::encode(id))))?;
     let scale = drawing.resolve_view(id).map_err(|e| bad(SAVE, e.to_string()))?.scale.value;
     let breaks = (count > 0).then_some(definition);
+    // A sketch isn't moved with the parts a break brings together (`drawing_sketch::no_sketch`). A file
+    // that has both can still change its breaks.
+    let unbroken = drawing.views.get(at).is_some_and(|view| view.breaks.is_none());
+    if breaks.is_some() && unbroken && drawing.sketches.iter().any(|sketch| sketch.owner.view() == Some(id)) {
+        return Err(bad(SAVE, "not supported yet: breaks on a view that has a sketch: delete the view's sketch first"));
+    }
     let mut candidate = (**drawing).clone();
     let view = candidate.views.get_mut(at).ok_or_else(|| bad(SAVE, "the view is missing"))?;
     let view = std::sync::Arc::make_mut(view);

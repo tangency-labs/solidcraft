@@ -66,7 +66,7 @@ use solidcraft_doc::drawing::view::{
     Beside, DetailBoundary, Diagonal, ResolvedView, SetBy, Setting, View, ViewKind, ViewLabel, ViewPlace, check_hidden_bodies,
     check_occurrence_paths, check_overlays, check_pose, kept_turn, turn_sin_cos,
 };
-use solidcraft_doc::drawing::{Owner, SheetSketch};
+use solidcraft_doc::drawing::{Owner, SheetSketch, SketchFill};
 use solidcraft_doc::drawing_view::{
     Exploded, HiddenBodies, HiddenBody, JointPose, Looking, MAX_OVERLAYS, MAX_POSE_JOINTS, OccurrencePaths, Pose, Shows, StudyStep, TangentEdges,
     ViewConfiguration, ViewDirection, ViewOverrides,
@@ -1594,9 +1594,9 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let originals: Vec<u64> = std::iter::once(id).chain(linked.into_iter().filter(|_| with_linked)).collect();
-    // Each view's dimensions, balloons, notes, centre marks, centre lines, sketches, placed symbols
-    // and feature control frames are part of what it shows, so they are copied with it. Its datum
-    // features stay: a second one with the same letter would name a second feature.
+    // Each view's dimensions, balloons, notes, centre marks, centre lines, sketches with their
+    // fills, placed symbols and feature control frames are part of what it shows, so they are copied
+    // with it. Its datum features stay: a second one with the same letter would name a second feature.
     let measured: Vec<u64> = record.dimensions.iter().filter(|d| originals.contains(&d.view)).map(|d| d.id).collect();
     let ballooned: Vec<u64> = record.balloons.iter().filter(|b| originals.contains(&b.view)).map(|b| b.id).collect();
     let marked: Vec<u64> = record.centre_marks.iter().filter(|m| originals.contains(&m.view)).map(|m| m.id).collect();
@@ -1606,6 +1606,7 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
     let sketched: Vec<u64> = record.sketches.iter().filter(|k| k.owner.view().is_some_and(|v| originals.contains(&v))).map(|k| k.id).collect();
     let placed: Vec<u64> = record.placed_symbols.iter().filter(|p| p.anchor.view().is_some_and(|v| originals.contains(&v))).map(|p| p.id).collect();
     let framed: Vec<u64> = record.feature_frames.iter().filter(|f| originals.contains(&f.view)).map(|f| f.id).collect();
+    let filled: Vec<u64> = record.fills.iter().filter(|fill| sketched.contains(&fill.sketch)).map(|fill| fill.id).collect();
     let mut copies = (0..originals.len()
         + measured.len()
         + ballooned.len()
@@ -1615,7 +1616,8 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
         + noted.len()
         + sketched.len()
         + placed.len()
-        + framed.len())
+        + framed.len()
+        + filled.len())
         .map(|_| record.allocate_id(&mut s.ids))
         .collect::<solidcraft_doc::Result<Vec<u64>>>()
         .map_err(|e| bad(COPY, e.to_string()))?;
@@ -1627,7 +1629,8 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
     let mut note_copies = circle_copies.split_off(circled.len());
     let mut sketch_copies = note_copies.split_off(noted.len());
     let mut placed_copies = sketch_copies.split_off(sketched.len());
-    let frame_copies = placed_copies.split_off(placed.len());
+    let mut frame_copies = placed_copies.split_off(placed.len());
+    let fill_copies = frame_copies.split_off(framed.len());
     let copy_of = |old: u64| originals.iter().position(|o| *o == old).and_then(|i| copies.get(i)).copied();
     let sheet = s.edit_drawing(COPY, |d| {
         let (sheet, middle) = sheet_named(d, &request.sheet, COPY)?;
@@ -1763,6 +1766,17 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect();
         d.sketches.extend(copied);
+        let copied: Vec<Arc<SketchFill>> = filled
+            .iter()
+            .zip(&fill_copies)
+            .filter_map(|(old, new)| {
+                let original = d.sheet_fill(*old)?;
+                let sketch = *sketch_copies.get(sketched.iter().position(|sketch| *sketch == original.sketch)?)?;
+                Some(Arc::new(SketchFill { id: *new, sketch, ..original.as_ref().clone() }))
+            })
+            .collect();
+        d.fills.extend(copied);
+        d.fills.sort_by_key(|record| record.id);
         let copied: Vec<Arc<PlacedSymbol>> = placed
             .iter()
             .zip(&placed_copies)

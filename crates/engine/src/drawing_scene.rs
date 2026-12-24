@@ -3952,6 +3952,9 @@ pub struct Cache {
     context: Option<(Arc<Drawing>, Arc<SketchContext>)>,
     /// The sketch last asked of [`sketch_world`], solved.
     sketch_world: Mutex<Option<SketchWorld>>,
+    /// The copies of the design the sketch being edited on a view reads its edges from
+    /// ([`ViewSessions::kept`]).
+    pub(crate) view_copies: Mutex<Option<crate::drawing_view::KeptCopies>>,
     /// The shown set of the world state views were last drawn from, worked out once for it.
     shown: Option<(Arc<ModelState>, std::result::Result<ShownSet, Unmeasured>)>,
     /// The bodies the views out of date have prepared for their exact lines, and the meshes they
@@ -3995,6 +3998,9 @@ pub struct Cache {
     /// Worlds [`sketch_world`] built, for tests: an unchanged sketch builds none.
     #[cfg(test)]
     sketch_worlds: AtomicU64,
+    /// Copies of the design made for views in other states ([`ViewSessions::drawing`]), for tests.
+    #[cfg(test)]
+    pub(crate) copies_made: AtomicU64,
     /// View sketches' links read to follow the model (`cmd::follow_view_links`), for tests.
     #[cfg(test)]
     pub(crate) links_followed: AtomicU64,

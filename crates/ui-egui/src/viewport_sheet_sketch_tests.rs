@@ -319,6 +319,28 @@ fn a_views_sketch_takes_the_edges_its_view_draws() {
     assert!(why.contains("sketch on a view"), "{why}");
 }
 
+/// A right click on an edge projected into a view's sketch offers Break Link, which works, and none of the
+/// commands that manage a model sketch's projection, which would act on the model.
+#[test]
+fn a_projected_edges_menu_on_a_view_offers_only_what_works_there() {
+    let mut h = sketching(Place::View("1:1", 0.0));
+    h.run(
+        &json!([{"start": "sketch.project"}, {"move": at([10.0, 0.0])}, {"frames": 2}, {"click": at([10.0, 0.0])}, {"key": "Escape"}, {"frames": 3}]),
+    )
+    .unwrap();
+    h.step(&json!({"click": at([12.0, 0.0]), "button": "right"})).unwrap();
+    assert!(matches!(h.app.session.selection.as_slice(), [Sel::SketchCurve { .. }]), "{:?}", h.app.session.selection);
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let managed =
+        ["sketch.update_references", "sketch.freeze_link", "sketch.resume_link", "ui.repairLink", "sketch.link_visibility", "sketch.remove_link"];
+    assert!(!menu.iter().any(|item| managed.contains(&item.id.as_str())), "{:?}", menu.iter().map(|item| item.id.as_str()).collect::<Vec<_>>());
+    assert!(menu.iter().any(|item| item.id == "sketch.break_link" && item.enabled));
+    h.step(&json!({"click": {"handle": "menu:sketch.break_link"}})).unwrap();
+    h.frames(2);
+    let solved = crate::sketch_view::tool_solved(&h.app).expect("the sketch stays open");
+    assert!(solved.sketch.links.is_empty() && !solved.sketch.curves.is_empty(), "the line stays, on its own");
+}
+
 /// With a sheet's sketch open, a click and a box drag pick only from it: not the views and marks of
 /// the sheet, and never the model's sketch.
 #[test]

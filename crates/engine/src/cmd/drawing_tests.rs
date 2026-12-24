@@ -6522,6 +6522,30 @@ fn linked_line(s: &Session, sketch: u64, link: &str) -> ([[f64; 2]; 2], bool) {
     (ends, sk.link(link).unwrap().lost)
 }
 
+/// Copying a view to a sheet copies the fills of its sketch with it, each on the copy's own sketch, in the
+/// one undo step.
+#[test]
+fn a_view_copied_to_a_sheet_keeps_its_sketchs_fills() {
+    use solidcraft_doc::drawing::Owner;
+    let (mut s, _, view, sketch) = view_sketch_of_a_box();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 5], "p1": [50, 25]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let profiles = run(&mut s, "drawing.fill.profiles", json!({"sketch": ids::encode(sketch)}));
+    let boundary = profiles["fill_profiles"]["boundaries"][0].clone();
+    run(&mut s, "drawing.sketch.fill", json!({"sketch": ids::encode(sketch), "boundary": boundary, "paint": {"kind": "solid"}}));
+    let other = run(&mut s, "drawing.sheet.add", json!({"name": "Other"}))["sheet"].clone();
+    let steps = s.undo.len();
+    let copy = run(&mut s, "drawing.view.copy_to_sheet", json!({"view": ids::encode(view), "sheet": other}))["view"].clone();
+    let copy = ids::decode(copy.as_str().unwrap()).unwrap();
+    assert_eq!(s.undo.len(), steps + 1);
+    let d = open_one(&s);
+    let copied = d.sketches.iter().find(|record| record.owner == Owner::View(copy)).unwrap().id;
+    let original = d.fills.iter().find(|fill| fill.sketch == sketch).unwrap();
+    let fill = d.fills.iter().find(|fill| fill.sketch == copied).expect("the copy has its fill");
+    assert_eq!(d.fills.len(), 2);
+    assert!(fill.id != original.id && fill.paint == original.paint && fill.boundary == original.boundary && fill.on_view == original.on_view);
+}
+
 /// What a change costs a drawing's view sketches: a model change reads each link once, a change that
 /// leaves the sketch and its view alone reads none, and a sketch with no links is never read.
 #[test]
@@ -6891,6 +6915,144 @@ fn view_edge_on_an_exploded_view_reads_where_the_view_draws_it() {
         assert_eq!(line, ([[0.0, z], [0.0, z + 10.0]], false), "{exploded}");
         run(&mut s, "sketch.finish", json!({}));
     }
+}
+
+/// A view of another configuration can draw a body with other edges than the design's: an edge it draws,
+/// named by its index among them, is the one linked, not the design's edge of that index. Here row Plain
+/// leaves out the ledge joined to the box's right side. The copy of the design they are read on is made
+/// once for all the edges the pointer comes onto and the lines drawn to them, and goes with the edit.
+#[test]
+fn a_row_views_edges_are_its_own_and_read_on_one_copy() {
+    use solidcraft_doc::drawing::dimension::EdgePick;
+    use std::sync::atomic::Ordering;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 40, "height": 10, "corner": [80, 0, 0], "operation": "join", "targets": ["Box"]}));
+    let ledge = s.doc.features.last().unwrap().id;
+    run(&mut s, "config.configure", json!({"features": [ledge]}));
+    run(&mut s, "config.row", json!({"name": "Plain", "values": {format!("suppress:{ledge}"): true}}));
+    let sheet = run(&mut s, "drawing.create", json!({}))["sheets"][0]["id"].clone();
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:2", "position_mm": [200, 150]}))["view"].clone();
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"configuration": "Plain"}}));
+    let sheet = open_one(&s).sheets[0].id;
+    let view_id = ids::decode(view.as_str().unwrap()).unwrap();
+
+    // The outline of the box alone, 80 x 30 in view: the first line met going right, up, left and down
+    // from the middle of the view.
+    let outline = [
+        ([1.0, 0.0], [[80.0, 0.0], [80.0, 30.0]]),
+        ([0.0, 1.0], [[0.0, 30.0], [80.0, 30.0]]),
+        ([-1.0, 0.0], [[0.0, 0.0], [0.0, 30.0]]),
+        ([0.0, -1.0], [[0.0, 0.0], [80.0, 0.0]]),
+    ];
+    let mut edges = Vec::new();
+    for ([x, y], ends) in outline {
+        let hit = (0..200)
+            .map(|step| f64::from(step) * 0.25)
+            .find_map(|away| crate::drawing_scene::line_at(&mut s, sheet, cad_values::Vec2::new(200.0 + x * away, 150.0 + y * away), 0.2).unwrap());
+        let hit = hit.unwrap_or_else(|| panic!("no line towards {x}, {y}"));
+        let solidcraft_kernel::hlr::Source::Edge { edge, .. } = hit.source else { panic!("{hit:?} is an edge") };
+        edges.push((edge, crate::cmd::view_edge_name(&hit.body.body, edge, &hit.body.path), ends));
+    }
+    let made = run(&mut s, "drawing.sketch.create", json!({"owner": view}));
+    let sketch = ids::decode(made["sketch"].as_str().unwrap()).unwrap();
+
+    let copies = |s: &Session| s.drawing_scenes.copies_made.load(Ordering::Relaxed);
+    let before = copies(&s);
+    for (_, name, _) in &edges {
+        assert_eq!(s.view_edge_sketch(view_id, name).unwrap().curves.len(), 1, "{name}");
+    }
+    assert_eq!(copies(&s) - before, 1, "one copy for every edge the pointer comes onto");
+    let mut others = 0;
+    for (index, name, ends) in &edges {
+        let link = run(&mut s, "sketch.project", json!({"refs": [name]}))["links"][0]["link"].as_str().unwrap().to_string();
+        assert_eq!(linked_line(&s, sketch, &link), (*ends, false), "{name}");
+        let source = open_one(&s).sheet_sketch(sketch).unwrap().sketch.link(&link).unwrap().source.clone();
+        let pick = EdgePick::Index { body: "Box".into(), index: *index };
+        others += usize::from(s.doc.edge_reference(&s.model, &pick, &[]).map_or(true, |edge| edge.to_source() != source));
+    }
+    assert!(others > 0, "the design counts its edges otherwise, so this test can tell the two apart");
+    run(&mut s, "sketch.line", json!({"points": [format!("mid:{}", edges[0].1), [120, 40]]}));
+    assert_eq!(copies(&s) - before, 1, "the commands read the same copy");
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(s.drawing_scenes.view_copies.lock().unwrap().is_none(), "the copy goes with the edit");
+}
+
+/// Break Link in a view's sketch: the line stays where it was and is the sketch's own, so it no longer
+/// follows the part, in one undo step that brings the link back. The other link follows on.
+#[test]
+fn a_view_links_break_frees_its_line() {
+    let (mut s, _, _, sketch) = view_sketch_of_a_box();
+    let made = run(&mut s, "sketch.project", json!({"refs": [{"edge": [80, 0, 15]}, {"edge": [40, 0, 30]}]}));
+    let link = |i: usize| made["links"][i]["link"].as_str().unwrap().to_string();
+    let (right, top) = (link(0), link(1));
+    let curve = made["links"][0]["curves"][0].clone();
+    let steps = s.undo.len();
+    let refusal = refused(&mut s, "sketch.break_link", json!({"link": "nothing"}));
+    assert!(refusal.contains("no link"), "{refusal}");
+    let broken = run(&mut s, "sketch.break_link", json!({"entities": [curve]}));
+    assert_eq!((&broken["broken"], s.undo.len()), (&json!([right]), steps + 1), "{broken}");
+    let ends = |s: &Session| {
+        let d = open_one(s);
+        let sk = &d.sheet_sketch(sketch).unwrap().sketch;
+        let own = sk.curves.iter().find(|c| Some(c.id.as_str()) == curve.as_str()).unwrap();
+        let (a, b) = own.kind.ends().unwrap();
+        (own.link.clone(), [sk.points[a].pos.x, sk.points[b].pos.x])
+    };
+    assert_eq!(ends(&s), (None, [80.0, 80.0]));
+    with_the_model(&mut s, |s| {
+        run(s, "parameters.change", json!({"name": "Len", "expression": "90 mm"}));
+    });
+    assert_eq!(ends(&s), (None, [80.0, 80.0]), "it no longer follows the part");
+    assert_eq!(linked_line(&s, sketch, &top), ([[0.0, 30.0], [90.0, 30.0]], false));
+    run(&mut s, "drawing.sketch.edit", json!({"sketch": ids::encode(sketch)}));
+    run(&mut s, "sketch.break_link", json!({"link": top}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!linked_line(&s, sketch, &top).1, "undo brings the link back");
+}
+
+/// Undo just after a drawing's sketch is opened closes it, as it closes a model sketch (#29572): it never
+/// goes on to the step before and takes the last thing drawn. Once something is drawn, it undoes that.
+#[test]
+fn undo_with_nothing_done_in_a_sheet_sketch_closes_it() {
+    let (mut s, _, _, sketch) = view_sketch_of_a_box();
+    run(&mut s, "sketch.line", json!({"points": [[5, 5], [15, 5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let (kept, steps) = (open_one(&s), s.undo.len());
+    let edit = json!({"sketch": ids::encode(sketch)});
+    run(&mut s, "drawing.sketch.edit", edit.clone());
+    let undone = run(&mut s, "edit.undo", json!({}));
+    assert_eq!(undone["undone"], "Edit Sketch");
+    assert!(s.active_sheet_sketch.is_none() && s.undo.len() == steps && s.redo.is_empty());
+    assert_eq!(open_one(&s), kept, "the line drawn before stays");
+
+    run(&mut s, "drawing.sketch.edit", edit);
+    run(&mut s, "sketch.line", json!({"points": [[5, 9], [15, 9]]}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.active_sheet_sketch.is_some(), "the line is undone, the sketch stays open");
+    assert_eq!(open_one(&s), kept);
+}
+
+/// A fill on a view's sketch keeps the region its links took it to, in the model change's own step, for
+/// when its boundary is lost: the box's front face, 80 x 30 and then 90 x 30.
+#[test]
+fn a_fills_kept_region_follows_its_view_sketchs_links() {
+    let (mut s, _, _, sketch) = view_sketch_of_a_box();
+    run(&mut s, "sketch.project", json!({"refs": [{"edge": [40, 0, 0]}, {"edge": [80, 0, 15]}, {"edge": [40, 0, 30]}, {"edge": [0, 0, 15]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let profiles = run(&mut s, "drawing.fill.profiles", json!({"sketch": ids::encode(sketch)}));
+    let boundary = profiles["fill_profiles"]["boundaries"][0].clone();
+    run(&mut s, "drawing.sketch.fill", json!({"sketch": ids::encode(sketch), "boundary": boundary, "paint": {"kind": "solid"}}));
+    let area = |s: &Session| open_one(s).fills[0].last_region.area();
+    assert!((area(&s) - 2400.0).abs() < 1e-6, "{}", area(&s));
+    let mut steps = 0;
+    with_the_model(&mut s, |s| {
+        let before = s.undo.len();
+        run(s, "parameters.change", json!({"name": "Len", "expression": "90 mm"}));
+        steps = s.undo.len() - before;
+    });
+    assert_eq!(steps, 1);
+    assert!((area(&s) - 2700.0).abs() < 1e-6, "{}", area(&s));
 }
 
 /// A point drawn on an edge the view draws (#19046) links the edge in the command's own undo step and

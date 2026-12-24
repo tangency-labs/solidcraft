@@ -736,6 +736,12 @@ A finished sketch is an object of its sheet, like a note.
 
 To fill a closed shape of it, see [Fills and hatch patterns on a sheet](drawing-sketch-fills.md#with-the-mouse).
 
+### Sketches and view breaks
+
+A view takes a sketch or breaks, not both. `drawing.sketch.create` refuses a view with breaks,
+and `drawing.view.break` refuses a view that has a sketch. Each refusal says what to remove.
+A drawing file that has both keeps them, and both can still be edited.
+
 ### Project in a view's sketch
 
 `sketch.project` in a view's sketch takes edges that the view draws:

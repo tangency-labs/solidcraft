@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::cmd::snap_points_of;
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::drawing_scene::{self, SheetObject};
+use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::{Shape, Sketch};
 use solidcraft_kernel::api::record::Vec2;
 use solidcraft_theme::Tokens;

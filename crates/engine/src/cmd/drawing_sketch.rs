@@ -7,7 +7,7 @@ use super::{CommandSpec, sketch_store};
 use crate::drawing_view::ViewSessions;
 use crate::params::bad;
 use crate::schema::{drawing_sketch as contract, output_schema_for};
-use crate::{Result, Session, SheetSketchEdit};
+use crate::{HistoryPlace, Result, Session, SheetSketchEdit};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use solidcraft_doc::Document;
@@ -16,6 +16,7 @@ use solidcraft_doc::drawing::view::{View, ViewKind};
 use solidcraft_doc::drawing::{Drawing, Owner, SheetSketch, ViewLinkState};
 use solidcraft_doc::ids;
 use solidcraft_sketch::Sketch;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub static COMMANDS: &[CommandSpec] = &[
@@ -78,7 +79,10 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let given = id(cmd, &p.owner)?;
     let place = if owner.sheets.iter().any(|record| record.id == given) {
         Owner::Sheet(given)
-    } else if owner.view(given).is_some() {
+    } else if let Some(view) = owner.view(given) {
+        if let Some(why) = no_sketch(view) {
+            return Err(bad(cmd, why));
+        }
         Owner::View(given)
     } else {
         return Err(bad(cmd, "the open drawing has no such sheet or view"));
@@ -99,7 +103,8 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         drawing.sketches.push(Arc::new(SheetSketch { id: sketch, owner: place, name, sketch: Sketch::new(), format: false }));
         Ok(())
     })?;
-    s.active_sheet_sketch = Some(Arc::new(SheetSketchEdit { drawing: owner.id, owner: place, view, sketch, original: None, by_person: false }));
+    s.active_sheet_sketch =
+        Some(Arc::new(SheetSketchEdit { drawing: owner.id, owner: place, view, sketch, original: None, begun: None, by_person: false }));
     s.clear_selection();
     reading(s, sketch, cmd)
 }
@@ -126,8 +131,9 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Solving first refuses a sketch that can't be edited, before the entry is made.
     s.doc.solve_sheet_sketch(owner.id, sketch)?;
+    let begun = Some(HistoryPlace::of(s));
     s.active_sheet_sketch =
-        Some(Arc::new(SheetSketchEdit { drawing: owner.id, owner: original.owner, view, sketch, original: Some(original), by_person: false }));
+        Some(Arc::new(SheetSketchEdit { drawing: owner.id, owner: original.owner, view, sketch, original: Some(original), begun, by_person: false }));
     s.clear_selection();
     s.revision += 1;
     reading(s, sketch, cmd)
@@ -147,6 +153,9 @@ fn reading(s: &Session, sketch: u64, cmd: &str) -> Result<Value> {
     let owner = s.drawing(cmd)?;
     let solved = s.doc.solve_sheet_sketch(owner.id, sketch)?;
     let record = owner.sheet_sketch(sketch).ok_or_else(|| bad(cmd, "the open drawing has no such sketch"))?;
+    let mut sessions = ViewSessions::kept(s);
+    let states = link_states(s, &mut sessions, owner, record);
+    sessions.keep();
     let reading = contract::Reading {
         drawing: ids::encode(owner.id),
         sheet: ids::encode(solved.sheet),
@@ -172,7 +181,7 @@ fn reading(s: &Session, sketch: u64, cmd: &str) -> Result<Value> {
             .collect(),
         curves: solved.sketch.curves.iter().map(|curve| curve.id.clone()).collect(),
         constraints: solved.sketch.constraints.iter().map(|constraint| constraint.id.clone()).collect(),
-        links: link_states(s, &mut ViewSessions::new(s), owner, record)
+        links: states
             .into_iter()
             .map(|state| {
                 let (status, why, candidates) = super::drawing_dimension::status_words(state.status);
@@ -183,12 +192,19 @@ fn reading(s: &Session, sketch: u64, cmd: &str) -> Result<Value> {
     serde_json::to_value(reading).map_err(|e| bad(cmd, e.to_string()))
 }
 
+/// Why `view` can't take a sketch, if it can't: a broken view draws its parts closer together than they
+/// are, and a sketch isn't moved with them, so its lines would stand beside what they were drawn on.
+/// `drawing.view.break` refuses a view that has a sketch for the same reason.
+fn no_sketch(view: &View) -> Option<&'static str> {
+    view.breaks.is_some().then_some("not supported yet: a sketch on a view with breaks: remove the view's breaks first, or sketch on the sheet")
+}
+
 /// Why a sketch on `view` can't link to the model's edges, if it can't: its kind draws none
-/// ([`crate::drawing_view::no_model_edges`]), or it is a section view, whose cut edges aren't
-/// read yet.
+/// ([`crate::drawing_view::no_model_edges`]), it is a section view, whose cut edges aren't read yet, or
+/// it can't take a sketch ([`no_sketch`]: a file can hold one).
 fn no_links(view: &View) -> Option<&'static str> {
     let section = matches!(view.kind, ViewKind::Section { .. }).then_some("not supported yet: a link to a section view's edges");
-    crate::drawing_view::no_model_edges(view).or(section)
+    crate::drawing_view::no_model_edges(view).or(section).or_else(|| no_sketch(view))
 }
 
 /// The session view `view` of `d` draws from ([`ViewSessions::of`]): where its sketch's links read
@@ -264,13 +280,13 @@ impl ViewSketchNote {
 /// what following took from the user's own work ([`ViewSketchNote`]).
 pub(crate) fn follow_view_links(s: &Session, before: &Document, model: bool) -> (Vec<Arc<Drawing>>, Vec<ViewSketchNote>) {
     let (mut changed, mut notes) = (Vec::new(), Vec::new());
+    let mut sessions = ViewSessions::kept(s);
     for d in &s.doc.drawings {
         // Without a model change, a drawing as it was, and a sketch whose record and view are, read the same.
         let old = before.drawing(d.id).filter(|_| !model);
         if old.is_some_and(|old| Arc::ptr_eq(old, d)) {
             continue;
         }
-        let mut sessions = ViewSessions::new(s);
         let mut next: Option<Drawing> = None;
         for record in &d.sketches {
             let Some(view) = record.owner.view().filter(|_| !record.sketch.links.is_empty()) else { continue };
@@ -311,10 +327,18 @@ pub(crate) fn follow_view_links(s: &Session, before: &Document, model: bool) -> 
                 }
             }
         }
-        if let Some(next) = next.filter(|next| next != &**d) {
+        if let Some(mut next) = next.filter(|next| next != &**d) {
+            let followed = |id: u64| d.sheet_sketch(id).map(|was| &was.sketch) != next.sheet_sketch(id).map(|now| &now.sketch);
+            let filled: BTreeSet<u64> = next.fills.iter().map(|fill| fill.sketch).filter(|sketch| followed(*sketch)).collect();
+            // A fill keeps the region its sketch has now, for when its boundary is lost, as after an edit of
+            // the sketch (`Session::edit_drawing`). Past the budget each keeps the one it had.
+            if !filled.is_empty() {
+                let _ = next.refresh_fill_regions(&s.doc, &filled);
+            }
             changed.push(Arc::new(next));
         }
     }
+    sessions.keep();
     (changed, notes)
 }
 
@@ -326,14 +350,20 @@ pub(super) fn finish(s: &mut Session, p: &Value) -> Result<Value> {
     if entry.by_person {
         s.drop_blank_sheet_sketch(&entry);
     }
-    s.active_sheet_sketch = None;
-    s.clear_selection();
-    s.revision += 1;
+    end_edit(s);
     if let Some(object) = result.as_object_mut() {
         object.insert("editing".into(), Value::Bool(false));
         object.remove("sketching_view");
     }
     Ok(result)
+}
+
+/// The sketch being edited is finished or cancelled, and the copies it was read on go with it.
+fn end_edit(s: &mut Session) {
+    s.active_sheet_sketch = None;
+    s.drawing_scenes.view_copies = Default::default();
+    s.clear_selection();
+    s.revision += 1;
 }
 
 pub(super) fn cancel(s: &mut Session, p: &Value) -> Result<Value> {
@@ -364,9 +394,7 @@ pub(super) fn cancel(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(())
     })?;
-    s.active_sheet_sketch = None;
-    s.clear_selection();
-    s.revision += 1;
+    end_edit(s);
     serde_json::to_value(contract::Cancelled {
         drawing: ids::encode(entry.drawing),
         sheet: ids::encode(sheet),

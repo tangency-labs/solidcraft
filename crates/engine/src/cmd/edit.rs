@@ -93,7 +93,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "no parameters → undone: the undo history's label of the step taken back; undone_steps?: how many commands that one step took back, \
              when it grouped more than one. Takes back the latest step of the drawing open when it has focus, otherwise of the model; with a sketch \
-             of the model open and nothing done in it, closes the sketch instead (undone: Edit Sketch); in a live drag of a drawing's sketch, \
+             open and nothing done in it, closes the sketch instead (undone: Edit Sketch); in a live drag of a drawing's sketch, \
              takes back the drag alone. Refused with nothing to undo",
         ),
     CommandSpec::new("edit.redo", "Redo", crate::checked!("edit.redo", redo))
@@ -433,7 +433,10 @@ fn reply(cmd: &str, r: impl serde::Serialize) -> Result<Value> {
 /// Whether the sketch being edited is as it was when it was opened: nothing was done in it, so
 /// the newest undo step is the one before it was opened, not one of its own.
 fn sketch_edit_untouched(s: &Session) -> bool {
-    let Some(entry) = s.sketch_entry.as_ref().filter(|entry| s.active_sketch == Some(entry.sketch) && !s.sheet_sketching()) else {
+    if s.sheet_sketching() {
+        return s.active_sheet_sketch.as_ref().is_some_and(|entry| entry.begun == Some(crate::HistoryPlace::of(s)));
+    }
+    let Some(entry) = s.sketch_entry.as_ref().filter(|entry| s.active_sketch == Some(entry.sketch)) else {
         return false;
     };
     entry.edit_redo_len == Some(s.redo.len())

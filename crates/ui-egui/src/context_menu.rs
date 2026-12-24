@@ -2977,18 +2977,24 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     // Projected geometry: the whole projection, or just the selected members (Delete).
     let links = selected_links(&ss.sketch, &ents);
     if !links.is_empty() {
-        let frozen = links.iter().all(|l| ss.sketch.link(l).is_some_and(|l| l.frozen));
-        let p = json!({"links": links});
         v.push(Item::heading("Projection"));
-        v.push(cmd(app, "sketch.update_references", "Update References").with(json!({"sketch": sid})));
-        v.push(if frozen { cmd(app, "sketch.resume_link", "Resume Link") } else { cmd(app, "sketch.freeze_link", "Freeze Link") }.with(p.clone()));
-        if let [link] = links.as_slice()
-            && ss.sketch.link(link).is_some_and(|l| l.lost)
-        {
-            v.push(act("ui.repairLink", "Repair Link…", "project").with(json!({"link": link})));
+        // The commands that manage a projection are for a model sketch's. A drawing's follows its view by
+        // itself: Delete removes it, and Project links another edge.
+        if let crate::sketch_view::InHand::Model(sketch) = in_hand {
+            let frozen = links.iter().all(|l| ss.sketch.link(l).is_some_and(|l| l.frozen));
+            let p = json!({"links": links});
+            v.push(cmd(app, "sketch.update_references", "Update References").with(json!({"sketch": sketch})));
+            v.push(
+                if frozen { cmd(app, "sketch.resume_link", "Resume Link") } else { cmd(app, "sketch.freeze_link", "Freeze Link") }.with(p.clone()),
+            );
+            if let [link] = links.as_slice()
+                && ss.sketch.link(link).is_some_and(|l| l.lost)
+            {
+                v.push(act("ui.repairLink", "Repair Link…", "project").with(json!({"link": link})));
+            }
+            v.push(cmd(app, "sketch.link_visibility", "Hide Projection").with(json!({"links": links, "visible": false})));
+            v.push(cmd(app, "sketch.remove_link", "Remove Projection").with(p));
         }
-        v.push(cmd(app, "sketch.link_visibility", "Hide Projection").with(json!({"links": links, "visible": false})));
-        v.push(cmd(app, "sketch.remove_link", "Remove Projection").with(p));
         // Break Link frees every member of the projection, not only the ones selected.
         let partial = links.iter().any(|l| ss.sketch.link_curves(l).iter().filter_map(|c| ss.sketch.curves.get(*c)).any(|c| !ents.contains(&c.id)));
         v.push(cmd(app, "sketch.break_link", if partial { "Break Link (whole projection)" } else { "Break Link" }).with(json!({"entities": ents})));

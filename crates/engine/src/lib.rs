@@ -1046,6 +1046,9 @@ pub struct SheetSketchEdit {
     pub view: Option<u64>,
     pub sketch: u64,
     pub(crate) original: Option<Arc<solidcraft_doc::drawing::SheetSketch>>,
+    /// Where the history stood when a sketch that was there was opened, so Undo can tell that nothing was
+    /// done in it since, as [`SketchEntry::edit_redo_len`] tells it for a model sketch.
+    pub(crate) begun: Option<HistoryPlace>,
     /// Entered by a person from the UI ([`Session::mark_sketch_entered_by_person`]).
     pub(crate) by_person: bool,
 }
@@ -1114,6 +1117,24 @@ impl StepId {
     pub(crate) fn next() -> StepId {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         StepId(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// Where the history of the part being worked on ([`Session::history_part`]) stands: its newest undo
+/// step, and how many steps there are to redo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HistoryPlace {
+    newest: Option<StepId>,
+    redo: usize,
+}
+
+impl HistoryPlace {
+    pub(crate) fn of(s: &Session) -> HistoryPlace {
+        let part = s.history_part();
+        HistoryPlace {
+            newest: s.undo.iter().rev().find(|step| step.part == part).map(|step| step.id),
+            redo: s.redo.iter().filter(|step| step.part == part).count(),
+        }
     }
 }
 
