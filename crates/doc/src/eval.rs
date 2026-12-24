@@ -1799,8 +1799,10 @@ fn tapered_note(tapers: &[Option<kernel::Taper>]) -> Option<String> {
 /// chain an earlier pick took is that chain, rounded once. A pick whose chain closes on itself,
 /// which has no end for the law to start from, and every pick of a round without
 /// `tangent_chain` take the picked edge alone. A chain the kernel cannot round with the law
-/// (SMLib refuses some laws that vary along a chain through a curved edge) also takes the
-/// picked edge alone, as before chains were followed, and `warning` says so with the reason.
+/// (SMLib refuses some laws that vary along a chain through a curved edge) falls back to the
+/// picked edge alone, as before chains were followed, with `warning` noting the reason; if that
+/// single-edge fallback also fails (other than an internal error), the chain's own error is
+/// returned rather than a single-edge fallback message.
 fn law_by_law(
     input: Traced,
     edges: &[Vec3],
@@ -1836,7 +1838,11 @@ fn law_by_law(
             }
             Some(Err(e @ kernel::KernelError::Internal(_))) => return Err(e.into()),
             Some(Err(e)) => {
-                let made = kernel::fillet_variable_spline(&b.body, p, start, law)?;
+                let made = match kernel::fillet_variable_spline(&b.body, p, start, law) {
+                    Ok(made) => made,
+                    Err(f @ kernel::KernelError::Internal(_)) => return Err(f.into()),
+                    Err(_) => return Err(e.into()),
+                };
                 append_warning(
                     warning,
                     format!(
@@ -38034,7 +38040,7 @@ fn eval_feature_kind(
                 return Ok(());
             }
             let input = mb.traced();
-            let sheet_in_body_frame = |tb: &ModelBody| -> Result<kernel::Body> {
+            let body_in_body_frame = |tb: &ModelBody| -> Result<kernel::Body> {
                 let source = body_world(doc, tb);
                 let target = body_world(doc, &mb);
                 if source == target {
@@ -38044,7 +38050,9 @@ fn eval_feature_kind(
                     .ok_or_else(|| DocError::Invalid(format!("the component holding `{body}` has a singular placement")))?;
                 Ok(kernel::transform_matrix(&tb.body, crate::mat_mul(&inverse, &source))?)
             };
-            let split_with_surface_bodies = |names: &[crate::BodyName], first_side: Option<usize>| -> Result<Vec<Traced>> {
+            // Each named body cuts the pieces it crosses, whole and as it is: a surface body as its
+            // sheet, a solid by its boundary (#2588).
+            let split_with_whole_bodies = |names: &[crate::BodyName], first_side: Option<usize>| -> Result<Vec<Traced>> {
                 // A further placement's body (`Sheet (Part:2)`) is not in the model,
                 // which holds a component's first placement only: it is placed where
                 // its occurrence puts it, in the body's frame, as a combine's tool
@@ -38067,13 +38075,33 @@ fn eval_feature_kind(
                         Some(b) => (b, false),
                         None => (placed.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?, true),
                     };
-                    if !tool.body.is_surface() {
-                        return Err(DocError::Invalid(format!("`{name}` is not a surface body, so it cannot split as a whole")));
-                    }
                     let side = if k == 0 { first_side.unwrap_or(0) } else { 0 };
-                    let tool = if in_frame { tool.body.clone() } else { sheet_in_body_frame(tool)? };
                     let mut next = Vec::with_capacity(pieces.len() + 1);
                     let mut cut = false;
+                    if !mb.is_surface() && !tool.body.is_surface() {
+                        // The part inside the solid, then the rest. The cut faces are the tool's,
+                        // named after it as a combine's are.
+                        let own = tool.traced();
+                        let moved = !in_frame && body_world(doc, tool) != body_world(doc, &mb);
+                        let tool = if moved { Traced::step(body_in_body_frame(tool)?, &[&own]) } else { own };
+                        for piece in pieces {
+                            match split_by_solid(&piece, &tool)? {
+                                Some(parts) => {
+                                    cut = true;
+                                    next.extend(parts);
+                                }
+                                None => next.push(piece),
+                            }
+                        }
+                        if !cut {
+                            return Err(DocError::Invalid(format!("`{name}` does not cut `{body}` through")));
+                        }
+                        pieces = next;
+                        continue;
+                    }
+                    // A surface body to split is cut by a solid along the solid's faces.
+                    let shown = if in_frame { tool.body.clone() } else { body_in_body_frame(tool)? };
+                    let tool = if shown.is_surface() { shown } else { kernel::as_surface(&shown)? };
                     for piece in pieces {
                         // Every piece of a surface body is one too; a closed
                         // sheet's shells close, so the body's kind decides.
@@ -38180,7 +38208,7 @@ fn eval_feature_kind(
                         match tool_sheet {
                             // The face extended is the face where it is shown too (#33019).
                             crate::SplitSheet::Extended => {
-                                let shown = sheet_in_body_frame(tb)?;
+                                let shown = body_in_body_frame(tb)?;
                                 let parts = kernel::split_body(&mb.body, &kernel::SplitTool::Face { body: &shown, face })?;
                                 // Left whole where the face ends inside and can't be continued:
                                 // say why, not only that it does not split (#32917).
@@ -38202,20 +38230,19 @@ fn eval_feature_kind(
                                             .ok_or_else(|| DocError::Invalid(format!("no face of `{}` at a tool point", t.body)))
                                     })
                                     .collect::<Result<Vec<_>>>()?;
-                                traced(kernel::split_body_by_faces(&mb.body, &sheet_in_body_frame(tb)?, face, &faces)?)?
+                                traced(kernel::split_body_by_faces(&mb.body, &body_in_body_frame(tb)?, face, &faces)?)?
                             }
                             // Every face of a surface body as it is (#9305). A surface body to
                             // split, a closed one too, takes the arm below, which splits a sheet
                             // as well (#22525).
-                            crate::SplitSheet::Body if tool_bodies.is_empty() && tool_body_features.is_empty() && !mb.is_surface() => {
-                                if !tb.body.is_surface() {
-                                    return Err(DocError::Invalid(format!("`{}` is not a surface body, so it cannot split as a whole", t.body)));
-                                }
+                            crate::SplitSheet::Body
+                                if tool_bodies.is_empty() && tool_body_features.is_empty() && !mb.is_surface() && tb.body.is_surface() =>
+                            {
                                 let faces: Vec<usize> = (0..tb.body.face_count()).collect();
-                                traced(kernel::split_body_by_faces(&mb.body, &sheet_in_body_frame(tb)?, face, &faces)?)?
+                                traced(kernel::split_body_by_faces(&mb.body, &body_in_body_frame(tb)?, face, &faces)?)?
                             }
-                            // Several surface bodies, each whole and as it is (#13303): each in turn
-                            // cuts the pieces it crosses into closed solids and leaves the others,
+                            // A solid (#2588), or several bodies, each whole and as it is (#13303): each in
+                            // turn cuts the pieces it crosses into closed solids and leaves the others,
                             // and each must cut one. The tool face gives the first body's sides,
                             // the first face each other body's. A surface body to split is cut
                             // into its connected regions instead, each its own surface body
@@ -38228,7 +38255,7 @@ fn eval_feature_kind(
                                     }
                                 }
                                 let names = resolve_body_inputs(doc, st, f, &explicit, tool_body_features, warning)?;
-                                split_with_surface_bodies(&names, Some(face))?
+                                split_with_whole_bodies(&names, Some(face))?
                             }
                         }
                     }
@@ -38240,7 +38267,7 @@ fn eval_feature_kind(
                         }
                     }
                     let names = resolve_body_inputs(doc, st, f, tool_bodies, tool_body_features, warning)?;
-                    split_with_surface_bodies(&names, None)?
+                    split_with_whole_bodies(&names, None)?
                 }
                 None => {
                     let pl = doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?;
@@ -39445,6 +39472,16 @@ fn eval_feature_kind(
                             "{} faces on planes, cylinders, cones, spheres or tori; {} faces left as the mesh's facets, which no primitive holds within {} mm",
                             made.surface_faces, made.facet_faces, made.tolerance
                         ));
+                    }
+                    if made.also_round > 0 {
+                        let note = format!(
+                            "bands read as cylinders or cones in {} place(s) could also be one round face of a ball or ring, as the mesh's corners fit both",
+                            made.also_round
+                        );
+                        *warning = Some(match warning.take() {
+                            Some(other) => format!("{other}; {note}"),
+                            None => note,
+                        });
                     }
                     let converted = made.body.with_color(source.body.color());
                     crate::lineage::reconstructed_primitives_tool(converted, positions, triangles, tolerance)
@@ -42873,6 +42910,18 @@ pub(crate) fn square_to_axes(plane: &Plane) -> Plane {
         Some([x, y]) => Plane { origin: plane.origin, x: Vec3::new(x[0], x[1], x[2]), y: Vec3::new(y[0], y[1], y[2]) },
         None => *plane,
     }
+}
+
+/// `piece` cut along the boundary of the solid `tool`: its part inside the tool, then the rest.
+/// `None` where one of them is empty: the tool misses the piece, only touches it, or holds all
+/// of it, so there is nothing to split off.
+fn split_by_solid(piece: &Traced, tool: &Traced) -> Result<Option<[Traced; 2]>> {
+    let part = |op| -> Result<Option<Traced>> {
+        let Some(made) = kernel::boolean(&piece.body, &tool.body, op)? else { return Ok(None) };
+        Ok(Some(Traced::step(made, &[piece, tool])))
+    };
+    let Some(inside) = part(BoolOp::Intersect)? else { return Ok(None) };
+    Ok(part(BoolOp::Cut)?.map(|rest| [inside, rest]))
 }
 
 /// The pieces of a split, a side in pieces that do not touch made one body each (#6762): a cap's
