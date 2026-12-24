@@ -3098,6 +3098,23 @@ impl OffsetExecutive {
                 }
             }
         }
+        // (not upstream, solidcraft#35983) A ball's zone at a dip merges before the faces it
+        // touches: its own two edges are then there for each of them to join, where two faces
+        // merged before it would meet along the thin zone's two sides as along one curve.
+        let mut first = Vec::new();
+        for &faceuse in &faceuses {
+            let touching = self.touching_at_ball_zone(kernel, original, faceuse)?;
+            if !touching.is_empty() {
+                first.extend(self.faceuse_to_faces.seconds(faceuse));
+            }
+            for [one, other] in touching {
+                for a in self.faceuse_to_faces.seconds(one) {
+                    for b in self.faceuse_to_faces.seconds(other) {
+                        relate_surface_pair(result, &mut no_ssi, a, b)?;
+                    }
+                }
+            }
+        }
         // (not in the fork, solidcore#3329) a wall and the strip carrying it on share a
         // surface
         for &(wall, strip) in &self.wall_extensions {
@@ -3136,10 +3153,89 @@ impl OffsetExecutive {
             offset,
             original.tolerance(),
             &no_ssi,
+            &first,
             notifications,
         );
         self.offset_brep = offset;
         result
+    }
+
+    /// (not upstream, solidcraft#35983) The pairs of face uses that meet only at an end of
+    /// `faceuse`, where its face is the zone of a ball between two circles through the same two
+    /// points and runs on smoothly across both: the ball at a dip in a round's radius, between
+    /// the round's two sides. Those are the two sides, and the zone with each face the round
+    /// runs along, which the ball touches at that point. Moved, they still only touch there. A
+    /// slight dip leaves the zone under a micron wide, and the merge would find the zone and the
+    /// face beside it, or the two sides, to coincide along a part of it.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology's selection and of the tangency test.
+    fn touching_at_ball_zone(
+        &self,
+        kernel: &Kernel,
+        original: &mut Brep,
+        faceuse: FaceuseId,
+    ) -> Result<Vec<[FaceuseId; 2]>> {
+        let face = input_faceuse_face(original, faceuse)?;
+        let ball = original
+            .face(face)?
+            .surface
+            .as_ref()
+            .is_some_and(|s| matches!(s.kind(), SurfaceKind::BallPatch(_)));
+        if !ball {
+            return Ok(Vec::new());
+        }
+        let &[first, second] = face_edges(original, face)?.as_slice() else {
+            return Ok(Vec::new());
+        };
+        let mut beside = Vec::new();
+        let mut ends = Vec::new();
+        for edge_id in [first, second] {
+            if !edge::is_manifold(original, edge_id)? {
+                return Ok(Vec::new());
+            }
+            let start = edge::vertex(original, edge_id)?;
+            let mut at = [start, edge::other_vertex(original, edge_id, start)?];
+            at.sort_unstable();
+            ends.push(at);
+            let primary = present(eu::primary_edgeuse(original, edge_id)?, EDGE_NO_EDGEUSE)?;
+            if !eu2::is_tangent_sector(
+                kernel,
+                original,
+                primary,
+                self.tangency_tol_degrees(),
+                false,
+                true,
+            )? {
+                return Ok(Vec::new());
+            }
+            for edgeuse in edge::edgeuses(original, edge_id, None, None)? {
+                if eu::faceuse(original, edgeuse)? == Some(faceuse) {
+                    let radial = input_edgeuse_radial(original, edgeuse)?;
+                    beside.push(input_edgeuse_faceuse(original, radial)?);
+                }
+            }
+        }
+        let (&[a, b], &[before, after]) = (ends.as_slice(), beside.as_slice()) else {
+            return Ok(Vec::new());
+        };
+        if a != b || a[0] == a[1] || before == after {
+            return Ok(Vec::new());
+        }
+        let mut pairs = vec![[before, after]];
+        for v in a.into_iter().flatten() {
+            for other in self.faceuse_to_faces.all_firsts() {
+                if other == faceuse || other == before || other == after {
+                    continue;
+                }
+                let at_v = face_vertices(original, input_faceuse_face(original, other)?)?;
+                if at_v.contains(&v) {
+                    pairs.push([faceuse, other]);
+                }
+            }
+        }
+        Ok(pairs)
     }
 
     fn stitch_assembled_offset(
