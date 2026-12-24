@@ -320,6 +320,7 @@ pub use kicad_in::read_kicad;
 mod obj;
 pub use mjcf::{MjcfOptions, MjcfPackage, mjcf, mjcf_with};
 pub use obj::read_obj;
+pub use sdf::MeshUris;
 pub use sdf::SdfDecal;
 pub use sdf::SdfOptions;
 pub use sdf::SdfPackage;
@@ -351,6 +352,7 @@ use cad_values::Vec3;
 use solidcraft_doc::{Document, Metadata, ModelState};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{MassProperties, Mesh, weld_distance};
+use solidcraft_kernel::Ap242Edition;
 
 static SOURCE_COMMIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
@@ -2022,7 +2024,13 @@ fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Resu
 /// Write each selected body (all when `bodies` is empty) as its own STEP product under one
 /// assembly. Unlike [`step_assembly`], this takes placed bodies, so the occurrences need no
 /// further transform. Mesh bodies are skipped with a note as for a flat STEP export.
-pub fn export_step_products(state: &ModelState, bodies: &[String], name: &str, meta: &Metadata) -> Result<(Vec<u8>, Vec<String>)> {
+pub fn export_step_products(
+    state: &ModelState,
+    bodies: &[String],
+    name: &str,
+    meta: &Metadata,
+    edition: Ap242Edition,
+) -> Result<(Vec<u8>, Vec<String>)> {
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let (bodies, notes) = exact_bodies(&selected(state, bodies)?, "STEP")?;
     let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
@@ -2041,7 +2049,7 @@ pub fn export_step_products(state: &ModelState, bodies: &[String], name: &str, m
         bodies: vec![ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() }],
         children: Vec::new(),
     }));
-    let header = step_header(format!("{name}.step"), meta);
+    let header = solidcraft_kernel::StepHeader { edition, ..step_header(format!("{name}.step"), meta) };
     Ok((solidcraft_kernel::step_export_products(&products, 0, &header)?.into_bytes(), notes))
 }
 
@@ -2051,7 +2059,7 @@ pub type StepFaceNames = std::collections::BTreeMap<String, std::collections::BT
 /// Resolve face references on the exported bodies before writing anything. With `persistent`,
 /// every face that `names` leaves out is named by its persistent name
 /// ([`solidcraft_doc::naming::face_names`], what `model.faces` lists); `names` wins where it
-/// names a face.
+/// names a face. With neither, the faces are unnamed. The file declares `edition`.
 pub fn export_named_step(
     state: &ModelState,
     bodies: &[String],
@@ -2059,8 +2067,10 @@ pub fn export_named_step(
     persistent: bool,
     name: &str,
     meta: &Metadata,
+    edition: Ap242Edition,
 ) -> Result<(Vec<u8>, Vec<String>)> {
-    export_step_bodies(&selected(state, bodies)?, name, meta, Some((names, persistent)), None).map(|(bytes, notes, _)| (bytes, notes))
+    let names = (persistent || !names.is_empty()).then_some((names, persistent));
+    export_step_bodies(&selected(state, bodies)?, name, meta, edition, names, None).map(|(bytes, notes, _)| (bytes, notes))
 }
 
 /// A flat STEP export of the given bodies (all when `bodies` is empty) with the model annotations'
@@ -2075,6 +2085,7 @@ pub fn export_step_with_pmi(
     persistent: bool,
     name: &str,
     meta: &Metadata,
+    edition: Ap242Edition,
     annotations: &solidcraft_doc::annotations::Annotations,
     units: &str,
 ) -> Result<(Vec<u8>, Vec<String>, PmiReport)> {
@@ -2083,7 +2094,7 @@ pub fn export_step_with_pmi(
         Some(names) => Some((names, persistent)),
         None => persistent.then_some((&none, true)),
     };
-    let (bytes, notes, report) = export_step_bodies(&selected(state, bodies)?, name, meta, names, Some((annotations, units)))?;
+    let (bytes, notes, report) = export_step_bodies(&selected(state, bodies)?, name, meta, edition, names, Some((annotations, units)))?;
     Ok((bytes, notes, report.unwrap_or_default()))
 }
 
@@ -2091,11 +2102,12 @@ fn export_step_bodies(
     selected: &[&solidcraft_doc::ModelBody],
     name: &str,
     meta: &Metadata,
+    edition: Ap242Edition,
     names: Option<(&StepFaceNames, bool)>,
     pmi: Option<(&solidcraft_doc::annotations::Annotations, &str)>,
 ) -> Result<(Vec<u8>, Vec<String>, Option<PmiReport>)> {
     let (bodies, notes) = exact_bodies(selected, "STEP")?;
-    let header = step_header(format!("{name}.step"), meta);
+    let header = solidcraft_kernel::StepHeader { edition, ..step_header(format!("{name}.step"), meta) };
     let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
         bodies.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
     let exported: Vec<_> = bodies
@@ -2853,11 +2865,13 @@ pub struct StepAssemblyOptions {
     /// (default: `true`). `false` strips the trailing `:<n>` instance suffix to preserve clean base
     /// names for downstream CAE/EM tools (#31153).
     pub instance_suffix: bool,
+    /// The AP242 edition the file declares.
+    pub edition: Ap242Edition,
 }
 
 impl Default for StepAssemblyOptions {
     fn default() -> Self {
-        Self { instance_suffix: true }
+        Self { instance_suffix: true, edition: Ap242Edition::default() }
     }
 }
 
@@ -2984,7 +2998,8 @@ pub fn step_assembly_from(
             _ => return Err(IoError::Invalid("`structure: component` needs exactly one top-level occurrence".into())),
         },
     };
-    Ok((solidcraft_kernel::step_export_products(&products, start, &step_header(format!("{name}.step"), &doc.metadata))?.into_bytes(), notes))
+    let header = solidcraft_kernel::StepHeader { edition: options.edition, ..step_header(format!("{name}.step"), &doc.metadata) };
+    Ok((solidcraft_kernel::step_export_products(&products, start, &header)?.into_bytes(), notes))
 }
 
 /// An occurrence's placement as the STEP writer takes it: its rotation made exact
@@ -3187,6 +3202,42 @@ pub fn json_refusal(doc: &Document) -> Option<String> {
 
 /// Parse a binary or ASCII STL (used by tests and round-trip checks): triangles.
 pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
+    read_stl_counting(bytes).map(|(tris, _)| tris)
+}
+
+/// What [`read_stl_counting`] could not read: facets with a coordinate that is missing, not a
+/// number or beyond 1e9 are left out, so are ASCII facets that are not exactly three vertices or that
+/// are never ended, and so are the triangles a binary file's header counts that the file does not hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StlLeftOut {
+    /// Triangles read but unusable: a missing, non-finite or out-of-range coordinate (ASCII: also
+    /// a facet that is not exactly three vertices, or that is never ended: another starts, or the
+    /// file ends, before its `endfacet`).
+    pub unusable: usize,
+    /// Triangles a binary header counts that the file ends before.
+    pub missing: usize,
+}
+
+impl StlLeftOut {
+    /// The warnings an import shows for what was left out (none when nothing was).
+    pub fn warnings(self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.unusable > 0 {
+            out.push(format!(
+                "{} STL triangle(s) were left out: a coordinate is missing, not a number or out of range, or the facet is not three vertices or is never ended",
+                self.unusable
+            ));
+        }
+        if self.missing > 0 {
+            out.push(format!("the STL ends early: its header counts {} more triangle(s) than the file holds, and they are missing", self.missing));
+        }
+        out
+    }
+}
+
+/// [`read_stl`], with a count of the triangles it could not use.
+pub fn read_stl_counting(bytes: &[u8]) -> Result<(Vec<[[f32; 3]; 3]>, StlLeftOut)> {
+    let mut left_out = StlLeftOut::default();
     // Binary when the size matches the triangle count in the header (some binary files start
     // with "solid" too); ASCII when the text has facets.
     let count = bytes.get(80..84).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
@@ -3200,7 +3251,7 @@ pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
         // Only text that says it is an STL: a binary header may start with the same two bytes, and
         // spell `solid` after them.
         if text.trim_start().get(..5).is_some_and(|word| word.eq_ignore_ascii_case("solid")) && has_facet_line(text.as_bytes()) {
-            return read_stl(text.as_bytes());
+            return read_stl_counting(text.as_bytes());
         }
     }
     // A text file saved as "UTF-8 with BOM" (Windows Notepad) starts with the byte order mark,
@@ -3215,6 +3266,8 @@ pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
     if ascii {
         let s = String::from_utf8_lossy(text);
         let mut cur: Vec<[f32; 3]> = Vec::new();
+        // A facet has started and its `endfacet` has not come: whether or not its vertices could be read.
+        let mut open = false;
         for l in s.lines() {
             let mut it = l.split_whitespace();
             match it.next().map(stl_keyword) {
@@ -3226,12 +3279,21 @@ pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
                 }
                 // Each facet takes exactly its three vertices (a bad vertex drops the facet).
                 Some("endfacet") => {
-                    if let [a, b, c] = cur[..]
-                        && [a, b, c].iter().all(ok)
-                    {
-                        tris.push([a, b, c]);
+                    match cur[..] {
+                        [a, b, c] if [a, b, c].iter().all(ok) => tris.push([a, b, c]),
+                        _ => left_out.unusable += 1,
                     }
                     cur.clear();
+                    open = false;
+                }
+                // A facet that starts again before it ended has lost its end and is left out; its
+                // vertices stay in `cur`, so the facet that follows is left out with it, as the
+                // reader has always read it (no triangle of a saved import changes).
+                Some("facet") => {
+                    if open {
+                        left_out.unusable += 1;
+                    }
+                    open = true;
                 }
                 _ => {}
             }
@@ -3239,7 +3301,11 @@ pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
                 return Err(IoError::Invalid(format!("STL with more than {MAX_STL_TRIANGLES} triangles")));
             }
         }
-        return Ok(tris);
+        // The file ends inside a facet.
+        if open {
+            left_out.unusable += 1;
+        }
+        return Ok((tris, left_out));
     }
     let n = count.ok_or_else(|| {
         IoError::Invalid(format!(
@@ -3249,6 +3315,9 @@ pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
     })?;
     // A wrong count in the header (some writers leave 0): use the triangles that are there.
     let room = bytes.len().saturating_sub(84) / 50;
+    if n > room {
+        left_out.missing = n - room;
+    }
     let n = if n == 0 || n > room { room } else { n };
     if n == 0 {
         return Err(IoError::Invalid("STL has no triangles".into()));
@@ -3265,9 +3334,11 @@ pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
         let t = [v(0), v(1), v(2)];
         if t.iter().all(ok) {
             tris.push(t);
+        } else {
+            left_out.unusable += 1;
         }
     }
-    Ok(tris)
+    Ok((tris, left_out))
 }
 
 /// Whether some line of `text` starts with the word `facet`, in any case.
@@ -3499,6 +3570,80 @@ mod tests {
         assert!(mesh_import_feature_in(&stl, "x.stl", 1e12).is_err());
         assert!(mesh_import_feature_in(&stl, "x.3mf", 25.4).is_err());
         assert!(mesh_import_feature_in(&stl, "x.glb", 25.4).is_err());
+    }
+
+    /// An STL's reply says what it left out, as an OBJ's and a PLY's do: triangles with a
+    /// coordinate that is not a number or is beyond 1e9, an ASCII facet with an unreadable vertex
+    /// or cut short, and the triangles a binary header counts that the file ends before. A header
+    /// count of 0 (some writers leave it so) claims nothing.
+    #[test]
+    fn stl_import_says_which_triangles_it_left_out() {
+        let warnings = |bytes: &[u8]| mesh_import_feature(bytes, "x.stl").unwrap().warnings;
+        let clean = cube_stl(&[], b"", None, [0.0; 3]);
+        assert!(warnings(&clean).is_empty());
+        assert!(warnings(&cube_stl(&[], b"", Some(0), [0.0; 3])).is_empty(), "a header count of 0 claims nothing");
+        // Triangle 0 has a NaN x, triangle 1 a coordinate of 1e10: facet bytes start 84 + 50 * k,
+        // after the 12 bytes of its normal.
+        let mut bad = clean.clone();
+        bad[96..100].copy_from_slice(&f32::NAN.to_le_bytes());
+        bad[146..150].copy_from_slice(&1e10_f32.to_le_bytes());
+        let w = warnings(&bad);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("2 STL triangle(s)"), "{w:?}");
+        assert_eq!(read_stl(&bad).unwrap().len(), 10);
+        // A header that counts 12 over a file that holds 10.
+        let w = warnings(&clean[..84 + 10 * 50]);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("counts 2 more triangle(s)"), "{w:?}");
+        // ASCII: a vertex that is not a number, and a facet the file ends inside.
+        let facet = |last: &str| format!("facet normal 0 0 1\n outer loop\n  vertex 0 0 0\n  vertex 1 0 0\n  vertex {last}\n endloop\nendfacet\n");
+        let text = format!("solid t\n{}{}{}facet normal 0 0 1\n outer loop\n  vertex 0 0 0\n", facet("0 1 0"), facet("1 1 0"), facet("0 1 x"));
+        let w = warnings(text.as_bytes());
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("2 STL triangle(s)"), "{w:?}");
+        assert_eq!(read_stl(text.as_bytes()).unwrap().len(), 2);
+        // A facet that starts before the previous one ended runs into it: both are left out and
+        // neither is imported, as the reader always read it (the good facet before it stays).
+        let run_on = format!("solid t\n{}facet normal 0 0 1\n outer loop\n  vertex 0 0 0\n  vertex 1 0 0\n{}", facet("0 1 0"), facet("0 1 0"));
+        let w = warnings(run_on.as_bytes());
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("2 STL triangle(s)"), "{w:?}");
+        assert_eq!(read_stl(run_on.as_bytes()).unwrap().len(), 1, "the run-on facets import nothing");
+    }
+
+    /// A facet whose vertex lines cannot be read is still a facet that was started: a file that ends inside
+    /// it, or starts the next one before it ended, left one out, and the warning says so. The facet that
+    /// follows imports as before.
+    #[test]
+    fn an_ascii_facet_with_no_readable_vertex_that_is_never_ended_is_counted() {
+        let warnings = |bytes: &[u8]| mesh_import_feature(bytes, "x.stl").unwrap().warnings;
+        let facet = |last: &str| format!("facet normal 0 0 1\n outer loop\n  vertex 0 0 0\n  vertex 1 0 0\n  vertex {last}\n endloop\nendfacet\n");
+        // The file ends right after `outer loop`.
+        let cut = format!("solid t\n{}facet normal 0 0 1\n outer loop\n", facet("0 1 0"));
+        let w = warnings(cut.as_bytes());
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("1 STL triangle(s)"), "{w:?}");
+        assert_eq!(read_stl(cut.as_bytes()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_ascii_facet_whose_vertices_cannot_be_read_is_counted_when_the_next_one_starts() {
+        let warnings = |bytes: &[u8]| mesh_import_feature(bytes, "x.stl").unwrap().warnings;
+        let facet = |last: &str| format!("facet normal 0 0 1\n outer loop\n  vertex 0 0 0\n  vertex 1 0 0\n  vertex {last}\n endloop\nendfacet\n");
+        let unread = format!("solid t\nfacet normal 0 0 1\n outer loop\n  vertex a b c\n{}", facet("0 1 0"));
+        let w = warnings(unread.as_bytes());
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("1 STL triangle(s)"), "{w:?}");
+        assert_eq!(read_stl(unread.as_bytes()).unwrap().len(), 1, "the facet after it imports as before");
+    }
+
+    /// The warning names every reason a triangle is left out, not only the coordinates.
+    #[test]
+    fn the_stl_warning_names_a_facet_that_is_not_three_vertices_or_is_never_ended() {
+        let left_out = StlLeftOut { unusable: 2, missing: 0 };
+        let w = left_out.warnings();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("2 STL triangle(s) were left out") && w[0].contains("not three vertices or is never ended"), "{w:?}");
     }
 
     /// A mesh past the coordinate limit at its unit is refused with the limit, how far the file
@@ -4068,11 +4213,11 @@ mod tests {
         let solid_body = st.bodies.iter().find(|b| b.name == solid).unwrap();
         let face = solidcraft_doc::naming::face_names(solid_body)[0].clone();
         let names = [(solid.clone(), [(face.clone(), "outer".to_string())].into())].into();
-        let (bytes, notes) = export_named_step(&st, &[], &names, false, "t", &Metadata::default()).unwrap();
+        let (bytes, notes) = export_named_step(&st, &[], &names, false, "t", &Metadata::default(), Ap242Edition::default()).unwrap();
         assert_eq!(String::from_utf8(bytes).unwrap().matches("ADVANCED_FACE('outer',").count(), 1);
         assert!(matches!(notes.as_slice(), [note] if note.starts_with(&format!("{mesh}: skipped: "))));
         let names = [(mesh, [(face, "outer".to_string())].into())].into();
-        assert!(export_named_step(&st, &[], &names, false, "t", &Metadata::default()).is_err());
+        assert!(export_named_step(&st, &[], &names, false, "t", &Metadata::default(), Ap242Edition::default()).is_err());
     }
 
     /// A refusal of an all-mesh STEP or IGES export names the first three meshes and counts the
@@ -4220,7 +4365,7 @@ mod tests {
 
         let flat = export(&st, &[], Format::STEP, "ball").unwrap();
         check_step("flat", &flat);
-        let (prods, _) = export_step_products(&st, &[], "ball", &doc.metadata).unwrap();
+        let (prods, _) = export_step_products(&st, &[], "ball", &doc.metadata, Ap242Edition::default()).unwrap();
         check_step("products", &prods);
         let (asm, _) = step_assembly_with_options(&doc, &st, "ball", StepAssemblyOptions::default()).unwrap();
         check_step("assembly", &asm);
