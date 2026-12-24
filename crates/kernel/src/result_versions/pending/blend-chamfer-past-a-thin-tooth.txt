@@ -1,1 +1,0 @@
-blend: a chamfer between two chamfered notches whose tooth is narrower than the chamfer, its rail running out through the rim before it meets the next chamfer, is built and trimmed where it was refused as running past its side edge
