@@ -2427,7 +2427,18 @@ impl OffsetSurface {
                 put(out, 0, b + offset_distance * pole.n)?;
                 if cond_uv {
                     // `O_uv = B_uv + d N_uv`, the limit direction over its sign `s`
-                    let m4 = base_derivatives(k, surface, uv, 4, [base_u_side, base_v_side])?;
+                    let m4 = surface.evaluate_simple(
+                        k,
+                        uv,
+                        4,
+                        4,
+                        EvaluateFlags {
+                            u_side: base_u_side,
+                            v_side: base_v_side,
+                            only_upper_half: true,
+                            non_zero_tangents: false,
+                        },
+                    )?;
                     let o_uv = pole.s * pole.collapsed_direction(&m4, offset_distance)?;
                     put(out, hv + 2, o_uv)?;
                 }
@@ -2471,12 +2482,17 @@ impl OffsetSurface {
                 Some(offset_distance * pole.collapsed_dn)
             }
             Some(pole) if !do_eval_simple && (if pole.u_degen { hu >= 1 } else { hv >= 1 }) => {
-                let m4 = ignored(base_derivatives(
+                let m4 = ignored(surface.evaluate_simple(
                     k,
-                    surface,
                     uv,
                     4,
-                    [base_u_side, base_v_side],
+                    4,
+                    EvaluateFlags {
+                        u_side: base_u_side,
+                        v_side: base_v_side,
+                        only_upper_half: true,
+                        non_zero_tangents: false,
+                    },
                 ))?;
                 match m4 {
                     Some(m4) => {
@@ -4948,12 +4964,17 @@ fn order_one_pole_limit(
         }
         true
     };
-    let Some(m3) = ignored(base_derivatives(
+    let Some(m3) = ignored(surface.evaluate_simple(
         k,
-        surface,
         uv,
         3,
-        [base_u_side, base_v_side],
+        3,
+        EvaluateFlags {
+            u_side: base_u_side,
+            v_side: base_v_side,
+            only_upper_half: true,
+            non_zero_tangents: false,
+        },
     ))?
     else {
         return Ok(None);
