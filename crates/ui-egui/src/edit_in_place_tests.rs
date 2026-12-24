@@ -1557,6 +1557,32 @@ fn the_ribbon_button_reads_finish_edit_not_a_surface_finish() {
     }
 }
 
+/// #38007: "Finish" ends a mode in every language; a surface finish has its own text. One entry for
+/// both made the green check mark of Assemble mode read "Oberfläche" in German.
+#[test]
+fn the_button_that_ends_a_mode_is_no_surface_finish_in_any_language() {
+    crate::i18n::install();
+    let button = |language: &str, id: &str| {
+        let label = crate::workspace::ribbon_button_label(solidcraft_engine_app::find_command(id).unwrap());
+        solidcraft_ui_text::Locale::for_language(language).label(label).to_owned()
+    };
+    for id in ["assemble.finish", "annotation.finish"] {
+        assert_eq!(button("en", id), "Finish");
+        assert_eq!(button("de", id), "Fertigstellen");
+        for catalog in crate::i18n::LOCALES {
+            let surface = solidcraft_ui_text::Locale::for_language(catalog.id).text("ui.design_properties.finish");
+            let button = button(catalog.id, id);
+            // Where the button is in English, so may the surface be. Elsewhere an English "Finish"
+            // for the surface is no text of its own: a table heading looks its label up as a
+            // message, and shows the button's word for it.
+            if button != "Finish" {
+                assert_ne!(surface, "Finish", "{}", catalog.id);
+                assert_ne!(button, surface, "{id} in {}", catalog.id);
+            }
+        }
+    }
+}
+
 #[test]
 fn finish_editing_waits_for_the_parts_agent_to_end_its_turn() {
     let mut f = assembly("agent");

@@ -1475,7 +1475,8 @@ A command entry that takes a while, such as computing a toolpath, declares `"job
   is a row in the operations panel at the bottom right of the view, named for the plugin and the
   entry ("Gears: Pocket"). The step the plugin reports with `control.progress(fraction, message)`
   is added to the name, and the fraction fills the row's bar. `ui.operations` lists it like any
-  other operation.
+  other operation. A run a docked panel asks for gets its row once it has been under way, waiting
+  or running, for half a second, so quick ones do not flash past.
 - **Cancelling.** The row's red X (or `ui.operations` with `cancel`) stops it. A `control.cancelled()`
   call made after cancelling returns true if the plugin reaches it. The host can stop the plugin
   between host calls, within a few milliseconds, before it reaches that call. Cleanup must not
