@@ -52,6 +52,10 @@ pub enum FilletOverflow {
     /// The round rolls past the far edge on the face continued and is trimmed where it meets
     /// the face beyond, swallowing the edge (how fillets were built before #30466).
     RollPast,
+    /// As [`FilletOverflow::KeepEdges`], and a round filling an inner corner whose contact line
+    /// leaves its face partway across a sharp edge and comes back across it rolls on that edge
+    /// between the two crossings. Only to build again a round that was refused (#16948).
+    RideEdges,
 }
 
 /// How equal chamfers close a corner where every edge meeting it is chamfered (#14244).
@@ -74,6 +78,27 @@ pub enum ChamferSide {
     Distance(f64),
     /// The angle the chamfer makes with the first face, in radians.
     Angle(f64),
+}
+
+/// Which of an edge's two faces an unequal chamfer's first size is along: the one whose outward
+/// normal, at the middle of the edge, leans most along a direction.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FirstFace {
+    /// The direction, in the body's coordinates. `None`: their +Z, and where the two faces lean
+    /// alike but for rounding, rounding says which. One that is given was carried there from
+    /// another frame, so leans that differ by rounding alone count as alike, and on a body sewn
+    /// from two surfaces the one sewn first takes the size (the one the rest of the seam has, on a
+    /// seam across several faces), however the two were drawn.
+    pub along: Option<Vec3>,
+    /// The other face instead, also where the two lean alike.
+    pub flip: bool,
+}
+
+impl From<bool> for FirstFace {
+    /// The face that looks most along the body's +Z, the other with `flip`.
+    fn from(flip: bool) -> Self {
+        FirstFace { along: None, flip }
+    }
 }
 
 /// The chamfer of a thread's end, as the thread knows it: the cone through the circle
@@ -622,7 +647,7 @@ pub trait Modelling: Backend {
         edges: &[Vec3],
         d1: f64,
         side: ChamferSide,
-        flip: bool,
+        first: impl Into<FirstFace>,
     ) -> Result<Self::Form, Self::Error>;
     /// The body hollowed to `thickness`, open at the faces nearest `open`.
     fn shell(&self, body: &Self::Form, open: &[Vec3], thickness: f64) -> Result<Self::Form, Self::Error>;
@@ -673,6 +698,17 @@ pub trait Modelling: Backend {
     /// Everything `body` passes through as `motion` carries it (its swept volume), the body
     /// unchanged. A cut, a join or a new body is the caller's boolean on the result.
     fn swept_volume(&self, body: &Self::Form, motion: &SolidMotion) -> Result<Self::Form, Self::Error>;
+    /// [`Modelling::swept_volume`] where the kernel joins it directly, refused where only a slower
+    /// way round would: for asking what the motion meets, with [`Modelling::swept_parts`] where it
+    /// is refused. By default the swept volume itself.
+    fn swept_volume_direct(&self, body: &Self::Form, motion: &SolidMotion) -> Result<Self::Form, Self::Error> {
+        self.swept_volume(body, motion)
+    }
+    /// Bodies that together are [`Modelling::swept_volume`], not joined: for asking what the
+    /// motion meets where they do not join into one solid. By default the swept volume itself.
+    fn swept_parts(&self, body: &Self::Form, motion: &SolidMotion) -> Result<Vec<Self::Form>, Self::Error> {
+        self.swept_volume(body, motion).map(|swept| vec![swept])
+    }
     /// Everything `body` passes through as it is carried along `path` without turning (its
     /// swept volume), the body unchanged: `path` is the motion of the body's points, a chain of
     /// spans end to end. A kernel builds what it can exactly (a ball's canal, a solid of

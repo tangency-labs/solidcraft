@@ -2580,8 +2580,12 @@ pub fn menu_filter(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str) ->
 
 /// Behaviour of the one kit slider. Appearance is always owned by `slider`.
 /// Values/ranges stay in caller units; formatting never rounds saved values during drawing.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
 pub struct Slider {
     pub step: Option<f64>,
+    #[serde(skip)]
+    #[schemars(skip)]
     pub format: fn(f64) -> String,
     pub show_value: bool,
     pub integer: bool,
@@ -2659,6 +2663,7 @@ fn edits_text(event: &egui::Event) -> bool {
 /// The only slider element, including stepped preferences and editor-free timeline controls.
 /// Native input, keyboard routing, enabled state and accessibility; one token-painted track/thumb.
 /// Tokens: control_height, space_24/8/4/2, dialog_rule, control_fill, form_primary.
+#[crate::plugin(T = f64)]
 pub fn slider<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: std::ops::RangeInclusive<T>, options: Slider) -> Response {
     let edits_only = options.off_endpoint || options.logarithmic;
     slider_with_clamping(ui, value, range, options, edits_only)
@@ -2976,6 +2981,7 @@ pub fn angle_field(ui: &mut Ui, value: &mut f64) -> Response {
 
 /// Bounded multiline data input. Caller owns validation and keyboard semantics.
 /// Tokens: control_height/fill, form_inset, font_label.
+#[crate::plugin]
 pub fn text_area(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String, rows: usize, limit: usize) -> Response {
     let t = Tokens::get();
     let mut response = ui.add_sized(
