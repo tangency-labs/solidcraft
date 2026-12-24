@@ -2742,6 +2742,7 @@ mod sides;
 mod uniform;
 mod zone;
 pub(crate) use analytic::end_circles_are_square;
+pub use analytic::TorusForm;
 pub use sides::round_the_axis;
 pub use sides::{AxisRun, ExtendedSides, SideExtension};
 

@@ -191,6 +191,7 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.holes",
     "inspect.interference",
     "inspect.socket_reach",
+    "inspect.terminals",
     // Rebuilds the design once per value, 200 at most.
     "inspect.parameter_sweep",
     "inspect.parameter_variants",
@@ -1712,6 +1713,11 @@ impl SolveApp {
                 (j.started, label)
             })
             .or_else(|| self.agent.computing())
+    }
+
+    /// Whether what [`SolveApp::agent_computing`] tells is a panel's run too recent to show.
+    pub(crate) fn agent_quiet(&self) -> bool {
+        self.control_job.as_ref().or(self.chat_jobs.job.as_ref()).is_some_and(|j| crate::plugin_menu::quiet_panel_run(self, j.req.serial))
     }
 
     /// How far the plugin running as the agent's command says it is, in per cent, once it says.
