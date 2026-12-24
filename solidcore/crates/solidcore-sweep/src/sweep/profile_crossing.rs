@@ -24,6 +24,10 @@ pub const CROSSES_ITSELF: &str = "the profile crosses itself beside a corner";
 /// Most cells [`faces_inward`] reads a body's volume in.
 const SWEPT_SIGN_CELLS: usize = 1 << 12;
 
+/// A curve turns tightly at its end where its radius of curvature there is below this much of the
+/// curve's size.
+const TIGHT_END: f64 = 1e-3;
+
 /// Two curve ends of an outline no farther apart than this are one corner of it.
 const ONE_CORNER: f64 = 1e-4;
 
@@ -53,13 +57,17 @@ pub fn faces_inward(k: &mut Kernel, body: &Brep, profile: &[Curve]) -> Result<bo
     }
 }
 
-/// Whether two curves of `profile` that meet at a corner are not proved to meet nowhere else.
+/// Whether two curves of `profile` that meet at a corner are not proved to meet nowhere else, or
+/// one turns there within a hair ([`TIGHT_END`]), where its wall read there can face either way.
 ///
 /// A B-spline with positive weights lies in the convex hull of its control points, so in the
 /// convex cone they span from its end. Where a plane through the corner has one curve's other
 /// control points on one side and the other curve's on the other, the cones share the corner
 /// alone. The plane tried is square to the difference of the two cones' mean directions; where it
 /// does not part them (a sharp corner, a curve that bends far round) nothing is proved.
+///
+/// The radius at the end of a B-spline whose first two legs are `a` and `b` is of the order of
+/// `|a|³ / |a x b|`.
 ///
 /// # Errors
 /// A curve's failure to give its control points.
@@ -79,6 +87,22 @@ fn may_cross_at_a_corner(profile: &[Curve]) -> Result<bool> {
         // a whole circle or ellipse meets itself smoothly and nowhere else
         if matches!(c.kind(), CurveKind::Ellipse(_)) && (end - start).length() <= ONE_CORNER {
             continue;
+        }
+        let size = points
+            .iter()
+            .fold(0.0, |far, p| (*p - start).length().max(far));
+        let tight = |p: Point3, q: Point3, r: Point3| {
+            let (a, b) = (q - p, r - q);
+            // (a leg of no length counts)
+            a.length() * a.length() * a.length() <= TIGHT_END * size * a.cross(b).length()
+        };
+        let turns = match points.as_slice() {
+            [p, q, r, ..] if tight(*p, *q, *r) => true,
+            [.., r, q, p] => tight(*p, *q, *r),
+            _ => false,
+        };
+        if turns {
+            return Ok(true);
         }
         for at in [start, end] {
             let out = points.iter().map(|p| *p - at);
@@ -150,6 +174,8 @@ mod tests {
         };
         assert!(!may_cross_at_a_corner(&closed([1.0, 2.0])).unwrap());
         assert!(may_cross_at_a_corner(&closed([0.01, -0.05])).unwrap());
+        // parted, but turning within a hair of the corner
+        assert!(may_cross_at_a_corner(&closed([-0.001, 0.003])).unwrap());
         assert!(may_cross_at_a_corner(&[
             line([0.0, 0.0], [4.0, 0.0]),
             line([0.0, 0.0], [5.0, 0.0])
