@@ -121,3 +121,48 @@ fn a_wrinkled_fill_saved_by_0_70_0_opens_as_saved_and_is_smooth_when_rebuilt() {
     let rebuilt = area(&mut s);
     assert!((rebuilt - 2136.676717).abs() < 2.137, "rebuilt: {rebuilt}");
 }
+
+/// Two slots in a sheet 1 m wide, where smoothing by the usual spans alone goes wrong: at the first
+/// rounding still decides that fill, which has 3.7 times the area; at the second its control points
+/// double back, and stitching it in is refused. Both fills are as large as the piece cut out, to a
+/// thousandth, and stitch into the sheet.
+#[test]
+fn slots_in_a_large_curved_sheet_are_filled_and_stitch_into_it() {
+    // (the sheet's rise at its ends, the slot's half circles' centres, its half width)
+    let slots = [
+        (91.774261054, [[-302.37828669, 201.855434755], [9.829825184, 45.342184209]]),
+        (33.327868976, [[-77.393915219, -100.33063334], [-104.990400573, -150.599471473]]),
+    ];
+    let widths = [47.367405566, 11.404813089];
+    for ((rise, [from, to]), half) in slots.into_iter().zip(widths) {
+        let radius = (250_000.0 + rise * rise) / (2.0 * rise);
+        let height = |x: f64| (radius * radius - x * x).sqrt() - radius;
+        let area = |s: &mut Session, name: &str| solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().area;
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": -500, "name": "P"}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [-500, rise], "through": [0, 0], "end": [500, rise]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "P", "curves": ["a1"], "distance": 1000, "body_name": "Sheet"}));
+        let whole = area(&mut s, "Sheet");
+        // Along the slot and across it.
+        let length = (to[0] - from[0]).det_hypot(to[1] - from[1]);
+        let (ux, uy) = ((to[0] - from[0]) / length, (to[1] - from[1]) / length);
+        let at = |c: [f64; 2], along: f64, across: f64| [c[0] + half * (along * ux - across * uy), c[1] + half * (along * uy + across * ux)];
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+        run(&mut s, "sketch.line", json!({"points": [at(from, 0.0, -1.0), at(to, 0.0, -1.0)]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": to, "start": at(to, 0.0, -1.0), "end": at(to, 0.0, 1.0)}));
+        run(&mut s, "sketch.line", json!({"points": [at(to, 0.0, 1.0), at(from, 0.0, 1.0)]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": from, "start": at(from, 0.0, 1.0), "end": at(from, 0.0, -1.0)}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.trim", json!({"body": "Sheet", "curves": {"sketch": "Cut"}, "keep": [-460, -460, height(460.0)]}));
+        let left = area(&mut s, "Sheet");
+        let middle = [(from[0] + to[0]) / 2.0, (from[1] + to[1]) / 2.0];
+        let edges = [at(middle, 0.0, -1.0), at(to, 1.0, 0.0), at(middle, 0.0, 1.0), at(from, -1.0, 0.0)].map(|[x, y]| [x, y, height(x)]);
+        run(&mut s, "surface.patch", json!({"body": "Sheet", "edges": edges, "continuity": "g1", "body_name": "Fill"}));
+        let fill = area(&mut s, "Fill");
+        assert!((fill - (whole - left)).abs() < 1e-3 * (whole - left), "rise {rise}: {fill} against {}", whole - left);
+        run(&mut s, "surface.stitch", json!({"bodies": ["Sheet", "Fill"], "body_name": "Whole"}));
+        let stitched = area(&mut s, "Whole");
+        assert!((stitched - left - fill).abs() < 1e-6 * stitched, "rise {rise}: {stitched} stitched, {left} and {fill} apart");
+    }
+}
