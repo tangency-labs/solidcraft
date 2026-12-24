@@ -16893,7 +16893,9 @@ fn a_corner_whose_side_bows_into_the_plate_goes_with_the_bend() {
 
 /// The area-weighted middle of the sheet's body, from its B-rep: where its flanges stand.
 fn centroid(s: &Session) -> Vec3 {
-    s.model.state().bodies.first().and_then(|b| solidcraft_kernel::measure_mass(&b.body).ok()).map_or(Vec3::ZERO, |m| m.centroid)
+    let state = s.model.state();
+    let body = state.bodies.first().expect("the sheet's body");
+    solidcraft_kernel::measure_mass(&body.body).expect("the sheet's mass").centroid
 }
 
 /// A 100 x `d` base flange whose depth follows the parameter `d`, with a path drawn across its
@@ -16930,6 +16932,37 @@ fn a_path_flange_stays_on_its_edge_when_the_sheet_gets_deeper() {
         run(&mut fresh, "timeline.edit", json!({"feature": "PathFlange1", "set": {"radius": 2}}));
         assert!(no_errors_or_warnings(&s), "{d}: {:?}", s.model.results);
         assert!(centroid(&s).dist(centroid(&fresh)) < 1e-6, "{d} after an edit: {:?} vs {:?}", centroid(&s), centroid(&fresh));
+    }
+}
+
+/// The edit window redefines a hem or a path flange with the points it was saved with. After the
+/// sheet moved, that leaves the feature on its edge.
+#[test]
+fn redefining_a_hem_or_path_flange_after_its_edge_moved_leaves_it_there() {
+    for (command, feature, made, sent) in [
+        ("sheet.hem", "Hem1", json!({"edges": [[2, 60, 2]], "length": 8}), json!({"edges": [[2, 60, 2]], "length": 9})),
+        (
+            "sheet.path_flange",
+            "PathFlange1",
+            json!({"edge": [2, 60, 2], "sketch": "Path", "curves": ["p1", "p2"]}),
+            json!({"edge": [2, 60, 2], "sketch": "Path", "curves": ["p1", "p2"], "radius": 2}),
+        ),
+    ] {
+        for d in [64.0, 75.0] {
+            let mut s = Session::default();
+            deep_base_with_path(&mut s, 60.0);
+            run(&mut s, command, made.clone());
+            run(&mut s, "parameters.change", json!({"name": "d", "expression": format!("{d} mm")}));
+            run(&mut s, "timeline.redefine", json!({"feature": feature, "command": command, "params": sent.clone()}));
+            assert!(no_errors_or_warnings(&s), "{command} {d}: {:?}", s.model.results);
+            // The same part as one made on the moved edge with the new value.
+            let mut fresh = Session::default();
+            deep_base_with_path(&mut fresh, d);
+            let mut there = sent.clone();
+            there[if command == "sheet.hem" { "edges" } else { "edge" }] = if command == "sheet.hem" { json!([[2, d, 2]]) } else { json!([2, d, 2]) };
+            run(&mut fresh, command, there);
+            assert!(centroid(&s).dist(centroid(&fresh)) < 1e-6, "{command} {d}: {:?} vs {:?}", centroid(&s), centroid(&fresh));
+        }
     }
 }
 

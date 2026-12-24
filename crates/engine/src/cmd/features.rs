@@ -1658,6 +1658,12 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         }
         _ => (Vec::new(), Vec::new()),
     };
+    // A hem or path flange redefined keeps the names of the picks it leaves where they were, so
+    // the edit window never moves it by sending its saved points back (#31498).
+    let names = match s.redefining.and_then(|id| s.doc.feature(id)) {
+        Some(old) => super::edit::sheet_pick_names(old, &kind, names),
+        None => names,
+    };
     let face_names = {
         let pts = kind.face_points();
         if let FeatureKind::Emboss { face: Some(face), .. } = &kind {

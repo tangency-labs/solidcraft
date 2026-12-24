@@ -2955,8 +2955,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // A hem's or a path flange's edges picked anew: their names now, or the old edge's name would
-    // go on deciding where they are built. A pick left where it was keeps its name: the edit window
-    // sends the saved point back, where another edge may lie by now.
+    // go on deciding where they are built.
     if let (Some((now, body)), Some((was, was_body))) = (sheet_edge_picks(&nf.kind), sheet_edge_picks(&f.kind))
         && (now != was || body != was_body)
     {
@@ -2966,15 +2965,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         s.flush_deferred_edits();
         let points = solidcraft_doc::plain(&now);
         let fresh = solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state_before(id), body, nf.component, &points);
-        let names: Vec<String> = now
-            .iter()
-            .enumerate()
-            .map(|(k, point)| {
-                let old = was.iter().position(|w| body == was_body && w == point).and_then(|k| f.edge_names.get(k));
-                old.filter(|n| !n.is_empty()).or_else(|| fresh.get(k)).cloned().unwrap_or_default()
-            })
-            .collect();
-        nf.edge_names = if names.iter().all(String::is_empty) { Vec::new() } else { names };
+        nf.edge_names = sheet_pick_names(&f, &nf.kind, fresh);
     }
     // A hole's `direction: null` (#24113): back to the way a hole made without a `direction` drills, against the
     // outward normal of the face its position lies on, kept as numbers like any direction.
@@ -4833,6 +4824,23 @@ fn sheet_edge_picks(kind: &FeatureKind) -> Option<SheetEdgePicks<'_>> {
         FeatureKind::SheetPath { edge, body, .. } => Some((vec![*edge], body)),
         _ => None,
     }
+}
+
+/// The names a hem's or a path flange's picks have once `old` is edited into `kind`: `old`'s own
+/// for a pick left where it was on its sheet, else the one in `fresh`. An edit window sends the
+/// saved points back, where another edge may lie by now.
+pub(super) fn sheet_pick_names(old: &Feature, kind: &FeatureKind, fresh: Vec<String>) -> Vec<String> {
+    let (Some((now, body)), Some((was, was_body))) = (sheet_edge_picks(kind), sheet_edge_picks(&old.kind)) else { return fresh };
+    let same_sheet = body.is_none() || was_body.is_none() || body == was_body;
+    let names: Vec<String> = now
+        .iter()
+        .enumerate()
+        .map(|(k, point)| {
+            let kept = was.iter().position(|w| same_sheet && w.0.dist(point.0) < 1e-9).and_then(|k| old.edge_names.get(k));
+            kept.filter(|n| !n.is_empty()).or_else(|| fresh.get(k)).cloned().unwrap_or_default()
+        })
+        .collect();
+    if names.iter().all(String::is_empty) { Vec::new() } else { names }
 }
 
 /// The edge a `sheet.flange` input's key names: the persistent name of the edge its pick stored
