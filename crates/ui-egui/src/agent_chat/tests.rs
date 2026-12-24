@@ -710,6 +710,56 @@ fn the_reason_an_agent_writes_joins_its_turns_design_note() {
     assert_eq!((back.text.as_str(), back.agent.as_str(), back.at), ("by hand", "", 1), "still the user's own");
 }
 
+/// #33142 (review): a note the user writes while the agent works stays the user's, with its author and
+/// request, when the agent deletes it and brings it back with Undo, and when the user had deleted
+/// it. An id is given out again: the agent's own note with the id of the user's deleted one is the
+/// agent's.
+#[test]
+fn a_note_the_user_writes_during_a_turn_stays_the_users() {
+    use solidcraft_engine::doc::design_notes::DesignNote;
+    let delete = |id: u64| json!({"command": "design_notes.delete", "params": {"ids": [id]}});
+    let undo = || json!({"command": "edit.undo", "params": {}});
+    for case in ["deleted by the agent", "as old as the turn", "deleted by the user", "its id given out again"] {
+        let (mut app, script, ctx) = app_with_script();
+        let (tx, rx) = channel();
+        app.agent_chat.tools_rx = Some(rx);
+        app.agent_chat.agent = "Test agent".into();
+        app.run("design_notes.record", json!({"on": true})).unwrap();
+        send(&mut app, &ctx, "look at my notes".into());
+        assert_eq!(script.prompts().len(), 1);
+        // The user's own, in the turn's first millisecond or a while into it.
+        let began = app.agent_chat.turn.as_ref().unwrap().began as u64;
+        let at = if case == "as old as the turn" { began } else { began + 5000 };
+        let mine = DesignNote { at, request: "asked by me".into(), text: "by hand".into(), ..DesignNote::default() };
+        let id = app.run("design_notes.add", json!({"text": "by hand"})).unwrap()["entry"]["id"].as_u64().unwrap();
+        app.session.doc_mut().design_notes.amend(id, |note| *note = mine.clone());
+        if case == "deleted by the user" {
+            app.run("design_notes.delete", json!({"ids": [id]})).unwrap();
+        }
+        let steps = match case {
+            "deleted by the user" => vec![undo()],
+            "its id given out again" => vec![delete(id), json!({"command": "design_notes.add", "params": {"text": "The agent's reason."}})],
+            _ => vec![delete(id), undo()],
+        };
+        for step in steps {
+            let reply = ask(&tx, "engine.execute", step);
+            frame(&mut app);
+            let reply = reply.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+            assert_eq!(reply["ok"], true, "{case}: {reply}");
+        }
+        app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
+        end_turn(&mut app);
+        let entries = &app.session.doc.design_notes.entries;
+        assert_eq!(entries.len(), 1, "{case}: {entries:?}");
+        if case == "its id given out again" {
+            assert_eq!((entries[0].id, entries[0].text.as_str()), (id, "The agent's reason."), "{case}");
+            assert_eq!((entries[0].agent.as_str(), entries[0].request.as_str()), ("Test agent", "look at my notes"), "{case}");
+        } else {
+            assert_eq!(entries[0], DesignNote { id, ..mine }, "{case}");
+        }
+    }
+}
+
 /// #33142 (review): the request a design note keeps is what the user typed, not the prompt: a long
 /// quote before the words is written out for the agent but left out of the request, for a message
 /// sent at once and for one queued until the agent is ready.
