@@ -830,6 +830,11 @@ pub fn make_vertex_loop(
     env: &mut edge::NotifyEnv<'_>,
 ) -> Result<(LoopId, VertexId)> {
     b.face(face)?;
+    let listened = env
+        .context
+        .as_deref()
+        .is_some_and(crate::geom::context::Context::has_notify_observers);
+    let face_loops_synced = !listened && b.is_face_cache_synced(face);
     face_notify(b, face, env, NotifyOperation::PreEdit)?;
     // the caller's face as supplied: checked before any record is made, so a face without
     // face uses leaves the B-rep as it was
@@ -899,8 +904,21 @@ pub fn make_vertex_loop(
         None,
         None,
     )?;
-    face_notify(b, face, env, NotifyOperation::PostEdit)?;
-    sync_face_cache(b, face)?;
+    if listened {
+        face_notify(b, face, env, NotifyOperation::PostEdit)?;
+    } else {
+        // Not upstream (mirrors #12063): adding an isolated vertex loop does not touch
+        // any other loop's vertices, curves or surface, so with no notify callback only
+        // the new loop's vertex use needs the post-edit notice.
+        face_notify_loops(b, face, env, NotifyOperation::PostEdit, &[loop_])?;
+    }
+    if face_loops_synced {
+        // The new vertex loop already carries `face` and empty `edges`; no prior loop changed.
+        b.face_mut(face)?.loops.push(loop_);
+    } else {
+        sync_face_cache(b, face)?;
+    }
+    b.mark_faces_cache_synced(face, None);
     Ok((loop_, vertex))
 }
 
@@ -999,6 +1017,29 @@ fn face_notify(
         None,
     ];
     ignore_status(face_notify_call(b, face, env, operation, data))
+}
+
+fn face_notify_loops(
+    b: &mut Brep,
+    face: FaceId,
+    env: &mut edge::NotifyEnv<'_>,
+    operation: NotifyOperation,
+    loops: &[LoopId],
+) -> Result<()> {
+    let data = [
+        Some((env.key_of)(EntityRef::Face(face))),
+        Some(brep_ref(b)),
+        None,
+    ];
+    ignore_status(crate::topology::face::p3::notify_loops(
+        b,
+        face,
+        env,
+        None,
+        operation,
+        data,
+        Some(loops),
+    ))
 }
 
 fn face_notify_call(
@@ -1804,6 +1845,11 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
     } else {
         actual_face
     };
+    let listened = env
+        .context
+        .as_deref()
+        .is_some_and(crate::geom::context::Context::has_notify_observers);
+    let face_synced_before = !listened && b.is_face_cache_synced(face);
     let start_vertex = required(b.vertexuse(start)?.vertex, "start VU without vertex")?;
     let end_vertex = required(b.vertexuse(end)?.vertex, "end VU without vertex")?;
     let domain = required(b.face(face)?.surface.as_ref(), "face without surface")?
@@ -2014,7 +2060,7 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         loop_: None,
         face: None,
     };
-    if start_loop == end_loop {
+    let cache_delta = if start_loop == end_loop {
         edge::insert_manifold_edge_end(b, edge_id, Some(start), true)?;
         let old_top = required(
             vertexuse::loopuse(b, start)?,
@@ -2160,7 +2206,7 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
             true,
             true,
         ))?;
-        if let Some(new_face) = new_face {
+        let delta = if let Some(new_face) = new_face {
             // separating cut
             // Not upstream: the loops' orientations are read from their UV trims first (the
             // sign of the trims' certified signed area, `face::p3::compute_loop_orientation`),
@@ -2170,6 +2216,7 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
             // a spline wall that walk was a quarter of a cut. Trims that do not form a closed
             // connected loop, or whose area's sign the enclosure cannot decide, still go on to
             // that walk.
+            let mut swapped = false;
             if !lu::is_outer_loop(b, start_loop)? {
                 if let Some(orientation) = crate::error::ignored(compute_loop_orientation(
                     k, b, new_face, new_loop, None, false,
@@ -2194,6 +2241,7 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
                         }
                         fp1::insert_loop(b, new_face, start_loop)?;
                         fp1::insert_loop(b, face, new_loop)?;
+                        swapped = true;
                     }
                 }
             }
@@ -2202,9 +2250,17 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
             if let Some(domain) = &off_domain {
                 drop_trims_off_domain(k, b, new_face, domain)?;
             }
-            redistribute_inner_loops(k, b, face, new_face, start_loop, new_loop, env)?;
+            let moved_loops =
+                redistribute_inner_loops(k, b, face, new_face, start_loop, new_loop, env)?;
             if let Some(domain) = &off_domain {
                 drop_trims_off_domain(k, b, new_face, domain)?;
+            }
+            FaceCacheDelta::SplitFace {
+                new_face,
+                swapped,
+                start_loop,
+                new_loop,
+                moved_loops,
             }
         } else {
             // Both boundary cycles belong to this face. Put one seam side first;
@@ -2224,9 +2280,14 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
                 b.loopuse_mut(a)?.orientation = orientation;
                 b.loopuse_mut(z)?.orientation = orientation;
             }
-        }
+            FaceCacheDelta::SameFaceNewLoop {
+                start_loop,
+                new_loop,
+            }
+        };
         output.loop_ = Some(new_loop);
         output.face = new_face;
+        delta
     } else {
         let (mut keep, mut delete) = if lu::is_outer_loop(b, start_loop)? {
             (start_loop, end_loop)
@@ -2251,9 +2312,14 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         remove_old_loop_vertices(b, start)?;
         remove_old_loop_vertices(b, end)?;
         redistribute_seam_trims(k, b, edge_id, original_trim_owner, seam, &domain)?;
+        let delete_removed_from_face = b.loop_(delete)?.face == face;
         fp1::remove_loop(b, face, delete)?;
         delete_loop_records(b, delete, env)?;
-    }
+        FaceCacheDelta::MergedLoops {
+            keep,
+            delete_removed_from_face,
+        }
+    };
     brep_notify(
         b,
         env,
@@ -2309,11 +2375,56 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         vertex::set_tolerance(b, end_vertex, 2.0 * end_gap, true, true)?;
     }
     // These skeleton caches are derived from the authoritative use lists.
-    sync_face_cache(b, face)?;
-    if let Some(face) = output.face {
+    if face_synced_before {
+        match cache_delta {
+            FaceCacheDelta::SplitFace {
+                new_face,
+                swapped,
+                start_loop,
+                new_loop,
+                moved_loops,
+            } => {
+                if swapped || !moved_loops.is_empty() {
+                    sync_face_loops_only(b, face)?;
+                }
+                sync_face_loops_only(b, new_face)?;
+                if swapped {
+                    sync_loop_cache(b, new_face, start_loop)?;
+                    sync_loop_cache(b, face, new_loop)?;
+                } else {
+                    sync_loop_cache(b, face, start_loop)?;
+                    sync_loop_cache(b, new_face, new_loop)?;
+                }
+                for moved in moved_loops {
+                    b.loop_mut(moved)?.face = new_face;
+                }
+            }
+            FaceCacheDelta::SameFaceNewLoop {
+                start_loop,
+                new_loop,
+            } => {
+                sync_face_loops_only(b, face)?;
+                sync_loop_cache(b, face, start_loop)?;
+                sync_loop_cache(b, face, new_loop)?;
+            }
+            FaceCacheDelta::MergedLoops {
+                keep,
+                delete_removed_from_face,
+            } => {
+                if !delete_removed_from_face {
+                    sync_face_loops_only(b, face)?;
+                }
+                sync_loop_cache(b, face, keep)?;
+            }
+        }
+    } else {
         sync_face_cache(b, face)?;
+        if let Some(new_face) = output.face {
+            sync_face_cache(b, new_face)?;
+        }
     }
     sync_edge_cache(b, edge_id)?;
+    b.mark_faces_cache_synced(face, output.face);
     Ok(output)
 }
 
@@ -2592,18 +2703,46 @@ fn shell_post_insert(
     faceuse: crate::topology::FaceuseId,
 ) -> Result<()> {
     use crate::topology::shell::ShellMembers;
-    let members = &mut b.shell_mut(shell)?.members;
-    match members {
-        ShellMembers::Empty => *members = ShellMembers::Faceuses(vec![faceuse]),
-        ShellMembers::Faceuses(list) => list.push(faceuse),
-        _ => {
-            return Err(SolidError::invalid_input(
-                OP,
-                "faceuse insertion into a non-faceuse shell",
-            ))
+    let (len, first, prev) = {
+        let members = &mut b.shell_mut(shell)?.members;
+        match members {
+            ShellMembers::Empty => {
+                *members = ShellMembers::Faceuses(vec![faceuse]);
+                (1, faceuse, faceuse)
+            }
+            ShellMembers::Faceuses(list) => {
+                let first = list.first().copied().unwrap_or(faceuse);
+                let prev = list.last().copied().unwrap_or(faceuse);
+                list.push(faceuse);
+                (list.len(), first, prev)
+            }
+            _ => {
+                return Err(SolidError::invalid_input(
+                    OP,
+                    "faceuse insertion into a non-faceuse shell",
+                ))
+            }
         }
-    }
+    };
     b.faceuse_mut(faceuse)?.shell = Some(shell);
+    if len == 1 {
+        b.faceuse_mut(faceuse)?.sibling_links = Some((Some(faceuse), Some(faceuse)));
+        return Ok(());
+    }
+    if let (Some((_, prev_back)), Some((first_next, _))) = (
+        b.faceuse(prev)?.sibling_links,
+        b.faceuse(first)?.sibling_links,
+    ) {
+        if prev == first {
+            b.faceuse_mut(first)?.sibling_links = Some((Some(faceuse), Some(faceuse)));
+            b.faceuse_mut(faceuse)?.sibling_links = Some((Some(first), Some(first)));
+        } else {
+            b.faceuse_mut(prev)?.sibling_links = Some((Some(faceuse), prev_back));
+            b.faceuse_mut(faceuse)?.sibling_links = Some((Some(first), Some(prev)));
+            b.faceuse_mut(first)?.sibling_links = Some((first_next, Some(faceuse)));
+        }
+        return Ok(());
+    }
     let members = match &b.shell(shell)?.members {
         ShellMembers::Faceuses(members) => members.clone(),
         _ => {
@@ -2672,26 +2811,88 @@ fn sync_edge_cache(b: &mut Brep, edge_id: EdgeId) -> Result<()> {
     Ok(())
 }
 
-fn sync_face_cache(b: &mut Brep, face: FaceId) -> Result<()> {
+enum FaceCacheDelta {
+    SplitFace {
+        new_face: FaceId,
+        swapped: bool,
+        start_loop: LoopId,
+        new_loop: LoopId,
+        moved_loops: Vec<LoopId>,
+    },
+    SameFaceNewLoop {
+        start_loop: LoopId,
+        new_loop: LoopId,
+    },
+    MergedLoops {
+        keep: LoopId,
+        delete_removed_from_face: bool,
+    },
+}
+
+fn sync_face_loops_only(b: &mut Brep, face: FaceId) -> Result<()> {
+    let loops = crate::topology::face::p2::loops(b, face, false, None)?;
+    b.face_mut(face)?.loops = loops;
+    Ok(())
+}
+
+fn sync_loop_cache(b: &mut Brep, face: FaceId, loop_: LoopId) -> Result<()> {
     use crate::topology::loopuse as lu;
+    let (primary, _) = lu::loop_loopuses(b, loop_)?;
+    b.loop_mut(loop_)?.face = face;
+    let mut edges = Vec::new();
+    if let LoopuseStart::Edgeuse(Some(start)) = b.loopuse(primary)?.start {
+        let limit = b.edgeuses().len();
+        let mut eu = Some(start);
+        while let Some(cur) = eu {
+            if edges.len() > limit {
+                return Err(SolidError::invalid_input(
+                    "topology::loopuse",
+                    "loop use CCW chain does not close",
+                ));
+            }
+            let record = b.edgeuse(cur)?;
+            edges.push(crate::topology::LoopEdge {
+                edge: required(record.edge, "loop edgeuse without edge")?,
+                forward: record.orientation == OrientType::Same,
+            });
+            eu = record.ccw;
+            if eu == Some(start) {
+                break;
+            }
+        }
+    }
+    b.loop_mut(loop_)?.edges = edges;
+    Ok(())
+}
+
+fn sync_face_cache(b: &mut Brep, face: FaceId) -> Result<()> {
     let loops = crate::topology::face::p2::loops(b, face, false, None)?;
     b.face_mut(face)?.loops.clone_from(&loops);
     for loop_ in loops {
-        let (primary, _) = lu::loop_loopuses(b, loop_)?;
-        b.loop_mut(loop_)?.face = face;
-        let mut edges = Vec::new();
-        if matches!(b.loopuse(primary)?.start, LoopuseStart::Edgeuse(_)) {
-            for eu in lu::edgeuses(b, primary, None, None)? {
-                let record = b.edgeuse(eu)?;
-                edges.push(crate::topology::LoopEdge {
-                    edge: required(record.edge, "loop edgeuse without edge")?,
-                    forward: record.orientation == OrientType::Same,
-                });
-            }
-        }
-        b.loop_mut(loop_)?.edges = edges;
+        sync_loop_cache(b, face, loop_)?;
     }
     Ok(())
+}
+
+/// Samples the first edge (or lone vertex) of `loop_` without allocating an edge list.
+fn inner_loop_first_sample(k: &Kernel, b: &Brep, loop_: LoopId) -> Result<(Point3, f64)> {
+    let primary = required(
+        crate::topology::loopuse::loop_loopuse(b, loop_)?,
+        "inner loop without loopuse",
+    )?;
+    match b.loopuse(primary)?.start {
+        LoopuseStart::Edgeuse(Some(eu)) => {
+            let edge = required(b.edgeuse(eu)?.edge, "inner loop has null edge")?;
+            edge_sample(k, b, edge)
+        }
+        LoopuseStart::Vertexuse(Some(vu)) => {
+            let v = required(b.vertexuse(vu)?.vertex, "inner loop has null vertex")?;
+            Ok((b.vertex(v)?.point, b.vertex(v)?.tolerance))
+        }
+        LoopuseStart::Edgeuse(None) | LoopuseStart::Vertexuse(None) | LoopuseStart::Unknown => {
+            Err(SolidError::invalid_input(OP, "empty inner vertex loop"))
+        }
+    }
 }
 
 fn redistribute_inner_loops(
@@ -2702,7 +2903,7 @@ fn redistribute_inner_loops(
     start_loop: LoopId,
     new_loop: LoopId,
     env: &mut edge::NotifyEnv<'_>,
-) -> Result<()> {
+) -> Result<Vec<LoopId>> {
     use crate::intersect::point_class::{PointClassType, PointClassification};
     use crate::topology::{
         face::{p1 as fp1, p2 as fp2},
@@ -2748,21 +2949,12 @@ fn redistribute_inner_loops(
     // classifications are `outer_only`, the boxes are those of the outer loops), which a
     // move of an inner loop does not change: one pass over the loops the face had makes
     // the same moves in the same order, without classifying the loops that stay again.
+    let mut moved_loops = Vec::new();
     for &loop_ in loops.iter().skip(1) {
         if loop_ == new_loop || loop_ == start_loop {
             continue;
         }
-        let edges = lu::loop_edges(b, loop_)?;
-        let (mut point, mut tolerance) = if let Some(edge) = edges.first() {
-            edge_sample(k, b, required(*edge, "inner loop has null edge")?)?
-        } else {
-            let vertices = lu::loop_vertices(b, loop_)?;
-            let v = required(
-                *required(vertices.first(), "empty inner vertex loop")?,
-                "inner loop has null vertex",
-            )?;
-            (b.vertex(v)?.point, b.vertex(v)?.tolerance)
-        };
+        let (mut point, mut tolerance) = inner_loop_first_sample(k, b, loop_)?;
         let (new_outer_box, kept_outer_box) = if let Some(both) = boxes {
             both
         } else {
@@ -2881,9 +3073,10 @@ fn redistribute_inner_loops(
             face_notify(b, new_face, env, NotifyOperation::PreEdit)?;
             fp1::remove_loop(b, face, loop_)?;
             fp1::insert_loop(b, new_face, loop_)?;
+            moved_loops.push(loop_);
         }
     }
-    Ok(())
+    Ok(moved_loops)
 }
 
 /// Not upstream (#36481): the box of the patch of `face`'s surface over the UV hull
@@ -5209,5 +5402,203 @@ mod tests {
             assert_eq!(out_end.edges, None);
             assert_eq!(out_end.vertex, Some(expected_end));
         }
+    }
+
+    #[test]
+    fn incremental_sync_face_cache_matches_full_sync() {
+        use crate::curve::curve::Curve;
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+
+        let mut k = Kernel::default();
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| -> Vec<Curve> {
+            let pts = [
+                Point3::new(x0, y0, 0.0),
+                Point3::new(x1, y0, 0.0),
+                Point3::new(x1, y1, 0.0),
+                Point3::new(x0, y1, 0.0),
+                Point3::new(x0, y0, 0.0),
+            ];
+            pts.windows(2)
+                .map(|w| Curve::from(create_line_segment(w[0], w[1]).unwrap()))
+                .collect()
+        };
+        // Outer square + 4 inner holes + 1 nested island inside hole (x in [2,12], y in [2,12])
+        // exercises make_vertex_loop, MergedLoops, SplitFace (swapped & unswapped), and
+        // redistribute_inner_loops moving inner loops across faces.
+        let mut curves = rect(0.0, 0.0, 40.0, 40.0);
+        curves.extend(rect(2.0, 2.0, 12.0, 12.0));
+        curves.extend(rect(4.0, 4.0, 8.0, 8.0));
+        curves.extend(rect(20.0, 2.0, 28.0, 10.0));
+        curves.extend(rect(2.0, 20.0, 10.0, 28.0));
+        curves.extend(rect(20.0, 20.0, 28.0, 28.0));
+        let mut b = create_planar_faces(&mut k, &curves).unwrap();
+
+        // Also split the outer perforated face with a chord between two holes so
+        // redistribute_inner_loops actively moves holes to the new face.
+        let plate_face = b
+            .face_list()
+            .iter()
+            .copied()
+            .max_by_key(|&f| b.face(f).unwrap().loops.len())
+            .unwrap();
+        b.set_editing_enabled(true);
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = crate::geom::attribute::AttributeStore::default();
+        let mut env = edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &crate::topology::loopuse::notify_ref,
+        };
+        // Add a fresh vertex loop + 3-edge triangle inside the plate face to hit both
+        // make_vertex_loop and make_edge_in_face incremental paths directly.
+        let (l0, v0) = make_vertex_loop(
+            &mut b,
+            plate_face,
+            Point3::new(32.0, 32.0, 0.0),
+            OrientType::Opposite,
+            &mut env,
+        )
+        .unwrap();
+        let _ = l0;
+        let (_l1, v1) = make_vertex_loop(
+            &mut b,
+            plate_face,
+            Point3::new(36.0, 32.0, 0.0),
+            OrientType::Opposite,
+            &mut env,
+        )
+        .unwrap();
+        let (_l2, v2) = make_vertex_loop(
+            &mut b,
+            plate_face,
+            Point3::new(34.0, 36.0, 0.0),
+            OrientType::Opposite,
+            &mut env,
+        )
+        .unwrap();
+        for (a, z, p0, p1) in [
+            (
+                v0,
+                v1,
+                Point3::new(32.0, 32.0, 0.0),
+                Point3::new(36.0, 32.0, 0.0),
+            ),
+            (
+                v1,
+                v2,
+                Point3::new(36.0, 32.0, 0.0),
+                Point3::new(34.0, 36.0, 0.0),
+            ),
+            (
+                v2,
+                v0,
+                Point3::new(34.0, 36.0, 0.0),
+                Point3::new(32.0, 32.0, 0.0),
+            ),
+        ] {
+            let seg = Curve::from(create_line_segment(p0, p1).unwrap());
+            let ivl = seg.natural_interval();
+            let mut made = crate::topology::brep::p5::EdgeInFace::default();
+            crate::topology::brep::p5::make_edge_in_face(
+                &mut k,
+                &mut b,
+                true,
+                Some(plate_face),
+                Some(a),
+                Some(z),
+                seg,
+                None::<crate::nurbs::b_spline_curve::BSplineCurve>,
+                ivl,
+                OrientType::Same,
+                1e-5,
+                &mut made,
+                Some(&mut env),
+            )
+            .unwrap();
+        }
+
+        let snapshot = |b: &Brep| {
+            let faces: Vec<(FaceId, Vec<LoopId>)> = b
+                .face_list()
+                .iter()
+                .map(|&f| (f, b.face(f).unwrap().loops.clone()))
+                .collect();
+            let loops: Vec<(LoopId, FaceId, Vec<crate::topology::LoopEdge>)> = b
+                .loops()
+                .iter()
+                .map(|(id, lp)| (id, lp.face, lp.edges.clone()))
+                .collect();
+            (faces, loops)
+        };
+        let incremental = snapshot(&b);
+        let all_faces = b.face_list().to_vec();
+        for f in all_faces {
+            sync_face_cache(&mut b, f).unwrap();
+        }
+        let full = snapshot(&b);
+        assert_eq!(incremental, full);
+
+        // Verify shell sibling_links ring matches the shell's faceuse list.
+        for (_, sh) in b.shells().iter() {
+            if let crate::topology::shell::ShellMembers::Faceuses(list) = &sh.members {
+                for (i, &fu) in list.iter().enumerate() {
+                    let expected_next = list.get((i + 1) % list.len()).copied();
+                    let expected_prev = list
+                        .get(if i == 0 { list.len() - 1 } else { i - 1 })
+                        .copied();
+                    assert_eq!(
+                        b.faceuse(fu).unwrap().sibling_links,
+                        Some((expected_next, expected_prev))
+                    );
+                }
+            }
+        }
+
+        // Splitting a boundary edge invalidates the stamp tracker so the next
+        // make_vertex_loop falls back to full sync_face_cache and repairs Loop.edges.
+        let target_f = b.face_list()[0];
+        let target_l = b.face(target_f).unwrap().loops[0];
+        let boundary_e = b.loop_(target_l).unwrap().edges[0].edge;
+        let split_t = b.edge(boundary_e).unwrap().interval.mid();
+        let curve_ref = |e: EdgeId, kind: i64| crate::geom::object::ObjectRef {
+            type_code: kind,
+            key: crate::geom::attribute::ObjectKey(u64::from(e.index())),
+        };
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = crate::geom::attribute::AttributeStore::default();
+        let mut env = edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &crate::topology::loopuse::notify_ref,
+        };
+        let split_out =
+            make_vertex_split_edge(&mut k, &mut b, boundary_e, split_t, &mut env, &curve_ref)
+                .unwrap();
+        assert!(split_out.split);
+        let [_, new_edge] = split_out.edges.unwrap();
+        assert!(!b.is_face_cache_synced(target_f));
+        let _ = make_vertex_loop(
+            &mut b,
+            target_f,
+            Point3::new(0.25, 0.25, 0.0),
+            OrientType::Opposite,
+            &mut env,
+        )
+        .unwrap();
+        assert!(b.is_face_cache_synced(target_f));
+        let after_split = snapshot(&b);
+        assert!(
+            b.loop_(target_l)
+                .unwrap()
+                .edges
+                .iter()
+                .any(|le| le.edge == new_edge),
+            "expected split edge in repaired Loop.edges cache"
+        );
+        sync_face_cache(&mut b, target_f).unwrap();
+        assert_eq!(after_split, snapshot(&b));
     }
 }

@@ -653,11 +653,20 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
             out.push((Tok::Op(c), at(i), at(i + 1)));
             i += 1;
         } else {
-            return Err(DocError::Expr(format!("unexpected `{c}`")));
+            // Comparisons are functions here, not operators: name them, or `if(n > 0, …)` reads
+            // as if expressions could not choose at all.
+            let equals = |k: usize| cs.get(k).is_some_and(|(_, d)| *d == '=');
+            let compares = matches!(c, '<' | '>' | '!') || (c == '=' && (equals(i + 1) || i.checked_sub(1).is_some_and(equals)));
+            let hint = if compares { COMPARE_HINT } else { "" };
+            return Err(DocError::Expr(format!("unexpected `{c}`{hint}")));
         }
     }
     Ok(out)
 }
+
+/// Follows the refusal of a comparison operator (`<`, `>`, `!`, `==`).
+const COMPARE_HINT: &str =
+    ": compare with functions, gt(a, b), lt, ge, le, eq or ne (1 when true, else 0), and choose with if(condition, then, else)";
 
 /// The ASCII character a full-width form stands for, as Japanese, Chinese and Korean input
 /// methods type them (#25525): the digits, `.` and `,`, the operators `+ - * / ^ %`, the
@@ -732,6 +741,40 @@ fn mixed_fraction(cs: &[(usize, char)], mut i: usize, in_call: bool) -> Option<(
 
 fn lex(s: &str) -> Result<Vec<Tok>, DocError> {
     Ok(lex_spans(s)?.into_iter().map(|(t, _, _)| t).collect())
+}
+
+/// Why `s`, as someone typed it, looks like a number with a thousands separator, naming what it
+/// would be read as: a space inside the digits is a product, as `2 3` is 6 (`1 000` is 0, `2 500`
+/// is 1000), and a second decimal mark starts a number to multiply by (`1,000.5` is 0.5).
+///
+/// Evaluating reads all of these as before, so that a saved design builds as it did. A command
+/// refuses them where the value is given.
+pub fn thousands_separator(s: &str) -> Option<String> {
+    let toks = lex_spans(s).ok()?;
+    let read = |a: usize, b: usize| -> String { s.get(a..b).unwrap_or_default().chars().map(ascii_form).collect() };
+    toks.windows(2).find_map(|pair| {
+        let [(Tok::Num(before), ps, pe), (Tok::Num(_), st, en)] = pair else { return None };
+        let second = read(*st, *en);
+        if pe == st && second.starts_with('.') {
+            let run: String = s.get(*ps..)?.chars().take_while(|c| matches!(ascii_form(*c), '0'..='9' | '.' | ',')).collect();
+            return Some(format!("bad number `{run}`: a number has one decimal mark, and no thousands separator"));
+        }
+        if !s.get(*pe..*st).is_some_and(|gap| !gap.is_empty() && gap.chars().all(char::is_whitespace)) {
+            return None;
+        }
+        let digits = |t: &str| t.chars().take_while(char::is_ascii_digit).count();
+        let first = read(*ps, *pe);
+        let group = second.split(char::is_whitespace).next().unwrap_or_default();
+        if !(1..=3).contains(&first.len()) || digits(&first) != first.len() || digits(group) != 3 {
+            return None;
+        }
+        let prev = s.get(*ps..*pe)?;
+        let by: f64 = group.replace(',', ".").parse().ok()?;
+        Some(format!(
+            "`{prev} {group}` multiplies {prev} by {group} ({}); for {prev}{group} write the digits without a space, and use `*` to multiply",
+            before * by
+        ))
+    })
 }
 
 /// Is the identifier token at `i` a function's name, called (followed by `(`)?
@@ -2030,6 +2073,83 @@ mod tests {
         assert_eq!(ev("le(2, 2) + gt(2, 2)", Kind::Unitless).unwrap(), 1.0);
         for bad in ["if(1, 2)", "if(1 mm, 2, 3)", "lt(1 mm, 2 deg)", "lt(1)", "eq(1, 2, 3)"] {
             assert!(ev(bad, Kind::Unitless).is_err(), "{bad}");
+        }
+    }
+
+    /// A comparison typed as an operator is refused with the functions that compare and choose,
+    /// so the refusal does not read as "expressions cannot compare".
+    #[test]
+    fn a_comparison_operator_is_refused_with_the_functions_that_compare() {
+        let comparisons =
+            ["if(width > 30 mm, 1, 2)", "width < 3 mm", "width >= 3 mm", "width <> 3 mm", "width == 40 mm", "==40", "!count", "width != 3 mm"];
+        for bad in comparisons {
+            let e = ev(bad, Kind::Unitless).unwrap_err().to_string();
+            assert!(e.contains("gt(a, b)") && e.contains("if(condition, then, else)"), "{bad}: {e}");
+            // Whole words: `ne` must not pass because the refusal says "unexpected".
+            let words: Vec<&str> = e.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+            for f in ["gt", "lt", "ge", "le", "eq", "ne", "if"] {
+                assert!(words.contains(&f), "{bad}: the hint does not name `{f}`: {e}");
+                assert!(FUNCTIONS.iter().any(|(n, _)| *n == f), "the hint names `{f}`, which is no function");
+            }
+        }
+        // Any other stray character, and a single `=` (more often meant as "set" than as
+        // "compare"), keep the short refusal.
+        for (bad, refusal) in [("1 $ 2", "unexpected `$`"), ("2 = 3", "unexpected `=`")] {
+            let e = ev(bad, Kind::Unitless).unwrap_err().to_string();
+            assert!(e.ends_with(refusal), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_thousands_separator_is_refused_not_read_as_another_number() {
+        // A space inside the digits is a product (`2 3` is 6), which reads 0 for `1 000` and 1000
+        // for `2 500`; a point after a decimal comma multiplies by a fraction (`1,000.5` is 0.5).
+        // Full-width digits are the digits they look like, in either group: `２ 500` was read as a
+        // product (1000), `2 ５００` was refused.
+        for typed in [
+            "1 000",
+            "2 500",
+            "12 345",
+            "1 000 mm",
+            "1\u{a0}000",
+            "1\u{3000}000",
+            "width + 1 000",
+            "max(1 000, 5)",
+            "\u{ff12} 500",
+            "2 \u{ff15}\u{ff10}\u{ff10}",
+            "\u{ff11}\u{ff12} 345",
+        ] {
+            let why = thousands_separator(typed).unwrap_or_default();
+            assert!(why.contains("multiplies") && why.contains("write the digits without a space"), "{typed}: {why}");
+        }
+        let why = thousands_separator("1 000").unwrap_or_default();
+        assert!(why.contains("`1 000` multiplies 1 by 000 (0)"), "{why}");
+        let why = thousands_separator("2 500").unwrap_or_default();
+        assert!(why.contains("`2 500` multiplies 2 by 500 (1000)"), "{why}");
+        for typed in ["1,000.5", "1,234.5", "1e3.5", "2,5.5 mm"] {
+            let why = thousands_separator(typed).unwrap_or_default();
+            assert!(why.contains("one decimal mark"), "{typed}: {why}");
+        }
+        // A saved design holds some of these: they evaluate as they always did.
+        for (saved, value) in [("1 000", 0.0), ("2 500", 1000.0), ("3 125", 375.0), ("1,000.5", 0.5)] {
+            assert_eq!(ev(saved, Kind::Unitless).ok(), Some(value), "{saved}");
+        }
+        let why = thousands_separator("2 500.5 mm").unwrap_or_default();
+        assert!(why.contains("for 2500.5"), "{why}");
+        // What was a product on purpose stays one.
+        for (typed, value) in [
+            ("2 3", 6.0),
+            ("10 5", 50.0),
+            ("1 1000", 1000.0),
+            ("1000 000", 0.0),
+            ("2 * 500", 1000.0),
+            ("1 / 000.5", 2.0),
+            ("2 007/8", 2.875),
+            ("1,000", 1.0),
+            ("1.000", 1.0),
+        ] {
+            assert_eq!(ev(typed, Kind::Unitless).ok(), Some(value), "{typed}");
+            assert_eq!(thousands_separator(typed), None, "{typed}");
         }
     }
 
