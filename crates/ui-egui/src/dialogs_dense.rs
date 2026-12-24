@@ -913,7 +913,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     let mut enter = false;
     if matches!(d.kind, Kind::Sketch | Kind::SketchModify(_) | Kind::Text(_) | Kind::TextMove(_) | Kind::EditParam { .. }) {
         let prompt = if let Some(input) = d.active_input() {
-            tr(hint(input)).to_owned()
+            hint(input)
         } else {
             let key = match d.kind {
                 Kind::Text(_) => "sketch_panel.text_hint",
