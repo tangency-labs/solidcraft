@@ -4586,6 +4586,11 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
             *snapshot = next;
         }
     }
+    // A body a later feature removed is not visited above: without this record, a link of an
+    // earlier version would have its design evaluated at every update.
+    for left in inherited.iter_mut().filter(|p| p.faces.is_some()) {
+        left.massless = left.massless.or(Some(false));
+    }
     if !appearance_changes.is_empty() {
         let refs: Vec<(&str, Option<solidcraft_doc::appearance::Look>)> =
             appearance_changes.iter().map(|(n, old)| (n.as_str(), old.clone())).collect();

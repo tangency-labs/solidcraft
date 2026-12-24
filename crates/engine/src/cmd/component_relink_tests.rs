@@ -1757,6 +1757,34 @@ fn update_links_follows_a_body_left_out_of_the_mass_and_keeps_the_assemblys_choi
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A body a later feature of the assembly removed gets its record too, so an older link is read
+/// again once and not at every Update Links; when the body is back, it follows the linked design.
+#[test]
+fn an_older_link_records_the_mass_of_a_body_removed_in_the_assembly() {
+    let dir = folder("mass-left-out-removed");
+    let file = dir.join("part.solidcraft");
+    part_with_a_body_left_out(&file);
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.remove", json!({"bodies": ["Cable"]}));
+    assert_eq!(s.model.state().bodies.len(), 1, "the cable is removed here");
+    // As an earlier version saved it: the body counts and the link has no record of it.
+    let doc = s.doc_mut();
+    doc.massless_bodies.clear();
+    doc.links.get_mut(&c).unwrap().inherited.iter_mut().for_each(|p| p.massless = None);
+    run(&mut s, "component.update_links", json!({}));
+    let inherited = &s.doc.links[&c].inherited;
+    assert_eq!(inherited.len(), 2);
+    assert!(inherited.iter().all(solidcraft_doc::LinkedBodyProperties::is_recorded), "{inherited:?}");
+
+    let remove = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.delete", json!({"feature": remove}));
+    assert_eq!(s.model.state().bodies.len(), 2, "the cable is back");
+    run(&mut s, "component.update_links", json!({}));
+    assert!((mass_g(&mut s, c) - 1.0).abs() < 1e-6, "left out as in the linked design");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn numbered_part(path: &Path, values: Value) -> Session {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
