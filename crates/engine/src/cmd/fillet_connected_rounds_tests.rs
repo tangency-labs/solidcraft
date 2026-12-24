@@ -2646,7 +2646,7 @@ fn a_round_on_an_inside_edge_ends_on_both_faces_where_it_was_built_on_one() {
     run(&mut s, "sketch.create", json!({"plane":"XY", "offset":0, "name":"Plan"}));
     run(&mut s, "sketch.line", json!({"points":[[0,0],[19.908,0],[37.646,-34.112],[37.646,30],[0,30]], "closed":true}));
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch":"Plan", "profiles":"all", "distance":104.2368, "operation":"new"}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Plan", "profiles":"all", "distance":104.2368, "operation":"new", "body_name":"Block"}));
     run(&mut s, "sketch.create", json!({"plane":"XZ", "offset":0, "name":"Side"}));
     run(&mut s, "sketch.line", json!({"points":[[0,-74.2368],[37.646,-74.2368],[37.646,-37.738],[19.908,-20],[0,-20]], "closed":true}));
     run(&mut s, "sketch.finish", json!({}));
