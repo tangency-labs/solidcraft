@@ -628,6 +628,8 @@ impl Form {
             return Err(error("Insert Point needs 2..32 edge positions"));
         }
         let Some(symmetry) = &self.symmetry else { return self.insert_source_points(records, state, tolerance, false) };
+        // Settling a mirror pair averages its fractions, so a position on an edge's end is refused before that.
+        inside_edges(records)?;
         // A chain that is its own mirror image names every face twice, which gives one seam.
         let [chain, mirrored] = topology::mirrored_chain(records, symmetry)?;
         self.insert_source_chains(&[&chain, &mirrored], state, tolerance, false)
@@ -672,9 +674,7 @@ impl Form {
         if self.cage.faces.iter().any(|face| face.len() != 4) {
             return Err(error("Insert Point requires a quad source cage"));
         }
-        if records.iter().any(|(_, fraction)| !fraction.is_finite() || !(1e-6..=1.0 - 1e-6).contains(fraction)) {
-            return Err(error("insert positions must be inside their edges"));
-        }
+        inside_edges(&records)?;
         let mut source = self.definition();
         let mut candidate = self.clone();
         if let Some(matching) = &source.matching {
@@ -1686,4 +1686,10 @@ fn solve_full(matrix: &[Vec<f64>], mut rhs: Vec<Vec3>) -> Result<Vec<Vec3>> {
 }
 fn error(e: impl std::fmt::Display) -> EngineError {
     EngineError::Other(e.to_string())
+}
+fn inside_edges(records: &[InsertRecord]) -> Result<()> {
+    if records.iter().any(|(_, fraction)| !fraction.is_finite() || !(1e-6..=1.0 - 1e-6).contains(fraction)) {
+        return Err(error("insert positions must be inside their edges"));
+    }
+    Ok(())
 }

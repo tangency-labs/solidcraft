@@ -6763,6 +6763,15 @@ mod tests {
             assert!(seam.iter().any(|p| p.dist(target) < 1e-8), "{target:?} is not among {seam:?}");
         }
         same(&asked, &insert(json!([{"edge":left,"fraction":0.4},{"edge":right,"fraction":image(left, 0.4)}])));
+        // Places outside an edge are refused as without symmetry, before a pair is settled: the ends of
+        // the two edges would settle to their middle, 1.5 with a mirrored 0.2 to 0.85.
+        for (asked, mirrored) in [(0.0, 1.0), (1.0, 0.5), (1.5, 0.2), (-0.1, 0.5)] {
+            let mut outside = mirrored_box();
+            let points = json!([{"edge":left,"fraction":asked},{"edge":right,"fraction":image(left, mirrored)}]);
+            let refused = outside.execute("form.prototype.insert_points", &json!({"points":points})).unwrap_err().to_string();
+            assert!(refused.contains("inside their edges"), "{asked}: {refused}");
+            same(&outside, &mirrored_box());
+        }
         // From the right face on across the middle face.
         let outer = top_edge(&s, 30.0);
         let asked = insert(json!([{"edge":outer,"fraction":0.3},{"edge":right,"fraction":image(left, 0.5)},{"edge":left,"fraction":0.3}]));
