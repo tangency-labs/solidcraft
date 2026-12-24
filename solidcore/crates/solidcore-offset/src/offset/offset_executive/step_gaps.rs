@@ -2932,6 +2932,41 @@ enum Held {
     Two,
 }
 
+/// The share of a corner edge's length in parameter under which a span is a trace's first
+/// steps ([`without_short_spans`]), as for the trims dropped from a trace.
+const SHORT_SPAN: f64 = 1e-3;
+
+/// `curve` refitted within `room` with no span under [`SHORT_SPAN`] of its interval; `None`
+/// where it holds none, or where it does not refit
+/// ([`refit_trace`](crate::intersect::trace_refit::refit_trace)).
+///
+/// # Errors
+///
+/// Those of the knot query and of the refit.
+fn without_short_spans(kernel: &Kernel, curve: &Curve, room: f64) -> Result<Option<BSplineCurve>> {
+    use crate::intersect::trace_refit::{refit_trace, TraceMember};
+    let CurveKind::BSpline(dense) = curve.kind() else {
+        return Ok(None);
+    };
+    let floor = SHORT_SPAN * dense.natural_interval().length();
+    let (knots, _) = dense.knots(None)?;
+    let short = knots
+        .iter()
+        .zip(knots.iter().skip(1))
+        .any(|(a, b)| b - a < floor);
+    if !short {
+        return Ok(None);
+    }
+    let Some(fit) = refit_trace(kernel, &[TraceMember::Space(curve)], room, floor)? else {
+        return Ok(None);
+    };
+    let within = fit.bounds.first().is_some_and(|&bound| bound <= room);
+    Ok(match fit.curves.first().map(Curve::kind) {
+        Some(CurveKind::BSpline(fit)) if within => Some(fit.clone()),
+        _ => None,
+    })
+}
+
 /// The parameter to split the joined `curve` at near `param`, the nearest point of `joint`
 /// on it: the knot there where the curve is only continuous (a joint of two curves meeting
 /// at an angle) and whose point is within `tol` of `joint`, else `param`. A split beside the
@@ -4209,6 +4244,7 @@ impl OffsetExecutive {
                 )?;
             }
         }
+        self.refit_corner_edges(kernel, original, b, tol, notifications)?;
         // (#31521) the arcs closed to a point
         arcs.retain(|(_, ends)| ends.iter().all(|v| plans.contains_key(v)));
         let arcs: BTreeSet<EdgeId> = arcs.into_iter().map(|(arc, _)| arc).collect();
@@ -4250,6 +4286,56 @@ impl OffsetExecutive {
             }
         }
         Ok(segments)
+    }
+
+    /// (#37063) The edges at each corner of `corner_sections` whose curve holds a span under
+    /// [`SHORT_SPAN`] of its length, refitted without one, within a quarter of `tol`. They are
+    /// intersections as traced, whose first steps are tiny: the check reads the control points
+    /// there, and those of the trims dropped from them, as kinks. A curve that does not refit
+    /// stays.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries, the refit and the edge's edit.
+    fn refit_corner_edges(
+        &self,
+        kernel: &mut Kernel,
+        original: &Brep,
+        b: &mut Brep,
+        tol: f64,
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<()> {
+        let mut corner_edges: BTreeSet<EdgeId> = BTreeSet::new();
+        for &v0 in self.corner_sections.keys() {
+            corner_edges.extend(crate::topology::vertex::edges(original, v0, None)?);
+        }
+        if corner_edges.is_empty() {
+            return Ok(());
+        }
+        for f in bp1::faces(b, None)? {
+            for e in face4::edges(b, f, None, false, None)? {
+                kernel.check_cancelled(OP)?;
+                let uses = edge::edgeuses(b, e, None, None)?;
+                let Some(&u) = uses.first() else {
+                    continue;
+                };
+                if !self
+                    .original_edge(original, b, u)?
+                    .is_some_and(|o| corner_edges.contains(&o))
+                {
+                    continue;
+                }
+                let Some(trimmed) = edge::create_trimmed_nurbs_curve(kernel, b, e)? else {
+                    continue;
+                };
+                if let Some(fit) = without_short_spans(kernel, &trimmed, 0.25 * tol)? {
+                    let ivl = fit.natural_interval();
+                    set_edge_curve(kernel, b, e, fit, notifications)?;
+                    edge::set_interval(b, e, &ivl)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// (#37063) The edits on the face across each corner of `corner_sections`: where it runs to
