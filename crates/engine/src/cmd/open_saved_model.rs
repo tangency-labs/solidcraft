@@ -1368,11 +1368,10 @@ impl Recheck {
             let opened =
                 solidcraft_doc::progress::watch(watched.clone(), || Session::opened_validating((*design).clone(), kept.as_ref(), validation));
             let mut opened = opened;
-            // The pieces a join split a body into, named as the saved design has them.
-            let to_check = match &against {
-                Some(saved) => solidcraft_doc::progress::watch(watched.clone(), || super::piece_names::settle(&mut opened, Some(saved))),
-                None => Vec::new(),
-            };
+            // The pieces a join split a body into, named as the saved design has them. With no saved
+            // model to tell by (one saved while its checks ran, #38485), the names they have now are
+            // stored and the steps to check are said.
+            let to_check = solidcraft_doc::progress::watch(watched.clone(), || super::piece_names::settle(&mut opened, against.as_deref()));
             let realigned = (*opened.doc != *design).then(|| opened.doc.clone());
             let design = opened.doc;
             let model = opened.model;

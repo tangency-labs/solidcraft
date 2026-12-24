@@ -1762,6 +1762,24 @@ fn a_spoked_wheel_saved_by_0_69_0_keeps_the_names_it_was_saved_with() {
     assert!((wheel - HUB).abs() < 1e-3 && hub > 8285.0, "rebuilt: Wheel {wheel}, Wheel (1) {hub}");
 }
 
+/// #38485: a `.sc` 0.70.0 saved while it still checked its features has no saved model to compare
+/// with. The window rebuilds it beside itself, and settles the pieces' names there all the same.
+#[test]
+fn a_rebuild_with_no_saved_model_still_settles_the_piece_names() {
+    let mut s = Session::default();
+    spoked_wheel(&mut s, 12);
+    // As 0.70.0 saved it: no record of the piece that keeps the name.
+    for f in &mut s.doc_mut().features {
+        f.name_kept_by = None;
+    }
+    s.doc_mut().pieces_named_before = true;
+    s.recheck = crate::cmd::open_saved_model::Recheck::start(s.doc.clone(), None, s.model.state(), s.validation());
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("is still on the piece you meant"), "{said}");
+    assert!(!s.doc.pieces_named_before);
+    assert_eq!(kept_record(&s, "Spokes").map(|k| k.len()), Some(1), "the piece that has the name keeps it");
+}
+
 /// #29393: an Extrude cut with `keep_removed` keeps the material it takes from the body as a new
 /// body, named by `body_name`: the part of the target inside the tool, not the whole tool. A
 /// 40 × 20 × 10 plate, a 10 × 10 square half over its end cut 10 deep: 5 × 10 × 10 = 500 mm³ is
