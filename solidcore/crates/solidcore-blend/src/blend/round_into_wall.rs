@@ -877,8 +877,25 @@ fn half_space_column(
         (sides().any(|s| s > 0), sides().any(|s| s < 0))
     };
     if both(&kept) == (true, true) && walls.iter().any(|w| w.6.is_some()) {
+        // how near the picked edges come to each foot, from points on the edges too: the foot's
+        // own points can lie far apart
+        let mut reached = Vec::with_capacity(walls.len());
+        for &(a, z, d, .., near) in &walls {
+            let mut near = near;
+            for &q in picked {
+                if !edge::faces(b, q, None)?.contains(&f) {
+                    continue;
+                }
+                for i in 0..=2 * SAMPLES {
+                    let p = edge_point(k, b, q, f64::from(i) / f64::from(2 * SAMPLES))?;
+                    let along = (p - a).dot(d).clamp(0.0, (z - a).length());
+                    near = near.min((p - (a + d * along)).length());
+                }
+            }
+            reached.push(near <= REACH * size);
+        }
         kept.retain(|&i| {
-            walls.get(i).is_some_and(|w| w.7 <= REACH * size)
+            reached.get(i).copied().unwrap_or(true)
                 || (0..walls.len()).any(|j| j != i && side(i, j) >= 0)
         });
     }

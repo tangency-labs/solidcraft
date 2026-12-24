@@ -146,7 +146,7 @@ pub(super) fn blend_into_walls(
                 return Ok(Ok(None));
             }
         }
-        let columns = plan(k, b, &picked, size, square_runs)?;
+        let mut columns = plan(k, b, &picked, size, square_runs)?;
         // walls on a sphere: a round's only, and not where there was no room on a flat face. Not
         // in the last answer either: the call before it tried them
         let spheres = if kind == Blend::Round && !leaning_only && !square_runs {
@@ -180,8 +180,11 @@ pub(super) fn blend_into_walls(
             let mut pieces = c.half_spaces.iter().flat_map(|h| &h.pieces);
             pieces.any(|p| matches!(p, WallPiece::Arc { .. }))
         };
-        if leaning_only && !columns.iter().any(|c| c.leans() && !round(c)) {
-            return Ok(Ok(None));
+        if leaning_only {
+            columns.retain(|c| !round(c));
+            if !columns.iter().any(WallColumn::leans) {
+                return Ok(Ok(None));
+            }
         }
         let mut mids = Vec::with_capacity(picked.len());
         for &e in &picked {
