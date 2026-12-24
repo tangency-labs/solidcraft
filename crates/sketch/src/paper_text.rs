@@ -704,13 +704,17 @@ fn measure(
         return Err(SketchError::Invalid("a width to wrap text to must be finite".into()));
     }
     let (data, font, family) = paper_face(dirs, family, style.bold, style.italic)?;
-    let metrics = TextMetrics::new(&data, style)?;
+    let mut metrics = TextMetrics::new(&data, style)?;
+    metrics.on_paper = true;
     let (k, pitch) = (metrics.scale(height)?, metrics.line_pitch(height)?);
     // The fonts this text falls back to, and which sets each character its own font lacks.
     let lacking: BTreeSet<char> = text.split('\n').flat_map(|line| metrics.missing(line)).collect();
     let (others, found) = fallback_faces(dirs, language, text, &lacking, style, wait)?;
     let mut faces = vec![&metrics];
-    let other_metrics = others.iter().map(|(data, _)| TextMetrics::new(data, style)).collect::<Result<Vec<_>>>()?;
+    let mut other_metrics = others.iter().map(|(data, _)| TextMetrics::new(data, style)).collect::<Result<Vec<_>>>()?;
+    for metrics in &mut other_metrics {
+        metrics.on_paper = true;
+    }
     faces.extend(&other_metrics);
     let mut records: Vec<Font> = std::iter::once(font).chain(others.iter().map(|(_, font)| font.clone())).collect();
     // Every font takes the same em size.

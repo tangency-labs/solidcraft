@@ -342,6 +342,9 @@ pub struct TextMetrics<'a> {
     weight: Option<f32>,
     /// What shaping needs from the font, read the first time a right-to-left line asks (None: the font cannot be shaped).
     shaper: std::cell::OnceCell<Option<harfrust::ShaperData>>,
+    /// Whether it sets text on paper, where a number keeps its sign and its unit in text that reads from the right
+    /// ([`crate::quantities`]). Sketch text doesn't: a saved model's letters stay where they were.
+    pub(crate) on_paper: bool,
 }
 
 /// One glyph of a laid-out line: where its origin is along the line, its advance and how far it is raised (marks),
@@ -407,6 +410,7 @@ impl<'a> TextMetrics<'a> {
             weight: font.weight,
             shaper: std::cell::OnceCell::new(),
             face,
+            on_paper: false,
         })
     }
 
@@ -518,7 +522,7 @@ impl<'a> TextMetrics<'a> {
         if line.chars().all(|c| u32::from(c) < 0x0590) {
             return None;
         }
-        let info = unicode_bidi::BidiInfo::new(line, None);
+        let info = crate::quantities::in_order(line, None, self.on_paper);
         if !info.has_rtl() && !line.chars().any(is_complex_script) {
             return None;
         }
@@ -632,7 +636,7 @@ pub(crate) fn mixed_line(
     require_all: bool,
 ) -> std::result::Result<LaidLine, MixedLineError> {
     let spans = font_spans(line, faces, found, require_all).map_err(MixedLineError::Missing)?;
-    let info = unicode_bidi::BidiInfo::new(line, None);
+    let info = crate::quantities::in_order(line, None, faces.first().is_some_and(|metrics| metrics.on_paper));
     let mut laying = Laying::default();
     for paragraph in &info.paragraphs {
         let (levels, level_runs) = info.visual_runs(paragraph, paragraph.range.clone());

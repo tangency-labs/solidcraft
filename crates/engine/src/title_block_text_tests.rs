@@ -418,7 +418,8 @@ fn a_logo_cell_keeps_its_label_and_draws_no_value() {
 }
 
 /// A value that wraps breaks between words to its box's width, its lines running down a pitch apart
-/// from the box's top: a part's tolerances note on a new drawing. A line break always breaks. What
+/// from under the label, as far from it as the values of the row below are from theirs: a part's tolerances note on a
+/// new drawing. A line break always breaks. What
 /// doesn't fit is noted by `drawing.inspect`, and shown whole: too many characters; too many lines, or a word
 /// or line too wide, in letters smaller than the smallest a sheet should have.
 #[test]
@@ -430,7 +431,7 @@ fn a_wrapped_value_breaks_to_its_box_and_what_doesnt_fit_is_noted() {
     assert!(wrapped.lines.len() > 1, "{wrapped:?}");
     let drawn = runs(&s, sheet);
     for (row, (line, w)) in wrapped.lines.iter().enumerate() {
-        near(find(&drawn, line).origin, Vec2::new(tolerances.min.x, tolerances.max.y - 2.5 - row as f64 * wrapped.pitch));
+        near(find(&drawn, line).origin, Vec2::new(tolerances.min.x, tolerances.max.y - UNDER_A_SMALL_LABEL_MM - 2.5 - row as f64 * wrapped.pitch));
         assert!(*w <= tolerances.size().x);
     }
     assert_eq!(notes(&mut s, "general_tolerances"), Value::Null);
@@ -1295,6 +1296,32 @@ fn the_title_is_the_description_and_the_name_while_there_is_none() {
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "built-in"}));
     run(&mut s, "component.metadata.set", json!({"component": "Bracket", "description": null}));
     assert_eq!(inspect_cell_on(&mut s, 0, "title"), "Bracket", "none again");
+}
+
+/// The gap under each label of the built-in block (#22084), from its baseline to the top of the value's capitals: the
+/// same in the top row, whose text runs down from the label, as in the rows of 10 mm. A date touches neither its label
+/// nor the format under it. Text that needs the room has it.
+#[test]
+fn every_value_stands_as_far_under_its_label() {
+    let (mut s, sheet) = drawing();
+    typed(&mut s, json!({"legal_owner": "Example Works", "material": "Steel", "finish": "None", "date_of_issue": "2026-12-24"}));
+    let gap = |s: &Session, name: &str, cap: f64| {
+        let first = value_caps(s, sheet, name).into_iter().map(|(run, _)| run.origin.y).fold(f64::NEG_INFINITY, f64::max);
+        placed(s, name).label_at.unwrap().y - first - cap
+    };
+    let row_below = gap(&s, "material", 2.5);
+    for name in ["legal_owner", "general_tolerances", "finish"] {
+        assert!((gap(&s, name, 2.5) - row_below).abs() < 0.1, "{name}: {} mm, {row_below} below", gap(&s, name, 2.5));
+    }
+    let drawn = runs(&s, sheet);
+    let (date, format) = (find(&drawn, "2026-12-24").origin.y, find(&drawn, "YYYY-MM-DD").origin.y);
+    assert!(gap(&s, "date_of_issue", 2.5) >= 0.9, "{}", gap(&s, "date_of_issue", 2.5));
+    assert!(date - format - 1.8 >= 0.5 && format - placed(&s, "date_of_issue").rect.min.y >= 0.9, "{date} {format}");
+    // Two rows have the room for it too.
+    typed(&mut s, json!({"legal_owner": "One\nTwo"}));
+    let two = gap(&s, "legal_owner", 2.5);
+    assert!((two - row_below).abs() < 0.1, "{two}");
+    assert_eq!(notes(&mut s, "legal_owner"), Value::Null);
 }
 
 /// "auto" picks g below 1 kg (24.3 g Aluminum: 90 x 10 x 10 mm at 2.70 g/cm³) and kg at or above

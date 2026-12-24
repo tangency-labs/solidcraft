@@ -368,6 +368,15 @@ pub fn lay(
             (CellKind::Text(text), Some(value)) => Some(value_lines(text, value_box, fonts, value, right_to_left, as_saved, &mut notes)),
             _ => None,
         };
+        if let (false, CellKind::Text(text), Some(Ok((lines, at)))) = (as_saved, &cell.kind, &mut value)
+            && text.fit.wrap
+            && cell.label.as_ref().is_some_and(|label| label.cap_mm < SMALL_LABEL_MM)
+        {
+            // Rows that run down from the label start as far under it as a single one does in the rows beside theirs,
+            // or halfway down the room they leave when that is less.
+            let spare = at.y - lines.pitch * lines.lines.len().saturating_sub(1) as f64 - value_box.min.y;
+            at.y -= (spare / 2.0).clamp(0.0, UNDER_A_SMALL_LABEL_MM);
+        }
         if let (CellKind::Text(text), Some(shown), Some(Ok((lines, at)))) = (&cell.kind, shown_in(&cell.name), &mut value)
             && text.date_format
             && shows_a_date(&text.content)
@@ -404,6 +413,14 @@ pub fn lay(
 fn shows_a_date(content: &Content) -> bool {
     content.0.iter().any(|part| matches!(part, Part::Field { source: Source::Revision, key, .. } if key == "date"))
 }
+
+/// A label under this height, in millimetres, is a small one: the built-in block's, not ISO 7200's, whose text stays
+/// where it is.
+const SMALL_LABEL_MM: f64 = 2.5;
+
+/// How much further under a small label rows that run down from it start, in millimetres: with the padding, as far as
+/// a single one in the middle of the built-in block's 10 mm rows.
+const UNDER_A_SMALL_LABEL_MM: f64 = 1.2;
 
 /// A date format's hint's cap height, in millimetres: ISO 3098-0's smallest lettering, near enough.
 const HINT_CAP_MM: f64 = 1.75;
