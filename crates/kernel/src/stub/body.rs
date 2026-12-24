@@ -1241,6 +1241,15 @@ impl Body {
         refused("Body::material_points")
     }
 
+    /// Points on its faces with the area each stands for: refused, the stub has no kernel to
+    /// evaluate a face.
+    ///
+    /// # Errors
+    /// Always: the stub's refusal.
+    pub fn area_samples(&self, _spacing: f64, _max: usize) -> Result<solidcraft_kernel_api::AreaSamples> {
+        refused("Body::area_samples")
+    }
+
     /// Face `face`'s surface exactly (canonical index), as its kernel gives it; `None` past the
     /// faces, or (counted) where its kernel gives none.
     #[must_use]
