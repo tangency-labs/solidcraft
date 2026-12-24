@@ -318,8 +318,8 @@ pub struct OffsetExecutive {
     /// crosses the open face ([`Self::record_open_face_crossings`]).
     crossing_edgeuses: BTreeSet<EdgeuseId>,
     /// Not upstream (solidcraft#38166): the original vertices that open into two in a local
-    /// operation, joined by the edge along which the curved face of a crossing edge there
-    /// meets a face beside it (`offset_geometry_creation.rs`, `opened_corner_face`).
+    /// operation beside a crossing edge, joined by the section of its curved face by a face
+    /// beside it (`offset_geometry_creation.rs`, `opening_corner`).
     pub(super) opened_corners: BTreeSet<VertexId>,
     /// Not upstream (WR-346): the original faces of an inset whose offset collapses (a
     /// convex round thinner than the wall), mated across instead of offset

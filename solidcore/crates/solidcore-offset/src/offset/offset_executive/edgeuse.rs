@@ -1217,18 +1217,14 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
         }
     }
 
-    fn edgeuse_binormal(&mut self, k: &Kernel, u: Handle, t: f64) -> Result<Vec3> {
+    fn edgeuse_middle_binormal(&mut self, k: &Kernel, u: Handle) -> Result<Vec3> {
         let (arena, u) = u.edgeuse()?;
         let b = self.brep_mut(arena);
         let e = eu::edge(b, u)?
             .ok_or_else(|| SolidError::invalid_input(OP, "edge use without edge"))?;
-        let along = match eu::orientation(b, u)? {
-            OrientType::Opposite => 1.0 - t,
-            _ => t,
-        };
-        let at = edge::interval(b, e)?.evaluate(along);
+        let middle = edge::interval(b, e)?.evaluate(0.5);
         let options = eu3::BinormalOptions::default();
-        Ok(eu3::evaluate_binormal(k, b, u, at, false, &options)?.binormal)
+        Ok(eu3::evaluate_binormal(k, b, u, middle, false, &options)?.binormal)
     }
 
     fn edgeuse_normalized_evaluate(
