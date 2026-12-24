@@ -104,7 +104,7 @@ fn portable_length(text: &str, unit: &str, lookup: &dyn Fn(&str) -> Result<expr:
     if value.unitless() {
         return Ok(format!("({text}) * 1 {unit}"));
     }
-    if expr::reads_bare_length(text, lookup) {
+    if expr::eval_with_units_given(text, lookup).is_none() {
         let scale = expr::unit_info(unit).map_or(1.0, |(_, scale)| scale);
         return expr::with_unit_on_added_numbers(text, unit, scale, lookup).ok_or(NUMBER_WITHOUT_UNIT);
     }

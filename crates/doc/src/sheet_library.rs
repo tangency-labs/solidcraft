@@ -213,17 +213,18 @@ impl PackRule {
         })
     }
 
-    /// The rule's lengths that add a number without a unit to one that has it (`Thickness + 0.02`),
+    /// The rule's lengths that put a number without a unit beside one that has it (`Thickness + 0.02`),
     /// by field name: that number would be read in the unit of whichever design the rule goes into.
     pub fn lengths_without_a_unit(&self) -> Vec<&'static str> {
         let with_thickness = |n: &str| {
             if n == "Thickness" { Ok(expr::Value::length(1.0)) } else { Err(crate::DocError::Expr(format!("unknown parameter `{n}`"))) }
         };
-        let fields = self.rule.fields().into_iter().filter(|(.., kind)| *kind == expr::Kind::Length).map(|(key, e, _)| (key, e));
+        let fields = self.rule.fields().into_iter().filter(|(.., kind)| *kind == expr::Kind::Length);
+        // One that doesn't work out here (an empty one, or one that reads a design's parameter) says
+        // nothing of its numbers.
         fields
-            .chain(std::iter::once(("min_bend_radius", &self.min_bend_radius)))
-            .filter(|(_, e)| expr::reads_bare_length(e, &with_thickness))
-            .map(|(key, _)| key)
+            .filter(|(_, e, _)| expr::eval_with(e, &with_thickness).is_ok() && expr::eval_with_units_given(e, &with_thickness).is_none())
+            .map(|(key, ..)| key)
             .collect()
     }
 
