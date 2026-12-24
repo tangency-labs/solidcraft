@@ -22061,6 +22061,64 @@ fn an_extruded_rounded_square_with_a_chamfered_rim_keeps_mains_shell() {
     );
 }
 
+/// (solidcraft#31522) A 60 x 40 x 20 block, its upright edges rounded R and its bottom r > R: the
+/// ball does not roll round the corner, and the corner is a spline patch with one side
+/// collapsed, at the vertex on the bottom face. In the shell the patch's offset is taken on its
+/// extension, whose span beside the vertex is 1e-5 wide; there the normal of the collapsed side
+/// was the rounding's, at about one wall in four the wrong way, and the edge at the vertex got
+/// a tolerance of four walls or the shell was refused.
+///
+/// The walls stand square on the open top, so the wall's volume is Steiner's polynomial
+/// `A t - M t^2 + (2 pi / 3) t^3`: `A` the area of the faces kept, `2 pi` their total curvature
+/// (Gauss-Bonnet, the rim a straight prism's). `M` is read off the wall 1, which built.
+#[test]
+#[allow(clippy::disallowed_methods)] // the fixture's placement, not ops geometry
+fn a_round_larger_than_the_corner_it_passes_shells_at_every_wall() {
+    all_fixes();
+    for (corner, round, walls) in [
+        (4.0, 5.0, [0.15, 0.65, 1.7, 2.2]),
+        (4.0, 6.0, [0.8, 1.05, 1.85, 2.15]),
+        (2.0, 5.0, [0.05, 0.2, 0.45, 1.05]),
+    ] {
+        let (x, y, h) = (30.0, 20.0, 20.0);
+        let b = make_box([-x, -y, 0.0], [2.0 * x, 2.0 * y, h]).unwrap();
+        let signs = [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)];
+        let upright = signs.map(|(sx, sy)| edge_at(&b, [sx * x, sy * y, 0.5 * h]));
+        blend(&b, Blend::Round, &upright, &[corner], &[], Corners::Filled).unwrap();
+        let drawn = corner * (1.0 - 0.5f64.sqrt());
+        let mut bottom = signs
+            .map(|(sx, sy)| edge_at(&b, [sx * (x - drawn), sy * (y - drawn), 0.0]))
+            .to_vec();
+        bottom.extend(
+            [[-x, 0.0, 0.0], [x, 0.0, 0.0], [0.0, -y, 0.0], [0.0, y, 0.0]].map(|p| edge_at(&b, p)),
+        );
+        blend(&b, Blend::Round, &bottom, &[round], &[], Corners::Filled).unwrap();
+
+        let shelled = |t: f64| {
+            let b = b.copy().unwrap();
+            let o = order(&b);
+            let top = face(&b, &o, |f| f.min().z > h - 1e-6);
+            // as SolidCraft shells, which checks the result itself
+            shell_with(&b, &o, &[top], -t, Contract::Closed)
+                .unwrap_or_else(|e| panic!("R {corner} r {round} wall {t}: {e}"));
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(report.failures, 0, "wall {t}: {}", report.text);
+            volume(&b)
+        };
+        let top = 4.0 * x * y - (4.0 - PI) * corner * corner;
+        let area = b.area(1e-9).unwrap() - top;
+        let steiner = |t: f64, m: f64| area * t - m * t * t + 2.0 * PI / 3.0 * t * t * t;
+        let m = steiner(1.0, 0.0) - shelled(1.0);
+        for t in walls {
+            let (want, got) = (steiner(t, m), shelled(t));
+            assert!(
+                (got - want).abs() < 1e-3,
+                "R {corner} r {round} wall {t}: {got} vs {want}"
+            );
+        }
+    }
+}
+
 /// A 40 x 30 x 20 block with corner rounds of 0.2 is a valid solid ten metres from the origin,
 /// and shells to a wall of 0.15 there with its top open, as at the origin. The check held the
 /// rounds' angles to 9.1e-11 degrees, less than their coordinates can carry at that distance,
