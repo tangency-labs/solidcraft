@@ -17,6 +17,14 @@ fn kept_names(doc: &Document) -> BTreeSet<&str> {
     doc.features.iter().flat_map(|f| &f.piece_axes).map(|kept| kept.pieces.as_str()).collect()
 }
 
+/// Whether a feature after the timeline marker of `doc` refers to a numbered piece whose direction is
+/// not kept: only the whole timeline shows it.
+pub(crate) fn rolled_back_pieces_uncounted(doc: &Document, marker: usize) -> bool {
+    let kept = kept_names(doc);
+    let mut past = doc.features.iter().skip(marker).filter(|f| !f.suppressed).flat_map(solidcraft_doc::numbered_pieces_of);
+    past.any(|numbered| !numbered.names().any(|name| kept.contains(name)))
+}
+
 impl Session {
     /// The directions still to keep, each with the feature that numbered the pieces: those of the
     /// pieces a feature refers to and that one does not keep yet, read from the numbers they have now.

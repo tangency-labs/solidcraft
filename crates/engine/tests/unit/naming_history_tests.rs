@@ -1265,6 +1265,26 @@ fn the_way_numbered_pieces_are_counted_is_saved_and_survives_undo() {
     assert_pieces_at_their_corners(&mut reopened, [120.0, 150.0, 50.0], upright, "opened again, d2 = 150 mm");
 }
 
+/// #38805: a design of an earlier build saved with its timeline marker before the round gets its direction as it
+/// opens: a dimension changed there, before the round is built again, moves no copied face.
+#[test]
+fn a_design_saved_rolled_back_keeps_its_numbered_pieces_at_their_corners() {
+    let s = tube_with_corner_pieces();
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let round = s.doc.features.iter().position(|f| f.id == 8).unwrap();
+    saved["marker"] = json!(round);
+    for f in saved["features"].as_array_mut().unwrap() {
+        f.as_object_mut().unwrap().remove("piece_axes");
+    }
+    let doc = solidcraft_doc::Document::from_json(&saved.to_string()).unwrap();
+    assert!(doc.marker == Some(round) && doc.features.iter().all(|f| f.piece_axes.is_empty()));
+    let mut s = Session::opened_at(doc, None, None);
+    assert_eq!(kept_counts(&s), kept_counts(&tube_with_corner_pieces()));
+    change(&mut s, "d3", "120 mm");
+    run(&mut s, "timeline.roll_to", json!({"position": "end"}));
+    assert_pieces_at_their_corners(&mut s, [120.0, 100.0, 50.0], [0, 1, 2], "rolled to the end");
+}
+
 /// #38805: a face picked in this session keeps its corner too, and only pieces a feature refers to are kept: the
 /// tube without the two copied faces keeps none.
 #[test]

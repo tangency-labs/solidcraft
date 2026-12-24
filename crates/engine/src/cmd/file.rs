@@ -4264,12 +4264,16 @@ impl Session {
 
     /// Whether a rolled-back design has unpinned or colliding body names past the marker (e.g.
     /// linked or imported bodies saved with empty or un-disambiguated `body_names`, or
-    /// body-producing features past the marker whose stored names are still empty), so
-    /// [`Self::pin_rolled_back_body_names`] should pin their evaluated names.
+    /// body-producing features past the marker whose stored names are still empty), or refers past
+    /// the marker to numbered face pieces without the direction they are counted along, so
+    /// [`Self::pin_rolled_back_body_names`] should pin what the whole timeline gives.
     fn needs_rolled_back_body_name_pinning(&self) -> bool {
         let Some(marker) = self.doc.marker.filter(|&m| m < self.doc.features.len()) else {
             return false;
         };
+        if super::piece_axes::rolled_back_pieces_uncounted(&self.doc, marker) {
+            return true;
+        }
         let state = self.model.state();
         let mut seen: std::collections::HashSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
         for (i, f) in self.doc.features.iter().enumerate() {
