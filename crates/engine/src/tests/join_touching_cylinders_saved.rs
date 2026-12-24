@@ -2,7 +2,8 @@ use super::*;
 
 /// #37969: `join-touching-cylinders-0.70.0.sc`, saved by SolidCraft 0.70.0, joins two cylinders of
 /// radius 450 and height 1390 that overlap by 1e-6 mm, and holds only one of them, pi * 450² * 1390
-/// mm³. The design opens as saved; rechecked, the join says that it lost material.
+/// mm³. The design opens as saved; rechecked, the join says that it lost material, and Undo gives both
+/// cylinders back.
 #[test]
 fn a_join_that_lost_a_cylinder_in_0_70_0_says_so_when_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/join-touching-cylinders-0.70.0.sc");
@@ -16,9 +17,15 @@ fn a_join_that_lost_a_cylinder_in_0_70_0_says_so_when_opened() {
     let said = s.settle_recheck(true).join(" ");
     let refused = s.model.results.iter().find_map(|r| r.error.clone());
     assert!(refused.as_deref().is_some_and(|e| e.contains("the union lost material")), "{refused:?}, said: {said}");
-    // the two cylinders are there again, each whole
-    let m = run(&mut s, "inspect.measure", json!({}));
-    let volumes: Vec<f64> = m["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).collect();
-    assert_eq!(volumes.len(), 2, "{m}");
-    assert!(volumes.iter().all(|v| rel(*v, one) < 1e-9), "{volumes:?}, each {one}");
+    // the body stays as it was saved, and one Undo gives the two cylinders back, each whole
+    for count in [1, 2] {
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let volumes: Vec<f64> = m["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).collect();
+        assert_eq!(volumes.len(), count, "{m}");
+        assert!(volumes.iter().all(|v| rel(*v, one) < 1e-9), "{volumes:?}, each {one}");
+        if count == 1 {
+            assert!(said.contains("no longer builds"), "{said}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
 }
