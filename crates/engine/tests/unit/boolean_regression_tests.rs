@@ -8206,3 +8206,38 @@ fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() 
     assert!(left > 0.0 && off > 0.0);
     assert!((left + off - 8707.0).abs() < 1e-3, "{left} + {off}");
 }
+
+/// #38458: a 90 degree bend and a straight pipe of the same radius that start on one circle, 2.3 m from
+/// the origin. The pipes touch where the curve they cross in runs into that circle, and rounding put
+/// the curve's end 1.3e-3 mm beside where the curve arrived: a kink the check refused. The volumes are
+/// from the pipes' own, 149.98166954546 (bend) and 196.18816527722 mm³, and what they share: at each
+/// height `z` the part of the bend's disc `ρ <= 4.166 + w` beyond `x = 4.166 - w`, `w² = r² - z²`,
+/// integrated to 103.6536021458 mm³.
+#[test]
+fn two_pipes_parting_from_one_circle_far_from_the_origin_are_combined() {
+    let (bend, pipe, shared) = (149.98166954546, 196.18816527722, 103.6536021458);
+    for (operation, volume) in [("join", bend + pipe - shared), ("cut", bend - shared), ("intersect", shared)] {
+        let mut s = crate::session();
+        let mut run = |command: &str, params: Value| s.execute(command, &params).unwrap();
+        run("sketch.create", json!({"plane": "XZ", "name": "sT"}));
+        run("sketch.circle.center", json!({"center": [4.166, 0], "radius": 2.701}));
+        run("sketch.finish", json!({}));
+        run(
+            "solid.revolve",
+            json!({"sketch": "sT", "axis": "Z", "angle": "90 deg", "operation": "new", "body_name": "T"}),
+        );
+        run(
+            "solid.cylinder",
+            json!({
+                "base": [4.166, 0, 0], "radius": 2.701, "height": 8.56, "axis": [0, 1, 0],
+                "operation": "new", "body_name": "A"
+            }),
+        );
+        run("solid.move", json!({"bodies": ["T", "A"], "translate": [-1884.8511, -1347.7167, -62.4102]}));
+        run("solid.combine", json!({"operation": operation, "target": "T", "tools": ["A"]}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let measured = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+        assert!((measured - volume).abs() < 1e-3, "{operation}: {measured} is not {volume}");
+    }
+}
