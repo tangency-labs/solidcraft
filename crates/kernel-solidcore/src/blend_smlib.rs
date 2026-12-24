@@ -159,6 +159,12 @@ pub(crate) fn picked_edges(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, V
     Ok((picked.edges, picked.hidden))
 }
 
+/// The edges a blend can take (no seam and no smooth join) that lie within a pick's reach of each
+/// of `points`, measured on their curves.
+pub(crate) fn sharp_edges_near(body: &Body, points: &[Vec3]) -> Result<Vec<Vec<usize>>> {
+    imp::sharp_edges_near(body, points)
+}
+
 /// The edges `picks` select, as [`picked_edges`], and the point halfway along each, on its curve:
 /// the point a blend picks it by.
 pub(crate) fn picked_middles(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, Vec<Vec3>)> {
@@ -270,6 +276,17 @@ mod imp {
         }
         out.hidden = hidden;
         Ok(out)
+    }
+
+    /// [`super::sharp_edges_near`].
+    pub(super) fn sharp_edges_near(body: &Body, points: &[Vec3]) -> Result<Vec<Vec<usize>>> {
+        let hidden = resolve(body, &[])?.hidden;
+        let reach = pick_tolerance(body);
+        let near = |p: &Vec3| {
+            let sharp = hidden.iter().enumerate().filter(|(_, hidden)| !**hidden).map(|(i, _)| i);
+            sharp.filter(|&i| exact_distance(body, i, *p).is_some_and(|d| d <= reach)).collect()
+        };
+        Ok(points.iter().map(near).collect())
     }
 
     /// How far `p` is from edge `i` itself, sampled along its curve; `None` for an edge with no
@@ -902,6 +919,7 @@ mod imp {
                     turn.to_degrees(),
                     (smallest * 1e3).ceil() / 1e3
                 )),
+                SmError::Refused(e @ (solidcore_ops::Error::StripEdgeLeftSharp { .. } | solidcore_ops::Error::ChamferUnderBoss { .. })) => KernelError::Invalid(e.to_string()),
                 SmError::CornerRefused { corner } => match corners.get(corner) {
                     // The same words as `super::unsupported`, the reason after them.
                     Some(p) => KernelError::Invalid(format!(
