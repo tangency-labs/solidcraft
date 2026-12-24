@@ -1117,6 +1117,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             profile,
             anchor: _,
             locate: _,
+            offset: _,
             corner: _,
             flip: _,
             fit_ends,
@@ -1306,6 +1307,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
     let Document {
         load_warnings: _,
         faces_renumbered: _,
+        pieces_named_before: _,
         // Which parts the built beads touch: read from the beads, never an input.
         weld_touches: _,
         body_name_log: _,
