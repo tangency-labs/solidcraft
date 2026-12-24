@@ -230,8 +230,8 @@ pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (Vie
 
 fn mark(object: u64, view: u64, kind: ObjectKind, result: std::result::Result<Laid, String>) -> Mark {
     match result {
-        Ok(laid) => Mark { object, view, kind, group: Some(Group { object, kind, items: laid.items }), why: None },
-        Err(why) => Mark { object, view, kind, group: None, why: Some(why) },
+        Ok(laid) => Mark { object, view, kind, group: Some(Group { object, kind, items: laid.items }), why: None, rim: None },
+        Err(why) => Mark { object, view, kind, group: None, why: Some(why), rim: None },
     }
 }
 
