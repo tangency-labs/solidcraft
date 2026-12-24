@@ -39,8 +39,8 @@ use crate::prism::profile::Seg2;
 
 mod space;
 pub use space::{
-    match_open_space_loft_sections, space_curve_point, space_section_point_nearest, SpaceLoftMatch,
-    SpaceMatchedSection, SpaceSection,
+    match_open_space_loft_sections, space_curve_fraction, space_curve_point, space_paired_points,
+    space_section_point_nearest, SpaceLoftMatch, SpaceMatchedSection, SpaceSection,
 };
 
 /// A piece of an open section, as the match cuts, halves, turns and measures it: a planar
@@ -613,7 +613,7 @@ fn matched_open<C: OpenSection>(
             }
             for run in section.iter().flatten() {
                 if let Some(first) = run.first() {
-                    at_joint.push((*first, true));
+                    at_joint.push((*first, false));
                 }
             }
         } else {
