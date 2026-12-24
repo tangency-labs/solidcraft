@@ -666,6 +666,127 @@ fn cut_dropped(
     Ok(Ok((a, lines, tol)))
 }
 
+/// A copy of `body` with each face cut along its own `chains` (the face, by its place in the
+/// body's list of faces, and curves on it that meet end to end), without the regions no point of
+/// `points` picks: [`trim_by_dropped_curves`] for lines each made for one face, which a face bent
+/// back over another would otherwise be cut by too.
+///
+/// Each chain cuts every piece of its face it can: one that ends on another chain's line in some
+/// piece is tried again there once that line is cut in. A chain, or a part of one, that bounds
+/// nothing in the end is left out: whether what is kept is bounded as it should be is for the
+/// caller to check.
+///
+/// # Errors
+/// As [`trim_by_dropped_curves`], with [`Error::Argument`] too for a face past the body's, and
+/// [`Error::CurveDoesNotCut`] only where no chain bounds a region.
+pub fn trim_faces_by_curves(
+    body: &Body,
+    chains: &[(usize, Vec<Curve>)],
+    points: &[[f64; 3]],
+    tolerance: f64,
+) -> Result<Body> {
+    let curves = chains
+        .iter()
+        .map(|(_, c)| c.len())
+        .fold(0usize, usize::saturating_add);
+    if chains.is_empty()
+        || chains.iter().any(|(_, c)| c.is_empty())
+        || curves > MAX_CURVES
+        || !tolerance_ok(tolerance)
+        || points.is_empty()
+        || points.len() > MAX_PICKS
+        || points.iter().flatten().any(|x| !x.is_finite())
+    {
+        return Err(Error::Argument);
+    }
+    let (cut, lines, pick_tolerance) = run_on("trim_faces_by_curves", &[("brep", body)], |k| {
+        cut_faces(k, body, chains, tolerance)
+    })??;
+    let lines: HashSet<EdgeId> = lines.into_iter().collect();
+    keep_picked(Body::new(cut), &lines, points, pick_tolerance)
+}
+
+/// [`trim_faces_by_curves`]'s cut ([`DroppedCut`]), its lines found as [`cut_dropped`]'s are.
+fn cut_faces(
+    k: &mut Kernel,
+    body: &Body,
+    chains: &[(usize, Vec<Curve>)],
+    tolerance: f64,
+) -> solidcore::Result<Result<DroppedCut>> {
+    let mut a = {
+        let g = body.lock();
+        brep_copy(k, &g)?
+    };
+    if let Err(e) = history::tag_edges(&mut a) {
+        return Ok(Err(e));
+    }
+    let faces: Vec<FaceId> = a.face_list().to_vec();
+    // each face's chains, dropped onto it before a cut changes it
+    let mut drops: BTreeMap<usize, Vec<Vec<KCurve>>> = BTreeMap::new();
+    for (at, chain) in chains {
+        let Some(&f) = faces.get(*at) else {
+            return Ok(Err(Error::Argument));
+        };
+        let given = match kernel_curves(k, chain) {
+            Ok(c) => c,
+            Err(e) => return Ok(Err(e)),
+        };
+        let landed: Vec<KCurve> = match dropped_on(k, &a, f, &given, tolerance)? {
+            Ok(pieces) => pieces.into_iter().flatten().collect(),
+            Err(e) => return Ok(Err(e)),
+        };
+        if !landed.is_empty() {
+            drops.entry(*at).or_default().push(landed);
+        }
+    }
+    let mut any = false;
+    for (at, chains) in &drops {
+        let Some(&f) = faces.get(*at) else {
+            return Ok(Err(Error::Argument));
+        };
+        // the face and the pieces cut off it so far, each with the chains still to cut it
+        let mut pieces = vec![(f, (0..chains.len()).collect::<Vec<usize>>())];
+        let mut progress = true;
+        while progress {
+            progress = false;
+            for (c, chain) in chains.iter().enumerate() {
+                let mut i = 0;
+                while let Some((g, waiting)) = pieces.get(i).cloned() {
+                    i += 1;
+                    if !waiting.contains(&c) {
+                        continue;
+                    }
+                    let merged = a.with_rollback(
+                        |a| merge_on(k, a, g, chain, tolerance),
+                        |r| matches!(r, Ok(Ok(_))),
+                    )?;
+                    let made = match merged {
+                        Ok((made, _)) => made,
+                        Err(Error::CurveDoesNotCut) => continue,
+                        Err(e) => return Ok(Err(e)),
+                    };
+                    // no piece has this chain to cut it still
+                    let rest: Vec<usize> = waiting.into_iter().filter(|&w| w != c).collect();
+                    if let Some(slot) = pieces.get_mut(i - 1) {
+                        slot.1.clone_from(&rest);
+                    }
+                    pieces.extend(made.into_iter().map(|m| (m, rest.clone())));
+                    (progress, any) = (true, true);
+                }
+            }
+        }
+    }
+    if !any {
+        return Ok(Err(Error::CurveDoesNotCut));
+    }
+    let lines = history::untagged_edges(&a);
+    if let Err(e) = history::clear(&mut a) {
+        return Ok(Err(e));
+    }
+    let tol = a.tolerance();
+    Ok(Ok((a, lines, tol)))
+}
+
 /// The region of record face `i`: the least face it is joined to (`joined` holds, for each
 /// face, itself or a lesser face of its region).
 fn region_of(joined: &[usize], mut i: usize) -> usize {
