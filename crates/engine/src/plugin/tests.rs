@@ -7267,11 +7267,11 @@ mod exporters {
         assert!(parse_manifest(overlaps.to_string().as_bytes(), "smp").is_err());
     }
 
-    /// An exporter may use every other read outside the sensitive groups, as before: a list of the
-    /// allowed ones shut out these.
+    /// An exporter may use every other read outside the sensitive groups that needs no capability,
+    /// as before: a list of the allowed ones shut out these.
     #[test]
     fn exporters_keep_the_reads_they_had() {
-        for command in ["generator.code", "plugin.preview", "sketch.glyphs", "storage.get", "tab.window.list", "view.pick"] {
+        for command in ["generator.code", "plugin.preview", "sketch.glyphs", "tab.window.list", "view.pick"] {
             let parsed = parse_manifest(exporter_manifest(json!([command])).to_string().as_bytes(), "smp");
             assert!(parsed.is_ok(), "{command}: {:?}", parsed.err().map(|e| e.to_string()));
         }
