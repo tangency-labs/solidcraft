@@ -559,7 +559,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "body: name; keep_name_at?: [x,y,z] world point on or inside the piece that should keep the original body's name; ",
             "trim_planes?: [planes] (one or more, timeline.redefine also accepts {saved_plane: zero-based index} to reuse a plane of the edited split), ",
             "trim_piece?: {sides: [bool], at?: [x,y,z]} (keep the piece on the chosen side of each plane, true for positive; at distinguishes disconnected pieces in the body's frame; omit trim_piece to split into all pieces) — or ",
-            "plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended), tool_plane?: bool (default false; true uses only that face's infinite plane and follows the face), tool_sheet?: extended|faces|body, tool_bodies?: [names], tool_body_features?: [id|name] (upstream features whose live surface bodies cut as whole sheets) — or sketch: id, line?: curve id, curves?: [curve ids] (sketch curves joined end to end into one chain, swept along the sketch's normal through the body, open ends continued along their tangents past it; one straight line splits as its plane), extend?: bool (default true; false cuts with the curves as drawn, refused where they do not cut through), whole_curves?: bool (default true: each run of spans of one spline or ellipse cuts as one face; false: a face per span, as splits saved before it keep)",
+            "plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended), tool_plane?: bool (default false; true uses only that face's infinite plane and follows the face), tool_sheet?: extended|faces|body (body: the whole tool body as it is, a surface body or a solid; a solid leaves the part inside it and the rest), tool_bodies?: [names], tool_body_features?: [id|name] (upstream features whose live bodies cut whole) — or sketch: id, line?: curve id, curves?: [curve ids] (sketch curves joined end to end into one chain, swept along the sketch's normal through the body, open ends continued along their tangents past it; one straight line splits as its plane), extend?: bool (default true; false cuts with the curves as drawn, refused where they do not cut through), whole_curves?: bool (default true: each run of spans of one spline or ellipse cuts as one face; false: a face per span, as splits saved before it keep)",
             feature_common_doc!(),
         )),
     CommandSpec::new("solid.press_pull", "Press Pull", crate::checked!("solid.press_pull", press_pull)).begins_edit()
@@ -8065,10 +8065,7 @@ fn split_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
         if tool_plane && tool_sheet != SplitSheet::Extended {
             return Err(bad(cmd, "`tool_plane` splits with one face's plane, so it takes no `tool_sheet`"));
         }
-        if tool_sheet == SplitSheet::Body && !tbody.body.is_surface() {
-            return Err(bad(cmd, format!("`{tb}` is not a surface body, so it cannot split as a whole")));
-        }
-        // More surface bodies that cut with the tool's, each whole (#13303).
+        // More bodies that cut with the tool's, each whole (#13303).
         let tool_bodies = parse_split_tool_bodies(s, p, &body, Some(&tb), cmd)?;
         if tool_sheet != SplitSheet::Body && (!tool_bodies.is_empty() || !tool_body_features.is_empty()) {
             return Err(bad(cmd, "`tool_bodies` and `tool_body_features` need `tool_sheet` \"body\""));
@@ -8174,9 +8171,8 @@ fn parse_split_tool_bodies(s: &mut Session, p: &Value, body: &str, primary: Opti
     let world = if further { Some(s.world_state()?) } else { None };
     for name in names {
         let name = name.as_str().ok_or_else(|| bad(cmd, "`tool_bodies` must be a list of body names"))?;
-        let other = st.body(name).or_else(|| world.as_ref().and_then(|w| w.body(name))).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
-        if !other.body.is_surface() {
-            return Err(bad(cmd, format!("`{name}` is not a surface body, so it cannot split as a whole")));
+        if st.body(name).or_else(|| world.as_ref().and_then(|w| w.body(name))).is_none() {
+            return Err(bad(cmd, format!("no body `{name}`")));
         }
         if name == body {
             return Err(bad(cmd, format!("`{body}` cannot split itself")));
@@ -8195,7 +8191,7 @@ const MAX_SPLIT_CURVES: usize = 1000;
 /// The most other faces one Split Body by faces takes (`tool_faces`).
 const MAX_SPLIT_TOOL_FACES: usize = 1024;
 
-/// The most other surface bodies one Split Body takes (`tool_bodies`).
+/// The most other bodies one Split Body takes (`tool_bodies`).
 const MAX_SPLIT_TOOL_BODIES: usize = 256;
 
 /// The fits [`clearance_diameter`] knows (close, normal, loose, and their older names).
