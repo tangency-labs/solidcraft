@@ -1794,7 +1794,7 @@ fn build_to(
         }
         // A component copied into (Break Link) is left as it is.
         if into.is_none() {
-            bring_motion_parameters(&mut scratch, source, (links_before, studies_before), &mut parameters, other_units.is_some())?;
+            bring_motion_parameters(&mut scratch, source, (links_before, studies_before), &mut parameters, other_units.as_ref().map(|(_, values)| values))?;
         }
     }
     notices.extend(left_out_images.into_iter().map(|name| format!("image {name} stays with the original: what it is placed on could not be copied")));
@@ -2486,25 +2486,50 @@ fn copy_user_parameters(
 
 /// The couplings and motion studies just pasted from another design (those after the counts in
 /// `before`) name its parameters. The ones they read come along, and are read under the names
-/// they have here. A gear size or key value that reads anything else, or that was typed in other
-/// units, is kept as the number the source shows.
+/// they have here. A gear size or key value that reads what is not copied, even through another
+/// parameter, is kept as the number the source shows. So is one typed for other units, unless it
+/// is only the name of a parameter that has a unit. `other_units` is the source's parameter values
+/// where its units differ from this design's.
 fn bring_motion_parameters(
     scratch: &mut Session,
     source: &Document,
     before: (usize, usize),
     parameters: &mut BTreeMap<String, String>,
-    other_units: bool,
+    other_units: Option<&BTreeMap<String, solidcraft_doc::expr::Value>>,
 ) -> Result<()> {
     use solidcraft_doc::expr::{Kind, references};
     use solidcraft_doc::joints::Size;
     use solidcraft_doc::text_params;
+    // The parameters that read, directly or through others, something that is not copied.
+    let user: BTreeSet<&str> = source.params.iter().filter(|p| !p.model).map(|p| p.name.as_str()).collect();
+    let mut readers: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    let mut broken: Vec<&str> = Vec::new();
+    for p in source.params.iter().filter(|p| !p.model) {
+        for name in references(&p.expr) {
+            if user.contains(name.as_str()) {
+                readers.entry(name).or_default().push(&p.name);
+            } else if !parameters.contains_key(&name) {
+                broken.push(&p.name);
+            }
+        }
+    }
+    let mut unsound: BTreeSet<&str> = BTreeSet::new();
+    while let Some(name) = broken.pop() {
+        if unsound.insert(name) {
+            broken.extend(readers.get(name).into_iter().flatten());
+        }
+    }
+    let comes = |e: &str, parameters: &BTreeMap<String, String>| {
+        references(e).iter().all(|n| if user.contains(n.as_str()) { !unsound.contains(n.as_str()) } else { parameters.contains_key(n) })
+    };
     let assembly = &scratch.doc.assembly;
     let links = assembly.links.get(before.0..).unwrap_or_default();
     let studies = assembly.studies.get(before.1..).unwrap_or_default();
     let sizes = links.iter().filter_map(|l| l.coupling.as_ref()).flat_map(|c| c.sizes());
     let mut read: Vec<String> = sizes.filter_map(|s| if let Size::Expr(e) = s { Some(e.clone()) } else { None }).collect();
+    read.extend(studies.iter().flat_map(|s| &s.keys).flat_map(|k| k.exprs.iter().flatten().cloned()));
+    read.retain(|e| comes(e, parameters));
     for key in studies.iter().flat_map(|s| &s.keys) {
-        read.extend(key.exprs.iter().flatten().cloned());
         // `step` and `t` in a curve are its own variables.
         let curves = key.curves.iter().flatten().flat_map(|c| references(c));
         read.extend(curves.filter(|name| name != "step" && name != "t"));
@@ -2524,7 +2549,9 @@ fn bring_motion_parameters(
             scratch.doc_mut().param_comments.insert(new.clone(), comment.clone());
         }
     }
-    let follows = |e: &str| !other_units && references(e).iter().all(|name| parameters.contains_key(name));
+    // A parameter's own unit goes with it, so its name alone reads the same in any units.
+    let follows =
+        |e: &str| comes(e, parameters) && other_units.is_none_or(|values| values.get(e.trim()).is_some_and(|v| !v.unitless()));
     let rename = |e: &str| solidcraft_doc::clone_expression(e, parameters);
     let mut curve_names = parameters.clone();
     curve_names.retain(|old, _| old != "step" && old != "t");

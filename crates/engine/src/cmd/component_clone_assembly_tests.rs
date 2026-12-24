@@ -562,14 +562,24 @@ fn pasted_gear_sizes_and_study_keys_read_the_parameters_that_come_with_them() {
     for added in [("Teeth_2", "10 mm"), ("Swing_2", "30 deg"), ("Lift_2", "5 deg"), ("Sweep_2", "1"), ("Amp_2", "3")] {
         assert!(own.contains(&added), "{own:?}");
     }
-    // Into a design in other units, the gear size and the key value are the numbers they were.
+    // Into a design in other units, a name alone still follows: the parameter keeps its unit.
     let mut inches = crate::Session::default();
     run(&mut inches, "document.units", json!({"units":"in"}));
     inches.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![placed]]).unwrap()));
     run(&mut inches, "component.paste_from_design", json!({}));
     let link = &inches.doc.assembly.links[0];
     assert_eq!(link.ratio, ratio, "{link:?}");
+    assert_eq!(serde_json::to_value(&link.coupling).unwrap()["ra"], json!("Teeth"));
+    assert_eq!(inches.doc.assembly.studies[0].keys[0].expr(1), Some("Swing"));
+    // A parameter that reads a dimension outside the copy does not come: the size is its number.
+    run(&mut s, "solid.box", json!({"length":10,"width":2,"height":2,"corner":[0,20,0],"body_name":"Outside"}));
+    let dimension = s.doc.features.last().unwrap().param_names[0].clone();
+    run(&mut s, "parameters.change", json!({"name":"Teeth","expression":dimension}));
+    let mut bare = crate::Session::default();
+    bare.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![placed]]).unwrap()));
+    run(&mut bare, "component.paste_from_design", json!({}));
+    let link = &bare.doc.assembly.links[0];
+    assert_eq!(link.ratio, ratio, "{link:?}");
     assert_eq!(serde_json::to_value(&link.coupling).unwrap()["ra"], json!(10.0));
-    let key = &inches.doc.assembly.studies[0].keys[0];
-    assert_eq!((key.points[1], key.expr(1)), (s.doc.assembly.studies[0].keys[0].points[1], None));
+    assert!(!bare.doc.params.iter().any(|p| p.name == "Teeth"), "{:?}", bare.doc.params);
 }
