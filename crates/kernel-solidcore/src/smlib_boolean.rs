@@ -25,7 +25,7 @@ mod smlib {
 
     #[cfg(test)]
     thread_local! {
-        /// For tests: how often this thread ran a boolean of two bodies, second tries counted.
+        /// For tests: how often this thread ran a boolean of two bodies, further tries counted.
         static TRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
@@ -52,7 +52,7 @@ mod smlib {
     /// body's face and edge order cannot be matched to SMLib's). `None`: the result is empty.
     /// Where it fails and a contact of the two could be read otherwise, it is tried again with
     /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), and where a body with
-    /// a spherical face still fails, once more with the latitudes on it found the other way
+    /// a spherical face still fails, up to three times more with its sphere read another way
     /// ([`settled`]). A union of a body with a spherical face that holds less than one of its
     /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
@@ -66,7 +66,7 @@ mod smlib {
             )
         };
         let made = settled(&[a, b], contacts, |r| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r));
-        if lost(&made) { Err(lost_material()) } else { made }
+        if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
     }
 
     /// Whether `body` is a B-rep with a spherical face.
@@ -93,6 +93,23 @@ mod smlib {
         KernelError::Failed(
             "SMLib boolean: the joined body would hold less than its largest piece, so material was lost. Move or turn one of the pieces a little and join again".into(),
         )
+    }
+
+    /// `e`, with what to change where the kernel refused a union for lost material
+    /// ([`solidcore_ops::Error::UnionLostMaterial`]) and one of `operands` folds through itself:
+    /// the union is refused before its result is checked, where the fold is named otherwise.
+    fn naming_a_fold(e: KernelError, operands: &[&Body]) -> KernelError {
+        match e {
+            KernelError::Wrapper { call, error, note } if error.to_string().contains("the union lost material") => {
+                let folds = |b: &&Body| {
+                    let check = smlib_operand_ordered(b).ok().map(|(s, _)| s.try_clone().and_then(|c| c.check_owned(CheckLevel::All)));
+                    check.is_some_and(|c| crate::validation::folds(&c))
+                };
+                let note = if operands.iter().any(folds) { format!("{note}\n{}", crate::validation::FOLD_NOTE) } else { note };
+                KernelError::Wrapper { call, error, note }
+            }
+            e => e,
+        }
     }
 
     /// The refusal of `result`, the answer of `a` op `b`, where one of `dips` shows it is wrong
@@ -125,9 +142,10 @@ mod smlib {
         }
     }
 
-    /// `attempt`, tried again with every latitude taken from the distance to the axis where one of
-    /// `operands` has a spherical face and the first answer fails `passes`
-    /// ([`solidcore_ops::session::settling_latitudes`], #37283).
+    /// `attempt`, tried again with the spheres read the other ways where one of `operands` has a
+    /// spherical face and the first answer fails `passes`: every latitude taken from the distance
+    /// to the axis (#37283), then faces grown over each other up to a pole too, with either latitude (#35230)
+    /// ([`solidcore_ops::session::settling_latitudes`]).
     fn settled<T>(operands: &[&Body], attempt: impl FnMut() -> T, passes: impl Fn(&T) -> bool) -> T {
         let mut attempt = attempt;
         if operands.iter().any(|b| has_ball_face(b)) { solidcore_ops::session::settling_latitudes(attempt, passes) } else { attempt() }
@@ -252,11 +270,12 @@ mod smlib {
                 Err(ref err)
                     if op == BoolOp::Union
                         && (ka.is_none() || kb.is_none())
-                        && matches!(
-                            err,
-                            solidcraft_smlib::Error::Solidcore(msg)
-                                if msg.contains("boolean::merge::p2::make_faceuse") && msg.contains("no radial edge use")
-                        ) =>
+                        && (matches!(err, solidcraft_smlib::Error::NotSolid)
+                            || matches!(
+                                err,
+                                solidcraft_smlib::Error::Solidcore(msg)
+                                    if msg.contains("boolean::merge::p2::make_faceuse") && msg.contains("no radial edge use")
+                            )) =>
                 {
                     let retry_a = match ka {
                         Some(s) => Ok(s),
@@ -308,7 +327,7 @@ mod smlib {
         let lost = |r: &Result<Body>| guarded && r.as_ref().is_ok_and(|made| lost_a_piece(made, bodies));
         let contacts = || solidcore_ops::session::settling_contacts(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r));
         let made = settled(bodies, contacts, |r| passes(r.as_ref().map(Some), bodies) && !lost(r));
-        if lost(&made) { Err(lost_material()) } else { made }
+        if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
     }
 
     /// [`union_all`] with the contacts read as this thread's calls read them.

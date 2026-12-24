@@ -680,6 +680,9 @@ pub struct UiState {
     /// What a left drag on a part moves (`assembly.drag_scope`, the Navigation Bar's Drag): kept
     /// for the session.
     pub drag_scope: solidcraft_engine::schema::drag_scope::DragScope,
+    /// Forms: the points picked and dragged are the control cage's own, drawn off the surface,
+    /// instead of the points on the surface. A view setting, kept for the session; no Form saves it.
+    pub forms_cage: bool,
     /// A soft shadow on the ground under the model (seen from above).
     pub ground_shadow: bool,
     /// The world's up axis (Z or Y; #3): the camera, axis view, home view and ground follow it.
@@ -769,6 +772,7 @@ impl Default for UiState {
             visual_style: 0,
             last_shaded_style: 0,
             drag_scope: Default::default(),
+            forms_cage: false,
             ground_shadow: true,
             up_axis: Default::default(),
             agent_cursor: Default::default(),
@@ -1111,6 +1115,9 @@ pub struct SolveApp {
     pub(crate) import_report: Option<import_report::Shown>,
     /// A Save or Save As being written on a worker (see [`save_job`]).
     saving: Option<save_job::Saving>,
+    /// The agent's `engine.batch` being run, while it runs, when the save it ends with may be
+    /// written on the worker (`control::handle_saving_off_thread`).
+    batch_save_caller: Option<save_job::BatchCaller>,
     /// The files Also save as STL, 3MF and STEP is writing beside designs just saved (see
     /// [`also_export`]).
     also_exports: Vec<also_export::Running>,
@@ -1714,6 +1721,7 @@ impl SolveApp {
             workshop: Default::default(),
             import_report: None,
             saving: None,
+            batch_save_caller: None,
             also_exports: Vec::new(),
             host_saves: Vec::new(),
             host_save_left_dirty: Default::default(),
@@ -2818,6 +2826,15 @@ impl SolveApp {
                 self.viewport.invalidate_view_uploads();
                 if self.session.forms_prototype.is_some() {
                     forms_prototype::opened(self);
+                }
+            }
+            // A step brought back that an older version may have built on another piece (#38721). An open says
+            // it with its own warnings.
+            if id != "doc.open" {
+                for w in v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                    if w.contains(solidcraft_engine::cmd::STEPS_TO_CHECK) {
+                        self.set_status(w.to_string(), false);
+                    }
                 }
             }
             match id {
@@ -5938,6 +5955,17 @@ impl SolveApp {
         (self.asks_svg_placement(path) && quiet).then_some(id)
     }
 
+    /// Whether a file is being picked or read, or waits for a question or an open dialog that may
+    /// still read it. The browser keeps every file it was given until this is false.
+    pub fn imports_waiting(&self) -> bool {
+        !self.file_load.idle()
+            || self.file_picker_busy()
+            || self.file_question_open()
+            || self.dialog.is_some()
+            || self.insert_read.is_some()
+            || self.dropped_pick.is_some()
+    }
+
     /// A question is waiting whose answer opens, reloads or imports a file, and so could change
     /// the design shown: a file's import options or mesh unit (shown or waiting), an importer
     /// plugin's form or refusal, a plugin install review, a network access question, save changes,
@@ -6468,6 +6496,7 @@ impl SolveApp {
         drawing_check_job::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
         timeline::tick_open_rebuild(self, ctx);
+        timeline::tick_last_edited(self);
         timeline::tick_kept_bodies(self);
         timeline::tick_feature_checks(self, ctx);
         edit_in_place::tick(self);

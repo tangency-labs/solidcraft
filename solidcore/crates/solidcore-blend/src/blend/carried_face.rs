@@ -317,6 +317,19 @@ pub fn behind_other(
     }
 }
 
+/// The space in front of a flat other face, as [`behind_other`] gives the one behind it: where a
+/// blend of the edge adds its material.
+#[must_use]
+pub fn before_other(
+    along: Vec3,
+    across: Vec3,
+    length: f64,
+    other: [f64; 2],
+    room: f64,
+) -> BehindOther {
+    behind_other(along, across, length, other.map(|n| -n), None, room)
+}
+
 impl CarriedFace {
     /// The outline of the region past the edge's line on the other face's side of it, out
     /// to `room` from the line ([`past_edge_outline`]).
