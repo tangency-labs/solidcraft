@@ -470,6 +470,49 @@ fn a_kept_axis_lets_the_part_slide_and_turn_along_it() {
     assert_box(bounds_of(&h, "Peg"), [41., 16., 4.], [49., 24., 10.]);
 }
 
+/// Turned on about U, the angles about all three axes change, and one can come back to where it
+/// began while the drag goes on: it is written too, not left as the last frame had it (review of
+/// #39559). What was typed stays where it still says the angle.
+#[test]
+fn a_ring_drag_writes_every_angle_and_keeps_what_was_typed() {
+    use crate::gizmo::{Change, Drag, Handle};
+    let mut h = plate_and_tab();
+    align_click(&mut h, "Cumulative snap");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[1].items = vec![Sel::Vertex { body: "Tab".into(), point: Vec3::ZERO }];
+    d.inputs[2].items = vec![Sel::Vertex { body: "Plate".into(), point: Vec3::new(60., 40., 10.) }];
+    align_click(&mut h, "action:keep_match");
+    assert_box(placed(&h, TAB), [60., 40., 10.], [70., 44., 12.]);
+    // A quarter turn about V takes X down: (x, y, z) from the corner goes to (z, y, -x).
+    type_free(&mut h, "Turn about V", "90.0");
+    let typed = ([60., 40., 0.], [62., 44., 10.]);
+    assert_box(placed(&h, TAB), typed.0, typed.1);
+    let ring = |h: &mut Harness, axis: usize, degrees: f64, started: bool, done: bool| {
+        let mut d = h.app.dialog.take().unwrap();
+        let change = Change::Rotate { axis, angle: degrees.to_radians() };
+        crate::dialogs_align::cumulative::drag(&h.app, &mut d, Drag { handle: Handle::Ring(axis), change, started, done }, 1.);
+        h.app.dialog = Some(d);
+    };
+    let state = |h: &Harness| format!("{:?}", h.app.dialog.as_ref().unwrap().align_matches);
+    let before = state(&h);
+    ring(&mut h, 0, 0., true, true);
+    assert_eq!(state(&h), before, "a click on a ring changes nothing");
+    // On by 90 deg about U, (x, y, z) goes to (x, -z, y): the angles are 90, 0 and 90 deg.
+    ring(&mut h, 0, 0., true, false);
+    ring(&mut h, 0, 90., false, false);
+    assert_box(placed(&h, TAB), [60., 40., 10.], [62., 50., 14.]);
+    // On by 180 deg, it goes to (x, -y, -z): 180, -90 and 0 deg, W where it began.
+    ring(&mut h, 0, 180., false, false);
+    assert_box(placed(&h, TAB), [60., 36., 10.], [62., 40., 20.]);
+    ring(&mut h, 0, 0., false, true);
+    assert_eq!(state(&h), before, "dragged back, the fields are as they were typed");
+    // A turn about W adds to its own angle: V's text is left alone.
+    ring(&mut h, 2, 90., true, true);
+    let turned = state(&h);
+    let want = before.replacen("\"0 deg\"]", "\"90 deg\"]", 1);
+    assert_eq!(turned, want);
+}
+
 /// Take the picks for the next match out again.
 fn undo_match_picks(h: &mut Harness) {
     let d = h.app.dialog.as_mut().unwrap();

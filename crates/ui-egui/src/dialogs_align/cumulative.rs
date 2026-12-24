@@ -65,7 +65,7 @@ pub(crate) struct Draft {
     /// Flip match turns the part over about U (0) or V (1).
     about: usize,
     /// The slides and turns, as numbers and as text, when the drag on a handle began.
-    drag: Option<([[f64; 3]; 2], [String; 3])>,
+    drag: Option<([[f64; 3]; 2], [[String; 3]; 2])>,
 }
 
 pub(crate) fn picking_frame(d: &Dialog) -> bool {
@@ -516,18 +516,18 @@ pub(crate) fn handles(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
     }
 }
 
-fn drag(app: &SolveApp, d: &mut Dialog, g: gizmo::Drag, step: f64) {
+pub(super) fn drag(app: &SolveApp, d: &mut Dialog, g: gizmo::Drag, step: f64) {
     let Some(draft) = d.align_matches.as_deref_mut() else { return };
     let Some(m) = draft.kept.last_mut() else { return };
     if g.started || draft.drag.is_none() {
         let Ok(numbers) = m.numbers(app) else { return };
-        draft.drag = Some((numbers, m.slide.clone()));
+        draft.drag = Some((numbers, [m.slide.clone(), m.turn.clone()]));
     }
-    let Some(([slide, turn], texts)) = &draft.drag else { return };
+    let Some(([slide, turn], [slide_texts, turn_texts])) = &draft.drag else { return };
     match g.change {
         Change::Translate(by) => {
             for (i, text) in m.slide.iter_mut().enumerate() {
-                let (Some(axis), Some(from), Some(was)) = (m.free.frame.get(i), slide.get(i), texts.get(i)) else { continue };
+                let (Some(axis), Some(from), Some(was)) = (m.free.frame.get(i), slide.get(i), slide_texts.get(i)) else { continue };
                 let along = by.dot(Vec3::from(*axis));
                 if m.free.slides.get(i) != Some(&true) || !crate::canvas::handle_moves_axis(g.handle, i) || along == 0. {
                     text.clone_from(was);
@@ -540,9 +540,15 @@ fn drag(app: &SolveApp, d: &mut Dialog, g: gizmo::Drag, step: f64) {
         }
         Change::Rotate { axis, angle } => {
             if let Some(turned) = m.free.turned(*turn, axis, angle) {
-                for ((text, to), from) in m.turn.iter_mut().zip(turned).zip(turn) {
-                    if to != *from || angle == 0. {
-                        *text = crate::dialogs_move::deg(gizmo::within_turn(to));
+                let shown = |angle| crate::dialogs_move::deg(gizmo::within_turn(angle));
+                // Every angle is written each frame: one that comes back to where it began must not
+                // keep the last frame's. What was typed stays where it still says the angle.
+                for ((text, to), (from, was)) in m.turn.iter_mut().zip(turned).zip(turn.iter().zip(turn_texts)) {
+                    let now = shown(to);
+                    if angle == 0. || now == shown(*from) {
+                        text.clone_from(was);
+                    } else {
+                        *text = now;
                     }
                 }
             }
