@@ -1706,6 +1706,11 @@ fn a_ball_with_holes_clear_of_its_seam_written_with_a_pole_vertex_loop_imports_w
 /// has x = y, so they cross at (−a, −a, −√3·a) with 5a² = 36: a = 6/√5. Whatever the cuts, the
 /// ball is 4/3·π·6³ = 288π and its surface 4π·6² = 144π. Longitudes 90° and 180° are both on the
 /// wide face, so the point may be at either; without it the file reads the same.
+///
+/// The area is held to the file's precision, 1e-3 mm. Every edge is a meridian of its faces'
+/// spheres, whose trim is exact, but for the far one on the sphere beside, whose axis x it does not
+/// meet. Its trim there is fitted to within that precision, so along its length, 6π, it can give or
+/// take 1e-3·6π = 0.0188 mm² of the surface, 4.2e-5 of it.
 #[test]
 fn a_ball_whose_face_has_a_point_off_its_poles_for_a_bound_imports_whole() {
     use std::f64::consts::{FRAC_1_SQRT_2, PI};
@@ -1758,7 +1763,7 @@ fn a_ball_whose_face_has_a_point_off_its_poles_for_a_bound_imports_whole() {
             let (text, faces) = file(split, point);
             assert_closed_solid(&text, faces, 288.0 * PI);
             let area = measure(&step_import(&text).unwrap().bodies[0].body).unwrap().area;
-            assert!(rel(area, 144.0 * PI) < 1e-6, "in two: {split}, the point {point:?}: area {area}");
+            assert!((area - 144.0 * PI).abs() < 1e-3 * PI * r, "in two: {split}, the point {point:?}: area {area}");
         }
     }
 }
