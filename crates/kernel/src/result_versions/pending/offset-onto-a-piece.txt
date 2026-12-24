@@ -1,0 +1,1 @@
+offset: Offset Face: a separate piece or a hollow that a face moves over becomes part of the block or goes also where the face lands exactly on a face of it or of another one; it stayed as a hollow (#38145)
