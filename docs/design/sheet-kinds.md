@@ -179,7 +179,7 @@ Convert reads exact faces instead of a mesh. That is a better flat-first model. 
 
 ### What keeps it from happening again
 
-Six things.
+Eight things.
 
 1. **The goal is parts, not words.** Eight checks, written before any of the work, each with its expected
    number worked out by hand. All eight fail on main. They go into the test suite failing, on the list CI
@@ -203,6 +203,13 @@ Six things.
 6. **It can be seen.** The masters are shown in the app, each edge with its attribute, so anyone can look at
    them on a part without reading code. After steps 56, 59 and 60 the work stops until h0witzer has opened
    the parts and said it goes on.
+7. **The tools move before the switch.** Building the solid from the masters isn't enough while a Flange still
+   writes a 2D outline and the masters are worked out from that. Steps 22 to 28 come before step 59. A tool
+   counts as moved only when the surface it makes is the panel, in space, and it writes no outline of its own
+   (see "When a tool has moved").
+8. **Someone who didn't write it checks.** Every sheet metal change, whoever made it, gets a review that asks one
+   thing: flat first or surface first (see "Flat first or surface first"). The reviewer has the code, not the
+   author's word for it.
 
 The checks' expected numbers change only in a change that does nothing else and that h0witzer has agreed to.
 
@@ -938,6 +945,21 @@ its panels from the profile's segments itself, and Flange, Path and Hem build th
 `add_panel` and its helpers. That duplication goes. Step 2 also lets a surface join a sheet that
 already exists, which main's Convert can't do: it always makes a new sheet.
 
+#### When a tool has moved
+
+A tool has moved when the surface it makes **is** the panel. Calling Extrude and then reading its face back as
+an outline doesn't count: the outline is still what's kept, and it has no place in space.
+
+- The panel is a face of the masters, where the tool put it, with its edges and their attributes. Nothing
+  folds, unrolls or lays out anything to find where it goes.
+- The tool writes no 2D outline and no anchor. A sketch is still drawn in its plane, and becomes a surface in
+  space before it reaches the sheet.
+- A new panel is trimmed, set back or joined by working on faces and edges in space, the same way for a plane, a
+  cone and a free-form wall.
+- `cargo xtask layers` keeps the list of tools that have moved. In their code it refuses the older records and
+  the flat by name (`Panel`, `Anchor`, `Region2` as a panel's outline, `add_panel`, `develop`). A tool joins
+  the list in the change that moves it, and step 59 can't land until every tool is on it.
+
 ### Convert, Thicken and Recognize: one window
 
 The three ways to make a sheet from a body are one toolbar button and one window, with a switch between
@@ -987,6 +1009,25 @@ outside these steps stops, except as the next section says.
 - **The rules above.** Nothing is kept for an export. No index or order decides what something is.
   No sheet-only copy of a routine the app already has.
 
+### Flat first or surface first
+
+Every sheet metal change gets this review before it's merged, by someone, or an agent, who didn't write it and
+who goes by the code, not by the description. Agents working on #9245 each reported that nothing was flat first
+any more, and it wasn't so. The question for every changed block: if each panel were already a face in space,
+with its attributes on its edges, would this block still be needed?
+
+- **It's flat first** if the laid-out flat, or a 2D outline whose place comes from folding, decides anything about
+  the 3D part: its shape, a position, a gap, a name, a refusal.
+- **It's flat first** if it handles one shape its own way where a rule on surfaces would need no branch.
+- **It's surface first** if it makes, trims, joins or measures faces and edges in space, and the attribute sits
+  on them.
+- **It's neither** if it only reads the user's input, a modeled body or a finished flat, or touches names,
+  saving, text or the window.
+
+The review quotes the lines it goes by. A change that is flat first is made again on the masters, by the step it
+belongs to. Until step 59, a fix for a crash or for lost data can still land on the folding builder, and says
+that step 59 deletes it.
+
 ### Taking a step
 
 A step marked **taken** has an owner. Every other step has an issue, linked at its number. Take
@@ -997,11 +1038,12 @@ touch different files and can go side by side. Steps 38 to 51 were added on 2026
 numbers they were given, so the issues already linked stay right, and each sits in the track it
 belongs to. Steps 52 and 53 came the same day, and 54 to 64 on 2026-12-24. None of these has an issue yet.
 
-**The engine comes first.** Steps 54 to 60, in order. Until step 56 passes its checks, no other step
-starts. Open changes that are finished still land, and so do fixes for crashes and lost data. After step
-56 the front-end steps (the one kind, names, exports) go on beside the engine. Steps that would write more
-into the folding builder (5, 6, 7, 30, 33, 34, 37 and 38) wait for step 59 and are written for the new one,
-and so do 61 to 64.
+**The engine comes first.** Steps 54 to 60, in order. Until step 56 passes its checks, no other step starts.
+Open changes are reviewed first (see "Flat first or surface first"). Those that aren't flat first still
+land, and so do fixes for crashes and lost data. After step 56 the one kind (22 to 28) goes on beside 57 and
+58, and all of it lands before step 59. Names and exports go on beside the engine too. Steps that would
+write more into the folding builder (5, 6, 7, 30, 33, 34, 37 and 38) wait for step 59 and are written for
+the new one, and so do 61 to 64.
 
 **What the rest waits on.** #20684, then #34206, unlock the cuts (5, 13, 36, 38). Step 36 comes before
 3 and 4, so nobody loses a pocket before there is a way to keep it, and 4 unlocks 37. Step 22 unlocks
@@ -1023,10 +1065,12 @@ the one kind (23 to 27, 45), and nothing blocks it since step 18 merged. Steps 4
 57. Bends, seams, corners and reliefs, built in space on the masters. Walls that run through each other are
     refused. Check 5.
 58. Cuts and perforation, made on the masters in space: across bends, on curved walls and at a slant. Check 3.
-59. The switch. Every sheet is built from its masters, and the folding builder is deleted in the same change:
-    no flag, no fallback. Every part in the test suite is compared with what main built, and each difference is
-    listed with its reason. A saved design with a hole on a sheet's face, a sketch on a flange, an assembly
-    joint on a flange's edge and a tag finds all four. Check 8. **Stop and look.**
+59. The switch. Needs 22 to 28, so that every tool writes its own surfaces and nothing works the masters out
+    from the older outlines any more. Every sheet is built from its masters, and the folding builder is
+    deleted in the same change, with the outlines and the code that made masters from them: no flag, no
+    fallback. Every part in the test suite is compared with what main built, and each difference is listed
+    with its reason. A saved design with a hole on a sheet's face, a sketch on a flange, an assembly joint
+    on a flange's edge and a tag finds all four. Check 8. **Stop and look.**
 60. The flat from the masters, with the link both ways. The warning, and the note where a flat overlaps itself.
     Planes, bends, rolls and cones unroll exactly. The same masters give the same flat every time.
     A panel curved two ways is flattened as well as it can be, with its stretch stated (#29493). Check 6.
@@ -1159,7 +1203,8 @@ Two builders exist only from step 56 to step 59, and the new one takes only part
 29. [#34199][34199] The six placement vocabularies into three questions. Needs 22, 24 and 25.
 
 Steps 23 to 28 each need 22, move one family into `Sheet` with an upgrade on open, and delete that
-family's own panel building.
+family's own panel building. All of them land before step 59, and each is done only when its tools have moved,
+as "When a tool has moved" says.
 
 43. Bend or roll, read once. Contour, Convert and Recognize call one function, so a drawn tangent arc
     is a bend at the rule's radius (#34077), with a note when that isn't the radius it was drawn at. The
