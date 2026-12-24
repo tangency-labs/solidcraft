@@ -190,7 +190,7 @@ impl JsonSchema for PbrParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "An opaque PBR response.",
+            "description": "An opaque PBR response. All three values are required.",
             "type": "object",
             "properties": {
                 "metallic": {"type": "number", "minimum": 0, "maximum": 1},
