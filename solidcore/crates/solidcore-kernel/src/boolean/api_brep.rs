@@ -214,18 +214,23 @@ struct TouchingEdge {
     ends: (u32, u32),
     shell: Option<crate::topology::ShellId>,
     faces: Vec<crate::topology::FaceId>,
+    /// A face of a closed surface on both sides of the edge, as at the seam of a cylinder
+    /// ([`edge_faces`]): the two sides are the two ends of the surface's parameter range.
+    seam: bool,
     kind: Option<core::mem::Discriminant<crate::curve::curve::p2::CurveKind>>,
 }
 
 impl TouchingEdge {
     /// Whether `other` may be a second copy of this edge, before its geometry is compared:
-    /// the same vertices and curve kind, both on faces (not wires). The faces against those already glued are checked by
-    /// [`copy_pairs`]. The shells may differ: the record round trip leaves a solid touching
+    /// the same vertices and curve kind, both on faces (not wires), and neither a seam. The
+    /// faces against those already glued are checked by [`copy_pairs`]. The shells may differ: the record round trip leaves a solid touching
     /// itself in two shells joined along the line, and the kernel shares one edge between
     /// shells that touch.
     fn may_copy(&self, other: &Self) -> bool {
         self.shell.is_some()
             && other.shell.is_some()
+            && !self.seam
+            && !other.seam
             && self.ends == other.ends
             && self.kind.is_some()
             && self.kind == other.kind
@@ -450,7 +455,9 @@ fn about_circle(
 /// edge or with a copy already glued into it is not glued ([`copy_pairs`]). Returns the number
 /// of edges glued away.
 ///
-/// A copy with one face on both of its sides (a crack edge) is glued like any other (#38620). A
+/// A copy with one face on both of its sides (a crack edge) is glued like any other (#38620),
+/// unless it may be the seam of a closed surface, whose two sides lie apart in the face's
+/// parameters ([`edge_faces`]); that stays as it is. A
 /// notch whose tip runs along the bottom face of a block and ends inside it leaves the solid
 /// touching itself along the tip, with the bottom face on both sides of the line: the record
 /// writes one copy used twice by the bottom face and one between the notch's walls. Such copies
@@ -798,7 +805,7 @@ fn split_end_joins(k: &Kernel, b: &Brep) -> Result<SplitEndJoins> {
                 if ve == v || wf == w || !coincide(ve, wf) {
                     continue;
                 }
-                let (Some(x), Some(y)) = (copy_of(b, e)?, copy_of(b, f)?) else {
+                let (Some(x), Some(y)) = (copy_of(k, b, e)?, copy_of(k, b, f)?) else {
                     continue;
                 };
                 if x.kind != y.kind || x.faces.iter().any(|g| y.faces.contains(g)) {
@@ -934,14 +941,18 @@ fn join_root(
     v
 }
 
-/// The shell of an edge's first face use and its faces (each once), as
-/// [`glue_copies_sharing_ends`] and [`split_end_joins`] both judge a copy.
+/// The shell of an edge's first face use, its faces (each once) and whether it is a seam, as
+/// [`glue_copies_sharing_ends`] and [`split_end_joins`] both judge a copy. It counts as a seam
+/// when a face on both of its sides has a surface that closes on itself in a direction, or one
+/// that gives no answer: such an edge is never glued, as before #38620.
 fn edge_faces(
+    k: &Kernel,
     b: &Brep,
     e: EdgeId,
 ) -> Result<(
     Option<crate::topology::ShellId>,
     Vec<crate::topology::FaceId>,
+    bool,
 )> {
     use crate::topology::edgeuse::p1 as eu1;
 
@@ -959,14 +970,54 @@ fn edge_faces(
         }
     }
     faces.sort_unstable();
+    // each side of the edge a face lies on holds two of its uses (an edge use and its mate)
+    let mut seam = false;
+    for uses in faces.chunk_by(|x, y| x == y) {
+        if let (Some(&f), true) = (uses.first(), uses.len() > 2) {
+            seam = seam || closes_on_itself(k, b, f)?;
+        }
+    }
     faces.dedup();
-    Ok((shell, faces))
+    Ok((shell, faces, seam))
+}
+
+/// Whether the surface of `f` is closed in either direction within the B-rep tolerance; `true`
+/// for a surface that gives no answer.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; a cancelled surface query.
+fn closes_on_itself(k: &Kernel, b: &Brep, f: crate::topology::FaceId) -> Result<bool> {
+    use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(true);
+    };
+    if matches!(
+        surface.kind(),
+        crate::surface::surface::SurfaceKind::Plane(_)
+    ) {
+        return Ok(false);
+    }
+    let tol = Some(b.tolerance());
+    let closed = || -> Result<bool> {
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        Ok(surface
+            .is_closed(k, &domain, SurfParamType::U, tol, false)?
+            .0
+            || surface
+                .is_closed(k, &domain, SurfParamType::V, tol, false)?
+                .0)
+    };
+    match closed() {
+        Err(e) if e.is_cancelled() => Err(e),
+        answer => Ok(answer.unwrap_or(true)),
+    }
 }
 
 /// An edge as [`split_end_joins`] compares it with another: its faces and curve kind, `None`
-/// for a wire edge or an edge without a curve, as [`TouchingEdge::may_copy`]
+/// for a wire edge, an edge without a curve or a seam, as [`TouchingEdge::may_copy`]
 /// refuses them.
-fn copy_of(b: &Brep, e: EdgeId) -> Result<Option<TouchingEdge>> {
+fn copy_of(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<TouchingEdge>> {
     let Some(curve) = b.edge(e)?.curve.as_ref() else {
         return Ok(None);
     };
@@ -974,13 +1025,14 @@ fn copy_of(b: &Brep, e: EdgeId) -> Result<Option<TouchingEdge>> {
     let Some(start) = crate::topology::edge::start_vertex(b, e)? else {
         return Ok(None);
     };
-    let (shell, faces) = edge_faces(b, e)?;
-    Ok(shell.is_some().then_some(TouchingEdge {
+    let (shell, faces, seam) = edge_faces(k, b, e)?;
+    Ok((shell.is_some() && !seam).then_some(TouchingEdge {
         edge: e,
         start,
         ends: (0, 0),
         shell,
         faces,
+        seam,
         kind,
     }))
 }
@@ -1020,6 +1072,7 @@ fn glue_copies_sharing_ends(k: &mut Kernel, b: &mut Brep) -> Result<Vec<(EdgeId,
             ends,
             shell: None,
             faces: Vec::new(),
+            seam: false,
             kind: None,
         });
     }
@@ -1034,7 +1087,7 @@ fn glue_copies_sharing_ends(k: &mut Kernel, b: &mut Brep) -> Result<Vec<(EdgeId,
             continue;
         };
         touch.kind = Some(core::mem::discriminant(curve.kind()));
-        (touch.shell, touch.faces) = edge_faces(b, touch.edge)?;
+        (touch.shell, touch.faces, touch.seam) = edge_faces(k, b, touch.edge)?;
     }
     // Whether the two edges' curves are proved within `tol` of each other.
     let coincide = |b: &Brep, x: EdgeId, y: EdgeId| -> Result<bool> {
@@ -2973,6 +3026,7 @@ mod tests {
             ends: (1, 2),
             shell: Some(ShellId::from_index(0)),
             faces: faces.iter().map(|&f| FaceId::from_index(f)).collect(),
+            seam: false,
             kind: Some(core::mem::discriminant(line.kind())),
         }
     }
@@ -3095,7 +3149,13 @@ mod tests {
         assert_eq!(glued(&t, true), vec![(0, 1)]);
         let t = [touching(0, &[3, 4]), touching(1, &[5])];
         assert_eq!(glued(&t, true), vec![(0, 1)]);
-        // but not to a copy that has face 5 as well
+        // but not when it is the seam of face 5
+        let mut t = [touching(0, &[5]), touching(1, &[3, 4])];
+        t[0].seam = true;
+        assert_eq!(glued(&t, true), Vec::<(u32, u32)>::new());
+        t.reverse();
+        assert_eq!(glued(&t, true), Vec::<(u32, u32)>::new());
+        // nor to a copy that has face 5 as well
         let t = [touching(0, &[5]), touching(1, &[5, 3])];
         assert_eq!(glued(&t, true), Vec::<(u32, u32)>::new());
         // a shared face with the first edge, or no coincidence proof: nothing
