@@ -43,7 +43,7 @@ use solidcore_ops::{
     blend, blend_ordered, blend_with, chamfer_sides, chamfer_sides_facing, edge_faces_along,
     edges_share_wedge, fillet_variable, fillet_variable_from, make_box, make_cone, make_cylinder,
     tangent_chain, Blend, BlendOptions, Body, ChamferSecond, CheckLevel, Corners, EdgeOverflow,
-    Error, FitKind, Order, SetBack, Turn, Unblendable, UncertifiedWhy,
+    Error, FitKind, Order, SetBack, Turn, Unblendable,
 };
 
 /// A knob of radius 20 and height 15 with `count` scallops: cylinders of radius 8 centred
@@ -7633,6 +7633,7 @@ fn a_setback_too_long_at_a_corner_is_refused_by_the_kernel() {
 ///   certified no more concave than its faces.
 #[test]
 fn a_corner_no_setback_builds_is_refused_at_its_vertex_with_the_cause() {
+    use solidcore_ops::UncertifiedWhy;
     all_fixes();
     let boxed = |x: f64, y: f64, z: f64| make_box([0.0; 3], [x, y, z]).unwrap();
     let notched = built(|k| {
@@ -7710,6 +7711,7 @@ fn a_corner_no_setback_builds_is_refused_at_its_vertex_with_the_cause() {
 /// margin, a thousand of the edge's tolerances.
 #[test]
 fn a_corner_whose_rounds_are_cut_before_a_patch_builds_names_that_reach() {
+    use solidcore_ops::UncertifiedWhy;
     all_fixes();
     let b = built(|k| {
         let block = create_box(k, Vec3::new(13.0, 0.0, 0.0), 27.0, 40.0, 20.0)?;
