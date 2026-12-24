@@ -167,3 +167,31 @@ fn a_tube_coped_round_another_stands_off_by_its_gap() {
         }
     }
 }
+
+/// The first two solids sharing material are found by their positions in the list, whatever is
+/// between them. Solids that touch, stand apart, or are into each other by a hair (1e-6 of 40 mm)
+/// share none.
+#[test]
+fn the_first_solids_that_share_material_are_found() {
+    let block = |x: f64, y: f64, long: f64| box_solid(v(x, y, 0.0), v(x + long, y + 20.0, 10.0)).unwrap();
+    let a = block(0.0, 0.0, 30.0);
+    let rod = |x: f64, r: f64| cylinder(v(x, 10.0, -5.0), v(0.0, 0.0, 1.0), r, 20.0).unwrap();
+    for (what, b, share) in [
+        ("beside it", block(30.0, 0.0, 30.0), false),
+        ("at its edge", block(30.0, 20.0, 30.0), false),
+        ("apart", block(31.0, 0.0, 30.0), false),
+        ("a hair in", block(30.0 - 1e-6, 0.0, 30.0), false),
+        ("0.01 in", block(29.99, 0.0, 30.0), true),
+        ("the same", a.clone(), true),
+        ("inside, flush with its ends", block(10.0, 0.0, 10.0), true),
+        ("a rod along its side", rod(34.0, 4.0), false),
+        ("a rod into its side", rod(33.0, 4.0), true),
+        ("a rod through it", rod(15.0, 4.0), true),
+        ("a ball inside", sphere(v(15.0, 10.0, 5.0), 3.0).unwrap(), true),
+    ] {
+        assert_eq!(first_overlap(&[&a, &b]).unwrap(), share.then_some([0, 1]), "{what}");
+        assert_eq!(first_overlap(&[&b, &a]).unwrap(), share.then_some([0, 1]), "{what}, swapped");
+    }
+    let far = block(200.0, 0.0, 30.0);
+    assert_eq!(first_overlap(&[&far, &a, &block(30.0, 0.0, 30.0), &rod(15.0, 4.0)]).unwrap(), Some([1, 3]));
+}

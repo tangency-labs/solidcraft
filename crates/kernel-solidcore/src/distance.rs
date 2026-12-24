@@ -827,6 +827,51 @@ pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
     ops_a.interiors_disjoint(ops_b).ok().flatten()
 }
 
+/// The first two of `bodies` (their positions, the lower first) that are solids sharing material.
+/// `None` where no two do, or where it could not be worked out: only an overlap found counts.
+/// Surface and mesh bodies are passed over, and only solids whose exact boxes meet are compared.
+///
+/// Bodies that touch share no material, nor do ones into each other by no more than a stitch takes
+/// for one place (a millionth of their size, or their own tolerance where that is wider).
+///
+/// # Errors
+///
+/// The watch's or the caller's stop.
+pub fn first_overlap(bodies: &[&Body]) -> Result<Option<[usize; 2]>> {
+    let (at, solids): (Vec<usize>, Vec<Body>) =
+        bodies.iter().enumerate().filter(|(_, b)| !b.is_mesh() && !b.is_surface()).map(|(i, b)| (i, (*b).clone())).unzip();
+    for [i, j] in crate::ops::overlapping_piece_pairs(&solids) {
+        let (Some(a), Some(b), Some(&at_a), Some(&at_b)) = (solids.get(i), solids.get(j), at.get(i), at.get(j)) else { continue };
+        if share_material(a, b)? {
+            return Ok(Some([at_a, at_b]));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether two solids share material ([`first_overlap`]).
+fn share_material(a: &Body, b: &Body) -> Result<bool> {
+    let disjoint = interiors_disjoint(a, b);
+    if disjoint == Some(true) {
+        return Ok(false);
+    }
+    // The certificate leaves most curved overlaps open: the part the two share decides.
+    let shared = crate::validating(crate::Validation::EachStep, || crate::boolean(a, b, crate::BoolOp::Intersect)).0;
+    match shared.and_then(|part| part.map(|p| crate::measure_mass(&p)).transpose()) {
+        Ok(None) => Ok(false),
+        // A thin part's area is twice its face's, so it is `2 volume / area` thick.
+        Ok(Some(part)) => {
+            let one_place = (1e-6 * a.size().max(b.size()) + 1e-6).max(a.tolerance()).max(b.tolerance());
+            Ok(2.0 * part.volume > one_place * part.area)
+        }
+        Err(e) if crate::watch::stopped() || matches!(e, KernelError::Stopped(_)) => Err(e),
+        Err(e) => {
+            log::debug!("overlap: the part two solids share could not be made: {e}");
+            Ok(disjoint == Some(false))
+        }
+    }
+}
+
 /// Bound the penetration of two placed solids. The box check distinguishes
 /// separation from shallow overlap before moving either solid.
 pub fn penetration_at(a: &Body, a_frame: &[[f64; 4]; 4], b: &Body, b_frame: &[[f64; 4]; 4], tol: f64, remaining: &mut usize) -> Result<Penetration> {

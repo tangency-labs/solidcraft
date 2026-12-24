@@ -2102,6 +2102,14 @@ pub fn overlap_witness(_a: &DistanceShape, _b: &DistanceShape) -> Result<Option<
     refused("an overlap between bodies")
 }
 
+/// The first two of `bodies` that are solids sharing material.
+///
+/// # Errors
+/// Always, in the stub build: it measures no body.
+pub fn first_overlap(_bodies: &[&Body]) -> Result<Option<[usize; 2]>> {
+    refused("an overlap between bodies")
+}
+
 /// Every planar face of `body` lying in `plane` within `tolerance`.
 ///
 /// # Errors

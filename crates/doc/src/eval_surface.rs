@@ -197,7 +197,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     .collect::<Result<_>>()?;
                 let refs: Vec<&kernel::Body> =
                     idx.iter().zip(&placed).filter_map(|(&i, p)| p.as_ref().or_else(|| st.bodies.get(i).map(|b| &b.body))).collect();
-                kernel::stitch_at_requested_tolerance(&refs, tol)?
+                stitched(&resolved_bodies, &refs, |bodies| kernel::stitch_at_requested_tolerance(bodies, tol))?
             };
             let mut consumed = vec![false; st.bodies.len()];
             for &i in &idx {
@@ -2835,6 +2835,39 @@ fn all_joined(trimmed: &[Traced]) -> Result<bool> {
 /// else each where it is modelled.
 fn from_shown<T>(doc: &Document, st: &ModelState, f: &Feature, shown_pick: bool, build: impl FnOnce(&ModelState) -> Result<T>) -> Result<T> {
     if shown_pick { build(&*crate::eval::state_in_frame(doc, st, f.component)?) } else { build(st) }
+}
+
+/// `bodies` (called `names`) sewn by `sew`. Refused where two solids share material: sewing only
+/// joins surfaces along their edges, so it would leave both skins in one body that runs through
+/// itself, the shared part counted twice (#38986). Solids that touch, stand apart or lie loose in
+/// another's void are sewn.
+pub(super) fn stitched(
+    names: &[crate::BodyName],
+    bodies: &[&kernel::Body],
+    sew: impl FnOnce(&[&kernel::Body]) -> kernel::Result<kernel::Body>,
+) -> Result<kernel::Body> {
+    if let Some([i, j]) = kernel::first_overlap(bodies)? {
+        let name = |k: usize| names.get(k).map_or("", |n| n.0.as_str());
+        return Err(DocError::Invalid(format!(
+            "`{}` and `{}` are solids that overlap, so stitching them would make a body that runs through itself: use Combine with Join instead",
+            name(i),
+            name(j)
+        )));
+    }
+    let made = sew(bodies)?;
+    // Surfaces that close make solids of their own.
+    if bodies.iter().any(|b| b.is_surface())
+        && made.material_region_count() > 1
+        && let Ok(solids) = made.lumps()
+        && kernel::first_overlap(&solids.iter().collect::<Vec<_>>())?.is_some()
+    {
+        return Err(DocError::Invalid(
+            "the surfaces close into solids that overlap, so stitching them would make a body that runs through itself: \
+             stitch the surfaces of each solid on their own, then use Combine with Join"
+                .into(),
+        ));
+    }
+    Ok(made)
 }
 
 /// How `body` is placed to be shown from the frame `first` is kept in: its component's placement
