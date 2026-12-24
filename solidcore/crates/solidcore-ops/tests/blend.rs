@@ -40494,14 +40494,29 @@ fn a_varying_round_refused_when_run_on_to_curved_sides_builds_without() {
 /// The section between the wall and the chamfer turns by half of the wall's turn to the top,
 /// `t = (90 + draft) / 2` degrees, so the round takes off `r² (tan(t / 2) - t / 2)` along the
 /// rim, within 1 % for its sections' centroids lying inside the rim.
+///
+/// The last one builds with the sections run on, and is to stay that solid: with them ended at
+/// the rails its edges move by less than 5e-4 mm, and it no longer takes a shell of `wall`. The
+/// room inside has walls `wall` from the outer ones, and the chamfer's offset cuts
+/// `chamfer + (sqrt(2) - 1) wall` off its top rim both ways.
 #[test]
 fn a_small_round_beside_a_chamfer_on_a_slightly_drafted_prism_builds() {
     all_fixes();
     // the half sizes of a rectangle, or a hexagon's apothem
-    for (half, height, draft, upright, chamfer, r, faces) in [
-        ([50.0, 35.0], 8.0, -0.25_f64, 5.0, 0.8, 0.36, 26),
-        ([30.0, 35.0], 10.0, 1.0, 6.0, 1.0, 0.45, 26),
-        ([0.0, 30.0], 8.0, 0.5, 7.5, 0.8, 0.36, 38),
+    for (half, height, draft, upright, chamfer, r, faces, wall) in [
+        ([50.0, 35.0], 8.0, -0.25_f64, 5.0, 0.8, 0.36, 26, None),
+        ([30.0, 35.0], 10.0, 1.0, 6.0, 1.0, 0.45, 26, None),
+        ([0.0, 30.0], 8.0, 0.5, 7.5, 0.8, 0.36, 38, None),
+        (
+            [24.584, 17.2088],
+            9.181,
+            0.25,
+            4.79,
+            0.929,
+            0.327,
+            26,
+            Some(1.0585),
+        ),
     ] {
         let what = format!("{half:?} draft {draft}");
         let draft = draft.to_radians();
@@ -40605,5 +40620,26 @@ fn a_small_round_beside_a_chamfer_on_a_slightly_drafted_prism_builds() {
         let want = r * r * (det::tan(turn / 2.0) - turn / 2.0) * along;
         let took = before - volume(&body);
         assert!(rel(took, want) < 0.01, "{what}: {took} against {want}");
+        let Some(wall) = wall else { continue };
+        let full = volume(&body);
+        let (_, order) = body.to_record().unwrap();
+        let lid = body.face_at(&order, [0.0, 0.0, height], 1e-6);
+        let lid = lid.unwrap().expect("the top face");
+        solidcore_ops::offset::shell(&body, &order, &[lid], -wall)
+            .unwrap_or_else(|e| panic!("{what}, shelled: {e:?}"));
+        assert!(body.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        // the room at half its height: its half sizes, its corners' radius
+        let mid = (height + wall) / 2.0;
+        let [a, b] = half.map(|h| h + mid * det::tan(draft) - wall / det::cos(draft));
+        let corner_r = upright - wall;
+        let area = 4.0 * a * b - (4.0 - PI) * corner_r * corner_r;
+        let rim = 4.0 * (a + b) - (8.0 - 2.0 * PI) * corner_r;
+        let cut = chamfer + (2.0_f64.sqrt() - 1.0) * wall;
+        let room = area * (height - wall) - cut * cut / 2.0 * rim;
+        let left = full - volume(&body);
+        assert!(
+            rel(left, room) < 0.005,
+            "{what}: room {left} against {room}"
+        );
     }
 }

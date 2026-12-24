@@ -1613,7 +1613,25 @@ struct Made {
 /// leaves the corner ([`sphere_seam_turns_off_corners`], [`pass_turning_corner_seams`]): on the
 /// seam, the corner is built lopsided. That pass is kept only where its result is as sound as
 /// the body it was given; otherwise the pass runs as below on `b` as it was.
+///
+/// Its traces end as the try of the blend it is in asks ([`or_with_trace_ends_across`]).
 fn pass(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: Pass<'_>,
+    stopped: &mut Stopped,
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    let (made, ran_on) = k.with_trace_ends_across(trace_try() == TraceTry::Across, |k| {
+        pass_as_asked(k, b, p, stopped)
+    });
+    if ran_on && trace_try() == TraceTry::First {
+        let _ = TRACE_TRY.try_with(|c| c.set(TraceTry::RanOn));
+    }
+    made
+}
+
+/// [`pass`], with the kernel's traces set.
+fn pass_as_asked(
     k: &mut Kernel,
     b: &mut Brep,
     p: Pass<'_>,
@@ -3791,9 +3809,11 @@ fn blend_impl(
             &mut op, body, order, kind, edges, sizes, edge_turns, setbacks, corners,
         );
     }
-    let made = blend_impl_tried(
-        body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
-    );
+    let made = or_with_trace_ends_across(|| {
+        blend_impl_tried(
+            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+        )
+    });
     op.end(&made);
     made
 }
@@ -4468,6 +4488,75 @@ fn with_seam_split<T>(state: SeamSplit, run: impl FnOnce() -> T) -> (T, SeamSpli
         .try_with(|c| c.replace(was))
         .unwrap_or(SeamSplit::Off);
     (made, left)
+}
+
+/// Which try at a blend this thread is in ([`or_with_trace_ends_across`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TraceTry {
+    /// None yet: outside the blend.
+    Outside,
+    /// The first: a trace that leaves across two boundaries that only touch runs on.
+    First,
+    /// The first, where a trace did.
+    RanOn,
+    /// The second: such a trace ends there.
+    Across,
+}
+
+thread_local! {
+    static TRACE_TRY: std::cell::Cell<TraceTry> = const { std::cell::Cell::new(TraceTry::Outside) };
+}
+
+fn trace_try() -> TraceTry {
+    TRACE_TRY
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(TraceTry::Outside)
+}
+
+/// `run` in the try `state`, the state before put back after it; the state `run` left.
+fn in_trace_try<T>(state: TraceTry, run: impl FnOnce() -> T) -> (T, TraceTry) {
+    let was = TRACE_TRY
+        .try_with(|c| c.replace(state))
+        .unwrap_or(TraceTry::Outside);
+    let made = run();
+    let left = TRACE_TRY
+        .try_with(|c| c.replace(was))
+        .unwrap_or(TraceTry::Outside);
+    (made, left)
+}
+
+/// (not upstream, tangency-labs/solidcraft#38700) `run`, a whole blend with all it tries; where it
+/// is refused and one of its traces ran on past a place where it left across two boundaries that
+/// only touch, once more with such a trace ended there
+/// ([`Kernel::with_trace_ends_across`]). The rounds of a straight edge and of the corner after it
+/// meet in such a section, and run on it leaves the solid open. Ended there, a round that builds
+/// without gets edges up to 5e-4 mm away, which a later Shell can fail on, so only a refused blend
+/// comes to it. Its result passes the checks every blend's does, and where it does not build the
+/// first refusal stands. A blend inside a blend is part of its try.
+fn or_with_trace_ends_across<T>(run: impl Fn() -> Result<T>) -> Result<T> {
+    if trace_try() != TraceTry::Outside {
+        return run();
+    }
+    let refused = match in_trace_try(TraceTry::First, &run) {
+        (Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)), _) => {
+            return Err(e)
+        }
+        (Err(e), TraceTry::RanOn) => e,
+        (made, _) => return made,
+    };
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    let again = in_trace_try(TraceTry::Across, || {
+        crate::attempts::run("ops.blend.trace_ends_across", &run)
+    });
+    match again.0 {
+        Ok(made) => Ok(made),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+    }
 }
 
 /// Which try at a blend this thread is in ([`or_at_a_looser_tolerance`]).

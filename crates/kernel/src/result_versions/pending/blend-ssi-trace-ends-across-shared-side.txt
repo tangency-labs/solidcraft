@@ -1,1 +1,1 @@
-blend: a surface intersection trace that leaves across a boundary of both surfaces ends there, also where the two boundaries only touch, as in 0.69.0
+blend: a round or chamfer that is refused, where a surface intersection trace ran on past a point it left across two boundaries that only touch, is built again with such a trace ended there

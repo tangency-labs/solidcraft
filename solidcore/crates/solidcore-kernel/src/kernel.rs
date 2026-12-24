@@ -167,6 +167,24 @@ pub enum NodeEnds {
     Paired,
 }
 
+/// Where a trace ends that leaves across a side of both surfaces' domains where the two sides
+/// only touch (not upstream, tangency-labs/solidcraft#38700), and whether one was met there that
+/// ran on. A clone notes into the same record, so what an operation's worker threads trace is
+/// known to the caller that made it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TraceEnds {
+    /// Such a trace ends there; else it runs on, and is noted.
+    pub(crate) across: bool,
+    ran_on: Arc<AtomicBool>,
+}
+
+impl TraceEnds {
+    /// Notes that a trace ran on past such a place.
+    pub(crate) fn note_ran_on(&self) {
+        self.ran_on.store(true, Ordering::Relaxed);
+    }
+}
+
 /// The [`ContactReading`] and [`NodeEnds`] an operation's intersections use, and what was in
 /// doubt: which readings [`ContactReading::Measured`] gave, and whether [`NodeEnds::Straight`]
 /// drew an end that [`NodeEnds::Paired`] leaves as traced. A clone notes into the same record, so
@@ -467,6 +485,10 @@ pub struct Caches {
     /// [`Cell`]s as [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) no_rim_reach: Cell<bool>,
     pub(crate) took_rim_reach: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#38700): whether a trace ends where it leaves across
+    /// two sides that only touch, and whether one ran on there
+    /// ([`Kernel::with_trace_ends_across`]). Crate-private: not a kernel option.
+    pub(crate) trace_ends: TraceEnds,
     /// Not upstream (tangency-labs/solidcraft#36480): how the intersections read a contact that
     /// could be a touching line or a narrow coincident strip, and what they read
     /// ([`Kernel::set_contact_readings`]).
@@ -492,6 +514,7 @@ impl Default for Caches {
             loose_vertex_reach: Cell::new(false),
             no_rim_reach: Cell::new(false),
             took_rim_reach: Cell::new(false),
+            trace_ends: TraceEnds::default(),
             contacts: ContactReadings::default(),
         }
     }
@@ -514,6 +537,7 @@ impl Caches {
             ),
             loose_vertex_reach: Cell::new(self.loose_vertex_reach.get()),
             no_rim_reach: Cell::new(self.no_rim_reach.get()),
+            trace_ends: self.trace_ends.clone(),
             contacts: self.contacts.clone(),
             ..Self::default()
         };
@@ -3064,6 +3088,8 @@ impl Kernel {
                 // (a boolean's workers classify as the boolean does)
                 loose_vertex_reach: Cell::new(k.caches.loose_vertex_reach.get()),
                 no_rim_reach: Cell::new(k.caches.no_rim_reach.get()),
+                // (its workers' traces end as its own do, and note into its record)
+                trace_ends: k.caches.trace_ends.clone(),
                 // (a boolean's workers read contacts as the boolean does, into its record)
                 contacts: k.caches.contacts.clone(),
                 ..Caches::default()
@@ -3325,6 +3351,25 @@ impl Kernel {
     /// Notes that a round is run on so ([`Self::with_rim_reach`]).
     pub fn note_rim_reach(&self) {
         self.caches.took_rim_reach.set(true);
+    }
+
+    /// Runs `f` with every trace that leaves across a side of both surfaces' domains, where the
+    /// two sides only touch, ended there (`across`) or run on, and gives with its result whether
+    /// one ran on; then restores the previous mode (tangency-labs/solidcraft#38700).
+    pub fn with_trace_ends_across<T>(
+        &mut self,
+        across: bool,
+        f: impl FnOnce(&mut Kernel) -> T,
+    ) -> (T, bool) {
+        let ends = TraceEnds {
+            across,
+            ran_on: Arc::default(),
+        };
+        let ran_on = Arc::clone(&ends.ran_on);
+        let held = std::mem::replace(&mut self.caches.trace_ends, ends);
+        let out = f(self);
+        self.caches.trace_ends = held;
+        (out, ran_on.load(Ordering::Relaxed))
     }
 
     /// How this kernel's intersections read a contact that could be a touching line or a
