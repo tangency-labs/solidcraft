@@ -40249,6 +40249,40 @@ mod end_across_wall {
         PART.rounds(2.0);
     }
 
+    /// The rail's back edge picked too lies in the material given back behind the wall, which
+    /// made it sharp again without a word: both rounds are there, or the two are refused.
+    #[test]
+    fn a_round_ending_across_a_rails_face_and_its_round_keeps_a_round_behind_the_rail() {
+        all_fixes();
+        let part = Part {
+            fall: 0.0,
+            corner: 4.0,
+            front: 3.0,
+            rail: 1.5,
+            ..PART
+        };
+        let r = 2.5;
+        let y = 0.3 * (part.corner - part.front);
+        let at = [
+            [0.0, 8.0, part.top(8.0)],
+            [part.corner_x(y), y, part.top(y)],
+            [5.0, -8.0, 24.0],
+        ];
+        let takes = |picks: &[[f64; 3]]| {
+            let b = part.build(false);
+            let before = volume(&b);
+            let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+            let sizes = vec![r; edges.len()];
+            blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled)
+                .ok()
+                .map(|_| before - volume(&b))
+        };
+        let alone = takes(&at[..2]).unwrap() + takes(&at[2..]).unwrap();
+        if let Some(both) = takes(&at) {
+            assert!((both - alone).abs() < 1e-3, "took {both}, not {alone}");
+        }
+    }
+
     #[test]
     fn a_round_ending_across_a_rails_face_and_its_round_mirrored() {
         all_fixes();

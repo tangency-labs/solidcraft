@@ -5312,6 +5312,7 @@ fn blend_routes(
                 && edge_turns.is_empty() =>
         {
             let note = crate::session::note();
+            let failed = crate::session::failed_so_far();
             match end_across_wall::blend_ending_across_wall(
                 body, order, edges, &each, options, split,
             ) {
@@ -5327,6 +5328,7 @@ fn blend_routes(
                 }
                 Ok(None) | Err(_) => {
                     crate::session::note_back(note);
+                    crate::session::failure_back(failed);
                     Err(refused)
                 }
             }

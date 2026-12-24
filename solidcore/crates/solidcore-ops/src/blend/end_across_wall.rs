@@ -94,18 +94,14 @@ pub(super) fn blend_ending_across_wall(
         options,
         split,
     };
-    let mut built = None;
-    for block in [false, true] {
-        built = match to_build.build(&moved, &kept, block) {
-            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-            Ok(Some(out)) => take_marked(&out, expect, options)?.map(|made| (out, made)),
-            Ok(None) | Err(_) => None,
-        };
-        if built.is_some() {
-            break;
-        }
-    }
-    let Some((out, made)) = built else {
+    // the block only where the edge has no vertex to end the round at
+    let block = !to_build.runs_on(&moved, false)?;
+    let out = match to_build.build(&moved, &kept, block) {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Ok(Some(out)) => out,
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    let Some(made) = take_marked(&out, expect, options)? else {
         return Ok(None);
     };
     if !body.take_from_unchanged(&out, seen) {
@@ -127,6 +123,11 @@ struct Rounds<'a> {
 }
 
 impl Rounds<'_> {
+    /// How near an edge must be to a point to be the edge through it.
+    fn tolerance(&self) -> f64 {
+        self.ends.iter().map(|e| e.tolerance).fold(0.0, f64::max)
+    }
+
     /// The rounds on a copy of `moved`, ending at each end's vertex, or, with `block`, there or
     /// on a block behind it; then `kept`, the material behind the walls, given back. `None`
     /// where a step gives nothing.
@@ -141,13 +142,12 @@ impl Rounds<'_> {
                 out = blocked;
             }
         }
-        let tolerance = self.ends.iter().map(|e| e.tolerance).fold(0.0, f64::max);
-        if !self.runs_on(&out, tolerance, block)?
+        if (block && !self.runs_on(&out, block)?)
             || !blended_marked(
                 &out,
                 self.mids,
                 None,
-                tolerance,
+                self.tolerance(),
                 Blend::Round,
                 self.size,
                 self.options,
@@ -176,7 +176,8 @@ impl Rounds<'_> {
     /// Whether the edges of `body` through the points are the picked edges without a gap, up to
     /// the old vertex of each end, or, with `block`, there or on to its block: they leave off at
     /// as many vertices as the picked edges did, and those are among them.
-    fn runs_on(&self, body: &Body, tolerance: f64, block: bool) -> Result<bool> {
+    fn runs_on(&self, body: &Body, block: bool) -> Result<bool> {
+        let tolerance = self.tolerance();
         with_body("blend_ending_across_wall", body, |k, b| {
             let mut picked = Vec::new();
             for p in self.mids {
