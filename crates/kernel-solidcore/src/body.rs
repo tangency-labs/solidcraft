@@ -3626,7 +3626,8 @@ impl Body {
 
     /// Identity of the slot that would be integrated if [`crate::measure_mass`] ran now (a lazily
     /// moved copy's is its source's), or `None` when nothing is left to integrate or the body is
-    /// not SMLib's to measure.
+    /// not SMLib's to measure. Never waits: a slot another thread holds counts as not cached, so
+    /// a cancelled batch is not kept behind that thread's integration.
     pub(crate) fn cold_mass_key(&self) -> Option<usize> {
         if !self.caches_smlib_mass() || self.has_cached_mass() {
             return None;
@@ -3636,7 +3637,11 @@ impl Body {
             Some(lazy) => lazy.source_mass(),
             None => &b.mass,
         };
-        let cold = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner).values.is_none();
+        let cold = match cell.try_lock() {
+            Ok(slot) => slot.values.is_none(),
+            Err(std::sync::TryLockError::Poisoned(slot)) => slot.into_inner().values.is_none(),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+        };
         cold.then(|| std::sync::Arc::as_ptr(cell) as usize)
     }
 
@@ -3686,10 +3691,11 @@ impl Body {
         self.bounds.lock().ok().is_some_and(|g| g.is_some())
     }
 
-    /// Whether [`crate::measure_mass`] has a populated SMLib mass-properties cache entry.
+    /// Whether [`crate::measure_mass`] has a populated SMLib mass-properties cache entry. Never
+    /// waits: `false` while another thread holds the slot.
     #[doc(hidden)]
     pub fn has_cached_mass(&self) -> bool {
-        self.mass.lock().ok().is_some_and(|g| g.values.is_some())
+        self.mass.try_lock().ok().is_some_and(|g| g.values.is_some())
     }
 
     /// Cached SMLib mass properties `(volume, area, centroid)` if already measured on this record.

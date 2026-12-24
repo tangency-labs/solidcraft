@@ -1048,6 +1048,20 @@ mod tests {
         assert!((m.centroid - (first.centroid + Vec3::new(12.0, -4.0, 3.0))).len() < 1e-9);
     }
 
+    /// The keys that order a batch are read before it looks for cancellation, so they never wait
+    /// for a slot another thread is integrating into: a held slot counts as not cached. The slot
+    /// is held by this thread here, so a read that waited for it could not return.
+    #[test]
+    fn a_held_mass_slot_counts_as_not_cached() {
+        let post = cylinder(Vec3::ZERO, Vec3::Z, 2.0, 10.0).unwrap();
+        measure_mass(&post).unwrap();
+        assert!(post.has_cached_mass() && post.cold_mass_key().is_none());
+        let held = post.mass.lock().unwrap();
+        assert!(!post.has_cached_mass());
+        assert!(post.cold_mass_key().is_some());
+        drop(held);
+    }
+
     /// The exact inertia comes from the integration that measures the volume: asking for it
     /// fills the mass cache too, clones share it, and a rigid move clears it, as the turn turns
     /// the tensor. A cylinder of radius 2 and height 10 has its closed-form moments about its
