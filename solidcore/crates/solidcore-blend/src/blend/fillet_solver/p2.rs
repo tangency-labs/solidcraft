@@ -2345,12 +2345,17 @@ impl FilletSolver {
         }
 
         // create surface of revolution
-        let mut torus = SurfOfRevolution::create_canonical(
+        // Not upstream (#31451): with the tolerance a rail point was put on the axis within
+        // above. Such a point is on the axis only to rounding (1e-11 at 5e4 from the origin),
+        // and a frame facing it took its direction from that rounding: its axis leaned by up to
+        // 4e-6, and the pole of a corner between equal rounds became a circle 2e-5 across.
+        let mut torus = SurfOfRevolution::create_canonical_off_axis(
             k,
             Curve::from(arc),
             origin,
             axis_of_revolution,
             false,
+            center_tol,
         )?;
 
         // extend the torus uvDomain as needed
