@@ -3115,7 +3115,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             s.flush_deferred_edits();
             let before = s.model.state_before(id);
             nf.face_names = solidcraft_doc::face_point_names(&s.doc, &before, &nf.kind, nf.component)?;
-            nf.sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &before, &nf.kind, &nf.face_names);
+            nf.sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &before, &nf.kind, &nf.face_names, nf.component);
             nf.plain_face_names = false;
             nf.piece_face_names = false;
         }

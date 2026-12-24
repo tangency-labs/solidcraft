@@ -2731,9 +2731,41 @@ fn halfway(b: &ModelBody, face: usize, [a, c]: [Vec3; 2]) -> Option<usize> {
 /// and the points on them, two of each a sheet. `None` where no pair of them has it, or several
 /// have, or its walls have no names.
 pub(crate) fn midsurface_walls_of(st: &ModelState, body: Option<&str>, name: &str, (walls, now): (&[String], &[Vec3])) -> Option<[String; 2]> {
+    let (b, face) = numbered_sheet(st, body, name)?;
+    walls_beside(b, face, (walls, now))
+}
+
+/// The sheet that has the number in `name` now, on its body.
+fn numbered_sheet<'a>(st: &'a ModelState, body: Option<&str>, name: &str) -> Option<(&'a ModelBody, usize)> {
     let (_, b, sheets) = sheets_beside(st, body, name)?;
     let names = naming::names(b);
-    let face = sheets.into_iter().find(|&f| names.faces.get(f).is_some_and(|own| own == name))?;
+    sheets.into_iter().find(|&f| names.faces.get(f).is_some_and(|own| own == name)).map(|face| (b, face))
+}
+
+/// The two walls of the sheet that the pick `name` at `p` is on, in a design that does not say
+/// ([`midsurface_sheet_by_walls`]), and whether another sheet could be the one picked. `None` where
+/// neither the walls nor the point on the numbered sheet tells.
+pub(crate) fn midsurface_walls_in_use(
+    st: &ModelState,
+    body: Option<&str>,
+    name: &str,
+    p: Vec3,
+    (saved, walls): (&[Vec3], &[String]),
+    now: &[Vec3],
+) -> Option<([String; 2], bool)> {
+    let (b, face, unsure) = match midsurface_sheet_by_walls(st, body, name, p, (saved, walls), now) {
+        Some((hit, doubtful)) => (st.bodies.get(hit.body)?, hit.face, doubtful),
+        None => {
+            let (b, face) = numbered_sheet(st, body, name)?;
+            b.body.point_lies_on_face(face, p, saved_point_tolerance(b)).ok().flatten()?;
+            (b, face, false)
+        }
+    };
+    Some((walls_beside(b, face, (walls, now))?, unsure))
+}
+
+/// The two walls that the sheet `face` of `b` lies halfway between ([`midsurface_walls_of`]).
+fn walls_beside(b: &ModelBody, face: usize, (walls, now): (&[String], &[Vec3])) -> Option<[String; 2]> {
     let of_sheet = walls.as_chunks::<2>().0.iter().zip(now.as_chunks::<2>().0);
     let of_sheet: Vec<(usize, &[String; 2])> = of_sheet.filter_map(|(walls, at)| Some((halfway(b, face, *at)?, walls))).collect();
     let most = of_sheet.iter().map(|(across, _)| *across).max()?;

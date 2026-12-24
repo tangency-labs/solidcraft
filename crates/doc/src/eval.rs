@@ -30390,7 +30390,7 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
             if let Some(hit) =
                 kept.and_then(|kept| crate::name_lookup::midsurface_sheet_between(input, body, n, from, &kept.walls, (&maker.face_names, now)))
             {
-                return Some(((hit, false), maker));
+                return Some(((hit, kept.is_some_and(|kept| kept.unsure)), maker));
             }
             let found = crate::name_lookup::midsurface_sheet_by_walls(input, body, n, from, (&maker.kind.face_points(), &maker.face_names), now)?;
             Some((found, maker))
@@ -40828,17 +40828,50 @@ fn slot_face_name(kind: &FeatureKind, slot: usize, st: &ModelState, p: Vec3) -> 
 }
 
 /// The walls of each sheet of a Midsurface that `kind`'s face points pick ([`Feature::sheet_walls`]),
-/// by the faces' `names` ([`face_point_names`]), as the model `st` before the feature has them.
-pub fn sheet_walls(doc: &Document, st: &ModelState, kind: &FeatureKind, names: &[String]) -> Vec<crate::SheetWalls> {
-    let picks = kind.face_points();
-    let walls = |(slot, (at, name)): (usize, (&Vec3, &String))| {
+/// by the faces' `names` ([`face_point_names`]), as the model `st` before the feature has them. The
+/// feature is of component `comp`.
+pub fn sheet_walls(doc: &Document, st: &ModelState, kind: &FeatureKind, names: &[String], comp: u64) -> Vec<crate::SheetWalls> {
+    each_sheet_pick(doc, st, kind, names, comp, |input, body, name, _, maker, now| {
+        crate::name_lookup::midsurface_walls_of(input, body, name, (&maker.face_names, now)).map(|walls| (walls, false))
+    })
+}
+
+/// The walls of the sheets that `f` picks without saying their walls ([`Feature::sheet_walls`]): a
+/// design saved before that. They are those of the sheets in use, in the model `st` before `f`.
+pub fn sheet_walls_in_use(doc: &Document, st: &ModelState, f: &Feature) -> Vec<crate::SheetWalls> {
+    each_sheet_pick(doc, st, &f.kind, &f.face_names, f.component, |input, body, name, at, maker, now| {
+        if f.sheet_walls.iter().any(|w| w.face == name && w.at == at) {
+            return None;
+        }
+        crate::name_lookup::midsurface_walls_in_use(input, body, name, at, (&maker.kind.face_points(), &maker.face_names), now)
+    })
+}
+
+/// `walls` of each of `kind`'s face points that picks a sheet of a Midsurface, given the state it is
+/// looked up in, its body and name, the point, the Midsurface and where that has its walls.
+fn each_sheet_pick(
+    doc: &Document,
+    st: &ModelState,
+    kind: &FeatureKind,
+    names: &[String],
+    comp: u64,
+    walls: impl Fn(&ModelState, Option<&str>, &str, Vec3, &Feature, &[Vec3]) -> Option<([String; 2], bool)>,
+) -> Vec<crate::SheetWalls> {
+    let maker = |name: &str| {
         let id = crate::name_lookup::numbered_face_feature(name)?;
-        let maker = doc.feature(id).filter(|m| matches!(m.kind, FeatureKind::SurfaceMidsurface { .. }))?;
-        let body = kind.face_slot_body(slot).or_else(|| kind.face_body());
-        let walls = crate::name_lookup::midsurface_walls_of(st, body, name, (&maker.face_names, st.named_faces.get(&id)?))?;
-        Some(crate::SheetWalls { face: name.clone(), at: *at, walls })
+        doc.feature(id).filter(|m| matches!(m.kind, FeatureKind::SurfaceMidsurface { .. }))
     };
-    picks.iter().zip(names).enumerate().filter_map(walls).collect()
+    if !names.iter().any(|name| maker(name).is_some()) {
+        return Vec::new();
+    }
+    let Ok(input) = face_point_state(doc, st, kind, comp) else { return Vec::new() };
+    let pick = |(slot, (at, name)): (usize, (&Vec3, &String))| {
+        let maker = maker(name)?;
+        let body = kind.face_slot_body(slot).or_else(|| kind.face_body());
+        let (walls, unsure) = walls(&input, body, name, *at, maker, st.named_faces.get(&maker.id)?)?;
+        Some(crate::SheetWalls { face: name.clone(), at: *at, walls, unsure })
+    };
+    kind.face_points().iter().zip(names).enumerate().filter_map(pick).collect()
 }
 
 /// The names of the faces a feature's face points lie on (empty where none), found in

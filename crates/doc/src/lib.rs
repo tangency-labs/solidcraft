@@ -342,7 +342,6 @@ pub use eval::same_extrude_from_face;
 pub use eval::second_side;
 pub use eval::select_profiles;
 pub use eval::shaft_radius_at;
-pub use eval::sheet_walls;
 pub use eval::sketch_hole_direction;
 pub use eval::sketch_line_plane;
 pub use eval::spline_start_at;
@@ -380,6 +379,7 @@ pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, 
 pub use eval::{installation_now, solved_shape};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
 pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};
+pub use eval::{sheet_walls, sheet_walls_in_use};
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
 pub use lineage::SplitBody;

@@ -7336,6 +7336,10 @@ pub struct SheetWalls {
     pub face: String,
     pub at: Vec3,
     pub walls: [String; 2],
+    /// The walls are of the sheet in use, and another could be the one picked: found as an older
+    /// design opened. The feature says so until its sheet is picked again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsure: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -7437,8 +7441,9 @@ pub struct Feature {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub section_face_order: bool,
     /// The two walls that each picked sheet of a Midsurface lies halfway between (#39192): its number
-    /// can be another sheet's after an edit. Set when the sheet is picked; a pick without it (saved
-    /// before then) is found by its number, its point and the Midsurface's own picks.
+    /// can be another sheet's after an edit. Set when the sheet is picked, and for a design saved
+    /// before then, whose picks are found by number, point and the Midsurface's own picks, as it
+    /// opens.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sheet_walls: Vec<SheetWalls>,
     /// A Tab and Slot's plates keep the face history of the cuts that made them (#26957), so a
