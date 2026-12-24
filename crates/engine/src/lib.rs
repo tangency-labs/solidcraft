@@ -6233,7 +6233,7 @@ impl Session {
         let mut mapped = if world_picks { frames::prepare_world_picks(self, spec.id, params)? } else { None };
         let _copy_context = world_picks.then(|| frames::copy_context(spec.id, mapped.as_mut()));
         let params = mapped.as_ref().unwrap_or(params);
-        let parameters_before = (outermost && spec.id.starts_with("parameters.")).then(|| before.doc.clone());
+        let parameters_before = (outermost && spec.id.starts_with("parameters.")).then(|| (before.doc.clone(), self.revision));
         let journal_form = outermost && self.crash_journal && crash::enabled();
         let form_replay_before = journal_form.then(|| self.form_replay_revision()).flatten();
         if outermost {
@@ -6682,7 +6682,10 @@ impl Session {
             crash::command_done(self.crash_journal, changed, &before, &self.doc, (spec.id, given, seed), failed.map_or(Ok(()), Err));
         }
         // The design as the command leaves it, with what its refresh and body-name pinning stored.
-        if let Some(before) = parameters_before.filter(|_| result.is_ok()) {
+        // One refused, or given the value it had, evaluated the design again and left it as it was.
+        if let Some((before, revision)) = parameters_before
+            && self.revision != revision
+        {
             self.parameter_edits.note(&before, &self.doc);
         }
         // An operation's or a failure's time, and the failure's kind (never its message).
@@ -7439,8 +7442,9 @@ impl Session {
     ///
     /// The design's parameters may have changed while the editor was open: one added for the edit
     /// the user is making (#9223), or one given another value (#38464). The edit is then computed
-    /// on the design with its parameters as they are now. Every other change leaves the editor
-    /// stale, and the edit is refused.
+    /// on the design with its parameters as they are now. The commands still say what the edited
+    /// feature gets: its own input changed in the parameters list takes the value the editor
+    /// shows. Every other change leaves the editor stale, and the edit is refused.
     pub fn compute_editor_commands(self, commands: &[(String, Value)], source: &Session, original: Session) -> Result<ComputedCommands> {
         let unchanged = self.same_document_context(source);
         if !unchanged && !self.same_editor_context_with_changed_parameters(source) {
@@ -7692,20 +7696,25 @@ impl Session {
             && self.active_component == source.active_component
             && self.active_occurrence_path == source.active_occurrence_path
             && self.pending_moves == source.pending_moves
-            && match (&self.forms_prototype, &source.forms_prototype) {
-                (None, None) => true,
-                (Some(a), Some(b)) => a.same_authoring_source(b),
-                _ => false,
-            }
+            && self.same_form_draft(source)
             && self.pending_move_records == source.pending_move_records
             && self.pending_joint_bases == source.pending_joint_bases
     }
 
+    fn same_form_draft(&self, source: &Session) -> bool {
+        match (&self.forms_prototype, &source.forms_prototype) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.same_authoring_source(b),
+            _ => false,
+        }
+    }
+
     /// The editor's context is the one it was opened in, and only parameters changed since: the
     /// design gained some (#9223), or the parameter commands changed them (#38464: a new value,
-    /// another name, a comment, one deleted). They are the user's edits outside the editor, which
-    /// carries them into the design it closes on ([`Self::with_changed_parameters`]). Every other
-    /// change leaves the editor stale.
+    /// another name, a comment, one deleted) or left the design as it was (a value refused, or the
+    /// one it had). They are the user's edits outside the editor, which carries them into the
+    /// design it closes on ([`Self::with_changed_parameters`]). Every other change leaves the
+    /// editor stale.
     fn same_editor_context_with_changed_parameters(&self, source: &Session) -> bool {
         self.document_id == source.document_id
             && self.ids.seed() == source.ids.seed()
@@ -7718,6 +7727,7 @@ impl Session {
             && self.pending_moves == source.pending_moves
             && self.pending_move_records == source.pending_move_records
             && self.pending_joint_bases == source.pending_joint_bases
+            && self.same_form_draft(source)
             && self
                 .revision
                 .checked_sub(source.revision)
@@ -7806,6 +7816,13 @@ impl Session {
         self.selection = selection;
         self.selection_all_bodies = all_bodies;
         Ok(())
+    }
+
+    /// Drop a feature editor without putting its design back, when the feature it edits is gone:
+    /// the design stays as it is now, and only the steps taken in the editor are put back to the
+    /// complete design ([`Self::restore_editor`] does both).
+    pub fn discard_editor(&mut self, source: &Session, original: &Session) {
+        self.restore_editor_history(&source.doc, source.copied_at, &original.doc);
     }
 
     /// Hide/show steps and parameter changes made in an editor belong to the complete design, not
@@ -9046,13 +9063,14 @@ impl ParameterEdits {
         self.0.iter().any(|known| std::sync::Weak::as_ptr(known) == Arc::as_ptr(doc))
     }
 
-    /// A parameter command took the design from `before` to `after`.
+    /// A parameter command took the design from `before` to `after`, the same one when it was
+    /// refused or changed nothing.
     fn note(&mut self, before: &Arc<Document>, after: &Arc<Document>) {
-        if Arc::ptr_eq(before, after) {
-            return;
-        }
         if !self.holds(before) {
             self.0 = vec![Arc::downgrade(before)];
+        }
+        if Arc::ptr_eq(before, after) {
+            return;
         }
         self.0.retain(|known| known.strong_count() > 0);
         self.0.push(Arc::downgrade(after));

@@ -242,7 +242,23 @@ fn a_parameter_value_changed_under_an_open_editor_keeps_ok_cancel_and_undo() {
     }
 }
 
-// The same while the editor is still being prepared: it opens on the new value, and Cancel does
+// Deleting the edited feature drops its editor. The delete's undo step was taken on the editor's
+// rollback with the new value, and has to bring back the whole design (#38464).
+#[test]
+fn deleting_the_edited_feature_after_a_parameter_change_undoes_to_the_whole_design() {
+    let mut h = made_by_a_parameter();
+    open(&mut h);
+    h.app.run("parameters.change", json!({"name":"thickness","expression":"15 mm"})).unwrap();
+    h.app.run("timeline.delete", json!({"feature":"Depth"})).unwrap();
+    h.frames(8);
+    assert!(h.app.dialog.is_none() && h.app.editing_state.is_none());
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_whole(&h, 15.0, "the delete undone");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_whole(&h, 10.0, "the value undone");
+}
+
+// A value changed while the editor is still being prepared: it opens on the new value, and Cancel does
 // not bring the old one back.
 #[test]
 fn a_parameter_value_changed_while_the_editor_opens_is_kept() {

@@ -749,12 +749,68 @@ fn a_parameter_value_undone_while_the_editor_is_open_allows_cancel() {
     assert_editor_volume(&mut session, 9025.0);
 }
 
-/// #38464: another edit of the design, before or after the parameter's, leaves the editor stale.
+/// #38464: a value the parameter cannot take, or the one it already has, leaves the design as it
+/// was: no undo step, and OK and Cancel close the editor as if nothing had been typed.
+#[test]
+fn a_refused_or_unchanged_parameter_value_keeps_the_editor() {
+    for (value, accepted) in [("5 deg", false), ("10 mm", true)] {
+        for ok in [true, false] {
+            let (mut session, source, original, commands) = parameter_editor();
+            let history = session.undo.len();
+            let changed = session.execute("parameters.change", &json!({"name":"thickness","expression":value}));
+            assert_eq!(changed.is_ok(), accepted, "{value}");
+            assert!(Arc::ptr_eq(&session.doc, &source.doc), "{value} leaves the design as it was");
+            assert!(!session.same_document_context(&source), "{value} evaluated the design again, which is what closed the editor off");
+            assert_eq!(session.undo.len(), history);
+            if ok {
+                let prepared =
+                    session.scratch().compute_editor_commands(&commands, &source, original).unwrap_or_else(|e| panic!("OK after {value}: {e}"));
+                session.accept_commands(prepared).unwrap();
+                // 24 + 600 x 20 + 1.
+                assert_editor_volume(&mut session, 12025.0);
+                session.execute("edit.undo", &json!({})).unwrap();
+            } else {
+                session.restore_editor(&source, original).unwrap_or_else(|e| panic!("Cancel after {value}: {e}"));
+            }
+            assert_eq!(session.undo.len(), history);
+            assert_editor_volume(&mut session, 6025.0);
+        }
+    }
+}
+
+/// #38464: the edited feature's own input can be changed in the parameters list too. OK applies
+/// what the editor shows, over the list's value; Cancel keeps the list's value.
+#[test]
+fn the_edited_features_own_input_changed_in_the_list_gives_way_to_ok_only() {
+    for ok in [true, false] {
+        let (mut session, source, original, mut commands) = parameter_editor();
+        let (input, ..) = session.doc.all_param_exprs().into_iter().find(|(_, expression, _)| expression == "thickness").unwrap();
+        session.execute("parameters.change", &json!({"name":input,"expression":"15 mm"})).unwrap();
+        if ok {
+            commands[0].1["params"]["distance"] = json!("20 mm");
+            let prepared = session.scratch().compute_editor_commands(&commands, &source, original).unwrap();
+            session.accept_commands(prepared).unwrap();
+            // 24 + 600 x 20 + 1.
+            assert_editor_volume(&mut session, 12025.0);
+            session.execute("edit.undo", &json!({})).unwrap();
+        } else {
+            session.restore_editor(&source, original).unwrap();
+        }
+        // 24 + 600 x 15 + 1.
+        assert_editor_volume(&mut session, 9025.0);
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_editor_volume(&mut session, 6025.0);
+    }
+}
+
+/// #38464: another edit of the design, before or after the parameter's, leaves the editor stale,
+/// and so does a Form started meanwhile.
 #[test]
 fn a_parameter_value_does_not_make_a_stale_editor_current() {
     let value = ("parameters.change", json!({"name":"thickness","expression":"15 mm"}));
     let cube = ("solid.box", json!({"corner":[-30,0,0],"length":1,"width":1,"height":1}));
-    for steps in [[&value, &cube], [&cube, &value]] {
+    let form = ("form.prototype.create", json!({"primitive":"box","size":10,"segments":[1,1,1],"levels":1}));
+    for steps in [[&value, &cube], [&cube, &value], [&value, &form]] {
         let (mut session, source, original, commands) = parameter_editor();
         for (id, params) in steps {
             session.execute(id, params).unwrap();
