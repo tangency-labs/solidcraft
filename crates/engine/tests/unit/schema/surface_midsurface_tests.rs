@@ -414,86 +414,6 @@ fn crossing_ribs_on_a_floor_list_two_tees_and_a_cross() {
     assert!(!warning.contains("a joint"), "{warning}");
 }
 
-/// A plate 100 x 60 x 4 with `ribs` on top, each (x, y, length along x, length along y), 20 tall.
-fn ribbed_plate(ribs: &[[f64; 4]]) -> Session {
-    let mut commands = vec![("solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 4, "body_name": "Part"}))];
-    for [x, y, l, w] in ribs {
-        commands.push(("solid.box", json!({"corner": [x, y, 4], "length": l, "width": w, "height": 20, "operation": "join", "targets": ["Part"]})));
-    }
-    design(&commands)
-}
-
-/// #37954: a rib 3 thick that starts at the plate's edge and stops short was refused ("Face has
-/// Coincident Edges"): both edges of its foot are moved onto its halfway plane, a slit in the
-/// plate's outline. The plate's sheet is whole under it, 100 x 60 at z = 2, and the rib's is its
-/// length by 22 (z = 2 to 24), each checked face by face. The rib that starts at no edge, and the
-/// one from edge to edge, are as they were. So are the plate and rib as bodies of their own.
-#[test]
-fn a_rib_that_starts_at_the_plates_edge_and_stops_short_builds() {
-    let rib = |y0: f64, y1: f64| [48.5, y0, 3.0, y1 - y0];
-    // A rib along x from the end of one along y: its sheet starts at x = 50, and the first one's
-    // ends at its halfway plane, y = 38.5.
-    let bent = [rib(0.0, 40.0), [51.5, 37.0, 27.0, 3.0]];
-    let cases: [(&str, &[[f64; 4]], f64, bool); 7] = [
-        ("from y = 0", &[rib(0.0, 40.0)], 40.0 * 22.0, true),
-        ("from y = 60", &[rib(20.0, 60.0)], 40.0 * 22.0, true),
-        ("one from each side", &[rib(0.0, 20.0), rib(40.0, 60.0)], 40.0 * 22.0, true),
-        ("two from one side", &[[28.5, 0.0, 3.0, 40.0], [58.5, 0.0, 3.0, 30.0]], 70.0 * 22.0, true),
-        ("bent", &bent, (38.5 + 28.5) * 22.0, true),
-        ("from no edge", &[rib(10.0, 50.0)], 40.0 * 22.0, false),
-        ("edge to edge", &[rib(0.0, 60.0)], 60.0 * 22.0, false),
-    ];
-    for (what, ribs, standing, slit) in cases {
-        for stitch in [true, false] {
-            let mut s = ribbed_plate(ribs);
-            let p = json!({"body": "Part", "max_thickness": 7, "body_name": "Mid", "stitch": stitch});
-            let reply = s.execute("surface.midsurface", &p).unwrap_or_else(|e| panic!("{what}, stitch {stitch}: {e}"));
-            let state = s.model.state();
-            let (mut flat, mut upright) = (0.0, 0.0);
-            for b in state.bodies.iter().filter(|b| b.name.starts_with("Mid")) {
-                assert_eq!(solidcraft_kernel::failing_check(&b.body), Ok(solidcraft_kernel::Checked::Passed), "{what}, stitch {stitch}, {}", b.name);
-                let area = solidcraft_kernel::measure(&b.body).unwrap_or_else(|e| panic!("{e}")).area;
-                let boxes = b.body.face_boxes().unwrap_or_else(|| panic!("{what}: {} has no boxes", b.name));
-                let level: f64 = boxes
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, x)| x.max.z - x.min.z < 1e-3)
-                    .filter_map(|(f, _)| b.body.face_area(f).unwrap_or_else(|e| panic!("{e}")))
-                    .sum();
-                flat += level;
-                upright += area - level;
-            }
-            assert!((flat - 6000.0).abs() < 1e-6, "{what}, stitch {stitch}: the plate's sheet is {flat}");
-            assert!((upright - standing).abs() < 1e-6, "{what}, stitch {stitch}: the ribs' sheets are {upright}, not {standing}");
-            let warning = reply.get("warning").and_then(Value::as_str).unwrap_or_default();
-            assert_eq!(warning.contains("stops inside it: the two lie together there, but are not sewn"), slit, "{what}: {warning}");
-        }
-    }
-}
-
-/// The plate's side is one edge again where the rib starts on it: extending it by 5 beside the rib
-/// moves all of it, 100 x 5 more, as on the plate whose rib touches no edge.
-#[test]
-fn a_plates_side_extends_whole_past_the_rib_that_starts_on_it() {
-    for ribs in [[48.5, 0.0, 3.0, 40.0], [48.5, 10.0, 3.0, 40.0]] {
-        for x in [25.0, 90.0] {
-            let mut s = ribbed_plate(&[ribs]);
-            let p = json!({"body": "Part", "max_thickness": 7, "body_name": "Mid", "stitch": false});
-            s.execute("surface.midsurface", &p).unwrap_or_else(|e| panic!("{e}"));
-            let areas = |s: &Session| -> Vec<(String, f64)> {
-                let state = s.model.state();
-                let area = |b: &solidcraft_kernel::Body| solidcraft_kernel::measure(b).unwrap_or_else(|e| panic!("{e}")).area;
-                state.bodies.iter().filter(|b| b.name.starts_with("Mid")).map(|b| (b.name.clone(), area(&b.body))).collect()
-            };
-            let plate = areas(&s).into_iter().find(|(_, a)| (a - 6000.0).abs() < 1e-6).map(|(name, _)| name);
-            let plate = plate.unwrap_or_else(|| panic!("no sheet of 6000: {:?}", areas(&s)));
-            s.execute("surface.extend", &json!({"body": plate, "edges": [[x, 0, 2]], "distance": 5})).unwrap_or_else(|e| panic!("{e}"));
-            let after = areas(&s);
-            assert!(after.iter().any(|(name, a)| *name == plate && (a - 6500.0).abs() < 1e-6), "{ribs:?}, picked at {x}: {after:?}");
-        }
-    }
-}
-
 /// A floor 100 x 100 x 4 with its four outer corners rounded (radius 5) and a rib 3 thick and 20
 /// tall from x = -20 to 20 standing on its middle. The floor's sheet has curved edges in its
 /// outline, and joint lines are read from straight outlines only: the meeting is listed `unread`,
@@ -1147,25 +1067,40 @@ fn a_square_tee_saved_by_0_67_0_reopens_unchanged() {
     assert!(warning.is_empty(), "{warning}");
 }
 
-/// `midsurface-short-rib-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: a plate
-/// 100 x 60 x 4 and a rib 3 thick and 20 tall from its edge y = 0 to y = 40, with
-/// `surface.midsurface` at `stitch` off, which 0.69.0 built with a slit in the plate's sheet
-/// (#37954). It opens as it was saved; the plate rebuilt here is the same 6000 mm² without the
-/// slit, and passes the kernel's check.
+/// #39192: designs the SolidCraft 0.70.0 release CLI saved, each a plate 110 x 60 x 4 (halfway
+/// plane z = 2) with a rib 2 thick, 20 high and 40 long from its edge at x = 30, its midsurface,
+/// and an Offset by 5 of every sheet, `Off0` on. The plate has a slit under the rib, and the
+/// Offsets pick a sheet by its number. Rebuilt here, the sheets have the slit and those numbers
+/// again, so each Offset is of the sheet it was drawn on, and nothing came out differently: the
+/// plate 5 up at z = 7, a rib's sheet (22 high, z = 2 to 24) 5 to the side. The second design has another rib
+/// right across at x = 70, which parts the plate at x = 71.
 #[test]
-fn a_plate_saved_by_0_69_0_with_a_slit_under_its_rib_rebuilds_whole() {
-    let mut opened = open_saved("midsurface-short-rib-0.69.0.sc");
-    let check = |s: &Session| solidcraft_kernel::failing_check(&s.model.state().body("Mid").unwrap_or_else(|| panic!("no body Mid")).body);
-    let (area, warning) = saved_mid(&opened);
-    assert!((area - 6000.0).abs() < 1e-6 && warning.is_empty(), "shown as saved: {area}, {warning}");
-    assert!(matches!(check(&opened), Ok(solidcraft_kernel::Checked::Failed(_))), "the saved plate has the slit");
-    let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently") && said.contains("Mid"), "{said}");
-    opened.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{e}"));
-    let (area, warning) = saved_mid(&opened);
-    assert!((area - 6000.0).abs() < 1e-6, "rebuilt: {area}");
-    assert!(warning.contains("stops inside it"), "{warning}");
-    assert_eq!(check(&opened), Ok(solidcraft_kernel::Checked::Passed));
+fn offsets_saved_by_0_70_0_stay_on_their_sheets_beside_a_rib_that_stops_short() {
+    type Sheet = (f64, [f64; 3]);
+    let one: &[Sheet] = &[(110.0 * 60.0, [55.0, 30.0, 7.0]), (40.0 * 22.0, [26.0, 20.0, 13.0])];
+    let two: &[Sheet] =
+        &[(60.0 * 22.0, [76.0, 30.0, 13.0]), (39.0 * 60.0, [90.5, 30.0, 7.0]), (71.0 * 60.0, [35.5, 30.0, 7.0]), (40.0 * 22.0, [26.0, 20.0, 13.0])];
+    for (fixture, sheets) in [("midsurface-one-rib-offsets-0.70.0.sc", one), ("midsurface-two-ribs-offsets-0.70.0.sc", two)] {
+        let mut opened = open_saved(fixture);
+        let shown = |s: &Session, when: &str| {
+            for (i, (area, [x, y, z])) in sheets.iter().enumerate() {
+                let state = s.model.state();
+                let off = state.body(&format!("Off{i}")).unwrap_or_else(|| panic!("{fixture}, {when}: no body Off{i}"));
+                let m = solidcraft_kernel::measure(&off.body).unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!(off.body.face_count(), 1, "{fixture}, {when}: Off{i}");
+                let (_, at) = off.body.face_centroid(0).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("no face"));
+                assert!((m.area - area).abs() < 1e-6, "{fixture}, {when}: Off{i} is {} mm², not {area}", m.area);
+                let off_by = (at.x - x).abs().max((at.y - y).abs()).max((at.z - z).abs());
+                assert!(off_by < 1e-6, "{fixture}, {when}: Off{i} is at {at:?}");
+            }
+        };
+        shown(&opened, "opened");
+        let said = opened.settle_recheck(true);
+        assert!(said.is_empty(), "{fixture}: {said:?}");
+        shown(&opened, "after the recheck");
+        opened.execute("timeline.compute_all", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+        shown(&opened, "rebuilt");
+    }
 }
 
 /// #24285: a hopper, a 60 x 60 square drawn on z = 0 and extruded 30 up with its sides tapered 20

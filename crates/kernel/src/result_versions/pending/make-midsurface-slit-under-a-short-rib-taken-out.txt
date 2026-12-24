@@ -1,0 +1,1 @@
+make: Midsurface leaves the slit in a plate's sheet under a rib that starts at its edge and stops short again, as in 0.71.0, so an Offset saved on the plate stays on it (#39192)
