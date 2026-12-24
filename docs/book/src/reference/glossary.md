@@ -670,7 +670,8 @@ Each edit gives the entry a new revision. A library folder holds one file per en
 name is only a label.
 
 - **In SolidCraft:** `solidcraft_io::library::Listed` and the catalog's `Entry` (`id`, `revision`,
-  `provenance`, `definition`); the `materials/` and `appearances/` folders of a library folder.
+  `provenance`, `definition`); the `materials/` and `appearances/` folders of a library folder, where a
+  material can also be a card file (`id`, `look`, `card`).
 - **Don't use:** item, record, preset (a starter appearance's own word).
 - **Elsewhere:** library material, library appearance, asset.
 - **For translators:** one thing kept in a library; not a line of a list or a table.
@@ -1365,7 +1366,10 @@ A point of a Form where more or fewer than four patches meet, or more than three
 boundary.
 
 - **In SolidCraft:** Check Form CAD (`form.prototype.validate`) sorts the fitted patches' seams by
-  whether they run beside or end at one (`beside_star_point`, `ending_at_star_point`).
+  whether they run beside or end at one (`beside_star_point`, `ending_at_star_point`). On a
+  T-spline Surface, an inner cage point where 3, or 5 and more, charts meet: `surface.tspline`
+  with `sides` makes one, `surface.tspline.net` lists them (`stars`), and the cage editor's Split
+  Round Star Point and Merge Round Star Point act on the rings round one.
 - **Don't use:** pole, singular point.
 - **Elsewhere:** extraordinary vertex, irregular vertex.
 - **For translators:** not a star shape or a rating star.

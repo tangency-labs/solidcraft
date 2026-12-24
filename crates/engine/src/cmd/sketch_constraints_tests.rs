@@ -2865,6 +2865,24 @@ fn over_constrain_message_names_what_the_dimension_conflicts_with() {
     assert_eq!(named(&e), want, "{e}");
 }
 
+/// #36177: a new dimension that fixed lines block names them, since Fix on a line is no
+/// constraint the list could hold. The lines are 10 apart and neither can move.
+#[test]
+fn over_constrain_message_names_the_fixed_lines_in_the_way() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[5, 5], [25, 5]], "ids": ["a"], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[5, 15], [25, 15]], "ids": ["b"], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[50, 5], [60, 15]], "ids": ["far"], "infer": false}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["a", "b", "far"], "fixed": true}));
+    let before = serde_json::to_value(sketch(&s)).unwrap();
+    let e = s.execute("sketch.dimension", &json!({"entities": ["a.start", "b.start"], "value": 30})).unwrap_err().to_string();
+    assert!(e.contains("would over-constrain the sketch"), "{e}");
+    // The dimension needs one of the two to move; the third line has nothing to do with it.
+    assert!(e.contains("; `a` (a line) and `b` (a line) are fixed, so they cannot move: Fix/Unfix releases them"), "{e}");
+    assert!(!e.contains("`far`"), "{e}");
+    assert_eq!(serde_json::to_value(sketch(&s)).unwrap(), before);
+}
+
 /// #9735: "neither entity can move … (they are fixed or fully constrained)" fired for sketches
 /// with free degrees of freedom. The refusal now lists the constraints the new one conflicts
 /// with by id, as the over-constrain message does.

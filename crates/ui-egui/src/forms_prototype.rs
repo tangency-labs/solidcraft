@@ -3236,6 +3236,27 @@ mod tests {
         assert!(handle("forms_check_cad").is_none());
     }
     #[test]
+    fn finish_form_takes_a_click_held_while_the_card_gains_rows() {
+        // A background answer can add rows between a press and its release. The card takes its
+        // column's whole height, so its foot, and the button under the pointer, stay put.
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("form.prototype.create", json!({"primitive":"box","dimensions":[20,20,20],"segments":[1,1,1],"levels":0})).unwrap();
+        settle(&mut h);
+        let finish = crate::scenario::handle_at("forms_finish").unwrap();
+        let pointer =
+            |pressed| egui::Event::PointerButton { pos: finish, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.frame_with(vec![egui::Event::PointerMoved(finish)]);
+        h.frame_with(vec![pointer(true)]);
+        // An error status is shown as two more rows of the card.
+        h.app.set_status("An exact-fit diagnostic changed the height of the status block", true);
+        h.frames(2);
+        assert_eq!(crate::scenario::handle_at("forms_finish"), Some(finish), "new rows must not move Finish Form");
+        h.frame_with(vec![pointer(false)]);
+        settle(&mut h);
+        assert!(h.app.session.forms_prototype.is_none(), "the held click finished the Form: {:?}", h.app.status);
+    }
+    #[test]
     fn the_card_takes_clicks_over_cage_points_drawn_under_it() {
         // Form mode edits in the main view, as a sketch does: the view runs under the options
         // card, and the card, drawn over it, keeps its clicks.
@@ -4701,5 +4722,94 @@ mod tests {
                 assert_eq!(a, b);
             }
         }
+    }
+
+    /// Regression test for #35053: the Edit Form transform gizmo must paint above the form
+    /// viewport, yet strictly below floating windows such as Settings/Preferences.
+    #[test]
+    fn forms_transform_gizmo_paints_below_preferences_window() {
+        fn has_ball_circle(shape: &egui::Shape, center: Pos2) -> bool {
+            match shape {
+                egui::Shape::Circle(circle) => circle.center.distance(center) < 1.5 && (circle.radius - 6.0).abs() < 0.5,
+                egui::Shape::Vec(shapes) => shapes.iter().any(|s| has_ball_circle(s, center)),
+                _ => false,
+            }
+        }
+        fn has_rect_near(shape: &egui::Shape, target: Rect, tol: f32) -> bool {
+            match shape {
+                egui::Shape::Rect(rect) => {
+                    let r = rect.rect;
+                    r.is_finite()
+                        && (r.left() - target.left()).abs() <= tol
+                        && (r.top() - target.top()).abs() <= tol
+                        && (r.right() - target.right()).abs() <= tol
+                        && (r.bottom() - target.bottom()).abs() <= tol
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().any(|s| has_rect_near(s, target, tol)),
+                _ => false,
+            }
+        }
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[20,20,1],"segments":[4,4,1],"levels":0})).unwrap();
+        h.app.cam.fov = 0.0;
+        h.app.forms_prototype.elements.insert(Element::Vertex(12));
+        selection::sync(&mut h.app);
+        h.app.forms_prototype.pick = Pick::Face;
+        h.frames(3);
+
+        let viewport_rect = h.app.viewport.rect.unwrap();
+        let proj = crate::viewport::projection(&h.app, viewport_rect);
+        let ball_world = crate::gizmo::handle_point("ball", Vec3::ZERO, 0.0).unwrap();
+        let ball = proj.to_screen(ball_world).unwrap();
+
+        // With no window open, the gizmo paints after the viewport background so it stays visible.
+        let viewport_bg_idx =
+            h.shapes.iter().position(|clipped| has_rect_near(&clipped.shape, viewport_rect, 4.0)).expect("forms viewport background must paint");
+        let gizmo_idx_open =
+            h.shapes.iter().rposition(|clipped| has_ball_circle(&clipped.shape, ball)).expect("forms transform gizmo ball must paint");
+        assert!(gizmo_idx_open > viewport_bg_idx, "gizmo must paint after the viewport background (gizmo={gizmo_idx_open}, bg={viewport_bg_idx})");
+
+        // Open Settings/Preferences over the viewport and verify it overlaps the gizmo handle.
+        h.call("ui.prefs", json!({"open": "Interface"}));
+        h.frames(3);
+        let prefs_rect = crate::scenario::rect_of("prefs:window").expect("Preferences window rect");
+        assert!(prefs_rect.contains(ball), "Preferences window {prefs_rect:?} must overlap gizmo ball {ball:?}");
+
+        let gizmo_idx =
+            h.shapes.iter().rposition(|clipped| has_ball_circle(&clipped.shape, ball)).expect("forms transform gizmo ball must still be emitted");
+        let viewport_bg_idx_prefs = h
+            .shapes
+            .iter()
+            .position(|clipped| has_rect_near(&clipped.shape, viewport_rect, 4.0))
+            .expect("forms viewport background must paint behind Preferences");
+        let prefs_bg_idx =
+            h.shapes.iter().position(|clipped| has_rect_near(&clipped.shape, prefs_rect, 8.0)).expect("Preferences window background must paint");
+        assert!(
+            gizmo_idx > viewport_bg_idx_prefs,
+            "gizmo (shape {gizmo_idx}) must still paint above viewport background (shape {viewport_bg_idx_prefs})"
+        );
+        assert!(
+            gizmo_idx < prefs_bg_idx,
+            "forms transform gizmo (shape {gizmo_idx}) must paint before Settings/Preferences window (shape {prefs_bg_idx})"
+        );
+        let top_layer = h.ctx.layer_id_at(ball).expect("layer at gizmo ball");
+        assert_eq!(top_layer.order, egui::Order::Middle, "Preferences window must own pointer events over the gizmo");
+
+        // Dragging on the occluded gizmo handle while Settings is over it must not move the form.
+        let original = h.app.session.forms_prototype.as_ref().unwrap().surface.vertices[12];
+        let z_from = crate::gizmo::handle_point("z", Vec3::ZERO, 0.0).unwrap();
+        let z_start = proj.to_screen(z_from).unwrap();
+        let z_end = proj.to_screen(z_from + Vec3::Z * (z_from.dist(original) * 0.5)).unwrap();
+        assert!(prefs_rect.contains(z_start), "Preferences window must also cover the z handle");
+        h.frame_with(vec![egui::Event::PointerMoved(z_start)]);
+        h.frame_with(crate::test_support::pointer(z_start, true));
+        h.frame_with(vec![egui::Event::PointerMoved(z_end)]);
+        h.frame_with(crate::test_support::pointer(z_end, false));
+        assert_eq!(
+            h.app.session.forms_prototype.as_ref().unwrap().surface.vertices[12],
+            original,
+            "occluded gizmo handle must not move vertex while Preferences covers it"
+        );
     }
 }

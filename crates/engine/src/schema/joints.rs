@@ -1344,7 +1344,8 @@ pub struct JointAddedResult {
     pub marker: Option<u64>,
     /// A value that starts inside its limits, not where it was given: the part moved there as it
     /// was joined; or a joint between two grounded parts that don't meet where it puts them, which
-    /// moves neither (#12867). Left out when there is none.
+    /// moves neither (#12867); or a `face` point on the border between faces: which one was taken,
+    /// and the others there. Left out when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -3034,6 +3035,10 @@ impl<'de> Deserialize<'de> for MakeJointOriginParams {
 pub struct MakeJointOriginResult {
     /// The new joint origin's name, as joints take it for a side.
     pub origin: String,
+    /// A `face` point on the border between faces: which one was taken, and the others there. Left
+    /// out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

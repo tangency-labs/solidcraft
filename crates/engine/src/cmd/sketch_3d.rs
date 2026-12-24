@@ -1344,6 +1344,9 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
     let driven = p.get("driven").and_then(Value::as_bool).unwrap_or(false);
     let driven_name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     let value = crate::params::expr(p, "value");
+    if let Some(e) = &value {
+        super::features::typed(e.as_str()).map_err(|why| bad(cmd, format!("value: {why}")))?;
+    }
     let defines = match value.as_ref().and_then(|v| solidcraft_doc::expr::definition(v.as_str())) {
         Some((name, rhs)) => {
             if rhs.is_empty() {

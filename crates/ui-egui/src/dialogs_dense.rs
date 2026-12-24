@@ -1059,15 +1059,27 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         Kind::SaveMesh(k) => enter |= crate::dialogs_save_mesh::rows(app, host, k, &mut d.inputs),
         Kind::UrdfExport(f) => enter |= crate::dialogs_urdf::rows(host, f),
         Kind::SdfExport(f) => crate::dialogs_sdf::rows(host, f),
-        Kind::StepExport { named_selections } => {
-            enter |= render(
-                host,
-                [
+        Kind::StepExport { named_selections, pmi } => {
+            let mut fields = Vec::new();
+            if app.session.named_face_selections().next().is_some() {
+                fields.push(
                     Field::toggle("named_selections", tr!(app, "step_export.named_selections"), named_selections)
                         .target("dialog:step:named_selections"),
-                    Field::content("step_names_help", crate::tool_form::Content::Note(tr!(app, "step_export.named_selections_help"))),
-                ],
-            )
+                );
+                fields.push(Field::content("step_names_help", crate::tool_form::Content::Note(tr!(app, "step_export.named_selections_help"))));
+            }
+            let has = app.session.doc.annotations.has_pmi();
+            *pmi &= has;
+            let help = if !has {
+                tr!(app, "step_export.pmi_none")
+            } else if app.session.doc.occurrences.is_empty() {
+                tr!(app, "step_export.pmi_help")
+            } else {
+                tr!(app, "step_export.pmi_components")
+            };
+            fields.push(Field::toggle("pmi", tr!(app, "step_export.pmi"), pmi).enabled(has).target("dialog:step:pmi"));
+            fields.push(Field::content("step_pmi_help", crate::tool_form::Content::Note(help)));
+            enter |= render(host, fields)
         }
         Kind::Package(f) => crate::dialogs_package::rows(host, f),
         Kind::ViewDxf { dashed, tolerance, zero_origin } => crate::dialogs_view_dxf::rows(app, host, dashed, tolerance, zero_origin),
@@ -2684,7 +2696,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::EndPlate(k) => enter |= crate::dialogs_end_plate::rows(app, host, k, &mut d.inputs, &mut d.extra, &mut d.drag_undo),
         Kind::Dogbone(k) => enter |= crate::dialogs_dogbone::rows(app, host, k, &mut d.extra),
         Kind::Pulley(k) => enter |= crate::dialogs_pulley::rows(app, host, k),
-        Kind::Tspline(k) => enter |= crate::dialogs_tspline::rows(app, host, k),
+        Kind::Tspline(k) => enter |= crate::dialogs_tspline::rows(app, host, k, &mut d.inputs),
         Kind::Generator(k) => enter |= crate::dialogs_generator::rows(app, host, k),
         Kind::Note(k) => enter |= crate::model_notes::rows(app, host, k, &d.inputs),
         Kind::ModelGdt(k) => enter |= crate::model_gdt::rows(app, host, k, &d.inputs),

@@ -50,7 +50,7 @@ fn parting_draft(s: &mut Session, p: &Value) -> Result<Value> {
     let angle = req_expr(cmd, p, "angle")?;
     super::features::check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
     // Angles evaluate to radians.
-    let degrees = s.doc.eval(&angle, Kind::Angle).map_err(|e| bad(cmd, format!("angle: {e}")))?.to_degrees();
+    let degrees = crate::cmd::features::typed_value(&s.doc, &angle, Kind::Angle).map_err(|e| bad(cmd, format!("angle: {e}")))?.to_degrees();
     if !(degrees.is_finite() && degrees > 0.0 && degrees < 45.0) {
         return Err(bad(cmd, "`angle` must be more than 0 deg and less than 45 deg"));
     }

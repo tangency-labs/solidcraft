@@ -12880,7 +12880,6 @@ mod drafts {
     /// S1767 of the public stress corpus: two touching pads, the second 0.00002
     /// taller, stay above the cylinder's top while its side drafts under their feet.
     #[test]
-    #[ignore = "S1767: the joined input fails draft's solid precondition (#18805)"]
     fn a_cylinder_with_touching_stepped_bosses_drafts_under_both() {
         all_fixes();
         let cylinder = make_cylinder([0.0; 3], 1.5, 4.0).unwrap();

@@ -5808,7 +5808,7 @@ mod tests {
     /// first guess is the edge point at the fan's middle, also off the seam.
     #[test]
     fn an_edge_support_s_foot_guess_is_on_the_edge_at_the_fan_s_middle() {
-        use crate::blend::edge_support::edge_support;
+        use crate::blend::edge_support::{edge_support, FanReach};
         use crate::curve::ellipse::Ellipse;
         use crate::geom::axis2_placement::Axis2Placement;
 
@@ -5818,9 +5818,18 @@ mod tests {
             .unwrap()
             .into();
         let ivl = Extent1d::from_min_max(0.0, 360.0);
-        let e = edge_support(&k, &curve, ivl, [Vec3::Z, Vec3::X], 0.0, 10.0, 1e-9)
-            .unwrap()
-            .unwrap();
+        let e = edge_support(
+            &k,
+            &curve,
+            ivl,
+            [Vec3::Z, Vec3::X],
+            0.0,
+            10.0,
+            1e-9,
+            FanReach::Normals,
+        )
+        .unwrap()
+        .unwrap();
         let base = &e.surface;
         let domain = base.natural_uv_domain_with_nurb(&k).unwrap();
         let mid_v = 0.5 * (domain.min().y + domain.max().y);

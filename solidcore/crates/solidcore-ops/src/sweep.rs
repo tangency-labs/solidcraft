@@ -2155,6 +2155,32 @@ pub fn match_open_space_loft_sections(
     }
 }
 
+/// The points a loft through open sections in space pairs with `point` on section `section`, one
+/// on every section, through the sections matched with `connectors` (the kernel's
+/// `sweep::loft_sections::open::space_paired_points`). `None` where there is no such point.
+///
+/// # Errors
+/// [`Error::Argument`] for a section or a fraction refused; the kernel's status for connectors it
+/// refuses ([`match_open_space_loft_sections`] names them).
+pub fn space_loft_paired_points(
+    sections: &[LoftSpaceSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<LoftSectionPoint>],
+    section: usize,
+    point: LoftSectionPoint,
+    max_segments: usize,
+) -> Result<Option<Vec<LoftSectionPoint>>> {
+    solidcore::sweep::loft_sections::open::space_paired_points(
+        sections,
+        joins,
+        connectors,
+        section,
+        point,
+        max_segments,
+    )
+    .map_err(argument_or_status)
+}
+
 /// The point of an open loft section in space nearest `point`: its piece and the fraction of
 /// that piece's own parameter (as [`match_open_space_loft_sections`] takes it), and the
 /// distance. `None` for a section with no pieces (the kernel's
@@ -2180,6 +2206,20 @@ pub fn space_loft_curve_point(
     fraction: f64,
 ) -> Option<[f64; 3]> {
     solidcore::sweep::loft_sections::open::space_curve_point(spans, fraction).map(Into::into)
+}
+
+/// The fraction (0 to 1) of a curve drawn as the spans `spans` nearest `point`, each span an
+/// equal share (the inverse of [`space_loft_curve_point`]), and the distance there. `None` for
+/// no spans (the kernel's `sweep::loft_sections::open::space_curve_fraction`).
+///
+/// # Errors
+/// [`Error::Argument`] for a point that is not finite or a span that does not evaluate.
+pub fn space_loft_curve_fraction(
+    spans: &[cad_geom::path::PathSpan],
+    point: [f64; 3],
+) -> Result<Option<(f64, f64)>> {
+    solidcore::sweep::loft_sections::open::space_curve_fraction(spans, point.into())
+        .map_err(argument_or_status)
 }
 
 /// The point of `section` as given nearest `point` (in space): its piece and the fraction of

@@ -40,7 +40,8 @@ use super::ball_regular::{ball_section_at, ball_section_from, set_ball_radius};
 use super::{FilletObject, FilletSession, SessionObjects, SolverObject};
 use crate::blend::contact_crossings::{END_CLEARANCE, END_STUB};
 use crate::blend::edge_support::{
-    edge_support, EdgeSupport, FanParameter, CURVE_TOL, LINE_SAMPLES,
+    edge_pipe_between, outward_normal_near, EdgeSupport, FanParameter, FanReach, CURVE_TOL,
+    LINE_SAMPLES,
 };
 use crate::blend::fillet_custom_solver::{OffsetSurface, SurfaceId};
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletSolverId, FilletVertexType};
@@ -60,7 +61,6 @@ use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::knots::Side as KnotSide;
-use crate::query::api_queries::face_normal_at_uv;
 use crate::surface::offset_surface::SS_UNKNOWN;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
@@ -1981,38 +1981,11 @@ fn onto_edge_roll(
     )))
 }
 
-/// The outward unit normal of `face` at the point of its surface nearest `point`, on the side of
-/// its void region; `None` where the face has no surface, the drop fails or no use of it faces
-/// a void.
+/// The pipe about `rollover.edge` as `rail`'s support, rolled off `inputs.faces[rail]` onto
+/// `rollover.face` ([`edge_pipe_between`]).
 ///
 /// # Errors
-/// Those of the drop, the topology queries and the normal's evaluation.
-fn outward_normal_near(
-    k: &Kernel,
-    target: &Brep,
-    face: FaceId,
-    point: Point3,
-) -> Result<Option<Vec3>> {
-    let Some(surface) = crate::topology::face::p2::surface(target, face)? else {
-        return Ok(None);
-    };
-    let domain = surface.natural_uv_domain_with_nurb(k)?;
-    let dropped =
-        surface.drop_point::<NoObject>(k, point, &domain, &DropPointOptions::default())?;
-    if !dropped.success {
-        return Ok(None);
-    }
-    let Some(away) = crate::blend::contact_crossings::void_faceuse(target, face)? else {
-        return Ok(None);
-    };
-    Ok(Some(
-        face_normal_at_uv(k, target, face, dropped.result_uv, away)?.value,
-    ))
-}
-
-/// The pipe about `rollover.edge` as `rail`'s support: its fan runs from the faces' outward
-/// normals at the edge's middle, the rolled-off face `inputs.faces[rail]` and `rollover.face`
-/// (`None` where a face has no surface or the drop fails), with those normals.
+/// Those of [`edge_pipe_between`].
 fn edge_pipe_support(
     k: &Kernel,
     target: &Brep,
@@ -2020,59 +1993,26 @@ fn edge_pipe_support(
     rail: usize,
     rollover: Rollover,
 ) -> Result<Option<EdgeSupport>> {
-    let Some(curve) = edge::evaluation_curve(target, rollover.edge)? else {
-        return Ok(None);
-    };
-    let ivl = edge::interval(target, rollover.edge)?;
-    let at = ivl.evaluate(0.5);
-    let middle = curve.evaluate_point(k, at)?;
     let (Some(&offset), Some(&rolled_off)) = (inputs.offsets.get(rail), inputs.faces.get(rail))
     else {
         return Ok(None);
     };
-    let mut normals = [Vec3::UNDEF; 2];
-    for (normal, face) in normals.iter_mut().zip([rolled_off, rollover.face]) {
-        let Some(n) = outward_normal_near(k, target, face, middle)? else {
-            return Ok(None);
-        };
-        *normal = n;
-    }
-    // a pipe swept about a curve that is neither a line nor a circle is asked to lie within a
-    // hundredth of the body's tolerance of the exact one ([`PIPE_FIT`])
-    let fit = target.tolerance() * PIPE_FIT;
-    let Some(support) = edge_support(k, &curve, ivl, normals, at, offset.abs(), fit)? else {
+    // proved at the edge's first use, whichever side that lies on, as before rides (#16948) had
+    // the proof at the void's side: this roll and what it leaves to other constructions stay
+    let Some(proved_at) = crate::topology::edgeuse::p1::primary_edgeuse(target, rollover.edge)?
+    else {
         return Ok(None);
     };
-    // a swept pipe is not clipped where it folds, as a torus is: the tube of the ball's radius
-    // over the faces' outward fan is proved regular all along the edge, or it is no support.
-    // The proof runs on a standing copy, as the trial that first builds this support does, so
-    // the trial and the roll it decides take the same answer.
-    if support.swept() {
-        let mut copy = target.clone_standing_for_self()?;
-        let Some(eu) = crate::topology::edgeuse::p1::primary_edgeuse(&copy, rollover.edge)? else {
-            return Ok(None);
-        };
-        let regular = probe(crate::query::tangent_edge::tube_regularity(
-            k,
-            &mut copy,
-            eu,
-            offset.abs(),
-            true,
-        ))?;
-        if regular != Some(crate::query::tangent_edge::TubeRegularity::Regular) {
-            return Ok(None);
-        }
-    }
-    Ok(Some(support))
+    edge_pipe_between(
+        k,
+        target,
+        rollover.edge,
+        [rolled_off, rollover.face],
+        offset.abs(),
+        proved_at,
+        FanReach::Normals,
+    )
 }
-
-/// The share of the body's tolerance the sweep is asked to keep a pipe about a sharp edge's
-/// curve within the exact pipe ([`edge_support`]): a hundredth, so the rail traced on it is
-/// left nearly all of the bound [`rail_on_edge`] checks it on the edge by (the solver's fit and
-/// twice the edge's zone, each at least the body's tolerance). It is the sweep's asked fit, not
-/// a proved one: the rail is checked on the edge after the trace, and each section's ball in
-/// the faces' own fan ([`carried_rolled`]).
-const PIPE_FIT: f64 = 0.01;
 
 /// Whether the direction `to` lies in the fan between the unit normals `n0` and `n1`, each
 /// at least `tol` radians from it.

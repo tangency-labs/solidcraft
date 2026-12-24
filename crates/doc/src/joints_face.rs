@@ -584,6 +584,31 @@ pub(super) fn named_end_meets(doc: &Document, st: &ModelState, component: u64, p
     Some(end_by_name(&nf, &own, end).is_some())
 }
 
+/// A circle-centre snap that names the end of round face `face` whose rim is an exact circle, for
+/// a face whose other end is not (a hole that opens into a cross bore: [`NamedFace::own_cylinder`]
+/// finds no two circular rims there, so an unnamed end could not be resolved, #34468). `None` when
+/// both ends are circles (the unnamed snap works) or no end has a named neighbour across a circle.
+pub fn single_rim_end(doc: &Document, st: &ModelState, component: u64, pick: Vec3, face: &str) -> Option<Snap> {
+    let nf = named_face(doc, st, component, pick, face).ok()?;
+    if nf.own_cylinder().is_some() {
+        return None;
+    }
+    let bounded = nf.bounded_cylinder()?;
+    let names = crate::naming::face_names(nf.body);
+    let s = solidcraft_kernel::affine::distance_along(bounded.cyl.axis_point.into(), bounded.cyl.axis.vec().into(), nf.local(pick).into());
+    let mut best: Option<(f64, String)> = None;
+    for (at, _) in ends(&bounded.cyl) {
+        let Some(name) = rim_neighbour(nf.body, nf.face, &bounded.cyl, at).and_then(|n| names.get(n)).filter(|n| !n.is_empty()) else {
+            continue;
+        };
+        let off = (s - at).abs();
+        if best.as_ref().is_none_or(|(b, _)| off < *b) {
+            best = Some((off, name.clone()));
+        }
+    }
+    best.map(|(_, end)| Snap::CircleCenter { pick, face: Some(face.to_string()), end: Some(end), x: None })
+}
+
 /// A conical round face at `pick` (component coordinates) and its circular rim end nearer `pick`,
 /// for an unnamed circle-centre snap on a chamfer or countersink rim.
 pub(super) fn cone_round_at(doc: &Document, st: &ModelState, component: u64, pick: Vec3) -> Option<Round> {
@@ -866,6 +891,25 @@ pub fn face_name_at(doc: &Document, st: &ModelState, component: u64, pick: Vec3,
     crate::naming::face_names(b).get(f).filter(|n| !n.is_empty()).cloned()
 }
 
+/// The names of the faces of `component` that hold `pick` (the component's coordinates), each to its
+/// body's tolerance: one inside a face, several on an edge or a corner. A face without a name is
+/// left out.
+pub fn face_names_holding(doc: &Document, st: &ModelState, component: u64, pick: Vec3) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for b in component_bodies(doc, st, component).into_iter().filter(|b| !b.body.is_mesh()) {
+        let offset = doc.model_body_offset(b).copied().unwrap_or(IDENTITY);
+        let Some(p) = mat_inverse(&offset).map(|inv| apply_point(&inv, pick)) else { continue };
+        let Ok(held) = b.body.faces_within(p, b.body.tolerance()) else { continue };
+        let all = crate::naming::face_names(b);
+        for name in held.into_iter().filter_map(|(f, _)| all.get(f)).filter(|n| !n.is_empty()) {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+    }
+    names
+}
+
 /// Whether the face called `name` nearest `pick` (the component's coordinates) on the bodies of
 /// `component` is round: a cylinder or cone, as its exact surface says. `false` when no face has
 /// that name.
@@ -1135,7 +1179,8 @@ pub fn pin_end(doc: &Document, st: &ModelState, component: u64, snap: &mut Snap)
 pub fn end_faces(doc: &Document, st: &ModelState, component: u64, snap: &Snap) -> Vec<String> {
     let Snap::CircleCenter { pick, face: Some(face), .. } = snap else { return Vec::new() };
     let Ok(nf) = named_face(doc, st, component, *pick, face) else { return Vec::new() };
-    let Some(own) = nf.own_round() else { return Vec::new() };
+    // A round face with one circular rim only (a hole into a cross bore) still has that end to name (#34468).
+    let Some(own) = nf.own_round().or_else(|| nf.bounded_cylinder()) else { return Vec::new() };
     let names = crate::naming::face_names(nf.body);
     let mut out = Vec::new();
     let mut push = |f: usize| {

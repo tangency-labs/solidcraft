@@ -1,0 +1,1 @@
+blend: a cylinder's seam inside the rolling-ball band stays where it is, as in 0.70.0, and is moved off the chain only for a blend refused with it left (#34107)

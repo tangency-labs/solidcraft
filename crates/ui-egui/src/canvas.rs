@@ -677,6 +677,8 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || app.dialog.as_ref().and_then(|d| crate::dialogs_move::triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || app.dialog.as_ref().and_then(|d| crate::dialogs::section_triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || app.dialog.as_ref().and_then(|d| crate::tspline_edit::triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
+        || crate::tspline_edit::owns_pointer(app, proj, p)
+        || crate::dialogs_tspline::owns_pointer(app, proj, p)
         || app
             .dialog
             .as_ref()
@@ -752,12 +754,17 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     if matches!(d.kind, Kind::TsplineEdit(_)) {
         crate::tspline_edit::canvas(app, ui, painter, proj, &mut d);
         app.dialog = Some(d);
+        crate::tspline_edit::marks_menu(app, ui, proj);
         return;
     }
     if matches!(d.kind, Kind::ScanAlign(_)) {
         crate::dialogs_scan_align::overlay(app, painter, proj, &d);
         app.dialog = Some(d);
         return;
+    }
+    // An Opening's layout, from its preview's reply: over the canvas, as the other picks show.
+    if matches!(d.kind, Kind::Tspline(_)) {
+        crate::dialogs_tspline::overlay(app, ui, painter, proj, &mut d);
     }
     if crate::dialogs_sheet::overlay(app, painter, proj.rect, &d) {
         app.dialog = Some(d);

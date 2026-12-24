@@ -208,7 +208,7 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(e) = expr(p, key) else { return Ok(None) };
         let kind = solidcraft_doc::expr::Kind::Length;
         let typed: solidcraft_doc::Expr = s.doc.with_design_unit(&e, kind).into();
-        s.doc.eval(&typed, kind).map(Some).map_err(|e| bad(cmd, format!("{key}: {e}")))
+        crate::cmd::features::typed_value(&s.doc, &typed, kind).map(Some).map_err(|e| bad(cmd, format!("{key}: {e}")))
     };
     let (offset, at) = (length("offset")?, length("at")?);
     let offset = match (offset, at, axis) {

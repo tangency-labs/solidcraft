@@ -3315,6 +3315,31 @@ fn a_coil_with_an_edge_on_the_axis_builds() {
     assert!(rel(m.volume, 96.0 * PI) < 1.6e-3, "{}", m.volume);
 }
 
+/// Issue #37976: a flat coil that lies in a ring and touches its bore (1e-7 clear of it) is cut
+/// out of the ring or refused. The ring came back whole, with no error. A section square to the axis keeps
+/// its area as it rises, so the coil holds that times its rise, and its turns do not meet.
+#[test]
+fn a_flat_coil_touching_a_bore_never_leaves_the_ring_whole() {
+    let (outer, bore, height) = (13.24, 5.24, 7.489398904711423);
+    let (wire, pitch, turns) = (1.7217130445857263, 0.5899575592675808, 3.468);
+    let disc = cylinder(Vec3::ZERO, Vec3::Z, outer, height).unwrap();
+    let hole = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, bore, height + 2.0).unwrap();
+    let ring = boolean(&disc, &hole, BoolOp::Cut).unwrap().unwrap();
+    let xy = Plane { origin: Vec3::new(0.0, 0.0, 1.0), x: Vec3::X, y: Vec3::Y };
+    let section = Region2 { outer: Loop2::circle(Vec2::new(3.2283898407853173, 6.167896638515584), wire), holes: Vec::new() };
+    let coil = sweep_helix(&xy, &section, Vec3::ZERO, Vec3::Z, pitch, turns).unwrap();
+    let left = PI * ((outer * outer - bore * bore) * height - wire * wire * pitch * turns);
+    match boolean(&ring, &coil, BoolOp::Cut) {
+        Ok(made) => {
+            let made = made.unwrap();
+            crate::validation::check_kept(&made).unwrap_or_else(|e| panic!("{e}"));
+            let v = measure(&made).unwrap().volume;
+            assert!(rel(v, left) < 1e-7, "{v}, not {left}");
+        }
+        Err(e) => assert!(e.to_string().contains("an intersection was missed"), "{e}"),
+    }
+}
+
 /// Issue #23808: a coil whose section crosses the axis on a plane through it (a 4 x 2 rectangle
 /// centred on the axis, pitch 8, 3 turns) built a body whose volume could not be measured, and
 /// the coil feature's check refused it as folding, asking for a plane through the axis it was

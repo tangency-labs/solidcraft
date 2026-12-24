@@ -683,7 +683,7 @@ fn view_keys_blocked(app: &SolveApp, ctx: &egui::Context, canvas: Option<egui::I
         || ctx.memory(|m| m.top_modal_layer().is_some())
         || (egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx))
         || app.viewport.context_menu.is_some()
-        || app.ui.palette_open
+        || crate::shortcut_box::open_here(app)
         || ctx.memory(|m| m.focused().is_some_and(|focused| Some(focused) != canvas))
         || ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::unique("sc_panel_open")).is_some())
 }

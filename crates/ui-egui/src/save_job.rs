@@ -2189,6 +2189,23 @@ mod tests {
         assert!(text.starts_with("Konstruktionsverknüpfungen: Die Verknüpfungsprüfung für copy.sc "), "{text}");
     }
 
+    /// A save beside an open sketch leaves the model cache out, which is no error: the window says
+    /// the design was saved (#37243).
+    #[test]
+    fn a_save_with_a_sketch_open_says_the_design_was_saved() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [40, 0]]})).unwrap();
+        let path = h.dir.join("open-sketch.sc");
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path": path.to_string_lossy()})));
+        super::tick(&mut h.app, true);
+        assert!(path.exists() && !h.app.session.is_dirty());
+        let (text, _, error) = h.app.status.clone().unwrap_or_default();
+        assert!(!error && text.contains("open-sketch.sc"), "{text}");
+    }
+
     /// Another save warning beside the link notice is still shown, as an error.
     #[test]
     fn another_save_warning_beside_the_link_notice_stays_an_error() {

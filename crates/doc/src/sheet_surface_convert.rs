@@ -4269,7 +4269,8 @@ pub struct SurfaceSheet {
     /// sides (see [`SurfaceSheet::junctions`]), as last laid out: each `[start, end]` in the flat,
     /// from the deeper of the two bends' lines on the panel they stand on out to the nearer of
     /// their flanges' far edges. The cut has no width: the flat's material (`regions`) is the same
-    /// either side of it, and the two stretches part along it, as they do folded.
+    /// either side of it, and the two stretches part along it, as they do folded. Also the cuts
+    /// along the sides of a flange in a hole that lie along the hole's, with no relief between.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slits: Vec<[Vec2; 2]>,
     /// The bend ends a tear bend relief parts, as last settled (see [`settle`]): each bend's
@@ -4856,8 +4857,9 @@ impl SurfaceSheet {
         sheet.remember_rip_origins(&c.rip_origins);
         let pieces = &c.pieces()?.geometry;
         // A flange on a hole's edge must lie clear in the hole when laid flat, as `build` checks.
-        crate::sheet_surface::refuse_overlaps(&c.sheet, &[], &c.development, pieces, &mut FlatWork::new())?;
+        let cuts = crate::sheet_surface::refuse_overlaps(&c.sheet, &[], &c.development, pieces, &mut FlatWork::new())?;
         sheet.laid_out(&c.development, pieces, c.flat()?)?;
+        sheet.cut_along(cuts);
         let (solid, parts, frames) = c.parted_solid(&sheet)?;
         sheet.parts = parts;
         sheet.frames = frames;
@@ -5423,10 +5425,11 @@ impl SurfaceSheet {
         let pieces = crate::sheet_surface::pieces(&dev, &seeds, &self.rip_origin_seeds(), &mut work)?;
         let Regions { geometry: pieces, origins: piece_origins } = pieces;
         // A flange on a hole's edge must lie clear in the hole when laid flat.
-        crate::sheet_surface::refuse_overlaps(&self.sheet, &self.junctions, &dev, &pieces, &mut work)?;
+        let cuts = crate::sheet_surface::refuse_overlaps(&self.sheet, &self.junctions, &dev, &pieces, &mut work)?;
         let regions = crate::sheet_surface::join_pieces(&pieces, &mut work)?;
         self.check_countersinks(&dev, &pieces)?;
         self.laid_out(&dev, &pieces, regions)?;
+        self.cut_along(cuts);
         // The loose pieces lie in the flat where their panels do.
         let loose: Vec<Region2> =
             self.loose.iter().filter_map(|l| dev.placements.get(l.panel).copied().flatten().map(|at| at.region(&l.region))).collect();
@@ -5957,6 +5960,13 @@ impl SurfaceSheet {
             }
         }
         out
+    }
+
+    /// Adds `cuts`, each with no width, to [`SurfaceSheet::slits`], as far as they run through
+    /// the flat's material.
+    fn cut_along(&mut self, cuts: Vec<[Vec2; 2]>) {
+        let cuts: Vec<[Vec2; 2]> = cuts.into_iter().flat_map(|s| in_material(&self.regions, s)).collect();
+        self.slits.extend(cuts);
     }
 
     /// Keeps the flat `regions` of the development `dev` (joined from its `pieces`), with its

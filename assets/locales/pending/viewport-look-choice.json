@@ -1,0 +1,66 @@
+{
+  "en": {
+    "prefs.graphics_page.balanced": "Balanced",
+    "prefs.viewport_look": "3D look",
+    "prefs.viewport_look_classic": "Classic",
+    "prefs.viewport_look_help": "Clean studio: soft light, satin metal and light edge lines. Classic: the look before it, with full edge lines. Choosing one also turns Ambient occlusion on (Clean studio) or off (Classic)",
+    "prefs.viewport_look_studio": "Clean studio",
+    "ui.graphics_default": "Default"
+  },
+  "de": {
+    "prefs.graphics_page.balanced": "Ausgewogen",
+    "prefs.viewport_look": "3D-Darstellung",
+    "prefs.viewport_look_classic": "Klassisch",
+    "prefs.viewport_look_help": "Helles Studio: weiches Licht, satiniertes Metall und feine Kantenlinien. Klassisch: die frühere Darstellung mit kräftigen Kantenlinien. Die Auswahl schaltet auch die Umgebungsverdeckung ein (Helles Studio) oder aus (Klassisch)",
+    "prefs.viewport_look_studio": "Helles Studio",
+    "ui.graphics_default": "Standard"
+  },
+  "ar": {
+    "prefs.graphics_page.balanced": "متوازن",
+    "prefs.viewport_look": "المظهر ثلاثي الأبعاد",
+    "prefs.viewport_look_classic": "كلاسيكي",
+    "prefs.viewport_look_help": "استوديو نقي: إضاءة ناعمة ومعدن ساتاني وخطوط حواف خفيفة. كلاسيكي: المظهر السابق بخطوط حواف كاملة. يؤدي الاختيار أيضًا إلى تشغيل الإظلال المحيطي (استوديو نقي) أو إيقافه (كلاسيكي)",
+    "prefs.viewport_look_studio": "استوديو نقي",
+    "ui.graphics_default": "افتراضي"
+  },
+  "he": {
+    "prefs.graphics_page.balanced": "מאוזן",
+    "prefs.viewport_look": "מראה תלת־ממדי",
+    "prefs.viewport_look_classic": "קלאסי",
+    "prefs.viewport_look_help": "סטודיו נקי: תאורה רכה, מתכת סאטן וקווי קצה עדינים. קלאסי: המראה הקודם, עם קווי קצה מלאים. הבחירה גם מפעילה את ההצללה הסביבתית (סטודיו נקי) או מכבה אותה (קלאסי)",
+    "prefs.viewport_look_studio": "סטודיו נקי",
+    "ui.graphics_default": "ברירת מחדל"
+  },
+  "ja": {
+    "prefs.graphics_page.balanced": "バランス",
+    "prefs.viewport_look": "3D の見た目",
+    "prefs.viewport_look_classic": "クラシック",
+    "prefs.viewport_look_help": "クリーンスタジオ: 柔らかい照明、サテン仕上げの金属、控えめなエッジ線。クラシック: 以前の見た目で、エッジ線がはっきり表示されます。選択するとアンビエントオクルージョンもオン (クリーンスタジオ) またはオフ (クラシック) になります",
+    "prefs.viewport_look_studio": "クリーンスタジオ",
+    "ui.graphics_default": "既定"
+  },
+  "vi": {
+    "prefs.graphics_page.balanced": "Cân bằng",
+    "prefs.viewport_look": "Kiểu hiển thị 3D",
+    "prefs.viewport_look_classic": "Cổ điển",
+    "prefs.viewport_look_help": "Studio sáng: ánh sáng dịu, kim loại satin và đường cạnh nhẹ. Cổ điển: kiểu hiển thị trước đây, với đường cạnh đậm. Khi chọn, đổ bóng che khuất môi trường cũng được bật (Studio sáng) hoặc tắt (Cổ điển)",
+    "prefs.viewport_look_studio": "Studio sáng",
+    "ui.graphics_default": "Mặc định"
+  },
+  "zh": {
+    "prefs.graphics_page.balanced": "均衡",
+    "prefs.viewport_look": "3D 外观",
+    "prefs.viewport_look_classic": "经典",
+    "prefs.viewport_look_help": "纯净工作室：柔和光照、缎面金属和较淡的边线。经典：之前的外观，边线完整清晰。选择后还会打开（纯净工作室）或关闭（经典）环境光遮蔽",
+    "prefs.viewport_look_studio": "纯净工作室",
+    "ui.graphics_default": "默认"
+  },
+  "ko": {
+    "prefs.graphics_page.balanced": "균형",
+    "prefs.viewport_look": "3D 모양",
+    "prefs.viewport_look_classic": "클래식",
+    "prefs.viewport_look_help": "클린 스튜디오: 부드러운 조명, 새틴 금속, 옅은 모서리 선. 클래식: 이전 모양으로 모서리 선이 뚜렷합니다. 선택하면 앰비언트 오클루전도 켜지거나(클린 스튜디오) 꺼집니다(클래식)",
+    "prefs.viewport_look_studio": "클린 스튜디오",
+    "ui.graphics_default": "기본값"
+  }
+}

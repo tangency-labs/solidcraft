@@ -26,6 +26,57 @@ fn reads_the_board_thickness_without_building_the_board() {
     assert_eq!(kicad_board_thickness(b"not a board"), None);
 }
 
+/// A pad the import draws as a plain rectangle of its size (a skewed trapezoid, a custom pad, a
+/// shape it does not know) is counted in one warning per kind; exact shapes say nothing.
+#[test]
+fn pads_drawn_as_plain_rectangles_are_counted_in_the_warnings() {
+    let pad = |shape: &str, extra: &str| format!(r#"(pad "1" smd {shape} (at 0 0) (size 1 1) {extra} (layers "F.Cu"))"#);
+    let source = format!(
+        r#"(kicad_pcb (general (thickness 1.6))
+      (footprint "test:pads" (layer "F.Cu") (at 5 5)
+        {} {} {} {} {} {} {}))"#,
+        pad("trapezoid", "(rect_delta 0 0.2)"),
+        pad("trapezoid", "(rect_delta 0.1 0)"),
+        pad("trapezoid", "(rect_delta 0 0)"),
+        pad("custom", ""),
+        pad("rect", ""),
+        pad("roundrect", "(roundrect_rratio 0.25)"),
+        pad("hexagon", ""),
+    );
+    let board = parse_kicad_board(source.as_bytes(), "pads.kicad_pcb").unwrap();
+    assert_eq!(
+        board.warnings,
+        [
+            "2 trapezoid pads are drawn as a plain rectangle of their size",
+            "1 custom pad is drawn as a plain rectangle of its size",
+            "1 other-shaped pad is drawn as a plain rectangle of its size",
+        ]
+    );
+}
+
+/// A board thickness outside what the import believes is replaced by 1.6 mm, and the warning
+/// names the value and the replacement; a thickness in range, or none, says nothing.
+#[test]
+fn a_board_thickness_that_is_replaced_is_named_in_the_warnings() {
+    // A caller who gives a thickness replaces the board's anyway: no word about 1.6 mm.
+    for source in ["(kicad_pcb (general (thickness 5000)))", "(kicad_pcb (general (thickness 0.001)))", "(kicad_pcb (general (thickness thick)))"] {
+        let options = KicadOptions { thickness: Some(0.8), ..KicadOptions::default() };
+        let board = parse_kicad_board_with(source.as_bytes(), "given.kicad_pcb", options).unwrap();
+        assert!(board.warnings.is_empty(), "{source}: {:?}", board.warnings);
+    }
+    let thin = parse_kicad_board(b"(kicad_pcb (general (thickness 0.001)))", "thin.kicad_pcb").unwrap();
+    assert_eq!(thin.thickness, 1.6);
+    assert_eq!(thin.warnings, ["the board's thickness 0.001 mm is outside 0.01 to 1000 mm, so 1.6 mm is used"]);
+    let thick = parse_kicad_board(b"(kicad_pcb (general (thickness 5000)))", "thick.kicad_pcb").unwrap();
+    assert_eq!(thick.warnings, ["the board's thickness 5000 mm is outside 0.01 to 1000 mm, so 1.6 mm is used"]);
+    let text = parse_kicad_board(b"(kicad_pcb (general (thickness thick)))", "text.kicad_pcb").unwrap();
+    assert_eq!(text.warnings, ["the board's thickness could not be read, so 1.6 mm is used"]);
+    for source in ["(kicad_pcb (general (thickness 0.8)))", "(kicad_pcb (general))", "(kicad_pcb)"] {
+        let board = parse_kicad_board(source.as_bytes(), "ok.kicad_pcb").unwrap();
+        assert!(board.warnings.is_empty(), "{source}: {:?}", board.warnings);
+    }
+}
+
 #[test]
 fn parses_thickness_footprint_properties_and_model_transform() {
     let board = parse_kicad_board(BOARD.as_bytes(), "test.kicad_pcb").unwrap();

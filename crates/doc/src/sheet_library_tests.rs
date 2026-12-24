@@ -460,3 +460,10 @@ fn hostile_packs_are_refused_with_what_to_change() {
     assert!(refused(&many).contains("more than 1000"));
     assert!(read(&[0xff, 0xfe, 0x00]).is_err_and(|e| e == PackError::NotText));
 }
+
+/// #37974: a radius of `1 000 mm` in a pack would be kept as 0 mm.
+#[test]
+fn a_pack_with_a_thousands_separator_is_refused_naming_the_row() {
+    let why = refused("name,thickness,bend_radius\nThin,1 mm,2 mm\nRolled,20 mm,1\u{a0}000 mm\n");
+    assert!(why.contains("Rolled") && why.contains("`bend_radius`: `1 000` multiplies"), "{why}");
+}

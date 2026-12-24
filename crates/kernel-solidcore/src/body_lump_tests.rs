@@ -333,6 +333,8 @@ fn points_classify_against_a_mesh_body() {
     assert_eq!(m.classify_point(Vec3::new(5.0, 5.0, 5.0)).unwrap(), Outside);
     assert_eq!(m.classify_point(Vec3::new(1.0, 1.0, 0.0)).unwrap(), OnBoundary);
     assert_eq!(m.classify_point(Vec3::X * 10.0).unwrap(), OnBoundary);
+    let points = [Vec3::new(1.0, 1.0, 1.0), Vec3::new(5.0, 5.0, 5.0), Vec3::new(1.0, 1.0, 0.0), Vec3::X * 10.0];
+    assert_eq!(m.classify_points(&points).unwrap(), [Inside, Outside, OnBoundary, OnBoundary]);
 }
 
 #[test]

@@ -522,6 +522,7 @@ fn blend_call(
         edge_overflow: match crate::overflow() {
             crate::Overflow::KeepEdges => solidcore_ops::EdgeOverflow::KeepEdges,
             crate::Overflow::RollPast => solidcore_ops::EdgeOverflow::RollPast,
+            crate::Overflow::RideEdges => solidcore_ops::EdgeOverflow::RideEdges,
         },
         paired_riser: crate::paired_riser(),
         // How chamfers close a corner where every edge is chamfered (#14244); a round takes the

@@ -59,6 +59,21 @@ pub fn span_along_axis(points: &[Vec3], on_axis: Vec3, axis: Vec3) -> Option<[f6
     Some(along.fold([first, first], |[lo, hi], t| [lo.min(t), hi.max(t)]))
 }
 
+/// The ends of a segment of the axis through `on_axis` along `axis` (any length but zero) that
+/// runs past the box `min`..`max` at both ends by the box's diagonal (at least 1). The point of
+/// the axis nearest any point of the box lies on it, so whatever is in the box is as near the
+/// segment as it is to the whole axis. `None` for an `axis` with no direction.
+#[must_use]
+pub fn segment_past_box(on_axis: Vec3, axis: Vec3, min: Vec3, max: Vec3) -> Option<(Vec3, Vec3)> {
+    let unit = axis.normalized()?;
+    let [near, far] = span_along(min, max, on_axis, unit);
+    let past = (max - min).len().max(1.0);
+    Some((
+        on_axis + unit * (near - past),
+        on_axis + unit * (far + past),
+    ))
+}
+
 /// Whether `direction`, at `point`, points to the axis through `on_axis` along the unit `axis`:
 /// its dot product with the way out from the axis to `point` (`point - on_axis` less its part
 /// along the axis) is below `-slack` times their two lengths, so `slack` is the cosine of the
@@ -241,5 +256,18 @@ mod tests {
             let width = cone_radius_within(apex, axis, 0.3, on, min, max);
             assert_eq!(width.to_bits(), (far * 0.3_f64.det_tan()).to_bits());
         }
+    }
+
+    /// The box (0, 0, 0)..(2, 3, 6), diagonal 7, spans 10..16 along +z from z = -10, so the
+    /// segment runs from 3 to 23 along it: z = -7 to 13.
+    #[test]
+    fn a_segment_runs_past_a_box_by_its_diagonal() {
+        let on_axis = Vec3::new(5.0, 5.0, -10.0);
+        let max = Vec3::new(2.0, 3.0, 6.0);
+        assert_eq!(
+            segment_past_box(on_axis, Vec3::new(0.0, 0.0, 2.0), Vec3::ZERO, max),
+            Some((Vec3::new(5.0, 5.0, -7.0), Vec3::new(5.0, 5.0, 13.0)))
+        );
+        assert_eq!(segment_past_box(on_axis, Vec3::ZERO, Vec3::ZERO, max), None);
     }
 }

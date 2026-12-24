@@ -2981,6 +2981,7 @@ fn gpu_setup(app: &mut SolveApp, rs: &eframe::egui_wgpu::RenderState, saved_samp
             info.name
         );
     }
+    solidcraft_ui_egui::gpu::expect_look(&app.preferences);
     let samples = scene_msaa_request(saved_samples);
     // Read from the device itself: no second instance lists every adapter for it.
     let float_depth = !safe && rs.device.features().contains(startup::FLOAT_DEPTH_STENCIL);

@@ -97,7 +97,7 @@ fn same_record(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool
 }
 
 /// Whether two bodies are the same solid, each moved by its offset.
-fn same_shape(a: &ModelBody, a_offset: &solidcraft_doc::Mat, b: &ModelBody, b_offset: &solidcraft_doc::Mat) -> Result<bool> {
+pub(in crate::cmd) fn same_shape(a: &ModelBody, a_offset: &solidcraft_doc::Mat, b: &ModelBody, b_offset: &solidcraft_doc::Mat) -> Result<bool> {
     if a_offset == b_offset && (a.body.same(&b.body) || same_record(&a.body, &b.body)) {
         return Ok(true);
     }
@@ -228,6 +228,7 @@ fn prune_params(doc: &mut Document) {
             used.extend(m.bom_quantity().into_iter().flat_map(references));
             used.extend(m.text(solidcraft_doc::metadata::PART_NUMBER_EXPRESSION).into_iter().flat_map(solidcraft_doc::text_params::references));
         }
+        used.extend(doc.sheet.rules.iter().flat_map(|r| r.fields()).flat_map(|(f, e, _)| solidcraft_doc::sheet::rule_references(f, e)));
         used.extend(doc.params.iter().flat_map(|p| references(&p.expr)));
         used.extend(doc.text_params.iter().filter(|p| p.built).flat_map(|p| solidcraft_doc::text_params::references(&p.text)));
         let before = doc.params.len();
@@ -1436,13 +1437,40 @@ impl Session {
     /// Why component `id` can't be extracted, as a sentence for a disabled menu entry's hover
     /// text (#18623), or `None` when it can: the same check as [`Session::can_extract`].
     pub fn extract_refusal(&self, id: u64) -> Option<String> {
-        let why = match scope(self, id, CMD).err()? {
-            EngineError::BadParams { msg, .. } => msg,
-            other => other.to_string(),
-        };
-        let mut chars = why.chars();
-        Some(chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or(why))
+        scope(self, id, CMD).err().map(sentence)
     }
+
+    /// Why `component.extract` would refuse component `id` once it takes the history out: a
+    /// feature that stays depends on it, or a body would change. The command's own steps and
+    /// check, run on a copy of the design, so it costs a rebuild: ask it off the window thread.
+    /// [`Session::extract_refusal`] is the cheap part.
+    pub fn extract_trial_refusal(&self, id: u64) -> Option<String> {
+        let sc = match scope(self, id, CMD) {
+            Ok(sc) => sc,
+            Err(e) => return Some(sentence(e)),
+        };
+        // Nothing can depend on the history when no feature that stays comes after its first.
+        let first = self.doc.features.iter().position(|f| sc.inside.contains(&f.id))?;
+        if self.doc.features.iter().skip(first).all(|f| sc.inside.contains(&f.id)) {
+            return None;
+        }
+        let mut trial = self.scratch();
+        // The links read their files from the design's folder.
+        trial.path = self.path.clone();
+        // Never written: the file is saved after the check.
+        let file = absolute(Path::new(&format!("{}.sc", sc.name.replace(['/', '\\'], "_"))));
+        swap_for_link(&mut trial, &sc, &file).err().map(sentence)
+    }
+}
+
+/// A refusal of [`CMD`] as a sentence for a menu entry's hover text.
+fn sentence(e: EngineError) -> String {
+    let why = match e {
+        EngineError::BadParams { msg, .. } => msg,
+        other => other.to_string(),
+    };
+    let mut chars = why.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or(why)
 }
 
 /// Why `file` can't hold a new part: it is this design's own file, or one a link here reads,
@@ -1483,8 +1511,41 @@ fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Resu
     if let Some(why) = file_in_use(s, &file) {
         return Err(bad(CMD, why));
     }
-    let stem = crate::cmd::file::import::file_stem_name(&file).unwrap_or_else(|| sc.name.clone());
-    let (mut part, notices, last) = part_design(s, &sc, &stem, CMD)?;
+    let Swapped { mut part, notices, bodies, feature: id, path, warnings } = swap_for_link(s, &sc, &file)?;
+    let copies = if find_copies { copies_of(s, comp)? } else { Vec::new() };
+    let shown = file.display().to_string();
+
+    part.path = s.path.clone();
+    part.execute("file.save", &json!({"path": shown}))?;
+    // The link keeps what the new file holds, as Insert Design's does (#9739).
+    if let Some(read) = file_sha256(&file, s.path.as_deref(), false)
+        && let Some(link) = s.doc_mut().links.get_mut(&comp)
+    {
+        link.file_sha256 = Some(read);
+    }
+    let copies = named(s, &copies);
+    reply(CMD, ExtractResult { component: comp, feature: id, path, file: shown, bodies, notices, warnings, copies, param_warnings: Vec::new() })
+}
+
+/// What [`swap_for_link`] leaves to write and to say.
+struct Swapped {
+    /// The new design, not saved yet.
+    part: Session,
+    notices: Vec<String>,
+    bodies: Vec<String>,
+    /// The Import feature that links the new design here, and the path it keeps.
+    feature: u64,
+    path: String,
+    warnings: Vec<String>,
+}
+
+/// `component.extract` up to and including its check, writing no file: the history of `sc`
+/// becomes a link to the new design at `file`, and this design has to look as it did before. The
+/// command and [`Session::extract_trial_refusal`] both ask it, so they refuse alike.
+fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
+    let comp = sc.comp;
+    let stem = crate::cmd::file::import::file_stem_name(file).unwrap_or_else(|| sc.name.clone());
+    let (mut part, notices, last) = part_design(s, sc, &stem, CMD)?;
     // The display opacity of the placements inside it goes along, from where the component was.
     let mut opacity = solidcraft_doc::display_opacity::DisplayOpacity::default();
     for entry in s.visibility.opacity.placements() {
@@ -1545,7 +1606,7 @@ fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Resu
     }
     let before = Before::take(s)?;
     let at = s.doc.features.iter().take(last).filter(|f| !sc.inside.contains(&f.id)).count();
-    clear_history(s, &sc);
+    clear_history(s, sc);
     let d = s.doc_mut();
     let id = d.add_feature_in(sf.kind, Some(&stem), comp)?;
     if let Some(i) = d.feature_index(id)
@@ -1559,7 +1620,7 @@ fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Resu
         f.body_names = if solids.len() == sf.body_names.len() { solids } else { sf.body_names };
         f.link_faces = faces;
     }
-    let path = stored(s.path.as_deref(), &file);
+    let path = stored(s.path.as_deref(), file);
     s.doc_mut().links.insert(comp, DesignLink { path: file.to_string_lossy().into_owned(), feature: id, source_names, ..Default::default() });
     s.refresh();
     rename_joint_faces(s, &state, id, &sc.own);
@@ -1570,31 +1631,7 @@ fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Resu
     s.refresh();
     let mut warnings = sf.warnings;
     warnings.extend(before.check(s, CMD, &sc.name, HistoryChange::Removed)?);
-    let copies = if find_copies { copies_of(s, comp)? } else { Vec::new() };
-
-    part.path = s.path.clone();
-    part.execute("file.save", &json!({"path": shown}))?;
-    // The link keeps what the new file holds, as Insert Design's does (#9739).
-    if let Some(read) = file_sha256(&file, s.path.as_deref(), false)
-        && let Some(link) = s.doc_mut().links.get_mut(&comp)
-    {
-        link.file_sha256 = Some(read);
-    }
-    let copies = named(s, &copies);
-    reply(
-        CMD,
-        ExtractResult {
-            component: comp,
-            feature: id,
-            path,
-            file: shown,
-            bodies: body_names.into_iter().collect(),
-            notices,
-            warnings,
-            copies,
-            param_warnings: Vec::new(),
-        },
-    )
+    Ok(Swapped { part, notices, bodies: body_names.into_iter().collect(), feature: id, path, warnings })
 }
 
 /// `component.copies`: the components, not linked themselves, whose own history builds the same
@@ -4687,6 +4724,91 @@ mod tests {
         let bom = run(&mut other, "assembly.bom", json!({}));
         let vendors: Vec<_> = bom["rows"].as_array().unwrap().iter().map(|r| r["properties"]["vendor"].clone()).collect();
         assert!(vendors.iter().all(Value::is_null), "the Unit has no vendor, only its Pin does: {bom}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sheet metal rules stay in the extracted or saved part, so every parameter their expression
+    /// fields reference (and any parameter those expressions read) must stay too (#35428).
+    #[test]
+    fn extract_and_save_part_keep_parameters_referenced_by_sheet_metal_rules() {
+        let dir = folder("sheet-rule-params");
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "sheet_t", "expression": "2 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "base_r", "expression": "1 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "relief_d", "expression": "base_r * 2"}));
+        run(&mut s, "parameters.add", json!({"name": "bend_r", "expression": "2 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "relief_w", "expression": "1.5 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "relief_h", "expression": "1 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "hem_g", "expression": "0.02 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "corner_g", "expression": "0.5 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "sheet_k", "expression": "0.44", "unit": ""}));
+        run(&mut s, "parameters.add", json!({"name": "unfold_v", "expression": "4.5 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "unused_p", "expression": "9 mm"}));
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({
+                "name": "CustomSheet",
+                "thickness": "sheet_t",
+                "k_factor": "sheet_k",
+                "bend_radius": "bend_r",
+                "relief_width": "relief_w",
+                "relief_depth": "relief_h",
+                "corner_relief": "relief_d",
+                "corner_relief_shape": "round",
+                "hem_gap": "hem_g",
+                "gap": "corner_g",
+                "active": true
+            }),
+        );
+        // Outside a rule's own `thickness`, `Thickness` names that thickness rather than a design
+        // parameter; `unfold_value` is kept when `unfold_method` is `allowance` or `deduction`.
+        run(&mut s, "parameters.add", json!({"name": "Thickness", "expression": "5 mm"}));
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({
+                "name": "AllowanceSheet",
+                "thickness": "3 mm",
+                "bend_radius": "2 mm",
+                "corner_relief": "Thickness * 2",
+                "unfold_method": "allowance",
+                "unfold_value": "unfold_v"
+            }),
+        );
+
+        let part_a = run(&mut s, "component.create", json!({"name": "PartA"}))["component"].as_u64().unwrap();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "BaseA"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "BaseA", "rule": "CustomSheet"}));
+
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let part_b = run(&mut s, "component.create", json!({"name": "PartB"}))["component"].as_u64().unwrap();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "BaseB"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [60, 0], "p1": [110, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "BaseB", "rule": "CustomSheet"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+
+        run(&mut s, "file.save", json!({"path": dir.join("asm.sc")}));
+        let (vol, cen) = (volumes(&s), centroids(&s));
+        let extracted = dir.join("PartA.scprt");
+        run(&mut s, "component.extract", json!({"component": part_a, "path": extracted}));
+        run(&mut s, "component.save_part", json!({"component": part_b}));
+
+        assert_eq!((volumes(&s), centroids(&s)), (vol, cen));
+        for path in [extracted, dir.join("PartB.scprt")] {
+            let mut part = Session::default();
+            run(&mut part, "doc.open", json!({"path": path}));
+            for name in ["sheet_t", "base_r", "relief_d", "bend_r", "relief_w", "relief_h", "hem_g", "corner_g", "sheet_k", "unfold_v"] {
+                assert!(part.doc.param(name).is_some(), "{}: missing {name}", path.display());
+            }
+            assert!(part.doc.param("unused_p").is_none(), "{}: kept unused_p", path.display());
+            assert!(part.doc.param("Thickness").is_none(), "{}: kept unrelated Thickness", path.display());
+            assert!(part.model.results.iter().all(|r| r.error.is_none()), "{}: {:?}", path.display(), part.model.results);
+            assert_eq!(part.model.state().bodies.len(), 1, "{}", path.display());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

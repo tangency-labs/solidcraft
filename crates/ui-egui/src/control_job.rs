@@ -2157,6 +2157,7 @@ impl SolveApp {
                 let _ = job.req.reply.send(stopped_reply(&job.label, true));
                 return;
             }
+            let revision_before = self.session.design_revision();
             let mut stale_revision = None;
             let mut plugin_refusal = None;
             let result = if self.file_load_holds()
@@ -2251,6 +2252,9 @@ impl SolveApp {
                 reply["param_check"] = json!(level.name());
             }
             crate::plugin_run_failures::note(&mut self.session, &job.req.params, &reply);
+            if reply["ok"] == true {
+                crate::plugin_menu::run_landed(self, job.req.serial, revision_before);
+            }
             let _ = job.req.reply.send(reply);
             ctx.request_repaint();
             return;

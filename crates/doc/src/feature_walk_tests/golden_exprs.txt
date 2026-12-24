@@ -75,6 +75,9 @@ form
     Fit tolerance = form.tolerance (Length)
   expressions: form.tolerance
 surface_tspline
+surface_tspline_curves
+surface_tspline_fill
+surface_tspline_replace
 dogbone
   inputs:
     Bit Diameter = dogbone.diameter (Length)

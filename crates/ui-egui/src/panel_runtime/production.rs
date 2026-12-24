@@ -1782,21 +1782,23 @@ impl PanelController for ProductionController {
     }
 }
 
-/// Whether a product's panel fills its side column: the Browser while it holds compact history, the
-/// Parts library while it is docked at the left or right. Floating or in a window, the library keeps
-/// sizing to its content.
+/// Whether a product's panel fills its side column: the Browser while it holds compact history, and,
+/// while docked at the left or right, the Parts library and a mode's card that asks to
+/// (`ContextualEnvironment::card_fills_column`). Floating or in a window, these two keep sizing to
+/// their content.
 fn panel_fills(app: &crate::SolveApp, product: Product) -> bool {
     match product {
         Product::Browser => crate::browser::holds_compact_history(app),
-        Product::PartsLibrary => parts_library_at_side(app),
+        Product::PartsLibrary => docked_at_side(app, product),
+        Product::SketchOptions => crate::environment::card_env(app).is_some_and(|env| env.card_fills_column()) && docked_at_side(app, product),
         _ => false,
     }
 }
 
 /// Read from the runtime's committed layout, not the host frame being built, so a frame never depends on
 /// itself. A move into a side column fills it from the next frame: one frame of content height.
-fn parts_library_at_side(app: &crate::SolveApp) -> bool {
-    let Ok(instance) = solidcraft_engine::panels::InstanceId::new("parts-library") else { return false };
+fn docked_at_side(app: &crate::SolveApp, product: Product) -> bool {
+    let Ok(instance) = solidcraft_engine::panels::InstanceId::new(product.id()) else { return false };
     app.panel_runtime().is_some_and(|runtime| runtime.layout().layout().containing(&instance).is_ok_and(|section| section.location.zone().side()))
 }
 

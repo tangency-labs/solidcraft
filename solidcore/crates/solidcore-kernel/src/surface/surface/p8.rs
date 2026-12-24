@@ -140,6 +140,21 @@ use crate::surface::surface_cache::BezierPatch;
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
+thread_local! {
+    /// The point inversions near a singularity this thread ran that built iso curves: a count of
+    /// work read by tests, the same on every machine. Only counting: nothing reads it to decide
+    /// anything.
+    static SINGULAR_INVERSIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many point inversions near a singularity ([`Surface::invert_point_near_singularity`]) this
+/// thread has run so far that built iso curves (a count of work, never of time). Tests read it
+/// before and after a call to see the work the call did; nothing else reads it.
+#[must_use]
+pub fn singular_inversions() -> u64 {
+    SINGULAR_INVERSIONS.with(std::cell::Cell::get)
+}
+
 /// A surface's solve cache kept by a caller across [`Surface::global_line_intersect_held`]
 /// calls (upstream keeps one cache on each surface): `None` until the first call
 /// builds it, then the outcome of that build.
@@ -4007,6 +4022,8 @@ impl Surface {
                 reason,
             });
         }
+
+        SINGULAR_INVERSIONS.with(|n| n.set(n.get().wrapping_add(1)));
 
         let sing_dir;
         let degen_param; // the one that doesn't move the point

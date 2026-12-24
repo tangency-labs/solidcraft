@@ -1,0 +1,1 @@
+offset: a face that crosses a faint crease of a spline wall (a loft square at both ends between two circles) follows it within the tolerance again, instead of turning a corner the check refuses

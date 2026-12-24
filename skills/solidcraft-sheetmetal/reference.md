@@ -313,15 +313,16 @@ this: a deduction at each angle is another K (BA = 2·(R + T)·tan(θ/2) − BD)
   inside the hole, so the hole keeps its sides as drawn, and under the bend they notch the plate
   to `relief_depth` past where the bend starts. A hem on a hole's edge is narrowed alike. An edge
   no longer than two relief widths is refused (`… gives up the bend relief's width, X mm, at each
-  corner of the hole: this edge, Y mm long, leaves it no width`). Its flat must lie clear in the
+  corner of the hole: this edge, Y mm long, leaves it no width`). With a `relief_width` of 0 the
+  tongue keeps the edge's whole width, and the blank is cut with no width along its sides, from
+  the bend line to its far end: two sides and the tip make a U-shaped cut, listed under `slits`
+  in `sheet.flat_pattern` and drawn on `OUTLINE` in the DXF. Its flat must lie clear in the
   hole, or the build is refused, saying why:
   - `a flange on a hole's edge runs X mm past the hole's edge when laid flat: …` (shorten it by
     more than X, or make the hole longer);
   - `a flange on a hole's edge ends on the hole's edge when laid flat, …`;
-  - `a flange on a hole's edge has no bend relief: …` (the rule's `relief_width` is 0, so the
-    tongue keeps the edge's whole width and lies along the hole's sides);
-  - `a hem on a hole's edge lies along the hole's sides when laid flat, …`, and the same for `a
-    flange on a flange in a hole`: with no relief width nothing parts them from the hole's sides;
+  - `a hem on a hole's edge lies along the hole's sides when laid flat, …`: with no relief width
+    nothing parts it from the hole's sides;
   - `two flanges at a corner of a hole run into each other when laid flat: …`;
   - `two flanges on opposite edges of a hole run X mm into each other when laid flat: …`.
 

@@ -1,4 +1,5 @@
 //! Independent copies of a component definition graph, assembled and evaluated atomically.
+use cad_values::Vec3;
 use solidcraft_doc::BodyName;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,83 +9,106 @@ use crate::schema::component::PasteNewResult;
 use crate::{Result, Sel, Session};
 use serde_json::Value;
 use solidcraft_doc::{Document, Feature, FeatureKind, Mat, Occurrence};
+use solidcraft_kernel::{Body, BodyDistance, Members, PointClass};
 
 #[path = "component_clone_external.rs"]
 mod external;
 
 const CMD: &str = "component.paste_new";
 const MAX_WORK: usize = 10_000;
-/// Triangle-probe budget of the copy's geometry check, for each copied body on its own. It was one
-/// 50 million sum over the whole component, so seven 8 mm spheres were refused and the number of
-/// ordinary bodies alone could cause the refusal (#32994). Per body, it only stops one body whose
-/// meshes are too fine to check.
+/// Bound the work of checking one copied body. Charging the whole component together refused
+/// ordinary assemblies made of many small bodies (#32994).
 const MAX_PROOF_WORK: usize = 200_000_000;
 
-/// Worst-case probe work of checking one copied body against its source: 27 sample points, each
-/// with up to six replacements, against both meshes' triangles for distance and containment.
-fn proof_work(triangles_a: usize, triangles_b: usize) -> Result<()> {
-    if triangles_a.saturating_add(triangles_b).saturating_mul(27 * 7 * 4) > MAX_PROOF_WORK {
+/// Charge the source and copy's boundary members for 27 points and up to six replacements each.
+/// Keep the four traversals per probe of the previous budget as a work estimate.
+fn proof_work(members_a: usize, members_b: usize) -> Result<()> {
+    if members_a.saturating_add(members_b).saturating_mul(27 * 7 * 4) > MAX_PROOF_WORK {
         return Err(bad(CMD, "geometry verification exceeds copy work limit"));
     }
     Ok(())
 }
 
-fn mesh_distance(mesh: &solidcraft_geom::Mesh, point: cad_values::Vec3) -> f64 {
-    mesh.triangles
-        .iter()
-        .filter_map(|triangle| mesh.tri(triangle))
-        .map(|[a, b, c]| {
-            let normal = (b - a).cross(c - a);
-            let squared = normal.dot(normal);
-            let projected = if squared > 0. { point - normal * ((point - a).dot(normal) / squared) } else { point };
-            if squared > 0. && [(a, b), (b, c), (c, a)].iter().all(|(start, end)| (*end - *start).cross(projected - *start).dot(normal) >= 0.) {
-                return point.dist(projected);
-            }
-            [(a, b), (b, c), (c, a)]
-                .iter()
-                .map(|(start, end)| {
-                    let edge = *end - *start;
-                    let t = if edge.dot(edge) > 0. { ((point - *start).dot(edge) / edge.dot(edge)).clamp(0., 1.) } else { 0. };
-                    point.dist(*start + edge * t)
-                })
-                .fold(f64::INFINITY, f64::min)
-        })
-        .fold(f64::INFINITY, f64::min)
+fn closest_boundary(body: &Body, point: Vec3) -> Result<Option<BodyDistance>> {
+    let faces: Vec<_> = (0..body.face_count()).collect();
+    Ok(solidcraft_kernel::point_closest(point, body, Members::Faces(&faces))?)
 }
 
-fn material_probe_matches(a: &solidcraft_geom::Mesh, b: &solidcraft_geom::Mesh, point: cad_values::Vec3, tol_a: f64, tol_b: f64) -> bool {
-    if !point.is_finite() || !tol_a.is_finite() || !tol_b.is_finite() || tol_a <= 0. || tol_b <= 0. {
-        return false;
+fn boundary_distance(body: &Body, point: Vec3, class: PointClass) -> Result<Option<f64>> {
+    // An imported mesh has no trimmed faces. Its classifier reads its native facets.
+    if body.is_mesh() {
+        return Ok(Some(if class == PointClass::OnBoundary { 0. } else { f64::INFINITY }));
     }
-    if a.contains(point) == b.contains(point) {
-        return true;
+    Ok(closest_boundary(body, point)?.map(|closest| closest.distance))
+}
+
+/// A local face, edge or vertex tolerance can classify a point as on the boundary even when
+/// its distance exceeds the copy tolerance. Compare both bodies at the boundary itself.
+fn boundary_sides_match(on: &Body, other: &Body, point: Vec3, reach: f64) -> Result<bool> {
+    let Some(on_point) = closest_boundary(on, point)?.map(|closest| closest.to) else { return Ok(false) };
+    let Some(closest) = closest_boundary(other, on_point)? else { return Ok(false) };
+    if !closest.distance.is_finite() || closest.distance > reach {
+        return Ok(false);
     }
-    // A chord approximation does not define material ON a boundary. Certify
-    // nearby stock and void instead, outside both meshes' approximation strips.
-    if mesh_distance(a, point) > tol_a || mesh_distance(b, point) > tol_b {
-        return false;
+    // Surface bodies have no material on either side, so matching walls are all there is to compare.
+    let mut transition = on.is_surface() && other.is_surface();
+    // Include the diagonals so a box corner can enter stock even where its axes graze faces.
+    for direction in [Vec3::X, Vec3::Y, Vec3::Z, Vec3::new(1., 1., 1.), Vec3::new(1., 1., -1.), Vec3::new(1., -1., 1.), Vec3::new(1., -1., -1.)] {
+        let sides = on.material_sides_at(on_point, direction)?;
+        if sides != other.material_sides_at(closest.to, direction)? {
+            return Ok(false);
+        }
+        transition |= sides.negative != sides.positive;
     }
-    let offset = 4. * tol_a.max(tol_b);
-    let mut material = false;
-    let mut void = false;
-    for axis in [cad_values::Vec3::X, cad_values::Vec3::Y, cad_values::Vec3::Z] {
-        for sign in [-1., 1.] {
-            let q = point + axis * (sign * offset);
-            if !q.is_finite() {
-                return false;
+    Ok(transition)
+}
+
+fn material_probes_match(a: &Body, b: &Body, points: &[Vec3], reach: f64) -> Result<bool> {
+    if !reach.is_finite() || reach <= 0. || !(4. * reach).is_finite() {
+        return Ok(false);
+    }
+    let classes_a = a.classify_points(points)?;
+    let classes_b = b.classify_points(points)?;
+    for ((&point, class_a), class_b) in points.iter().zip(classes_a).zip(classes_b) {
+        if class_a == class_b {
+            continue;
+        }
+        if !a.is_mesh() && !b.is_mesh() && (class_a == PointClass::OnBoundary || class_b == PointClass::OnBoundary) {
+            let (on, other) = if class_a == PointClass::OnBoundary { (a, b) } else { (b, a) };
+            if !boundary_sides_match(on, other, point, reach)? {
+                return Ok(false);
             }
-            if mesh_distance(a, q) <= tol_a || mesh_distance(b, q) <= tol_b {
+            continue;
+        }
+        if !boundary_distance(a, point, class_a)?.is_some_and(|distance| distance <= reach)
+            || !boundary_distance(b, point, class_b)?.is_some_and(|distance| distance <= reach)
+        {
+            return Ok(false);
+        }
+        // A point in both tolerance bands can change sides after a STEP round trip. Compare
+        // the nearby stock and void on points outside both bands.
+        let neighbors = cad_geom::vec_geom::axis_offset_points(point, 4. * reach);
+        let mut material = false;
+        let mut void = false;
+        for ((neighbor, class_a), class_b) in neighbors.into_iter().zip(a.classify_points(&neighbors)?).zip(b.classify_points(&neighbors)?) {
+            if class_a == PointClass::OnBoundary
+                || class_b == PointClass::OnBoundary
+                || !boundary_distance(a, neighbor, class_a)?.is_some_and(|distance| distance > reach)
+                || !boundary_distance(b, neighbor, class_b)?.is_some_and(|distance| distance > reach)
+            {
                 continue;
             }
-            let inside = a.contains(q);
-            if inside != b.contains(q) {
-                return false;
+            if class_a != class_b {
+                return Ok(false);
             }
-            material |= inside;
-            void |= !inside;
+            material |= class_a == PointClass::Inside;
+            void |= class_a == PointClass::Outside;
+        }
+        if !(material && void) {
+            return Ok(false);
         }
     }
-    material && void
+    Ok(true)
 }
 
 fn cloned_path(source: &Document, path: &[u64], root: u64, destination: &[u64], occurrences: &BTreeMap<u64, u64>) -> Result<Vec<u64>> {
@@ -445,8 +469,8 @@ pub(super) fn bring_materials(scratch: &mut Session, source: &Document, assigned
         let name = match brought.get(definition.name.as_str()) {
             Some(name) => name.clone(),
             None => {
-                // Short enough that a number keeps it within a material name's 128 characters.
-                let stem: String = definition.name.chars().take(120).collect::<String>().trim().to_string();
+                // Short enough that a number keeps it within a material name's 128 bytes.
+                let stem = super::materials::cut_name(&definition.name, super::materials::NAME_BYTES - 8).trim_start().to_string();
                 // `stem (2)` as `copy_name` spells it: no space after a name ending in `)`.
                 let numbered = format!("{stem}{}(", if stem.ends_with(')') { "" } else { " " });
                 let is_numbered = |name: &str| {
@@ -613,6 +637,23 @@ pub(crate) fn edited_body_live(model: &solidcraft_doc::Model, id: u64) -> Option
     changed.next().is_none().then_some(name)
 }
 
+/// The body a fillet, chamfer or dogbone that names none rounded, where it changed only that one.
+fn edited_blend_body(origin: &Source<'_>, f: &Feature) -> Option<String> {
+    matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } | FeatureKind::Dogbone { .. })
+        .then(|| origin.model.edited_body(f.id))
+        .flatten()
+}
+
+/// The body each edge of a fillet or chamfer that rounds several bodies was picked on, one for
+/// one. Empty for any other feature, and where the body of an edge isn't known.
+fn blend_edge_bodies(origin: &Source<'_>, f: &Feature) -> Vec<String> {
+    let (FeatureKind::Fillet { edges, body: None, .. } | FeatureKind::Chamfer { edges, body: None, .. }) = &f.kind else {
+        return Vec::new();
+    };
+    let picks = solidcraft_doc::blend_picks(&origin.model.state_before(f.id), &None, &solidcraft_doc::plain(edges));
+    if picks.len() == edges.len() { picks.into_iter().map(|pick| pick.body).collect() } else { Vec::new() }
+}
+
 #[derive(Clone)]
 enum ExternalBodyChange {
     Freeze { body: Box<solidcraft_doc::ModelBody>, src_idx: usize, feat_name: String },
@@ -658,6 +699,29 @@ fn flatten_frozen_faces(by_body: &BTreeMap<String, FrozenBodyInfo>) -> BTreeMap<
     flat
 }
 
+/// The note that `body` needs repair, when the kernel refuses it or its check fails it: the copy
+/// is the same geometry, so it is marked as the original is.
+fn needs_repair(name: &str, body: &solidcraft_kernel::Body) -> Vec<solidcraft_kernel::ImportIssue> {
+    let (faces, why) = if let Some(refusal) = body.smlib_refusal() {
+        let at = refusal.face.map(|f| format!(" (face {})", f + 1)).unwrap_or_default();
+        (usize::from(refusal.face.is_some()), format!("{}{at}", refusal.why))
+    } else if let Ok(solidcraft_kernel::Checked::Failed(check)) = solidcraft_kernel::failing_check(body) {
+        (0, format!("SMLib's check fails it: {check}"))
+    } else {
+        return Vec::new();
+    };
+    let kind = if body.is_surface() { "surface" } else { "solid" };
+    vec![solidcraft_kernel::ImportIssue {
+        kind: solidcraft_kernel::IssueKind::NeedsRepair,
+        item: None,
+        part: name.to_string(),
+        paths: Vec::new(),
+        faces,
+        times: 1,
+        detail: format!("{kind} '{name}': needs repair before it can be modelled: {why}"),
+    }]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn freeze_body_snapshot(
     scratch: &mut Session,
@@ -676,9 +740,11 @@ fn freeze_body_snapshot(
     }
     let offset = source.model_body_offset(base).copied().unwrap_or(solidcraft_doc::IDENTITY);
     let geometry = solidcraft_kernel::transform_matrix(&base.body, offset)?;
-    let exported = solidcraft_kernel::step_export_with_face_ids(&[&geometry], "SolidCraft independent reassigned body")?;
-    let step: std::sync::Arc<str> = exported.text.into();
-    let imported = solidcraft_kernel::step_import_shared(&step)?;
+    // Kept as the kernel's own record, face for face: written to STEP and read back, an imported
+    // body that needs repair came back as another shape, and a large component took minutes
+    // (#35940, #27695).
+    let body = solidcraft_kernel::NativeRecordBody { name: base.name.clone(), body: &geometry, issues: needs_repair(&base.name, &base.body) };
+    let (records, _) = solidcraft_kernel::records_from_bodies(&base.name, &[body])?;
     // From another design it is named as what it is there, an imported body, numbered as
     // the timeline numbers its features ("BodyImport1").
     let feature_name = if origin.other_design {
@@ -691,10 +757,10 @@ fn freeze_body_snapshot(
     let id = scratch.doc_mut().add_feature_in(
         FeatureKind::Import {
             file: format!("{} independent base", base.name),
-            step,
+            step: "".into(),
             components: Vec::new(),
             skip: Vec::new(),
-            records: None,
+            records: Some(records),
             body_index: None,
         },
         Some(&feature_name),
@@ -703,26 +769,10 @@ fn freeze_body_snapshot(
     if let Some(f) = scratch.doc_mut().feature_mut(id) {
         f.body_names = vec![new_name];
     }
-    // The writer identifies each source B-rep face, and the reader retains that STEP
-    // entity on each imported face. No face order or display-mesh correspondence is assumed.
-    let written_faces = exported.face_ids.first().map_or(&[][..], Vec::as_slice);
-    let mut read_faces = BTreeMap::new();
-    if let [body] = imported.bodies.as_slice() {
-        for (index, entity) in body.face_origin.iter().enumerate() {
-            // A STEP face split at a seam does not identify just one imported face.
-            read_faces.entry(*entity).and_modify(|previous| *previous = None).or_insert(Some(index));
-        }
-    }
     let mut destinations = BTreeMap::new();
     for (index, history) in geometry.history().into_iter().flat_map(|h| &h.faces).enumerate() {
         if let [solidcraft_kernel::history::FaceOrigin::Face { operand: 0, face }] = history.origins.as_slice() {
-            let mapped = written_faces
-                .get(index)
-                .filter(|entity| **entity != 0)
-                .and_then(|entity| read_faces.get(entity))
-                .copied()
-                .flatten()
-                .map(|index| format!("F{id}:face:{index}"));
+            let mapped = Some(format!("F{id}:face:{index}"));
             destinations.entry(*face).and_modify(|previous| *previous = None).or_insert(mapped);
         }
     }
@@ -1338,7 +1388,15 @@ fn build_to(
         f.made_component = old.made_component.and_then(|made| components.get(&made).copied());
         // A copied cut chooses anew which piece keeps a body's name (#29302): the original's
         // record names its bodies' features and faces after the original.
-        f.name_kept_by = old.name_kept_by.as_ref().map(|_| Vec::new());
+        // The copy of a join's record (#37253) names the copies of its features, so its pieces are
+        // named as the original's.
+        f.name_kept_by = old.name_kept_by.as_ref().map(|record| match solidcraft_doc::names_pieces_by_size(old) {
+            true => Vec::new(),
+            false => {
+                let faces = |face: &str| solidcraft_doc::remap_topology(face, &features, &BTreeMap::new());
+                record.iter().filter_map(|(id, face)| Some((*features.get(id)?, faces(face)))).collect()
+            }
+        });
         if let Some(names) = shown.get(&old.id) {
             // Stored as `X`, `X`, `X` and built as `X`, `X (2)`, `X (3)`: the copy is stored under the
             // names of the bodies, so that it builds the names the copied features after it use.
@@ -1359,7 +1417,21 @@ fn build_to(
         {
             *body = Some(BodyName(name));
         }
-        f.remap_clone_with_frozen(&features, &names, &bodies, &parameters, Some(&placements), &frozen_body_imports, frozen_faces)?;
+        let frozen_by_body: BTreeMap<&str, &solidcraft_doc::FaceMap> =
+            frozen_info.iter().map(|(body, info)| (body.as_str(), &info.face_map)).collect();
+        let picked = solidcraft_doc::FrozenFaces::of_bodies(frozen_faces, &frozen_by_body);
+        // A split's or replacement's plane may lie on another body than the one it changes.
+        let edited = external::feature_body_field(&f.kind)
+            .filter(|_| !matches!(f.kind, FeatureKind::Split { .. } | FeatureKind::ReplaceFace { .. }))
+            .map(ToString::to_string)
+            .or_else(|| edited_blend_body(origin, old));
+        let edge_bodies = if edited.is_none() && frozen_info.len() > 1 { blend_edge_bodies(origin, old) } else { Vec::new() };
+        let picked = match &edited {
+            Some(body) => picked.on(body),
+            None => picked.edges_on(&edge_bodies),
+        };
+        f.remap_clone_with_frozen(&features, &names, &bodies, &parameters, Some(&placements), &frozen_body_imports, picked)
+            .map_err(|e| bad(CMD, format!("{}: {e}", old.name)))?;
         // The copy's kept material takes the names the copied features after it use (#29393).
         if let Some(names) = kept.get(&old.id) {
             f.kept_names = names.iter().map(|name| bodies.get(name).cloned().unwrap_or_else(|| name.clone())).collect();
@@ -2090,27 +2162,32 @@ fn build_to(
         let cloned = copied_bodies.get(new.as_str()).ok_or_else(|| bad(CMD, format!("copy did not reproduce body {}", body.name)))?;
         let a = solidcraft_kernel::transform_matrix(&body.body, *source.model_body_offset(body).unwrap_or(&solidcraft_doc::IDENTITY))?;
         let b = solidcraft_kernel::transform_matrix(&cloned.body, *scratch.doc.model_body_offset(cloned).unwrap_or(&solidcraft_doc::IDENTITY))?;
+        // The copy holds the very record the source has where it stands: every measure below would
+        // agree, and measuring takes most of a large paste. `cloned`, not `b`: moving a body by
+        // nothing can still round its record.
+        let in_place = scratch.doc.model_body_offset(cloned).is_none_or(|m| *m == solidcraft_doc::IDENTITY);
+        if in_place && !a.is_mesh() && !cloned.body.is_mesh() && a.same_content(&cloned.body) {
+            continue;
+        }
         let ma = solidcraft_kernel::measure(&a)?;
         let mb = solidcraft_kernel::measure(&b)?;
-        let tolerance = 1e-5 * (1.0 + (ma.bbox.max - ma.bbox.min).len()) + 64.0 * f64::EPSILON * (ma.bbox.min.len() + ma.bbox.max.len());
-        let mut material_matches = true;
-        let tol_a = (a.size() * 1e-3).max(1e-3).max(a.size() * 1e-6);
-        let tol_b = (b.size() * 1e-3).max(1e-3).max(b.size() * 1e-6);
-        let mesh_a = a.mesh(&solidcraft_kernel::MeshTolerance::chord(tol_a))?;
-        let mesh_b = b.mesh(&solidcraft_kernel::MeshTolerance::chord(tol_b))?;
-        // Precharge all 27 candidates, six possible replacements, their triangle
-        // distances and the three containment rays before any proof traversal.
-        proof_work(mesh_a.triangles.len(), mesh_b.triangles.len())?;
-        for x in [0.2, 0.5, 0.8] {
-            for y in [0.2, 0.5, 0.8] {
-                for z in [0.2, 0.5, 0.8] {
-                    let d = ma.bbox.max - ma.bbox.min;
-                    let p = ma.bbox.min + cad_values::Vec3::new(d.x * x, d.y * y, d.z * z);
-                    let roundoff = 64. * f64::EPSILON * (1. + p.len());
-                    material_matches &= material_probe_matches(&mesh_a, &mesh_b, p, tol_a + roundoff, tol_b + roundoff);
+        let tolerance = 1e-5 * (1.0 + ma.bbox.diagonal()) + ma.bbox.scaled_corner_lengths(64. * f64::EPSILON);
+        let members = |b: &Body, m: &solidcraft_kernel::BodyMeasure| {
+            if b.is_mesh() { m.faces } else { m.faces.saturating_add(m.edges).saturating_add(m.vertices) }
+        };
+        proof_work(members(&a, &ma), members(&b, &mb))?;
+        let fractions = [0.2, 0.5, 0.8];
+        let mut points = Vec::with_capacity(27);
+        for x in fractions {
+            for y in fractions {
+                for z in fractions {
+                    points.push(ma.bbox.point_at_fractions(Vec3::new(x, y, z)));
                 }
             }
         }
+        // The two queries receive the same representable points. Each boundary can move within
+        // its own modelling tolerance, so add those two allowances rounded up.
+        let reach = cad_geom::interval::round_up(a.tolerance() + b.tolerance());
         // Meshes of the same current circular section can have different
         // chord-volume biases after STEP. Only independently certified current
         // sections may replace that volume comparison; shape mismatches still
@@ -2124,24 +2201,19 @@ fn build_to(
             || ma.centroid.dist(mb.centroid) > tolerance
             || ma.bbox.min.dist(mb.bbox.min) > tolerance
             || ma.bbox.max.dist(mb.bbox.max) > tolerance
-            || !material_matches
+            || !material_probes_match(&a, &b, &points, reach)?
         {
             return Err(bad(CMD, format!("copy geometry differs for body {}", body.name)));
         }
     }
-    // What the source placement hides, its copy hides (#25107).
+    // What marks the source placement's bodies (hidden, locked, see-through), marks its copy's (#25107).
+    let marks = crate::occurrences::BodyMarks::of(&s.visibility);
     if let Some(o) = source_occurrence.as_ref().filter(|_| !origin.other_design && into.is_none())
-        && !s.visibility.hidden_bodies.is_empty()
+        && !marks.is_empty()
     {
         let from = super::component::occurrence_path(s, params, o.id, CMD).unwrap_or_else(|_| [s.doc.first_path(o.parent), vec![o.id]].concat());
         let before = s.placed_body_names();
-        scratch.hide_copied_bodies(
-            &before,
-            &s.visibility.hidden_bodies,
-            (&from, &clone_path),
-            |b| bodies.get(b).cloned(),
-            |o| occurrences.get(&o).copied(),
-        );
+        scratch.mark_copied_bodies(&before, &marks, (&from, &clone_path), |b| bodies.get(b).cloned(), |o| occurrences.get(&o).copied());
     }
     // A sketch the browser hides or shows in a particular way, and a plane dragged to a size of its own,
     // are so in the copy too.

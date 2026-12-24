@@ -86,7 +86,8 @@ use solidcore::blend::pinched_wall::{
 use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::rounds_run_into::rounds_run_into;
 use solidcore::blend::seam_pieces::{
-    chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls, with_swept_walls, PieceLength,
+    band_seams_asked, chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls,
+    with_band_seams, with_swept_walls, PieceLength,
 };
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
@@ -465,6 +466,19 @@ pub enum EdgeOverflow {
     /// The round rolls past the far edge on the face continued and is trimmed at its crease
     /// with the face beyond, swallowing the edge (how designs saved before #30466 were built).
     RollPast,
+    /// As [`Self::KeepEdges`], and a concave round, alone or of several edges, whose contact line
+    /// leaves its face partway across a sharp convex edge and comes back across it rolls on that
+    /// edge between the two crossings, where it is refused without (#16948). Asked only to build
+    /// again a round that was refused and left such a ride out ([`edge_rides_left`]): a round
+    /// that builds without it keeps its result.
+    RideEdges,
+}
+
+impl EdgeOverflow {
+    /// Whether a lone round keeps the far edge of a face it is bigger than.
+    fn keeps_edges(self) -> bool {
+        self != Self::RollPast
+    }
 }
 
 /// A corner set back: its vertex and the setback along each of its edges.
@@ -1383,7 +1397,9 @@ struct ConcaveTrim {
     /// Its sessions build an End across a notch split along the notch's line
     /// ([`FilletSession::set_split_ends_at_notches`], #34108): only a round's second try
     /// ([`SplitEnds`]).
-    split_ends_at_notches: bool,
+    split_ends: SplitEnds,
+    /// Its concave rounds ride a sharp edge partway ([`EdgeOverflow::RideEdges`]).
+    ride_edges: bool,
 }
 
 /// What the sessions of a blend noted of the polygon faces its blends take whole
@@ -1430,13 +1446,20 @@ impl ConcaveTrim {
             limit: std::cell::Cell::new(PolygonLimit::default()),
             keep_edges: true,
             pieces: PieceLength::Short,
-            split_ends_at_notches: false,
+            split_ends: SplitEnds::No,
+            ride_edges: false,
         }
+    }
+
+    /// This trim, its rounds riding edges where `overflow` asks for it.
+    fn riding(mut self, overflow: EdgeOverflow) -> Self {
+        self.ride_edges = overflow == EdgeOverflow::RideEdges;
+        self
     }
 
     /// This trim, its rounds keeping edges as `overflow` says.
     fn overflowing(mut self, overflow: EdgeOverflow) -> Self {
-        self.keep_edges = overflow == EdgeOverflow::KeepEdges;
+        self.keep_edges = overflow.keeps_edges();
         self
     }
 
@@ -1448,7 +1471,7 @@ impl ConcaveTrim {
 
     /// This trim, its sessions splitting an End at a notch as `split` says.
     fn splitting(mut self, split: SplitEnds) -> Self {
-        self.split_ends_at_notches = split == SplitEnds::AtNotches;
+        self.split_ends = split;
         self
     }
 
@@ -1963,7 +1986,7 @@ fn pass_on(
         s.set_keep_edges(p.trim.keep_edges);
         // read as the corners are made: an End split at a notch, only on a round's second try
         // (#34108, [`SplitEnds`])
-        s.set_split_ends_at_notches(p.trim.split_ends_at_notches);
+        s.set_split_ends_at_notches(p.trim.split_ends == SplitEnds::AtNotches);
         // read as the blends are prepared
         if tolerance_try() == ToleranceTry::Looser {
             s.set_tolerance_factor(LOOSER);
@@ -2047,6 +2070,7 @@ fn pass_on(
         }
         s.set_mark_corner_patches(p.patches);
         s.set_concave_overflow_trim(p.trim.on);
+        s.set_ride_edges(p.trim.ride_edges);
         let call = SessionCall {
             corner,
             patches: p.patches,
@@ -2101,6 +2125,9 @@ fn pass_on(
         // [`blend_session`]'s retry
         if s.took_concave_overflow_trim() {
             p.trim.taken.set(true);
+        }
+        if s.left_an_edge_ride() {
+            RIDES_LEFT.with(|n| n.set(n.get().wrapping_add(1)));
         }
         if s.auto_turn_asked() {
             p.trim.auto_turn_asked.set(true);
@@ -4105,6 +4132,11 @@ thread_local! {
 }
 
 thread_local! {
+    /// How many fillet sessions of this thread left a ride out ([`edge_rides_left`]).
+    static RIDES_LEFT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
     /// This thread's knife-edge chamfers are by the ball ([`chamfers_as_before`]).
     static CHAMFERS_AS_BEFORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -4144,6 +4176,15 @@ pub fn chamfers_as_before(as_before: bool) -> ChamfersAsBeforeScope {
 #[must_use]
 pub fn edges_kept() -> u64 {
     EDGES_KEPT.with(std::cell::Cell::get)
+}
+
+/// How many of this thread's fillet sessions judged a concave round's contact line as running
+/// off its face where [`EdgeOverflow::RideEdges`] may roll the ball on the edge it leaves across
+/// (a count that only grows). A caller whose blend was refused and sees the count unchanged knows
+/// that asking for [`EdgeOverflow::RideEdges`] gives the same refusal.
+#[must_use]
+pub fn edge_rides_left() -> u64 {
+    RIDES_LEFT.with(std::cell::Cell::get)
 }
 
 /// Whether [`blend_impl_in`] builds one turn of [`crossing_in_turns`] or
@@ -4289,6 +4330,11 @@ fn or_at_a_looser_tolerance<T>(run: impl Fn() -> Result<T>) -> Result<T> {
 /// with the split as the last thing tried. Where that does not build either, the first
 /// refusal stands, and the whole of it may be tried once more at a looser tolerance
 /// ([`or_at_a_looser_tolerance`]).
+///
+/// All of that runs with a cylinder's seam that lies inside the blend's band left where it is, as
+/// every release has built it. Where it is refused and there was such a seam, all of it runs once
+/// more with the seam taken off the chain ([`with_band_seams`], #34107). Refused both times: the
+/// first refusal, or of two size refusals the one whose largest fit is larger.
 #[allow(clippy::too_many_arguments)]
 fn blend_impl_in(
     body: &Body,
@@ -4308,18 +4354,42 @@ fn blend_impl_in(
             body, order, kind, edges, sizes, edge_turns, setbacks, corners, options, in_turn, split,
         )
     };
+    if band_seams_asked() {
+        return or_split_at_crossings(run);
+    }
+    let stops = |e: &Error| {
+        matches!(
+            e,
+            Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+        )
+    };
+    match with_band_seams(false, || or_split_at_crossings(run)) {
+        (Err(refused), true) if !stops(&refused) => {
+            match with_band_seams(true, || or_split_at_crossings(run)).0 {
+                Err(e) if !stops(&e) => Err(larger_fit(refused, e)),
+                made => made,
+            }
+        }
+        (made, _) => made,
+    }
+}
+
+/// What `run` ([`blend_routes`]) makes, and where it is refused and a session saw a round whose
+/// contact may cross a seam, what it makes with the split ([`blend_impl_in`]); the whole of it
+/// perhaps once more at a looser tolerance ([`or_at_a_looser_tolerance`]).
+fn or_split_at_crossings(run: impl Fn() -> Result<Blended>) -> Result<Blended> {
     or_at_a_looser_tolerance(|| {
         if seam_split() != SeamSplit::Off {
             return run();
         }
-        match with_seam_split(SeamSplit::Watching(false), run) {
+        match with_seam_split(SeamSplit::Watching(false), &run) {
             (Err(refused), SeamSplit::Watching(true))
                 if !matches!(
                     refused,
                     Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
                 ) =>
             {
-                match with_seam_split(SeamSplit::Armed, run).0 {
+                match with_seam_split(SeamSplit::Armed, &run).0 {
                     Ok(made) => Ok(made),
                     Err(
                         e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
@@ -4549,7 +4619,7 @@ fn blend_routes(
     // executives' where they build it, and planned past its narrow side only once they refuse
     if kind == Blend::Chamfer
         && edges.len() == 1
-        && options.edge_overflow == EdgeOverflow::KeepEdges
+        && options.edge_overflow.keeps_edges()
         && in_turn == InTurn::No
         && setbacks.is_empty()
         && corners == Corners::Filled
@@ -5071,8 +5141,7 @@ fn blend_routes(
                 && in_turn == InTurn::No
                 && !any_swept(turn, edge_turns)
             {
-                let keep_edges =
-                    edges.len() == 1 && options.edge_overflow == EdgeOverflow::KeepEdges;
+                let keep_edges = edges.len() == 1 && options.edge_overflow.keeps_edges();
                 let note = crate::session::note();
                 let code = crate::session::code_now();
                 match crate::attempts::run_opt("ops.blend.past_narrow_side", || {
@@ -6754,10 +6823,13 @@ fn blend_session(
     } else {
         EdgeOverflow::RollPast
     };
-    if overflow == EdgeOverflow::KeepEdges {
+    if overflow.keeps_edges() {
         EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
     }
-    let trim = ConcaveTrim::on().overflowing(overflow).splitting(split);
+    let trim = ConcaveTrim::on()
+        .overflowing(overflow)
+        .splitting(split)
+        .riding(options.edge_overflow);
     let tried = crate::attempts::begin("ops.session.run");
     let built = run(crossing, &trim);
     tried.end(&built);
@@ -8457,6 +8529,9 @@ pub struct CarriedFace {
     /// The other face's outward unit normal along `across` and along the carried face's normal,
     /// where that face is a plane.
     pub other: Option<[f64; 2]>,
+    /// Where that plane runs on smoothly into a face that turns back behind it: how far from the
+    /// edge's line, and how far back.
+    pub other_turns: Option<[f64; 2]>,
 }
 
 impl CarriedFace {
@@ -8481,7 +8556,7 @@ impl CarriedFace {
 
     /// The space behind the other face, as far as `room` from the edge's line, where that face
     /// is a plane (the kernel's [`solidcore::blend::carried_face::behind_other`]): a blend adds
-    /// no material there.
+    /// no material there. It leaves out the corner a round of that face's far edge took off.
     #[must_use]
     pub fn behind_other(&self, room: f64) -> Option<solidcore::blend::carried_face::BehindOther> {
         let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
@@ -8491,6 +8566,7 @@ impl CarriedFace {
                 v(self.across),
                 self.length,
                 other,
+                self.other_turns,
                 room,
             )
         })
@@ -8581,6 +8657,7 @@ fn carried_face_indices(
             reach: c.reach,
             other_side: c.other_side,
             other: c.other,
+            other_turns: c.other_turns,
         });
     }
     Ok(Ok(out))

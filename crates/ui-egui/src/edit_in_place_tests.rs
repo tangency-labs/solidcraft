@@ -965,6 +965,17 @@ fn update_links_in_the_part_refreshes_the_assembly_around_it() {
 }
 
 #[test]
+fn update_links_in_the_part_says_which_design_of_the_assembly_it_could_not_read() {
+    let mut f = assembly("refresh-unread");
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    std::fs::write(&f.post_file, b"not a design").unwrap();
+    f.app.start("component.update_links");
+    settle(&mut f.app);
+    assert!(f.app.status.as_ref().is_some_and(|(s, _, error)| *error && s.starts_with("post: ")), "{:?}", f.app.status);
+}
+
+#[test]
 fn update_links_run_as_a_command_in_the_part_refreshes_the_assembly_too() {
     let mut f = assembly("refresh-command");
     double_click_component(&mut f.app, json!({"component": f.plate}));

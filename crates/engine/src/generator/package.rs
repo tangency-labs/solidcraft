@@ -747,7 +747,10 @@ fn read_tables(dir: &Path) -> Result<Arc<BTreeMap<String, Table>>, GeneratorErro
     let mut files = Vec::new();
     for entry in entries {
         let path = entry.map_err(|e| GeneratorError::Package(format!("cannot read `{}`: {e}", folder.display())))?.path();
-        if path.extension().is_some_and(|x| x == "csv") {
+        // Hidden files are not tables: macOS leaves `._<name>.csv` beside a file on a USB stick
+        // or network share, and an editor keeps its lock as `.#<name>.csv`.
+        let hidden = path.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
+        if !hidden && path.extension().is_some_and(|x| x == "csv") {
             files.push(path);
         }
     }

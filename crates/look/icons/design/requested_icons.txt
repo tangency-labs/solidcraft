@@ -428,6 +428,8 @@ surface_trim	false
 surface_tspline	false
 surface_tspline_merge	false
 surface_tspline_split	false
+surface_tspline_split_crosswise	false
+surface_tspline_split_lengthwise	false
 surface_unstitch	false
 surface_untrim	false
 svg	false

@@ -2077,6 +2077,61 @@ fn a_value_that_over_constrains_a_sketch_names_what_it_conflicts_with() {
     assert_eq!(named, want, "{e}: the two angles and the Parallel, not the join to the origin");
 }
 
+/// A circle of diameter 36 centred on the origin, with line `rim` from (18,0) out to (40,10)
+/// starting on it, and line `far` that has nothing to do with either.
+fn line_from_a_dimensioned_circle() -> (Session, String) {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 18, "id": "c1"}));
+    let d = run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "diameter", "value": 36}));
+    run(&mut s, "sketch.line", json!({"points": [[18, 0], [40, 10]], "ids": ["rim"], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 0], [80, 10]], "ids": ["far"], "infer": false}));
+    let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    if !sk.constraints.iter().any(|c| matches!(c.kind, solidcraft_sketch::ConstraintKind::PointOnCurve { .. })) {
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "rim.start", "b": "c1"}));
+    }
+    (s, d["param"].as_str().unwrap().to_string())
+}
+
+/// #36177: Fix on a line is a flag, not a constraint, so the ids in the refusal could not lead
+/// to it. The fixed line starts 18 from the circle's centre: 26 asks for 13. Only the fixed line
+/// in the way is named, not another one.
+#[test]
+fn a_dimension_change_a_fixed_line_blocks_names_the_line() {
+    let (mut s, d) = line_from_a_dimensioned_circle();
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["rim", "far"], "fixed": true}));
+    let before = s.doc.to_json();
+    let e = err(&mut s, "parameters.change", json!({"name": d, "expression": "26"}));
+    assert!(e.contains("its constraints would conflict (k"), "{e}");
+    assert!(e.contains("; `rim` (a line) is fixed, so it cannot move: Fix/Unfix releases it; the values were not changed"), "{e}");
+    assert!(!e.contains("`far`"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+    // Released, the same value is taken: the line's start follows the circle to 13 from its centre.
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["rim"], "fixed": false}));
+    run(&mut s, "parameters.change", json!({"name": d, "expression": "26"}));
+    let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    let start = sk.point(sk.resolve_point("rim.start").unwrap()).unwrap();
+    assert!(((start.x * start.x + start.y * start.y).sqrt() - 13.0).abs() < 1e-6, "{start:?}");
+}
+
+/// A conflict that is there without the fixed line does not blame it: the parallel lines' angles
+/// to a third line disagree whether or not an unrelated line is fixed.
+#[test]
+fn a_fixed_line_that_takes_no_part_in_a_conflict_is_not_named() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["a"], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [30, 11]], "ids": ["b"], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 0], [60, 15]], "ids": ["c"], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[80, 0], [90, 5]], "ids": ["far"], "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c", "a"], "type": "angle", "value": "A = 30 deg"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c", "b"], "type": "angle", "value": "B = 30 deg"}));
+    run(&mut s, "sketch.constraint.parallel", json!({"a": "a", "b": "b"}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["far"], "fixed": true}));
+    let e = err(&mut s, "parameters.change", json!({"name": "A", "expression": "40 deg"}));
+    assert!(e.contains("would conflict (") && !e.contains("fixed"), "{e}");
+}
+
 /// A finished sketch with one line (0,0)-(30,0) whose length is dimensioned to parameter `L`.
 fn line_dimensioned_by_a_parameter() -> (Session, u64) {
     let mut s = Session::default();
@@ -3003,6 +3058,66 @@ fn namespace_dimensions_define_qualified_users_and_reserve_roots_for_driven_name
     assert_eq!(opened.user_parameter_groups.membership("servo.width"), Some(group));
 }
 
+/// `1 000` read 0 and `2 500` read 1000, `1,000.5` read 0.5: a thousands separator typed in a
+/// value was taken for a product, and no command said so. Each is refused, and a refusal changes nothing.
+#[test]
+fn a_value_typed_with_a_thousands_separator_is_refused_and_changes_nothing() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
+    let before = run(&mut s, "parameters.list", json!({}));
+    for typed in ["1 000", "2 500 mm", "1,000.5 mm"] {
+        let added = err(&mut s, "parameters.add", json!({"name": "q", "expression": typed}));
+        assert!(added.contains("write the digits without a space") || added.contains("one decimal mark"), "{typed}: {added}");
+        let changed = err(&mut s, "parameters.change", json!({"name": "w", "expression": typed}));
+        assert_eq!(added.replace("parameters.add", "parameters.change"), changed, "{typed}");
+        err(&mut s, "solid.box", json!({"length": typed, "width": 10, "height": 10}));
+    }
+    assert_eq!(run(&mut s, "parameters.list", json!({})), before);
+    assert_eq!(run(&mut s, "expr.evaluate", json!({"expression": "1000"}))["value"], json!(1000.0));
+    assert_eq!(volume(&mut s), 0.0);
+}
+
+/// A design saved by 0.69.0 with `2 500 mm` as a box's length and `1,000.5 mm` as a parameter was
+/// built as 1000 and 0.5 mm. It opens built that way, says what the two values were read as, and
+/// still follows its parameters. Only giving such a value is refused.
+#[test]
+fn a_design_saved_with_thousands_separators_opens_as_built_and_warns() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thousands-separator-0.69.0.sc");
+    let mut s = Session::default();
+    let said = run(&mut s, "doc.open", json!({"path": path})).to_string();
+    assert!(said.contains("d1: `2 500` multiplies 2 by 500 (1000)"), "{said}");
+    assert!(said.contains("thin: bad number `1,000.5`"), "{said}");
+    assert!((volume(&mut s) - 5000.0).abs() < 1e-6, "{}", volume(&mut s));
+    run(&mut s, "parameters.change", json!({"name": "tall", "expression": "12 mm"}));
+    assert!((volume(&mut s) - 6000.0).abs() < 1e-6, "{}", volume(&mut s));
+    let again = err(&mut s, "parameters.change", json!({"name": "d1", "expression": "2 500 mm"}));
+    assert!(again.contains("write the digits without a space"), "{again}");
+    assert!((volume(&mut s) - 6000.0).abs() < 1e-6, "{}", volume(&mut s));
+}
+
+/// The refusal is at each place a value is given, not only at parameters and primitives.
+#[test]
+fn a_thousands_separator_is_refused_wherever_a_value_is_given() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": "w", "width": 10, "height": 10}));
+    run(&mut s, "config.column", json!({"param": "w"}));
+    run(&mut s, "sketch.create", json!({"plane": "xy"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    let refused = |s: &mut Session, cmd: &str, params: Value| {
+        let why = err(s, cmd, params.clone());
+        assert!(why.contains("write the digits without a space"), "{cmd} {params}: {why}");
+    };
+    refused(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "1 000"}));
+    refused(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": "1 000"}));
+    run(&mut s, "sketch.finish", json!({}));
+    refused(&mut s, "config.row", json!({"name": "wide", "values": {"w": "1 000 mm"}}));
+    refused(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": "1 000"}));
+    refused(&mut s, "parameters.change", json!({"changes": {"w": "1 000"}}));
+    let told = run(&mut s, "expr.evaluate", json!({"expression": "1 000"}));
+    assert!(told["error"].as_str().is_some_and(|e| e.contains("write the digits without a space")), "{told}");
+}
+
 /// A group id is kept only up to the format's largest id. An explicit id near it left no room,
 /// and a later group was accepted, then dropped when the design was reopened.
 #[test]
@@ -3024,4 +3139,296 @@ fn a_group_that_reopening_would_drop_is_refused() {
     let error = err(&mut s, "parameters.group.create", json!({"name":"C"}));
     assert!(error.contains("too many items"), "{error}");
     assert_eq!(s.doc.user_parameter_groups.groups().len(), 2);
+}
+
+/// #37974: a table typed with thousands separators is refused, naming each such row with both
+/// readings, and changes nothing: `2 500 mm` came in as 1000 mm. A non-breaking, thin or narrow
+/// space, as spreadsheets write them, is one too. Written without the space, the same table is read.
+#[test]
+fn an_imported_table_with_thousands_separators_is_refused_naming_its_rows() {
+    for space in [" ", "\u{a0}", "\u{2009}", "\u{202f}"] {
+        let csv = format!("name,unit,expression\nq,mm,1{space}000 mm\nok,mm,5 mm\nr,mm,2{space}500 mm\ns,mm,\"1,000.5 mm\"\n");
+        let rows = json!([{"name": "q", "expression": format!("1{space}000 mm")}, {"name": "r", "expression": format!("2{space}500")}]);
+        for text in [csv, rows.to_string()] {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "r", "expression": "7 mm"}));
+            let why = err(&mut s, "parameters.import", json!({"text": text}));
+            assert!(why.contains("`q`: `1") && why.contains("for 1000 write") && why.contains("`r`: `2") && why.contains("for 2500 write"), "{why}");
+            assert!(why.contains("Nothing was imported") && !why.contains("`ok`"), "{why}");
+            assert_eq!(s.doc.params.iter().map(|p| (p.name.as_str(), p.expr.as_str())).collect::<Vec<_>>(), [("r", "7 mm")]);
+        }
+    }
+    let mut s = Session::default();
+    let why = err(&mut s, "parameters.import", json!({"text": "name,unit,expression\ns,mm,\"1,000.5 mm\"\n"}));
+    assert!(why.contains("`s`: bad number `1,000.5`"), "{why}");
+    // Words, products and mixed numbers are no such numbers.
+    run(&mut s, "parameters.import", json!({"text": "name,unit,expression\nr,mm,2500 mm\np,mm,2 * 500 mm\nmixed,in,2 1/8 in\nt,text,2 500 mm\n"}));
+    let value = |name: &str| s.doc.eval(name, solidcraft_doc::expr::Kind::Length).unwrap();
+    assert!((value("r") - 2500.0).abs() < 1e-9 && (value("p") - 1000.0).abs() < 1e-9 && (value("mixed") - 53.975).abs() < 1e-9);
+    assert_eq!(s.doc.text_param("t").unwrap().text, "2 500 mm");
+}
+
+/// A refused table names ten of its rows and counts the rest.
+#[test]
+fn a_long_refused_table_names_its_first_rows() {
+    let rows: String = (1..=13).map(|i| format!("p{i},mm,{i} 500 mm\n")).collect();
+    let why = err(&mut Session::default(), "parameters.import", json!({"text": format!("name,unit,expression\n{rows}")}));
+    assert!(why.contains("`p10`: ") && !why.contains("`p11`: ") && why.contains("; and 3 more. Nothing was imported"), "{why}");
+}
+
+/// #37974: sizes the commands work out themselves are checked like any other typed value. Each is
+/// refused for its number, before anything else about it is looked at.
+#[test]
+fn sizes_of_frames_welds_and_press_pull_with_thousands_separators_are_refused() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "xy", "name": "Frame"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [3000, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    let cases = [
+        ("frame.member", json!({"sketch": "Frame", "profile": {"kind": "rect_tube", "width": "1 000 mm", "height": 40, "wall": 3}})),
+        ("weld.create", json!({"weld_type": "fillet", "size": {"a": "2 500 mm"}, "picks": {}})),
+        ("solid.press_pull", json!({"face": [5, 5, 10], "distance": "2 500 mm"})),
+    ];
+    let before = s.doc.features.len();
+    for (cmd, params) in cases {
+        let why = err(&mut s, cmd, params.clone());
+        assert!(why.contains("write the digits without a space"), "{cmd} {params}: {why}");
+    }
+    assert_eq!(s.doc.features.len(), before);
+}
+
+/// #37974: so are the coordinates of a sketch's points, a sketch plane's offset, a text's height
+/// and position, and a value given to a feature that is already there, which came in as 1000.
+#[test]
+fn a_thousands_separator_is_refused_in_sketch_points_planes_texts_and_feature_edits() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Block"}));
+    let refused = |s: &mut Session, cmd: &str, params: Value| {
+        let why = err(s, cmd, params.clone());
+        assert!(why.contains("write the digits without a space"), "{cmd} {params}: {why}");
+    };
+    refused(&mut s, "sketch.create", json!({"plane": "xy", "offset": "2 500 mm"}));
+    refused(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"length": "2 500"}}));
+    run(&mut s, "sketch.create", json!({"plane": "xy"}));
+    refused(&mut s, "sketch.line", json!({"points": [[0, 0], ["2\u{a0}500 mm", 0]]}));
+    refused(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, "2\u{2009}500"]}));
+    refused(&mut s, "sketch.text", json!({"text": "A", "at": [0, 0], "height": "2 500"}));
+    refused(&mut s, "sketch.text", json!({"text": "A", "at": ["2 500 mm", 0], "height": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    refused(&mut s, "sheet.manage_rules", json!({"name": "Steel", "thickness": "2 500 mm"}));
+    refused(&mut s, "sheet.manage_rules", json!({"name": "Steel", "bend_radius": "2 500 mm"}));
+    // A feature saved with such a value keeps it, and its other values can be edited.
+    let solidcraft_doc::FeatureKind::Box { length, .. } = &mut s.doc_mut().features[0].kind else { panic!("not a box") };
+    *length = "2 500 mm".into();
+    run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"height": 12}}));
+    let solidcraft_doc::FeatureKind::Box { length, height, .. } = &s.doc.features[0].kind else { panic!("not a box") };
+    assert!(&**length == "2 500 mm" && height.starts_with("12"), "{length} {height}");
+}
+
+/// A table exported from a design that was saved with such a product has the product in its `value`
+/// column too: the row is what it says, and it imports, into its own design and into a new one. A
+/// `value` that is another number confirms nothing.
+#[test]
+fn a_table_exported_with_such_a_product_still_imports() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thousands-separator-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    for format in ["csv", "json"] {
+        let text = run(&mut s, "parameters.export", json!({"format": format}))["text"].clone();
+        assert!(text.as_str().is_some_and(|t| t.contains("1,000.5 mm")), "{text}");
+        run(&mut s, "parameters.import", json!({"text": text}));
+        assert!((volume(&mut s) - 5000.0).abs() < 1e-6, "{format}: {}", volume(&mut s));
+        let mut fresh = Session::default();
+        run(&mut fresh, "parameters.import", json!({"text": text}));
+        let thin = run(&mut fresh, "expr.evaluate", json!({"expression": "thin"}));
+        assert_eq!(thin["value"], json!(0.5), "{format}: {thin}");
+    }
+    let table = |value: &str| json!({"text": format!("name,unit,expression,value\nq,mm,2 500 mm,{value}\n")});
+    run(&mut Session::default(), "parameters.import", table("1000"));
+    for value in ["2500", "2 500", ""] {
+        let why = err(&mut Session::default(), "parameters.import", table(value));
+        assert!(why.contains("`q`: ") && why.contains("Nothing was imported"), "{value}: {why}");
+    }
+}
+
+/// A row that names a feature's size is a number whatever unit it gives: with `text`,
+/// `2 500 mm` made a box 1000 mm long.
+#[test]
+fn an_imported_text_row_for_a_feature_size_is_checked_as_a_number() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    let why = err(&mut s, "parameters.import", json!({"text": "name,unit,expression\nd1,text,2 500 mm\n"}));
+    assert!(why.contains("`d1`: ") && why.contains("write the digits without a space"), "{why}");
+    assert!((volume(&mut s) - 1000.0).abs() < 1e-6, "{}", volume(&mut s));
+    run(&mut s, "parameters.import", json!({"text": "name,unit,expression\nd1,text,20 mm\n"}));
+    assert!((volume(&mut s) - 2000.0).abs() < 1e-6, "{}", volume(&mut s));
+}
+
+/// `timeline.edit` moved a box or a cylinder to 1000 mm for `2 500 mm`. A position is checked as a
+/// size is, and against what that same value was saved as: the same text saved for another value of
+/// the feature does not let it through.
+#[test]
+fn an_edit_checks_positions_and_each_value_against_its_own_saved_one() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 10, "name": "Pin"}));
+    let refused = |s: &mut Session, feature: &str, set: Value| {
+        let why = err(s, "timeline.edit", json!({"feature": feature, "set": set}));
+        assert!(why.contains("write the digits without a space"), "{feature} {set}: {why}");
+    };
+    refused(&mut s, "Block", json!({"corner": ["2 500 mm", "0 mm", "0 mm"]}));
+    refused(&mut s, "Pin", json!({"base": ["0 mm", "2 500 mm", "0 mm"]}));
+    let solidcraft_doc::FeatureKind::Box { length, corner, .. } = &mut s.doc_mut().features[0].kind else { panic!("not a box") };
+    *length = "2 500 mm".into();
+    corner[0] = "2 500 mm".into();
+    refused(&mut s, "Block", json!({"width": "2 500 mm"}));
+    refused(&mut s, "Block", json!({"corner": ["2 500 mm", "2 500 mm", "0 mm"]}));
+    run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"corner": ["2 500 mm", "5 mm", "0 mm"]}}));
+    let solidcraft_doc::FeatureKind::Box { length, corner, .. } = &s.doc.features[0].kind else { panic!("not a box") };
+    assert!(&**length == "2 500 mm" && &*corner[0] == "2 500 mm" && corner[1].starts_with('5'), "{length} {corner:?}");
+}
+
+/// `thousands-separator-0.70.0.sc`: a box 100 mm long (`1 100 mm`) with a hole at x 50
+/// (`1 050 mm`), a circular sketch pattern of 6 (`1 006`), and a Tab and Slot with tabs 20 mm wide
+/// (`1 020 mm`) and the seed 7 (`1 007`).
+fn saved_by_0_70_0() -> Session {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thousands-separator-0.70.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    s
+}
+
+fn body_volume(s: &Session, name: &str) -> f64 {
+    solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().volume
+}
+
+/// #38118: a dialog sends every value of the feature it edits. The ones it was saved with are not
+/// typed again: they stay, with the size they had, and only a changed one is checked.
+#[test]
+fn a_dialog_edit_keeps_the_separators_a_feature_was_saved_with() {
+    let mut s = saved_by_0_70_0();
+    let drilled = |length: f64, height: f64| length * 40.0 * height - body_volume_of_hole();
+    assert!((body_volume(&s, "Block") - drilled(100.0, 20.0)).abs() < 1e-3, "{}", body_volume(&s, "Block"));
+    let block = |length: &str, width: Value, height: Value| json!({"feature": "Block", "command": "solid.box", "params": {"length": length, "width": width, "height": height, "corner": [0, 0, 0]}});
+    run(&mut s, "timeline.redefine", block("1 100 mm", json!(40), json!(20)));
+    assert!((body_volume(&s, "Block") - drilled(100.0, 20.0)).abs() < 1e-3, "{}", body_volume(&s, "Block"));
+    run(&mut s, "timeline.redefine", block("1 100 mm", json!(50), json!(20)));
+    assert!((body_volume(&s, "Block") - (100.0 * 50.0 * 20.0 - body_volume_of_hole())).abs() < 1e-3, "{}", body_volume(&s, "Block"));
+    let before = s.doc.to_json();
+    for params in
+        [block("2 500 mm", json!(50), json!(20)), block("1 100 mm", json!("1 100 mm"), json!(20)), block("1 100 mm + 5", json!(50), json!(20))]
+    {
+        let why = err(&mut s, "timeline.redefine", params.clone());
+        assert!(why.contains("write the digits without a space"), "{params}: {why}");
+        assert_eq!(s.doc.to_json(), before, "{params}");
+    }
+    // What an edit let through is not let through afterwards.
+    let why = err(&mut s, "solid.box", json!({"length": "1 100 mm", "width": 10, "height": 10}));
+    assert!(why.contains("write the digits without a space"), "{why}");
+}
+
+/// The hole in the design of [`saved_by_0_70_0`]: 5 mm across, 10 mm deep with its default tip.
+fn body_volume_of_hole() -> f64 {
+    let s = saved_by_0_70_0();
+    100.0 * 40.0 * 20.0 - body_volume(&s, "Block")
+}
+
+/// #38118: `direction: null` reads the hole's saved position again.
+#[test]
+fn a_hole_saved_with_a_separator_in_its_position_can_be_edited() {
+    let mut s = saved_by_0_70_0();
+    let before = body_volume(&s, "Block");
+    run(&mut s, "timeline.edit", json!({"feature": "Hole", "set": {"direction": null}}));
+    assert!((body_volume(&s, "Block") - before).abs() < 1e-6, "{}", body_volume(&s, "Block"));
+    run(&mut s, "timeline.edit", json!({"feature": "Hole", "set": {"depth": 12}}));
+    let deeper = before - 2.0 * 2.5 * 2.5 * std::f64::consts::PI;
+    assert!((body_volume(&s, "Block") - deeper).abs() < 1e-3, "{} {deeper}", body_volume(&s, "Block"));
+    let why = err(&mut s, "timeline.edit", json!({"feature": "Hole", "set": {"depth": "1 012 mm"}}));
+    assert!(why.contains("write the digits without a space"), "{why}");
+}
+
+/// #38118: Tab and Slot reads all of its values on an edit, its seed too.
+#[test]
+fn a_tab_and_slot_saved_with_separators_can_be_edited() {
+    let mut s = saved_by_0_70_0();
+    let width = |s: &Session| {
+        let Some(solidcraft_doc::FeatureKind::TabSlot { tab_width, seed, .. }) = s.doc.features.iter().find(|f| f.name == "Joints").map(|f| &f.kind)
+        else {
+            panic!("no Tab and Slot")
+        };
+        (tab_width.as_ref().map(ToString::to_string), seed.as_ref().map(ToString::to_string))
+    };
+    let saved = (Some("1 020 mm".to_string()), Some("1 007".to_string()));
+    let wall = body_volume(&s, "Wall");
+    assert_eq!(width(&s), saved);
+    run(&mut s, "timeline.edit", json!({"feature": "Joints", "set": {"clearance": 0.2}}));
+    assert_eq!(width(&s), saved);
+    assert!((body_volume(&s, "Wall") - wall).abs() < 1e-6, "the tabs keep their width: {} was {wall}", body_volume(&s, "Wall"));
+    for set in [json!({"seed": "1 008"}), json!({"tab_width": "1 021 mm"}), json!({"end_distance": "1 020 mm"})] {
+        let why = err(&mut s, "timeline.edit", json!({"feature": "Joints", "set": set}));
+        assert!(why.contains("write the digits without a space"), "{set}: {why}");
+    }
+}
+
+/// #38118: so does a sketch pattern, whether the edit gives its saved count again or leaves it out.
+#[test]
+fn a_sketch_pattern_saved_with_a_separator_can_be_edited() {
+    let mut s = saved_by_0_70_0();
+    run(&mut s, "sketch.edit", json!({"sketch": "Dots"}));
+    let copies = |s: &Session| {
+        s.doc.features.iter().find_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::Sketch { sketch, .. } => sketch.patterns.iter().find(|p| p.id == "pat1").map(|p| p.instances.len()),
+            _ => None,
+        })
+    };
+    assert_eq!(copies(&s), Some(5));
+    for params in [json!({"pattern": "pat1", "angle": 180}), json!({"pattern": "pat1", "angle": 120, "count": "1 006"})] {
+        run(&mut s, "sketch.pattern.circular", params);
+        assert_eq!(copies(&s), Some(5));
+    }
+    for params in [
+        json!({"pattern": "pat1", "count": "1 007"}),
+        json!({"pattern": "pat2", "spacing": "1 012 mm"}),
+        json!({"pattern": "pat2", "extent1": "1 012 mm"}),
+    ] {
+        let cmd = if params["pattern"] == "pat1" { "sketch.pattern.circular" } else { "sketch.pattern.rectangular" };
+        let why = err(&mut s, cmd, params.clone());
+        assert!(why.contains("write the digits without a space"), "{params}: {why}");
+    }
+    run(&mut s, "sketch.pattern.rectangular", json!({"pattern": "pat2", "count": 3}));
+}
+
+/// #38118: in an inch design a dialog sends a value saved without a unit as `(1 004) * 1 in`, the
+/// size it already has.
+#[test]
+fn a_value_saved_without_a_unit_can_be_sent_with_the_design_unit() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "solid.box", json!({"length": "4 in", "width": "1 in", "height": "1 in", "name": "Block"}));
+    let saved = s.doc.to_json().replace("\"4 in\"", "\"1 004\"");
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    s.refresh();
+    let before = volume(&mut s);
+    let block = |length: &str| json!({"feature": "Block", "command": "solid.box", "params": {"length": length, "width": "1 in", "height": "1 in"}});
+    run(&mut s, "timeline.redefine", block("(1 004) * 1 in"));
+    assert!((volume(&mut s) - before).abs() < 1e-6 * before, "{} was {before}", volume(&mut s));
+    let why = err(&mut s, "timeline.redefine", block("(1 005) * 1 in"));
+    assert!(why.contains("write the digits without a space"), "{why}");
+}
+
+/// #38118: the plastic rule card sends its fields again too. `1 002 mm` in the rule is 2 mm.
+#[test]
+fn a_plastic_rule_saved_with_a_separator_can_be_edited() {
+    let mut s = Session::default();
+    run(&mut s, "plastic.manage_rules", json!({"name": "Housing", "thickness": "2 mm", "clearance": "0.2 mm"}));
+    let saved = s.doc.to_json().replace("\"2 mm\"", "\"1 002 mm\"");
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    s.refresh();
+    let edited = run(&mut s, "plastic.manage_rules", json!({"name": "Housing", "thickness": "1 002 mm", "clearance": "0.3 mm"}));
+    assert_eq!(edited["rule"]["expressions"]["thickness"], "1 002 mm", "{edited}");
+    for params in [json!({"name": "Housing", "thickness": "1 003 mm"}), json!({"name": "Housing", "clearance": "1 002 mm"})] {
+        let why = err(&mut s, "plastic.manage_rules", params.clone());
+        assert!(why.contains("write the digits without a space"), "{params}: {why}");
+    }
 }

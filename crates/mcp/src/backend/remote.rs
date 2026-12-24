@@ -738,8 +738,8 @@ impl Auto {
         self.remote = Some(remote);
     }
 
-    /// The bridged app stopped listening: when the app now reports another port (`current.port`,
-    /// as found at the first bridge), bridge there instead (#24255). True when it moved.
+    /// The bridged app stopped listening: when the app is now found on another port (from each
+    /// app's own files, as at the first bridge), bridge there instead (#24255). True when it moved.
     fn follow_app(&mut self) -> bool {
         let Some(old) = self.remote.as_ref().map(Remote::port) else { return false };
         match (self.discover)() {

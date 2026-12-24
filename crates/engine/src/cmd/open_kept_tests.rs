@@ -262,6 +262,32 @@ fn a_thread_on_a_countersunk_hole_saved_by_the_last_release_says_it_came_out_dif
     crate::wait_for_kept_designs();
 }
 
+/// #6307: `double-mirror-hole-before-6307.sc`, written by the 0.69.0 release CLI (a 60 x 60 x 20
+/// Block, a Ø4 x 6 Hole at (10, 10), the Hole mirrored across YZ, then the Hole and that Mirror
+/// mirrored across YZ again). That release drilled each copy from the floor of the other's bore:
+/// two 12 mm holes, 72000 - 96 pi (CLI measurement). This build makes them 6 mm, 72000 - 48 pi
+/// (geometry). This build's kernel result numbers are higher than that release's, so the file is
+/// evaluated again whatever the salt says; the salt, for a design saved by a build with the same
+/// numbers, is checked by the doc test
+/// `a_mirror_or_pattern_that_replays_a_hole_is_salted_and_one_of_a_box_cut_is_not`. The window shows
+/// the file as saved, says Block came out differently, and Undo shows the rebuilt one.
+#[test]
+fn a_design_saved_with_the_double_mirror_of_a_hole_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/double-mirror-hole-before-6307.sc");
+    let pi = std::f64::consts::PI;
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    let saved = volumes(&opened)[0].1;
+    assert!((saved - (72000.0 - 96.0 * pi)).abs() < 1e-6, "shown as saved at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((volumes(&opened)[0].1 - saved).abs() < 1e-6, "kept as saved");
+    opened.execute("edit.undo", &json!({})).unwrap();
+    let rebuilt = volumes(&opened)[0].1;
+    assert!((rebuilt - (72000.0 - 48.0 * pi)).abs() < 1e-6, "Undo shows the 6 mm holes: {rebuilt}");
+    crate::wait_for_kept_designs();
+}
+
 /// A 10 x 20 x 30 `Block` (`w` long) beside a 5 mm cube `Other`, saved by a build that made `Block`
 /// 40 tall: an open here keeps that one. Its path.
 fn block_saved_taller(dir: &std::path::Path) -> std::path::PathBuf {

@@ -70,6 +70,10 @@ pub enum Overflow {
     /// with the face beyond, swallowing the edge.
     #[default]
     RollPast,
+    /// As [`Overflow::KeepEdges`], and a concave round whose contact line leaves its face partway
+    /// across a sharp edge and comes back across it rolls on that edge between the two
+    /// ([`solidcore_ops::EdgeOverflow::RideEdges`], #16948).
+    RideEdges,
 }
 
 thread_local! {
@@ -84,6 +88,8 @@ pub struct OverflowScope {
     before: Overflow,
     /// [`solidcore_ops::edges_kept`] when the scope was made.
     kept_at: u64,
+    /// [`solidcore_ops::edge_rides_left`] when the scope was made.
+    rides_at: u64,
 }
 
 impl OverflowScope {
@@ -93,6 +99,14 @@ impl OverflowScope {
     #[must_use]
     pub fn kept_edges(&self) -> bool {
         solidcore_ops::edges_kept() != self.kept_at
+    }
+
+    /// Whether a round made on this thread since the scope was made was judged as running off
+    /// its face where [`Overflow::RideEdges`] may roll it on an edge
+    /// ([`solidcore_ops::edge_rides_left`]). Where none was, asking for it changes nothing.
+    #[must_use]
+    pub fn left_a_ride(&self) -> bool {
+        solidcore_ops::edge_rides_left() != self.rides_at
     }
 }
 
@@ -104,7 +118,7 @@ impl Drop for OverflowScope {
 
 /// This thread's blends take `overflow` until the returned scope is dropped.
 pub fn overflow_scope(overflow: Overflow) -> OverflowScope {
-    OverflowScope { before: OVERFLOW.with(|o| o.replace(overflow)), kept_at: solidcore_ops::edges_kept() }
+    OverflowScope { before: OVERFLOW.with(|o| o.replace(overflow)), kept_at: solidcore_ops::edges_kept(), rides_at: solidcore_ops::edge_rides_left() }
 }
 
 /// The [`Overflow`] this thread's blends take now.

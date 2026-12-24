@@ -173,8 +173,9 @@ pub struct Carried<B> {
     pub history: bool,
 }
 
-fn polygon(outline: &[[f64; 2]; 4]) -> Loop2 {
-    Loop2::polygon(&outline.map(|p| Vec2::new(p[0], p[1])))
+fn polygon(outline: &[[f64; 2]]) -> Loop2 {
+    let points: Vec<Vec2> = outline.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+    Loop2::polygon(&points)
 }
 
 fn v(a: [f64; 3]) -> Vec3 {

@@ -490,6 +490,7 @@ fn replies_match_the_output_schemas() {
         ("view.history_layout", json!({}), output_schema_for::<HistoryLayoutResult>()),
         ("view.history_layout", json!({"width": 250.5, "dock": "left", "collapsed": true}), output_schema_for::<HistoryLayoutResult>()),
         ("view.graphics_preset", json!({"preset": "quality"}), output_schema_for::<GraphicsPresetResult>()),
+        ("view.graphics_preset", json!({"preset": "default"}), output_schema_for::<GraphicsPresetResult>()),
         ("view.graphics_preset", json!({"preset": "performance"}), output_schema_for::<GraphicsPresetResult>()),
         ("view.ambient_occlusion", json!({"enabled": true}), output_schema_for::<AmbientOcclusionResult>()),
         ("view.navigate", nav(json!({"direction": [1, 1, 1]})), output_schema_for::<NavigateResult>()),

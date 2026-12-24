@@ -599,6 +599,9 @@ pub struct AgentChat {
     pub(crate) link_hover: entity_links::LinkViewportHover,
     /// Cached index of linkable entities in the active design and open tabs.
     entity_index_cache: entity_links::EntityIndexCache,
+    /// Per-block layout heights, off-screen focus/selection tracking, and scroll targets (#chatscroll).
+    #[cfg(not(target_arch = "wasm32"))]
+    transcript_cache: panel::TranscriptLayoutCache,
     /// What was lit last, and for which entries in which design (a hash): the pointer resting on a
     /// pill asks every frame.
     lit_cache: Option<(u64, Vec<solidcraft_engine::Sel>)>,
@@ -1167,6 +1170,8 @@ impl AgentChat {
     fn remove_item(&mut self, at: usize) {
         if at < self.items.len() {
             self.items.remove(at);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.transcript_cache.invalidate_from(self.evicted_items + at as u64);
         }
         if at < self.times.len() {
             self.times.remove(at);
@@ -1402,8 +1407,8 @@ impl AgentChat {
                 }
                 // Arguments too large to show or read are left with the agent.
                 let input = input.filter(|v| serde_json::to_string(v).is_ok_and(|s| s.len() <= MAX_TOOL_INPUT));
-                let existing = self.items.iter_mut().rev().find(|i| matches!(i, Item::Tool { id: x, .. } if *x == id));
-                if let Some(Item::Tool { title: t, kind: k, status: s, input: i, output: o, .. }) = existing {
+                let existing = self.items.iter_mut().enumerate().rev().find(|(_, i)| matches!(i, Item::Tool { id: x, .. } if *x == id));
+                if let Some((idx, Item::Tool { title: t, kind: k, status: s, input: i, output: o, .. })) = existing {
                     if let Some(v) = title {
                         *t = v;
                     }
@@ -1413,12 +1418,19 @@ impl AgentChat {
                     if status.is_some() {
                         *s = status;
                     }
+                    let payload_changed = input.is_some() || output.is_some();
                     if input.is_some() {
                         *i = input;
                     }
                     if output.is_some() {
                         *o = output;
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if payload_changed {
+                        self.transcript_cache.bump_tool_payload(self.evicted_items + idx as u64);
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = (idx, payload_changed);
                 } else {
                     self.push(Item::Tool { id, title: title.unwrap_or_default(), kind: kind.unwrap_or_default(), status, input, output });
                 }
@@ -3328,6 +3340,8 @@ pub fn new_chat(app: &mut SolveApp) {
     chat.ended = None;
     chat.seen = None;
     chat.seen_design = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    chat.transcript_cache.clear();
     chat.discard_end |= running;
     chat.model_revert = None;
     #[cfg(not(target_arch = "wasm32"))]

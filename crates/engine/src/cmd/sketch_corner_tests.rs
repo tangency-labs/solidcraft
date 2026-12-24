@@ -2015,3 +2015,16 @@ fn a_fillet_by_point_names_the_projected_line_it_left_out() {
     let f = run(&mut s, "sketch.fillet", json!({"points": [corner], "radius": "3 mm"}));
     assert_eq!(curves(&f).len(), 1, "{f}");
 }
+
+/// #35322: a fillet by corner point rounds a line and an arc when a construction line ends at the
+/// corner too, as the `a`, `b` form does.
+#[test]
+fn a_fillet_by_point_rounds_a_line_and_an_arc_beside_a_construction_line() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -10]]}));
+    run(&mut s, "sketch.line", json!({"points": ["l1.end", [0, -20]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": "l1.end", "end": "l1.start", "through": [-5, -5]}));
+    run(&mut s, "sketch.construction", json!({"value": true, "curves": ["l1"]}));
+    let f = run(&mut s, "sketch.fillet", json!({"points": ["l1.end"], "radius": "1 mm"}));
+    assert_eq!(curves(&f).len(), 1, "{f}");
+}
