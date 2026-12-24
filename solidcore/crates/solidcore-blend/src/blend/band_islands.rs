@@ -202,7 +202,8 @@ pub struct BandIsland {
     /// A point a little inside it by its far face.
     pub probe: Point3,
     /// More of them, by the far face's own rim: a round can cover the middle of a short boss's
-    /// top and not its far side (solidcraft#36825).
+    /// top and not its far side (solidcraft#36825). With them, the points of that rim they were
+    /// read from, which lie on the boundary: a round can lose a sliver thinner than the step in.
     pub around: Vec<Point3>,
     /// Its far face, which the probe was stepped off.
     far: FaceId,
@@ -215,15 +216,15 @@ pub struct BandIsland {
 const PROBE_STEP: f64 = 0.05;
 
 /// How far from its far face's rim, as a share of the way to that face's interior point, each
-/// probe of [`BandIsland::around`] lies.
+/// probe of [`BandIsland::around`] that is not on the rim lies.
 const AROUND_STEP: f64 = 0.05;
 
-/// The most probes [`BandIsland::around`] holds.
+/// The most points of the rim [`BandIsland::around`] is read from, each giving two probes.
 const MOST_AROUND: usize = 16;
 
-/// The points of [`BandIsland::around`]: read along the edges of the far face `far`, each moved
-/// [`AROUND_STEP`] of the way to the face's interior point `inner` and then `step`, the main
-/// probe's own step. One nearer the face the island stands on than half the far face's depth
+/// The points of [`BandIsland::around`]: read along the edges of the far face `far`, each as it
+/// is, and moved [`AROUND_STEP`] of the way to the face's interior point `inner` and then `step`,
+/// the main probe's own step. One nearer the face the island stands on than half the far face's depth
 /// (`middle` and `up`, a point and the normal of that face) is left out: a cone's or a dome's far
 /// face runs down to it. None for a far face with a hole in it, a tube's end: whether a round
 /// should cover the near side of a tube is not settled, so it is read by its first probe alone.
@@ -250,6 +251,7 @@ fn around(
             #[allow(clippy::cast_precision_loss)]
             let p = curve.evaluate_point(k, span.evaluate(i as f64 / each as f64))?;
             if depth(p) >= 0.5 * depth(inner) {
+                points.push(p);
                 points.push(p + (inner - p) * AROUND_STEP + step);
             }
         }

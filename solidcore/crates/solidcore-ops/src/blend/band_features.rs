@@ -14,10 +14,11 @@
 //! face: in a hole's void, in a boss's material, where no round on the face its rim is on
 //! reaches. The round is made as before; a probe that changed side means the island was lost.
 //!
-//! A round of concave edges watches a solid boss by more probes round its far face's own rim,
-//! since it can cover the middle of a short boss and not its far side (solidcraft#36825). Such a
-//! round only adds material, so where one of those reads outside afterwards, the body as it was is
-//! joined to the rounded one, which gives the piece back (solidcraft#38335).
+//! A round of concave edges watches a solid boss by more probes round its far face's own rim, on
+//! it and a little inside, since it can cover the middle of a short boss and not its far side
+//! (solidcraft#36825). Such a round only adds material, so where one of those reads outside
+//! afterwards, the body as it was is joined to the rounded one, which gives the piece back
+//! (solidcraft#38335). The joined body is held to the blend's own result contract.
 //!
 //! Only rounds of one size along each edge (constant radius, chord length, and
 //! curvature-continuous, solidcraft#36692) without setbacks or edge turns are watched, and only
@@ -30,7 +31,7 @@ use solidcore::query::api_queries::face_get_boundary_loops;
 use solidcore::topology::{edge, EdgeId};
 use solidcore::{EntityRef, Point3};
 
-use super::{TurnMade, TURN_MADE_ID};
+use super::{BlendOptions, TurnMade, TURN_MADE_ID};
 use crate::body::Body;
 use crate::{Error, Order, PointClass, Result};
 
@@ -55,7 +56,7 @@ pub enum BandFeatureKind {
 /// piece, seen by its other probes, gets it back ([`self`]), and is refused the same way where
 /// that join fails. A probe read On, or one that cannot be read, keeps the round as main makes
 /// it. Otherwise the round stands, its refusal included, and `body` holds it, installed only if
-/// nothing changed it meanwhile ([`Error::ChangedMeanwhile`]).
+/// nothing changed it since the search began ([`Error::ChangedMeanwhile`]).
 ///
 /// # Errors
 /// Those of `normal`; [`Error::BandFeatureLost`]; the classifications'.
@@ -65,6 +66,7 @@ pub(super) fn round_over(
     kind: super::Blend,
     edges: &[usize],
     sizes: &[f64],
+    options: BlendOptions,
     normal: impl FnOnce(&Body, &Order) -> Result<super::Blended>,
 ) -> Result<Option<super::Blended>> {
     let order = order.cloned().unwrap_or_else(|| body.own_order());
@@ -86,9 +88,13 @@ pub(super) fn round_over(
         return Ok(None);
     }
     // the search may fail where the blend would not: then the blend is made as before
-    let Ok((copy, input)) = body.copy_with_order(&order) else {
+    let Ok((copy, input, searched)) = body.copy_counted_with_order(&order) else {
         return Ok(None);
     };
+    #[cfg(test)]
+    if let Some(edit) = AFTER_SEARCH_COPY.with(std::cell::Cell::take) {
+        edit(body);
+    }
     let Ok(picks) = super::each_once(&input.edges, edges) else {
         return Ok(None);
     };
@@ -154,7 +160,8 @@ pub(super) fn round_over(
         }
         for (probe, side) in island.around.iter().zip(around) {
             match side {
-                Ok(PointClass::Inside) => {
+                // (one on the rim reads On, and a round that only adds never leaves it outside)
+                Ok(PointClass::Inside | PointClass::OnBoundary) => {
                     watched.push((kind, island.at, false));
                     probes.push([probe.x, probe.y, probe.z]);
                 }
@@ -169,6 +176,10 @@ pub(super) fn round_over(
     // the round as before, on a fresh copy (the search above may have built trims on its own),
     // and how often the body had been opened to change when it was taken
     let (plain, plain_order, seen) = body.copy_counted_with_order(&order)?;
+    // the probes, and what is given back below, are the searched copy's: of the same body only
+    if seen != searched {
+        return Err(Error::ChangedMeanwhile);
+    }
     let mut made = normal(&plain, &plain_order)?;
     // only a probe read on the other side is a loss: one read On, or not read at all (a
     // classification that fails), keeps the round as main makes it
@@ -203,7 +214,7 @@ pub(super) fn round_over(
     // a boss that lost only a piece gets it back, or the round is refused
     let plain = match gone.first() {
         None => plain,
-        Some(&(kind, at, _)) => match give_back(&copy, &plain, &mut made.made)? {
+        Some(&(kind, at, _)) => match give_back(&copy, &plain, &mut made.made, options)? {
             Some(joined) if lost(&joined)?.is_empty() => joined,
             _ => return Err(refused(kind, at)),
         },
@@ -217,8 +228,15 @@ pub(super) fn round_over(
 
 /// `rounded` with what it lost of `before`, a body a round of concave edges was made from,
 /// joined back to it. `made`, the round's faces by index in `rounded`'s list, is rewritten for
-/// the joined body. `None` where the join fails or gives another number of solids.
-fn give_back(before: &Body, rounded: &Body, made: &mut Vec<usize>) -> Result<Option<Body>> {
+/// the joined body. `None` where the join fails, gives another number of solids, or gives a body
+/// that is not what a blend of `before` under `options` must be ([`super::done`]): the round
+/// passed that before the join, which changed it.
+fn give_back(
+    before: &Body,
+    rounded: &Body,
+    made: &mut Vec<usize>,
+    options: BlendOptions,
+) -> Result<Option<Body>> {
     // the round's faces marked, to find them again after the join
     crate::session::with_body("blend_band_features", rounded, |_, b| {
         let faces = b.face_list().to_vec();
@@ -256,14 +274,80 @@ fn give_back(before: &Body, rounded: &Body, made: &mut Vec<usize>) -> Result<Opt
         }
         Ok(found)
     })?;
-    Ok(Some(joined))
+    let expect = crate::session::with_body("blend_band_features", before, |k, b| {
+        Ok(Ok::<_, Error>(
+            super::blend_expect(k, b, options.contract)?.judged_by(options.judge),
+        ))
+    })??;
+    let kept = crate::session::with_body("blend_band_features", &joined, |k, b| {
+        super::done(k, b, expect, options.contract)
+    })?;
+    Ok(kept.is_ok().then_some(joined))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// An edit of the body made once, right after [`round_over`] took the copy it searches, as
+    /// another thread's could be (unit tests only).
+    static AFTER_SEARCH_COPY: std::cell::Cell<Option<fn(&Body)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
 mod tests {
     use solidcore::blend::band_islands::islands_in_band;
 
-    use crate::{Body, BooleanOp, PointClass};
+    use super::{round_over, AFTER_SEARCH_COPY};
+    use crate::blend::{Blend, BlendOptions, Blended};
+    use crate::{Body, BooleanOp, Error, PointClass};
+
+    /// An edit between the copy the bosses are searched on and the one the round is made on is
+    /// not undone by what is given back from the first: the round is refused for it, before it
+    /// is made. A step's foot with a boss 0.6 high beside it, inside the band of a round of 3.
+    #[test]
+    fn an_edit_after_the_search_copy_refuses_the_round() {
+        let join = |a: Body, b: Body| {
+            crate::boolean::boolean(a, b, BooleanOp::Union)
+                .unwrap()
+                .unwrap()
+        };
+        let step = join(
+            crate::make_box([0.0; 3], [40.0, 30.0, 20.0]).unwrap(),
+            crate::make_box([0.0, 0.0, 20.0], [40.0, 10.0, 10.0]).unwrap(),
+        );
+        let b = join(
+            step,
+            crate::make_cylinder([20.0, 11.0, 20.0], 0.5, 0.6).unwrap(),
+        );
+        let foot = crate::pick::edges(&b, &[[5.0, 10.0, 20.0]], 1e-6)
+            .unwrap()
+            .unwrap()[0];
+        // (a round that changes nothing: what is tested comes before it)
+        let round = |b: &Body| {
+            round_over(
+                b,
+                None,
+                Blend::Round,
+                &[foot],
+                &[3.0],
+                BlendOptions::default(),
+                |_, _| Ok(Blended::default()),
+            )
+        };
+        assert_eq!(
+            round(&b),
+            Ok(Some(Blended::default())),
+            "the boss is watched"
+        );
+        AFTER_SEARCH_COPY.with(|c| {
+            c.set(Some(|b| {
+                crate::session::with_body("the other edit", b, |_, _| Ok(())).unwrap();
+            }));
+        });
+        let before = b.edits_now();
+        assert_eq!(round(&b), Err(Error::ChangedMeanwhile));
+        assert_eq!(b.edits_now(), before + 1, "only the other edit was kept");
+    }
 
     /// A cylinder of radius 20 and height 10 with a ring groove round its axis, between radii
     /// `inner` and `outer`, 2 deep: the groove's rim reaches into the band of a round of 3 on
