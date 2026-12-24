@@ -328,6 +328,45 @@ fn a_crossing_close_behind_a_touch_never_gives_a_wrong_volume() {
     }
 }
 
+/// #38047, review: a plate whose cubic side touches the flat of a bar joined to it and crosses it close
+/// behind, a strip at most 1.33e-5 mm high between the two. The strip is left out, as before, so the
+/// plate's top can still be moved: Offset Face can't move the edges of a strip that thin.
+///
+/// By hand: the plate's area above the flat, 25.7441673 x 3.7981752 less the cubic's own above it, is
+/// 97.753187, and the bar holds 27.7441673 x 1.3893920 x 2.5 = 96.368810. Joined 96.368810 + 0.5 x
+/// 97.753187 = 145.245404, and with the top moved up by 0.1, 155.020722.
+#[test]
+fn the_top_of_a_plate_joined_along_a_touch_and_a_crossing_can_still_be_moved() {
+    let points = [
+        [0.0, 0.010_364_656_709_004_676],
+        [8.581_389_108_105_917, -0.014_481_930_716_804_892],
+        [17.162_778_216_211_834, 0.019_916_554_286_034_97],
+        [25.744_167_324_317_754, -0.027_050_535_238_030_707],
+    ];
+    let ([left, last], long, top, low) = ([points[0], points[3]], points[3][0], 3.798_175_195_137_633_2, -1.389_391_994_388_859_3);
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": points}));
+    run(&mut s, "sketch.line", json!({"points": [last, [long, top], [0, top], left]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "A", "distance": 0.5, "operation": "new", "body_name": "P"}));
+    let plane = json!({"origin": [0, 0, -1], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "B"}));
+    run(&mut s, "sketch.line", json!({"points": [[-1, low], [long + 1.0, low], [long + 1.0, 0], [-1, 0]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "B", "distance": 2.5, "operation": "new", "body_name": "T"}));
+    // as the app does it, with "Certify geometry" off
+    crate::kernel::rigor::following_designs(|| {
+        run(&mut s, "solid.combine", json!({"target": "P", "tools": ["T"], "operation": "join"}));
+        let joined = measured(&mut s).0;
+        assert!((joined - 145.245_404).abs() < 1e-3, "joined: {joined}");
+        run(&mut s, "solid.offset_face", json!({"faces": [[12.872_083_662, 3.498_175_195, 0.5]], "distance": 0.1}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let moved = measured(&mut s).0;
+        assert!((moved - 155.020_722).abs() < 1e-3, "moved: {moved}");
+    });
+}
+
 /// The volume the post of radius 2 and height 5 about the z axis shares with the ball of radius 3
 /// about (0, -2, 4), by Simpson's rule over z from the ball's pole at 1 to the post's top at 5. At each
 /// height the post's circle and the ball's, of radius `q` with `q² = 9 - (z - 4)²`, stand 2 apart and

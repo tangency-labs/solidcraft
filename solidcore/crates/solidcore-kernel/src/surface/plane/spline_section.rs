@@ -558,9 +558,10 @@ fn separate_places(
 /// after it.
 ///
 /// A crossing close behind its touch makes a strip far thinner than the tolerance, which a boolean
-/// may put on the wrong side. So an added crossing is noted with where the wall is farthest from
-/// the plane between two contacts ([`AddedCrossings`](crate::kernel::AddedCrossings)): a boolean
-/// whose result is refused, or is wrong at one of those points, is done again without it.
+/// may put on the wrong side, and whose edges a later offset cannot move. So an added crossing is
+/// noted with where the wall is farthest from the plane between two contacts
+/// ([`AddedCrossings`](crate::kernel::AddedCrossings)): a boolean keeps it only where its result
+/// without it is refused, or is wrong at one of those points.
 pub(crate) fn add_lost_crossings(
     k: &Kernel,
     spline: &BSplineSurface,
@@ -619,7 +620,7 @@ pub(crate) fn add_lost_crossings(
         .zip(section.deviations);
     for (((curve, kind), deviation), lost) in rulings.zip(lost) {
         if lost {
-            readings.crossings().note();
+            readings.crossings().note_wall();
             readings.crossings().note_dips(&dips);
             found.curves_3d.push(curve);
             found.curve_types.push(kind);
