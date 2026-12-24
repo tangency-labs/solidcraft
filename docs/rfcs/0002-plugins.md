@@ -362,9 +362,18 @@ plugin builds its result with ordinary model commands through `run`, as a one-sh
 | What a run may do | Read the model and run model commands. Nothing else: no dialogs, forms, files, plugin storage writes or notices, and no `selection.get`: the selection is not an input a rebuild can repeat. A run is a pure function of its inputs, so rebuilding twice gives the same result. |
 | Limits | The same fuel, memory and host-call limits as an ordinary call: what the approved manifest asks for in `runtime.limits` (`host_calls`, 256 when it names none), within the ceilings the user set in Preferences > Plugins. Each run of a row has the whole budget, also when several rows rebuild together. A run that traps, runs out, or issues a command that fails leaves the row failed with the plugin's message and none of its steps applied. Later rows rebuild as they do after any failed feature. Nothing crashes, and the design still saves and opens. |
 
+**A component that moves later.** A row can have picks on a component that is moved afterwards. Capture
+Position adds its step after the row, and `occurrence.move` adds none, so nothing before the row has
+changed and it doesn't run by itself. The row stores where each component it has picks on stood at its
+last run. When one of them stands somewhere else now, the row is marked "Out of date" and names it.
+**Run again** on the row's menu runs it with those picks at the components' current places and stores
+these, as one undo step. Every later rebuild uses the stored places, so it gives the same result until
+someone runs the row again. Run again is refused where a picked component's place depends on the row's
+own output, for example through a joint.
+
 ### Listing a plugin's rows
 
-A plugin's panel or one-shot entry can list its own rows with `features.list` (part of `features@0.1`, read-only, refused during a run): for each row of this plugin in the open design, its feature id, entry name, stored parameters (expression text and worked-out values; picks as persistent names and whether each still resolves), and state (built, failed with its message, suppressed or rolled back). It never returns another plugin's rows. With it a panel such as a list of joints reads the rows themselves instead of a record kept in plugin storage, which a run may not write.
+A plugin's panel or one-shot entry can list its own rows with `features.list` (part of `features@0.1`, read-only, refused during a run): for each row of this plugin in the open design, its feature id, entry name, stored parameters (expression text and worked-out values; picks as persistent names and whether each still resolves), and state (built, out of date with the components that moved, failed with its message, suppressed or rolled back). It never returns another plugin's rows. With it a panel such as a list of joints reads the rows themselves instead of a record kept in plugin storage, which a run may not write.
 
 ### Two versions side by side
 
@@ -436,7 +445,8 @@ Undo brings the rows back.
 `recorded_mesh`, `suppress_with_warning` and `error_on_rebuild` (the plain version is the only
 fallback); rows that insert components or
 library parts (the routing case; the stored steps keep room for them, above); re-running when the plugin's own design data changes rather
-than the timeline (the PCB case); more host calls per run than an ordinary call may ask for in its manifest; installing the version a
+than the timeline (the PCB case); following a component moved later without being asked (the row is
+marked, above); more host calls per run than an ordinary call may ask for in its manifest; installing the version a
 row was made with; skipping a run whose inputs have not changed; turning features a plugin made before rows existed (for example a timeline folder with the parameters kept in plugin storage) into a row, so until then a plugin keeps its own update entry for those designs; and the web build. Each
 is a later step on the same row.
 
@@ -480,6 +490,11 @@ helical groove into a picked cylindrical face from a size and a pitch.
    file after a save. A run that inserts a component is refused, and so is one over 16 MiB, each with a
    message. A manifest that asks for 400 host calls gets them on a rebuild when the user's ceiling
    allows it.
+16. **A component that moves later.** A row has a pick on a face of a component. The component is moved by
+   300 mm, once with Move and Capture Position and once with `occurrence.move`. Each time the row is
+   marked and names the component, and its result stays as it was. Run again puts the result on the
+   face, also after a save and reopen, and a rebuild from before the row leaves it there. One Undo
+   brings back the earlier result and the mark.
 
 The public plugins that offered to test this in #20885 (the joinery and woodwork plugins, whose
 output is already native features) are the first real test beds once the host side exists.
