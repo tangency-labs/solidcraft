@@ -6541,7 +6541,9 @@ pub(crate) fn sketch_dims(
         // is boxed below.
         let reference = (c.driven && !annotation) || c.role == solidcraft_engine::sketch::DimensionRole::Auxiliary;
         let basic = c.role == solidcraft_engine::sketch::DimensionRole::Exact;
-        let col = if failing.contains(&c.id) {
+        let col = if annotation && crate::model_gdt::dimension_picked(app, id, &c.id) {
+            tk.accent
+        } else if failing.contains(&c.id) {
             crate::viewport::Conflict::glyph_colour(app, &tk)
         } else {
             crate::prefs::dimension_colour(&app.preferences, reference)

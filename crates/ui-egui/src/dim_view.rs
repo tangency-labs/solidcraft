@@ -1320,6 +1320,11 @@ pub(crate) fn plane_dimension_at(pos: Pos2) -> Option<(u64, String)> {
     model_hit(pos).filter(|d| d.on_plane.is_some()).map(|d| (d.sketch, d.id))
 }
 
+/// Where that dimension's value text was drawn.
+pub(crate) fn plane_dimension_box(pos: Pos2) -> Option<Rect> {
+    model_hit(pos).filter(|d| d.on_plane.is_some()).map(|d| d.text)
+}
+
 /// Is a finished sketch's shown dimension value under a screen position?
 pub(crate) fn model_text_at(pos: Pos2) -> bool {
     model_hit(pos).is_some()
