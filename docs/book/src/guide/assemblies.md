@@ -478,8 +478,10 @@ without `x` takes its x from z alone, so a part turned about z turns back when i
 `x` on both origins, or use `joint.as_built`, to keep it where it is. Without an
 `angle`, a new joint (other than a relation, which starts where its parts are) takes no turn or a half turn about its axis, whichever turns B less: two
 faces that already meet, a plate under a panel, stay as they are instead of B spinning about
-their shared normal. For scripts that drive many steps, `quiet: true` leaves the per-part
-degrees of freedom out of joint answers, and
+their shared normal. That `angle` is a fixed turn, as `offset` is a fixed distance. The joint's
+values start from there and don't include it: a hinge made with `"angle": 30` stands at 30° with its
+value at 0, and driving it to 30 turns it to 60°. `joint.list` gives both. For scripts that drive
+many steps, `quiet: true` leaves the per-part degrees of freedom out of joint answers, and
 `motion.play` with `quiet: true` gives the poses of only the parts that moved. To play a study live
 from a script, step after step, add `preview: true`: each step is only shown, as a joint drag shows
 its frames, with no undo step and no autosave; a last `motion.play` without it applies the step.
@@ -1176,9 +1178,10 @@ ignoring case. With `*` (any text) or `?` (any one character) in it, the whole n
 `*:1` finds every first instance. Each placement of a component is found on its own, so a bolt
 placed six times is listed six times, each under the components that hold it.
 
-Only the matches and their parents stay in the tree, opened for the search; closing a row there
-leaves the tree's own folds as they were, and the row stays closed while you tick other kinds (new
-text opens it again). The filter narrows the search to the kinds
+Only the matches and their parents stay in the tree. While text is typed they are opened for the
+search; closing a row there leaves the tree's own folds as they were, and the row stays closed
+while you tick other kinds (new text opens it again). With only kinds ticked, rows you closed stay
+closed, and a row you close or open there stays so when the filter goes. The filter narrows the search to the kinds
 you tick, each with how many it matches, or with nothing typed lists everything of those kinds;
 **All kinds** clears them. **Select all** selects what was found, and **Hide others** hides every
 body it didn't find; the line under the field then says how many it hid, with **Undo**. Esc, **×**

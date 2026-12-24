@@ -1641,7 +1641,7 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                 for (i, curve) in entry.mesh.edges.iter().enumerate() {
                     if entry.mesh.edge_visible(i) {
                         for pair in curve.windows(2) {
-                            scene.line(pair[0].to_f32(), pair[1].to_f32(), edge_color, 1.0, false);
+                            line_on_faces(&mut scene, pair[0].to_f32(), pair[1].to_f32(), edge_color, 1.0);
                         }
                     }
                 }
@@ -1661,7 +1661,7 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                     for (i, curve) in entry.mesh.edges.iter().enumerate() {
                         if entry.mesh.edge_visible(i) {
                             for pair in curve.windows(2) {
-                                scene.line(pair[0].to_f32(), pair[1].to_f32(), edge_color, 1.0, false);
+                                line_on_faces(&mut scene, pair[0].to_f32(), pair[1].to_f32(), edge_color, 1.0);
                             }
                         }
                     }
@@ -1703,14 +1703,14 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                     for (i, curve) in mesh.edges.iter().enumerate() {
                         if !mesh.seams.get(i).copied().unwrap_or(false) {
                             for pair in curve.windows(2) {
-                                scene.line(pair[0].to_f32(), pair[1].to_f32(), edge_color, 1.4, false);
+                                line_on_faces(&mut scene, pair[0].to_f32(), pair[1].to_f32(), edge_color, 1.4);
                             }
                         }
                     }
                 } else {
                     for (_, curve) in ghost.map_or(&form.surface.boundaries, |p| &p.boundaries) {
                         for pair in curve.windows(2) {
-                            scene.line(pair[0].to_f32(), pair[1].to_f32(), edge_color, 1.4, false);
+                            line_on_faces(&mut scene, pair[0].to_f32(), pair[1].to_f32(), edge_color, 1.4);
                         }
                     }
                 }
@@ -1719,7 +1719,7 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                     for t in wire_mesh.triangle_indices() {
                         for [a, b] in [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]] {
                             if let (Some(a), Some(b)) = (wire_mesh.positions.get(a as usize), wire_mesh.positions.get(b as usize)) {
-                                scene.line(a.to_f32(), b.to_f32(), edge_color, 0.6, false);
+                                line_on_faces(&mut scene, a.to_f32(), b.to_f32(), edge_color, 0.6);
                             }
                         }
                     }
@@ -1738,6 +1738,12 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
     if !combining {
         extrusion::scene_submitted(app, proj);
     }
+}
+/// A line lying on the faces of the Form's scene, raised by a pixel and half its width. Faces are
+/// pushed back by their slope over one pixel of the frame as drawn, which supersampling makes
+/// smaller than the line is wide: a plain line sank into a sloping patch and broke into dashes.
+fn line_on_faces(scene: &mut GpuScene, a: [f32; 3], b: [f32; 3], color: crate::gpu::PaletteIndex, width: f32) {
+    scene.lifted_line(a, b, color, width, [[0.0; 3]; 2]);
 }
 fn fallback(ui: &egui::Ui, proj: &Proj, mesh: &Mesh, color: egui::Color32) {
     let mut triangles: Vec<_> = mesh
@@ -3230,6 +3236,27 @@ mod tests {
         assert!(handle("forms_check_cad").is_none());
     }
     #[test]
+    fn finish_form_takes_a_click_held_while_the_card_gains_rows() {
+        // A background answer can add rows between a press and its release. The card takes its
+        // column's whole height, so its foot, and the button under the pointer, stay put.
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("form.prototype.create", json!({"primitive":"box","dimensions":[20,20,20],"segments":[1,1,1],"levels":0})).unwrap();
+        settle(&mut h);
+        let finish = crate::scenario::handle_at("forms_finish").unwrap();
+        let pointer =
+            |pressed| egui::Event::PointerButton { pos: finish, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.frame_with(vec![egui::Event::PointerMoved(finish)]);
+        h.frame_with(vec![pointer(true)]);
+        // An error status is shown as two more rows of the card.
+        h.app.set_status("An exact-fit diagnostic changed the height of the status block", true);
+        h.frames(2);
+        assert_eq!(crate::scenario::handle_at("forms_finish"), Some(finish), "new rows must not move Finish Form");
+        h.frame_with(vec![pointer(false)]);
+        settle(&mut h);
+        assert!(h.app.session.forms_prototype.is_none(), "the held click finished the Form: {:?}", h.app.status);
+    }
+    #[test]
     fn the_card_takes_clicks_over_cage_points_drawn_under_it() {
         // Form mode edits in the main view, as a sketch does: the view runs under the options
         // card, and the card, drawn over it, keeps its clicks.
@@ -4040,6 +4067,33 @@ mod tests {
         assert!(reuploaded_sketch.is_some(), "sketch scene must re-upload after cancelling a form");
         assert!(reuploaded_hl.is_some(), "highlight scene must re-upload after cancelling a form");
     }
+    /// The patch lines and the wire lie on the Form's own faces, so they are raised lines: the top
+    /// bit of a line's width word. Plain ones broke into dashes with supersampling on.
+    #[test]
+    fn the_forms_lines_are_raised_off_its_faces() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(egui_wgpu::wgpu::TextureFormat::Depth32Float),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        app.run("form.prototype.create", json!({})).unwrap();
+        let proj = crate::viewport::projection(&app, Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0)));
+        let mut lines = |wire: bool| {
+            app.forms_prototype.wire = wire;
+            view_scene(&mut app, &proj);
+            let scene = app.preview.slot.lock().unwrap().take().unwrap();
+            let words: Vec<u32> = scene.lines.as_chunks::<32>().0.iter().map(|line| u32::from_le_bytes(line[28..].try_into().unwrap())).collect();
+            assert!(words.iter().all(|word| word >> 31 == 1), "every line on the Form is raised (wire {wire})");
+            words.len()
+        };
+        let patches = lines(false);
+        assert!(patches > 0);
+        assert!(lines(true) > patches, "the wire adds its own");
+    }
     #[test]
     fn cancelling_edited_form_reuploads_original_design_scene() {
         let mut app = SolveApp::new(Default::default(), Default::default());
@@ -4668,5 +4722,135 @@ mod tests {
                 assert_eq!(a, b);
             }
         }
+    }
+
+    #[test]
+    fn a_batch_whose_save_fails_in_background_tab_clears_stale_form_state_when_restored() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.agent_off_thread = true;
+        h.app.session.execute("form.prototype.create", &json!({"segments": [1, 1, 1], "size": 10})).unwrap();
+        opened(&mut h.app);
+        h.app.session.execute("form.prototype.finish_options", &json!({"operation": "new_component", "tolerance": "0.02 mm"})).unwrap();
+        controls::load(&mut h.app);
+        let orig_tab = h.app.docs.active_tab();
+        crate::documents::open_tab_behind(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+        let other_tab = h.app.docs.background_mut().next().expect("a tab behind").tab;
+
+        let bad = h.dir.join("missing").join("Form.sc");
+        let steps = json!([
+            {"command": "form.prototype.close", "params": {}},
+            {"command": "file.save", "params": {"path": bad}},
+        ]);
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        let (req, reply) = crate::control::ControlRequest::new("engine.batch", json!({"commands": steps}));
+        h.app.run_control(&h.ctx, req);
+        assert!(h.app.saving.is_some());
+        assert!(h.app.session.forms_prototype.is_none(), "form.prototype.close ran before worker save");
+
+        // Another design is shown while the save runs, as a detached window does, so the closing
+        // Form tab waits in background with its stale default `forms`.
+        assert!(crate::documents::select_tab(&mut h.app, other_tab));
+        assert_ne!(h.app.docs.current_tab(), orig_tab);
+
+        crate::save_job::tick(&mut h.app, true);
+        let got = reply.try_recv().expect("batch answers after save fails in background tab");
+        assert_eq!(got["result"]["rolled_back"], json!(true), "{got}");
+
+        assert!(crate::documents::select_tab(&mut h.app, orig_tab));
+        let finish = &h.app.session.forms_prototype.as_ref().expect("form restored").finish_options;
+        assert_eq!(finish.tolerance.as_deref(), Some("0.02 mm"));
+        assert_eq!(finish.operation.as_deref(), Some("new_component"));
+        assert_eq!(h.app.forms_prototype.controls.tolerance, "0.02 mm");
+        assert_eq!(controls::finish_params(&mut h.app).unwrap()["operation"], "new_component");
+    }
+
+    /// Regression test for #35053: the Edit Form transform gizmo must paint above the form
+    /// viewport, yet strictly below floating windows such as Settings/Preferences.
+    #[test]
+    fn forms_transform_gizmo_paints_below_preferences_window() {
+        fn has_ball_circle(shape: &egui::Shape, center: Pos2) -> bool {
+            match shape {
+                egui::Shape::Circle(circle) => circle.center.distance(center) < 1.5 && (circle.radius - 6.0).abs() < 0.5,
+                egui::Shape::Vec(shapes) => shapes.iter().any(|s| has_ball_circle(s, center)),
+                _ => false,
+            }
+        }
+        fn has_rect_near(shape: &egui::Shape, target: Rect, tol: f32) -> bool {
+            match shape {
+                egui::Shape::Rect(rect) => {
+                    let r = rect.rect;
+                    r.is_finite()
+                        && (r.left() - target.left()).abs() <= tol
+                        && (r.top() - target.top()).abs() <= tol
+                        && (r.right() - target.right()).abs() <= tol
+                        && (r.bottom() - target.bottom()).abs() <= tol
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().any(|s| has_rect_near(s, target, tol)),
+                _ => false,
+            }
+        }
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[20,20,1],"segments":[4,4,1],"levels":0})).unwrap();
+        h.app.cam.fov = 0.0;
+        h.app.forms_prototype.elements.insert(Element::Vertex(12));
+        selection::sync(&mut h.app);
+        h.app.forms_prototype.pick = Pick::Face;
+        h.frames(3);
+
+        let viewport_rect = h.app.viewport.rect.unwrap();
+        let proj = crate::viewport::projection(&h.app, viewport_rect);
+        let ball_world = crate::gizmo::handle_point("ball", Vec3::ZERO, 0.0).unwrap();
+        let ball = proj.to_screen(ball_world).unwrap();
+
+        // With no window open, the gizmo paints after the viewport background so it stays visible.
+        let viewport_bg_idx =
+            h.shapes.iter().position(|clipped| has_rect_near(&clipped.shape, viewport_rect, 4.0)).expect("forms viewport background must paint");
+        let gizmo_idx_open =
+            h.shapes.iter().rposition(|clipped| has_ball_circle(&clipped.shape, ball)).expect("forms transform gizmo ball must paint");
+        assert!(gizmo_idx_open > viewport_bg_idx, "gizmo must paint after the viewport background (gizmo={gizmo_idx_open}, bg={viewport_bg_idx})");
+
+        // Open Settings/Preferences over the viewport and verify it overlaps the gizmo handle.
+        h.call("ui.prefs", json!({"open": "Interface"}));
+        h.frames(3);
+        let prefs_rect = crate::scenario::rect_of("prefs:window").expect("Preferences window rect");
+        assert!(prefs_rect.contains(ball), "Preferences window {prefs_rect:?} must overlap gizmo ball {ball:?}");
+
+        let gizmo_idx =
+            h.shapes.iter().rposition(|clipped| has_ball_circle(&clipped.shape, ball)).expect("forms transform gizmo ball must still be emitted");
+        let viewport_bg_idx_prefs = h
+            .shapes
+            .iter()
+            .position(|clipped| has_rect_near(&clipped.shape, viewport_rect, 4.0))
+            .expect("forms viewport background must paint behind Preferences");
+        let prefs_bg_idx =
+            h.shapes.iter().position(|clipped| has_rect_near(&clipped.shape, prefs_rect, 8.0)).expect("Preferences window background must paint");
+        assert!(
+            gizmo_idx > viewport_bg_idx_prefs,
+            "gizmo (shape {gizmo_idx}) must still paint above viewport background (shape {viewport_bg_idx_prefs})"
+        );
+        assert!(
+            gizmo_idx < prefs_bg_idx,
+            "forms transform gizmo (shape {gizmo_idx}) must paint before Settings/Preferences window (shape {prefs_bg_idx})"
+        );
+        let top_layer = h.ctx.layer_id_at(ball).expect("layer at gizmo ball");
+        assert_eq!(top_layer.order, egui::Order::Middle, "Preferences window must own pointer events over the gizmo");
+
+        // Dragging on the occluded gizmo handle while Settings is over it must not move the form.
+        let original = h.app.session.forms_prototype.as_ref().unwrap().surface.vertices[12];
+        let z_from = crate::gizmo::handle_point("z", Vec3::ZERO, 0.0).unwrap();
+        let z_start = proj.to_screen(z_from).unwrap();
+        let z_end = proj.to_screen(z_from + Vec3::Z * (z_from.dist(original) * 0.5)).unwrap();
+        assert!(prefs_rect.contains(z_start), "Preferences window must also cover the z handle");
+        h.frame_with(vec![egui::Event::PointerMoved(z_start)]);
+        h.frame_with(crate::test_support::pointer(z_start, true));
+        h.frame_with(vec![egui::Event::PointerMoved(z_end)]);
+        h.frame_with(crate::test_support::pointer(z_end, false));
+        assert_eq!(
+            h.app.session.forms_prototype.as_ref().unwrap().surface.vertices[12],
+            original,
+            "occluded gizmo handle must not move vertex while Preferences covers it"
+        );
     }
 }
