@@ -606,6 +606,32 @@ mod tests {
         }
     }
 
+    /// A second plane pair whose normal is 1e-7 rad off the first leaves the motions the first one
+    /// left, and both pairs hold wherever these take the part (review of #37748). Solved for its
+    /// own normal it would send the part 5 mm along X and fix that slide.
+    #[test]
+    fn a_second_plane_parallel_but_for_noise_leaves_the_slides_and_the_turn() {
+        let n = [1e-7, 0., 1.];
+        // The part's faces are 2 mm apart, as are the two they go on.
+        let seat = (Plane(O, Z), Plane([30., 20., 10.], Z));
+        let step = |z| (Plane([5., 0., 2.], n), Plane([30., 60., z], n));
+        let start = affine::translation([20., 7., 3.]).unwrap();
+        let (p, free) = fit_from(&start, &[seat, step(12.)], [X, Y], TOL, LEAN).unwrap();
+        assert_eq!(
+            (free.frame, free.slides, free.turns),
+            ([X, Y, Z], [true, true, false], [false, false, true])
+        );
+        assert!(close(at(&p.matrix, O), [20., 7., 10.]));
+        let far = free
+            .moved(&p.matrix, [500., -300., 0.], [0., 0., 2.])
+            .unwrap();
+        assert!(holds(&far, &[seat, step(12.)], TOL, LEAN));
+        // Target faces 2.001 mm apart are a conflict: the lean explains 2e-7 of the picks' distances
+        // (40 mm and 53 mm), some 0.00002 mm.
+        assert!(fit_from(&start, &[seat, step(12.001)], [X, Y], TOL, LEAN).is_none());
+        assert!(!holds(&p.matrix, &[seat, step(12.001)], TOL, LEAN));
+    }
+
     #[test]
     fn an_axis_leaves_the_slide_and_turn_along_it() {
         let axis = (Line([100., 20., 6.], Z), Line([45., 20., 10.], Z));
