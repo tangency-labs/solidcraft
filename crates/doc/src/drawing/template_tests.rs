@@ -204,7 +204,11 @@ fn a_lost_property_a_formats_note_reads_comes_back() {
 fn a_drawing_saved_before_the_iso_7200_cells_keeps_its_block_and_prints_no_labels() {
     let mut old = made("iso-a3-part");
     let sheet = Arc::make_mut(&mut old.sheets[0]);
-    let block = title_block::compact_block();
+    let mut block = title_block::compact_block();
+    // Its labels as an older release saved them: plain text.
+    for label in block.cells.iter_mut().filter_map(|cell| cell.label.as_mut()) {
+        label.text = PaperText::typed("As saved");
+    }
     sheet.title_block = Some(block.clone());
     sheet.title_block_overrides.remove("document_type");
     let mut value: serde_json::Value = serde_json::from_str(&old.to_json().unwrap()).unwrap();

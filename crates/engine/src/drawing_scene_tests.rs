@@ -1339,6 +1339,10 @@ fn a_title_blocks_text_follows_its_sheet_and_the_model() {
     let (mut s, first, _) = front_and_top();
     let drawing = ids::encode(s.open_drawing.unwrap());
     let source = s.drawing("test").unwrap().sources[0].id;
+    // Steel from the start: without a material there is no mass to read, before or after.
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "material.assign", json!({"bodies": ["Block"], "material": "Steel"}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
     let second = run(&mut s, "drawing.sheet.add", json!({}))["sheet"].as_str().and_then(ids::decode).unwrap();
     let mut block = solidcraft_geom::title_block::default_block();
     let mass = block.cells.iter_mut().find_map(|c| if let CellKind::Text(text) = &mut c.kind { Some(text) } else { None }).unwrap();
@@ -1350,8 +1354,7 @@ fn a_title_blocks_text_follows_its_sheet_and_the_model() {
     let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
     run(&mut s, "drawing.close", json!({}));
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 40, "corner": [40, 60, 0], "body_name": "Tower", "operation": "new_body"}));
-    let bodies: Vec<String> = s.model.state().bodies.iter().map(|body| body.name.clone()).collect();
-    run(&mut s, "material.assign", json!({"bodies": bodies, "material": "Steel"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Tower"], "material": "Steel"}));
     run(&mut s, "drawing.open", json!({"drawing": drawing}));
 
     // Back and forth between the sheets, each is its own.
@@ -1363,6 +1366,9 @@ fn a_title_blocks_text_follows_its_sheet_and_the_model() {
     run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
     assert_eq!(bytes(&settled(&mut s, first).scene), bytes(&built(&s, first).scene));
     assert_ne!(shown(&s), with_tower, "the mass read from the model as it is");
+    for cells in [shown(&s), with_tower] {
+        assert!(cells.iter().any(|cell| cell.text.ends_with("kg")), "a mass both times: {:?}", cells.iter().map(|c| &c.text).collect::<Vec<_>>());
+    }
 }
 
 #[test]

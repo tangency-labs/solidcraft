@@ -152,8 +152,8 @@ fn the_built_in_block_fits_its_sheets_and_two_lines_of_tolerances() {
 }
 
 /// The compact block is the old built-in block exactly (#20126): 180 x 49 mm with its twelve cells, as
-/// the first release with a built-in block wrote them, and the built-in block is that block with
-/// the ISO 7200 row above it.
+/// the first release with a built-in block wrote them, and the ISO 7200 block is that block with
+/// its row above it.
 #[test]
 fn the_compact_block_is_the_iso_7200_blocks_lower_twelve_cells() {
     let compact = compact_block();
@@ -197,7 +197,7 @@ fn the_compact_block_is_the_iso_7200_blocks_lower_twelve_cells() {
             _ => panic!("{name}: the wrong kind of cell"),
         }
     }
-    // It lays out where the old block did, on A3 from (230, 10) to (410, 59), and it is the built-in
+    // It lays out where the old block did, on A3 from (230, 10) to (410, 59), and it is the ISO 7200
     // block's lower twelve cells.
     assert_eq!(compact.layout(&iso(PaperSize::A3, Orientation::Landscape)).unwrap().outline, rect(230.0, 10.0, 410.0, 59.0));
     assert_eq!(compact.cells[..], iso_7200_block().cells[..12]);

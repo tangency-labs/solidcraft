@@ -1037,16 +1037,22 @@ fn a_fit_with_no_block_is_the_borders() {
     }
 }
 
-/// The base view on a real sheet, its built-in block 180 x 61 mm on the border's lower-right corner
+/// The base view on a real sheet, its ISO 7200 block 180 x 61 mm on the border's lower-right corner
 /// (230 to 410 across, 10 to 71 up): at 2:1 the 100 x 20 view at (210, 110) would reach down to 90, within
 /// a band of the block (92.5), so it is 1.5:1, down to 95, and listed as nothing. Over the block no scale will do, and that says
 /// so; with a scale given it goes there and is listed, as ever. A sheet with no block fits as the border
 /// says, a band in; one too small for a band fits nothing; and a block the paper can't hold is refused
-/// where it's set.
+/// where it's set. The built-in block, 45 mm high, leaves the 2:1 view more than a band.
 #[test]
 fn a_base_view_fits_around_the_sheets_block() {
     let mut s = block_drawing();
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "built-in"}));
+    let (low, _) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "position_mm": [210, 110]}));
+    assert_eq!(low["scale"]["text"], "2:1", "{low}");
+    assert_box(&low, [110.0, 90.0], [310.0, 130.0]);
+
+    let mut s = block_drawing();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "iso-7200"}));
     let (off, _) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "position_mm": [210, 110]}));
     assert_eq!(off["scale"]["text"], "1.5:1", "{off}");
     assert_box(&off, [135.0, 95.0], [285.0, 125.0]);
@@ -1104,20 +1110,25 @@ fn assert_near_box(v: &Value, min: [f64; 2], max: [f64; 2], within: f64) {
 }
 
 /// The issue's shaft (#29386), 40 mm across and 100 long, its front view given no scale and no place. On the
-/// built-in A4 part sheet (drawing space 10 to 287 across and 10 to 200 up, its block 107 to 287 across and 10 to 71
-/// up), the block a band out reaches 92.5 up and 85.5 across, so at the sheet's middle (148.5, 105) only 1:4 clears
+/// A4 part sheet with the ISO 7200 block (drawing space 10 to 287 across and 10 to 200 up, its block 107 to 287 across
+/// and 10 to 71 up), the block a band out reaches 92.5 up and 85.5 across, so at the sheet's middle (148.5, 105) only 1:4 clears
 /// it (down to 92.5), and that is what a view placed there still gets. The room left of the block has its middle at
 /// (58.5, 105): 1:1 there is 38.5 to 78.5 across, a band and 7 mm from the border (10) and the block (107), and
 /// 1.5:1 (60 of 54 mm across a band in) is too wide. Above the block (middle (148.5, 135.5), 86 mm high a band in)
 /// it would be 1:2. On A3 (drawing space 10 to 410 and 10 to 287, block 230 to 410 and 10 to 71), the middle held it
 /// only at 1:1 for the same block; left of it, at (120, 148.5), 2:1 (80 x 200) keeps a band to all of them, as it
-/// would at a middle with no block.
+/// would at a middle with no block. Over the A4 template's own block, 45 mm high, 1:1 fits above it, in the middle.
 #[test]
 fn a_view_given_no_place_goes_where_the_title_block_leaves_it_largest() {
-    for (template, scale, min, max) in [("iso-a4-part", "1:1", [38.5, 55.0], [78.5, 155.0]), ("iso-a3-part", "2:1", [80.0, 48.5], [160.0, 248.5])] {
+    for (template, block, scale, min, max) in [
+        ("iso-a4-part", "iso-7200", "1:1", [38.5, 55.0], [78.5, 155.0]),
+        ("iso-a3-part", "iso-7200", "2:1", [80.0, 48.5], [160.0, 248.5]),
+        ("iso-a4-part", "built-in", "1:1", [128.5, 77.5], [168.5, 177.5]),
+    ] {
         let mut s = Session::default();
         run(&mut s, "solid.cylinder", json!({"diameter": 40, "height": 100, "body_name": "Shaft"}));
         run(&mut s, "drawing.create", json!({"template": template}));
+        run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block}));
         let (made, id) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "front"}));
         assert_eq!((made["scale"]["text"].as_str(), made["scale"]["fitted"].as_bool()), (Some(scale), Some(true)), "{template}: {made}");
         assert_near_box(&made, min, max, 0.05);
@@ -1132,6 +1143,7 @@ fn a_view_given_no_place_goes_where_the_title_block_leaves_it_largest() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"diameter": 40, "height": 100, "body_name": "Shaft"}));
     run(&mut s, "drawing.create", json!({"template": "iso-a4-part"}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "iso-7200"}));
     let (placed, _) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "front", "position_mm": [148.5, 105]}));
     assert_eq!(placed["scale"]["text"], "1:4", "a place given is kept: {placed}");
     assert_near_box(&placed, [143.5, 92.5], [153.5, 117.5], 0.05);
@@ -1200,6 +1212,14 @@ fn a_flat_view_given_no_place_goes_where_the_title_block_leaves_it_largest() {
     assert_eq!(placed["scale"]["text"], "1:4", "a place given is kept: {placed}");
     let (_, centre) = boundary(&placed);
     assert!((centre - Vec2::new(148.5, 105.0)).len() < 1e-6, "{placed}");
+
+    // Over the template's own block, 45 mm high, there is 16 mm more room, and the view stands in its middle.
+    let mut s = sheet_plate();
+    run(&mut s, "drawing.template.apply", json!({"template": "iso-a4-part"}));
+    let (_, reply) = flat_view(&mut s, json!({"sheet": "Sheet 1"}));
+    let (_, centre) = boundary(&reply);
+    assert_eq!(reply["scale"]["text"], "1:1", "{reply}");
+    assert!((centre - Vec2::new(148.5, 127.5)).len() < 1e-6, "{reply}");
 }
 
 /// What view creation refuses, each with the drawing and the undo steps unchanged: no drawing, a

@@ -149,9 +149,10 @@ pub fn with_values<'c, R>(
 
 /// The name of the file drawing `d` is in, without its extension, for its `drawing.file_name` field: its
 /// own drawing file's when it is kept in one ([`Session::drawing_files`]), else its design's. None until
-/// it is saved.
+/// it is saved. A copy ([`Session::scratch`]), which exports, checks and a view's lines are read from beside the
+/// window, has no file of its own to save to: it reads the one it was copied from.
 pub(crate) fn file_name(s: &Session, d: &Drawing) -> Option<String> {
-    let path = s.drawing_files.get(&d.id).or(s.path.as_ref())?;
+    let path = s.drawing_files.get(&d.id).or(s.path.as_ref()).or(s.source_path.as_ref())?;
     let stem = std::path::Path::new(path).file_stem()?.to_string_lossy().trim().to_string();
     (!stem.is_empty()).then_some(stem)
 }

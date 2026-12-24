@@ -198,6 +198,15 @@ fn the_iso_7200_blocks_cells_follow_the_drawing() {
     }
     // No base view and no revision row yet: nothing to show, and no row to blame.
     assert_eq!((read("scale").as_str(), read("revision").as_str()), ("", ""));
+    // The cells it shares with the built-in block read the same there.
+    for name in ["language", "units", "document_type", "scale", "sheet"] {
+        let [built_in, iso] = [default_block(), iso_7200_block()].map(|block| {
+            let cell = block.cells.into_iter().find(|c| c.name == name).unwrap();
+            let CellKind::Text(text) = cell.kind else { panic!("{name} is text") };
+            shown(&d, 0, None, text.content.0)
+        });
+        assert_eq!(built_in, iso, "{name}");
+    }
 }
 
 /// The drawing's file reads as its name, and as nothing with no value until the drawing is saved.

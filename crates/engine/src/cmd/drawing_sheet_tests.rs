@@ -487,8 +487,8 @@ fn cells(s: &mut Session) -> BTreeMap<String, (String, Option<String>)> {
 }
 
 /// The ISO 7200 block has its cells (#20121). The scale follows the sheet's base view, the language
-/// the drawing's and the revision the newest revision row; the document type, the status and the
-/// department start empty. Each takes typed text like any cell, and typing the
+/// the drawing's and the revision the newest revision row; the document type is the kind of drawing,
+/// and the status and the department start empty. Each takes typed text like any cell, and typing the
 /// value it has back follows it again.
 #[test]
 fn the_title_block_has_the_iso_7200_cells() {
@@ -498,7 +498,8 @@ fn the_title_block_has_the_iso_7200_cells() {
     let own = |name: &str| shown.get(name).unwrap_or_else(|| panic!("no cell {name}")).clone();
     assert_eq!(own("scale"), ("1:2".into(), None));
     assert_eq!(own("language"), ("EN".into(), None));
-    assert_eq!(["document_type", "document_status", "department", "revision"].map(|name| own(name).0), [""; 4]);
+    assert_eq!(own("document_type").0, crate::paper_words::english(solidcraft_doc::drawing::template::PART_TYPE).unwrap());
+    assert_eq!(["document_status", "department", "revision"].map(|name| own(name).0), [""; 3]);
     run(&mut s, "drawing.revision.add", json!({"set": {"revision": "B"}}));
     assert_eq!(cells(&mut s)["revision"].0, "B");
     for (cell, text) in [

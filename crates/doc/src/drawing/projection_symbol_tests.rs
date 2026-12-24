@@ -2,7 +2,7 @@ use super::*;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_sheet::{DrawingBorderProfile, Orientation, PaperSize, Sheet};
 use solidcraft_geom::paper::{ObjectKind, Scene};
-use solidcraft_geom::title_block::iso_7200_block;
+use solidcraft_geom::title_block::{default_block, iso_7200_block};
 
 /// A stroke's pieces as numbers (a line's ends, an arc's centre, radius, start and sweep), whether
 /// it is closed, and its width.
@@ -129,5 +129,15 @@ fn a_blocks_symbol_is_drawn_in_the_drawings_projection() {
         assert!(same_pieces(&drawn, &symbol), "{projection:?}: {drawn:?}");
         assert_eq!((lines.records(), group.records()), (36, 51), "{projection:?}");
         Scene::new(Vec2::new(420.0, 297.0), vec![group]).validate().unwrap();
+    }
+    // The built-in block's too, in the middle of its own cell.
+    let block = default_block();
+    let layout = block.layout(&sheet).unwrap();
+    let cell = &layout.cells[block.cells.iter().position(|cell| cell.name == "projection").unwrap()];
+    let lines = layout.paper(7).items.len();
+    for projection in [Projection::First, Projection::Third] {
+        let symbol = projection_symbol(projection, 3.5, cell.value_box.center()).map(|item| pieces(&item));
+        let drawn: Vec<_> = title_block_paper(&layout, 7, projection).items[lines..].iter().map(pieces).collect();
+        assert!(same_pieces(&drawn, &symbol), "built-in, {projection:?}: {drawn:?}");
     }
 }

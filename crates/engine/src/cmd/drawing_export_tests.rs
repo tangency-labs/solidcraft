@@ -2090,6 +2090,9 @@ fn the_milestone_plate_runs_the_m2_checkpoint_by_commands_alone() {
     // The checkpoint is about views and dimensions. Its title block documents nothing: a held
     // drawing's views wait for an update, while the design's mass in a title block follows the model.
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "documents": null}));
+    // It names its file, so the design has the name it is saved under below from the start.
+    let folder = Folder::new("m2-checkpoint");
+    run(&mut s, "file.save_as", json!({"path": folder.path("plate.solidcraft")}));
     let dimensions: Vec<Value> = made.into_iter().map(|(id, ..)| id).collect();
     let texts = |given: [Option<&str>; 3]| given.map(|t| t.map(str::to_string)).to_vec();
     let plate = texts([Some("100.00"), Some("80.00"), Some("Ø10.00")]);
