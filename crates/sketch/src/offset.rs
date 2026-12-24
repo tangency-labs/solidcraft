@@ -1,5 +1,5 @@
 //! Associative offsets keep their output entity ids while their source curves move.
-use crate::{ConstraintKind, CurveKind, Shape, Sketch, SketchError, intersections};
+use crate::{ConstraintKind, CurveKind, Shape, Sketch, SketchError, intersections, intersections_within};
 use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
@@ -977,6 +977,10 @@ impl Sketch {
                 }
                 let guess = (x.2 + y.1) * 0.5;
                 let mut found = intersections(&x.0, &y.0);
+                if found.is_empty() {
+                    // Copies of an almost tangent pair touch, and rounding can hide the touch (#37972).
+                    found = intersections_within(&x.0, &y.0, 1e-6);
+                }
                 found.sort_by(|a, b| a.dist(guess).total_cmp(&b.dist(guess)));
                 // Where the sources touch, as two tangent arcs do at a dog bone's notch (#10984),
                 // both crossings are as far from the corner and rounding chose one. The pieces
