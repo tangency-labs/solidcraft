@@ -209,9 +209,9 @@ fn a_loft_angle_0_69_0_refused_between_circles_builds_when_opened() {
     run(&mut s, "doc.open", json!({"path": path}));
     assert!((volume(&mut s) - 8000.0).abs() < 1e-6, "shown as saved: {}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Block");
     assert!((volume(&mut s) - 8000.0).abs() < 1e-6, "kept as saved: {}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!((volume(&mut s) - (8000.0 + 2249.316941337)).abs() < 1e-3, "rebuilt: {}", volume(&mut s));
 }

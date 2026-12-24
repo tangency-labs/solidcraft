@@ -344,9 +344,9 @@ fn a_tapered_thin_extrude_refused_by_0_69_0_builds_when_opened() {
     assert!(rel(volume(&mut opened), plate) < 1e-9, "shown as 0.69.0 saved it: {}", volume(&mut opened));
     assert!(opened.model.results.iter().any(|r| r.name == "U" && r.error.is_some()), "0.69.0 refused the extrude");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Plate came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Plate");
     assert!(rel(volume(&mut opened), plate) < 1e-9, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
     assert!(rel(volume(&mut opened), rebuilt) < 1e-9, "rebuilt: {} against {rebuilt}", volume(&mut opened));
 }

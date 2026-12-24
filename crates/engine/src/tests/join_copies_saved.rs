@@ -82,10 +82,10 @@ fn a_bored_ring_shelled_by_0_69_0_takes_a_thicker_wall() {
 /// run --save --allow-errors`): a 40 x 50 x 3 plate (6000 mm³), a 30 x 2 x 12 wall (720 mm³) joined
 /// to it by a Combine that does not keep its tools, and both patterned four times with the second
 /// copy skipped. 0.69.0 refused the pattern, as the Combine had taken the wall it looked for, so
-/// the file keeps the plate with its own wall: 6720 mm³. Opened, it is shown as saved, the rebuild
-/// says the plate came out differently and keeps it, and Undo shows the pattern: the plate with its
-/// wall and copies 3 and 4 joined, 6000 + 3 x 720 = 8160 mm³, and those two copies of the wall,
-/// 720 mm³ each, as bodies of their own.
+/// the file keeps the plate with its own wall: 6720 mm³. Opened, it is shown as saved; the rebuild
+/// says the pattern builds now and shows it: the plate with its wall and copies 3 and 4 joined,
+/// 6000 + 3 x 720 = 8160 mm³, and those two copies of the wall, 720 mm³ each, as bodies of their
+/// own, said with the pattern and not as bodies the saved design lacked. Undo shows the plate as saved.
 #[test]
 fn a_patterned_combine_with_a_skipped_copy_refused_by_0_69_0_builds_when_opened() {
     let error = |s: &Session| s.model.results.iter().find_map(|r| r.error.clone());
@@ -97,10 +97,11 @@ fn a_patterned_combine_with_a_skipped_copy_refused_by_0_69_0_builds_when_opened(
     let plate = |s: &mut Session| volumes(s).last().copied().unwrap();
     assert!(rel(plate(&mut s), 6720.0) < 1e-9, "shown as saved: {}", plate(&mut s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Base came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Base");
+    assert!(!said.contains("was not in the design"), "the copies are the pattern's, said with it: {said}");
     assert_eq!(error(&s), None, "the pattern builds now");
     assert!(rel(plate(&mut s), 6720.0) < 1e-9, "kept as saved: {}", plate(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert_eq!(error(&s), None);
     let rebuilt = volumes(&mut s);
     let want = [720.0, 720.0, 8160.0];

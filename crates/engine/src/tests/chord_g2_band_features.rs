@@ -264,9 +264,9 @@ fn a_g2_round_over_a_touching_pin_refused_by_0_69_0_builds_when_opened() {
     assert!(error_of(&s, "Fillet1").is_some_and(|e| e.contains("carried on")), "0.69.0 refused it: {:?}", error_of(&s, "Fillet1"));
     assert!((volume(&mut s) - sharp).abs() < 1e-5, "as saved: {} against {sharp}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "P");
     assert!((volume(&mut s) - sharp).abs() < 1e-5, "kept: {} against {sharp}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert_eq!(error_of(&s, "Fillet1"), None);
     // as in the test of the three parts: the part with its hole and round alone, and the pin
     let round = 16_924.516_188 + pin;

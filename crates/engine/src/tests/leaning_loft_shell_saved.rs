@@ -33,7 +33,7 @@ fn a_leaning_loft_s_shell_saved_by_0_69_0_rebuilds() {
 /// The same loft in `leaning-loft-shell-refused-0.70.0.sc`: 0.70.0 hollowed it 3 mm thick,
 /// refused 4 mm, and saved it so (`solidcraft-cli run --save --allow-errors`), as the solid loft
 /// of `16 pi / 3 (20^2 + 20 * 16 + 16^2)` mm³. It opens as saved; the shell now builds, which is
-/// said, with the solid loft kept beside the timeline, and Undo shows the hollow one.
+/// said, and the hollow loft is shown. Undo shows the solid loft as saved, kept beside the timeline.
 #[test]
 fn a_leaning_loft_s_shell_refused_by_0_70_0_builds_when_opened_and_keeps_the_saved_loft() {
     let error = |s: &Session| {
@@ -52,11 +52,11 @@ fn a_leaning_loft_s_shell_refused_by_0_70_0_builds_when_opened_and_keeps_the_sav
     assert!(refused.as_deref().is_some_and(|e| e.contains("Bad CurveCusp")), "0.70.0 refused it: {refused:?}");
     solid(&mut s);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Cone came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Cone");
     assert!(s.doc.find_feature("Cone Saved Model").is_some(), "{said}");
     assert_eq!(error(&s), None, "the shell builds now");
     solid(&mut s);
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert_eq!(error(&s), None);
     holds(&mut s, 6782.929339170642);
 }

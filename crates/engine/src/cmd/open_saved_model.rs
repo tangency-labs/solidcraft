@@ -1128,7 +1128,8 @@ fn keep_saved(s: &mut Session, saved: &SavedModel) -> Keeping {
     let Ok(saved_state) = saved.final_state() else { return Keeping::default() };
     let now_built = NowBuilt::find(s, saved, &saved_state);
     let (built, rebuilt) = (saved.built_features(), s.model.state());
-    let new = new_bodies(&s.doc, &refused_ids(&s.model.results, &built), &saved_state, &rebuilt);
+    let mut new = new_bodies(&s.doc, &refused_ids(&s.model.results, &built), &saved_state, &rebuilt);
+    new.retain(|name| !now_built.made.contains(name));
     keep_but_now_built(s, now_built, |s, left| {
         let opened = s.doc.clone();
         let (mut said, bases, left) = keep_bodies(s, (saved, &opened), &saved_state, &built, None, left);
@@ -1143,6 +1144,8 @@ fn keep_saved(s: &mut Session, saved: &SavedModel) -> Keeping {
 struct NowBuilt {
     steps: Vec<String>,
     bodies: BTreeSet<String>,
+    /// The bodies only those steps make: the open says nothing more of them ([`shown_new`]).
+    made: BTreeSet<String>,
 }
 
 /// The steps of `saved` that had an error when it was saved.
@@ -1185,7 +1188,8 @@ impl NowBuilt {
             (None, after) => after.is_some(),
         };
         let steps = s.doc.features.iter().filter(|f| failed.contains(&f.id)).map(|f| f.name.clone()).collect();
-        NowBuilt { steps, bodies: differing.into_iter().filter(lacks).collect() }
+        let made = with.bodies.iter().filter(|body| without.body(&body.name).is_none()).map(|body| body.name.clone()).collect();
+        NowBuilt { steps, bodies: differing.into_iter().filter(lacks).collect(), made }
     }
 
     /// What is said of `left`, the bodies shown as rebuilt; Undo gives `back` as they were saved.
@@ -1465,6 +1469,8 @@ fn made_of_saved(doc: &Document, built: &BTreeSet<u64>, saved: &ModelState, rebu
 /// as rebuilt. Returns what to say, and the rebuilt bodies from before the edit, by the base
 /// feature each kept body got.
 fn keep_edited(s: &mut Session, early: &Early, now_built: &NowBuilt) -> Keeping {
+    // A body only a step that builds now makes is said with that step ([`NowBuilt::said`]).
+    let new: Vec<String> = early.new.iter().filter(|name| !early.now_built.made.contains(*name)).cloned().collect();
     let Ok(original) = early.saved.final_state() else { return Default::default() };
     // A body renamed since is kept under its new name.
     let renames = early.opened.body_renames_to(&s.doc);
@@ -1507,7 +1513,11 @@ fn keep_edited(s: &mut Session, early: &Early, now_built: &NowBuilt) -> Keeping 
     // The hardware of a body the edit changed differs from the saved one by the edit.
     saved.surface_sheets.retain(|sheet| !changed.iter().any(|(name, _)| now_called(name) == sheet.body));
     let marked = s.doc.clone();
-    let left = NowBuilt { steps: now_built.steps.clone(), bodies: now_built.bodies.iter().map(|name| now_called(name)).collect() };
+    let left = NowBuilt {
+        steps: now_built.steps.clone(),
+        bodies: now_built.bodies.iter().map(|name| now_called(name)).collect(),
+        made: now_built.made.iter().map(|name| now_called(name)).collect(),
+    };
     let (mut said, bases, left) =
         keep_bodies(s, (&early.saved, &early.opened), &saved, &early.refused, Some(&BeforeEdit { bodies: &bodies, stay }), &left);
     let taken = *s.doc != *marked;
@@ -1519,12 +1529,12 @@ fn keep_edited(s: &mut Session, early: &Early, now_built: &NowBuilt) -> Keeping 
     if taken && !super::newly_failing_features(s, &worked).is_empty() {
         s.set_doc((*edited).clone());
         s.refresh();
-        let new = shown_new(&early.new, &early.rebuilt, s, now_called);
+        let new = shown_new(&new, &early.rebuilt, s, now_called);
         let said = refused.iter().map(no_longer_builds).chain(as_edited(&early.bodies.iter().collect::<Vec<_>>())).chain(new).collect();
         return Keeping { said, ..Keeping::default() };
     }
     said.extend(as_edited(&changed));
-    said.extend(shown_new(&early.new, &early.rebuilt, s, now_called));
+    said.extend(shown_new(&new, &early.rebuilt, s, now_called));
     let first = bodies.iter().filter_map(|(name, _)| Some((*bases.get(name)?, early_body(early, &renames, name)?.clone()))).collect();
     Keeping { said, first, bodies: bases.into_keys().collect(), left, ..Keeping::default() }
 }
