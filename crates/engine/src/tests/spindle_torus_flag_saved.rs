@@ -13,7 +13,7 @@ use super::*;
 fn an_import_with_its_torus_flag_turned_saved_by_0_70_0_comes_in_right() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spindle-torus-flag-turned-0.70.0.sc");
     solidcraft_kernel::forget_recent_step_imports();
-    let mut s = Session::default();
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
     let said = s.settle_recheck(true).join(" ");
     assert!(said.contains("barrel came out differently") && said.contains("it is shown as rebuilt"), "{said}");
