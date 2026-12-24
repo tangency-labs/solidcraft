@@ -59,7 +59,7 @@ use crate::error::{ignore_status, ignored, EntityRef, Failure};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::NotifyOperation;
-use crate::geom::tol::{update_object_tolerance, zone_tol3d, TopologyToUpdate};
+use crate::geom::tol::{update_object_tolerance, within_contact_tol, zone_tol3d, TopologyToUpdate};
 use crate::geom::tree::{NodeGeomType, Tree};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -442,7 +442,9 @@ pub struct SplitEdges {
 }
 
 /// Not upstream: whether an edge of the body runs from `v`, or from a vertex standing on it,
-/// to `other` or a vertex standing on it, the edge longer than its own tolerance. `gap` is the
+/// to `other` or a vertex standing on it, the edge as long as its own tolerance or longer; or two edges
+/// meeting at a vertex between the two, at least one of them that long (#32548).
+/// Between them is no farther from either than they are from each other. `gap` is the
 /// distance from `v` to `other`, and `near` the vertices the stitch found within its tolerance
 /// of `v` with their distances from it; a vertex stands on `v` (on `other`) within a quarter of
 /// `gap`. A stitch keeping edge ends ([`Stitch::keep_edge_ends`], the offset executive's) asks
@@ -453,7 +455,13 @@ pub struct SplitEdges {
 /// within the stitch's own tolerance is glued as asked. Glued together, four sides
 /// drafted until the top face is two tolerances wide had a corner across the face glued to the
 /// one on this side, the face's short edges joining their copies as long as the tolerances
-/// added, to rounding (a top face 0.00002 wide).
+/// added, to rounding (a top face 0.00002 wide). A square top's opposite corners are two edges
+/// apart: with its sides past the tolerance and its diagonal within the two corners' added,
+/// they were glued and the sides left open. Where one of the two edges is within its
+/// tolerance, its ends are one vertex and the other edge still parts that one from the third
+/// corner. An edge as long as its tolerance, to rounding ([`within_contact_tol`]), counts as
+/// longer: the offset has already dropped a face whose sides are under it, and one that came
+/// this far has four sides that rounding alone would read differently.
 ///
 /// # Errors
 ///
@@ -474,6 +482,7 @@ fn edge_joins(
     );
     for a in ends {
         let here = vertex::point(b, a)?;
+        let size = here.max_dimension().max(there.max_dimension());
         for e in vertex::edges(b, a, None)? {
             let Some(c) = edge::other_vertex(b, e, Some(a))? else {
                 continue;
@@ -482,8 +491,33 @@ fn edge_joins(
                 continue;
             }
             let p = vertex::point(b, c)?;
-            if p.distance(there) < stands && here.distance(p) > edge::tolerance(b, e)? {
-                return Ok(true);
+            let step = here.distance(p);
+            let parts = within_contact_tol(edge::tolerance(b, e)?, step, size);
+            if p.distance(there) < stands {
+                if parts {
+                    return Ok(true);
+                }
+                continue;
+            }
+            // the second edge of two, from a vertex between `v` and `other`
+            if !within_contact_tol(step, gap, size) {
+                continue;
+            }
+            for next in vertex::edges(b, c, None)? {
+                let Some(d) = edge::other_vertex(b, next, Some(c))? else {
+                    continue;
+                };
+                if next == e || d == c {
+                    continue;
+                }
+                let q = vertex::point(b, d)?;
+                let step = p.distance(q);
+                if q.distance(there) < stands
+                    && within_contact_tol(step, gap, size)
+                    && (parts || within_contact_tol(edge::tolerance(b, next)?, step, size))
+                {
+                    return Ok(true);
+                }
             }
         }
     }
@@ -1174,7 +1208,7 @@ impl Stitch<'_> {
         out: &mut Stitching,
     ) -> Result<()> {
         let tol_3d = self.stitch_tol_3d();
-        let bound = bp1::edges(b, None)?.len().saturating_add(2);
+        let bound = b.edge_list().len().saturating_add(2);
         let mut passes = 0usize;
         let mut done_with_vertex = false;
 
