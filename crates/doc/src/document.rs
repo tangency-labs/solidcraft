@@ -8069,6 +8069,12 @@ pub struct Document {
     /// be done, so a later open does it; ignored by equality.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pieces_named_before: bool,
+    /// The joins that keep pieces which only touch in one body because an older build saved them so
+    /// (#37253), by feature id: set with their [`Feature::touching`] as the design opens, and
+    /// taken out when that is changed. One the user asked for one body is not among them. It changes no
+    /// body, so equality ignores it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub joins_saved_as_one: std::collections::BTreeSet<u64>,
     /// Process-local log of simultaneous body renames leading to this design; ignored by equality.
     #[serde(skip)]
     pub body_name_log: BodyNameLog,
@@ -8908,6 +8914,7 @@ impl Document {
             load_warnings: Vec::new(),
             faces_renumbered: false,
             pieces_named_before: false,
+            joins_saved_as_one: Default::default(),
             body_name_log: BodyNameLog::default(),
             newer_file: None,
             container_generator: None,
@@ -9396,6 +9403,8 @@ impl Document {
             load_warnings,
             faces_renumbered: _,
             pieces_named_before: _,
+            // Set with the joins' `touching`, which `features` compares.
+            joins_saved_as_one: _,
             // which parts the built beads touch: read from the beads, never an edit
             weld_touches: _,
             body_name_log: _,

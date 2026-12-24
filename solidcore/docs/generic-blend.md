@@ -84,6 +84,14 @@ or a law r(t).
   at each pair of support feet. The local tangent planes give the radius from their wedge and
   the requested distance. As the normals approach those of an adjacent planar strip, both
   constructions give the same radius and the same end chord.
+  A distance and an angle hold the same way (`HeldAngle`): the distance d along one support and
+  the angle a from it. With q the dot product of the normals towards the centre and
+  s = sqrt(1 - q^2), D = s cos a - q sin a, the offsets are d (s sin a + q cos a) / D on that
+  support and d cos a / D on the other. D and the second are positive where the angle fits the wedge.
+  At a wall whose lean is the angle, the chamfer is square to the other support and the offset on
+  the distance's is 0; past it that offset is negative (the normals at the two feet meet behind the
+  distance's face). The solver's radius is therefore the other offset, positive wherever the angle
+  fits, and each rail's offset is a signed multiple of it (`StationSize::scale`).
   A second chamfer kind, setbacks held at every station (each foot a straight line of its size
   from the edge, in the plane square to it), is defined but not built: its record
   (`ChamferKindRecord::Setbacks`, its radius `RadiusRecord::Edge`, the edge as its leader) is

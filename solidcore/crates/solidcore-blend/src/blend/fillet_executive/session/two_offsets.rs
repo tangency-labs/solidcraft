@@ -34,7 +34,7 @@ use crate::math::det;
 use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
 use crate::query::tangent_edge::{tangent_all_along, Tangency};
 use crate::surface::implicit::{AnalyticSupport, Implicit};
-use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
+use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize, StationSize};
 use crate::surface::surface::SurfaceKind;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{self as eu3, evaluate_binormal, BinormalOptions};
@@ -153,12 +153,13 @@ fn refused_size(id: EdgeId, size: ChamferSize, wedge: f64) -> SolidError {
 /// One edge's chamfer for [`FilletSession::prepare_chamfers_along`]: on straight sections, and
 /// where its faces bend in an exact section ([`exact_section`]) on their curves, or beside a cone
 /// on its section at the edge's middle ([`beside_a_cone`]), with those offsets in the order first
-/// size, second ([`crate::blend::chamfer_section`]); and whether it is solved at every station.
+/// size, second ([`crate::blend::chamfer_section`]); and, where it is solved at every station,
+/// the chamfer that holds its size there.
 #[derive(Clone, Copy)]
 struct Prepared {
     straight: ChamferDefinition,
     curved: Option<(ChamferDefinition, [f64; 2])>,
-    stationwise: bool,
+    held: Option<ChamferDefinition>,
 }
 
 /// How far each face of edges uses `u0`, `u1` bends towards the other face in the section square
@@ -955,7 +956,8 @@ fn wedge_samples(
 /// edge's. `flags` are which edges lie between planes and which are knife edges. An edge whose
 /// widest wedge cannot be bounded is left out: it takes the chain's offset, as before.
 /// With each, whether the planar edges' offsets would make it another size: of two distances, one
-/// more than [`NEAR_THE_SIZE`] off. Never for an angle or a chord, which have no station solve.
+/// more than [`NEAR_THE_SIZE`] off. Never for an angle, which one offset may stand in for, or a
+/// chord, which has no station solve.
 ///
 /// # Errors
 ///
@@ -1199,17 +1201,21 @@ impl FilletSession<'_> {
                 value(OP, chamfers, index)?
             };
             let r1 = value(OP, first, index)?;
+            let station = chamfer
+                .zip(chamfer.and_then(ChamferDefinition::station_size))
+                .map(|(c, size)| size.scale(-det::cos(c.wedge)));
             let angle = 20.0 * (crate::math::PI / 180.0);
-            let solver = if chamfer
-                .and_then(ChamferDefinition::station_setbacks)
-                .is_some()
-            {
+            let solver = if let Some(scale) = &station {
                 // The constant-distance solver seeds a radius of chord / sqrt(2).
                 // Use the radius from this edge's reference wedge as the seed.
+                let seed = match (chamfer.and_then(ChamferDefinition::station_size), scale) {
+                    (Some(StationSize::Angle(_)), Ok(scale)) => scale.radius,
+                    _ => r1,
+                };
                 self.new_constant_distance_solver(
                     k,
                     edgeuse,
-                    r1 * std::f64::consts::SQRT_2,
+                    seed * std::f64::consts::SQRT_2,
                     approx_tol,
                     angle,
                     TANGENCY,
@@ -1239,6 +1245,11 @@ impl FilletSession<'_> {
                     }
                 }
                 retained.base_mut().chamfer = Some(definition);
+                if let (Some(StationSize::Angle(_)), Some(Ok(scale))) =
+                    (definition.station_size(), &station)
+                {
+                    retained.base_mut().station_weights = scale.weights;
+                }
                 retained.base_mut().chamfer_keeps_own_offset = keeps_own_offset;
                 retained.base_mut().chamfer_on_curves =
                     on_curves.get(index).copied().unwrap_or(false);
@@ -1256,9 +1267,7 @@ impl FilletSession<'_> {
             // (T-7073) a chamfer held at every station is checked before its trace: its band
             // holds its setback right up to a face's boundary, where a trace with one offset
             // would have failed, so the room on its faces is measured by the setback it holds
-            if chamfer
-                .and_then(ChamferDefinition::station_setbacks)
-                .is_some()
+            if chamfer.and_then(ChamferDefinition::station_size).is_some()
                 && self.objects.open_held_chamfers.contains(&id)
             {
                 self.check_station_room(k, id, solver)?;
@@ -1889,8 +1898,8 @@ impl FilletSession<'_> {
         // station by station, as between two edges between planes that differ. Two distances are
         // held or refused where one offset for the chain would make them another size: at a slanted
         // end that took the straight edge up to several times too deep, or not at all (#37207).
-        // Where it stays near the size, and for an angle or a chord, which have no station solve,
-        // the chain may still be built so, as before.
+        // Where it stays near the size, for an angle that cannot be held (#37076), and for a chord,
+        // which has no station solve, the chain may still be built so, as before.
         if !conic {
             let one_offset = super::open_chains_one_offset();
             let steady = steady_beside_planes(
@@ -2015,7 +2024,24 @@ impl FilletSession<'_> {
                             )
                         })
                     }),
-                    _ => false,
+                    // a distance and an angle, between planes whose wedges ask for different
+                    // offsets: both held at every station of the edges between them (#37076),
+                    // where the angle fits every edge. The offset on the distance's face may be
+                    // 0 or negative (`HeldAngle`: an angle at or below a wall's lean)
+                    ChamferSize::DistanceAngle { .. } => {
+                        !conic
+                            && conflicting_planes
+                            && !super::open_chains_one_offset()
+                            && on_chain.iter().all(|&other| {
+                                wedges.get(other).copied().is_some_and(|w| {
+                                    matches!(
+                                        ChamferDefinition::new(size, w).and_then(|c| c.offsets()),
+                                        Ok([_, r2]) if r2 > 0.0
+                                    )
+                                })
+                            })
+                    }
+                    ChamferSize::Chord(_) => false,
                 };
             let mut varying_chain = conflicting_planes;
             if !conic
@@ -2171,6 +2197,10 @@ impl FilletSession<'_> {
                 note_narrow_rim(k, target, edges, &on_chain, size, wedge)?;
             }
             let stationwise = varying_chain && equal_chamfer && !planes(&index);
+            if stationwise && matches!(size, ChamferSize::DistanceAngle { .. }) {
+                // refused, it is built as before
+                super::note_open_chain_stationwise();
+            }
             measured.push((wedge, stationwise));
         }
         self.objects.open_held_chamfers.extend(open_held);
@@ -2387,7 +2417,14 @@ impl FilletSession<'_> {
             built.push(Some(Prepared {
                 straight: chamfer,
                 curved,
-                stationwise,
+                held: match size {
+                    _ if !stationwise => None,
+                    // measured from the support the distance is along, 1 or 2
+                    ChamferSize::DistanceAngle { .. } => {
+                        Some(asked.angle_at_every_station(on_second)?)
+                    }
+                    _ => Some(chamfer.at_every_station()?),
+                },
             }));
             knife_sizes.push(None);
         }
@@ -2422,7 +2459,7 @@ impl FilletSession<'_> {
             let Some(Prepared {
                 straight,
                 curved,
-                stationwise,
+                held,
             }) = entry
             else {
                 let [r1, r2] = knife_sizes
@@ -2443,7 +2480,7 @@ impl FilletSession<'_> {
                 chain_tol,
             );
             let (chamfer, on_curve) = match curved {
-                Some((c, _)) if whole_chain && !stationwise => (c, true),
+                Some((c, _)) if whole_chain && held.is_none() => (c, true),
                 _ => (straight, false),
             };
             on_curves.push(on_curve);
@@ -2460,11 +2497,7 @@ impl FilletSession<'_> {
             }
             first.push(r1);
             second.push(r2);
-            chamfers.push(Some(if stationwise {
-                chamfer.at_every_station()?
-            } else {
-                chamfer
-            }));
+            chamfers.push(Some(held.unwrap_or(chamfer)));
         }
         let offsets: Vec<[f64; 2]> = first.iter().zip(&second).map(|(&a, &b)| [a, b]).collect();
         self.prepare_two_offsets(
