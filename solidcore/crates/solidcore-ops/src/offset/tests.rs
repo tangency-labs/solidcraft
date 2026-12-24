@@ -8890,6 +8890,130 @@ fn a_sheet_turns_sharply_where_two_faces_meet_at_an_angle() {
     assert_eq!(super::sheet_turns_sharply(&b, 0.0), Err(Error::Argument));
 }
 
+/// The box with its lowest corner at `low` and its highest at `high`.
+fn box_between(low: [f64; 3], high: [f64; 3]) -> Body {
+    make_box(low, [high[0] - low[0], high[1] - low[1], high[2] - low[2]]).unwrap()
+}
+
+/// The face of `b` that `pick` accepts, as a sheet of its own.
+fn face_alone(b: &Body, pick: impl Fn(&Extent3d) -> bool) -> Body {
+    let o = order(b);
+    let kept = face(b, &o, pick);
+    let others: Vec<usize> = (0..o.faces.len()).filter(|i| *i != kept).collect();
+    crate::trim::remove_faces(b, &o, &others).unwrap()
+}
+
+/// A slit cut into a sheet from its rim that stops short of the other end keeps its width when
+/// the sheet is thickened, however narrow it is beside the sheet. The offset and its side walls
+/// are open along the sheet until it is joined on, and the stitch before that took its tolerance
+/// up to a 200th of the size: it welded the corners at the slit's mouth into one.
+///
+/// The top of the 300 x 200 block with a slit `w` wide over 180 of its 200 is an outline of eight
+/// corners, so its prism has ten faces, 24 edges and 16 corners, and the volume
+/// (300 * 200 - 180 w) t.
+#[test]
+fn a_narrow_slit_in_a_plate_stays_open_when_it_is_thickened() {
+    all_fixes();
+    for w in [2.0, 1.0, 0.1] {
+        let slit = box_between(
+            [150.0 - 0.5 * w, 20.0, -10.0],
+            [150.0 + 0.5 * w, 210.0, 20.0],
+        );
+        let block = box_between([0.0; 3], [300.0, 200.0, 10.0]);
+        let cut = crate::boolean::boolean(block, slit, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        for t in [3.0, -3.0, 1.0] {
+            let sheet = face_alone(&cut, |bx| (bx.min().z - 10.0).abs() < 1e-6);
+            thicken(&sheet, t, false).unwrap_or_else(|e| panic!("{w} wide, by {t}: {e:?}"));
+            let checked = sheet.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(checked.failures, 0, "{w} wide, by {t}: {checked:?}");
+            let (got, want) = (volume(&sheet), (300.0 * 200.0 - 180.0 * w) * t.abs());
+            assert!(
+                rel(got, want) < 1e-9,
+                "{w} wide, by {t}: {got} against {want}"
+            );
+            assert_eq!(sheet.counts().unwrap(), [10, 24, 16], "{w} wide, by {t}");
+        }
+    }
+}
+
+/// [`a_narrow_slit_in_a_plate_stays_open_when_it_is_thickened`] on a round sheet: the wall of the
+/// cylinder of radius `r` = 150 and height 200, slit `w` wide from 10 above its foot to its top,
+/// thickened by `t` along its normals. Its side walls stand on the slit along those normals, so
+/// the metal is the sector between r and r + t, 2 pi round over the height less the slit's angle
+/// 2 asin(w / 2r) over 190: ((r + t)^2 - r^2) (200 pi - 190 asin(w / 2r)).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_narrow_slit_in_a_tube_stays_open_when_it_is_thickened() {
+    all_fixes();
+    let r = 150.0;
+    for w in [2.0, 1.0, 0.1] {
+        let slit = box_between([-200.0, -0.5 * w, 10.0], [0.0, 0.5 * w, 210.0]);
+        let rod = make_cylinder([0.0; 3], r, 200.0).unwrap();
+        let cut = crate::boolean::boolean(rod, slit, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        for t in [3.0_f64, -3.0, 1.0] {
+            let sheet = face_alone(&cut, |bx| {
+                bx.max().x > r - 1e-6 && bx.max().z - bx.min().z > 1.0
+            });
+            thicken(&sheet, t, false).unwrap_or_else(|e| panic!("{w} wide, by {t}: {e:?}"));
+            let checked = sheet.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(checked.failures, 0, "{w} wide, by {t}: {checked:?}");
+            let ring = ((r + t) * (r + t) - r * r).abs();
+            let want = ring * (200.0 * PI - 190.0 * (0.5 * w / r).asin());
+            let got = volume(&sheet);
+            assert!(
+                rel(got, want) < 1e-7,
+                "{w} wide, by {t}: {got} against {want}"
+            );
+        }
+    }
+}
+
+/// [`a_narrow_slit_in_a_plate_stays_open_when_it_is_thickened`] on a sheet with two curvatures: the
+/// band -60 <= z <= 60 of the ball of radius `r` = 150, slit `w` wide on its -x side from z = -40
+/// up through its upper rim. Its side walls stand on the rims along the ball's normals, so the
+/// metal is the sheet's solid angle times ((r + t)^3 - r^3) / 3: 4 pi 60 / r for the whole band
+/// (Archimedes), less the slit's, the integral over |y| < w / 2 of
+/// (asin(60 / s) + asin(40 / s)) / r with s^2 = r^2 - y^2 (Simpson's rule, even in y).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_narrow_slit_in_a_ball_stays_open_when_it_is_thickened() {
+    all_fixes();
+    let r = 150.0;
+    for w in [2.0, 1.0, 0.1] {
+        let ball = make_sphere([0.0; 3], r).unwrap();
+        let slab = box_between([-200.0, -200.0, -60.0], [200.0, 200.0, 60.0]);
+        let band = crate::boolean::boolean(ball, slab, crate::BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let slit = box_between([-200.0, -0.5 * w, -40.0], [0.0, 0.5 * w, 100.0]);
+        let cut = crate::boolean::boolean(band, slit, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let across = |y: f64| {
+            let s = (r * r - y * y).sqrt();
+            ((60.0 / s).asin() + (40.0 / s).asin()) / r
+        };
+        let slit_angle = w / 6.0 * (across(-0.5 * w) + 4.0 * across(0.0) + across(0.5 * w));
+        for t in [3.0_f64, -3.0, 1.0] {
+            let sheet = face_alone(&cut, |bx| bx.max().x > r - 1e-6);
+            thicken(&sheet, t, false).unwrap_or_else(|e| panic!("{w} wide, by {t}: {e:?}"));
+            let checked = sheet.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(checked.failures, 0, "{w} wide, by {t}: {checked:?}");
+            let deep = ((r + t).powi(3) - r.powi(3)).abs() / 3.0;
+            let want = deep * (4.0 * PI * 60.0 / r - slit_angle);
+            let got = volume(&sheet);
+            assert!(
+                rel(got, want) < 1e-7,
+                "{w} wide, by {t}: {got} against {want}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_ball_offsets_as_a_sheet() {
     all_fixes();
