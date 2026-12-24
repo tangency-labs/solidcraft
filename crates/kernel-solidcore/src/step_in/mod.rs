@@ -13,12 +13,12 @@ mod parallel;
 mod pmi;
 pub mod records;
 mod store;
-mod tessellated;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use solidcore_step::read::R;
+use solidcore_step::tessellated;
 
 use crate::body::Body;
 use crate::{KernelError, Result};
@@ -46,9 +46,9 @@ fn body_item(rep: u64, name: &str) -> bool {
 
 /// Whether the file declares `item` a surface: a surface model read as its open shells (a model
 /// with closed shells beside open ones is read as one item per shell, and its open part is the
-/// model item), an open shell, or a face on its own. Such an item is open by definition, so its
-/// open body is no defect. A solid, a closed shell, and a model of closed shells only are
-/// declared closed, and an open body made of one is.
+/// model item), an open shell, a tessellated shell, or a face on its own. Such an item is open by
+/// definition, so its open body is no defect. A solid, a closed shell, and a model of closed
+/// shells only are declared closed, and an open body made of one is.
 fn declared_open(ex: &Exchange, item: u64) -> bool {
     let open_shell = |id: u64| ex.get(id).is_some_and(|e| matches!(e.name(), "OPEN_SHELL" | "ORIENTED_OPEN_SHELL"));
     let Some(e) = ex.get(item) else { return false };
@@ -56,7 +56,7 @@ fn declared_open(ex: &Exchange, item: u64) -> bool {
         "SHELL_BASED_SURFACE_MODEL" => {
             e.params().get(1).and_then(Param::as_list).is_some_and(|shells| shells.iter().filter_map(Param::as_ref_id).any(open_shell))
         }
-        "OPEN_SHELL" | "ORIENTED_OPEN_SHELL" | "ADVANCED_FACE" | "FACE_SURFACE" | "FACE" | "ORIENTED_FACE" => true,
+        "OPEN_SHELL" | "ORIENTED_OPEN_SHELL" | "TESSELLATED_SHELL" | "ADVANCED_FACE" | "FACE_SURFACE" | "FACE" | "ORIENTED_FACE" => true,
         _ => false,
     }
 }
@@ -328,6 +328,9 @@ struct MappedItem {
 struct Reader {
     ex: Arc<Exchange>,
     units: HashMap<u64, Units>,
+    /// Contexts whose angle unit cannot be read: the warning not yet given (no item of theirs
+    /// has read an angle so far) and the entities looked at for one.
+    angle_notes: HashMap<u64, (Option<String>, HashSet<u64>)>,
     warnings: BTreeMap<String, Noted>,
     /// Representation → its items and context.
     reps: HashMap<u64, (Vec<u64>, Option<u64>)>,
@@ -377,6 +380,14 @@ struct Reader {
     /// Items that gave no part: reported once when the file could not be read, else (the
     /// body could not be made) at every instance, as the message says.
     unreadable: HashMap<u64, Option<String>>,
+    /// The tessellated solids and shells that only show an exact body the file gives too: they
+    /// keep their place among the part's bodies, as an unreadable one does, and are not imported
+    /// a second time as a mesh. Each with the items that body may be read as: once every other
+    /// solid is converted and none of them gave a body, the triangles come in after all
+    /// ([`Reader::plan_fallbacks`]).
+    shown_exactly: HashMap<u64, Vec<u64>>,
+    /// The planned solid each one planned again stands for: its body goes in that one's place.
+    again: HashMap<usize, usize>,
     /// Items the file converts exactly once (see `index`): keeping their parts would hold a
     /// second copy of the whole import for nothing.
     once: HashSet<u64>,
@@ -450,6 +461,7 @@ impl Reader {
         Self {
             ex,
             units: HashMap::new(),
+            angle_notes: HashMap::new(),
             warnings: BTreeMap::new(),
             reps: HashMap::new(),
             rep_links: HashMap::new(),
@@ -470,6 +482,8 @@ impl Reader {
             rep_owner: HashMap::new(),
             walk_owner: None,
             unreadable: HashMap::new(),
+            shown_exactly: HashMap::new(),
+            again: HashMap::new(),
             once: HashSet::new(),
             shown: HashMap::new(),
             uses: HashMap::new(),
@@ -558,10 +572,14 @@ impl Reader {
         // component makes the reader convert the component's items again.
         let mut repeated = false;
         let mut solid_items = 0;
+        let mut faced: Vec<u64> = Vec::new(); // tessellated solids and shells
         // The entity map is ordered by id: one walk visits each entity once, in id order.
         for (&id, e) in &ex.entities {
-            if solidcore_step::topology::is_solid_item(e.name()) || tessellated::is_item(e) {
+            if solidcore_step::topology::is_solid_item(e.name()) || (tessellated::is_item(e) && !tessellated::is_piece(e)) {
                 solid_items += 1;
+            }
+            if tessellated::is_faced(e) {
+                faced.push(id);
             }
             if let Some(r) = representation(e) {
                 for item in &r.0 {
@@ -646,6 +664,8 @@ impl Reader {
             }
         }
         self.solid_items = solid_items;
+        self.shown_exactly = tessellated::shown_exactly(ex, &faced, item_reps.keys().copied()).into_iter().collect();
+        self.unreadable.extend(self.shown_exactly.keys().map(|item| (*item, None)));
         // An INVISIBILITY record names styled items, representations or layers; a representation
         // hides every item it lists, including the representations it is linked to, and a layer
         // (PRESENTATION_LAYER_ASSIGNMENT) every item assigned to it.
@@ -887,7 +907,22 @@ impl Reader {
         {
             self.note(IssueKind::File, None, 0, format!("representation context #{id}: {why}"));
         }
+        self.note_angle_unit(rep, ctx);
         context_units(&self.ex, ctx, &mut self.units)
+    }
+
+    /// A context's angle unit that the file leaves out or cannot be read is said once, and only
+    /// when an item of one of its representations reads an angle.
+    fn note_angle_unit(&mut self, rep: u64, ctx: Option<u64>) {
+        let (Some(id), Some((items, _))) = (ctx, self.reps.get(&rep)) else { return };
+        let ex = &self.ex;
+        let (pending, seen) = self.angle_notes.entry(id).or_insert_with(|| (solidcore_step::units::angle_unit_note(ex, id), HashSet::new()));
+        if pending.is_some()
+            && solidcore_step::units::reads_angle(ex, items, seen)
+            && let Some(why) = pending.take()
+        {
+            self.warn(format!("representation context #{id}: {why}"));
+        }
     }
 
     /// The placement an item states: an AXIS2_PLACEMENT's frame, or a
@@ -1242,8 +1277,31 @@ impl Reader {
         self.convert_window(single, None)
     }
 
+    /// Plan the tessellations whose exact body gave none, each instance of them again: the
+    /// triangles are then all there is of the part. Whether there is any; only once for each.
+    fn plan_fallbacks(&mut self) -> bool {
+        let read: HashSet<u64> = self.bodies.iter().map(|b| b.source_item).collect();
+        let lost: HashSet<u64> =
+            self.shown_exactly.iter().filter(|(_, by)| !by.iter().any(|item| read.contains(item))).map(|(item, _)| *item).collect();
+        self.shown_exactly.retain(|item, _| !lost.contains(item));
+        self.unreadable.retain(|item, _| !lost.contains(item));
+        let again: Vec<(usize, Planned)> = self
+            .plan
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| lost.contains(&p.item))
+            .map(|(i, p)| (i, Planned { item: p.item, units: p.units, batch: p.batch }))
+            .collect();
+        let any = !again.is_empty();
+        for (i, planned) in again {
+            self.again.insert(self.plan.len(), i);
+            self.plan.push(planned);
+        }
+        any
+    }
+
     fn convert_window(&mut self, single: bool, mut queue: Option<&mut parallel::Queue>) -> bool {
-        if self.converted >= self.plan.len() {
+        if self.converted >= self.plan.len() && !self.plan_fallbacks() {
             return false;
         }
         if self.stop() {
@@ -1324,7 +1382,8 @@ impl Reader {
                 }
             };
             let Some(e) = ex.get(item) else { continue };
-            let Some(batch) = self.plan.get(i).and_then(|p| self.batches.get(p.batch)) else { continue };
+            let Some(at) = self.plan.get(i).map(|p| p.batch) else { continue };
+            let Some(batch) = self.batches.get(at) else { continue };
             let (m, path, product, instance) = (batch.m, batch.path.clone(), batch.product.clone(), batch.instance.clone());
             let material = self.material_of(item, batch);
             match made {
@@ -1332,7 +1391,7 @@ impl Reader {
                     // What the read of the item found, reported once.
                     if let Some(failed) = read {
                         self.split_edges += part.split_edges;
-                        let label = self.label(item);
+                        let label = self.failure_label(item, at);
                         if let Some(why) = &part.refused {
                             self.note(IssueKind::ImportedAsSurfaces, Some(item), 0, format!("{label}: imported as surfaces: {why}"));
                         }
@@ -1370,7 +1429,7 @@ impl Reader {
                             format!("solid '{name}': {missing} face(s) could not be meshed and are not shown"),
                         );
                     }
-                    if let Some(slot) = self.made.get_mut(i) {
+                    if let Some(slot) = self.made.get_mut(self.again.get(&i).copied().unwrap_or(i)) {
                         *slot = Some(self.bodies.len());
                     }
                     let color = self.colors.get(&item).copied();
@@ -1445,7 +1504,7 @@ impl Reader {
                     });
                 }
                 Err(parallel::Failure { read, msg }) => {
-                    let label = if tessellated::is_item(e) { format!("product '{product}', tessellated item #{item}") } else { self.label(item) };
+                    let label = self.failure_label(item, at);
                     let kind = if read { IssueKind::NotImported } else { IssueKind::Refused };
                     self.note(kind, Some(item), 0, format!("{label}: not imported: {msg}"));
                     // Later instances don't read the item again.
@@ -1461,7 +1520,7 @@ impl Reader {
     /// The warnings (worded as `warnings`, in their order) by kind and part, and how many of the
     /// file's parts came in as closed solids.
     fn report(&self, warnings: &[String], single_root: bool) -> ImportReport {
-        let parts = self.plan.iter().map(|p| p.item).collect::<HashSet<_>>().len();
+        let parts = self.plan.iter().map(|p| p.item).filter(|i| !self.shown_exactly.contains_key(i)).collect::<HashSet<_>>().len();
         let solids = self.bodies.iter().filter(|b| b.closed && b.refused.is_none()).map(|b| b.source_item).collect::<HashSet<_>>().len();
         // The products holding each part, at every place the file puts it (each once, in order).
         let mut paths: HashMap<u64, Vec<&[String]>> = HashMap::new();
@@ -1728,7 +1787,8 @@ impl Reader {
                     .zip(items)
                     .filter(|(b, _)| !self.bodies.get(**b).is_some_and(|b| b.hidden))
                     .map(|(b, item)| PartItem { item, body: Some(*b) });
-                let items = shown.chain(left_out.iter().map(|l| PartItem { item: l.item, body: None })).collect();
+                let left_out = left_out.iter().filter(|l| !self.shown_exactly.contains_key(&l.item));
+                let items = shown.chain(left_out.map(|l| PartItem { item: l.item, body: None })).collect();
                 Part { definition: *pd, name: self.given_product_name(*pd).unwrap_or_default(), assembly: *assembly, items }
             })
             .collect();
@@ -1826,6 +1886,48 @@ impl Reader {
                 IDENTITY
             }
         }
+    }
+
+    /// The product definitions that no product in `roots` reaches through the assembly usages, in id order, and
+    /// whether some of them are components of one another in a loop (the rest hang off a missing or looping parent).
+    fn products_no_root_reaches(&self, roots: &[u64]) -> (Vec<u64>, bool) {
+        let child_of = |nauo: &u64| self.ex.get(*nauo).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id);
+        let mut reached: HashSet<u64> = roots.iter().copied().collect();
+        let mut todo: Vec<u64> = roots.to_vec();
+        while let Some(pd) = todo.pop() {
+            for child in self.children.get(&pd).into_iter().flatten().filter_map(child_of) {
+                if reached.insert(child) {
+                    todo.push(child);
+                }
+            }
+        }
+        let mut left: Vec<u64> =
+            self.ex.entities.iter().filter(|(id, e)| e.name() == "PRODUCT_DEFINITION" && !reached.contains(id)).map(|(id, _)| *id).collect();
+        left.sort();
+        // Peel the definitions with no component left among them: whatever cannot be peeled lies in or under a loop.
+        let inside: HashSet<u64> = left.iter().copied().collect();
+        let mut open: HashMap<u64, usize> = left.iter().map(|&pd| (pd, 0)).collect();
+        let mut parents: HashMap<u64, Vec<u64>> = HashMap::new();
+        for &pd in &left {
+            for child in self.children.get(&pd).into_iter().flatten().filter_map(child_of).filter(|c| inside.contains(c)) {
+                *open.entry(pd).or_default() += 1;
+                parents.entry(child).or_default().push(pd);
+            }
+        }
+        let mut ready: Vec<u64> = open.iter().filter(|(_, n)| **n == 0).map(|(pd, _)| *pd).collect();
+        let mut peeled = 0usize;
+        while let Some(pd) = ready.pop() {
+            peeled += 1;
+            for parent in parents.get(&pd).into_iter().flatten() {
+                if let Some(n) = open.get_mut(parent) {
+                    *n -= 1;
+                    if *n == 0 {
+                        ready.push(*parent);
+                    }
+                }
+            }
+        }
+        (left, peeled < inside.len())
     }
 
     fn node(&mut self, pd: u64, local: M4, world: M4, path: &[String], instance: Option<&str>, depth: usize, stack: &mut Vec<u64>) -> StepNode {
@@ -2531,6 +2633,17 @@ impl LiveReading {
         let mut roots: Vec<u64> =
             ex.entities.iter().filter(|(id, e)| e.name() == "PRODUCT_DEFINITION" && !child_pds.contains(id)).map(|(id, _)| *id).collect();
         roots.sort();
+        // A product that no top-level product reaches (its parent is missing, or it and its parent are components of
+        // one another) is never walked: say its structure is left out (its solids still come in).
+        let (cut_off, in_loop) = rd.products_no_root_reaches(&roots);
+        if let Some(&first) = cut_off.first() {
+            let n = cut_off.len();
+            let looping = if in_loop { ", and some of them are components of one another" } else { "" };
+            rd.warn(format!(
+                "{n} product definition(s) are not reachable from any top-level product{looping} (first #{first}, \"{}\"): their assembly structure is left out and their solids come in without it",
+                rd.product_name(first)
+            ));
+        }
         let templates = rd.mapped_template_products(&roots);
         let identity = IDENTITY;
         let mut tree = Vec::new();
