@@ -315,7 +315,7 @@ mod tests {
             line(p(-1.0, 0.0), p(1.0, 0.0)),
         ]);
         let m = region_measure(&k, &r).unwrap();
-        let arc = 5.0_f64.sqrt() + 2.0_f64.asinh() / 2.0;
+        let arc = 5.0_f64.sqrt() + det::asinh(2.0) / 2.0;
         holds(&m, 4.0 / 3.0, arc + 2.0, p(0.0, 0.4), 1e-7);
     }
 

@@ -14,9 +14,6 @@ use solidcraft_kernel_api::topology::{BodyTopology, Numbering, Topology, canonic
 use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, OffsetWall, PlanarFaceOn, PlaneDirection, SquareFaceLevel, WallLimits};
 
 pub use solidcraft_kernel_api::BoolOp;
-
-/// A box enclosing an edge's exact curve, least corner then greatest; `None` where there is none.
-pub type EdgeBox = Option<([f64; 3], [f64; 3])>;
 pub use solidcraft_kernel_api::body_values::{
     BodyDistance, BoundaryEdge, EdgeCurveKind, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PhysicalMaterial, PointClass, RayPick,
     UsePcurve,
@@ -547,6 +544,22 @@ impl Body {
         refused("a mesh of the body")
     }
 
+    /// An authored vertex on a mesh facet group.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it holds no mesh body.
+    pub fn mesh_facet_point(&self, _face: usize, _tol: f64) -> Result<Option<Vec3>> {
+        refused("a mesh facet point")
+    }
+
+    /// Distance to a mesh facet group.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it holds no mesh body.
+    pub fn mesh_facet_distance(&self, _face: usize, _at: Vec3, _tol: f64) -> Result<f64> {
+        refused("a mesh facet distance")
+    }
+
     /// [`Body::mesh`] at `t`, given a plan made of this body at `t`.
     ///
     /// # Errors
@@ -970,22 +983,6 @@ impl Body {
         refused("closest to a point")
     }
 
-    /// A box for each edge that encloses its exact curve.
-    ///
-    /// # Errors
-    /// Always, in the stub build.
-    pub fn edge_boxes(&self) -> Result<Vec<EdgeBox>> {
-        refused("edge boxes")
-    }
-
-    /// The edge nearest `p` and its distance, pruned by the edge boxes.
-    ///
-    /// # Errors
-    /// Always, in the stub build.
-    pub fn nearest_edge_by_boxes(&self, _boxes: &[EdgeBox], _p: [f64; 3], _solves: &mut usize) -> Result<Option<(usize, f64)>> {
-        refused("nearest edge")
-    }
-
     /// The points of faces `faces` nearest each of `points`.
     ///
     /// # Errors
@@ -1258,6 +1255,15 @@ impl Body {
     /// Always: the stub's refusal.
     pub fn material_points(&self, _max: usize) -> Result<Vec<Vec3>> {
         refused("Body::material_points")
+    }
+
+    /// Points on its faces with the area each stands for: refused, the stub has no kernel to
+    /// evaluate a face.
+    ///
+    /// # Errors
+    /// Always: the stub's refusal.
+    pub fn area_samples(&self, _spacing: f64, _max: usize) -> Result<solidcraft_kernel_api::AreaSamples> {
+        refused("Body::area_samples")
     }
 
     /// Face `face`'s surface exactly (canonical index), as its kernel gives it; `None` past the
@@ -3004,6 +3010,8 @@ mod tests {
         assert_eq!(body.into_ready_for_tests().face_count(), 6);
         assert_eq!(body.keeping_plans().face_count(), 6);
         assert!(body.mesh_plan(&MeshTolerance::chord(0.1)).is_err());
+        assert!(body.mesh_facet_point(0, 0.1).is_err());
+        assert!(body.mesh_facet_distance(0, Vec3::ZERO, 0.1).is_err());
         assert!(crate::step_export(&[&body], "test").is_err());
         let tool = crate::SplitTool::Plane(Plane::XY);
         assert!(crate::split_faces(&body, &[0], &tool).is_err());
