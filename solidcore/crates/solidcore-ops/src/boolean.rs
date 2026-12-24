@@ -994,15 +994,19 @@ impl Held {
             };
             let points: Vec<([f64; 3], f64)> =
                 points.iter().map(|p| ([p.x, p.y, p.z], skin)).collect();
-            for l in locate_points_with_tolerances(k, result, &points) {
-                match l {
-                    Ok(Located::InRegion {
-                        material: Some(false),
-                        ..
-                    }) => return Ok(false),
-                    Err(e) if stopped(&e) => return Err(e),
-                    _ => {}
-                }
+            let in_void = locate_points_with_tolerances(k, result, &points)
+                .iter()
+                .any(|l| {
+                    matches!(
+                        l,
+                        Ok(Located::InRegion {
+                            material: Some(false),
+                            ..
+                        })
+                    )
+                });
+            if in_void {
+                return Ok(false);
             }
         }
         Ok(true)
