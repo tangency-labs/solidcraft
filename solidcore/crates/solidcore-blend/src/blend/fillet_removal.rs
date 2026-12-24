@@ -2430,6 +2430,11 @@ fn set_vertex_point(k: &mut Kernel, b: &mut Brep, v: VertexId, p: Point3) -> Res
 /// The face-growing part of `DoRemoval`: `SetUVDomain(domain)`, then for an
 /// `SmBSplineSurface` the four boundary spans expanded to it and `UpdateAnalyticalDomain`
 /// (statuses ignored upstream).
+///
+/// Not upstream (#38590): a plane makes its net again over `domain`, any other surface keeps its
+/// own, so its analytic domain is that net's and is set only where the net grew. A net wider than
+/// the face, as a split's tool leaves it, was read as if it spanned the face alone: its points
+/// came out up to millimetres away, and the trims made on it raised their edges' tolerance.
 fn grow_face(k: &Kernel, b: &mut Brep, f: FaceId, domain: &Extent2d) -> Result<()> {
     crate::topology::face::p2::set_uv_domain(b, f, domain)?;
     let Some(surface) = b.face_mut(f)?.surface.as_mut() else {
@@ -2438,6 +2443,7 @@ fn grow_face(k: &Kernel, b: &mut Brep, f: FaceId, domain: &Extent2d) -> Result<(
     if !surface.is_kind_of(BSplineSurface::TYPE)? {
         return Ok(());
     }
+    let net = ignored(surface.natural_uv_domain_with_nurb(k))?;
     for (param, dir) in [
         (domain.min().x, SurfParamType::U),
         (domain.max().x, SurfParamType::U),
@@ -2446,7 +2452,15 @@ fn grow_face(k: &Kernel, b: &mut Brep, f: FaceId, domain: &Extent2d) -> Result<(
     ] {
         ignore_status(expand_boundary_span(k, f, surface, param, dir))?;
     }
-    ignore_status(update_analytical_domain(k, surface, domain))
+    if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        return ignore_status(update_analytical_domain(k, surface, domain));
+    }
+    match ignored(surface.natural_uv_domain_with_nurb(k))? {
+        Some(grown) if net != Some(grown) => {
+            ignore_status(update_analytical_domain(k, surface, &grown))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// `SmBSplineSurface::ExpandBoundarySpan` on a surface's `SmBSplineSurface` part, its
@@ -3036,6 +3050,57 @@ mod tests {
             .unwrap();
         let end = longer.ends().unwrap().end;
         assert!(end.distance(Point3::new(2.0, 0.0, 0.0)) <= 1e-12, "{end:?}");
+    }
+
+    /// #38590: a cylinder's and a cone's wall keep every point where it was when the face on them
+    /// grows to a window inside their net (28 % to 60 % of it, as a pocket cut by a longer tool
+    /// has). The net does not change, so neither may what its parameters stand for; before, the
+    /// 50 mm height was read as 14 mm to 30 mm, 6.4 mm off at the window's top.
+    #[test]
+    fn a_window_inside_the_net_moves_no_point() {
+        use crate::primitive::api_primitives::{create_cone, create_cylinder};
+        let mut k = Kernel::default();
+        let cylinder = create_cylinder(&mut k, Point3::ZERO, 5.0, 50.0).unwrap();
+        let cone = create_cone(&mut k, Point3::ZERO, 5.0, 3.0, 50.0).unwrap();
+        for mut b in [cylinder, cone] {
+            b.set_editing_enabled(true);
+            let f = crate::topology::brep::p1::faces(&b, None)
+                .unwrap()
+                .into_iter()
+                .find(|&f| matches!(face_surface(&b, f).unwrap().kind(), SurfaceKind::Cone(_)))
+                .unwrap();
+            let net = face_surface(&b, f)
+                .unwrap()
+                .natural_uv_domain_with_nurb(&k)
+                .unwrap();
+            let at = |s: f64, t: f64| {
+                Point2::new(
+                    net.min().x + s * (net.max().x - net.min().x),
+                    net.min().y + t * (net.max().y - net.min().y),
+                )
+            };
+            let mut window = Extent2d::new();
+            window.add_point(at(0.28, 0.28));
+            window.add_point(at(0.6, 0.6));
+            let points = |k: &Kernel, b: &Brep| {
+                [
+                    (0.28, 0.28),
+                    (0.28, 0.6),
+                    (0.6, 0.28),
+                    (0.6, 0.6),
+                    (0.44, 0.44),
+                ]
+                .map(|(s, t)| {
+                    let surface = face_surface(b, f).unwrap();
+                    surface.evaluate_point(k, at(s, t)).unwrap()
+                })
+            };
+            let before = points(&k, &b);
+            grow_face(&k, &mut b, f, &window).unwrap();
+            for (p, q) in before.into_iter().zip(points(&k, &b)) {
+                assert!(p.distance(q) <= 1e-9, "{p:?} moved to {q:?}");
+            }
+        }
     }
 
     /// #13790: removing a face while editing is off fails with the topology's typed

@@ -1,0 +1,1 @@
+offset: Delete Face on a round beside a curved face whose surface runs on past the face, as a split leaves it, no longer gives the healed edges a tolerance of millimetres that measuring refuses (#38590)
