@@ -1878,6 +1878,21 @@ fn numbered_edges_and_corners_saved_past_the_naming_limit_are_found_as_they_were
         assert_eq!((hit.vertex, hit.verified, hit.on_point), (i, false, false), "{name}");
     }
 
+    // The component placed a second time has a body of another name, whose faces, edges and corners
+    // were saved under the same numbers.
+    let mut placed = rod.clone();
+    placed.name = "Rod (2)".into();
+    placed.names = crate::naming::NameCell::same(rod);
+    assert_eq!(crate::naming::face_names(&placed), crate::naming::face_names(rod));
+    for (i, name) in edges.iter().enumerate() {
+        let hit = crate::name_lookup::locate_edge(&placed, name, elsewhere).unwrap_or_else(|e| panic!("placed, {name}: {e}"));
+        assert_eq!((hit.edge, hit.verified), (i, false), "placed, {name}");
+    }
+    for (i, name) in vertices.iter().enumerate().filter(|(_, name)| !name.is_empty()) {
+        let hit = crate::name_lookup::locate_vertex(&placed, name, elsewhere).unwrap_or_else(|e| panic!("placed, {name}: {e}"));
+        assert_eq!((hit.vertex, hit.verified), (i, false), "placed, {name}");
+    }
+
     // A whole family is left out, as before: both edges between the wall and the flat.
     for name in &edges {
         let family = crate::project::omit_name(name);

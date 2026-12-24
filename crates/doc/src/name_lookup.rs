@@ -151,7 +151,7 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
     let faces = naming::names(b);
     // Several edges between the same two faces are numbered by where they lie: not exact.
     // So are the numbers of the edge's faces, whatever the faces are named now.
-    let by_numbers = by_face_numbers(b, name);
+    let by_numbers = split_top_level_bars(strip_edge_number(name)).into_iter().any(|part| naming::is_own_number(b, part));
     let verified = |i: usize| {
         !by_numbers
             && lookup.faces_of(i).is_some_and(|fs| fs.iter().all(|f| faces.verified(*f as usize)))
@@ -1148,7 +1148,7 @@ pub fn locate_vertex(b: &ModelBody, name: &str, near: Vec3) -> Result<VertexHit,
     let reach = pick_reach(b);
     let pos = |v: usize| b.body.vertex_point(v).filter(|p| p.is_finite());
     // The numbers of the vertex's faces say only which places they have, however they are named now.
-    let by_numbers = split_top_level_bars(strip_edge_number(name)).into_iter().any(|part| positional_face(b, part).is_some());
+    let by_numbers = split_top_level_bars(strip_edge_number(name)).into_iter().any(|part| naming::is_own_number(b, part));
     let verified = |v: usize| {
         !by_numbers
             && incident.get(v).is_some_and(|fs| !fs.is_empty() && fs.iter().all(|f| faces.verified(*f as usize)))
@@ -3415,7 +3415,7 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
     let found = |(body, b, face): (usize, &ModelBody, usize)| {
         let (distance, point) = nearest_on_face(&b.mesh(), face, p)?;
         // A number says only which place the face has in the kernel's order, however it is named.
-        let verified = naming::names(b).verified(face) && positional_face(b, name).is_none();
+        let verified = naming::names(b).verified(face) && !naming::is_own_number(b, name);
         Some(FaceHit { body, face, point, verified, on_point: distance <= (b.body.size() * 1e-3).max(1e-3) })
     };
     let Some((level, faces)) = best else {

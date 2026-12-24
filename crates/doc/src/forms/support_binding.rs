@@ -196,12 +196,22 @@ impl BoundaryBinding {
             }
         }
     }
+    /// Whether `body` is small enough for its edges to be named: asked before they are.
+    fn check_identity_budget(body: &ModelBody) -> Result<()> {
+        let topology = body.body.topology();
+        if topology.vertex_count() > 100_000 || topology.edge_count() > 100_000 {
+            return Err(invalid("support edge identity budget exceeded"));
+        }
+        Ok(())
+    }
     pub(crate) fn capture(body: &ModelBody, support: &BoundarySupport) -> Result<Self> {
+        Self::check_identity_budget(body)?;
         Self::capture_named(body, support, &crate::naming::edge_names(body), crate::naming::vertex_names)
     }
     /// The binding as [`Self::capture`] makes it, in the names `saved` is written in: the ones the
     /// body's faces give today, or the ones their numbers gave where it was saved with those.
     fn capture_as(saved: &Self, body: &ModelBody, support: &BoundarySupport) -> Result<Self> {
+        Self::check_identity_budget(body)?;
         let names = crate::naming::edge_name_index(body);
         let by_numbers = !names.by_numbers.is_empty() && saved.curves.iter().any(|c| names.by_numbers.contains(&c.edge.name));
         if !by_numbers {
@@ -218,9 +228,6 @@ impl BoundaryBinding {
         // Existing topological names are the same contract ordinary named edge references use.
         // Curve positions never choose which source edge a persisted binding follows.
         let topology = body.body.topology();
-        if topology.vertex_count() > 100_000 || topology.edge_count() > 100_000 {
-            return Err(invalid("support edge identity budget exceeded"));
-        }
         if names.len() != topology.edge_count() {
             return Err(invalid("support names disagree with exact edge identities"));
         }

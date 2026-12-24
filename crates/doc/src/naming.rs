@@ -440,11 +440,27 @@ fn numbered_too(b: &ModelBody, names: Names) -> Option<Names> {
     Some(Names::new(Arc::unwrap_or_clone(names.faces), info))
 }
 
+/// The body whose name is in the numbers of `b`'s faces: `b`, or the one it is a moved copy of (a
+/// component placed a second time has a name of its own, and its source's faces' names).
+fn numbered_body(b: &ModelBody) -> &ModelBody {
+    let mut at = b;
+    while let Some(source) = at.names.copy_of.as_deref() {
+        at = source;
+    }
+    at
+}
+
+/// Whether `name` is the number of a face of `b` (see [`by_number`]).
+pub(crate) fn is_own_number(b: &ModelBody, name: &str) -> bool {
+    let number = name.strip_prefix(numbered_body(b).name.as_str()).and_then(|rest| rest.strip_prefix(":face:"));
+    number.is_some_and(|k| !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit()))
+}
+
 /// The numbers `b`'s faces answer to beside their names (see [`numbered_too`]), in their order;
 /// `None` for a body whose faces do not.
 fn answering_numbers(b: &ModelBody) -> Option<Vec<String>> {
-    let names = names(b);
-    let number = |(k, face): (usize, &crate::history_names::FaceInfo)| Some(by_number(&b.name, k)).filter(|own| face.synonyms.contains(own));
+    let (names, body) = (names(b), numbered_body(b));
+    let number = |(k, face): (usize, &crate::history_names::FaceInfo)| Some(by_number(&body.name, k)).filter(|own| face.synonyms.contains(own));
     if names.info.is_empty() { None } else { names.info.iter().enumerate().map(number).collect() }
 }
 
