@@ -549,6 +549,61 @@ fn rounds_of_two_edges_that_would_turn_the_block_inside_out_are_refused() {
     assert!(matches!(e, KernelError::TooLarge(_)), "{e}");
 }
 
+/// Two upright edges of a 40 x 30 x 20 block that share no face, their rounds each running past
+/// both its faces. The round of (40, 0) touches the face y = 0 along x = 40 − R, and the round of
+/// (0, 30), its axis at (R, 30 − R), removes that point once (2R − 40)² + (30 − R)² > R², that is
+/// 4R² − 220R + 2500 > 0: R > (55 + √525) / 2 = 38.956. Past that the two cylinders cross inside
+/// the block (and from R = 35 + √600 = 59.495 they leave nothing of it), which SMLib does not
+/// build: at R58 and R100 it gave bodies of 1576.71 and 21600.45 mm³. Below it each round takes
+/// 20 ∫₀³⁰ (R − √(R² − (R − y)²)) dy on its own.
+#[test]
+fn rounds_of_opposite_edges_that_run_into_each_other_are_refused_with_the_largest_that_fits() {
+    let b = extrude(&Plane::XY, &[rect(40.0, 30.0)], 0.0, 20.0).unwrap().pop().unwrap();
+    let edges = [Vec3::new(40.0, 0.0, 10.0), Vec3::new(0.0, 30.0, 10.0)];
+    let limit = (55.0 + 525f64.sqrt()) / 2.0;
+    for r in [39.0, 56.0, 58.0, 59.49, 60.0, 70.0, 100.0] {
+        let e = fillet_removing(&b, &edges, r, FilletTurn::Mitre).unwrap_err();
+        assert!(matches!(e, KernelError::TooLarge(_)), "R{r}: {e}");
+        let e = fillet(&b, &edges, r).unwrap_err();
+        assert!(matches!(e, KernelError::TooLarge(_)), "R{r}: {e}");
+    }
+    // R35 runs past the 30 mm faces and the rounds stay apart: the area each takes off the
+    // corner is 30R − ∫ from R − 30 to R of √(R² − t²) dt.
+    let under = |t: f64, r: f64| (t * (r * r - t * t).sqrt() + r * r * cad_geom::det::asin(t / r)) / 2.0;
+    let want = |r: f64| 24000.0 - 2.0 * 20.0 * (30.0 * r - (under(r, r) - under(r - 30.0, r)));
+    for r in [35.0, 38.9] {
+        let (fits, gone) = fillet_removing(&b, &edges, r, FilletTurn::Mitre).unwrap();
+        assert!(gone.is_empty(), "{gone:?}");
+        assert!(rel(measure(&fits).unwrap().volume, want(r)) < 1e-6, "R{r}: {} vs {}", measure(&fits).unwrap().volume, want(r));
+    }
+    let (largest, _) = fillet_max(&b, &edges, 58.0, FilletTurn::Mitre).unwrap().unwrap();
+    assert!(largest <= limit + 1e-3 && largest > limit - 0.01, "{largest} vs {limit}");
+}
+
+/// [`rounds_of_opposite_edges_that_run_into_each_other_are_refused_with_the_largest_that_fits`]
+/// on a 60 x 20 x 20 block, whose limit is where 4R² − 280R + 4000 = 0, R = 50: there the two
+/// rounds just meet on the faces y = 0 and y = 20, and they still build. On a 30 x 30 block the
+/// limit is R = 30, where the rounds leave the lens two quarter discs share, 30²(π/2 − 1) along
+/// 20.
+#[test]
+fn rounds_of_opposite_edges_that_just_meet_are_built() {
+    for (length, width, limit) in [(60.0, 20.0, 50.0), (30.0, 30.0, 30.0)] {
+        let b = extrude(&Plane::XY, &[rect(length, width)], 0.0, 20.0).unwrap().pop().unwrap();
+        let edges = [Vec3::new(length, 0.0, 10.0), Vec3::new(0.0, width, 10.0)];
+        let (fits, _) = fillet_removing(&b, &edges, limit, FilletTurn::Mitre).unwrap();
+        let area = length * width
+            - 2.0 * {
+                let under = |t: f64| (t * (limit * limit - t * t).sqrt() + limit * limit * cad_geom::det::asin(t / limit)) / 2.0;
+                width * limit - (under(limit) - under(limit - width))
+            };
+        assert!(rel(measure(&fits).unwrap().volume, area * 20.0) < 1e-6, "{length} x {width}: {}", measure(&fits).unwrap().volume);
+        for r in [limit + 0.1, limit * 1.4] {
+            let e = fillet_removing(&b, &edges, r, FilletTurn::Mitre).unwrap_err();
+            assert!(matches!(e, KernelError::TooLarge(_)), "{length} x {width} R{r}: {e}");
+        }
+    }
+}
+
 /// Whether a blend is turned inside out is decided by a cheap volume where that is clear, and by a
 /// measure only where it isn't. #33882's block again: with R25 the cheap test passes, so the
 /// result comes back unmeasured; SMLib's own result with R50 (volume below zero) never passes it.
@@ -3295,6 +3350,41 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
     }
 }
 
+/// A coil of an elliptic wire inside a rod, 2e-5 past its wall, joins to the rod: the volume is
+/// the rod's and at most a skin 2e-5 thick more. Outside the rod, 1.1e-5 into its wall, the coil
+/// is never lost: the join is refused, or its volume is the rod's and the coil's, less a skin.
+/// 0.70.0 returned the rod alone.
+#[test]
+fn a_coil_a_hair_through_a_rods_wall_joins_to_it_and_one_outside_is_never_lost() {
+    let ellipse = |x: f64, y: f64, long: f64, short: f64| {
+        let quarter = |a: [f64; 2], b: [f64; 2]| {
+            let at = |p: [f64; 2]| Vec2::new(x + long * p[0], y + short * p[1]);
+            Seg2::Conic { a: at(a), apex: at([a[0] + b[0], a[1] + b[1]]), b: at(b), w: 0.5f64.sqrt() }
+        };
+        let ends = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]];
+        Region2 { outer: Loop2 { segs: (0..4).map(|i| quarter(ends[i], ends[(i + 1) % 4])).collect() }, holes: Vec::new() }
+    };
+    let (radius, height) = (11.895, 5.542386803200897);
+    let (at, long, short) = (11.061222403534615, 0.833797596465384, 1.0456456850492175);
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let rod = cylinder(Vec3::ZERO, Vec3::Z, radius, height).unwrap();
+    let inside = sweep_helix(&xz, &ellipse(at, 1.0 + short, long, short), Vec3::ZERO, Vec3::Z, 2.902190866204925, 0.5).unwrap();
+    let joined = boolean(&rod, &inside, BoolOp::Union).unwrap().unwrap();
+    let whole = PI * radius * radius * height;
+    let skin = 2e-5 * 2.0 * PI * radius * height;
+    let got = measure(&joined).unwrap().volume;
+    assert!((got - whole).abs() <= skin, "{got}, not {whole}");
+
+    let (radius, height, long) = (5.512, 4.2, 0.8);
+    let rod = cylinder(Vec3::ZERO, Vec3::Z, radius, height).unwrap();
+    let outside = sweep_helix(&xz, &ellipse(radius + long - 1.1e-5, 2.0, long, 1.0), Vec3::ZERO, Vec3::Z, 3.93, 0.128).unwrap();
+    let whole = PI * radius * radius * height + measure(&outside).unwrap().volume;
+    if let Ok(joined) = boolean(&rod, &outside, BoolOp::Union) {
+        let got = measure(&joined.unwrap()).unwrap().volume;
+        assert!((got - whole).abs() <= 1.1e-5 * 2.0 * PI * radius * height, "{got}, not {whole}");
+    }
+}
+
 /// Issue #23809: a coil whose section has an edge on the axis (a 4 x 2 rectangle from the axis
 /// out, pitch 8, 3 turns) was refused with "SMLib failed (status 1001)". It builds, its walls
 /// meeting along the axis, with Pappus' volume `2 pi * 3 * 8 * 2 = 96 pi` (the geometry is
@@ -5112,7 +5202,7 @@ fn a_boolean_looks_for_crease_turns_only_where_its_faces_can_touch() {
 
 /// Two tubes of radius 40 mitred on x + z = 80: the upright one, and the level one along x,
 /// each as `upright` and `level` give them, joined.
-fn mitred_elbow(upright: &Body, level: &Body) -> Body {
+pub(crate) fn mitred_elbow(upright: &Body, level: &Body) -> Body {
     let outline = Loop2 {
         segs: vec![
             Seg2::Line { a: Vec2::new(-50.0, 130.0), b: Vec2::new(90.0, -10.0) },
@@ -5132,71 +5222,92 @@ fn mitred_elbow(upright: &Body, level: &Body) -> Body {
 /// another vertex on it, or revolved with each tube's seam at one of those points. Each half,
 /// rounded or chamfered alone or with the other in one blend, is one face (the tubes' seams
 /// turned through one end of the half, its pieces joined), and Delete Face takes each off,
-/// both together giving back the elbow.
-#[test]
-fn a_mitred_elbows_halves_are_blended_and_deleted_as_one_face_each() {
+/// both together giving back the elbow. One elbow and one size: its 6 cases (the inner half, the
+/// outer and both, each rounded and chamfered). The four tests below are the 24 cases together.
+fn check_mitred_elbow_halves(revolved: bool, size: f64) {
     let rect = |u0: f64, u1: f64, v0: f64, v1: f64| Region2 {
         outer: Loop2::polygon(&[Vec2::new(u0, v0), Vec2::new(u1, v0), Vec2::new(u1, v1), Vec2::new(u0, v1)]),
         holes: vec![],
     };
     let up = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
     let flat = Plane { origin: Vec3::new(0.0, 0.0, 80.0), x: Vec3::X, y: -Vec3::Y };
-    let elbows = [
-        (
-            "cylinders",
-            mitred_elbow(&cylinder(Vec3::ZERO, Vec3::Z, 40.0, 120.0).unwrap(), &cylinder(Vec3::new(80.0, 0.0, 80.0), -Vec3::X, 40.0, 120.0).unwrap()),
-        ),
+    let (name, elbow) = if revolved {
         (
             "seams at the tangent points",
             mitred_elbow(
                 &revolve(&up, &[rect(0.0, 40.0, 0.0, 120.0)], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap(),
                 &revolve(&flat, &[rect(-40.0, 80.0, 0.0, 40.0)], Vec2::ZERO, Vec2::X, 2.0 * PI).unwrap().pop().unwrap(),
             ),
-        ),
-    ];
-    for (name, elbow) in &elbows {
-        assert!(elbow.validity().is_empty(), "{name}: {:?}", elbow.validity());
-        let r = elbow.record();
-        let mitre: Vec<usize> =
-            (0..r.edges.len()).filter(|e| crate::heal::edge_points(r, *e as u32).iter().all(|p| (p.x + p.z - 80.0).abs() < 1e-6)).collect();
-        // vertices at both tangent points
-        for y in [40.0, -40.0] {
-            let tip = Vec3::new(0.0, y, 80.0);
-            assert!(r.vertices.iter().any(|v| Vec3::from(v.point).dist(tip) < 1e-6), "{name}: no vertex at {tip:?}");
-        }
-        let mids: Vec<Vec3> = mitre.iter().map(|&e| crate::heal::edge_points(r, e as u32)[2]).collect();
-        let volume = measure(elbow).unwrap().volume;
-        for size in [5.0, 12.0] {
-            for (what, picks, rounds) in [
-                ("inner", mids.iter().copied().filter(|p| p.x > 1e-6).collect::<Vec<_>>(), 1),
-                ("outer", mids.iter().copied().filter(|p| p.x < -1e-6).collect(), 1),
-                ("both", mids.clone(), 2),
-            ] {
-                for (kind, blended) in [("fillet", fillet(elbow, &picks, size)), ("chamfer", chamfer(elbow, &picks, size / 2.0))] {
-                    let at = format!("{name}, {what} {kind} of {size}");
-                    let b = blended.unwrap_or_else(|e| panic!("{at}: {e}"));
-                    assert!(b.validity().is_empty(), "{at}: {:?}", b.validity());
-                    let made: Vec<usize> = b
-                        .history()
-                        .unwrap_or_else(|| panic!("{at}: no history"))
-                        .faces
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, f)| f.change == crate::history::Change::Generated)
-                        .map(|(i, _)| i)
-                        .collect();
-                    assert_eq!(made.len(), rounds, "{at}: {made:?}");
-                    for f in &made {
-                        let healed = delete_faces(&b, &[*f]).unwrap_or_else(|e| panic!("{at}, deleting face {f}: {e}"));
-                        assert!(healed.validity().is_empty(), "{at}, deleting face {f}: {:?}", healed.validity());
-                    }
-                    let healed = delete_faces(&b, &made).unwrap_or_else(|e| panic!("{at}, deleting all: {e}"));
-                    let got = measure(&healed).unwrap().volume;
-                    assert!(rel(got, volume) < 1e-6, "{at}, deleting all: volume {got}, the elbow's {volume}");
-                }
+        )
+    } else {
+        (
+            "cylinders",
+            mitred_elbow(&cylinder(Vec3::ZERO, Vec3::Z, 40.0, 120.0).unwrap(), &cylinder(Vec3::new(80.0, 0.0, 80.0), -Vec3::X, 40.0, 120.0).unwrap()),
+        )
+    };
+    let elbow = &elbow;
+    let mut cases = 0;
+    assert!(elbow.validity().is_empty(), "{name}: {:?}", elbow.validity());
+    let r = elbow.record();
+    let mitre: Vec<usize> =
+        (0..r.edges.len()).filter(|e| crate::heal::edge_points(r, *e as u32).iter().all(|p| (p.x + p.z - 80.0).abs() < 1e-6)).collect();
+    // vertices at both tangent points
+    for y in [40.0, -40.0] {
+        let tip = Vec3::new(0.0, y, 80.0);
+        assert!(r.vertices.iter().any(|v| Vec3::from(v.point).dist(tip) < 1e-6), "{name}: no vertex at {tip:?}");
+    }
+    let mids: Vec<Vec3> = mitre.iter().map(|&e| crate::heal::edge_points(r, e as u32)[2]).collect();
+    let volume = measure(elbow).unwrap().volume;
+    for (what, picks, rounds) in [
+        ("inner", mids.iter().copied().filter(|p| p.x > 1e-6).collect::<Vec<_>>(), 1),
+        ("outer", mids.iter().copied().filter(|p| p.x < -1e-6).collect(), 1),
+        ("both", mids.clone(), 2),
+    ] {
+        for (kind, blended) in [("fillet", fillet(elbow, &picks, size)), ("chamfer", chamfer(elbow, &picks, size / 2.0))] {
+            let at = format!("{name}, {what} {kind} of {size}");
+            let b = blended.unwrap_or_else(|e| panic!("{at}: {e}"));
+            assert!(b.validity().is_empty(), "{at}: {:?}", b.validity());
+            let made: Vec<usize> = b
+                .history()
+                .unwrap_or_else(|| panic!("{at}: no history"))
+                .faces
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.change == crate::history::Change::Generated)
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(made.len(), rounds, "{at}: {made:?}");
+            for f in &made {
+                let healed = delete_faces(&b, &[*f]).unwrap_or_else(|e| panic!("{at}, deleting face {f}: {e}"));
+                assert!(healed.validity().is_empty(), "{at}, deleting face {f}: {:?}", healed.validity());
             }
+            let healed = delete_faces(&b, &made).unwrap_or_else(|e| panic!("{at}, deleting all: {e}"));
+            let got = measure(&healed).unwrap().volume;
+            assert!(rel(got, volume) < 1e-6, "{at}, deleting all: volume {got}, the elbow's {volume}");
+            cases += 1;
         }
     }
+    assert_eq!(cases, 6);
+}
+
+#[test]
+fn a_mitred_elbows_halves_are_blended_by_5_and_deleted_as_one_face_each() {
+    check_mitred_elbow_halves(false, 5.0);
+}
+
+#[test]
+fn a_mitred_elbows_halves_are_blended_by_12_and_deleted_as_one_face_each() {
+    check_mitred_elbow_halves(false, 12.0);
+}
+
+#[test]
+fn a_revolved_mitred_elbows_halves_are_blended_by_5_and_deleted_as_one_face_each() {
+    check_mitred_elbow_halves(true, 5.0);
+}
+
+#[test]
+fn a_revolved_mitred_elbows_halves_are_blended_by_12_and_deleted_as_one_face_each() {
+    check_mitred_elbow_halves(true, 12.0);
 }
 
 /// A round built fast and not proved stays unchecked through a boolean whose result has its
@@ -5816,7 +5927,7 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
         (OffsetRefusal::PastSide { largest: 2.5 }, "below 2.5 mm"),
         (OffsetRefusal::FaceCloses { largest: 1.25 }, "below 1.25 mm"),
         (OffsetRefusal::FacesApart, "a smaller distance may work"),
-        (OffsetRefusal::EdgeVanishes, "a smaller distance may work"),
+        (OffsetRefusal::EdgeVanishes { closes: None }, "a smaller distance may work"),
     ];
     for (why, expected) in cases {
         let error = crate::offset_backend::refused("offset faces", None, refusal(why));
@@ -5828,7 +5939,7 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
         (OffsetRefusal::PastSide { largest: 2.5 }, "below 2.5 mm"),
         (OffsetRefusal::FaceCloses { largest: 1.25 }, "below 1.25 mm"),
         (OffsetRefusal::FacesApart, "a smaller distance may work"),
-        (OffsetRefusal::EdgeVanishes, "a smaller distance may work"),
+        (OffsetRefusal::EdgeVanishes { closes: None }, "a smaller distance may work"),
     ] {
         let error = crate::offset_backend::refused("offset faces", None, diagnostic(why.clone()));
         assert!(error.to_string().contains(expected), "{error}");
@@ -6199,6 +6310,41 @@ fn cylinder_cut_into_nearly_axial_extruded_wall_passes_decoded_check() {
     assert!((vol - expected_vol).abs() < 1e-3, "volume {vol} vs expected {expected_vol}");
 }
 
+/// #28764: a half turn of a Bézier from a blunt nose on the axis (leaving it square) to a sharp tip on
+/// it, stitched to its mirror image in the plane of the profile, closes into the whole body of
+/// revolution, as it does with its copy turned half round the axis and with the profile run the
+/// other way. The stitch measured the gap between the two halves' edges on the far side by
+/// dropping points of one onto the other face, each drop starting where the last landed: the
+/// first landed on the nose's pole, where the face's angle parameter can be anything, came
+/// back at the angle of the near edge, and the drops along the far edge stayed at the pole,
+/// a local minimum on a blunt nose, so a gap of 3.9 mm was measured between coincident edges
+/// and they were left open. The volume is pi times the integral of r^2 dx along the Bézier:
+/// 997.33100113962.
+#[test]
+fn stitch_a_half_turned_blunt_nose_to_its_mirror_image() {
+    for pts in [
+        [(-10.0, 0.0), (-10.0, 4.0), (-5.0, 6.0), (5.0, 6.0), (6.0, 4.0), (10.0, 0.0)],
+        [(10.0, 0.0), (6.0, 4.0), (5.0, 6.0), (-5.0, 6.0), (-10.0, 4.0), (-10.0, 0.0)],
+    ] {
+        let mut p = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+        for (i, (x, y)) in pts.iter().enumerate() {
+            p[i] = Vec2::new(*x, *y);
+        }
+        let chain = vec![vec![Seg2::Bezier { n: 5, p }]];
+        let half = revolve_sheet(&Plane::XY, &chain, Vec2::ZERO, Vec2::new(1.0, 0.0), 0.0, PI).unwrap();
+        let mirror = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let image = transform_matrix(&half, mirror).unwrap();
+        let turned = transform(&half, Vec3::ZERO, Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), PI).unwrap();
+        for (what, other) in [("mirror image", &image), ("turned copy", &turned)] {
+            let s = stitch(&[&half, other], 0.0).unwrap();
+            let m = measure(&s).unwrap();
+            assert!(!s.is_surface(), "{pts:?} with its {what}: left open");
+            assert_eq!((m.faces, m.edges, m.shells), (2, 2, 1), "{pts:?} with its {what}");
+            assert!((m.volume - 997.33100113962).abs() < 1e-6, "{pts:?} with its {what}: volume {}", m.volume);
+        }
+    }
+}
+
 /// #28775: a Bézier turned past a quarter turn about an axis it does not reach, offset by Offset
 /// Surface. The offset of the B-spline was fitted across the circles' full-multiplicity knots and
 /// missed half the face tolerance, so the face was refused. The face offsets as a surface of
@@ -6288,19 +6434,19 @@ fn a_refusal_to_move_faces_keeps_its_cause() {
     let refused = |why| solidcraft_smlib::Error::Refused(solidcore_ops::Error::OffsetRefused { face: Some(4), why });
     let cause = |why| call_error(&refused(why)).offset;
     assert_eq!(cause(Why::FaceCloses { largest: 1.0 }), Some(Cause::FaceCloses));
-    assert_eq!(cause(Why::EdgeVanishes), Some(Cause::EdgeVanishes));
+    assert_eq!(cause(Why::EdgeVanishes { closes: None }), Some(Cause::EdgeVanishes));
     assert_eq!(cause(Why::LoopGapUncertified), Some(Cause::LoopGap));
     assert_eq!(cause(Why::Unsound { what: Unsoundness::Check { failures: 2, first: None } }), Some(Cause::FailsCheck));
     assert_eq!(cause(Why::Unsound { what: Unsoundness::NotManifoldSolid }), Some(Cause::NotManifold));
     assert_eq!(cause(Why::SeamOpened), None);
     let with_diagnostic = solidcraft_smlib::Error::RefusedWithDiagnostic {
-        refusal: solidcore_ops::Error::OffsetRefused { face: None, why: Why::EdgeVanishes },
+        refusal: solidcore_ops::Error::OffsetRefused { face: None, why: Why::EdgeVanishes { closes: None } },
         diagnostic: "a diagnostic".into(),
     };
     assert_eq!(call_error(&with_diagnostic).offset, Some(Cause::EdgeVanishes));
     assert_eq!(call_error(&solidcraft_smlib::Error::Refused(solidcore_ops::Error::Argument)).offset, None);
     // The words are the library's own, as before.
-    assert_eq!(call_error(&refused(Why::EdgeVanishes)).words, refused(Why::EdgeVanishes).to_string());
+    assert_eq!(call_error(&refused(Why::EdgeVanishes { closes: None })).words, refused(Why::EdgeVanishes { closes: None }).to_string());
 }
 
 /// A face SMLib's refusal names, by its index among the faces of the copy it was given, is told
@@ -6312,11 +6458,11 @@ fn a_refusal_names_its_face_in_the_record_s_numbering() {
     use crate::offset_backend::{on_face, record_face, refused_face};
     use solidcore_ops::error::OffsetRefusal as Why;
     use solidcraft_smlib::history::Order;
-    let refused = |face| solidcraft_smlib::Error::Refused(solidcore_ops::Error::OffsetRefused { face, why: Why::EdgeVanishes });
+    let refused = |face| solidcraft_smlib::Error::Refused(solidcore_ops::Error::OffsetRefused { face, why: Why::EdgeVanishes { closes: None } });
     assert_eq!(refused_face(&refused(Some(4))), Some(4));
     assert_eq!(refused_face(&refused(None)), None);
     let diagnosed = solidcraft_smlib::Error::RefusedWithDiagnostic {
-        refusal: solidcore_ops::Error::OffsetRefused { face: Some(2), why: Why::EdgeVanishes },
+        refusal: solidcore_ops::Error::OffsetRefused { face: Some(2), why: Why::EdgeVanishes { closes: None } },
         diagnostic: "a diagnostic".into(),
     };
     assert_eq!(refused_face(&diagnosed), Some(2));

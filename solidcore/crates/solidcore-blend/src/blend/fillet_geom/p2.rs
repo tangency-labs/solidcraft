@@ -411,6 +411,29 @@ impl RailRailSolvers<'_> {
         }
     }
 
+    /// Whether solver `i`'s offset equations are affine over the whole parameter plane
+    /// (`planar_constant_offsets`): the rails' crossing of two such solvers is solved
+    /// without search bounds.
+    fn planar(&self, i: usize, op: &'static str) -> Result<bool> {
+        let unresolved = || SolidError::invalid_input(op, "unresolved fillet solver");
+        let ops: &dyn FilletSolverOps = match self {
+            Self::Indexed(solvers) => solvers.get(i).ok_or_else(unresolved)?,
+            Self::Live(solvers) => &*solvers.get(i).ok_or_else(unresolved)?.1,
+        };
+        crate::blend::fillet_solver::p2::planar_constant_offsets(ops)
+    }
+
+    fn at_mut(&mut self, i: usize, op: &'static str) -> Result<&mut FilletSolver> {
+        let unresolved = || SolidError::invalid_input(op, "unresolved fillet solver");
+        match self {
+            Self::Indexed(solvers) => solvers.get_mut(i).ok_or_else(unresolved),
+            Self::Live(solvers) => solvers
+                .get_mut(i)
+                .map(|(_, ops)| ops.solver_mut())
+                .ok_or_else(unresolved),
+        }
+    }
+
     /// Whether solver `i` rolls a round of one chord length (a constant-distance solver that
     /// holds no chamfer's setbacks), whose radius is an unknown of its solves.
     fn holds_a_chord(&self, i: usize) -> Result<bool> {
@@ -3275,6 +3298,49 @@ fn crossings_ahead(rails: [RailAtVertex; 2]) -> Option<[Option<Point2>; 2]> {
     })
 }
 
+/// Not upstream (solidcraft#28112): how far from each rail's point at the vertex the two
+/// rails' tangent lines there cross ([`rail_crossings`] of the rails as lines), where they
+/// cross behind the vertex along both. The common face turns back at the vertex there (a notch
+/// between the two rounded edges: the face's corner is reflex), so neither round ends at its
+/// edge's end: each runs on past it, over the continuation of its other face, as far as the
+/// other round's rail, and the mitre starts at that crossing. Two equal chamfers of distance
+/// `d` on the edges of a notch of angle `a` between planes cross `d / tan(a / 2)` behind the
+/// vertex. The lines and not the osculating circles: a face that ends at the vertex (an
+/// extruded arc) is continued past it along its tangent, so its rail behind the vertex is
+/// that line, and the circles of edges that bend apart stop crossing at a size the rails
+/// still cross at (curvatures of 0.2 and 0.39 per mm at 0.14 mm in a notch of 32 degrees).
+/// `None` where the lines do not cross behind along both, and where they cross within each
+/// edge's tolerance of its rail's point at the vertex: rails that run on into each other meet
+/// there, with nothing to run on to. `None` too where the edges leave the vertex along one
+/// line: directions that part by no more than the edges' tolerances over the corner's reach
+/// (twice the larger offset, as [`rail_crossings`] takes a rail for its tangent line). Such
+/// lines are parallel, and the crossing rounding gives them (1e15 mm behind a convex and a
+/// concave edge that leave along one tangent, whose rails cross ahead of it) is no place.
+fn tangent_lines_crossing_behind(rails: [RailAtVertex; 2]) -> Option<[f64; 2]> {
+    let [r0, r1] = rails;
+    let reach = 2.0 * r0.offset.max(r1.offset);
+    let parting = r0.leaving.cross(r1.leaving).length() * reach;
+    if parting <= r0.tolerance + r1.tolerance {
+        return None;
+    }
+    let origin = r0.point;
+    let (eu, ev) = (r0.leaving, r0.binormal);
+    let crossing = rail_crossings(rails.map(|r| RailAtVertex {
+        curvature: 0.0,
+        ..r
+    }))?
+    .into_iter()
+    .flatten()
+    .find(|&(_, ahead)| ahead == [false, false])
+    .map(|(x, _)| origin + eu * x.x + ev * x.y)?;
+    let behind = [r0, r1].map(|r| crossing.distance(r.at_vertex()));
+    let at_vertex = behind
+        .iter()
+        .zip([r0, r1])
+        .all(|(far, r)| *far <= r.tolerance);
+    (!at_vertex).then_some(behind)
+}
+
 /// A crossing of two rails, and whether it lies ahead of the vertex along each.
 type RailCrossing = (Point2, [bool; 2]);
 
@@ -3889,6 +3955,36 @@ impl FilletBrep {
         } else {
             None
         };
+        // Not upstream (solidcraft#28112): where the common face turns back at the vertex the rails
+        // cross behind it along both, on the continuations of the rounds' other faces
+        // ([`tangent_lines_crossing_behind`]). Those are searched, and the rounds traced, only as
+        // far past a face's own parameters as the solver's extension reaches: half the face's span
+        // by default, a length that says nothing of where the rails cross (a chamfer of 0.2 in a
+        // notch of 32.5 degrees crosses 0.69 behind the vertex, and found no crossing on a wall
+        // kept as a B-spline whose first edge is 0.75 long). Each round's reach along its edge is
+        // raised to twice the crossing's distance, as its reach across the edge is twice its
+        // rail's. Not between planes: their crossing is solved without bounds, at every size, and
+        // their rounds are not traced.
+        let bounded = !(solvers.planar(s1, OP)? && solvers.planar(s2, OP)?);
+        let behind = if bounded {
+            let common = face_surface(target, face, OP)?;
+            ignore_status(rails_at_vertex(
+                k,
+                target,
+                common,
+                [(fs1, rail_index1), (fs2, rail_index2)],
+                ends,
+                OP,
+            ))?
+            .and_then(tangent_lines_crossing_behind)
+        } else {
+            None
+        };
+        if let Some(behind) = behind {
+            for (i, far) in [s1, s2].into_iter().zip(behind) {
+                solvers.at_mut(i, OP)?.raise_trace_reach_along(2.0 * far);
+            }
+        }
         // two crossings within the filleted edges' tolerance are one
         let mut same_tol = 0.0_f64;
         for (e, _, _) in ends.iter().flatten() {
@@ -6544,6 +6640,93 @@ mod tests {
         assert_eq!(past, [None, None]);
         let ahead = crossings_ahead(straight_rails(30.0, 1.0, 1.0)).unwrap();
         assert!(ahead[0].is_some(), "{ahead:?}");
+    }
+
+    /// solidcraft#28112: a notch of angle a between two straight edges on the face they
+    /// share, which is all round the vertex but for the notch. Edge 0 leaves the vertex (the
+    /// origin) along (24, 7) / 25 with its rail d0 to its left, edge 1 along (24, -7) / 25
+    /// with its rail d1 to its right, so tan(a / 2) = 7 / 24, sin a = 336 / 625 and
+    /// cos a = 527 / 625. The rails are the lines -7 x + 24 y = 25 d0 and
+    /// -7 x - 24 y = 25 d1, which cross at x = -25 (d0 + d1) / 14, y = 25 (d0 - d1) / 48:
+    /// behind the vertex along both. Along rail 0 that is (24 x + 7 y) / 25 =
+    /// (625 d1 + 527 d0) / 336 = (d1 + d0 cos a) / sin a from its point at the vertex, and
+    /// along rail 1 (d0 + d1 cos a) / sin a. Equal rails cross d / tan(a / 2) = 24 d / 7
+    /// behind each.
+    #[test]
+    fn rails_of_a_notch_cross_behind_the_vertex_as_far_as_the_notch_is_narrow() {
+        let bent = |d0: f64, d1: f64, curvature: f64| {
+            let rail = |leaving: Vec3, binormal: Vec3, offset: f64| RailAtVertex {
+                point: Point3::new(0.0, 0.0, 0.0),
+                leaving,
+                binormal,
+                curvature,
+                offset,
+                tolerance: 1e-5,
+            };
+            [
+                rail(Vec3::new(0.96, 0.28, 0.0), Vec3::new(-0.28, 0.96, 0.0), d0),
+                rail(
+                    Vec3::new(0.96, -0.28, 0.0),
+                    Vec3::new(-0.28, -0.96, 0.0),
+                    d1,
+                ),
+            ]
+        };
+        let notch = |d0: f64, d1: f64| bent(d0, d1, 0.0);
+        // edges that bend apart behind the vertex, 0.3 per mm: their rails' circles, of
+        // radius 1 / 0.3 - 0.2, stand 2 * 0.96 / 0.3 = 6.4 apart at their centres and never
+        // meet; the distance is still the lines'
+        let [b0, b1] = tangent_lines_crossing_behind(bent(0.2, 0.2, 0.3)).unwrap();
+        assert!((b0 - 4.8 / 7.0).abs() < 1e-12 && (b1 - 4.8 / 7.0).abs() < 1e-12);
+        for d in [0.2, 1.0] {
+            let [b0, b1] = tangent_lines_crossing_behind(notch(d, d)).unwrap();
+            let want = 24.0 * d / 7.0;
+            assert!(
+                (b0 - want).abs() < 1e-12 && (b1 - want).abs() < 1e-12,
+                "{d}: {b0} {b1}"
+            );
+        }
+        let (cos, sin) = (527.0 / 625.0, 336.0 / 625.0);
+        let [b0, b1] = tangent_lines_crossing_behind(notch(0.3, 0.1)).unwrap();
+        assert!((b0 - (0.1 + 0.3 * cos) / sin).abs() < 1e-12, "{b0}");
+        assert!((b1 - (0.3 + 0.1 * cos) / sin).abs() < 1e-12, "{b1}");
+        // a convex corner's rails cross ahead of the vertex, and rails that run on into each
+        // other meet at their points at the vertex or nowhere: no reach is asked for
+        assert_eq!(
+            tangent_lines_crossing_behind(straight_rails(90.0, 1.0, 2.0)),
+            None
+        );
+        assert_eq!(
+            tangent_lines_crossing_behind(straight_rails(0.0, 1.0, 1.0)),
+            None
+        );
+        assert_eq!(
+            tangent_lines_crossing_behind(straight_rails(0.0, 2.0, 1.0)),
+            None
+        );
+        // a straight edge and an arc of radius 8 bending away from its rail that leave the
+        // vertex along one tangent, to rounding (1.2e-15), rails 2 in on either side of that
+        // tangent: the lines y = 2 and y = -2 + 1.2e-15 x are parallel, not crossing 3e15
+        // behind
+        let tangent = [
+            RailAtVertex {
+                point: Point3::new(0.0, 0.0, 0.0),
+                leaving: Vec3::new(-1.0, 0.0, 0.0),
+                binormal: Vec3::new(0.0, 1.0, 0.0),
+                curvature: 0.0,
+                offset: 2.0,
+                tolerance: 1e-5,
+            },
+            RailAtVertex {
+                point: Point3::new(0.0, 0.0, 0.0),
+                leaving: Vec3::new(-1.0, -1.2e-15, 0.0),
+                binormal: Vec3::new(3.6e-15, -1.0, 0.0),
+                curvature: -0.125,
+                offset: 2.0,
+                tolerance: 1e-5,
+            },
+        ];
+        assert_eq!(tangent_lines_crossing_behind(tangent), None);
     }
 
     /// Edges that run straight on into each other with rails 2 and 1 in: the lines y = 2
