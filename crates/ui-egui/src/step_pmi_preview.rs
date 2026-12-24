@@ -329,6 +329,29 @@ mod tests {
         assert_eq!(reply["pmi"]["not_written"], json!(shown.lines));
     }
 
+    /// The dialog gives the reason a dimension of 0 is left out in the user's language, and the
+    /// export's reply keeps the English one (Codex on #39075).
+    #[test]
+    fn step_options_translate_why_a_dimension_of_0_is_left_out() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"})).unwrap();
+        let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
+        let corners = [0, 10].map(|z| json!({"vertex": [0, 0, z], "body": "Plate"}));
+        h.app.run("sketch.dimension", json!({"sketch": plane, "entities": corners, "type": "horizontal", "text_at": [10, 20]})).unwrap();
+        let options = StepOptions::of(&h.app, false, true, 0);
+        let mut params = options.params(&h.app.session);
+        params["dry_run"] = json!(true);
+        let reply = h.app.run(EXPORT, params).unwrap();
+        let english = reply["pmi"]["not_written"][0].as_str().unwrap().to_owned();
+        let id = "diagnostic.step_pmi_zero_length";
+        let reason = |language: &str| solidcraft_ui_text::Locale::for_language(language).text(id).to_owned();
+        let item = english.strip_suffix(&reason("en")).unwrap();
+        assert_ne!(reason("en"), reason("de"));
+        for language in ["en", "de"] {
+            assert_eq!(find(&mut h.app.session, options, language).unwrap().lines, [format!("{item}{}", reason(language))]);
+        }
+    }
+
     /// While a check runs the window goes on: the dialog says so, takes clicks and can be closed. A
     /// change of the design drops the run, and the next one waits for the dropped worker to end.
     #[test]
