@@ -2893,7 +2893,8 @@ pub(super) fn shown_from(doc: &Document, first: &ModelBody, body: &ModelBody, co
 fn sheet_chains(ss: &SolvedSketch, profiles: Option<&ProfileSel>, curves: &[String]) -> Result<Vec<Vec<Seg2>>> {
     let mut chains: Vec<Vec<Seg2>> = Vec::new();
     if let Some(sel) = profiles {
-        for r in solidcraft_sketch::merge_regions(&select_profiles(ss, sel)?) {
+        let regions = select_profiles(ss, sel).map_err(|e| if curves.is_empty() { or_open_curves(ss, e) } else { e })?;
+        for r in solidcraft_sketch::merge_regions(&regions) {
             chains.extend(std::iter::once(r.outer).chain(r.holes).map(|lp| lp.segs));
         }
     }
@@ -2902,6 +2903,18 @@ fn sheet_chains(ss: &SolvedSketch, profiles: Option<&ProfileSel>, curves: &[Stri
         return Err(DocError::Invalid("pick the profiles or curves".into()));
     }
     Ok(chains)
+}
+
+/// The refusal `e` of a sketch whose profiles a surface builder was to take. Where the sketch has
+/// open curves and no profile, it goes on to say that a surface can be built from those curves:
+/// they are taken only when they are picked.
+fn or_open_curves(ss: &SolvedSketch, e: DocError) -> DocError {
+    match e {
+        DocError::Invalid(why) if ss.profiles.is_empty() && !ss.ends.open.is_empty() => {
+            DocError::Invalid(format!("{why}; to build the surface from the sketch's open curves, list their ids in `curves`"))
+        }
+        e => e,
+    }
 }
 
 /// What a tapered surface extrude sweeps: the picked profiles, then each chain of the picked
