@@ -3990,7 +3990,8 @@ impl SurfaceConversion {
     pub fn solid(&self) -> Result<Body> {
         let places: Vec<Option<Rigid3>> = self.places.iter().copied().map(Some).collect();
         let folded = fold_onto(&self.sheet, &self.development, &places)?;
-        Ok(crate::sheet_surface_fold::solid(
+        Ok(crate::sheet_surface_fold::lapped_solid(
+            &self.sheet,
             &self.development,
             &folded,
             self.thickness,
@@ -4018,8 +4019,17 @@ impl SurfaceConversion {
             made.push((p, r));
             Some((made.len() - 1).to_string())
         };
-        let (body, keys) =
-            crate::sheet_surface_fold::solid(&self.development, &folded, self.thickness, pieces.source(), &[], &[], &mut FlatWork::new(), &keep)?;
+        let (body, keys) = crate::sheet_surface_fold::lapped_solid(
+            &self.sheet,
+            &self.development,
+            &folded,
+            self.thickness,
+            pieces.source(),
+            &[],
+            &[],
+            &mut FlatWork::new(),
+            &keep,
+        )?;
         let made = made.into_inner();
         let at = |k: &Option<String>| k.as_deref().and_then(|k| k.parse::<usize>().ok()).and_then(|k| made.get(k).cloned());
         // What each face was made for, and a panel's cap's sketch frame, carried through the cuts.
@@ -5105,6 +5115,13 @@ impl SurfaceSheet {
         crate::sheet::perforation_grid(&self.regions, &zones, p)
     }
 
+    /// Every hole of the sheet's perforation fields in the flat, field by field, as its centre and
+    /// radius: what the flat pattern's DXF and a drawing's flat pattern view draw of a sheet as it is
+    /// read ([`Self::shown`]), whether its fields are cut into the solid or not.
+    pub fn perforation_circles(&self) -> Vec<(Vec2, f64)> {
+        self.perforations.iter().flat_map(|p| self.perforation_holes(p).into_iter().map(|c| (c, p.diameter / 2.0))).collect()
+    }
+
     /// Whether the flat describes the body: refused while a feature the sheet can't hold changed
     /// it (see `altered_by`).
     pub fn flat_matches_body(&self) -> Result<()> {
@@ -5472,7 +5489,8 @@ impl SurfaceSheet {
             Some(folded) => {
                 let forms = crate::sheet_surface_bead::forms(self, &solid_pieces, folded)?;
                 let holes = modelled(Some(folded))?;
-                crate::sheet_surface_fold::solid(
+                crate::sheet_surface_fold::lapped_solid(
+                    &self.sheet,
                     &dev,
                     folded,
                     self.thickness,
