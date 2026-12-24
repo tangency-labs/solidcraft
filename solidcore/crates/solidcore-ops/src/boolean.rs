@@ -26,7 +26,7 @@ use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
-use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
+use solidcore::geom::tol::{brep_zone_tol_3d, well_off_tol3d, zone_tol3d, SmallTopoType};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
@@ -618,7 +618,7 @@ fn finish_or_refute_empty(
     match finish_under_or_keep(k, r, expect.touching(), contract)? {
         Ok((b, outward)) => Ok(match witnesses.tool_missed(k, &b, primary_orig_slots) {
             Some(at) => Done::Refused(Error::ToolMissed { at }),
-            None => Done::Body(Box::new(b), outward),
+            None => witnesses.refute_whole(k, Done::Body(Box::new(b), outward)),
         }),
         Err((Error::Empty, _)) => {
             let done = witnesses.refute(k);
@@ -696,17 +696,19 @@ fn probe_not_solid_operands(
     Ok(None)
 }
 
-/// One operand's vertices (point and 3D zone tolerance) paired with a copy of the other
+/// One operand's boundary points ([`held_points`]) paired with a copy of the other
 /// operand, which the boolean consumes, and the side of it (material or void) on which a
-/// vertex proves the result is not empty.
+/// point proves the result is not empty.
 struct WitnessCheck {
     points: Vec<([f64; 3], f64)>,
+    /// How many faces, edges and vertices the operand has ([`counts`]).
+    counts: [usize; 3],
     against: Brep,
     material: bool,
 }
 
 /// The witness checks held across a boolean so an empty answer can be verified, and the second
-/// operand's vertices, which verify an answer that is the first operand whole.
+/// operand's boundary points, which verify an answer that is the first operand whole.
 struct Witnesses(Vec<WitnessCheck>, Vec<([f64; 3], f64)>);
 
 impl Witnesses {
@@ -722,23 +724,24 @@ impl Witnesses {
         let mut held = Vec::new();
         for &(from, against, material) in pairs {
             held.push(WitnessCheck {
-                points: vertices(k, from)?,
+                points: held_points(k, from)?,
+                counts: counts(from),
                 against: against.clone_for_trial_keeping_definitions()?,
                 material,
             });
         }
         let tool = match op {
             BooleanOp::Union => Vec::new(),
-            BooleanOp::Subtract | BooleanOp::Intersect => vertices(k, b)?,
+            BooleanOp::Subtract | BooleanOp::Intersect => held_points(k, b)?,
         };
         Ok(Self(held, tool))
     }
 
-    /// Not upstream (tangency-labs/solidcraft#37976): a vertex of the second operand strictly
-    /// inside the material of `result`, a difference or an intersection that holds no face but
+    /// Not upstream (tangency-labs/solidcraft#37976): a boundary point of the second operand
+    /// strictly inside the material of `result`, a difference or an intersection that holds no face but
     /// the first operand's own (their slots are those below `primary_orig_slots`; the merge
     /// gives a face it copies in or splits off a new one). Every point of the second operand's
-    /// boundary lies on the result's boundary or outside it, so such a vertex shows the
+    /// boundary lies on the result's boundary or outside it, so such a point shows the
     /// operands met and the merge took none of it: a ring cut by a coil that touched its bore
     /// came back whole. A result with any other face is not looked at, so a cut that made one
     /// pays nothing.
@@ -781,13 +784,65 @@ impl Witnesses {
         }
         Done::Empty
     }
+
+    /// Not upstream (#37969): `done` as it is, or [`Error::IntersectionKeptOutside`] for an
+    /// intersection that came back as a whole operand though part of that operand lies outside
+    /// the other: a point of its boundary in the other's void is in no intersection. An
+    /// intersection of the operands was missed, and every face of one was taken for inside
+    /// (two cylinders overlapping by a hair, the tube and ball of #35905). Only a result with as
+    /// many faces, edges and vertices as the operand can be it whole, so others cost nothing.
+    fn refute_whole(&self, k: &Kernel, done: Done) -> Done {
+        let Done::Body(result, outward) = done else {
+            return done;
+        };
+        let of_result = counts(&result);
+        for check in self
+            .0
+            .iter()
+            .filter(|c| c.material && c.counts == of_result)
+        {
+            // Well outside only: an operand that comes out by about its tolerance can be within
+            // that of the right result.
+            let wide: Vec<([f64; 3], f64)> = check
+                .points
+                .iter()
+                .map(|&(p, tol)| (p, well_off_tol3d(tol)))
+                .collect();
+            let outside: Vec<(solidcore::math::Point3, f64)> = check
+                .points
+                .iter()
+                .zip(locate_points_with_tolerances(k, &check.against, &wide))
+                .filter(|(_, l)| {
+                    matches!(
+                        l,
+                        Ok(Located::InRegion {
+                            material: Some(false),
+                            ..
+                        })
+                    )
+                })
+                .map(|(&(p, tol), _)| (p.into(), tol))
+                .collect();
+            // Kept is a point on a face of the result: a right result can have as many faces,
+            // edges and vertices as the operand (a ring round a chamfered end), and none of the
+            // operand's points outside the other. A read that fails is no evidence.
+            if let Ok(Some(i)) = sm::first_on_boundary(k, &result, &outside) {
+                if let Some((at, _)) = outside.get(i) {
+                    return Done::Refused(Error::IntersectionKeptOutside {
+                        at: [at.x, at.y, at.z],
+                    });
+                }
+            }
+        }
+        Done::Body(result, outward)
+    }
 }
 
 /// Not upstream (#35905): the vertices of a union's solid operands, and the middles of their
 /// closed edges (#37969), which its result must hold.
 /// A vertex lies on its operand's boundary, so it lies in the union's material or on its
 /// boundary, never in its void: where the result locates one in a void region past the
-/// vertex's tolerance (the same test, and the same tolerances, as [`Witnesses`]), the result
+/// point's tolerance (the same test, and the same tolerances, as [`Witnesses`]), the result
 /// has lost material of that operand, and an intersection of the operands was missed (a tube
 /// whose end lay on a ball came back as the ball alone). Such a result is refused, never
 /// returned. Empty for operands that are not all solids.
@@ -800,7 +855,8 @@ impl Witnesses {
 /// own walls came back whole, its volume the operands' less their common part to 1e-11 mm^3,
 /// with the seam vertex of two of the pocket's walls located in the result's void, over 1.2 mm
 /// from any face (#20515's run-on of a round across an arched pocket). A lost operand keeps
-/// vertices clear of the other operand, as the tube's far end was.
+/// points clear of the other operand, as the tube's far end was; a cylinder whose seam, with
+/// both its vertices, lies on the other operand keeps the far side of its rims (#37969).
 #[derive(Default)]
 struct Held {
     /// Each point ([`held_points`]), its 3D zone tolerance, and the operand it is of.
@@ -822,7 +878,7 @@ impl Held {
         Ok(held)
     }
 
-    /// Whether the vertex `at` (tolerance `tol`) of operand `of` lies on another operand's
+    /// Whether the point `at` (tolerance `tol`) of operand `of` lies on another operand's
     /// boundary.
     fn on_another(&self, k: &Kernel, at: [f64; 3], tol: f64, of: usize) -> bool {
         self.operands.iter().enumerate().any(|(j, b)| {
@@ -834,8 +890,9 @@ impl Held {
         })
     }
 
-    /// `done` as it is, or [`Error::UnionLostMaterial`] for a result that leaves a vertex of an
-    /// operand, clear of the other operands' boundaries, in its void.
+    /// `done` as it is, or [`Error::UnionLostMaterial`] for a result that leaves a point of an
+    /// operand, clear of the other operands' boundaries, in its void, or on nothing but faces
+    /// with void on both sides (#37969: a whole cylinder kept so, with the volume of the other).
     fn refute(&self, k: &Kernel, done: Done) -> Done {
         let Done::Body(result, outward) = done else {
             return done;
@@ -843,15 +900,26 @@ impl Held {
         let points: Vec<([f64; 3], f64)> =
             self.points.iter().map(|&(p, tol, _)| (p, tol)).collect();
         let located = locate_points_with_tolerances(k, &result, &points);
-        let lost = self.points.iter().zip(located).find(|(&(at, tol, of), l)| {
-            matches!(
-                l,
-                Ok(Located::InRegion {
-                    material: Some(false),
-                    ..
-                })
-            ) && !self.on_another(k, at, tol, of)
-        });
+        let at: Vec<_> = points.iter().map(|&(p, tol)| (p.into(), tol)).collect();
+        // a read that fails is no evidence
+        let hollow = sm::held_between_voids_only(k, &result, &at).unwrap_or_default();
+        let lost = self
+            .points
+            .iter()
+            .zip(located)
+            .enumerate()
+            .find(|(i, (&(at, tol, of), l))| {
+                let left_out = match l {
+                    Ok(Located::InRegion {
+                        material: Some(false),
+                        ..
+                    }) => true,
+                    Ok(Located::OnBoundary) => hollow.get(*i) == Some(&true),
+                    _ => false,
+                };
+                left_out && !self.on_another(k, at, tol, of)
+            })
+            .map(|(_, held)| held);
         match lost {
             Some((&(at, _, _), _)) => Done::Refused(Error::UnionLostMaterial { at }),
             None => Done::Body(result, outward),
@@ -859,7 +927,7 @@ impl Held {
     }
 }
 
-/// The points of `b`'s boundary that [`Held`] looks for, each with its zone tolerance: its
+/// The points of `b`'s boundary that [`Held`] and [`Witnesses`] look for, each with its zone tolerance: its
 /// vertices, and the middle of each closed edge. A cylinder has only its seam's two
 /// vertices, and where those lie on the other operand nothing else would tell that the cylinder
 /// was lost (#37969).
