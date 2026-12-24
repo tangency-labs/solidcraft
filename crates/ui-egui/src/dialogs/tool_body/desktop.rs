@@ -58,6 +58,12 @@ impl ToolBody for DesktopToolBody<'_> {
         reveal_new_note(self.ui, rect);
     }
 
+    fn show_in_view<'a>(&mut self, fields: impl IntoIterator<Item = Field<'a>>) -> bool {
+        let shown = self.ui.scope(|ui| render(ui, fields));
+        reveal_new_note(self.ui, shown.response.rect);
+        shown.inner
+    }
+
     fn hold_picks(&mut self, picks: PickSlots) -> Option<PickSlots> {
         self.picks = Some(picks);
         None

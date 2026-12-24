@@ -604,6 +604,10 @@ bolt threaded into a horn of another part, never stops it: only those two bodies
 the pair is listed in `intended` with its reason. The sweep runs on a copy (closed loops follow, contact sets don't stop it) and
 leaves the design as it was unless `apply` is true.
 
+**Assemble > Joints > Joint Limits** opens **Edit Joint** on the **Limits** of the joint picked in
+the browser or the history. With none picked it opens the only joint that moves, or lists those
+that do. **Reach Point** beside it is the drag described above: drag the part in the view.
+
 **Find Limits.** In **Edit Joint**, the **Limits** section's **Find Limits** button fills in each
 value's Minimum and Maximum from where the parts the joint moves first touch another part,
 turning or sliding each way from where the joint is now, and ticks its limits. It searches the

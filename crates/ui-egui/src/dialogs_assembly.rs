@@ -328,6 +328,8 @@ pub struct JointForm {
     pub show_position: bool,
     /// Edit Joint Limits: open the Limits section when the dialog first draws.
     pub show_limits: bool,
+    /// Edit Joint Limits: the form opens scrolled to the Limits section.
+    pub limits_in_view: bool,
     /// Per joint value: effort, velocity, damping, friction, as typed (empty: not set). Shown
     /// when editing: a joint being created has no id to set them on yet.
     pub dynamics: Vec<[String; 4]>,
@@ -410,6 +412,7 @@ impl JointForm {
             searched: None,
             show_position: false,
             show_limits: false,
+            limits_in_view: false,
             dynamics: Vec::new(),
             animate: false,
             phase: 0.0,
@@ -1215,11 +1218,18 @@ pub fn edit_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
     Some(dialog)
 }
 
-/// Edit Joint with its Limits section open (the browser's Edit Joint Limits).
+/// The joints Joint Limits can open: those that move, by id, named as the joint lists name them.
+pub(crate) fn limit_choices(app: &SolveApp) -> Vec<(u64, String)> {
+    let joints = &app.session.doc.assembly.joints;
+    movable(&app.session).into_iter().filter_map(|i| joints.get(i)).map(|j| (j.id, joint_choice(&j.name, j.kind))).collect()
+}
+
+/// Edit Joint with its Limits section open (Joint Limits and the browser's Edit Joint Limits).
 pub fn edit_joint_limits(app: &SolveApp, id: u64) -> Option<Dialog> {
     let mut d = edit_joint(app, id)?;
     if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
         f.show_limits = true;
+        f.limits_in_view = true;
     }
     Some(d)
 }
@@ -2340,7 +2350,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                         limits.push(Field::hint("limit_result", note));
                     }
                 }
-                enter |= host.show([Field::section("joint_limits", "Limits", false, limits).reveal(std::mem::take(&mut f.show_limits))]);
+                let limits = [Field::section("joint_limits", "Limits", false, limits).reveal(std::mem::take(&mut f.show_limits))];
+                enter |= if f.limits_in_view { host.show_in_view(limits) } else { host.show(limits) };
                 if search_action && let Some(id) = f.editing {
                     if searching {
                         f.search = None;
