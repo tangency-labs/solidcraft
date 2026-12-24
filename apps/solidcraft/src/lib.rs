@@ -69,6 +69,7 @@ mod winit_pointers;
 mod x11_pointers;
 
 use solidcraft_engine::{Session, io};
+use solidcraft_ui_egui::save_job::SaveAsEnd;
 use solidcraft_ui_egui::{OpenFilter, Services, SolveApp};
 
 /// Windows: put the restored window back inside the monitor's work area if it is out of reach
@@ -87,7 +88,8 @@ fn fit_window_to_work_area(ctx: &egui::Context, window: &dyn raw_window_handle::
     }
     let work = Area::new(x as f32 / scale, y as f32 / scale, w as f32 / scale, h as f32 / scale);
     let now = Area::new(outer.min.x, outer.min.y, outer.width(), outer.height());
-    let fitted = window_fit::fit(now, work, (960.0, 600.0));
+    let [min_w, min_h] = solidcraft_ui_egui::window_chrome::MIN_INNER_SIZE;
+    let fitted = window_fit::fit(now, work, (min_w, min_h));
     if fitted != now {
         // The frame (title bar, borders) keeps its size; only the inner size follows.
         let inner_size = egui::vec2((inner.width() - (now.w - fitted.w)).max(1.0), (inner.height() - (now.h - fitted.h)).max(1.0));
@@ -373,7 +375,9 @@ impl eframe::App for App {
         self.come_forward.tick(ctx, window);
         // X11: the pen and mouse devices for the raw input stream, once the window is there.
         #[cfg(all(unix, not(target_os = "macos")))]
-        self.pointers.attach_x11(window);
+        let wake = ctx.clone();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        self.pointers.attach_x11(window, move || wake.request_repaint());
         self.solve.desktop_pen_reader = self.pointers.reads_pens();
         #[cfg(target_os = "macos")]
         for f in if self.solve.file_picker_busy() { Vec::new() } else { open_documents::take() } {
@@ -1101,13 +1105,31 @@ impl DialogFolder {
         picked.iter().map(|p| p.path().to_string_lossy().into_owned()).collect()
     }
 
-    /// A file was chosen in a dialog of this kind: remember its folder for the next one.
+    /// A file was chosen in a dialog of this kind: remember its folder for the next one. A design's
+    /// is remembered once the file is written ([`Self::save_as_ended`]): the folder may refuse it.
     fn picked(&self, kind: DialogKind, file: &std::path::Path) {
+        if kind == DialogKind::Design {
+            return;
+        }
         self.chosen(file);
         if kind == DialogKind::Export
             && let (Some(folder), Ok(mut state)) = (parent_folder(file), self.0.lock())
         {
             state.export_chosen = Some(folder);
+        }
+    }
+
+    /// A Save As ended (#36253). The folder that took the file is remembered. One that refused it
+    /// is not: the next dialog opens in the folder used before. With none, the system would choose,
+    /// and may reopen the one that refused, so the dialog opens in the folder the message named.
+    fn save_as_ended(&self, end: SaveAsEnd) {
+        match end {
+            SaveAsEnd::Written(path) => self.chosen(std::path::Path::new(&path)),
+            SaveAsEnd::Refused { try_folder } => {
+                if let Ok(mut state) = self.0.lock() {
+                    state.folder.get_or_insert_with(|| try_folder.into());
+                }
+            }
         }
     }
 
@@ -1157,11 +1179,17 @@ impl DialogFolder {
     }
 }
 
+/// The patterns a native file dialog lists `ext` by, after their `*.`: with a Creo file's versions
+/// (`plate.prt.3`). The macOS dialog takes extensions, not patterns, and goes by a name's last one.
+fn dialog_patterns(ext: &str) -> Vec<String> {
+    if cfg!(target_os = "macos") { io::dialog_last_extensions(ext) } else { io::dialog_patterns(ext) }
+}
+
 /// Extensions as given and in lower and upper case, each once (Linux dialogs match case).
 fn any_case(exts: &[&str]) -> Vec<String> {
     let mut all: Vec<String> = Vec::new();
     for e in exts {
-        for v in [e.to_string(), e.to_ascii_lowercase(), e.to_ascii_uppercase()] {
+        for v in dialog_patterns(e).iter().flat_map(|p| [p.to_string(), p.to_ascii_lowercase(), p.to_ascii_uppercase()]) {
             if !all.contains(&v) {
                 all.push(v);
             }
@@ -1175,7 +1203,7 @@ fn any_case(exts: &[&str]) -> Vec<String> {
 fn case_variants(exts: &[&str]) -> Vec<String> {
     let mut all: Vec<String> = Vec::new();
     for e in exts {
-        let mut forms = vec![e.to_ascii_lowercase(), e.to_ascii_uppercase()];
+        let mut forms: Vec<String> = dialog_patterns(e).iter().flat_map(|p| [p.to_ascii_lowercase(), p.to_ascii_uppercase()]).collect();
         if e.eq_ignore_ascii_case("fcstd") {
             forms.push("FCStd".into());
         }
@@ -1290,7 +1318,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
     let any_parent = parent.clone();
     let (open_folder, many_folder, file_folder, save_folder, browse_folder) =
         (folder.clone(), folder.clone(), folder.clone(), folder.clone(), folder.clone());
-    let (files_folder, folders_folder) = (folder.clone(), folder.clone());
+    let (files_folder, folders_folder, ended_folder) = (folder.clone(), folder.clone(), folder.clone());
     #[cfg(target_os = "macos")]
     let any_folder = folder.clone();
     Services {
@@ -1392,6 +1420,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
             let folder = save_folder.clone();
             Box::pin(async move { folder.answer(kind, future.await) })
         })),
+        save_as_ended: Some(Box::new(move |end| ended_folder.save_as_ended(end))),
         graphics_adapters: Vec::new(),
         graphics_adapter_at_start: None,
         graphics_backend: None,
@@ -1421,6 +1450,8 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         // Already an installed app: only the browser build offers to install.
         install_app: None,
         persist_design: None,
+        // The system's save dialog asks before it replaces a file.
+        save_dialog_own: Default::default(),
         can_restore: None,
         restore_file: None,
         download_design: None,
@@ -1956,7 +1987,7 @@ pub fn run() -> eframe::Result {
     if std::env::args_os().nth(1).is_some_and(|a| a == gpu_probe::ARG) {
         let rest: Vec<String> = std::env::args_os().skip(2).map(|a| a.to_string_lossy().into_owned()).collect();
         let adapter = graphics().and_then(|v| v.get("adapter").and_then(serde_json::Value::as_str).map(str::to_string));
-        gpu_probe::child(&rest, adapter.as_deref(), |backend| wgpu_options(false, backend));
+        gpu_probe::child(&rest, adapter.as_deref(), |backend| wgpu_options(startup::cpu_renderer_env(backend), backend));
     }
     // One engine binary serves the window and the CLI: each package's `solidcraft-cli` starts this
     // program with `--cli` (packaging/*/package.*). The CLI never enters the watchdog: it has no
@@ -2357,10 +2388,20 @@ pub fn run() -> eframe::Result {
         gpu_probe::window_api(cfg!(target_os = "windows"), backend_launch.backend.as_deref(), probe.adapter.as_deref())
     };
     if let Some(api) = opengl {
-        log::info!("graphics: Direct3D 12 has no GPU here, only WARP; starting {api} on {}", probe.adapter.as_deref().unwrap_or_default());
+        log::info!("graphics: Direct3D 12 can't use the GPU here; starting {api} on {}", probe.adapter.as_deref().unwrap_or_default());
     }
-    let mut wgpu_options = wgpu_options(cpu_renderer, opengl.or(backend_launch.backend.as_deref()));
-    if probe.gl_auto_finish && !cpu_renderer {
+    let mut start = gpu_probe::Start { software: cpu_renderer, tried_software: cpu_renderer, opengl, gl_auto_finish: probe.gl_auto_finish };
+    // The 32-bit app: the software renderer is Direct3D 12 too, so test it before the window needs
+    // it. OpenGL takes over when that draws instead; when neither does, say so rather than crash.
+    if startup::PROGRAM_32_BIT && cpu_renderer && !backend_override {
+        start = match start.after_software_test(gpu_probe::run_software()) {
+            Ok(start) => start,
+            Err(why) => return no_window(eframe::Error::AppCreation(why.into()), true, settings.as_deref(), None),
+        };
+    }
+    let cpu_renderer = start.software;
+    let mut wgpu_options = wgpu_options(cpu_renderer, start.opengl.or(backend_launch.backend.as_deref()));
+    if start.gl_auto_finish && !cpu_renderer {
         log::info!("graphics: OpenGL fences timed out during start-up test; using AutoFinish fence behaviour");
         gpu_probe::apply_gl_auto_finish(&mut wgpu_options);
     }
@@ -2653,8 +2694,8 @@ pub fn run() -> eframe::Result {
         // The agent chat's MCP bridge reaches the app through an endpoint of its own, started
         // on a free port the first time the chat connects (docs/agent-chat.md).
         let ctx = cc.egui_ctx.clone();
-        let wake = wake.clone();
-        app.agent_chat.control_starter = Some(Box::new(move |tx| control_server::listen_agent(tx, ctx.clone(), &wake)));
+        let agent_wake = wake.clone();
+        app.agent_chat.control_starter = Some(Box::new(move |tx| control_server::listen_agent(tx, ctx.clone(), &agent_wake)));
         // Later launches with a file hand it to this window instead of opening another app. Not
         // when driven over the control channel or by `--new-instance`.
         if !new_instance && !sample && control_port.is_none() {
@@ -2704,11 +2745,17 @@ pub fn run() -> eframe::Result {
         } else {
             files
         };
-        // A shutdown or restart closes the app cleanly instead of killing it (#7345).
+        // A shutdown or restart closes the app cleanly instead of killing it (#7345). The window
+        // runs its logic when woken, as for a control request: a repaint alone waits for a frame
+        // the compositor does not give a covered window on Wayland, and the app stayed open (#35638).
         #[cfg(unix)]
         {
             let ctx = cc.egui_ctx.clone();
-            if let Err(error) = system_quit::install(move || ctx.request_repaint()) {
+            let quit_wake = wake.clone();
+            if let Err(error) = system_quit::install(move || {
+                ctx.request_repaint();
+                quit_wake.run_logic_now();
+            }) {
                 log::warn!("shutdown signals: {error}");
             }
         }
@@ -2881,7 +2928,9 @@ pub fn run() -> eframe::Result {
         app.leave();
     }
     match result {
-        Err(e) if !created.load(std::sync::atomic::Ordering::SeqCst) => no_window(e, cpu_renderer, settings.as_deref(), backend_attempt.as_ref()),
+        Err(e) if !created.load(std::sync::atomic::Ordering::SeqCst) => {
+            no_window(e, start.tried_software, settings.as_deref(), backend_attempt.as_ref())
+        }
         r => r,
     }
 }
@@ -3029,6 +3078,8 @@ fn gpu_ready(a: &mut App, gpu: &GpuSetup, built: solidcraft_ui_egui::WgpuBuilt) 
     native_crash::reinstall();
     // Reflect a confirmed probe fallback or an unsupported saved count in Graphics.
     solidcraft_ui_egui::prefs::check_msaa(app, u32::from(gpu.samples));
+    // A new device after a lost one is set up with the choice saved by then (`recovery_msaa`).
+    app.msaa_at_setup = Some(app.preferences.msaa);
     let info = gpu.rs.adapter.get_info();
     // As the adapter step names it (`startup_step`), so a report reads the API, adapter and driver
     // of the run that failed (`crash::graphics`).
@@ -3150,8 +3201,11 @@ fn no_window(
             Err(e) => log::error!("could not start again on the software renderer: {e}"),
         }
     }
+    let system = std::env::var("PROCESSOR_ARCHITEW6432").ok();
     let message = if explicit {
         format!("SolidCraft could not open its window with WGPU_BACKEND.\n\n{error}\n\nChange or remove WGPU_BACKEND to try another graphics API.")
+    } else if let Some(message) = startup::needs_64_bit_message(&error.to_string(), startup::PROGRAM_32_BIT, system.as_deref()) {
+        message
     } else {
         startup::no_window_message(&error.to_string(), settings)
     };
@@ -3805,8 +3859,32 @@ mod prefs_writer_tests {
 
 #[cfg(test)]
 mod dialog_folder_tests {
-    use super::{DialogFolder, DialogKind};
+    use super::{DialogFolder, DialogKind, SaveAsEnd};
     use std::path::{Path, PathBuf};
+
+    /// Creo saves each version as a file of its own (`plate.prt.3`): the Open dialog lists them,
+    /// and not another file with something else after the extension.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_open_dialog_lists_creo_versions() {
+        let creo = super::case_variants(&["prt", "asm"]);
+        // A pattern here is an extension, with at most one `*`, at its end.
+        let listed = |name: &str| {
+            creo.iter().any(|p| match p.strip_suffix('*') {
+                Some(start) => name.contains(&format!(".{start}")),
+                None => name.ends_with(&format!(".{p}")),
+            })
+        };
+        for name in ["plate.prt", "plate.prt.3", "TOP.ASM.12", "plate.prt.104", "top.asm"] {
+            assert!(listed(name), "{name}: {creo:?}");
+        }
+        for name in ["plate.prt.bak", "plate.prt.zip", "plate.3", "notes.txt"] {
+            assert!(!listed(name), "{name}: {creo:?}");
+        }
+        assert_eq!(creo.first().map(String::as_str), Some("prt"), "the plain extension comes first");
+        assert_eq!(super::case_variants(&["step"]), ["step", "STEP"]);
+        assert!(super::any_case(&["prt"]).contains(&"prt.1*".to_string()), "the assistant's file picker too");
+    }
 
     /// #7756: a file dialog opens where the last one left off, not in the home folder.
     #[test]
@@ -3911,6 +3989,34 @@ mod dialog_folder_tests {
         folder.settings("", "/home/sam/Prints");
         folder.picked(DialogKind::Export, Path::new("/gone/output/lid.stl"));
         assert_eq!(folder.folder_for(DialogKind::Export, exists), Some(PathBuf::from("/home/sam/Prints")));
+    }
+
+    /// #36253: choosing where to save a design is not yet a save. The folder may refuse the file,
+    /// so the next dialog still opens in the folder used before.
+    #[test]
+    fn a_folder_chosen_for_a_design_is_not_remembered_before_the_save_is_written() {
+        let folder = DialogFolder::default();
+        folder.picked(DialogKind::Design, Path::new("/home/lid.sc"));
+        assert_eq!(folder.folder_for(DialogKind::Design, |_| true), None, "nothing was remembered before");
+        folder.picked(DialogKind::Open, Path::new("/work/bracket.step"));
+        folder.picked(DialogKind::Design, Path::new("/home/lid.sc"));
+        for kind in [DialogKind::Open, DialogKind::Design, DialogKind::Export] {
+            assert_eq!(folder.folder_for(kind, |_| true), Some(PathBuf::from("/work")), "{kind:?}");
+        }
+    }
+
+    /// #36253: a folder that took a design is remembered; one that refused it leaves the folder
+    /// used before, or the one the message named when there was none.
+    #[test]
+    fn only_a_folder_that_took_the_design_is_remembered() {
+        let folder = DialogFolder::default();
+        let refused = || SaveAsEnd::Refused { try_folder: "/home/sam".into() };
+        folder.save_as_ended(refused());
+        assert_eq!(folder.folder(), Some(PathBuf::from("/home/sam")));
+        folder.save_as_ended(SaveAsEnd::Written("/work/lid.sc".into()));
+        assert_eq!(folder.folder(), Some(PathBuf::from("/work")));
+        folder.save_as_ended(refused());
+        assert_eq!(folder.folder(), Some(PathBuf::from("/work")));
     }
 }
 

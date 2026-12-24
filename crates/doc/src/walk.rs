@@ -146,6 +146,8 @@ impl Walk for crate::document::FilletFit {}
 impl Walk for crate::document::FilletCorner {}
 impl Walk for crate::document::FilletTurn {}
 impl Walk for crate::document::FilletOverflow {}
+impl Walk for crate::SavedRadii {}
+impl Walk for crate::document::ChamferCorner {}
 impl Walk for crate::document::ChamferMeasure {}
 impl Walk for crate::dogbone::DogboneStyle {}
 impl Walk for crate::dogbone::DogboneSide {}
@@ -177,6 +179,7 @@ impl Walk for crate::document::SplitSheet {}
 impl Walk for crate::document::RuledMode {}
 impl Walk for crate::document::RuledCorners {}
 impl Walk for crate::document::FilletTrim {}
+impl Walk for crate::document::SurfaceFilletType {}
 impl Walk for crate::document::ExtrudeConvention {}
 impl Walk for crate::document::FoldSide {}
 impl Walk for crate::document::OffsetEdges {}
@@ -604,9 +607,9 @@ impl PlaneRef {
                 b.walk_feature_refs(f, depth + 1);
                 c.walk_feature_refs(f, depth + 1);
             }
-            Self::Tangent { face, reference, .. } => {
+            Self::Tangent { face, reference, point, .. } => {
                 face.walk_feature_refs(f, depth + 1);
-                if let Some(r) = reference {
+                for r in [reference, point].into_iter().flatten() {
                     r.walk_feature_refs(f, depth + 1);
                 }
             }
@@ -649,9 +652,9 @@ impl PlaneRef {
                 b.walk_feature_refs_mut(f, depth + 1);
                 c.walk_feature_refs_mut(f, depth + 1);
             }
-            Self::Tangent { face, reference, .. } => {
+            Self::Tangent { face, reference, point, .. } => {
                 face.walk_feature_refs_mut(f, depth + 1);
-                if let Some(r) = reference {
+                for r in [reference, point].into_iter().flatten() {
                     r.walk_feature_refs_mut(f, depth + 1);
                 }
             }
@@ -731,7 +734,7 @@ impl PlaneRef {
             | Self::Perpendicular { plane: a, line: b }
             | Self::SquareToLine { line: a, point: b } => geo(a) || geo(b),
             Self::ThreePoints { a, b, c } => geo(a) || geo(b) || geo(c),
-            Self::Tangent { face: on, reference, .. } => geo(on) || reference.as_deref().is_some_and(geo),
+            Self::Tangent { face: on, reference, point, .. } => geo(on) || reference.as_deref().into_iter().chain(point.as_deref()).any(geo),
             Self::AlongPath { path, .. } => geo(path),
             Self::Face { name, anchor, .. } => name.iter().chain(anchor.as_ref().map(|a| &a.target.name)).any(|n| n.contains(face)),
             Self::Origin { .. }
