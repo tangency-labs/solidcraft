@@ -8528,6 +8528,44 @@ fn a_box_side_just_short_of_a_rounded_bore_cuts() {
     }
 }
 
+/// #38099: a block with a bore, both rims rounded by 0.1616, and a box whose side stops 6.2e-7 short
+/// of the bore's wall. An earlier form of the second try gave the cut back as the whole block,
+/// 7.558087, and the common part as 8.7e-7, both without a message. By integrating the exact sections
+/// the cut is 6.930884937 mm³ and the common part 0.627202285 mm³; each is that, or it is refused.
+#[test]
+fn a_box_beside_a_rounded_bore_in_a_block_is_right_or_refused() {
+    for (operation, want) in [("cut", 6.930_884_937), ("intersect", 0.627_202_285)] {
+        let mut s = crate::session();
+        for (id, params) in [
+            (
+                "solid.box",
+                json!({"corner": [-1.55985, -1.55985, 0], "length": 3.1197, "width": 3.1197, "height": 0.9752, "operation": "new", "body_name": "A"}),
+            ),
+            ("solid.cylinder", json!({"base": [0, 0, -0.1], "axis": "Z", "radius": 0.7824, "height": 1.1752, "operation": "cut", "targets": ["A"]})),
+            ("solid.fillet", json!({"edges": [[0.7824, 0, 0.9752], [0.7824, 0, 0]], "radius": 0.1616})),
+            (
+                "solid.box",
+                json!({
+                    "corner": [-0.30646955045650215, -0.01983580345269568, 0.2884],
+                    "length": 1.0888689348948013, "width": 1.5248338937598214, "height": 1.4583,
+                    "operation": "new", "body_name": "B"
+                }),
+            ),
+        ] {
+            s.execute(id, &params).unwrap();
+        }
+        let volumes =
+            |s: &Session| -> Vec<f64> { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect() };
+        let before = volumes(&s);
+        let done = s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": operation}));
+        let after = volumes(&s);
+        match done {
+            Ok(_) => assert!(after.len() == 1 && (after[0] - want).abs() < 1e-6, "{operation}: {after:?}, want {want}"),
+            Err(e) => assert_eq!(after, before, "{operation}: both bodies stay: {e}"),
+        }
+    }
+}
+
 /// #37969: two parallel cylinders of radius 450 and height 1390 that overlap by 1e-6 mm. Joined, one
 /// of them was lost without a word, as its only two vertices, its seam's, lie where the two touch. The
 /// common part is under 1e-6 * 0.06 * 1390 mm³, so the join holds twice pi * 450² * 1390 mm³, or it
