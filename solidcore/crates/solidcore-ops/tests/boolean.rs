@@ -2015,9 +2015,25 @@ fn parallel_holes_a_hair_less_than_tangent_cut_as_touching() {
 ///   7.4 to 7.5, F the chords' fan from 10° to 60°. The cone's radius there is at least 18 + d,
 ///   so it holds the groove but for the corners' tips past it, under 1e-14 mm³ at |d| = 5e-6.
 ///
-/// Faces: the tube's outside, top, bottom, the bore's wall and floor, the groove's floor, the
-/// two ends of its top outside the roof, its two radial ends, its n chord walls, and the roof's
-/// cone, bottom and two ends: 14 + n.
+/// Counts, with the corners C0..Cn of the chords at 5°, 5° + Δ, ..., 65°, the roof's ends at
+/// 10° and 60° inside the first and last chord (Δ > 5°), and every seam at 0°, outside both cuts:
+/// - faces: the tube's outside, top, bottom, the bore's wall and floor, the groove's floor, the
+///   two ends of its top outside the roof, its two radial ends, its n chord walls, and the roof's
+///   cone, bottom (the strip between the chords and the cone at z = 7.4) and two ends: 14 + n;
+/// - edges: the outside's two circles and seam, the bore's two circles and seam (6); the opening
+///   in the bore, round the groove's floor and ends, its top's two ends, the roof's ends and the
+///   cone (8); the groove floor's two radial edges and n chords (n + 2); the corners' uprights,
+///   C0 and Cn to z = 7.5, the n − 1 between to z = 7.4 (n + 1); the chords at z = 7.4 under the
+///   roof, two of them in part (n); the first and last chord at z = 7.5 outside it, and their
+///   uprights from 7.4 to 7.5 at the roof's ends (4); the cone's foot circle, and its line and
+///   the bottom's radial edge in each roof end (5); the line where each end of the groove's top
+///   meets the roof end, and where it meets the groove's radial end (4): 3n + 30;
+/// - vertices: the seams' four ends on the circles, the opening's eight corners, the n + 1
+///   corners at z = 5, C0 and Cn at z = 7.5 and the n − 1 between at z = 7.4, the four where the
+///   roof's ends cross the first and last chord at z = 7.4 and 7.5, and the cone's foot at each
+///   roof end: 2n + 20.
+/// The cone only touches the corners: no vertex or edge is left on it there. With one shell of
+/// genus 0, and the top and the bore's wall each holding a second loop, V − E + F = 4.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_roof_cut_through_a_chorded_grooves_top_corners_a_hair_off_them_is_valid() {
@@ -2089,7 +2105,11 @@ fn a_roof_cut_through_a_chorded_grooves_top_corners_a_hair_off_them_is_valid() {
             let report = c.check(CheckLevel::All).unwrap();
             assert!(report.is_valid(), "{n} chords, d {d}: {}", report.text);
             assert_eq!(c.solid_count().unwrap(), 1, "{n} chords, d {d}");
-            assert_eq!(c.counts().unwrap()[0], 14 + n, "{n} chords, d {d}");
+            assert_eq!(
+                c.counts().unwrap(),
+                [14 + n, 3 * n + 30, 2 * n + 20],
+                "{n} chords, d {d}"
+            );
             let antiderivative = |u: f64| (u * u * u / 3.0 - 225.0 * u) / 2.0;
             let want = PI * (400.0 * 18.0 - 225.0 * 15.0)
                 - 2.5 * (n as f64 * 162.0 * det::sin(delta) - 112.5 * PI / 3.0)
