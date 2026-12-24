@@ -1013,17 +1013,45 @@ fn a_lofted_shell_whose_edge_steps_sideways_builds() {
     quarters_are_alike(&[&round[..], &both.map(|(t, whole)| (BOTH_ENDS, t, whole))].concat());
 }
 
-/// #34749: the dome of #25995, hollowed at walls about as thick as its foot is high. The dome is a
-/// loft through 15 arches, each a cosine from its ridge down to a straight foot 3 mm high. On the
-/// inset of that low strip the wall takes 3 mm at the bottom and less at the curved side, which
-/// leans: about a 3 mm wall the inset closes along one part of the strip and stays open along the
-/// rest, and its loop crossed itself where the two parts meet. From 2.999 mm up every wall was
-/// refused with the wide end or the narrow one open, and 2.999 and 4 mm with the bottom open. The
-/// strip is now split where its inset closes (`closing_strips`), and the closed part gets no face.
+/// A point of each face the dome of #25995 is opened at: its wide end, its narrow end, its bottom.
+const WIDE_END: [f64; 3] = [182.0, 0.0, -7.87];
+const NARROW_END: [f64; 3] = [0.0, 0.0, -8.3];
+const BOTTOM: [f64; 3] = [168.27, 8.17, -20.0];
+
+/// #34749: the dome of #25995, hollowed. The dome is a loft through 15 arches, each a cosine from
+/// its ridge down to a straight foot 3 mm high. `main` refuses these walls: 2 and 2.9 mm with the
+/// wide end open, 1 mm with the narrow end open, and 2.999 and 4 mm with the bottom open. The last
+/// two stand for one branch of an intersection traced twice, which was taken for two.
+///
+/// From 2.999 mm up with an end open the inset of the foot closes along a part of its length:
+/// [`the_dome_of_25995_shells_at_every_wall`].
+///
+/// The shells run as they do in the app for a design with "Certify geometry" off, the setting of a
+/// new design. With it on the offset of the dome's roof is not proved within its bound, at any of
+/// these walls and at thinner ones, and the shell is refused (on `main` as well).
+#[test]
+fn the_dome_of_25995_shells() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        shell_the_dome(&[
+            (WIDE_END, 2.0, 81_123.140, 15),
+            (WIDE_END, 2.9, 115_475.059, 15),
+            (NARROW_END, 1.0, 42_082.184, 15),
+            (BOTTOM, 2.999, 82_459.756, 15),
+            (BOTTOM, 4.0, 107_989.483, 15),
+        ]);
+    });
+}
+
+/// #39522: the dome of [`the_dome_of_25995_shells`] with an end open, at walls about as thick as its
+/// foot is high. On the inset of that low strip the wall takes 3 mm at the bottom and less at the
+/// curved side, which leans: about a 3 mm wall the inset closes along one part of the strip and
+/// stays open along the rest, and its loop crossed itself where the two parts meet. From 2.999 mm up
+/// every wall was refused. The strip is now split where its inset closes (`closing_strips`), and the
+/// closed part gets no face.
 ///
 /// The walls stand for the measures behind that, each of which fails without its own: the split
 /// and its corner (3.5 mm, both ends), a closed part that ends in a sliver (2.999 mm, narrow end),
-/// one branch traced twice (2.9999 mm, wide end; 2.999 and 4 mm, bottom).
+/// one branch traced twice (2.9999 mm, wide end).
 ///
 /// With the wide end open the strip closes from both its ends as the wall grows, and is open in the
 /// middle alone from 3.4 mm to about 3.65: a lens on each side, 0.23 mm high at 3.4 mm. The shell has
@@ -1033,17 +1061,22 @@ fn a_lofted_shell_whose_edge_steps_sideways_builds() {
 ///
 /// Each volume was checked against the area of the inner walls: from one wall to the next it grows
 /// by that area times the step, to 0.3 mm^3 over a step of 0.25 mm.
-///
-/// The shells run as they do in the app for a design with "Certify geometry" off, the setting of a
-/// new design. With it on the offset of the dome's roof is not proved within its bound, at any of
-/// these walls and at thinner ones, and the shell is refused (on `main` as well).
 #[test]
 fn the_dome_of_25995_shells_at_every_wall() {
-    solidcraft_kernel::rigor::following_designs(shell_the_dome_at_every_wall);
+    solidcraft_kernel::rigor::following_designs(|| {
+        shell_the_dome(&[
+            (WIDE_END, 2.9999, 119_206.575, 15),
+            (WIDE_END, 3.5, 137_643.329, 15),
+            (WIDE_END, 3.75, 146_710.083, 13),
+            (NARROW_END, 2.999, 120_940.448, 15),
+            (NARROW_END, 3.5, 139_618.578, 15),
+        ]);
+    });
 }
 
-/// [`the_dome_of_25995_shells_at_every_wall`].
-fn shell_the_dome_at_every_wall() {
+/// Builds the dome of #25995 and shells it once for each of `walls`: the face it is opened at, the
+/// wall in mm, and the volume and the number of faces of the shell.
+fn shell_the_dome(walls: &[([f64; 3], f64, f64, usize)]) {
     // each arch's half width, foot, ridge and half width at the bottom, 13 mm apart
     const ARCHES: [[f64; 4]; 15] = [
         [19.0, -1.0, 5.0, 19.0],
@@ -1082,18 +1115,8 @@ fn shell_the_dome_at_every_wall() {
     run(&mut s, "solid.loft", json!({"sections": sections, "body_name": "Dome"}));
     let whole = volume(&s);
     assert!((whole - 512_638.887).abs() < 0.001, "the dome holds {whole}");
-    let (wide, narrow, bottom) = ([182.0, 0.0, -7.87], [0.0, 0.0, -8.3], [168.27, 8.17, -20.0]);
-    let walls = [
-        (wide, 2.9999, 119_206.575, 15),
-        (wide, 3.5, 137_643.329, 15),
-        (wide, 3.75, 146_710.083, 13),
-        (narrow, 2.999, 120_940.448, 15),
-        (narrow, 3.5, 139_618.578, 15),
-        (bottom, 2.999, 82_459.756, 15),
-        (bottom, 4.0, 107_989.483, 15),
-    ];
     let mut failures = Vec::new();
-    for (open, t, want, faces) in walls {
+    for &(open, t, want, faces) in walls {
         let shell = json!({"body": "Dome", "faces": [open], "thickness": format!("{t} mm"), "direction": "inside", "tangent_chain": true});
         if let Err(e) = s.execute("solid.shell", &shell) {
             failures.push(format!("{t} mm open at {open:?}: refused: {e}"));
