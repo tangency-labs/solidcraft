@@ -3498,21 +3498,36 @@ struct StraightSeam {
     normal: Vec3,
 }
 
-/// The constant unit normal of `face` along the straight segment `[a, b]` when `face` is a plane
-/// or a circular cylinder whose generator `[a, b]` is, else `None`.
-fn constant_normal_along_line(
-    k: &Kernel,
+/// Certified unit normal and angular-spread upper bound `(n_ref, spread)` for `face` over the
+/// straight segment `[a, b]`: for every `p(t) = (1 - t) a + t b`, `t ∈ [0, 1]`, the surface
+/// normal `n(t)` is proved to lie within angle `spread` of `±n_ref`.
+///
+/// Restricted to exact analytic geometry whose normal variation along a line segment is known
+/// without sampling:
+/// - `SurfaceKind::Plane`: constant normal everywhere (`spread = gamma(16)` for unitization).
+/// - `Support::Cylinder`: the radial projection `r(t) = (1 - t) r_a + t r_b` sweeps monotonically
+///   between `n_a = r_a / |r_a|` and `n_b = r_b / |r_b|` when `r_a · r_b > 0`, so every `n(t)`
+///   lies within `0.5 * ∠(n_a, n_b)` of the midpoint direction `n_mid = (n_a + n_b).unitize()`,
+///   plus the floating-point rounding bound on `r_a`, `r_b`, and unitization.
+fn certified_normal_along_line(
     target: &Brep,
     face: FaceId,
     a: Point3,
     b: Point3,
     tolerance: f64,
-) -> Result<Option<Vec3>> {
+) -> Result<Option<(Vec3, f64)>> {
+    use crate::math::det;
+    use crate::nurbs::math::gamma;
+
     if !tolerance.is_finite() || tolerance < 0.0 {
         return Ok(None);
     }
-    if let Some(n) = crate::blend::carried_face::plane_normal(k, target, face, tolerance)? {
-        return Ok(Some(n));
+    if let Some(SurfaceKind::Plane(plane)) = target.face(face)?.surface.as_ref().map(Surface::kind)
+    {
+        let Ok(n) = plane.position().z_axis().unitize() else {
+            return Ok(None);
+        };
+        return Ok(Some((n, gamma(16))));
     }
     let Some(Support::Cylinder(origin, axis, radius)) = support_of(target, face)? else {
         return Ok(None);
@@ -3525,24 +3540,38 @@ fn constant_normal_along_line(
     };
     let ra = (a - origin) - axis * (a - origin).dot(axis);
     let rb = (b - origin) - axis * (b - origin).dot(axis);
-    if !((ra.length() - radius).abs() <= tolerance
+    let r_min = radius - tolerance;
+    if !(r_min > 0.0
+        && (ra.length() - radius).abs() <= tolerance
         && (rb.length() - radius).abs() <= tolerance
-        && (rb - ra).length() <= tolerance)
+        && (rb - ra).length() <= tolerance
+        && ra.dot(rb) > 0.0)
     {
         return Ok(None);
     }
     let (Ok(na), Ok(nb)) = (ra.unitize(), rb.unitize()) else {
         return Ok(None);
     };
-    let diff = (na - nb).length();
-    if !diff.is_finite() || diff > ANG_TOL_RAD {
+    let dot_ab = na.dot(nb);
+    if !(dot_ab.is_finite() && dot_ab > 0.0) {
         return Ok(None);
     }
-    Ok(Some(na))
+    let Ok(n_mid) = (na + nb).unitize() else {
+        return Ok(None);
+    };
+    let theta_ab = det::atan2(na.cross(nb).length(), dot_ab);
+    let scale = a.length() + b.length() + origin.length();
+    let eps_r = gamma(16) * scale;
+    let spread = 0.5 * theta_ab + 2.0 * eps_r / r_min + gamma(16);
+    if !spread.is_finite() || spread > ANG_TOL_RAD {
+        return Ok(None);
+    }
+    Ok(Some((n_mid, spread)))
 }
 
 /// The endpoints and constant tangent normal along a straight edge `seam` shared by `face` and
-/// `other`, when either face is a plane or a circular cylinder whose generator `seam` is.
+/// `other` for an explicitly transferred contact, when either face is planar (within `tolerance`)
+/// or a circular cylinder whose generator `seam` is.
 fn straight_seam_normal(
     k: &Kernel,
     target: &Brep,
@@ -3563,9 +3592,15 @@ fn straight_seam_normal(
         return Ok(None);
     }
     let tol = tolerance.max(edge_tol);
-    let normal = match constant_normal_along_line(k, target, other, a, b, tol)? {
+    let normal = match crate::blend::carried_face::plane_normal(k, target, other, tol)? {
         Some(n) => Some(n),
-        None => constant_normal_along_line(k, target, face, a, b, tol)?,
+        None => match certified_normal_along_line(target, other, a, b, tol)? {
+            Some((n, _)) => Some(n),
+            None => match crate::blend::carried_face::plane_normal(k, target, face, tol)? {
+                Some(n) => Some(n),
+                None => certified_normal_along_line(target, face, a, b, tol)?.map(|(n, _)| n),
+            },
+        },
     };
     Ok(normal.map(|normal| StraightSeam {
         edge: seam,
@@ -3574,9 +3609,10 @@ fn straight_seam_normal(
     }))
 }
 
-/// The unique straight tangent edge shared by `face` and `other` when both faces have a constant
-/// unit normal along the whole chord (each a plane, or a circular cylinder whose generator the
-/// edge is) and those normals agree within [`ANG_TOL_RAD`], ignoring any `Kernel::rolled_creases`
+/// The unique straight tangent edge shared by `face` and `other` when both faces have certified
+/// normal bounds along the whole chord (`SurfaceKind::Plane` or `Support::Cylinder`) and their
+/// worst-case normal angle over the entire chord (including each cylinder's normal spread and
+/// floating-point rounding) stays within [`ANG_TOL_RAD`], ignoring any `Kernel::rolled_creases`
 /// overrides. This certifies whole-chord tangency without sampling, so a short seam-split rail
 /// that rolled off `other` onto `face` can certify clearance from its trimmed tangent seam
 /// instead of `other`'s tangent-continued surface (#35695).
@@ -3587,6 +3623,9 @@ fn unique_straight_tangent_seam(
     other: FaceId,
     tolerance: f64,
 ) -> Result<Option<StraightSeam>> {
+    use crate::math::det;
+    use crate::nurbs::math::gamma;
+
     let mut found = None;
     for e in face_p4::edges(target, face, None, false, None)? {
         if edge::faces(target, e, None)?.contains(&other) {
@@ -3611,14 +3650,15 @@ fn unique_straight_tangent_seam(
         return Ok(None);
     }
     let tol = tolerance.max(edge_tol);
-    let (Some(n_face), Some(n_other)) = (
-        constant_normal_along_line(k, target, face, a, b, tol)?,
-        constant_normal_along_line(k, target, other, a, b, tol)?,
+    let (Some((n_face, spread_face)), Some((n_other, spread_other))) = (
+        certified_normal_along_line(target, face, a, b, tol)?,
+        certified_normal_along_line(target, other, a, b, tol)?,
     ) else {
         return Ok(None);
     };
-    let sin_turn = n_face.cross(n_other).length();
-    if !sin_turn.is_finite() || sin_turn > crate::math::det::sin(ANG_TOL_RAD) {
+    let base_angle = det::atan2(n_face.cross(n_other).length(), n_face.dot(n_other).abs());
+    let total_angle = base_angle + spread_face + spread_other + gamma(16);
+    if !total_angle.is_finite() || total_angle > ANG_TOL_RAD {
         return Ok(None);
     }
     Ok(Some(StraightSeam {
@@ -4837,8 +4877,7 @@ mod tests {
                 )
             })
             .unwrap();
-        let n = constant_normal_along_line(
-            &k,
+        let (n, spread) = certified_normal_along_line(
             &cyl,
             cyl_face,
             Point3::new(5.0, 0.0, 0.0),
@@ -4848,9 +4887,9 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!((n - Vec3::X).length() < 1e-12, "got {n:?}");
+        assert!(spread < 1e-10, "spread {spread}");
         // Tilted chord (not parallel to cylinder axis) is rejected.
-        assert!(constant_normal_along_line(
-            &k,
+        assert!(certified_normal_along_line(
             &cyl,
             cyl_face,
             Point3::new(5.0, 0.0, 0.0),
@@ -4860,8 +4899,7 @@ mod tests {
         .unwrap()
         .is_none());
         // Off-cylinder straight line is rejected.
-        assert!(constant_normal_along_line(
-            &k,
+        assert!(certified_normal_along_line(
             &cyl,
             cyl_face,
             Point3::new(4.0, 0.0, 0.0),
@@ -4871,8 +4909,7 @@ mod tests {
         .unwrap()
         .is_none());
         // NaN tolerance is rejected.
-        assert!(constant_normal_along_line(
-            &k,
+        assert!(certified_normal_along_line(
             &cyl,
             cyl_face,
             Point3::new(5.0, 0.0, 0.0),
@@ -5318,5 +5355,161 @@ mod tests {
             true,
         )
         .unwrap());
+    }
+
+    /// Regression test for `#35695` review: `unique_straight_tangent_seam` rejects (1) a
+    /// near-planar non-planar B-spline face (within distance tolerance of a plane, but not
+    /// `SurfaceKind::Plane`), and (2) a slightly tilted cylinder whose normal matches the plane
+    /// within `ANG_TOL_RAD` at one end of the seam while rotating past `ANG_TOL_RAD` at the other.
+    #[test]
+    fn unique_straight_tangent_seam_rejects_near_planar_bspline_and_tilted_cylinder_chord() {
+        use crate::eval::Frame;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::prism::extrude::extrude_region;
+        use crate::prism::profile::{Loop2, Region2, Seg2};
+        use crate::surface::cone::Cone;
+        use std::f64::consts::PI;
+
+        let mut k = Kernel::default();
+        let frame = Frame {
+            origin: [0.0; 3],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        };
+        let radius = 10.0_f64;
+        let region = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Line {
+                        a: Point2::new(-10.0, 0.0),
+                        b: Point2::new(0.0, 0.0),
+                    },
+                    Seg2::Arc {
+                        center: Point2::new(0.0, radius),
+                        radius,
+                        start: -0.5 * PI,
+                        sweep: 0.5 * PI,
+                    },
+                    Seg2::Line {
+                        a: Point2::new(radius, radius),
+                        b: Point2::new(-10.0, radius),
+                    },
+                    Seg2::Line {
+                        a: Point2::new(-10.0, radius),
+                        b: Point2::new(-10.0, 0.0),
+                    },
+                ],
+            },
+            holes: Vec::new(),
+        };
+        let target = extrude_region(&mut k, &frame, &region, 0.0, 10.0).unwrap();
+        let mut plane_face = None;
+        let mut cyl_face = None;
+        for f in target.faces().ids() {
+            if let Some(Support::Cylinder(_, _, r)) = support_of(&target, f).unwrap() {
+                if (r - radius).abs() < 1e-3 {
+                    cyl_face = Some(f);
+                }
+            } else if let Some(SurfaceKind::Plane(p)) =
+                target.face(f).unwrap().surface.as_ref().map(Surface::kind)
+            {
+                let pos = p.position();
+                if pos.origin().y.abs() < 1e-6 && pos.z_axis().y.abs() > 0.99 {
+                    plane_face = Some(f);
+                }
+            }
+        }
+        let plane_face = plane_face.unwrap();
+        let cyl_face = cyl_face.unwrap();
+
+        // Baseline: exact analytic plane + aligned cylinder generator certifies.
+        assert!(
+            unique_straight_tangent_seam(&k, &target, cyl_face, plane_face, 1e-3)
+                .unwrap()
+                .is_some()
+        );
+
+        // Case 1: replace the plane with a near-planar B-spline (y = 1e-6 * u * v, well inside
+        // distance tolerance 1e-3 so `is_planar` accepts it, but not `SurfaceKind::Plane`).
+        let mut target_bspline = crate::topology::brep::p3::brep_copy(&mut k, &target).unwrap();
+        let pw = vec![
+            vec![
+                CPoint::new(-10.0, 0.0, 0.0, NOW),
+                CPoint::new(-10.0, 0.0, 10.0, NOW),
+            ],
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, NOW),
+                CPoint::new(0.0, 1e-6, 10.0, NOW),
+            ],
+        ];
+        let bspline = Surface::from(
+            BSplineSurface::from_data(
+                1,
+                1,
+                1,
+                1,
+                3,
+                3,
+                &pw,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let dom = bspline.natural_uv_domain_with_nurb(&k).unwrap();
+        replace_face_surface(&mut target_bspline, plane_face, bspline, dom);
+        assert!(
+            crate::blend::carried_face::plane_normal(&k, &target_bspline, plane_face, 1e-3)
+                .unwrap()
+                .is_some(),
+            "premise: distance-tolerant plane_normal accepts the near-planar B-spline"
+        );
+        assert!(
+            unique_straight_tangent_seam(&k, &target_bspline, cyl_face, plane_face, 1e-3)
+                .unwrap()
+                .is_none(),
+            "near-planar non-planar B-spline must be rejected"
+        );
+
+        // Case 2: tilt the cylinder axis slightly in XZ so at z = 0 the cylinder normal differs
+        // from -Y by 0.5 * ANG_TOL_RAD (passing a single-end check), while at z = 10 it rotates
+        // to 1.2 * ANG_TOL_RAD > ANG_TOL_RAD (with radial drift still within tolerance).
+        let mut target_tilted = target;
+        let alpha = 0.5 * ANG_TOL_RAD;
+        let d_theta = 0.7 * ANG_TOL_RAD;
+        // Place axis origin at (R * sin(alpha), R * cos(alpha), 0) and tilt axis along -X by
+        // slope = R * d_theta / 10 so at z = 0: ra = (-R sin(alpha), -R cos(alpha), 0) -> angle
+        // alpha; at z = 10: rb shifts in x by +R * d_theta -> angle ~ alpha + d_theta = 1.2 * ANG_TOL_RAD.
+        let origin = Point3::new(
+            radius * crate::math::det::sin(alpha),
+            radius * crate::math::det::cos(alpha),
+            0.0,
+        );
+        let slope = radius * d_theta / 10.0;
+        let axis = Vec3::new(slope, 0.0, 1.0).unitize().unwrap();
+        let x_ref = Vec3::new(1.0, 0.0, -slope).unitize().unwrap();
+        let cyl_pos = Axis2Placement::new(origin, x_ref, axis.cross(x_ref).unitize().unwrap());
+        let tilted_cyl =
+            Surface::from(Cone::create_canonical_cylinder(&k, &cyl_pos, radius).unwrap());
+        let tilted_dom = tilted_cyl.natural_uv_domain_with_nurb(&k).unwrap();
+        replace_face_surface(&mut target_tilted, cyl_face, tilted_cyl, tilted_dom);
+        let tol = 0.05; // generous radial tolerance so endpoint radial checks pass
+                        // Premise: endpoint z=0 normal is within ANG_TOL_RAD of Y, while z=10 rotates past it.
+        let ra = (Point3::new(0.0, 0.0, 0.0) - origin)
+            - axis * (Point3::new(0.0, 0.0, 0.0) - origin).dot(axis);
+        let rb = (Point3::new(0.0, 0.0, 10.0) - origin)
+            - axis * (Point3::new(0.0, 0.0, 10.0) - origin).dot(axis);
+        let na = ra.unitize().unwrap();
+        let nb = rb.unitize().unwrap();
+        assert!(na.cross(Vec3::Y).length() < 0.6 * ANG_TOL_RAD);
+        assert!(nb.cross(Vec3::Y).length() > 1.1 * ANG_TOL_RAD);
+        assert!(
+            unique_straight_tangent_seam(&k, &target_tilted, cyl_face, plane_face, tol)
+                .unwrap()
+                .is_none(),
+            "tilted cylinder chord exceeding ANG_TOL_RAD at one end must be rejected"
+        );
     }
 }
