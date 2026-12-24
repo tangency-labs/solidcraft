@@ -1,1 +1,0 @@
-blend: an edge along which two faces cross again within the tolerance, so that no point of it shows a side, is read after the others: a cylinder whose wall leaves a block's side in a hairpin at most 0.00003 deep is cut to the block, where Intersect gave the whole cylinder (#38675)

@@ -68,10 +68,6 @@
 //! material just inside that wall (`strip_region`), at a common edge before the radial sector
 //! and among the remaining faces before the edge points (docs/booleans.md §6). So does the band
 //! between the two circles two coaxial surfaces of revolution cross in (#29896, #34750).
-//! Not upstream (solidcraft#38675): a common edge along which the faces part by less than the
-//! tolerance and cross again is read after the others (`settle_crossed_back`): its radial
-//! sector is as likely the wrong side as the right one, and the first class a face gets floods
-//! every face joined to it.
 //! Own design, not upstream: in step 6 a region that a deleted face joins to another, neither
 //! with merge data (no face of the other body was copied into them, as when a union fills a
 //! void exactly), takes the class a deleted face has on both sides ([`deleted_face_sides`]);
@@ -521,20 +517,6 @@ struct Faces {
     /// Not upstream (#21931): each face of the other body that [`resolve_tangent_patches`]
     /// kept, with its partner face in the primary, for [`kept_patch_region`].
     kept_patches: Vec<(FaceId, FaceId)>,
-    /// Not upstream (solidcraft#38675): the edge uses left out because their radial sector was
-    /// read past a second crossing, for [`settle_crossed_back`].
-    crossed_back: Vec<CrossedBack>,
-}
-
-/// An edge use at a common edge whose radial sector does not say on which side its face lies
-/// ([`edge::RadialSector::crossed_back`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CrossedBack {
-    /// The common edge in the primary operand, and its mate in the other.
-    edges: (EdgeId, EdgeId),
-    /// The edge use, of the other operand when `reverse`, else of the primary.
-    edgeuse: crate::topology::EdgeuseId,
-    reverse: bool,
 }
 
 /// Not upstream (#17118): a face found coincident at a common edge with a face of the other
@@ -1774,8 +1756,6 @@ fn remate_edges_beside(
 
 // One direction of the common-edge face classification. Coincidence is always
 // recorded primary-to-other, including when reached from an other edge use.
-// An edge use whose sector was read past a second crossing is put aside in
-// `faces.crossed_back`; with `only`, that edge use alone is read and its sector believed.
 fn classify_edge_faces(
     kernels: &mut BooleanKernels<'_>,
     primary: &mut Brep,
@@ -1788,7 +1768,6 @@ fn classify_edge_faces(
     edge_id: EdgeId,
     other_edge: EdgeId,
     reverse: bool,
-    only: Option<crate::topology::EdgeuseId>,
     faces: &mut Faces,
 ) -> Result<bool> {
     let edgeuses = if reverse {
@@ -1797,9 +1776,6 @@ fn classify_edge_faces(
         edge::edgeuses(primary, edge_id, None, None)?
     };
     for &edgeuse in edgeuses.iter().step_by(2) {
-        if only.is_some_and(|only| only != edgeuse) {
-            continue;
-        }
         let (source, source_marks, source_k, mark) = if reverse {
             (&*other, &state.other_marks, kernels.other(), marks.1)
         } else {
@@ -2246,26 +2222,6 @@ fn classify_edge_faces(
             {
                 continue;
             }
-            // Not upstream (solidcraft#38675): a sector read past a second crossing may be the
-            // wrong side, and would flood the whole of a wall that crosses the other body
-            // clearly elsewhere. The face is left to its other common edges first.
-            if sector.crossed_back
-                && only.is_none()
-                && matches!(
-                    operation,
-                    BooleanOperation::Union
-                        | BooleanOperation::Difference
-                        | BooleanOperation::Intersection
-                        | BooleanOperation::Slice
-                )
-            {
-                faces.crossed_back.push(CrossedBack {
-                    edges: (edge_id, other_edge),
-                    edgeuse,
-                    reverse,
-                });
-                continue;
-            }
             // Not upstream (#20838): a lamina edge of the slicing sheet (an edge of the sheet
             // lying in a face or on an edge of the body) has one sector, the whole turn round
             // the edge from one side of the sheet to the other, so the body's faces on both
@@ -2364,199 +2320,6 @@ fn classify_edge_faces(
         } else {
             return Err(SolidError::boolean(OP, BooleanFailure::NoRadialEdgeUse));
         }
-    }
-    Ok(true)
-}
-
-/// Not upstream (solidcraft#38675): classifies the faces [`classify_edge_faces`] put aside at an
-/// edge whose sector was read past a second crossing, once every other common edge has been read.
-///
-/// A cylinder of radius r whose wall leaves a flat side at a small angle α along its axis crosses
-/// that side in a hairpin, `w = sqrt(2 r α z)` to either side of its middle line at `z` from its
-/// tip, and between the branches the two part by `w² / (2 r) = α z`. With r = 4.5, α = 1.0656e-5
-/// and a hairpin 2.6 long that is 2.8e-5 at the most, at the open end. On an arc whose parameter
-/// runs evenly in w, the outermost of the ten points an edge is read at lie at 9/11 of its width,
-/// where the two part by (9/11)² of that, 1.9e-5: under 2e-5, two edge tolerances of 1e-5, at
-/// every point. Read there, the wall outside the block was taken for the wall inside it, and an
-/// Intersect kept the whole cylinder. The same wall crosses the block's top and bottom at right
-/// angles, and those edges say where it lies.
-///
-/// So most faces put aside have a class by now, from an edge that shows it. For one that has
-/// none, a point of its flood set clear of the other operand's boundary decides
-/// ([`flood_class_by_point`]). Where no point is clear either, the edge's own sector stands, as
-/// it always did: two walls that only touch along their whole length end here, and theirs is
-/// the right side.
-///
-/// Returns whether the topology is as it was, as [`classify_edge_faces`].
-///
-/// # Errors
-///
-/// Those of [`classify_edge_faces`] and of the flood's traversal.
-fn settle_crossed_back(
-    kernels: &mut BooleanKernels<'_>,
-    primary: &mut Brep,
-    other: &mut Brep,
-    attributes: &mut AttributeStore,
-    state: &mut ManifoldState,
-    intersector: &mut impl ManifoldIntersector,
-    operation: BooleanOperation,
-    marks: (MarkType, MarkType),
-    faces: &mut Faces,
-) -> Result<bool> {
-    for aside in std::mem::take(&mut faces.crossed_back) {
-        if flood_class_by_point(
-            kernels, primary, other, state, operation, marks, aside, faces,
-        )? {
-            continue;
-        }
-        if !classify_edge_faces(
-            kernels,
-            primary,
-            other,
-            attributes,
-            state,
-            intersector,
-            operation,
-            marks,
-            aside.edges.0,
-            aside.edges.1,
-            aside.reverse,
-            Some(aside.edgeuse),
-            faces,
-        )? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// Not upstream (solidcraft#38675): gives the flood set of the face at `aside` the class of one of
-/// its points, and returns whether the face has a class now. The set meets no common edge but at
-/// its rim, so where the common edges cut the boundary through it lies on one side of the other
-/// operand, and any point of it more than the edge's tolerance off that operand's boundary shows
-/// which. Tried are a point of each edge inside the set, then one inside each of its faces.
-/// `false`, with nothing changed, for an open intersection loop (the set may lie on both sides),
-/// for a slice (a sheet has no inside), and where no point is clear of the boundary.
-///
-/// # Errors
-///
-/// The B-rep walks'; unported dependencies and cancellations of the classifications.
-fn flood_class_by_point(
-    kernels: &BooleanKernels<'_>,
-    primary: &mut Brep,
-    other: &mut Brep,
-    state: &mut ManifoldState,
-    operation: BooleanOperation,
-    marks: (MarkType, MarkType),
-    aside: CrossedBack,
-    faces: &mut Faces,
-) -> Result<bool> {
-    let CrossedBack {
-        edges: (edge_id, other_edge),
-        edgeuse,
-        reverse,
-    } = aside;
-    let tau = primary.edge(edge_id)?.tolerance + other.edge(other_edge)?.tolerance;
-    let (source, opposite, source_marks, source_k, opposite_k, mark) = if reverse {
-        (
-            &*other,
-            &mut *primary,
-            &mut state.other_marks,
-            kernels.other(),
-            &*kernels.primary,
-            marks.1,
-        )
-    } else {
-        (
-            &*primary,
-            &mut *other,
-            &mut state.primary_marks,
-            &*kernels.primary,
-            kernels.other(),
-            marks.0,
-        )
-    };
-    let Some(face_id) = eu::face(source, edgeuse)? else {
-        return Ok(false);
-    };
-    if source_marks.is_marked(source_k, Entity::Face(face_id), mark) {
-        return Ok(true);
-    }
-    if !state.intersection_loop_closed
-        || !matches!(
-            operation,
-            BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
-        )
-    {
-        return Ok(false);
-    }
-    // The walk marks what it visits: on a copy, which replaces the marks once a point decides.
-    let mut walked = source_marks.clone();
-    let mut collected = Vec::new();
-    let mut inner_edges = Vec::new();
-    traverser::collect_faces(
-        source_k,
-        source,
-        &mut walked,
-        Some(face_id),
-        mark,
-        &mut collected,
-        Some(&mut inner_edges),
-        None,
-    )?;
-    let query = BrepQuery::of_brep(opposite);
-    let mut class_at = |point: Point3| -> Result<Option<bool>> {
-        let Some(located) = ignored(p1::classify_point_editing_disabled(
-            opposite_k, &query, opposite, point, tau, true,
-        ))?
-        else {
-            return Ok(None);
-        };
-        if located.point_class() != PointClassType::Region {
-            return Ok(None);
-        }
-        let Some(EntityRef::Region(region)) = located.object() else {
-            return Ok(None);
-        };
-        Ok(decided_void(opposite, region)?
-            .and_then(|is_void| region_keep(operation, reverse, is_void, None)))
-    };
-    let mut class = None;
-    for &e in &inner_edges {
-        let inner = source.edge(e)?;
-        let Some(curve) = inner.curve.as_ref() else {
-            continue;
-        };
-        // the point of an edge `classify_remaining` reads
-        let at = inner.interval.evaluate(0.45678);
-        if let Some(point) = ignored(curve.evaluate_point(source_k, at))? {
-            class = class_at(point)?;
-        }
-        if class.is_some() {
-            break;
-        }
-    }
-    if class.is_none() {
-        for &f in &collected {
-            if let Some(point) = ignored(face::calculate_an_internal_point_snapshot(
-                source_k, source, f,
-            ))? {
-                class = class_at(point)?;
-            }
-            if class.is_some() {
-                break;
-            }
-        }
-    }
-    let Some(keep) = class else {
-        return Ok(false);
-    };
-    *source_marks = walked;
-    match (reverse, keep) {
-        (false, true) => faces.keep.extend(collected),
-        (false, false) => faces.delete.extend(collected),
-        (true, true) => faces.other_keep.extend(collected),
-        (true, false) => faces.other_delete.extend(collected),
     }
     Ok(true)
 }
@@ -4592,7 +4355,6 @@ fn editing_stages(
         faces.delete.clear();
         faces.other_delete.clear();
         faces.tangent_patches.clear();
-        faces.crossed_back.clear();
         mark_common(
             kernels,
             primary,
@@ -4644,7 +4406,6 @@ fn editing_stages(
                 e,
                 oe,
                 false,
-                None,
                 faces,
             )? || !classify_edge_faces(
                 kernels,
@@ -4658,26 +4419,12 @@ fn editing_stages(
                 e,
                 oe,
                 true,
-                None,
                 faces,
             )? {
                 done = false;
                 break;
             }
         }
-        // Not upstream (solidcraft#38675): the edges that do not show a side, after those that do.
-        done = done
-            && settle_crossed_back(
-                kernels,
-                primary,
-                other,
-                attributes,
-                state,
-                intersector,
-                operation,
-                marks,
-                faces,
-            )?;
         if done {
             settled = true;
             break;

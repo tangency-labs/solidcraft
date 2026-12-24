@@ -210,19 +210,6 @@ hairpin, and where the crossing line's middle lay 0.013 mm from the hairpin's ot
 walls within 2e-5 between them, an Intersect kept the whole cylinder. The sector's region gives the
 class: `region_keep` reads its void flag.
 
-**An edge that shows no side is read last.** Where none of the ten points shows the faces more than
-the tolerance apart before they cross again, the sector may be either side
-(`RadialSector::crossed_back`): the right one for walls that touch, the wrong one for a hairpin that
-is shallow all along. A block's side leaning 1.07e-5 against a cylinder of radius 4.5 cuts its wall
-in a hairpin 2.6 long and at most 2.8e-5 deep, and the class read there flooded the whole wall
-outside the block. Union, difference, intersection and slice put such an edge use aside until the
-other common edges are read (`settle_crossed_back`): the same wall crosses the block's top and
-bottom at right angles, which settles it. A face that no other edge classifies takes the class of a
-point of its flood set that lies more than the two edges' tolerance off the other body
-(`flood_class_by_point`; only where the intersection loop is closed, §4.1, and not for a slice).
-Where no point is that clear either, the first reading stands: walls that touch along all their
-length end there.
-
 A sector whose faces coincide is the coincident case of §5.
 
 **Two edges at one place.** An operand can hold two edges between the same two vertices, each with
