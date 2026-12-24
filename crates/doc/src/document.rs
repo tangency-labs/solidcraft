@@ -4246,14 +4246,12 @@ pub enum FeatureKind {
         /// sections' planes, exactly, as a solid loft's.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sampled_ends: bool,
-        /// Sections on 3D sketch curves or a body's edges, with both ends g0 and no guide rails,
-        /// are sampled at stations into one blended face, as designs saved before #32055 (3D
-        /// sketch curves) and #36112 (a body's edges) built them, so their
+        /// Sections on 3D sketch curves, with both ends g0 and no guide rails, are sampled at
+        /// stations into one blended face, as designs saved before #32055 built them, so their
         /// result and what refers to its faces and edges stay as they were
-        /// (`format/v95/surface-loft-sampled-sections.rs`,
-        /// `format/pending/surface-loft-edge-sections.rs`). Off for a new surface loft and
+        /// (`format/pending/surface-loft-sampled-sections.rs`). Off for a new surface loft and
         /// after any redefine: the loft then runs through the sections' own curves, exactly, as
-        /// one with guide rails always did. Closed 3D sketch sections, which the blend never built, are
+        /// one with guide rails always did. Closed sections, which the blend never built, are
         /// lofted exactly whatever it says (#32025).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sampled_sections: bool,
