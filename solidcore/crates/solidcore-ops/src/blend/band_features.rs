@@ -16,6 +16,11 @@
 //! of a short boss and not its far side (solidcraft#36825). The round is made as before; a probe
 //! that changed side means the island, or a piece of it, was lost.
 //!
+//! A round of concave edges reads those of a solid boss alone, on its far face's rim and a little
+//! inside. Such a round only adds material, so where one of them reads outside afterwards, the body
+//! as it was is joined to the rounded one, which gives the piece back (solidcraft#38335). The joined
+//! body is held to the blend's own result contract.
+//!
 //! A concave edge's chamfer that lost one is made once more with the kernel keeping what stands
 //! in the fill ([`with_features_kept_in_fills`]): the boss stands out of it, the hole runs on up
 //! through it. Refused only where that does not build either, or still loses one. A round that
@@ -35,10 +40,13 @@ use solidcore::blend::band_islands::{
 use solidcore::blend::fillet_executive::session::{
     noting_narrow_rims, with_features_kept_in_fills,
 };
+use solidcore::blend::fillet_solver::p5::is_concave_edge;
+use solidcore::geom::attribute::{Attribute, AttributeHandle, Behavior};
 use solidcore::query::api_queries::face_get_boundary_loops;
 use solidcore::topology::{edge, EdgeId};
-use solidcore::{Brep, Kernel};
+use solidcore::{Brep, EntityRef, Kernel};
 
+use super::{BlendOptions, TurnMade, TURN_MADE_ID};
 use crate::body::Body;
 use crate::{Error, Order, PointClass, Result};
 
@@ -115,7 +123,7 @@ pub fn lost_beside(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Ok(None) | Err(_) => return Ok(None),
     };
-    let watched = watch(&copy, islands, chamfer)?;
+    let watched = watch(&copy, islands, chamfer, false)?;
     let closed = if chamfer {
         closed(made, &watched, &over(made, &watched)?)?
     } else {
@@ -157,6 +165,10 @@ pub(super) fn round_bands(
     Ok(bands)
 }
 
+/// What gives the body a round was made from back what the round lost of it: given that body, the
+/// rounded one and the round's result, which it rewrites for the body it returns.
+pub(super) type GiveBack<'a, T> = dyn Fn(&Body, &Body, &mut T) -> Result<Option<Body>> + 'a;
+
 /// A blend of `edges` (indices in `order.edges`, or in `body`'s own list with no order), its
 /// bands as `bands` reads them for the picked edges on a copy of the body (given with its
 /// order), refused where it would lose a hole or a boss inside them ([`self`]): `None`
@@ -170,7 +182,9 @@ pub(super) fn round_bands(
 /// a probe read on the other side was lost, or a piece of it. In a fill the blend is then made
 /// again keeping it; if that is refused, or loses one too, or the band is a convex edge's, the
 /// blend is refused ([`Error::BandFeatureLost`]) and the body left as it was. A probe read On,
-/// or one that cannot be read, keeps the blend as main makes it. Otherwise the blend stands, its
+/// or one that cannot be read, keeps the blend as main makes it. With `give_back`, for a round
+/// ([`give_back()`]), a boss beside concave edges that lost only a piece gets it back, and is refused
+/// the same way where that fails. Otherwise the blend stands, its
 /// refusal included, and `body` holds it, installed only if nothing changed it meanwhile
 /// ([`Error::ChangedMeanwhile`]).
 ///
@@ -189,6 +203,7 @@ pub(super) fn round_over<T>(
         &[EdgeId],
     ) -> solidcore::Result<Option<Vec<BandSize>>>,
     normal: impl Fn(&Body, &Order) -> Result<T>,
+    give_back: Option<&GiveBack<'_, T>>,
 ) -> Result<Option<T>> {
     if LOSSES_UNREAD.with(std::cell::Cell::get) {
         return Ok(None);
@@ -212,9 +227,13 @@ pub(super) fn round_over<T>(
         return Ok(None);
     }
     // the search may fail where the blend would not: then the blend is made as before
-    let Ok((copy, input)) = body.copy_with_order(&order) else {
+    let Ok((copy, input, searched)) = body.copy_counted_with_order(&order) else {
         return Ok(None);
     };
+    #[cfg(test)]
+    if let Some(edit) = AFTER_SEARCH_COPY.with(std::cell::Cell::take) {
+        edit(body);
+    }
     let Ok(picks) = super::each_once(&input.edges, edges) else {
         return Ok(None);
     };
@@ -223,27 +242,37 @@ pub(super) fn round_over<T>(
             return Ok(None);
         };
         let picked: Vec<(EdgeId, BandSize)> = picks.iter().copied().zip(bands).collect();
+        // (an edge that cannot be read is taken as not concave: nothing is given back)
+        let pieces = give_back.is_some()
+            && picked
+                .iter()
+                .all(|&(e, _)| is_concave_edge(k, b, e).unwrap_or(false));
         let found = islands_in_band(k, b, &picked)?;
-        Ok((!found.is_empty()).then_some(found))
+        Ok((!found.is_empty()).then_some((found, pieces)))
     });
-    let islands = match islands {
-        Ok(Some(islands)) => islands,
+    let (islands, pieces) = match islands {
+        Ok(Some(found)) => found,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Ok(None) | Err(_) => return Ok(None),
     };
-    let watched = watch(&copy, islands, chamfer)?;
+    let watched = watch(&copy, islands, chamfer, pieces)?;
     if watched.probes.is_empty() {
         return Ok(None);
     }
     // the round as before, on a fresh copy (the search above may have built trims on its own),
     // and how often the body had been opened to change when it was taken
     let (plain, plain_order, seen) = body.copy_counted_with_order(&order)?;
+    // the probes, and what is given back below, are the searched copy's: of the same body only
+    if seen != searched {
+        return Err(Error::ChangedMeanwhile);
+    }
     // (what a blend thrown away again noted of its own is forgotten with it)
     let mut covers = Vec::new();
     let mut shut = Vec::new();
     let mut lost = None;
+    let mut whole = None;
     let made = noting_narrow_rims(|| {
-        let made = normal(&plain, &plain_order).map_err(Some)?;
+        let mut made = normal(&plain, &plain_order).map_err(Some)?;
         // a chamfer that covers a tube whole closes a blind bore in it too: a known fault, the
         // bore should run on up through it (solidcraft#38840)
         if chamfer {
@@ -251,13 +280,27 @@ pub(super) fn round_over<T>(
             shut = closed(&plain, &watched, &covers).map_err(Some)?;
         }
         lost = first_lost(&plain, &watched, &shut).map_err(Some)?;
-        if lost.is_some() {
+        let Some(gone) = lost else {
+            return Ok(made);
+        };
+        // a boss that lost only a piece gets it back, or the round is refused
+        let Some(give_back) = give_back.filter(|_| gone.piece) else {
+            return Err(None);
+        };
+        let Some(joined) = give_back(&copy, &plain, &mut made).map_err(Some)? else {
+            return Err(None);
+        };
+        if first_lost(&joined, &watched, &shut)
+            .map_err(Some)?
+            .is_some()
+        {
             return Err(None);
         }
+        whole = Some(joined);
         Ok(made)
     });
     let lost = match (made, lost) {
-        (Ok(made), _) => return install(body, &plain, seen, made),
+        (Ok(made), _) => return install(body, whole.as_ref().unwrap_or(&plain), seen, made),
         (Err(Some(e)), _) => return Err(e),
         (Err(None), Some(lost)) => lost,
         (Err(None), None) => return Ok(None),
@@ -300,6 +343,110 @@ pub(super) fn round_over<T>(
     })
 }
 
+/// Whether `joined`, the union of `parts`, has more volume than each of them, as it must where each
+/// holds some material that the other lacks: the round its fill, the body before it the piece
+/// given back: a join that came back without either is no union, though every probe of the pin
+/// may still read inside. `false` too
+/// where a volume cannot be measured. A loss smaller than the piece given back is not seen.
+///
+/// # Errors
+/// Those of a cancelled measurement, or one out of fuel.
+fn holds_more_than_each(joined: &Body, parts: [&Body; 2]) -> Result<bool> {
+    let volume = |b: &Body| match b.volume(1e-9) {
+        Ok(v) => Ok(Some(v)),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(_) => Ok(None),
+    };
+    let Some(whole) = volume(joined)? else {
+        return Ok(false);
+    };
+    for part in parts {
+        if volume(part)?.is_none_or(|v| v >= whole) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// `rounded` with what it lost of `before`, a body a round of concave edges was made from,
+/// joined back to it. `made`, the round's faces by index in `rounded`'s list, is rewritten for
+/// the joined body. `None` where the join fails, gives another number of solids, gives a body no
+/// larger than each of the two ([`holds_more_than_each`]), or gives one that is not what a blend of `before` under `options` must be ([`super::done`]): the round
+/// passed that before the join, which changed it.
+pub(super) fn give_back(
+    before: &Body,
+    rounded: &Body,
+    made: &mut Vec<usize>,
+    options: BlendOptions,
+) -> Result<Option<Body>> {
+    // the round's faces marked, to find them again after the join
+    crate::session::with_body("blend_band_features", rounded, |_, b| {
+        let faces = b.face_list().to_vec();
+        for &f in made.iter().filter_map(|&i| faces.get(i)) {
+            b.add_attribute(
+                EntityRef::Face(f),
+                Attribute::application(TURN_MADE_ID, Behavior::Copy, TurnMade),
+            )?;
+        }
+        Ok(())
+    })?;
+    let joined = match crate::boolean::union_copies(before, rounded) {
+        Ok(Some(joined)) => joined,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    if joined.solid_count()? != rounded.solid_count()?
+        || !holds_more_than_each(&joined, [rounded, before])?
+    {
+        return Ok(None);
+    }
+    let marked = crate::session::with_body("blend_band_features", &joined, |_, b| {
+        let mut found = Vec::new();
+        for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
+            let marks: Vec<AttributeHandle> = b
+                .entity_attributes(EntityRef::Face(f))
+                .iter()
+                .filter(|(_, a)| a.attribute_id() == TURN_MADE_ID)
+                .map(|&(h, _)| h)
+                .collect();
+            if !marks.is_empty() {
+                found.push(i);
+            }
+            for h in marks {
+                b.remove_attribute(EntityRef::Face(f), h)?;
+            }
+        }
+        Ok(found)
+    })?;
+    // a face that lies on the body as it was is not the round's, whatever mark the join left on
+    // it: a round that only adds material has its faces outside that body
+    let order = joined.own_order();
+    let mut own = Vec::new();
+    for i in marked {
+        if before.classify_point(joined.face_internal_point(&order, i)?)? == PointClass::Outside {
+            own.push(i);
+        }
+    }
+    *made = own;
+    let expect = crate::session::with_body("blend_band_features", before, |k, b| {
+        Ok(Ok::<_, Error>(
+            super::blend_expect(k, b, options.contract)?.judged_by(options.judge),
+        ))
+    })??;
+    let kept = crate::session::with_body("blend_band_features", &joined, |k, b| {
+        super::done(k, b, expect, options.contract)
+    })?;
+    Ok(kept.is_ok().then_some(joined))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// An edit of the body made once, right after [`round_over`] took the copy it searches, as
+    /// another thread's could be (unit tests only).
+    static AFTER_SEARCH_COPY: std::cell::Cell<Option<fn(&Body)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// A probe of an island in a band, the side it is on before the blend, and the middle of the
 /// island's rim.
 struct Watched {
@@ -316,6 +463,8 @@ struct Watched {
     /// stays empty with material at more than one in [`RUN_SHARE`] of them, shut in or let out at
     /// another angle.
     run: bool,
+    /// One of [`BandIsland::around`]: a boss with only such probes on the other side lost a piece.
+    piece: bool,
 }
 
 /// One in how many of the probes on a hole's run may meet material: a sliver along its wall, beside a
@@ -400,7 +549,7 @@ fn sides(body: &Body, points: &[[f64; 3]]) -> Result<Vec<Option<PointClass>>> {
 ///
 /// # Errors
 /// A classification's cancellation, and running out of fuel.
-fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> {
+fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool, pieces: bool) -> Result<Watch> {
     // all are read in one call: the body is prepared for classifying once, not once a probe
     let asked: Vec<[f64; 3]> = islands
         .iter()
@@ -414,7 +563,8 @@ fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> 
                     .chain(&run.past)
             });
             std::iter::once(&i.probe)
-                .chain(&i.around)
+                .chain(&i.within)
+                .chain(i.around.iter().filter(|_| pieces))
                 .chain(pockets)
                 .chain(&i.over)
                 .chain(below)
@@ -429,7 +579,12 @@ fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> 
     for (index, island) in islands.into_iter().enumerate() {
         let (at, fills) = (island.at, island.fills);
         let first = read.next().flatten();
-        let around: Vec<_> = read.by_ref().take(island.around.len()).collect();
+        let within: Vec<_> = read.by_ref().take(island.within.len()).collect();
+        let around: Vec<_> = if pieces {
+            read.by_ref().take(island.around.len()).collect()
+        } else {
+            Vec::new()
+        };
         let mut pockets = Vec::new();
         for (inner, mouth) in island.pockets {
             let clear = [read.next().flatten(), read.next().flatten()];
@@ -488,10 +643,10 @@ fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> 
             Some(PointClass::Inside) => BandFeatureKind::Boss,
             _ => continue,
         };
-        // a round is refused for its island's first probe alone, for now (solidcraft#38335)
-        let same = around
+        // (a round's are read as pieces, below)
+        let same = within
             .iter()
-            .zip(&island.around)
+            .zip(&island.within)
             .filter(|&(side, _)| chamfer && *side == first)
             .map(|(_, &probe)| probe);
         for probe in std::iter::once(island.probe).chain(same) {
@@ -503,7 +658,24 @@ fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> 
                 island: index,
                 mouth: None,
                 run: false,
+                piece: false,
             });
+        }
+        for (side, &probe) in around.iter().zip(&island.around) {
+            // (one on the rim reads On, and a round that only adds never leaves it outside)
+            let holds = matches!(side, Some(PointClass::Inside | PointClass::OnBoundary));
+            if holds && matches!(kind, BandFeatureKind::Boss) {
+                probes.push(Watched {
+                    kind,
+                    at,
+                    probe,
+                    fills,
+                    island: index,
+                    mouth: None,
+                    run: false,
+                    piece: true,
+                });
+            }
         }
         for probe in runs {
             if chamfer && fills && bare && ends && matches!(kind, BandFeatureKind::Hole) {
@@ -515,6 +687,7 @@ fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> 
                     island: index,
                     mouth: None,
                     run: true,
+                    piece: false,
                 });
             }
         }
@@ -527,6 +700,7 @@ fn watch(body: &Body, islands: Vec<BandIsland>, chamfer: bool) -> Result<Watch> 
                 island: index,
                 mouth: Some(mouth),
                 run: false,
+                piece: false,
             });
         }
     }
@@ -602,6 +776,8 @@ fn first_lost<'a>(made: &Body, watch: &'a Watch, closed: &[bool]) -> Result<Opti
         .collect();
     let mut over = sides(made, &mouths)?.into_iter();
     let met_mouths = watch.mouths_met(made)?;
+    // the first that lost a piece only, told where no island lost more
+    let mut piece = None;
     // whether the island's own first probe, which comes before its others, is still in void
     let mut empty = (usize::MAX, false);
     // how many of the probes on that island's run are in material
@@ -635,11 +811,14 @@ fn first_lost<'a>(made: &Body, watch: &'a Watch, closed: &[bool]) -> Result<Opti
             BandFeatureKind::Hole => now == Some(PointClass::Inside) && clear,
             BandFeatureKind::Boss => now == Some(PointClass::Outside),
         };
-        if lost {
+        if lost && !w.piece {
             return Ok(Some(w));
         }
+        if lost {
+            piece.get_or_insert(w);
+        }
     }
-    Ok(None)
+    Ok(piece)
 }
 
 /// `body` given `made`'s result in one step, and only while it is as it was copied.
@@ -654,7 +833,59 @@ fn install<T>(body: &Body, made: &Body, seen: u64, result: T) -> Result<Option<T
 mod tests {
     use solidcore::blend::band_islands::islands_in_band;
 
-    use crate::{Body, BooleanOp, PointClass};
+    use super::{give_back, round_bands, round_over, AFTER_SEARCH_COPY};
+    use crate::blend::{Blend, BlendOptions, Blended};
+    use crate::{Body, BooleanOp, Error, PointClass};
+
+    /// An edit between the copy the bosses are searched on and the one the round is made on is
+    /// not undone by what is given back from the first: the round is refused for it, before it
+    /// is made. A step's foot with a boss 0.6 high beside it, inside the band of a round of 3.
+    #[test]
+    fn an_edit_after_the_search_copy_refuses_the_round() {
+        let join = |a: Body, b: Body| {
+            crate::boolean::boolean(a, b, BooleanOp::Union)
+                .unwrap()
+                .unwrap()
+        };
+        let step = join(
+            crate::make_box([0.0; 3], [40.0, 30.0, 20.0]).unwrap(),
+            crate::make_box([0.0, 0.0, 20.0], [40.0, 10.0, 10.0]).unwrap(),
+        );
+        let b = join(
+            step,
+            crate::make_cylinder([20.0, 11.0, 20.0], 0.5, 0.6).unwrap(),
+        );
+        let foot = crate::pick::edges(&b, &[[5.0, 10.0, 20.0]], 1e-6)
+            .unwrap()
+            .unwrap()[0];
+        // (a round that changes nothing: what is tested comes before it)
+        let round = |b: &Body| {
+            round_over(
+                b,
+                None,
+                &[foot],
+                false,
+                |k, b, _, picks| round_bands(k, b, Blend::Round, picks, &[3.0]).map(Some),
+                |_, _| Ok(Blended::default()),
+                Some(&|before: &Body, rounded: &Body, made: &mut Blended| {
+                    give_back(before, rounded, &mut made.made, BlendOptions::default())
+                }),
+            )
+        };
+        assert_eq!(
+            round(&b),
+            Ok(Some(Blended::default())),
+            "the boss is watched"
+        );
+        AFTER_SEARCH_COPY.with(|c| {
+            c.set(Some(|b| {
+                crate::session::with_body("the other edit", b, |_, _| Ok(())).unwrap();
+            }));
+        });
+        let before = b.edits_now();
+        assert_eq!(round(&b), Err(Error::ChangedMeanwhile));
+        assert_eq!(b.edits_now(), before + 1, "only the other edit was kept");
+    }
 
     /// A cylinder of radius 20 and height 10 with a ring groove round its axis, between radii
     /// `inner` and `outer`, 2 deep: the groove's rim reaches into the band of a round of 3 on

@@ -15,7 +15,8 @@ use crate::kernel::Kernel;
 use crate::mass::integrator::properties::region_material;
 use crate::math::{Point3, Vec3};
 use crate::query::api_queries::{
-    edge_closest_point, face_internal_point, face_normal_at_edge, face_normal_at_point,
+    edge_closest_point, face_get_boundary_loops, face_internal_point, face_normal_at_edge,
+    face_normal_at_point,
 };
 use crate::query::brep::BrepClassifier;
 use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
@@ -277,8 +278,13 @@ pub struct BandIsland {
     /// A point a little inside it by its far face.
     pub probe: Point3,
     /// More of them, by the far face's own rim: a round can cover the middle of a short boss's
-    /// top and not its far side (solidcraft#36825).
+    /// top and not its far side (solidcraft#36825). With them, the points of that rim they were
+    /// read from, which lie on the boundary: a round can lose a sliver thinner than the step in.
+    /// None where the far face has a hole in it, a tube's end: whether a round should cover the near
+    /// side of a tube is not settled, so a round reads it by its first probe alone.
     pub around: Vec<Point3>,
+    /// Those of [`BandIsland::around`] that are not on the rim, a tube's too: what a chamfer reads.
+    pub within: Vec<Point3>,
     /// Points a little above the highest of its faces that stand out of the face its rim is on,
     /// at its middle and along its edges: over a boss's top, or the end of a tube with a bore.
     /// None for a plain hole.
@@ -323,24 +329,24 @@ pub struct RunOn {
 const PROBE_STEP: f64 = 0.05;
 
 /// How far from its far face's rim, as a share of the way to that face's interior point, each
-/// probe of [`BandIsland::around`] lies.
+/// probe of [`BandIsland::around`] that is not on the rim lies.
 const AROUND_STEP: f64 = 0.05;
 
-/// The most probes [`BandIsland::around`] holds.
+/// The most points of the rim [`BandIsland::around`] is read from, each giving two probes.
 const MOST_AROUND: usize = 16;
 
-/// The points of [`BandIsland::around`]: read along the edges of the far face `far`, each moved
-/// [`AROUND_STEP`] of the way to the face's interior point `inner` and then `step`, the main
-/// probe's own step. One nearer the face the island stands on than half the far face's depth
-/// (`middle` and `up`, a point and the normal of that face) is left out: a cone's or a dome's far
-/// face runs down to it.
+/// The points of [`BandIsland::around`], in pairs: read along the edges of the far face `far`, each
+/// as it is, and moved [`AROUND_STEP`] of the way to the face's interior point `inner` and then
+/// `step`, the main probe's own step. One nearer the face the island stands on than half the far
+/// face's depth (`middle` and `up`, a point and the normal of that face) is left out: a cone's or a
+/// dome's far face runs down to it.
 fn around(
     k: &Kernel,
     b: &Brep,
     far: FaceId,
     (inner, step): (Point3, Vec3),
     (middle, up): (Point3, Vec3),
-) -> Result<Vec<Point3>> {
+) -> Result<Vec<(Point3, Point3)>> {
     let depth = |p: Point3| (p - middle).dot(up).abs();
     let edges = crate::topology::face::p4::edges(b, far, None, false, None)?;
     let each = (MOST_AROUND / edges.len().max(1)).clamp(1, RIM_SAMPLES);
@@ -354,7 +360,7 @@ fn around(
             #[allow(clippy::cast_precision_loss)]
             let p = curve.evaluate_point(k, span.evaluate(i as f64 / each as f64))?;
             if depth(p) >= 0.5 * depth(inner) {
-                points.push(p + (inner - p) * AROUND_STEP + step);
+                points.push((p, p + (inner - p) * AROUND_STEP + step));
             }
         }
     }
@@ -379,7 +385,7 @@ fn above(
     let step = up * probe_step(height, zone);
     let mut over = vec![inner + step];
     match around(k, b, top, (inner, step), (middle, up)) {
-        Ok(points) => over.extend(points),
+        Ok(points) => over.extend(points.into_iter().map(|(_, inside)| inside)),
         Err(e) if e.is_cancelled() => return Err(e),
         Err(_) => {}
     }
@@ -741,11 +747,22 @@ fn probe(
         Err(e) if e.is_cancelled() => return Err(e),
         Err(_) => Vec::new(),
     };
+    let within = around.iter().map(|&(_, inside)| inside).collect();
+    let tube = face_get_boundary_loops(b, f).map_or(true, |loops| loops.edge_counts.len() != 1);
+    let around = if tube {
+        Vec::new()
+    } else {
+        around
+            .into_iter()
+            .flat_map(|(on, inside)| [on, inside])
+            .collect()
+    };
     Ok(Some(BandIsland {
         faces,
         at: middle,
         probe: p + off,
         around,
+        within,
         over,
         pockets,
         below: Vec::new(),

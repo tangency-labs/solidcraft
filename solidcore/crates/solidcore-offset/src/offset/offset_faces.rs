@@ -1798,11 +1798,23 @@ fn on_target(k: &Kernel, b: &Brep, f: FaceId, targets: &[Surface], tol: f64) -> 
 /// a box, or whose patches do not refine `S`'s there (each breakpoint of `S` inside the box
 /// one of the net's, as a net certified on `S` has them) is not on `target`.
 ///
+/// A net that is flat is a plane once the moved faces are copied into the body
+/// (`copy_and_add_analytics`), and a plane keeps no record of the net it was. It is measured
+/// as it stands, by the same certificate ([`plane_lies_on_offset`]).
+///
 /// # Errors
 ///
 /// Those of the NURBS forms, of the extraction and of [`sheet_bound`] (a normal of `S`
 /// that vanishes, a cancel).
 fn lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> Result<bool> {
+    if matches!(s.kind(), SurfaceKind::Plane(_)) {
+        return match plane_lies_on_offset(k, s, target, tol) {
+            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
+            // (a plane of the body that has nothing to do with the target: not on it)
+            Err(_) => Ok(false),
+            r => r,
+        };
+    }
     let d = target.offset_distance();
     // the record of the construction: the net of an offset by this distance
     if s.offset_definition()
@@ -1867,6 +1879,130 @@ fn lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> 
         false,
     );
     Ok(sheet_bound(k, target.base_surface(), &part, d)? <= tol)
+}
+
+/// Whether the plane `s` is proved to lie on the implicit offset surface `target` (`S + d n`,
+/// `S` flat within the tolerance) wherever the two natural domains meet. The plane a flat net
+/// is copied to gives the net's points at the net's parameters, which are `S`'s, so its own net
+/// over the box the domains share, raised to the certificate's degree and cut at the
+/// breakpoints of `S` (both exact), is a net of `target`, and [`sheet_bound`] bounds its
+/// distance from `S + d n` at every parameter. A plane with other parameters has a large bound
+/// and is not on it. The rounding of making and refining the net is added to the bound.
+///
+/// # Errors
+///
+/// Those of the evaluations, of the NURBS forms and their refinement, and of [`sheet_bound`].
+fn plane_lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> Result<bool> {
+    use crate::geom::certified::{gamma, next_up, product_bounds, sum_bounds};
+    use crate::nurbs::math::NOW;
+    use crate::nurbs::srf_basic::Direction;
+    use crate::nurbs::srf_tool::p1::insert_knots;
+    use crate::nurbs::srf_tool::p2::elevate_degree;
+    use crate::offset::construction::sheets::DEGREE;
+
+    let (Some(base), Some(form)) = (as_b_spline(k, target.base_surface())?, as_b_spline(k, s)?)
+    else {
+        return Ok(false);
+    };
+    let (Some(base), Some(net)) = (base.gw_nurb(), form.gw_nurb()) else {
+        return Ok(false);
+    };
+    let shared = |a: &[f64], b: &[f64]| {
+        let lo = a.first()?.max(*b.first()?);
+        let hi = a.last()?.min(*b.last()?);
+        (lo < hi).then_some((lo, hi))
+    };
+    let (Some((ul, ur)), Some((vb, vt))) = (
+        shared(base.u_knots(), net.u_knots()),
+        shared(base.v_knots(), net.v_knots()),
+    ) else {
+        return Ok(false);
+    };
+    // Most planes of the body are nowhere near the target: one point tells, without a proof.
+    let middle = crate::math::Point2::new(0.5 * ul + 0.5 * ur, 0.5 * vb + 0.5 * vt);
+    let d = target.offset_distance();
+    let n = target
+        .base_surface()
+        .evaluate_normal(k, middle, Side::Left, Side::Left)?
+        .unitize()?;
+    let on = target.base_surface().evaluate_point(k, middle)? + n * d;
+    let apart = s.evaluate_point(k, middle)?.distance(on);
+    if apart.is_nan() || apart > tol {
+        return Ok(false);
+    }
+    // A plane's net has no weights, or weights of 1: its points are its coefficients.
+    if net
+        .cpts()
+        .iter()
+        .flatten()
+        .any(|c| c.w != NOW && c.w != 1.0)
+    {
+        return Ok(false);
+    }
+    // The largest term of a net point `o + u x + v y`: `u x` is at most the largest parameter
+    // times the net's side over its parameter length, and `o` at most the point and both. The
+    // refinements below take means of the points, so they stay within it.
+    let rows = net.cpts();
+    let points = rows.iter().flatten().fold(0.0_f64, |m, c| {
+        m.max(c.x.abs()).max(c.y.abs()).max(c.z.abs())
+    });
+    let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
+        return Ok(false);
+    };
+    let (Some(a), Some(b), Some(c)) = (first.first(), first.last(), last.first()) else {
+        return Ok(false);
+    };
+    let from_a = |p: &crate::nurbs::math::CPoint| {
+        crate::math::Vec3::new(p.x - a.x, p.y - a.y, p.z - a.z).length()
+    };
+    let side = from_a(b).max(from_a(c));
+    let term = |knots: &[f64]| {
+        let (lo, hi) = (*knots.first()?, *knots.last()?);
+        Some(lo.abs().max(hi.abs()) * side / (hi - lo))
+    };
+    let (Some(along_u), Some(along_v)) = (term(net.u_knots()), term(net.v_knots())) else {
+        return Ok(false);
+    };
+    let size = points + along_u + along_v;
+    let mut part = extract_patch(net, Rectangle { ul, ur, vb, vt })?;
+    let (p, q) = part.degrees();
+    // the net made from the plane, and each side of the box cut twice, as `lies_on_extension`
+    // counts them
+    let mut steps = p.saturating_add(q).saturating_add(2).saturating_mul(2);
+    steps = steps.saturating_add(1);
+    for (degree, along) in [(p, Direction::U), (q, Direction::V)] {
+        if degree < DEGREE {
+            steps = steps.saturating_add(DEGREE.saturating_mul(DEGREE - degree));
+            part = elevate_degree(&part, DEGREE - degree, along)?;
+        }
+    }
+    // the breakpoints of the base inside the box that the plane's net does not have
+    let missing = |base: &[f64], net: &[f64], lo: f64, hi: f64| {
+        let mut xs: Vec<f64> = base
+            .iter()
+            .copied()
+            .filter(|x| *x > lo && *x < hi && !net.contains(x))
+            .collect();
+        xs.dedup();
+        xs
+    };
+    let us = missing(base.u_knots(), part.u_knots(), ul, ur);
+    let vs = missing(base.v_knots(), part.v_knots(), vb, vt);
+    for (knots, along) in [(us, Direction::U), (vs, Direction::V)] {
+        if !knots.is_empty() {
+            steps = steps.saturating_add(DEGREE.saturating_mul(knots.len()));
+            part = insert_knots(&part, &knots, along)?;
+        }
+    }
+    let part = crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(part, false);
+    let ops = steps.saturating_mul(8);
+    if ops > 100_000 {
+        return Ok(false);
+    }
+    // each coordinate's rounding, twice for the distance (over √3) and twice for that of `size`
+    let rounding = next_up(product_bounds(4.0 * gamma(ops), size).1);
+    let bound = sheet_bound(k, target.base_surface(), &part, d)?;
+    Ok(sum_bounds(bound, rounding).1 <= tol)
 }
 
 /// For a planar face `f` whose boundary edges are all straight lines, proves whether every
@@ -7867,6 +8003,108 @@ mod tests {
         ex.move_faces(&mut k, &mut b, -2.0, tol).unwrap();
         let got = volume(&k, &mut b);
         assert!((got - 800.0).abs() <= 1e-9 * 800.0, "volume {got}");
+    }
+
+    /// A 20 x 10 x 8 box whose top lies on the spline form of its plane: of the plane's own
+    /// degree and one patch, or bicubic with a break inside each way (`refined`), and with the
+    /// corner at its last parameters raised by `raised`.
+    fn box_with_spline_top(k: &mut Kernel, refined: bool, raised: f64) -> (Brep, FaceId) {
+        use crate::nurbs::srf_basic::Direction;
+        use crate::nurbs::srf_tool::p1::insert_knots;
+        use crate::nurbs::srf_tool::p2::elevate_degree;
+        let mut b = create_box(k, Point3::new(0.0, 0.0, 0.0), 20.0, 10.0, 8.0).unwrap();
+        let top = face_where(&b, |p| (p.z - 8.0).abs() < 1e-6);
+        let plane = crate::topology::face::p2::surface(&b, top)
+            .unwrap()
+            .unwrap()
+            .clone();
+        let form = as_b_spline(k, &plane).unwrap().unwrap().into_owned();
+        let mut net = form.gw_nurb().unwrap().clone();
+        let (last_u, last_v, _, _) = net.array_sizes();
+        net.cpt_mut(last_u, last_v).unwrap().z += raised;
+        if refined {
+            for along in [Direction::U, Direction::V] {
+                net = elevate_degree(&net, 2, along).unwrap();
+                let knots = match along {
+                    Direction::U => net.u_knots(),
+                    _ => net.v_knots(),
+                };
+                let (lo, hi) = (knots[0], knots[knots.len() - 1]);
+                net = insert_knots(&net, &[lo + 0.375 * (hi - lo)], along).unwrap();
+            }
+        }
+        let mut spline = Surface::from(
+            crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(net, false),
+        );
+        spline.set_owner(plane.owner());
+        b.face_mut(top).unwrap().surface = Some(spline);
+        assert!(!face_surface_is_plane(&b, top));
+        (b, top)
+    }
+
+    /// The top of a 20 x 10 x 8 box on a spline that is flat, or flat within the tolerance (a
+    /// corner 1e-7 up), moves as a plane top does: 2 out gives 20 * 10 * 10 = 2000, 2 in
+    /// 20 * 10 * 6 = 1200. Raised, the top is nowhere more than 1e-7 off that plane, so the
+    /// volume is within 200 * 1e-7 = 2e-5. Before, all were refused as "moved no face onto its
+    /// new surface" (tangency-labs/solidcraft#37916): the moved face is a plane, its target the
+    /// offset of a spline.
+    #[test]
+    fn a_flat_face_on_a_spline_moves_as_a_plane_does() {
+        for (refined, raised) in [(false, 0.0), (true, 0.0), (false, 1e-7), (true, 1e-7)] {
+            for (d, want) in [(2.0, 2000.0), (-2.0, 1200.0)] {
+                let mut k = Kernel::default();
+                let (mut b, top) = box_with_spline_top(&mut k, refined, raised);
+                let mut ex = OffsetFacesExecutive::new();
+                ex.offset_faces(&mut k, &mut b, &[top], d)
+                    .unwrap_or_else(|e| panic!("{refined} {raised:e} by {d}: {e}"));
+                let got = volume(&k, &mut b);
+                let within = 200.0 * raised + 1e-9 * want;
+                assert!(
+                    (got - want).abs() <= within,
+                    "{refined} {raised:e} by {d}: volume {got}"
+                );
+            }
+        }
+    }
+
+    /// A plane is on the offset of a flat spline only at its height: the top of the box moved
+    /// out 2 stands at 10, and a plane 1e-4 above that is not on the target, nor is one turned
+    /// about the target's middle, which meets it there.
+    #[test]
+    fn a_plane_off_the_offset_of_a_flat_spline_is_not_on_it() {
+        use crate::surface::offset_surface::SS_UNKNOWN;
+        let mut k = Kernel::default();
+        let (b, top) = box_with_spline_top(&mut k, true, 0.0);
+        let base = crate::topology::face::p2::surface(&b, top)
+            .unwrap()
+            .unwrap()
+            .clone();
+        let target = OffsetSurface::new(&k, 2.0, base, true, SS_UNKNOWN).unwrap();
+        // the target's plane, its far corner `tilt` up and its near one `tilt` down, all `lift` up
+        let at = |lift: f64, tilt: f64| {
+            let domain = target
+                .base_surface()
+                .natural_uv_domain_with_nurb(&k)
+                .unwrap();
+            let corner = |u: f64, v: f64| {
+                target
+                    .base_surface()
+                    .evaluate_point(&k, domain.evaluate(u, v))
+                    .unwrap()
+            };
+            let up = Vec3::new(0.0, 0.0, 1.0);
+            let o = corner(0.0, 0.0) + up * (2.0 + lift - tilt);
+            let x = corner(1.0, 0.0) + up * (2.0 + lift + tilt) - o;
+            let y = corner(0.0, 1.0) - corner(0.0, 0.0);
+            let size = domain.size();
+            let scale = crate::geom::vector2d::Vec2::new(x.length() / size.x, y.length() / size.y);
+            let (x, y) = (x.unitize().unwrap(), y.unitize().unwrap());
+            let origin = o - x * (domain.min().x * scale.x) - y * (domain.min().y * scale.y);
+            Surface::from(Plane::new(origin, x, y, scale, &domain))
+        };
+        assert!(lies_on_offset(&k, &at(0.0, 0.0), &target, 1e-5).unwrap());
+        assert!(!lies_on_offset(&k, &at(1e-4, 0.0), &target, 1e-5).unwrap());
+        assert!(!lies_on_offset(&k, &at(0.0, 1e-4), &target, 1e-5).unwrap());
     }
 
     /// Two adjacent walls of a 10 mm box moved out 1 each grow into each other: each lies
