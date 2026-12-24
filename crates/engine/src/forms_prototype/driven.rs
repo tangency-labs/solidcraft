@@ -220,6 +220,7 @@ impl Form {
             .iter()
             .map(|p| p.name.clone())
             .chain(now.features.iter().flat_map(|f| f.param_names.iter().cloned()))
+            .chain(now.linked_params().map(|(_, p)| p.name.clone()))
             .find(|name| (!next.has_parameter(name) || swapped(name)) && self.driven_uses(name))
     }
 

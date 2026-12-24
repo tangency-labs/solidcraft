@@ -1315,7 +1315,7 @@ fn build_to(
         // The parameters the copied parts' moves were typed with (their units are another design's, so
         // those with a length typed in them are not brought: see where the moves are copied).
         let same_units = source.units == scratch.doc.units;
-        let user_names: BTreeSet<&str> = source.params.iter().filter(|p| !p.model).map(|p| p.name.as_str()).collect();
+        let user_names: BTreeSet<String> = shared_parameters(source).map(|p| p.name).collect();
         // A move that names a parameter that cannot come (a generated one of a part left behind) is left out
         // below, so the user parameters it names are not brought for it either.
         let move_expressions: Vec<String> = source
@@ -2292,7 +2292,8 @@ fn build_to(
         notices,
         param_warnings: Vec::new(),
     })?;
-    let parameters = parameters.into_iter().filter(|(old, _)| source_parameters.get(old.as_str()).is_some_and(|p| !p.model)).collect();
+    let user: BTreeSet<String> = shared_parameters(source).map(|p| p.name).collect();
+    let parameters = parameters.into_iter().filter(|(old, _)| user.contains(old)).collect();
     Ok((scratch, out, Copied { parameters }))
 }
 
@@ -2450,6 +2451,19 @@ fn renamed_words(source: &str, parameters: &BTreeMap<String, String>) -> String 
     out
 }
 
+/// The parameters of `source` any expression there can name and none of its dimensions own: its
+/// user parameters, then those its linked designs answer for, with their values last read.
+fn shared_parameters(source: &Document) -> impl Iterator<Item = solidcraft_doc::Param> {
+    let linked = source.linked_params_used().into_iter().map(|(_, p)| solidcraft_doc::Param {
+        name: p.name.clone(),
+        expr: p.expr.clone(),
+        unit: p.unit.clone(),
+        comment: p.comment.clone(),
+        model: false,
+    });
+    source.params.iter().filter(|p| !p.model).cloned().chain(linked)
+}
+
 /// Whether every parameter the source move `m` names is one `come` accepts (it came, or can come, with the copy).
 fn moves_params_come(m: &solidcraft_doc::ExpressedMove, come: impl Fn(&str) -> bool) -> bool {
     m.exprs().into_iter().all(|(_, e)| solidcraft_doc::expr::references(e).iter().all(|name| come(name)))
@@ -2457,7 +2471,9 @@ fn moves_params_come(m: &solidcraft_doc::ExpressedMove, come: impl Fn(&str) -> b
 
 /// The user parameters copied features use (their expressions, their dimensions' and those placing
 /// 3D sketch points), and the ones those use, copied from `source` into `scratch`: named as they
-/// were where that name is free, else `w_2`, `w_3`…; `parameters` maps each to its copy.
+/// were where that name is free, else `w_2`, `w_3`…; `parameters` maps each to its copy. A
+/// parameter `source` takes from a linked design comes as a user parameter too, with the value
+/// last read, as the link itself stays behind.
 fn copy_user_parameters(
     scratch: &mut Session,
     source: &Document,
@@ -2465,7 +2481,8 @@ fn copy_user_parameters(
     others: Vec<String>,
     parameters: &mut BTreeMap<String, String>,
 ) -> Result<()> {
-    let user: BTreeMap<&str, &solidcraft_doc::Param> = source.params.iter().filter(|p| !p.model).map(|p| (p.name.as_str(), p)).collect();
+    let user: Vec<solidcraft_doc::Param> = shared_parameters(source).collect();
+    let expressions: BTreeMap<&str, &str> = user.iter().map(|p| (p.name.as_str(), p.expr.as_str())).collect();
     let mut pending: Vec<String> = feats.iter().flat_map(|f| f.kind.expressions()).map(str::to_string).collect();
     // The expressions a sketch keeps outside its dimensions: those placing its points (#33452), in
     // 3D too (#10608), and its texts' and equation curves', which `remap_clone` renames with the
@@ -2498,14 +2515,14 @@ fn copy_user_parameters(
             if work > 100_000 {
                 return Err(bad(CMD, "parameter references exceed copy work limit"));
             }
-            if let Some((key, p)) = user.get_key_value(name.as_str())
+            if let Some((key, expr)) = expressions.get_key_value(name.as_str())
                 && used.insert(key)
             {
-                pending.push(p.expr.clone());
+                pending.push(expr.to_string());
             }
         }
     }
-    let copied: Vec<&solidcraft_doc::Param> = source.params.iter().filter(|p| used.contains(p.name.as_str())).collect();
+    let copied: Vec<&solidcraft_doc::Param> = user.iter().filter(|p| used.contains(p.name.as_str())).collect();
     if scratch.doc.params.len() + copied.len() > solidcraft_doc::MAX_PARAMS {
         return Err(bad(CMD, "too many copied parameters"));
     }

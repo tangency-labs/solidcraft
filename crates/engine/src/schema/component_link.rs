@@ -90,7 +90,7 @@ fn design_path<'de, D: Deserializer<'de>>(d: D, message: &str) -> Result<Option<
     }
 }
 
-fn path_required<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+pub(super) fn path_required<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     design_path(d, "`path` is required")
 }
 
@@ -107,7 +107,7 @@ fn with_or_path<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Er
     design_path(d, "`with` or `path` is required")
 }
 
-fn path_schema(_: &mut SchemaGenerator) -> Schema {
+pub(super) fn path_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "string", "pattern": not_blank_pattern(), "maxLength": 4095})
 }
 

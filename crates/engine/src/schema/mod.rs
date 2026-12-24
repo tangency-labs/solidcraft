@@ -164,6 +164,7 @@ pub mod notes;
 pub mod panels;
 pub mod parameter_sweep;
 pub mod parameters;
+pub mod parameters_link;
 pub mod parting_draft;
 pub mod parts;
 pub mod plastic;
