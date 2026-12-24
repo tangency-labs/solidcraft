@@ -3297,7 +3297,8 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
 
 /// Issue #38141: a disc ramped along the floor of a screwed groove, up to 1e-4 wider than the
 /// groove, takes the half of its sweep below the floor: `pi r^2` times half its rise over the
-/// sector's 30 degrees. At 5e-6 and 1e-5 the part came back uncut, with no error. The
+/// sector's 30 degrees. At 5e-6 and 1e-5 the part came back uncut, with no error;
+/// at 5e-6, half the tolerance, it may be refused. The
 /// disc's width past the groove takes under 1e-3 of that more.
 #[test]
 fn a_disc_a_hair_wider_than_a_screwed_groove_is_cut_out_of_it() {
@@ -3321,7 +3322,12 @@ fn a_disc_a_hair_wider_than_a_screwed_groove_is_cut_out_of_it() {
         let floor = Plane { origin: Vec3::new(0.0, 0.0, lift - high), x, y };
         let disc = Region2 { outer: Loop2::circle(Vec2::new(middle, 0.0), width + past), holes: Vec::new() };
         let ramp = sweep_helix(&floor, &disc, Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
-        let made = boolean(&grooved, &ramp, BoolOp::Cut).unwrap_or_else(|e| panic!("{past} past: {e}")).unwrap();
+        let made = match boolean(&grooved, &ramp, BoolOp::Cut) {
+            Ok(made) => made.unwrap(),
+            // within the tolerance of the groove's own walls: refused, never left uncut
+            Err(_) if past < 1e-5 => continue,
+            Err(e) => panic!("{past} past: {e}"),
+        };
         crate::validation::check_kept(&made).unwrap_or_else(|e| panic!("{past} past: {e}"));
         let got = before - measure(&made).unwrap().volume;
         assert!(rel(got, taken) < 2e-3, "{past} past: {got} taken, not {taken}");
