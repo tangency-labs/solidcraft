@@ -514,15 +514,52 @@ takes **Constant radius** and **Exact** fit. Its **Setback** is how far along ea
 corner the patch starts, one distance for every corner (`setbacks`); left empty, it is 1.5 × the
 radius.
 
+In **Modify → Draft**, turn on **Tangent** to fill an undercut under a round. Pick the curved
+face and a neutral plane that touches or cuts the part. Draft finds the reflect lines where
+the new walls meet the round at the requested slope. It extends those walls to the plane,
+adds the missing material and keeps the part on the far side of the plane. The contact lines
+move when you edit the angle. At 0° they follow the silhouette.
+
+Use a version that supports **Tangent** to edit and export the design. If an older version
+offers **Undo** because it kept the saved shape, close without saving and reopen the original
+in a supporting version. Saving the recovered shape can leave a fixed copy in History
+that still replaces the drafted body after a rebuild.
+
+If you already saved the recovery, use the original file if available. Otherwise, work on
+a copy in a version that supports **Tangent**. For a body named Roll, for example,
+[suppress](timeline-2d.md#suppressing-features) **Roll Saved Model**, then the **Remove Roll**
+step immediately before it. Check any later features that depend on the saved copy.
+Before exporting, change the draft angle, confirm the final body changes, then restore
+the intended angle.
+
+Use the outer cylindrical faces of a convex, uniform extrusion with a line-and-arc profile,
+a whole sphere or a ring torus. Pull perpendicular to the plane, across the extrusion or
+along the ring axis. Other shapes, including freeform faces, are refused. Scripts can set
+`pull` to the opposite plane normal to fill the other side. This example pulls up from XY.
+
+```json
+[
+  {"command": "solid.cylinder", "params": {"base": [0, 0, 10], "axis": "X", "radius": 10, "height": 20}},
+  {"command": "solid.draft", "params": {"faces": [[10, 10, 10]], "neutral": "XY", "angle": "5 deg", "tangent": true}}
+]
+```
+
 Parting Draft drafts every wall of a body away from a parting plane, on both sides, without the
 need to pick faces. It is meant for a pattern or a casting that splits at a parting line. Walls
 are the faces that run along the direction of pull, which is square to the parting plane: flat
 sides, and the round sides of bosses and holes whose axis runs along the pull. Tops and bottoms,
-which face along the pull, are left alone, and so are rounds the parting plane cuts through their
-axis, which have natural draft. A hole whose axis lies in the parting plane has natural draft too,
-since each half is open at the parting line; a long or small one is often cored when cast.
-Certain shapes are refused, including a face that leans back
-toward the parting plane (an undercut), a hole or inside round not square to the parting plane,
+which face along the pull, are left alone. Outside rounds the parting plane cuts through the
+middle (a boss's side, a bent tube, a ring lying in the plane) already draw from the sand, so
+Parting Draft leaves them as they are. It leaves a groove turned into a shaft, parted through
+the shaft's axis, as it is too. A hole whose axis lies in the parting plane has natural draft too,
+since each half is open at the parting line; a long or small one is often cored when cast. Parting
+Draft leaves it as drawn, and a groove or ball socket the plane cuts through the middle too, and
+says which features may need a core ("Bore may need a core"). A groove round a post, parted
+through its middle, doesn't draw: each half of it leans back at the parting plane, and no core
+along an axis frees it, so it's refused as a round that can't follow the drafted walls, with the
+advice to move Parting Draft before the groove in the History.
+Certain shapes are refused, including a face with negative draft
+(an undercut: it widens away from the parting plane, so the mold half can't pull off), a hole or inside round that may need a core (one across the pull, off the parting plane),
 and a round that can't follow the drafted walls. The refusal, shown in the dialog, names the faces
 and says how to deal with them. **Keep undrafted** leaves a face exactly
 as drawn, which suits a cored bore or a machined face.
@@ -532,8 +569,12 @@ default) adds material: both sides grow to one outline at the parting line, H ×
 larger, where H is the height of the taller side. The far end of the taller side keeps its size,
 and the far end of a shorter side comes out larger by (H − its height) × tan(angle). **Shrink at
 far ends** removes material: the walls keep their size at the parting line and get smaller
-toward the far ends. **Split body** splits the part into two bodies at the parting plane, one for
-each side, named ‹body› (pos) and ‹body› (neg) unless you name them. It is not available when the
+toward the far ends. Holes go the other way, since a hole is where there is no material. With
+**Enlarge at parting line**, a hole keeps its drawn size at the far end of the taller side and gets
+smaller toward the parting plane: an R2 hole through the taller side, 30 mm tall, drafted 1.62°,
+is R1.152 at the parting plane. With **Shrink at far ends**, a hole keeps its size at the parting
+plane and gets larger toward the far ends. **Split body** splits the part into two bodies at the
+parting plane, one for each side, named ‹body› (pos) and ‹body› (neg) unless you name them. It is not available when the
 parting plane lies on a face of the part (a flat-back pattern), since there is only one side to
 draft.
 
@@ -833,7 +874,7 @@ still be added through `set`. The fields of the common features:
 | Cylinder | `radius`, `height`, `base`, `axis`, `operation`, `references` (an `edge` point and a `distance` each, as a hole's) |
 | Hole | `diameter`, `depth`, `position`, `direction`, `hole` (simple, drilled, counterbore, countersink), `thread`, `to`, `references` (an `edge` point and a `distance` each), `far` (a counterbore or countersink on the far side) |
 | Shell | `thickness`, `faces`, `direction`, `body`, `tangent_chain` |
-| Draft | `angle`, `faces`, `neutral`, `pull`, `body` |
+| Draft | `angle`, `faces`, `neutral`, `pull`, `body`, `tangent` (fill undercuts from the reflect lines) |
 | Parting Draft | `plane`, `angle`, `method`: enlarge\|shrink, `split`, `body`, `exclude` (a point on each face to keep undrafted) |
 | Offset face | `distance`, `faces`, `body` |
 | Transform Face | `face`, `body`, `translate`, `rotate_axis`, `origin`, `angle` |
