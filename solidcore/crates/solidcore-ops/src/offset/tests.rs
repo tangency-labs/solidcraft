@@ -4801,35 +4801,42 @@ fn a_thin_boss_touching_its_faces_rim_stays_solid_without_winding_its_footprint(
 }
 
 /// solidcraft#18284: two bosses r 10, h 20 on a 100 x 100 x 50 block, their axes 20 + `apart`
-/// apart, shelled closed by a wall as thick as their radius or thicker. The boolean makes one
+/// apart, shelled by a wall as thick as their radius or thicker. The boolean makes one
 /// vertex of a touch within its tolerance, so the block's top has one hole for both footprints,
 /// through that vertex twice. Neither boss holds a cavity, so each is taken off and joined back
 /// solid; the hole closed whole covered both footprints and enclosed neither, and the shell was
 /// refused, naming the bosses' radius. By hand: the block, 500000, and the bosses, 2 * 20 * 100 pi,
-/// less the block's hollow (100 - 2t)^2 (50 - 2t); two discs r 10 that overlap by 1e-5 share
-/// under 5e-8, so their lens is left out.
+/// less the block's hollow (100 - 2t)^2 (50 - 2t), or (100 - 2t)^2 (50 - t) with its bottom open;
+/// two discs r 10 that overlap by 1e-5 share under 5e-7, so their lens is left out.
 #[test]
 fn two_thin_bosses_that_touch_stay_solid() {
     all_fixes();
     for apart in [-1e-5, -1e-6, 1e-6, 1e-5] {
         for t in [10.0, 12.0] {
-            let mut b = make_box([-50.0, -50.0, 0.0], [100.0, 100.0, 50.0]).unwrap();
-            for side in [-1.0, 1.0] {
-                let y = side * (20.0 + apart) / 2.0;
-                let boss = make_cylinder([20.0, y, 50.0], 10.0, 20.0).unwrap();
-                b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
-                    .unwrap()
-                    .unwrap();
+            for open_below in [false, true] {
+                let mut b = make_box([-50.0, -50.0, 0.0], [100.0, 100.0, 50.0]).unwrap();
+                for side in [-1.0, 1.0] {
+                    let y = side * (20.0 + apart) / 2.0;
+                    let boss = make_cylinder([20.0, y, 50.0], 10.0, 20.0).unwrap();
+                    b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+                        .unwrap()
+                        .unwrap();
+                }
+                let (open, walls) = if open_below {
+                    (vec![face(&b, &order(&b), |x| x.max.z.abs() < 1e-6)], 1.0)
+                } else {
+                    (Vec::new(), 2.0)
+                };
+                let inner = 100.0 - 2.0 * t;
+                let want = 500_000.0 + 4000.0 * PI - inner * inner * (50.0 - walls * t);
+                shells_to(
+                    &b,
+                    &open,
+                    t,
+                    want,
+                    &format!("{apart} apart, open {open_below}"),
+                );
             }
-            shell(&b, &order(&b), &[], -t).unwrap_or_else(|e| panic!("{apart} {t}: {e}"));
-            let inner = 100.0 - 2.0 * t;
-            let want = 500_000.0 + 4000.0 * PI - inner * inner * (50.0 - 2.0 * t);
-            assert!(
-                rel(volume(&b), want) < 1e-9,
-                "{apart} {t}: {} against {want}",
-                volume(&b)
-            );
-            assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
         }
     }
 }
