@@ -391,7 +391,7 @@ fn renamed_with(old: &ModelState, new: &[&ModelBody], name: &str, near: Vec3, in
             // normal or axis agrees best is the face: the other face of the edge can be within 60°
             // too (the end of a tube mitred at 45°), and the first of them used to take the name.
             // Of faces that agree equally (a bore and its countersink, on one axis), the first that
-            // tapers as the face named did is the face, else the first.
+            // tapers as the face named did is the face, else the one picked at the point, else the first.
             let at: Vec<usize> = match held {
                 Some(held) => held,
                 None => std::iter::once(i).chain(faces_within(b, was, at_point_tolerance(b)).into_iter().filter(|&j| j != i)).collect(),
@@ -400,7 +400,8 @@ fn renamed_with(old: &ModelState, new: &[&ModelBody], name: &str, near: Vec3, in
                 at.into_iter().filter(|&j| compatible_face_surface(ob, hit.face, b, j)).map(|j| (j, agreement(j))).collect();
             let most = fits.iter().map(|&(_, a)| a).fold(f64::NEG_INFINITY, f64::max);
             let equal: Vec<usize> = fits.into_iter().filter(|&(_, a)| a >= most - 1e-9).map(|(j, _)| j).collect();
-            let best = equal.iter().copied().find(|&j| tapers_alike(j)).or_else(|| equal.first().copied())?;
+            let best =
+                equal.iter().copied().find(|&j| tapers_alike(j)).or_else(|| equal.contains(&i).then_some(i)).or_else(|| equal.first().copied())?;
             naming::face_names(b).get(best).cloned()
         });
     }
