@@ -1140,7 +1140,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "thread.series" | "Hand" | "thread.interleaved_grooves" | "Extent" | "Chamfer" | "End" if command == "solid.thread" => Role::ComboBox,
         "Automatic size" | "Reverse" | "Other side" | "All Lines" | "Mirror" => Role::CheckBox,
         "Flip alternate cells" if command == "solid.cell_grid" => Role::CheckBox,
-        "Offset" if command == "frame.end_cap" => Role::CheckBox,
+        "Edge Offset" if command == "frame.end_cap" => Role::CheckBox,
         "Through all" if command == "solid.cell_grid" => Role::CheckBox,
         "Mode" | "Clip" | "Keep-out clip" | "Dot grid" if command == "solid.cell_grid" => Role::ComboBox,
         "Animate" => Role::Button,
@@ -1221,7 +1221,7 @@ fn living_hinge_cleared_anchor_drops_the_stored_anchor() {
     assert!(args(&h.app, &d).get("anchor").is_none(), "{:?}", d.extra);
 }
 form_case!(mirror, "solid.mirror", ["Operation"]);
-form_case!(end_cap, "frame.end_cap", ["Thickness", "Direction", "Offset", "Corner Chamfer"]);
+form_case!(end_cap, "frame.end_cap", ["Thickness", "Direction", "Edge Offset", "Corner Chamfer"]);
 form_case!(gusset, "frame.gusset", ["Outline", "First Leg", "Second Leg", "Thickness", "Corner Relief", "Joint Offset", "Thickness Placement"]);
 
 /// The Motion Study's and Motion Trace's hints read in the user's language: the dialogs drew them
@@ -1639,6 +1639,29 @@ fn a_new_rib_starts_with_extend_ends_off() {
         assert!(matches!(&d.kind, Kind::Rib { extend: false, .. }), "{command}");
     }
 }
+#[test]
+fn rib_and_web_default_to_join_and_can_keep_a_new_body() {
+    let h = Harness::new();
+    for command in ["solid.rib", "solid.web"] {
+        let d = Dialog::for_command(&h.app, command).unwrap();
+        assert!(matches!(d.kind, Kind::Rib { new_body: false, .. }));
+    }
+}
+
+#[test]
+fn rib_and_web_send_the_new_body_option() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = fixture();
+        let mut d = representative(&h, command);
+        if let Kind::Rib { new_body, .. } = &mut d.kind {
+            *new_body = true;
+        }
+        draw_form(&mut h, &mut d, command);
+        let p = apply_commands(&h.app, &d).unwrap()[0].1.clone();
+        assert_eq!(p["operation"], "new");
+    }
+}
+
 form_case!(web, "solid.web", ["Direction", "Thickness", "Depth"]);
 form_case!(emboss, "solid.emboss", ["Depth", "Type", "Offset X", "Offset Y", "Angle"]);
 form_case!(
@@ -2242,7 +2265,7 @@ form_case!(surface_ruled, "surface.ruled", ["Distance", "Type", "Corners"]);
 form_case!(surface_stitch, "surface.stitch", ["Tolerance"]);
 form_case!(surface_fair, "surface.fair", ["ui.fair_strength", "ui.fair_iterations", "Tolerance"]);
 form_case!(surface_match, "surface.match", ["Continuity"]);
-form_case!(surface_fillet, "surface.fillet", ["Radius", "ui.trim"]);
+form_case!(surface_fillet, "surface.fillet", ["Type", "Radius", "ui.trim"]);
 form_case!(surface_chamfer, "surface.chamfer", ["Chamfer Type", "Distance", "ui.trim"]);
 form_case!(thicken, "surface.thicken", ["Thickness", "Direction", "Operation"]);
 form_case!(surface_extend, "surface.extend", ["Extent Type", "Distance", "Continuity"]);
@@ -3293,7 +3316,7 @@ fn draft_uses_the_picked_solid_beside_a_hidden_overlapping_mesh() {
     h.app.session.selection = vec![Sel::Face { body: target.clone(), index, point }];
     let mut d = Dialog::for_command(&h.app, "solid.draft").unwrap();
     d.inputs[1].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
-    d.kind = Kind::Draft { angle: "5 deg".into() };
+    d.kind = Kind::Draft { angle: "5 deg".into(), tangent: false };
     let commands = apply_commands(&h.app, &d).unwrap();
     assert_eq!(preview_commands(&h.app, &d).unwrap(), commands);
     let (command, params) = &commands[0];
@@ -3310,6 +3333,38 @@ fn draft_uses_the_picked_solid_beside_a_hidden_overlapping_mesh() {
         &h.app.session.doc.features.last().unwrap().kind,
         FeatureKind::Draft { body: Some(body), .. } if *body == target
     ));
+}
+
+#[test]
+fn tangent_draft_is_optional_in_preview_and_when_editing() {
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Roll"})).unwrap();
+    h.app.session.selection = vec![face_pick(&h, "Roll", Vec3::new(0.0, 10.0, 10.0))];
+    h.app.start("solid.draft");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[1].items = vec![Sel::Plane { name: "YZ".into(), feature: None }];
+    let Kind::Draft { angle, .. } = &mut d.kind else { panic!("expected Draft") };
+    *angle = "15 deg".into();
+    h.frames(4);
+    let ordinary = preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(ordinary[0].1.get("tangent").is_none());
+
+    let toggle = json!({"click": {"handle": "dialog:ui.continuity_tangent"}});
+    h.step(&toggle).unwrap();
+    let d = h.app.dialog.take().unwrap();
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(preview_commands(&h.app, &d).unwrap(), commands);
+    let (command, params) = &commands[0];
+    assert_eq!(params["tangent"], true);
+    let id = h.app.run(command, params.clone()).unwrap()["feature"].as_u64().unwrap();
+
+    h.app.edit_feature(id);
+    h.frames(4);
+    let edited = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(edited[0].1["params"]["tangent"], true);
+    h.step(&toggle).unwrap();
+    let cleared = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(cleared[0].1["params"].get("tangent").is_none());
 }
 
 /// Reopening a Parting Draft keeps what it was made with: a plane given by its origin and normal
@@ -3734,8 +3789,8 @@ fn path_pattern_dialog_edit_keeps_an_older_designs_orientation() {
 }
 
 /// The Rectangular Pattern dialog shows each direction as its own group, with its pick, Quantity,
-/// Spacing and (for features) Alignment in the same order for both directions, under a heading
-/// that separates the two (#9634).
+/// Spacing and Alignment in the same order for both directions, for bodies and features alike
+/// (#36068), under a heading that separates the two (#9634).
 #[test]
 fn rectangular_pattern_groups_each_direction_in_the_same_order() {
     let mut h = Harness::new();
@@ -3751,9 +3806,7 @@ fn rectangular_pattern_groups_each_direction_in_the_same_order() {
         let group = |n: &str, rows: [&str; 3]| {
             let mut keys = vec![format!("dialog:section:Direction {n}")];
             keys.extend(rows.iter().map(|row| format!("dialog:row:{row}")));
-            if features {
-                keys.push(format!("dialog:row:{}", if n == "1" { "Alignment" } else { "Alignment 2" }));
-            }
+            keys.push(format!("dialog:row:{}", if n == "1" { "Alignment" } else { "Alignment 2" }));
             keys
         };
         let mut order = vec![format!("dialog:row:{objects}")];
@@ -4223,6 +4276,47 @@ fn editing_a_rectangular_pattern_previews_skipped_copies_and_keeps_them_omitted_
     // The third instance of a one-direction pattern is grid position (2, 0).
     assert_eq!(apply[0].1["params"]["skip"], json!([[[0, 2, 0]]]));
     assert_eq!(h.app.session.preview(&apply).unwrap().after.bodies.len(), 2);
+}
+
+/// #37664: a button per skipped instance, on one row, made the dialog as wide as all of them and
+/// took OK out of the window. They wrap, and past a few rows they scroll.
+#[test]
+fn many_skipped_instances_leave_the_pattern_dialog_its_size() {
+    let open = |skip: Vec<u32>| {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "Seed"})).unwrap();
+        let params =
+            json!({"bodies": ["Seed"], "dir1": [1, 0, 0], "count1": 7, "spacing1": 5, "dir2": [0, 1, 0], "count2": 15, "spacing2": 5, "skip": skip});
+        let made = h.app.run("solid.pattern.rectangular", params).unwrap();
+        h.app.edit_feature(made["feature"].as_u64().unwrap());
+        h.frames(4);
+        h.settle();
+        // Leave room for the Restore rows.
+        h.step(&json!({"click": {"handle": "dialog:section:Direction 2"}})).unwrap();
+        h.frames(2);
+        h
+    };
+    let few = open(vec![2]).app.viewport.dialog_rect.expect("the pattern window");
+    let mut h = open((2..=61).collect());
+    let many = h.app.viewport.dialog_rect.expect("the pattern window");
+    assert!((many.width() - few.width()).abs() < 1.0, "{} wide with one skipped, {} with 60", few.width(), many.width());
+    let row = crate::ui_kit::row_height();
+    assert!(many.height() < few.height() + 6.0 * row, "{} high with one skipped, {} with 60", few.height(), many.height());
+    let [x, y] = h.at(&json!({"handle": "dialog:OK"})).unwrap();
+    assert!(many.contains(egui::pos2(x as f32, y as f32)), "OK is in the dialog");
+    // The first buttons stand whole beside or below each other.
+    let rects: Vec<egui::Rect> = (2..=5).map(|n| solidcraft_ui_registry::rect_of(&format!("pattern:restore:{n}")).unwrap()).collect();
+    assert!(rects.iter().all(|r| r.left() >= many.left() && r.right() <= many.right()), "{rects:?} in {many:?}");
+    assert!(rects.iter().all(|r| (r.width() - rects[0].width()).abs() < 4.0), "none is cut short: {rects:?}");
+    assert!(rects[3].top() > rects[0].top(), "they wrap: {rects:?}");
+    // In a window tall enough to show them without scrolling the dialog, one is clicked.
+    h.call("ui.resize", json!({"width": 1600, "height": 1600}));
+    h.frames(6);
+    h.settle();
+    h.step(&json!({"click": {"handle": "pattern:restore:2"}})).unwrap();
+    let left = crate::pattern_skip::skipped_handles(&h.app, h.app.dialog.as_ref().unwrap());
+    assert_eq!((left.len(), left[0]), (59, 3));
 }
 
 #[test]
@@ -5005,6 +5099,105 @@ fn a_square_ended_coil_edited_onto_a_profile_is_accepted() {
     }
     let kind = &h.app.session.doc.feature(feature).unwrap().kind;
     assert!(matches!(kind, FeatureKind::Coil { sketch: Some(_), .. }), "{kind:?}");
+}
+
+/// #31021: a coil made by Height reopens in the editor with the Size by mode, the height as typed
+/// and its measure, and OK rebuilds the coil the same way. A coil made by revolutions and pitch
+/// reopens as it always did.
+#[test]
+fn editing_a_height_sized_coil_reopens_as_it_was_made() {
+    let mut h = Harness::new();
+    let made = h.app.run("solid.coil", json!({"diameter": 20, "height": "50", "pitch": 5, "section_size": 2, "height_measure": "overall"})).unwrap();
+    let feature = made["feature"].as_u64().unwrap();
+    let d = for_feature(&h.app, feature, None).unwrap();
+    assert_eq!(d.extra.get("size_by"), Some(&json!("height_pitch")), "the edit reopens as Height and pitch");
+    assert_eq!(d.extra.get("coil_height"), Some(&json!("50")), "the height as typed, not the worked-out turns");
+    assert_eq!(d.extra.get("height_measure"), Some(&json!("overall")));
+    // OK rebuilds the coil the way it was made. The edited feature is the last one, whether the
+    // edit keeps its id or replaces it.
+    for (command, params) in apply_commands(&h.app, &d).unwrap() {
+        h.app.run(&command, params.clone()).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+    }
+    let kind = &h.app.session.doc.features.last().unwrap().kind;
+    let FeatureKind::Coil { sizing, .. } = kind else { panic!("{kind:?}") };
+    let sizing = sizing.as_ref().unwrap();
+    assert_eq!(sizing.size_by.as_deref(), Some("height_pitch"));
+    assert_eq!(sizing.height.as_ref().map(ToString::to_string).as_deref(), Some("50"));
+    assert_eq!(sizing.height_measure.as_deref(), Some("overall"));
+    // A coil made by revolutions and pitch: it reopens as it always did, with no sizing kept.
+    let made = h.app.run("solid.coil", json!({"diameter": 20, "revolutions": 3, "pitch": 5, "section_size": 2})).unwrap();
+    let feature = made["feature"].as_u64().unwrap();
+    let d = for_feature(&h.app, feature, None).unwrap();
+    assert!(d.extra.get("size_by").is_none() && d.extra.get("coil_height").is_none(), "{:?}", d.extra);
+    let kind = &h.app.session.doc.feature(feature).unwrap().kind;
+    let FeatureKind::Coil { sizing, .. } = kind else { panic!("{kind:?}") };
+    assert!(sizing.is_none());
+}
+
+/// #31143: a height-sized coil whose other given input is changed through the timeline, then
+/// opened in Edit and OK'd unchanged, keeps the turns and pitch it had before OK, in each Size by
+/// mode and for an overall height whose section size changed.
+#[test]
+fn ok_on_an_unchanged_coil_edit_after_a_timeline_edit_keeps_the_coil() {
+    use solidcraft_engine::doc::expr::Kind as ExprKind;
+    let numbers = |h: &Harness, kind: &FeatureKind| {
+        let doc = &h.app.session.doc;
+        let FeatureKind::Coil { turns, pitch, .. } = kind else { panic!("not a coil: {kind:?}") };
+        (doc.eval(turns, ExprKind::Unitless).unwrap(), doc.eval(pitch, ExprKind::Length).unwrap())
+    };
+    for (made, set) in [
+        (json!({"diameter": 20, "height": 30, "pitch": 5, "section_size": 2}), json!({"pitch": 6})),
+        (json!({"diameter": 20, "height": 30, "revolutions": 6, "section_size": 2}), json!({"turns": 8})),
+        (json!({"diameter": 20, "height": 50, "pitch": 5, "section_size": 2, "height_measure": "overall"}), json!({"section_size": 3})),
+    ] {
+        let mut h = Harness::new();
+        let feature = h.app.run("solid.coil", made.clone()).unwrap()["feature"].as_u64().unwrap();
+        h.app.run("timeline.edit", json!({"feature": feature, "set": set})).unwrap();
+        let (turns, pitch) = numbers(&h, &h.app.session.doc.feature(feature).unwrap().kind);
+        let d = for_feature(&h.app, feature, None).unwrap();
+        for (command, params) in apply_commands(&h.app, &d).unwrap() {
+            h.app.run(&command, params.clone()).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+        }
+        // The edited feature is the last one, whether the edit keeps its id or replaces it.
+        let (after_turns, after_pitch) = numbers(&h, &h.app.session.doc.features.last().unwrap().kind);
+        assert!(
+            (after_turns - turns).abs() < 1e-9 && (after_pitch - pitch).abs() < 1e-9,
+            "{made} then {set}: {turns} turns at {pitch} before OK, {after_turns} at {after_pitch} after"
+        );
+    }
+}
+
+/// #31143: a coil sized by height and pitch whose own turns parameter is changed in the parameter
+/// table no longer is that height: Edit opens on its turns and pitch, and OK keeps them.
+#[test]
+fn ok_on_an_unchanged_coil_edit_after_its_turns_parameter_changed_keeps_the_turns() {
+    use solidcraft_engine::doc::expr::Kind as ExprKind;
+    let mut h = Harness::new();
+    let made = h.app.run("solid.coil", json!({"diameter": 20, "height": 40, "pitch": 4, "section_size": 2})).unwrap();
+    let feature = made["feature"].as_u64().unwrap();
+    let turns_of = |h: &Harness, id: u64| {
+        let doc = &h.app.session.doc;
+        let kind = &doc.feature(id).unwrap().kind;
+        let FeatureKind::Coil { turns, .. } = kind else { panic!("not a coil: {kind:?}") };
+        doc.eval(turns, ExprKind::Unitless).unwrap()
+    };
+    assert!((turns_of(&h, feature) - 10.0).abs() < 1e-9);
+    assert_eq!(for_feature(&h.app, feature, None).unwrap().extra.get("size_by"), Some(&json!("height_pitch")));
+    let name = {
+        let f = h.app.session.doc.feature(feature).unwrap();
+        let inputs = f.kind.inputs();
+        let at = inputs.iter().position(|(_, e, _)| e.to_string().contains('/')).unwrap_or_else(|| panic!("{inputs:?}"));
+        f.param_names[at].clone()
+    };
+    h.app.run("parameters.change", json!({"name": name, "expression": "12"})).unwrap();
+    assert!((turns_of(&h, feature) - 12.0).abs() < 1e-9);
+    let d = for_feature(&h.app, feature, None).unwrap();
+    assert!(d.extra.get("size_by").is_none() && d.extra.get("coil_height").is_none(), "{:?}", d.extra);
+    for (command, params) in apply_commands(&h.app, &d).unwrap() {
+        h.app.run(&command, params.clone()).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+    }
+    let last = h.app.session.doc.features.last().unwrap().id;
+    assert!((turns_of(&h, last) - 12.0).abs() < 1e-9, "OK kept the 12 turns: {}", turns_of(&h, last));
 }
 
 /// The Revolutions field steps by whole turns like the other counts (#7481).
@@ -5859,7 +6052,7 @@ fn stored_bare_numbers_edit_with_their_units() {
             Kind::Fillet { radius, distance2, ctype: 1, .. } => vec![radius.clone(), distance2.clone()],
             Kind::Fillet { radius, angle, ctype: 2, .. } => vec![radius.clone(), angle.clone()],
             Kind::Shell { thickness } => vec![thickness.clone()],
-            Kind::Draft { angle } => vec![angle.clone()],
+            Kind::Draft { angle, .. } => vec![angle.clone()],
             Kind::OffsetFaces { distance } => vec![distance.clone()],
             Kind::Stock { margin } => vec![margin.clone()],
             Kind::OffsetPlane { offset } => vec![offset.clone()],
@@ -6261,6 +6454,59 @@ fn the_placed_once_note_follows_the_active_components_frame() {
     assert!(crate::dialogs::placements_are_placed_once(&h.app.session, &both), "with a moved component active they are placed once");
     let first_only = [Sel::Occurrence { path: vec![first] }];
     assert!(!crate::dialogs::placements_are_placed_once(&h.app.session, &first_only), "a part's first placement is sent by name");
+}
+
+/// #35218: the Pattern window does not say a placement inside a subassembly's first placement is
+/// placed once, as the engine now keeps a pattern of it; in the subassembly's second placement it
+/// still is.
+#[test]
+fn the_placed_once_note_is_not_shown_for_a_placement_in_a_subassembly() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let outer = h.app.run("component.create", json!({"name": "Outer"})).unwrap()["occurrence"].as_u64().unwrap();
+    let inner = h.app.run("component.create", json!({"name": "Inner"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "InnerBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let nested = [Sel::Occurrence { path: vec![outer, inner] }];
+    assert!(!crate::dialogs::placements_are_placed_once(&h.app.session, &nested), "a pattern of it is kept");
+    let again = h.app.run("occurrence.copy", json!({"component": "Outer", "translate": [0, 50, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let in_second = [Sel::Occurrence { path: vec![again, inner] }];
+    assert!(crate::dialogs::placements_are_placed_once(&h.app.session, &in_second), "in the second placement it is placed once");
+}
+
+/// #35218: a pattern of a placement inside a subassembly, opened for editing, shows that placement
+/// by its whole path, so a Quantity change sends its component and places the copies again.
+/// Before, the window showed it by its own id alone, which names no placement from the root: OK
+/// sent `components: []`.
+#[test]
+fn editing_the_quantity_of_a_pattern_of_a_placement_in_a_subassembly_keeps_its_component() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let outer = h.app.run("component.create", json!({"name": "Outer", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+    let inner = h.app.run("component.create", json!({"name": "Inner", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 4, "body_name": "InnerBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let made = h
+        .app
+        .run("solid.pattern.rectangular", json!({"occurrences": [[outer, inner]], "dir1": [0, 1, 0], "count1": 3, "spacing1": 20, "name": "Row"}))
+        .unwrap();
+    let id = made["feature"].as_u64().unwrap_or_else(|| panic!("a timeline feature: {made}"));
+    let listed = |h: &Harness| match h.app.session.doc.feature(id).map(|f| &f.kind) {
+        Some(FeatureKind::Pattern { components, occurrences, .. }) => (components.clone(), occurrences.len()),
+        _ => (Vec::new(), 0),
+    };
+    let (components, copies) = listed(&h);
+    assert_eq!((components.len(), copies), (1, 2), "{made}");
+    let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert_eq!(d.inputs[0].items, vec![Sel::Occurrence { path: vec![outer, inner] }]);
+    let Kind::PatternRect { count, .. } = &mut d.kind else { panic!("a rectangular pattern") };
+    *count = "4".into();
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].0, "timeline.redefine");
+    let params = &commands[0].1["params"];
+    assert_ne!(params.get("components"), Some(&json!([])), "{params}");
+    h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+    assert_eq!(listed(&h), (components, 3), "the pattern keeps its component and places one more copy");
 }
 
 /// Editing a body pattern can switch it to a component: OK redefines the same feature, without
@@ -6993,6 +7239,193 @@ fn a_refused_draft_s_head_line_says_how_many_faces_at_what_angle() {
     crate::i18n::install();
     assert_eq!(crate::dialogs::refused_head(&RefusedHead::Draft { degrees: 20.0 }, 1), "Can't draft one face at 20°.");
     assert_eq!(crate::dialogs::refused_head(&RefusedHead::Draft { degrees: 2.5 }, 3), "Can't draft 3 faces at 2.5°.");
+    assert_eq!(crate::dialogs::refused_head(&RefusedHead::Enlarge { degrees: 3.0 }, 1), "Can't draft the walls at 3° with Enlarge.");
+}
+
+/// Faces picked in Keep undrafted that can't stay as drawn are headed as faces that can't be kept
+/// undrafted, not as faces to draft: "Can't keep one face undrafted.", and the count for more.
+#[test]
+fn kept_faces_that_cannot_stay_as_drawn_head_the_list_as_kept_undrafted() {
+    use solidcraft_engine::doc::RefusedHead;
+    crate::i18n::install();
+    assert_eq!(crate::dialogs::refused_head(&RefusedHead::Keep, 1), "Can't keep one face undrafted.");
+    assert_eq!(crate::dialogs::refused_head(&RefusedHead::Keep, 2), "Can't keep 2 faces undrafted.");
+}
+
+/// A freeform face's advice names the feature to build draft into, where one feature made every
+/// face listed, and says "the features that made them" where several did, or one is unknown.
+#[test]
+fn freeform_advice_names_the_feature_to_build_draft_into() {
+    use solidcraft_engine::doc::{RefusedFace, RefusedGroup, RefusedHead, RefusedKind, RefusedWhy};
+    crate::i18n::install();
+    let face = |face: usize, feature: Option<&str>| RefusedFace {
+        face,
+        feature: feature.map(str::to_string),
+        kind: RefusedKind::Face,
+        name: format!("F{face}"),
+    };
+    let advice = |faces: Vec<RefusedFace>| {
+        let group = RefusedGroup { why: RefusedWhy::FreeformLess, faces, move_before: Vec::new(), draw_square: Vec::new(), cannot_follow: None };
+        crate::dialogs::refused_advice(&group, &RefusedHead::Draft { degrees: 3.0 })
+    };
+    let one = "Parting Draft can't tilt freeform faces. Keep undrafted if it draws from the mold; otherwise build draft into Sweep.";
+    assert_eq!(advice(vec![face(3, Some("Sweep")), face(4, Some("Sweep"))]), one);
+    let many =
+        "Parting Draft can't tilt freeform faces. Keep undrafted if it draws from the mold; otherwise build draft into the features that made them.";
+    assert_eq!(advice(vec![face(3, Some("Sweep")), face(5, Some("Loft2"))]), many);
+    assert_eq!(advice(vec![face(3, Some("Sweep")), face(6, None)]), many);
+}
+
+/// A refused group's rows name each face by its feature and kind, numbering a feature's kind only
+/// where the group holds more than one, in the group's order, interleaved with other features and
+/// kinds; faces of an unknown feature are numbered together. A group of thousands is named too.
+#[test]
+fn refused_rows_number_a_feature_s_repeated_kind_in_the_group_s_order() {
+    use solidcraft_engine::doc::{RefusedFace, RefusedKind};
+    crate::i18n::install();
+    let face = |face: usize, feature: Option<&str>, kind| RefusedFace { face, feature: feature.map(str::to_string), kind, name: format!("F{face}") };
+    let faces = [
+        face(1, Some("Housing"), RefusedKind::Round),
+        face(2, Some("Bore"), RefusedKind::HoleWall),
+        face(3, Some("Housing"), RefusedKind::Round),
+        face(4, Some("Housing"), RefusedKind::Wall),
+        face(5, None, RefusedKind::Round),
+        face(6, None, RefusedKind::Round),
+        face(7, Some("Housing"), RefusedKind::Round),
+    ];
+    assert_eq!(
+        crate::dialogs::refused_row_names(&faces),
+        [
+            "Housing · round 1",
+            "Bore · hole wall",
+            "Housing · round 2",
+            "Housing · wall",
+            "an earlier feature · round 1",
+            "an earlier feature · round 2",
+            "Housing · round 3",
+        ]
+    );
+    let many: Vec<RefusedFace> = (0..5000).map(|i| face(i, Some("Knurl"), RefusedKind::Face)).collect();
+    let names = crate::dialogs::refused_row_names(&many);
+    assert_eq!((names[0].as_str(), names[4999].as_str()), ("Knurl · face 1", "Knurl · face 5000"));
+}
+
+/// A Parting Draft through a bore's axis builds, and its dialog says the bore may need a core:
+/// new, and edited (bherbruck's review of #32671, 12-23). Off the axis, the preview is refused
+/// and the note isn't shown.
+#[test]
+fn a_parting_draft_through_a_bore_s_axis_says_it_may_need_a_core() {
+    crate::i18n::install();
+    let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::get());
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner": [-30, -20, -15], "length": 60, "width": 40, "height": 30, "body_name": "Block"})).unwrap();
+    h.app
+        .run(
+            "solid.cylinder",
+            json!({"base": [-40, 0, 0], "axis": [1, 0, 0], "radius": 8, "height": 80, "operation": "cut", "targets": ["Block"], "name": "Bore"}),
+        )
+        .unwrap();
+    let want = "Bore may need a core: holes and inside rounds the parting plane cuts through their axis are left as drawn.";
+    let mut d = Dialog::for_command(&h.app, "solid.parting_draft").unwrap();
+    d.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    let built = crate::preview::compute(&h.app.session, &preview_commands(&h.app, &d).unwrap(), colors).unwrap();
+    assert_eq!(built.report.as_ref().map(|r| r["may_need_core"].clone()), Some(json!(["Bore"])));
+    h.app.preview.report = built.report;
+    assert_eq!(crate::dialogs::parting_draft_core_note(&h.app, &d).as_deref(), Some(want));
+    // a preview refused says nothing of a core
+    h.app.preview.error = Some("refused".into());
+    assert_eq!(crate::dialogs::parting_draft_core_note(&h.app, &d), None);
+    h.app.preview.error = None;
+
+    // edited: the redefine's preview says it too
+    let (command, params) = apply_commands(&h.app, &d).unwrap().remove(0);
+    h.app.run(&command, params).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let d = for_feature(&h.app, id, None).unwrap();
+    let built = crate::preview::compute(&h.app.session, &preview_commands(&h.app, &d).unwrap(), colors).unwrap();
+    h.app.preview.report = built.report;
+    assert_eq!(crate::dialogs::parting_draft_core_note(&h.app, &d).as_deref(), Some(want));
+}
+
+/// Parting Draft's advice names the features to move it before, as the agreed design shows it
+/// ("move Parting Draft before Fillet1 and Fillet2 in the History"), or to draw square, says a
+/// full round can't follow yet, gives the hole group's and the undercuts' plain advice, and tells
+/// a face tilted too little the angle it needs.
+#[test]
+fn parting_draft_s_advice_names_the_features_to_move_it_before() {
+    use solidcraft_engine::doc::{RefusedGroup, RefusedHead, RefusedWhy};
+    crate::i18n::install();
+    let head = RefusedHead::Draft { degrees: 3.0 };
+    let names = |n: &[&str]| n.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+    let rounds = |before: &[&str], square: &[&str], full: Option<&[&str]>| RefusedGroup {
+        why: RefusedWhy::TooLittle,
+        faces: Vec::new(),
+        move_before: names(before),
+        draw_square: names(square),
+        cannot_follow: full.map(names),
+    };
+    let plain = |why| RefusedGroup { why, faces: Vec::new(), move_before: Vec::new(), draw_square: Vec::new(), cannot_follow: None };
+    let advice = |g: RefusedGroup| crate::dialogs::refused_advice(&g, &head);
+    // The 12-22 wording review (#32671) reworded these two; they read "Keep them undrafted." and "Keep them
+    // undrafted if the mold won't lock the pattern, or check the parting plane." (C55, #35612: before that,
+    // "Keep them undrafted, or check the parting plane.")
+    assert_eq!(advice(plain(RefusedWhy::HoleAcross)), "Keep undrafted.");
+    assert_eq!(
+        advice(plain(RefusedWhy::Undercut)),
+        "Keep undrafted if cored, or if the mold won't lock the pattern. Otherwise check the parting plane."
+    );
+    assert_eq!(advice(plain(RefusedWhy::DraftedLess)), "Give them at least 3° where they're made: their sketch or an earlier draft.");
+    assert_eq!(advice(rounds(&["Fillet1"], &[], None)), "Move Parting Draft before Fillet1 in the History, so the rounds come after it.");
+    assert_eq!(
+        advice(rounds(&["Fillet1", "Fillet2", "Fillet3"], &[], None)),
+        "Move Parting Draft before Fillet1, Fillet2 and Fillet3 in the History, so the rounds come after it."
+    );
+    assert_eq!(advice(rounds(&[], &["Base"], None)), "Draw these corners square in Base, then round them after the draft.");
+    assert_eq!(advice(rounds(&[], &[], Some(&["Housing"]))), "These can't follow the drafted walls yet.");
+    assert_eq!(
+        advice(rounds(&["Fillet1"], &[], Some(&["Housing"]))),
+        "Move Parting Draft before Fillet1 in the History, so the rounds come after it. Those from Housing can't follow the drafted walls yet."
+    );
+    assert_eq!(
+        advice(rounds(&[], &["Base"], Some(&[]))),
+        "Draw these corners square in Base, then round them after the draft. The others can't follow the drafted walls yet."
+    );
+    assert_eq!(
+        advice(rounds(&["Fillet1"], &["Base"], Some(&["Housing"]))),
+        "Move Parting Draft before Fillet1 in the History, so the rounds come after it. Draw these corners square in Base, then round them after \
+         the draft. Those from Housing can't follow the drafted walls yet."
+    );
+    let mut unproved = plain(RefusedWhy::Unproved);
+    assert_eq!(advice(unproved.clone()), "Draft these faces by hand.");
+    unproved.move_before = names(&["Fillet1"]);
+    assert_eq!(advice(unproved), "Move Parting Draft before Fillet1 in the History, so the rounds come after it.");
+}
+
+/// Enlarge's walls running into each other read the same reason with or without a face listed,
+/// and advice that points at the listed face only where there is one: the floor's, another
+/// face's, or, with none listed, what to try.
+#[test]
+fn walls_that_run_into_each_other_read_their_reason_and_advice() {
+    use solidcraft_engine::doc::{RefusedGroup, RefusedHead, RefusedWhy};
+    crate::i18n::install();
+    let head = RefusedHead::Enlarge { degrees: 3.0 };
+    let group = |why| RefusedGroup { why, faces: Vec::new(), move_before: Vec::new(), draw_square: Vec::new(), cannot_follow: None };
+    let advice = |why| crate::dialogs::refused_advice(&group(why), &head);
+    for why in [RefusedWhy::GrowsInto, RefusedWhy::GrowsIntoOnFloor, RefusedWhy::GrowsIntoUnlisted] {
+        assert_eq!(solidcraft_ui_text::tr_by_id(crate::dialogs::refused_why_ids(why).0), "Enlarged walls would run into each other");
+    }
+    assert_eq!(
+        advice(RefusedWhy::GrowsInto),
+        "At least one feature would grow into another where the listed face is. Add clearance between the features that meet, lower the \
+         angle, or use Shrink."
+    );
+    assert_eq!(
+        advice(RefusedWhy::GrowsIntoOnFloor),
+        "Features standing on the listed face would grow into each other. Add clearance between those features, lower the angle, or use \
+         Shrink."
+    );
+    assert_eq!(advice(RefusedWhy::GrowsIntoUnlisted), "Add clearance between the features, lower the angle, or use Shrink.");
+    assert_eq!(crate::dialogs::refused_head(&head, 0), "Can't draft the walls at 3° with Enlarge.");
 }
 
 /// A refused face is ringed where the model has it now: found again by its name after a later
