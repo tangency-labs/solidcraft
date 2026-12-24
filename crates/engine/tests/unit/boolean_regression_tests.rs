@@ -8514,6 +8514,37 @@ fn a_ball_inside_or_on_another_piece_joins() {
     }
 }
 
+/// #38504: a ball of radius R intersected with a cylinder of radius bR, along z, that touches it from
+/// inside. Where the curve the two meet along was lost at one end or both, the cylinder came back
+/// with that end uncut, or whole: closed, and up to 3.6 times its volume. The answer is right or
+/// refused. Over the cylinder's disc, r <= 2 sqrt(b(1-b)) R at half-height sqrt(R² - r²):
+/// V = R³ (8/3 asin(sqrt b) - 8/9 sqrt(b(1-b)) (3 + 2b - 8b²)).
+#[test]
+fn a_ball_met_by_a_cylinder_touching_it_from_inside_is_never_left_uncut() {
+    let (fifth, tenth) = ((0.2, 0.14128251289103844), (0.1, 0.026001478391045607));
+    let mut built = 0;
+    for (center, (b, share), base) in [
+        ([50000.0, 0.0, 50000.0], fifth, [50000.672458088724, 0.43335911079818284, 49998.5]),
+        ([50000.0, 0.0, 50000.0], fifth, [50000.65089031517, 0.46512557188626513, 49998.5]),
+        ([50000.0, 0.0, 50000.0], fifth, [50000.76654077628, 0.22894374483434562, 49998.5]),
+        ([0.0, -1000.0, 0.0], tenth, [0.8999988690336613, -999.9985732070471, -1.5]),
+        ([0.0, 0.0, 0.0], fifth, [0.48, 0.64, -1.5]),
+    ] {
+        let mut s = crate::session();
+        s.execute("solid.sphere", &json!({"center": center, "radius": 1.0, "operation": "new", "body_name": "A"})).unwrap();
+        let cylinder = json!({"radius": b, "height": 3.0, "base": base, "axis": [0, 0, 1], "operation": "intersect", "targets": ["A"]});
+        if s.execute("solid.cylinder", &cylinder).is_err() {
+            continue;
+        }
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{center:?}, {base:?}");
+        let volume = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+        assert!((volume - share).abs() < 1e-6, "{center:?}, {base:?}: {volume}, not {share}");
+        built += 1;
+    }
+    assert!(built > 0, "the one at the origin builds");
+}
+
 /// Opens the STEP text `file`, cuts the cylinder of radius `r` along `y` through (`x`, 5) and returns
 /// the volume of the one body left, and whether it is valid.
 fn imported_wall_drilled(name: &str, file: &str, x: f64, r: f64) -> (f64, bool) {

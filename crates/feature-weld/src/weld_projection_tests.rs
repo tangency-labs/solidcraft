@@ -603,8 +603,13 @@ fn an_edge_zone_held_to_a_hair_past_the_band_on_curved_sheets_is_left_out() {
 /// W14 (#24180): the edge zone of a ring and of an oval on the curved shells, held by the room to
 /// the shells' edge at z = 15. A ring (4 across, 2 inside) whose outer edge lies a hair (1e-10)
 /// inside it leaves its edge zone out, as the oval does: core and band on both faces. An oval whose
-/// edge zone is half the zone tolerance wide leaves it out too; one twice the zone tolerance wide
-/// draws it, a valid mark on each face.
+/// edge zone is half the zone tolerance wide leaves it out too; one four times the zone tolerance
+/// wide draws it, on each face its two strips and two ends.
+///
+/// A mark is 0.006 of the oval's width thick, 0.024, and the zone `room` wide, far less than its
+/// radius of 2: a strip holds 6 * 0.024 * room and an end, half a ring, 2 pi * 0.024 * room, to a
+/// few percent for the faces' curve and the kernel's tolerance. At twice the tolerance one end came
+/// out as the whole slab it is cut from, 56,000 times that (#38504): it is right or refused.
 #[test]
 fn an_edge_zone_held_to_within_the_zone_tolerance_is_left_out_and_one_past_it_is_drawn() {
     let (inner, outer) = (shell(50.0, 51.5), shell(51.5, 52.5));
@@ -625,8 +630,23 @@ fn an_edge_zone_held_to_within_the_zone_tolerance_is_left_out_and_one_past_it_is
         |room: f64| Projection { at: on_shell(52.5, 10.0 - room), shape: ProjectionShape::Elongated { b1: 4.0, l1: 10.0, along: [0.0, 0.0, 1.0] } };
     let got = projection_weld_on(both, 1, face, &[oval(0.5 * tol)], None).unwrap().remove(0);
     assert_eq!((got.len(), zones(&got, "an oval's mark within the tolerance of the edge")), (14, 0), "left out");
-    let got = projection_weld_on(both, 1, face, &[oval(2.0 * tol)], None).unwrap().remove(0);
-    assert_eq!((got.len(), zones(&got, "an oval's mark past the tolerance from the edge")), (22, 8), "drawn on both faces");
+    let drawn = |got: &[SpotPiece], room: f64| {
+        assert_eq!((got.len(), zones(got, "an oval's mark past the tolerance from the edge")), (22, 8), "drawn on both faces");
+        for side in [SpotSide::Upper, SpotSide::Lower] {
+            let mut sizes: Vec<f64> =
+                got.iter().filter(|a| a.zone == SpotZone::Edge && a.side == side).map(|a| volume(&a.body) / (0.024 * room)).collect();
+            sizes.sort_by(f64::total_cmp);
+            assert_eq!(sizes.len(), 4);
+            for (size, want) in sizes.iter().zip([6.0, 6.0, 2.0 * PI, 2.0 * PI]) {
+                assert!((size - want).abs() < 0.04 * want, "an edge mark {room} wide: {size} against {want}");
+            }
+        }
+    };
+    let got = projection_weld_on(both, 1, face, &[oval(4.0 * tol)], None).unwrap().remove(0);
+    drawn(&got, 4.0 * tol);
+    if let Ok(got) = projection_weld_on(both, 1, face, &[oval(2.0 * tol)], None) {
+        drawn(&got[0], 2.0 * tol);
+    }
 }
 
 /// T216: a ring and an oval on the curved shells follow both shells turned 37° about (1, 2, 3),
