@@ -1,6 +1,10 @@
-//! The folded sheet of a surface model (#6748): its solid, sewn from the pieces of its flat
-//! pattern, each carried into space through the sheet's thickness by the model's fold. The flat and the solid
-//! are made of the same pieces, so they can't disagree.
+//! The older sheet metal builder. It makes the solid from the flat, which #6748 rules out: a part that
+//! can't unfold can't be built here. Step 59 of `docs/design/sheet-kinds.md` deletes this file. The solid
+//! is built from the masters in `crates/feature-sheet-solid`: new work goes there, and nothing here is a
+//! model for it.
+//!
+//! What it does: the solid is sewn from the pieces of the flat pattern, each carried into space through
+//! the sheet's thickness by the model's fold.
 //!
 //! Each piece gives a face on either side of the sheet (its surface, and the face its thickness
 //! away) and a wall along each of its edges that no other piece shares. A flat edge folds to a
