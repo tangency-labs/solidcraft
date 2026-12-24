@@ -1,0 +1,1 @@
+boolean: a trim no longer raises an edge that covers it past what its body allows, so a part whose edges lie a little off a face is checked and joined where it was refused (#38418)
