@@ -121,6 +121,9 @@ construct.plane                   builds with the first construct.plane.* method
 construct.plane.square_to_line    a plane through a point, square to a line: plane_through_point_square_to_line_* (crates/engine/tests/unit/construct_tests.rs)
 construct.point                   builds with the first construct.point.* method that takes the references; that method's own feature (crates/engine/tests/unit/construct_tests.rs)
 construct.point.average           the point at the average of two or more points: tested in crates/engine/tests/unit/construct_tests.rs
+design_notes.clear                the assistant's design notes: no geometry, tested in crates/engine/src/schema/design_notes.rs
+design_notes.list                 the assistant's design notes: no geometry, tested in crates/engine/src/schema/design_notes.rs
+design_notes.record               the assistant's design notes: no geometry, tested in crates/ui-egui/src/agent_chat/tests.rs
 diagnostics.crash_report          crash reports
 diagnostics.crash_reports         crash reports
 diagnostics.crash_reports.clear   crash reports
@@ -308,6 +311,7 @@ form.blend.export                  Forms interchange: blender_surface_export_eva
 form.blend.import                  Forms interchange: blender_import_stages_independent_forms_and_export_retains_saved_source_and_world_frame in crates/engine/src/cmd/forms_prototype.rs
 form.edit                          Forms editing: hierarchical_face_drag_keeps_one_undo_step_and_reopens_from_design in crates/engine/src/cmd/forms_prototype.rs
 form.edit_face                     Forms Edit Face: form_mode_keeps_the_edit_face_through_a_whole_cage_scale_and_its_undo in crates/engine/src/cmd/edit_face_tests.rs
+form.edit_face.move                Forms Edit Face: form_mode_moves_points_by_their_share_of_an_expression in crates/engine/src/cmd/edit_face_tests.rs
 form.extrude                       Forms construction: form_extrude_of_a_sketch_rectangle_finishes_to_its_prism_follows_the_sketch_and_reopens in crates/engine/src/cmd/forms_prototype/extrude.rs
 form.pipe                          Forms construction: pipe_path_preview_saved_recompute_sculpt_freeze_and_regeneration_are_undoable in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.close              Forms editing and history in crates/engine/src/cmd/forms_prototype.rs
@@ -396,6 +400,7 @@ inspect.silhouette                display analysis: outline
 inspect.socket_reach              read-only clearance query: tested in crates/engine/src/cmd/clearance_tests.rs
 inspect.surface_types             display: face colours by surface kind, crates/engine/src/view_display_tests.rs
 inspect.sweep_clearance           read-only query: tested in crates/engine/tests/unit/cmd/sweep_clearance_tests.rs
+inspect.terminals                 read-only terminal faces: tested in crates/engine/src/cmd/terminals_tests.rs and solidcore-ops terminals_tests.rs
 inspect.thickness                 display analysis: shading, and a read-only query tested in crates/engine/src/cmd/surface_analysis.rs
 inspect.tolerance_stack           read-only 1D statistical tolerance stackup: tested in crates/engine/tests/unit/cmd/tolerance_stack_tests.rs
 inspect.where_used                reads the link information of designs on disk, no geometry: crates/engine/src/cmd/where_used_tests.rs

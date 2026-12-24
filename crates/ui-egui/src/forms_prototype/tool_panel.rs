@@ -1,6 +1,7 @@
 //! Modal tool previews are computed on copies and accepted only for current inputs.
 use super::*;
 
+mod bridge_panel;
 mod circular_panel;
 mod mirror_panel;
 mod pipe_panel;
@@ -94,6 +95,7 @@ pub(super) struct State {
     circular: Option<circular_panel::Inputs>,
     pull: Option<pull_panel::Inputs>,
     smooth: Option<smooth_panel::Inputs>,
+    bridge: Option<bridge_panel::Inputs>,
     surface_partition: bool,
     surface_segments: [String; 2],
     match_adjacent: usize,
@@ -484,6 +486,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         circular: (mode == Mode::MakeCircular).then(|| circular_panel::Inputs::new(app)),
         pull: (mode == Mode::Pull).then(pull_panel::Inputs::new),
         smooth,
+        bridge: (mode == Mode::Bridge).then(bridge_panel::Inputs::new),
         surface_partition: form.profile.as_ref().map_or(app.preferences.forms_surface_partition, |p| p.partition),
         surface_segments: form.profile.as_ref().map_or(["2".into(), "2".into()], |p| p.segments.map(|v| v.to_string())),
         match_adjacent: usize::from(form.matching.as_ref().map_or(app.preferences.forms_match_adjacent, |m| m.adjacent_faces)),
@@ -683,6 +686,12 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     if (state.mode == Mode::Fill && matches!(state.fill_choices, FillChoices::Refined { .. })) || (state.mode == Mode::Collapse && refined) {
         let tolerance = controls::tolerance(app).ok_or_else(|| tr!(app, "forms.prototype.invalid_tolerance").to_owned())?;
         topology["tolerance"] = json!(tolerance);
+    }
+    if state.mode == Mode::Bridge {
+        let (segments, offset, blend) = bridge_panel::fields(app, state)?;
+        topology["segments"] = json!(segments);
+        topology["offset"] = json!(offset);
+        topology["blend"] = json!(blend);
     }
     Ok(json!({"topology":topology}))
 }
@@ -998,6 +1007,9 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     }
     if state.mode == Mode::EraseFill && matches!(state.fill_choices, FillChoices::Refined { .. }) {
         ui.add(egui::Label::new(tr!(app, "forms.fill.erase_refined_help")).wrap());
+    }
+    if state.mode == Mode::Bridge {
+        bridge_panel::show(app, ui, state);
     }
     if state.local_bridge {
         ui.add(egui::Label::new(tr!(app, "forms.prototype.bridge_bakes_local")).wrap());

@@ -2081,7 +2081,7 @@ fn sketch_shown_in(s: &Session, id: u64, path: Option<&[u64]>) -> bool {
         // The open sketch is drawn where it is edited, its copies where their parts are shown.
         return path.is_none() || !placement_hidden;
     }
-    if placement_hidden || v.hidden_sketches.contains(&id) {
+    if placement_hidden || s.sketch_hidden(id, path) {
         return false;
     }
     if s.doc
