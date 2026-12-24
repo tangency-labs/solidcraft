@@ -22,6 +22,7 @@
 use crate::error::native_failure;
 use crate::geom::certified::above;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::object::Shape;
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
@@ -37,8 +38,9 @@ use crate::query::distance_bound::{
     plane_side_distance_lower_bound, sphere_distance_lower_bound, BezierPatches,
 };
 use crate::query::edge::closest_point;
+use crate::query::face::p1::linear_face_surface_box;
 use crate::surface::implicit::AnalyticSupport;
-use crate::surface::surface::SurfaceKind;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::is_outward_solid;
 use crate::topology::brep::p1 as brep_p1;
 use crate::topology::brep::p2::is_manifold_solid;
@@ -125,7 +127,26 @@ impl Margin {
     }
 }
 
-/// Faces with their loose bounding boxes, for nearest-face queries.
+/// The box of face `f`'s surface where its loose box, made of its edges, need not hold it: a face
+/// linear in one direction can bulge between its edges at a knot inside that direction
+/// ([`linear_face_surface_box`]). `None` where the loose box holds the face: one linear in neither
+/// direction, whose loose box is its surface's, and a plane, a cone or cylinder and an extruded
+/// surface, each straight from edge to edge.
+///
+/// # Errors
+///
+/// Those of the topology queries and of the surface's box.
+fn bulge_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent3d>> {
+    match b.face(f)?.surface.as_ref().map(Surface::kind) {
+        None
+        | Some(SurfaceKind::Plane(_) | SurfaceKind::Cone(_) | SurfaceKind::SurfOfExtrusion(_)) => {
+            Ok(None)
+        }
+        Some(_) => linear_face_surface_box(k, b, f),
+    }
+}
+
+/// Faces with boxes that hold them, for nearest-face queries.
 struct FaceSet {
     faces: Vec<FaceId>,
     boxes: Vec<(Point3, Point3)>,
@@ -157,7 +178,19 @@ impl FaceSet {
             Err(e) => return Err(e),
         };
         self.faces.push(f);
-        self.boxes.push((bx.min(), bx.max()));
+        self.boxes.push(match bulge_box(k, b, f) {
+            Ok(None) => (bx.min(), bx.max()),
+            Ok(Some(bulge)) => {
+                let bx = bx.union(&bulge);
+                (bx.min(), bx.max())
+            }
+            // (no box known to hold the face: it is solved for every point)
+            Err(e) if e.is_operation_failure() => {
+                let far = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+                (-far, far)
+            }
+            Err(e) => return Err(e),
+        });
         self.shapes.push(shape);
         Ok(true)
     }
@@ -1112,11 +1145,8 @@ fn wall_room(
     let mut certify = |s: Point3, chain: &[Point3]| -> Result<Option<WallRoom>> {
         let room = objects.with_brep(|b| {
             if let Some(face) = planar_face_offset {
-                let Some(SurfaceKind::Plane(plane)) = b
-                    .face(face)?
-                    .surface
-                    .as_ref()
-                    .map(crate::surface::surface::Surface::kind)
+                let Some(SurfaceKind::Plane(plane)) =
+                    b.face(face)?.surface.as_ref().map(Surface::kind)
                 else {
                     return Ok(None);
                 };
@@ -1801,6 +1831,72 @@ mod tests {
         }
     }
 
+    /// A face quadratic in U and linear in V with a knot at 0.5 there, its 3 x 3 net flat at
+    /// `z = 0` but for the middle point at `z = 2`, reaches `z = 1` at (0.5, 0.5) (the quadratic
+    /// weights 1/4, 1/2, 1/4 of 0, 2, 0) while its edges stay at `z = 0`. Beside a flat face at
+    /// `z = 1.25` it is the nearest to a point 0.05 above that top: its edges' box is 1 away and
+    /// the flat face 0.2, so a search stopped by that box took the flat face.
+    #[test]
+    fn a_face_that_bulges_between_its_edges_is_still_the_nearest() {
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p3::new_brep;
+        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+        use crate::topology::brep_cache::{arena_identity, CacheObject};
+        use crate::topology::topology_traverser::Marks;
+
+        let mut k = Kernel::default();
+        let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let mut set = FaceSet::new();
+        for (height, middle) in [(1.25, 1.25), (0.0, 2.0)] {
+            let rows: Vec<Vec<CPoint>> = (0..3u32)
+                .map(|i| {
+                    (0..3u32)
+                        .map(|j| {
+                            let z = if i == 1 && j == 1 { middle } else { height };
+                            CPoint::new(f64::from(i) / 2.0, f64::from(j) / 2.0, z, 1.0)
+                        })
+                        .collect()
+                })
+                .collect();
+            let net = NlSurface::new(
+                rows,
+                2,
+                1,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            )
+            .unwrap();
+            let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+            let mut state = ArenaNotifyState::new(&b);
+            let mut env = state.env(None);
+            let mut marks = Marks::default();
+            let keys = |f| arena_identity(CacheObject::Face(f));
+            let mut face_env = FaceBuildEnv {
+                env: &mut env,
+                marks: &mut marks,
+                this_face: &keys,
+            };
+            let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+            let f = create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut face_env)
+                .unwrap();
+            assert!(set.add(&mut k, &b, f).unwrap());
+        }
+        let loose = face_bounding_box(&k, &b, set.faces[1], false).unwrap();
+        assert!(loose.max().z < 0.5, "its edges' box: {loose:?}");
+        let query = BrepQuery::of_brep(&b);
+        let identity = query.effective_identity();
+        let live = LiveBrepObjects::new(&mut b, &identity, None).unwrap();
+        let above = Point3::new(0.5, 0.5, 1.05);
+        let (distance, _) = set.nearest(&k, &live, above).unwrap();
+        // (0.05 straight down; the crease of the top slopes, so the nearest point can be nearer)
+        assert!(distance <= 0.05 + 1e-9, "{distance}");
+        assert!(!set.clear_of(&k, &live, above, 0.1, 0).unwrap());
+    }
+
     /// The 20 mm block's top face (`z = 20`).
     fn top(k: &Kernel, b: &Brep) -> FaceId {
         brep_p1::faces(b, None)
@@ -2096,7 +2192,7 @@ mod tests {
         let base = b.face(f).unwrap().surface.clone().unwrap();
         let off =
             crate::surface::offset_surface::OffsetSurface::new(&k, 0.0, base, true, 0).unwrap();
-        b.face_mut(f).unwrap().surface = Some(crate::surface::surface::Surface::from(off));
+        b.face_mut(f).unwrap().surface = Some(Surface::from(off));
         assert_eq!(
             shell_wall_room(&mut k, &mut b, &[], 5.0).unwrap(),
             WallRoom::Unmeasurable { face: f }
