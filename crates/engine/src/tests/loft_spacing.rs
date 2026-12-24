@@ -414,6 +414,49 @@ fn an_edit_of_a_lofted_round_wall_saved_by_0_70_0_follows_the_loft() {
     }
 }
 
+/// #38008: the two designs of [`an_edit_of_a_lofted_round_wall_saved_by_0_70_0_follows_the_loft`]
+/// with the same move given by a parameter, `Dent`, along X. A move by numbers and one by
+/// expressions stand at the same point of the 2 x 9 net the wall had, so the wall follows `Dent` and
+/// `H` to the volumes 0.70.0 gave the move by numbers, at -0.2 and -0.5.
+#[test]
+fn a_move_from_an_expression_on_a_lofted_round_wall_follows_its_parameter() {
+    for (file, h, shallow, deep) in [
+        ("cyl", 30.0, [37673.42600837174, 43952.33034310037], [37647.74017366597, 43922.363535943645]),
+        ("cone-free", 34.07, [50544.469477657796, 57962.20788060142], [50510.96710525423, 57923.78881133793]),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/loft-round-wall-{file}-0.70.0.sc"));
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        s.settle_recheck(true);
+        run(&mut s, "parameters.add", json!({"name": "Dent", "expression": "-0.2 mm"}));
+        let mut turned = 0;
+        for f in &mut s.doc_mut().features {
+            let solidcraft_doc::FeatureKind::EditFace { field, driven, .. } = &mut f.kind else { continue };
+            let row = field.count.v;
+            assert_eq!([field.count.u, row], [2, 9], "{file}");
+            let i = field.vectors.iter().position(|v| *v != [0.0; 3]).unwrap();
+            assert_eq!(std::mem::take(&mut field.vectors[i]), [-0.2, -0.1, 0.0], "{file}");
+            let i = u32::try_from(i).unwrap();
+            driven.push(solidcraft_doc::DrivenMove {
+                by: ["Dent".into(), "-0.1 mm".into(), "0 mm".into()],
+                points: vec![solidcraft_doc::DrivenPoint { at: [i / row, i % row], weight: 1.0 }],
+            });
+            assert!(field.vectors.iter().all(|v| *v == [0.0; 3]), "{file}: one point was moved");
+            turned += 1;
+        }
+        assert_eq!(turned, 1, "{file}");
+        for (dent, wants) in [(-0.5, deep), (-0.2, shallow)] {
+            run(&mut s, "parameters.change", json!({"name": "Dent", "expression": format!("{dent} mm")}));
+            for (h, want) in [(h + 5.0, wants[1]), (h, wants[0])] {
+                run(&mut s, "parameters.change", json!({"name": "H", "expression": format!("{h} mm")}));
+                let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+                assert!(refused.is_empty(), "{file}, H {h}, Dent {dent}: {refused:?}");
+                assert!(rel(volume(&mut s), want) < 1e-7, "{file}, H {h}, Dent {dent}: {} against {want}", volume(&mut s));
+            }
+        }
+    }
+}
+
 /// `loft-circles-leave-angle-refused-0.69.0.sc`, saved by SolidCraft 0.69.0: a 40 x 40 x 5 block
 /// from z = 10, and a loft from a circle of radius 5 (z = 0) to one of radius R (z = 10) joined
 /// to it, leaving the first at 60 degrees. R was changed from 6 to 10 mm, where 0.69.0 refused
