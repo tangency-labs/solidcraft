@@ -1,0 +1,1 @@
+boolean: two flat faces whose stored normals differ only by the rounding of a turn are told apart when they lie more than the tolerance apart, so a slab about 0.00001 to 0.00002 mm thick in a turned part is kept (#32094)

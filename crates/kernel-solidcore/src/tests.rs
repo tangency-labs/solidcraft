@@ -6576,6 +6576,47 @@ fn a_torus_cut_a_hair_below_its_top_keeps_the_rest() {
     assert!((volume - want).abs() < 1e-10 * want, "{volume} vs {want}");
 }
 
+/// #32094: a block and its copy lifted to overlap it by 0.00002, turned and moved together. The
+/// turn rounds the normals, so the slab's two faces are not parallel to the last digit; they
+/// were taken for one face, and the slab was lost, or the boolean refused. The slab is the
+/// block's face times the overlap, and the cut, the join and the two sides of a split at the
+/// same height follow from it.
+#[test]
+fn turned_blocks_overlapping_by_a_hair_keep_the_slab() {
+    let overlap = 2e-5;
+    let far = Vec3::new(100000.0, -200000.0, 50000.0);
+    let axis = Vec3::new(1.0, 2.0, 3.0).normalized().unwrap();
+    for scale in [0.01, 1.0, 1000.0] {
+        for by in [Vec3::ZERO, far] {
+            let d = Vec3::new(60.0, 40.0, 25.0) * scale;
+            let lift = Vec3::new(0.0, 0.0, d.z - overlap);
+            let put = |b: Body| transform(&b, by, Vec3::ZERO, axis, 0.7).unwrap();
+            let a = put(box_solid(Vec3::ZERO, d).unwrap());
+            let b = put(box_solid(lift, lift + d).unwrap());
+            let (block, slab) = (d.x * d.y * d.z, d.x * d.y * overlap);
+            let built = |b: Option<Body>, want: f64, what: &str| {
+                let b = b.unwrap_or_else(|| panic!("{what} at scale {scale}, moved by {by:?}: nothing left"));
+                assert!(b.validity().is_empty(), "{what} at scale {scale}, moved by {by:?}: {:?}", b.validity());
+                let volume = measure(&b).unwrap().volume;
+                // Coordinates to 2.1e5 are held to 2.9e-11: a few 1e-6 of the slab, and the
+                // same length over the smallest block's 0.25 for the rest.
+                let within = if want == slab { 1e-4 } else { 1e-8 } * want;
+                assert!((volume - want).abs() < within, "{what} at scale {scale}, moved by {by:?}: {volume} vs {want}");
+            };
+            for (op, want) in [(BoolOp::Intersect, slab), (BoolOp::Cut, block - slab), (BoolOp::Union, 2.0 * block - slab)] {
+                let got = boolean(&a, &b, op).unwrap_or_else(|e| panic!("{op:?} at scale {scale}, moved by {by:?}: {e}"));
+                built(got, want, &format!("{op:?}"));
+            }
+            let turned = |v: Vec3| v * 0.7f64.det_cos() + axis.cross(v) * 0.7f64.det_sin() + axis * (axis.dot(v) * (1.0 - 0.7f64.det_cos()));
+            let plane = Plane::from_normal(turned(lift) + by, turned(Vec3::Z)).unwrap();
+            for (side, want) in [(true, slab), (false, block - slab)] {
+                let got = half_space(&a, &plane, side).unwrap_or_else(|e| panic!("split at scale {scale}, moved by {by:?}: {e}"));
+                built(got.0, want, "a side of the split");
+            }
+        }
+    }
+}
+
 /// (#34750) A torus 8.0005/8, its hole 0.0005 across, less a coaxial cylinder of radius 0.00052:
 /// the band the cylinder crosses the tube's inner side in lies nearer the axis than a witness
 /// step, so the band's witness would land past the axis. The band is left to the boundary
