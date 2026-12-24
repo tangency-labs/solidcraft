@@ -104,9 +104,10 @@ pub fn loft_sheet_space_with_rails_legacy_sides(
     rails: &[Vec<Vec3>],
     fit: crate::RailFit,
     homogeneous_spacing: bool,
+    steady: bool,
 ) -> Result<Body> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::loft_sheet_space_with_rails_legacy_sides(sections, joins, rails, fit, homogeneous_spacing)
+    solidcraft_kernel_solidcore::loft_sheet_space_with_rails_legacy_sides(sections, joins, rails, fit, homogeneous_spacing, steady)
 }
 
 /// [`solidcraft_kernel_solidcore::loft_sheet_square_ends`], marking the Loft operation's family used.

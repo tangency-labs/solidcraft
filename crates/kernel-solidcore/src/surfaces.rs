@@ -3076,8 +3076,9 @@ pub fn loft_sheet_space_with_rails_legacy_sides(
     rails: &[Vec<Vec3>],
     fit: crate::RailFit,
     homogeneous_spacing: bool,
+    steady: bool,
 ) -> Result<Body> {
-    lofted_sheet_space(sections, Some(joins), rails, fit, false, homogeneous_spacing, false)
+    lofted_sheet_space(sections, Some(joins), rails, fit, false, homogeneous_spacing, steady)
 }
 
 /// Whether the ends of an ordered planar section meet, at the sketch chain's join tolerance.

@@ -2199,6 +2199,7 @@ pub fn loft_sheet_space_with_rails_legacy_sides(
     _rails: &[Vec<Vec3>],
     _fit: RailFit,
     _homogeneous_spacing: bool,
+    _steady: bool,
 ) -> Result<Body> {
     refused("loft sheet space with rails legacy sides")
 }

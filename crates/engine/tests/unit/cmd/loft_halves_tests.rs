@@ -152,18 +152,20 @@ fn sections() -> Value {
 }
 
 /// The same without connectors (#39427): sketches moved by a hundred-millionth of a millimetre used
-/// to give 928.64 mm2 in place of 918.65.
+/// to give 928.64 mm2 in place of 918.65, whichever way its walls face.
 #[test]
 fn a_loft_moved_by_a_hair_does_not_change_the_surface() {
-    let (mut new, mut saved) = (Vec::new(), Vec::new());
-    for by in [0.0, 1e-8, -1e-8] {
-        let mut s = moved(by);
-        run(&mut s, "surface.loft", json!({"sections": sections(), "body_name": "L"}));
-        new.push(area(&mut s, "L"));
-        saved.push(area(&mut unmarked(&s), "L"));
+    for faced in [true, false] {
+        let (mut new, mut saved) = (Vec::new(), Vec::new());
+        for by in [0.0, 1e-8, -1e-8] {
+            let mut s = moved(by);
+            run(&mut s, "surface.loft", json!({"sections": sections(), "faced": faced, "body_name": "L"}));
+            new.push(area(&mut s, "L"));
+            saved.push(area(&mut unmarked(&s), "L"));
+        }
+        assert!(alike(&new), "faced {faced}: {new:?}");
+        assert!((saved[0] - 918.65).abs() < 0.01 && (saved[1] - 928.64).abs() < 0.01, "a saved loft keeps its shape: {saved:?}");
     }
-    assert!(alike(&new), "{new:?}");
-    assert!((saved[0] - 918.65).abs() < 0.01 && (saved[1] - 928.64).abs() < 0.01, "a saved loft keeps its shape: {saved:?}");
 }
 
 /// A loft saved before keeps its cut through a redefine and an edit, and the same loft made again is
