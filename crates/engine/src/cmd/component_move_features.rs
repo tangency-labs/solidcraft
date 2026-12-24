@@ -88,14 +88,6 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         let from = s.doc.feature(*origin)?.component;
         Some(mat_mul(&to_dest, &s.doc.component_transform(from)))
     };
-    let picks_on_bodies = |k: &FeatureKind| {
-        matches!(
-            k,
-            FeatureKind::SurfaceExtend { picks_on_bodies: true, .. }
-                | FeatureKind::SurfaceFillet { picks_on_bodies: true, .. }
-                | FeatureKind::SurfaceChamfer { picks_on_bodies: true, .. }
-        )
-    };
 
     let mut scratch = s.scratch();
     let doc = scratch.doc_mut();
@@ -110,9 +102,9 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 _ => {}
             }
-            f.kind.transform_geometry_with_bodies(&delta, &body_delta);
-        } else if picks_on_bodies(&f.kind) {
-            f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_delta);
+            f.kind.transform_geometry_with_bodies(&delta, &s.model.state_before(old.id), &body_delta);
+        } else if f.kind.keeps_geometry_on_bodies() {
+            f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &s.model.state_before(old.id), &body_delta);
         }
         // A Boundary Fill's cells are in its first tool's frame: they move with the tool, below.
         if let (FeatureKind::BoundaryFill { cells, .. }, FeatureKind::BoundaryFill { cells: kept, .. }) = (&mut f.kind, &old.kind) {
@@ -144,8 +136,8 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         if moving.contains(&f.id) {
             continue;
         }
-        if picks_on_bodies(&f.kind) {
-            f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_delta);
+        if f.kind.keeps_geometry_on_bodies() {
+            f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &s.model.state_before(f.id), &body_delta);
         }
         if let Some(m) = f.profile_frame
             && let Some(sketch_id) = f.kind.constructor_profile_sketch()

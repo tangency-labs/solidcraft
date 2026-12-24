@@ -230,6 +230,16 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         kind.remap_refs(&sketches, &names);
         let m = solidcraft_doc::mat_mul(&shift, frame_change.get(&f.component).unwrap_or(&solidcraft_doc::IDENTITY));
         let moved = m.iter().enumerate().any(|(i, row)| row.iter().enumerate().any(|(j, v)| (v - if i == j { 1.0 } else { 0.0 }).abs() > 1e-12));
+        // What it keeps on the bodies it works on (a Surface Fillet's points, a Surface Chamfer's
+        // up) goes with their copies, and stays where the body was not copied. Before the bodies
+        // below take their copies' names: the model has the originals.
+        let on_bodies = kind.keeps_geometry_on_bodies();
+        if on_bodies {
+            let before = s.model.state_before(f.id);
+            let copied =
+                |body: &str| bodies.contains_key(body).then(|| before.body(body).and_then(|b| copied_frames.get(&b.feature)).copied().unwrap_or(m));
+            kind.transform_geometry_with_bodies(&m, &before, &copied);
+        }
         // A body made by an earlier copy is the one this copy acts on (#613).
         kind.remap_bodies(&bodies);
         if let FeatureKind::Coil { axis_ref: Some(AxisRef::Model { geo: GeoRef::PlacedEdge { body, .. } }), .. } = &f.kind
@@ -401,7 +411,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             if let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut kind {
                 explicit_planes(plane);
             }
-            kind.transform_geometry(&m);
+            if !on_bodies {
+                kind.transform_geometry(&m);
+            }
         }
         // A cylinder Emboss finds its face only by the persistent name recorded when it was made
         // (#1035): the copy keeps that name, pointed at the pasted features and bodies.

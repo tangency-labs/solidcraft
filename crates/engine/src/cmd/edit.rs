@@ -2756,6 +2756,22 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, removed_pair_message(&p.id)));
         }
     }
+    // A Surface Chamfer keeps the up it was made with (#38421). One given its second size, or
+    // another surface, by this edit takes the design's now, as `surface.chamfer` does.
+    if let (
+        FeatureKind::SurfaceChamfer { a: old_a, b: old_b, distance2: old_second, angle: old_angle, up: was, .. },
+        FeatureKind::SurfaceChamfer { a, b, distance2, angle, up, .. },
+    ) = (&f.kind, &mut nf.kind)
+    {
+        *up = if distance2.is_none() && angle.is_none() {
+            None
+        } else if (old_second.is_some() || old_angle.is_some()) && a == old_a && b == old_b {
+            *was
+        } else {
+            s.flush_deferred_edits();
+            super::surface::design_up(s, &s.model.state_before(id), a, b)
+        };
+    }
     // serde drops fields the definition doesn't have without a word: refuse them, or a typo
     // would report success and change nothing.
     let after = serde_json::to_value(&nf).map_err(|e| EngineError::Other(e.to_string()))?;
