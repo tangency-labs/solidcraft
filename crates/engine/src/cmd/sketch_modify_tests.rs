@@ -187,29 +187,48 @@ fn offset_keeps_a_picked_construction_line_that_ends_on_a_corner_of_a_closed_sha
     assert_eq!(chains, [(4, true), (1, false)], "{r}");
 }
 
+/// How near the curves `made` come to the curves `sources`, over points along all of them.
+fn nearest(sk: &solidcraft_sketch::Sketch, made: &[String], sources: &[&str]) -> f64 {
+    let along = |id: &str, steps: usize| {
+        let pieces = sk.exact_pieces(sk.curve_index(id).unwrap());
+        pieces.iter().flat_map(|piece| (0..=steps).map(move |k| piece.point_at(k as f64 / steps as f64))).collect::<Vec<Vec2>>()
+    };
+    let sources: Vec<Vec2> = sources.iter().flat_map(|id| along(id, 2000)).collect();
+    let made = made.iter().flat_map(|id| along(id, 16));
+    made.flat_map(|p| sources.iter().map(move |q| q.dist(p))).fold(f64::INFINITY, f64::min)
+}
+
 /// #37106: Chain passes over a construction line that ends where the picked construction spline ends
 /// and also crosses it. Picked too, the line is part of the chain as before. A construction line
 /// that only goes on from the spline's end is still taken along.
 #[test]
 fn offset_chain_passes_over_a_helper_line_that_crosses_the_spline() {
-    // The sources the offset records, on both sides, or its refusal.
+    // How many sources the offset records on both sides, how many of them are the line, and how
+    // near the offset comes to the spline and the line.
     let offset = |line: Value, pick_line: bool| {
         let mut s = new_sketch();
         run(&mut s, "sketch.line", json!({"points": line, "construction": true, "ids": ["helper"]}));
         let points = json!([[0, 40], [-6, 40], [0, 68], [6, 68], [0, 96]]);
         let made = run(&mut s, "sketch.spline.control_point", json!({"points": points, "construction": true, "connect": false}));
         let mut picks = ids(&made["curves"]);
+        let spline = picks[0].clone();
         picks.extend(pick_line.then(|| "helper".to_string()));
-        s.execute("sketch.offset", &json!({"curves": picks, "distance": 1, "symmetric": true})).map(|_| {
-            let sk = sketch(&s);
-            let chained = sk.freeform_chain_offsets.iter().flat_map(|o| &o.sources).map(|(id, _)| id.clone());
-            let sources: Vec<String> = sk.freeform_offsets.iter().map(|o| o.source.clone()).chain(chained).collect();
-            (sources.len(), sources.iter().filter(|id| *id == "helper").count())
-        })
+        let out = run(&mut s, "sketch.offset", json!({"curves": picks, "distance": 1, "symmetric": true}));
+        let sk = sketch(&s);
+        let chained = sk.freeform_chain_offsets.iter().flat_map(|o| &o.sources).map(|(id, _)| id.clone());
+        let sources: Vec<String> = sk.freeform_offsets.iter().map(|o| o.source.clone()).chain(chained).collect();
+        let near = nearest(&sk, &ids(&out["curves"]), &[&spline, "helper"]);
+        (sources.len(), sources.iter().filter(|id| *id == "helper").count(), near)
     };
-    assert_eq!(offset(json!([[0, 0], [0, 96]]), false).unwrap(), (2, 0), "the spline alone, once on each side");
-    assert!(offset(json!([[0, 0], [0, 96]]), true).is_err(), "picked, the line is not left out");
-    assert_eq!(offset(json!([[0, 96], [-20, 130]]), false).unwrap(), (4, 2), "a line that goes on from the end is taken along");
+    let (sources, lines, _) = offset(json!([[0, 0], [0, 96]]), false);
+    assert_eq!((sources, lines), (2, 0), "the spline alone, once on each side");
+    // The spline crosses the line, so no one curve is 1 mm from both. The offset of the two is cut
+    // where one comes too near the other, and every piece keeps the distance from both.
+    let (sources, lines, near) = offset(json!([[0, 0], [0, 96]]), true);
+    assert_eq!((sources, lines), (4, 2), "picked, the line is not left out");
+    assert!((near - 1.0).abs() < solidcraft_sketch::OFFSET_TOLERANCE, "{near}");
+    let (sources, lines, _) = offset(json!([[0, 96], [-20, 130]]), false);
+    assert_eq!((sources, lines), (4, 2), "a line that goes on from the end is taken along");
 }
 
 /// #37106: where a helper line that crosses the outline and one other construction curve meet it,
@@ -8347,20 +8366,28 @@ fn a_splines_offset_trims_the_fold_of_a_hook_at_its_end() {
 }
 
 #[test]
-fn a_hooked_splines_offset_that_passes_its_other_end_too_closely_is_still_refused() {
-    // #33927 review: the hook at the first point is cut back, but the spline's last point
-    // (0, -2) comes back 0.5 mm from the offset's point (0, -1.5), nearer than the distance
-    // 1.5 mm. Cutting the ends does not mend that, so the offset is refused as in 0.69.0.
+fn a_hooked_splines_offset_is_cut_where_it_passes_the_other_end_too_closely() {
+    // #33927 review, #36504: the hook at the first point is cut back, and the spline's last point
+    // (0, -2) comes back 0.5 mm from the offset's point (0, -1.5), nearer than the distance 1.5 mm.
+    // There the offset is cut into two curves.
     let mut s = new_sketch();
     let points = json!([[-14.336, -0.378], [-15, 0], [-5, 0], [0, 0], [5, 0], [9, 0], [10, -5], [6, -8], [1, -6], [1, -5], [0, -2]]);
     run(&mut s, "sketch.spline.control_point", json!({"points": points}));
-    let before = s.doc.to_json();
-    let error = match s.execute("sketch.offset", &json!({"curves": ["s1"], "distance": "-1.5", "chain": false})) {
-        Ok(out) => panic!("the offset passes (0, -2) 0.5 mm away and must be refused: {out}"),
-        Err(error) => error.to_string(),
-    };
-    assert!(error.contains("larger than the tightest bend on that side"), "{error}");
-    assert_eq!(s.doc.to_json(), before, "a refused offset leaves the sketch as it was");
+    let out = run(&mut s, "sketch.offset", json!({"curves": ["s1"], "distance": "-1.5", "chain": false}));
+    let made = ids(&out["curves"]);
+    assert_eq!(made.len(), 2, "{out}");
+    let sk = sketch(&s);
+    let near = nearest(&sk, &made, &["s1"]);
+    assert!((near - 1.5).abs() < solidcraft_sketch::OFFSET_TOLERANCE, "{near}");
+    // The spline runs along y = 0 there, so the offset along y = -1.5. The circle of 1.5 mm about
+    // (0, -2) crosses that at x = ±√(1.5² - 0.5²) = ±√2.
+    let end = Vec2::new(0.0, -2.0);
+    for (id, x) in made.iter().zip([-std::f64::consts::SQRT_2, std::f64::consts::SQRT_2]) {
+        let pieces = sk.exact_pieces(sk.curve_index(id).unwrap());
+        let ends = [pieces.first().unwrap().point_at(0.0), pieces.last().unwrap().point_at(1.0)];
+        assert!(ends.iter().any(|p| p.dist(Vec2::new(x, -1.5)) < 1e-6), "{ends:?}");
+        assert!(ends.iter().all(|p| p.dist(end) > 1.5 - 1e-6), "{ends:?}");
+    }
 }
 
 #[test]
