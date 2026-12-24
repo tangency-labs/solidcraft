@@ -237,6 +237,41 @@ fn a_face_beside_a_gentle_variable_round_is_pushed_in() {
     }
 }
 
+/// SolidCraft 0.70.0 saved `offset-face-beside-variable-round-0.70.0.sc`: a block 31.83 x 41.82 x
+/// 31.88 with its edge at the origin rounded from 2.645 to 8.673 and its bottom moved 0.12 out by
+/// Offset Face. It opens and rechecks with nothing said to have come out differently, and follows
+/// a move further out and one in.
+///
+/// The round's cone runs on to the moved face, so with the bottom at z = -d the volume is
+/// L W (H + d) - A (r1^3 - (r0 - k d)^3) / (3 k), k the change of radius per mm and A the area a
+/// round of radius 1 takes off the edge
+/// ([`a_linear_variable_round_saved_by_0_67_1_is_rebuilt_on_its_cone`]).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn an_offset_face_beside_a_variable_round_saved_by_0_70_0_carries_the_cone_on() {
+    let left = |d: f64| {
+        let (l, w, h, r0, r1) = (31.83, 41.82, 31.88, 2.645_f64, 8.673_f64);
+        let k = (r1 - r0) / h;
+        let q = (1.0 + k * k) / 2.0;
+        let area = 1.0 / (1.0 - k * k) - q.sqrt() * q.sqrt().acos() * 2.0_f64.sqrt() / (1.0 - k * k).powf(1.5);
+        l * w * (h + d) - area * (r1.powi(3) - (r0 - k * d).powi(3)) / (3.0 * k)
+    };
+    let near = |got: f64, want: f64| ((got - want) / want).abs() < 1e-10;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-face-beside-variable-round-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let got = volume(&mut opened);
+    assert!(near(got, left(0.12)), "{got}");
+    for d in [1.2, -0.8] {
+        run(&mut opened, "timeline.edit", json!({"feature": "OffsetFace1", "set": {"distance": format!("{d} mm")}}));
+        let got = volume(&mut opened);
+        assert!(near(got, left(d)), "{d}: {got}");
+    }
+}
+
 /// The design of `chamfer-two-distance-inclined-hole-0.67.0.sc`: a 40 x 40 x 10 plate cut by a
 /// hole of radius 5 leaning 30 degrees, its closed rim on the top chamfered 1 on the top (the
 /// face facing up) and 0.8 on the hole's wall. The rim's wedge runs from 60 to 120 degrees.
