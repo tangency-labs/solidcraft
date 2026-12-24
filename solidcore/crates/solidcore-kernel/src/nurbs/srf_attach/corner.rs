@@ -142,8 +142,8 @@ use crate::nurbs::math::{gamma, CPoint};
 
 use super::field::{deriv, lin4, ops};
 use super::targets::{
-    base2, l1, l4, mag, piece_rows, span, End, EndValues, Frame, Reach, Rows, SidePlan, D3_OPS,
-    RESIDUAL1_OPS, WRAP_END, WRAP_START,
+    base2, fixed_rows, l1, l4, mag, piece_rows, span, End, EndValues, Frame, Functions, Reach,
+    Rows, SidePlan, D3_OPS, RESIDUAL1_OPS, WRAP_END, WRAP_START,
 };
 
 const OP: &str = "nurbs::srf_attach::corner";
@@ -337,17 +337,18 @@ impl<'p> Work<'p> {
             None if self.at_end => (self.far, self.near, None),
             None => (self.near, self.far, None),
         };
-        let (rows, _) = piece_rows(
-            &self.rows,
-            &s,
-            &t,
-            None,
-            (self.fades, &self.plan.places),
-            self.order,
-            fades
-                .as_ref()
-                .map_or([None, None], |[a, b]| [Some(a), Some(b)]),
-        )?;
+        let extra = fades
+            .as_ref()
+            .map_or([None, None], |[a, b]| [Some(a), Some(b)]);
+        let mut fixed = [Vec::new(), Vec::new()];
+        for (m, (slot, extra)) in fixed.iter_mut().zip(extra).enumerate().take(self.order) {
+            let ends = (self.fades, self.plan.places.as_slice());
+            *slot = fixed_rows(self.rows.bounds(), [&s, &t], ends, extra, m + 1)?;
+        }
+        let f = Functions::of(self.rows.bounds(), &s, &t, None, self.order)?;
+        let pin = |e: &EndValues| e.corner.is_none().then_some([e.c1, e.c2]);
+        let [f1, f2] = &fixed;
+        let (rows, _) = piece_rows(&self.rows, &f, [f1, f2], [pin(&s), pin(&t)], self.order)?;
         self.built = rows;
         Ok(())
     }

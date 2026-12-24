@@ -843,3 +843,240 @@ fn a_break_on_a_circle_joint_stays_a_vertex() {
         }
     }
 }
+
+/// The field of a face beside a curve lying on it, to an order.
+type Beside<'a> = &'a dyn Fn(&Curve, usize) -> Result<CrossField>;
+
+/// Two arcs that meet at `s = 1` in one direction, as one rational quadratic on `[0, 2]`: each the
+/// unit circle's from angle `-t` to 0 or from 0 to `t`, mapped by its linear map of `(1, cos, sin)`,
+/// homogeneous. The point at angle 0 must be the same, up to a factor.
+fn two_arcs(maps: [&dyn Fn(f64, f64, f64) -> CPoint; 2], t: [f64; 2]) -> Curve {
+    let arc = |map: &dyn Fn(f64, f64, f64) -> CPoint, a: f64, b: f64| {
+        let (m, w) = (0.5 * (a + b), det::cos(0.5 * (b - a)));
+        [
+            map(1.0, det::cos(a), det::sin(a)),
+            map(w, det::cos(m), det::sin(m)),
+            map(1.0, det::cos(b), det::sin(b)),
+        ]
+    };
+    let (l, r) = (arc(maps[0], -t[0], 0.0), arc(maps[1], 0.0, t[1]));
+    let k = l[2].w / r[0].w;
+    let rest = r[1..].iter().map(|&p| lin4(k, p, 0.0, p));
+    let pts = l.into_iter().chain(rest).collect();
+    Curve::new(pts, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0]).unwrap()
+}
+
+/// The strip has no crease at a joint of the edge where its curvature jumps ([`super::super::slopes`]),
+/// whatever analytic face lies beside it. One edge of one speed with a joint in its middle:
+/// - on a plane, two cubics whose second derivatives differ both across the edge and along it;
+/// - on a plane, two arcs of radii 1 and 2, whose weight changes its slope at the joint as well;
+/// - on a sphere, arcs of two circles; on a cylinder and on a cone, a circle and an oblique section
+///   touching it;
+/// - on a plane, a cubic of continuous curvature whose curvature changes its slope at two knots, the
+///   row leaning along it: at G2 `T_2` holds `β² E''`.
+///
+/// A smooth face over the side, turning up out of the neighbour's tangent plane, is made to hold the
+/// side's targets at G1 and G2, on the part and on its copy a thousand times as large, the edge whole
+/// and as two edges that meet at the joint. Its normals on the two sides of each joint are compared
+/// over the whole depth ([`crease`]). The bound is rounding's: a normal's
+/// jump is that of `S_u` over its length, and `S_u` is a difference of coefficients over a knot span,
+/// so their rounding, some hundreds of operations on numbers of the part's size (`1e-13` of it), is
+/// lifted by at most the degree along (14) over the least span (1/16 of the side) to a few `1e-11`.
+/// Without one slope the jumps were 0.03° to 2°.
+#[test]
+fn a_jump_in_the_edges_curvature_leaves_no_crease_in_the_strip() {
+    use crate::nurbs::srf_attach::field::{ruled, sphere, Ruling};
+    let flat = |pts: &[[f64; 2]], knots: &[f64]| {
+        let pts = pts
+            .iter()
+            .map(|&[x, y]| CPoint::from_point(Vec3::new(x, y, 0.0)))
+            .collect();
+        Curve::new(pts, 3, knots.to_vec()).unwrap()
+    };
+    let cubics = flat(
+        &[
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [2.0, 0.5],
+            [3.0, 1.0],
+            [4.0, 1.5],
+            [5.2, 1.5],
+            [6.0, 1.0],
+        ],
+        &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0],
+    );
+    let smooth = flat(
+        &[
+            [0.0, 0.0],
+            [0.7, 0.0],
+            [2.0, 0.6],
+            [4.0, 1.4],
+            [5.2, 1.1],
+            [6.0, 0.4],
+        ],
+        &[0.0, 0.0, 0.0, 0.0, 0.8, 1.0, 2.0, 2.0, 2.0, 2.0],
+    );
+    let circle = |w: f64, c: f64, s: f64| CPoint::new(c, s, 0.0, w);
+    // the circle twice as large that touches it at angle 0
+    let larger = |w: f64, c: f64, s: f64| CPoint::new(2.0 * c - w, 2.0 * s, 0.0, w);
+    // the unit sphere's circle through (1, 0, 0) along y, in the plane turned by `a` about y
+    let on_sphere = |a: f64| {
+        move |w: f64, c: f64, s: f64| {
+            let (sin, cos) = det::sin_cos(a);
+            let (foot, out) = (
+                Vec3::new(sin * sin, 0.0, sin * cos),
+                Vec3::new(cos * cos, 0.0, -sin * cos),
+            );
+            let p = foot * w + out * c + Vec3::Y * (cos * s);
+            CPoint::new(p.x, p.y, p.z, w)
+        }
+    };
+    let oblique = |w: f64, c: f64, s: f64| CPoint::new(c, s, 0.8 * (w - c), w);
+    let level = |w: f64, c: f64, s: f64| CPoint::new(c, s, w, w);
+    // the section of the cone x² + y² = z² by the plane z - 1 = 0.8 (1 - x)
+    let across = |w: f64, c: f64, s: f64| CPoint::new(1.8 * c, 1.8 * s, 1.8 * w, w + 0.8 * c);
+    // arcs of radii `a` and `b` have one speed at the joint where their chords are equal
+    let same = |t: f64, a: f64, b: f64| [t, 2.0 * det::asin(a / b * det::sin(0.5 * t))];
+    let (small, large) = (on_sphere(1.0), on_sphere(0.2));
+    let arcs = two_arcs([&circle, &larger], same(0.6, 1.0, 2.0));
+    let ball = two_arcs([&large, &small], same(0.5, det::cos(0.2), det::cos(1.0)));
+    let tube = two_arcs([&circle, &oblique], [0.6; 2]);
+    let cone = two_arcs([&level, &across], [0.6; 2]);
+    let up = Sense::Natural;
+    let on_plane: Beside = &|c, order| plane(c, Vec3::Z, up, order);
+    let on_ball: Beside = &|c, order| sphere(c, Vec3::ZERO, up, order);
+    let on_tube: Beside = &|c, order| ruled(c, Ruling::Axis(Vec3::Z), up, order);
+    let on_cone: Beside = &|c, order| ruled(c, Ruling::Apex(Vec3::ZERO), up, order);
+    let cases = [
+        ("two cubics on a plane", &cubics, on_plane, 0.0),
+        ("two arcs on a plane", &arcs, on_plane, 0.0),
+        ("a sphere", &ball, on_ball, 0.0),
+        ("a cylinder", &tube, on_tube, 0.0),
+        ("a cone", &cone, on_cone, 0.0),
+        ("a lean", &smooth, on_plane, 0.5),
+    ];
+    for (name, edge, beside, lean) in cases {
+        for (size, order, cut) in [
+            (1.0, 1, false),
+            (1.0, 2, false),
+            (1.0, 1, true),
+            (1.0, 2, true),
+            (1000.0, 1, false),
+            (1000.0, 2, true),
+        ] {
+            let edge = map_pts(edge, |p| {
+                CPoint::new(size * p.x, size * p.y, size * p.z, p.w)
+            })
+            .unwrap();
+            let e = crease(&edge, beside, order, lean, cut);
+            assert!(
+                e < 1e-9,
+                "{name}, G{order}, {size} times, cut {cut}: a crease of {}°",
+                e.to_degrees()
+            );
+        }
+    }
+}
+
+/// The largest angle between the normals on the two sides of a joint of `edge` (on `[0, 2]`, a
+/// joint at 1), over the whole depth of a bicubic face made to hold the side's targets to `order`.
+/// `edge` is one edge, or two that meet at 1 (`cut`). The face leaves the neighbour at 0.35 of the
+/// edge's length, turning up by 0.6 and leaning along the edge by `lean` of that.
+fn crease(edge: &Curve, beside: Beside, order: usize, lean: f64, cut: bool) -> f64 {
+    use crate::nurbs::srf_attach::strip::exact_side;
+    use crate::nurbs::srf_basic::Surface;
+    let ends: &[f64] = if cut { &[0.0, 1.0, 2.0] } else { &[0.0, 2.0] };
+    let fields: Vec<CrossField> = ends
+        .windows(2)
+        .map(|w| beside(&edge.extract_seg(w[0], w[1]).unwrap(), order).unwrap())
+        .collect();
+    let at = |s: f64| {
+        let side = if s < 2.0 { Side::Right } else { Side::Left };
+        edge.derivs(s, side, 1).unwrap()
+    };
+    let point = |s: f64| at(s)[0];
+    let long = (point(2.0) - point(0.0)).length();
+    // `N_u` at the joint: the last field's start, or the one field's middle
+    let across = fields.last().unwrap().n_u.as_ref().unwrap();
+    let away = -xyz(across.extract_seg(1.0, 2.0).unwrap().cpts()[0]);
+    let along = at(1.0)[1];
+    let normal = unit(along.cross(away)).unwrap();
+    let row = (unit(away).unwrap() + normal * 0.6 + unit(along).unwrap() * lean) * (0.35 * long);
+    let pieces: Vec<Piece> = fields
+        .iter()
+        .zip(ends.windows(2))
+        .map(|(field, w)| Piece {
+            field,
+            range: [w[0], w[1]],
+            reversed: false,
+            side_range: [0.5 * w[0], 0.5 * w[1]],
+            joints: &[],
+        })
+        .collect();
+    let lines = [0.25, 0.5, 0.75];
+    let vertices = vec![vertex(row); ends.len()];
+    let side = SideInput {
+        pieces: &pieces,
+        order,
+        vertices: &vertices,
+        corners: [false, false],
+        lines: &lines,
+    };
+    let mut plan = side_plan(&side, None).unwrap();
+    plan.follow(&lines, &mut |_| Ok(row)).unwrap();
+    let made = side_rows(&plan, [None, None], None).unwrap();
+    assert!(!made.faded, "one face lies beside the edge");
+    // the face behind, bicubic, cut where the side is
+    let clamped = |a: f64, b: f64| vec![a, a, a, a, b, b, b, b];
+    let columns: Vec<Curve> = (0..4)
+        .map(|j| {
+            let j = f64::from(j);
+            let pts = (0..4)
+                .map(|i| {
+                    let p = point(2.0 * f64::from(i) / 3.0);
+                    CPoint::from_point(p + row * j + normal * (0.1 * long * j * j))
+                })
+                .collect();
+            Curve::new(pts, 3, clamped(0.0, 1.0)).unwrap()
+        })
+        .collect();
+    let cages: Vec<Surface> = pieces
+        .iter()
+        .map(|p| {
+            let [a, b] = p.side_range;
+            let part: Vec<Curve> = columns
+                .iter()
+                .map(|c| c.extract_seg(a, b).unwrap())
+                .collect();
+            let net = (0..4)
+                .map(|i| part.iter().map(|c| c.cpts()[i]).collect())
+                .collect();
+            Surface::new(net, 3, 3, clamped(a, b), clamped(0.0, 1.0)).unwrap()
+        })
+        .collect();
+    let faces = exact_side(&cages, &made.pieces, order, None).unwrap().faces;
+    let mut worst = 0.0_f64;
+    for joint in curve_knots(edge) {
+        for i in 0..=100 {
+            let v = f64::from(i) / 100.0;
+            let deep = if i == 100 { Side::Left } else { Side::Right };
+            let normal = |face: &Surface, s: Side| {
+                let d = face.derivs(0.5 * joint, v, s, deep, false, 1, 1).unwrap();
+                d[1][0].cross(d[0][1])
+            };
+            let second = if cut && joint >= 1.0 {
+                &faces[1]
+            } else {
+                &faces[0]
+            };
+            let first = if cut && joint > 1.0 {
+                &faces[1]
+            } else {
+                &faces[0]
+            };
+            let (a, b) = (normal(first, Side::Left), normal(second, Side::Right));
+            worst = worst.max(det::atan2(a.cross(b).length(), a.dot(b)));
+        }
+    }
+    worst
+}

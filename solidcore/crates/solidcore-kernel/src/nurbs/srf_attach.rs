@@ -23,6 +23,8 @@
 //!   of the chain, with one value at every vertex where two pieces meet and whether a real fade
 //!   happened inside the side: planned up to the vertex values, and built once the corners are
 //!   solved.
+//! - `slopes`: the slopes a side's functions take at a joint of the edge, so that the targets have
+//!   one slope along the side there and the strip no crease.
 //! - [`strip`]: the strip faces along a side raised, refined and given rows `0..=k` from the
 //!   targets, so the side holds them exactly and the far side of each strip is unchanged.
 //!
@@ -40,6 +42,7 @@ pub mod chain;
 pub mod corner;
 pub mod field;
 pub mod loops;
+mod slopes;
 pub mod spacing;
 pub mod strip;
 pub mod targets;

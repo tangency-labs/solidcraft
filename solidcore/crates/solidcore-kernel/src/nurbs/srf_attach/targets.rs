@@ -26,12 +26,13 @@
 //! parameter (a knot remap: the curve does not change; reversed first when the piece runs
 //! against the side), and `N^h_us` is multiplied by the map's slope. Each piece's rows are then
 //! scaled by one constant so the weights agree where pieces meet (homogeneous scaling changes
-//! no point). `α, β, ρ` and `γ, δ, κ` are cubic Hermite functions of `u` on
+//! no point). `α, β, ρ` and `γ, δ, κ` are planned as cubic Hermite functions of `u` on
 //! the piece with zero end slopes, except at a corner of two attached sides, where `β` and `ρ`
 //! take the corner's slopes and `γ, δ, κ` are quintic with its slopes and second derivatives
 //! ([`super::corner`]). `α` keeps zero slopes everywhere (`α' = 0` at a corner by
 //! construction), so it is monotone between its end values and `α > 0` holds exactly when its
-//! four Bernstein coefficients `(α_0, α_0, α_1, α_1)` are positive, which is checked.
+//! four Bernstein coefficients `(α_0, α_0, α_1, α_1)` are positive, which is checked. Where the
+//! rows would change their slope at a joint of the edge, [`super::slopes`] then adds to the functions.
 //!
 //! **One cross vector per vertex**. At every vertex `v` (the side's ends included)
 //! the free row's vector `D_free` is projected onto each adjacent piece's tangent plane and
@@ -140,7 +141,10 @@
 //! there), the two stretches' values differ, the residual is real and is faded as at a vertex,
 //! and [`SideTargets::faded`] says so. Where only the factors differ (the analytic fields' `N_u`
 //! scale with `w^2 σ'` or not at all, while `E^h` scales with `μ`), the plane is continuous at
-//! the curve and its jump grows as `t^2` times the jump of the factors' derivatives. The strip's
+//! the curve and its jump grows as `t^2` times the jump of the factors' derivatives. A plane's and a
+//! sphere's `N_us` holds `E''` and jumps with the curve's curvature. [`super::slopes`] takes up both
+//! jumps when the rows are built: it gives the functions the slopes at the joint, 0 as planned here,
+//! that make the rows' slopes one. The strip's
 //! rows `0..=k` carry `μ` (the curve's weight); the rows behind them carry it too, because
 //! [`super::strip::exact_side`] multiplies the whole face by the curve's weight first (its
 //! module notes), so a rational joint (`μ'` jumps) leaves no crease of its own.
@@ -154,7 +158,8 @@
 //! solved as a joint: `β = γ = 0` with zero slopes. Its value is still each piece's own, and a
 //! residual between the two pieces' fields (two faces with different tangent planes) is faded as at
 //! any vertex. The lean is a choice of parametrization (G1 holds either way); every side takes the
-//! same rule, so a thin band changes no target.
+//! same rule, so a thin band changes no target. What a field made from `E'` still jumps by there,
+//! [`super::slopes`] takes up as at a joint.
 //!
 //! **The pull at a smooth vertex: a turn about the edge.** What the free row `D` keeps there is its
 //! part square to the curve, turned about the curve's tangent into the neighbour's tangent plane.
@@ -361,6 +366,7 @@ use super::corner::{CornerEnd, CornerHold};
 use super::field::{
     combo, deriv, dir4, ffmul, fmul, join, knots_of_multiplicity, lin4, map_pts, ops, scaled, xyz,
 };
+use super::slopes::{one_slope, Between, Slopes, Stretch};
 use super::strip::{onto_knots, KNOT_REACH};
 use super::{CrossField, FieldKind, PieceTargets, MAX_ORDER};
 use crate::nurbs::crv_reduce::without_smooth_joints;
@@ -565,25 +571,20 @@ impl Rows {
         })
     }
 
-    /// The rows' values at `u` inside the piece, from its right.
-    fn at(&self, u: f64) -> Result<End> {
+    /// The rows' values at `u` inside the piece, from its left (`before`) or its right.
+    pub(super) fn at(&self, u: f64, before: bool) -> Result<End> {
         let pick = |c: Option<&Curve>| -> Result<CPoint> {
             let Some(c) = c else {
                 return Ok(CPoint::ZERO);
             };
-            let hi = c.param_bounds().1;
-            if u >= hi {
-                return c
-                    .cpts()
-                    .last()
-                    .copied()
-                    .ok_or_else(|| invalid("an empty control polygon"));
+            let (lo, hi) = c.param_bounds();
+            if before && u > lo {
+                return last_or_first(&c.extract_seg(lo, u)?, true);
             }
-            c.extract_seg(u, hi)?
-                .cpts()
-                .first()
-                .copied()
-                .ok_or_else(|| invalid("an empty control polygon"))
+            if u >= hi {
+                return last_or_first(c, true);
+            }
+            last_or_first(&c.extract_seg(u, hi)?, false)
         };
         Ok(End {
             e: pick(Some(&self.e))?,
@@ -628,6 +629,20 @@ impl Rows {
         })
     }
 
+    /// The rows' own derivatives along the side, each in the place of the row it is of.
+    pub(super) fn slopes(&self) -> Result<Self> {
+        let d = |c: &Option<Curve>| c.as_ref().map(deriv).transpose();
+        Ok(Self {
+            e: self.e1.clone(),
+            e1: deriv(&self.e1)?,
+            e2: d(&self.e2)?,
+            nu: d(&self.nu)?,
+            nuu: d(&self.nuu)?,
+            nus: d(&self.nus)?,
+            kind: self.kind,
+        })
+    }
+
     /// The rows of `piece` with each inner knot that is one of the side's `lines` in exact arithmetic
     /// put on it (module notes, A row's knot on a line).
     fn onto_lines(mut self, piece: &Piece<'_>, lines: &[f64]) -> Self {
@@ -649,13 +664,17 @@ impl Rows {
         self.e.param_bounds()
     }
 
-    /// The rows' own knots, their ends included (repeated values with them).
-    fn knots(&self) -> impl Iterator<Item = f64> + '_ {
+    /// The curve and the neighbour's rows.
+    pub(super) fn curves(&self) -> impl Iterator<Item = &Curve> + '_ {
         [&self.nu, &self.nuu, &self.nus]
             .into_iter()
             .flatten()
             .chain(std::iter::once(&self.e))
-            .flat_map(|c| c.knots().iter().copied())
+    }
+
+    /// The rows' own knots, their ends included (repeated values with them).
+    fn knots(&self) -> impl Iterator<Item = f64> + '_ {
+        self.curves().flat_map(|c| c.knots().iter().copied())
     }
 }
 
@@ -1011,13 +1030,18 @@ pub(super) fn solve_vertex(
 }
 
 /// Whether two pieces meet at a vertex with one tangent direction: their curves' tangents there
-/// within the kernel's angle floor ([`ANG_TOL_RAD`]), the angle measured stably as
-/// `atan2(|a × b|, a · b)`. One piece (a side's end) is no such vertex.
+/// [`parallel`]. One piece (a side's end) is no such vertex.
 fn smooth(frames: &[Option<Frame>; 2]) -> bool {
     let [Some(l), Some(r)] = frames else {
         return false;
     };
-    let angle = det::atan2(l.t.cross(r.t).length(), l.t.dot(r.t));
+    parallel(l.t, r.t)
+}
+
+/// Whether two directions are one within the kernel's angle floor ([`ANG_TOL_RAD`]), the angle
+/// measured stably as `atan2(|a × b|, a · b)`.
+pub(super) fn parallel(a: Vec3, b: Vec3) -> bool {
+    let angle = det::atan2(a.cross(b).length(), a.dot(b));
     angle.is_finite() && angle <= ANG_TOL_RAD
 }
 
@@ -1389,73 +1413,166 @@ fn end_fade(
     }
 }
 
-/// The rows `T_0..=T_order` of one piece from its end values at its start (`s`) and end
-/// (`t`), and per row the rounding bound of its computation (0 for `T_0`, which is the curve).
-/// `α` is a cubic Hermite function with zero end slopes, `β` and `ρ` cubic with the ends'
-/// slopes, and `γ`, `δ`, `κ` quintic with the ends' slopes and second derivatives on a piece
-/// with a corner end or one a lean runs on through ([`carried`]), cubic with zero slopes elsewhere. A vertex end pins `T_1`, `T_2`
-/// to its common values; a corner end does not (its values are read, [`super::corner`]).
-/// `extra` adds to `T_1` and `T_2` the parts over the piece of the fades of the run it lies in
-/// ([`run_fades`]), with their sizes; `None` adds nothing. `places` are the side's
-/// ([`SidePlan::places`]), which the fades end on.
+/// The functions a stretch's rows are made with: `α, β, ρ` of `T_1`, and at G2 `γ, δ, κ` of `T_2`.
+#[derive(Clone, Debug)]
+pub(super) struct Functions {
+    pub(super) first: [CurveFunction; 3],
+    pub(super) second: Option<[CurveFunction; 3]>,
+}
+
+impl Functions {
+    /// The functions on `[lo, hi]` from the end values at its start (`s`) and end (`t`). `α` is
+    /// `pull` where the side follows its free row, else a cubic Hermite function; `β` and `ρ` are
+    /// cubic with the ends' slopes, and `γ`, `δ`, `κ` quintic with the ends' slopes and second
+    /// derivatives on a piece with a corner end or one a lean runs on through ([`carried`]), cubic
+    /// elsewhere.
+    pub(super) fn of(
+        (lo, hi): (f64, f64),
+        s: &EndValues,
+        t: &EndValues,
+        pull: Option<CurveFunction>,
+        order: usize,
+    ) -> Result<Self> {
+        let alpha = match pull {
+            Some(a) => a,
+            None => hermite3(lo, hi, [s.alpha, s.alpha_slope], [t.alpha, t.alpha_slope])?,
+        };
+        let beta = hermite3(lo, hi, [s.beta, s.slopes[0]], [t.beta, t.slopes[0]])?;
+        let rho = hermite3(lo, hi, [s.rho, s.slopes[1]], [t.rho, t.slopes[1]])?;
+        let quintic = [s, t]
+            .iter()
+            .any(|e| e.corner.is_some() || e.left.is_some());
+        let free = |x: [f64; 3], y: [f64; 3]| -> Result<CurveFunction> {
+            if quintic {
+                hermite5(lo, hi, x, y)
+            } else {
+                hermite3(lo, hi, [x[0], x[1]], [y[0], y[1]])
+            }
+        };
+        let second = if order < 2 {
+            None
+        } else {
+            Some([
+                free(
+                    [s.gamma, s.slopes[2], s.seconds[0]],
+                    [t.gamma, t.slopes[2], t.seconds[0]],
+                )?,
+                free(
+                    [s.delta, s.slopes[3], s.delta_second],
+                    [t.delta, t.slopes[3], t.delta_second],
+                )?,
+                free(
+                    [s.kappa, s.slopes[4], s.seconds[1]],
+                    [t.kappa, t.slopes[4], t.seconds[1]],
+                )?,
+            ])
+        };
+        Ok(Self {
+            first: [alpha, beta, rho],
+            second,
+        })
+    }
+
+    /// The functions' values, `γ, δ, κ` 0 where there are none.
+    fn each(&self, value: impl Fn(&CurveFunction) -> Result<f64>) -> Result<Slopes> {
+        let mut out = [0.0; 6];
+        let all = self.first.iter().chain(self.second.iter().flatten());
+        for (slot, f) in out.iter_mut().zip(all) {
+            *slot = value(f)?;
+        }
+        Ok(out)
+    }
+
+    /// The values at the start or the end (`at_end`).
+    pub(super) fn at_end(&self, at_end: bool) -> Result<Slopes> {
+        self.each(|f| {
+            let v = if at_end {
+                f.values().last()
+            } else {
+                f.values().first()
+            };
+            v.copied().ok_or_else(|| invalid("an empty function"))
+        })
+    }
+
+    /// The values and the slopes at `u` inside.
+    pub(super) fn at(&self, u: f64) -> Result<(Slopes, Slopes)> {
+        let d = |k: usize| {
+            self.each(|f| {
+                let d = f.derivs(u, Side::Right, 1)?;
+                d.get(k)
+                    .copied()
+                    .ok_or_else(|| invalid("a function with no slope"))
+            })
+        };
+        Ok((d(0)?, d(1)?))
+    }
+}
+
+/// What is added to the row `T_m` (1 or 2) of a stretch beside its functions' part, each with its
+/// size: its ends' fades, `extra` (the part over the stretch of the fades of the run it lies in,
+/// [`run_fades`], or of a corner's reach), and what a lean carried through a cut left in `T_2`.
+/// `places` are the side's ([`SidePlan::places`]), which the fades end on.
+pub(super) fn fixed_rows(
+    (lo, hi): (f64, f64),
+    [s, t]: [&EndValues; 2],
+    (fades, places): ([f64; 2], &[f64]),
+    extra: Option<&(Curve, f64)>,
+    m: usize,
+) -> Result<Vec<(Curve, f64)>> {
+    let [g0, g1] = fade_ends(lo, hi, fades, places);
+    let mut out = vec![
+        end_fade(lo, hi, g0, true, s, m)?,
+        end_fade(lo, hi, g1, false, t, m)?,
+    ];
+    out.extend(extra.cloned());
+    if m == 2 {
+        for (end, uf, at_start) in [(s, hi, true), (t, lo, false)] {
+            if let Some(r) = end.left {
+                out.push((faded(lo, hi, uf, at_start, r)?, l4(r)));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The rows `T_0..=T_order` of one piece from its functions `f`, and per row the rounding bound of
+/// its computation (0 for `T_0`, which is the curve). `fixed` are the parts of `T_1` and `T_2` beside
+/// them ([`fixed_rows`]). `pins` are the common values the two rows take at the start and the end: a
+/// vertex's; `None` at a corner, whose values are read ([`super::corner`]).
 pub(super) fn piece_rows(
     rows: &Rows,
-    s: &EndValues,
-    t: &EndValues,
-    pull: Option<CurveFunction>,
-    (fades, places): ([f64; 2], &[f64]),
+    f: &Functions,
+    fixed: [&[(Curve, f64)]; 2],
+    pins: [Option<[CPoint; 2]>; 2],
     order: usize,
-    extra: [Option<&(Curve, f64)>; 2],
 ) -> Result<(Vec<Curve>, Vec<f64>)> {
     let mut out = vec![rows.e.clone()];
     let mut bounds = vec![0.0];
     if order == 0 {
         return Ok((out, bounds));
     }
-    let (lo, hi) = rows.bounds();
     let nu = rows
         .nu
         .as_ref()
         .ok_or_else(|| invalid("an order above G0 needs the neighbour's field"))?;
-    let alpha = match pull {
-        Some(a) => a,
-        None => hermite3(lo, hi, [s.alpha, s.alpha_slope], [t.alpha, t.alpha_slope])?,
-    };
+    let [alpha, beta, rho] = &f.first;
     if !alpha.values().iter().all(|v| *v > 0.0) {
         return Err(invalid("the cross derivative does not leave the neighbour"));
     }
-    let beta = hermite3(lo, hi, [s.beta, s.slopes[0]], [t.beta, t.slopes[0]])?;
-    let rho = hermite3(lo, hi, [s.rho, s.slopes[1]], [t.rho, t.slopes[1]])?;
-    let [g0, g1] = fade_ends(lo, hi, fades, places);
-    let (f0, m0) = end_fade(lo, hi, g0, true, s, 1)?;
-    let (f1, m1f) = end_fade(lo, hi, g1, false, t, 1)?;
-    let (a_nu, b_e1, r_e) = (
-        fmul(&alpha, nu)?,
-        fmul(&beta, &rows.e1)?,
-        fmul(&rho, &rows.e)?,
-    );
-    let mut terms = vec![
-        (-1.0, &a_nu),
-        (1.0, &b_e1),
-        (1.0, &r_e),
-        (1.0, &f0),
-        (1.0, &f1),
-    ];
-    let mut m1x = 0.0;
-    if let Some((c, size)) = extra[0] {
-        terms.push((1.0, c));
-        m1x = *size;
-    }
+    let [start, end] = pins;
+    let pin = |p: Option<[CPoint; 2]>, m: usize| p.and_then(|p| p.get(m).copied());
+    let sizes = |list: &[(Curve, f64)]| list.iter().map(|(_, size)| size).sum::<f64>();
+    let (a_nu, b_e1, r_e) = (fmul(alpha, nu)?, fmul(beta, &rows.e1)?, fmul(rho, &rows.e)?);
+    let mut terms = vec![(-1.0, &a_nu), (1.0, &b_e1), (1.0, &r_e)];
+    terms.extend(fixed[0].iter().map(|(c, _)| (1.0, c)));
     let t1 = combo(&terms)?;
-    let m1 = fmax(&alpha) * mag(nu)
-        + fmax(&beta) * mag(&rows.e1)
-        + fmax(&rho) * mag(&rows.e)
-        + m0
-        + m1f
-        + m1x;
+    let m1 = fmax(alpha) * mag(nu)
+        + fmax(beta) * mag(&rows.e1)
+        + fmax(rho) * mag(&rows.e)
+        + sizes(fixed[0]);
     bounds.push(row_bound(&t1, 2, m1));
-    let pin = |e: &EndValues, c: CPoint| e.corner.is_none().then_some(c);
-    out.push(pinned(t1, pin(s, s.c1), pin(t, t.c1))?);
+    out.push(pinned(t1, pin(start, 0), pin(end, 0))?);
     if order < 2 {
         return Ok((out, bounds));
     }
@@ -1468,37 +1585,17 @@ pub(super) fn piece_rows(
         need(rows.nus.as_ref())?,
         need(rows.e2.as_ref())?,
     );
-    let quintic = [s, t]
-        .iter()
-        .any(|e| e.corner.is_some() || e.left.is_some());
-    let free = |x: [f64; 3], y: [f64; 3]| -> Result<CurveFunction> {
-        if quintic {
-            hermite5(lo, hi, x, y)
-        } else {
-            hermite3(lo, hi, [x[0], x[1]], [y[0], y[1]])
-        }
-    };
-    let gamma_f = free(
-        [s.gamma, s.slopes[2], s.seconds[0]],
-        [t.gamma, t.slopes[2], t.seconds[0]],
-    )?;
-    let delta = free(
-        [s.delta, s.slopes[3], s.delta_second],
-        [t.delta, t.slopes[3], t.delta_second],
-    )?;
-    let kappa = free(
-        [s.kappa, s.slopes[4], s.seconds[1]],
-        [t.kappa, t.slopes[4], t.seconds[1]],
-    )?;
-    let (f0, m0) = end_fade(lo, hi, g0, true, s, 2)?;
-    let (f1, m1f) = end_fade(lo, hi, g1, false, t, 2)?;
+    let [gamma_f, delta, kappa] = f
+        .second
+        .as_ref()
+        .ok_or_else(|| invalid("G2 needs the functions of its second row"))?;
     let products = [
-        fmul(&ffmul(&alpha, &alpha)?, &nuu)?,
-        fmul(&ffmul(&alpha, &beta)?, &nus)?,
-        fmul(&ffmul(&beta, &beta)?, &e2)?,
-        fmul(&gamma_f, &rows.e1)?,
-        fmul(&delta, nu)?,
-        fmul(&kappa, &rows.e)?,
+        fmul(&ffmul(alpha, alpha)?, &nuu)?,
+        fmul(&ffmul(alpha, beta)?, &nus)?,
+        fmul(&ffmul(beta, beta)?, &e2)?,
+        fmul(gamma_f, &rows.e1)?,
+        fmul(delta, nu)?,
+        fmul(kappa, &rows.e)?,
     ];
     let [aa, ab, bb, ge, dn, ke] = &products;
     let mut terms = vec![
@@ -1508,35 +1605,19 @@ pub(super) fn piece_rows(
         (1.0, ge),
         (1.0, dn),
         (1.0, ke),
-        (1.0, &f0),
-        (1.0, &f1),
     ];
-    let mut m2x = 0.0;
-    if let Some((c, size)) = extra[1] {
-        terms.push((1.0, c));
-        m2x = *size;
-    }
-    let mut lefts = Vec::new();
-    for (end, uf, at_start) in [(s, hi, true), (t, lo, false)] {
-        if let Some(r) = end.left {
-            lefts.push(faded(lo, hi, uf, at_start, r)?);
-            m2x += l4(r);
-        }
-    }
-    terms.extend(lefts.iter().map(|c| (1.0, c)));
+    terms.extend(fixed[1].iter().map(|(c, _)| (1.0, c)));
     let t2 = combo(&terms)?;
-    let (a, b) = (fmax(&alpha), fmax(&beta));
+    let (a, b) = (fmax(alpha), fmax(beta));
     let m2 = a * a * mag(&nuu)
         + 2.0 * a * b * mag(&nus)
         + b * b * mag(&e2)
-        + fmax(&gamma_f) * mag(&rows.e1)
-        + fmax(&delta) * mag(nu)
-        + fmax(&kappa) * mag(&rows.e)
-        + m0
-        + m1f
-        + m2x;
+        + fmax(gamma_f) * mag(&rows.e1)
+        + fmax(delta) * mag(nu)
+        + fmax(kappa) * mag(&rows.e)
+        + sizes(fixed[1]);
     bounds.push(row_bound(&t2, 3, m2));
-    out.push(pinned(t2, pin(s, s.c2), pin(t, t.c2))?);
+    out.push(pinned(t2, pin(start, 1), pin(end, 1))?);
     Ok((out, bounds))
 }
 
@@ -2082,7 +2163,7 @@ impl SidePlan {
             let inside = lines.iter().copied().filter(|&u| lo < u && u < hi);
             for u in start.into_iter().chain(inside) {
                 let Some(p) = row(u) else { continue };
-                let f = Frame::of(&rows.at(u)?)?;
+                let f = Frame::of(&rows.at(u, false)?)?;
                 read += 1;
                 let size = l1(p) + l1(f.p);
                 if (p - f.p).dot(f.leave()) < -(gamma(D3_OPS) * size * l1(f.t) * l1(f.n)) {
@@ -2177,7 +2258,7 @@ impl SidePlan {
                     .ok_or_else(missing)?;
                 let d = row(u)?;
                 // a row along the edge has no pull to read, nor has a place with no tangent plane
-                let Ok(f) = Frame::of(&self.rows.get(k).ok_or_else(missing)?.at(u)?) else {
+                let Ok(f) = Frame::of(&self.rows.get(k).ok_or_else(missing)?.at(u, false)?) else {
                     continue;
                 };
                 if let Some(t) = f.turned(d) {
@@ -2873,8 +2954,8 @@ pub fn side_rows(
         }
     }
     let faded = plan.faded || reached.iter().any(|(_, p)| p.s.faded || p.t.faded);
-    let mut parts = Vec::new();
-    let mut bounds = Vec::new();
+    let mut stretches = Vec::new();
+    let mut sized = Vec::new();
     for i in 0..count {
         poll(cancel)?;
         let (Some(r), Some(s), Some(t), Some(f)) = (
@@ -2953,15 +3034,53 @@ pub fn side_rows(
                 });
             }
         }
-        let (made, b) = piece_rows(
-            &r,
-            &s,
-            &t,
-            pull,
-            (*f, &plan.places),
+        let ends = [&s, &t];
+        let mut fixed = [Vec::new(), Vec::new()];
+        for (m, (slot, extra)) in fixed.iter_mut().zip(&extra).enumerate().take(order) {
+            *slot = fixed_rows(r.bounds(), ends, (*f, &plan.places), extra.as_ref(), m + 1)?;
+        }
+        stretches.push(Stretch {
+            f: Functions::of(r.bounds(), &s, &t, pull, order)?,
+            fixed: fixed
+                .each_ref()
+                .map(|list| list.iter().map(|(c, _)| c.clone()).collect()),
+            rows: r,
+            start: s,
+            end: t,
+            fades: *f,
             order,
-            [extra[0].as_ref(), extra[1].as_ref()],
-        )?;
+        });
+        sized.push(fixed);
+    }
+    // one slope along the side at every joint ([`super::slopes`])
+    let between: Vec<Between> = (1..=count)
+        .map(|k| {
+            if k < count && plan.through.get(k).copied().unwrap_or(false) {
+                Between::Face
+            } else {
+                Between::Joint
+            }
+        })
+        .collect();
+    let passed = one_slope(
+        &mut stretches,
+        &between,
+        plan.wrap.is_some(),
+        plan.corners,
+        &plan.places,
+    )?;
+    let mut parts = Vec::new();
+    let mut bounds = Vec::new();
+    for (i, (s, fixed)) in stretches.iter().zip(&sized).enumerate() {
+        poll(cancel)?;
+        let pin = |e: &EndValues| e.corner.is_none().then_some([e.c1, e.c2]);
+        let at = |k: Option<usize>| k.and_then(|k| passed.get(k).copied().flatten());
+        let pins = [
+            at(i.checked_sub(1)).or_else(|| pin(&s.start)),
+            at(Some(i)).or_else(|| pin(&s.end)),
+        ];
+        let [f1, f2] = fixed;
+        let (made, b) = piece_rows(&s.rows, &s.f, [f1, f2], pins, s.order)?;
         parts.push(made);
         bounds.push(b);
     }

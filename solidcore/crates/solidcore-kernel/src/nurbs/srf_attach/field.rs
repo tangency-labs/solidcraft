@@ -452,6 +452,16 @@ pub(super) fn ffmul(f: &CurveFunction, g: &CurveFunction) -> Result<CurveFunctio
     as_function(&c)
 }
 
+/// The sum `Σ k_i f_i` of functions on any knots of one range ([`combo`]).
+pub(super) fn fsum(terms: &[(f64, &CurveFunction)]) -> Result<CurveFunction> {
+    let curves = terms
+        .iter()
+        .map(|(k, f)| Ok((*k, as_curve(f)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let terms: Vec<(f64, &Curve)> = curves.iter().map(|(k, c)| (*k, c)).collect();
+    as_function(&combo(&terms)?)
+}
+
 /// The cross product of two vector splines ([`cross_crv_4d`]), weight 0.
 pub(super) fn cross(a: &Curve, b: &Curve) -> Result<Curve> {
     piecewise(&[a, b], |x| cross_crv_4d(first(x)?, second(x)?))
