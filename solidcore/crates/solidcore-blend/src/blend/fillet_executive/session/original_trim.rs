@@ -8,6 +8,7 @@ use crate::blend::fillet_geom::p1::FilletErrorType;
 use crate::blend::fillet_geom::p6::{
     TrimOriginalBody, TrimOriginalSurfacesEnv, TrimOriginalSurfacesMarks,
 };
+use crate::blend::fillet_solver::p5::edge_bounds_material;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::context::{MarkLock, MarkType, ALL_MARKS};
@@ -348,6 +349,18 @@ impl FilletSession<'_> {
                 }
             }
         }
+        if self.takes_the_whole_body(&output.deleted)? {
+            self.executive.error.note_error(
+                FilletErrorType::BadMerge,
+                Some(
+                    "Fillet Error: the faces a fillet's rails enclose on the body are every face of it (the trim leaks)",
+                ),
+            );
+            return Err(SolidError::blend(
+                OP_TRIM_LEAK,
+                BlendFailure::TrimLoopDoesNotSeparate,
+            ));
+        }
         self.executive.delete_original_surface_faces(
             k,
             &mut DeleteAccess(&mut self.objects),
@@ -355,6 +368,51 @@ impl FilletSession<'_> {
             &output.kept,
             &mut output.deleted,
         )
+    }
+
+    /// Whether `deleted` holds every face of a surface body, faces no rail rolls on among
+    /// them. A blend takes off only what lies past its rails, so such a selection has walked
+    /// round the end of a rail: on a sheet's round that cuts into a hole, through the hole's
+    /// wall and out by its far rim (#37602). Blends wide enough to use up every face they
+    /// roll on, with no other face in the body, are not caught.
+    ///
+    /// A solid is not asked: a round can rightly use up all of it, with a small blind hole
+    /// that lies wholly in what comes off (a bar's two rims rounded to a ball).
+    fn takes_the_whole_body(&self, deleted: &[FilletObject]) -> Result<bool> {
+        let faces = p1::faces(self.objects.target, None)?;
+        let all_go = faces.iter().all(|&face| {
+            deleted.contains(&FilletObject::Topology(
+                FilletBody::Target,
+                EntityRef::Face(face),
+            ))
+        });
+        if !all_go {
+            return Ok(false);
+        }
+        for edge in p1::edges(self.objects.target, None)? {
+            if edge_bounds_material(self.objects.target, edge)? {
+                return Ok(false);
+            }
+        }
+        let mut rolled_on = Vec::new();
+        for &solver in &self.executive.solvers {
+            let FilletObject::Solver(id) = solver else {
+                return Err(invalid("trim solver is not an actual solver"));
+            };
+            for geom in self.objects.solver(id)?.base().fillet_geoms() {
+                let geom = self.objects.pseudo.geom(geom)?;
+                let rails = (0..2)
+                    .filter_map(|side| geom.rail(side))
+                    .chain(geom.other_rails1.iter().copied())
+                    .chain(geom.other_rails2.iter().copied());
+                for rail in rails {
+                    let rail = self.objects.pseudo.fillet_edge(rail)?;
+                    rolled_on.extend(rail.original_face());
+                    rolled_on.extend_from_slice(rail.split_faces());
+                }
+            }
+        }
+        Ok(faces.iter().any(|face| !rolled_on.contains(face)))
     }
 
     /// `DoSurfaceFilleting`'s trimming (`SmFilletExecutive.cpp` 3875-3960): under the

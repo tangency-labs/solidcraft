@@ -467,6 +467,23 @@ fn transform_face_tracks_the_retrimmed_cap_and_the_stationary_floor() {
     }
 }
 
+/// DM-1.1 (tangency-labs/solidcraft#16449): the top of the 40 x 30 x 20 block moved down 25 is
+/// refused, and the words say where: the 20 long side edges close at 20 / 25 = 80 % of the
+/// move, 20 mm of the 25 mm, at a corner of the block halfway up (z = 10).
+#[test]
+fn transform_face_refusal_names_the_edge_that_closes_and_how_far_the_move_gets() {
+    let b = cube();
+    let top = Vec3::new(20.0, 15.0, 20.0);
+    let e = crate::transform_face(&b, top, Vec3::Z * -25.0, top, Vec3::Z, 0.0).unwrap_err().to_string();
+    // the enclosure's low end is within 25 * 1e-9 below 20, so the bound reads 19.999999 or 20
+    assert!(
+        e.contains("closes when the move reaches 20 mm of its 25 mm (a move below 19.999999 mm keeps it)")
+            || e.contains("closes when the move reaches 20 mm of its 25 mm (a move below 20 mm keeps it)"),
+        "{e}"
+    );
+    assert!(e.contains(", 10), between faces "), "{e}");
+}
+
 #[test]
 fn transform_face_noop_records_identity_over_the_rounded_input() {
     let b = cube();
@@ -545,6 +562,87 @@ fn a_pockets_floor_moved_past_a_bore_counts_the_bore_once() {
     }
 }
 
+/// #38145: a face that comes to lie on another piece, or a wall that comes to lie along one, is
+/// joined to it: a cut through both, and the body's area, take no wall between them. Beside a 20
+/// cube lie pieces 2 x 5 x 5 from 22 to 24 and from 25 to 27; beside a 12 x 12 x 16 block, one that
+/// only touches the wall the move makes longer.
+#[test]
+fn a_piece_a_moved_face_or_its_wall_comes_to_touch_is_joined() {
+    let block = |lo: [f64; 3], size: [f64; 3]| {
+        let lo = Vec3::from(lo);
+        box_solid(lo, lo + Vec3::from(size)).unwrap()
+    };
+    let with = |a: &Body, b: &Body| boolean(a, b, BoolOp::Union).unwrap().unwrap();
+    let small = [2.0, 5.0, 5.0];
+    let two = with(&with(&block([0.0; 3], [20.0; 3]), &block([22.0, 5.0, 5.0], small)), &block([25.0, 5.0, 5.0], small));
+    let along = with(&block([0.0; 3], [12.0, 12.0, 16.0]), &block([12.0, 24.0, 12.0], [8.0; 3]));
+    // what the piece adds: its sides; its end is as large as what it covers
+    for (what, b, at, by, volume, area, faces) in [
+        ("the near face of the second", &two, [20.0, 10.0, 10.0], 5.0, 10_050.0, 2.0 * 400.0 + 4.0 * 500.0 + 40.0, 11),
+        ("the far face of the second", &two, [20.0, 10.0, 10.0], 7.0, 10_800.0, 2.0 * 400.0 + 4.0 * 540.0, 6),
+        // a 4 x 4 corner of the piece's side lies on the wall
+        ("a piece along the wall", &along, [3.0, 12.0, 7.0], 16.0, 5376.0 + 512.0, 2.0 * (336.0 + 192.0 + 448.0) + 384.0 - 32.0, 12),
+    ] {
+        let r = crate::offset_faces(b, &[Vec3::from(at)], by).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let got: f64 = (0..r.face_count()).map(|f| r.face_area(f).unwrap().unwrap()).sum();
+        assert!((r.measured_volume().unwrap() - volume).abs() < 1e-6, "{what}: {} not {volume}", r.measured_volume().unwrap());
+        assert!((got - area).abs() < 1e-6, "{what}: area {got} not {area}");
+        assert_eq!((r.face_count(), r.shell_count(), r.lumps().unwrap().len()), (faces, 1, 1), "{what}");
+        r.history().unwrap().check(&r, &[b]).unwrap();
+    }
+}
+
+/// #38507 review: in the 30 hollow of a 40 cube, an 8 x 13.5 post 6 deep has its face moved 18 over a
+/// 4 x 6 x 1 piece with two sides flush with the post's. The kernel's move refuses that; it is one bar
+/// of 24, which holds the piece whole.
+#[test]
+fn a_face_moved_over_a_flush_piece_in_a_closed_hollow_builds() {
+    let block = |lo: [f64; 3], size: [f64; 3]| {
+        let lo = Vec3::from(lo);
+        box_solid(lo, lo + Vec3::from(size)).unwrap()
+    };
+    let with = |a: &Body, b: &Body| boolean(a, b, BoolOp::Union).unwrap().unwrap();
+    let walls = boolean(&block([-20.0; 3], [40.0; 3]), &block([-15.0; 3], [30.0; 3]), BoolOp::Cut).unwrap().unwrap();
+    let post = with(&walls, &block([-9.0, -5.0, -7.0], [6.0, 8.0, 13.5]));
+    let b = with(&post, &block([-1.0, -5.0, 5.5], [4.0, 6.0, 1.0]));
+    let r = crate::offset_faces(&b, &[Vec3::new(-3.0, -1.0, 0.0)], 18.0).unwrap();
+    let want = 64_000.0 - 27_000.0 + 24.0 * 8.0 * 13.5;
+    assert!((r.measured_volume().unwrap() - want).abs() < 1e-6, "{} not {want}", r.measured_volume().unwrap());
+    r.history().unwrap().check(&r, &[&b]).unwrap();
+}
+
+/// #38490: a face moved partly over a separate piece of its body, over one that is flush with its
+/// walls, or along another piece adds the space there was. Beside a 30 x 25 x 25 block: a bar the
+/// face passes that sticks out of the block's wall by 5; a post its walls are flush with. Above
+/// a 20 x 15 x 20 block, with a small cube there too, a 5 thick plate just past its side comes down
+/// along it. Each came out
+/// with one piece taken away instead.
+#[test]
+fn a_face_moved_partly_over_or_along_a_separate_piece_leaves_that_piece() {
+    let block = |lo: [f64; 3], size: [f64; 3]| {
+        let lo = Vec3::from(lo);
+        box_solid(lo, lo + Vec3::from(size)).unwrap()
+    };
+    let with = |a: &Body, b: &Body| boolean(a, b, BoolOp::Union).unwrap().unwrap();
+    let past = with(&block([-30.0, 0.0, 0.0], [30.0, 25.0, 25.0]), &block([-60.0, 5.0, 10.0], [5.0, 25.0, 10.0]));
+    let flush = with(&block([0.0, 0.0, -20.0], [25.0, 20.0, 20.0]), &block([10.0, 10.0, -45.0], [15.0, 10.0, 15.0]));
+    let above = with(&block([20.0, 0.0, 30.0], [5.0, 20.0, 20.0]), &block([10.0, 0.0, 45.0], [5.0; 3]));
+    let beside = with(&block([0.0; 3], [20.0, 15.0, 20.0]), &above);
+    let round = with(&block([0.0; 3], [20.0; 3]), &cylinder(Vec3::new(25.0, 20.0, 10.0), Vec3::X, 4.0, 5.0).unwrap());
+    let half = std::f64::consts::PI * 8.0;
+    for (what, b, at, by, want) in [
+        ("a bar that sticks out", past, [-30.0, 9.0, 11.0], 35.0, 65.0 * 625.0 + 250.0),
+        ("a post flush with two walls", flush, [8.0, 7.0, -20.0], 25.0, 25.0 * 20.0 * 45.0),
+        ("a plate along a wall", beside, [22.0, 7.0, 30.0], 30.0, 6000.0 + 5000.0 + 125.0),
+        ("a pin half in the wall", round, [20.0, 7.0, 3.0], 20.0, 40.0 * 400.0 + half * 5.0),
+    ] {
+        assert!(b.lumps().unwrap().len() > 1, "{what}");
+        let r = crate::offset_faces(&b, &[Vec3::from(at)], by).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!((r.measured_volume().unwrap() - want).abs() < 1e-6, "{what}: {} not {want}", r.measured_volume().unwrap());
+        r.history().unwrap().check(&r, &[&b]).unwrap();
+    }
+}
+
 /// #36367: a boss's top moved down onto the block leaves the block, and one moved out through a
 /// plate over it is one body with the plate where they meet.
 #[test]
@@ -595,10 +693,11 @@ fn a_drafted_or_turned_floor_through_the_underside_is_refused() {
 
 /// #36367 review: what the floor passes lies in the space it swept though the floor itself is back
 /// in the material. A bore (radius 1 at z 2.5) under a floor that turns 2 degrees or under
-/// drafted walls, and a ball-shaped hollow, are refused; the same moves with nothing under the
-/// floor build.
+/// drafted walls is refused; the same moves with nothing under the floor build. A closed hollow
+/// (a ball of radius 1.5) that the floor passes whole is part of the pocket then, and gone: the
+/// floor 4.5 lower at z 0.5 leaves 60000 - 14 x 10 x 19.5 (#37378).
 #[test]
-fn a_floor_turned_or_drafted_past_a_bore_or_past_a_hollow_is_refused() {
+fn a_floor_turned_or_drafted_past_a_bore_is_refused_and_past_a_hollow_opens_it() {
     let walls = [Vec3::new(17.0, 25.0, 12.0), Vec3::new(31.0, 25.0, 12.0)];
     let bore = cylinder(Vec3::new(-1.0, 25.0, 2.5), Vec3::X, 1.0, 62.0).unwrap();
     let bored = boolean(&pocketed(), &bore, BoolOp::Cut).unwrap().unwrap();
@@ -607,10 +706,13 @@ fn a_floor_turned_or_drafted_past_a_bore_or_past_a_hollow_is_refused() {
     let hollow = boolean(&pocketed(), &ball, BoolOp::Cut).unwrap().unwrap();
     let floor = Vec3::new(24.0, 25.0, 5.0);
     let moved = |b: &Body, by: f64, turn: f64| crate::transform_face(b, floor, Vec3::Z * by, floor, Vec3::Y, turn.to_radians());
-    for (b, by, turn) in [(&bored, -4.2, 2.0), (&draft(&bored), -4.5, 0.0), (&hollow, -4.5, 0.0)] {
+    for (b, by, turn) in [(&bored, -4.2, 2.0), (&draft(&bored), -4.5, 0.0)] {
         let e = moved(b, by, turn).map(|r| r.measured_volume()).unwrap_err().to_string();
         assert!(e.contains("the face would pass through another face of the body"), "{by} {turn}: {e}");
     }
+    let past = volume(&moved(&hollow, -4.5, 0.0).unwrap());
+    let want = 60000.0 - 14.0 * 10.0 * 19.5;
+    assert!((past - want).abs() < 1e-6, "{past} not {want}");
     // clear of the bore and the hollow, or with neither there
     for (b, by, turn) in
         [(&bored, -0.5, 2.0), (&draft(&bored), -1.0, 0.0), (&hollow, -0.5, 0.0), (&pocketed(), -4.2, 2.0), (&draft(&pocketed()), -4.5, 0.0)]
@@ -717,6 +819,78 @@ fn two_floors_offset_together_past_a_bore_count_it_once() {
     let want = 60000.0 - 3000.0 - 900.0 - 40.0 * std::f64::consts::PI;
     assert!((r.measured_volume().unwrap() - want).abs() < 1e-6, "{} not {want}", r.measured_volume().unwrap());
     r.history().unwrap().check(&r, &[&b]).unwrap();
+}
+
+/// `n` x `n` cells of 45 x 45, each a 2 thick plate over a 40 x 40 x 4 pad whose four lower edges
+/// are chamfered 2, all one body, with a point on each chamfer; `ball`: a hollow of radius 0.3 in
+/// each pad, 2 in and 2 up from the middle of its front lower edge.
+fn chamfered_pads(n: u32, ball: bool) -> (Body, Vec<Vec3>) {
+    let side = 45.0 * f64::from(n);
+    let mut b = box_solid(Vec3::Z * 4.0, Vec3::new(side, side, 6.0)).unwrap();
+    let mut chamfers = Vec::new();
+    for (i, j) in (0..n).flat_map(|i| (0..n).map(move |j| (i, j))) {
+        let o = Vec3::new(2.5 + 45.0 * f64::from(i), 2.5 + 45.0 * f64::from(j), 0.0);
+        let at = |x: f64, y: f64, z: f64| o + Vec3::new(x, y, z);
+        b = boolean(&b, &box_solid(o, at(40.0, 40.0, 4.0)).unwrap(), BoolOp::Union).unwrap().unwrap();
+        b = crate::chamfer(&b, &[at(20.0, 0.0, 0.0), at(20.0, 40.0, 0.0), at(0.0, 20.0, 0.0), at(40.0, 20.0, 0.0)], 2.0).unwrap();
+        if ball {
+            b = boolean(&b, &crate::sphere(at(20.0, 2.0, 2.0), 0.3).unwrap(), BoolOp::Cut).unwrap().unwrap();
+        }
+        chamfers.extend([at(20.0, 1.0, 1.0), at(20.0, 39.0, 1.0), at(1.0, 20.0, 1.0), at(39.0, 20.0, 1.0)]);
+    }
+    (b, chamfers)
+}
+
+/// The volume of one cell of [`chamfered_pads`] with its chamfers `d` wide: 45 x 45 x 2 and
+/// 40 x 40 x 4, less four prisms d^2 / 2 x 40, which share d^3 / 3 at each corner. Moved 0.25 into
+/// the pad, a chamfer 2 wide is 2 + 0.25 sqrt 2 wide.
+fn chamfered_cell(d: f64) -> f64 {
+    4050.0 + 6400.0 - 80.0 * d * d + 4.0 / 3.0 * d * d * d
+}
+
+/// The volume of `b` with the faces at `at` moved by -0.25, and the swept spaces and lines the
+/// check of what they ran through took.
+fn moved_chamfers(b: &Body, at: &[Vec3]) -> (f64, [usize; 2]) {
+    crate::swept_face::WORK.set([0, 0]);
+    let r = crate::offset_faces(b, at, -0.25).unwrap();
+    (r.measured_volume().unwrap(), crate::swept_face::WORK.get())
+}
+
+/// #38630: the chamfers of many pads moved in one step. Each only slides its corners along the
+/// upright edges of its own pad and passes no face, so nothing is swept and no line is drawn, for
+/// 4, 16, and 36 faces: it was every chamfer against the walls of every pad.
+#[test]
+fn many_chamfers_moved_at_once_pass_no_face_and_are_not_searched() {
+    let one = chamfered_cell(2.0 + 0.25 * std::f64::consts::SQRT_2);
+    assert!((one - 10_024.245).abs() < 1e-3, "{one}");
+    for n in [1, 2, 3] {
+        let (b, chamfers) = chamfered_pads(n, false);
+        let cells = f64::from(n * n);
+        let was = b.measured_volume().unwrap();
+        assert!((was - cells * chamfered_cell(2.0)).abs() < 1e-6 * cells, "{n}: {was}");
+        let (got, work) = moved_chamfers(&b, &chamfers);
+        assert!((got - cells * one).abs() < 1e-6 * cells, "{n}: {got} not {}", cells * one);
+        assert_eq!(work, [0, 0], "{} faces", chamfers.len());
+    }
+}
+
+/// #38630: with a ball-shaped hollow in the box round one chamfer of each pad, but behind the
+/// chamfer (2 + 2 is past 2.354), the check runs, on what is near each chamfer only. A chamfer has
+/// six places to look from: a point inside it, the middles of its four edges, and the middle of
+/// its way. The ball adds three for each of the six on the chamfer before it and the two beside
+/// that one: 4 x 6 + 3 x 18 = 78 places a pad, with two lines each at most.
+#[test]
+fn chamfers_near_a_hollow_are_searched_against_their_own_pad_only() {
+    let ball = 4.0 / 3.0 * std::f64::consts::PI * 0.027;
+    let one = chamfered_cell(2.0 + 0.25 * std::f64::consts::SQRT_2) - ball;
+    for n in [1, 2] {
+        let (b, chamfers) = chamfered_pads(n, true);
+        let pads = usize::try_from(n * n).unwrap();
+        let (got, [_, lines]) = moved_chamfers(&b, &chamfers);
+        let want = f64::from(n * n) * one;
+        assert!((got - want).abs() < 1e-6 * want, "{n}: {got} not {want}");
+        assert!(lines > 0 && lines <= 2 * 78 * pads, "{n}: {lines} lines");
+    }
 }
 
 /// A narrow annular end must be picked on its exact trims, independently of the body's length
@@ -1276,8 +1450,11 @@ mod smlib {
         let typed = |why| SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { face: None, why }, diagnostic: "offset::…".into() };
         let cases = [
             (typed(Why::NotCertified { distance: -0.5 }), "the kernel could not tell whether a face moved in that far would fold over itself"),
-            (typed(Why::EdgeVanishes), "an edge of the wall closes to nothing"),
-            (SmError::Refused(Ops::OffsetRefused { face: Some(3), why: Why::EdgeVanishes }), "an edge of the wall closes to nothing"),
+            (typed(Why::EdgeVanishes { closes: None }), "an edge of the wall closes to nothing"),
+            (
+                SmError::Refused(Ops::OffsetRefused { face: Some(3), why: Why::EdgeVanishes { closes: None } }),
+                "an edge of the wall closes to nothing",
+            ),
             (typed(Why::Unsound { what: Unsoundness::NotManifoldSolid }), "the walls offset from this body do not close into a solid"),
             (
                 typed(Why::LoopGapUncertified),
@@ -1311,6 +1488,74 @@ mod smlib {
             }
             assert_eq!(thinner_shell_hint(2.4, &failure, first.clone(), |_| false), first, "{failure:?}");
         }
+    }
+
+    /// #37063: a wall that parts two faces at their corner is refused with both faces and what
+    /// helps, as invalid input, which no certified run repeats. A half and a quarter of the wall
+    /// are tried however wide the gap is, and the first that builds is named.
+    #[test]
+    fn a_shell_that_parts_two_faces_names_both_and_a_thinner_wall_that_builds() {
+        use crate::offset_backend::gap_refusal;
+        use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+        use solidcraft_smlib::Error as SmError;
+        let said = |off: f64, thickest: f64| {
+            let why = Why::LoopGapOpen { beside: Some(7), off, tolerance: 3e-4 };
+            let failure = SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { face: Some(18), why }, diagnostic: "offset::…".into() };
+            let tried = std::sync::Mutex::new(Vec::new());
+            let first = crate::KernelError::Failed("first".into());
+            let e = gap_refusal(0.4, &failure, first, |w| {
+                tried.lock().unwrap().push(w);
+                w <= thickest
+            });
+            assert!(matches!(&e, crate::KernelError::Invalid(m) if m.contains("face 18 and face 7 no longer meet at their corner")), "{e}");
+            assert!(e.to_string().contains("round or shape that corner after the Shell"), "{e}");
+            let mut tried = tried.into_inner().unwrap();
+            tried.sort_by(f64::total_cmp);
+            (tried, e.to_string())
+        };
+        // a gap just past the tolerance, and one a hundred times it
+        for off in [5e-4, 3e-2] {
+            let (_, e) = said(off, 0.2);
+            assert!(e.contains("; a wall of 0.2 mm builds;"), "{e}");
+            let (tried, e) = said(off, 0.1);
+            assert!(tried == [0.1, 0.2] && e.contains("; a wall of 0.1 mm builds;"), "{tried:?} {e}");
+            let (tried, e) = said(off, 0.0);
+            assert!(tried == [0.1, 0.2] && !e.contains("builds"), "{tried:?} {e}");
+        }
+    }
+
+    /// #38609 review: a block of 23 x 35 x 32 mm with a ball of radius 6.612 mm on its corner. A
+    /// closed shell of 2.735 mm parts two faces at a corner by far more than the kernel joins, and
+    /// half that wall builds all the same: the refusal names it.
+    #[test]
+    fn a_ball_on_a_corner_is_refused_with_the_thinner_wall_that_builds() {
+        let block = crate::box_solid(Vec3::ZERO, Vec3::new(23.0, 35.0, 32.0)).unwrap();
+        let ball = crate::sphere(Vec3::new(23.425, 34.634, 30.327), 6.612).unwrap();
+        let part = crate::boolean(&block, &ball, crate::BoolOp::Union).unwrap().unwrap();
+        let e = offset_backend::shell(&part, &[], 2.735).unwrap_err();
+        assert!(e.to_string().contains("no longer meet at their corner") && e.to_string().contains("; a wall of 1.3675 mm builds;"), "{e}");
+        let made = offset_backend::shell(&part, &[], 1.3675).unwrap();
+        assert!(made.validity().is_empty(), "{:?}", made.validity());
+        assert_eq!(made.shell_count(), 2, "an outside and a cavity");
+    }
+
+    /// #37063: a cube rounded on every edge, whose corner patches run to a point where they meet
+    /// the rounds unevenly. Moved in by 0.4 mm, patch 18 and the round beside it part by 3.2e-3 mm,
+    /// ten times what the kernel joins there. The fast run says so at once, naming both, and leaves
+    /// nothing for a certified run: main refused it after both and two thinner walls each.
+    #[test]
+    fn a_cube_whose_corner_patch_parts_from_its_round_is_refused_naming_both() {
+        use crate::rigor::{CertifiedRetry, Rigor, with_rigor};
+        let text = include_str!("../../../solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step");
+        let cube = crate::step_import(text).unwrap().bodies.remove(0).body;
+        let retry = CertifiedRetry::follows(true);
+        let e = with_rigor(Rigor::Fast, || offset_backend::shell(&cube, &[], 0.4)).unwrap_err();
+        assert!(!retry.worded_by_rigor(), "{e}");
+        drop(retry);
+        assert!(matches!(&e, crate::KernelError::Invalid(m) if m.contains("face 18 and face 6 no longer meet at their corner")), "{e}");
+        assert!(!e.to_string().contains("builds"), "{e}");
+        let shared = cube.edge_faces_and_points().into_iter().any(|(faces, _)| faces.contains(&18) && faces.contains(&6));
+        assert!(shared, "the two faces share an edge");
     }
 
     /// #17272: where two opposite faces lie exactly twice the wall apart, the kernel names half
@@ -1410,8 +1655,9 @@ mod smlib {
         };
         let b = extrude(&Plane::XY, &[Region2 { outer: section, holes: vec![] }], 0.0, 30.0).unwrap().pop().unwrap();
         let refusal = closed_shell_refusal(&b, 3.0);
-        let vanishes =
-            |r: &solidcore_ops::Error| matches!(r, solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::EdgeVanishes, .. });
+        let vanishes = |r: &solidcore_ops::Error| {
+            matches!(r, solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::EdgeVanishes { .. }, .. })
+        };
         assert!(
             matches!(&refusal, solidcraft_smlib::Error::RefusedWithDiagnostic { refusal, .. } | solidcraft_smlib::Error::Refused(refusal) if vanishes(refusal)),
             "{refusal:?}"
