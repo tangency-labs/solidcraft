@@ -56,20 +56,7 @@ pub(crate) fn centre_wide_vertices(k: &mut Kernel, b: &mut Brep) -> Result<()> {
             continue;
         }
         let before = Tolerances::of(b, v)?;
-        // PROBE37808 (temporary)
-        let probing = crate::probe37808::near(before.point);
-        if probing {
-            crate::probe37808::line(format!(
-                "WIDE {v:?} at {} tolerance {:.9e}, limit {limit:.3e}",
-                crate::probe37808::at(before.point),
-                b.vertex(v)?.tolerance
-            ));
-        }
-        let centred = centre_vertex(k, b, v, limit);
-        if probing {
-            crate::probe37808::line(format!("  WIDE {v:?} centred: {centred:?}"));
-        }
-        match centred {
+        match centre_vertex(k, b, v, limit) {
             Ok(true) => {}
             Err(
                 e @ (SolidError::Cancelled { .. }
@@ -127,14 +114,6 @@ fn centre_vertex(k: &mut Kernel, b: &mut Brep, v: VertexId, limit: f64) -> Resul
         widest = widest.max(b.edge(e)?.tolerance);
     }
     let tolerance = need.max(widest);
-    // PROBE37808 (temporary)
-    if crate::probe37808::near(first) {
-        let ends: Vec<String> = ends.iter().map(|&p| crate::probe37808::at(p)).collect();
-        crate::probe37808::line(format!(
-            "  WIDE {v:?} ends {}; spread {spread:.9e}, gap from their centre {gap:.9e}, needs {tolerance:.9e}",
-            ends.join(" ")
-        ));
-    }
     if tolerance >= limit {
         return Ok(false);
     }

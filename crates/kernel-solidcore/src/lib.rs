@@ -108,7 +108,6 @@ mod form_cell;
 pub mod revolve_plane;
 pub mod rigor;
 pub use solidcore_ops::form_curves;
-pub use solidcore_ops::probe37808; // PROBE37808 (temporary)
 mod freeform;
 /// The kernel's count of polar boxes computed on this thread (a count of work, for tests).
 pub use solidcore_ops::fuel::polar_boxes_built;
