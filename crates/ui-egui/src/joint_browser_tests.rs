@@ -1689,8 +1689,8 @@ fn a_datum_on_a_diameter_has_its_triangle_on_the_dimension_line() {
 fn an_annotation_that_ends_behind_the_model_is_drawn_dimmed() {
     let mut h = Harness::new();
     h.app.home.open = false;
-    // A sheet 1 mm thick, its large faces to the front and the back, with a hole of 6 mm radius along Y
-    // through it and a block 20 mm deep behind that.
+    // A sheet 1 mm thick, its large faces to the front and the back, and beside it a block 20 mm deep with
+    // a hole of 6 mm radius through it, front to back.
     h.app.run("solid.box", json!({"length": 80, "width": 1, "height": 40, "body_name": "Sheet"})).unwrap();
     let block = json!({"length": 40, "width": 20, "height": 30, "corner": [100, 0, 0], "operation": "new", "body_name": "Block"});
     h.app.run("solid.box", block).unwrap();
