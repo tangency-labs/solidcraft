@@ -2696,7 +2696,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::EndPlate(k) => enter |= crate::dialogs_end_plate::rows(app, host, k, &mut d.inputs, &mut d.extra, &mut d.drag_undo),
         Kind::Dogbone(k) => enter |= crate::dialogs_dogbone::rows(app, host, k, &mut d.extra),
         Kind::Pulley(k) => enter |= crate::dialogs_pulley::rows(app, host, k),
-        Kind::Tspline(k) => enter |= crate::dialogs_tspline::rows(app, host, k),
+        Kind::Tspline(k) => enter |= crate::dialogs_tspline::rows(app, host, k, &mut d.inputs),
         Kind::Generator(k) => enter |= crate::dialogs_generator::rows(app, host, k),
         Kind::Note(k) => enter |= crate::model_notes::rows(app, host, k, &d.inputs),
         Kind::ModelGdt(k) => enter |= crate::model_gdt::rows(app, host, k, &d.inputs),

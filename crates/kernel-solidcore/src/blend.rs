@@ -301,6 +301,7 @@ pub fn fillet_overflow_scope(overflow: FilletOverflow) -> solidcraft_smlib::Over
     solidcraft_smlib::overflow_scope(match overflow {
         FilletOverflow::KeepEdges => solidcraft_smlib::Overflow::KeepEdges,
         FilletOverflow::RollPast => solidcraft_smlib::Overflow::RollPast,
+        FilletOverflow::RideEdges => solidcraft_smlib::Overflow::RideEdges,
     })
 }
 

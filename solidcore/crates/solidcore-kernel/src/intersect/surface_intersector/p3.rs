@@ -3647,7 +3647,7 @@ impl SurfaceIntersector<'_> {
     ///    of the trace, or is at the start point without crossing a seam): a crossing
     ///    start point with a non-parallel tangent plane is removed; the trace is done
     ///    unless the start point is a crossing on a domain boundary the curve runs
-    ///    along (within the limit of the boundary test below);
+    ///    along;
     /// 3. the start of the trace (a closed curve, at least two spans on);
     /// 4. the end point (unless the span starts the curve at it, a seam).
     ///
@@ -3921,7 +3921,7 @@ fn check_snapped_span_domains(
     to: &TsectPnt,
     uv_tol: [f64; 2],
 ) -> Result<()> {
-    let step = super::p1::span_speed(from, to);
+    let step = to.curve_parameter - from.curve_parameter;
     for (i, s) in [SrfIndex::First, SrfIndex::Second].into_iter().enumerate() {
         let uv_span = HermiteCurve::from_2d(
             from.uv_pos(s),
@@ -3978,12 +3978,6 @@ fn periodic_uvs_near(
         }
     }
     uvs
-}
-
-/// The largest UV derivative across a boundary of a domain whose larger side is `size` with
-/// which a curve runs along that boundary rather than across it ([`test_point_with`]).
-fn along_boundary_limit(size: f64) -> f64 {
-    EFF_ZERO_SQRT * (1.0 + size) * 10.0
 }
 
 /// [`SurfaceIntersector::test_point`] on the intersector of `v`, the snapping
@@ -4107,39 +4101,29 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
             }
 
             // a crossing start point on a boundary the curve runs along is a
-            // through point (not upstream: along it as the boundary test below has it, where
-            // upstream asks for a derivative across it of zero. A curve that hugs a boundary
-            // meets it at several start points; a trace that ended on one the boundary test
-            // lets it pass left the rest of the curve untraced)
+            // through point
             let done = if start_tsp.point_type == IntersectionPointType::Crossing {
-                let limits = [SrfIndex::First, SrfIndex::Second].map(|s| {
-                    along_boundary_limit(at(&v.intersector().uv_domains, s).max_dimension())
-                });
-                let along = |s: SrfIndex, on: ExtentPointType, across: ExtentPointType, d: f64| {
+                let along = |on: ExtentPointType, across: ExtentPointType, d: f64| {
                     (on == ExtentPointType::Start || on == ExtentPointType::End)
                         && across == ExtentPointType::Inside
-                        && d.abs() <= *at(&limits, s)
+                        && is_zero(d)
                 };
                 let u0 = along(
-                    SrfIndex::First,
                     start_tsp.u_param_type(SrfIndex::First),
                     start_tsp.v_param_type(SrfIndex::First),
                     start_tsp.uv_deriv(SrfIndex::First).x,
                 );
                 let u1 = along(
-                    SrfIndex::Second,
                     start_tsp.u_param_type(SrfIndex::Second),
                     start_tsp.v_param_type(SrfIndex::Second),
                     start_tsp.uv_deriv(SrfIndex::Second).x,
                 );
                 let v0 = along(
-                    SrfIndex::First,
                     start_tsp.v_param_type(SrfIndex::First),
                     start_tsp.u_param_type(SrfIndex::First),
                     start_tsp.uv_deriv(SrfIndex::First).y,
                 );
                 let v1 = along(
-                    SrfIndex::Second,
                     start_tsp.v_param_type(SrfIndex::Second),
                     start_tsp.u_param_type(SrfIndex::Second),
                     start_tsp.uv_deriv(SrfIndex::Second).y,
@@ -4263,7 +4247,7 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
         let domain = at(&v.intersector().uv_domains, s);
         let size = domain.max_dimension();
         let tol = EFF_ZERO * (1.0 + size) * 100.0;
-        let ang_tol = along_boundary_limit(size);
+        let ang_tol = EFF_ZERO_SQRT * (1.0 + size) * 10.0;
 
         // check NextTSP to see if its crossing a boundary
         let (on, bi_norm) = domain.is_point_on_boundary(next_tsp.uv_pos(s), tol);
@@ -5193,43 +5177,6 @@ mod tests {
             Some(true)
         );
         assert!(si.start_points().is_empty());
-    }
-
-    /// A trace that runs along a boundary passes a start point there whose derivative across
-    /// the boundary is within the limit the boundary test uses, and ends at one that crosses.
-    /// (Ending at the first cut the curve of a G^2 round's band at its second start point.)
-    #[test]
-    fn a_start_point_on_a_boundary_the_trace_runs_along_is_passed() {
-        let k = &Kernel::default();
-        let (a, b) = two_planes();
-        // (the planes' line y = 0.5 is the boundary v = 0.5 of the first one's domain)
-        let first = Extent2d::from_bounds(0.0, 0.5, 1.0, 1.0);
-        let second = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
-        let done_at = |across: f64| {
-            let mut si = SurfaceIntersector::new(k, &a, &first, &b, &second, false).expect("si");
-            let start_of_trace = si.alloc_point(crossing(&si, 0.1, 0.0));
-            let p0 = si.alloc_point(crossing(&si, 0.2, 0.1));
-            let start = si.alloc_point(crossing(&si, 0.4, -1.0));
-            let next = si.alloc_point(crossing(&si, 0.6, 0.5));
-            si.start_point = Some(start_of_trace);
-            si.add_point_to_curve(p0).expect("curve");
-            si.add_start_point(k, start).expect("start");
-            si.point_mut(start)
-                .expect("start")
-                .uv_deriv_mut(SrfIndex::First)
-                .y = across;
-            let done = si.test_point(k, next).expect("test");
-            let at = si.point(next).expect("next").crv_pos().x;
-            assert!((at - 0.4).abs() < 1e-12, "snapped to the start point: {at}");
-            assert!(si.start_points().is_empty(), "the start point is used");
-            done
-        };
-        let limit = along_boundary_limit(1.0);
-        assert_eq!(done_at(0.0), Some(false));
-        assert_eq!(done_at(1e-9), Some(false));
-        assert_eq!(done_at(-0.9 * limit), Some(false));
-        assert_eq!(done_at(1.1 * limit), Some(true));
-        assert_eq!(done_at(-1.1 * limit), Some(true));
     }
 
     #[test]

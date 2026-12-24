@@ -4250,14 +4250,12 @@ pub enum FeatureKind {
         /// sections' planes, exactly, as a solid loft's.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sampled_ends: bool,
-        /// Sections on 3D sketch curves or a body's edges, with both ends g0 and no guide rails,
-        /// are sampled at stations into one blended face, as designs saved before #32055 (3D
-        /// sketch curves) and #36112 (a body's edges) built them, so their
+        /// Sections on 3D sketch curves, with both ends g0 and no guide rails, are sampled at
+        /// stations into one blended face, as designs saved before #32055 built them, so their
         /// result and what refers to its faces and edges stay as they were
-        /// (`format/v95/surface-loft-sampled-sections.rs`,
-        /// `format/pending/surface-loft-edge-sections.rs`). Off for a new surface loft and
+        /// (`format/pending/surface-loft-sampled-sections.rs`). Off for a new surface loft and
         /// after any redefine: the loft then runs through the sections' own curves, exactly, as
-        /// one with guide rails always did. Closed 3D sketch sections, which the blend never built, are
+        /// one with guide rails always did. Closed sections, which the blend never built, are
         /// lofted exactly whatever it says (#32025).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sampled_sections: bool,
@@ -4441,6 +4439,20 @@ pub enum FeatureKind {
     /// (`surface.tspline`, #446): a T-spline, saved whole ([`crate::tspline_surface`]).
     SurfaceTspline {
         definition: Box<crate::tspline_surface::Definition>,
+        /// Sides of the cage tied to edge chains of other bodies or to sketch curves, at most one
+        /// per side ([`crate::tspline_surface::Attachment`]). Saved only when there is one; a sheet
+        /// without one is built as it always was.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attached: Vec<crate::tspline_surface::Attachment>,
+        /// A fill sewn into the body of its rim (Join, [`crate::tspline_surface::Sewn`]). Saved
+        /// only when sewn; a sheet without it is a body of its own, as it always was.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sewn: Option<crate::tspline_surface::Sewn>,
+        /// How the cage started, when not as a flat grid ([`crate::tspline_surface::Start`]): a
+        /// fill of an opening, its rim and each free point's offset from the start the rim gives.
+        /// Saved only for a fill, so every other sheet saves exactly as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<crate::tspline_surface::Start>,
     },
     /// One surface patch through a network of two to four boundary curves of a sketch
     /// (`surface.boundary`, issue #763): the patch runs through the curves in loop order and leaves
@@ -10605,7 +10617,8 @@ impl Document {
         }
     }
 
-    /// Delete features `ids` and the features whose sketches they are, and a deleted flange's
+    /// Delete features `ids` and the features whose sketches they are (but a T-spline Surface
+    /// whose sides run along them: [`FeatureKind::deleted_with_sketches`]), and a deleted flange's
     /// profile sketch that nothing else uses. Returns every deleted id, `ids` first.
     pub(crate) fn delete_features(&mut self, ids: &[u64]) -> Result<Vec<u64>> {
         let mut gone: Vec<u64> = Vec::with_capacity(ids.len());
@@ -10620,7 +10633,7 @@ impl Document {
         let dependants: Vec<u64> = self
             .features
             .iter()
-            .filter(|f| !gone.contains(&f.id) && f.kind.input_sketches().iter().any(|sketch| gone.contains(sketch)))
+            .filter(|f| !gone.contains(&f.id) && f.kind.deleted_with_sketches().iter().any(|sketch| gone.contains(sketch)))
             .map(|f| f.id)
             .collect();
         gone.extend(dependants);
