@@ -4957,7 +4957,7 @@ fn holes_within(region: Region2, faces: [usize; 2]) -> Result<Vec<Region2>> {
 
 /// The planar patches of the flat or curved `sheet`, its straight outline through `corners`: one,
 /// or several where its holes cut the outline.
-fn sheet_patches(sheet: &Sheet, corners: &[Vec3]) -> Result<Vec<Body>> {
+fn sheet_patches(sheet: &Sheet, corners: &[[f64; 3]]) -> Result<Vec<Body>> {
     let bad = |m: String| DocError::Invalid(format!("midsurface: {m}"));
     // The sheet's own frame: its corners and holes are read in it.
     let plane = sheet.frame;
