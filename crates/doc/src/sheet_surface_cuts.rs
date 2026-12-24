@@ -2122,7 +2122,9 @@ pub(crate) fn countersunk_face(
         Err(ShadowStep::Keep) => None,
         Err(ShadowStep::Cancel(why)) => return Err(why),
     };
-    let lost = |g: usize| !kept_faces.contains(&g) || (grown.is_none() && opening.contains(&g));
+    // One that opens from the far side needs nothing grown: [`engraved`] reads it there.
+    let from_here = |g: usize| kept.iter().any(|(c, faces)| !c.far && faces.contains(&g));
+    let lost = |g: usize| !kept_faces.contains(&g) || (grown.is_none() && from_here(g));
     let unkept = slanted
         .iter()
         .chain(&off_edge)
