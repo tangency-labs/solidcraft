@@ -403,7 +403,8 @@ pub(crate) fn fold_bound(e: &SmError, thickness: f64) -> Option<f64> {
 
 /// A refusal a thinner wall can cure: a fold, or a result that is not a solid.
 fn shell_may_be_thinner(e: &SmError) -> bool {
-    matches!(e, SmError::WallFolds { .. } | SmError::NotSolid | SmError::Refused(_) | SmError::RefusedWithDiagnostic { .. } | SmError::Status(_))
+    matches!(e, SmError::WallFolds { .. } | SmError::NotSolid | SmError::Refused(_) | SmError::RefusedWithDiagnostic { .. })
+        || e.is_generic_kernel_failure()
 }
 
 /// The walls tried under a refused one of `thickness`: from just under the wall the kernel

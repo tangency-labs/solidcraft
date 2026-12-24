@@ -25,7 +25,7 @@ mod smlib {
 
     #[cfg(test)]
     thread_local! {
-        /// For tests: how often this thread ran a boolean of two bodies, second tries counted.
+        /// For tests: how often this thread ran a boolean of two bodies, further tries counted.
         static TRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
@@ -53,17 +53,18 @@ mod smlib {
     /// Where it fails and a contact of the two could be read otherwise, it is tried again with
     /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), where a curve ends
     /// beside a pole with its end put on it ([`solidcore_ops::session::settling_poles`],
-    /// #29854), and where a body with a spherical face still fails, once more with the latitudes
-    /// on it found the other way ([`settled`]). A union of a body with a spherical face that holds
+    /// #29854), and where a body with a spherical face still fails, up to three times more with its
+    /// sphere read another way ([`settled`]). A union of a body with a spherical face that holds
     /// less than one of its pieces is tried again too, and refused where no try holds them
     /// ([`lost_a_piece`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
         let contacts = || {
-            solidcore_ops::session::settling_contacts_held(
+            solidcore_ops::session::settling_splits_held(
                 || boolean_as_read(a, b, op),
                 |r| stands(r.as_ref().map(Option::as_ref)) && !lost(r),
+                |r| whole(r.as_ref().ok().and_then(Option::as_ref), a),
                 |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips).map(Err),
             )
         };
@@ -146,9 +147,10 @@ mod smlib {
         }
     }
 
-    /// `attempt`, tried again with every latitude taken from the distance to the axis where one of
-    /// `operands` has a spherical face and the first answer fails `passes`
-    /// ([`solidcore_ops::session::settling_latitudes`], #37283).
+    /// `attempt`, tried again with the spheres read the other ways where one of `operands` has a
+    /// spherical face and the first answer fails `passes`: every latitude taken from the distance
+    /// to the axis (#37283), then faces grown over each other up to a pole too, with either latitude (#35230)
+    /// ([`solidcore_ops::session::settling_latitudes`]).
     fn settled<T>(operands: &[&Body], attempt: impl FnMut() -> T, passes: impl Fn(&T) -> bool) -> T {
         let mut attempt = attempt;
         if operands.iter().any(|b| has_ball_face(b)) { solidcore_ops::session::settling_latitudes(attempt, passes) } else { attempt() }
@@ -184,6 +186,16 @@ mod smlib {
     /// `true` for stopped work, which is not to be tried again.
     fn integrates(body: &Body) -> bool {
         body.measured_volume().map_or_else(|e| stopped(&e), |_| true)
+    }
+
+    /// Whether `made` is in no more pieces than `of`, the body it was made from (or is no body).
+    /// Split at a corner exactly the tolerance off an edge, a wall that thin can come off its
+    /// block as a solid of its own, two faces that meet all round: the full check accepts the
+    /// two together, and refuses that sheet once a design keeps each piece as a body. Such a
+    /// boolean is tried again without the split
+    /// ([`solidcore_ops::session::settling_splits`], #27209).
+    fn whole(made: Option<&Body>, of: &Body) -> bool {
+        made.is_none_or(|made| made.material_region_count() <= of.material_region_count().max(1))
     }
 
     /// Whether the answer of a boolean stands, asked where a contact in it was in doubt: a body
@@ -280,11 +292,12 @@ mod smlib {
                 Err(ref err)
                     if op == BoolOp::Union
                         && (ka.is_none() || kb.is_none())
-                        && matches!(
-                            err,
-                            solidcraft_smlib::Error::Solidcore(msg)
-                                if msg.contains("boolean::merge::p2::make_faceuse") && msg.contains("no radial edge use")
-                        ) =>
+                        && (matches!(err, solidcraft_smlib::Error::NotSolid)
+                            || matches!(
+                                err,
+                                solidcraft_smlib::Error::Solidcore(msg)
+                                    if msg.contains("boolean::merge::p2::make_faceuse") && msg.contains("no radial edge use")
+                            )) =>
                 {
                     let retry_a = match ka {
                         Some(s) => Ok(s),
@@ -334,7 +347,10 @@ mod smlib {
     pub(crate) fn union_all(bodies: &[&Body]) -> Result<Body> {
         let guarded = bodies.iter().any(|b| has_ball_face(b));
         let lost = |r: &Result<Body>| guarded && r.as_ref().is_ok_and(|made| lost_a_piece(made, bodies));
-        let contacts = || solidcore_ops::session::settling_contacts(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r));
+        let contacts = || {
+            let whole = |r: &Result<Body>| bodies.first().is_none_or(|first| whole(r.as_ref().ok(), first));
+            solidcore_ops::session::settling_splits(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r), whole)
+        };
         let passes = |r: &Result<Body>| passes(r.as_ref().map(Some), bodies) && !lost(r);
         let integrates = |r: &Result<Body>| passes(r) && r.as_ref().map_or(true, integrates);
         let made = settled(bodies, || solidcore_ops::session::settling_poles(contacts, integrates), passes);
