@@ -101,6 +101,7 @@ pub enum NavMode {
 pub(crate) struct ViewScenes {
     retired: bool,
     ss_view: (u64, f64),
+    ao_still_pace: AoStillPace,
     slot: SceneSlot,
     key: u64,
     key_base: u64,
@@ -174,6 +175,7 @@ impl ViewScenes {
     pub(crate) fn swap(&mut self, vp: &mut ViewportState) {
         self.retired = false;
         std::mem::swap(&mut self.ss_view, &mut vp.ss_view);
+        std::mem::swap(&mut self.ao_still_pace, &mut vp.ao_still_pace);
         std::mem::swap(&mut self.slot, &mut vp.slot);
         std::mem::swap(&mut self.key, &mut vp.key);
         std::mem::swap(&mut self.key_base, &mut vp.key_base);
@@ -679,6 +681,9 @@ pub struct ViewportState {
     pub(crate) ss_view: (u64, f64),
     /// How fast frames with ambient occlusion come while the view moves ([`shades_contacts`]).
     pub(crate) ao_pace: AoPace,
+    /// The same while the view holds still and the pointer moves over it, for this view alone:
+    /// another view's highlight has another key.
+    pub(crate) ao_still_pace: AoStillPace,
     /// The right-click menu, open at this screen position.
     pub context_menu: Option<Pos2>,
     /// The last frame's view could answer pointer motion without a frame: see [`QuietMotion`].
@@ -2217,9 +2222,9 @@ fn supersampling(app: &mut SolveApp, ctx: &egui::Context, view_proj: [[f32; 4]; 
 /// still for a moment, fewer while it moves, so orbiting with AO on stays quick.
 /// The shader's sky: the world's up direction, then its switches (Preferences › Graphics): 1 to
 /// shade dark parts in linear light with a sky fill (#7974), plus 2 to give opaque faces their
-/// material finish in a studio around that up direction.
-pub(crate) fn sky_uniform(dark_parts: bool, finish: bool, up: solidcraft_viewport::UpAxis) -> [f32; 4] {
-    let w = f32::from(u8::from(dark_parts) + 2 * u8::from(finish));
+/// material finish in a studio around that up direction, plus 8 for the classic look.
+pub(crate) fn sky_uniform(dark_parts: bool, finish: bool, look: crate::prefs::ViewportLook, up: solidcraft_viewport::UpAxis) -> [f32; 4] {
+    let w = f32::from(u8::from(dark_parts) + 2 * u8::from(finish) + 8 * u8::from(look == crate::prefs::ViewportLook::Classic));
     match up {
         solidcraft_viewport::UpAxis::Z => [0.0, 0.0, 1.0, w],
         solidcraft_viewport::UpAxis::Y => [0.0, 1.0, 0.0, w],
@@ -2273,19 +2278,105 @@ impl AoPace {
     }
 }
 
+/// Whether a still view is slow to draw again with ambient occlusion, for the design in it.
+///
+/// Most frames of a still view show the picture drawn last; only a new highlight, or a part being
+/// dragged, has it drawn again. The time that takes can hold up a later frame than the next one,
+/// as the window queues a few. So a few frames follow each redraw, until one of them came late.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct AoStillPace {
+    /// What was drawn last: the keys of the scene and of its highlight.
+    picture: (u64, u64),
+    /// When the last frame since a redraw was drawn (s), and how many are still to follow.
+    following: Option<(f64, u8)>,
+    /// Slow redraws in a row.
+    slow: u8,
+    /// The design ([`solidcraft_engine::Session::uid`]) that is slow.
+    off_for: Option<u64>,
+}
+
+/// The frames that follow a redraw of a still view: more than the window queues.
+const AO_STILL_FRAMES: u8 = 4;
+
+impl AoStillPace {
+    /// Take in a frame of a still view with ambient occlusion at `now` (s, by the wall clock);
+    /// `redrawn`: it does not show the picture drawn last. Whether the next frame is to follow at once.
+    fn drawn(&mut self, design: u64, redrawn: bool, now: f64) -> bool {
+        if self.off_for == Some(design) {
+            return false;
+        }
+        if let Some((at, left)) = self.following.take() {
+            let took = now - at;
+            if took < AO_STALL && took > AO_SLOW_FRAME {
+                self.slow += 1;
+                if self.slow >= AO_SLOW_FRAMES {
+                    self.off_for = Some(design);
+                    self.slow = 0;
+                    return false;
+                }
+            } else if took < AO_STALL && left > 1 {
+                self.following = Some((now, left - 1));
+            } else if took < AO_STALL {
+                self.slow = 0;
+            }
+        }
+        if redrawn && self.following.is_none() {
+            self.following = Some((now, AO_STILL_FRAMES));
+        }
+        self.following.is_some()
+    }
+}
+
 /// Whether this frame has ambient occlusion: on in the settings, and quick enough while the view
-/// moves ([`AoPace`]). Called after [`view_settled`] has seen this frame's view.
-fn shades_contacts(app: &mut SolveApp, ctx: &egui::Context, moving: bool) -> bool {
+/// moves ([`AoPace`]) or the pointer does over a still one ([`AoStillPace`]). `picture`: the keys of
+/// the scene and its highlight; `dragged`: a part follows the pointer; `clock`: the wall clock (s).
+/// Called after [`view_settled`] has seen this frame's view.
+fn shades_contacts(app: &mut SolveApp, ctx: &egui::Context, moving: bool, picture: (u64, u64), dragged: bool, clock: f64) -> bool {
     if ao_radius(app) == 0.0 {
         return false;
     }
-    let now = ctx.input(|i| i.time);
-    let changed = moving && app.viewport.ss_view.1 == now;
-    let draws = app.viewport.ao_pace.draws(app.session.uid, moving, changed, now);
-    if draws && changed {
+    let design = app.session.uid;
+    let last = std::mem::replace(&mut app.viewport.ao_still_pace.picture, picture);
+    if last.0 != picture.0 {
+        // The time a new scene takes to build is not the shading's.
+        app.viewport.ao_still_pace.following = None;
+    }
+    let redrawn = last.0 == picture.0 && (last.1 != picture.1 || (dragged && ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO)));
+    if moving {
+        let now = ctx.input(|i| i.time);
+        let changed = app.viewport.ss_view.1 == now;
+        let draws = app.viewport.ao_pace.draws(design, true, changed, now);
+        app.viewport.ao_still_pace.following = None;
+        if draws && changed {
+            ctx.request_repaint();
+        }
+        return draws;
+    }
+    app.viewport.ao_pace.moved_at = None;
+    // A still view is drawn again with every sample.
+    if !left_out_still(app, ctx) && app.viewport.ao_still_pace.drawn(design, redrawn, clock) {
         ctx.request_repaint();
     }
-    draws
+    if !left_out_still(app, ctx) {
+        return true;
+    }
+    if let Some(wait) = pointer_rests_in(ctx) {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait + 0.01));
+    }
+    false
+}
+
+/// How long (s) until the pointer has rested for [`SS_SETTLE`]; `None` once it has.
+fn pointer_rests_in(ctx: &egui::Context) -> Option<f64> {
+    let still = ctx.input(|i| f64::from(i.pointer.time_since_last_movement()));
+    (still < SS_SETTLE).then_some(SS_SETTLE - still)
+}
+
+/// Whether a still view leaves ambient occlusion out for now: the pointer moves, and frames with it
+/// have proved slow for this design. Slow with an orbit's few samples is slow with all of them.
+fn left_out_still(app: &SolveApp, ctx: &egui::Context) -> bool {
+    let slow = [app.viewport.ao_pace.off_for, app.viewport.ao_still_pace.off_for].contains(&Some(app.session.uid));
+    slow && pointer_rests_in(ctx).is_some()
 }
 
 fn ao_samples(app: &mut SolveApp, ctx: &egui::Context, view_proj: [[f32; 4]; 4], size_px: [f32; 2]) -> u32 {
@@ -2324,7 +2415,9 @@ pub(crate) fn ao_settled(app: &SolveApp, ctx: &egui::Context) -> bool {
         && (!crate::safe_graphics::ambient_occlusion(app) || app.ui.visual_style == 2)
         && !draws_instanced_edges(app);
     // Sketches kept from an earlier view while the camera moved are drawn for this one first.
-    !sketch_scene_held(app) && (fine_already || ctx.input(|i| i.time) - app.viewport.ss_view.1 >= SS_SETTLE)
+    !sketch_scene_held(app)
+        && (ao_radius(app) == 0.0 || !left_out_still(app, ctx))
+        && (fine_already || ctx.input(|i| i.time) - app.viewport.ss_view.1 >= SS_SETTLE)
 }
 
 /// Whether the visual style draws placements' edges from their shared edges, whose level
@@ -7301,16 +7394,19 @@ fn edge_pickable(app: &SolveApp, mesh: &solidcraft_engine::geom::Mesh, index: us
 /// What is under `pos`, reusing the last answer while the cursor, the camera and the model are
 /// unchanged.
 pub(crate) fn pick_cached(app: &mut SolveApp, proj: &Proj, pos: Pos2) -> Vec<Hit> {
-    pick_cached_with(app, proj, pos, None)
+    let hits = pick_cached_with(app, proj, pos, None);
+    crate::tspline_edit::past_own_sheet(app, pos, hits)
 }
 
 /// Hover should not scan a whole large mesh while its index is being built.
 pub(crate) fn pick_hover(app: &mut SolveApp, proj: &Proj, pos: Pos2, ctx: &egui::Context) -> Vec<Hit> {
-    pick_cached_with(app, proj, pos, Some(ctx))
+    let hits = pick_cached_with(app, proj, pos, Some(ctx));
+    crate::tspline_edit::past_own_sheet(app, pos, hits)
 }
 
 fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option<&egui::Context>) -> Vec<Hit> {
-    // The T-spline net editor picks its own markers and nothing else.
+    // The T-spline net editor picks its own markers and nothing else; while it picks the edges a
+    // side attaches to, the model's, as any edge input does (`pick_cached` leaves the sheet out).
     if crate::tspline_edit::active(app) {
         return crate::tspline_edit::hit(app, proj, pos).map(|handle| Hit::TsplineMarker { handle }).into_iter().collect();
     }
@@ -13487,7 +13583,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::frame_watch::step(app, "highlight scene");
         let ssaa = supersampling(app, ui.ctx(), paint_vp.to_f32(), size_px);
         let ao_samples = ao_samples(app, ui.ctx(), paint_vp.to_f32(), size_px);
-        let ao_radius = if shades_contacts(app, ui.ctx(), occlusion) { ao_radius(app) } else { 0.0 };
+        let dragged = layered || joint_motions::world(app).is_some();
+        let ao_radius = if shades_contacts(app, ui.ctx(), occlusion, (key, hk), dragged, crate::now_ms() / 1000.0) { ao_radius(app) } else { 0.0 };
         let edge_px = edge_px(app, ui.ctx(), paint_vp.to_f32(), size_px);
         let (clip, clip_hatch) = section_clip(app);
         let mut images = crate::ref_images::gpu_images(app);
@@ -13551,7 +13648,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 let [r, g, b, _] = c.to_normalized_gamma_f32();
                 [r, g, b]
             }),
-            sky: sky_uniform(crate::safe_graphics::dark_parts_shading(app), crate::safe_graphics::material_finish(app), proj.cam.up),
+            sky: sky_uniform(
+                crate::safe_graphics::dark_parts_shading(app),
+                crate::safe_graphics::material_finish(app),
+                app.preferences.viewport_look,
+                proj.cam.up,
+            ),
             moving,
             motions: joint_motions::motions(app),
             ground: joint_motions::ground(app),
@@ -14139,6 +14241,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // A note's callout: selected, or edited in place on a double-click.
             } else if app.tool.is_none() && app.dialog.is_none() && crate::model_weld_symbols::click(app, p, resp.double_clicked()) {
                 // A weld's symbol: its weld selected, or opened in the Weld panel on a double-click.
+            } else if crate::tspline_edit::owns_pointer(app, &proj, p) {
+                // A click on a T-spline weight ring's band or a fill's rim marker is the ring's or
+                // the marker's: it picks nothing under it and keeps the cage picks.
+            } else if crate::dialogs_tspline::click(app, &proj, p, cand.as_ref().map(|(hit, _)| hit), add) {
+                // T-spline Fill's Opening: a click on a rim marker is the marker's, and a plain
+                // click on a rim edge already picked marks the rim at the point clicked, from this
+                // same edge pick (Ctrl or Shift+click still unpicks it, below).
             } else if let Some((Hit::TsplineMarker { handle }, None)) = &cand {
                 // A control point or grid square of the T-spline net editor.
                 crate::tspline_edit::apply_picks(app, std::iter::once(*handle), add, allow_toggle);
@@ -14542,6 +14651,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // A centreline of the Frame Member being made: its Remove Tube menu (#15705).
             } else if crate::loft_handles::open_menu(app, p) {
                 // A section's outline in a loft dialog: its Add Connector menu (#16528).
+            } else if crate::dialogs_tspline::open_menu(app, p) {
+                // A rim marker of T-spline Fill's Opening: Corner, Straight, Remove.
             } else if crate::tspline_edit::open_menu(app, p) {
                 // The T-spline cage editor: its menu, on the hovered point, line or square.
             } else if app.preferences.right_click_confirms {
@@ -16670,7 +16781,7 @@ fn hover_highlight(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             if let Some(ss) = st.sketch(*sketch)
                 && let Some(p) = proj.to_screen(ss.plane.to_world(*at))
             {
-                midpoint_marker(painter, p, col);
+                midpoint_marker(painter, p, col, Some((app, proj.rect)));
             }
         }
         Some(Hit::SketchPoint { sketch, at, .. }) => {
@@ -16918,10 +17029,17 @@ fn past_the_centre(st: &solidcraft_engine::doc::ModelState, sketch: u64, id: &st
 }
 
 /// A midpoint stays attached to its edge; hover and selection share the same marker.
-fn midpoint_marker(painter: &egui::Painter, at: Pos2, color: Color32) {
+/// `under_pointer`: the app and the view, for the marker of what the pointer is over, whose label
+/// keeps clear of the tool at the cursor.
+fn midpoint_marker(painter: &egui::Painter, at: Pos2, color: Color32, under_pointer: Option<(&SolveApp, Rect)>) {
     let triangle = vec![at + vec2(0.0, -6.0), at + vec2(6.0, 5.0), at + vec2(-6.0, 5.0)];
     painter.add(Shape::closed_line(triangle, Stroke::new(2.0, color)));
-    painter.text(at + vec2(10.0, -8.0), Align2::LEFT_BOTTOM, "MID", FontId::proportional(Tokens::get().font_button), color);
+    let galley = painter.layout_no_wrap("MID".to_owned(), FontId::proportional(Tokens::get().font_button), color);
+    let mut label = Align2::LEFT_BOTTOM.anchor_size(at + vec2(10.0, -8.0), galley.size());
+    if let Some((app, view)) = under_pointer {
+        label = crate::tool_cursor::clear_of_badge(app, painter, view, label);
+    }
+    painter.galley(label.min, galley, color);
 }
 
 /// The standalone points of the finished sketches shown (placed with Point, not a curve's
@@ -17193,7 +17311,7 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             && let Some(at) = crate::selection::line_midpoint(sk, line)
             && let Some(screen) = proj.to_screen(ss.plane.to_world(at))
         {
-            midpoint_marker(painter, screen, v.sel_edge);
+            midpoint_marker(painter, screen, v.sel_edge, None);
         }
     }
 }
@@ -20991,6 +21109,61 @@ mod tests {
         }
     }
 
+    /// A still view that is slow to draw again under a moving pointer leaves ambient occlusion out
+    /// until the pointer rests, by the time frames take alone; a quick one always keeps it.
+    #[test]
+    fn slow_redraws_leave_ambient_occlusion_out_of_a_still_view_until_the_pointer_rests() {
+        let mut app = pole_revolve_app();
+        let ctx = egui::Context::default();
+        assert!(ao_radius(&app) > 0.0);
+        // One frame at `time` with the pointer at `x` and the highlight `lit`: whether it has the
+        // shading, whether a screenshot may be taken, and when the next frame is due.
+        let frame = |app: &mut SolveApp, time: f64, x: Option<f32>, lit: u64| {
+            let events = x.map(|x| egui::Event::PointerMoved(egui::pos2(x, 100.0))).into_iter().collect();
+            let mut on = (false, false);
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(time), events, ..Default::default() }, |ui| {
+                on = (shades_contacts(app, ui.ctx(), false, (1, lit), false, time), !left_out_still(app, ui.ctx()));
+            });
+            let due = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            out.textures_delta.clear();
+            (on.0, on.1, due)
+        };
+        for k in 0..70u8 {
+            assert!(frame(&mut app, 1.0 + 0.016 * f64::from(k), Some(10.0 + f32::from(k)), k.min(60).into()).0, "quick redraws keep it: {k}");
+        }
+        // Slow frames that show the picture drawn last say nothing about the shading.
+        for k in 0..20u8 {
+            assert!(frame(&mut app, 3.0 + 0.2 * f64::from(k), Some(80.0 + f32::from(k)), 60).0, "nothing redrawn: {k}");
+        }
+        // The pointer lights up another face now and then. The next two frames are queued at once
+        // and the third waits for that redraw; then quick ones show the same picture.
+        let mut slow = Vec::new();
+        for k in 0..8u8 {
+            let (at, lit) = (10.0 + f64::from(k), 100 + u64::from(k));
+            slow.push(frame(&mut app, at, Some(200.0 + f32::from(k)), lit).0);
+            for later in [0.016, 0.032, 0.45, 0.466, 0.482, 0.498, 0.514, 0.53] {
+                frame(&mut app, at + later, None, lit);
+            }
+        }
+        let off = usize::from(AO_SLOW_FRAMES);
+        assert!(slow[..off].iter().all(|&on| on) && slow[off..].iter().all(|&on| !on), "{slow:?}");
+        let (on, shot, due) = frame(&mut app, 20.0, Some(300.0), 7);
+        assert!(!on && !shot && due <= std::time::Duration::from_secs_f64(SS_SETTLE + 0.02), "a frame is due when the pointer has rested: {due:?}");
+        // The pointer's speed is smoothed, so it counts as moving for a few frames more.
+        for k in 0..8u8 {
+            frame(&mut app, 20.05 + 0.05 * f64::from(k), None, 7);
+        }
+        let (on, shot, _) = frame(&mut app, 21.0, None, 7);
+        assert!(on && shot, "back once the pointer rests");
+        assert!(!frame(&mut app, 21.1, Some(320.0), 7).0, "decided for this design");
+        app.viewport.ao_still_pace = AoStillPace::default();
+        assert!(frame(&mut app, 21.2, Some(330.0), 7).0);
+        app.viewport.ao_pace.off_for = Some(app.session.uid);
+        assert!(!frame(&mut app, 21.3, Some(340.0), 7).0, "slow in an orbit is slow here too");
+        app.preferences.ambient_occlusion = false;
+        assert!(!frame(&mut app, 30.0, None, 7).0);
+    }
+
     #[test]
     fn neighbouring_views_settle_their_ambient_occlusion_independently() {
         use solidcraft_viewport_gpu::view::{AO_SAMPLES, AO_SAMPLES_MOVING};
@@ -21023,6 +21196,37 @@ mod tests {
         second.swap(&mut app.viewport);
         assert_eq!(sample(&mut app, 1.32, 2.0), AO_SAMPLES);
     }
+
+    /// Two views of a design at different zooms, side by side: their highlights have different
+    /// keys, and that is no redraw. At rest no further frame is asked for.
+    #[test]
+    fn neighbouring_views_at_different_zooms_come_to_rest() {
+        let mut app = pole_revolve_app();
+        let ctx = egui::Context::default();
+        assert!(ao_radius(&app) > 0.0);
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let zooms = [1.0, 2.5].map(|zoom| app.cam.distance * zoom);
+        let mut views = [ViewScenes::default(), ViewScenes::default()];
+        let mut keys = [0; 2];
+        let mut at_once = Vec::new();
+        for k in 0..60u8 {
+            let time = 1.0 + 0.016 * f64::from(k);
+            let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
+                for ((view, zoom), lit) in views.iter_mut().zip(zooms).zip(&mut keys) {
+                    app.cam.distance = zoom;
+                    view.swap(&mut app.viewport);
+                    *lit = highlight_key_with_projection_and_scene(&app, 1, &[], || projection(&app, rect));
+                    assert!(shades_contacts(&mut app, ui.ctx(), false, (1, *lit), false, time));
+                    view.swap(&mut app.viewport);
+                }
+            });
+            at_once.push(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero());
+            out.textures_delta.clear();
+        }
+        assert_ne!(keys[0], keys[1], "the zoom is in the highlight's key");
+        assert!(at_once[20..].iter().all(|&on| !on), "still asking for frames at rest: {at_once:?}");
+    }
+
     /// Supersampling (#1288): the sample design drawn at 2× and filtered down shows the same
     /// model (the same pixels covered, give or take its outline) with smoothed edges: pixels part
     /// model, part background, which a single-sampled frame does not have. Skipped without a GPU

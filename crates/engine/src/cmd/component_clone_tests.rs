@@ -234,6 +234,62 @@ fn reassigned_join_fillet_copy_preserves_external_and_owned_faces() {
 }
 
 #[test]
+fn paste_new_tells_a_cut_bodys_faces_from_its_kept_tools() {
+    // The 10 x 10 pocket is 5 deep, and its walls are named after the kept tool's sides (#35519).
+    let quarter = 1.0 - std::f64::consts::FRAC_PI_4;
+    for (edges, body, radius) in [
+        // A pocket corner gains the fillet's section over the pocket's depth, the key's own loses it over its height.
+        (json!([[15, 10, 7]]), json!("Plate"), quarter * 5.0),
+        (json!([[15, 10, 12]]), json!("Key"), -quarter * 10.0),
+        (json!([[15, 10, 12], [0, 0, 5]]), Value::Null, -quarter * 20.0),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Plate"}));
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[15,10,5],"body_name":"Key"}));
+        run(&mut s, "solid.combine", json!({"target":"Plate","tools":["Key"],"operation":"cut","keep_tools":true}));
+        let part = run(&mut s, "component.create", json!({"name":"Lid","activate":false}))["component"].as_u64().unwrap();
+        run(&mut s, "component.move_bodies", json!({"component":part,"bodies":["Plate","Key"]}));
+        run(&mut s, "component.activate", json!({"component":part}));
+        let mut fillet = json!({"edges":edges,"radius":1});
+        if !body.is_null() {
+            fillet["body"] = body;
+        }
+        run(&mut s, "solid.fillet", fillet);
+        let expected = 40.0 * 30.0 * 10.0 - 500.0 + 1000.0 + radius;
+        near(volume(&mut s, part), expected);
+        let new = copy(&mut s, part)["component"].as_u64().unwrap();
+        near(volume(&mut s, new), expected);
+        near(volume(&mut s, part), expected);
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(reopened.doc.features.iter().all(|f| reopened.model.result(f.id).is_some_and(|r| r.error.is_none())));
+        near(volume(&mut reopened, new), expected);
+    }
+}
+
+#[test]
+fn paste_new_keeps_a_sketch_on_a_cut_body_and_its_kept_tool_apart() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Plate"}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[15,10,5],"body_name":"Key"}));
+    run(&mut s, "solid.combine", json!({"target":"Plate","tools":["Key"],"operation":"cut","keep_tools":true}));
+    let part = run(&mut s, "component.create", json!({"name":"Lid","activate":false}))["component"].as_u64().unwrap();
+    run(&mut s, "component.move_bodies", json!({"component":part,"bodies":["Plate","Key"]}));
+    run(&mut s, "component.activate", json!({"component":part}));
+    let id = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].as_u64().unwrap();
+    // One edge of the pocket's floor and one of the key's top: the other body also has a face named as each edge's side is (#35519).
+    run(&mut s, "sketch.project", json!({"refs":[{"edge":[15,15,5],"body":"Plate"},{"edge":[20,10,15],"body":"Key"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let new = copy(&mut s, part)["component"].as_u64().unwrap();
+    let copied = s.doc.features.iter().find(|f| f.component == new && matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })).unwrap().id;
+    let names = |id: u64| -> Vec<_> { s.doc.sketch(id).unwrap().links.iter().filter_map(|link| link.edge_name.clone()).collect() };
+    assert_eq!(names(id).len(), 2);
+    let [plate, key] = names(copied).try_into().unwrap();
+    // Each edge is on the import of its own body.
+    let import = |name: &str| name.split(':').next().unwrap().to_string();
+    assert_ne!(import(&plate), import(&key), "{plate} {key}");
+}
+
+#[test]
 fn copied_external_destructive_target_is_atomic() {
     let mut s = Session::default();
     box2(&mut s);
