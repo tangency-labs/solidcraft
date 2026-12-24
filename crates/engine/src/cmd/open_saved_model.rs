@@ -947,7 +947,7 @@ impl Session {
         }
         let Ok(saved) = saved.final_state() else { return Vec::new() };
         let rebuilt = self.model.state();
-        let changes = differing(&saved, &rebuilt);
+        let changes = differing(&saved, &self.model, &self.doc);
         let bodies: Vec<&str> = changes.iter().map(|(body, _, _)| body.name.as_str()).collect();
         let hardware = hardware_differing(&saved, &rebuilt, &self.doc, &bodies);
         let line = |(body, why, _): &(&ModelBody, Option<String>, bool)| {
