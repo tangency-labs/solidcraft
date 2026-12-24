@@ -6,25 +6,27 @@ fn volume(s: &mut Session) -> f64 {
     run(s, "inspect.measure", json!({}))["bodies"][0]["volume_mm3"].as_f64().unwrap()
 }
 
-/// `shell-lost-top-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run --save`): the part
-/// of #37404, a 24 x 16 x 14 block with a slot through its front and one along the bottom that
-/// leaves a thin leg, shelled by 2.7 with the top open. 0.69.0 left the open hollow (612.468)
+/// `shell-lost-top-0.69.0.sc` and `shell-lost-top-0.70.0.sc`, saved by SolidCraft 0.69.0 and 0.70.0
+/// (`solidcraft-cli run --save`): the part of #37404, a 24 x 16 x 14 block with a slot through its front and one along the bottom that
+/// leaves a thin leg, shelled by 2.7 with the top open. Both left the open hollow (612.468)
 /// solid: 4590.544 where 3978.076 is left by hand. Opened, it is shown as saved and said to come
 /// out differently; undo shows the rebuild, with that hollow.
 #[test]
-fn a_shell_0_69_0_left_solid_under_its_opening_says_so_when_opened() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-lost-top-0.69.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
-    let got = volume(&mut s);
-    assert!((got - 4590.544).abs() < 1e-6, "as saved: {got}");
-    let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Slotted") && said.contains("came out differently"), "{said}");
-    let got = volume(&mut s);
-    assert!((got - 4590.544).abs() < 1e-6, "kept: {got}");
-    run(&mut s, "edit.undo", json!({}));
-    let got = volume(&mut s);
-    assert!((got - 3978.076).abs() < 1e-6, "rebuilt: {got}");
+fn a_shell_left_solid_under_its_opening_says_so_when_opened() {
+    for version in ["0.69.0", "0.70.0"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/shell-lost-top-{version}.sc"));
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let got = volume(&mut s);
+        assert!((got - 4590.544).abs() < 1e-6, "{version}, as saved: {got}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Slotted") && said.contains("came out differently"), "{version}: {said}");
+        let got = volume(&mut s);
+        assert!((got - 4590.544).abs() < 1e-6, "{version}, kept: {got}");
+        run(&mut s, "edit.undo", json!({}));
+        let got = volume(&mut s);
+        assert!((got - 3978.076).abs() < 1e-6, "{version}, rebuilt: {got}");
+    }
 }
 
 /// Runs `commands` and then shells body `A` by `wall`, open at the point `open`: the volume the
@@ -75,12 +77,29 @@ fn a_shell_that_loses_a_pocket_of_its_hollow_is_refused() {
             },
         ));
     }
-    for (commands, open, wall, right) in [
-        (&holes[..], [20.191866416856527, 12.932747584628798, 19.32], 2.04, 3167.592),
-        (&notches[..], [0.8670277918759961, 7.8400631471074895, 12.76], 1.44, 742.270),
-    ] {
-        if let Some(got) = hollow(commands, open, wall) {
-            assert!((got - right).abs() < 2e-3, "hollow {got}, right {right}");
-        }
+    if let Some(got) = hollow(&holes, [20.191866416856527, 12.932747584628798, 19.32], 2.04) {
+        assert!((got - 3167.592).abs() < 2e-3, "hollow {got}");
+    }
+    let got = hollow(&notches, [0.8670277918759961, 7.8400631471074895, 12.76], 1.44).expect("a right shell is built");
+    assert!((got - 742.270).abs() < 2e-3, "hollow {got}");
+}
+
+/// A 24 x 18 x 12 block with a slot that leaves a leg of 2.46 at one end and a round hole near the
+/// other, whose wall ends 0.024 past the open top (#37585). It parts the hollow there, and the piece
+/// in the corner between the hole and the side, 6.36 of 1569.890 mm3, was left solid without a
+/// word: the shell is whole or refused. The volume is an integral over the section.
+#[test]
+fn a_shell_that_loses_the_corner_beside_a_hole_under_its_opening_is_refused() {
+    let commands = [
+        ("solid.box", json!({"corner":[0,0,0],"length":24,"width":18,"height":12,"operation":"new","body_name":"A"})),
+        ("solid.box", json!({"corner":[15.54,0,0],"length":6,"width":18,"height":5,"operation":"cut"})),
+        ("solid.box", json!({"corner":[6,0,0],"length":3,"width":18,"height":2,"operation":"cut"})),
+        (
+            "solid.cylinder",
+            json!({"base":[4.089860954194599,-1,8.270705534935704],"radius":1.8532184600375419,"height":20,"axis":[0,1,0],"operation":"cut"}),
+        ),
+    ];
+    if let Some(got) = hollow(&commands, [0.05, 9.0, 12.0], 1.9) {
+        assert!((got - 1569.890).abs() < 0.02, "hollow {got}");
     }
 }

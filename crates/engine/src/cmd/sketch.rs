@@ -16,9 +16,10 @@ use crate::params::{bad, bool_, direction2, direction3, expr, move2, num, number
 use crate::schema::drawing_dimension::ToleranceParam;
 use crate::schema::frame::SketchSolve;
 use crate::schema::sketch::{
-    AxisAlignParams, CoincidentMade, CoincidentParams, CoincidentResult, CollinearParams, ConcentricParams, Constrained, ConstraintResult,
-    EditParams, EditResult, EqualMade, EqualParams, EqualResult, ExitParams, FixOutcome, FixParams, FixResult, HorizontalVerticalParams,
-    MidpointParams, ParallelParams, PerpendicularParams, SymmetryMode, SymmetryParams, SymmetryResult, TangentMade, TangentParams, TangentResult,
+    AxisAlignParams, AxisAlignResult, CoincidentMade, CoincidentParams, CoincidentResult, CollinearParams, ConcentricParams, Constrained,
+    ConstraintResult, EditParams, EditResult, EqualMade, EqualParams, EqualResult, ExitParams, FixOutcome, FixParams, FixResult,
+    HorizontalVerticalParams, MidpointParams, ParallelParams, PerpendicularParams, SymmetryMode, SymmetryParams, SymmetryResult, TangentMade,
+    TangentParams, TangentResult,
 };
 use crate::schema::sketch_dimension::{
     DimensionResult, DimensionToleranceParams, DimensionToleranceResult, FAR_FORM, RoleParam, SketchDimensionParams,
@@ -299,8 +300,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .from_selection(super::sketch_selection::horizontal_vertical)
         .contract(&HORIZONTAL_VERTICAL_CONTRACT)
-        .output(output_schema_for::<ConstraintResult>)
-        .params(concat!("line: id | points: [a, b] (point ids or {midpoint: line_id}; accepted midpoints reuse or create a point with a Midpoint constraint); mode?: horizontal|vertical", sketch_target_doc!(), redundant_doc!())),
+        .output(output_schema_for::<AxisAlignResult>)
+        .params(concat!("line: id | points: [refs] (2 to 200 distinct point ids or {midpoint: line_id}; each point after the first is aligned with the first in one undo step; accepted midpoints reuse or create a point with a Midpoint constraint); mode?: horizontal|vertical (default: the nearer axis of the first two points, used for the whole list); for more than two points, redundant and determined_by in the reply describe only the first pair", sketch_target_doc!(), redundant_doc!())),
     CommandSpec::new("sketch.constraint.coincident", "Coincident", crate::checked!("sketch.constraint.coincident", c_coincident))
         .in_sketch_part()
         .at("SKETCH", "CONSTRAINTS")
@@ -398,8 +399,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .from_selection(super::sketch_selection::horizontal)
         .contract(&AXIS_ALIGN_CONTRACT)
-        .output(output_schema_for::<ConstraintResult>)
-        .params(concat!("line: id | points: [a, b] (point ids or {midpoint: line_id}, as for sketch.constraint.horizontal_vertical); makes the line horizontal, or the two points level, whichever way the line or points run now", sketch_target_doc!(), redundant_doc!())),
+        .output(output_schema_for::<AxisAlignResult>)
+        .params(concat!("line: id | points: [refs] (2 to 200 distinct point ids or {midpoint: line_id}, as for sketch.constraint.horizontal_vertical); makes the line horizontal, or all points level, whichever way the line or points run now; for more than two points, redundant and determined_by in the reply describe only the first pair", sketch_target_doc!(), redundant_doc!())),
     CommandSpec::new("sketch.constraint.vertical", "Vertical", crate::checked!("sketch.constraint.vertical", c_vertical))
         .in_sketch_part()
         .at("SKETCH", "CONSTRAINTS")
@@ -407,8 +408,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .from_selection(super::sketch_selection::vertical)
         .contract(&AXIS_ALIGN_CONTRACT)
-        .output(output_schema_for::<ConstraintResult>)
-        .params(concat!("line: id | points: [a, b] (point ids or {midpoint: line_id}, as for sketch.constraint.horizontal_vertical); makes the line vertical, or one point plumb above the other, whichever way the line or points run now", sketch_target_doc!(), redundant_doc!())),
+        .output(output_schema_for::<AxisAlignResult>)
+        .params(concat!("line: id | points: [refs] (2 to 200 distinct point ids or {midpoint: line_id}, as for sketch.constraint.horizontal_vertical); makes the line vertical, or all points share one x coordinate, whichever way the line or points run now; for more than two points, redundant and determined_by in the reply describe only the first pair", sketch_target_doc!(), redundant_doc!())),
     CommandSpec::new("sketch.construction", "Normal/Construction", crate::checked!("sketch.construction", construction))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -461,7 +462,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DRAG_CONTRACT)
         .output(output_schema_for::<DragResult>)
         .params(concat!(
-        "entity: point or curve, from: [x,y] where it was grabbed, to: [x,y], live?: bool: points and the material point grabbed on a line move toward `to` within the design constraints. When exact placement is impossible, bounded feasible steps minimize cursor distance. Splines slide by to - from; a circle or arc grabbed on its edge takes the radius to `to`. `with?`: [point or curve ids] moves the rest of a selection with the entity as one translation (circles keep their radii). Long moves retain the solution branch; arcs cannot sweep through their starts. Returns `reached`: progress projected onto the requested move (0..1), `at`: the grabbed position for the next frame, and `retry`: budget-limited progress can continue in another frame. `live: true` shares a work budget across held-solve decomposition and cursor correction; ordinary recovery and the final model evaluation retain their existing limits, not a wall-clock deadline. Later features stay stale until `sketch.drag_end`; `dof` stays from before the drag",
+        "entity: point or curve, from: [x,y] where it was grabbed, to: [x,y], live?: bool: points and the material point grabbed on a line move toward `to` within the design constraints. When exact placement is impossible, bounded feasible steps minimize cursor distance. Splines slide by to - from; a circle or arc grabbed on its edge takes the radius to `to`, or, when the constraints hold its radius, moves by to - from as a drag of its centre does. `with?`: [point or curve ids] moves the rest of a selection with the entity as one translation (circles keep their radii). Long moves retain the solution branch; arcs cannot sweep through their starts. Returns `reached`: progress projected onto the requested move (0..1), `at`: the grabbed position for the next frame, and `retry`: budget-limited progress can continue in another frame. `live: true` shares a work budget across held-solve decomposition and cursor correction; ordinary recovery and the final model evaluation retain their existing limits, not a wall-clock deadline. Later features stay stale until `sketch.drag_end`; `dof` stays from before the drag",
         sketch_target_doc!(),
     )),
     CommandSpec::new("sketch.drag_end", "End Sketch Drag", crate::checked!("sketch.drag_end", drag_end))
@@ -4400,46 +4401,85 @@ fn c_horizontal_vertical(s: &mut Session, p: &Value) -> Result<Value> {
         Some("vertical") => Some(false),
         _ => None,
     };
-    align_axis(s, p, "sketch.constraint.horizontal_vertical", forced)
+    align_axes(s, p, "sketch.constraint.horizontal_vertical", forced)
 }
 
 /// Horizontal on its own, whichever way the line or the points run now.
 fn c_horizontal(s: &mut Session, p: &Value) -> Result<Value> {
-    align_axis(s, p, "sketch.constraint.horizontal", Some(true))
+    align_axes(s, p, "sketch.constraint.horizontal", Some(true))
 }
 
 /// Vertical on its own, whichever way the line or the points run now.
 fn c_vertical(s: &mut Session, p: &Value) -> Result<Value> {
-    align_axis(s, p, "sketch.constraint.vertical", Some(false))
+    align_axes(s, p, "sketch.constraint.vertical", Some(false))
 }
 
-/// A line made horizontal or vertical, or two points made level or plumb: `horizontal` says
-/// which, or, when it is `None`, the way they run now (the nearer of the two).
-fn align_axis(s: &mut Session, p: &Value, cmd: &'static str, horizontal: Option<bool>) -> Result<Value> {
-    if p.get("points").and_then(Value::as_array).is_some_and(|pts| pts.len() != 2) {
-        return Err(bad(cmd, "`points` needs exactly two point references"));
+/// Resolve an alignment intent without changing the sketch.
+fn alignment_target(sk: &Sketch, v: &Value, cmd: &str) -> Result<AlignmentTarget> {
+    if let Some(line) = v.get("midpoint") {
+        let l = curve_ref(sk, Some(line), cmd, "midpoint")?;
+        if !matches!(sk.curves.get(l).map(|c| &c.kind), Some(CurveKind::Line { .. })) {
+            return Err(bad(cmd, "a midpoint reference needs a line"));
+        }
+        Ok(AlignmentTarget::Midpoint(l))
+    } else {
+        Ok(AlignmentTarget::Point(point_ref(sk, Some(v), cmd, "points")?))
+    }
+}
+
+/// A single command owns the entire list: failure of any pair rolls back every pair,
+/// including projected operands and newly materialized midpoints (Session::execute).
+fn align_axes(s: &mut Session, p: &Value, cmd: &'static str, mut horizontal: Option<bool>) -> Result<Value> {
+    if p.get("points").and_then(Value::as_array).is_some_and(|pts| !(2..=200).contains(&pts.len())) {
+        return Err(bad(cmd, "`points` needs 2 to 200 distinct point references"));
     }
     let p = &super::sketch_project::project_operand_array(s, p, cmd, "points", true)?;
-    constrain_reply(s, p, cmd, |sk| {
+    let mut constraints = Vec::new();
+    let made = if let Some(points) = p.get("points").and_then(Value::as_array).filter(|points| points.len() > 2) {
+        let sk = sketch_store::read_for_command(s, p, cmd)?;
+        let mut targets = Vec::with_capacity(points.len());
+        for point in points {
+            let target = match alignment_target(&sk, point, cmd)? {
+                AlignmentTarget::Midpoint(l) => existing_midpoint(&sk, l).map(AlignmentTarget::Point).unwrap_or(AlignmentTarget::Midpoint(l)),
+                target => target,
+            };
+            if targets.contains(&target) {
+                return Err(bad(cmd, "alignment needs distinct points"));
+            }
+            targets.push(target);
+        }
+        let Some((first, rest)) = points.split_first() else { return Err(bad(cmd, "missing first point")) };
+        let mut first_made: Option<Constrained> = None;
+        for point in rest {
+            let mut pair = (*p).clone();
+            pair["points"] = json!([first, point]);
+            let made = align_axis(s, &pair, cmd, &mut horizontal)?;
+            constraints.push(made.constraint.clone());
+            if let Some(first) = &mut first_made {
+                first.sketch = made.sketch;
+            } else {
+                first_made = Some(made);
+            }
+        }
+        first_made.ok_or_else(|| bad(cmd, "missing alignment points"))?
+    } else {
+        align_axis(s, p, cmd, &mut horizontal)?
+    };
+    reply(cmd, AxisAlignResult { made, constraints, param_warnings: Vec::new() })
+}
+
+/// A line made horizontal or vertical, or two points made level or plumb. An inferred axis
+/// is retained for the rest of a multi-point call, even when its first pair has moved.
+fn align_axis(s: &mut Session, p: &Value, cmd: &'static str, horizontal: &mut Option<bool>) -> Result<Constrained> {
+    constrain(s, p, cmd, |sk| {
         if let Some(pts) = p.get("points").and_then(Value::as_array) {
             if pts.len() != 2 {
                 return Err(bad(cmd, "`points` needs exactly two point references"));
             }
-            let target = |v: &Value| -> Result<AlignmentTarget> {
-                if let Some(line) = v.get("midpoint") {
-                    let l = curve_ref(sk, Some(line), cmd, "midpoint")?;
-                    if !matches!(sk.curves.get(l).map(|c| &c.kind), Some(CurveKind::Line { .. })) {
-                        return Err(bad(cmd, "a midpoint reference needs a line"));
-                    }
-                    Ok(AlignmentTarget::Midpoint(l))
-                } else {
-                    Ok(AlignmentTarget::Point(point_ref(sk, Some(v), cmd, "points")?))
-                }
-            };
             // Validate both intents before materializing either. Hover and a pending first
             // pick never change the sketch; this command accepts both in one undo step.
-            let a = target(pts.first().ok_or_else(|| bad(cmd, "missing first point"))?)?;
-            let b = target(pts.get(1).ok_or_else(|| bad(cmd, "missing second point"))?)?;
+            let a = alignment_target(sk, pts.first().ok_or_else(|| bad(cmd, "missing first point"))?, cmd)?;
+            let b = alignment_target(sk, pts.get(1).ok_or_else(|| bad(cmd, "missing second point"))?, cmd)?;
             if a == b {
                 return Err(bad(cmd, "alignment needs two distinct point references"));
             }
@@ -4450,6 +4490,7 @@ fn align_axis(s: &mut Session, p: &Value, cmd: &'static str, horizontal: Option<
             }
             let d = sk.point(b).ok_or_else(|| bad(cmd, "invalid second point"))? - sk.point(a).ok_or_else(|| bad(cmd, "invalid first point"))?;
             let horiz = horizontal.unwrap_or(d.x.abs() >= d.y.abs());
+            *horizontal = Some(horiz);
             return Ok(if horiz { ConstraintKind::HorizontalPoints { p: a, q: b } } else { ConstraintKind::VerticalPoints { p: a, q: b } });
         }
         let l = curve_ref(sk, p.get("line"), cmd, "line")?;

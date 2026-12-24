@@ -3290,7 +3290,7 @@ impl OffsetExecutive {
             // and they are dropped: any shell that drops a piece looks behind it.
             if manifold_ok
                 && self.operation() == OffsetOperation::SolidOffset
-                && (self.rebuilt_with_seam || !dropped.is_empty())
+                && (self.rebuilt_with_seam || self.outer_loop_cut || !dropped.is_empty())
                 && brep_is_manifold_solid(original)?
             {
                 let wall = self.offset_distance().abs();
@@ -3300,10 +3300,19 @@ impl OffsetExecutive {
                 )?;
                 let fit = self.approximation_tol_3d();
                 let mut lost = false;
-                for tried in [Some(behind), None] {
+                // a cut outer loop can also cost a pocket beside an opening, too small for the
+                // walls' points to meet, of which no piece is left to look behind
+                let under = if self.outer_loop_cut {
+                    super::cavity::points_under_openings(kernel, original, open, wall)?
+                } else {
+                    Vec::new()
+                };
+                for tried in [Some(behind), Some(under), None] {
                     let look = tried
                         .as_ref()
-                        .map_or(self.rebuilt_with_seam, |points| !points.is_empty());
+                        .map_or(self.rebuilt_with_seam || self.outer_loop_cut, |points| {
+                            !points.is_empty()
+                        });
                     lost = lost
                         || look
                             && super::cavity::solid_where_hollow(
