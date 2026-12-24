@@ -13,7 +13,9 @@
 use std::collections::BTreeSet;
 
 use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::query::api_queries::edge_closest_point;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
+use crate::query::face::p1::point_inside_face;
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, vertex, EdgeId, FaceId};
 use crate::{Brep, Kernel, Point3, Result};
@@ -39,8 +41,9 @@ pub struct Consume {
 /// where an edge is concave (a blend that adds material is no heal's fill taken off) or no face
 /// is swallowed. A face is taken as swallowed (a candidate the application's test of the result
 /// settles) where two or more of its edges are picked, every vertex of it ends a picked edge of
-/// it, and each of its other edges is no longer than [`ACROSS`] sizes: a strip between two
-/// picked edges, or a small cut whose sides are picked, not a face the blend runs round.
+/// it, each of its other edges is no longer than [`ACROSS`] sizes, and no point of it is found
+/// farther than that from all its edges ([`reaches_past_bands`]): a strip between two picked
+/// edges, or a small cut whose sides are picked, not a face the blend runs round.
 ///
 /// # Errors
 /// The kernel's errors from the topology walks, the edges' curves and the bounding box.
@@ -53,7 +56,7 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Op
     let mut swallowed = BTreeSet::new();
     for &e in picked {
         for f in edge::faces(b, e, None)? {
-            if swallowed.contains(&f) || !is_swallowed(b, f, picked, size)? {
+            if swallowed.contains(&f) || !is_swallowed(k, b, f, picked, size)? {
                 continue;
             }
             swallowed.insert(f);
@@ -92,11 +95,11 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Op
 }
 
 /// How long, in blend sizes, an edge of a swallowed face that is not picked may be ([`plan`]):
-/// the strip's ends, the cut's foot.
+/// the strip's ends, the cut's foot; and how far from its edges a point of such a face may lie.
 pub const ACROSS: f64 = 4.0;
 
 /// Whether face `f` is taken as swallowed by the blend of size `size` of `picked` ([`plan`]).
-fn is_swallowed(b: &mut Brep, f: FaceId, picked: &[EdgeId], size: f64) -> Result<bool> {
+fn is_swallowed(k: &Kernel, b: &mut Brep, f: FaceId, picked: &[EdgeId], size: f64) -> Result<bool> {
     let all = face_edges(b, f)?;
     let on: Vec<EdgeId> = all.iter().copied().filter(|x| picked.contains(x)).collect();
     if on.len() < 2 {
@@ -120,5 +123,70 @@ fn is_swallowed(b: &mut Brep, f: FaceId, picked: &[EdgeId], size: f64) -> Result
             return Ok(false);
         }
     }
-    Ok(true)
+    Ok(!reaches_past_bands(k, b, f, &all, ACROSS * size)?)
+}
+
+/// Whether a point of face `f` is found that lies farther than `reach` from every one of its
+/// edges `all`: the bands along them leave that point, so they do not swallow the face. Without
+/// it a face whose whole rim is picked (the foot of a loft, chamfered all round) has no other
+/// edge to tell it by, and the heal spends minutes extending its walls (#38005).
+///
+/// The points tried are the mean of the edges' middles, and the point halfway between each
+/// edge's middle and the edge middle farthest from it. A point off the face says nothing, nor
+/// does one the kernel cannot place: the application's test of the result still settles those.
+fn reaches_past_bands(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    all: &[EdgeId],
+    reach: f64,
+) -> Result<bool> {
+    let mut middles = Vec::with_capacity(all.len());
+    for &e in all {
+        let Some(curve) = edge::curve(b, e)? else {
+            return Ok(false);
+        };
+        let interval = edge::interval(b, e)?;
+        middles.push(curve.evaluate_point(k, interval.evaluate(0.5))?);
+    }
+    let Some(&first) = middles.first() else {
+        return Ok(false);
+    };
+    let share = 1.0 / middles.len() as f64;
+    let mean = middles
+        .iter()
+        .fold(first, |at, &m| at + (m - first) * share);
+    let halfway = middles.iter().filter_map(|&m| {
+        let far = middles
+            .iter()
+            .max_by(|p, q| m.distance(**p).total_cmp(&m.distance(**q)))?;
+        Some(m + (*far - m) * 0.5)
+    });
+    let tolerance = reach * 1e-6;
+    for p in std::iter::once(mean).chain(halfway) {
+        // the cheap test first: most points of a narrow face are near one of its edges' middles
+        if middles.iter().any(|m| m.distance(p) <= reach) {
+            continue;
+        }
+        let mut clear = true;
+        for &e in all {
+            match edge_closest_point(k, b, e, p) {
+                Ok(near) if near.closest.distance > reach => {}
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Ok(_) | Err(_) => {
+                    clear = false;
+                    break;
+                }
+            }
+        }
+        if !clear {
+            continue;
+        }
+        match point_inside_face(k, b, f, p, tolerance) {
+            Ok(true) => return Ok(true),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(false) | Err(_) => {}
+        }
+    }
+    Ok(false)
 }

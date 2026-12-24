@@ -2610,6 +2610,39 @@ fn a_round_of_a_tiny_flat_s_edges_swallows_it() {
     assert!((got - want).abs() < 1e-9 * want, "volume {got} vs {want}");
 }
 
+/// The plan of a blend that swallows faces ([`solidcore::blend::consume::plan`]) takes a face
+/// with its whole rim picked only where the blend can cover it: not the 20 x 20 or the 20 x 9
+/// top of a block for a size of 1, whose middle lies farther than [`ACROSS`] sizes from every
+/// edge, but the 20 x 0.5 one, and the 20 x 7 one, which its other tests still settle. Taking a
+/// wide one made the heal extend every wall of a loft round its foot, for a minute at each size
+/// tried (#38005).
+///
+/// [`ACROSS`]: solidcore::blend::consume::ACROSS
+#[test]
+fn a_wide_face_with_its_whole_rim_picked_is_not_swallowed() {
+    use solidcore::blend::consume::plan;
+    all_fixes();
+    for (width, taken) in [(20.0, false), (9.0, false), (7.0, true), (0.5, true)] {
+        let b = make_box([0.0; 3], [20.0, width, 10.0]).unwrap();
+        let (k, mut brep) = kernel_copy(&b);
+        let rim: Vec<_> = [
+            [10.0, 0.0, 10.0],
+            [10.0, width, 10.0],
+            [0.0, 0.5 * width, 10.0],
+            [20.0, 0.5 * width, 10.0],
+        ]
+        .into_iter()
+        .map(|p| brep.edge_list()[edge_at(&b, p)])
+        .collect();
+        let planned = plan(&k, &mut brep, &rim, 1.0).unwrap();
+        assert_eq!(
+            planned.map(|p| p.swallowed.len()),
+            taken.then_some(1),
+            "{width} wide"
+        );
+    }
+}
+
 /// A 20 cube's top front and right edges and its front-right upright edge, that upright edge cut
 /// `c` back along both sides by a vertical face, rounded `r` all five (the top's three, the cut's
 /// two uprights): the corner of three rounds the executives refused (the corner not built, or
