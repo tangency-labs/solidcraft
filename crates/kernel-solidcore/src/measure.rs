@@ -499,6 +499,30 @@ mod tests {
         assert_eq!(catch(&half, -Vec3::Z), Catch::FacesBack);
     }
 
+    /// A box with every edge rounded (R2), pulled up from its bottom: its 4 bottom ball corners
+    /// face back at the plane (each one's point facing straight down is its vertex on the bottom
+    /// face) and its 4 top ones don't, all four of each alike however each sphere was made;
+    /// pulled down from its top, the other way round.
+    #[test]
+    fn every_bottom_ball_corner_faces_back_alike() {
+        use solidcraft_kernel_api::pull_side::{Catch, Pull, Shape};
+        let block = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        let mut picks = Vec::new();
+        for z in [0.0, 20.0] {
+            picks.extend([Vec3::new(20.0, 0.0, z), Vec3::new(20.0, 30.0, z), Vec3::new(0.0, 15.0, z), Vec3::new(40.0, 15.0, z)]);
+        }
+        picks.extend([Vec3::new(0.0, 0.0, 10.0), Vec3::new(40.0, 0.0, 10.0), Vec3::new(0.0, 30.0, 10.0), Vec3::new(40.0, 30.0, 10.0)]);
+        let rounded = crate::fillet(&block, &picks, 2.0).unwrap();
+        for (origin, direction) in [(Vec3::ZERO, Vec3::Z), (Vec3::new(0.0, 0.0, 20.0), -Vec3::Z)] {
+            let pull = Pull { origin, direction, on_plane: 1e-9 };
+            let facts = crate::pull_side::pull_side_facts(&rounded, &pull).unwrap();
+            let balls: Vec<Catch> = facts.iter().filter(|f| f.shape == Shape::Sphere).map(|f| f.catch).collect();
+            let back = balls.iter().filter(|c| **c == Catch::FacesBack).count();
+            assert_eq!((balls.len(), back), (8, 4), "pulled {direction:?}: {balls:?}");
+            assert!(balls.iter().all(|c| matches!(c, Catch::FacesBack | Catch::Free)), "{balls:?}");
+        }
+    }
+
     /// A body's exact box is measured once and its clones share it; a moved copy is a new body
     /// and measures its own.
     #[test]

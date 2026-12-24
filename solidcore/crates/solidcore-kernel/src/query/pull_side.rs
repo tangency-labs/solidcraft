@@ -586,6 +586,20 @@ fn normal_at(k: &Kernel, b: &mut Brep, f: FaceId, p: Point3) -> Result<Option<Ve
     Ok(answer(face_normal_at_uv(k, b, f, uv, fu))?.map(|n| n.value))
 }
 
+/// The point of face `f` of `b` nearest `near`, by the kernel's minimum-distance solve. `None`
+/// where the kernel can't say.
+fn point_near(k: &mut Kernel, b: &mut Brep, f: FaceId, near: Point3) -> Result<Option<Point3>> {
+    Ok(answer(closest_to_members(
+        k,
+        b,
+        BrepId::from_index(0),
+        &[f],
+        &[],
+        Probe::Point(near),
+    ))?
+    .map(|found| found.on_members))
+}
+
 /// A point of face `f` of `b` and the outward normal there, both exact: the face's point
 /// nearest `near`, by the kernel's minimum-distance solve. `None` where the kernel can't say.
 fn normal_near(
@@ -594,18 +608,9 @@ fn normal_near(
     f: FaceId,
     near: Point3,
 ) -> Result<Option<(Point3, Vec3)>> {
-    let Some(found) = answer(closest_to_members(
-        k,
-        b,
-        BrepId::from_index(0),
-        &[f],
-        &[],
-        Probe::Point(near),
-    ))?
-    else {
+    let Some(at) = point_near(k, b, f, near)? else {
         return Ok(None);
     };
-    let at = found.on_members;
     Ok(normal_at(k, b, f, at)?.map(|normal| (at, normal)))
 }
 
@@ -713,10 +718,12 @@ fn across_the_pull(
 /// For face `f` on the sphere (`centre`, `radius`): [`Catch::FacesBack`] where the point of the
 /// sphere whose outward normal is against the pull `p` lies on the face, as for a cylinder
 /// across the pull ([`across_the_pull`]). That is the sphere's point along `-p` from the centre
-/// for an outside sphere (a ball), along `p` for an inside one (a spherical pocket): both are
-/// looked for, and the face's own normal there says which faces back. A sphere's normals turn
-/// from the pull furthest there and nowhere else inside the face, so a face that doesn't hold
-/// it leans back furthest on its edges.
+/// for an outside sphere (a ball), along `p` for an inside one (a spherical pocket). Which the
+/// face is, is read from its outward normal at a point of it away from those two (the
+/// surface's own pole, where the kernel gives no normal, may be one of them: a ball corner's
+/// vertex on a face it meets), and the point is then on the face where the face's point
+/// nearest it is it. A sphere's normals turn from the pull furthest there and nowhere else
+/// inside the face, so a face that doesn't hold it leans back furthest on its edges.
 fn sphere_faces_back(
     k: &mut Kernel,
     b: &mut Brep,
@@ -727,15 +734,46 @@ fn sphere_faces_back(
     if !(radius.is_finite() && radius > 0.0) {
         return Ok(Catch::Free);
     }
-    for pole in [centre - p * radius, centre + p * radius] {
-        let Some((on, n)) = normal_near(k, b, f, pole)? else {
-            continue;
-        };
-        if (on - pole).length() < 1e-7 * radius.max(1.0) && n.dot(p) < 0.0 {
-            return Ok(Catch::FacesBack);
+    // Directions square to the pull and between it and them: the face's points nearest these
+    // points off the sphere are away from the two points along the pull, unless the face is no
+    // more than a patch round one of them, and the first with a normal says the face's sense.
+    let across = [
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    ]
+    .into_iter()
+    .filter_map(|a| unit(a - p * a.dot(p)))
+    .collect::<Vec<_>>();
+    let mut sense = None;
+    'probe: for a in &across {
+        for d in [*a, -*a, *a + p, -*a + p, *a - p, -*a - p] {
+            let Some(d) = unit(d) else { continue };
+            if let Some((at, n)) = normal_near(k, b, f, centre + d * (2.0 * radius))? {
+                let s = n.dot(at - centre);
+                if s.abs() > 1e-9 * radius {
+                    sense = Some(s > 0.0);
+                    break 'probe;
+                }
+            }
         }
     }
-    Ok(Catch::Free)
+    let Some(ball) = sense else {
+        return Ok(Catch::Free);
+    };
+    let back = if ball {
+        centre - p * radius
+    } else {
+        centre + p * radius
+    };
+    let Some(on) = point_near(k, b, f, back)? else {
+        return Ok(Catch::Free);
+    };
+    Ok(if (on - back).length() < 1e-7 * radius.max(1.0) {
+        Catch::FacesBack
+    } else {
+        Catch::Free
+    })
 }
 
 /// For face `f` on the cylinder (`origin`, `axis`) whose axis runs at a slant to the pull (neither
