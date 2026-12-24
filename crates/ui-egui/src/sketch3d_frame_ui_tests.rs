@@ -2186,3 +2186,69 @@ fn a_3d_sketch_saved_by_0_69_0_opens_unchanged_and_keeps_drawing_on_its_plane() 
     let saved = h.app.session.doc.to_json();
     assert_eq!((saved.matches("\"three_d\": true").count(), saved.matches("no_plane_chosen").count()), (2, 0), "{saved}");
 }
+
+/// X and the right-click menu switch selected 3D curves and points (#32690); the end of a 3D line
+/// is not one of them. Curves drawn in Construction mode are construction from the start.
+#[test]
+fn construction_switches_selected_3d_curves_and_points() {
+    use solidcraft_engine::Sel;
+    let mut h = crate::scenario::Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.session.visibility.origin_hidden = Some(true);
+    h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+    let line = h.app.run("sketch.line3d", json!({"points":[[0,0,0],[20,10,15]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    let point = h.app.run("sketch.point3d", json!({"point":[5,20,8]})).unwrap()["point"].as_str().unwrap().to_string();
+    let is = |h: &crate::scenario::Harness, id: &str| {
+        let st = h.app.session.model.state();
+        let sk = &st.sketch(sketch).unwrap().sketch;
+        sk.wires[sk.wire_index(id).unwrap()].construction
+    };
+    let offered = |h: &crate::scenario::Harness| {
+        let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+        items.iter().any(|i| i.id == "sketch.construction")
+    };
+    let points = [format!("{sketch}:{point}:0"), format!("{sketch}:{line}:1")].map(|id| Sel::SketchPoint { id });
+    for (sel, id) in [(Sel::SketchCurve { id: line.clone(), sketch: None }, &line), (points[0].clone(), &point)] {
+        h.app.session.selection = vec![sel];
+        assert!(offered(&h), "{id}");
+        for want in [true, false] {
+            crate::sketch_palette::toggle_construction(&mut h.app);
+            assert_eq!(is(&h, id), want, "{id}");
+        }
+    }
+    h.app.session.selection = vec![points[1].clone()];
+    assert!(crate::sketch_palette::switchable_points(&h.app).is_empty(), "the line's end");
+
+    // The point clicked with no tool.
+    h.app.session.selection.clear();
+    assert!(!offered(&h));
+    crate::sketch3d::pick(&h.app, Some((point.clone(), 0)));
+    assert!(offered(&h));
+    crate::sketch_palette::toggle_construction(&mut h.app);
+    assert!(is(&h, &point) && !is(&h, &line));
+    crate::sketch3d::pick(&h.app, None);
+
+    crate::sketch_palette::set_mode(&mut h.app, 1);
+    let drawn = h.app.run("sketch.line3d", json!({"points":[[0,0,30],[20,0,30]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    assert!(is(&h, &drawn), "drawn in Construction mode");
+    // As a path, the whole sketch is its normal curves.
+    let path = crate::dialogs::sketch_path_curves(&h.app.session, sketch);
+    assert_eq!(path, vec![Sel::SketchCurve { id: line, sketch: None }]);
+}
+
+/// A long construction line zoomed in on keeps its dashes in the view, wherever that is on it.
+#[test]
+fn a_long_construction_3d_line_is_dashed_where_the_view_is() {
+    let mut h = crate::scenario::Harness::new();
+    h.call("ui.view", json!({"view":"top"}));
+    h.frames(3);
+    h.app.cam.target = Vec3::new(90_000.0, 0.0, 0.0);
+    h.app.cam.distance = 10.0;
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let unit = crate::viewport::dash_unit(h.app.cam.half_height());
+    let line = [Vec3::ZERO, Vec3::new(100_000.0, 0.0, 0.0)];
+    let near = |segs: Vec<(Vec3, Vec3)>| segs.into_iter().filter(|(a, b)| a.x < 90_001.0 && b.x > 89_999.0).collect::<Vec<_>>();
+    let dashed = near(crate::sketch_display::wire_segments(&line, true, &proj, 1.0));
+    assert!(dashed.len() > 2 && dashed.iter().all(|(a, b)| a.dist(*b) < 0.31 * unit), "{unit}: {dashed:?}");
+    assert_eq!(crate::sketch_display::wire_segments(&line, false, &proj, 1.0), vec![(line[0], line[1])]);
+}

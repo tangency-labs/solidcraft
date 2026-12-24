@@ -5652,6 +5652,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // shaded face. Projected (reference) curves get none: they trace the face's own edges.
         // All the halos go first, so one curve's halo never cuts into another where they meet.
         let unit = dash_unit(app.cam.half_height());
+        let in_place = frames.iter().all(|m| *m == solidcraft_engine::doc::IDENTITY);
         let mut strokes = Vec::new();
         // A curve that blends into the coloured body it is drawn on gets the halo, whatever the
         // sketch's state; the copies on other occurrences keep their plain look.
@@ -5679,10 +5680,15 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
             });
         for (k, (pts, col, cons)) in lines.into_iter().enumerate() {
             let conflicting = owners.get(k).is_some_and(|&curve| conflict.curve(curve));
-            let (mode, phase) = owners
-                .get(k)
-                .map_or((u8::from(cons), 0.0), |&curve| crate::sketch_display::stroke_pattern_drawn(app, sid, &ss.sketch, curve, &ss.plane, &pts));
-            let segs = sketch_segments(&pts, mode, unit, phase);
+            let segs = match owners.get(k) {
+                Some(&curve) => {
+                    let (mode, phase) = crate::sketch_display::stroke_pattern_drawn(app, sid, &ss.sketch, curve, &ss.plane, &pts);
+                    sketch_segments(&pts, mode, unit, phase)
+                }
+                // Copies on other occurrences are elsewhere in the view: theirs are not cut to it.
+                None if in_place => crate::sketch_display::wire_segments(&pts, cons, proj, ppp),
+                None => sketch_segments(&pts, u8::from(cons), unit, 0.0),
+            };
             let ink = sketch_color(&tk, col);
             let haloed = (app.preferences.sketch_halo && !active && !faded && col != colors::SKETCH_PROJECTED && col != colors::SKETCH_LOST)
                 || (app.preferences.dimension_rim && !faded && col == colors::SKETCH_FIXED)
@@ -6181,6 +6187,10 @@ pub(crate) fn dashes(pts: &[Vec3], pattern: &[f64], phase: f64) -> Vec<(Vec3, Ve
                 k = (k + 1) % pattern.len();
                 left = pattern.get(k).copied().unwrap_or(1.0);
             }
+        }
+        // Past the cap the rest is drawn whole: a line must not end early.
+        if len > 1e-12 {
+            out.push((a, b));
         }
     }
     out
@@ -8214,7 +8224,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             }
         }
         // 3D sketch curves (paths for sweeps and pipes).
-        for w in ss.sketch.wires.iter().filter(|wire| wire.ink_diameter.is_none()) {
+        for w in ss.sketch.wires.iter().filter(|w| solidcraft_engine::view::sketch_wire_visible(&ss.sketch, w)) {
             let straight = w.fit.len() == 2;
             let tier = (tier(w.link.is_none()), u8::from(line_only && !straight));
             let pts: Vec<(Pos2, Vec3)> = w.pts.iter().filter_map(|q| proj.to_screen(*q).map(|sp| (sp, *q))).collect();
@@ -12275,8 +12285,10 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 let sel_edge = feedback.color(c4(t.sel_edge));
                 for ss in st.sketches.iter().filter(|ss| sketch.is_none_or(|k| ss.feature == k)) {
                     if let Some(w) = ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i)) {
-                        for q in w.pts.windows(2) {
-                            feedback.line(q[0].to_f32(), q[1].to_f32(), sel_edge, 3.5, true);
+                        for (a, b) in
+                            crate::sketch_display::wire_segments(&w.pts, w.construction, &display_proj(app), app.viewport.pixels_per_point())
+                        {
+                            feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
                         }
                     }
                 }
@@ -12299,8 +12311,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 } else if let Some(w) = st.sketch(*sketch).and_then(|ss| ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i)))
                     && w.ink_diameter.is_none()
                 {
-                    for q in w.pts.windows(2) {
-                        feedback.line(q[0].to_f32(), q[1].to_f32(), sel_edge, 3.5, true);
+                    for (a, b) in crate::sketch_display::wire_segments(&w.pts, w.construction, &display_proj(app), app.viewport.pixels_per_point()) {
+                        feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
                     }
                 }
             }
@@ -15992,7 +16004,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         // inside). Ink strokes are taken below, on the placement drawn. A sketch dialog's
         // marquee keeps to the plane's curves.
         if app.dialog.is_none() && !off("sketch") && !off("sketch_curves") {
-            for w in ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none()) {
+            for w in ss.sketch.wires.iter().filter(|w| solidcraft_engine::view::sketch_wire_visible(&ss.sketch, w)) {
                 if takes_wire(w) {
                     out.push(Sel::SketchCurve { id: w.id.clone(), sketch: None });
                 }
@@ -16774,7 +16786,7 @@ fn hover_highlight(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
                     }
                 }
             } else if let Some(w) = st.sketch(*sketch).and_then(|ss| ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i))) {
-                crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, Stroke::new(3.0, col));
+                crate::tools::paint_wire(w, app.viewport.pixels_per_point(), painter, proj, Stroke::new(3.0, col));
             }
         }
         Some(Hit::SketchMidpoint { sketch, at, .. }) => {

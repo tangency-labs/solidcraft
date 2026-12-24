@@ -688,8 +688,8 @@ pub(crate) fn curve_label(sk: &solidcraft_engine::sketch::Sketch, id: &str) -> S
         }
         return s;
     }
-    if sk.wires.iter().any(|w| w.id == id) {
-        return format!("3D Curve {}", id_number(id).unwrap_or(0));
+    if let Some(w) = sk.wires.iter().find(|w| w.id == id) {
+        return format!("3D Curve {}{}", id_number(id).unwrap_or(0), if w.construction { " (construction)" } else { "" });
     }
     id.to_string()
 }

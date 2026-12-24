@@ -4650,7 +4650,7 @@ pub(crate) fn sketch_path_curves(s: &Session, id: u64) -> Vec<Sel> {
     let sk = &ss.sketch;
     let shown = solidcraft_engine::view::sketch_curves_visible(sk);
     let planar = sk.curves.iter().zip(shown).filter(|(c, visible)| *visible && !c.construction && !c.centerline && !c.infinite).map(|(c, _)| &c.id);
-    let wires = sk.wires.iter().filter(|w| selection::path_wire(sk, w)).map(|w| &w.id);
+    let wires = sk.wires.iter().filter(|w| !w.construction && selection::path_wire(sk, w)).map(|w| &w.id);
     planar.chain(wires).map(|curve| selection::curve_pick(curve, id, s.active_sketch)).collect()
 }
 

@@ -103,6 +103,23 @@ pub fn stroke_pattern_drawn(app: &SolveApp, id: u64, sketch: &Sketch, index: usi
     (mode, phase)
 }
 
+/// The pieces a 3D curve through `pts` is drawn in: dashed when it is construction. A straight one
+/// is cut to the view first, as a 2D line is, so a long line has its dashes where the view is.
+pub(crate) fn wire_segments(pts: &[Vec3], construction: bool, proj: &Proj, ppp: f32) -> Vec<(Vec3, Vec3)> {
+    let unit = crate::viewport::dash_unit(proj.cam.half_height());
+    let mode = u8::from(construction);
+    if construction
+        && let [a, b] = pts
+        && let Some(plane) = Plane::new(*a, *b - *a, Vec3::X).or_else(|| Plane::new(*a, *b - *a, Vec3::Y))
+    {
+        let line = cad_values::Seg2::Line { a: Vec2::ZERO, b: plane.to_local(*b) };
+        let shown = sample_segment(&line, &plane, &pixel_view(proj, ppp), &mut SamplingBudget::new(64, 1024));
+        let dashed = |part: &Vec<Vec3>| crate::viewport::sketch_segments(part, mode, unit, dash_phase_of(&[line], &plane, part));
+        return shown.parts.iter().flat_map(dashed).collect();
+    }
+    crate::viewport::sketch_segments(pts, mode, unit, 0.0)
+}
+
 pub fn curve_with_budget(sketch: &Sketch, index: usize, plane: &Plane, proj: &Proj, ppp: f32, budget: &mut SamplingBudget) -> SampledPath {
     curve_with_budget_placed(sketch, index, plane, proj, ppp, budget, None)
 }
