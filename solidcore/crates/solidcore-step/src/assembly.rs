@@ -212,6 +212,13 @@ const TRIMMED_GAP_FACTOR: f64 = 4.0;
 /// hundredth above the gap.
 const LOOSE_EDGE_MARGIN: f64 = 1.02;
 
+/// Whether the kernel's full check, which attaches the trims it finds missing, takes `brep`.
+fn passes_the_check(brep: &Brep) -> bool {
+    solidcore_ops::body::Body::from_record(brep, true)
+        .and_then(|(body, _)| body.check(solidcore_ops::check::CheckLevel::All))
+        .is_ok_and(|report| report.is_valid())
+}
+
 /// A body (a solid or a sheet) assembled into a record ([`Assembly::finish`]).
 #[derive(Clone, Debug)]
 pub struct Solid {
@@ -1126,12 +1133,17 @@ impl<'t> Assembly<'t> {
     /// a third of `LARGE_SMALL_SIZE_RATIO` times the file's tolerance, so the body's grows by about a
     /// third at most. From [`REFUSED_GAP_RATIO`] on the note asks for a better file, and the body
     /// keeps the file's.
-    fn tolerance_for_loose_edges(&self) -> f64 {
+    ///
+    /// `brep`, finished at the file's tolerance, keeps it as well where the check takes it so: a
+    /// cylinder whose wall and end both stand off the rim is modelled on at the file's tolerance,
+    /// and refused in some cuts at a coarser one.
+    fn tolerance_for_loose_edges(&self, brep: &Brep) -> f64 {
         let widest = self.raised_edges.values().fold(0.0, |a: f64, &gap| a.max(gap));
         if widest >= REFUSED_GAP_RATIO * self.tol {
             return self.tol;
         }
-        self.tol.max(LOOSE_EDGE_MARGIN * TRIMMED_GAP_FACTOR * widest / solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO)
+        let needed = LOOSE_EDGE_MARGIN * TRIMMED_GAP_FACTOR * widest / solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO;
+        if needed <= self.tol || passes_the_check(brep) { self.tol } else { needed }
     }
 
     /// What the body's notes say of the edges off their faces' surfaces: how many, the largest gap
@@ -1871,16 +1883,6 @@ impl<'t> Assembly<'t> {
             edge.uses = order.into_iter().map(|i| edge.uses.get(i).copied().ok_or("radial edge use reference")).collect::<Result<Vec<_>, &str>>()?;
         }
         let mut brep = Brep { version: brep::VERSION, tolerance: self.tol, regions, shells: out_shells, faces, edges, vertices };
-        let loose = self.tolerance_for_loose_edges();
-        if loose > brep.tolerance {
-            brep.tolerance = loose;
-            for edge in &mut brep.edges {
-                edge.tolerance = edge.tolerance.max(loose);
-            }
-            for vertex in &mut brep.vertices {
-                vertex.tolerance = vertex.tolerance.max(loose);
-            }
-        }
         let mut flipped_shells = false;
         let mut sides_known = false;
         if reoriented {
@@ -2023,6 +2025,16 @@ impl<'t> Assembly<'t> {
             }
             disagreement(&e, &face_origin)
         })?;
+        let loose = self.tolerance_for_loose_edges(&brep);
+        if loose > brep.tolerance {
+            brep.tolerance = loose;
+            for edge in &mut brep.edges {
+                edge.tolerance = edge.tolerance.max(loose);
+            }
+            for vertex in &mut brep.vertices {
+                vertex.tolerance = vertex.tolerance.max(loose);
+            }
+        }
         let enclosing_shell_first = kind == Kind::Voids && sides_known && brep.shells.len() > 1;
         Ok(Solid { item, name, product: None, brep, face_origin, edge_origin, sheet, notes, turned: turned_faces, enclosing_shell_first })
     }
