@@ -961,6 +961,44 @@ impl SurfaceIntersector<'_> {
         })
     }
 
+    /// (not upstream, solidcraft#38812) Whether the boundary curve with box `bbox`, one of the
+    /// surface's four `boundaries`, is a point but for rounding: a cone extended to its tip
+    /// has one there, whose points come out some 1e-11 apart where its rim is 100 out, and
+    /// [`Curve::is_degenerate`] measures them against the tip's own coordinates only. The
+    /// surface's points carry rounding of the size of its largest coordinates, so the box is
+    /// measured against those. A solve on such a curve finds no span in it and fails.
+    ///
+    /// # Errors
+    ///
+    /// Those of the boundaries' boxes.
+    fn is_rounding_of_a_point(
+        &self,
+        k: &Kernel,
+        bbox: &Extent3d,
+        boundaries: &[Curve],
+    ) -> Result<bool> {
+        let size = bbox.min().distance(bbox.max());
+        if size > self.this_approx_tol_3d {
+            return Ok(false);
+        }
+        let mut largest = 0.0_f64;
+        for curve in boundaries {
+            let request = BoundingBoxRequest {
+                normal: true,
+                pseudo: false,
+                polar: false,
+            };
+            let boxes =
+                curve.calculate_bounding_box(k, &curve.natural_interval(), request, true)?;
+            if let Some(b) = boxes.normal {
+                for p in [b.min(), b.max()] {
+                    largest = largest.max(p.x.abs()).max(p.y.abs()).max(p.z.abs());
+                }
+            }
+        }
+        Ok(size <= EFF_ZERO * (1.0 + largest))
+    }
+
     /// [`SurfaceIntersector::find_boundary_start_points_with_queries`] whose solves
     /// on `caches[i]` run in `modes[i]` (indexed as the caches are), not in the
     /// caches' own modes; the caches are only read, their iso boundary curves kept by
@@ -1059,6 +1097,9 @@ impl SurfaceIntersector<'_> {
                     true,
                 )?;
                 let mut bbox = boxes.normal.unwrap_or_default();
+                if self.is_rounding_of_a_point(k, &bbox, &iso.curves)? {
+                    continue;
+                }
                 bbox.expand_absolute(self.this_approx_tol_3d);
 
                 // when the intersection box meets the boundary curve box, intersect
