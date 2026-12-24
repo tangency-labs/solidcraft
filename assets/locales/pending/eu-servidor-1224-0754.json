@@ -21,7 +21,7 @@
     "refused_faces.hole_across": "Nukleo bat behar lezaketen zuloak eta barruko biribiltzeak",
     "refused_faces.hole_across_advice": "Utzi okertu gabe.",
     "refused_faces.kept_tangent": "Okertutako horma baten ukitzaile diren aurpegiak ezin dira okertu gabe utzi",
-    "refused_faces.kept_tangent_advice": "Kendu zerrendatutako aurpegiak Utzi okertu gabe aukeratik, edo gehitu zerrendatutako aurpegien ondoko hormak Utzi okertu gabe aukerara.",
+    "refused_faces.kept_tangent_advice": "Kendu zerrendatutako aurpegiak Mantendu desmoldaketarik gabe aukeratik, edo gehitu zerrendatutako aurpegien ondoko hormak Mantendu desmoldaketarik gabe aukerara.",
     "refused_faces.list_and": "{rest} eta {last}",
     "refused_faces.list_separator": ", ",
     "refused_faces.nearly_square": "Ia, baina ez zehazki, ateratze-norabidearen paraleloak diren hormak",
