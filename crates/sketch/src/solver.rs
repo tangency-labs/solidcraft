@@ -3190,12 +3190,14 @@ pub fn keep_sides_at_zero(sk: &mut Sketch, before: &[Vec2]) {
 
 /// A horizontal or vertical distance takes the order of its points from `solved`, the same
 /// constraint solved: where [`keep_sides_at_zero`] swapped them, the stored sketch keeps that
-/// order with the solved positions.
+/// order with the solved positions. So does an angle with its lines
+/// ([`keep_driven_angles_inside`]).
 pub fn keep_point_order(stored: &mut ConstraintKind, solved: &ConstraintKind) {
-    use ConstraintKind::{Distance, DistanceX, DistanceY};
+    use ConstraintKind::{Angle, Distance, DistanceX, DistanceY};
     if let (DistanceX { p, q, .. }, DistanceX { p: sp, q: sq, .. })
     | (DistanceY { p, q, .. }, DistanceY { p: sp, q: sq, .. })
-    | (Distance { p, q, .. }, Distance { p: sp, q: sq, .. }) = (stored, solved)
+    | (Distance { p, q, .. }, Distance { p: sp, q: sq, .. })
+    | (Angle { a: p, b: q, .. }, Angle { a: sp, b: sq, .. }) = (stored, solved)
     {
         (*p, *q) = (*sp, *sq);
     }
@@ -5832,9 +5834,39 @@ fn solve_inner(
     }
 }
 
+/// A driven angle goes on reading the angle between its lines when an edit turns them past each
+/// other (#39568). [`ConstraintKind::Angle`] measures the turn from line `a` to line `b`, which
+/// then comes out as 360° less that angle: a dimension that read at most half a turn and now
+/// would read more has its two lines swapped, so its value, its arc and all that reads them
+/// agree. One that already read more was asked for (a typed 270° made driven) and stays.
+///
+/// A solve does this. Call it where the lines moved and no solve follows; the stored values must
+/// still be the ones from before.
+pub fn keep_driven_angles_inside(sk: &mut Sketch) {
+    let angle = |c: &crate::model::Constraint| c.driven && matches!(c.kind, ConstraintKind::Angle { .. });
+    if !sk.constraints.iter().any(angle) {
+        return;
+    }
+    // Lines at exactly half a turn read it either way round: rounding must not swap them.
+    let past_half = |v: f64| v.rem_euclid(std::f64::consts::TAU) > std::f64::consts::PI + TOL;
+    let lay = Layout { pvar: vec![None; sk.points.len()], rvar: vec![None; sk.curves.len()], n: 0, points: 0, slide: Vec::new(), heavy: Vec::new() };
+    let state = State { sk, lay: &lay, x: &[] };
+    let crossed: Vec<bool> = sk
+        .constraints
+        .iter()
+        .map(|c| angle(c) && c.kind.value().is_some_and(|v| !past_half(v)) && measure(&state, &c.kind).is_some_and(past_half))
+        .collect();
+    for (c, _) in sk.constraints.iter_mut().zip(crossed).filter(|(_, crossed)| *crossed) {
+        if let ConstraintKind::Angle { a, b, .. } = &mut c.kind {
+            std::mem::swap(a, b);
+        }
+    }
+}
+
 /// Geometry can also be finalized by feasible cursor motion, without another solve.
 /// Both paths must measure reference dimensions from the pose they publish.
 fn refresh_driven_dimensions(sk: &mut Sketch) {
+    keep_driven_angles_inside(sk);
     let fixed_lay =
         Layout { pvar: vec![None; sk.points.len()], rvar: vec![None; sk.curves.len()], n: 0, points: 0, slide: Vec::new(), heavy: Vec::new() };
     let measured: Vec<Option<f64>> =

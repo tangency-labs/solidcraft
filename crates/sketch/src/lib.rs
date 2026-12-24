@@ -275,6 +275,7 @@ pub use solver::constraint_residual;
 pub use solver::determined_by;
 pub use solver::fillets_kept;
 pub use solver::flips_from_stored;
+pub use solver::keep_driven_angles_inside;
 pub use solver::keep_point_order;
 pub use solver::keep_sides_at_zero;
 pub use solver::kind_residual;
