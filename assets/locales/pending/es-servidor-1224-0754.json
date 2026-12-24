@@ -15,7 +15,7 @@
     "refused_faces.grows_into_advice": "Al menos una operación crecería hasta otra donde está la cara indicada. Deja holgura entre las operaciones que se encuentran, reduce el ángulo o usa Reducir.",
     "refused_faces.grows_into_floor_advice": "Las operaciones apoyadas en la cara indicada crecerían unas hasta otras. Deja holgura entre ellas, reduce el ángulo o usa Reducir.",
     "refused_faces.grows_into_unlisted_advice": "Deja holgura entre las operaciones, reduce el ángulo o usa Reducir.",
-    "refused_faces.head_enlarge": "No se pueden inclinar las paredes {angle} con Ensanchar.",
+    "refused_faces.head_enlarge": "No se pueden inclinar las paredes {angle} con Agrandar.",
     "refused_faces.head_keep_many": "No se pueden dejar {count} caras sin inclinar.",
     "refused_faces.head_keep_one": "No se puede dejar una cara sin inclinar.",
     "refused_faces.hole_across": "Agujeros y redondeos interiores que pueden necesitar un macho",
