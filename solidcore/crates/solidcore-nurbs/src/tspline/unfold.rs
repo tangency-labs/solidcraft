@@ -10,10 +10,11 @@
 //!
 //! # When
 //!
-//! [`TSpline::unfolded`] takes the solved start, its sides' edge rows held. A sheet that is not flat
-//! (a point further from its plane than the caller's tolerance) or that has no fold (the check
-//! below) is left alone, so a start that is good stays the start, bit for bit. The plane goes through the points' mean along the
-//! sheet's vector area, `∫ S_s × S_t`, which only the rim decides, folded or not.
+//! [`TSpline::unfolded`] takes the solved start, its sides' edge rows held. A sheet that is not
+//! flat (a point further from its plane than the caller's tolerance) or that has no fold (the check
+//! below) is left alone, so a start that is good stays the start, bit for bit. The plane goes
+//! through the points' mean along the sheet's vector area, `∫ S_s × S_t`, which only the rim
+//! decides, folded or not.
 //!
 //! # The energy
 //!
@@ -21,17 +22,36 @@
 //!
 //! `F(P) = Σ_i w_i (|J|² + λ (D² + 1)) / χ_ε(D)`, `D = det J`, `χ_ε(D) = (D + √(ε² + D²)) / 2`,
 //!
-//! over `STATIONS²` Gauss–Lobatto points of every cage square, its sides included (`w_i` the point's
-//! share of the parameters' area). At `ε = 0` the first term is the mean ratio, least where the grid's squares are square
-//! and infinite where one is flat, and the second, weighed [`AREA`], keeps their sizes even. With
-//! `ε > 0` it is finite on a folded sheet too, and falls as the fold opens (Garanzha, Kaporin,
-//! Kudryavtseva, Protais, Ray and Sokolov, *Foldover-free maps in 50 lines of code*, ACM ToG 40(4),
-//! 2021, written here from the paper's formulas). `ε` is taken down after every step by the paper's
-//! rule, from the least `D` and the step's gain.
+//! over `STATIONS²` Gauss–Lobatto points of every cage square, its sides included (`w_i` the
+//! point's share of the parameters' area). At `ε = 0` the first term is the mean ratio, least where
+//! the grid's squares are square and infinite where one is flat, and the second, weighed `λ`, keeps
+//! their sizes even. With `ε > 0` it is finite on a folded sheet too, and falls as the fold opens
+//! (the method of Garanzha, Kaporin, Kudryavtseva, Protais, Ray and Sokolov, *Foldover-free maps in
+//! 50 lines of code*, 2021; no code of theirs is used). `ε` is taken down after every step, from the
+//! least `D` and the step's gain, as their method does.
+//!
+//! The sheet alone does not settle the grid: points can stand off it on alternate sides, their lines
+//! crossing, over a sheet that is even, and nobody could shape it by such a grid. So `F` also carries
+//! the start's own energy `Σ_p |L p|²`, weighed `μ`: of the sheets without folds, the one whose
+//! grid is smooth.
 //!
 //! The unknowns are the start's free points, two coordinates each; held points stay and following
 //! points follow (`Role`), so what the start promises at the rim holds here. `J` is linear in them
 //! (`correspondence`'s rows, differentiated).
+//!
+//! # Tries
+//!
+//! The kernel's body check refuses a face with a line of control points that steps straight back on
+//! itself (by more than 170°), though the face may be sound. Beside a star point, where squares are
+//! small, an opened grid can have such a step by a hair. Then the sheet is opened again, from where
+//! it was left, with the next of [`TRIES`]: two that keep the squares more even, then one that hardly
+//! smooths, whose grid is the least tidy. The first without a step back is given; with none, the
+//! first opened.
+//!
+//! The weights hardly matter otherwise. Measured on 103 folded starts of flat openings (L's, round
+//! and many-sided ones with one island or two): without the start's energy 59 of the opened grids
+//! have such a line, with `μ` 10 19 of them, with 30 or 100 13; from 1000 on it holds some folds
+//! closed.
 //!
 //! # The rim made exact
 //!
@@ -64,15 +84,16 @@
 //!
 //! # Work
 //!
-//! At most [`MAX_STEPS`] steps a round, each one factorisation of twice the start's unknowns; the
-//! caller's `cancelled` is asked before each. A start with no fold costs the check alone. Deterministic, as the start is.
+//! At most [`MAX_STEPS`] steps in all, each one factorisation of twice the start's unknowns; the
+//! caller's `cancelled` is asked before each. A start with no fold costs the check alone.
+//! Deterministic, as the start is.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::atlas_layout::interval_at;
 use super::correspondence::{Rows, Station};
 use super::star_atlas::StarSq;
-use super::start::Role;
+use super::start::{Role, Unknowns};
 use super::{Blend, Dir, Side, SplineError, SplineResult, TSpline};
 use crate::basis::Side as Limit;
 use crate::ordered_solve::{Normal, MAX_COORDINATES};
@@ -80,9 +101,37 @@ use cad_geom::bezier::HPoint;
 use cad_geom::prelude::*;
 use cad_values::Vec3;
 
-/// The weight of even sizes against square shapes (module notes, The energy).
-const AREA: f64 = 0.05;
-/// The most steps a round.
+/// How the energy weighs its parts (module notes, The energy and Tries).
+#[derive(Clone, Copy)]
+struct Balance {
+    /// Even sizes, against square shapes: `λ`.
+    area: f64,
+    /// The start's own energy, on points in units of a mean square's side: `μ`.
+    smooth: f64,
+}
+/// The balances tried in turn (module notes, Tries).
+const TRIES: [Balance; 4] = [
+    Balance {
+        area: 0.05,
+        smooth: 30.0,
+    },
+    Balance {
+        area: 1.0,
+        smooth: 3.0,
+    },
+    Balance {
+        area: 10.0,
+        smooth: 3.0,
+    },
+    Balance {
+        area: 0.05,
+        smooth: 0.3,
+    },
+];
+/// The cosine of the turn between two steps of a face's control line past which it steps back: 165°,
+/// 5° short of what the kernel's body check refuses.
+const BACK: f64 = -0.965_925_826_289_068_3;
+/// The most steps in all.
 const MAX_STEPS: usize = 200;
 /// The most rounds, each sampling a square still folded twice as finely as the last.
 const ROUNDS: usize = 3;
@@ -128,6 +177,7 @@ pub struct RimPlace {
 pub type RimAt<'a> = dyn Fn(RimPlace) -> Option<[Vec3; 2]> + 'a;
 
 /// A cage square, or a part of one: the unknowns that move it and its places.
+#[derive(Clone)]
 struct Patch {
     unknowns: Vec<usize>,
     places: Vec<Place>,
@@ -135,6 +185,7 @@ struct Patch {
 
 /// A place of the sheet: its share of the energy, `J` with every unknown at zero, and the part of
 /// each of its square's unknowns in `S_s` and `S_t`.
+#[derive(Clone)]
 struct Place {
     weight: f64,
     base: [[f64; 2]; 2],
@@ -166,7 +217,7 @@ impl Place {
 
     /// The energy's gradient on `J` and its matrix (module notes, The step), the square's unknowns
     /// at `x`; `J` in the order `S_s`, `S_t`.
-    fn expanded(&self, x: &[[f64; 2]], eps: f64) -> ([f64; 4], [[f64; 4]; 4]) {
+    fn expanded(&self, x: &[[f64; 2]], eps: f64, area: f64) -> ([f64; 4], [[f64; 4]; 4]) {
         let [[ax, ay], [bx, by]] = self.jacobian(x);
         let d = det([[ax, ay], [bx, by]]);
         let (c, dc) = chi(eps, d);
@@ -175,9 +226,9 @@ impl Place {
         let on = [by, -bx, -ay, ax];
         let size: f64 = j.iter().map(|v| v * v).sum();
         let slope = dc / c;
-        let first = 2.0 * AREA * d / c - (size + AREA * (d * d + 1.0)) * slope / c;
+        let first = 2.0 * area * d / c - (size + area * (d * d + 1.0)) * slope / c;
         let even = 1.0 - d * slope;
-        let bend = 2.0 * AREA / c * (even * even + slope * slope);
+        let bend = 2.0 * area / c * (even * even + slope * slope);
         let mut grad = [0.0; 4];
         let mut matrix = [[0.0; 4]; 4];
         for (a, (((g, row), ja), oa)) in grad.iter_mut().zip(&mut matrix).zip(j).zip(on).enumerate()
@@ -190,6 +241,94 @@ impl Place {
             }
         }
         (grad, matrix)
+    }
+}
+
+/// A linear row in the plane: its coefficients on the unknowns and its constant.
+type Row = (Vec<(usize, f64)>, [f64; 2]);
+
+/// The start's own energy on the unknowns (module notes, The energy): each row its coefficients and
+/// its constant.
+struct Smooth {
+    balance: Balance,
+    rows: Vec<Row>,
+}
+
+impl Smooth {
+    /// The row's value at `x`.
+    fn value(row: &Row, x: &[[f64; 2]]) -> [f64; 2] {
+        row.0.iter().fold(row.1, |[u, v], &(k, a)| {
+            let [px, py] = x.get(k).copied().unwrap_or_default();
+            [u + a * px, v + a * py]
+        })
+    }
+
+    fn energy(&self, x: &[[f64; 2]]) -> f64 {
+        let squares = self.rows.iter().map(|r| {
+            let [u, v] = Smooth::value(r, x);
+            u * u + v * v
+        });
+        self.balance.smooth * squares.sum::<f64>()
+    }
+
+    /// Its gradient taken from a step's right-hand side.
+    fn descend(&self, x: &[[f64; 2]], rhs: &mut [f64]) {
+        for row in &self.rows {
+            let value = Smooth::value(row, x);
+            for &(k, a) in &row.0 {
+                for (i, v) in value.into_iter().enumerate() {
+                    if let Some(r) = rhs.get_mut(2 * k + i) {
+                        *r -= 2.0 * self.balance.smooth * a * v;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Where a step's matrix has entries, which no step changes: each pair of unknowns that meet in a
+/// patch or a row, in order, with its 2 × 2 block of the start's own energy.
+struct Pattern {
+    pairs: Vec<((usize, usize), [f64; 4])>,
+    /// Per patch, the place in `pairs` of each pair of its unknowns, row by row.
+    slots: Vec<Vec<usize>>,
+}
+
+impl Pattern {
+    fn of(patches: &[&Patch], smooth: &Smooth) -> Pattern {
+        let mut blocks: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+        for (row, _) in &smooth.rows {
+            for &(k, a) in row {
+                for &(l, b) in row {
+                    *blocks.entry((k, l)).or_default() += 2.0 * smooth.balance.smooth * a * b;
+                }
+            }
+        }
+        let pairs_of = |p: &Patch| -> Vec<(usize, usize)> {
+            let with = |&k: &usize| p.unknowns.iter().map(move |&l| (k, l));
+            p.unknowns.iter().flat_map(with).collect()
+        };
+        for patch in patches {
+            for pair in pairs_of(patch) {
+                blocks.entry(pair).or_default();
+            }
+        }
+        let place: BTreeMap<(usize, usize), usize> = blocks
+            .keys()
+            .enumerate()
+            .map(|(n, &pair)| (pair, n))
+            .collect();
+        let slot = |pair: (usize, usize)| place.get(&pair).copied();
+        Pattern {
+            slots: patches
+                .iter()
+                .map(|p| pairs_of(p).into_iter().filter_map(slot).collect())
+                .collect(),
+            pairs: blocks
+                .into_iter()
+                .map(|(pair, v)| (pair, [v, 0.0, 0.0, v]))
+                .collect(),
+        }
     }
 }
 
@@ -209,8 +348,8 @@ fn chi(eps: f64, d: f64) -> (f64, f64) {
 }
 
 /// The energy at `x` (module notes) and the least determinant.
-fn energy(patches: &[&Patch], x: &[[f64; 2]], eps: f64) -> (f64, f64) {
-    let (mut sum, mut least) = (0.0, f64::INFINITY);
+fn energy(patches: &[&Patch], smooth: &Smooth, x: &[[f64; 2]], eps: f64) -> (f64, f64) {
+    let (mut sum, mut least) = (smooth.energy(x), f64::INFINITY);
     for patch in patches {
         let x = patch.at(x);
         for p in &patch.places {
@@ -218,7 +357,7 @@ fn energy(patches: &[&Patch], x: &[[f64; 2]], eps: f64) -> (f64, f64) {
             let d = det(j);
             least = least.min(d);
             let size: f64 = j.iter().flatten().map(|v| v * v).sum();
-            sum += p.weight * (size + AREA * (d * d + 1.0)) / chi(eps, d).0;
+            sum += p.weight * (size + smooth.balance.area * (d * d + 1.0)) / chi(eps, d).0;
         }
     }
     (sum, least)
@@ -227,19 +366,23 @@ fn energy(patches: &[&Patch], x: &[[f64; 2]], eps: f64) -> (f64, f64) {
 /// The Newton step from `x` (module notes, The step).
 fn step(
     patches: &[&Patch],
+    smooth: &Smooth,
+    pattern: &Pattern,
     x: &[[f64; 2]],
     eps: f64,
     owners: Vec<Option<usize>>,
 ) -> Option<Vec<f64>> {
     let mut normal = Normal::blocks(owners).ok()?;
     let mut rhs = vec![0.0; 2 * x.len()];
-    for patch in patches {
+    smooth.descend(x, &mut rhs);
+    let mut blocks: Vec<[f64; 4]> = pattern.pairs.iter().map(|p| p.1).collect();
+    for (patch, slots) in patches.iter().zip(&pattern.slots) {
         let x = patch.at(x);
         let n = 2 * x.len();
         // the square's own matrix, gathered before it goes into the sheet's
         let mut own = vec![0.0; n * n];
         for p in &patch.places {
-            let ([g0, g1, g2, g3], [m0, m1, m2, m3]) = p.expanded(&x, eps);
+            let ([g0, g1, g2, g3], [m0, m1, m2, m3]) = p.expanded(&x, eps, smooth.balance.area);
             // x, then y: the gradient and the matrix rows on `S_s` and on `S_t`
             let axes = [(g0, g2, m0, m2), (g1, g3, m1, m3)];
             for (k, gk) in p.parts.iter().enumerate() {
@@ -263,14 +406,27 @@ fn step(
                 }
             }
         }
-        let of = |a: usize| patch.unknowns.get(a / 2).map(|u| 2 * u + a % 2);
-        for (a, row) in own.chunks_exact(n.max(1)).enumerate() {
-            for (b, &v) in row.iter().enumerate() {
-                if let (Some(k), Some(l)) = (of(a), of(b)) {
-                    normal.add(k, l, v);
+        // two rows at a time, an unknown's x and y, and in them its pairs' blocks
+        for (rows, slots) in own
+            .chunks_exact(2 * n.max(1))
+            .zip(slots.chunks_exact(x.len().max(1)))
+        {
+            let (on_x, on_y) = rows.split_at(n);
+            let pairs = on_x.chunks_exact(2).zip(on_y.chunks_exact(2));
+            for ((a, b), &slot) in pairs.zip(slots) {
+                if let (Some(block), [xx, xy], [yx, yy]) = (blocks.get_mut(slot), a, b) {
+                    for (v, d) in block.iter_mut().zip([xx, xy, yx, yy]) {
+                        *v += d;
+                    }
                 }
             }
         }
+    }
+    for (((k, l), _), [xx, xy, yx, yy]) in pattern.pairs.iter().zip(blocks) {
+        normal.add(2 * k, 2 * l, xx);
+        normal.add(2 * k, 2 * l + 1, xy);
+        normal.add(2 * k + 1, 2 * l, yx);
+        normal.add(2 * k + 1, 2 * l + 1, yy);
     }
     normal.solve(rhs).ok()
 }
@@ -279,12 +435,14 @@ fn step(
 /// does not happen (module notes). `owners` as [`Normal::blocks`] takes them.
 fn opened(
     patches: &[&Patch],
+    smooth: &Smooth,
     mut x: Vec<[f64; 2]>,
     owners: &[Option<usize>],
+    left: &mut usize,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Vec<[f64; 2]>> {
-    let (_, mut least) = energy(patches, &x, 1.0);
-    // the paper's rule at a gain of a tenth, from χ at ε = 1
+    let (_, mut least) = energy(patches, smooth, &x, 1.0);
+    // the method's rule, at a gain of at least a tenth, from χ at ε = 1
     let lowered = |least: f64, eps: f64, gain: f64| {
         let mu = (1.0 - gain.max(0.1)) * chi(eps, least).0;
         if least < mu {
@@ -294,12 +452,14 @@ fn opened(
         }
     };
     let mut eps = lowered(least, 1.0, 0.0);
-    for _ in 0..MAX_STEPS {
+    let pattern = Pattern::of(patches, smooth);
+    while *left > 0 {
+        *left -= 1;
         if cancelled() {
             return None;
         }
-        let (now, _) = energy(patches, &x, eps);
-        let Some(dx) = step(patches, &x, eps, owners.to_vec()) else {
+        let (now, _) = energy(patches, smooth, &x, eps);
+        let Some(dx) = step(patches, smooth, &pattern, &x, eps, owners.to_vec()) else {
             break;
         };
         let mut scale = 1.0;
@@ -313,7 +473,7 @@ fn opened(
                     _ => *p,
                 })
                 .collect();
-            let (e, l) = energy(patches, &to, eps);
+            let (e, l) = energy(patches, smooth, &to, eps);
             if e < now {
                 next = Some((to, e, l));
                 break;
@@ -561,11 +721,6 @@ impl TSpline {
             .iter()
             .map(|&p| plane.of(place(p) - plane.at).map(|c| c / unit))
             .collect();
-        let owners: Vec<Option<usize>> = self
-            .owners(&unknowns.free)
-            .into_iter()
-            .flat_map(|o| [o, o])
-            .collect();
         let mut patches = Vec::new();
         for &sq in &squares {
             if cancelled() {
@@ -573,15 +728,77 @@ impl TSpline {
             }
             patches.push(net.patches(sq, 1)?);
         }
+        // the rows' weights sum to zero, so a row on the points from the plane's own point has the
+        // constant its unknowns leave
+        let smoothing: Vec<_> = self
+            .energy_rows(roles, &unknowns.index)
+            .into_iter()
+            .map(|(a, c)| {
+                let sum: f64 = a.values().sum();
+                let c = plane.of(c + plane.at * sum).map(|v| v / unit);
+                (a.into_iter().collect(), c)
+            })
+            .collect();
+        let mut left = MAX_STEPS;
         let mut to = from.clone();
+        let mut first = None;
+        for balance in TRIES {
+            let smooth = Smooth {
+                balance,
+                rows: smoothing.clone(),
+            };
+            let parts = patches.clone();
+            let made = self.opened_with(
+                &net,
+                &unknowns,
+                &smooth,
+                (&from, to),
+                parts,
+                &mut left,
+                cancelled,
+            )?;
+            // what one balance cannot open, the others have not either
+            let Some((sheet, x)) = made else { break };
+            if !sheet.steps_back()? {
+                return Ok(Some(sheet));
+            }
+            (first, to) = (first.or(Some(sheet)), x);
+        }
+        Ok(first)
+    }
+
+    /// The start of `net`, its unknowns at `from`, opened from their places `to` under `smooth`, its
+    /// squares sampled by `patches` and more finely where they stay folded (module notes, The check),
+    /// in at most `left` steps, which it counts down; with the unknowns' places.
+    #[allow(clippy::too_many_arguments)]
+    fn opened_with(
+        &self,
+        net: &Net<'_>,
+        unknowns: &Unknowns,
+        smooth: &Smooth,
+        (from, mut to): (&[[f64; 2]], Vec<[f64; 2]>),
+        mut patches: Vec<Vec<Patch>>,
+        left: &mut usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> SplineResult<Option<(TSpline, Vec<[f64; 2]>)>> {
+        let (plane, roles) = (net.plane, net.roles);
+        let unit = plane.mean.sqrt();
+        let points = self.points();
+        let place = |p: usize| points.get(p).copied().unwrap_or(Vec3::ZERO);
+        let squares = self.squares()?;
+        let owners: Vec<Option<usize>> = self
+            .owners(&unknowns.free)
+            .into_iter()
+            .flat_map(|o| [o, o])
+            .collect();
         for round in 0..ROUNDS {
             let all: Vec<&Patch> = patches.iter().flatten().collect();
-            let Some(x) = opened(&all, to, &owners, cancelled) else {
+            let Some(x) = opened(&all, smooth, to, &owners, left, cancelled) else {
                 return Ok(None);
             };
             to = x;
             let mut solved = [Vec::new(), Vec::new(), Vec::new()];
-            for ((&p, a), b) in unknowns.free.iter().zip(&from).zip(&to) {
+            for ((&p, a), b) in unknowns.free.iter().zip(from).zip(&to) {
                 let x = place(p)
                     + plane.axes[0] * ((b[0] - a[0]) * unit)
                     + plane.axes[1] * ((b[1] - a[1]) * unit);
@@ -591,9 +808,9 @@ impl TSpline {
             }
             let [xs, ys, zs] = &solved;
             let sheet = self.placed(roles, &unknowns.index, [xs, ys, zs])?;
-            let folds = sheet.folded_in(&plane, rim)?;
+            let folds = sheet.folded_in(plane, net.rim)?;
             if folds.is_empty() {
-                return Ok(Some(sheet));
+                return Ok(Some((sheet, to)));
             }
             for k in folds {
                 if let (Some(slot), Some(&sq)) = (patches.get_mut(k), squares.get(k)) {
@@ -602,6 +819,40 @@ impl TSpline {
             }
         }
         Ok(None)
+    }
+
+    /// Whether a face has a line of control points that steps back on itself ([`BACK`]).
+    fn steps_back(&self) -> SplineResult<bool> {
+        for f in self.sheet_faces()? {
+            let points: Option<Vec<Vec3>> = f
+                .surface
+                .homogeneous()
+                .iter()
+                .map(|h| h.project())
+                .collect();
+            let points = points.unwrap_or_default();
+            let [nu, _] = f.surface.count();
+            let rows = points.chunks_exact(nu.max(1)).map(<[Vec3]>::to_vec);
+            let columns =
+                (0..nu).map(|i| points.iter().skip(i).step_by(nu.max(1)).copied().collect());
+            for line in rows.chain(columns) {
+                let line: Vec<Vec3> = line;
+                let steps: Vec<Vec3> = line
+                    .windows(2)
+                    .filter_map(|w| match w {
+                        [a, b] => (*b - *a).normalized(),
+                        _ => None,
+                    })
+                    .collect();
+                if steps
+                    .windows(2)
+                    .any(|w| matches!(w, [a, b] if a.dot(*b) < BACK))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the sheet lies in a plane within `tolerance` and is folded there (module notes, When

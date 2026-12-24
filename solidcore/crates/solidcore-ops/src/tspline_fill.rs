@@ -95,8 +95,8 @@
 //!    over itself, its rim, seams and volume right and only its area too large. The sheet kept open
 //!    is the one the attachment makes along the sides joined by position (`ExactRim`). Where an
 //!    edge asks G1 or G2 the neighbours can take the fill out of its rim's plane, so there the start
-//!    stays as solved, and only where pass 2 comes out flat and its sheet turns over is it made
-//!    again from an opened start, itself opened, and kept if that sheet does not (`start_pass_two`).
+//!    stays as solved, and only where the sheet it leads to turns over is pass 2 made again from an
+//!    opened start, itself opened, and kept if that sheet does not (`start_pass_two`).
 //! 7. **Pass 2 and the sheet** ([`filled_sheet`]): every attachment a fill or a replacement makes,
 //!    new, rebased or built again, takes every side Spread at every order
 //!    (`tspline_attach::Band::Spread`, what an attachment takes unless a thin band is asked for), and
@@ -1639,10 +1639,10 @@ fn start_sides(sides: &[FillSide]) -> Vec<FillSide> {
 }
 
 /// Pass 2 of the start on `start`, pass 1's with its roles `held` (module notes, step 7): as
-/// [`pass_two_from`] makes it from that start, or where that comes out flat and its sheet turns over,
-/// or fails on a start that is flat and folded, from the start opened, if that sheet then does not
-/// turn over. Only then: a rim that lies in a plane can have neighbours that take its fill out of the
-/// plane, whose flat pass 1 is no fold of the fill's. A cancel is passed on.
+/// [`pass_two_from`] makes it from that start; or where its sheet turns over, or cannot be made, and
+/// that start or the pass's own is flat and folded, from the start opened, if that sheet then does
+/// not turn over. The finished sheet decides: a rim that lies in a plane can have neighbours that
+/// take its fill out of the plane, sound from a pass 1 that is folded in it. A cancel is passed on.
 fn start_pass_two(
     (start, held): (&TSpline, &[Role]),
     record: &Brep,
@@ -1665,16 +1665,11 @@ fn start_pass_two(
             Err(_) => Ok(((cage, roles, None), false)),
         }
     };
-    let smooth = match pass_two_from(start, record, sides, None) {
-        Ok(made) if folds(&made.0)? => {
-            let (made, whole) = finished(made)?;
-            if whole {
-                return Ok(made);
-            }
-            Ok(made)
-        }
+    let smooth = match pass_two_from(start, record, sides, None).and_then(finished) {
+        Ok((made, true)) => return Ok(made),
+        Ok((made, false)) if folds(start)? || folds(&made.0)? => Ok(made),
         Err(e) if e != Error::Cancelled && folds(start)? => Err(e),
-        done => return done,
+        done => return done.map(|(made, _)| made),
     };
     let opened = without_folds(start.clone(), held, tolerance, &|_| None)?;
     match pass_two_from(&opened, record, sides, Some(tolerance)).and_then(finished) {
