@@ -6267,6 +6267,27 @@ fn freecad_right_click_navigation_keeps_the_sheet_menu_closed() {
     }
 }
 
+/// With the CATIA preset, a right tap under the held middle button changes the drag to a zoom. It opens
+/// no menu on a sheet, as in the model. A plain right-click still does.
+#[test]
+fn a_catia_zoom_tap_keeps_the_sheet_menu_closed() {
+    use egui::{Event, Modifiers, PointerButton};
+    let (mut h, _) = plate_sheet();
+    crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("catia"));
+    let at = h.app.viewport.rect.unwrap().center();
+    let button = |button, pressed| Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE };
+    h.frame_with(vec![Event::PointerMoved(at)]);
+    let tap = [(PointerButton::Middle, true), (PointerButton::Secondary, true), (PointerButton::Secondary, false), (PointerButton::Middle, false)];
+    for (which, pressed) in tap {
+        h.frame_with(vec![button(which, pressed)]);
+        assert!(h.app.viewport.context_menu.is_none(), "{which:?} pressed: {pressed}");
+    }
+    for pressed in [true, false] {
+        h.frame_with(vec![button(PointerButton::Secondary, pressed)]);
+    }
+    assert!(h.app.viewport.context_menu.is_some());
+}
+
 /// A side button the user mapped to Pan drags the sheet through the shared navigation, and a plain
 /// click on it moves nothing. Unmapped, the same drag does nothing.
 #[test]
