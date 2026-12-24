@@ -156,6 +156,23 @@ pub mod form_cage {
         refused("Form smoothing")
     }
 
+    /// Where interpolated points end.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Interpolated {
+        /// Each target's point and where it ends.
+        pub points: Vec<(usize, Vec3)>,
+        /// The largest distance left between a target and its place on the surface, in mm.
+        pub deviation: f64,
+    }
+
+    /// Refused: no kernel interpolates controls.
+    pub fn interpolate<F>(points: &[Vec3], targets: &[(usize, Vec3)], tolerance: f64, limits: F) -> Result<Interpolated>
+    where
+        F: FnMut(&[Vec3]) -> Option<Vec<Vec3>>,
+    {
+        refused("Form interpolation")
+    }
+
     /// Refused: no kernel checks a primitive.
     pub fn validate(dimensions: [f64; 3], segments: [usize; 3], radii: [f64; 2], path: &[Vec3]) -> Result<()> {
         refused("Form primitive")

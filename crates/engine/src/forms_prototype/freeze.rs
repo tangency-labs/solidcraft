@@ -16,7 +16,7 @@ const MOVED: f64 = 1e-6;
 /// How many point IDs a refusal names before it counts the rest.
 const NAMED: usize = 8;
 /// How many points one refined solve moves or holds at most.
-const SOLVED: usize = 256;
+pub(super) const SOLVED: usize = 256;
 
 /// Point IDs for a message: the first [`NAMED`], then how many more.
 fn named(ids: &[usize]) -> String {

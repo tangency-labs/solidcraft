@@ -10,6 +10,7 @@ use std::sync::Arc;
 pub(crate) mod draft;
 mod extrusion_preview;
 mod freeze;
+pub(crate) mod interpolate;
 mod objects;
 mod placement;
 mod surface_extrusion;
@@ -1327,6 +1328,22 @@ impl Form {
             || self.hierarchy.as_ref().is_some_and(|h| {
                 !h.is_retired_collapse_control(id) && h.has_trim_wall() && id >= self.cage.points.len() && id < self.logical.points.len()
             })
+    }
+    /// The points a whole-Form tool (Smooth, Interpolate) works on: `vertices`, or every point of
+    /// a face that can be edited when none is given. A point that is none of this Form's, or
+    /// that is given twice, is refused.
+    pub fn editable_points(&self, vertices: &[usize]) -> Result<BTreeSet<usize>> {
+        let editable = |id: usize| id < self.logical.points.len() && self.selectable_control(id);
+        let mut points = BTreeSet::new();
+        if vertices.is_empty() {
+            points.extend(self.logical.faces.iter().flatten().copied().filter(|&id| editable(id)));
+        }
+        for &id in vertices {
+            if !editable(id) || !points.insert(id) {
+                return Err(error(format!("point {id} is not a point of this Form, or is listed twice")));
+            }
+        }
+        Ok(points)
     }
     pub fn history(&mut self, redo: bool) -> Result<()> {
         let snap = if redo { self.redo.last() } else { self.undo.last() }

@@ -332,6 +332,48 @@ points. The rim points beside the corner therefore step toward even spacing on
 show, and with more iterations their neighbours follow: a flat, even sheet
 stays exactly as it is only unrefined and with control points.
 
+**Interpolate** in the same section moves the control points of the selected
+points, or every control point when none is selected, until the surface passes
+through where they are now. A Form's surface lies inside its cage (the Display
+section's **Control cage** shows it): a corner of a box Form of 12 mm stands
+6 mm out along each axis, and the surface under it reaches 3 mm. So a cage
+traced from reference points, as for a laminate mold, gives a surface that
+misses them. Interpolate keeps the places and moves the cage: the box cage
+grows to 24 mm, and its surface passes through the eight places the corners
+had. Control points that are not selected stay where they are, and the surface
+beside them follows the points that moved.
+
+The panel previews the result and tells how many points the surface now passes
+through, how many control points moved and how far, how far the surface was off
+before, and the largest deviation that remains. A result that would leave more
+than 0.000001 mm at a point is refused, so what Apply keeps passes through the
+points. Apply is one Undo step. Scripts use `form.prototype.interpolate`; the
+`interpolate` of its reply holds the same numbers.
+
+Frozen points stay, and the surface is not solved for them: the result counts
+them. With symmetry on, the partners of the given points move with them. Rims,
+creases and sharp points are solved as the Form shows them: a point on an open
+rim or a full crease comes to lie on that curve, and a sharp point lies on the
+surface already. Interpolate is refused when the surface passes through the
+given points already, as it does through every point of a flat, even sheet
+but its four corners. Run again, it takes the points as they are then, so the
+cage grows once more.
+
+An unrefined Form takes any number of points. A refined Form is solved as
+surface points are, 256 points at once at most and fewer at a high display
+level; a refusal says how many points would move. A Form Surface is drawn
+through its guide points and needs no Interpolate. With Match on, detach it
+first: Match keeps its rim on the support. Edit Face in Form mode shows the
+control net of a CAD face, which is not the cage of a Form's surface, and
+Interpolate is refused there.
+
+Not every set of places has a cage. The eight corners of a box pushed out and
+in by turns leave its surface where it is, so places that differ in that
+pattern cannot all be met, and Interpolate says how much would remain. On a
+box with one face a side, a single corner moved by d already has an eighth of
+d in that pattern, so Interpolate without a selection is refused there: select
+the points to move, or add an edge loop.
+
 Crease edits on refined forms follow the selected logical edge or point into
 the active refinement. The operation is available on forms without Match or a
 derived trim wall.
@@ -608,6 +650,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.symmetry`, `form.prototype.make_symmetric` | Mirror about the Form's planes, or make a cage symmetric about any plane |
 | `form.prototype.make_circular` | Repeat a cage around an axis and keep circular symmetry |
 | `form.prototype.pull` | Move Form points onto a CAD body, optionally an offset off it |
+| `form.prototype.interpolate` | Move Form points until the surface passes through where they are |
 | `form.prototype.freeze` | Freeze or unfreeze points so that edits leave them where they are |
 | `form.surface`, `form.pipe`, `form.extrude` | Start source-driven Forms |
 | `form.prototype.commit`, `form.prototype.close` | Finish or discard editing |
