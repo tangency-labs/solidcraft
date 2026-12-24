@@ -1024,3 +1024,41 @@ fn a_move_by_an_expression_is_limited_only_where_it_goes() {
         assert!(s.execute("form.edit_face.move", &json!({"vertices": [0], "by": ["9 mm", 0, 0], "points": points})).is_err());
     }
 }
+
+/// A move given as an expression names a point of the net the edit was made on, and Convert to
+/// NURBS puts a face on that net: with the conversion before the edit, there from the start or put
+/// there later, the same corner of a 10 mm cube's top follows the parameter. A corner raised by h
+/// raises the top by a quarter of it on average: 100·h/4 mm³ more.
+#[test]
+fn a_move_given_as_an_expression_keeps_its_point_over_a_conversion() {
+    for later in [false, true] {
+        let mut s = Session::default();
+        let top = box_and_lift(&mut s);
+        let at = top[1];
+        let (_, corner) = edit_points(&mut s, "Box", TOP)[1];
+        let convert = |s: &mut Session| run(s, "surface.convert_to_nurbs", json!({"body": "Box", "faces": [TOP]}));
+        if !later {
+            convert(&mut s);
+        }
+        // a converted face is a spline, so its edit needs no `freeform`
+        let moves = json!([{"at": at, "by": [0, 0, "2 * lift"]}]);
+        run(&mut s, "surface.edit_face", json!({"face": TOP, "body": "Box", "moves": moves, "freeform": later}));
+        if later {
+            let edit_at = s.doc.features.len() - 1;
+            run(&mut s, "timeline.rollback", json!({"position": edit_at}));
+            convert(&mut s);
+            run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        }
+        for (lift, rise) in [("2 mm", 4.0), ("3 mm", 6.0), ("-1 mm", -2.0)] {
+            set_lift(&mut s, lift);
+            let when = format!("later {later}, lift {lift}");
+            box_is(&s, &when, 1000.0 + 25.0 * rise);
+            let world = s.world_state().unwrap();
+            let b = &world.body("Box").unwrap().body;
+            let nets: Vec<_> = (0..b.face_count()).filter_map(|f| crate::kernel::nets::face_net(b, f, usize::MAX).ok()).collect();
+            let [net] = nets.as_slice() else { panic!("{when}: {} spline faces", nets.len()) };
+            let off: Vec<_> = net.points.iter().filter(|p| (p[2] - 10.0).abs() > 1e-9).collect();
+            assert!(matches!(off.as_slice(), [p] if near(**p, moved([0.0, 0.0, rise], corner))), "{when}: {off:?}, from {corner:?}");
+        }
+    }
+}
