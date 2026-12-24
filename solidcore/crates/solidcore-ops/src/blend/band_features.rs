@@ -226,10 +226,35 @@ pub(super) fn round_over(
     Ok(Some(made))
 }
 
+/// Whether `joined`, the union of `parts`, has more volume than each of them, as it must where each
+/// holds some material that the other lacks: the round its fill, the body before it the piece
+/// given back. On a part 400 long the join lost a strip of a curvature-continuous round, 1900 of
+/// its 20 million mm³, with every probe of the pin still inside (solidcraft#38335). `false` too
+/// where a volume cannot be measured. A loss smaller than the piece given back is not seen.
+///
+/// # Errors
+/// Those of a cancelled measurement, or one out of fuel.
+fn holds_more_than_each(joined: &Body, parts: [&Body; 2]) -> Result<bool> {
+    let volume = |b: &Body| match b.volume(1e-9) {
+        Ok(v) => Ok(Some(v)),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(_) => Ok(None),
+    };
+    let Some(whole) = volume(joined)? else {
+        return Ok(false);
+    };
+    for part in parts {
+        if volume(part)?.is_none_or(|v| v >= whole) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// `rounded` with what it lost of `before`, a body a round of concave edges was made from,
 /// joined back to it. `made`, the round's faces by index in `rounded`'s list, is rewritten for
-/// the joined body. `None` where the join fails, gives another number of solids, or gives a body
-/// that is not what a blend of `before` under `options` must be ([`super::done`]): the round
+/// the joined body. `None` where the join fails, gives another number of solids, gives a body no
+/// larger than each of the two ([`holds_more_than_each`]), or gives one that is not what a blend of `before` under `options` must be ([`super::done`]): the round
 /// passed that before the join, which changed it.
 fn give_back(
     before: &Body,
@@ -253,7 +278,9 @@ fn give_back(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Ok(None) | Err(_) => return Ok(None),
     };
-    if joined.solid_count()? != rounded.solid_count()? {
+    if joined.solid_count()? != rounded.solid_count()?
+        || !holds_more_than_each(&joined, [rounded, before])?
+    {
         return Ok(None);
     }
     *made = crate::session::with_body("blend_band_features", &joined, |_, b| {

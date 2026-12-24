@@ -219,6 +219,35 @@ fn rounds_keep_the_piece_of_a_short_pin_that_stands_out() {
     }
 }
 
+/// #38335: the same on a part 400 long, whose curvature-continuous round of 57.9 lost 1900 mm³ of
+/// itself, with no message, when the pin's piece was joined back. The round is refused, or the part
+/// is the one made with the round first and the pin joined after.
+#[test]
+fn a_wide_round_that_gets_a_pins_piece_back_loses_nothing_of_itself() {
+    let part = |s: &mut Session| {
+        run(s, "solid.box", json!({"corner": [0, -300, 0], "length": 400, "width": 300, "height": 120, "operation": "new", "body_name": "P"}));
+        run(s, "solid.box", json!({"corner": [0, -100, 120], "length": 400, "width": 100, "height": 140, "operation": "join", "targets": ["P"]}));
+    };
+    let pin = json!({"base": [200, -139.5536, 100], "radius": 14.8153, "height": 20.50655, "axis": [0, 0, 1], "operation": "join", "targets": ["P"]});
+    let round = json!({"edges": [[70, -100, 120]], "radius": 57.9, "type": "curvature"});
+    let mut first = Session::default();
+    part(&mut first);
+    run(&mut first, "solid.fillet", round.clone());
+    run(&mut first, "solid.cylinder", pin.clone());
+    let want = volume(&mut first);
+    let mut s = Session::default();
+    part(&mut s);
+    run(&mut s, "solid.cylinder", pin);
+    let before = volume(&mut s);
+    match s.execute("solid.fillet", &round) {
+        Ok(_) => assert!((volume(&mut s) - want).abs() < 1e-7 * want, "{} against {want}", volume(&mut s)),
+        Err(e) => {
+            assert!(e.to_string().contains("boss inside its band"), "{e}");
+            assert!((volume(&mut s) - before).abs() < 1e-9 * before, "the part is as it was");
+        }
+    }
+}
+
 /// #36825: a pin 0.3 high and 1.6 from the wall, where the round is only 0.168 high at its middle:
 /// its top stands clear of the round there, and it is refused by name as before.
 #[test]
