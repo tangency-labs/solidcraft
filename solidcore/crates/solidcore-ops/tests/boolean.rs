@@ -6269,6 +6269,11 @@ fn a_join_past_an_imported_edge_that_lies_off_its_face_keeps_the_tool() {
     let slab = || slab_on_the_join_wall(49.8, 61.8, 0.0, -50.0);
     assert_eq!(corner().counts().unwrap(), [7, 15, 10]);
     joins_as_both_less_the_shared(&corner, &slab, true, [12, 27, 18], 1e-4);
+    // The check excuses the slab's join its two wide vertices, so it keeps the slab's tolerance.
+    let joined = boolean(slab(), corner(), BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    assert_eq!(joined.tolerance().unwrap(), slab().tolerance().unwrap());
 }
 
 /// `b` written to a record and read back, as the app hands its operands to the kernel.
