@@ -1057,7 +1057,7 @@ fn step_export_with_pmi_counts_requirement_notes_apart() {
     let dir = std::env::temp_dir().join(format!("solidcraft-pmi-requirement-notes-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("Noted.step");
-    let mut left_out = |s: &mut Session| {
+    let left_out = |s: &mut Session| {
         let reply = run(s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
         assert!(!std::fs::read_to_string(&path).unwrap().contains("Ream after plating"));
         reply["pmi"]["not_written"].clone()
