@@ -67,6 +67,26 @@ pub(crate) fn cut_as(upright: &[Vec<Seg2>], turned: &[Vec<Seg2>], noise: f64, ho
     (!curves.is_empty() && curves == wanted).then_some(out)
 }
 
+/// The place in `contour` of the segment at `at` and of the two it meets. A font can end a contour a
+/// rounding error from where it began, and the line that closes it is no segment to the profile
+/// search, which joins its ends: it is passed over to the one behind it, and is beside too.
+fn beside(contour: &[Seg2], at: usize) -> Vec<usize> {
+    let count = contour.len();
+    let mut out = vec![at];
+    for step in [1, count.saturating_sub(1)] {
+        let mut next = at;
+        loop {
+            next = (next + step) % count;
+            out.push(next);
+            let joined = matches!(contour.get(next), Some(Seg2::Line { a, b }) if a.dist(*b) <= ENDPOINT_JOIN_TOL);
+            if !joined || next == at {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// The outline with the cut made, and the curves it cut: each one's contour and place there.
 fn cut_curves(loops: &[Vec<Seg2>], noise: f64, how: Cut) -> (Vec<Vec<Seg2>>, Vec<(usize, usize)>) {
     let mut curves = Vec::new();
@@ -79,7 +99,7 @@ fn cut_curves(loops: &[Vec<Seg2>], noise: f64, how: Cut) -> (Vec<Vec<Seg2>>, Vec
             // A corner may not reach the rest of its own contour either; the two segments
             // beside the cubic meet it at its ends.
             let pieces = if let Seg2::Cubic { p0, p1, p2, p3 } = *segment {
-                let beside = [at, (at + 1) % count, (at + count - 1) % count];
+                let beside = beside(contour, at);
                 others.push(contour.iter().enumerate().filter(|(i, _)| !beside.contains(i)).map(|(_, s)| *s).collect());
                 let pieces = solidcraft_geom::cubic_cleanup_corners([p0, p1, p2, p3], noise, how.apart, &others, how.corner);
                 others.pop();

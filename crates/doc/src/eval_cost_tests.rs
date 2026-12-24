@@ -8988,6 +8988,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
                 about: Some(ScaleAbout::Centre),
                 factor: "1.1".into(),
                 factors: None,
+                turn: None,
                 keeps_thread_records: false,
             },
             Some("ScaleB"),
@@ -10593,6 +10594,7 @@ fn parallel_pattern_mirror_fillet_scale_move_and_cut_are_deterministic() {
             about: None,
             factor: "2".into(),
             factors: None,
+            turn: None,
             keeps_thread_records: false,
         },
         None,
@@ -12341,6 +12343,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 about: Some(ScaleAbout::Centre),
                 factor: "0.8".into(),
                 factors: None,
+                turn: None,
                 keeps_thread_records: false,
             },
             Some("ArmScale"),
@@ -13188,8 +13191,8 @@ fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
             FeatureKind::Loft {
                 target_features: Vec::new(),
                 sections: vec![
-                    LoftSection { sketch: SketchId(s0), profiles: ProfileSel::All, point: None, tip: Default::default() },
-                    LoftSection { sketch: SketchId(s1), profiles: ProfileSel::All, point: None, tip: Default::default() },
+                    LoftSection { sketch: SketchId(s0), profiles: ProfileSel::All, point: None, tip: Default::default(), loop_3d: Vec::new() },
+                    LoftSection { sketch: SketchId(s1), profiles: ProfileSel::All, point: None, tip: Default::default(), loop_3d: Vec::new() },
                 ],
                 operation: Operation::NewBody,
                 targets: Vec::new(),
@@ -14582,7 +14585,8 @@ fn circle_loft(connectors: Vec<LoftConnector>, leave: [Option<LoftEndLeave>; 2])
     let xy = || PlaneRef::Origin { name: "XY".into() };
     let s0 = add_circle_sketch(&mut doc, 0, xy(), Vec2::ZERO, 10.0, "c0");
     let s1 = add_circle_sketch(&mut doc, 0, PlaneRef::Offset { base: Box::new(xy()), distance: "40 mm".into() }, Vec2::ZERO, 10.0, "c1");
-    let section = |sketch: u64| LoftSection { sketch: SketchId(sketch), profiles: ProfileSel::All, point: None, tip: Default::default() };
+    let section =
+        |sketch: u64| LoftSection { sketch: SketchId(sketch), profiles: ProfileSel::All, point: None, tip: Default::default(), loop_3d: Vec::new() };
     let loft = doc
         .add_feature(
             FeatureKind::Loft {
@@ -14616,7 +14620,7 @@ fn on_curve(curve: &str, at: f64) -> LoftConnectorPoint {
 /// names the connector and the section, instead of dropping the connector (#16528).
 #[test]
 fn a_loft_connector_on_a_deleted_curve_fails_the_loft_naming_it() {
-    let connector = LoftConnector { points: vec![on_curve("c0", 0.25), on_curve("c1", 0.25)] };
+    let connector = LoftConnector { points: vec![on_curve("c0", 0.25), on_curve("c1", 0.25)], nearest: false };
     let (mut doc, loft, top) = circle_loft(vec![connector], [None, None]);
     let mut model = Model::new();
     model.evaluate(&doc);
@@ -14639,7 +14643,7 @@ fn an_untouched_loft_saves_as_before_and_shape_control_reads_back() {
     let text = plain.to_json();
     assert!(!text.contains("\"connectors\"") && !text.contains("\"leave\""), "{text}");
     assert_eq!(Document::from_json(&text).unwrap().to_json(), text);
-    let connectors = vec![LoftConnector { points: vec![on_curve("c0", 0.25), on_curve("c1", 0.5)] }];
+    let connectors = vec![LoftConnector { points: vec![on_curve("c0", 0.25), on_curve("c1", 0.5)], nearest: false }];
     let leave = [Some(LoftEndLeave { angle: 20.0, strength: 1.5 }), None];
     let (shaped, loft, _) = circle_loft(connectors.clone(), leave);
     let reopened = Document::from_json(&shaped.to_json()).unwrap();
@@ -15918,6 +15922,56 @@ fn an_edit_before_large_imports_does_not_read_them_again() {
     doc.remove_component_tree(*parts.last().unwrap()).unwrap();
     model.evaluate(&doc);
     assert_eq!(model.cache.lock().unwrap().pinned_imports().0, 2);
+}
+
+/// A design file that keeps every state keeps no times (#33202), and what opening takes from it
+/// is not the first thing the cache drops: past the budget, new results that took a millisecond
+/// each go first, so setting a value back evaluates nothing. With its zero time for a cost, the
+/// state (and the change) of a slow feature taken from the file went before all of them. The cost
+/// is only the cache's: the feature still has no time, shown or saved.
+#[test]
+fn quick_new_results_do_not_push_out_the_ones_taken_from_a_file_without_times() {
+    let mut doc = Document::new("opened without times");
+    doc.set_param("h", "6 mm", None, None).unwrap();
+    let kind = FeatureKind::Box {
+        corner: point_expr(Vec3::ZERO),
+        length: "20".into(),
+        width: "20".into(),
+        height: "h".into(),
+        operation: Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    let id = doc.add_feature(kind, None).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    // As a full cache is written (`solidcraft_io`, `write_records`).
+    let mut saved = model.saved(&doc).unwrap();
+    saved.records["features"][0]["ms"] = serde_json::json!(0.0);
+    let mut opened = Model::adopt(&doc, &saved).unwrap();
+    assert_eq!((opened.last_recomputed, opened.result(id).unwrap().time_ms()), (0, None));
+
+    doc.set_param("h", "8 mm", None, None).unwrap();
+    opened.evaluate(&doc);
+    assert_eq!(opened.last_recomputed, 1);
+    {
+        // Room for eight results as large as the largest here, then sixteen new ones of 1 ms.
+        let mut c = opened.cache.lock().unwrap();
+        let state = c.states.map.values().next().unwrap().value.clone();
+        let change = c.changes.map.values().next().unwrap().value.clone();
+        let size = c.states.map.values().map(|s| s.bytes).chain(c.changes.map.values().map(|s| s.bytes)).max().unwrap();
+        (c.states.budget, c.changes.budget) = (8 * size, 8 * size);
+        for k in 0..16 {
+            c.states.put(k, state.clone(), size, 1.0);
+            c.changes.put(k, change.clone(), size, 1.0);
+        }
+        assert!((0..16).any(|k| !c.states.map.contains_key(&k)) && (0..16).any(|k| !c.changes.map.contains_key(&k)), "both were full");
+    }
+    doc.set_param("h", "6 mm", None, None).unwrap();
+    opened.evaluate(&doc);
+    assert_eq!((opened.last_recomputed, opened.last_restored), (0, 1), "taken from the cache");
+    assert_eq!(opened.result(id).unwrap().time_ms(), None, "the cost is not shown as a time");
+    assert_eq!(opened.saved(&doc).unwrap().records, saved.records, "nor saved as one");
 }
 
 /// Inserting a part reads its own file and no other (#26726). An insert files the new bodies
@@ -20328,6 +20382,86 @@ fn a_replaced_body_keeps_its_own_edge_table() {
     }
     assert!((0..edges).any(|e| first.whole_edge(e).len() == 2), "the slotted body has an edge in two pieces");
     assert!(first.complete() && old.complete(), "a solidcore body's table reads everything");
+}
+
+/// #33132: when a body's curved-face crease query hits a deterministic conversion refusal,
+/// [`ModelBody::running_on`] caches the table so repeated hovers never rebuild the ops form from
+/// scratch; a transiently cancelled query (`kernel::Stop`) stays uncached and succeeds on retry.
+#[test]
+fn running_on_caches_deterministic_refusal_and_retries_cancellation() {
+    let ball = kernel::sphere(Vec3::ZERO, 12.0).unwrap();
+    let rod = kernel::cylinder(Vec3::new(0.0, 0.0, -20.0), Vec3::Z, 5.0, 40.0).unwrap();
+    let cut = kernel::boolean(&ball, &rod, kernel::BoolOp::Cut).unwrap().unwrap();
+
+    let mut rec = cut.try_record().unwrap().clone();
+    rec.edges[0].tolerance = 2.0;
+    let refused = ModelBody::new("Refused".into(), kernel::Body::from_record(rec).unwrap(), 0);
+    assert!(!refused.running_on_ready());
+    let first = refused.running_on();
+    assert!(first.complete(), "a deterministic conversion refusal produces a complete table");
+    assert!(refused.running_on_ready(), "the table is cached after the first call");
+    for _ in 0..4 {
+        assert!(Arc::ptr_eq(&first, &refused.running_on()), "subsequent calls reuse the cached table");
+    }
+
+    let valid = ModelBody::new("Valid".into(), cut, 0);
+    let stop = kernel::Stop::new();
+    stop.stop();
+    let cancelled = stop.within(|| valid.running_on());
+    assert!(!cancelled.complete(), "a cancelled crease query stays incomplete");
+    assert!(!valid.running_on_ready(), "a cancelled table is not cached");
+    let settled = valid.running_on();
+    assert!(settled.complete() && valid.running_on_ready(), "uncancelled retry succeeds and caches");
+    assert!(Arc::ptr_eq(&settled, &valid.running_on()));
+}
+
+/// #33132: proper rigid placements of one definition share its [`ModelBody::running_on`] table
+/// through `PlacedMesh`, so hovering across copies (or after moving an occurrence) computes
+/// `RunningOn::of` once for the definition instead of once per copy.
+#[test]
+fn placed_copies_share_one_running_on_table() {
+    let mut doc = Document::new("shared running_on");
+    let component = doc.add_component(Some("Part"), 0).unwrap();
+    doc.body_components.insert("Pin".into(), component);
+    let first_occ = doc.occurrences[0].id;
+    doc.occurrences[0].transform = rigid(Vec3::new(10.0, 0.0, 0.0), Vec3::ZERO, Vec3::Y, 0.3);
+    doc.add_occurrence(component, 0, rigid(Vec3::new(0.0, 20.0, 0.0), Vec3::ZERO, Vec3::X, 0.6)).unwrap();
+    doc.add_occurrence(component, 0, rigid(Vec3::new(0.0, -20.0, 5.0), Vec3::ZERO, Vec3::Z, 1.1)).unwrap();
+
+    let pin = kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let slot = kernel::box_solid(Vec3::new(-1.0, -10.0, 9.0), Vec3::new(1.0, 10.0, 12.0)).unwrap();
+    let slotted = kernel::boolean(&pin, &slot, kernel::BoolOp::Cut).unwrap().unwrap();
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Pin".into(), slotted, 1));
+
+    let mut cache = PlacedBodies::default();
+    let world = world_state_reusing(&doc, &state, &mut cache).unwrap();
+    assert!(!state.bodies[0].running_on_ready());
+    assert!(world.bodies.iter().all(|b| !b.running_on_ready()));
+
+    let table = world.bodies[0].running_on();
+    assert!(state.bodies[0].running_on_ready(), "warming one placement warms the definition");
+    assert!(Arc::ptr_eq(&table, &state.bodies[0].running_on()), "definition and placement share one table");
+    let edges = state.bodies[0].mesh().edges.len();
+    for (i, placed) in world.bodies.iter().enumerate() {
+        assert!(placed.running_on_ready(), "placement {i} shares the warmed table");
+        assert!(Arc::ptr_eq(&table, &placed.running_on()), "placement {i} reuses the definition table");
+        for e in 0..edges {
+            assert_eq!(placed.whole_edge(e), kernel::whole_edge(&placed.body, e), "placement {i} edge {e}");
+        }
+    }
+
+    // Moving an occurrence to a new rigid pose still shares the definition's table.
+    doc.occurrences.iter_mut().find(|o| o.id == first_occ).unwrap().transform = rigid(Vec3::new(30.0, 0.0, 0.0), Vec3::ZERO, Vec3::Y, 0.9);
+    let moved = world_state_reusing(&doc, &state, &mut cache).unwrap();
+    assert!(moved.bodies[0].running_on_ready(), "a newly posed rigid copy shares the definition table");
+    assert!(Arc::ptr_eq(&table, &moved.bodies[0].running_on()));
+
+    // A non-rigid reflection does not share the source's PlacedMesh table.
+    let mut reflect = crate::IDENTITY;
+    reflect[0][0] = -1.0;
+    let mirrored = ModelBody::new("Mirrored".into(), kernel::transform_matrix(&state.bodies[0].body, reflect).unwrap(), 1);
+    assert!(!Arc::ptr_eq(&table, &mirrored.running_on()));
 }
 
 /// A 20 mm flange at 90 degrees on the free edge of a sheet at `p`.

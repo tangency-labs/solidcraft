@@ -325,5 +325,13 @@ pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
         .filter_map(|&face| healed.planar_face(face))
         .filter_map(|p| solidcore_record::Plane::new(p.origin + p.normal() * distance, p.x, p.y))
         .collect();
-    Ok(crate::record::after(moved, &healed, &crate::record::counts(&[b])).inherit_split_lines(&[b]).with_unmoved_planar_sources(b, &landed))
+    // (an Offset Face of several faces can come here more than once: the rounds of each move)
+    let extended = match (&b.rounds_extended, &moved.rounds_extended) {
+        (Some(before), Some(now)) => Some(std::sync::Arc::new([before.as_slice(), now].concat())),
+        (before, now) => now.clone().or_else(|| before.clone()),
+    };
+    let mut moved =
+        crate::record::after(moved, &healed, &crate::record::counts(&[b])).inherit_split_lines(&[b]).with_unmoved_planar_sources(b, &landed);
+    moved.rounds_extended = extended;
+    Ok(moved)
 }
