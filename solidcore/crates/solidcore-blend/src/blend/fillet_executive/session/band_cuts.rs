@@ -1215,6 +1215,338 @@ fn leaves_over(
     Ok(away.into_iter().map(|(e, _)| e).collect())
 }
 
+/// A section found at a station.
+#[derive(Debug, Clone, Copy)]
+struct FoundSection {
+    /// The edge's parameter.
+    t: f64,
+    /// The ball's centre and its rails.
+    at: [Point3; 3],
+    /// The two faces the ball rests on: one past a smooth edge ([`station_section`]), or both of
+    /// the edge's own where they are planes and the band's events are not known.
+    rests: Option<[FaceId; 2]>,
+}
+
+/// How small a step of the section, against the ball's radius, [`thin_stations`] follows a face
+/// down to: a hollow behind the wall that the band crosses for longer than two of them is met.
+const THIN: f64 = 5.0e-4;
+
+/// Not the fork's (tangency-labs/solidcraft#37708): the first station between those of `found`
+/// (in the parameter's order) whose section breaks through a face that none of them meets: a slot
+/// behind the wall can be thinner than the way the ball goes from one station to the next.
+///
+/// For each face that could be broken through (`faces.decides`) and each two neighbouring stations,
+/// the stretch between them is halved until the face is certainly clear of all of its sections, or
+/// one breaks through, or the sections at its ends and in its middle all meet the face (they meet
+/// it alike, and are judged), or it moves the section by no more than [`THIN`] of the ball's radius.
+/// The face is clear of a stretch where no piece of the middle section's arc comes nearer to it than
+/// half the piece and the farthest the section moves in the stretch ([`face_beyond`]); a piece not
+/// clear is halved down to that movement.
+///
+/// A middle section more than [`FOREIGN_REACH`] times as far from those at the ends as they are from
+/// each other, and a radius more, is another solution of the station's plane, not the band's ([`leave_foreign_sections_unjudged`]), and is not judged.
+///
+/// # Errors
+/// Those of the sections' solves and judgements.
+#[allow(clippy::too_many_arguments)]
+fn thin_stations(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &mut BandCutCache,
+    solver: &mut SolverObject,
+    edge_curve: &Curve,
+    chord: bool,
+    own: f64,
+    faces: &ThroughFaces,
+    found: &[FoundSection],
+) -> Result<Option<f64>> {
+    let tol = target.tolerance();
+    let thin = smos_max(THIN * own, tol);
+    let moved = |a: &[Point3; 3], b: &[Point3; 3]| {
+        a.iter()
+            .zip(b)
+            .fold(0.0, |m, (&p, &q)| smos_max(m, p.distance(q)))
+    };
+    let mut solved: BTreeMap<u64, Option<StationSection>> = BTreeMap::new();
+    let mut broken: BTreeMap<u64, bool> = BTreeMap::new();
+    let deciding: Vec<usize> = cache
+        .faces
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| faces.decides(f.id))
+        .map(|(i, _)| i)
+        .collect();
+    for pair in found.windows(2) {
+        let [first, last] = pair else {
+            continue;
+        };
+        let hull = box_of_balls([first, last], own);
+        for &index in &deciding {
+            let Some(face) = cache.faces.get(index) else {
+                continue;
+            };
+            let id = face.id;
+            if face
+                .bbox
+                .as_ref()
+                .is_some_and(|b| b.are_disjoint(&hull, tol))
+            {
+                continue;
+            }
+            // clear of the whole stretch as seen from its end: no section to solve
+            let far = 1.25 * moved(&first.at, &last.at);
+            if clear_of_face(k, target, cache, index, &first.at, chord, far, thin)? {
+                continue;
+            }
+            let mut stretches = vec![(first.t, first.at, last.t, last.at)];
+            while let Some((t0, at0, t1, at1)) = stretches.pop() {
+                k.check_cancelled(OP)?;
+                let t = 0.5 * (t0 + t1);
+                if !(t > t0 && t < t1) {
+                    continue;
+                }
+                let known = solved.get(&t.to_bits()).cloned();
+                let section = if let Some(section) = known {
+                    section
+                } else {
+                    let here = section_points(k, target, solver, edge_curve, t, None, false)?;
+                    let here = here.as_ref();
+                    let section = station_section(k, target, cache, solver, edge_curve, t, here)?;
+                    solved.insert(t.to_bits(), section.clone());
+                    section
+                };
+                let Some(section) = section else {
+                    continue;
+                };
+                let at = section.at;
+                let (before, after) = (moved(&at, &at0), moved(&at, &at1));
+                if smos_max(before, after) > FOREIGN_REACH * moved(&at0, &at1) + own {
+                    continue;
+                }
+                // a quarter more than to the stretch's ends, as the section turns on the way
+                let step = 1.25 * smos_max(before, after);
+                if clear_of_face(k, target, cache, index, &at, chord, step, thin)? {
+                    continue;
+                }
+                let [centre, rail1, rail2] = at;
+                let rails = [rail1, rail2];
+                let known = broken.get(&t.to_bits()).copied();
+                let breaks = if let Some(breaks) = known {
+                    breaks
+                } else {
+                    let beyond = &section.beyond;
+                    let breaks = section_breaks_through(
+                        k, target, cache, centre, rails, chord, faces, beyond,
+                    )?;
+                    broken.insert(t.to_bits(), breaks);
+                    breaks
+                };
+                if breaks {
+                    return Ok(Some(t));
+                }
+                if step <= thin {
+                    continue;
+                }
+                let mut alike = true;
+                for at in [&at, &at0, &at1] {
+                    alike = alike && meets_face(k, target, cache, faces, id, at, chord)?;
+                }
+                if !alike {
+                    stretches.push((t0, at0, t, at));
+                    stretches.push((t, at, t1, at1));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The box of the balls of radius `own` of `sections`, which holds their arcs.
+fn box_of_balls<'a>(sections: impl IntoIterator<Item = &'a FoundSection>, own: f64) -> Extent3d {
+    let (lo, hi) = (f64::NEG_INFINITY, f64::INFINITY);
+    let mut out = Extent3d {
+        min: Point3::new(hi, hi, hi),
+        max: Point3::new(lo, lo, lo),
+    };
+    for section in sections {
+        let [c, _, _] = section.at;
+        let (min, max) = (out.min, out.max);
+        out.min = Point3::new(
+            min.x.min(c.x - own),
+            min.y.min(c.y - own),
+            min.z.min(c.z - own),
+        );
+        out.max = Point3::new(
+            max.x.max(c.x + own),
+            max.y.max(c.y + own),
+            max.z.max(c.z + own),
+        );
+    }
+    out
+}
+
+/// A lower bound of the distance from `p` to the face at `index` of the cache, exact enough to
+/// tell a face farther than `want`: the distance to its box; where that is no more than `want`, for
+/// a plane face the distance to the face itself (to its plane where the foot lies on the face, else
+/// to its nearest edge), for any other the certified bound over its surface.
+///
+/// # Errors
+/// Those of the classification and the edges' distances.
+fn face_beyond(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &BandCutCache,
+    index: usize,
+    p: Point3,
+    want: f64,
+) -> Result<f64> {
+    let Some(face) = cache.faces.get(index) else {
+        return Ok(0.0);
+    };
+    let mut least = 0.0;
+    if let Some(b) = &face.bbox {
+        let out = |x: f64, lo: f64, hi: f64| smos_max(0.0, smos_max(lo - x, x - hi));
+        least = Vec3::new(
+            out(p.x, b.min.x, b.max.x),
+            out(p.y, b.min.y, b.max.y),
+            out(p.z, b.min.z, b.max.z),
+        )
+        .length();
+    }
+    if least > want {
+        return Ok(least);
+    }
+    let SurfaceKind::Plane(plane) = face.surface.kind() else {
+        // a bound that fails tells nothing
+        let bound =
+            crate::query::distance_bound::face_distance_lower_bound(k, target, face.id, p, want);
+        return Ok(bound.map_or(least, |bound| smos_max(least, bound)));
+    };
+    let (origin, normal, _) = plane.is_planar();
+    let Some((_, normal)) = normal.length_and_unit() else {
+        return Ok(least);
+    };
+    let off_plane = normal.dot(p - origin).abs();
+    if off_plane > want
+        || uv_on_face(
+            k,
+            target,
+            cache,
+            face.id,
+            plane.project_point_to_uv_domain(p),
+        )?
+    {
+        return Ok(smos_max(least, off_plane));
+    }
+    let mut nearest = f64::INFINITY;
+    for e in face::p4::edges(target, face.id, None, false, None)? {
+        match crate::query::edge::closest_point(k, target, e, p)? {
+            Some(c) => nearest = nearest.min(c.distance),
+            None => return Ok(smos_max(least, off_plane)),
+        }
+    }
+    Ok(if nearest.is_finite() {
+        nearest
+    } else {
+        off_plane
+    })
+}
+
+/// Whether the face at `index` of the cache is clear of the section `at` (the ball's arc, or its
+/// `chord`) and of every section within `step` of it. A piece of the section no longer than `step`
+/// or `thin` that is not clear leaves it undecided: `false`.
+///
+/// # Errors
+/// Those of [`face_beyond`] and a cancellation.
+#[allow(clippy::too_many_arguments)]
+fn clear_of_face(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &BandCutCache,
+    index: usize,
+    at: &[Point3; 3],
+    chord: bool,
+    step: f64,
+    thin: f64,
+) -> Result<bool> {
+    let [centre, rail1, rail2] = *at;
+    let (a, b) = (rail1 - centre, rail2 - centre);
+    let rho = a.length();
+    let across = b - a * (a.dot(b) / a.dot(a));
+    let Some((_, e2)) = across.length_and_unit() else {
+        return Ok(true); // rails opposite or together: no section
+    };
+    let e1 = a / rho;
+    let turn = det::atan2(b.dot(e2), b.dot(e1));
+    let long = if chord {
+        rail1.distance(rail2)
+    } else {
+        rho * turn
+    };
+    let point = |s: f64| {
+        if chord {
+            rail1 + (rail2 - rail1) * s
+        } else {
+            centre + (e1 * det::cos(turn * s) + e2 * det::sin(turn * s)) * rho
+        }
+    };
+    let least = smos_max(step, thin);
+    let mut pieces = vec![(0.0_f64, 1.0_f64)];
+    while let Some((lo, hi)) = pieces.pop() {
+        k.check_cancelled(OP)?;
+        let middle = 0.5 * (lo + hi);
+        let half = 0.5 * (hi - lo) * long;
+        let want = half + step;
+        if face_beyond(k, target, cache, index, point(middle), want)? > want {
+            continue;
+        }
+        if half <= least {
+            return Ok(false);
+        }
+        pieces.push((lo, middle));
+        pieces.push((middle, hi));
+    }
+    Ok(true)
+}
+
+/// Whether the section `at` meets `face`.
+///
+/// # Errors
+/// Those of the intersection and the classification.
+fn meets_face(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &BandCutCache,
+    faces: &ThroughFaces,
+    face: FaceId,
+    at: &[Point3; 3],
+    chord: bool,
+) -> Result<bool> {
+    let [centre, rail1, rail2] = *at;
+    let Some((section, _)) = section_curve(k, centre, [rail1, rail2], chord)? else {
+        return Ok(false);
+    };
+    let zone = brep_zone_tol_3d(k, target, SmallTopoType::default());
+    let Some((order, face)) = cache.faces.iter().enumerate().find(|(_, f)| f.id == face) else {
+        return Ok(false);
+    };
+    let mut meets = Vec::new();
+    section_meets(
+        k,
+        target,
+        cache,
+        &section,
+        [rail1, rail2],
+        zone,
+        faces,
+        &BTreeSet::new(),
+        order,
+        face,
+        &mut meets,
+    )?;
+    Ok(!meets.is_empty())
+}
+
 /// Not the fork's (tangency-labs/solidcraft#37708): [`band_breaks_through_the_part_cached`]'s
 /// judgement of the runs of `found` (each station's parameter, its section and the faces its ball
 /// rests on past a smooth edge) that rest on two planes.
@@ -1237,18 +1569,22 @@ fn resting_bands_cut(
     cache: &BandCutCache,
     faces: &mut ThroughFaces,
     chord: bool,
-    found: &mut [(f64, [Point3; 3], Option<[FaceId; 2]>)],
+    found: &[FoundSection],
 ) -> Result<Option<BandCut>> {
-    found.sort_by(|a, b| a.0.total_cmp(&b.0));
     // the fills are known along the edge's own band only
     faces.usable.clear();
     faces.usable.resize(faces.fills.len(), false);
     let tol = target.tolerance();
     let mut out: Option<BandCut> = None;
     let mut next = 0;
-    while let Some(&(_, [centre, rail1, rail2], rests)) = found.get(next) {
+    while let Some(&FoundSection {
+        at: [centre, rail1, rail2],
+        rests,
+        ..
+    }) = found.get(next)
+    {
         let from = next;
-        while found.get(next).is_some_and(|s| s.2 == rests) {
+        while found.get(next).is_some_and(|s| s.rests == rests) {
             next += 1;
         }
         let Some(on) = rests else {
@@ -1265,8 +1601,8 @@ fn resting_bands_cut(
         if !(on.iter().all(planar) && own > tol) {
             continue;
         }
-        let along = |s: &(f64, [Point3; 3], Option<[FaceId; 2]>)| {
-            let [c, _, _] = s.1;
+        let along = |s: &FoundSection| {
+            let [c, _, _] = s.at;
             (c - centre).dot(dir)
         };
         let run = found.get(from..next).unwrap_or_default();
@@ -1406,6 +1742,67 @@ fn rolled_section(
     }
     let on = contacts_on_faces(k, target, cache, solver, pair, &pnt)?;
     Ok(Some((at, on)))
+}
+
+/// The faces the solver's ball rolls on where both are planes.
+///
+/// # Errors
+/// Those of the solver's and the faces' surface lookups.
+fn own_planes(target: &Brep, solver: &SolverObject) -> Result<Option<[FaceId; 2]>> {
+    let (Some(a), Some(b)) = (support_face(solver, 0)?, support_face(solver, 1)?) else {
+        return Ok(None);
+    };
+    for f in [a, b] {
+        let planar = face::p2::surface(target, f)?
+            .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
+        if !planar {
+            return Ok(None);
+        }
+    }
+    Ok(Some([a, b]))
+}
+
+/// The sections at the ends of the edge (the stations are the middles of its steps), each taken
+/// only where its ball lies no farther from the station of `found` nearest it than that one from the
+/// next: a solve at a corner of the part can find another ball.
+///
+/// # Errors
+/// Those of the solves.
+fn edge_end_sections(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &mut BandCutCache,
+    solver: &mut SolverObject,
+    edge_curve: &Curve,
+    ivl: &Extent1d,
+    found: &[FoundSection],
+) -> Result<Vec<FoundSection>> {
+    let mut out = Vec::new();
+    let (first, second) = (found.first(), found.get(1));
+    let (last, before) = (found.last(), found.iter().rev().nth(1));
+    for (t, near, next) in [(ivl.min(), first, second), (ivl.max(), last, before)] {
+        let (Some(near), Some(next)) = (near, next) else {
+            continue;
+        };
+        let here = probe(section_points(
+            k, target, solver, edge_curve, t, None, false,
+        ))?
+        .flatten();
+        let section = station_section(k, target, cache, solver, edge_curve, t, here.as_ref())?;
+        let Some(section) = section else {
+            continue;
+        };
+        let [c, _, _] = section.at;
+        let ([n, _, _], [m, _, _]) = (near.at, next.at);
+        if c.distance(n) <= n.distance(m) + target.tolerance() {
+            out.push(FoundSection {
+                t,
+                at: section.at,
+                rests: section.rests.or(near.rests),
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// Whether the solver's section is the ball's arc, not a chamfer's chord.
@@ -2727,6 +3124,54 @@ fn band_of_edge(
     Ok(Band::new(centre, [rail1, rail2], chord, at, dir, span))
 }
 
+/// The section of a blend between its `rails` as an exact curve (the ball's arc about `centre`, or
+/// the chamfer's `chord`), and its shape; `None` where the rails are opposite or together.
+///
+/// # Errors
+/// Those of making the curve.
+fn section_curve(
+    k: &Kernel,
+    centre: Point3,
+    rails: [Point3; 2],
+    chord: bool,
+) -> Result<Option<(Curve, SectionShape)>> {
+    let [rail1, rail2] = rails;
+    let a = rail1 - centre;
+    let b = rail2 - centre;
+    let (aa, ab, bb) = (a.dot(a), a.dot(b), b.dot(b));
+    let det = aa * bb - ab * ab;
+    if !(det > EFF_ZERO * aa * bb) {
+        return Ok(None);
+    }
+    if chord {
+        let line = Line::create_line_segment(3, rail1, rail2, None)?;
+        return Ok(Some((Curve::from(line), SectionShape::Chord)));
+    }
+    let rho = aa.sqrt();
+    let e1 = a / rho;
+    let e2 = (b - a * (ab / aa)).unitize()?;
+    let phi = det::atan2(b.dot(e2), b.dot(e1));
+    let circle = Ellipse::new_circle(
+        k,
+        centre,
+        e1,
+        e2,
+        Extent1d::from_min_max(0.0, rad_to_deg(phi)),
+        rho,
+        &EllipseOptions {
+            dim: 3,
+            ..EllipseOptions::default()
+        },
+    )?;
+    let shape = SectionShape::Arc {
+        centre,
+        e1,
+        e2,
+        rho,
+    };
+    Ok(Some((Curve::from(circle), shape)))
+}
+
 /// Not the fork's (WR-707, #2299): whether the section of a convex blend at a station,
 /// between its rails (the ball's arc, or the chamfer's chord, as an exact curve), breaks
 /// through the part's boundary: it leaves the part through a face and comes back into it
@@ -2772,40 +3217,8 @@ fn section_breaks_through(
     faces: &ThroughFaces,
     beyond: &BTreeSet<FaceId>,
 ) -> Result<bool> {
-    let [rail1, rail2] = rails;
-    let a = rail1 - centre;
-    let b = rail2 - centre;
-    let (aa, ab, bb) = (a.dot(a), a.dot(b), b.dot(b));
-    let det = aa * bb - ab * ab;
-    if !(det > EFF_ZERO * aa * bb) {
+    let Some((section, shape)) = section_curve(k, centre, rails, chord)? else {
         return Ok(false); // rails opposite or together: no section to judge
-    }
-    let mut shape = SectionShape::Chord;
-    let section = if chord {
-        Curve::from(Line::create_line_segment(3, rail1, rail2, None)?)
-    } else {
-        let rho = aa.sqrt();
-        let e1 = a / rho;
-        let e2 = (b - a * (ab / aa)).unitize()?;
-        let phi = det::atan2(b.dot(e2), b.dot(e1));
-        shape = SectionShape::Arc {
-            centre,
-            e1,
-            e2,
-            rho,
-        };
-        Curve::from(Ellipse::new_circle(
-            k,
-            centre,
-            e1,
-            e2,
-            Extent1d::from_min_max(0.0, rad_to_deg(phi)),
-            rho,
-            &EllipseOptions {
-                dim: 3,
-                ..EllipseOptions::default()
-            },
-        )?)
     };
     let interval = section.natural_interval();
     let ends = body.tolerance();
@@ -3714,7 +4127,7 @@ pub(crate) fn band_breaks_through_the_part_cached(
             faces.fills.clear();
             if sb > sa {
                 let t_eps = 1.0e-9 * (ivl.max() - ivl.min()).max(1.0);
-                for s in b.stretch_stations(k, cache, &faces, tol)? {
+                for s in b.extra_stations(k, cache, &faces, tol)? {
                     let t = s_to_t(s);
                     if !stations.iter().any(|&u| (u - t).abs() <= t_eps) {
                         stations.push(t);
@@ -3740,8 +4153,38 @@ pub(crate) fn band_breaks_through_the_part_cached(
     let mut near: Option<TsectPnt> = None;
     let sym_sec = SymmetricSection::try_new(k, target, cache, solver, &curve, &ivl, own)?;
     // the sections solved, for the runs of them that rest past a smooth edge
-    let mut found = Vec::new();
-    for t in stations {
+    let mut found: Vec<FoundSection> = Vec::new();
+    // the edge's own faces, where they are planes and the band's events are not known
+    let own_planes = if band.is_none() {
+        own_planes(target, solver)?
+    } else {
+        None
+    };
+    let mut next = 0;
+    let mut searched = band.is_some();
+    loop {
+        let Some(&t) = stations.get(next) else {
+            // no station breaks through: whether one between them does
+            if searched || out.is_some() {
+                break;
+            }
+            searched = true;
+            found.sort_by(|a, b| a.t.total_cmp(&b.t));
+            let balls = box_of_balls(&found, own);
+            let near = cache.faces.iter().any(|f| {
+                faces.decides(f.id) && !f.bbox.as_ref().is_some_and(|b| b.are_disjoint(&balls, tol))
+            });
+            if !near {
+                break;
+            }
+            let ends = edge_end_sections(k, target, cache, solver, &curve, &ivl, &found)?;
+            found.extend(ends);
+            found.sort_by(|a, b| a.t.total_cmp(&b.t));
+            let thin = thin_stations(k, target, cache, solver, &curve, chord, own, &faces, &found)?;
+            stations.extend(thin);
+            continue;
+        };
+        next += 1;
         k.check_cancelled(OP)?;
         faces.usable.clear();
         let at_pt = if band.is_some() || sym_sec.is_some() {
@@ -3764,6 +4207,11 @@ pub(crate) fn band_breaks_through_the_part_cached(
             None => None,
         };
         let breaks_through = if let Some([centre, rail1, rail2]) = moved {
+            found.push(FoundSection {
+                t,
+                at: [centre, rail1, rail2],
+                rests: own_planes,
+            });
             let (rails, none) = ([rail1, rail2], BTreeSet::new());
             section_breaks_through(k, target, cache, centre, rails, chord, &faces, &none)?
         } else {
@@ -3782,7 +4230,11 @@ pub(crate) fn band_breaks_through_the_part_cached(
                 false,
             )?;
             if let Some(at) = judged.at {
-                found.push((t, at, judged.rests));
+                found.push(FoundSection {
+                    t,
+                    at,
+                    rests: judged.rests.or(own_planes),
+                });
             }
             judged.found && !judged.keeps
         };
@@ -3871,7 +4323,8 @@ pub(crate) fn band_breaks_through_the_part_cached(
             });
         }
     }
-    if let Some(cut) = resting_bands_cut(k, target, cache, &mut faces, chord, &mut found)? {
+    found.sort_by(|a, b| a.t.total_cmp(&b.t));
+    if let Some(cut) = resting_bands_cut(k, target, cache, &mut faces, chord, &found)? {
         if out.is_none_or(|c| cut.radius < c.radius) {
             out = Some(cut);
         }
