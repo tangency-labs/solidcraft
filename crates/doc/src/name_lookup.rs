@@ -2708,7 +2708,8 @@ pub(crate) fn doubtful_sheet(maker: &str, name: &str) -> String {
 ///
 /// The number stands as well where its sheet still holds `p`: the sheet may have been picked after
 /// an edit had moved the walls. Where the walls are another sheet's, that and a parallel sheet of the
-/// number both fit what was saved, and the boolean says so.
+/// number both fit what was saved, and the boolean says so. The same goes where neither holds `p` and
+/// both reach across from it.
 pub(crate) fn midsurface_sheet_by_walls(
     st: &ModelState,
     body: Option<&str>,
@@ -2743,7 +2744,7 @@ pub(crate) fn midsurface_sheet_by_walls(
     let mut found: Vec<(usize, bool, usize)> = Vec::new();
     for &face in &sheets {
         let Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) = solidcraft_kernel::face_surface(&b.body, face) else { continue };
-        let (n, origin) = (normal.vec(), Vec3::from(point));
+        let (n, origin) = (normal.vec(), point);
         let above = |q: Vec3| (q - origin).dot(n);
         for (pair, (was, is)) in saved.as_chunks::<2>().0.iter().zip(now.as_chunks::<2>().0).enumerate() {
             let ([a, c], [a_now, c_now]) = (*was, *is);
@@ -2771,9 +2772,16 @@ pub(crate) fn midsurface_sheet_by_walls(
     if let Some(f) = numbered.filter(|&f| on(f, p)) {
         return if own.is_some() || found.is_empty() { None } else { Some((hit(f)?, true)) };
     }
-    // The number of a sheet beside the one found: the point may have been picked on that, after its
-    // walls had moved to where the others were.
-    let beside = |face: usize| own.is_none() && numbered.is_some_and(|f| !flat_and_not_parallel(b, f, face));
+    // The number's own sheet, where it is beside the one found and reaches across from the point: the
+    // point may have been picked on that, after its walls had moved to where the others were. Unless
+    // the sheet found holds the point, that one stands.
+    let beside = |face: usize| {
+        numbered.filter(|&f| own.is_none() && !flat_and_not_parallel(b, f, face)).filter(|&f| {
+            let plane = solidcraft_kernel::face_surface(&b.body, f);
+            let Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) = plane else { return false };
+            on(f, p - normal.vec() * (p - point).dot(normal.vec()))
+        })
+    };
     let (face, doubtful) = match (own, found.as_slice(), first, second) {
         (Some((own, false, i)), _, Some((face, _, k)), None) => {
             if parted(*i, *k) {
@@ -2783,7 +2791,10 @@ pub(crate) fn midsurface_sheet_by_walls(
             }
         }
         (Some((own, reaches, _)), ..) => (own, !reaches && first.is_some()),
-        (None, [(face, ..)], ..) | (None, _, Some((face, ..)), None) => (face, beside(*face)),
+        (None, [(face, ..)], ..) | (None, _, Some((face, ..)), None) => match beside(*face) {
+            Some(f) if !on(*face, p) => return Some((hit(f)?, true)),
+            other => (face, other.is_some()),
+        },
         _ => return None,
     };
     Some((hit(*face)?, doubtful))
