@@ -4322,7 +4322,16 @@ fn a_strip_with_opposite_spans_picked_is_refused_whole() {
     let mut edges = [edge_at(&b, [0.2, 20., 5.]), edge_at(&b, [0., 19.8, 15.])];
     for _ in 0..2 {
         let refused = blend(&b, Blend::Round, &edges, &[1., 1.], &[], Corners::Filled);
-        assert!(matches!(refused, Err(Error::NoRoom)), "{refused:?}");
+        assert!(
+            matches!(
+                refused,
+                Err(Error::NoRoomBecause {
+                    why: RoomReason::RunsIntoMaterial,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
         assert_eq!(b.volume(1e-12).unwrap(), before);
         edges.reverse();

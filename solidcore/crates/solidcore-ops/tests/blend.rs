@@ -7497,7 +7497,7 @@ fn a_blend_past_the_arc_it_ends_on_is_refused_as_too_large() {
     for kind in [Blend::Chamfer, Blend::Round] {
         for d in [10.0, 11.0] {
             match blend(&b, kind, &[e], &[d], &[], Corners::Filled) {
-                Err(Error::NoRoom | Error::TooLarge { .. }) => {}
+                Err(Error::NoRoom | Error::NoRoomBecause { .. } | Error::TooLarge { .. }) => {}
                 other => panic!("{kind:?} {d}: {other:?}"),
             }
             assert_eq!(volume(&b).to_bits(), before.to_bits(), "{kind:?} {d}");
@@ -8900,7 +8900,10 @@ fn a_rim_chamfer_deeper_than_a_round_notch_meets_itself_and_two_unlike_blends_do
         ChamferSecond::Distance(3.0),
     );
     assert!(
-        matches!(turned_over, Err(Error::NoRoom | Error::TooLarge { .. })),
+        matches!(
+            turned_over,
+            Err(Error::NoRoom | Error::NoRoomBecause { .. } | Error::TooLarge { .. })
+        ),
         "2 x 3 facing 3 x 2: {turned_over:?}"
     );
     assert_eq!(volume(&body), before, "2 x 3 facing 3 x 2");
@@ -8908,7 +8911,10 @@ fn a_rim_chamfer_deeper_than_a_round_notch_meets_itself_and_two_unlike_blends_do
         let (body, rim) = notched(&[0.0, 180.0]);
         let made = blend(&body, kind, &rim, &[2.0, 2.5], &[], Corners::Filled);
         assert!(
-            matches!(made, Err(Error::NoRoom | Error::TooLarge { .. })),
+            matches!(
+                made,
+                Err(Error::NoRoom | Error::NoRoomBecause { .. } | Error::TooLarge { .. })
+            ),
             "{kind:?} of 2 facing 2.5: {:?}",
             made.err()
         );
@@ -8986,7 +8992,10 @@ fn a_rim_round_meets_itself_behind_a_notch_only_where_both_walls_are_one_cylinde
         let b = b.copy().unwrap();
         let made = blend(&b, Blend::Round, &rim, &[r], &[], Corners::Filled);
         assert!(
-            matches!(made, Err(Error::NoRoom | Error::TooLarge { .. })),
+            matches!(
+                made,
+                Err(Error::NoRoom | Error::NoRoomBecause { .. } | Error::TooLarge { .. })
+            ),
             "a cone facing a cylinder: {:?}",
             made.err()
         );
@@ -9451,7 +9460,10 @@ fn a_round_run_on_past_three_notches_of_a_cone_is_refused_as_too_large() {
     for r in [0.65, 1.0] {
         let refused = round(r);
         assert!(
-            matches!(refused, Err(Error::NoRoom | Error::TooLarge { .. })),
+            matches!(
+                refused,
+                Err(Error::NoRoom | Error::NoRoomBecause { .. } | Error::TooLarge { .. })
+            ),
             "{r}: {refused:?}"
         );
         assert_eq!(volume(&cone), before, "{r}: the body changed");
@@ -16891,7 +16903,12 @@ fn a_chamfer_of_a_balls_pocket_takes_off_what_was_asked_or_is_refused() {
                     wrong.push((r, side, d, off));
                 }
             }
-            Err(Error::BlendFailed { .. } | Error::NoRoom | Error::TooLarge { .. }) if d >= r => {
+            Err(
+                Error::BlendFailed { .. }
+                | Error::NoRoom
+                | Error::NoRoomBecause { .. }
+                | Error::TooLarge { .. },
+            ) if d >= r => {
                 assert_eq!(volume(&b), before, "{r}, {side}, {d}: refused, yet changed");
             }
             Err(e) => panic!("{r}, {side}, {d}: {e:?}"),
@@ -33074,7 +33091,10 @@ fn a_smooth_rim_too_wide_to_hold_is_refused_and_not_built_narrower() {
         let refused = chamfer(1.956).map(|_| ());
         // too large for its faces, with or without a size named
         assert!(
-            matches!(refused, Err(Error::TooLarge { .. } | Error::NoRoom)),
+            matches!(
+                refused,
+                Err(Error::TooLarge { .. } | Error::NoRoom | Error::NoRoomBecause { .. })
+            ),
             "{refused:?}"
         );
         largest_that_fits(1.956, None, FIT_CANDIDATES, chamfer, |_: &Error| {
@@ -39003,8 +39023,14 @@ fn equal_chamfer_around_sloped_rounded_top_builds_up_to_fold_limit() {
         )
         .expect_err("past fold limit must refuse");
         assert!(
-            matches!(err, Error::NoRoom),
-            "tilt={tilt} w={w}: expected NoRoom, got {err:?}"
+            matches!(
+                err,
+                Error::NoRoomBecause {
+                    why: solidcore_ops::RoomReason::OffsetFolds,
+                    ..
+                }
+            ),
+            "tilt={tilt} w={w}: expected NoRoom (OffsetFolds), got {err:?}"
         );
     }
 }

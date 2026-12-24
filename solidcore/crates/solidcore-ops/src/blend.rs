@@ -5320,18 +5320,18 @@ fn blend_routes(
                 && corners == Corners::Filled
                 && setbacks.is_empty()
                 && edge_turns.is_empty()
-                && matches!(
-                    refused,
-                    Error::FaceClosesToPoint { .. }
-                        | Error::NoRoom
-                        | Error::TooLarge {
-                            why: Some(RoomReason::RunsIntoMaterial),
-                            ..
-                        }
-                ) =>
+                && (refused.is_no_room()
+                    || matches!(
+                        refused,
+                        Error::FaceClosesToPoint { .. }
+                            | Error::TooLarge {
+                                why: Some(RoomReason::RunsIntoMaterial),
+                                ..
+                            }
+                    )) =>
         {
             let note = crate::session::note();
-            let leaning_only = matches!(refused, Error::NoRoom);
+            let leaning_only = refused.is_no_room();
             match round_into_wall::blend_into_walls(
                 body,
                 order,
@@ -5374,13 +5374,13 @@ fn blend_routes(
                 && setbacks.is_empty()
                 && edge_turns.is_empty()
                 && !any_swept(turn, edge_turns)
+                && !failed.is_no_room()
                 && !matches!(
                     failed,
                     Error::Cancelled
                         | Error::OutOfFuel { .. }
                         | Error::ChangedMeanwhile
                         | Error::TooLarge { .. }
-                        | Error::NoRoom
                 ) =>
         {
             let note = crate::session::note();
@@ -5412,13 +5412,8 @@ fn blend_routes(
         // past them until it leaves the part ([`blend_running_out`]).
         Err(refused)
             if (refused.is_generic_kernel_failure()
-                || matches!(
-                    refused,
-                    Error::NoRoom
-                        | Error::NoRoomBecause { .. }
-                        | Error::TooLarge { .. }
-                        | Error::BlendFailed { .. }
-                ))
+                || refused.is_no_room()
+                || matches!(refused, Error::TooLarge { .. } | Error::BlendFailed { .. }))
                 && matches!(kind, Blend::Chamfer | Blend::Round)
                 && setbacks.is_empty() =>
         {
@@ -11218,8 +11213,8 @@ fn cut_where_refused(
 ) -> Result<Vec<usize>> {
     let tried = match &refused {
         Error::BlendFailed { class, .. } => *class != solidcore::error::ErrorKind::InvalidInput,
-        Error::NoRoom | Error::TooLarge { .. } => true,
-        _ => false,
+        Error::TooLarge { .. } => true,
+        refused => refused.is_no_room(),
     };
     if !tried {
         return Err(refused);

@@ -809,6 +809,16 @@ impl Error {
         }
     }
 
+    /// True for a blend larger than its faces allow, refused with no size that fits:
+    /// [`Error::NoRoom`], and [`Error::NoRoomBecause`], the same refusal with the kernel's
+    /// reason. A caller that acts on such a refusal (a retry it starts, or must not start) asks
+    /// this rather than matching the one variant, so a refusal that gained its reason takes the
+    /// same path (solidcraft#32866). A shell's [`Error::WallLeavesNoRoom`] is not one.
+    #[must_use]
+    pub const fn is_no_room(&self) -> bool {
+        matches!(self, Error::NoRoom | Error::NoRoomBecause { .. })
+    }
+
     /// True where the error stands for status 1025 (`SM_ERR_AXIS_INSIDE_FACE`): the kernel's
     /// `PrimitiveFailure::AxisInsideFace` (a revolution's axis runs inside the face it would
     /// turn, or a capped partial revolution's axis crosses the face's plane inside the face), or
@@ -4305,6 +4315,38 @@ mod remedy_tests {
             .filter(|v| !said.contains(*v))
             .collect();
         assert!(unsaid.is_empty(), "add a row to `rows` for {unsaid:?}");
+    }
+
+    /// A blend with no room is one with or without the kernel's reason; a refusal that names a
+    /// size, and a shell's wall that leaves no room, are not.
+    #[test]
+    fn a_blend_with_no_room_is_one_with_its_reason_too() {
+        assert!(Error::NoRoom.is_no_room());
+        assert!(Error::NoRoomBecause {
+            kind: FitKind::Radius,
+            why: RoomReason::RunsIntoMaterial,
+            said: None,
+            at: None,
+            face: None,
+        }
+        .is_no_room());
+        assert!(!Error::TooLarge {
+            size: 1.0,
+            kind: FitKind::Radius,
+            at: None,
+            face: None,
+            why: Some(RoomReason::RunsIntoMaterial),
+            builds: false,
+            below: None,
+        }
+        .is_no_room());
+        assert!(!Error::WallLeavesNoRoom {
+            wall: 2.0,
+            needs: 3.0,
+            deepest: None,
+            unproved: false,
+        }
+        .is_no_room());
     }
 
     /// A variant that carries the kernel's kind has that kind's remedy, whatever the kind.
