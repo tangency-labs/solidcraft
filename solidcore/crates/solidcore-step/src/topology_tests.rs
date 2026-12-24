@@ -3307,6 +3307,191 @@ fn a_quarter_elbow_gets_a_seam_round_the_axis() {
     assert!((t1 - t0 - std::f64::consts::FRAC_PI_2).abs() < 1e-9, "{t0} {t1}");
 }
 
+/// A quarter elbow (ring radius 10, tube radius 6, from u = π/2 to π) with a branch of radius 3
+/// entering it at the outside of the bend, along −x about the line y = 10, z = 0, to a flat end at
+/// x = −20. The end circles' vertices are at the tube angles `start` and `end`.
+fn branched_elbow(start: f64, end: f64) -> p21::Exchange {
+    use std::f64::consts::TAU;
+    let mut w = W::default();
+    let ring = |w: &mut W, c: V, n: V, x: V, at: V| {
+        let v = w.vertex(at);
+        let k = w.circle(c, n, x, 6.0);
+        w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"))
+    };
+    let (s, c) = (det::sin(start), det::cos(start));
+    let a = ring(&mut w, [-10.0, 0.0, 0.0], [0.0, -1.0, 0.0], [-c, 0.0, s], [-10.0 - 6.0 * c, 0.0, 6.0 * s]);
+    let (s, c) = (det::sin(end), det::cos(end));
+    let e = ring(&mut w, [0.0, 10.0, 0.0], [1.0, 0.0, 0.0], [0.0, c, s], [0.0, 10.0 + 6.0 * c, 6.0 * s]);
+    // Where the branch meets the torus: y = 10 + 3 cos t, z = 3 sin t, and on the torus's outer
+    // half x = −√((10 + √(36 − z²))² − y²). Written as cubic Hermite pieces, each off the curve
+    // by less than a millionth of a millimetre.
+    let at = |t: f64| {
+        let (y, z) = (10.0 + 3.0 * det::cos(t), 3.0 * det::sin(t));
+        let across = (36.0 - z * z).sqrt();
+        let x = -((10.0 + across) * (10.0 + across) - y * y).sqrt();
+        let (dy, dz) = (-z, y - 10.0);
+        let dx = ((10.0 + across) * (-z * dz / across) - y * dy) / x;
+        ([x, y, z], [dx, dy, dz])
+    };
+    const PIECES: u32 = 96;
+    let h = TAU / f64::from(PIECES);
+    let mut poles = vec![at(0.0).0];
+    let mut knots = Vec::new();
+    for i in 0..PIECES {
+        let (p, dp) = at(f64::from(i) * h);
+        let (q, dq) = at(f64::from((i + 1) % PIECES) * h);
+        poles.push([0, 1, 2].map(|k| p[k] + h / 3.0 * dp[k]));
+        poles.push([0, 1, 2].map(|k| q[k] - h / 3.0 * dq[k]));
+        knots.push(real(f64::from(i) * h));
+    }
+    poles.push(at(0.0).0);
+    knots.push(real(TAU));
+    let v = w.vertex(at(0.0).0);
+    let poles: Vec<u64> = poles.into_iter().map(|p| w.pt(p)).collect();
+    let mults: Vec<&str> = (0..=PIECES).map(|i| if i == 0 || i == PIECES { "4" } else { "2" }).collect();
+    let spline = w.add(format!(
+        "B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.T.,.F.,({}),({}),.UNSPECIFIED.)",
+        list(&poles),
+        mults.join(","),
+        knots.join(",")
+    ));
+    let branch = w.add(format!("EDGE_CURVE('',#{v},#{v},#{spline},.T.)"));
+    let v = w.vertex([-20.0, 10.0, 3.0]);
+    let k = w.circle([-20.0, 10.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 3.0);
+    let cap = w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"));
+    let bound = |w: &mut W, edge: u64, way: bool| {
+        let o = w.oe(edge, way);
+        w.bound(&[o], false, true)
+    };
+    let ax = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let torus = w.add(format!("TOROIDAL_SURFACE('',#{ax},10.,6.)"));
+    let bounds = [bound(&mut w, a, false), bound(&mut w, branch, true), bound(&mut w, e, false)];
+    let tube = w.face(&bounds, torus, true);
+    let p0 = w.plane([-10.0, 0.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+    let b0 = bound(&mut w, a, true);
+    let d0 = w.face(&[b0], p0, true);
+    let p1 = w.plane([0.0, 10.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let b1 = bound(&mut w, e, true);
+    let d1 = w.face(&[b1], p1, true);
+    let ax = w.axis([-20.0, 10.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{ax},3.)"));
+    let bounds = [bound(&mut w, branch, false), bound(&mut w, cap, false)];
+    let pipe = w.face(&bounds, cylinder, true);
+    let p2 = w.plane([-20.0, 10.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let b2 = bound(&mut w, cap, true);
+    let d2 = w.face(&[b2], p2, true);
+    let shell = closed_shell(&mut w, &[tube, d0, d1, pipe, d2]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('pipe',#{shell})"));
+    w.file_with_uncertainty(&[solid], 1e-5)
+}
+
+/// A torus face's seam round its axis stays off the holes in it, wherever its end circles start:
+/// the branch's hole takes the tube angles within π/6 of the outside of the bend (3 = 6 sin π/6).
+///
+/// The volume is the quarter torus, (π/2)·10·π·6² = 180π², and the branch outside it: over the
+/// branch's section, y = 10 + a and z = b with a² + b² ≤ 9, the length from x = −20 to the torus,
+/// 20 − √((10 + √(36 − b²))² − (10 + a)²). Summed below at midpoints with a = 3 sin α, which
+/// keeps the integrand smooth to the disk's rim.
+#[test]
+fn a_torus_seam_stays_off_a_branch_at_the_outside_of_the_bend() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    const STEPS: u32 = 400;
+    let mut outside = 0.0;
+    for i in 0..STEPS {
+        let alpha = -FRAC_PI_2 + (f64::from(i) + 0.5) * PI / f64::from(STEPS);
+        let (a, half) = (3.0 * det::sin(alpha), 3.0 * det::cos(alpha));
+        let mut column = 0.0;
+        for j in 0..STEPS {
+            let b = -half + (f64::from(j) + 0.5) * 2.0 * half / f64::from(STEPS);
+            let across = 10.0 + (36.0 - b * b).sqrt();
+            column += 20.0 - (across * across - (10.0 + a) * (10.0 + a)).sqrt();
+        }
+        // da = half dα, db = 2 half / STEPS.
+        outside += column * (2.0 * half / f64::from(STEPS)) * half * (PI / f64::from(STEPS));
+    }
+    let volume = 180.0 * PI * PI + outside;
+    // Degrees round the tube, 0 the outside of the bend: the circles start there (the first
+    // two inside the hole's angles), a quarter turn off, inside the bend, and one of each.
+    for (start, end) in [(0.0, 0.0), (20.0, -25.0), (90.0, 90.0), (180.0, 180.0), (0.0, 90.0), (0.0, 180.0)] {
+        let ex = branched_elbow(f64::to_radians(start), f64::to_radians(end));
+        let r = read_solids(&ex);
+        assert!(r.failures.is_empty(), "{start} {end}: {:?}", r.failures);
+        let s = r.solids.into_iter().next().unwrap();
+        assert!(!s.sheet && s.brep.faces.len() == 5, "{start} {end}: {:?}", s.notes);
+        solidcore_ops::record_check::validate(&s.brep).unwrap();
+        solidcore_ops::record_check::agreement(&s.brep).unwrap();
+        let (measured, check) = volume_and_check(&s);
+        assert!(check.is_valid(), "{start} {end}: {check}");
+        assert!((measured - volume).abs() < 1e-3, "{start} {end}: {measured} vs {volume}");
+    }
+}
+
+/// A torus band (ring radius 10, tube radius 6) between the tube circle at u = 90° and a rim
+/// that runs round the tube at u = 170°, save from v = 0 to 90°, where it steps back to 150°
+/// along the circles about the axis at those two tube angles. The vertices at (170°, 0) and
+/// (90°, 0) line up, but a seam between them runs along the step: it starts at u = 150° instead.
+///
+/// The area is r ∫∫ (R + r cos v) du dv: the whole band, 6 · (4π/9) · 20π, less the step's
+/// 6 · (π/9) · ∫₀^(π/2) (10 + 6 cos v) dv = 6 · (π/9) · (5π + 6), which is 50π² − 4π.
+#[test]
+fn a_torus_seam_does_not_run_along_a_step_in_its_rim() {
+    use std::f64::consts::PI;
+    let at = |u: f64, v: f64| {
+        let (u, v) = (u.to_radians(), v.to_radians());
+        let across = 10.0 + 6.0 * det::cos(v);
+        [across * det::cos(u), across * det::sin(u), 6.0 * det::sin(v)]
+    };
+    let mut w = W::default();
+    // The circle round the tube at longitude `u`, and the circle about the axis at tube angle
+    // `v`, each growing with its own angle.
+    let tube = |w: &mut W, u: f64, a: u64, b: u64| {
+        let (s, c) = (det::sin(u.to_radians()), det::cos(u.to_radians()));
+        let k = w.circle([10.0 * c, 10.0 * s, 0.0], [s, -c, 0.0], [c, s, 0.0], 6.0);
+        w.add(format!("EDGE_CURVE('',#{a},#{b},#{k},.T.)"))
+    };
+    let ring = |w: &mut W, v: f64, a: u64, b: u64| {
+        let v = v.to_radians();
+        let k = w.circle([0.0, 0.0, 6.0 * det::sin(v)], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 10.0 + 6.0 * det::cos(v));
+        w.add(format!("EDGE_CURVE('',#{a},#{b},#{k},.T.)"))
+    };
+    let [p, q, m, n, o, f, g] =
+        [(170.0, 0.0), (150.0, 0.0), (150.0, 45.0), (150.0, 90.0), (170.0, 90.0), (90.0, 0.0), (90.0, 45.0)].map(|(u, v)| w.vertex(at(u, v)));
+    let step_low = ring(&mut w, 0.0, q, p);
+    let low = tube(&mut w, 150.0, q, m);
+    let high = tube(&mut w, 150.0, m, n);
+    let step_high = ring(&mut w, 90.0, n, o);
+    let rest = tube(&mut w, 170.0, o, p);
+    let first = tube(&mut w, 90.0, f, g);
+    let second = tube(&mut w, 90.0, g, f);
+    let rim: Vec<u64> = [(step_low, false), (low, true), (high, true), (step_high, true), (rest, true)].map(|(e, way)| w.oe(e, way)).to_vec();
+    let other: Vec<u64> = [second, first].map(|e| w.oe(e, false)).to_vec();
+    // The second circle's use starts at f, at v = 0.
+    let bounds = [w.bound(&rim, true, true), w.bound(&other, false, true)];
+    let ax = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let torus = w.add(format!("TOROIDAL_SURFACE('',#{ax},10.,6.)"));
+    let face = w.face(&bounds, torus, true);
+    let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('step',(#{open}))"));
+    let s = one_solid(&w.file_with_uncertainty(&[model], 1e-5));
+    // The seam: the one edge turning more than 30° about the axis, from u = 150° to 90°.
+    let turns: Vec<f64> = s
+        .brep
+        .edges
+        .iter()
+        .map(|e| {
+            let [a, b] = e.vertices.map(|v| s.brep.vertices[v as usize].point);
+            (det::atan2(a[1], a[0]) - det::atan2(b[1], b[0])).abs().to_degrees()
+        })
+        .filter(|turn| *turn > 30.0)
+        .collect();
+    let [turn] = turns.as_slice() else { panic!("{turns:?}") };
+    assert!((turn - 60.0).abs() < 1e-6, "{turn}");
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+    let area = body.mass_properties(1e-9).unwrap().area;
+    let exact = 50.0 * PI * PI - 4.0 * PI;
+    assert!((area - exact).abs() < 1e-6 * exact, "{area} vs {exact}");
+}
+
 /// A tube of radius 1.8 swept down the z axis from z = 15, round a corner of radius 2.5 at the
 /// origin, and on along `leg` in the xy plane, written as a sweep writes it: a cylinder, the bend
 /// on a torus, a cylinder and two end disks, each round face with one seam. The seams line up

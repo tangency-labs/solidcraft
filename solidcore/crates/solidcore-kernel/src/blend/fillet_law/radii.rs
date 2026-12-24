@@ -117,16 +117,21 @@ impl FilletLaw {
         // joined curve's parameter and as smooth along it as its own curve
         let mut lengths = Vec::new();
         let (mut stretch, mut exit_speed) = (1.0, None);
+        // a chain was refused before #32976 where an edge's own curve cannot be measured without
+        // its edge's tolerance
+        let mut short_proof = false;
         for &(i, reversed) in &path {
             let Some(&e) = edges.get(i) else {
                 return Ok(None);
             };
-            let curve =
-                b.edge(e)?.curve.as_ref().ok_or_else(|| {
-                    SolidError::invalid_input(OP_CHAIN, "an edge without a curve")
-                })?;
+            let curve = topo_edge::evaluation_curve(b, e)?
+                .ok_or_else(|| SolidError::invalid_input(OP_CHAIN, "an edge without a curve"))?;
             let interval = topo_edge::interval(b, e)?;
             let length = curve.length(k, &interval, EFF_ZERO)?;
+            short_proof |= b.edge(e)?.curve.as_ref().is_some_and(|own| {
+                own.length(k, &interval, EFF_ZERO)
+                    .is_err_and(|e| e.is_unported())
+            });
             if !(length.is_finite() && length > k.tolerances.zone_tol_3d) {
                 return Ok(None);
             }
@@ -172,6 +177,7 @@ impl FilletLaw {
             };
             let mut law = Self::of_radii(degree, knots, radii, reversed)?;
             law.edge_map = chain_law_map(from, to, reversed)?;
+            law.short_proof = short_proof;
             if let Some(slot) = laws.get_mut(i) {
                 *slot = Some(law);
             }
@@ -257,8 +263,24 @@ fn chain_path(b: &Brep, edges: &[EdgeId], start: Vec3) -> Result<Option<Vec<(usi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blend::fillet_law::RunOn;
     use crate::geom::extent1d::Extent1d;
     use crate::math::det;
+
+    /// #32976: a law's round is proved as it always was, unless its trace runs on per end or
+    /// its chain was refused before.
+    #[test]
+    fn only_a_round_not_tried_before_is_proved_shortly() {
+        let law = FilletLaw::of_radii(1, &[0.0, 0.0, 1.0, 1.0], &[1.0, 2.0], false).unwrap();
+        assert!(!law.proves_shortly());
+        assert!(!law.clone().with_run_on(RunOn::Held).proves_shortly());
+        assert!(law.clone().with_run_on(RunOn::PerEnd).proves_shortly());
+        let chain = FilletLaw {
+            short_proof: true,
+            ..law
+        };
+        assert!(chain.with_run_on(RunOn::Held).proves_shortly());
+    }
 
     #[test]
     fn chain_radius_maps_reject_collapsed_normalization() {
