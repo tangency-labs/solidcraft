@@ -147,3 +147,107 @@ fn offsets_0_69_0_lost_a_pin_and_a_hole_to_say_so_when_opened() {
         assert!((got - with(feature, 1.0)).abs() < 1e-4, "{name} rebuilt: {got}");
     }
 }
+
+/// The same pins and holes beside the bend of a sheet 3 thick and 20 wide: its upright leg's inner
+/// face moves in, and the bend's inner round [`R`] rolls over them. The leg gains `17 x 20 d`,
+/// the round over the pin or in the hole as in [`with`], and the outer round of 5 stays.
+#[test]
+fn a_bend_that_follows_its_leg_over_a_pin_or_a_hole_keeps_it() {
+    let circle = PI * PIN * PIN;
+    let sheet = 20.0 * (15.0 * 3.0 + 25.0 * 3.0 + PI * (25.0 - R * R) / 4.0);
+    for feature in [Feature::Pin(6.0), Feature::Pin(0.3), Feature::Hole(2.0), Feature::Through] {
+        for d in [-0.6, 0.6, 1.0, 1.4, 1.8] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+            let at = |r: f64| 5.0 - r * 0.5_f64.sqrt();
+            // The plane's second axis points down.
+            run(&mut s, "sketch.line", json!({"points": [[0, -5], [0, -20], [3, -20], [3, -5]]}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": [3, -5], "through": [at(R), -at(R)], "end": [5, -3]}));
+            run(&mut s, "sketch.line", json!({"points": [[5, -3], [30, -3], [30, 0], [5, 0]]}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": [5, 0], "through": [at(5.0), -at(5.0)], "end": [0, -5]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 20, "body_name": "B"}));
+            let (from, height, operation, adds) = match feature {
+                Feature::Pin(h) => (2.0, h + 1.0, "join", circle * h - under_round(OFF - d, h)),
+                Feature::Hole(h) => (3.0 - h, h + 1.0, "cut", -circle * h - under_round(OFF - d, f64::MAX)),
+                Feature::Through => (-1.0, 5.0, "cut", -circle * 3.0 - under_round(OFF - d, f64::MAX)),
+            };
+            let cylinder = json!({"radius": PIN, "height": height, "base": [3.0 + OFF, 10, from], "axis": [0, 0, 1], "operation": operation});
+            run(&mut s, "solid.cylinder", cylinder);
+            run(&mut s, "solid.offset_face", json!({"faces": [[3, 5, 15]], "distance": d}));
+            let (got, want) = (volume(&mut s), sheet + 340.0 * d + adds);
+            assert!((got - want).abs() < 1e-4, "{feature:?} at {d}: {got} against {want}");
+        }
+    }
+}
+
+/// A boss whose sharp sides the moved edge crosses keeps its whole length and the round on its top
+/// edge, though the edge passes the round too (#38858): a square boss 10 x 10 x 8 on the side of a
+/// block 40 x 40 x 20, that edge rounded 2, the block's top moved in; and one on the top, the edge
+/// facing the side rounded 1.5, that side moved in. A round adds 10 r^2 (1 - pi/4), the move takes
+/// the block's 40 x 40 or 40 x 20 by its distance.
+#[test]
+fn a_square_boss_keeps_its_rounded_edge_past_the_moved_face() {
+    for (corner, edge, r, face, d, area) in [
+        ([40, 15, 8], [40, 20, 16], 2.0, [5, 5, 20], -3.0, 1600.0),
+        ([40, 15, 8], [40, 20, 16], 2.0, [5, 5, 20], -7.0, 1600.0),
+        ([27, 15, 20], [37, 20, 20], 1.5, [40, 5, 5], -4.0, 800.0),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 20, "operation": "new", "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"corner": corner, "length": 10, "width": 10, "height": 8, "operation": "join"}));
+        run(&mut s, "solid.fillet", json!({"edges": [edge], "radius": r}));
+        run(&mut s, "solid.offset_face", json!({"faces": [face], "distance": d}));
+        let want = 32000.0 + 800.0 + 10.0 * r * r * (1.0 - PI / 4.0) + area * d;
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-5, "{face:?} by {d}: {got} against {want}");
+    }
+}
+
+/// #38858: a ball of radius 38.22 cut flat at z = 3.602, a leg of radius 3.324 joined to its side,
+/// the leg's foot rounded 4.585 or left sharp, the flat moved by `d`. While the round stays below the
+/// flat's edge, or with no round, the move adds or takes the ball's slice between the two heights,
+/// the integral of pi (38.22^2 - z^2): a sharp leg the flat's edge passes keeps its whole length
+/// outside the ball. A round whose rail the edge would cross is tangent to the ball there: left whole
+/// over a sliver of the ball, it thinned to nothing along the rail. The flat has to cut it, which isn't
+/// built, so the move is refused, says what to do, and the part stays as it was.
+#[test]
+fn a_flat_moved_past_the_round_of_a_leg_beside_it_is_refused() {
+    let (ball, flat) = (38.22, 3.602);
+    let slice = |d: f64| {
+        let under = |z: f64| PI * (ball * ball * z - z * z * z / 3.0);
+        under(flat + d) - under(flat)
+    };
+    for (rounded, d, builds) in [
+        (true, 1.0, true),
+        (true, -2.0, true),
+        (true, -3.6, false),
+        (true, -5.0, false),
+        (true, -6.138, false),
+        (false, -6.138, true),
+        (false, -8.0, true),
+        (false, -13.0, true),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": ball, "operation": "new", "body_name": "A"}));
+        let corner = [-76.44, -76.44, flat];
+        run(&mut s, "solid.box", json!({"corner": corner, "length": 152.88, "width": 152.88, "height": 152.88, "operation": "cut"}));
+        let base = [0.0, 33.661178523596234, -6.480624863934073];
+        run(&mut s, "solid.cylinder", json!({"base": base, "axis": "Y", "radius": 3.324, "height": 40.483, "operation": "join"}));
+        if rounded {
+            run(&mut s, "solid.fillet", json!({"edges": [[0, 38.08942267176536, -3.1566248639340735]], "radius": 4.585}));
+        }
+        let before = volume(&mut s);
+        let moved = s.execute("solid.offset_face", &json!({"faces": [[0, -7.644, flat]], "distance": d}));
+        let want = if builds {
+            moved.unwrap_or_else(|e| panic!("rounded {rounded} by {d}: {e}"));
+            before + slice(d)
+        } else {
+            let e = moved.unwrap_err().to_string();
+            assert!(e.contains("a round beside the moved face would run on past its edge"), "by {d}: {e}");
+            before
+        };
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-4, "rounded {rounded} by {d}: {got} against {want}");
+    }
+}
