@@ -1,13 +1,21 @@
 //! The second moments of area of a flat face (#37691), from its exact boundary with its holes, never
 //! from the display mesh. The integrals are the ones the frame profiles' section properties use.
 
+use cad_geom::frame::z_frame;
+use cad_geom::vector::{angle_between, parallel_sense};
 use cad_values::{Plane, Vec3};
 use solidcraft_doc::ModelBody;
+use solidcraft_geom::prelude::*;
+use solidcraft_kernel::BoolOp;
 
 use crate::schema::inspect::AreaMoments;
 
-/// How far from square to the face's normal a picked line may run and still set the X axis.
+/// How far (radians) from square to the face's normal a picked line may run and still set the X axis.
 const IN_PLANE: f64 = 1e-6;
+/// The angle (degrees) to the world's X within which a face counts as square to it.
+const SQUARE_TO_X_DEG: f64 = 1e-4;
+/// The squared length under which a vector has no direction.
+const NO_LENGTH_SQ: f64 = 1e-24;
 
 /// The second moments of area of faces `faces` of `body`, pieces of one flat face, about axes
 /// through its centroid. The X axis runs along `along`, else along the world's X as seen on the
@@ -18,52 +26,50 @@ pub(super) fn of_face(body: &ModelBody, faces: &[usize], along: Option<Vec3>) ->
         return None;
     }
     let flat = body.body.planar_face(*faces.first()?)?;
-    let normal = flat.normal().normalized()?;
-    let x = match along {
-        Some(line) => line.normalized().filter(|d| d.dot(normal).abs() <= IN_PLANE)?,
-        None if normal.x.abs() < 1.0 - 1e-9 => Vec3::X,
-        None => Vec3::Y,
+    let tolerance = solidcraft_kernel::affine::zone_tolerance_for_size(body.body.exact_bounds().ok()?.diagonal());
+    let on = |plane: &Plane| solidcraft_kernel::planar_faces_on(&body.body, plane, tolerance).ok();
+    let outward: [f64; 3] = on(&flat)?.into_iter().find(|f| faces.contains(&f.face))?.outward.into();
+    let x: [f64; 3] = match along {
+        Some(line) => {
+            let angle = angle_between(line.into(), outward, NO_LENGTH_SQ)?;
+            if (angle - std::f64::consts::FRAC_PI_2).abs() > IN_PLANE {
+                return None;
+            }
+            line.into()
+        }
+        None if parallel_sense(outward, Vec3::X.into(), SQUARE_TO_X_DEG, NO_LENGTH_SQ).0 => Vec3::Y.into(),
+        None => Vec3::X.into(),
     };
-    let bounds = body.body.exact_bounds().ok()?;
-    let tolerance = solidcraft_kernel::affine::zone_tolerance_for_size((bounds.max - bounds.min).len());
-    // The plane's origin beside the face, so that a face far from the world's origin keeps its digits.
-    let near = (bounds.max + bounds.min) * 0.5;
-    let at = near - normal * (near - flat.origin).dot(normal);
-    // The Y axis turns left from X as the face is seen from outside.
-    let axes = |normal: Vec3| {
-        let x = (x - normal * x.dot(normal)).normalized()?;
-        Plane::new(at, x, normal.cross(x))
+    // Seen from outside the body, the Y axis turns left from X.
+    let [x, y, _] = z_frame(outward, Some(x)).ok()?;
+    let section = |origin: Vec3| {
+        let plane = Plane { origin, x: x.into(), y: y.into() };
+        let found: Vec<_> = on(&plane)?.into_iter().filter(|f| faces.contains(&f.face)).collect();
+        if found.len() != faces.len() {
+            return None;
+        }
+        let mut whole = Vec::new();
+        for piece in found {
+            whole = if whole.is_empty() {
+                piece.regions
+            } else {
+                solidcraft_kernel::planar_regions_boolean(&whole, &piece.regions, BoolOp::Union, tolerance).ok()?
+            };
+        }
+        let [region] = whole.as_slice() else { return None };
+        let section = solidcraft_doc::frame::section(region);
+        Some((section, plane.to_world(section.centroid.into())))
     };
-    let read = |plane: &Plane| -> Option<Vec<_>> {
-        let found: Vec<_> =
-            solidcraft_kernel::planar_faces_on(&body.body, plane, tolerance).ok()?.into_iter().filter(|f| faces.contains(&f.face)).collect();
-        (found.len() == faces.len()).then_some(found)
-    };
-    let mut plane = axes(normal)?;
-    let mut found = read(&plane)?;
-    if found.first()?.outward.dot(normal) < 0.0 {
-        plane = axes(-normal)?;
-        found = read(&plane)?;
-    }
-    let parts: Vec<_> = found.iter().flat_map(|f| &f.regions).map(solidcraft_doc::frame::section).collect();
-    let area: f64 = parts.iter().map(|p| p.area).sum();
-    let mean = |k: fn([f64; 2]) -> f64| parts.iter().map(|p| p.area * k(p.centroid)).sum::<f64>() / area;
-    let (cx, cy) = (mean(|[x, _]| x), mean(|[_, y]| y));
-    let (mut ixx, mut iyy, mut ixy) = (0.0, 0.0, 0.0);
-    for p in &parts {
-        let [x, y] = p.centroid;
-        let (dx, dy) = (x - cx, y - cy);
-        ixx += p.ixx + p.area * dy * dy;
-        iyy += p.iyy + p.area * dx * dx;
-        ixy += p.ixy + p.area * dx * dy;
-    }
-    let centroid = plane.origin + plane.x * cx + plane.y * cy;
-    (area > 0.0 && [ixx, iyy, ixy].iter().all(|v| v.is_finite()) && centroid.is_finite()).then(|| AreaMoments {
+    // Again from the centroid: the figures of a face far from its plane's origin keep their digits.
+    let (_, near) = section(flat.origin)?;
+    let (section, centroid) = section(near)?;
+    let figures = [section.ixx, section.iyy, section.ixy];
+    (section.area > 0.0 && centroid.is_finite() && figures.iter().all(|v| v.is_finite())).then(|| AreaMoments {
         centroid: centroid.into(),
-        x_axis: plane.x.into(),
-        y_axis: plane.y.into(),
-        ixx_mm4: ixx,
-        iyy_mm4: iyy,
-        ixy_mm4: ixy,
+        x_axis: x,
+        y_axis: y,
+        ixx_mm4: section.ixx,
+        iyy_mm4: section.iyy,
+        ixy_mm4: section.ixy,
     })
 }
