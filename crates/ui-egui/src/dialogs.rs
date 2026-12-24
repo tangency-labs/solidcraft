@@ -11129,6 +11129,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
     crate::dialogs_new_component::apply(app, d, &mut cmds)?;
     for (command, params) in &mut cmds {
         crate::sketch_tools::projection_policy(app, command, params);
+        crate::sketch_palette::construction_policy(app, command, params);
     }
     exact_regions(d, &mut cmds);
     crate::op_auto::scope_targets(app, d, &mut cmds)?;
@@ -14098,6 +14099,12 @@ pub(crate) fn face_sel(s: &Session, p0: Vec3) -> Option<Sel> {
 pub(crate) fn face_sel_shown(s: &Session, p0: Vec3) -> Option<Sel> {
     let _world = WorldRefill::start();
     face_sel(s, p0)
+}
+
+/// [`face_sel_shown`], on the body called `body` only.
+pub(crate) fn face_sel_shown_on(s: &Session, body: &str, p0: Vec3) -> Option<Sel> {
+    let _world = WorldRefill::start();
+    face_sel_on(s, Some(body), p0)
 }
 
 /// [`face_sel`], searching only the body called `only` when given (a pick saved on that body).

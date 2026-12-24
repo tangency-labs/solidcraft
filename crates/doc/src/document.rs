@@ -4639,6 +4639,11 @@ pub enum FeatureKind {
         /// The round's cross-section: circular (the default), by chord, or curvature-continuous.
         #[serde(default, skip_serializing_if = "SurfaceFilletType::is_default")]
         section: SurfaceFilletType,
+        /// Where `a` and `b` keep their points (#37978): set, each in the frame of the body it lies
+        /// on; unset, as designs saved before it keep them, in the frame of the feature's component,
+        /// and both are read in the first surface's frame, as those designs were built.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        picks_on_bodies: bool,
     },
     /// A chamfer between two surface bodies (#769): as [`FeatureKind::SurfaceFillet`], the two
     /// surfaces cut each other where they meet and the seam between them is bevelled `distance`
@@ -4664,6 +4669,9 @@ pub enum FeatureKind {
         trim: FilletTrim,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend: bool,
+        /// As [`FeatureKind::SurfaceFillet`]'s.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        picks_on_bodies: bool,
     },
     Move {
         bodies: Vec<BodyName>,
@@ -7201,7 +7209,9 @@ pub struct Feature {
     pub least_face_piece_order: bool,
     /// Which piece keeps a body's name when this cut splits it (#29302): the id of the feature that
     /// made the body and the least name of the faces the cut made on that piece
-    /// (`lineage::order_lumps`), saved as `[[id, name]]`. `Some([])` on a cut made since then until
+    /// (`lineage::order_lumps`), saved as `[[id, name]]`. A join, pattern, or mirror that keeps
+    /// touching pieces apart records it too (#37253), with the name of a face the body had that
+    /// only that piece holds. `Some([])` on a cut made since then until
     /// it first splits a body. If it then splits one body, its largest piece keeps the name, and the
     /// next command that pins body names (not a drag or deferred evaluation) stores its key here,
     /// after which the name stays on that piece; a cut whose one split body cannot be measured
@@ -7209,6 +7219,8 @@ pub struct Feature {
     /// several bodies one feature made, the record becomes `None`. `None` on older cuts and other
     /// features too. Those, and a body split only after the record was stored, have their pieces
     /// ordered by their faces alone.
+    /// A join an older build made has it stored as its design opens, where the saved bodies tell
+    /// which piece kept the name (#37253).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_kept_by: Option<Vec<(u64, String)>>,
     /// A Frame Member's tube faces are named by the section segment or cap each was built from
@@ -7950,6 +7962,10 @@ pub struct Document {
     /// ignored by equality.
     #[serde(skip)]
     pub faces_renumbered: bool,
+    /// An older build saved this design, and may have named the pieces a join split a body into otherwise
+    /// than this one (#37253): the open compares them with its saved bodies. Never saved; ignored by equality.
+    #[serde(skip)]
+    pub pieces_named_before: bool,
     /// Process-local log of simultaneous body renames leading to this design; ignored by equality.
     #[serde(skip)]
     pub body_name_log: BodyNameLog,
@@ -8763,6 +8779,7 @@ impl Document {
         Document {
             load_warnings: Vec::new(),
             faces_renumbered: false,
+            pieces_named_before: false,
             body_name_log: BodyNameLog::default(),
             newer_file: None,
             container_generator: None,
@@ -9248,6 +9265,7 @@ impl Document {
         let Document {
             load_warnings,
             faces_renumbered: _,
+            pieces_named_before: _,
             // which parts the built beads touch: read from the beads, never an edit
             weld_touches: _,
             body_name_log: _,
