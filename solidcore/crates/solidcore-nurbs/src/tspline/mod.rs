@@ -61,6 +61,7 @@ pub mod sheet;
 pub mod star;
 mod star_atlas;
 pub mod start;
+pub mod unfold;
 mod weight;
 
 pub use atlas::{AddedLine, ChartDef, Join, MAX_CHARTS, MAX_POINTS, MAX_VALENCE};

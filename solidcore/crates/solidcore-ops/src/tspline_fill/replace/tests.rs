@@ -23,6 +23,7 @@ use crate::body::{make_box, make_cylinder};
 use crate::boolean::{boolean, BooleanOp};
 use crate::history::{Change, FaceOrigin};
 use crate::sweep::{extrude, Curve as Profile, DraftCorner};
+use crate::tspline_fill::tests::assert_covers;
 use crate::tspline_sheet::sheet_record;
 use solidcore_record::brep::Surface;
 use std::f64::consts::PI;
@@ -291,12 +292,14 @@ fn a_plate_top_round_a_hole_is_replaced_by_a_ring() {
     );
 }
 
-/// A flat face with a hole, replaced as it was, that the ring's cage doubles back over in its own
-/// plane: a prism on an irregular hexagon, 160 high, with a hole of radius 32 through it, its top
-/// replaced at the old face's orders on 4 spans. It lies in the plane, closes the solid and meets its
-/// neighbours, so only the sheet's own turning over tells of it, and it is told, on the top.
+/// A flat face with a hole whose smooth ring doubles back in its own plane: a prism on an irregular
+/// hexagon, 160 high, with a hole of radius 32 through it, its top replaced on 4 spans. At the old
+/// face's orders, by position, the start is opened and the new top covers the old one once: the
+/// hexagon's area less 32²π. At Curvature the walls pull the sheet out of the plane, where nothing opens
+/// it, and it turns over. It closes the solid and meets its neighbours, so only its own turning over
+/// tells of it, and it is told.
 #[test]
-fn a_flat_ring_that_doubles_back_is_told() {
+fn a_flat_ring_is_covered_once_or_told_to_double_back() {
     crate::test_corpus::rig_fixes();
     let at = [
         [162.6854, -20.2193],
@@ -329,14 +332,24 @@ fn a_flat_ring_that_doubles_back_is_told() {
     let rec = body.to_record().unwrap().0;
     let top = faces_where(&rec, |p| (p[2] - 160.0).abs() < 1e-9);
     assert_eq!(top.len(), 1, "the prism's top");
-    let made = replace(&ReplaceFace {
-        spans: 4,
-        ..replacing(&body, top[0])
-    })
-    .unwrap();
-    let over = made.fill.filled.sheet.turned_over;
-    assert!(
-        over.is_some_and(|p| (p[2] - 160.0).abs() < 1e-6),
-        "{over:?}"
-    );
+    let on = |order: Option<usize>| {
+        let face = ReplaceFace {
+            spans: 4,
+            order,
+            ..replacing(&body, top[0])
+        };
+        replace(&face).unwrap().fill
+    };
+    let made = on(None);
+    assert_eq!(made.filled.sheet.turned_over, None);
+    let twice: f64 = (0..at.len())
+        .map(|i| {
+            let ([x0, y0], [x1, y1]) = (at[i], at[(i + 1) % at.len()]);
+            x0 * y1 - x1 * y0
+        })
+        .sum();
+    let area = twice / 2.0 - 1024.0 * PI;
+    assert_covers(&made, body.tolerance().unwrap(), area);
+    let over = on(Some(2)).filled.sheet.turned_over;
+    assert!(over.is_some(), "a sheet that turns over is not told");
 }

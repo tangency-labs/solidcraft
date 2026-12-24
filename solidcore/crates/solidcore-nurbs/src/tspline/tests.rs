@@ -1,3 +1,5 @@
+use super::start::Role;
+use super::unfold::RimPlace;
 use super::*;
 
 /// A small deterministic generator (a 64-bit LCG), for reproducible random surfaces.
@@ -3198,4 +3200,73 @@ fn a_ring_merge_after_a_move_drops_the_moved_point() {
     let merged = moved.merge_squares_in(&[(0, [0.25, 0.25])]).unwrap();
     assert_eq!(merged.chart_defs(), base.chart_defs());
     assert_eq!(merged.homogeneous(), base.homogeneous());
+}
+
+/// The start of a rectangle 100 × 60 of 8 × 6 squares with a V notch in its top side, `depth` of the
+/// way down at x = 50 and 50 wide, its outline held, with its roles; the plane is turned by `turn`.
+fn notched_start(depth: f64, turn: fn(Vec3) -> Vec3) -> (TSpline, Vec<Role>) {
+    let flat = cage([8, 6]);
+    let points: Vec<Vec3> = flat
+        .points()
+        .iter()
+        .map(|p| {
+            let down = depth * (1.0 - (p.x - 50.0).abs() / 25.0).max(0.0);
+            turn(Vec3::new(p.x, p.y * (1.0 - down), 0.0))
+        })
+        .collect();
+    let notched = TSpline::new(flat.mesh().clone(), [3, 3], &points, &flat.weights()).unwrap();
+    let mut held = notched.frame_vertices();
+    for side in Side::ALL {
+        for c in notched.side_columns(0, side).unwrap() {
+            held[c.edge] = true;
+        }
+    }
+    let roles = notched.locked_roles(&held).unwrap();
+    (notched.start_solve(&roles).unwrap(), roles)
+}
+
+/// The least of `n · (S_s × S_t)` over 33 × 33 places.
+fn least_turn(ts: &TSpline, n: Vec3) -> f64 {
+    grid_params(ts.domain(), 32)
+        .into_iter()
+        .map(|(s, t)| {
+            let [_, ds, dt] = ts.derivs(s, t).unwrap();
+            n.dot(ds.cross(dt))
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// A flat start that folds is opened: round a deep notch, where the smooth start runs out over
+/// the outline, it is given back with no fold, its held points where they were, and in
+/// its plane, whether that is x and y or a tilted one. A shallow notch has no fold, and
+/// one with a point raised off its plane is not flat: both are left alone, as is a fold when the
+/// caller cancels.
+#[test]
+fn a_flat_start_that_folds_is_opened_in_its_plane() {
+    // 3-4-5 turns about x, then z
+    let tilt = |p: Vec3| {
+        let q = Vec3::new(p.x, 0.6 * p.y - 0.8 * p.z, 0.8 * p.y + 0.6 * p.z);
+        Vec3::new(0.8 * q.x - 0.6 * q.y, 0.6 * q.x + 0.8 * q.y, q.z)
+    };
+    let (none, go) = (|_: RimPlace| None, || false);
+    for turn in [(|p| p) as fn(Vec3) -> Vec3, tilt] {
+        let n = turn(Vec3::new(0.0, 0.0, 1.0));
+        let (start, roles) = notched_start(0.9, turn);
+        assert!(least_turn(&start, n) < 0.0, "the start does not fold");
+        let open = start.unfolded(&roles, 1e-9, &none, &go).unwrap().unwrap();
+        assert!(least_turn(&open, n) > 0.0, "still folded");
+        for ((a, b), r) in start.points().iter().zip(open.points()).zip(&roles) {
+            assert!(n.dot(b).abs() < 1e-9, "{b:?} left the plane");
+            assert!(*r == Role::Free || *a == b, "a held point moved");
+        }
+        assert_eq!(start.unfolded(&roles, 1e-9, &none, &|| true).unwrap(), None);
+
+        let (gentle, roles) = notched_start(0.2, turn);
+        assert!(least_turn(&gentle, n) > 0.0);
+        assert_eq!(gentle.unfolded(&roles, 1e-9, &none, &go).unwrap(), None);
+    }
+    let (start, roles) = notched_start(0.9, |p| p);
+    let k = roles.iter().position(|r| *r == Role::Free).unwrap();
+    let raised = lifted(&start, k, Vec3::new(0.0, 0.0, 1.0));
+    assert_eq!(raised.unfolded(&roles, 1e-9, &none, &go).unwrap(), None);
 }

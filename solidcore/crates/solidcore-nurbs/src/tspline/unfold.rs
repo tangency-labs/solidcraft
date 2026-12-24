@@ -1,0 +1,746 @@
+//! A flat start without folds: the free points of a cage whose sheet lies in a plane, moved in that
+//! plane until the sheet nowhere doubles back over itself.
+//!
+//! # Why
+//!
+//! The start (`start` module) minimises the squared discrete Laplacian. That is smooth, but nothing
+//! in it keeps a square from being turned over, and in an L or round a hole near a side the grid's
+//! lines cross: the sheet runs back over itself inside its own plane. Its rim, its seams and the
+//! volume behind it are all right, and only its area is too large.
+//!
+//! # When
+//!
+//! [`TSpline::unfolded`] takes the solved start, its sides' edge rows held. A sheet that is not flat
+//! (a point further from its plane than the caller's tolerance) or that has no fold (the check
+//! below) is left alone, so a start that is good stays the start, bit for bit. The plane goes through the points' mean along the
+//! sheet's vector area, `∫ S_s × S_t`, which only the rim decides, folded or not.
+//!
+//! # The energy
+//!
+//! In the plane, with `J = [S_s, S_t]` scaled so that the sheet's mean Jacobian determinant is 1,
+//!
+//! `F(P) = Σ_i w_i (|J|² + λ (D² + 1)) / χ_ε(D)`, `D = det J`, `χ_ε(D) = (D + √(ε² + D²)) / 2`,
+//!
+//! over `STATIONS²` Gauss–Lobatto points of every cage square, its sides included (`w_i` the point's
+//! share of the parameters' area). At `ε = 0` the first term is the mean ratio, least where the grid's squares are square
+//! and infinite where one is flat, and the second, weighed [`AREA`], keeps their sizes even. With
+//! `ε > 0` it is finite on a folded sheet too, and falls as the fold opens (Garanzha, Kaporin,
+//! Kudryavtseva, Protais, Ray and Sokolov, *Foldover-free maps in 50 lines of code*, ACM ToG 40(4),
+//! 2021, written here from the paper's formulas). `ε` is taken down after every step by the paper's
+//! rule, from the least `D` and the step's gain.
+//!
+//! The unknowns are the start's free points, two coordinates each; held points stay and following
+//! points follow (`Role`), so what the start promises at the rim holds here. `J` is linear in them
+//! (`correspondence`'s rows, differentiated).
+//!
+//! # The rim made exact
+//!
+//! The attachment does not leave the cage's own edge on the sheet. Along a side joined by position
+//! it puts the rim itself in the edge's place and keeps the rows behind (the kernel's `exact_side`),
+//! which adds `(1 − x)³ (C(v) − S(v))` over the first square across, `x` from 0 at the side to 1, `C`
+//! the rim and `S` the cage's edge. The two differ where the rim turns a corner the cage's smooth edge
+//! rounds, as at an L's inner corner, by enough to fold a square that is open in the cage. The caller
+//! gives `C` ([`RimAt`]), and the term, which no unknown changes, is counted in the energy and the
+//! check: so the sheet kept open is the finished one.
+//!
+//! # The step
+//!
+//! Newton with a matrix that is positive semidefinite by construction: `χ` and `D` are each taken to
+//! first order inside the convex functions `|a|²/q` and `(d² + 1)/q` (`q > 0`), whose Hessians are
+//! sums of squares:
+//!
+//! `(2/χ) Σ_k (dJ_k − J_k (χ'/χ) dD)² + (2λ/χ) ((1 − D χ'/χ)² + (χ'/χ)²) dD²`.
+//!
+//! It is solved by the start's own block solver, and the step halved until the energy falls.
+//!
+//! # The check
+//!
+//! A fold is `D` at or below [`FOLD`] of the mean at one of `CHECKS²` evenly spaced places of a
+//! square, its sides included. Where the solved sheet has one, that square is cut in two each way
+//! (then in four) for its Gauss–Lobatto points and the solve goes on, [`ROUNDS`] times in all: in a
+//! long narrow arm a square can fold in a spot between its points. The result is given only where
+//! the check finds no fold; otherwise the caller keeps the start it had. A fold between the places
+//! is not seen.
+//!
+//! # Work
+//!
+//! At most [`MAX_STEPS`] steps a round, each one factorisation of twice the start's unknowns; the
+//! caller's `cancelled` is asked before each. A start with no fold costs the check alone. Deterministic, as the start is.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::atlas_layout::interval_at;
+use super::correspondence::{Rows, Station};
+use super::star_atlas::StarSq;
+use super::start::Role;
+use super::{Blend, Dir, Side, SplineError, SplineResult, TSpline};
+use crate::basis::Side as Limit;
+use crate::ordered_solve::{Normal, MAX_COORDINATES};
+use cad_geom::bezier::HPoint;
+use cad_geom::prelude::*;
+use cad_values::Vec3;
+
+/// The weight of even sizes against square shapes (module notes, The energy).
+const AREA: f64 = 0.05;
+/// The most steps a round.
+const MAX_STEPS: usize = 200;
+/// The most rounds, each sampling a square still folded twice as finely as the last.
+const ROUNDS: usize = 3;
+/// The energy's relative gain below which a sheet without folds is done.
+const SETTLED: f64 = 1e-6;
+/// The determinant, over the mean one, at or below which a place counts as folded.
+const FOLD: f64 = 1e-6;
+/// The checked places along each side of a square, its ends included.
+const CHECKS: usize = 9;
+/// The Gauss–Lobatto points on `[0, 1]` with their weights, the ends among them: exact to degree 7.
+const STATIONS: [(f64, f64); 5] = [
+    (0.0, 0.05),
+    (0.172_673_164_646_011_43, 0.272_222_222_222_222_2),
+    (0.5, 0.355_555_555_555_555_55),
+    (0.827_326_835_353_988_6, 0.272_222_222_222_222_2),
+    (1.0, 0.05),
+];
+
+/// A cage square: its parameters along s and t, and its chart.
+type Square = ([f64; 2], [f64; 2], usize);
+
+/// `J` in the plane: `[S_s, S_t]`.
+type Partials = [[f64; 2]; 2];
+/// Each unknown's part in `S_s` and in `S_t`.
+type Parts = BTreeMap<usize, [f64; 2]>;
+
+/// A place on a side of the sheet, as [`RimAt`] is asked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RimPlace {
+    /// The chart.
+    pub chart: usize,
+    /// Its side, a side of the sheet.
+    pub side: Side,
+    /// The place along the side, in the chart's parameter.
+    pub at: f64,
+    /// Whether the rim is read from below `at`: at a corner of the rim its direction differs.
+    pub below: bool,
+}
+
+/// The rim at a place of the sheet's sides, and its derivative along the chart's parameter there;
+/// `None` where the attachment does not put the rim in the edge's place alone (module notes, The rim
+/// made exact).
+pub type RimAt<'a> = dyn Fn(RimPlace) -> Option<[Vec3; 2]> + 'a;
+
+/// A cage square, or a part of one: the unknowns that move it and its places.
+struct Patch {
+    unknowns: Vec<usize>,
+    places: Vec<Place>,
+}
+
+/// A place of the sheet: its share of the energy, `J` with every unknown at zero, and the part of
+/// each of its square's unknowns in `S_s` and `S_t`.
+struct Place {
+    weight: f64,
+    base: [[f64; 2]; 2],
+    parts: Vec<[f64; 2]>,
+}
+
+impl Patch {
+    /// Its unknowns' places.
+    fn at(&self, x: &[[f64; 2]]) -> Vec<[f64; 2]> {
+        self.unknowns
+            .iter()
+            .map(|&k| x.get(k).copied().unwrap_or_default())
+            .collect()
+    }
+}
+
+impl Place {
+    /// `J` with the square's unknowns at `x`: `[S_s, S_t]`.
+    fn jacobian(&self, x: &[[f64; 2]]) -> [[f64; 2]; 2] {
+        let mut j = self.base;
+        for ([gs, gt], [px, py]) in self.parts.iter().zip(x) {
+            j[0][0] += gs * px;
+            j[0][1] += gs * py;
+            j[1][0] += gt * px;
+            j[1][1] += gt * py;
+        }
+        j
+    }
+
+    /// The energy's gradient on `J` and its matrix (module notes, The step), the square's unknowns
+    /// at `x`; `J` in the order `S_s`, `S_t`.
+    fn expanded(&self, x: &[[f64; 2]], eps: f64) -> ([f64; 4], [[f64; 4]; 4]) {
+        let [[ax, ay], [bx, by]] = self.jacobian(x);
+        let d = det([[ax, ay], [bx, by]]);
+        let (c, dc) = chi(eps, d);
+        let j = [ax, ay, bx, by];
+        // dD on dJ
+        let on = [by, -bx, -ay, ax];
+        let size: f64 = j.iter().map(|v| v * v).sum();
+        let slope = dc / c;
+        let first = 2.0 * AREA * d / c - (size + AREA * (d * d + 1.0)) * slope / c;
+        let even = 1.0 - d * slope;
+        let bend = 2.0 * AREA / c * (even * even + slope * slope);
+        let mut grad = [0.0; 4];
+        let mut matrix = [[0.0; 4]; 4];
+        for (a, (((g, row), ja), oa)) in grad.iter_mut().zip(&mut matrix).zip(j).zip(on).enumerate()
+        {
+            *g = self.weight * (2.0 * ja / c + first * oa);
+            for (b, ((v, jb), ob)) in row.iter_mut().zip(j).zip(on).enumerate() {
+                let same = f64::from(u8::from(a == b));
+                let shape = same - slope * (ja * ob + oa * jb) + size * slope * slope * oa * ob;
+                *v = self.weight * (2.0 / c * shape + bend * oa * ob);
+            }
+        }
+        (grad, matrix)
+    }
+}
+
+fn det(j: [[f64; 2]; 2]) -> f64 {
+    j[0][0] * j[1][1] - j[0][1] * j[1][0]
+}
+
+/// `χ_ε(D)` and its derivative; above zero for `ε > 0` or `D > 0`, `D` far below zero included.
+fn chi(eps: f64, d: f64) -> (f64, f64) {
+    let r = (eps * eps + d * d).sqrt();
+    let c = if d > 0.0 {
+        0.5 * (d + r)
+    } else {
+        0.5 * eps * eps / (r - d)
+    };
+    (c, c / r)
+}
+
+/// The energy at `x` (module notes) and the least determinant.
+fn energy(patches: &[&Patch], x: &[[f64; 2]], eps: f64) -> (f64, f64) {
+    let (mut sum, mut least) = (0.0, f64::INFINITY);
+    for patch in patches {
+        let x = patch.at(x);
+        for p in &patch.places {
+            let j = p.jacobian(&x);
+            let d = det(j);
+            least = least.min(d);
+            let size: f64 = j.iter().flatten().map(|v| v * v).sum();
+            sum += p.weight * (size + AREA * (d * d + 1.0)) / chi(eps, d).0;
+        }
+    }
+    (sum, least)
+}
+
+/// The Newton step from `x` (module notes, The step).
+fn step(
+    patches: &[&Patch],
+    x: &[[f64; 2]],
+    eps: f64,
+    owners: Vec<Option<usize>>,
+) -> Option<Vec<f64>> {
+    let mut normal = Normal::blocks(owners).ok()?;
+    let mut rhs = vec![0.0; 2 * x.len()];
+    for patch in patches {
+        let x = patch.at(x);
+        let n = 2 * x.len();
+        // the square's own matrix, gathered before it goes into the sheet's
+        let mut own = vec![0.0; n * n];
+        for p in &patch.places {
+            let ([g0, g1, g2, g3], [m0, m1, m2, m3]) = p.expanded(&x, eps);
+            // x, then y: the gradient and the matrix rows on `S_s` and on `S_t`
+            let axes = [(g0, g2, m0, m2), (g1, g3, m1, m3)];
+            for (k, gk) in p.parts.iter().enumerate() {
+                for (i, (on_s, on_t, row_s, row_t)) in axes.into_iter().enumerate() {
+                    if let Some(r) = patch.unknowns.get(k).and_then(|u| rhs.get_mut(2 * u + i)) {
+                        *r -= gk[0] * on_s + gk[1] * on_t;
+                    }
+                    let mut left = [0.0; 4];
+                    for ((l, a), b) in left.iter_mut().zip(row_s).zip(row_t) {
+                        *l = gk[0] * a + gk[1] * b;
+                    }
+                    let [l0, l1, l2, l3] = left;
+                    let Some(row) = own.get_mut((2 * k + i) * n..(2 * k + i + 1) * n) else {
+                        continue;
+                    };
+                    for (pair, gl) in row.chunks_exact_mut(2).zip(&p.parts) {
+                        for (v, (a, b)) in pair.iter_mut().zip([(l0, l2), (l1, l3)]) {
+                            *v += a * gl[0] + b * gl[1];
+                        }
+                    }
+                }
+            }
+        }
+        let of = |a: usize| patch.unknowns.get(a / 2).map(|u| 2 * u + a % 2);
+        for (a, row) in own.chunks_exact(n.max(1)).enumerate() {
+            for (b, &v) in row.iter().enumerate() {
+                if let (Some(k), Some(l)) = (of(a), of(b)) {
+                    normal.add(k, l, v);
+                }
+            }
+        }
+    }
+    normal.solve(rhs).ok()
+}
+
+/// The places' unknowns moved until nothing is folded and the energy settles; `None` where that
+/// does not happen (module notes). `owners` as [`Normal::blocks`] takes them.
+fn opened(
+    patches: &[&Patch],
+    mut x: Vec<[f64; 2]>,
+    owners: &[Option<usize>],
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<[f64; 2]>> {
+    let (_, mut least) = energy(patches, &x, 1.0);
+    // the paper's rule at a gain of a tenth, from χ at ε = 1
+    let lowered = |least: f64, eps: f64, gain: f64| {
+        let mu = (1.0 - gain.max(0.1)) * chi(eps, least).0;
+        if least < mu {
+            2.0 * (mu * (mu - least)).sqrt()
+        } else {
+            1e-10
+        }
+    };
+    let mut eps = lowered(least, 1.0, 0.0);
+    for _ in 0..MAX_STEPS {
+        if cancelled() {
+            return None;
+        }
+        let (now, _) = energy(patches, &x, eps);
+        let Some(dx) = step(patches, &x, eps, owners.to_vec()) else {
+            break;
+        };
+        let mut scale = 1.0;
+        let mut next = None;
+        for _ in 0..40 {
+            let to: Vec<[f64; 2]> = x
+                .iter()
+                .zip(dx.chunks_exact(2))
+                .map(|(p, d)| match d {
+                    [dx, dy] => [p[0] + scale * dx, p[1] + scale * dy],
+                    _ => *p,
+                })
+                .collect();
+            let (e, l) = energy(patches, &to, eps);
+            if e < now {
+                next = Some((to, e, l));
+                break;
+            }
+            scale *= 0.5;
+        }
+        let Some((to, e, l)) = next else {
+            break;
+        };
+        (x, least) = (to, l);
+        let gain = 1.0 - e / now;
+        if least > 0.0 && gain < SETTLED {
+            break;
+        }
+        eps = lowered(least, eps, gain);
+    }
+    (least > 0.0).then_some(x)
+}
+
+/// The sheet's plane (module notes, When): its point, its two directions and the mean determinant.
+struct Plane {
+    at: Vec3,
+    axes: [Vec3; 2],
+    mean: f64,
+}
+
+impl Plane {
+    fn of(&self, p: Vec3) -> [f64; 2] {
+        self.axes.map(|a| a.dot(p))
+    }
+}
+
+/// A cage square with the cage's functions that reach it, so that its many places are read without
+/// going through the whole cage's at each.
+struct SquareNet<'a> {
+    cage: &'a TSpline,
+    square: Square,
+    /// Its chart's domain.
+    domain: [[f64; 2]; 2],
+    /// Its chart's sides that are sides of the sheet: those no join glues.
+    open: Vec<Side>,
+    /// The functions with their points; none beside a star point, where the sheet is its star face.
+    blends: Option<Vec<(&'a Blend, HPoint)>>,
+}
+
+impl SquareNet<'_> {
+    /// The point and the partial derivatives at `(s, t)` of the square, its far sides read from
+    /// inside it.
+    fn derivs(&self, s: f64, t: f64) -> SplineResult<[Vec3; 3]> {
+        let (across, up, chart) = self.square;
+        let Some(blends) = &self.blends else {
+            return self.cage.derivs_in(chart, s, t);
+        };
+        let side = |x: f64, hi: f64| if x >= hi { Limit::Left } else { Limit::Right };
+        let sides = [side(s, across[1]), side(t, up[1])];
+        let mut sums = [HPoint::ZERO; 3];
+        for (b, c) in blends {
+            for (sum, v) in sums.iter_mut().zip(TSpline::blend_at(b, s, t, sides, 1)) {
+                *sum += *c * v;
+            }
+        }
+        let [a, on_s, on_t] = sums;
+        let p = a.project().ok_or_else(|| {
+            SplineError::Invalid(format!("the blending functions vanish at ({s}, {t})"))
+        })?;
+        let d = |h: HPoint| (h.xyz() - p * h.w) / a.w;
+        Ok([p, d(on_s), d(on_t)])
+    }
+
+    /// What the exact rim adds to `S_s` and `S_t` at `at` (module notes, The rim made
+    /// exact): zero where no side of the sheet is a side of the square.
+    fn rim_term(&self, at: [f64; 2], rim: &RimAt<'_>) -> SplineResult<[Vec3; 2]> {
+        let (s, t, chart) = self.square;
+        let domain = self.domain;
+        let mut out = [Vec3::ZERO; 2];
+        for &side in &self.open {
+            // the square across the side and along it, and the place in both
+            let (over, beside, x, w) = match side.across() {
+                Dir::S => (s, t, at[0], at[1]),
+                Dir::T => (t, s, at[1], at[0]),
+            };
+            let [lo, hi] = side.across().pick(domain[0], domain[1]);
+            let (edge, touches) = if side.is_high() {
+                (hi, over[1] == hi)
+            } else {
+                (lo, over[0] == lo)
+            };
+            if !touches {
+                continue;
+            }
+            let place = RimPlace {
+                chart,
+                side,
+                at: w,
+                below: w == beside[1],
+            };
+            let Some([c, dc]) = rim(place) else { continue };
+            let [p, ds, dt] = match side.across() {
+                Dir::S => self.derivs(edge, w)?,
+                Dir::T => self.derivs(w, edge)?,
+            };
+            let width = over[1] - over[0];
+            let left = 1.0 - (x - edge).abs() / width;
+            let into = if side.is_high() { 1.0 } else { -1.0 };
+            let across = (c - p) * (3.0 * left * left * into / width);
+            let cube = left * left * left;
+            let [on_s, on_t] = match side.across() {
+                Dir::S => [across, (dc - dt) * cube],
+                Dir::T => [(dc - ds) * cube, across],
+            };
+            out = [out[0] + on_s, out[1] + on_t];
+        }
+        Ok(out)
+    }
+}
+
+/// What a square's places are read from.
+struct Net<'a> {
+    rows: &'a Rows<'a>,
+    roles: &'a [Role],
+    index: &'a [Option<usize>],
+    plane: &'a Plane,
+    start: &'a TSpline,
+    rim: &'a RimAt<'a>,
+}
+
+impl Net<'_> {
+    /// `square` cut in `parts` each way, each part with its own places.
+    fn patches(&self, square: Square, parts: usize) -> SplineResult<Vec<Patch>> {
+        let (s, t, _) = square;
+        let part = |range: [f64; 2], k: usize| {
+            [k, k + 1].map(|e| interval_at(range, e as f64 / parts as f64, true))
+        };
+        let net = self.start.square_net(square)?;
+        let mut out = Vec::new();
+        for n in 0..parts * parts {
+            out.push(self.patch(&net, part(s, n % parts), part(t, n / parts))?);
+        }
+        Ok(out)
+    }
+
+    /// The part `s` by `t` of the square of `net`, the start's there.
+    fn patch(&self, net: &SquareNet<'_>, s: [f64; 2], t: [f64; 2]) -> SplineResult<Patch> {
+        let unit = self.plane.mean.sqrt();
+        let mut read = Vec::new();
+        for (a, wa) in STATIONS {
+            for (b, wb) in STATIONS {
+                let at = [interval_at(s, a, true), interval_at(t, b, true)];
+                let chart = net.square.2;
+                let (mut base, terms) = self.at(Station { chart, at })?;
+                // the start's edge is the solved one's: its points are held
+                let exact = net.rim_term(at, self.rim)?;
+                for (row, d) in base.iter_mut().zip(exact) {
+                    let [x, y] = self.plane.of(d);
+                    *row = [row[0] + x / unit, row[1] + y / unit];
+                }
+                read.push((wa * wb * (s[1] - s[0]) * (t[1] - t[0]), base, terms));
+            }
+        }
+        let all: BTreeSet<usize> = read.iter().flat_map(|r| r.2.keys().copied()).collect();
+        let unknowns: Vec<usize> = all.into_iter().collect();
+        let places = read
+            .into_iter()
+            .map(|(weight, base, terms)| Place {
+                weight,
+                base,
+                parts: unknowns
+                    .iter()
+                    .map(|k| terms.get(k).copied().unwrap_or_default())
+                    .collect(),
+            })
+            .collect();
+        Ok(Patch { unknowns, places })
+    }
+
+    /// `J` at `st` with every unknown at zero, and each unknown's part in it.
+    fn at(&self, st: Station) -> SplineResult<(Partials, Parts)> {
+        let unit = self.plane.mean.sqrt();
+        let mut base = [[0.0; 2]; 2];
+        let mut terms = Parts::new();
+        for (p, g) in self.rows.partials(st)? {
+            // each point from the plane's own, so its place along the normal and its size drop out
+            let (held, moves) = match self.roles.get(p) {
+                Some(Role::Free) => (Vec3::ZERO, Some((p, 1.0))),
+                Some(Role::Fixed(v)) => (*v - self.plane.at, None),
+                Some(Role::Follows { base, coef, of }) => {
+                    (*base - self.plane.at * (1.0 - coef), Some((*of, *coef)))
+                }
+                None => (Vec3::ZERO, None),
+            };
+            let held = self.plane.of(held).map(|c| c / unit);
+            for (row, gd) in base.iter_mut().zip(g) {
+                row[0] += gd * held[0];
+                row[1] += gd * held[1];
+            }
+            let free = moves.and_then(|(of, c)| Some((self.index.get(of).copied().flatten()?, c)));
+            if let Some((k, coef)) = free {
+                let part = terms.entry(k).or_default();
+                *part = [part[0] + g[0] * coef, part[1] + g[1] * coef];
+            }
+        }
+        Ok((base, terms))
+    }
+}
+
+impl TSpline {
+    /// This start with its free points moved so that the sheet has no fold (module notes), or
+    /// `None` where there is nothing to do or nothing that can be done: the sheet is not flat
+    /// within `tolerance`, has no fold, cannot be opened with the points `roles` leaves free, or
+    /// `cancelled` said so. `rim` gives the rim the sides are joined to by position (module notes,
+    /// The rim made exact).
+    ///
+    /// # Errors
+    /// `Unsupported` for a weight other than 1; `Invalid` for roles that do not fit the cage.
+    pub fn unfolded(
+        &self,
+        roles: &[Role],
+        tolerance: f64,
+        rim: &RimAt<'_>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> SplineResult<Option<TSpline>> {
+        self.weights_one()?;
+        let unknowns = self.unknowns(roles)?;
+        let Some(plane) = self.plane(tolerance)? else {
+            return Ok(None);
+        };
+        if self.folded_in(&plane, rim)?.is_empty() || 2 * unknowns.free.len() > MAX_COORDINATES {
+            return Ok(None);
+        }
+        let points = self.points();
+        let unit = plane.mean.sqrt();
+        let rows = Rows::new(self)?;
+        let squares = self.squares()?;
+        let net = Net {
+            rows: &rows,
+            roles,
+            index: &unknowns.index,
+            plane: &plane,
+            start: self,
+            rim,
+        };
+        let place = |p: usize| points.get(p).copied().unwrap_or(Vec3::ZERO);
+        let from: Vec<[f64; 2]> = unknowns
+            .free
+            .iter()
+            .map(|&p| plane.of(place(p) - plane.at).map(|c| c / unit))
+            .collect();
+        let owners: Vec<Option<usize>> = self
+            .owners(&unknowns.free)
+            .into_iter()
+            .flat_map(|o| [o, o])
+            .collect();
+        let mut patches = Vec::new();
+        for &sq in &squares {
+            if cancelled() {
+                return Ok(None);
+            }
+            patches.push(net.patches(sq, 1)?);
+        }
+        let mut to = from.clone();
+        for round in 0..ROUNDS {
+            let all: Vec<&Patch> = patches.iter().flatten().collect();
+            let Some(x) = opened(&all, to, &owners, cancelled) else {
+                return Ok(None);
+            };
+            to = x;
+            let mut solved = [Vec::new(), Vec::new(), Vec::new()];
+            for ((&p, a), b) in unknowns.free.iter().zip(&from).zip(&to) {
+                let x = place(p)
+                    + plane.axes[0] * ((b[0] - a[0]) * unit)
+                    + plane.axes[1] * ((b[1] - a[1]) * unit);
+                for (list, c) in solved.iter_mut().zip([x.x, x.y, x.z]) {
+                    list.push(c);
+                }
+            }
+            let [xs, ys, zs] = &solved;
+            let sheet = self.placed(roles, &unknowns.index, [xs, ys, zs])?;
+            let folds = sheet.folded_in(&plane, rim)?;
+            if folds.is_empty() {
+                return Ok(Some(sheet));
+            }
+            for k in folds {
+                if let (Some(slot), Some(&sq)) = (patches.get_mut(k), squares.get(k)) {
+                    *slot = net.patches(sq, 2 << round)?;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the sheet lies in a plane within `tolerance` and is folded there (module notes, When
+    /// and The check), its sides as the cage has them.
+    ///
+    /// # Errors
+    /// The evaluation's.
+    pub fn folds_flat(&self, tolerance: f64) -> SplineResult<bool> {
+        Ok(match self.plane(tolerance)? {
+            Some(plane) => !self.folded_in(&plane, &|_| None)?.is_empty(),
+            None => false,
+        })
+    }
+
+    /// `square` with what reaches it ([`SquareNet`]).
+    fn square_net(&self, square: Square) -> SplineResult<SquareNet<'_>> {
+        let (s, t, chart) = square;
+        let domain = self
+            .chart_domain(chart)
+            .ok_or_else(|| SplineError::Invalid(format!("no chart {chart}")))?;
+        let glued = |side: Side| {
+            self.joins()
+                .iter()
+                .any(|j| j.a == (chart, side) || j.b == (chart, side))
+        };
+        let meets =
+            |[[a0, a1], [b0, b1]]: [[f64; 2]; 2]| a0 < s[1] && s[0] < a1 && b0 < t[1] && t[0] < b1;
+        let near = |spline: &'_ TSpline| -> Vec<usize> {
+            let reach = |(k, b): (usize, &Blend)| meets(b.support()).then_some(k);
+            spline.blends.iter().enumerate().filter_map(reach).collect()
+        };
+        let (spline, star) = match self.atlas.as_deref() {
+            None => (self, false),
+            Some(atlas) => {
+                let on_star = |q: &StarSq| q.chart == chart && meets(q.rect);
+                let star = atlas.star.squares.iter().any(on_star);
+                (&atlas.chart(chart)?.1.spline, star)
+            }
+        };
+        let read = |k: usize| Some((spline.blends.get(k)?, *spline.ctrl.get(k)?));
+        Ok(SquareNet {
+            cage: self,
+            square,
+            domain,
+            open: Side::ALL.into_iter().filter(|&x| !glued(x)).collect(),
+            blends: (!star).then(|| near(spline).into_iter().filter_map(read).collect()),
+        })
+    }
+
+    /// Each cage square's parameters and chart.
+    fn squares(&self) -> SplineResult<Vec<Square>> {
+        let mut out = Vec::new();
+        for chart in 0..self.chart_count() {
+            let (Some(mesh), Some([ds, dt])) = (self.chart_mesh(chart), self.chart_domain(chart))
+            else {
+                return Err(SplineError::Invalid(format!("no chart {chart}")));
+            };
+            let (ks, kt) = (mesh.s_knots(), mesh.t_knots());
+            for f in mesh.faces() {
+                let (Some(&s0), Some(&s1), Some(&t0), Some(&t1)) =
+                    (ks.get(f.i0), ks.get(f.i1), kt.get(f.j0), kt.get(f.j1))
+                else {
+                    continue;
+                };
+                if s0 < s1 && t0 < t1 && ds[0] <= s0 && s1 <= ds[1] && dt[0] <= t0 && t1 <= dt[1] {
+                    out.push(([s0, s1], [t0, t1], chart));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The plane every cage point is within `tolerance` of; `None` where there is none.
+    fn plane(&self, tolerance: f64) -> SplineResult<Option<Plane>> {
+        let points = self.points();
+        let count = points.len().max(1) as f64;
+        let at = points.iter().fold(Vec3::ZERO, |s, &p| s + p) * (1.0 / count);
+        let (mut area, mut size) = (Vec3::ZERO, 0.0);
+        for square in self.squares()? {
+            let net = self.square_net(square)?;
+            let (s, t, _) = square;
+            for (a, wa) in STATIONS {
+                for (b, wb) in STATIONS {
+                    let [_, ds, dt] =
+                        net.derivs(interval_at(s, a, true), interval_at(t, b, true))?;
+                    let w = wa * wb * (s[1] - s[0]) * (t[1] - t[0]);
+                    area += ds.cross(dt) * w;
+                    size += w;
+                }
+            }
+        }
+        let Some(n) = area.normalized() else {
+            return Ok(None);
+        };
+        if points.iter().any(|&p| (p - at).dot(n).abs() > tolerance) {
+            return Ok(None);
+        }
+        // the model's own axis least along the normal, so a sheet in x and y keeps them
+        let axis = if n.x.abs() <= n.y.abs() && n.x.abs() <= n.z.abs() {
+            Vec3::new(1.0, 0.0, 0.0)
+        } else if n.y.abs() <= n.z.abs() {
+            Vec3::new(0.0, 1.0, 0.0)
+        } else {
+            Vec3::new(0.0, 0.0, 1.0)
+        };
+        let Some(u) = (axis - n * axis.dot(n)).normalized() else {
+            return Ok(None);
+        };
+        Ok(Some(Plane {
+            at,
+            axes: [u, n.cross(u)],
+            mean: area.len() / size,
+        }))
+    }
+
+    /// The squares (their places in [`TSpline::squares`]) folded in `plane` (module notes, The
+    /// check), its sides put on `rim`.
+    fn folded_in(&self, plane: &Plane, rim: &RimAt<'_>) -> SplineResult<Vec<usize>> {
+        let mut out = Vec::new();
+        for (k, square) in self.squares()?.into_iter().enumerate() {
+            let net = self.square_net(square)?;
+            let mut folded = false;
+            for n in 0..CHECKS * CHECKS {
+                let at = |range: [f64; 2], k: usize| {
+                    interval_at(range, k as f64 / (CHECKS - 1) as f64, true)
+                };
+                let (s, t) = (at(square.0, n / CHECKS), at(square.1, n % CHECKS));
+                let [_, ds, dt] = net.derivs(s, t)?;
+                let [es, et] = net.rim_term([s, t], rim)?;
+                let d = det([plane.of(ds + es), plane.of(dt + et)]);
+                if d.is_nan() || d <= FOLD * plane.mean {
+                    folded = true;
+                    break;
+                }
+            }
+            if folded {
+                out.push(k);
+            }
+        }
+        Ok(out)
+    }
+}
