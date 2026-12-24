@@ -947,6 +947,8 @@ fn measure_area_option_gives_the_area_inside_an_opening() {
     for want in ["Enclosed area", "60.00 mm²", "Perimeter", "32.00 mm"] {
         assert!(text.iter().any(|s| s == want), "{want}: {text:?}");
     }
+    let place = |of: &str| text.iter().position(|s| s.starts_with(of)).unwrap();
+    assert!(place("Enclosed area") < place("Item 1"), "the area comes before the edges' lengths: {text:?}");
     h.step(&json!({"click":{"handle":"measure:spacing"}})).unwrap();
     h.frames(3);
     assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { spacing: true, enclosed: false, .. }));

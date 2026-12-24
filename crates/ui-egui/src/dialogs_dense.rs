@@ -3005,7 +3005,11 @@ fn measure_rows(
             measurements.push(crate::tool_form::Report::line(&format!("measure_item_{i}_{k}"), text));
         }
     }
-    render(host, [Field::content("measured_items", crate::tool_form::Content::Report(&measurements))]);
+    // The area inside a loop is what was asked for: it comes before the length of every edge.
+    let items_last = r["enclosed"].is_object();
+    if !items_last {
+        render(host, [Field::content("measured_items", crate::tool_form::Content::Report(&measurements))]);
+    }
     let distance = shown_distance(r, *show);
     let current = distance.as_ref().map(|(now, ..)| *now);
     if let Some((_, distance, a, b)) = distance {
@@ -3096,6 +3100,9 @@ fn measure_rows(
     );
     if let Some((_, _, _, _, _, Some(selection), _)) = chosen.and_then(|i| rows.get(i)) {
         *show = Some(*selection);
+    }
+    if items_last {
+        render(host, [Field::content("measured_items", crate::tool_form::Content::Report(&measurements))]);
     }
     *hovered_axis = hovered.and_then(|i| rows.get(i)).and_then(|row| offset_axis(&row.0));
 }
