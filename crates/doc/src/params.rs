@@ -2487,7 +2487,13 @@ impl Document {
         }
         for study in &self.assembly.studies {
             for pk in &study.params {
-                if pk.name == name || expr::references(&pk.value).iter().any(|r| r == name) {
+                // A text parameter's override names parameters only when it is built from them.
+                let references = match self.text_param(&pk.name) {
+                    Some(_) if self.builds_text(&pk.value) => crate::text_params::references(&pk.value),
+                    Some(_) => Vec::new(),
+                    None => expr::references(&pk.value),
+                };
+                if pk.name == name || references.iter().any(|r| r == name) {
                     out.push(ParamUser::Configuration { row: None, column: format!("motion study `{}` param `{}`", study.name, pk.name) });
                 }
             }
@@ -4003,6 +4009,27 @@ pub(crate) mod param_rows_tests {
         let pks = &doc.assembly.studies[0].params;
         assert_eq!(pks[0].value, "width");
         assert_eq!(pks[1].value, "span * 2");
+    }
+
+    #[test]
+    fn a_text_study_override_uses_only_the_parameters_it_is_built_from() {
+        let mut doc = Document::new("study-param-users");
+        doc.set_param("A", "10 mm", None, None).unwrap();
+        doc.set_text_param("caption", "none", None).unwrap();
+        doc.assembly.studies.push(crate::motion::MotionStudy {
+            id: 1,
+            name: "S".into(),
+            steps: 10,
+            keys: Vec::new(),
+            configs: Vec::new(),
+            params: vec![crate::motion::StudyParamKey { step: 0, name: "caption".into(), value: "REV-A".into() }],
+        });
+        // The text "REV-A" is a text as typed, not parameter `A` taken from `REV`.
+        assert!(doc.param_users("A").is_empty(), "{:?}", doc.param_users("A"));
+        doc.clone().remove_param("A").unwrap();
+        doc.assembly.studies[0].params[0].value = "'REV ' + number(A)".into();
+        assert!(doc.remove_param("A").is_err(), "built from `A`");
+        assert!(doc.remove_param("caption").is_err(), "the study sets it");
     }
 }
 
