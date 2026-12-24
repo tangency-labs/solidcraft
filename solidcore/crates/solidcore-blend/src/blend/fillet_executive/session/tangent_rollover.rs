@@ -3574,13 +3574,15 @@ fn straight_seam_normal(
     }))
 }
 
-/// The unique straight tangent edge shared by `face` and `other` when at least one of them has a
-/// constant normal along it (a plane, or a circular cylinder whose generator the edge is), so a
-/// short seam-split rail that rolled off `other` onto `face` can certify clearance from its
-/// trimmed tangent seam instead of `other`'s tangent-continued surface (#35695).
+/// The unique straight tangent edge shared by `face` and `other` when both faces have a constant
+/// unit normal along the whole chord (each a plane, or a circular cylinder whose generator the
+/// edge is) and those normals agree within [`ANG_TOL_RAD`], ignoring any `Kernel::rolled_creases`
+/// overrides. This certifies whole-chord tangency without sampling, so a short seam-split rail
+/// that rolled off `other` onto `face` can certify clearance from its trimmed tangent seam
+/// instead of `other`'s tangent-continued surface (#35695).
 fn unique_straight_tangent_seam(
     k: &Kernel,
-    target: &mut Brep,
+    target: &Brep,
     face: FaceId,
     other: FaceId,
     tolerance: f64,
@@ -3597,23 +3599,43 @@ fn unique_straight_tangent_seam(
     let Some(seam) = found else {
         return Ok(None);
     };
-    if !matches!(
-        probe(test_manifold_tangent_rollover(k, target, seam, ANG_TOL_RAD))?,
-        Some((true, _))
-    ) {
+    let Some(curve) = edge::curve(target, seam)? else {
+        return Ok(None);
+    };
+    let Some((a, b)) = super::straight_seam(k, curve, &edge::interval(target, seam)?, CURVE_TOL)?
+    else {
+        return Ok(None);
+    };
+    let edge_tol = edge::tolerance(target, seam)?;
+    if !edge_tol.is_finite() || !tolerance.is_finite() {
         return Ok(None);
     }
-    straight_seam_normal(k, target, face, other, seam, tolerance)
+    let tol = tolerance.max(edge_tol);
+    let (Some(n_face), Some(n_other)) = (
+        constant_normal_along_line(k, target, face, a, b, tol)?,
+        constant_normal_along_line(k, target, other, a, b, tol)?,
+    ) else {
+        return Ok(None);
+    };
+    let sin_turn = n_face.cross(n_other).length();
+    if !sin_turn.is_finite() || sin_turn > crate::math::det::sin(ANG_TOL_RAD) {
+        return Ok(None);
+    }
+    Ok(Some(StraightSeam {
+        edge: seam,
+        ends: [a, b],
+        normal: n_face,
+    }))
 }
 
 /// Certifies that `ctx.rail` stays clear of `other` everywhere except at trimmed end(s) that
 /// explicitly terminate on `other` (an End face, Join seam neighbour, or Turn side face).
 /// A rail can touch the face it rolled off at a shared section of a split edge
 /// ([`seam_section_end`]) or at the seam of a transferred contact. When `other` is `orig_face`
-/// and meets `ctx.face` smoothly along a unique straight seam with a constant normal (a plane or
-/// cylinder generator), clearance is measured from that trimmed seam (as for a transferred
-/// contact) because `other`'s tangent surface continues underneath `ctx.face` within `O(s^2)` of
-/// the seam.
+/// and both faces have constant normals along a unique straight seam agreeing within
+/// [`ANG_TOL_RAD`] (planes or cylinder generators), clearance is measured from that trimmed seam
+/// (as for a transferred contact) because `other`'s tangent surface continues underneath
+/// `ctx.face` within `O(s^2)` of the seam.
 ///
 /// # Errors
 /// Those of the topology lookups, evaluations, distance bounds and curve decomposition.
@@ -4861,8 +4883,9 @@ mod tests {
         .is_none());
 
         // Two orthogonal faces of a box meet at a sharp straight edge: `unique_straight_tangent_seam`
-        // must reject them even though both faces are planar.
-        let mut bx = crate::primitive::api_primitives::create_box(
+        // must reject them even though both faces are planar and even if `rolled_creases` carries
+        // an override for that edge.
+        let bx = crate::primitive::api_primitives::create_box(
             &mut k,
             Point3::new(0.0, 0.0, 0.0),
             10.0,
@@ -4880,14 +4903,23 @@ mod tests {
                 let shared = face_p4::edges(&bx, f1, None, false, None)
                     .unwrap()
                     .into_iter()
-                    .any(|e| edge::faces(&bx, e, None).unwrap().contains(&f2));
-                if shared {
+                    .find(|&e| edge::faces(&bx, e, None).unwrap().contains(&f2));
+                if let Some(shared_edge) = shared {
                     assert!(
-                        unique_straight_tangent_seam(&k, &mut bx, f1, f2, 1e-6)
+                        unique_straight_tangent_seam(&k, &bx, f1, f2, 1e-6)
                             .unwrap()
                             .is_none(),
                         "sharp box edge between {f1:?} and {f2:?} must not qualify as tangent seam"
                     );
+                    k.rolled_creases
+                        .push((shared_edge, std::f64::consts::FRAC_PI_2));
+                    assert!(
+                        unique_straight_tangent_seam(&k, &bx, f1, f2, 1e-6)
+                            .unwrap()
+                            .is_none(),
+                        "rolled_creases override must not qualify a sharp edge as a tangent seam"
+                    );
+                    k.rolled_creases.clear();
                     checked_sharp = true;
                     break 'outer;
                 }
