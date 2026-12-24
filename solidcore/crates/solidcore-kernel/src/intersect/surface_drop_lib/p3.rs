@@ -203,7 +203,7 @@ use super::clamped_sliver::{
     gap_bound, is_clamped_sliver, is_knot_line_pole_sliver, restored_pole, Span,
 };
 use super::knot_lines::{derivative_jumps, KnotLine, KnotLines};
-use super::p1::{remove_duplicate_drop_point_solutions, DropFailRecord, DropPt};
+use super::p1::{remove_duplicate_drop_point_solutions, DropFailRecord, DropPt, IsoDrop};
 use super::p2::{
     add_span_with_policy, add_to_curve_with_policy, flush_curve_with_policy, near_pole_polygon,
     seam_uv_tols, BoundaryPolicy, DropOffset, PointOutcome, SS_NONE,
@@ -1257,6 +1257,15 @@ fn crossing_leaves_a_sliver(start: &DropPt, end: &DropPt, crossing: &DropPt) -> 
     [start, end]
         .iter()
         .any(|pt| at_crossing.distance(pt.uv_pd[0]) <= pole_tol)
+}
+
+/// Not upstream: whether the span from `start` to `end`, the drop points of two knots of the
+/// dropped curve, is no longer than the pole tolerance of `SmBSplineCurve::Test #15`, so that
+/// it would be refused as `Bad Repeated CPts` as the pieces of [`crossing_leaves_a_sliver`]
+/// are. A round's contact line has such knots, a few 1e-9 apart, where the net it is made on
+/// has them.
+fn knots_leave_a_sliver(start: &DropPt, end: &DropPt) -> bool {
+    end.uv_pd[0].distance(start.uv_pd[0]) <= ZONE_TOL_3D / 10.0
 }
 
 /// Not upstream: whether `end`, the drop point of a curve knot reached from `start`, lies
@@ -2703,15 +2712,21 @@ impl Surface {
                 continue;
             }
 
-            // try the iso curve shortcut
-            let iso = this.drop_iso_curve(
+            // try the iso curve shortcut. Not upstream: a curve it cannot judge is no iso curve
+            // (one that starts along the surface's normal has no direction in the surface to
+            // compare, "zero-length vector"), and the trace below drops it like any other.
+            let iso = match this.drop_iso_curve(
                 k,
                 &s_uv_domain,
                 curve,
                 &s_interval,
                 start.uv_pd[0],
                 approx_tol_3d,
-            )?;
+            ) {
+                Ok(iso) => iso,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => IsoDrop::none(),
+            };
             start.drop_to_surf = iso.max_drop_to_surf;
             start.approx_dev = iso.max_approx_dev;
             if iso.successful {
@@ -2901,13 +2916,20 @@ impl Surface {
                     let uneven = uneven_widening(uv_tol_x, uv_tol_y)
                         .or_else(|| uneven_widening(uv_tol_y, uv_tol_x))
                         .is_some();
-                    if uneven && !seam_wrap.any() {
+                    // Two knots of the curve all but on one another leave a sliver between
+                    // themselves, on any surface (`knots_leave_a_sliver`): the walk runs on
+                    // past the second the same way. Not at the start of the trace, whose
+                    // slivers `clamped_sliver` leaves out.
+                    let inside = !knots.is_empty();
+                    if (uneven || inside) && !seam_wrap.any() {
                         let reach = [KNOT_FOLD_SHARE * uv_tol_x, KNOT_FOLD_SHARE * uv_tol_y];
                         while raw_status == PointOutcome::Success
                             && last_jj + 1 < span_count
                             && span_max_t < s_interval.max()
                             && end.on_boundary != Some(true)
-                            && knot_beside_line(offset.knot_lines(), &start, &end, reach)
+                            && ((uneven
+                                && knot_beside_line(offset.knot_lines(), &start, &end, reach))
+                                || (inside && knots_leave_a_sliver(&start, &end)))
                         {
                             let behind = curve.evaluate(k, span_max_t, 1, false, true)?;
                             let ahead = curve.evaluate(k, span_max_t, 1, true, true)?;
@@ -5739,6 +5761,69 @@ mod tests {
             "least u' {least} (the fold's is -1/3), {worst} off the exact UV curve"
         );
         assert_eq!(uv.knots(&k, None).unwrap().0, vec![0.0, 0.2, 1.2]);
+    }
+
+    /// Two knots of the dropped curve all but on one another, inside it: the parabola
+    /// `u = t`, `v = t^2 / 8` on [`bilinear_plane`], in pieces with knots at `1` and `1 + gap`.
+    /// A span between them has its four control points within `gap`, which
+    /// `SmBSplineCurve::Test #15` refuses under its pole tolerance of `1e-6`: the walk runs on
+    /// past the second knot there. Farther apart both knots stay, and so do two close ones
+    /// where the curve changes speed at the second.
+    #[test]
+    fn two_curve_knots_all_but_on_one_another_leave_no_sliver_span() {
+        let k = Kernel::default();
+        let surface = bilinear_plane();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 3.0, 1.0);
+        let interval = Extent1d::from_min_max(0.0, 2.0);
+        let trim = |gap: f64, end: f64| {
+            // `t^2` over `[a, b]` has the Bernstein coefficients `a^2`, `a b`, `b^2`
+            let at = |x: f64, a: f64, b: f64| Point3::new(x, a * b / 8.0, 0.0);
+            let near = 1.0 + gap;
+            let points = [
+                at(0.0, 0.0, 0.0),
+                at(0.5, 0.0, 1.0),
+                at(1.0, 1.0, 1.0),
+                at(1.0 + gap / 2.0, 1.0, near),
+                at(near, near, near),
+                at((near + end) / 2.0, near, 2.0),
+                at(end, 2.0, 2.0),
+            ];
+            let curve = bezier_pieces(2, &points, &[0.0, 1.0, near, 2.0]);
+            let dropped = surface
+                .drop_curve::<NoObject>(&k, &domain, &curve, &interval, 1e-5, true, None, true)
+                .unwrap();
+            assert_eq!(dropped.uv_curves.len(), 1, "{dropped:?}");
+            let uv = &dropped.uv_curves[0];
+            let worst = (0..=2000)
+                .map(|i| {
+                    let t = f64::from(i) * 1e-3;
+                    let u = if t <= near {
+                        t
+                    } else {
+                        end - (end - near) * (2.0 - t) / (2.0 - near)
+                    };
+                    let p = uv.evaluate_point(&k, t).unwrap();
+                    (p.x - u).abs().max((p.y - t * t / 8.0).abs())
+                })
+                .fold(0.0_f64, f64::max);
+            assert!(worst < 1e-6, "{worst} off the exact UV curve");
+            uv.knots(&k, None).unwrap().0
+        };
+        for gap in [4e-9, 5e-7] {
+            let knots = trim(gap, 2.0);
+            assert!(knots.contains(&1.0), "{gap}: {knots:?}");
+            assert!(
+                knots.windows(2).all(|w| w[1] - w[0] > 1e-6),
+                "{gap}: {knots:?}"
+            );
+        }
+        for (gap, end) in [(1e-3, 2.0), (5e-7, 3.0)] {
+            let knots = trim(gap, end);
+            assert!(
+                knots.contains(&1.0) && knots.contains(&(1.0 + gap)),
+                "{gap}: {knots:?}"
+            );
+        }
     }
 
     /// Guards the start's boundary state, which stays the walk's: a full re-drop of the start

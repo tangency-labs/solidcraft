@@ -300,6 +300,20 @@ pub(crate) fn shape_params(extra: &Map<String, Value>, sections: usize, p: &mut 
     }
 }
 
+/// The command's parameters `p` for a loft along a centerline, which takes no connectors or end
+/// leaves: where the dialog holds some, none are sent in so many words, since an edit that names
+/// none keeps the feature's stored ones. The dialog still holds them, for when the type is set
+/// back.
+pub(crate) fn no_shape_params(extra: &Map<String, Value>, p: &mut Value) {
+    let Value::Object(m) = p else { return };
+    if extra.contains_key(CONNECTORS) {
+        m.insert(CONNECTORS.into(), json!([]));
+    }
+    if extra.contains_key(LEAVE) {
+        m.insert(LEAVE.into(), json!([null, null]));
+    }
+}
+
 /// Keep an edited loft's stored connectors and end leaves in its dialog's `extra`.
 pub(crate) fn restore(extra: &mut Map<String, Value>, connectors: &[LoftConnector], leave: &[Option<LoftEndLeave>; 2]) {
     if !connectors.is_empty() {
@@ -671,6 +685,14 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         d.loft_shape.drag = None;
         return;
     };
+    // A loft along a centerline has no handles: the ones drawn for the loft before the type was
+    // set to Centerline go, so none is left on the canvas that the loft would not take.
+    if asked.params.get("centerline").is_some_and(|c| !c.is_null()) {
+        d.loft_shape.drag = None;
+        d.loft_shape.shown = None;
+        d.loft_shape.asked = None;
+        return;
+    }
     // A drop the loft is refused at goes back before the handles are asked again, so the reason
     // shows with the values put back.
     let refused = settle_drop(app, d, &asked);

@@ -444,6 +444,13 @@ fn same_bits(x: &Mat, y: &Mat) -> bool {
     x.iter().flatten().zip(y.iter().flatten()).all(|(p, q)| p.to_bits() == q.to_bits())
 }
 
+/// Whether two placements of one body relative to another differ. The same placement gives the same
+/// frames to rounding. An absolute tolerance (unitless for the axes, mm for the offset), so rounding
+/// far from the origin errs towards checking a pair (an intersection more), never towards skipping one.
+fn placed_otherwise(p: &Mat, q: &Mat) -> bool {
+    p.iter().flatten().zip(q.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9)
+}
+
 /// The components that place one of `members` (occurrence ids) somewhere inside them, the design
 /// (0) included when any is placed: the way down from the design to the parts a check is given.
 fn components_toward(doc: &Document, members: &BTreeSet<u64>) -> BTreeSet<u64> {
@@ -826,10 +833,14 @@ impl ContactGeometry {
         let (Some(a), Some(b)) = (self.bodies.get(a), self.bodies.get(b)) else { return true };
         let relative = |doc: &Document| Some(mat_mul(&solidcraft_doc::mat_inverse(&Self::frame_in(a, doc).ok()?)?, &Self::frame_in(b, doc).ok()?));
         let (Some(p), Some(q)) = (relative(from), relative(to)) else { return true };
-        // The same placement gives the same frames to rounding. An absolute tolerance (unitless for
-        // the axes, mm for the offset), so rounding far from the origin errs towards checking a
-        // pair (an intersection more), never towards skipping one.
-        p.iter().flatten().zip(q.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9)
+        placed_otherwise(&p, &q)
+    }
+
+    /// [`ContactGeometry::pair_moved`] of bodies `a` and `b`, where `from` and `to` place them.
+    fn moved_between((a, b): (usize, usize), from: &[Mat], to: &[Mat]) -> bool {
+        let relative = |f: &[Mat]| Some(mat_mul(&mat_inverse(f.get(a)?)?, f.get(b)?));
+        let (Some(p), Some(q)) = (relative(from), relative(to)) else { return true };
+        placed_otherwise(&p, &q)
     }
 
     fn bounds(&self, s: &Session) -> Result<Aabb3> {
@@ -978,11 +989,26 @@ impl ContactGeometry {
     /// the outlines leave undecided) intersected; `spent` counts both, and intersections are refused
     /// past the drive's budget.
     pub(super) fn overlaps(&self, s: &Session, spent: &mut Spent, all: bool) -> Result<Vec<Overlap>> {
-        self.overlaps_among(&self.frames(s)?, spent, all, |_| true)
+        self.overlaps_among(&self.frames(s)?, None, spent, all, |_| true)
+    }
+
+    /// [`ContactGeometry::overlaps`] past `clear`, the frames of a placement where every pair was decided
+    /// and found clear: a pair that stands as it stood there (parts fixed to each other, both still, or
+    /// carried together) is as clear as it was there, and costs nothing. A pair left out is never more
+    /// than the tolerance of [`placed_otherwise`] from where it was decided, however many checks leave it out.
+    pub(super) fn overlaps_past(&self, s: &Session, clear: &[Mat], spent: &mut Spent, all: bool) -> Result<Vec<Overlap>> {
+        self.overlaps_among(&self.frames(s)?, Some(clear), spent, all, |_| true)
     }
 
     /// [`ContactGeometry::overlaps`] of the pairs of bodies `among` takes, where `frames` has them.
-    fn overlaps_among(&self, frames: &[Mat], spent: &mut Spent, all: bool, among: impl Fn((usize, usize)) -> bool) -> Result<Vec<Overlap>> {
+    fn overlaps_among(
+        &self,
+        frames: &[Mat],
+        clear: Option<&[Mat]>,
+        spent: &mut Spent,
+        all: bool,
+        among: impl Fn((usize, usize)) -> bool,
+    ) -> Result<Vec<Overlap>> {
         let boxes: Vec<Aabb3> = self.bodies.iter().zip(frames).map(|(b, f)| placed_box(&b.exact_box, f)).collect();
         let mut placed: Vec<Option<solidcraft_kernel::Body>> = vec![None; self.bodies.len()];
         let mut out = Vec::new();
@@ -993,6 +1019,11 @@ impl ContactGeometry {
             if !xa.meets(xb) {
                 continue;
             }
+            if clear.is_some_and(|clear| !Self::moved_between((*a, *b), clear, frames)) {
+                continue;
+            }
+            #[cfg(test)]
+            DECIDED.with(|c| c.set(c.get() + 1));
             if let Some(met) = self.flat_overlap((*a, *b), frames, spent) {
                 if !met.is_empty() {
                     out.push(Overlap { a: oa.1.clone(), b: ob.1.clone(), bodies: (*a, *b), met: Some(met) });
@@ -1570,7 +1601,7 @@ impl ContactGeometry {
         looks: &mut usize,
         spent: &mut Spent,
     ) -> Result<Option<(Stretch, Vec<Overlap>)>> {
-        let mut found = |at: &Stand| self.overlaps_among(&at.frames, spent, true, |pair| watched.contains(&pair));
+        let mut found = |at: &Stand| self.overlaps_among(&at.frames, None, spent, true, |pair| watched.contains(&pair));
         let met = found(&way.1)?;
         if !met.is_empty() {
             return Ok(Some((way, met)));
@@ -1804,6 +1835,8 @@ thread_local! {
     static MEASURED: Cell<usize> = const { Cell::new(0) };
     /// Meshes [`Placed::mesh`] placed (tests).
     static PLACED: Cell<usize> = const { Cell::new(0) };
+    /// Pairs [`ContactGeometry::overlaps`] decided on their outlines or solids (tests).
+    static DECIDED: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Counts for tests: positions drives checked and placed, and a smaller check budget a test sets.
