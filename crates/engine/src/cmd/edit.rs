@@ -2561,6 +2561,19 @@ fn picks_past_marker(cmd: &str, name: &str, what: &str) -> EngineError {
     )
 }
 
+/// A copy of the design with the history marker just before the feature `id`, where it is further
+/// back: what `id` is made on can be read there. `None` where the design itself has it.
+pub(super) fn built_to(s: &Session, id: u64) -> Option<Session> {
+    let at = s.doc.feature_index(id)?;
+    if s.doc.marker.is_none_or(|marker| marker >= at) {
+        return None;
+    }
+    let mut built = s.scratch();
+    built.doc_mut().marker = Some(at);
+    built.refresh();
+    Some(built)
+}
+
 fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.edit";
     let id = feature_id(s, p.get("feature"), cmd)?;
@@ -2772,6 +2785,25 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, removed_pair_message(&p.id)));
         }
     }
+    // A Surface Chamfer keeps the up it was made with (#38421). One given its second size, or
+    // another surface, by this edit takes the design's now, as `surface.chamfer` does, and so does
+    // one whose saved up is no direction.
+    if let (
+        FeatureKind::SurfaceChamfer { a: old_a, b: old_b, distance2: old_second, angle: old_angle, up: was, .. },
+        FeatureKind::SurfaceChamfer { a, b, distance2, angle, up, .. },
+    ) = (&f.kind, &mut nf.kind)
+    {
+        *up = if distance2.is_none() && angle.is_none() {
+            None
+        } else if (old_second.is_some() || old_angle.is_some()) && a == old_a && b == old_b && was.is_none_or(solidcraft_doc::is_direction) {
+            *was
+        } else {
+            s.flush_deferred_edits();
+            let built = built_to(s, id);
+            let s = built.as_ref().unwrap_or(&*s);
+            super::surface::design_up(s, &s.model.state_before(id), a, b)
+        };
+    }
     // serde drops fields the definition doesn't have without a word: refuse them, or a typo
     // would report success and change nothing.
     let after = serde_json::to_value(&nf).map_err(|e| EngineError::Other(e.to_string()))?;
@@ -2857,6 +2889,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             let (su, sv) = (sets_path(set, "u"), sets_path(set, "v"));
             u.iter().map(|_| su).chain(v.iter().map(|_| sv)).collect()
         }
+        FeatureKind::SurfaceExtend { .. } => vec![sets_path(set, "body") || sets_path(set, "edges")],
         _ => Vec::new(),
     };
     let resent = sent_lists.iter().any(|sent| *sent);
@@ -3093,6 +3126,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         keep_from_curved_level_on_the_same_face(s, &f, &mut nf);
     }
     keep_scale_thread_records(&f, &mut nf);
+    keep_connectors_nearest_for_the_same_points(&f.kind, &mut nf.kind);
     let on_its_rails = !sets_path(set, "rails_leaning") && keep_rails_leaning_for_the_same_loft(&f, &mut nf);
     if !sets_path(set, "extent.pick_clamped") {
         keep_pick_clamped_for_the_same_picks(&f, &mut nf);
@@ -3214,6 +3248,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if let Some(slot) = s.doc_mut().feature_mut(id) {
         *slot = nf;
+        super::piece_names::touching_chosen(s.doc_mut(), &f);
     }
     if !old_pattern_occurrences.is_empty() && !s.doc.is_component_pattern(id) {
         s.doc_mut().remove_occurrences(&old_pattern_occurrences.into_iter().collect());
@@ -4749,7 +4784,7 @@ fn with_ahead(mut broken: Vec<(String, String)>, ahead: &[(String, Vec<String>)]
     broken
 }
 
-/// The edges a patch on edges or a boundary surface picks, each list with the body it is given
+/// The edges a patch on edges, a boundary surface or an extension picks, each list with the body it is given
 /// on, in the order their names are kept (`solidcraft_doc::surface_edge_names`), after whether
 /// they are picked where the bodies are shown. `None` for every other kind.
 type SurfaceEdgePicks = (bool, Vec<(Option<String>, Vec<cad_values::Vec3>)>);
@@ -4763,6 +4798,7 @@ fn surface_edge_picks(kind: &FeatureKind) -> Option<SurfaceEdgePicks> {
         FeatureKind::SurfaceNetwork { u, v, .. } => {
             Some((false, u.iter().chain(v).map(|c| (c.body.as_ref().map(|b| b.0.clone()), solidcraft_doc::plain(&c.edges))).collect()))
         }
+        FeatureKind::SurfaceExtend { body, edges, .. } => Some((false, vec![(Some(body.to_string()), solidcraft_doc::plain(edges))])),
         _ => None,
     }
 }
@@ -5245,6 +5281,23 @@ fn keep_pick_clamped_for_the_same_picks(before: &Feature, after: &mut Feature) {
     let FeatureKind::Extrude { extent: was, .. } = &before.kind else { return };
     if let FeatureKind::Extrude { extent, .. } = &mut after.kind {
         extent.pick_clamped = was.pick_clamped && extent.to == was.to && extent.from == was.from && extent.to2 == was.to2;
+    }
+}
+
+/// A loft's saved connectors taken at the nearest place of a section (`nearest`) stay so through an
+/// edit or a redefine that leaves them and the sections as they were, so the loft keeps its shape;
+/// one given anew, or on other sections, is on the curve it names.
+pub(super) fn keep_connectors_nearest_for_the_same_points(before: &FeatureKind, after: &mut FeatureKind) {
+    let (same, was, now) = match (before, after) {
+        (FeatureKind::Loft { sections: s0, connectors: c0, .. }, FeatureKind::Loft { sections, connectors, .. }) => (s0 == sections, c0, connectors),
+        (FeatureKind::SurfaceLoft { sections: s0, connectors: c0, .. }, FeatureKind::SurfaceLoft { sections, connectors, .. }) => {
+            (s0 == sections, c0, connectors)
+        }
+        _ => return,
+    };
+    // `timeline.edit` carries the old connectors over with their marks, so other sections clear them.
+    for c in now {
+        c.nearest = same && was.iter().any(|w| w.nearest && w.points == c.points);
     }
 }
 
@@ -6371,6 +6424,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_from_level_on_the_same_face(s, &old, &mut new);
     keep_from_curved_level_on_the_same_face(s, &old, &mut new);
     keep_scale_thread_records(&old, &mut new);
+    keep_connectors_nearest_for_the_same_points(&old.kind, &mut new.kind);
     let on_its_rails = keep_rails_leaning_for_the_same_loft(&old, &mut new);
     keep_loft_spacing(&old.kind, &mut new.kind);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
@@ -6540,6 +6594,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         {
             *normal = *kept;
         }
+        // A split by a sketch saved before a closed 3D curve cut only where it lies keeps its
+        // whole sweep, and so the pieces built on, until an edit gives it a direction.
+        if let (FeatureKind::SplitFace { swept_through: true, .. }, FeatureKind::SplitFace { sketch: Some(_), direction: None, swept_through, .. }) =
+            (&old.kind, &mut kind)
+        {
+            *swept_through = true;
+        }
         slot.kind = kind;
         if let FeatureKind::Pattern { bodies: old_bodies, .. } = &old.kind {
             if params.get("body_names").is_some() {
@@ -6568,6 +6629,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             slot.touching = new.touching;
         }
     }
+    super::piece_names::touching_chosen(trial.doc_mut(), &old);
     if let (FeatureKind::CapturePosition { joints: old_joints, .. }, Some(FeatureKind::CapturePosition { joints: new_joints, .. })) =
         (&old.kind, trial.doc.feature(id).map(|f| &f.kind))
     {

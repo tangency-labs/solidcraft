@@ -121,6 +121,9 @@ pub mod history;
 pub mod hlr;
 mod iges_in;
 mod iges_out;
+mod inset;
+#[cfg(test)]
+mod inset_tests;
 mod intersection;
 #[cfg(test)]
 mod intersection_curve_tests;
@@ -296,6 +299,7 @@ pub use blend::SETBACK_AT_LEAST;
 pub use blend::blend_edge_groups;
 pub use blend::blend_edge_middles;
 pub use blend::blend_edges;
+pub use blend::blend_edges_along;
 pub use blend::blend_too_large;
 pub use blend::built_fit_note;
 pub use blend::chamfer_max;
@@ -514,6 +518,7 @@ pub use iges_in::iges_to_step_bytes;
 pub use iges_in::max_bytes as iges_max_bytes;
 pub use iges_in::set_max_bytes as set_iges_max_bytes;
 pub use iges_out::iges_export_bodies;
+pub use inset::inset_face;
 pub use intersection::MeetingEdge;
 pub use intersection::meeting_edges;
 pub use iso::IsoLine;
@@ -641,6 +646,8 @@ pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
 /// What [`chamfers_as_before_scope`] holds.
 pub use solidcore_ops::ChamfersAsBeforeScope;
+/// `[width, asked]` of a chamfer this thread built narrower than asked, forgetting it.
+pub use solidcore_ops::blend::take_narrow_rim_chamfer;
 pub use solidcore_ops::boolean::trim_and_union;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
@@ -698,7 +705,7 @@ pub use splitface::has_cap_at;
 pub use splitface::has_sweep_end_cap_at;
 pub use splitface::split_at_facing_side;
 pub use splitface::{FieldKind, PieceSides, split_piece_sides};
-pub use splitface::{SplitTool, SweptCurve, curves3d_tool};
+pub use splitface::{SplitTool, SweptCurve, curves3d_on_faces, curves3d_tool};
 pub use step::step_export;
 pub use step::step_export_with_face_ids;
 pub use step_crossing::SolidcoreStepCrossing;
@@ -806,6 +813,8 @@ pub use surface_kind::FaceSurface;
 pub use surface_kind::FaceSurfaceKind;
 pub use surface_kind::RimCircle;
 pub use surface_kind::RoundFeature;
+pub use surface_kind::Terminal;
+pub use surface_kind::TerminalKind;
 pub use surface_kind::axial_face_section;
 pub use surface_kind::circle_edge_at;
 pub use surface_kind::common_axis;
@@ -829,6 +838,7 @@ pub use surface_kind::same_face_record_surface;
 pub use surface_kind::same_record_surface;
 pub use surface_kind::same_surface;
 pub use surface_kind::sweep_face_count;
+pub use surface_kind::terminals;
 pub use surface_kind::turns_about;
 pub use surface_kind::walls_draft_to;
 pub use surface_kind::weld_section_ends;
@@ -995,7 +1005,7 @@ fn offset_cause(refusal: &solidcore_ops::Error) -> Option<solidcraft_kernel_api:
         Why::FaceCloses { .. } => Cause::FaceCloses,
         Why::EdgeVanishes { .. } => Cause::EdgeVanishes,
         Why::LoopsCross { .. } => Cause::LoopsCross,
-        Why::LoopGapUncertified => Cause::LoopGap,
+        Why::LoopGapUncertified | Why::LoopGapOpen { .. } => Cause::LoopGap,
         Why::Unsound { what: Unsoundness::Check { .. } } => Cause::FailsCheck,
         Why::Unsound { what: Unsoundness::NotManifoldSolid } => Cause::NotManifold,
         _ => return None,
