@@ -3032,7 +3032,11 @@ fn uv_points_agree(
 /// twice: their other ends are one point too, in 3D and on both surfaces, and the one's points
 /// lie on the other ([`curve_lies_on`]), all within `tol`. The intersection traces a branch from
 /// each start it finds, and one that ends in a tangent point of the surfaces can come out once
-/// for each (solidcraft#38839).
+/// for each (solidcraft#38839). The two ends of one piece are not a piece found twice.
+///
+/// Asked only of ends drawn as traced ([`NodeEnds::Paired`]), which is how an operation tries
+/// again after it was refused: joined, some of these curves keep a kink the body check refuses,
+/// in shells that build with the pieces left apart (solidcraft#39327).
 fn is_one_piece_twice(
     k: &Kernel,
     ssi: &SurfaceIntersection,
@@ -3042,6 +3046,9 @@ fn is_one_piece_twice(
     b: &PieceEnd,
     tol: f64,
 ) -> Result<bool> {
+    if a.piece == b.piece || k.contact_readings().node_ends() != NodeEnds::Paired {
+        return Ok(false);
+    }
     let other = |e: &PieceEnd| (ends.iter()).find(|o| o.piece == e.piece && o.last != e.last);
     let (Some(far_a), Some(far_b)) = (other(a), other(b)) else {
         return Ok(false);
@@ -13730,10 +13737,10 @@ mod tests {
     /// (one of them given backwards), whose 3D and UV curves keep one parameter, and the two
     /// lines, which cross there, are not joined to each other. Pieces that meet where the
     /// surfaces cross are not joined. A piece found more than once counts as one
-    /// (solidcraft#38839).
+    /// (solidcraft#38839), where ends are left as traced.
     #[test]
     fn intersection_pieces_through_a_tangent_point_are_one_curve() {
-        let k = Kernel::default();
+        let mut k = Kernel::default();
         let p = Point3::new;
         // u, v over [0, 1]: x = 2u − 1, y = 2v − 1
         let saddle = Surface::from(
@@ -13779,6 +13786,11 @@ mod tests {
             ssi.deviations.push(0.0);
         }
         let tol = 1e-6;
+        // at first only the two found once are joined; the others where ends are left as traced
+        join_through_tangent_points(&k, &mut ssi, [&saddle, &plane], tol, 0.5_f64.to_radians())
+            .unwrap();
+        assert_eq!(ssi.curves_3d.len(), 6);
+        k.set_contact_readings(crate::kernel::ContactReadings::drawing(NodeEnds::Paired));
         join_through_tangent_points(&k, &mut ssi, [&saddle, &plane], tol, 0.5_f64.to_radians())
             .unwrap();
         assert_eq!(ssi.curves_3d.len(), 2);
