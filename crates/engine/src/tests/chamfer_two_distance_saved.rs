@@ -237,6 +237,36 @@ fn a_face_beside_a_gentle_variable_round_is_pushed_in() {
     }
 }
 
+/// The end face beside a variable round on an inside edge is pushed in: a block 57.47 x 30.21 x
+/// 57.57 with a quarter of its section cut away, the inside edge rounded from 3.445 at the bottom
+/// to 5.291, its bottom pushed 0.483 in. The push sweeps the round's end straight along the edge,
+/// and the round, wider there, stands past it.
+///
+/// With S the section's area, A as in [`a_linear_variable_round_saved_by_0_67_1_is_rebuilt_on_its_cone`]
+/// and k the change of radius per mm, the volume is S h + A (r1^3 - r0^3) / (3 k), the block and
+/// its round, less the push's d (S + A r0^2).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_face_beside_an_inside_variable_round_is_pushed_in() {
+    let (l, w, h, r0, r1, d) = (57.47, 30.21, 57.57, 3.445_f64, 5.291_f64, 0.483);
+    let k = (r1 - r0) / h;
+    let q = (1.0 + k * k) / 2.0;
+    let area = 1.0 / (1.0 - k * k) - q.sqrt() * q.sqrt().acos() * 2.0_f64.sqrt() / (1.0 - k * k).powf(1.5);
+    let section = 0.75 * l * w;
+    let want = section * h + area * (r1.powi(3) - r0.powi(3)) / (3.0 * k) - d * (section + area * r0 * r0);
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": l, "width": w, "height": h, "operation": "new"}));
+    run(&mut s, "solid.box", json!({"corner": [l / 2.0, w / 2.0, -1], "length": l, "width": w, "height": h + 2.0, "operation": "cut"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[l / 2.0, w / 2.0, h / 2.0]], "type": "variable", "start": [l / 2.0, w / 2.0, 0], "radius": r0, "radius2": r1}),
+    );
+    run(&mut s, "solid.press_pull", json!({"face": [0.3 * l, 0.35 * w, 0], "distance": -d}));
+    let got = volume(&mut s);
+    assert!(((got - want) / want).abs() < 1e-7, "{got} vs {want}");
+}
+
 /// SolidCraft 0.70.0 saved `offset-face-beside-variable-round-0.70.0.sc`: a block 31.83 x 41.82 x
 /// 31.88 with its edge at the origin rounded from 2.645 to 8.673 and its bottom moved 0.12 out by
 /// Offset Face. It opens and rechecks with nothing said to have come out differently, and follows
