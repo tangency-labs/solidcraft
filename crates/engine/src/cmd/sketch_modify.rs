@@ -2619,12 +2619,16 @@ fn detach_line_end(sk: &mut Sketch, ci: usize, end: usize, q: Vec2, stop: Option
     if named_for_line {
         let ids = detached.points.get(end).zip(detached.points.get(new)).map(|(a, b)| (a.id.clone(), b.id.clone()));
         if let Some((own, fresh)) = ids {
+            // The user's name (#34665) is kept by id, and stays with the point left behind.
+            let name = detached.point_name(end).map(str::to_string);
+            detached.name_point(end, None);
             if let Some(p) = detached.points.get_mut(end) {
                 p.id = fresh;
             }
             if let Some(p) = detached.points.get_mut(new) {
                 p.id = own;
             }
+            detached.name_point(end, name.as_deref());
         }
     }
     if let Some(moved) = move_end(&mut detached, new, q, stop, cutter)? {
@@ -3764,8 +3768,8 @@ struct CornerKept {
 
 /// Keep corner point `c` of curves `ca`, `cb` (whose corner ends were just moved to `na`, `nb`)
 /// when anything measures to it or places it: a constraint or dimension on the point, the length
-/// of either line, a fixed or expression-driven position, or it is the origin or still ends another
-/// curve. It stays as a virtual sharp corner, held on both curves' extensions (their
+/// of either line, a fixed or expression-driven position, a name the user gave it, or it is the
+/// origin or still ends another curve. It stays as a virtual sharp corner, held on both curves' extensions (their
 /// intersection), and the line lengths become distances from the far end to it, so the part
 /// keeps its size. `retain` also keeps an unmeasured corner for new chamfer dimensions.
 /// Otherwise None: the caller removes the point.
@@ -3787,7 +3791,9 @@ fn keep_corner(sk: &mut Sketch, c: usize, [(ca, na), (cb, nb)]: [(usize, usize);
         moved.push(k.id.clone());
     }
     let positioned = sk.points.get(c).is_some_and(|pt| pt.fixed || pt.exprs.is_some());
-    if !retain && moved.is_empty() && !used && c != 0 && !positioned {
+    // Expressions outside the sketch may read a named point (#34665).
+    let named = sk.point_name(c).is_some();
+    if !retain && moved.is_empty() && !used && c != 0 && !positioned && !named {
         return Ok(None);
     }
     for cu in [ca, cb] {
@@ -3801,9 +3807,13 @@ fn keep_corner(sk: &mut Sketch, c: usize, [(ca, na), (cb, nb)]: [(usize, usize);
         None
     } else {
         let id = sk.fresh("corner")?;
+        // The user's name (#34665) is kept by id, and goes on with the corner.
+        let name = sk.point_name(c).map(str::to_string);
+        sk.name_point(c, None);
         if let Some(pt) = sk.points.get_mut(c) {
             pt.id = id.clone();
         }
+        sk.name_point(c, name.as_deref());
         Some(id)
     };
     Ok(Some(CornerKept { virtual_corner, moved, ..CornerKept::default() }))

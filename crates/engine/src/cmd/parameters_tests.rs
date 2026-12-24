@@ -2960,6 +2960,50 @@ fn a_saved_parameter_ending_in_z_is_changed_and_renamed_as_any_other() {
     assert!(e.contains("already a parameter `mount.z`"), "{e}");
 }
 
+/// #34665: a named point keeps its name where Fillet or Extend gives it another id.
+#[test]
+fn a_named_point_keeps_its_name_when_a_sketch_command_gives_it_another_id() {
+    let place = |s: &mut Session, name: &str| {
+        let list = run(s, "parameters.list", json!({}));
+        [".x", ".y"].map(|c| row(&list, &format!("{name}{c}"))["value"].as_f64())
+    };
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    let rect = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    let corner = rect["corners"]["top_right"].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.name_point", json!({"sketch": sketch, "point": corner, "name": "mount"}));
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.dimension", json!({"entities": [rect["sides"]["top"]], "value": 40}));
+    run(&mut s, "sketch.fillet", json!({"point": corner, "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(place(&mut s, "mount"), [Some(40.0), Some(30.0)], "the sharp corner");
+
+    // A corner that nothing in the sketch measures to is kept for its name.
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.name_point", json!({"sketch": sketch, "point": "l1.end", "name": "mount"}));
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.fillet", json!({"point": "l1.end", "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(place(&mut s, "mount"), [Some(40.0), Some(0.0)], "a corner only its name keeps");
+
+    // A line whose end is fixed is extended by a new end: the named point stays.
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[30, -5], [30, 5]]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.end"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.name_point", json!({"sketch": sketch, "point": "l1.end", "name": "tip"}));
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.extend", json!({"curve": "l1", "at": [9, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(place(&mut s, "tip"), [Some(10.0), Some(0.0)], "the fixed end");
+}
+
 #[test]
 fn parameter_group_paths_drive_geometry_and_survive_history() {
     let mut s = Session::default();
