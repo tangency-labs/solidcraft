@@ -72,6 +72,13 @@
 //!   counts as a point of a tangent curve (`SurfaceIntersector::grazing_end_type`): the
 //!   curve is already found, so the refusal no longer fails the whole intersection. Any
 //!   other error is passed on.
+//! - **Where the surfaces nearly touch (not upstream, solidcraft#38717).** Upstream moves a
+//!   trace point with normals within 3 degrees onto the parallel point near it without asking
+//!   whether the surfaces meet there. Between two branches that pass each other at a near
+//!   touch they do not, and the trace went on along the other branch. Here such a point is
+//!   left alone, a touching one is also sought with the solve that finds touches, and a step
+//!   that could reach across the gap is refused
+//!   (`SurfaceIntersector::steps_over_near_contact`).
 //! - **Not ported here.** The `SM_DEBUG_CODE` blocks (graphics, dumps) and the
 //!   `SM_ASSERT`s (no-ops in release builds).
 
@@ -91,6 +98,7 @@ use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
 use crate::geom::tol::are_same;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
+use crate::intersect::adv_surface_intersector::parallel_point;
 use crate::kernel::Kernel;
 use crate::math::{max2, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI, UNDEF_DOUBLE};
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -105,6 +113,7 @@ use crate::surface::surface_cache::PatchBoundaryBoundingPlanes;
 use super::p1::{flush_crv, IntersectionPointType, SrfIndex, SurfaceIntersector, TsectPnt};
 use super::p4::IntersectorVirtuals;
 use super::sphere_span;
+use super::tangent_tracer::CONTACT_GAP;
 
 const OP_CPV: &str = "intersect::surface_intersector::p2::SurfaceIntersector::compute_point_values";
 const OP_SING: &str =
@@ -123,6 +132,10 @@ const PB_SAMPLE_COUNT: usize = crate::surface::surface_cache::p1::PB_SAMPLE_COUN
 /// [`SurfaceIntersector::classify_boundary_start_point_intersection`] before it gives
 /// up with `SM_ERR` (upstream has no bound; it needs a handful).
 pub const MAX_GAP_SAMPLES: usize = 2000;
+
+/// The widest gap a trace could take for a touch, as a multiple of the tolerance: its points
+/// lie halfway across, and each is then within the tolerance of both surfaces.
+const NEAR_CONTACT_GAP: f64 = 2.0;
 
 /// `SM_DEG2RAD(deg)`.
 fn deg2rad(deg: f64) -> f64 {
@@ -815,6 +828,17 @@ impl SurfaceIntersector<'_> {
                         uv_domain1.evaluate(0.5, 0.5),
                         uv_domain2.evaluate(0.5, 0.5),
                     )?;
+
+                    // Not upstream (solidcraft#38717): only where the surfaces touch
+                    if let Some([a, b, c, d]) = found {
+                        let uvs = [Point2::new(a, b), Point2::new(c, d)];
+                        if self.near_contact(k, uvs)?.is_some() {
+                            found = None;
+                        }
+                    }
+                    if let Some([uv1, uv2]) = self.contact_ahead(k, prev, point)? {
+                        found = Some([uv1.x, uv1.y, uv2.x, uv2.y]);
+                    }
                 }
 
                 if let Some([a, b, c, d]) = found {
@@ -841,6 +865,125 @@ impl SurfaceIntersector<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Not upstream (solidcraft#38717): the UV points where the surfaces touch, ahead of
+    /// `prev` on the trace and no further from it than twice the step to `point`.
+    fn contact_ahead(
+        &self,
+        k: &Kernel,
+        prev: &TsectPnt,
+        point: &TsectPnt,
+    ) -> Result<Option<[Point2; 2]>> {
+        let step = point.crv_pos().distance(prev.crv_pos());
+        let near = self.domains_around(prev, step);
+        for from in [point, prev] {
+            let Some((uvs, gap)) = self.parallel_near(k, &near, from)? else {
+                continue;
+            };
+            let to = self.surface(SrfIndex::First).evaluate_point(k, uvs[0])? - prev.crv_pos();
+            let along = prev.crv_deriv();
+            if gap <= CONTACT_GAP * self.this_approx_tol_3d
+                && to.length() <= 2.0 * step
+                && to.dot(along) > 0.5 * to.length() * along.length()
+            {
+                return Ok(Some(uvs));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Not upstream (solidcraft#38717): whether the step from `prev` to the points `next_uvs`
+    /// is more than half as long as `prev` is far from a place where the surfaces nearly touch.
+    ///
+    /// Two branches of the intersection pass each other there, closer than the step's span
+    /// test can tell apart. Kept to half the distance, the steps shrink towards the place, turn
+    /// with the branch they are on, and grow again past it.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations.
+    pub(super) fn steps_over_near_contact(
+        &self,
+        k: &Kernel,
+        prev: &TsectPnt,
+        next_uvs: [Point2; 2],
+    ) -> Result<bool> {
+        if prev.point_type != IntersectionPointType::Crossing {
+            return Ok(false);
+        }
+        let mut next = TsectPnt::zeroed();
+        next.point_type = IntersectionPointType::Unknown;
+        if ignored(self.compute_point_values(k, next_uvs, &mut next, None, None))?.is_none()
+            || next.tangent_plane_angle_rad >= deg2rad(3.0)
+        {
+            return Ok(false);
+        }
+        let step = next.crv_pos().distance(prev.crv_pos());
+        let near = self.domains_around(prev, step);
+        for from in [prev, &next] {
+            let Some((uvs, _)) = self.parallel_near(k, &near, from)? else {
+                continue;
+            };
+            if let Some(contact) = self.near_contact(k, uvs)? {
+                return Ok(step > 0.5 * contact.distance(prev.crv_pos()));
+            }
+        }
+        Ok(false)
+    }
+
+    /// The point midway between the surfaces at `uvs`, where they are too far apart to touch
+    /// and near enough for a trace to take that for a touch.
+    fn near_contact(&self, k: &Kernel, uvs: [Point2; 2]) -> Result<Option<Point3>> {
+        let a = self.surface(SrfIndex::First).evaluate_point(k, uvs[0])?;
+        let b = self.surface(SrfIndex::Second).evaluate_point(k, uvs[1])?;
+        let gap = a.distance(b) / self.this_approx_tol_3d;
+        Ok((gap > CONTACT_GAP && gap <= NEAR_CONTACT_GAP).then(|| (a + b) / 2.0))
+    }
+
+    /// The parallel point of the surfaces in `near`, sought from the UV points of `from`, and
+    /// the gap between them there.
+    fn parallel_near(
+        &self,
+        k: &Kernel,
+        near: &[Extent2d; 2],
+        from: &TsectPnt,
+    ) -> Result<Option<([Point2; 2], f64)>> {
+        let found = parallel_point(
+            k,
+            [
+                self.surface(SrfIndex::First),
+                self.surface(SrfIndex::Second),
+            ],
+            [&self.uv_domains[0], &self.uv_domains[1]],
+            [&near[0], &near[1]],
+            [from.uv_pos(SrfIndex::First), from.uv_pos(SrfIndex::Second)],
+        );
+        Ok(ignored(found)?.flatten())
+    }
+
+    /// The part of each surface's domain within about four times `step` of `prev`.
+    fn domains_around(&self, prev: &TsectPnt, step: f64) -> [Extent2d; 2] {
+        let around = |s: SrfIndex, domain: &Extent2d| {
+            let reach = |d: Vec3, whole: f64| {
+                let len = d.length();
+                if len > EFF_ZERO {
+                    min_f(4.0 * step / len, whole)
+                } else {
+                    whole
+                }
+            };
+            let uv = prev.uv_pos(s);
+            let size = domain.max() - domain.min();
+            let by = Point2::new(reach(prev.srf_du(s), size.x), reach(prev.srf_dv(s), size.y));
+            let mut near = Extent2d::from_point(domain.clamp_point(uv + by));
+            near.add_point(domain.clamp_point(uv - by));
+            near
+        };
+        [
+            around(SrfIndex::First, &self.uv_domains[0]),
+            around(SrfIndex::Second, &self.uv_domains[1]),
+        ]
     }
 
     /// Not upstream: places `point`, singular on surface `s` (collapsing along

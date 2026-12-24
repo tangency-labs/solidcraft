@@ -1,0 +1,1 @@
+boolean: a cut, join or intersection of bodies that touch from inside to within about 0.00001 mm keeps every piece, where it could lose one or keep too much: the crossing line stays on its own branch past the near touch (#38717)

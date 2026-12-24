@@ -144,6 +144,7 @@ use crate::surface::surface::Surface;
 use crate::surface::surface_cache::p1::{BezierPatch, SurfaceCache};
 
 mod tangent_contacts;
+pub(in crate::intersect) use tangent_contacts::parallel_point;
 
 const OP_SING: &str =
     "intersect::adv_surface_intersector::AdvSurfaceIntersector::compute_singularity_point";

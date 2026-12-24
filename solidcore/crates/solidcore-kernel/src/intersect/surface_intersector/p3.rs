@@ -1814,6 +1814,12 @@ impl SurfaceIntersector<'_> {
             next_uvs = uvs;
         }
 
+        // Not upstream (solidcraft#38717): a step that may come out on another branch, past a
+        // place where the surfaces nearly touch, is no good point: the trace shortens it
+        if self.steps_over_near_contact(k, &prev_tsp, next_uvs)? {
+            return Ok(res);
+        }
+
         // compute actual step to guess step
         let guess_step = guess_uv0 - prev_tsp.uv_pos(s0);
         let actual_step = next_uvs[0] - prev_tsp.uv_pos(s0);

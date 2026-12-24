@@ -18523,3 +18523,167 @@ fn a_boolean_whose_new_edge_use_finds_no_radial_sector_names_it() {
     assert_eq!(other.name(), "Status", "{other:?}");
     assert_eq!(other.to_string(), "solidcore failed (status 1001)");
 }
+
+/// A cylinder as SolidCraft makes it: a circle, its seam 0.6131 rad round from its plane's x
+/// axis, extruded along `axis`.
+fn app_cylinder(base: [f64; 3], axis: [f64; 3], radius: f64, height: f64) -> Body {
+    use cad_geom::plane_geom::PlaneGeom as _;
+    let v = |a: [f64; 3]| solidcore_record::Vec3::new(a[0], a[1], a[2]);
+    let plane = Plane::from_normal(v(base), v(axis)).unwrap();
+    let circle = [Curve::Arc {
+        center: base,
+        axis,
+        reference: [plane.x.x, plane.x.y, plane.x.z],
+        radius,
+        start: 0.6131,
+        end: 0.6131 + TAU,
+    }];
+    extrude(&circle, axis, height, 0.0, DraftCorner::default(), true).unwrap()
+}
+
+/// The integral of `f` from `a` to `b`, by the midpoint rule in `w`, 0 to π, with the variable
+/// `a + (b - a)(1 - cos w) / 2`: smooth in `w` where `f` ends in a square root.
+#[allow(clippy::disallowed_methods)] // the test's quadrature, not ops computing geometry
+fn end_graded_integral(a: f64, b: f64, f: impl Fn(f64) -> f64) -> f64 {
+    let n = 20_000;
+    let h = PI / f64::from(n);
+    (0..n)
+        .map(|i| {
+            let (sin, cos) = det::sin_cos((f64::from(i) + 0.5) * h);
+            f(a + (b - a) * (1.0 - cos) / 2.0) * (b - a) / 2.0 * sin * h
+        })
+        .sum()
+}
+
+/// Checks `a` cut by `b` and `a` met with `b` against the volumes `whole - common` and
+/// `common`.
+fn assert_cut_and_common(
+    a: impl Fn() -> Body,
+    b: impl Fn() -> Body,
+    whole: f64,
+    common: f64,
+    what: &str,
+) {
+    for (op, want) in [
+        (BooleanOp::Subtract, whole - common),
+        (BooleanOp::Intersect, common),
+    ] {
+        let out = boolean(a(), b(), op)
+            .unwrap_or_else(|e| panic!("{what} {op:?}: {e}"))
+            .unwrap_or_else(|| panic!("{what} {op:?}: empty"));
+        let report = out.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{what} {op:?}: {}", report.text);
+        let got = volume(&out);
+        assert!(
+            (got - want).abs() <= 1e-5 * want,
+            "{what} {op:?}: {got}, not {want}"
+        );
+    }
+}
+
+/// tangency-labs/solidcraft#38717: a bar of radius r along x whose side, at height `c + r`,
+/// passes the inside of a cylinder of radius R about z by a hair, either way. The two crossing
+/// curves pass each other there, closer than a trace could tell apart: it went on along the
+/// other curve, and the cut kept one of the bar's two ends (14.164 mm³ for 28.329).
+///
+/// What the two share, over the bar's section `y = c + r sin t` (its chord along z is
+/// `2 r cos t`, and x runs over `±sqrt(R² - y²)`):
+/// `V = ∫ 2 r cos t · 2 sqrt(R² - y²) · r cos t dt`, from `-π/2` to where `y = R`, or to `π/2`.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's quadrature, not ops computing geometry
+fn a_bar_nearly_touching_a_cylinder_from_inside_keeps_both_ends() {
+    all_fixes();
+    let big = 5.0_f64;
+    let common = |r: f64, c: f64| {
+        let end = if c + r <= big {
+            PI / 2.0
+        } else {
+            det::asin((big - c) / r)
+        };
+        end_graded_integral(-PI / 2.0, end, |t| {
+            let (sin, cos) = det::sin_cos(t);
+            let y = c + r * sin;
+            4.0 * r * r * cos * cos * (big * big - y * y).max(0.0).sqrt()
+        })
+    };
+    let r = 0.7782924226797319;
+    for gap in [-3e-6, -1e-6, -2e-7, 0.0, 1e-7, 8e-7, 1.31e-6, 3e-6, 1e-5] {
+        let c = big + gap - r;
+        assert_cut_and_common(
+            || app_cylinder([-10.0, c, 4.361104379204416], [1.0, 0.0, 0.0], r, 20.0),
+            || app_cylinder([0.0; 3], [0.0, 0.0, 1.0], big, 10.0),
+            PI * r * r * 20.0,
+            common(r, c),
+            &format!("gap {gap:e}"),
+        );
+    }
+
+    // the issue's own height, and a touch (4e-7) only one of the two traces stepped on
+    let issue = 4.2217085773202685;
+    assert_cut_and_common(
+        || app_cylinder([-10.0, issue, 4.361104379204416], [1.0, 0.0, 0.0], r, 20.0),
+        || app_cylinder([0.0; 3], [0.0, 0.0, 1.0], big, 10.0),
+        PI * r * r * 20.0,
+        common(r, issue),
+        "the issue's bar",
+    );
+    let (r, x, y) = (0.7411072123440742, -32.6701355410039, -5.074290025806469);
+    let bar = [-42.6701355410039, -0.8153968334234518, 6.921818914558439];
+    assert_cut_and_common(
+        || app_cylinder(bar, [1.0, 0.0, 0.0], r, 20.0),
+        || app_cylinder([x, y, 0.0], [0.0, 0.0, 1.0], big, 11.300683619520107),
+        PI * r * r * 20.0,
+        common(r, bar[1] - y),
+        "one trace on the touch",
+    );
+}
+
+/// tangency-labs/solidcraft#38717: a cylinder of radius r about a line `d` from the middle of a
+/// unit ball, whose side passes the inside of the ball by a hair, either way (`d + r` about 1),
+/// its ends inside the ball. What the two share was given as more than the cylinder (4.059 mm³
+/// for 2.940).
+///
+/// Over the circles of radius ρ about the ball's axis, the part of the circle in the cylinder's
+/// section is `2 ρ acos((ρ² + d² - r²) / (2 ρ d))` (all of it to `ρ = r - d`), and the height
+/// there runs between the cylinder's ends and `±s`, `s = sqrt(1 - ρ²)`:
+/// `V = ∫ 2 ρ acos(…) (min(z1, s) - max(z0, -s)) dρ`, in pieces between its kinks.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's quadrature, not ops computing geometry
+fn a_cylinder_nearly_touching_a_ball_from_inside_shares_less_than_itself() {
+    all_fixes();
+    let (x, y): (f64, f64) = (0.17607062934221385, -0.11420037784701646);
+    let (z0, height) = (-0.8916602586594872_f64, 1.712941099398323);
+    let z1 = z0 + height;
+    let d = (x * x + y * y).sqrt();
+    let common = |r: f64| {
+        let mut kinks = [
+            0.0,
+            r - d,
+            (1.0 - z0 * z0).sqrt(),
+            (1.0 - z1 * z1).sqrt(),
+            (r + d).min(1.0),
+        ];
+        kinks.sort_by(f64::total_cmp);
+        kinks
+            .windows(2)
+            .map(|w| {
+                end_graded_integral(w[0], w[1], |rho| {
+                    let s = (1.0 - rho * rho).max(0.0).sqrt();
+                    let part = (rho * rho + d * d - r * r) / (2.0 * rho * d);
+                    2.0 * rho * det::acos(part.clamp(-1.0, 1.0)) * (z1.min(s) - z0.max(-s))
+                })
+            })
+            .sum::<f64>()
+    };
+    let issue = 0.7901357282791851;
+    let gaps = [-3e-6, -1e-6, -2e-7, 0.0, 1e-7, 1e-6, 1.5e-6, 3e-6, 1e-5];
+    for r in gaps.map(|gap| 1.0 + gap - d).into_iter().chain([issue]) {
+        assert_cut_and_common(
+            || app_cylinder([x, y, z0], [0.0, 0.0, 1.0], r, height),
+            || make_sphere([0.0; 3], 1.0).unwrap(),
+            PI * r * r * height,
+            common(r),
+            &format!("radius {r}"),
+        );
+    }
+}

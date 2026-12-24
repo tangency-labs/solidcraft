@@ -443,6 +443,25 @@ fn tp_newton(
     }))
 }
 
+/// Not the fork's (solidcraft#38717): the point near `uvs` where the two surfaces are parallel,
+/// each point the foot of the other, with the gap between them there, which need not be zero.
+/// [`tp_newton`] from `uvs`, kept to `near` grown by half its size; `None` when it does not
+/// converge there.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+pub(in crate::intersect) fn parallel_point(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    domains: [&Extent2d; 2],
+    near: [&Extent2d; 2],
+    uvs: [Point2; 2],
+) -> Result<Option<([Point2; 2], f64)>> {
+    let ([sa, sb], [da, db], [na, nb], [a, b]) = (surfaces, domains, near, uvs);
+    Ok(tp_newton(k, sa, da, sb, db, na, nb, a, b)?.map(|r| ([r.uv_a, r.uv_b], r.gap)))
+}
+
 /// The state of one [`find_tangent_contact_points`] run (the fork's lambdas'
 /// captures).
 struct Search<'a, 's> {
