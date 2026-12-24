@@ -14,7 +14,7 @@ pub struct ZoneParams {
     /// The feature control frame.
     pub frame: u64,
     /// One placement of the frame's component: the zone is given where that part stands. Default:
-    /// where the frame's own references stand.
+    /// where the frame's face stands.
     #[serde(default)]
     pub occurrence: Option<OccurrencePath>,
 }

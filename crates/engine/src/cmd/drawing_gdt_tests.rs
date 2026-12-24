@@ -1003,6 +1003,16 @@ fn a_placed_parts_tolerance_zone_is_where_that_placement_stands() {
     assert_eq!((&reply["held"], &reply["free"]), (&json!(["angle"]), &json!(["turn", "position"])), "a placement turns the datum too");
     assert_middle(&zone(&mut s, json!({"frame": id, "occurrence": [first]})), [40.0, 10.0, 5.0], [1.0, 0.0, 0.0]);
 
+    // A datum picked on the turned copy, B on the left side (its middle (0, 10, 5) is at
+    // (105, 200, 40) there), is still parallel to the right side: both are read in one placement.
+    let on_copy = json!({"face": {"point": [105, 200, 40], "path": [copy]}});
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": on_copy, "at": [0, -10]}));
+    let across = tolerance_on(&mut s, plane, json!({"face": [40, 10, 5]}), "parallelism", 0.1, &["B"]);
+    let reply = zone(&mut s, json!({"frame": across}));
+    assert_middle(&reply, [40.0, 10.0, 5.0], [1.0, 0.0, 0.0]);
+    assert_eq!((&reply["held"], &reply["free"]), (&json!(["direction"]), &json!(["position"])));
+    assert_middle(&zone(&mut s, json!({"frame": across, "occurrence": [copy]})), [105.0, 240.0, 40.0], [0.0, 1.0, 0.0]);
+
     // Inside another component, 500 up: the part's own 1000 along X counts, until that placement
     // has a pose of its own for it (a flexible subassembly), 2000 along X.
     let sub = run(&mut s, "component.create", json!({"name": "Sub", "activate": false}));
