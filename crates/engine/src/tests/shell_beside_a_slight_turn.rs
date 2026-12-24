@@ -68,8 +68,7 @@ fn a_shell_beside_a_slight_turn_builds_at_every_wall() {
 /// chamfer's, all along it: on the straight edge, round the bend and down the leaning end. The
 /// chamfer was refused as narrower than the wall wherever a face beside it is curved. The hollow is
 /// the one the bar has without the chamfer, so the shell weighs what the plain bar's does, less
-/// what the chamfer took. The last is a chamfer that has closed on one part of its edge and not on
-/// the next: it built before, and still does.
+/// what the chamfer took.
 #[test]
 fn a_wall_that_uses_up_a_chamfer_on_a_curved_rim_leaves_the_plain_hollow() {
     let wall = |thickness: f64| json!({"faces": [[-20, 0, 4]], "thickness": thickness});
@@ -86,7 +85,13 @@ fn a_wall_that_uses_up_a_chamfer_on_a_curved_rim_leaves_the_plain_hollow() {
         let (got, want) = (volume(&mut s), volume(&mut plain) - taken);
         assert!((got - want).abs() < 3e-4, "{what}: {got}, not {want}");
     }
+}
+
+/// #38322: a chamfer that the wall has used up on one part of its edge and not on the next built
+/// before, and still does.
+#[test]
+fn a_wall_that_uses_up_a_chamfer_on_one_part_of_its_edge_still_builds() {
     let mut s = leaning_bar(true, 3.0, 1.5);
     run(&mut s, "solid.chamfer", json!({"edges": [[-10, -8, 8]], "distance": 0.2, "angle": "60 deg", "flip": true}));
-    run(&mut s, "solid.shell", wall(0.5));
+    run(&mut s, "solid.shell", json!({"faces": [[-20, 0, 4]], "thickness": 0.5}));
 }
