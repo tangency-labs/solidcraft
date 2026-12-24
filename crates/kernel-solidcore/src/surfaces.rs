@@ -1706,7 +1706,10 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
     stitch_using(bodies, tol, false)
 }
 
-/// Sew for the explicit Sew command, using its requested gap limit in both sewing passes.
+/// Sew for the explicit Sew command, using its requested gap limit in both sewing passes. With no
+/// limit requested (`tol` not positive) this is [`stitch`]: the working tolerance is this
+/// adapter's own choice, not a gap the user asked to keep open, so edges that meet within their
+/// own stated tolerances (a tangent Boundary Surface's fitted side on the wall it follows) join.
 pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
     stitch_using(bodies, tol, true)
 }
@@ -1717,7 +1720,10 @@ fn stitch_using(bodies: &[&Body], tol: f64, requested: bool) -> Result<Body> {
         b.require_brep("stitch")?;
     }
     let size = bodies.iter().map(|b| b.size()).fold(0.0, f64::max);
-    let tol = if tol.is_finite() && tol > 0.0 { tol } else { size * 1e-6 + 1e-6 };
+    let given = tol.is_finite() && tol > 0.0;
+    let tol = if given { tol } else { size * 1e-6 + 1e-6 };
+    // Only a limit someone gave is a hard one (#38961).
+    let requested = requested && given;
     let records: Vec<&Brep> = bodies.iter().map(|b| b.kernel_record().as_ref()).collect();
     let (parts, offsets) = Parts::joined(&records)?;
     let parts = parts.with_unchecked(&offsets, &bodies.iter().map(|b| b.unchecked_faces()).collect::<Vec<_>>());
@@ -1789,7 +1795,29 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     if thickness.is_finite() && thickness.abs() > 1e6 {
         return Err(invalid("thicken: the thickness must be at most 1000000 mm either way"));
     }
-    imp::thicken(body, thickness, symmetric)
+    let made = imp::thicken(body, thickness, symmetric);
+    if !(symmetric && body.is_surface()) || symmetric_wall_stands(&made, body)? {
+        return made;
+    }
+    // Half each way is made by moving the sheet back and thickening the moved sheet, whose faces
+    // are offsets already; a wall that cannot be built that way may build as one half on each side
+    // of the sheet itself (#38961). Where that fails too, the first answer stands.
+    match thicken_opposite_sides(body, thickness).and_then(|(wall, _)| crate::offset_backend::half_walls_named(wall, body, thickness)) {
+        Err(e @ (KernelError::Stopped(_) | KernelError::Internal(_))) => Err(e),
+        Ok(wall) if crate::validation::would_keep("SMLib thicken", &wall, &[body])? => Ok(wall),
+        _ => made,
+    }
+}
+
+/// Whether `made`, the direct symmetric wall of `body`, is the answer: a wall the check at the
+/// feature's end will keep (asked here only where the check is left to it), or a refusal no other
+/// way of building changes (a wrong input, a fold, work that was stopped).
+fn symmetric_wall_stands(made: &Result<Body>, body: &Body) -> Result<bool> {
+    match made {
+        Ok(wall) if crate::validation::step() == crate::validation::Step::Defer => crate::validation::would_keep("SMLib thicken", wall, &[body]),
+        Err(KernelError::Failed(_) | KernelError::Wrapper { .. }) => Ok(crate::watch::stopped()),
+        _ => Ok(true),
+    }
 }
 
 /// Form a symmetric wall by joining two one-sided half walls. Require the join

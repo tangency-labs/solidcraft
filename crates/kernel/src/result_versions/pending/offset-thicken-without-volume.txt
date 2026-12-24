@@ -1,0 +1,1 @@
+offset: a Thicken whose walls enclose no measurable volume is refused, where it was kept as a body that cannot be measured (#38961)
