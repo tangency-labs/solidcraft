@@ -205,7 +205,7 @@ fn union_again(first: Error, bodies: &[&Body], fresh: impl Fn() -> Result<Vec<Bo
     if !lost_a_pair(&refusal) {
         return Err(refusal);
     }
-    let made = match union_one_by_one(fresh()?, boolean_pair) {
+    let made = match union_one_by_one(fresh()?, boolean_pair_unmeasured) {
         Ok(made) => made,
         Err(e @ Error::Cancelled(_)) => return Err(e),
         Err(_) => return Err(refusal),
@@ -243,14 +243,15 @@ fn union_one_by_one(bodies: Vec<Body>, pair: fn(&Body, &Body) -> Result<Option<B
     Ok(acc)
 }
 
-/// A union of two bodies on copies, using [`ops::union_copies`] so pairwise retries keep
-/// radial-sector recovery (the result is `None` only where a union of nonempty solids never
+/// A union of two bodies on copies, whatever it holds, using [`ops::union_copies_unmeasured`] so
+/// pairwise retries keep radial-sector recovery, and so a pair that lost material keeps its place
+/// in the list: put aside, it would make another body of the same pieces (the result is `None` only where a union of nonempty solids never
 /// lands: an empty body).
-fn boolean_pair(a: &Body, b: &Body) -> Result<Option<Body>> {
-    call::ops_on("smlib_boolean_union_all", &[("a", a), ("b", b)], || ops::union_copies(a, b))
+fn boolean_pair_unmeasured(a: &Body, b: &Body) -> Result<Option<Body>> {
+    call::ops_on("smlib_boolean_union_all", &[("a", a), ("b", b)], || ops::union_copies_unmeasured(a, b))
 }
 
-/// [`boolean_pair`], refused where it lost material ([`ops::union_copies_in_list`]).
+/// [`boolean_pair_unmeasured`], refused where it lost material ([`ops::union_copies_in_list`]).
 fn boolean_pair_held(a: &Body, b: &Body) -> Result<Option<Body>> {
     let inputs = [("a", a), ("b", b)];
     call::ops_on("smlib_boolean_union_all", &inputs, || ops::union_copies_in_list(a, b))

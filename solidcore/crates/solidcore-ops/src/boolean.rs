@@ -358,6 +358,21 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
 /// shared edge between solid operands, retry in reverse order and, if needed, with rebuilt native
 /// operands. The inputs and the attributes that carry their provenance are kept.
 pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
+    union_copies_measured(a, b, true)
+}
+
+/// [`union_copies`] of two bodies on the way to a list's union, given back even where it holds
+/// less than the larger of them: the next body can still put it right. Only for a list whose
+/// whole union is then held to all its bodies ([`holds_every_piece`]).
+///
+/// # Errors
+/// As [`union_copies`], but never [`Error::UnionHoldsLess`].
+pub fn union_copies_unmeasured(a: &Body, b: &Body) -> Result<Option<Body>> {
+    union_copies_measured(a, b, false)
+}
+
+/// [`union_copies`], refused for holding less than its larger operand only where `measured`.
+fn union_copies_measured(a: &Body, b: &Body, measured: bool) -> Result<Option<Body>> {
     let inputs = [("a", a), ("b", b)];
     if inputs.iter().any(|(_, body)| body.is_poisoned()) {
         return Err(Error::Internal(
@@ -370,7 +385,7 @@ pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
         let mut operands = [(ca, Proof::default()), (cb, Proof::default())];
         let expect = expect_of(k, &mut operands, Contract::Closed)?;
         let [(ca, _), (cb, _)] = operands;
-        let first = union_pair(k, ca, cb, expect, Contract::Closed);
+        let first = union_pair(k, ca, cb, expect, Contract::Closed, measured);
         let Err(original) = first else { return first };
         if !expect.solid() || !radial_sector_failure(&original) {
             return Err(crossing_in_source_faces(original, &source_a, &source_b));
@@ -381,7 +396,7 @@ pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
         // the other direction at the same shared edge.
         let cb = read_locked(b, |b| brep_copy(k, b))?;
         let ca = read_locked(a, |a| brep_copy(k, a))?;
-        let reverse = union_pair(k, cb, ca, expect, Contract::Proved);
+        let reverse = union_pair(k, cb, ca, expect, Contract::Proved, measured);
         if matches!(
             reverse,
             Ok(Done::Body(..)) | Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })
@@ -394,7 +409,7 @@ pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
         let constrained_forward = (|| {
             let ca = read_locked(a, |a| brep_copy(k, a))?;
             let cb = read_locked(b, |b| brep_copy(k, b))?;
-            union_pair_constrained(k, ca, cb, expect, Contract::Proved)
+            union_pair_constrained(k, ca, cb, expect, Contract::Proved, measured)
         })();
         if matches!(
             constrained_forward,
@@ -408,7 +423,7 @@ pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
         let rebuilt_reverse = (|| {
             let cb = read_locked(b, |b| rebuild_native(k, b))?;
             let ca = read_locked(a, |a| rebuild_native(k, a))?;
-            union_pair_constrained(k, cb, ca, expect, Contract::Proved)
+            union_pair_constrained(k, cb, ca, expect, Contract::Proved, measured)
         })();
         if matches!(
             rebuilt_reverse,
@@ -422,7 +437,7 @@ pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
         let rebuilt_forward = (|| {
             let ca = read_locked(a, |a| rebuild_native(k, a))?;
             let cb = read_locked(b, |b| rebuild_native(k, b))?;
-            union_pair_constrained(k, ca, cb, expect, Contract::Proved)
+            union_pair_constrained(k, ca, cb, expect, Contract::Proved, measured)
         })();
         match rebuilt_forward {
             done @ (Ok(Done::Body(..))
@@ -523,11 +538,12 @@ fn union_pair(
     mut b: Brep,
     expect: Expect,
     contract: Contract,
+    measured: bool,
 ) -> KernelResult<Done> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let held = Held::of(k, &[&a, &b], expect)?;
-    let largest = Largest::of(k, &[&a, &b], expect.solid())?;
+    let largest = Largest::of(k, &[&a, &b], measured && expect.solid())?;
     let carried = CarriedTolerance::of([&a, &b])?;
     let mut r = sm::boolean_union(k, a, b)?;
     after_boolean(k, &mut r, carried)?;
@@ -542,11 +558,12 @@ fn union_pair_constrained(
     mut b: Brep,
     expect: Expect,
     contract: Contract,
+    measured: bool,
 ) -> KernelResult<Done> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let held = Held::of(k, &[&a, &b], expect)?;
-    let largest = Largest::of(k, &[&a, &b], expect.solid())?;
+    let largest = Largest::of(k, &[&a, &b], measured && expect.solid())?;
     let carried = CarriedTolerance::of([&a, &b])?;
     let mut r = sm::boolean_union_constrained(k, a, b)?;
     after_boolean(k, &mut r, carried)?;
