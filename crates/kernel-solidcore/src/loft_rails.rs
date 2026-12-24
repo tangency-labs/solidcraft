@@ -367,7 +367,8 @@ fn railed_ending(
     // The points the sections' parameters along the loft are measured at: the starts of the
     // matched pieces, on the planes the sections were drawn on. Where several pieces of one drawn
     // curve are joined into one run (#24886), a closed section is one curve, and its start alone
-    // would set its parameter by how far that one point moves. Measured
+    // would set its parameter by how far that one point moves; the plain loft between the
+    // sections can then overshoot a section where the rest of it moves less (#25934). Measured
     // at the pieces, the parameters are those of the loft of the pieces, however they are
     // joined. The pieces pair one to one where every section's curves join as many pieces
     // each, in the same order, and the section carries them; where they do not (open sections
@@ -395,14 +396,15 @@ fn railed_ending(
         return Err(KernelError::Invalid("two loft sections sit on top of each other".into()));
     }
     along.iter_mut().for_each(|u| *u /= total);
-    // The plain loft between the sections. Between two, each control point (and its weight) runs
-    // straight. Across more it follows a cubic whose tangents the whole section shares:
-    // tangent-continuous through every middle section, and straight between two equal sections,
-    // so those stay equal. A loft that keeps its old spacing also keeps the stations it was made
-    // with: each control point on the curve (quadratic, or cubic from four sections) through its
-    // counterparts, which can overshoot a section.
+    // The plain loft between the sections: each control point (and its weight) straight between
+    // two sections, the curve (quadratic, or cubic from four) through them across more. Where
+    // some neighbouring sections are equal and only shifted, solidcore cuts that curve there, so
+    // the loft keeps their shape between them. A loft that keeps its old spacing keeps the one
+    // curve it was made with.
+    let held =
+        if homogeneous_spacing { None } else { solidcore_ops::sweep::railed::HeldSections::of(&pctrl, &along).map_err(|e| fail(&e.to_string()))? };
     let degree = (count - 1).min(3);
-    let across: Vec<Vec<CurveN<4>>> = if count == 2 || !homogeneous_spacing {
+    let across: Vec<Vec<CurveN<4>>> = if count == 2 || held.is_some() {
         Vec::new()
     } else {
         (0..n)
@@ -416,11 +418,14 @@ fn railed_ending(
             })
             .collect::<Result<_>>()?
     };
-    let carried = |v: f64| -> Result<Vec<Vec<[f64; 4]>>> {
+    let plain = |v: f64| -> Result<Vec<Vec<[f64; 4]>>> {
         let (Some(a), Some(b)) = (pctrl.first(), pctrl.last()) else { return Err(fail("sections")) };
         if count == 2 {
             let lerp = |p: &[f64; 4], q: &[f64; 4]| [0, 1, 2, 3].map(|i| p[i] + (q[i] - p[i]) * v);
             return Ok(a.iter().zip(b).map(|(ea, eb)| ea.iter().zip(eb).map(|(p, q)| lerp(p, q)).collect()).collect());
+        }
+        if let Some(held) = &held {
+            return held.at(v).map_err(|e| fail(&e.to_string()));
         }
         across.iter().map(|cs| cs.iter().map(|c| c.eval(v).map(|(h, _)| h).ok_or_else(|| fail("the plain loft"))).collect()).collect()
     };
@@ -437,17 +442,8 @@ fn railed_ending(
             })
             .collect()
     };
-    let rows: Vec<Vec<_>> = sections.iter().map(|s| s.curves.iter().map(loft_curve).collect()).collect();
-    let plain = |v: f64| -> Result<Vec<CurveN<4>>> {
-        if count == 2 || homogeneous_spacing {
-            return curves_of(&carried(v)?);
-        }
-        solidcore_ops::sweep::railed::interpolate_rail_stations(&rows, &along, v)
-            .map(|cs| cs.into_iter().map(curve_n).collect())
-            .map_err(|e| fail(&e.to_string()))
-    };
     // The plain loft's middle and its direction there.
-    let middle_at = |v: f64| -> Result<Vec3> { centroid(&plain(v)?).ok_or_else(|| fail("the plain loft")) };
+    let middle_at = |v: f64| -> Result<Vec3> { centroid(&curves_of(&plain(v)?)?).ok_or_else(|| fail("the plain loft")) };
     let middle = |v: f64| -> Result<(Vec3, Vec3)> {
         let h = 1e-4;
         let d = middle_at((v + h).min(1.0))? - middle_at((v - h).max(0.0))?;
@@ -494,7 +490,7 @@ fn railed_ending(
         // its rail's point and its wire parameter, and the station's plane's normal, walking each
         // rail on from `cursors`.
         let guided = |f: f64, cursors: &mut [(usize, f64)]| -> Result<Guided> {
-            let station = plain(v0 + f * (v1 - v0))?;
+            let station = curves_of(&plain(v0 + f * (v1 - v0))?)?;
             // The station's plane turns from one section's to the next's.
             let normal = n0.lerp(n1, f).normalized().ok_or_else(|| fail("section planes"))?;
             let mut pairs = Vec::with_capacity(rails.len());
