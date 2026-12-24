@@ -1,1 +1,0 @@
-blend: a round beside a wall standing on a sphere, and a concave round past a leaning wall's rim, are refused again as in 0.71.0 (#36232 taken out)
