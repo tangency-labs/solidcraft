@@ -142,7 +142,7 @@ impl Refusal {
     pub fn reason(self) -> &'static str {
         match self {
             Refusal::Motion => "swept volume: the motion moves nothing or is not finite",
-            Refusal::WholeTurn => "swept volume: a turn of a whole revolution or more is not built yet",
+            Refusal::WholeTurn => "swept volume: a whole turn of this tool is not built yet; turn it less than a whole turn",
             Refusal::SurfaceKind => {
                 "swept volume: a face whose surface is not a plane, cylinder, cone, sphere or torus has no exact characteristic yet"
             }
@@ -152,7 +152,7 @@ impl Refusal {
             Refusal::SkewAxes => {
                 "swept volume: a cylinder, cone or torus turned about an axis skew to its own has no exact characteristic yet"
             }
-            Refusal::OnAxis => "swept volume: a vertex on the turn's axis is not swept yet",
+            Refusal::OnAxis => "swept volume: a tool with a corner on the axis is not turned about it yet; move the axis or the tool so that no corner lies on it",
             Refusal::CurveKind => "swept volume: an edge without a NURBS form",
             Refusal::Region => {
                 "swept volume: no loops put together are shown to bound the region the section sweeps"
@@ -228,6 +228,9 @@ const SMALL: f64 = 1e-12;
 
 /// The most turns a screw makes.
 pub const MAX_SCREW_TURNS: f64 = 100.0;
+
+/// The most half turns a motion is taken in one at a time ([`Motion::half_turns`]).
+pub const MOST_PARTS: usize = 16;
 
 impl Motion {
     /// The motion with its axis made unit, or why it is refused: not finite, moving nothing,
@@ -334,6 +337,25 @@ impl Motion {
         }
     }
 
+    /// Whether this is a screw about the line through `origin` along the unit `axis`, rising
+    /// `pitch` a turn, to rounding: a surface that screw sweeps then slides along itself.
+    #[must_use]
+    pub fn is_screw(&self, origin: V, axis: V, pitch: f64) -> bool {
+        let Ok(Motion::Screw {
+            point,
+            axis: own,
+            angle,
+            rise,
+        }) = self.checked()
+        else {
+            return false;
+        };
+        norm(sub(own, axis)) <= SMALL
+            && norm(cross(own, sub(origin, point))) <= SMALL * (norm(origin) + norm(point))
+            && (rise * core::f64::consts::TAU - pitch * angle).abs()
+                <= SMALL * (pitch * angle).abs()
+    }
+
     /// The motion's end as an affine matrix in the row form a body's transform takes: rows 0-2
     /// the images of x, y and z, row 3 the move of the origin (`p' = p·A + t`).
     ///
@@ -364,6 +386,69 @@ impl Motion {
     #[must_use]
     pub fn shift(&self, p: V) -> V {
         sub(self.at(p, 1.0), p)
+    }
+
+    /// A turn of a whole revolution or more ([`Refusal::WholeTurn`]) as the turn of exactly one:
+    /// it carries a body through the same points. `None` for any other motion.
+    #[must_use]
+    pub fn whole_turn(&self) -> Option<Motion> {
+        let (Motion::Turn { point, axis, angle }
+        | Motion::Screw {
+            point,
+            axis,
+            angle,
+            rise: 0.0,
+        }) = *self
+        else {
+            return None;
+        };
+        let whole = 2.0 * core::f64::consts::PI;
+        (finite(point) && angle.is_finite() && angle >= whole).then_some(())?;
+        Some(Motion::Turn {
+            point,
+            axis: unit(axis)?,
+            angle: whole,
+        })
+    }
+
+    /// The motion as that many equal motions one after another, each at most a half turn: the
+    /// first of them, and their count. What the motion carries a body through is the union of
+    /// what each carries it through from where the one before leaves it. `None` for a slide, for
+    /// a motion of a half turn or less, and for one of more than [`MOST_PARTS`] half turns.
+    #[must_use]
+    pub fn half_turns(&self) -> Option<(Motion, usize)> {
+        let count = |angle: f64| {
+            (2..=MOST_PARTS).find(|&n| angle <= n as f64 * core::f64::consts::PI * (1.0 + SMALL))
+        };
+        match *self {
+            Motion::Slide { .. } => None,
+            Motion::Turn { point, axis, angle } => {
+                (angle > core::f64::consts::PI).then_some(())?;
+                let n = count(angle)?;
+                let part = Motion::Turn {
+                    point,
+                    axis,
+                    angle: angle / n as f64,
+                };
+                Some((part, n))
+            }
+            Motion::Screw {
+                point,
+                axis,
+                angle,
+                rise,
+            } => {
+                (angle > core::f64::consts::PI).then_some(())?;
+                let n = count(angle)?;
+                let part = Motion::Screw {
+                    point,
+                    axis,
+                    angle: angle / n as f64,
+                    rise: rise / n as f64,
+                };
+                Some((part, n))
+            }
+        }
     }
 
     /// `p` moved by the fraction `t` of the motion.
@@ -2317,6 +2402,93 @@ pub fn slide_wall_curve(by: V, curve: &Curve, interval: [f64; 2]) -> Option<Curv
 #[must_use]
 pub fn slide_onto(from: V, to: V) -> V {
     sub(to, from)
+}
+
+/// Whether a path's pieces, each given by where it starts and ends, run end to end within
+/// `tolerance`.
+#[must_use]
+pub fn end_to_end(pieces: &[[V; 2]], tolerance: f64) -> bool {
+    pieces.windows(2).all(|w| match w {
+        [[_, end], [start, _]] => norm(sub(*start, *end)) <= tolerance,
+        _ => true,
+    })
+}
+
+/// The turn of an arc from the angle `start` to `end`.
+#[must_use]
+pub fn arc_turn(start: f64, end: f64) -> f64 {
+    end - start
+}
+
+/// How a ball meets the axis of a turn that passes through it ([`ball_through_axis`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BallOnAxis {
+    /// The ball is centred on the axis, to within the tolerance: the turn carries it onto itself.
+    Centred,
+    /// The axis passes through it beside its centre.
+    Beside {
+        /// The direction its centre moves in at the start (unit).
+        ahead: V,
+        /// `-ahead`.
+        behind: V,
+        /// The unit direction from the axis to its centre.
+        out: V,
+        /// Where the axis leaves it, along the axis' direction, and where it comes in.
+        poles: [V; 2],
+        /// Its section by the half-plane from the axis through its centre is bounded by the axis
+        /// between the poles and by its great circle about `behind`, between these angles off
+        /// `out`.
+        arc: [f64; 2],
+    },
+}
+
+/// How the ball about `centre` of `radius` meets the axis of the turn `motion`, where the axis
+/// passes through it; `None` where it does not (or only touches it, to rounding) and for any
+/// other motion.
+///
+/// What such a ball sweeps in a turn of `θ < 2π` is the union of three solids: its section by the
+/// half-plane from the axis through its centre, revolved by `θ`; its half behind that plane at the
+/// start; and its half ahead of that plane at the end. Each lies in the swept volume. And they
+/// cover it: a point at azimuth `ψ` lies in the ball turned by `t` when it is within `radius` of
+/// that ball's centre, and all the centres are at one height and one distance from the axis, so
+/// it lies in one of the balls exactly when it lies in the one whose centre's azimuth is nearest.
+/// For `0 ≤ ψ ≤ θ` that is the ball at `ψ`, whose section there is the revolved one. For any other
+/// `ψ` it is the ball at the start or at the end: at the end for `θ < ψ ≤ θ/2 + π`, which is less
+/// than a half turn ahead of its centre, and at the start for the rest, less than a half turn
+/// behind its own.
+#[must_use]
+pub fn ball_through_axis(
+    centre: V,
+    radius: f64,
+    tolerance: f64,
+    motion: &Motion,
+) -> Option<BallOnAxis> {
+    let Motion::Turn { point, axis, .. } = *motion else {
+        return None;
+    };
+    let from = sub(centre, point);
+    let foot = add(point, mul(axis, dot(from, axis)));
+    let off = sub(centre, foot);
+    let distance = norm(off);
+    // the turn moves the centre, and so every point of the ball's sphere, by twice that at most
+    if 2.0 * distance <= tolerance {
+        return Some(BallOnAxis::Centred);
+    }
+    let square = radius * radius - distance * distance;
+    if !(distance < radius && square > 0.0) {
+        return None;
+    }
+    let up = mul(axis, det::sqrt(square));
+    let out = unit(off)?;
+    let ahead = unit(cross(axis, out))?;
+    let half = core::f64::consts::PI - det::acos(distance / radius);
+    Some(BallOnAxis::Beside {
+        ahead,
+        behind: mul(ahead, -1.0),
+        out,
+        poles: [add(foot, up), sub(foot, up)],
+        arc: [-half, half],
+    })
 }
 
 /// The two frames a torus about the line through `centre` along `axis` can have where the NURBS

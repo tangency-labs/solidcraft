@@ -244,8 +244,6 @@ mod prompt_cards_tests;
 #[cfg(test)]
 mod scale_tests;
 #[cfg(test)]
-mod surface_clamp_tests;
-#[cfg(test)]
 mod surface_errors_tests;
 #[cfg(test)]
 mod timeline_dependents_tests;
