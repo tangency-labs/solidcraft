@@ -47,7 +47,7 @@ fn a3(v: Vec3) -> [f64; 3] {
 }
 
 /// A planned piece as the sweep's curve.
-fn curve(piece: &WallPiece) -> Curve {
+pub(super) fn curve(piece: &WallPiece) -> Curve {
     match piece {
         WallPiece::Line { a, b } => Curve::Line {
             start: a3(*a),
@@ -80,7 +80,7 @@ fn curve(piece: &WallPiece) -> Curve {
 }
 
 /// `profile` swept `distance` along `up`, capped.
-fn swept(profile: &[Curve], up: Vec3, distance: f64) -> Result<Body> {
+pub(super) fn swept(profile: &[Curve], up: Vec3, distance: f64) -> Result<Body> {
     crate::sweep::extrude(
         profile,
         a3(up),
@@ -566,13 +566,54 @@ fn build(
         };
         without = cut;
     }
-    // the picked edges again, through their middles
     let tolerance = columns
         .iter()
         .map(|c| c.tolerance)
         .chain(spheres.iter().map(|w| w.tolerance))
         .fold(0.0_f64, f64::max);
-    let found = with_body("blend_into_walls", &without, |k, b| {
+    if !blended_marked(
+        &without,
+        mids,
+        ends.map(|ends| (columns, ends)),
+        tolerance,
+        kind,
+        size,
+        options,
+        InTurn::Yes,
+        split,
+    )? {
+        return Ok(None);
+    }
+    // the part's material within each column given back
+    let mut out = without;
+    for kept in back.into_iter().chain(leaning) {
+        let Some(joined) = crate::boolean::boolean(out, kept, BooleanOp::Union)? else {
+            return Ok(None);
+        };
+        out = joined;
+    }
+    Ok(take_marked(&out, expect, options)?.map(|made| (out, made)))
+}
+
+/// The blend `kind` of `size` on the edges of `without` through the points `mids` (within
+/// `tolerance`), its faces marked for [`take_marked`]; `in_turn` as [`blend_impl_in`] takes
+/// it (`InTurn::No` lets the blend use its own ways past a refusal). `false` where an edge is
+/// not found, runs on past the ends given in `limit` ([`run_no_further`]; not asked where
+/// `None`), or the blend is refused.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn blended_marked(
+    without: &Body,
+    mids: &[[f64; 3]],
+    limit: Option<(&[WallColumn], &[Vec3])>,
+    tolerance: f64,
+    kind: Blend,
+    size: f64,
+    options: BlendOptions,
+    in_turn: InTurn,
+    split: SplitEnds,
+) -> Result<bool> {
+    // the picked edges again, through their middles
+    let found = with_body("blend_into_walls", without, |k, b| {
         let native = b.edge_list().to_vec();
         let mut at = Vec::new();
         let mut found = Vec::new();
@@ -595,7 +636,7 @@ fn build(
                 }
             }
         }
-        if let Some(ends) = ends {
+        if let Some((columns, ends)) = limit {
             if !run_no_further(b, &found, columns, ends)? {
                 return Ok(Ok(None));
             }
@@ -603,16 +644,16 @@ fn build(
         Ok(Ok(Some(at)))
     })??;
     let Some(at) = found else {
-        return Ok(None);
+        return Ok(false);
     };
     let sizes = vec![size; at.len()];
-    // the caller's judge is asked of the body it keeps, the walls given back ([`done`] below)
+    // the caller's judge is asked of the body it keeps, the walls given back ([`take_marked`])
     let inner = BlendOptions {
         judge: None,
         ..options
     };
     let blended = match blend_impl_in(
-        &without,
+        without,
         None,
         kind,
         &at,
@@ -621,14 +662,14 @@ fn build(
         &[],
         Corners::Filled,
         inner,
-        InTurn::Yes,
+        in_turn,
         split,
     ) {
         Ok(made) => made.made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-        Err(_) => return Ok(None),
+        Err(_) => return Ok(false),
     };
-    with_body("blend_into_walls", &without, |_, b| {
+    with_body("blend_into_walls", without, |_, b| {
         let faces = b.face_list().to_vec();
         for i in &blended {
             if let Some(&f) = faces.get(*i) {
@@ -640,15 +681,17 @@ fn build(
         }
         Ok(Ok::<_, Error>(()))
     })??;
-    // the part's material within each column given back
-    let mut out = without;
-    for kept in back.into_iter().chain(leaning) {
-        let Some(joined) = crate::boolean::boolean(out, kept, BooleanOp::Union)? else {
-            return Ok(None);
-        };
-        out = joined;
-    }
-    let made = with_body("blend_into_walls", &out, |k, b| {
+    Ok(true)
+}
+
+/// The faces [`blended_marked`] marked, by index in the face list of `out`, their marks taken
+/// off; `None` where none is left. The result's contract is checked first.
+pub(super) fn take_marked(
+    out: &Body,
+    expect: crate::body::Expect,
+    options: BlendOptions,
+) -> Result<Option<Vec<usize>>> {
+    with_body("blend_into_walls", out, |k, b| {
         if let Err(e) = done(k, b, expect, options.contract)? {
             return Ok(Err(e));
         }
@@ -671,8 +714,7 @@ fn build(
             return Ok(Ok(None));
         }
         Ok(Ok(Some(made)))
-    })??;
-    Ok(made.map(|made| (out, made)))
+    })?
 }
 
 #[cfg(test)]
