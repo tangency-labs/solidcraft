@@ -9655,7 +9655,9 @@ fn a_round_of_one_piece_of_an_arc_parted_by_its_seam_names_the_size_that_fits() 
 /// The top rim of a cone cut by three notches, radius 1 and reaching 0.5 in: all three arcs
 /// rounded, each round run on past both its ends to the next. One that does not build so is
 /// refused as too large, not as a step that failed, so that a caller after a size that fits
-/// goes on to a smaller one; 0.55, past the notches' depth too, builds.
+/// goes on to a smaller one; 0.55 and 1, past the notches' depth too, build. At 1 it was
+/// refused with the notches' own seams where they are here, and built with most others
+/// (solidcraft#36240).
 ///
 /// The cone leaves its rim of radius 10 with a slope of 4: the ball of the round is r below the
 /// top and r inside the wall 4 (rho - 10) + (z - 20) = 0, and the round takes off what is
@@ -9673,57 +9675,63 @@ fn a_round_run_on_past_three_notches_of_a_cone_is_refused_as_too_large() {
         line([10.0, 0.0, 20.0], [0.0, 0.0, 20.0]),
         line([0.0, 0.0, 20.0], [0.0; 3]),
     ];
-    let mut cone = revolve(&section, [0.0; 3], [0.0, 0.0, -1.0], 2.0 * PI, true).unwrap();
     let at = |rho: f64, sixths: f64, z: f64| {
         let a = sixths * PI / 3.0;
         [rho * a.cos(), rho * a.sin(), z]
     };
-    for sixths in [0.0, 2.0, 4.0] {
-        // seamed at 0.6131 past y: the seam decides which of these sizes build
-        let circle = [Curve::Arc {
-            center: at(10.5, sixths, 12.0),
-            axis: [0.0, 0.0, 1.0],
-            reference: [0.0, 1.0, 0.0],
-            radius: 1.0,
-            start: 0.6131,
-            end: 0.6131 + 2.0 * PI,
-        }];
-        let up = [0.0, 0.0, 1.0];
-        let notch = extrude(&circle, up, 9.0, 0.0, DraftCorner::default(), true).unwrap();
-        cone = boolean(cone, notch, BooleanOp::Subtract).unwrap().unwrap();
-    }
-    let arcs: Vec<usize> = [1.0, 3.0, 5.0]
-        .iter()
-        .map(|&sixths| edge_at(&cone, at(10.0, sixths, 20.0)))
-        .collect();
-    let arcs = tangent_chain(&cone, None, &arcs, &[], 0.0349)
-        .unwrap()
-        .members;
-    let round = |r: f64| blend(&cone, Blend::Round, &arcs, &[r], &[], Corners::Filled);
-    let before = volume(&cone);
-    for r in [0.65, 1.0] {
-        let refused = round(r);
-        assert!(
-            matches!(refused, Err(Error::NoRoom | Error::TooLarge { .. })),
-            "{r}: {refused:?}"
-        );
-        assert_eq!(volume(&cone), before, "{r}: the body changed");
-    }
-    let r = 0.55;
-    round(r).unwrap();
-    let report = cone.check(CheckLevel::All).unwrap();
-    assert!(report.is_valid(), "{report}");
-    let root = 17.0_f64.sqrt();
-    let c = 10.0 + (r - root * r) / 4.0;
-    let h = |rho: f64| {
-        let ball = 20.0 - r + (r * r - (rho - c).powi(2)).max(0.0).sqrt();
-        (20.0 - 4.0 * (rho - 10.0)).min(20.0) - ball
+    let notched = || {
+        let mut cone = revolve(&section, [0.0; 3], [0.0, 0.0, -1.0], 2.0 * PI, true).unwrap();
+        for sixths in [0.0, 2.0, 4.0] {
+            // seamed at 0.6131 past y: at 0.65 the seam decides whether the round builds
+            let circle = [Curve::Arc {
+                center: at(10.5, sixths, 12.0),
+                axis: [0.0, 0.0, 1.0],
+                reference: [0.0, 1.0, 0.0],
+                radius: 1.0,
+                start: 0.6131,
+                end: 0.6131 + 2.0 * PI,
+            }];
+            let up = [0.0, 0.0, 1.0];
+            let notch = extrude(&circle, up, 9.0, 0.0, DraftCorner::default(), true).unwrap();
+            cone = boolean(cone, notch, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        let arcs: Vec<usize> = [1.0, 3.0, 5.0]
+            .iter()
+            .map(|&sixths| edge_at(&cone, at(10.0, sixths, 20.0)))
+            .collect();
+        let arcs = tangent_chain(&cone, None, &arcs, &[], 0.0349)
+            .unwrap()
+            .members;
+        (cone, arcs)
     };
-    let notches = [10.5, 1.0];
-    let off = over_circles(c, 10.0, notches, 3.0, &h)
-        + over_circles(10.0, c + 4.0 * r / root, notches, 3.0, &h);
-    let (got, want) = (volume(&cone), before - off);
-    assert!((got - want).abs() <= 1e-5, "{got}, not {want}");
+    let round = |cone: &Body, arcs: &[usize], r: f64| {
+        blend(cone, Blend::Round, arcs, &[r], &[], Corners::Filled)
+    };
+    let (cone, arcs) = notched();
+    let before = volume(&cone);
+    let refused = round(&cone, &arcs, 0.65);
+    assert!(
+        matches!(refused, Err(Error::NoRoom | Error::TooLarge { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(volume(&cone), before, "the body changed");
+    for r in [0.55, 1.0] {
+        let (cone, arcs) = notched();
+        round(&cone, &arcs, r).unwrap();
+        let report = cone.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{r}: {report}");
+        let root = 17.0_f64.sqrt();
+        let c = 10.0 + (r - root * r) / 4.0;
+        let h = |rho: f64| {
+            let ball = 20.0 - r + (r * r - (rho - c).powi(2)).max(0.0).sqrt();
+            (20.0 - 4.0 * (rho - 10.0)).min(20.0) - ball
+        };
+        let notches = [10.5, 1.0];
+        let off = over_circles(c, 10.0, notches, 3.0, &h)
+            + over_circles(10.0, c + 4.0 * r / root, notches, 3.0, &h);
+        let (got, want) = (volume(&cone), before - off);
+        assert!((got - want).abs() <= 1e-5, "{r}: {got}, not {want}");
+    }
 }
 
 /// The kernel rig's fix set (SolidCraft's preset, `solidcraft_fixes.rs`), as the rig runs its
@@ -19413,6 +19421,77 @@ fn a_notch_s_round_and_chamfer_end_across_the_cylinder_s_seam() {
                 b.check_solid().unwrap_or_else(|e| panic!("{case}: {e:?}"));
                 let v = b.volume(1e-11).unwrap();
                 assert!(rel(v, want) < 1e-10, "{case}: {v} {want}");
+            }
+        }
+    }
+}
+
+/// tangency-labs/solidcraft#36240: a rib's top edge rounded where the rib runs into a round boss
+/// builds wherever the boss's seam lies. The boss is a cylinder of radius 10 about +z, 20 high;
+/// the rib runs from its axis to x = 35, 12 wide and 12 high. The edge at y = 6 meets the boss
+/// at asin(6 / 10) = 36.87 degrees, and the round's contact line on the rib's top meets it at
+/// asin((6 - r) / 10): 30 degrees for r 1, 23.58 for r 2. A seam between them cuts the top's
+/// arc on the boss in two and crosses the round's end curve. The round was then refused as
+/// running off the top, and the end curve's piece past the seam could keep a UV trim a period
+/// outside the boss's face. The seams tried run through that range and past both its ends, on
+/// the edge at +y and its mirror image at -y.
+///
+/// Expected: a valid, closed solid, whose volume is the boss, plus the rib outside it
+/// (12 high: the strip 12 x 35 less the part of it over the boss, 6 * 8 + 100 asin(0.6)),
+/// less the corner the round takes: over y = 6 - r + r sin(a) its height
+/// r (1 - cos(a)) times the edge's length there, 35 - sqrt(100 - y^2), by Simpson's rule on
+/// 2000 panels.
+#[test]
+fn a_rib_s_top_edge_rounds_at_a_boss_wherever_its_seam_lies() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    rig_fixes();
+    let strip = 48.0 + 100.0 * (PI / 2.0 - det::acos(0.6));
+    let whole = PI * 100.0 * 20.0 + 12.0 * (12.0 * 35.0 - strip);
+    for r in [1.0_f64, 2.0] {
+        let f = |a: f64| {
+            let y = 6.0 - r + r * det::sin(a);
+            (35.0 - (100.0 - y * y).sqrt()) * r * (1.0 - det::cos(a)) * r * det::cos(a)
+        };
+        let n = 2000;
+        let h = PI / 2.0 / f64::from(n);
+        let mut corner = f(0.0) + f(PI / 2.0);
+        for i in 1..n {
+            corner += f(h * f64::from(i)) * if i % 2 == 1 { 4.0 } else { 2.0 };
+        }
+        let want = whole - corner * h / 3.0;
+        for seam in [
+            20.0, 24.0, 26.0, 28.0, 29.5, 30.5, 32.0, 33.0, 34.0, 35.13, 36.0, 36.5, 38.0, 120.0,
+        ] {
+            for sign in [1.0_f64, -1.0] {
+                let case = format!("r {r}, seam {seam} degrees, edge at {sign} y");
+                let start = (sign * f64::to_radians(seam)).rem_euclid(2.0 * PI);
+                let boss = extrude(
+                    &[Curve::Arc {
+                        center: [0.0; 3],
+                        axis: [0.0, 0.0, 1.0],
+                        reference: [1.0, 0.0, 0.0],
+                        radius: 10.0,
+                        start,
+                        end: start + 2.0 * PI,
+                    }],
+                    [0.0, 0.0, 1.0],
+                    20.0,
+                    0.0,
+                    DraftCorner::Curvature,
+                    true,
+                )
+                .unwrap();
+                let rib = make_box([0.0, -6.0, 0.0], [35.0, 12.0, 12.0]).unwrap();
+                let b = boolean(boss, rib, BooleanOp::Union).unwrap().unwrap();
+                let edge = edge_at(&b, [21.5, 6.0 * sign, 12.0]);
+                blend(&b, Blend::Round, &[edge], &[r], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                let report = b.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{case}: {}", report.text);
+                b.check_solid().unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                let v = b.volume(1e-11).unwrap();
+                assert!(rel(v, want) < 1e-9, "{case}: {v} {want}");
             }
         }
     }
