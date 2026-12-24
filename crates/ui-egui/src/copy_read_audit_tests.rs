@@ -108,6 +108,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("tab.view.list", "lists the window's views"),
     ("tab.window.list", "lists the window's windows"),
     ("view.list", "lists records"),
+    ("workshop.list", "lists the Workshop catalogue the app already holds"),
     // The open drawing's records: nothing drawn.
     ("drawing.auto_center_mark.inspect", "one drawing record"),
     ("drawing.balloon.inspect", "one drawing record"),

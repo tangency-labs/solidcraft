@@ -544,6 +544,7 @@ pub(crate) mod weld;
 mod weld_export;
 mod weld_import;
 mod where_used;
+mod workshop;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -1146,6 +1147,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_ui::COMMANDS.iter());
     v.extend(render::COMMANDS.iter());
     v.extend(render_ui::COMMANDS.iter());
+    v.extend(workshop::COMMANDS.iter());
     v
 }
 

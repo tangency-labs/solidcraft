@@ -83,6 +83,7 @@ pub mod usage;
 pub mod view;
 mod view_context;
 pub mod weld_beads;
+pub mod workshop;
 
 use solidcraft_geom::prelude::*;
 use std::sync::{Arc, Weak};
@@ -1827,6 +1828,9 @@ pub struct Session {
     /// How the host uploads a model to EasyPrint (`file.open_in_easyprint`); `None`: it can't. It
     /// belongs to the session like `param_check`, so it survives opening and starting designs.
     pub easyprint_upload: Option<EasyPrintUpload>,
+    /// The host's Workshop catalog (`workshop.list`, `workshop.refresh`); `None`: this app has
+    /// none. The session's, like `easyprint_upload`, so it survives opening and starting designs.
+    pub workshop: Option<workshop::Workshop>,
     /// Whether print faces (`body.print_face`) are saved with the design and kept when one is
     /// opened (#11512). On by default, so scripts and the command line keep them; the app sets it
     /// from its "Keep print faces" preference, which is off unless the user turns it on. Off: a
@@ -3010,6 +3014,7 @@ impl Session {
             param_check: schema::ParamCheck::Off,
             declared_overlaps: Vec::new(),
             easyprint_upload: None,
+            workshop: None,
             keep_print_faces: true,
             keep_step_evaluations: true,
             appearance_library: None,
@@ -3161,6 +3166,7 @@ impl Session {
         let library_picks = std::sync::Arc::clone(&self.library_picks);
         let param_check = self.param_check;
         let easyprint_upload = self.easyprint_upload.take();
+        let workshop = self.workshop.take();
         let keep_print_faces = self.keep_print_faces;
         let keep_step_evaluations = self.keep_step_evaluations;
         let appearance_library = self.appearance_library.take();
@@ -3207,6 +3213,7 @@ impl Session {
         self.library_picks = library_picks;
         self.param_check = param_check;
         self.easyprint_upload = easyprint_upload;
+        self.workshop = workshop;
         self.keep_print_faces = keep_print_faces;
         self.keep_step_evaluations = keep_step_evaluations;
         self.appearance_library = appearance_library;
@@ -7106,6 +7113,7 @@ impl Session {
             param_check: self.param_check,
             declared_overlaps: self.declared_overlaps.clone(),
             easyprint_upload: self.easyprint_upload.clone(),
+            workshop: self.workshop.clone(),
             keep_print_faces: self.keep_print_faces,
             keep_step_evaluations: self.keep_step_evaluations,
             appearance_library: self.appearance_library.clone(),
@@ -7400,6 +7408,7 @@ impl Session {
             param_check: self.param_check,
             declared_overlaps: self.declared_overlaps.clone(),
             easyprint_upload: None,
+            workshop: None,
             keep_print_faces: self.keep_print_faces,
             keep_step_evaluations: self.keep_step_evaluations,
             appearance_library: None,
