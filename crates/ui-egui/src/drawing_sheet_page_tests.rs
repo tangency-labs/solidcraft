@@ -2107,6 +2107,33 @@ fn dimension_tool_dimensions_between_two_parallel_edges() {
     assert!(picked_shapes(&h.app).is_empty(), "the tool starts again, as the sketch's does");
 }
 
+/// In a detail view, two parallel edges are measured from the ends inside its circle (#37054): one
+/// of the plate's left end and one of its right end, each at 1:1 and cut through by the plate's
+/// bottom and top edges, whose other ends lie 100 mm away. Both read the plate's 20 mm height.
+#[test]
+fn dimension_tool_measures_a_details_edges_from_the_ends_it_shows() {
+    let (mut h, front) = plate_sheet();
+    for (end, at) in [(115.0, 70.0), (165.0, 160.0)] {
+        let boundary = json!({"circle": {"centre": [end, 180], "radius": 10}});
+        let detail = json!({"parent": front, "boundary_mm": boundary, "scale": "1:1", "place": {"at": [at, 80]}});
+        h.app.run("drawing.view.detail", detail).unwrap();
+        settle(&mut h);
+        assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+        h.frames(4);
+        let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+        // On the plate's side of its end, which is at the detail's middle.
+        let x = if end < 140.0 { at + 6.0 } else { at - 6.0 };
+        click_paper(&mut h, x, 70.0);
+        click_paper(&mut h, x, 90.0);
+        assert_eq!(crate::drawing_workspace::dimension::picked_shapes(&h.app).len(), 2, "both edges are picked");
+        click_paper(&mut h, if end < 140.0 { at - 5.0 } else { at + 5.0 }, 80.0);
+        let read = added_dimension(&mut h, &before);
+        assert!((number(&read["value"]) - 20.0).abs() < 1e-6, "{read}");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(2);
+    }
+}
+
 /// Two edges that aren't parallel dimension the angle between them: the plate's bottom edge and its
 /// left side, 90°.
 #[test]
@@ -2779,6 +2806,33 @@ fn centre_line_tool_joins_two_holes_and_drops_a_hole_clicked_again() {
     assert_eq!(read["status"], json!("ok"), "both ends name a hole's centre: {read}");
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(centre_records(&h), (0, 0, 0), "one undo step takes the marks and the line back");
+}
+
+/// Regression for #35481: on the Center Line placing card (no OK button), Apply stays disabled
+/// with 0 or 1 picked holes, becomes enabled once 2 holes are picked, and clicking the card's
+/// Apply button keeps the centerline and clears the picks for the next set.
+#[test]
+fn centre_line_tool_enables_apply_button_once_two_holes_are_picked() {
+    use crate::drawing_workspace::centre_line::picked;
+    let (mut h, _) = bolt_circle_plate();
+    h.frames(2);
+    assert_eq!(crate::scenario::count_of("dialog:apply:enabled"), Some(0.0), "0 holes: Apply disabled");
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    h.frames(2);
+    assert_eq!(picked(&h.app), 1);
+    assert_eq!(crate::scenario::count_of("dialog:apply:enabled"), Some(0.0), "1 hole: Apply disabled");
+    click_paper(&mut h, RIMS[2].0, RIMS[2].1);
+    h.frames(2);
+    assert_eq!(picked(&h.app), 2);
+    assert_eq!(centre_records(&h), (2, 1, 0));
+    assert_eq!(crate::scenario::count_of("dialog:apply:enabled"), Some(1.0), "2 holes: Apply enabled");
+    let apply_rect = crate::scenario::rect_of("dialog:apply").expect("Apply button is drawn on the card");
+    h.step(&json!({"click": [apply_rect.center().x, apply_rect.center().y]})).unwrap();
+    h.frames(2);
+    assert_eq!(picked(&h.app), 0, "clicking Apply keeps the set and starts the next one");
+    assert_eq!(centre_records(&h), (2, 1, 0), "the centerline and marks stay on the sheet");
+    assert!(crate::drawing_workspace::placing_centre_line(&h.app), "Center Line tool stays in hand");
+    assert_eq!(crate::scenario::count_of("dialog:apply:enabled"), Some(0.0), "after Apply: disabled until next 2 picks");
 }
 
 /// Picks stand only for the sheet and design revision they were made on: after an undo or on

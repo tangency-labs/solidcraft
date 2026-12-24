@@ -2827,7 +2827,7 @@ pub fn trim_curve_breaks(
     if let Some(&last) = knots.last() {
         breaks.push(last);
     }
-    breaks.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    breaks.sort_by(f64::total_cmp);
 
     // A crossing found next to a knot (a corner of the trim curve on a knot line) is the
     // knot: breaks the integrator cannot step between are one, the curve's own knots and

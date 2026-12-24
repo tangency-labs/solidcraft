@@ -186,6 +186,65 @@ fn an_edge_flange_picked_near_the_end_of_an_edge_a_flat_cut_across_a_bend_leaves
     flanged_on_the_cut_edge(&mut s, v0, c0);
 }
 
+/// An 80 x 50 base with a flange along y = 0, its end past x = 70 cut off through the base, the
+/// bend and the flange at once, or both ends (x 10 ... 70). A flange added then on the far edge is as
+/// long as what is left of that edge, wherever along it the pick lies. It ran on to x = 80.
+#[test]
+fn an_edge_flange_is_as_long_as_the_edge_a_cut_across_a_bend_beside_it_left() {
+    for (from, pick) in [(0.0, 35.0), (0.0, 69.0), (10.0, 35.0), (10.0, 11.0)] {
+        let what = format!("cut to x {from} ... 70, picked at {pick}");
+        let mut s = session();
+        rule(&mut s, "AL2", T, 0.44, 2.0, T);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [80, 50]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "name": "Base", "body_name": "Plate"}));
+        run(&mut s, "sheet.flange", json!({"edges": [[40, 0, T]], "height": 15, "position": "inside"}));
+        let whole = exact_volume(&s);
+        let long = 70.0 - from;
+        run(&mut s, "solid.box", json!({"corner": [70, -10, -10], "length": 20, "width": 80, "height": 40, "operation": "cut"}));
+        if from > 0.0 {
+            run(&mut s, "solid.box", json!({"corner": [-10, -10, -10], "length": 10.0 + from, "width": 80, "height": 40, "operation": "cut"}));
+        }
+        let v0 = exact_volume(&s);
+        assert!((v0 - whole * long / 80.0).abs() < 1e-6 * v0, "{what}: cut to {v0}");
+        run(&mut s, "sheet.flange", json!({"edges": [[pick, 50, T]], "height": 15, "position": "inside"}));
+        let bends = flat(&mut s)["bends"].as_array().cloned().unwrap_or_default();
+        let lengths: Vec<f64> = bends.iter().filter_map(|b| b["length"].as_f64()).collect();
+        assert!(lengths.len() == 2 && lengths.iter().all(|l| (l - long).abs() < 1e-9), "{what}: {bends:?}");
+        // Inside, the base gives up the bend's outside setback (R + T) = 4 along the edge, and the
+        // flange adds its leg, 15 - 4, and its bend, a quarter of the ring between R and R + T.
+        let want = v0 + long * (T * (11.0 - 4.0) + PI / 4.0 * ((2.0 + T) * (2.0 + T) - 4.0));
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{what}: {} vs {want}", exact_volume(&s));
+        for command in ["sheet.unfold", "sheet.refold"] {
+            run(&mut s, command, json!({}));
+        }
+        assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{what}, refolded: {} vs {want}", exact_volume(&s));
+    }
+}
+
+/// `sheet-flange-edge-shortened-by-cut-0.70.0.sc` was saved by the released SolidCraft 0.70.0
+/// (`solidcraft-cli run --save`): an 80 x 50 base with a flange along y = 0, everything past x = 60
+/// cut off with a box, and a flange on the edge at y = 50, which that release built 80 long on the
+/// 60 that are left. It opens as saved, the rebuild says the plate came out differently, and Undo
+/// shows the flange as long as its edge.
+#[test]
+fn an_edge_flange_past_a_cut_saved_by_0_70_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-flange-edge-shortened-by-cut-0.70.0.sc");
+    let far = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["bbox"]["max"][0].as_f64().unwrap_or(f64::NAN);
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = exact_volume(&opened);
+    assert!((far(&mut opened) - 80.0).abs() < 1e-6, "shown as 0.70.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((exact_volume(&opened) - saved).abs() < 1e-6, "kept as saved: {}", exact_volume(&opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((far(&mut opened) - 60.0).abs() < 1e-6, "rebuilt: {}", far(&mut opened));
+    let bends = flat(&mut opened)["bends"].as_array().cloned().unwrap_or_default();
+    assert!(bends.len() == 2 && bends.iter().all(|b| b["length"].as_f64().is_some_and(|l| (l - 60.0).abs() < 1e-9)), "{bends:?}");
+}
+
 /// 30 high, the flange lies flat from its bend's start at y = 80 - 4 out past its allowance
 /// π/2 (R + K T) and its leg, 30 - 4, to y = 106.5, across the wall's bend, which starts at
 /// y = 100 - 4 = 96: where the cut took the wall's material, which would come back. It is refused.
@@ -2569,6 +2628,114 @@ fn a_slot_down_a_base_flange_keeps_its_left_half() {
     engrave(&mut s, "Slot", 5.0, [9.9, -1.0], [10.1, 11.0], 10.0, true);
     run(&mut s, "sheet.flange", json!({"edges": [[0, 5, T]], "height": 5}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
+/// A 100 x 50 base, T 2, R 2, K 0.5, with a 90° wall 40 high on y = 50.
+/// The base keeps y 0..46, the bend is the quarter annulus y 46..50, and the
+/// wall's flat leg is 36 high (z 4..40), so the part holds 16400 + 300π mm³.
+fn bent_wall() -> Session {
+    bent_wall_of("40 mm")
+}
+
+fn bent_wall_of(height: &str) -> Session {
+    let mut s = session();
+    // The rule's gap defaults to the thickness. One wall has no corner to close, so the gap
+    // takes nothing from the solid. A gap of 0 is refused.
+    rule(&mut s, "S2", T, 0.5, 2.0, T);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 50, T]], "angle": "90 deg", "height": height}));
+    s
+}
+
+fn plate_bounds(s: &Session) -> (f64, f64, f64, f64) {
+    let state = s.model.state();
+    let body = &state.bodies.iter().find(|b| b.name == "Plate").expect("Plate").body;
+    let o = body.outline_bounds();
+    (o.min.y, o.max.y, o.max.z, o.min.z)
+}
+
+/// #34075: a window through the base and the bend, with one wall exactly on the
+/// upright wall's inside face (y = 48), keeps that wall. The cut takes the base
+/// under the window (20 × 16 × 2) and the bend under it (20 × π/4 × (4² − 2²)),
+/// 640 + 60π, and leaves 15760 + 240π. The mirrored window, through the upright
+/// wall and the bend with its floor exactly on the base's top (z = 2), takes the
+/// same amount and keeps the base.
+#[test]
+fn a_cut_across_a_bend_that_lands_on_the_next_face_keeps_that_wall() {
+    let whole = 16400.0 + 300.0 * PI;
+    let want = 15760.0 + 240.0 * PI;
+    let mut up = bent_wall();
+    let before = exact_volume(&up);
+    assert!((before - whole).abs() < 1e-6 * whole, "before the cut: {before} vs {whole}");
+    run(&mut up, "solid.box", json!({"corner": [40, 30, -10], "length": 20, "width": 18, "height": 20, "operation": "cut", "name": "Cut"}));
+    let got = exact_volume(&up);
+    assert!((got - want).abs() < 1e-4 * want, "the upright wall stays: {got} vs {want}");
+    let (_, max_y, max_z, _) = plate_bounds(&up);
+    assert!((max_z - 40.0).abs() < 1e-6 && (max_y - 50.0).abs() < 1e-6, "the wall still stands: y {max_y} z {max_z}");
+
+    let mut side = bent_wall();
+    run(&mut side, "solid.box", json!({"corner": [40, 46, 2], "length": 20, "width": 9, "height": 18, "operation": "cut", "name": "Cut"}));
+    let got = exact_volume(&side);
+    assert!((got - want).abs() < 1e-4 * want, "the base stays: {got} vs {want}");
+    let (min_y, _, max_z, _) = plate_bounds(&side);
+    assert!(min_y.abs() < 1e-6 && (max_z - 40.0).abs() < 1e-6, "the base still lies on y = 0: y {min_y} z {max_z}");
+}
+
+/// The same window on a flange 6 mm high. Its flat leg is then the sheet's thickness, 2 mm, so
+/// the width check would take the wall for a bore's band. The wall lies in the shadow as a whole,
+/// and stays. Before the cut the part holds 9600 + 300π. The cut takes 640 + 60π and leaves
+/// 8960 + 240π.
+#[test]
+fn a_cut_that_lands_on_a_6_mm_wall_keeps_that_wall() {
+    let want = 8960.0 + 240.0 * PI;
+    let mut s = bent_wall_of("6 mm");
+    let before = exact_volume(&s);
+    let whole = 9600.0 + 300.0 * PI;
+    assert!((before - whole).abs() < 1e-6 * whole, "before the cut: {before} vs {whole}");
+    run(&mut s, "solid.box", json!({"corner": [40, 30, -10], "length": 20, "width": 18, "height": 20, "operation": "cut", "name": "Cut"}));
+    let got = exact_volume(&s);
+    assert!((got - want).abs() < 1e-4 * want, "the short wall stays: {got} vs {want}");
+    let (_, max_y, max_z, _) = plate_bounds(&s);
+    assert!((max_z - 6.0).abs() < 1e-6 && (max_y - 50.0).abs() < 1e-6, "the wall still stands: y {max_y} z {max_z}");
+}
+
+/// A slanted hole through the bend of [`bent_wall`]. SolidCraft 0.69.0 and main both build it and
+/// measure 17287.6487 mm³. A region step that cannot work the shadow out keeps the shadow, so
+/// this cut still builds.
+#[test]
+fn a_slanted_hole_through_the_bend_builds_as_before() {
+    let mut s = bent_wall();
+    run(&mut s, "solid.cylinder", json!({"base": [60, 46, 8], "radius": 1.5, "height": 60, "axis": [-0.8660254, 0, -0.5], "operation": "cut"}));
+    let got = exact_volume(&s);
+    let want = 17287.6487;
+    assert!((got - want).abs() < 1e-3, "the slanted hole builds: {got} vs {want}");
+    let (_, max_y, max_z, _) = plate_bounds(&s);
+    assert!((max_z - 40.0).abs() < 1e-6 && (max_y - 50.0).abs() < 1e-6, "the wall still stands: y {max_y} z {max_z}");
+}
+
+/// `sheet-cut-on-face-0.69.0.sc` was saved by the released SolidCraft 0.69.0 from [`bent_wall`]
+/// with the window of [`a_cut_across_a_bend_that_lands_on_the_next_face_keeps_that_wall`]. That
+/// release took the upright wall: 8560 + 240π mm³. Opened now, the design is shown as saved at
+/// first, the rebuild says the plate came out differently and keeps it as saved, and Undo shows
+/// the wall kept, 15760 + 240π mm³.
+#[test]
+fn a_cut_on_the_next_face_saved_by_0_69_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-on-face-0.69.0.sc");
+    let saved_want = 8560.0 + 240.0 * PI;
+    let rebuilt_want = 15760.0 + 240.0 * PI;
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = exact_volume(&opened);
+    assert!((saved - saved_want).abs() < 1e-4 * saved_want, "shown as 0.69.0 saved it: {saved} vs {saved_want}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((exact_volume(&opened) - saved).abs() < 1e-6, "kept as saved: {}", exact_volume(&opened));
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = exact_volume(&opened);
+    assert!((rebuilt - rebuilt_want).abs() < 1e-4 * rebuilt_want, "rebuilt, the wall stays: {rebuilt} vs {rebuilt_want}");
 }
 
 /// Cuts across a bend that reach the sheet's outline (#21602, #24897) are closed along the flat's
