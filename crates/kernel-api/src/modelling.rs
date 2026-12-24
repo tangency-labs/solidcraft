@@ -56,6 +56,10 @@ pub enum FilletOverflow {
     /// [`Self::RollPast`], but a concave round past a wall lower than its contact line ends on
     /// the wall's top edge, tangent to the floor only: how fillets were built before #27370.
     RollPastKeepWallEdges,
+    /// As [`FilletOverflow::KeepEdges`], and a round filling an inner corner whose contact line
+    /// leaves its face partway across a sharp edge and comes back across it rolls on that edge
+    /// between the two crossings. Only to build again a round that was refused (#16948).
+    RideEdges,
 }
 
 /// How equal chamfers close a corner where every edge meeting it is chamfered (#14244).
