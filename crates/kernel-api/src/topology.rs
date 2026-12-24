@@ -523,6 +523,30 @@ impl<'a> BodyTopology<'a> {
         faces.into_iter().enumerate().filter(|&(i, face)| face && !u32::try_from(i).is_ok_and(|i| first.contains(&i))).map(|(i, _)| i).collect()
     }
 
+    /// The faces round each closed void of the body: those of the outer shell of each bounded
+    /// region that is empty space.
+    pub fn void_faces(self) -> Vec<Vec<u32>> {
+        let outer: Vec<u32> = match self {
+            BodyTopology::Record(r) => {
+                r.regions.iter().skip(1).filter(|region| region.void).filter_map(|region| region.shells.first().copied()).collect()
+            }
+            BodyTopology::Held(t) => {
+                t.regions.iter().skip(1).filter(|region| region.void).filter_map(|region| region.shells.first().copied()).collect()
+            }
+        };
+        if outer.is_empty() {
+            return Vec::new();
+        }
+        let shells = self.shells();
+        outer
+            .into_iter()
+            .filter_map(|i| match shells.get(usize::try_from(i).ok()?)? {
+                TopoShell::Faces { faces, .. } => Some(faces.iter().map(|&(face, _)| face).collect()),
+                TopoShell::Wire { .. } | TopoShell::Vertex { .. } => None,
+            })
+            .collect()
+    }
+
     /// How many places round the faces' loops there are, over every face: each edge of an edge
     /// loop, and one for a loop of one vertex.
     pub fn loop_places(self) -> usize {
@@ -719,6 +743,20 @@ fn record_shell(s: &brep::Shell) -> TopoShell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A solid (outer shell of face 0) with a closed void (shell of faces 1 and 2) and a second
+    /// solid inside that void (face 3): only the void's own shell is round it.
+    #[test]
+    fn a_void_has_the_faces_of_its_outer_shell() {
+        let shell = |faces: &[u32]| TopoShell::Faces { faces: faces.iter().map(|&f| (f, true)).collect(), wires: Vec::new() };
+        let region = |shells: &[u32], void| TopoRegion { shells: shells.to_vec(), void };
+        let t = Topology {
+            shell_members: vec![shell(&[0]), shell(&[1, 2]), shell(&[3])],
+            regions: vec![region(&[0], false), region(&[0, 1], false), region(&[1, 2], true), region(&[2], false)],
+            ..Topology::default()
+        };
+        assert_eq!(BodyTopology::Held(&t).void_faces(), vec![vec![1, 2]]);
+    }
 
     /// One triangular face in a kernel's own ids, listed out of order: numbered as the walk first
     /// meets each (the face, its loop's edges in order, each edge's start then end).

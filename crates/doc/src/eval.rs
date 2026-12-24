@@ -4812,6 +4812,11 @@ pub struct FeatureResult {
     #[serde(skip)]
     pub internal: bool,
     pub warning: Option<String>,
+    /// The warning as evaluating the feature gave it, when `warning` leaves out what later
+    /// features settled ([`Model::settle_cavity_notes`]). What is kept or used again is this one
+    /// ([`Self::whole_warning`]): the later features may be rolled back, suppressed or changed.
+    #[serde(skip)]
+    pub(crate) unsettled_warning: Option<String>,
     /// An Import feature's warnings by kind and part, with what came in of the file's parts
     /// (`warning` is the first of them as the kernel words them).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4868,6 +4873,11 @@ impl FeatureResult {
     /// It is the feature's own result, evaluated on the current inputs without failing.
     fn stands(&self) -> bool {
         self.error.is_none() && !(self.skipped || self.stale || self.unkept)
+    }
+
+    /// The feature's warning with what later features settled still in it.
+    pub(crate) fn whole_warning(&self) -> &Option<String> {
+        if self.unsettled_warning.is_some() { &self.unsettled_warning } else { &self.warning }
     }
 
     /// The digest of the feature's inputs: its definition, the values it reads and every feature
@@ -13190,6 +13200,7 @@ impl Model {
                         error_code: None,
                         internal: false,
                         warning: None,
+                        unsettled_warning: None,
                         import_report: None,
                         repair: None,
                         lost_projections: None,
@@ -13222,6 +13233,7 @@ impl Model {
                         error_code: None,
                         internal: false,
                         warning: None,
+                        unsettled_warning: None,
                         import_report: None,
                         repair: None,
                         lost_projections: None,
@@ -13288,7 +13300,7 @@ impl Model {
                             &CachedEval {
                                 error: r.error.clone(),
                                 error_code: r.error_code.clone(),
-                                warning: r.warning.clone(),
+                                warning: r.whole_warning().clone(),
                                 import_report: r.import_report.clone(),
                                 repair: r.repair.clone(),
                                 lost_projections: r.lost_projections.clone(),
@@ -13309,8 +13321,16 @@ impl Model {
                     }
                     reuse &= r.error.is_some() == unkept_error;
                     let ok = r.error.is_none();
-                    let warning = if ok { with_retained_notes(doc, r.warning.clone(), f, &state) } else { r.warning.clone() };
-                    out.push(FeatureResult { state: state.clone(), unkept: false, unkept_error: false, warning, ..r.clone() });
+                    let warning = r.whole_warning().clone();
+                    let warning = if ok { with_retained_notes(doc, warning, f, &state) } else { warning };
+                    out.push(FeatureResult {
+                        state: state.clone(),
+                        unkept: false,
+                        unkept_error: false,
+                        warning,
+                        unsettled_warning: None,
+                        ..r.clone()
+                    });
                     if ok && let (Some(s), Some(before_rolled)) = (stepper.as_mut(), before_rolled.as_ref()) {
                         s.advance(&mut resolved_joints, vals, f, before_rolled, &state);
                     }
@@ -13355,6 +13375,7 @@ impl Model {
                         error_code: c.error_code,
                         internal: false,
                         warning,
+                        unsettled_warning: None,
                         import_report: c.import_report,
                         repair: c.repair,
                         lost_projections: c.lost_projections,
@@ -13483,6 +13504,7 @@ impl Model {
                             error_code: None,
                             internal: false,
                             warning: with_retained_notes(doc, build.warning.clone(), f, &state),
+                            unsettled_warning: None,
                             import_report: r.import_report.clone(),
                             repair: r.repair.clone(),
                             lost_projections: None,
@@ -14061,6 +14083,7 @@ impl Model {
                     error_code,
                     internal,
                     warning,
+                    unsettled_warning: None,
                     import_report,
                     repair,
                     lost_projections,
@@ -14146,6 +14169,7 @@ impl Model {
         self.poses = poses;
         self.component_keys = component_keys;
         self.results = out;
+        self.settle_cavity_notes();
         if self.stamped_records.as_ref() != Some(&doc.body_components) {
             self.stamped_records = Some(doc.body_components.clone());
         }
@@ -14712,7 +14736,7 @@ impl Model {
     pub fn rename_body(&mut self, doc: &Document, old: &str, new: &str) -> bool {
         let Some(at) = self.body_rename_start(doc, old, new) else { return false };
         let quoted = self.results.iter().skip(at).any(|r| {
-            [&r.error, &r.warning].into_iter().flatten().any(|m| m.contains(old)) || r.refused_faces.as_deref().is_some_and(|l| l.body == old)
+            [&r.error, r.whole_warning()].into_iter().flatten().any(|m| m.contains(old)) || r.refused_faces.as_deref().is_some_and(|l| l.body == old)
         });
         if quoted || self.results.iter().any(|r| r.state.surface_sheets.iter().any(|x| x.body == old)) {
             return false;
@@ -14837,7 +14861,7 @@ impl Model {
         // So may a warning (a mirror of it while it is suppressed: "`{name}` suppressed and not
         // copied"), apart from the notes worked out again below, and a sheet metal body it changed
         // keeps its name for the flat pattern's refusal ("can't include {name}").
-        let quoted = self.results.iter().any(|r| without_retained_notes(r.warning.clone()).is_some_and(|w| w.contains(&old)));
+        let quoted = self.results.iter().any(|r| without_retained_notes(r.whole_warning().clone()).is_some_and(|w| w.contains(&old)));
         let altered = self.results.iter().any(|r| r.state.surface_sheets.iter().any(|sk| sk.altered_by.as_deref() == Some(old.as_str())));
         if quoted || altered {
             return false;
@@ -14870,6 +14894,9 @@ impl Model {
         for (r, f) in self.results.iter_mut().zip(&doc.features).skip(at) {
             if r.error.is_none() && !r.skipped {
                 r.warning = with_retained_notes(doc, r.warning.take(), f, &r.state);
+                if r.unsettled_warning.is_some() {
+                    r.unsettled_warning = with_retained_notes(doc, r.unsettled_warning.take(), f, &r.state);
+                }
             }
         }
         self.refingerprint(doc);
@@ -14928,7 +14955,7 @@ impl Model {
             return false;
         }
         let quotes = |m: &String| m.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.'))).any(|word| word.trim_matches('.') == old);
-        if self.results.iter().any(|r| [&r.error, &r.warning].into_iter().flatten().any(quotes)) {
+        if self.results.iter().any(|r| [&r.error, r.whole_warning()].into_iter().flatten().any(quotes)) {
             return false;
         }
         let sketches: std::collections::BTreeSet<u64> = previous
@@ -16109,6 +16136,111 @@ fn copies_one(doc: &Document, f: &Feature, is: &dyn Fn(&Feature) -> bool, depth:
     }
 }
 
+/// The start and end of the note [`note_cut_cavity`] gives; what the cut took stands between them.
+const CAVITY_NOTE_START: &str = "the cut leaves a closed cavity inside `";
+const CAVITY_NOTE_END: &str = " (extend the tool through the face to open it)";
+
+fn cavity_note_start(body: &str) -> String {
+    format!("{CAVITY_NOTE_START}{body}` that opens on no face")
+}
+
+/// `warning` without the closed cavity note on `body`.
+fn without_cavity_note(warning: &str, body: &str) -> Option<String> {
+    let start = cavity_note_start(body);
+    let found = warning.match_indices(&start).map(|(i, _)| i).find(|&i| i == 0 || warning.get(..i).is_some_and(|before| before.ends_with("; ")));
+    let Some((before, note)) = found.and_then(|i| warning.split_at_checked(i)) else { return Some(warning.to_string()) };
+    let Some((_, after)) = note.split_once(CAVITY_NOTE_END) else { return Some(warning.to_string()) };
+    let kept = match before.strip_suffix("; ") {
+        Some(before) => format!("{before}{after}"),
+        None => after.strip_prefix("; ").unwrap_or(after).to_string(),
+    };
+    (!kept.is_empty()).then_some(kept)
+}
+
+/// The faces round each closed void of `b`.
+fn closed_voids(b: &ModelBody) -> Vec<Vec<u32>> {
+    if b.body.is_mesh() { Vec::new() } else { b.body.topology().void_faces() }
+}
+
+/// The names of the faces round each closed void of `b`, each without its piece qualifiers: a later
+/// feature may split a face of a void it leaves closed. No names for a void whose faces are named by
+/// position only (past [`crate::naming::MAX_DEPTH`]): those say nothing of which void it is.
+fn void_face_names(b: &ModelBody) -> Vec<std::collections::BTreeSet<String>> {
+    let voids = closed_voids(b);
+    if voids.is_empty() {
+        return Vec::new();
+    }
+    if b.names.depth().is_some_and(|depth| depth >= crate::naming::MAX_DEPTH) {
+        return vec![std::collections::BTreeSet::new(); voids.len()];
+    }
+    let names = crate::naming::face_names(b);
+    let name = |face: u32| names.get(usize::try_from(face).ok()?).map(|n| crate::naming::strip_piece(n).to_string());
+    voids.into_iter().map(|faces| faces.into_iter().filter_map(name).collect()).collect()
+}
+
+/// Whether the voids `now` has and the same body in `was` had not are all gone from a model whose
+/// closed voids have the faces `closed`. Not when a void's faces cannot be told.
+fn voids_gone(was: &ModelState, now: &ModelBody, closed: &[std::collections::BTreeSet<String>]) -> bool {
+    let old = was.bodies.iter().find(|b| b.name == now.name).map(void_face_names).unwrap_or_default();
+    let mut made = void_face_names(now);
+    made.retain(|void| old.iter().all(|o| o.is_disjoint(void)));
+    !made.is_empty() && made.iter().all(|void| !void.is_empty() && closed.iter().all(|c| !c.is_empty() && c.is_disjoint(void)))
+}
+
+impl Model {
+    /// Leaves out of each cut's warning the closed cavities that are closed no more in the model as
+    /// it is now, because a later feature opened, filled or removed them (#39695). A cavity is
+    /// followed by the names of its faces, so another one still closed in the same body keeps its
+    /// own warning, and one a rolled back or suppressed feature opened has its warning again.
+    pub(crate) fn settle_cavity_notes(&mut self) {
+        for r in &mut self.results {
+            if let Some(whole) = r.unsettled_warning.take() {
+                r.warning = Some(whole);
+            }
+        }
+        let noted =
+            |r: &FeatureResult| r.error.is_none() && !(r.skipped || r.stale) && r.warning.as_deref().is_some_and(|w| w.contains(CAVITY_NOTE_START));
+        // Nothing is known of the model as it is now while its last state is only stood in for.
+        if !self.results.iter().any(noted) || self.results.iter().rev().find(|r| !r.skipped).is_none_or(|r| r.unkept || r.stale) {
+            return;
+        }
+        let last = self.evaluated_state();
+        let none_closed = last.bodies.iter().all(|b| closed_voids(b).is_empty());
+        // Worked out only for a cut whose body was changed since.
+        let closed: std::cell::OnceCell<Vec<std::collections::BTreeSet<String>>> = std::cell::OnceCell::new();
+        let mut before = Some(self.empty.clone());
+        for r in &mut self.results {
+            let was = before.take();
+            before = (!r.unkept).then(|| r.state.clone());
+            // (a feature whose state the file left out has its note too: a model with no closed
+            // void left has settled it, whichever void it was)
+            if !noted(r) || (r.unkept && !none_closed) {
+                continue;
+            }
+            let Some(whole) = r.warning.clone() else { continue };
+            let mut left = Some(whole.clone());
+            let state = if r.unkept { &last } else { &r.state };
+            for now in &state.bodies {
+                if !whole.contains(&cavity_note_start(&now.name)) {
+                    continue;
+                }
+                let unchanged = || last.bodies.iter().any(|b| b.name == now.name && b.body.same_shape(&now.body));
+                let settled = none_closed
+                    || was.as_ref().is_some_and(|was| {
+                        !unchanged() && voids_gone(was, now, closed.get_or_init(|| last.bodies.iter().flat_map(void_face_names).collect()))
+                    });
+                if settled {
+                    left = left.and_then(|w| without_cavity_note(&w, &now.name));
+                }
+            }
+            if left.as_ref() != Some(&whole) {
+                r.warning = left;
+                r.unsettled_warning = Some(whole);
+            }
+        }
+    }
+}
+
 /// A Cut whose tool never reaches the outside of a body leaves a closed cavity in it: valid, but
 /// rarely meant (a pocket whose tool was shortened until it stopped short of the face, #7317).
 /// Says so, with the volume the cut took, when a feature's Cut leaves a body with more closed
@@ -16134,13 +16266,7 @@ fn note_cut_cavity(doc: &Document, before: &ModelState, after: &ModelState, f: &
             }
             _ => String::new(),
         };
-        append_warning(
-            warning,
-            format!(
-                "the cut leaves a closed cavity inside `{}` that opens on no face{removed} (extend the tool through the face to open it)",
-                now.name
-            ),
-        );
+        append_warning(warning, format!("{}{removed}{CAVITY_NOTE_END}", cavity_note_start(&now.name)));
     }
 }
 
