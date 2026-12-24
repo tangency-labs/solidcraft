@@ -3672,3 +3672,57 @@ fn a_cylinder_turned_about_a_far_parallel_axis() {
         );
     }
 }
+
+/// #38274: a box turned by half a turn about an axis a few degrees off its edges. The last piece
+/// the sweep joins is a sliver of 0.35 mm3, and the curve of one of its faces with a face of the
+/// other pieces is 2e-5 to 6e-5 long: it cuts off a corner of the sliver, beside an edge the
+/// pieces share. A vertex at its end cut a triangle of that size off the sliver, and the union
+/// was refused. The volumes agree to 0.02 % with a count over cylinder coordinates round the
+/// axis, where each circle's part inside the box is lengthened by half a turn.
+#[test]
+fn a_box_turned_by_half_a_turn_joins_the_sliver_whose_corner_lies_in_a_face_plane() {
+    let boxes = [
+        (
+            [7.9772860078488605, -10.692781160759148, -11.79055427376358],
+            [4.319364670429072, 5.9396698143448114, 2.91911034448251],
+            [0.1296495497927248, -1.3142785, -0.1125132436832234],
+            1352.741721,
+        ),
+        (
+            [7.976998839767618, -10.693085717548145, -11.789626696707124],
+            [4.319429198145056, 5.939907917042596, 2.920025219408128],
+            [0.12962458370053803, -1.3142785, -0.11251069568569388],
+            1352.905192,
+        ),
+        (
+            [7.975587103827454, -10.693642988592703, -11.789266770698626],
+            [4.31982522155376, 5.939895385493677, 2.9209446775934116],
+            [0.12956391604575518, -1.3142785, -0.11261672026357747],
+            1352.970582,
+        ),
+        (
+            [7.975697471671475, -10.693551962000196, -11.789139593933967],
+            [4.319355052435791, 5.940500253941841, 2.920326339403811],
+            [0.12952675957394985, -1.3142785, -0.11260088609658184],
+            1352.916453,
+        ),
+    ];
+    for ([x, y, z], [a, b, c], axis, volume) in boxes {
+        let tool = extrude(
+            &polygon(&[[x, y, z], [x + a, y, z], [x + a, y + b, z], [x, y + b, z]]),
+            [0.0, 0.0, 1.0],
+            c,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let turn = Motion::Turn {
+            point: [0.0; 3],
+            axis,
+            angle: PI,
+        };
+        let v = swept_volume(&tool, &turn).unwrap().volume(1e-10).unwrap();
+        assert!((v - volume).abs() < 1e-4, "box at {x}: {v}, not {volume}");
+    }
+}
