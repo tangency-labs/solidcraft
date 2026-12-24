@@ -1585,18 +1585,20 @@ mod tests {
         h.frames(2);
         let path = h.dir.join("Part.sc");
         h.app.session.execute("file.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
-        let mut all = |choice: Compression, width: u32| {
+        // A property of the same length each time dirties the design and leaves its model alone.
+        let mut all = |choice: Compression, note: &str| {
             h.app.preferences.saved_model_compression = choice;
-            h.app.run("solid.box", json!({"length": width, "width": 3, "height": 3, "corner": [0, 50, 0], "operation": "new"})).unwrap();
+            h.app.run("document.metadata.set", json!({"key": "description", "value": note})).unwrap();
             h.frames(2);
             assert!(super::start_all(&mut h.app), "a save is under way");
             super::tick(&mut h.app, true);
             assert!(!h.app.session.is_dirty(), "saved");
             std::fs::metadata(&path).unwrap().len()
         };
-        let smallest = all(Compression::Smallest, 3);
-        let fastest = all(Compression::Fastest, 3);
-        assert!(fastest > smallest, "{fastest} against {smallest}");
+        let smallest = all(Compression::Smallest, "one");
+        let fastest = all(Compression::Fastest, "two");
+        // By more than a letter of the property could make.
+        assert!(fastest > smallest + 100, "{fastest} against {smallest}");
     }
 
     /// #6003: an agent's `engine.script` that arrives while the window's Save is being written
