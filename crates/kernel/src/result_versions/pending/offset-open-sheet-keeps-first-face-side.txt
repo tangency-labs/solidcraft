@@ -1,0 +1,1 @@
+offset: faces that disagree, copied out as a surface at distance zero, make a sheet that faces the way the first face picked does, not the way most of them face

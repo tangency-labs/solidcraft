@@ -8706,6 +8706,66 @@ mod tests {
         }
     }
 
+    /// A closed-solid orientation (`just_unify_normals` off) that fails on an open sheet with
+    /// [`TopologyFailure::GatheredBothSides`] has turned no face: the faces to reverse are only
+    /// reversed once every set is collected. So unifying the normals after it, as a fillet's
+    /// finish does with an open result, still finds the side the first face came in on, and
+    /// every face takes it. One to five faces of a box, with their first one turned over or not.
+    #[test]
+    fn a_failed_orientation_of_an_open_sheet_leaves_its_first_faces_side() {
+        let mut failed = 0;
+        for kept in 1..63_u32 {
+            for turned in [false, true] {
+                let what = format!("faces {kept:06b}, first turned {turned}");
+                let mut k = Kernel::default();
+                let mut b = crate::primitive::api_primitives::create_box(
+                    &mut k,
+                    Point3::ZERO,
+                    1.0,
+                    2.0,
+                    3.0,
+                )
+                .unwrap();
+                b.set_editing_enabled(true);
+                let gone: Vec<FaceId> = (0..6)
+                    .filter(|i| kept >> i & 1 == 0)
+                    .map(|i| b.face_list()[i])
+                    .collect();
+                crate::topology::brep::p5::remove_faces(&mut k, &mut b, true, &gone).unwrap();
+                let faces = b.face_list().to_vec();
+                if turned {
+                    face1::swap_uv(&k, &mut b, faces[0]).unwrap();
+                }
+                let ups = |b: &Brep| {
+                    faces
+                        .iter()
+                        .map(|&f| face2::upward_faceuse(b, f).unwrap().unwrap())
+                        .collect::<Vec<_>>()
+                };
+                let before = ups(&b);
+                let mut orient = |b: &mut Brep, unify: bool| {
+                    with_env(|env| {
+                        let marks = &mut Marks::default();
+                        orient_trimmed_surfaces(&mut k, b, env, marks, true, unify, None)
+                    })
+                };
+                let Err(e) = orient(&mut b, false) else {
+                    continue;
+                };
+                assert_eq!(
+                    e.topology_failure(),
+                    Some(&TopologyFailure::GatheredBothSides),
+                    "{what}"
+                );
+                failed += 1;
+                assert_eq!(ups(&b), before, "{what}: the failed pass turned a face");
+                orient(&mut b, true).unwrap();
+                assert_eq!(ups(&b)[0], before[0], "{what}: the first face's side");
+            }
+        }
+        assert!(failed > 0, "no sheet failed the closed-solid orientation");
+    }
+
     /// `reseed_records` leaves the store exactly as a fresh seeding of the B-rep leaves an
     /// empty map, whatever happened since the last reset: records handed out and changed,
     /// a foreign key, objects removed (one whose record was changed, one added and removed
