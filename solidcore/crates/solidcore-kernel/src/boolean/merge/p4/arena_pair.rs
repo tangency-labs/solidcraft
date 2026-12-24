@@ -1145,7 +1145,7 @@ impl ProtoBrep<H> for ArenaPair<'_> {
                 let mut slit_sibling = false;
                 'slit: for &tf in &topo_faces {
                     for &ff in &found_faces {
-                        if crate::boolean::merge::coincident_edges::faces_back_to_back_coincident(
+                        if crate::boolean::merge::coincident_edges::faces_are_slit_sides(
                             k, b, tf, ff,
                         )? {
                             slit_sibling = true;

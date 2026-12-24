@@ -43,9 +43,13 @@ use crate::geom::extent1d::Extent1d;
 use crate::math::Point3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::gamma;
+use crate::query::face::p1::point_inside_face;
 use crate::query::faces_continue::outward_orientation;
 use crate::query::same_surface::{same_surface, Analytic};
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::face::p2::{
+    calculate_an_internal_point_snapshot, tolerance as face_tolerance,
+};
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
 
@@ -97,8 +101,9 @@ pub(crate) fn same_analytic_faces_coincide(
     }
 }
 
-/// Whether `fa` and `fb` in one B-rep are distinct back-to-back slit faces: coincident planar
-/// faces whose outward normals point in opposite directions.
+/// Whether `fa` and `fb` in one B-rep are distinct coincident planar faces whose outward normals
+/// point in opposite directions, wherever on the plane they lie ([`faces_are_slit_sides`] asks
+/// that too).
 pub(crate) fn faces_back_to_back_coincident(
     k: &crate::Kernel,
     b: &Brep,
@@ -133,7 +138,53 @@ pub(crate) fn faces_back_to_back_coincident(
     )
 }
 
-/// Whether `face` in `b` has a distinct back-to-back coincident planar sibling face in `b`.
+/// Whether two faces of `b` on one plane share some area: a point of one, inside it or at the
+/// middle of one of its edges, lies inside the other. Two faces that only meet along an edge, or
+/// lie apart on the plane, do not. A point that cannot be read decides nothing; with none that
+/// could be, they count as sharing area.
+fn faces_share_area(k: &crate::Kernel, b: &Brep, fa: FaceId, fb: FaceId) -> Result<bool> {
+    let tol = face_tolerance(b, fa)?.max(face_tolerance(b, fb)?);
+    let mut scratch = b.clone_sharing_surface_caches();
+    let mut read = false;
+    for (of, on) in [(fa, fb), (fb, fa)] {
+        let mut points = Vec::new();
+        match calculate_an_internal_point_snapshot(k, b, of) {
+            Ok(p) => points.push(p),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => {}
+        }
+        for e in face_edges(b, of)? {
+            let rec = b.edge(e)?;
+            if let Some(curve) = rec.curve.as_ref() {
+                points.push(curve.evaluate_point(k, rec.interval.evaluate(0.5))?);
+            }
+        }
+        for p in points {
+            match point_inside_face(k, &mut scratch, on, p, tol) {
+                Ok(true) => return Ok(true),
+                Ok(false) => read = true,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => {}
+            }
+        }
+    }
+    Ok(!read)
+}
+
+/// Whether `fa` and `fb` of `b` are the two sides of a zero-width slit: back to back
+/// ([`faces_back_to_back_coincident`]) and one over the other. A flat and the foot of a post
+/// that stands out over the flat's rim are back to back on one plane too, but side by side, with
+/// no slit between them (#39350).
+pub(crate) fn faces_are_slit_sides(
+    k: &crate::Kernel,
+    b: &Brep,
+    fa: FaceId,
+    fb: FaceId,
+) -> Result<bool> {
+    Ok(faces_back_to_back_coincident(k, b, fa, fb)? && faces_share_area(k, b, fa, fb)?)
+}
+
+/// Whether `face` in `b` is one side of a zero-width slit in `b` ([`faces_are_slit_sides`]).
 pub(crate) fn face_has_back_to_back_sibling(
     k: &crate::Kernel,
     b: &Brep,
@@ -151,7 +202,7 @@ pub(crate) fn face_has_back_to_back_sibling(
                 b.face(other)?.surface.as_ref().map(Surface::kind),
                 Some(SurfaceKind::Plane(_))
             )
-            && faces_back_to_back_coincident(k, b, face, other)?
+            && faces_are_slit_sides(k, b, face, other)?
         {
             return Ok(true);
         }
