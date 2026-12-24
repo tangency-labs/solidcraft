@@ -30,7 +30,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&GROUP_CONTRACT)
         .output(output_schema_for::<GroupResult>)
         .params(concat!(
-            "curves: [ids] (from the selection: its curves, and a selected point as the origin); scale?: fixed|free (default fixed: the group keeps its size, 3 degrees of freedom; free: its proportions, one length dimension sets its size, 4); origin?: point id the group origin goes on (default the curves' bounding-box centre); name? (at most 200 characters); show_constraints?: bool (default false: while the group is closed, the constraints and dimensions it holds are hidden). The curves keep their shape relative to each other and move as one; a construction line is added as the group's axis, from its origin along sketch +X: place the group with a coincident on the origin and turn it with parallel or an angle on the axis. Nothing moves. The constraints wholly inside the curves are held (kept, not solved) until Ungroup. Refused: curves in another group, projected curves, text, offset outputs, pattern geometry. Returns group, axis, origin, held, dof",
+            "curves: [ids] (from the selection: its curves, and a selected point as the origin; naming any curve of a text includes the whole text); scale?: fixed|free (default fixed: the group keeps its size, 3 degrees of freedom; free: its proportions, one length dimension sets its size, 4); origin?: point id the group origin goes on (default the curves' bounding-box centre); name? (at most 200 characters); show_constraints?: bool (default false: while the group is closed, the constraints and dimensions it holds are hidden). The curves keep their shape relative to each other and move as one; a construction line is added as the group's axis, from its origin along sketch +X: place the group with a coincident on the origin and turn it with parallel or an angle on the axis. Nothing moves. The constraints wholly inside the curves are held (kept, not solved) until Ungroup. Refused: curves in another group, projected curves, text on a path without its path, offset outputs, pattern geometry. Returns group, axis, origin, held, dof",
             sketch_target_doc!(),
         )),
     CommandSpec::new("sketch.group.ungroup", "Ungroup", crate::checked!("sketch.group.ungroup", ungroup))
@@ -60,18 +60,30 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&CLOSE_CONTRACT)
         .output(output_schema_for::<GroupCloseResult>)
-        .params(concat!("group?: id (default the sketch's open group). Captures the open group's new shape into the same group, relative to its axis, which did not move: the curves drawn while it was open join it (`added`; text, projected curves, offset outputs and pattern geometry stay outside: `left_out`), and the constraints wholly inside it are held again. Constraints from outside onto its axis or its points stay as they are. A group left with no curve goes with its axis (`removed`). Returns group, held, added, left_out?, removed?, dof", sketch_target_doc!())),
+        .params(concat!("group?: id (default the sketch's open group). Captures the open group's new shape into the same group, relative to its axis, which did not move: the curves drawn while it was open join it (`added`; projected curves, offset outputs, pattern geometry and text on a path outside the group stay outside: `left_out`), and the constraints wholly inside it are held again. Constraints from outside onto its axis or its points stay as they are. A group left with no curve goes with its axis (`removed`). Returns group, held, added, left_out?, removed?, dof", sketch_target_doc!())),
 ];
 
-/// Make Group's parameters from the session's selection: its sketch curves, and a selected point
-/// as the origin.
+/// Make Group's parameters from the session's selection: its sketch curves (including curves of
+/// selected active-sketch profiles, such as text letters), and a selected point as the origin.
 fn from_selection(s: &Session) -> Option<Value> {
     let receiver = if s.sheet_sketching() { s.active_sheet_sketch.as_ref().map(|entry| entry.sketch) } else { super::sketch_store::active(s) };
-    receiver?;
+    let receiver_id = receiver?;
     let (mut curves, mut origin) = (Vec::new(), None);
     for sel in &s.selection {
         match sel {
-            Sel::SketchCurve { id, sketch } if sketch.is_none() || *sketch == receiver => curves.push(id.clone()),
+            Sel::SketchCurve { id, sketch } if sketch.is_none() || *sketch == receiver => {
+                if !curves.contains(id) {
+                    curves.push(id.clone());
+                }
+            }
+            Sel::Profile { sketch, index } if !s.sheet_sketching() && *sketch == receiver_id => {
+                let ids = s.model.state().sketch(*sketch)?.profiles.get(*index)?.curve_ids();
+                for id in ids {
+                    if !curves.contains(&id) {
+                        curves.push(id);
+                    }
+                }
+            }
             Sel::SketchPoint { id } if origin.is_none() => origin = Some(id.clone()),
             _ => return None,
         }
