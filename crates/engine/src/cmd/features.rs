@@ -3323,7 +3323,30 @@ fn construction_axis<'a>(s: &'a Session, key: &str, cmd: &str) -> Result<Option<
     Ok(super::construct::construction_feature(s, key, "construction axis", cmd)?.filter(|f| matches!(f.kind, FeatureKind::ConstructionAxis { .. })))
 }
 
+/// A size given both as a radius and as a diameter must say one thing: the radius is used, so a
+/// diameter that is not twice it would be dropped without a word. Refused when both numbers can
+/// be read now.
+fn radius_and_diameter_agree(s: &Session, p: &Value, cmd: &str, (radius_key, diameter_key): (&str, &str)) -> Result<()> {
+    let (Some(r), Some(d)) = (optional_expr(p, radius_key, cmd)?, optional_expr(p, diameter_key, cmd)?) else { return Ok(()) };
+    let read = |e: &Expr| built_length(s, &s.doc.with_design_unit(e, Kind::Length));
+    // They agree when they differ by under 1e-4 of the size (the sketch's own point tolerance
+    // scaled by the size), so a diameter rounded to four or five figures still builds.
+    if let (Ok(r), Ok(d)) = (read(&r), read(&d))
+        && (2.0 * r - d).abs() > 1e-4 * d.abs().max((2.0 * r).abs()).max(1e-9)
+    {
+        return Err(bad(
+            cmd,
+            format!(
+                "`{radius_key}` {r} mm is a diameter of {} mm, not the `{diameter_key}` {d} mm: give `{radius_key}` or `{diameter_key}`, not two sizes that differ",
+                2.0 * r
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn radius_expr(s: &Session, p: &Value, cmd: &str) -> Result<Expr> {
+    radius_and_diameter_agree(s, p, cmd, ("radius", "diameter"))?;
     match (optional_expr(p, "radius", cmd)?, optional_expr(p, "diameter", cmd)?) {
         (Some(r), _) => Ok(r),
         (None, Some(d)) => {
@@ -3623,6 +3646,7 @@ fn prim_cone(s: &mut Session, p: &Value) -> Result<Value> {
 fn prim_cone_body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.cone";
     let radius = radius_expr(s, p, cmd)?;
+    radius_and_diameter_agree(s, p, cmd, ("top_radius", "top_diameter"))?;
     let top_radius = match (expr(p, "top_radius"), expr(p, "top_diameter")) {
         (Some(r), _) => r,
         (None, Some(d)) => {
