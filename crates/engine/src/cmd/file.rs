@@ -4948,7 +4948,12 @@ fn default_design_format(path: &str) -> &'static str {
 fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_arg(p, "file.save_as")?.to_string();
     let also = super::also_export::formats("file.save_as", p, s)?;
-    let design_notes = bool_(p, "design_notes").unwrap_or(true);
+    // Anything but true or false is refused, never read as "keep them": the notes are private.
+    let design_notes = match p.get("design_notes") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(keep)) => *keep,
+        Some(_) => return Err(bad("file.save_as", "`design_notes` must be true or false")),
+    };
     if !design_notes && s.path.as_deref().is_some_and(|own| solidcraft_io::vfs::same_file(own, &path)) {
         return Err(bad(
             "file.save_as",

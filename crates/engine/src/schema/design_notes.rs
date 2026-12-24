@@ -403,7 +403,9 @@ mod tests {
         // The next plain save is not taken for one without them.
         s.execute("file.save", &json!({})).unwrap();
         assert!(!parts_with_the_words(&original).is_empty());
-        assert!(s.execute("file.save", &json!({"design_notes": false})).is_err(), "only a copy can leave them out");
+        s.param_check = crate::schema::ParamCheck::Strict;
+        assert!(s.execute("file.save", &json!({"design_notes": false})).is_err(), "only file.save_as takes it");
+        s.param_check = crate::schema::ParamCheck::default();
         assert!(s.execute("file.save_as", &json!({"path": dir.join("x.sc"), "design_notes": "no"})).is_err());
         let copy = dir.join("with.sc");
         s.execute("file.save_as", &json!({"path": copy})).unwrap();
