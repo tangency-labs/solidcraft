@@ -575,7 +575,7 @@ fn a_batch_of_face_distances_matches_one_face_at_a_time_within_its_reach() {
 /// `surface_distances` on a cylinder of radius 6 from z = 0 to 4, at 15° steps from 7.5°: a point at radius
 /// r and height z beside its wall is |r - 6| away (inside, unless an end is nearer), one over an
 /// end within its disc |z| or |z - 4|, and one past both the root of the two squares. Each knows
-/// its side, but the points on the wall and those off the rim. A stop ends
+/// its side, also those off the rim, but the points on the wall. A stop ends
 /// the call as one, and an argument that is no length or point is refused.
 #[test]
 #[allow(clippy::disallowed_methods)] // the points' closed form, not ops geometry
@@ -610,15 +610,14 @@ fn surface_distances_to_a_cylinder_are_its_closed_form() {
             "{p:?}: {d}, not {want}"
         );
         let (r, over) = (p[0].hypot(p[1]), !(0.0..=4.0).contains(&p[2]));
-        let told = !(d < 1e-6 || (r > 6.0 && over));
+        let told = d > 1e-6;
         assert_eq!(material, told.then_some(r < 6.0 && !over), "{p:?}");
     }
-    // off the wall's seam (y = 0, x > 0), the border of its parameters, the side stays open
-    let seam = b
-        .surface_distances(&order, &[[9.0, 0.0, 2.0]], 0.0)
-        .unwrap()[0]
-        .unwrap();
-    assert!((seam.0 - 3.0).abs() < 1e-9 && seam.1.is_none(), "{seam:?}");
+    // off the wall's seam (y = 0, x > 0), an edge between the wall and itself
+    let off_seam = [[9.0, 0.0, 2.0], [5.0, 0.0, 2.0]];
+    let seam = b.surface_distances(&order, &off_seam, 0.0).unwrap();
+    let sides: Vec<Option<bool>> = seam.iter().map(|n| n.unwrap().1).collect();
+    assert_eq!(sides, [Some(false), Some(true)], "{seam:?}");
     // with a slack, points along a face are followed from one to the next: across the top end and
     // off it past its round edge, still over the square its plane is made on
     let mut points: Vec<[f64; 3]> = (0..12).map(|i| [f64::from(i) * 0.5, 0.0, 4.0]).collect();
@@ -650,6 +649,34 @@ fn surface_distances_to_a_cylinder_are_its_closed_form() {
     let stopped =
         solidcore_ops::cancel::within(&token, || b.surface_distances(&order, &points, 0.0));
     assert!(matches!(stopped, Err(Error::Cancelled)), "{stopped:?}");
+}
+
+/// `surface_distances` off the edges of an L: a 10 mm cube less its quarter x > 5, y > 5. In the
+/// material, (4.7, 4.6) is 0.5 from the reentrant edge at (5, 5) and nearer to nothing else;
+/// outside, (10.3, -0.4) is 0.5 from the edge at (10, 0). Both know their side, by the two faces
+/// there; a point 0.6 off the corner (0, 0, 10) alone does not.
+#[test]
+fn surface_distances_tell_the_side_off_an_edge() {
+    all_fixes();
+    let cube = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let quarter = make_box([5.0, 5.0, -1.0], [6.0, 6.0, 12.0]).unwrap();
+    let l =
+        solidcore_ops::boolean::boolean(cube, quarter, solidcore_ops::boolean::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+    let (_, order) = l.to_record().unwrap();
+    let points = [[4.7, 4.6, 5.0], [10.3, -0.4, 5.0], [-0.2, -0.4, 10.4]];
+    let got = l.surface_distances(&order, &points, 1e-6).unwrap();
+    for (n, (d, side)) in got
+        .iter()
+        .zip([(0.5, Some(true)), (0.5, Some(false)), (0.6, None)])
+    {
+        let (distance, material) = n.unwrap();
+        assert!(
+            (distance - d).abs() < 1e-9 && material == side,
+            "{n:?}, not {d} and {side:?}"
+        );
+    }
 }
 
 /// `material_at_points` along a line at mid height through a cylinder of radius 6 from z = 0 to 4,

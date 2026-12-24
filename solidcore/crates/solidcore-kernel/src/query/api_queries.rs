@@ -2039,9 +2039,24 @@ struct NearFace {
 pub struct NearestFace {
     /// The distance to it.
     pub distance: f64,
-    /// Whether the point lies in the material, where the face tells: `None` for a point nearest
-    /// to an edge or a vertex, or no further from the face than the zone tolerance.
+    /// Whether the point lies in the material, where the face, or the faces beside the edge it is
+    /// nearest to, tell: `None` for a point nearest to a vertex, or no further off than the zone
+    /// tolerance.
     pub material: Option<bool>,
+}
+
+impl NearFace {
+    /// Whether `uv` is on the border of the face's rectangle, where it has one.
+    fn on_border(&self, uv: Point2) -> bool {
+        /// The share of the rectangle's sides that counts as its border.
+        const BORDER: f64 = 1e-9;
+        let Some(rectangle) = self.rectangle else {
+            return false;
+        };
+        let (lo, hi, by) = (rectangle.min(), rectangle.max(), rectangle.size() * BORDER);
+        let inside = |x: f64, lo: f64, hi: f64, by: f64| lo + by < x && x < hi - by;
+        !(inside(uv.x, lo.x, hi.x, by.x) && inside(uv.y, lo.y, hi.y, by.y))
+    }
 }
 
 /// Whether `point`, whose nearest point of the B-rep is that of face `n` at `uv`, lies in the
@@ -2059,14 +2074,8 @@ fn material_beside<O: SolutionObject>(
     /// The cosine of the widest angle to the normal (0.08°): off the inside of a face it is 1 to
     /// the solve's rounding, while an edge's nearest points spread over the whole wedge.
     const ALONG: f64 = 1.0 - 1e-6;
-    /// The share of the rectangle's sides that counts as its border.
-    const BORDER: f64 = 1e-9;
-    if let Some(rectangle) = n.rectangle {
-        let (lo, hi, by) = (rectangle.min(), rectangle.max(), rectangle.size() * BORDER);
-        let inside = |x: f64, lo: f64, hi: f64, by: f64| lo + by < x && x < hi - by;
-        if !(inside(uv.x, lo.x, hi.x, by.x) && inside(uv.y, lo.y, hi.y, by.y)) {
-            return Ok(None);
-        }
+    if n.on_border(uv) {
+        return Ok(None);
     }
     let face = objects.shape_member_object(ShapeMember::Face((id, n.face)))?;
     let surface = objects.surface(objects.face_surface(face)?)?;
@@ -2083,17 +2092,28 @@ fn material_beside<O: SolutionObject>(
 
 /// What a solve over a whole face answers in [`nearest_face_distances`].
 enum FaceAnswer {
-    /// Its least distance, and the parameters there where that is inside the face.
-    At(f64, Option<Point2>),
+    /// Its least distance, and where that is.
+    At(f64, Foot),
     /// Nothing nearer than the distance known already.
     NotNearer,
     /// No answer: the face's shape or the solve failed.
     Missing,
 }
 
-/// The least distance found so far in [`nearest_face_distances`], the index of its face, and the
-/// parameters there where they are known.
-type Nearest = Option<(f64, usize, Option<Point2>)>;
+/// Where a face comes nearest to a point.
+#[derive(Clone, Copy)]
+enum Foot {
+    /// At these parameters of the face.
+    Face(Point2),
+    /// On an edge of it, at this parameter.
+    Edge(EdgeId, f64),
+    /// At a vertex.
+    Vertex,
+}
+
+/// The least distance found so far in [`nearest_face_distances`], the index of its face, and
+/// where on it that is.
+type Nearest = Option<(f64, usize, Foot)>;
 
 /// The distance from each of `points` to the nearest of `faces` as it is trimmed, at most `slack`
 /// more than the least distance [`face_closest_point_in_shape`] measures to any of them. `None`
@@ -2190,15 +2210,21 @@ pub fn nearest_face_distances(
             Some(None) if known.is_some() => return Ok(FaceAnswer::NotNearer),
             _ => return Ok(FaceAnswer::Missing),
         };
-        let uv = match found.objects.first().copied().flatten().map(|o| o.kind()) {
-            Some(ObjectKind::Face | ObjectKind::Surface) => {
-                Some(Point2::new(found.start.param(0)?, found.start.param(1)?))
+        let on = found.objects.first().copied().flatten();
+        let foot = match on.map(|o| (o.kind(), objects.shape_member(o))) {
+            Some((ObjectKind::Face | ObjectKind::Surface, _)) => {
+                Foot::Face(Point2::new(found.start.param(0)?, found.start.param(1)?))
             }
-            _ => None,
+            Some((ObjectKind::Edge, ShapeMember::Edge((_, e)))) => {
+                Foot::Edge(e, found.start.param(0)?)
+            }
+            _ => Foot::Vertex,
         };
-        Ok(FaceAnswer::At(found.start.solution_value, uv))
+        Ok(FaceAnswer::At(found.start.solution_value, foot))
     };
-    let mut out = Vec::new();
+    let mut out: Vec<Option<NearestFace>> = Vec::new();
+    // The points nearest to an edge: their place in `out`, the edge and its parameter.
+    let mut off_edges: Vec<(usize, EdgeId, f64, Point3)> = Vec::new();
     // The face nearest the last point, with the parameters there where they are known, and
     // whether that point lay on it.
     let (mut last, mut start, mut on) = (0, None, false);
@@ -2208,7 +2234,7 @@ pub fn nearest_face_distances(
         if let (Some(uv), Some(n)) = (start, near.get(last)) {
             let found = face_point_near(k, &objects, id, n, p, uv, on.then_some(slack));
             if let Some((d, uv)) = probe(found)?.flatten() {
-                best = Some((d, last, Some(uv)));
+                best = Some((d, last, Foot::Face(uv)));
             }
         }
         let at_box = Extent3d::from_point(p);
@@ -2221,17 +2247,25 @@ pub fn nearest_face_distances(
         let mut unanswered = f64::INFINITY;
         // (nothing is nearer than 0: a point on the first face looks at no box)
         if least(best) > slack {
+            // The local solve stopped at the border of the face: the solve over the face names the
+            // edge there, at the same distance to rounding.
+            let border = matches!((best, near.get(last)), (Some((_, _, Foot::Face(uv))), Some(n)) if n.on_border(uv));
             let mut ask = |at: usize, gap: f64, best: &mut Nearest| -> Result<()> {
                 let known = Some(least(*best)).filter(|d| d.is_finite());
                 match solve(at, j, p, known)? {
-                    FaceAnswer::At(d, uv) if d < least(*best) => *best = Some((d, at, uv)),
+                    FaceAnswer::At(d, foot) if d < least(*best) => *best = Some((d, at, foot)),
+                    FaceAnswer::At(d, foot)
+                        if border && at == last && d <= least(*best) + slack =>
+                    {
+                        *best = Some((least(*best), at, foot));
+                    }
                     FaceAnswer::At(..) | FaceAnswer::NotNearer => {}
                     FaceAnswer::Missing => unanswered = unanswered.min(gap),
                 }
                 Ok(())
             };
             let gap = to_box(last);
-            if gap < least(best) - slack {
+            if border || gap < least(best) - slack {
                 ask(last, gap, &mut best)?;
             }
             let mut rest: Vec<(f64, usize)> = (0..near.len())
@@ -2250,11 +2284,19 @@ pub fn nearest_face_distances(
         let zone = crate::geom::tol::ZONE_TOL_3D;
         let mut material = None;
         // (a point on an edge has no parameters of its own: the face's last ones stay near)
-        if let Some((d, at, uv)) = best {
-            if let (Some(uv), Some(n), true) = (uv, near.get(at), d > zone && slack <= zone) {
-                material = probe(material_beside(k, &objects, id, n, uv, p))?.flatten();
+        if let Some((d, at, foot)) = best {
+            let told = d > zone && slack <= zone;
+            match (foot, near.get(at)) {
+                (Foot::Face(uv), Some(n)) if told => {
+                    material = probe(material_beside(k, &objects, id, n, uv, p))?.flatten();
+                }
+                (Foot::Edge(e, t), _) if told => off_edges.push((out.len(), e, t, p)),
+                _ => {}
             }
-            start = uv.or_else(|| start.filter(|_| at == last));
+            start = match foot {
+                Foot::Face(uv) => Some(uv),
+                _ => start.filter(|_| at == last),
+            };
             (last, on) = (at, d <= slack);
         }
         let known = unanswered >= least(best) - slack;
@@ -2262,6 +2304,13 @@ pub fn nearest_face_distances(
             best.filter(|_| known)
                 .map(|(distance, _, _)| NearestFace { distance, material }),
         );
+    }
+    for (at, e, t, p) in off_edges {
+        k.check_cancelled(OP)?;
+        let side = probe(crate::query::edge_turn::material_off(k, brep, e, t, p))?.flatten();
+        if let Some(Some(nearest)) = out.get_mut(at) {
+            nearest.material = side;
+        }
     }
     Ok(out)
 }
@@ -4161,10 +4210,10 @@ mod tests {
                 "{p:?}: {d}, not {want}"
             );
         }
-        // in the box or not, but for the points off its edges and corners and the one on its corner
+        // in the box or not, but for the point off its corner and the one on a corner
         let told: Vec<Option<bool>> = got.iter().map(|d| d.unwrap().material).collect();
         let (out, within) = (Some(false), Some(true));
-        assert_eq!(told, [out, None, None, within, within, out, None]);
+        assert_eq!(told, [out, out, None, within, within, out, None]);
         let loose = nearest_face_distances(&mut k, &mut b, id, &faces, &points, 1.0).unwrap();
         for (p, d) in points.iter().zip(&loose) {
             let (d, want) = (d.unwrap().distance, exact(*p));
