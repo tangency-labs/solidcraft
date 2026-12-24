@@ -368,6 +368,76 @@ impl BendReliefShape {
     }
 }
 
+/// The narrowest bend relief that is cut: a narrower one would leave hairline edges.
+pub const MIN_BEND_RELIEF: f64 = 0.01;
+
+/// The shape of the relief a segment of an edge flange asks for at the junction after it
+/// (`sheet.flange`'s `segments[].relief.shape`). It is not a [`ReliefShape`]: a corner relief has
+/// no `straight` or `obround`, and a junction has no `round`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JunctionShape {
+    /// No relief: the two bends butt, and only stretches that bend to opposite sides are parted.
+    #[default]
+    Notch,
+    /// A notch with straight sides running along the junction and a straight inner end square to
+    /// them.
+    Straight,
+    /// The same rectangle as [`JunctionShape::Straight`]: the junction's frame makes both so.
+    Rectangular,
+    /// A notch with straight sides closed by a half round of half its width, open at the far edge.
+    Obround,
+    /// Nothing cut out: the junction's own zero-width slit, started `depth` deeper into the parent
+    /// panel and made whichever sides the two stretches bend to.
+    Tear,
+}
+
+impl JunctionShape {
+    /// The names a junction relief takes, in the order its refusals list them.
+    pub const NAMES: &[&str] = &["straight", "rectangular", "obround", "tear", "notch"];
+
+    /// The shape named `s` (any case, spaces round it); none for a name a junction does not take.
+    pub fn parse(s: &str) -> Option<JunctionShape> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "notch" => Some(JunctionShape::Notch),
+            "straight" => Some(JunctionShape::Straight),
+            "rectangular" => Some(JunctionShape::Rectangular),
+            "obround" => Some(JunctionShape::Obround),
+            "tear" => Some(JunctionShape::Tear),
+            _ => None,
+        }
+    }
+
+    /// Its name, as `parse` reads it.
+    pub fn name(self) -> &'static str {
+        match self {
+            JunctionShape::Notch => "notch",
+            JunctionShape::Straight => "straight",
+            JunctionShape::Rectangular => "rectangular",
+            JunctionShape::Obround => "obround",
+            JunctionShape::Tear => "tear",
+        }
+    }
+
+    /// Whether the relief takes material out of the flat (a notch of some width).
+    pub fn cuts_material(self) -> bool {
+        matches!(self, JunctionShape::Straight | JunctionShape::Rectangular | JunctionShape::Obround)
+    }
+}
+
+/// The bend relief a segment asks for at the junction after it, as the build takes it: `width`
+/// across the junction, centred on it, `depth` before the deeper of the two bend lines out to the
+/// nearer far edge (`sheet.flange`'s `segments[].relief`, with the rule's values where the
+/// segment gave none).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JunctionRelief {
+    /// Its shape.
+    pub shape: JunctionShape,
+    /// How far across the junction the notch is (mm).
+    pub width: f64,
+    /// How far past the deeper bend line the notch reaches into the parent panel (mm).
+    pub depth: f64,
+}
+
 /// How a rule's bend angles read in the DXF bend notes (a rule's `angle_display`). The bend
 /// table gives both angles, and a flange's `angle` is always the bend angle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -806,9 +876,24 @@ impl BendInfo {
             self.index,
             if self.up { "UP" } else { "DOWN" },
             compact_number(display.of(self.angle_deg), 3),
-            compact_number(self.radius * scale, digits)
+            radius_text(self.radius * scale, digits)
         )
     }
+}
+
+/// A bend radius as a note shows it: at most `digits` decimals, but never `0` for a radius above
+/// zero: one that would round away (0.4 mm in a metre design) keeps two significant figures.
+fn radius_text(radius: f64, digits: usize) -> String {
+    let text = compact_number(radius, digits);
+    if text != "0" || !radius.is_finite() || radius <= 0.0 {
+        return text;
+    }
+    // 0.0004 shows its first figure at the fourth decimal; a second needs the fifth.
+    let mut decimals = digits;
+    while decimals < 20 && compact_number(radius, decimals) == "0" {
+        decimals += 1;
+    }
+    compact_number(radius, (decimals + 1).min(20))
 }
 
 /// A number as a note shows it: at most `digits` decimals, none when they are zeros (`90`, `2.5`).
@@ -856,8 +941,8 @@ pub fn loop_lies_on(lp: &Loop2, curves: &[Seg2]) -> bool {
 /// holds it: a cut of many holes beside a long text tests each hole against the few curves near
 /// it, not against every curve of the text.
 pub fn letters_among(regions: &[Region2], curves: &[Seg2], max: usize) -> Vec<Region2> {
-    // A curve's box is read off its polyline within a thousandth: grown well past that and the
-    // loop's own tolerance, no curve a point of the region lies on is left out.
+    // A curve's box is its own, to round-off: grown well past that and the loop's own
+    // tolerance, no curve a point of the region lies on is left out.
     let boxes: Vec<Aabb2> = curves.iter().map(|c| c.bounds().inflated(0.01)).collect();
     regions
         .iter()
@@ -916,6 +1001,15 @@ impl Letters {
 /// (#29495), so the refusal says so instead of reading as a fault of the command.
 pub fn not_sheet_metal(body: &str) -> String {
     format!("`{body}` is not a sheet metal body; a solid of even thickness becomes one with Recognize Sheet Metal (sheet.recognize)")
+}
+
+/// Why Refold is refused with no unfolded sheet to fold back: it only folds back a sheet that
+/// Unfold laid flat, and this design has none, so the refusal says what Refold is for and what
+/// bends an edge instead (#34334) — someone who wants to bend an edge can take Refold for the
+/// bending tool, the more so where the command's translated title reads as "bend again".
+pub fn no_unfolded_sheet() -> String {
+    "Refold folds back a sheet that Unfold laid flat, and this design has none: to bend an edge, start a sheet with Flange, then add an edge flange"
+        .into()
 }
 
 pub fn sheet_face_name(body: &str, face: &str) -> String {
@@ -996,7 +1090,9 @@ fn sheet_edge_names_in(st: &crate::ModelState, pts: &[Vec3], allowed: impl Fn(&c
                 .iter()
                 .filter(|s| !s.unfolded && allowed(s))
                 .find_map(|s| {
-                    s.free_edge_at(*p).ok().flatten()?;
+                    // A free edge of the outline, or one a cut across a joint left inside a
+                    // panel, which the flange takes into the outline (#25042).
+                    (matches!(s.free_edge_at(*p), Ok(Some(_))) || s.clone().take_cuts_into_panel_at(*p).is_some()).then_some(())?;
                     let b = st.body(&s.body)?;
                     crate::naming::edge_names_at(b, std::slice::from_ref(p)).into_iter().next().filter(|n| !n.is_empty())
                 })
@@ -1377,6 +1473,31 @@ mod tests {
 
     /// The included angle is what a bend leaves between its sides: 180° less the bend angle, so a
     /// 90° bend reads the same both ways. The bend's other numbers do not enter.
+    #[test]
+    fn a_bend_note_never_rounds_a_real_radius_to_zero() {
+        let bend = |radius: f64| BendInfo {
+            index: 1,
+            angle_deg: 90.0,
+            radius,
+            up: true,
+            allowance: 0.0,
+            k_factor: None,
+            length: 100.0,
+            start: Vec2::ZERO,
+            end: Vec2::new(100.0, 0.0),
+        };
+        // 0.4 mm in a metre design, 0.004 mm in inches, and radii the decimals already show.
+        for (radius, scale, digits, text) in [
+            (0.4, 0.001, 3, "B1 UP 90° R0.0004"),
+            (0.1, 1.0 / 25.4, 4, "B1 UP 90° R0.0039"),
+            (2.5, 1.0, 3, "B1 UP 90° R2.5"),
+            (1.0, 1.0 / 25.4, 4, "B1 UP 90° R0.0394"),
+            (0.0, 0.001, 3, "B1 UP 90° R0"),
+        ] {
+            assert_eq!(bend(radius).note(AngleDisplay::Bend, scale, digits), text, "radius {radius} scale {scale}");
+        }
+    }
+
     #[test]
     fn the_included_angle_is_180_less_the_bend_angle() {
         // 180 − 58 = 122, 180 − 90 = 90, 180 − 120 = 60.

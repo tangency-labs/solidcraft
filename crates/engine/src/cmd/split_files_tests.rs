@@ -147,3 +147,33 @@ fn a_root_subassembly_with_a_flexible_occurrence_placed_only_inside_is_refused()
     assert!(!file.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The files told beforehand are the ones Split into Part Files writes: a second component of one
+/// name, and one whose name is that of a file the design links, get a number.
+#[test]
+fn the_part_files_told_beforehand_are_the_ones_split_all_writes() {
+    let dir = folder("told-beforehand");
+    let mut rib = Session::default();
+    run(&mut rib, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+    run(&mut rib, "file.save", json!({"path": dir.join("Rib.scprt")}));
+    let mut s = Session::default();
+    for (name, x) in [("Plate", 0), ("plate", 20), ("Rib", 40)] {
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    assert!(super::unnamed_part_files(&s, "component.split_all", &json!({})).is_empty(), "a design with no file has no folder");
+    run(&mut s, "file.save", json!({"path": dir.join("rig.sc")}));
+    run(&mut s, "component.insert_design", json!({"path": dir.join("Rib.scprt")}));
+    let told = super::unnamed_part_files(&s, "component.split_all", &json!({"overwrite": true}));
+    assert_eq!(told, ["Plate.scprt", "plate (2).scprt", "Rib (2).scprt"].map(|name| dir.join(name)));
+    let one = super::unnamed_part_files(&s, "component.save_part", &json!({"component": "Plate"}));
+    assert_eq!(one, [dir.join("Plate.scprt")]);
+    assert!(super::unnamed_part_files(&s, "component.save_part", &json!({"component": "Plate", "path": "x.scprt"})).is_empty());
+
+    let out = run(&mut s, "component.split_all", json!({"overwrite": true}));
+    let written: Vec<PathBuf> = out["parts"].as_array().unwrap().iter().map(|p| PathBuf::from(p["path"].as_str().unwrap())).collect();
+    assert_eq!(written, told, "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

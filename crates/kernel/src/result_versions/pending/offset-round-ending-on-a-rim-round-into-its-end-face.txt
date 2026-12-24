@@ -1,1 +1,0 @@
-offset: a Move or Offset Faces put-back that reblends a round ending on a rim round that runs into its end face reaches the same End as a fillet does (T-6526)

@@ -51,11 +51,14 @@ pub struct IntendedContact {
 
 /// One side of an [`IntendedContact`]: a body by its name in the design, or an occurrence by
 /// id, which means every body under it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContactSide {
     Body(String),
     Occurrence(u64),
+    /// A body side whose body is gone, by the name it had: another body was later renamed to
+    /// that name, so the side keeps the name to be listed and removed by, and matches no body.
+    GoneBody(String),
 }
 
 impl IntendedContact {

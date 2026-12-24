@@ -79,10 +79,11 @@ pub(crate) struct Draft {
 }
 
 pub(crate) use imp::{
-    body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, extrusion_sources, face_section, loft, loft_centerline,
-    loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails,
-    nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial, sheet_curves,
-    skin_sections, sphere, sweep, sweep_controlled, torus,
+    at_path_start, body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrusion_sources,
+    face_section, loft, loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point,
+    loft_sections_to_point_with_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve,
+    project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial, sheet_curves, skin_sections, sphere, sweep,
+    sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
@@ -364,31 +365,26 @@ mod imp {
         Ok(if step == Step::Defer { body.left_unchecked(&format!("SMLib {what}"), &[]) } else { body })
     }
 
-    /// [`body_of`] for a result valid by construction ([`crate::validation::step_certified`]):
-    /// checked only where the evaluation checks every step, and never left for the feature's end.
-    /// Its SMLib form is made now, from its record, as the check at the feature's end made it
-    /// (and kept it for the operations after): only the check is skipped, not the form. A record
-    /// SMLib's import refuses is not taken as proved: it goes to the check as [`body_of`]'s does.
+    /// [`body_of`] for a result valid by construction (a straight prism over a region proven
+    /// simple): checked at once where every step is ([`crate::validation::Step::Check`]: the rig
+    /// and the tests that ask for it keep proving the construction), and otherwise left to the
+    /// feature's end as proved ([`Body::left_proved`]), which makes its SMLib form there, beside
+    /// the evaluation, as the check made it, without the check.
     fn body_of_certified(brep: Brep, what: &str) -> Result<Body> {
         use crate::validation::Step;
+        let step = crate::validation::step();
         let body = crate::native::body_from_smlib(&brep)?;
         drop(brep);
-        if body.smlib().is_err() {
-            let step = crate::validation::step();
-            if step == Step::Check
-                && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), body.record())?
-            {
-                return Err(failed(what, format!("SMLib's check refuses the result: {detail}")));
-            }
-            return Ok(if step == Step::Defer { body.left_unchecked(&format!("SMLib {what}"), &[]) } else { body });
-        }
-        let step = crate::validation::step_certified();
         if step == Step::Check
             && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), body.record())?
         {
             return Err(failed(what, format!("SMLib's check refuses the result: {detail}")));
         }
-        Ok(body)
+        // Valid by construction: a blend of it takes it as checked instead of running the check this
+        // step skipped (check-once). Known before its SMLib form is made: a blend asks for that form
+        // first, and a record SMLib's import refuses gives it none.
+        crate::validation::know(&body, |k| k.constructed = true);
+        Ok(if step == Step::Defer { body.left_proved(&format!("SMLib {what}")) } else { body })
     }
 
     /// The body (a solid or a sheet) a schema 4 record describes, taken by SMLib as a
@@ -666,15 +662,20 @@ mod imp {
                 }
                 _ => Some(64),
             };
-            base.push((i, curve, e.interval, [a, b], samples, reach, bounds.inflated(reach)));
+            // Each knot span lies in the box of the control points it uses (the convex-hull
+            // property, rational ones with positive weights too): a point farther than `reach`
+            // from every span's box and from both ends is farther from the curve than any match
+            // ([`super::spans_near`]).
+            let spans = super::span_boxes(e.parameters()).map(|boxes| boxes.into_iter().map(|b| b.inflated(reach)).collect::<Vec<_>>());
+            base.push((i, curve, e.interval, [a, b], samples, reach, bounds.inflated(reach), spans));
         }
         // Each seed's nearest edges, and the faces on them.
         let mut matched: Vec<(usize, usize)> = Vec::new();
         for s in edges {
             let ds: Vec<(usize, f64, f64)> = base
                 .iter()
-                .filter(|(.., bounds)| bounds.contains(s.at))
-                .map(|(i, curve, interval, [a, b], samples, reach, _)| {
+                .filter(|(_, _, _, ends, _, reach, bounds, spans)| bounds.contains(s.at) && super::spans_near(spans.as_deref(), *ends, *reach, s.at))
+                .map(|(i, curve, interval, [a, b], samples, reach, ..)| {
                     let Some(samples) = samples else { return (*i, s.at.dist_to_segment(*a, *b), *reach) };
                     let along = crate::surfaces::nearest_parameter_in(curve, *interval, s.at, *samples).map_or(f64::INFINITY, |(_, d)| d);
                     (*i, along.min(s.at.dist(*a)).min(s.at.dist(*b)), *reach)
@@ -1149,6 +1150,26 @@ mod imp {
         with_history(body, &roles, &walls)
     }
 
+    /// Record curve `c` over `interval` as ONE SMLib curve, exactly: its path pieces
+    /// ([`crate::point_path::curve_path`]: a line, a circle's arc, a polyline's lines, an
+    /// ellipse's or a spline's rational Bézier spans), each as SMLib's curve ([`path_curve`]), and
+    /// several joined as the one B-spline they are ([`joined`]; a line as the degree-1 Bézier it
+    /// is). One edge in, one curve out: a cut along it makes one edge, as the edge was, where its
+    /// pieces would make one edge each (a circle read back as its four quarter spans, #34058).
+    pub(crate) fn edge_curve(c: &solidcore_record::brep::Curve, interval: [f64; 2]) -> Result<Curve> {
+        let pieces = crate::point_path::curve_path(c, interval)?.iter().map(path_curve).collect::<Result<Vec<_>>>()?;
+        if pieces.len() == 1 {
+            return pieces.into_iter().next().ok_or_else(|| KernelError::Invalid("an edge with no curve".into()));
+        }
+        let bezier = |c: Curve| match c {
+            Curve::Line { start: [ax, ay, az], end: [bx, by, bz] } => {
+                Curve::Nurbs { degree: 1, points: vec![[ax, ay, az, 1.0], [bx, by, bz, 1.0]], knots: vec![0.0, 0.0, 1.0, 1.0] }
+            }
+            c => c,
+        };
+        joined(pieces.into_iter().map(bezier).collect())
+    }
+
     /// A path segment as SMLib's curve, exactly.
     pub(crate) fn path_curve(s: &crate::PathSeg) -> Result<Curve> {
         Ok(match *s {
@@ -1175,7 +1196,7 @@ mod imp {
     /// jumping) the path is swept piece by piece ([`cornered`]). A profile drawn away from the
     /// path's start is first carried there ([`at_path_start`]).
     pub(crate) fn sweep(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], translate: bool) -> Result<Body> {
-        sweep_from_start(&at_path_start(plane, pieces, path, translate)?, pieces, path, translate)
+        sweep_from_start(&at_path_start(plane, pieces.iter().map(|x| &x.seg), path, translate)?, pieces, path, translate)
     }
 
     /// [`sweep`] of a profile already where the sweep starts.
@@ -1950,15 +1971,16 @@ mod imp {
     /// only, when `translate`), so the swept body follows the whole path and passes through the
     /// profile where it lies. SMLib sweeps from the path's start only. A profile whose plane misses
     /// the path altogether is carried back the same way from the point of the path nearest it: it
-    /// travels beside the whole path, square to it, keeping its distance and side.
-    fn at_path_start(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], translate: bool) -> Result<Plane> {
+    /// travels beside the whole path, square to it, keeping its distance and side. `segs` are the
+    /// profile's segments on `plane`: the solid sweep's outlines, or the surface sweep's chains.
+    pub(crate) fn at_path_start<'a>(plane: &Plane, segs: impl Iterator<Item = &'a Seg2>, path: &[crate::PathSeg], translate: bool) -> Result<Plane> {
         let Some(start) = path.first().map(crate::PathSeg::start) else { return Ok(*plane) };
         let lens: Vec<f64> = path.iter().map(seg_len).collect();
         let total: f64 = lens.iter().sum();
         if !(total > 0.0 && total.is_finite()) || plane.height(start).abs() <= (total * 1e-9).max(1e-9) {
             return Ok(*plane);
         }
-        let mids: Vec<Vec3> = pieces.iter().map(|x| plane.to_world(x.seg.point_at(0.5))).collect();
+        let mids: Vec<Vec3> = segs.map(|s| plane.to_world(s.point_at(0.5))).collect();
         let centre = mids.iter().fold(Vec3::ZERO, |s, q| s + *q) * (1.0 / mids.len().max(1) as f64);
         // Each crossing as (its point, the length along the path to it).
         let mut crossings: Vec<(Vec3, f64)> = Vec::new();
@@ -2206,7 +2228,7 @@ mod imp {
         // A profile drawn away from the path's start is carried there as it is: it is the start
         // section, and the twist and the scale run from there.
         let parallel = ctl.orientation == crate::SweepOrientation::Parallel;
-        let plane = &at_path_start(plane, &pieces, path, parallel)?;
+        let plane = &at_path_start(plane, pieces.iter().map(|x| &x.seg), path, parallel)?;
         if !parallel {
             turning_check(plane, &pieces, path)?;
         }
@@ -2850,7 +2872,7 @@ mod imp {
     /// and lined up), `first` the index of the section given first (its cap is the start cap),
     /// every piece a curve of its own: the loft of pieces given without their drawn curves.
     pub(crate) fn loft(sections: &[(Plane, Vec<Piece>)], first: usize) -> Result<Body> {
-        loft_through(sections, first, &loft_section_curves(sections, false)?, loft_degree(sections.len()), PLAIN_ENDS, false)
+        loft_through(sections, first, &loft_section_curves(sections, false)?, loft_degree(sections.len()), PLAIN_ENDS, false, false)
     }
 
     /// [`loft`] where the pieces' [`Piece::joins_previous`] are the sections' matched runs of one
@@ -2865,9 +2887,10 @@ mod imp {
         leaves: [solidcore_ops::sweep::LoftLeave; 2],
         ends: [solidcore_ops::sweep::LoftEnd; 2],
         connected: bool,
+        homogeneous_spacing: bool,
     ) -> Result<Body> {
         let (curves, degree) = joined_skin(sections)?;
-        loft_through(sections, first, &curves, degree, (leaves, ends), connected)
+        loft_through(sections, first, &curves, degree, (leaves, ends), connected, homogeneous_spacing)
     }
 
     /// The curves [`loft_joined`] skins `sections` through, and the degree across them.
@@ -2879,10 +2902,10 @@ mod imp {
     /// section and arrives at its last, with no end condition (#16528): solidcore's frames
     /// (`solidcore_ops::sweep::loft_end_frames`) at the middle of each end section's first curve
     /// as the skin takes it, in the order of `sections`.
-    pub(crate) fn loft_joined_end_frames(sections: &[(Plane, Vec<Piece>)]) -> Result<[crate::LoftEndFrame; 2]> {
+    pub(crate) fn loft_joined_end_frames(sections: &[(Plane, Vec<Piece>)], homogeneous_spacing: bool) -> Result<[crate::LoftEndFrame; 2]> {
         let (curves, degree) = joined_skin(sections)?;
         let middle = solidcore_ops::sweep::LoftEndAt { curve: 0, fraction: 0.5 };
-        let frames = solidcore_ops::sweep::loft_end_frames(&curves, degree, true, [middle; 2])
+        let frames = solidcore_ops::sweep::loft_end_frames(&curves, degree, true, [middle; 2], homogeneous_spacing)
             .map_err(|e| KernelError::Failed(format!("loft end frames: {e}")))?;
         Ok(frames.map(crate::loft_shape::end_frame))
     }
@@ -2898,7 +2921,7 @@ mod imp {
     /// what a loft through joined pieces is measured against.
     #[cfg(test)]
     pub(crate) fn loft_piece_by_piece(sections: &[(Plane, Vec<Piece>)], first: usize) -> Result<Body> {
-        loft_through(sections, first, &loft_section_curves(sections, false)?, loft_degree(sections.len()), PLAIN_ENDS, false)
+        loft_through(sections, first, &loft_section_curves(sections, false)?, loft_degree(sections.len()), PLAIN_ENDS, false, false)
     }
 
     /// Whether a curve [`loft_joined`] gives the skin for `sections` has a control polygon that
@@ -2919,6 +2942,7 @@ mod imp {
     /// always did. With `ends` not both free (#20545; `leaves` then at their default and no
     /// connectors), solidcore's skin square to the end sections' planes, cubic across them, or
     /// quartic for an end fixing three derivatives (`solidcore_ops::sweep::loft_with_ends`).
+    /// `homogeneous_spacing` as [`crate::LoftShape::homogeneous_spacing`].
     fn loft_through(
         sections: &[(Plane, Vec<Piece>)],
         first: usize,
@@ -2926,22 +2950,25 @@ mod imp {
         degree: u32,
         (leaves, ends): ([solidcore_ops::sweep::LoftLeave; 2], [solidcore_ops::sweep::LoftEnd; 2]),
         connected: bool,
+        homogeneous_spacing: bool,
     ) -> Result<Body> {
         if ends != [solidcore_ops::sweep::LoftEnd::Free; 2] {
-            let made = crate::watch::under_stop(|| solidcore_ops::sweep::loft_with_ends(curves, true, ends)).map_err(|e| match e {
-                solidcore_ops::Error::Argument => KernelError::Invalid("loft: a section or an end refused".into()),
-                e => KernelError::Failed(format!("loft: {e}")),
-            })?;
+            let made =
+                crate::watch::under_stop(|| solidcore_ops::sweep::loft_with_ends(curves, true, ends, homogeneous_spacing)).map_err(|e| match e {
+                    solidcore_ops::Error::Argument => KernelError::Invalid("loft: a section or an end refused".into()),
+                    e => KernelError::Failed(format!("loft: {e}")),
+                })?;
             let (record, _) = made.to_record().map_err(|e| KernelError::Failed(format!("loft: {e}")))?;
             return loft_roles(body_from_record(&record, "loft")?, sections, first);
         }
         if !connected && leaves.iter().all(solidcore_ops::sweep::LoftLeave::is_default) {
-            let brep = Brep::loft(curves, degree, true).map_err(|e| failed("loft", e))?;
+            let options = solidcore_ops::sweep::LoftOptions { homogeneous_spacing, ..Default::default() };
+            let brep = Brep::loft_with(curves, degree, true, options).map_err(|e| failed("loft", e))?;
             return loft_roles(body_of(brep, "loft")?, sections, first);
         }
         // (under the job's stop: a dialog's preview left behind stops in the check that the walls
         // do not fold, which can take seconds to refuse them, #28187)
-        let made = crate::watch::under_stop(|| solidcore_ops::sweep::loft_leaving(curves, degree, true, leaves))
+        let made = crate::watch::under_stop(|| solidcore_ops::sweep::loft_leaving(curves, degree, true, leaves, homogeneous_spacing))
             .map_err(|e| crate::loft_shape::leave_refused(&e, first != 0).unwrap_or_else(|| KernelError::Failed(format!("loft: {e}"))))?;
         let (record, _) = made.to_record().map_err(|e| KernelError::Failed(format!("loft: {e}")))?;
         loft_roles(body_from_record(&record, "loft")?, sections, first)
@@ -3011,9 +3038,17 @@ mod imp {
 
     /// The railed loft through `sections` (as [`loft`] takes them) skinned through `all`
     /// ([`rail_curves`]), cubic across them: the railed loft. `connected` as [`loft_joined`]
-    /// takes it.
-    pub(crate) fn loft_curves(sections: &[(Plane, Vec<Piece>)], first: usize, all: &[Vec<Curve>], connected: bool) -> Result<Body> {
-        loft_through(sections, first, all, 3, PLAIN_ENDS, connected)
+    /// takes it; `ends` (in the order of `all`) as [`loft_through`] takes them: both free, the
+    /// railed loft as it always was.
+    pub(crate) fn loft_curves(
+        sections: &[(Plane, Vec<Piece>)],
+        first: usize,
+        all: &[Vec<Curve>],
+        connected: bool,
+        ends: [solidcore_ops::sweep::LoftEnd; 2],
+        homogeneous_spacing: bool,
+    ) -> Result<Body> {
+        loft_through(sections, first, all, 3, (PLAIN_ENDS.0, ends), connected, homogeneous_spacing)
     }
 
     /// The loft through `sections` (as [`loft`] takes them) guided by 3…16 `rails`: solidcore's
@@ -3025,8 +3060,13 @@ mod imp {
         rails: &[Vec<Vec3>],
         fit: crate::RailFit,
         runs: bool,
+        homogeneous_spacing: bool,
     ) -> Result<Body> {
-        loft_roles(body_from_record(&railed_skin(&skin_sections(&rail_sections(sections, runs)?)?, rails, fit, true)?, "loft")?, sections, first)
+        loft_roles(
+            body_from_record(&railed_skin(&skin_sections(&rail_sections(sections, runs)?)?, rails, fit, true, homogeneous_spacing)?, "loft")?,
+            sections,
+            first,
+        )
     }
 
     /// The loft through `sections` (as [`loft`] takes them, each on the plane it was drawn on)
@@ -3037,6 +3077,7 @@ mod imp {
         sections: &[(Plane, Vec<Piece>)],
         first: usize,
         centerline: &[solidcore_ops::sweep::controlled::Piece],
+        homogeneous_spacing: bool,
     ) -> Result<Body> {
         let planar = skin_sections(&matched(sections)?)?
             .into_iter()
@@ -3045,7 +3086,8 @@ mod imp {
                 Ok(solidcore_ops::sweep::railed::RailSection { origin, normal, curves: s.curves })
             })
             .collect::<Result<Vec<_>>>()?;
-        let skin = solidcore_ops::sweep::centerline::loft_centerline(&planar, centerline, true).map_err(|e| KernelError::Invalid(e.to_string()))?;
+        let skin = solidcore_ops::sweep::centerline::loft_centerline(&planar, centerline, true, homogeneous_spacing)
+            .map_err(|e| KernelError::Invalid(e.to_string()))?;
         let (record, _) = skin.to_record().map_err(|e| KernelError::Invalid(e.to_string()))?;
         loft_roles(body_from_record(&record, "loft")?, sections, first)
     }
@@ -3062,7 +3104,13 @@ mod imp {
     /// certified within 10⁻⁴ of the loft's size (at least 10⁻⁶, solidcore's relative tolerance),
     /// the rule the one or two rails' loft uses too; the rails pass through every section, so
     /// their points stand for the loft's.
-    pub(crate) fn railed_skin(sections: &[SkinSection], rails: &[Vec<Vec3>], fit: crate::RailFit, cap: bool) -> Result<solidcore_record::brep::Brep> {
+    pub(crate) fn railed_skin(
+        sections: &[SkinSection],
+        rails: &[Vec<Vec3>],
+        fit: crate::RailFit,
+        cap: bool,
+        homogeneous_spacing: bool,
+    ) -> Result<solidcore_record::brep::Brep> {
         check_rail_count(rails.len())?;
         let rail_curves: Vec<SkinCurve> = rails
             .iter()
@@ -3073,10 +3121,12 @@ mod imp {
             .collect::<Result<_>>()?;
         let how = RailLoft {
             fit: match fit {
-                crate::RailFit::Scale => SkinFit::Scale,
+                crate::RailFit::Scale | crate::RailFit::LeaningWarp => SkinFit::Scale,
                 crate::RailFit::Stretch => SkinFit::Stretch,
             },
             cap,
+            leaning_warp: fit == crate::RailFit::LeaningWarp,
+            homogeneous_spacing,
             ..RailLoft::relative(1e-4)
         };
         let skin = solidcore_ops::sweep::railed::loft_rails_space(sections, &rail_curves, &how).map_err(|e| KernelError::Invalid(e.to_string()))?;
@@ -3126,6 +3176,36 @@ mod imp {
         name_loft_to_point(body_of(brep, "loft to a point")?, plane, pieces)
     }
 
+    /// (#15860) A loft through the planar `sections` (matched to one piece count, the first its
+    /// base) closing at `apex` past the last: each wall skinned through its piece of every section,
+    /// or its run of pieces of one drawn curve ([`Piece::joins_previous`], as [`loft_joined`] skins
+    /// it), and shrunk onto the apex ([`Brep::loft_to_point_through`]), the rows placed along the loft
+    /// in proportion to the distance from each section's centre to the next and from the last to
+    /// the apex. Named as [`loft_to_point`], after the base's pieces.
+    pub(crate) fn loft_sections_to_point(sections: &[(Plane, Vec<Piece>)], apex: Vec3) -> Result<Body> {
+        let Some((plane, base)) = sections.first() else {
+            return Err(KernelError::Invalid("a loft to a point needs a section".into()));
+        };
+        // each run of one drawn curve one curve of its row, as a joined loft skins it (#17014)
+        let joined = base.iter().any(|x| x.joins_previous);
+        let rows = if joined {
+            loft_section_curves(sections, true)?
+        } else {
+            sections.iter().map(|(pl, pieces)| curves(pl, pieces)).collect::<Result<Vec<_>>>()?
+        };
+        // each row given by its curves' starts, a drawn curve's own and not those of the pieces
+        // it is split into (its row skins it as one curve), so a split does not move the rows;
+        // solidcore places the rows along the loft
+        let starts: Vec<Vec<[f64; 3]>> = sections
+            .iter()
+            .map(|(pl, pieces)| pieces.iter().filter(|x| !(joined && x.joins_previous)).map(|x| p(pl.to_world(x.seg.start()))).collect())
+            .collect();
+        let along = solidcore_ops::sweep::loft_row_params(&starts, p(apex))
+            .map_err(|_| KernelError::Invalid("a loft to a point needs its sections and the point apart from one another".into()))?;
+        let brep = Brep::loft_to_point_through(&rows, p(apex), &along).map_err(|e| failed("loft to a point", e))?;
+        name_loft_to_point(body_of(brep, "loft to a point")?, plane, base)
+    }
+
     /// [`loft_to_point`] with a tangent tip: a dome, the base the start cap, each curved wall
     /// from the segment it stands on.
     pub(crate) fn loft_to_point_tangent(plane: &Plane, pieces: &[Piece], apex: Vec3) -> Result<Body> {
@@ -3159,6 +3239,30 @@ mod imp {
         let (rows, along) = crate::loft_rails::railed_to_point(&base, apex, rails, fit)?;
         let sections: Vec<Vec<Curve>> = rows.iter().map(|section| section.iter().map(rows_curve).collect()).collect();
         let brep = Brep::loft_to_point_through(&sections, p(apex), &along).map_err(|e| failed("loft to a point", e))?;
+        let body = body_of(brep, "loft to a point")?;
+        let roles = roles(&body, plane, None, &seeds(plane, pieces, |q| q), &[], false)?;
+        with_history(body, &roles, pieces)
+    }
+
+    /// [`loft_sections_to_point`] following 1…[`crate::MAX_LOFT_RAILS`] guide `rails` (#15860):
+    /// polylines through every section on to the apex, `fit` as [`loft_to_point_with_rails`]
+    /// takes it. The sections are matched already (one piece each per wall); the first is the
+    /// base, the start cap, and each wall comes from the base segment it stands on.
+    pub(crate) fn loft_sections_to_point_with_rails(
+        sections: &[(Plane, Vec<Piece>)],
+        apex: Vec3,
+        rails: &[Vec<Vec3>],
+        fit: crate::RailFit,
+        runs: bool,
+    ) -> Result<Body> {
+        check_rail_count(rails.len())?;
+        let Some((plane, pieces)) = sections.first() else { return Err(KernelError::Invalid("loft to a point: no section".into())) };
+        // with `runs`, each run of one drawn curve is one curve, so one wall, as in the railed
+        // loft between two sections (#34991 review)
+        let secs = rail_sections(sections, runs)?;
+        let (rows, along) = crate::loft_rails::railed_sections_to_point(&secs, apex, rails, fit)?;
+        let rows: Vec<Vec<Curve>> = rows.iter().map(|row| row.iter().map(rows_curve).collect()).collect();
+        let brep = Brep::loft_to_point_through(&rows, p(apex), &along).map_err(|e| failed("loft to a point", e))?;
         let body = body_of(brep, "loft to a point")?;
         let roles = roles(&body, plane, None, &seeds(plane, pieces, |q| q), &[], false)?;
         with_history(body, &roles, pieces)
@@ -3206,9 +3310,107 @@ mod imp {
     }
 }
 
+/// The box of each knot span of a spline, from the control points that span uses (degree `p`
+/// span `[u_k, u_k+1)` uses `P_(k-p) ..= P_k`), for the seed match of an extrusion's history
+/// (T-7072: every seed was searched along every spline edge whose whole box held it, eight
+/// samples a span). `None` for a curve that is not a spline, or a rational one with a weight
+/// that is not positive, whose spans need not lie in their points' boxes.
+fn span_boxes(c: &solidcore_record::brep::Curve) -> Option<Vec<solidcraft_geom::Aabb3>> {
+    use solidcore_record::brep::Curve as RecordCurve;
+    let (knots, points): (&[f64], Vec<Vec3>) = match c {
+        RecordCurve::Spline { knots, points } => (knots, points.iter().map(|q| crate::body::v3(*q)).collect()),
+        RecordCurve::RationalSpline { knots, homogeneous } if homogeneous.iter().all(|h| h[3] > 0.0) => {
+            (knots, homogeneous.iter().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect())
+        }
+        _ => return None,
+    };
+    let p = knots.len().checked_sub(points.len() + 1)?;
+    let mut boxes = Vec::new();
+    for k in p..points.len() {
+        let (Some(&lo), Some(&hi)) = (knots.get(k), knots.get(k + 1)) else { return None };
+        if hi <= lo {
+            continue;
+        }
+        let mut b = solidcraft_geom::Aabb3::EMPTY;
+        for q in points.get(k - p..=k)? {
+            b.add(*q);
+        }
+        boxes.push(b);
+    }
+    Some(boxes)
+}
+
+/// Whether `at` may lie within `reach` of an edge with ends `ends` whose spans' boxes, each
+/// grown by `reach`, are `spans` (`None`: not known, so it may). A point outside every grown box
+/// and farther than `reach` from both ends is farther from every point of the edge than
+/// `reach`, so no search along it can find it close enough to match: skipping it changes no
+/// match.
+fn spans_near(spans: Option<&[solidcraft_geom::Aabb3]>, [a, b]: [Vec3; 2], reach: f64, at: Vec3) -> bool {
+    let Some(spans) = spans else { return true };
+    at.dist(a) <= reach || at.dist(b) <= reach || spans.iter().any(|s| s.contains(at))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
+    /// The seed match's pre-filter skips only edges no search could find a point within reach
+    /// on: for points around a 30-span spline (rational and not), wherever the span boxes say
+    /// "not near", every point of the curve, sampled densely, is farther than `reach`, and so is
+    /// the nearest-parameter search's answer; the curve's own points are always near.
+    #[test]
+    fn the_span_box_prefilter_skips_only_edges_out_of_reach() {
+        use solidcore_ops::eval_curve::ExactCurve;
+        use solidcore_record::Vec3;
+        use solidcore_record::brep::Curve as RecordCurve;
+        use solidcraft_geom::prelude::*;
+        let spans = 30;
+        let count = spans + 3;
+        let mut knots = vec![0.0; 4];
+        knots.extend((1..spans).map(|i| i as f64 / spans as f64));
+        knots.extend([1.0; 4]);
+        let points: Vec<[f64; 3]> = (0..count).map(|i| [i as f64, ((i * 7) % 5) as f64 - 2.0, (i % 3) as f64]).collect();
+        let homogeneous: Vec<[f64; 4]> = points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let w = 1.0 + (i % 4) as f64 * 0.25;
+                [p[0] * w, p[1] * w, p[2] * w, w]
+            })
+            .collect();
+        for c in
+            [RecordCurve::Spline { knots: knots.clone(), points: points.clone() }, RecordCurve::RationalSpline { knots: knots.clone(), homogeneous }]
+        {
+            let exact = ExactCurve::read(&c).unwrap();
+            let boxes = super::span_boxes(&c).expect("a spline's span boxes");
+            assert_eq!(boxes.len(), spans);
+            let ends = [exact.point(0.0).unwrap(), exact.point(1.0).unwrap()];
+            let curve_points: Vec<Vec3> = (0..=6000).map(|k| exact.point(k as f64 / 6000.0).unwrap()).collect();
+            for reach in [0.05, 0.4, 1.5] {
+                let grown: Vec<_> = boxes.iter().map(|b| b.inflated(reach)).collect();
+                let mut skipped = 0;
+                for x in 0..70 {
+                    for y in 0..14 {
+                        for z in 0..6 {
+                            let at = Vec3::new(-2.0 + x as f64 * 0.53, -4.0 + y as f64 * 0.61, -1.5 + z as f64 * 0.83);
+                            if super::spans_near(Some(&grown), ends, reach, at) {
+                                continue;
+                            }
+                            skipped += 1;
+                            let closest = curve_points.iter().map(|q| q.dist(at)).fold(f64::INFINITY, f64::min);
+                            assert!(closest > reach, "{at:?} skipped at reach {reach} but {closest} from the curve");
+                            let searched = crate::surfaces::nearest_parameter_in(&exact, [0.0, 1.0], at, 8 * spans).map_or(f64::INFINITY, |(_, d)| d);
+                            assert!(searched > reach, "{at:?}: the search found {searched}");
+                        }
+                    }
+                }
+                assert!(skipped > 0, "reach {reach}: nothing skipped, the filter is not exercised");
+                for q in curve_points.iter().step_by(97) {
+                    assert!(super::spans_near(Some(&grown), ends, reach, *q), "a point of the curve was skipped");
+                }
+            }
+        }
+    }
+
     /// The corner pieces of a sweep along a path are joined in a balanced tree (#14451): every join
     /// is of two neighbouring stretches, left first, and for 180 runs (a 181-point polyline) the
     /// joins take in 180 · 8 = 1440 pieces' worth of operands at most, where joining each piece onto

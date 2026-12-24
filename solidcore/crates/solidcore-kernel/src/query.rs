@@ -5,11 +5,13 @@
 //! `SmTopologyTraverser` in `source/SMLib`, and `SM_API/SmApiQueries`.
 
 pub mod api_queries;
+pub mod boundary_points;
 pub mod brep;
 pub mod circle_edge;
 pub mod contact;
 pub mod continuity;
 pub mod curve;
+pub mod curve_folds;
 pub mod curve_surface_gap;
 pub mod deviation;
 pub mod distance_bound;
@@ -30,14 +32,18 @@ pub mod edge_turn;
 )]
 pub mod exact;
 pub mod face;
+pub mod face_chart;
 pub mod face_normal_angle;
 mod face_surface;
 pub mod faces_continue;
 pub mod flush_contact;
 pub mod joint_offset;
 pub mod like_features;
+pub mod line_contact;
 mod line_meeting;
 pub mod r#loop;
+pub mod loop_nesting;
+pub mod moved_face;
 pub mod normal;
 pub mod offset_wall;
 pub mod path_plane;
@@ -45,13 +51,19 @@ mod planar_disjoint;
 pub mod point_identity;
 pub mod poly;
 pub mod poly_properties;
+pub mod proved_pcurve;
 pub mod pull_side;
+pub mod rim_turn;
 pub mod same_surface;
 pub mod seam_bound;
 pub mod section_corners;
+pub mod self_intersection;
+pub mod sheet_bend;
 pub mod tangent_edge;
 pub mod tangent_side;
 pub mod tess;
+pub mod tool_reach;
+pub mod trim_onto_domain;
 pub mod vertex_meet;
 pub mod walls_square;
 
