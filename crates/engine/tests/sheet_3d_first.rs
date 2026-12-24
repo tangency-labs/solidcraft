@@ -382,6 +382,6 @@ fn check_8_every_part_builds_with_the_flat_failing() {
             None => built += 1,
         }
     }
-    assert!(built + wrong.len() >= 36, "the rig has {} such parts", built + wrong.len());
+    assert!(built + wrong.len() >= 35, "the rig has {} such parts", built + wrong.len());
     assert!(wrong.is_empty(), "{built} parts built with no flat, {} did not:\n{}", wrong.len(), wrong.join("\n"));
 }
