@@ -62,6 +62,46 @@ fn nearest(p: Vec2, others: &[(Aabb2, &Seg2)]) -> Option<Vec2> {
     best.map(|(_, q)| q)
 }
 
+/// The pairs of `boxes`, by their places in the list, that meet and belong to different owners
+/// (the number with each box), found by sweeping along the longer side of them all. `None` where
+/// it takes more than `looks` pairs to look at or more than `most` meet.
+#[must_use]
+pub fn boxes_that_meet(
+    boxes: &[(usize, Aabb2)],
+    looks: usize,
+    most: usize,
+) -> Option<Vec<(usize, usize)>> {
+    let all = boxes.iter().fold(Aabb2::EMPTY, |all, (_, b)| all.union(b));
+    let across = all.max.x - all.min.x >= all.max.y - all.min.y;
+    let along = |p: Vec2| if across { p.x } else { p.y };
+    let mut order: Vec<(usize, usize, &Aabb2)> = boxes
+        .iter()
+        .enumerate()
+        .map(|(i, (owner, b))| (i, *owner, b))
+        .collect();
+    order.sort_by(|a, b| along(a.2.min).total_cmp(&along(b.2.min)));
+    let mut open: Vec<(usize, usize, &Aabb2)> = Vec::new();
+    let mut looked = 0;
+    let mut met = Vec::new();
+    for (i, owner, b) in order {
+        open.retain(|(_, _, o)| along(o.max) >= along(b.min));
+        looked += open.len();
+        if looked > looks {
+            return None;
+        }
+        met.extend(
+            open.iter()
+                .filter(|(_, other, o)| *other != owner && o.meets(b))
+                .map(|(j, _, _)| (i, *j)),
+        );
+        if met.len() > most {
+            return None;
+        }
+        open.push((i, owner, b));
+    }
+    Some(met)
+}
+
 /// Whether every point of `curve` lies within `tol` of one of `others`, looked at in the middle
 /// first, where a curve that only meets the others at its ends is off them. A curve no longer than
 /// ten times `tol` runs along nothing: it is that near a curve it crosses as well.
@@ -182,5 +222,33 @@ mod tests {
         assert!(!runs_along(&line(5.0, -1.0, 5.0, 1.0), &[side], 0.002));
         assert!(!runs_along(&line(0.0, 0.0, 11.0, 0.0), &[side], 0.002));
         assert!(!runs_along(&line(5.0, -0.001, 5.0, 0.001), &[side], 0.002));
+    }
+
+    #[test]
+    fn boxes_of_different_owners_that_meet_are_paired_within_the_budgets() {
+        let bounds = |x: f64, y: f64| Aabb2 {
+            min: Vec2::new(x, y),
+            max: Vec2::new(x + 1.0, y + 1.0),
+        };
+        let boxes = [
+            (0, bounds(0.0, 0.0)),
+            (0, bounds(0.5, 0.0)),
+            (1, bounds(1.2, 0.5)),
+            (2, bounds(1.2, 5.0)),
+            (3, bounds(9.0, 0.0)),
+        ];
+        let sorted = |looks, most| {
+            boxes_that_meet(&boxes, looks, most).map(|found| {
+                let mut found: Vec<(usize, usize)> = found
+                    .into_iter()
+                    .map(|(a, b)| (a.min(b), a.max(b)))
+                    .collect();
+                found.sort_unstable();
+                found
+            })
+        };
+        assert_eq!(sorted(100, 100), Some(vec![(1, 2)]));
+        assert_eq!(sorted(1, 100), None);
+        assert_eq!(sorted(100, 0), None);
     }
 }

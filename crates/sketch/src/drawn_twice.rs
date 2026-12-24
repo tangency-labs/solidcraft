@@ -7,7 +7,7 @@
 use crate::Sketch;
 use crate::profiles::{APART, ENDPOINT_JOIN_TOL, NODE_TOL};
 use crate::union_find::{find, union};
-use cad_geom::runs_along::{runs_along, share_a_stretch, sides_beside};
+use cad_geom::runs_along::{boxes_that_meet, runs_along, share_a_stretch, sides_beside};
 use cad_values::{Seg2, Vec2};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
@@ -198,37 +198,17 @@ fn outlines(drawn: &[Drawn], wanted: impl Fn(&Drawn) -> bool) -> Vec<Vec<usize>>
     out
 }
 
-/// Fills [`Piece::near`] and [`Drawn::near`], sweeping along the longer side of the drawing.
-/// `None` past [`PAIR_BUDGET`] or [`NEAR_BUDGET`].
+/// Fills [`Piece::near`] and [`Drawn::near`]. `None` past [`PAIR_BUDGET`] or [`NEAR_BUDGET`].
 fn note_neighbours(drawn: &mut [Drawn]) -> Option<()> {
-    let mut boxes: Vec<((usize, usize), Aabb2)> = Vec::new();
-    for (i, d) in drawn.iter().enumerate() {
-        boxes.extend(d.pieces.iter().enumerate().map(|(k, s)| ((i, k), s.bounds.inflated(APART))));
-    }
-    let all = boxes.iter().fold(Aabb2::EMPTY, |all, (_, b)| all.union(b));
-    let across = all.max.x - all.min.x >= all.max.y - all.min.y;
-    let (from, to) = (|b: &Aabb2| if across { b.min.x } else { b.min.y }, |b: &Aabb2| if across { b.max.x } else { b.max.y });
-    boxes.sort_by(|a, b| from(&a.1).total_cmp(&from(&b.1)));
-    let mut open: Vec<((usize, usize), Aabb2)> = Vec::new();
-    let (mut pairs, mut near) = (0, 0);
-    for (at, b) in boxes {
-        open.retain(|(_, o)| to(o) >= from(&b));
-        pairs += open.len();
-        if pairs > PAIR_BUDGET {
-            return None;
+    let (places, boxes): (Vec<(usize, usize)>, Vec<(usize, Aabb2)>) =
+        drawn.iter().enumerate().flat_map(|(i, d)| d.pieces.iter().enumerate().map(move |(k, s)| ((i, k), (i, s.bounds.inflated(APART))))).unzip();
+    for (a, b) in boxes_that_meet(&boxes, PAIR_BUDGET, NEAR_BUDGET)? {
+        let (a, b) = (*places.get(a)?, *places.get(b)?);
+        for (one, two) in [(a, b), (b, a)] {
+            let d = drawn.get_mut(one.0)?;
+            d.pieces.get_mut(one.1)?.near.push(two);
+            d.near.push(two.0);
         }
-        for (other, _) in open.iter().filter(|(other, o)| other.0 != at.0 && o.meets(&b)) {
-            near += 1;
-            if near > NEAR_BUDGET {
-                return None;
-            }
-            for (one, two) in [(at, *other), (*other, at)] {
-                let d = drawn.get_mut(one.0)?;
-                d.pieces.get_mut(one.1)?.near.push(two);
-                d.near.push(two.0);
-            }
-        }
-        open.push((at, b));
     }
     for d in drawn {
         d.near.sort_unstable();
