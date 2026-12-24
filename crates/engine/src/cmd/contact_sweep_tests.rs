@@ -2,11 +2,13 @@ use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_doc::{Mat, apply_point};
-use solidcraft_geom::{Mesh, MeshGeom as _, Vec3Geom as _};
+use solidcraft_geom::{Aabb3, Mesh, MeshGeom as _, Vec3Geom as _};
 use solidcraft_kernel::api::record::Vec3;
 use std::cell::Cell;
 
-use super::{ContactDepth, ContactGeometry, ContactHits, DECIDED, GapWork, MEASURED, Member, MemberKey, member_pair};
+use super::{
+    CachedBody, ContactDepth, ContactGeometry, ContactHits, DECIDED, GapWork, MEASURED, Member, MemberKey, Outlines, member_pair, reach_box,
+};
 use crate::{Result, Session};
 
 fn run(s: &mut Session, command: &str, p: Value) -> Value {
@@ -1383,6 +1385,57 @@ fn a_proved_contact_survives_an_undecided_later_pair() {
     let error = geometry.gaps_within(&s, cutoff, &mut limited()).err().unwrap();
     assert_eq!(super::ran_out(&error), Some("work"));
     assert!(geometry.contact_gap(&s, cutoff, &mut limited()).unwrap().is_some());
+}
+
+/// The box a placed mesh is looked for in, made from the body's exact box, holds every point of the
+/// mesh, however the body is turned and however far; where that cannot be told it is the whole space.
+#[test]
+fn a_reach_box_holds_every_placed_point() {
+    let shapes = [
+        solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::new(0.3, -0.4, 1.0), 3.0, 8.0).unwrap(),
+        solidcraft_kernel::sphere(Vec3::new(-12.0, 4.0, 2.0), 3.5).unwrap(),
+        solidcraft_kernel::torus(Vec3::new(5.0, -15.0, 1.0), 400.0, 100.0).unwrap(),
+        solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 0.5)).unwrap(),
+    ];
+    let mut rng = Lcg(7);
+    let mut unit = move || (rng.draw() % 2_000_001) as f64 / 1e6 - 1.0;
+    for body in shapes {
+        let chord = (body.size() * 1e-3).max(1e-3);
+        let mesh = std::sync::Arc::new(body.mesh(&solidcraft_kernel::MeshTolerance::chord(chord)).unwrap());
+        let mut kept = CachedBody {
+            name: String::new(),
+            path: Vec::new(),
+            offset: solidcraft_doc::IDENTITY,
+            exact_box: body.exact_bounds().unwrap(),
+            mesh,
+            size: body.size(),
+            // A flat body's: the least the box is grown by.
+            chord: 0.0,
+            outlines: Outlines::default(),
+            axis: std::sync::Arc::default(),
+            body,
+        };
+        for k in 0..60 {
+            let ((sa, ca), (sb, cb)) = ((3.0 * unit()).det_sin_cos(), (3.0 * unit()).det_sin_cos());
+            let far = [0.0, 100.0, 1e5][k % 3];
+            let frame: Mat =
+                [[ca, sa, 0.0, 0.0], [-sa * cb, ca * cb, sb, 0.0], [sa * sb, -ca * sb, cb, 0.0], [far * unit(), far * unit(), far * unit(), 1.0]];
+            let reach = reach_box(&kept, &frame);
+            let (placed, _) = ContactGeometry::placed(&kept, &frame);
+            assert!(!placed.positions.is_empty());
+            let out = placed.positions.iter().filter(|p| !reach.contains(**p)).count();
+            assert_eq!(out, 0, "{k}: {out} of {} points out of {reach:?}", placed.positions.len());
+        }
+        let whole = |b: &Aabb3| b.min.x == f64::NEG_INFINITY && b.max.z == f64::INFINITY;
+        for value in [f64::NAN, f64::INFINITY] {
+            let mut frame = solidcraft_doc::IDENTITY;
+            (frame[0][0], frame[1][1], frame[2][0]) = (value, value, value);
+            let reach = reach_box(&kept, &frame);
+            assert!(whole(&reach), "{value}: {reach:?}");
+        }
+        kept.exact_box = Aabb3::EMPTY;
+        assert!(whole(&reach_box(&kept, &solidcraft_doc::IDENTITY)));
+    }
 }
 
 #[test]
