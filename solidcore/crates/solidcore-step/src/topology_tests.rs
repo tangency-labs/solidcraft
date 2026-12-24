@@ -270,7 +270,11 @@ fn closed_shell(w: &mut W, faces: &[u64]) -> u64 {
 }
 
 fn one_solid(ex: &p21::Exchange) -> Solid {
-    let r = read_solids(ex);
+    checked_solid(read_solids(ex))
+}
+
+/// The one solid of `r`, its record valid and in agreement with itself.
+fn checked_solid(r: Solids) -> Solid {
     assert!(r.failures.is_empty(), "{:?}", r.failures);
     assert_eq!(r.solids.len(), 1);
     let s = r.solids.into_iter().next().unwrap();
@@ -3232,7 +3236,8 @@ fn the_rest_of_a_spindle_torus_beside_flats_stays_the_rest_of_it() {
 /// The whole barrel of [`barrel_quarter`] cut off by the plane `x = 4·side` for each of `sides`
 /// (±1), its flag written correctly. Each rim is the torus's section, `ρ² = 16 + y²`, one closed
 /// cubic spline of 192 Bézier spans with the section's points and tangents at the spans' ends
-/// (within 2e-8 mm of it), by the angle `t` about the flat's middle.
+/// (within 2e-8 mm of it), by the angle `t` about the flat's middle. Such an edge has no closed
+/// pcurve on the torus's face, so the file is read with a kernel to make it.
 #[allow(clippy::disallowed_methods, reason = "the section's points and tangents, worked out apart from the reader")]
 fn barrel_with_flats(sides: &[f64]) -> Solid {
     const SPANS: u32 = 192;
@@ -3292,7 +3297,7 @@ fn barrel_with_flats(sides: &[f64]) -> Solid {
     faces.push(w.face(&holes, torus, false));
     let shell = closed_shell(&mut w, &faces);
     let solid = w.add(format!("MANIFOLD_SOLID_BREP('barrel with flats',#{shell})"));
-    one_solid(&w.file(&[solid]))
+    checked_solid(read_solids_with(&w.file(&[solid]), &KernelTrims))
 }
 
 /// A barrel with a flat on one side, or on two, is the whole barrel less what each plane `x = ±4`
