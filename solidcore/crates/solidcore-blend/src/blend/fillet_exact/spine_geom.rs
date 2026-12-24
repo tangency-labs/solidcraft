@@ -1,7 +1,7 @@
 //! `SmFilletSolver::CalcRationalSpineFilletGeom`: a rational spine's fillet geometry, stored into
 //! the fillet session's pseudo-B-rep from the conic sections `rational` builds.
 
-use crate::blend::fillet_exact::class::{BlendSpine, ExactBlend, QuadricKind};
+use crate::blend::fillet_exact::class::{lines_meet, BlendSpine, ExactBlend, QuadricKind};
 use crate::blend::fillet_exact::rational::{
     conic_param, conic_point, conic_segment, ellipse_param_about_axis, nodal_quartic,
     plane_section_near, positive, rational_spine_parts, AnchoredSection, ConicKind, Segment,
@@ -85,6 +85,31 @@ pub fn calc_rational_spine_fillet_geom(
     let start = eval_offset(k, ops.solver_mut(), 0, first.uv_pos(SrfIndex::First))?;
     ops.setup_offset_values(last, None)?;
     let end = eval_offset(k, ops.solver_mut(), 0, last.uv_pos(SrfIndex::First))?;
+    let (start, end) = {
+        let ends = [
+            curve.evaluate_point(k, ivl.min())?,
+            curve.evaluate_point(k, ivl.max())?,
+        ];
+        let fades = fade_points(blend, tol);
+        let at_fade = |centre: Point3| {
+            let Some(fades) = fades else {
+                return centre;
+            };
+            // the edge ends where the faces touch, and the trace's end is near the fade:
+            // within FADE_GATE tolerances (its error where the contacts merge), never as far
+            // as a trace ending elsewhere on the edge; one already there to rounding keeps
+            // its own numbers (FADE_KEPT)
+            fades
+                .into_iter()
+                .find(|(touch, fade)| {
+                    ends.iter().any(|e| touch.distance(*e) <= tol)
+                        && centre.distance(*fade) <= FADE_GATE * tol
+                        && centre.distance(*fade) > FADE_KEPT * tol
+                })
+                .map_or(centre, |(_, fade)| fade)
+        };
+        (at_fade(start), at_fade(end))
+    };
     let closed = curve.is_closed(k, &ivl, 0.0)?;
     // the edge's middle, and its direction at the trace's first point (for a closed edge,
     // the way round the trace runs)
@@ -381,4 +406,48 @@ pub fn calc_rational_spine_fillet_geom(
 
     let parts = rational_spine_parts(k, blend, segs, arc, tol)?;
     store_parts(ops.solver(), pseudo, fillet_geom, parts)
+}
+
+/// How far, in tolerances, a trace's end centre may lie from the point where its round fades
+/// out ([`fade_points`]) to be taken there: its error where the contacts merge (#35160: 1.1
+/// tolerances) well inside, a trace that ends elsewhere on its edge (a ball's radius or more
+/// off: 1.4 for the 1.5 round over a mitre seam of
+/// `sequential_fillet_over_acute_convex_mitre_seam`) well outside.
+const FADE_GATE: f64 = 100.0;
+
+/// How near, in tolerances, a trace's end centre lies to the fade ([`fade_points`]) for it to
+/// keep its own numbers: rounding apart (1e-14 off in the rounds of
+/// `sequential_fillet_over_acute_convex_mitre_seam` and the first piece of each crease of
+/// #35160), it is the fade already, and the solver's rails and trims were found from it as it
+/// is; moved those few units in the last place, the 30 degree wedge's round of 1.99 over its
+/// mitre seam no longer passed the validity check.
+const FADE_KEPT: f64 = 1e-6;
+
+/// Not the fork (#35160): where the round of a conic pair of two cylinders fades out, as
+/// `(touch, fade)` pairs: the cylinders' axes meet at `c` and their offsets, as wide as each
+/// other, cross on the line through `c` square to both axes, at the points `fade` that line
+/// meets them. There each offset's normal runs along that line, so the ball touches both faces
+/// at the one point `touch` the line meets the faces: the ball's arc has no sweep and the round
+/// ends in a pole. A trace whose edge ends at `touch` ends its round there, but its centre is
+/// read from the trace's last section, which is ill-conditioned where its two contacts merge
+/// (#35160: 1.1e-5 off, past the body's tolerance, so the round ended on a section a few
+/// microns across, which the surface check refuses as a pole only approximated): the caller
+/// takes `fade` for it instead, exactly. `None` for any other class or supports.
+fn fade_points(blend: &ExactBlend, tol: f64) -> Option<[(Point3, Point3); 2]> {
+    let [a, b] = blend.offsets;
+    let [fa, fb] = blend.faces;
+    if blend.spine != BlendSpine::ConicPair
+        || [a.kind, b.kind, fa.kind, fb.kind]
+            .iter()
+            .any(|kind| *kind != QuadricKind::Cylinder)
+    {
+        return None;
+    }
+    let c = lines_meet(a.point, a.dir, b.point, b.dir, tol)?;
+    let n = a.dir.cross(b.dir).unitize().ok()?;
+    let (offset, face) = (0.5 * (a.radius + b.radius), 0.5 * (fa.radius + fb.radius));
+    if !(offset.is_finite() && face.is_finite()) {
+        return None;
+    }
+    Some([1.0, -1.0].map(|side| (c + n * (side * face), c + n * (side * offset))))
 }

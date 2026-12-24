@@ -232,7 +232,7 @@ fn fail(cause: SolverFailure) -> SolidError {
 
 /// Whether this solver's offset equations are affine over the whole parameter plane.
 /// Analytic planes retain their affine parameterization on their exact extensions.
-fn planar_constant_offsets(ops: &dyn FilletSolverOps) -> Result<bool> {
+pub(crate) fn planar_constant_offsets(ops: &dyn FilletSolverOps) -> Result<bool> {
     if !ops.uses_constant_offset_equations() {
         return Ok(false);
     }
@@ -2222,12 +2222,17 @@ impl FilletSolver {
                         }
 
                         // when rail endPoint is before start of edge - set m_bExtendAfter
+                        // Not upstream (tangency-labs/solidcraft#33549): before it by more
+                        // than the solver's tolerance, as a distance (as #17594 judges a
+                        // point on the axis), not by a cosine past an absolute 1e-12: a ball
+                        // corner's rail ends lie square to the edge at its end, and rounding
+                        // put one 2e-11 before it, which turned the round on 67.5 degrees
+                        // past its end and left the corner open
                         let pt = pseudo.vertex_point(rail_end_v)?;
                         let vector = pt - vertex::point(b, v)?;
                         let (_, tangent) = curve_pv(k, &curve, ivl.min())?;
                         let tangent = tangent.unitize()?;
-                        let vector = vector.unitize()?;
-                        if vector.dot(tangent) < -EFF_ZERO {
+                        if vector.dot(tangent) < -center_tol {
                             s.extend_after = true;
                         }
                     }
@@ -2256,12 +2261,13 @@ impl FilletSolver {
                         }
 
                         // when rail EndPoint is beyond edge end - set m_bExtendAfter = TRUE
+                        // (not upstream, tangency-labs/solidcraft#33549: beyond it by more
+                        // than the solver's tolerance, as above)
                         let pt = pseudo.vertex_point(rail_end_v)?;
                         let vector = pt - vertex::point(b, v)?;
                         let (_, tangent) = curve_pv(k, &curve, ivl.max())?;
                         let tangent = tangent.unitize()?;
-                        let vector = vector.unitize()?;
-                        if vector.dot(tangent) > EFF_ZERO {
+                        if vector.dot(tangent) > center_tol {
                             s.extend_after = true;
                         }
                     }
@@ -2278,7 +2284,8 @@ impl FilletSolver {
         } else {
             (360.0 - angle_span) / 4.0
         };
-        if angle_span < 350.0 {
+        // (a round that runs on to the one facing it closes the gap however short it is)
+        if angle_span < 350.0 || s.extend_to_facing_end {
             if s.extend_after {
                 angle_span += extension_angle;
             }
@@ -2298,7 +2305,10 @@ impl FilletSolver {
         let move_seam = if e0_curve.is_closed(k, &edge::interval(b, e0)?, 0.0)? {
             false
         } else {
-            angle_span > 360.0 - EFF_ZERO
+            // (not of a round run on to the one facing it: its seam is in the middle of the gap
+            // between them, off the edge already, and moved it would part the round)
+            s.runs_all_round = angle_span > 360.0 - EFF_ZERO && s.extend_to_facing_end;
+            angle_span > 360.0 - EFF_ZERO && !s.extend_to_facing_end
         };
 
         if move_seam {
