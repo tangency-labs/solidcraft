@@ -43156,6 +43156,111 @@ fn a_law_round_on_a_slot_boss_s_straight_foot_edge_builds() {
     }
 }
 
+/// #36241: a rib joined to a round boss on a plate, rounding the rib's upright edge at the
+/// boss together with the rib's foot on the plate when the boss's cylindrical seam falls
+/// between where the two rails meet the boss-plate rim (`asin((b + r)/(R + r)) < seam <
+/// asin((b + r)/R)`). Previously only the first rail in `calc_rail_int_edgeuse` walked
+/// across the seam vertex while the second rail stopped on the first piece and left an
+/// uncomputed parameter, flipping which round `adjust_topology_nx2` kept and causing
+/// `CalcFilletIntSideFace` to intersect the upright round with the plate. Both sides of the
+/// rib, either edge pick order, widths across the seam window and seam angles across the
+/// window must build valid solids whose volume matches the mirror side without the seam.
+#[test]
+fn issue_36241_rib_upright_and_foot_rounded_across_boss_seam() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+
+    let build_part = |rib_width: f64, seam_deg: f64| -> Body {
+        let rad = seam_deg.to_radians();
+        let plate = make_box([-45.0, -40.0, -10.0], [90.0, 80.0, 10.0]).unwrap();
+        let boss_circle = [Curve::Arc {
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [rad.cos(), rad.sin(), 0.0],
+            radius: 10.0,
+            start: 0.0,
+            end: 2.0 * PI,
+        }];
+        let boss = extrude(
+            &boss_circle,
+            [0.0, 0.0, 1.0],
+            20.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let half = 0.5 * rib_width;
+        let rib = make_box([0.0, -half, 0.0], [35.0, rib_width, 12.0]).unwrap();
+        let base = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+        boolean(base, rib, BooleanOp::Union).unwrap().unwrap()
+    };
+
+    let round_side = |base: &Body, rib_width: f64, sy: f64, swap_order: bool| -> f64 {
+        let half = 0.5 * rib_width;
+        let x_up = (100.0 - half * half).sqrt();
+        let b = base.copy().unwrap();
+        let upright = edge_at(&b, [x_up, half * sy, 6.0]);
+        let foot = edge_at(&b, [25.0, half * sy, 0.0]);
+        let edges = if swap_order {
+            [foot, upright]
+        } else {
+            [upright, foot]
+        };
+        let res = blend(&b, Blend::Round, &edges, &[1.5, 1.5], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("rib_width={rib_width} sy={sy} swap={swap_order}: {e:?}"));
+        assert_eq!(res.dropped, [false, false]);
+        assert!(res.holes.is_empty(), "{res:?}");
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "rib_width={rib_width} sy={sy} swap={swap_order}"
+        );
+        volume(&b)
+    };
+
+    // Exact issue #36241 case (R = 10, rib width = 10, r = 1.5, seam = 35.13°), both sides
+    // and both edge pick orders (exercising both g1-before-seam/g2-past-seam and the reverse).
+    let base = build_part(10.0, 35.13);
+    let vol_neg = round_side(&base, 10.0, -1.0, false);
+    assert!(
+        (vol_neg - 81_349.203_3).abs() < 1e-3,
+        "expected ~81349.2033, got {vol_neg:.6}"
+    );
+    for swap_order in [false, true] {
+        let vol_pos = round_side(&base, 10.0, 1.0, swap_order);
+        assert!(
+            (vol_pos - vol_neg).abs() < 1e-5,
+            "swap={swap_order}: +y vol {vol_pos:.6} != -y vol {vol_neg:.6}"
+        );
+    }
+
+    // Issue #36241 width table: before (8.4) and across (8.6, 9.2, 10.1) the seam window.
+    for rib_width in [8.4, 8.6, 9.2, 10.1] {
+        let part = build_part(rib_width, 35.13);
+        let v_neg = round_side(&part, rib_width, -1.0, false);
+        let v_pos = round_side(&part, rib_width, 1.0, false);
+        let v_pos_swapped = round_side(&part, rib_width, 1.0, true);
+        assert!(
+            (v_pos - v_neg).abs() < 1e-4,
+            "width={rib_width}: +y {v_pos:.6} != -y {v_neg:.6}"
+        );
+        assert!(
+            (v_pos_swapped - v_neg).abs() < 1e-4,
+            "width={rib_width} swapped: +y {v_pos_swapped:.6} != -y {v_neg:.6}"
+        );
+    }
+
+    // Seam sweep across asin(6.5/11.5) ≈ 34.42° .. asin(6.5/10.0) ≈ 40.54° (and mirrored -y).
+    for (seam_deg, sy) in [(34.5, 1.0), (37.5, 1.0), (40.4, 1.0), (-35.13, -1.0)] {
+        let part = build_part(10.0, seam_deg);
+        let v = round_side(&part, 10.0, sy, false);
+        assert!(
+            (v - vol_neg).abs() < 1e-5,
+            "seam={seam_deg} sy={sy}: {v:.6} != {vol_neg:.6}"
+        );
+    }
+}
+
 /// tangency-labs/solidcraft#38310: a varying round on the straight foot edge of a slot, a boss or
 /// a pocket, whose curved sides bulge past the edge's ends. On the body read back from its
 /// record, as the app hands it over, the round run on to those sides is refused; tried again
