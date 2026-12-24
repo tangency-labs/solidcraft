@@ -113,7 +113,7 @@ pub fn cut_strips(origin: Vec2, toward: Vec2, cuts: &[f64], far: f64) -> Vec<Reg
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::Seg2Geom as _;
+    use crate::profile::Seg2Geom;
 
     const X: [f64; 3] = [1.0, 0.0, 0.0];
 
@@ -164,7 +164,7 @@ mod tests {
         let strips = cut_strips(Vec2::new(2.0, 0.0), Vec2::new(2.0, 1.0), &[4.0], 10.0);
         let corners: Vec<Vec<Vec2>> = strips
             .iter()
-            .map(|r| r.outer.segs.iter().map(|s| s.start()).collect())
+            .map(|r| r.outer.segs.iter().map(Seg2Geom::start).collect())
             .collect();
         let box_of = |lo: f64, hi: f64| {
             vec![
