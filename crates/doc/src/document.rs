@@ -344,6 +344,51 @@ pub enum ProfileSel {
     Mixed { picks: Vec<ProfileSel> },
 }
 
+/// A planar 3D loop of a sketch by the curves of its outer boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(deny_unknown_fields)]
+pub struct Loop3d {
+    /// The sketch and the index in `profiles_3d` these curves were saved for. A release that does
+    /// not know the curves keeps them unread when it gives the patch another loop, or a loop of
+    /// another sketch: they don't hold for that one.
+    pub sketch: SketchId,
+    pub index: usize,
+    /// The boundary's curve ids, each once, sorted.
+    pub curves: Vec<String>,
+    /// Which one it is among the sketch's loops bounded by exactly these curves, in their order (a
+    /// single curve that crosses itself bounds several).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub nth: usize,
+    /// Another loop of the sketch was bounded by these curves too, by some of them alone, or by all
+    /// of them and more, when they were saved: having them all, or only them, does not make a loop
+    /// this one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact: bool,
+    /// The highest number a curve of the sketch had when these were saved, by the letters before
+    /// it (`w` → 4 for `w1` to `w4`): a curve numbered higher was drawn after.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub last: std::collections::BTreeMap<String, u64>,
+}
+
+impl Loop3d {
+    /// Whether these curves were saved for the loop at `index` of `sketch`.
+    pub fn names(&self, sketch: u64, index: usize) -> bool {
+        self.sketch.0 == sketch && self.index == index
+    }
+
+    /// Whether the curve `id` was drawn after these were saved. `false` where its id can't tell.
+    pub fn is_newer(&self, id: &str) -> bool {
+        numbered_id(id).is_some_and(|(letters, n)| self.last.get(letters).is_none_or(|last| n > *last))
+    }
+}
+
+/// A curve id the sketch numbered itself, as its letters and its number (`w12` → `w`, 12).
+pub(crate) fn numbered_id(id: &str) -> Option<(&str, u64)> {
+    let letters = id.trim_end_matches(|c: char| c.is_ascii_digit());
+    let n = id.strip_prefix(letters)?.parse().ok()?;
+    (!letters.is_empty() && letters.chars().all(|c| c.is_ascii_alphabetic())).then_some((letters, n))
+}
+
 impl ProfileSel {
     /// Whether this is the default pick, with or without its twice-covered regions.
     pub fn is_drawn_material(&self) -> bool {
@@ -4017,6 +4062,11 @@ pub enum FeatureKind {
         /// patched in the plane it lies in (#741).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         profiles_3d: Vec<usize>,
+        /// What each of `profiles_3d` is bounded by, in the same order: the loop is found again by
+        /// these curves on every evaluation, whatever its index has become (#36913). Empty in
+        /// designs saved before, which go by the index until the patch is edited.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        loops_3d: Vec<Loop3d>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -5915,6 +5965,10 @@ pub struct CoilSizing {
 impl crate::walk::Walk for CoilSizing {}
 
 fn is_zero_i8(v: &i8) -> bool {
+    *v == 0
+}
+
+fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
