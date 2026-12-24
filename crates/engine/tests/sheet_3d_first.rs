@@ -8,6 +8,7 @@
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 use solidcraft_kernel::Body;
@@ -78,7 +79,7 @@ fn check_1_two_panels_curved_both_ways_build_and_part_along_their_curved_edge() 
     run(&mut s, "sheet.convert", json!({"body": "A"}));
     let p = parts(&s);
     assert_eq!(p.len(), 2, "two panels with a rip between them");
-    let sector = 2.0 * PI / 3.0 * (60f64.powi(3) - 58f64.powi(3)) * (1.0 + 34.5 / 60.0);
+    let sector = 2.0 * PI / 3.0 * (60f64.det_powi(3) - 58f64.det_powi(3)) * (1.0 + 34.5 / 60.0);
     for b in &p {
         near(volume(b), sector, sector * 1e-6, "a panel's volume");
     }
@@ -97,7 +98,7 @@ fn check_1_two_free_form_panels_build_and_part_along_their_curved_edge() {
         (0..7)
             .map(|i| {
                 let a = (-60.0 + 20.0 * f64::from(i)).to_radians();
-                [x + bulge * a.cos(), y * (a * 0.6).cos(), 80.0 * a.sin()]
+                [x + bulge * a.det_cos(), y * (a * 0.6).det_cos(), 80.0 * a.det_sin()]
             })
             .collect()
     };
@@ -150,7 +151,7 @@ fn check_2_a_closed_tube_is_whole_with_a_warning_and_unfolds_once_slit() {
     run(&mut s, "solid.box", slit);
     assert_eq!(warnings(&s), "", "slit, it unfolds");
     let flat = run(&mut s, "sheet.flat_pattern", json!({}));
-    let wide = 28.88 * (2.0 * PI - 2.0 * (0.5f64 / 28.0).asin());
+    let wide = 28.88 * (2.0 * PI - 2.0 * (0.5f64 / 28.0).det_asin());
     let size = [0, 1].map(|i| flat["flat_size_mm"][i].as_f64().unwrap_or(f64::NAN));
     near(size[0].max(size[1]), wide, 1e-3, "the flat's width");
     near(size[0].min(size[1]), 100.0, 1e-6, "the flat's length");
@@ -187,7 +188,7 @@ fn check_3_the_k_factor_moves_no_panel_bend_cut_or_corner() {
     for (what, a, b) in [("the tray", tray(0.25), tray(0.5)), ("the drilled wall", drilled(0.25), drilled(0.5))] {
         assert_eq!(a.len(), b.len(), "{what}");
         for (p, q) in a.iter().zip(&b) {
-            let moved = p.iter().zip(q).map(|(x, y)| (x - y).powi(2)).sum::<f64>().sqrt();
+            let moved = p.iter().zip(q).map(|(x, y)| (x - y).det_powi(2)).sum::<f64>().sqrt();
             assert!(moved < 1e-9, "{what}: {p:?} moved {moved} mm to {q:?}");
         }
     }
@@ -221,7 +222,7 @@ fn check_3_perforation_stays_on_its_panel_and_moves_past_a_bend_by_the_bends_len
     let step = FRAC_PI_2 * 2.0 * 0.25;
     // How far the farthest hole of a panel is from the nearest hole it has at the other K.
     let moved = |p: &[[f64; 3]], q: &[[f64; 3]]| -> f64 {
-        let to = |h: &[f64; 3]| q.iter().map(|g| (0..3).map(|i| (h[i] - g[i]).powi(2)).sum::<f64>().sqrt()).fold(f64::INFINITY, f64::min);
+        let to = |h: &[f64; 3]| q.iter().map(|g| (0..3).map(|i| (h[i] - g[i]).det_powi(2)).sum::<f64>().sqrt()).fold(f64::INFINITY, f64::min);
         p.iter().map(to).fold(0.0, f64::max)
     };
     assert!(a.iter().chain(&b).all(|h| h.len() > 10), "both panels are perforated: {:?}", [a[0].len(), a[1].len(), b[0].len(), b[1].len()]);
