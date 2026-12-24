@@ -43,7 +43,7 @@ use solidcore_ops::{
     blend, blend_ordered, blend_with, chamfer_sides, chamfer_sides_facing, edge_faces_along,
     edges_share_wedge, fillet_variable, fillet_variable_from, make_box, make_cone, make_cylinder,
     tangent_chain, Blend, BlendOptions, Body, ChamferSecond, CheckLevel, Corners, EdgeOverflow,
-    Error, FitKind, Order, SetBack, Turn, Unblendable,
+    Error, FitKind, Order, SetBack, Turn, Unblendable, UncertifiedWhy,
 };
 
 /// A knob of radius 20 and height 15 with `count` scallops: cylinders of radius 8 centred
@@ -7619,6 +7619,85 @@ fn a_setback_too_long_at_a_corner_is_refused_by_the_kernel() {
     )
     .unwrap();
     assert!(volume(&b) < 6000.0);
+}
+
+/// #13832: a corner no setback builds is refused naming its vertex, its point and the test that
+/// ruled the setbacks out (the kernel's `BlendRefusal::SetbackUncertified`), not as a blend
+/// larger than its faces allow. The three bodies are the kernel's own (`blend_refusal.rs`,
+/// `fork_smlib125_open_setbacks.rs`), where each reason is derived:
+/// - a box of 5 x 5.5 x 7, its corner's edges rounded 2, 3 and 4 with no setback asked: the
+///   rule's setbacks fill the edges and their fill is convex only from 1.056 times them;
+/// - a box of 40 x 30 x 3.55, rounded 3 and asked 3.5: the fill is convex from 3.5595 on, longer
+///   than the upright edge;
+/// - a box less a cylinder of radius 20, rounded 2 and asked 4: no fill beside the cylinder is
+///   certified no more concave than its faces.
+#[test]
+fn a_corner_no_setback_builds_is_refused_at_its_vertex_with_the_cause() {
+    all_fixes();
+    let boxed = |x: f64, y: f64, z: f64| make_box([0.0; 3], [x, y, z]).unwrap();
+    let notched = built(|k| {
+        let b = create_box(k, Point3::new(0.0, 0.0, 0.0), 40.0, 40.0, 20.0)?;
+        let c = create_cylinder(k, Point3::new(40.0, 40.0, -5.0), 20.0, 30.0)?;
+        boolean_difference(k, b, c)
+    });
+    let cases = [
+        (
+            boxed(5.0, 5.5, 7.0),
+            [[2.5, 5.5, 7.0], [5.0, 2.75, 7.0], [5.0, 5.5, 3.5]],
+            vec![2.0, 3.0, 4.0],
+            [5.0, 5.5, 7.0],
+            None,
+            UncertifiedWhy::ConvexFill,
+        ),
+        (
+            boxed(40.0, 30.0, 3.55),
+            [[20.0, 30.0, 3.55], [40.0, 15.0, 3.55], [40.0, 30.0, 1.775]],
+            vec![3.0],
+            [40.0, 30.0, 3.55],
+            Some(3.5),
+            UncertifiedWhy::PastRoom,
+        ),
+        (
+            notched,
+            [
+                [10.0, 40.0, 20.0],
+                [20.0, 40.0, 10.0],
+                [25.0, 40.0 - 175.0_f64.sqrt(), 20.0],
+            ],
+            vec![2.0],
+            [20.0, 40.0, 20.0],
+            Some(4.0),
+            UncertifiedWhy::ConcaveFill,
+        ),
+    ];
+    for (b, picks, sizes, corner, asked, want) in cases {
+        let edges = picks.map(|p| edge_at(&b, p));
+        let v = vertex_at(&b, corner);
+        let set_back: Vec<SetBack> = asked
+            .map(|distance| SetBack {
+                vertex: v,
+                distance,
+            })
+            .into_iter()
+            .collect();
+        let before = b.to_record().unwrap().0;
+        let e = blend(&b, Blend::Round, &edges, &sizes, &set_back, Corners::Filled).unwrap_err();
+        let Error::SetbackUncertified {
+            vertex,
+            at: Some(at),
+            why,
+        } = e
+        else {
+            panic!("{want:?}: {e:?}");
+        };
+        assert_eq!((vertex, why), (Some(v), want));
+        assert!((0..3).all(|i| (at[i] - corner[i]).abs() < 1e-9), "{at:?}");
+        assert_eq!(
+            b.to_record().unwrap().0,
+            before,
+            "a refusal leaves its input intact"
+        );
+    }
 }
 
 /// Cancel stops a long fillet promptly (solidcore#3247): a 2 mm round along one helical edge of

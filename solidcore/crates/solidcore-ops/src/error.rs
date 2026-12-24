@@ -655,6 +655,20 @@ pub enum Error {
         /// The bound below which a setback fits.
         largest: f64,
     },
+    /// A corner where the rounds stop short of the vertex and a patch joins them, and no setback
+    /// the kernel tries is certified to build that patch, asked for or not (the kernel's
+    /// `BlendRefusal::SetbackUncertified` and `BlendRefusal::SetbackUncertifiedWithinRails`).
+    /// No setback is named, as none is known; it does not prove that no other one builds.
+    /// Given where the blend is otherwise [`Error::NoRoom`], and one to every caller that goes
+    /// on from it ([`Error::is_no_room`]).
+    SetbackUncertified {
+        /// The corner's vertex index; `None` where the vertex is no longer the body's.
+        vertex: Option<usize>,
+        /// The corner's point, where the kernel's session notes it.
+        at: Option<[f64; 3]>,
+        /// Which test ruled the setbacks out.
+        why: UncertifiedWhy,
+    },
     /// A chamfer's angle that runs out past the other face instead of meeting it (the
     /// kernel's `BlendRefusal::ChamferAngleTooLarge`): no chamfer of the edge between its
     /// faces has it. Radians.
@@ -758,6 +772,15 @@ impl Error {
     #[allow(deprecated)] // the status variant this predicate stands in for
     pub const fn is_generic_kernel_failure(&self) -> bool {
         matches!(self, Error::Status(_) | Error::NoSectorForNewEdgeuse)
+    }
+
+    /// True for a blend without room that names no size: [`Error::NoRoom`], and
+    /// [`Error::SetbackUncertified`], which names the corner and the cause where the kernel
+    /// types them. A caller that goes on from such a refusal (another build of the blend, a
+    /// smaller size) asks this, so that naming the corner changes no caller's path.
+    #[must_use]
+    pub const fn is_no_room(&self) -> bool {
+        matches!(self, Error::NoRoom | Error::SetbackUncertified { .. })
     }
 
     /// The kernel status a generic kernel failure ([`Error::is_generic_kernel_failure`])
@@ -892,6 +915,7 @@ impl Error {
             Error::EdgeLeftBehind { .. } => "EdgeLeftBehind",
             Error::SetbackTooShort { .. } => "SetbackTooShort",
             Error::SetbackTooLong { .. } => "SetbackTooLong",
+            Error::SetbackUncertified { .. } => "SetbackUncertified",
             Error::ChamferAngleTooLarge { .. } => "ChamferAngleTooLarge",
             Error::OffsetRefused { .. } => "OffsetRefused",
             Error::BlendFailed { .. } => "BlendFailed",
@@ -1007,7 +1031,13 @@ impl Error {
                 ..
             }
             | Error::SectionPastCorner { .. }
-            | Error::ChamferAngleTooLarge { .. } => SOME_SIZE,
+            | Error::ChamferAngleTooLarge { .. }
+            // the kernel's kind for it is `CornersTakeWholeEdge`; `reach` bounds the setbacks
+            // tried, and none up to it is certified
+            | Error::SetbackUncertified {
+                why: UncertifiedWhy::RailsReach { .. },
+                ..
+            } => SOME_SIZE,
             Error::ContinuesInto { continues_into, .. } => Some(Remedy::ChangeInput {
                 what: InputChange::AlsoBlend {
                     edge: Some(*continues_into),
@@ -1125,6 +1155,7 @@ impl Error {
             | Error::EdgeNotBlendable { .. }
             | Error::SeamMismatch { .. }
             | Error::EdgeLeftBehind { .. }
+            | Error::SetbackUncertified { .. }
             | Error::Datum(..)
             | Error::Develop(..) => None,
         }
@@ -1776,6 +1807,56 @@ pub enum Unblendable {
     Ambiguous,
 }
 
+/// Which test left a corner without a setback certified to build its patch
+/// ([`Error::SetbackUncertified`]): the kernel's `SetbackUncertifiedWhy`, or the reach of the
+/// rounds that its `BlendRefusal::SetbackUncertifiedWithinRails` names.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum UncertifiedWhy {
+    /// Beside a curved face, no patch tried is certified no more concave than its faces.
+    ConcaveFill,
+    /// Between planes, no patch tried is certified convex.
+    ConvexFill,
+    /// The setback whose patch is certified does not fit on the corner's edges.
+    PastRoom,
+    /// At no setback with a certified patch is the piece it takes out of each face shown to hold
+    /// no other edge or loop of that face.
+    PieceHoldsEdge,
+    /// At no setback with a certified patch is the patch's border shown to stay on its faces.
+    SpringLeaves,
+    /// No patch is certified up to where a corner at the other end of an edge cuts its round.
+    RailsReach {
+        /// The longest setback that reach leaves.
+        reach: f64,
+    },
+}
+
+impl UncertifiedWhy {
+    /// The reason in words, as a fillet's message gives it; [`UncertifiedWhy::RailsReach`]'s
+    /// without its length, which the caller says after "to" in its own unit.
+    #[must_use]
+    pub const fn words(self) -> &'static str {
+        match self {
+            UncertifiedWhy::ConcaveFill => {
+                "no patch tried is certified to be no more concave than the faces beside it"
+            }
+            UncertifiedWhy::ConvexFill => "no patch tried is certified to be convex",
+            UncertifiedWhy::PastRoom => {
+                "the setback the patch needs does not fit on the corner's edges"
+            }
+            UncertifiedWhy::PieceHoldsEdge => {
+                "no certified patch keeps clear of the other edges of the faces beside it"
+            }
+            UncertifiedWhy::SpringLeaves => {
+                "no certified patch keeps its border on the faces beside it"
+            }
+            UncertifiedWhy::RailsReach { .. } => {
+                "no patch is certified within the setbacks that the corner at the other end of an edge limits"
+            }
+        }
+    }
+}
+
 /// Why a blend has no room, as the kernel names its refusal (`NoRoomReason`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoomReason {
@@ -2294,6 +2375,17 @@ impl std::fmt::Display for Error {
             } => write!(f, "the setback at a corner is shorter than {least}"),
             Error::SetbackTooLong { vertex, largest } => {
                 write!(f, "the setback at vertex {vertex} does not fit: below {largest} fits")
+            }
+            Error::SetbackUncertified { vertex, why, .. } => {
+                write!(f, "no setback builds the corner")?;
+                if let Some(vertex) = vertex {
+                    write!(f, " at vertex {vertex}")?;
+                }
+                write!(f, ": {}", why.words())?;
+                match why {
+                    UncertifiedWhy::RailsReach { reach } => write!(f, " to {reach}"),
+                    _ => Ok(()),
+                }
             }
             Error::ChamferAngleTooLarge {
                 angle, largest, ..
@@ -3902,6 +3994,23 @@ mod remedy_tests {
                     largest: 3.0,
                 },
                 Some(open(3.0, Setback, Bound::AtMost)),
+            ),
+            (
+                Error::SetbackUncertified {
+                    vertex: Some(1),
+                    at: Some(p),
+                    why: UncertifiedWhy::ConvexFill,
+                },
+                None,
+            ),
+            // the rounds' reach held the setbacks: another size may leave more
+            (
+                Error::SetbackUncertified {
+                    vertex: Some(1),
+                    at: Some(p),
+                    why: UncertifiedWhy::RailsReach { reach: 3.0 },
+                },
+                SOME_SIZE,
             ),
             // an angle: no measure names it yet
             (
