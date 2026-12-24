@@ -11038,6 +11038,53 @@ Shape { geometry Box { size 2 2 2 } }",
         s.model.state().bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume)).collect()
     }
 
+    /// #39055: a rebuild that finds one body more names those after it one on. The bodies kept as
+    /// saved are not in the design a second time under their new names, and a body the saved
+    /// design never had stays.
+    #[test]
+    fn a_rebuild_with_one_body_more_leaves_no_saved_body_in_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        // One extrude, 1 mm high, of the rectangles (x, width, height) in one sketch.
+        let plates = |rects: &[(f64, f64, f64)]| {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+            for (x, w, h) in rects {
+                s.execute("sketch.rectangle.two_point", &json!({"p0": [x, 0], "p1": [x + w, h]})).unwrap();
+            }
+            s.execute("sketch.finish", &json!({})).unwrap();
+            s.execute("solid.extrude", &json!({"sketch": "S", "profiles": "all", "distance": 1})).unwrap();
+            s
+        };
+        let rounded = |s: &Session| volumes(s).iter().map(|(_, v)| v.round()).collect::<Vec<_>>();
+        let open = |name: &str, now: &Session, saved: &Session| {
+            let path = with_stale_model(dir.path(), name, &now.doc, &saved.model.saved(&saved.doc).unwrap());
+            let mut opened = Session::default();
+            let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+            let said = reply["warnings"].to_string();
+            assert!(said.contains("came out differently") && !said.contains("could not be kept"), "{reply}");
+            opened
+        };
+        let (a, b, c) = ((0.0, 10.0, 10.0), (20.0, 5.0, 6.0), (30.0, 4.0, 5.0));
+        let now = plates(&[a, b, c]);
+        assert_eq!(rounded(&now), [100.0, 30.0, 20.0]);
+
+        // Saved without the first: Body1 and Body2 are what is now Body2 and Body3.
+        let saved = plates(&[b, c]);
+        assert_eq!(rounded(&saved), [30.0, 20.0]);
+        let mut opened = open("one-more.sc", &now, &saved);
+        assert_eq!(volumes(&opened).len(), 2, "{:?}", volumes(&opened));
+        for body in &saved.model.state().bodies {
+            assert_eq!(crate::cmd::open_saved_model::difference(body, opened.model.state().body(&body.name)), None);
+        }
+        opened.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(rounded(&opened), [100.0, 30.0, 20.0]);
+
+        // Saved without the last, the first wider: the last is no saved body, and stays.
+        let mut kept = rounded(&open("a-new-one.sc", &now, &plates(&[(0.0, 12.0, 10.0), b])));
+        kept.sort_by(f64::total_cmp);
+        assert_eq!(kept, [20.0, 30.0, 120.0]);
+    }
+
     /// A design opened from a model another build saved, whose rebuild here gives a body another
     /// shape, keeps the body as it was saved (the model the user saw): a Remove feature and a base
     /// feature holding the saved B-rep, one undo step that gives the rebuilt body back, an unsaved
