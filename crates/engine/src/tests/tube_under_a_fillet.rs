@@ -437,3 +437,21 @@ fn a_foot_s_round_on_the_top_round_keeps_clear_of_the_front_one() {
         assert!((got - want).abs() < 1e-3, "{foot}: {got} mm³, the section gives {want}");
     }
 }
+
+/// `fillet-foot-on-top-round-0.71.0.sc`, saved by SolidCraft 0.71.0 (`solidcraft-cli run --save`):
+/// the second step of the test above. Opened, it is as saved, and the rebuild agrees with it: no
+/// fillet is refused and nothing is said to have come out differently.
+#[test]
+fn a_foot_s_round_0_71_0_built_on_the_top_round_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-foot-on-top-round-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    // the exact section's, as in the test above
+    let want = 7394.206957;
+    assert!((volume(&mut s) - want).abs() < 1e-3, "as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    let errors: Vec<&String> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!((volume(&mut s) - want).abs() < 1e-3, "rebuilt: {}", volume(&mut s));
+}
