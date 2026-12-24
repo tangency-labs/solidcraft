@@ -25,8 +25,8 @@ use solidcraft_doc::{DesignLink, Document, FeatureKind, LinkedBodyProperties, Me
 
 use super::CommandSpec;
 use super::design_link::{
-    CycleWalkCache, LinkState, absolute, check_component_cycles, check_component_cycles_cached, component_cycle_error, in_resolved_folder,
-    inside_design_folder, link_presence, link_stat, link_target, read_linked_file, real_file, resolve, same_file, same_link_target, stored,
+    CycleWalkCache, LinkState, absolute, check_component_cycles, check_component_cycles_cached, component_cycle_error, inside_design_folder,
+    link_presence, link_stat, link_target, read_linked_file, real_file, resolve, same_file, same_link_target, stored,
 };
 use crate::params::{bad, move3, str_};
 use crate::schema::component_link::{
@@ -2090,7 +2090,7 @@ fn unchanged_read(
     faces: u64,
     meshes: &[MeshData],
 ) -> Option<(Vec<String>, Vec<SourceProperties>, solidcraft_doc::Metadata, Vec<String>)> {
-    let key = LinkReadKey { file: in_resolved_folder(file), configuration, step_names: step_names.map(str::to_string), step_mode };
+    let key = LinkReadKey { file: link_target(file), configuration, step_names: step_names.map(str::to_string), step_mode };
     let meshes = meshes_digest(meshes);
     {
         let mut reads = reads_cache().lock().ok()?;
@@ -2128,7 +2128,7 @@ fn read_was_remembered(
     step_mode: StepImportMode,
     bytes: u64,
 ) -> bool {
-    let key = LinkReadKey { file: in_resolved_folder(file), configuration, step_names: step_names.map(str::to_string), step_mode };
+    let key = LinkReadKey { file: link_target(file), configuration, step_names: step_names.map(str::to_string), step_mode };
     reads_cache().lock().ok().is_some_and(|reads| reads.peek(&key).is_some_and(|r| r.bytes == bytes))
 }
 
@@ -2159,7 +2159,7 @@ fn remember_read_parts(
     meshes: &[MeshData],
 ) {
     let FeatureKind::Import { step, records, .. } = kind else { return };
-    let key = LinkReadKey { file: in_resolved_folder(file), configuration, step_names: step_names.map(str::to_string), step_mode };
+    let key = LinkReadKey { file: link_target(file), configuration, step_names: step_names.map(str::to_string), step_mode };
     let meshes = meshes_digest(meshes);
     let entry = LinkRead {
         bytes,
@@ -2188,7 +2188,7 @@ fn remember_images(
     bytes: u64,
     images: &LinkedImages,
 ) {
-    let key = LinkReadKey { file: in_resolved_folder(file), configuration, step_names: step_names.map(str::to_string), step_mode };
+    let key = LinkReadKey { file: link_target(file), configuration, step_names: step_names.map(str::to_string), step_mode };
     let pictures = images.images.iter().map(|image| (image.canvas.id, picture_digest(&image.canvas))).collect();
     let images = std::sync::Arc::new(SourceImages { pictures, unplaced: images.unplaced.clone(), on_faces: images_on_faces(&images.images) });
     let read = reads_cache().lock().ok().and_then(|mut reads| {
@@ -2210,7 +2210,7 @@ fn remembered_images(
     step_mode: StepImportMode,
     bytes: u64,
 ) -> Option<std::sync::Arc<SourceImages>> {
-    let key = LinkReadKey { file: in_resolved_folder(file), configuration, step_names: step_names.map(str::to_string), step_mode };
+    let key = LinkReadKey { file: link_target(file), configuration, step_names: step_names.map(str::to_string), step_mode };
     let reads = reads_cache().lock().ok()?;
     reads.peek(&key).filter(|read| read.bytes == bytes)?.images.clone()
 }

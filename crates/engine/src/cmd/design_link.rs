@@ -54,15 +54,6 @@ fn parent_dir(path: &Path) -> Option<PathBuf> {
     absolute(path).parent().map(Path::to_path_buf)
 }
 
-/// `file` under the folder [`parent_dir`] gives, its own name kept: one spelling for a linked file
-/// however its folder was typed, the one a saved design's relative link leads back to.
-pub(super) fn in_resolved_folder(file: &Path) -> PathBuf {
-    match (parent_dir(file), file.file_name()) {
-        (Some(dir), Some(name)) => dir.join(name),
-        _ => absolute(file),
-    }
-}
-
 /// A path as given, made absolute when the platform can, with `.` and `..` worked out.
 pub(super) fn absolute(p: &Path) -> PathBuf {
     let full = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
