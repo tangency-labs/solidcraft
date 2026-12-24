@@ -622,3 +622,34 @@ fn an_ellipse_typed_with_expressions_follows_its_parameters() {
     no_trouble(&r);
     assert!((volume(&mut r) - std::f64::consts::PI * 30.0 * 15.0 * 10.0).abs() < 1e-3);
 }
+
+/// Where point `id` of sketch `S` is stored in the design.
+fn stored(s: &Session, id: &str) -> Vec2 {
+    let f = s.doc.find_feature("S").unwrap().id;
+    s.doc.sketch(f).unwrap().points.iter().find(|q| q.id == id).unwrap().pos
+}
+
+/// In an inch design `w + 1` is one inch past `w`, for the edit that stores the point as for the
+/// rebuild that shows it, and released from Fix the point stays there (#39384).
+#[test]
+fn an_edit_in_an_inch_design_keeps_a_point_expression_in_inches() {
+    let mut s = crate::session();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "2 in"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.point", json!({"point": ["w + 1", 0], "id": "a"}));
+    // A point that reads another one's coordinate, and a rectangle's corner.
+    run(&mut s, "sketch.point", json!({"point": ["a.x + 1", "w"], "id": "b"}));
+    let r = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": ["-(w + 1)", "-(w + 2)"]}));
+    for (id, want) in [("a", Vec2::new(76.2, 0.0)), ("b", Vec2::new(101.6, 50.8))] {
+        assert!((stored(&s, id) - want).len() < 1e-9, "{id} stored at {:?}", stored(&s, id));
+        assert!((solved(&s, id) - want).len() < 1e-9, "{id} shown at {:?}", solved(&s, id));
+    }
+    let f = s.doc.find_feature("S").unwrap().id;
+    let far = s.doc.sketch(f).unwrap().points.iter().map(|p| p.pos).fold(Vec2::ZERO, |m, p| Vec2::new(m.x.min(p.x), m.y.min(p.y)));
+    assert!((far - Vec2::new(-76.2, -101.6)).len() < 1e-9, "corner stored at {far:?}: {r}");
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "a", "fixed": false}));
+    assert!((stored(&s, "a") - Vec2::new(76.2, 0.0)).len() < 1e-9, "released at {:?}", stored(&s, "a"));
+    assert!((solved(&s, "a") - Vec2::new(76.2, 0.0)).len() < 1e-9, "released, shown at {:?}", solved(&s, "a"));
+    no_trouble(&s);
+}

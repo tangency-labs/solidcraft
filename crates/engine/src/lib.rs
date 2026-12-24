@@ -5800,7 +5800,7 @@ impl Session {
             })
             .collect();
         if !updated.is_empty() {
-            let (vals, _) = self.doc.param_values();
+            let vals = self.doc.sketch_values(None, false);
             for (_, sketch) in &mut updated {
                 self.doc.apply_pattern_values(&vals, sketch)?;
             }

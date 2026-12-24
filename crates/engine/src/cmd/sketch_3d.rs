@@ -1034,7 +1034,7 @@ pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, cor
         join_all(sk, doc, id)?;
         // Rounded as the design's parameters place the lines now: the stored sketch keeps the
         // geometry of its last edit, from before a parameter changed.
-        doc.apply_wire_values(&doc.param_values().0, sk)?;
+        doc.apply_wire_values(&doc.sketch_values(None, false), sk)?;
         sk.solve_wires_with(None, false);
         let param = doc.new_model_param(radius, &super::sketch::drawn_unit(doc, radius))?;
         let (mut arcs, mut constraints, mut corners, mut moved): (Vec<String>, Vec<String>, Vec<String>, Vec<String>) = Default::default();
@@ -1278,7 +1278,7 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
     // Measured as the design's parameters solve it now, with the 2D geometry and model planes
     // where they are: the stored sketch keeps the geometry of its last edit.
     let mut solved = stored.clone();
-    s.doc.apply_wire_values(&s.doc.param_values().0, &mut solved)?;
+    s.doc.apply_wire_values(&s.doc.sketch_values(None, false), &mut solved)?;
     let (vals, st, plane, frame) = super::sketch_project::wire_context(s, id, &[]).ok_or_else(|| bad(cmd, "the sketch is not evaluated"))?;
     let doc = s.design_document();
     let attachment = doc.feature(id).and_then(|feature| match &feature.kind {

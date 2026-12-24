@@ -3636,3 +3636,21 @@ fn measure_gives_a_3d_splines_length_along_the_curve() {
     let length = r["items"][0]["length_mm"].as_f64().unwrap();
     assert!(length > drawn + 1e-9 && length < drawn * 1.01, "{length} against the drawn {drawn}: {r}");
 }
+
+/// In an inch design a bare number beside a parameter is in inches, for the edit that stores a 3D
+/// point as for the rebuild that shows it (#39384).
+#[test]
+fn a_3d_point_expression_in_an_inch_design_is_stored_where_it_is_shown() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "2 in"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d":true}));
+    let sketch = s.active_sketch.unwrap();
+    let r = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], ["w + 1", 0, "w"]]}));
+    let l = r["curves"][0].as_str().unwrap().to_string();
+    let want = Vec3::new(76.2, 0.0, 50.8);
+    near(solved_fit(&s, sketch, &l, 1), want);
+    let sk = s.doc.sketch(sketch).unwrap();
+    near(sk.wires[sk.wire_index(&l).unwrap()].fit[1], want);
+}

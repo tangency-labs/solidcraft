@@ -715,7 +715,7 @@ fn edit_text(s: &mut Session, p: &Value) -> Result<Value> {
     let edited = sketch_store::update(s, id, |_, doc, sk| {
         // The numbers its expressions give now (a parameter may have changed since the sketch was
         // last stored); one that cannot be evaluated is left as it was, to be replaced by this edit.
-        let _ = doc.apply_text_values(&doc.param_values().0, sk);
+        let _ = doc.apply_text_values(&doc.sketch_values(None, false), sk);
         apply_text_edits(sk, doc, design.as_deref(), p)
     })?;
     reply(edited)

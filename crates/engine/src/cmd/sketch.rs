@@ -672,7 +672,7 @@ impl EditSteps {
         let live_driven = (!s.model.results.is_empty()).then(|| s.model.state().driven_params());
         let mut sk = sketch_store::read(doc, id)?.clone();
         if sk.patterns.iter().any(solidcraft_sketch::SketchPattern::has_expressions) {
-            doc.apply_pattern_values(&doc.param_values_with(live_driven.as_ref()).0, &mut sk)?;
+            doc.apply_pattern_values(&doc.sketch_values(live_driven.as_ref(), false), &mut sk)?;
         }
         if !links_fresh {
             super::sketch_project::refresh(s, doc, id, &mut sk);
@@ -735,7 +735,7 @@ impl EditSteps {
             // A drag left a step placed but unsolved: solve it keeping the orientation of the last
             // solved positions. A drag changes no values, so there is nothing to continue.
             Left::MovedFrom(last) => {
-                doc.apply_dimension_values(&doc.param_values_with(live_driven.as_ref()).0, sk)?;
+                doc.apply_dimension_values(&doc.sketch_values(live_driven.as_ref(), false), sk)?;
                 sk.refresh_offsets()?;
                 let solve = |sk: &mut Sketch| -> Result<SolveReport> {
                     let first_analysis = if offsets { Analysis::StatusOnly } else { analysis };
@@ -772,7 +772,7 @@ impl EditSteps {
             }
             // Solved for the document's values, continuing from the stored solved state.
             Left::Solved | Left::Unsolved => {
-                let (vals, _) = doc.param_values_with(live_driven.as_ref());
+                let vals = doc.sketch_values(live_driven.as_ref(), false);
                 sk.refresh_offsets()?;
                 let unsolved = sk.clone();
                 #[cfg(test)]
@@ -809,7 +809,7 @@ fn shown_if_shrunk(
     solved.refresh_offsets().ok()?;
     #[cfg(test)]
     solve_counts::record(Analysis::StatusOnly);
-    let values = doc.param_values_with(live_driven).0;
+    let values = doc.sketch_values(live_driven, false);
     let rep = doc.solve_sketch_with_analysis(&values, &mut solved, &sk.driving_values(), None, Analysis::StatusOnly).ok()?;
     // Its 3D curves are checked against the stored ones here: the edit's own check compares with
     // the sketch it starts from, so a 3D curve this solve moved too far would pass it.
@@ -1055,9 +1055,9 @@ pub(super) fn counted_solve(
 /// Inside an `edit` closure: solve the sketch for the document's parameter values from its
 /// stored solved state, as the edit's own solve does, for commands that work on the current
 /// geometry.
-pub(super) fn solve_current(sk: &mut Sketch, doc: &solidcraft_doc::Document) -> Result<SolveReport> {
+pub(super) fn solve_current(sk: &mut Sketch, doc: &solidcraft_doc::Document, paper: bool) -> Result<SolveReport> {
     let stored = sk.driving_values();
-    let (values, _) = doc.param_values();
+    let values = doc.sketch_values(None, paper);
     Ok(doc.solve_sketch_with_analysis(&values, sk, &stored, None, Analysis::Freedom)?)
 }
 
@@ -1487,7 +1487,7 @@ fn point_number_in(
         }
         Value::String(e) if !e.trim().is_empty() && e.len() <= 4096 => {
             let e = if paper { e.trim().to_string() } else { doc.with_design_unit(e.trim(), Kind::Length) };
-            match crate::cmd::features::typed(&e).and_then(|()| doc.eval_point_expr(sk, &e)) {
+            match crate::cmd::features::typed(&e).and_then(|()| doc.eval_point_expr(sk, &e, paper)) {
                 Ok(x) => {
                     let x = crate::params::finite(x).ok_or_else(|| bad(cmd, must))?;
                     // The expression is kept when it names a parameter or a point, so the point
@@ -5583,6 +5583,7 @@ fn round_center(sk: &Sketch, c: usize) -> Option<usize> {
 
 fn c_fix(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.fix";
+    let paper = s.sheet_sketching();
     let want = bool_(p, "fixed");
     let mut refs = string_list(cmd, p, "entities")?;
     if let Some(e) = str_(p, "entity") {
@@ -5616,7 +5617,7 @@ fn c_fix(s: &mut Session, p: &Value) -> Result<Value> {
         // A point placed by parameters is released where its expressions come to now, as plain
         // numbers (#16554).
         if !fix && pts.iter().any(|q| sk.points.get(*q).is_some_and(|x| x.exprs.is_some())) {
-            doc.apply_point_values(&doc.param_values().0, sk)?;
+            doc.apply_point_values(&doc.sketch_values(None, paper), sk)?;
         }
         for q in pts {
             let Some(pt) = sk.points.get(q).filter(|pt| q != 0 && pt.link.is_none()) else { continue };
@@ -7023,7 +7024,7 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         let gone = removed.iter().map(|id| id.to_string()).collect::<std::collections::BTreeSet<_>>();
         sk.release_offsets_following(&gone);
         if sk.constraints.iter().any(|c| cons.contains(&c.id) && matches!(c.kind, ConstraintKind::OffsetDistance { .. })) {
-            let report = solve_current(sk, doc)?;
+            let report = solve_current(sk, doc, false)?;
             if !report.keeps_orientation() {
                 return Err(bad(cmd, "cannot remove an offset dimension from a conflicting sketch"));
             }
@@ -7630,7 +7631,7 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
             return Ok((drag::Dragged { reached: 1.0, moving, ..Default::default() }, Left::Unsolved));
         }
         // The held solves work on the dimensions' current values (a solved step applies them).
-        doc.apply_dimension_values(&doc.param_values().0, sk)?;
+        doc.apply_dimension_values(&doc.sketch_values(None, false), sk)?;
         let (d, left) = drag_entity(sk, e, &with, from, to, live, last);
         // A live frame's held solve is its only one; otherwise the sketch's own solve reports
         // its degrees of freedom.

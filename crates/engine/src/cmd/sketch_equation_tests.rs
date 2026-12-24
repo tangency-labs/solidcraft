@@ -741,3 +741,39 @@ fn involute_tooth_profiles_follow_the_explicit_angle_unit() {
         }
     }
 }
+
+/// In an inch design the formula of a curve reads its bare numbers in inches, in the rebuild and
+/// in every edit: what an edit stores is what is shown (#39384).
+#[test]
+fn an_edit_in_an_inch_design_keeps_the_size_of_an_equation_curve() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    // y = x² / 4 in inches, over 4 in: it ends at (4 in, 4 in).
+    let r = run(&mut s, "sketch.equation_curve", json!({"explicit": true, "y": "x*x/4", "start": 0, "end": 4}));
+    let id = r["curve"].as_str().unwrap().to_string();
+    let r = run(&mut s, "sketch.line", json!({"points": [[50.8, -20], [50.8, 120]]}));
+    let line = r["curves"][0].as_str().unwrap().to_string();
+    let end = |sk: &solidcraft_sketch::Sketch| {
+        let c = sk.curves.iter().find(|c| c.id == id).unwrap();
+        sk.points[*c.kind.point_ids().last().unwrap()].pos
+    };
+    let stored = |s: &Session| s.doc.sketch(s.doc.find_feature("S").unwrap().id).unwrap().clone();
+    let full = Vec2::new(101.6, 101.6);
+    assert!((end(&stored(&s)) - full).len() < 1e-6, "stored {:?}", end(&stored(&s)));
+    assert!((end(&solved(&s)) - full).len() < 1e-6, "shown {:?}", end(&solved(&s)));
+    // A drag of the line solves the sketch too.
+    run(&mut s, "sketch.drag", json!({"entity": line, "from": [50.8, 50], "to": [50.8, 55]}));
+    assert!((end(&stored(&s)) - full).len() < 1e-6, "after a drag {:?}", end(&stored(&s)));
+    // Trimmed beyond the line, the part up to it stays: it ends at (2 in, 1 in).
+    run(&mut s, "sketch.trim", json!({"curve": id, "at": [90, 80]}));
+    let sk = stored(&s);
+    let reach = sk
+        .curves
+        .iter()
+        .filter(|c| c.id != line)
+        .flat_map(|c| c.kind.point_ids())
+        .map(|i| sk.points[i].pos)
+        .fold(Vec2::ZERO, |m, p| if p.x > m.x { p } else { m });
+    assert!((reach - Vec2::new(50.8, 25.4)).len() < 1e-3, "trimmed to {reach:?}");
+}
