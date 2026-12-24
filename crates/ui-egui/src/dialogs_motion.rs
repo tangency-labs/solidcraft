@@ -834,6 +834,17 @@ fn study_params_now(
     })
 }
 
+/// Whether OK has something to save: a study's keys, configurations or parameters that make its
+/// command. Other motion windows always do.
+pub fn ready(app: &SolveApp, k: &Mo) -> bool {
+    match k {
+        Mo::MotionStudy { name, study, steps, tracks, configs, params, .. } => {
+            study_params_now(&app.session, name, study.as_deref(), steps, tracks, configs, params).0.is_ok()
+        }
+        _ => true,
+    }
+}
+
 /// The study command's parameters.
 pub fn study_params(
     s: &Session,
@@ -865,6 +876,10 @@ pub fn study_params(
         })
         .collect::<Result<_, String>>()?;
     if keys.is_empty() && configs.is_empty() && model_params.is_empty() {
+        // Add Key needs a joint that moves: with none, making one comes first (#36349).
+        if s.doc.assembly.joints.iter().all(|j| j.kind == JointKind::Rigid) {
+            return Err(tr!("motion.no_moving_joint").to_owned());
+        }
         return Err("add a key for a joint first".into());
     }
     let mut p = json!({"name": name, "steps": steps, "keys": keys});
@@ -946,11 +961,13 @@ pub fn column_parts(c: &str) -> (&str, &str) {
 /// The value a table cell edit sends: suppress columns take booleans, parameters expressions.
 pub fn cell_value(column: &str, text: &str) -> Value {
     match column_parts(column).0 {
-        "suppress" | "suppress_joint" | "suppress_occurrence" | "suppress_folder" => match text.trim().to_ascii_lowercase().as_str() {
-            "suppressed" | "true" | "yes" | "1" | "off" => json!(true),
-            "unsuppressed" | "false" | "no" | "0" | "on" => json!(false),
-            _ => json!(text),
-        },
+        "suppress" | "suppress_joint" | "suppress_occurrence" | "suppress_folder" | "suppress_weld" => {
+            match text.trim().to_ascii_lowercase().as_str() {
+                "suppressed" | "true" | "yes" | "1" | "off" => json!(true),
+                "unsuppressed" | "false" | "no" | "0" | "on" => json!(false),
+                _ => json!(text),
+            }
+        }
         _ => json!(text),
     }
 }
@@ -1480,7 +1497,7 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
     let total = steps.trim().parse::<u32>().unwrap_or(100).clamp(1, 100_000);
     let moving = joints_moving(app);
     if moving.is_empty() {
-        host.show([Field::hint("ms_no_moving_joints", solidcraft_ui_text::tr_label("no joint that moves yet"))]);
+        host.show([Field::hint("ms_no_moving_joints", tr!("motion.no_moving_joint"))]);
         if tracks.is_empty() {
             return enter;
         }
@@ -2757,6 +2774,19 @@ mod tests {
         }
         assert!(!drawn.is_empty(), "no frame drawn");
         assert!(drawn.iter().all(|&(cuts, plain)| cuts == 2 && plain), "every frame: the slice's two cuts, plain: {drawn:?}");
+    }
+
+    /// A design with no joint that moves: Motion Study's OK waits, so no refusal with Create
+    /// Issue comes up, and the study says to create a joint, not to add a key that can't be
+    /// added (#36349).
+    #[test]
+    fn a_study_without_a_moving_joint_says_to_create_one() {
+        let mut h = crate::scenario::Harness::new();
+        h.step(&json!({"start":"motion.study"})).unwrap();
+        h.frames(2);
+        let Some(Kind::Motion(k)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("Motion Study opens") };
+        assert!(!ready(&h.app, k), "nothing to save");
+        assert_eq!(study_params(&h.app.session, "Study1", None, "100", &[], &[], &[]), Err(tr!("motion.no_moving_joint").to_owned()));
     }
 
     #[test]

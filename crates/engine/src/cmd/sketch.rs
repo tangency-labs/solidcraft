@@ -16,9 +16,10 @@ use crate::params::{bad, bool_, direction2, direction3, expr, move2, num, number
 use crate::schema::drawing_dimension::ToleranceParam;
 use crate::schema::frame::SketchSolve;
 use crate::schema::sketch::{
-    AxisAlignParams, CoincidentMade, CoincidentParams, CoincidentResult, CollinearParams, ConcentricParams, Constrained, ConstraintResult,
-    EditParams, EditResult, EqualMade, EqualParams, EqualResult, ExitParams, FixOutcome, FixParams, FixResult, HorizontalVerticalParams,
-    MidpointParams, ParallelParams, PerpendicularParams, SymmetryMode, SymmetryParams, SymmetryResult, TangentMade, TangentParams, TangentResult,
+    AxisAlignParams, AxisAlignResult, CoincidentMade, CoincidentParams, CoincidentResult, CollinearParams, ConcentricParams, Constrained,
+    ConstraintResult, EditParams, EditResult, EqualMade, EqualParams, EqualResult, ExitParams, FixOutcome, FixParams, FixResult,
+    HorizontalVerticalParams, MidpointParams, ParallelParams, PerpendicularParams, SymmetryMode, SymmetryParams, SymmetryResult, TangentMade,
+    TangentParams, TangentResult,
 };
 use crate::schema::sketch_dimension::{
     DimensionResult, DimensionToleranceParams, DimensionToleranceResult, FAR_FORM, RoleParam, SketchDimensionParams,
@@ -299,8 +300,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .from_selection(super::sketch_selection::horizontal_vertical)
         .contract(&HORIZONTAL_VERTICAL_CONTRACT)
-        .output(output_schema_for::<ConstraintResult>)
-        .params(concat!("line: id | points: [a, b] (point ids or {midpoint: line_id}; accepted midpoints reuse or create a point with a Midpoint constraint); mode?: horizontal|vertical", sketch_target_doc!(), redundant_doc!())),
+        .output(output_schema_for::<AxisAlignResult>)
+        .params(concat!("line: id | points: [refs] (2 to 200 distinct point ids or {midpoint: line_id}; each point after the first is aligned with the first in one undo step; accepted midpoints reuse or create a point with a Midpoint constraint); mode?: horizontal|vertical (default: the nearer axis of the first two points, used for the whole list); for more than two points, redundant and determined_by in the reply describe only the first pair", sketch_target_doc!(), redundant_doc!())),
     CommandSpec::new("sketch.constraint.coincident", "Coincident", crate::checked!("sketch.constraint.coincident", c_coincident))
         .in_sketch_part()
         .at("SKETCH", "CONSTRAINTS")
@@ -398,8 +399,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .from_selection(super::sketch_selection::horizontal)
         .contract(&AXIS_ALIGN_CONTRACT)
-        .output(output_schema_for::<ConstraintResult>)
-        .params(concat!("line: id | points: [a, b] (point ids or {midpoint: line_id}, as for sketch.constraint.horizontal_vertical); makes the line horizontal, or the two points level, whichever way the line or points run now", sketch_target_doc!(), redundant_doc!())),
+        .output(output_schema_for::<AxisAlignResult>)
+        .params(concat!("line: id | points: [refs] (2 to 200 distinct point ids or {midpoint: line_id}, as for sketch.constraint.horizontal_vertical); makes the line horizontal, or all points level, whichever way the line or points run now; for more than two points, redundant and determined_by in the reply describe only the first pair", sketch_target_doc!(), redundant_doc!())),
     CommandSpec::new("sketch.constraint.vertical", "Vertical", crate::checked!("sketch.constraint.vertical", c_vertical))
         .in_sketch_part()
         .at("SKETCH", "CONSTRAINTS")
@@ -407,8 +408,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .from_selection(super::sketch_selection::vertical)
         .contract(&AXIS_ALIGN_CONTRACT)
-        .output(output_schema_for::<ConstraintResult>)
-        .params(concat!("line: id | points: [a, b] (point ids or {midpoint: line_id}, as for sketch.constraint.horizontal_vertical); makes the line vertical, or one point plumb above the other, whichever way the line or points run now", sketch_target_doc!(), redundant_doc!())),
+        .output(output_schema_for::<AxisAlignResult>)
+        .params(concat!("line: id | points: [refs] (2 to 200 distinct point ids or {midpoint: line_id}, as for sketch.constraint.horizontal_vertical); makes the line vertical, or all points share one x coordinate, whichever way the line or points run now; for more than two points, redundant and determined_by in the reply describe only the first pair", sketch_target_doc!(), redundant_doc!())),
     CommandSpec::new("sketch.construction", "Normal/Construction", crate::checked!("sketch.construction", construction))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -461,7 +462,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DRAG_CONTRACT)
         .output(output_schema_for::<DragResult>)
         .params(concat!(
-        "entity: point or curve, from: [x,y] where it was grabbed, to: [x,y], live?: bool: points and the material point grabbed on a line move toward `to` within the design constraints. When exact placement is impossible, bounded feasible steps minimize cursor distance. Splines slide by to - from; a circle or arc grabbed on its edge takes the radius to `to`. `with?`: [point or curve ids] moves the rest of a selection with the entity as one translation (circles keep their radii). Long moves retain the solution branch; arcs cannot sweep through their starts. Returns `reached`: progress projected onto the requested move (0..1), `at`: the grabbed position for the next frame, and `retry`: budget-limited progress can continue in another frame. `live: true` shares a work budget across held-solve decomposition and cursor correction; ordinary recovery and the final model evaluation retain their existing limits, not a wall-clock deadline. Later features stay stale until `sketch.drag_end`; `dof` stays from before the drag",
+        "entity: point or curve, from: [x,y] where it was grabbed, to: [x,y], live?: bool: points and the material point grabbed on a line move toward `to` within the design constraints. When exact placement is impossible, bounded feasible steps minimize cursor distance. Splines slide by to - from; a circle or arc grabbed on its edge takes the radius to `to`, or, when the constraints hold its radius, moves by to - from as a drag of its centre does. `with?`: [point or curve ids] moves the rest of a selection with the entity as one translation (circles keep their radii). Long moves retain the solution branch; arcs cannot sweep through their starts. Returns `reached`: progress projected onto the requested move (0..1), `at`: the grabbed position for the next frame, and `retry`: budget-limited progress can continue in another frame. `live: true` shares a work budget across held-solve decomposition and cursor correction; ordinary recovery and the final model evaluation retain their existing limits, not a wall-clock deadline. Later features stay stale until `sketch.drag_end`; `dof` stays from before the drag",
         sketch_target_doc!(),
     )),
     CommandSpec::new("sketch.drag_end", "End Sketch Drag", crate::checked!("sketch.drag_end", drag_end))
@@ -573,9 +574,9 @@ pub(super) fn report_json(rep: &SolveReport) -> Value {
 pub(super) enum Left {
     /// The sketch, solved from where it is.
     Unsolved,
-    /// The sketch, solved keeping the orientation of these positions (the last solved ones,
-    /// before a drag left a step placed but unsolved).
-    MovedFrom(Vec<Vec2>),
+    /// The sketch, solved keeping the orientation of this geometry (the last solved one, before
+    /// a drag left a step placed but unsolved), which is put back if that solve fails.
+    MovedFrom(drag::Geometry),
     /// The sketch, solved with the dimensions' values (from the parameters) applied.
     Solved,
 }
@@ -733,19 +734,39 @@ impl EditSteps {
             Left::Solved if !offsets => None,
             // A drag left a step placed but unsolved: solve it keeping the orientation of the last
             // solved positions. A drag changes no values, so there is nothing to continue.
-            Left::MovedFrom(reference) => {
+            Left::MovedFrom(last) => {
                 doc.apply_dimension_values(&doc.param_values_with(live_driven.as_ref()).0, sk)?;
                 sk.refresh_offsets()?;
-                let unsolved = sk.clone();
-                let first_analysis = if offsets { Analysis::StatusOnly } else { analysis };
-                let mut rep = counted_solve(sk, &Hold::default(), Some(&reference), first_analysis, None);
-                if offsets {
-                    sk.refresh_offsets()?;
-                    rep = counted_solve(sk, &Hold::default(), Some(&reference), analysis, None);
-                }
-                // The 3D curves' report too, so every reply counts their freedoms alike.
-                if sk.wires.iter().any(|w| w.link.is_none() && !w.fit.is_empty()) {
-                    rep.wires = Some(sk.solve_wires_with(None, analysis != Analysis::StatusOnly));
+                let solve = |sk: &mut Sketch| -> Result<SolveReport> {
+                    let first_analysis = if offsets { Analysis::StatusOnly } else { analysis };
+                    let mut rep = counted_solve(sk, &Hold::default(), Some(&last.pos), first_analysis, None);
+                    if offsets {
+                        sk.refresh_offsets()?;
+                        rep = counted_solve(sk, &Hold::default(), Some(&last.pos), analysis, None);
+                    }
+                    // The 3D curves' report too, so every reply counts their freedoms alike.
+                    if sk.wires.iter().any(|w| w.link.is_none() && !w.fit.is_empty()) {
+                        rep.wires = Some(sk.solve_wires_with(None, analysis != Analysis::StatusOnly));
+                    }
+                    Ok(rep)
+                };
+                // Whether `settle` keeps what the solve made of `before`.
+                let keeps =
+                    |rep: &SolveReport, before: &Sketch, sk: &Sketch| rep.keeps_orientation() && !flung(before, sk) && shrunk(before, sk).is_none();
+                let mut unsolved = sk.clone();
+                let mut rep = solve(sk)?;
+                // `settle` would store the placed step as it is. The last solved state, solved, goes
+                // back instead; a sketch that already failed before the drag doesn't solve from it
+                // either, and keeps the step.
+                if !keeps(&rep, &unsolved, sk) {
+                    let mut back = unsolved.clone();
+                    last.restore(&mut back);
+                    back.refresh_offsets()?;
+                    let before = back.clone();
+                    let again = solve(&mut back)?;
+                    if keeps(&again, &before, &back) {
+                        (*sk, unsolved, rep) = (back, before, again);
+                    }
                 }
                 Some(settle(strictness, rep, sk, unsolved, &pre)?)
             }
@@ -833,6 +854,7 @@ fn settle(strict: Strict, mut rep: SolveReport, sk: &mut Sketch, unsolved: Sketc
         sk.wires.clone_from(&unsolved.wires);
     }
     if strict && !rep.keeps_orientation() {
+        let mut held = String::new();
         if rep.folded.is_empty() && rep.oversized.is_none() && !rep.failing.is_empty() {
             // The solve names the constraints it gave up on, which may leave out ones the conflict
             // needs and take in ones it does not: the edit's own new constraints, probed against
@@ -841,14 +863,15 @@ fn settle(strict: Strict, mut rep: SolveReport, sk: &mut Sketch, unsolved: Sketc
             let probed = if new.is_empty() { Vec::new() } else { conflict_probe(sk, &new) };
             let had: Vec<String> =
                 if probed.is_empty() { rep.failing.iter().filter(|id| pre.iter().any(|p| p == *id)).cloned().collect() } else { probed };
+            held = fixed_in_conflict(sk, &new.into_iter().chain(had.iter().cloned()).collect::<Vec<_>>());
             if had.is_empty() {
-                return Err(EngineError::Other(
-                    "that would over-constrain the sketch (it conflicts with what the other constraints already determine)".into(),
-                ));
+                return Err(EngineError::Other(format!(
+                    "that would over-constrain the sketch (it conflicts with what the other constraints already determine){held}"
+                )));
             }
             rep.failing = had;
         }
-        return Err(EngineError::Other(rep.failure(|f| format!("that would over-constrain the sketch (conflicts with {f})"))));
+        return Err(EngineError::Other(rep.failure(|f| format!("that would over-constrain the sketch (conflicts with {f}){held}"))));
     }
     // A solve that throws points far beyond the sketch found a far solution of its constraints,
     // not the one the edit means (a line squeezed to a point under a direction constraint, an
@@ -1464,7 +1487,7 @@ fn point_number_in(
         }
         Value::String(e) if !e.trim().is_empty() && e.len() <= 4096 => {
             let e = if paper { e.trim().to_string() } else { doc.with_design_unit(e.trim(), Kind::Length) };
-            match doc.eval_point_expr(sk, &e) {
+            match crate::cmd::features::typed(&e).and_then(|()| doc.eval_point_expr(sk, &e)) {
                 Ok(x) => {
                     let x = crate::params::finite(x).ok_or_else(|| bad(cmd, must))?;
                     // The expression is kept when it names a parameter or a point, so the point
@@ -1655,7 +1678,7 @@ fn expressed_plane(s: &Session, v: &Value, cmd: &str) -> Result<PlaneRef> {
     let origin = super::features::point_param(s, v, "origin", cmd)?.unwrap_or_default();
     let mut at = [0.0; 3];
     for (slot, e) in at.iter_mut().zip(&origin) {
-        *slot = s.doc.eval(e, Kind::Length).map_err(|err| bad(cmd, format!("plane origin: {err}")))?;
+        *slot = crate::cmd::features::typed_value(&s.doc, e, Kind::Length).map_err(|err| bad(cmd, format!("plane origin: {err}")))?;
     }
     let mut numbers = v.clone();
     numbers["origin"] = json!(at);
@@ -1708,6 +1731,9 @@ fn plane_ref_with(s: &Session, p: &Value, cmd: &str, index: face::IndexMode) -> 
         Some(Value::String(t)) if t.trim().is_empty() => None,
         given => Some(expr(p, "offset").ok_or_else(|| bad(cmd, format!("`offset` {}", crate::params::expr_problem(given))))?),
     };
+    if let Some(e) = &offset {
+        crate::cmd::features::typed(e).map_err(|why| bad(cmd, format!("offset: {why}")))?;
+    }
     Ok(match offset {
         Some(d) => PlaneRef::Offset { base: Box::new(base), distance: d },
         None => base,
@@ -2258,6 +2284,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
     s.undo.truncate(start);
     if changed {
         s.undo.push(Snapshot {
+            id: crate::StepId::next(),
             label: "Edit Sketch".into(),
             steps: folded_steps,
             doc: Arc::new(before),
@@ -3102,6 +3129,7 @@ fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String
 /// (`sqrt(w*w + 1)` adds 1 in², not 1 mm²). Any other value is read as [`rebuilt_value`] reads it.
 pub(super) fn drawn_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind, paper: bool) -> solidcraft_doc::Result<f64> {
     use solidcraft_doc::expr;
+    crate::cmd::features::typed(e)?;
     if paper || kind != Kind::Length || expr::references(e).is_empty() {
         return rebuilt_value(doc, e, kind, paper);
     }
@@ -3118,6 +3146,7 @@ pub(super) fn drawn_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind, p
 /// area or volume stays in mm² or mm³ ([`solidcraft_doc::Document::eval_as_features`]). A
 /// drawing sheet (`paper`) reads its own expressions in mm.
 pub(super) fn rebuilt_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind, paper: bool) -> solidcraft_doc::Result<f64> {
+    crate::cmd::features::typed(e)?;
     if paper || solidcraft_doc::expr::references(e).is_empty() {
         return doc.eval(e, kind);
     }
@@ -3134,7 +3163,9 @@ pub(super) fn drawn_unit(doc: &solidcraft_doc::Document, e: &str) -> String {
 /// the expression when it names a parameter (then a dimension driven by them). A bare number
 /// reads in the design's unit, and an expression naming no parameter is just the number.
 pub(super) fn length_expr(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<(f64, Option<String>)> {
-    let e = s.doc.with_design_unit(req_expr(cmd, p, key)?.as_str(), Kind::Length);
+    let given = req_expr(cmd, p, key)?;
+    crate::cmd::features::typed(given.as_str()).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
+    let e = s.doc.with_design_unit(given.as_str(), Kind::Length);
     let v = drawn_value(&s.doc, &e, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
     let driven = !solidcraft_doc::expr::references(&e).is_empty();
     Ok((v, driven.then_some(e)))
@@ -3148,7 +3179,9 @@ pub(super) fn length_expr(s: &Session, p: &Value, key: &str, cmd: &str) -> Resul
 pub(super) fn slot_width(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<String>)> {
     let (w, driven) = match p.get("width") {
         Some(Value::String(_)) => {
-            let e = s.doc.with_design_unit(req_expr(cmd, p, "width")?.as_str(), Kind::Length);
+            let given = req_expr(cmd, p, "width")?;
+            crate::cmd::features::typed(given.as_str()).map_err(|e| bad(cmd, format!("width: {e}")))?;
+            let e = s.doc.with_design_unit(given.as_str(), Kind::Length);
             let w = drawn_value(&s.doc, &e, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("width: {e}")))?;
             let driven = !solidcraft_doc::expr::references(&e).is_empty();
             (w, driven.then_some(e))
@@ -3206,7 +3239,7 @@ fn size_dimension(
     if solidcraft_doc::expr::definition(e).is_some() {
         return Err(bad(cmd, "a sheet dimension cannot define source parameters; use a paper expression or a read-only source parameter"));
     }
-    let wanted = doc.eval(e, Kind::Length).map_err(|err| bad(cmd, format!("value: {err}")))?;
+    let wanted = crate::cmd::features::typed_value(doc, e, Kind::Length).map_err(|err| bad(cmd, format!("value: {err}")))?;
     Ok(sk.add_constraint(mk(wanted), Some(e.to_string()))?)
 }
 
@@ -3516,7 +3549,7 @@ fn sides_expr(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
         return sides(p, cmd);
     }
     let e = req_expr(cmd, p, "sides")?;
-    let n = s.doc.eval(&e, Kind::Unitless).map_err(|e| bad(cmd, format!("sides: {e}")))?;
+    let n = crate::cmd::features::typed_value(&s.doc, &e, Kind::Unitless).map_err(|e| bad(cmd, format!("sides: {e}")))?;
     sides_count(n, cmd)
 }
 
@@ -4214,6 +4247,13 @@ fn joined_to(sk: &Sketch, q: usize, new: &[String]) -> Vec<usize> {
 /// A sketch this large is not probed constraint by constraint for a conflict message.
 const CONFLICT_PROBE_MAX: usize = 64;
 
+/// Whether a probed sketch solves without collapsing or flinging anything.
+fn probe_holds(s: &Sketch) -> bool {
+    let mut t = s.clone();
+    let rep = solve_with(&mut t, &Hold::default(), None, Analysis::StatusOnly, None);
+    rep.ok() && shrunk(s, &t).is_none() && !flung(s, &t)
+}
+
 /// The sketch's own constraints (ids, in creation order) that keep the just-added constraints
 /// `new` unsatisfiable: each constraint whose removal lets the sketch solve again is dropped,
 /// so what is left is a set the new constraint genuinely conflicts with (a constraint the
@@ -4222,12 +4262,7 @@ const CONFLICT_PROBE_MAX: usize = 64;
 /// the sketch's own constraints — the new one asks the impossible of the geometry itself.
 pub(crate) fn conflict_probe(sk: &Sketch, new: &[String]) -> Vec<String> {
     let is_new = |c: &solidcraft_sketch::Constraint| new.contains(&c.id);
-    let holds = |s: &Sketch| {
-        let mut t = s.clone();
-        let rep = solve_with(&mut t, &Hold::default(), None, Analysis::StatusOnly, None);
-        rep.ok() && shrunk(s, &t).is_none() && !flung(s, &t)
-    };
-    if sk.constraints.len() > CONFLICT_PROBE_MAX || holds(sk) {
+    if sk.constraints.len() > CONFLICT_PROBE_MAX || probe_holds(sk) {
         return Vec::new();
     }
     let mut keep: std::collections::HashSet<String> = sk.constraints.iter().filter(|c| !is_new(c)).map(|c| c.id.clone()).collect();
@@ -4237,11 +4272,46 @@ pub(crate) fn conflict_probe(sk: &Sketch, new: &[String]) -> Vec<String> {
         }
         let mut t = sk.clone();
         t.constraints.retain(|c| is_new(c) || (c.id != id && keep.contains(&c.id)));
-        if !holds(&t) {
+        if !probe_holds(&t) {
             keep.remove(&id);
         }
     }
     sk.constraints.iter().filter(|c| keep.contains(&c.id)).map(|c| c.id.clone()).collect()
+}
+
+/// The fixed curves that take part in the conflict of the constraints `conflict` (ids), in words
+/// to put after a refusal's list of constraints: Fix on a curve is a flag, not a constraint, so
+/// that list cannot name it (#36177). A fixed curve the conflict does not need is dropped, as
+/// [`conflict_probe`] drops constraints. Empty when none takes part or there are too many to probe.
+pub(crate) fn fixed_in_conflict(sk: &Sketch, conflict: &[String]) -> String {
+    // Projected geometry stays with its source: Fix/Unfix does not release it.
+    let fixed: Vec<usize> = sk.curves.iter().enumerate().filter(|(_, c)| c.fixed && c.link.is_none()).map(|(i, _)| i).collect();
+    if fixed.is_empty() || fixed.len() > CONFLICT_PROBE_MAX || conflict.len() > CONFLICT_PROBE_MAX {
+        return String::new();
+    }
+    let mut t = sk.clone();
+    t.constraints.retain(|c| conflict.contains(&c.id));
+    if probe_holds(&t) {
+        return String::new();
+    }
+    let mut held: Vec<String> = Vec::new();
+    for i in fixed {
+        let release = |t: &mut Sketch, fixed: bool| {
+            if let Some(c) = t.curves.get_mut(i) {
+                c.fixed = fixed;
+            }
+        };
+        release(&mut t, false);
+        if probe_holds(&t) {
+            release(&mut t, true);
+            held.extend(sk.curves.get(i).map(|c| format!("`{}` ({})", c.id, super::sketch_modify::kind_name(c))));
+        }
+    }
+    match held.split_last() {
+        None => String::new(),
+        Some((one, [])) => format!("; {one} is fixed, so it cannot move: Fix/Unfix releases it"),
+        Some((last, rest)) => format!("; {} and {last} are fixed, so they cannot move: Fix/Unfix releases them", rest.join(", ")),
+    }
 }
 
 /// The existing direction constraints (horizontal, vertical, angle, parallel …) that read one
@@ -4375,46 +4445,85 @@ fn c_horizontal_vertical(s: &mut Session, p: &Value) -> Result<Value> {
         Some("vertical") => Some(false),
         _ => None,
     };
-    align_axis(s, p, "sketch.constraint.horizontal_vertical", forced)
+    align_axes(s, p, "sketch.constraint.horizontal_vertical", forced)
 }
 
 /// Horizontal on its own, whichever way the line or the points run now.
 fn c_horizontal(s: &mut Session, p: &Value) -> Result<Value> {
-    align_axis(s, p, "sketch.constraint.horizontal", Some(true))
+    align_axes(s, p, "sketch.constraint.horizontal", Some(true))
 }
 
 /// Vertical on its own, whichever way the line or the points run now.
 fn c_vertical(s: &mut Session, p: &Value) -> Result<Value> {
-    align_axis(s, p, "sketch.constraint.vertical", Some(false))
+    align_axes(s, p, "sketch.constraint.vertical", Some(false))
 }
 
-/// A line made horizontal or vertical, or two points made level or plumb: `horizontal` says
-/// which, or, when it is `None`, the way they run now (the nearer of the two).
-fn align_axis(s: &mut Session, p: &Value, cmd: &'static str, horizontal: Option<bool>) -> Result<Value> {
-    if p.get("points").and_then(Value::as_array).is_some_and(|pts| pts.len() != 2) {
-        return Err(bad(cmd, "`points` needs exactly two point references"));
+/// Resolve an alignment intent without changing the sketch.
+fn alignment_target(sk: &Sketch, v: &Value, cmd: &str) -> Result<AlignmentTarget> {
+    if let Some(line) = v.get("midpoint") {
+        let l = curve_ref(sk, Some(line), cmd, "midpoint")?;
+        if !matches!(sk.curves.get(l).map(|c| &c.kind), Some(CurveKind::Line { .. })) {
+            return Err(bad(cmd, "a midpoint reference needs a line"));
+        }
+        Ok(AlignmentTarget::Midpoint(l))
+    } else {
+        Ok(AlignmentTarget::Point(point_ref(sk, Some(v), cmd, "points")?))
+    }
+}
+
+/// A single command owns the entire list: failure of any pair rolls back every pair,
+/// including projected operands and newly materialized midpoints (Session::execute).
+fn align_axes(s: &mut Session, p: &Value, cmd: &'static str, mut horizontal: Option<bool>) -> Result<Value> {
+    if p.get("points").and_then(Value::as_array).is_some_and(|pts| !(2..=200).contains(&pts.len())) {
+        return Err(bad(cmd, "`points` needs 2 to 200 distinct point references"));
     }
     let p = &super::sketch_project::project_operand_array(s, p, cmd, "points", true)?;
-    constrain_reply(s, p, cmd, |sk| {
+    let mut constraints = Vec::new();
+    let made = if let Some(points) = p.get("points").and_then(Value::as_array).filter(|points| points.len() > 2) {
+        let sk = sketch_store::read_for_command(s, p, cmd)?;
+        let mut targets = Vec::with_capacity(points.len());
+        for point in points {
+            let target = match alignment_target(&sk, point, cmd)? {
+                AlignmentTarget::Midpoint(l) => existing_midpoint(&sk, l).map(AlignmentTarget::Point).unwrap_or(AlignmentTarget::Midpoint(l)),
+                target => target,
+            };
+            if targets.contains(&target) {
+                return Err(bad(cmd, "alignment needs distinct points"));
+            }
+            targets.push(target);
+        }
+        let Some((first, rest)) = points.split_first() else { return Err(bad(cmd, "missing first point")) };
+        let mut first_made: Option<Constrained> = None;
+        for point in rest {
+            let mut pair = (*p).clone();
+            pair["points"] = json!([first, point]);
+            let made = align_axis(s, &pair, cmd, &mut horizontal)?;
+            constraints.push(made.constraint.clone());
+            if let Some(first) = &mut first_made {
+                first.sketch = made.sketch;
+            } else {
+                first_made = Some(made);
+            }
+        }
+        first_made.ok_or_else(|| bad(cmd, "missing alignment points"))?
+    } else {
+        align_axis(s, p, cmd, &mut horizontal)?
+    };
+    reply(cmd, AxisAlignResult { made, constraints, param_warnings: Vec::new() })
+}
+
+/// A line made horizontal or vertical, or two points made level or plumb. An inferred axis
+/// is retained for the rest of a multi-point call, even when its first pair has moved.
+fn align_axis(s: &mut Session, p: &Value, cmd: &'static str, horizontal: &mut Option<bool>) -> Result<Constrained> {
+    constrain(s, p, cmd, |sk| {
         if let Some(pts) = p.get("points").and_then(Value::as_array) {
             if pts.len() != 2 {
                 return Err(bad(cmd, "`points` needs exactly two point references"));
             }
-            let target = |v: &Value| -> Result<AlignmentTarget> {
-                if let Some(line) = v.get("midpoint") {
-                    let l = curve_ref(sk, Some(line), cmd, "midpoint")?;
-                    if !matches!(sk.curves.get(l).map(|c| &c.kind), Some(CurveKind::Line { .. })) {
-                        return Err(bad(cmd, "a midpoint reference needs a line"));
-                    }
-                    Ok(AlignmentTarget::Midpoint(l))
-                } else {
-                    Ok(AlignmentTarget::Point(point_ref(sk, Some(v), cmd, "points")?))
-                }
-            };
             // Validate both intents before materializing either. Hover and a pending first
             // pick never change the sketch; this command accepts both in one undo step.
-            let a = target(pts.first().ok_or_else(|| bad(cmd, "missing first point"))?)?;
-            let b = target(pts.get(1).ok_or_else(|| bad(cmd, "missing second point"))?)?;
+            let a = alignment_target(sk, pts.first().ok_or_else(|| bad(cmd, "missing first point"))?, cmd)?;
+            let b = alignment_target(sk, pts.get(1).ok_or_else(|| bad(cmd, "missing second point"))?, cmd)?;
             if a == b {
                 return Err(bad(cmd, "alignment needs two distinct point references"));
             }
@@ -4425,6 +4534,7 @@ fn align_axis(s: &mut Session, p: &Value, cmd: &'static str, horizontal: Option<
             }
             let d = sk.point(b).ok_or_else(|| bad(cmd, "invalid second point"))? - sk.point(a).ok_or_else(|| bad(cmd, "invalid first point"))?;
             let horiz = horizontal.unwrap_or(d.x.abs() >= d.y.abs());
+            *horizontal = Some(horiz);
             return Ok(if horiz { ConstraintKind::HorizontalPoints { p: a, q: b } } else { ConstraintKind::VerticalPoints { p: a, q: b } });
         }
         let l = curve_ref(sk, p.get("line"), cmd, "line")?;
@@ -5651,6 +5761,9 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     // when explicitly supplied, must parse: an overlong/invalid expression must
     // not silently become an omitted value and drive the current measurement.
     let value = if s.sheet_sketching() && p.get("value").is_some() { Some(crate::params::req_expr(cmd, p, "value")?) } else { expr(p, "value") };
+    if let Some(e) = &value {
+        crate::cmd::features::typed(e.as_str()).map_err(|why| bad(cmd, format!("value: {why}")))?;
+    }
     let text_at = p.get("text_at").and_then(vec2);
     // An explicit offset that does not parse is refused, never read as left out.
     let text_offset = crate::params::opt_vec2(cmd, p, "text_offset")?;
@@ -6128,7 +6241,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
             // eval uses paper-mm / degree defaults, not the model's display units.
             // Source names are read-only; the same authored expression is persisted
             // on the sheet dimension and re-resolved whenever the drawing is read.
-            let wanted = doc.eval(&authored, kind).map_err(|e| bad(cmd, format!("value: {e}")))?;
+            let wanted = crate::cmd::features::typed_value(doc, &authored, kind).map_err(|e| bad(cmd, format!("value: {e}")))?;
             if let Some((alternate, alternate_value)) = alt
                 && (wanted - alternate_value).abs() < (wanted - cur).abs()
             {
@@ -7037,6 +7150,24 @@ fn seg2_to_record_curve(seg: &cad_values::Seg2) -> Option<(solidcraft_kernel::ap
     }
 }
 
+/// The exact pieces of free-form sketch curve `ci` as kernel curves in the sketch's plane, in
+/// order, each with the interval it covers (its own range without one). `None` for a curve with
+/// no exact form.
+fn exact_record_pieces(sk: &Sketch, ci: usize) -> Option<Vec<(solidcraft_kernel::api::record::brep::Curve, Option<[f64; 2]>)>> {
+    match sk.exact_segs(ci) {
+        Some(segs) => segs.iter().map(seg2_to_record_curve).collect(),
+        None => super::sketch_rational::record(sk, ci).map(|record| vec![(record, None)]),
+    }
+}
+
+/// The length of free-form sketch curve `ci` along its exact pieces, by the kernel's arc length:
+/// never that of the polyline drawn for it. `None` where a piece has no exact form or length.
+pub(super) fn exact_curve_length(sk: &Sketch, ci: usize) -> Option<f64> {
+    let pieces = exact_record_pieces(sk, ci)?;
+    let length = pieces.iter().map(|(curve, interval)| solidcraft_kernel::curves::arc_length(curve, *interval).ok()).sum::<Option<f64>>()?;
+    (length.is_finite() && length > 0.0).then_some(length)
+}
+
 /// Compute the model-space detach offset along the exact curve `ci` starting at endpoint `pi`,
 /// capped at half the curve's real arc length via `solidcraft_kernel::curves`.
 fn real_curve_detach_offset(sk: &Sketch, ci: usize, pi: usize, target_mm: f64) -> Option<Vec2> {
@@ -7045,13 +7176,7 @@ fn real_curve_detach_offset(sk: &Sketch, ci: usize, pi: usize, target_mm: f64) -
         return None;
     }
     let pos = sk.point(pi)?;
-    let pieces: Vec<(solidcraft_kernel::api::record::brep::Curve, Option<[f64; 2]>)> = if let Some(segs) = sk.exact_segs(ci) {
-        segs.iter().filter_map(seg2_to_record_curve).collect()
-    } else if let Some(record) = super::sketch_rational::record(sk, ci) {
-        vec![(record, None)]
-    } else {
-        sk.segs(ci).iter().filter_map(seg2_to_record_curve).collect()
-    };
+    let pieces = exact_record_pieces(sk, ci).unwrap_or_else(|| sk.segs(ci).iter().filter_map(seg2_to_record_curve).collect());
     if pieces.is_empty() {
         return Some(Vec2::new(target_mm, 0.0));
     }
@@ -7362,11 +7487,20 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
                 ));
             }
         }
-        let mut left = Left::Unsolved;
+        // While a move's step is left unsolved, the last solved state is the one before the first
+        // such move: a later move starts from the unsolved sketch.
+        let mut solved_before = None;
         for (q, to) in &picked {
-            left = drag_entity(sk, Ent::Point(*q), &[], *to, *to, false, last).1.solve_again();
+            match drag_entity(sk, Ent::Point(*q), &[], *to, *to, false, last).1 {
+                Left::MovedFrom(geometry) => {
+                    solved_before.get_or_insert(geometry);
+                }
+                Left::Solved => solved_before = None,
+                // The point didn't move.
+                Left::Unsolved => {}
+            }
         }
-        Ok((picked, left))
+        Ok((picked, solved_before.map_or(Left::Unsolved, Left::MovedFrom)))
     })?;
     let solved = sketch_store::read(&s.doc, id).ok();
     let moved: Vec<MovedPoint> = picked
