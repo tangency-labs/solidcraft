@@ -491,12 +491,13 @@ pub fn patch_region(plane: &Plane, region: &Region2) -> Result<Body> {
     with_history(body, same, h, &[])
 }
 
-/// The record tolerance of a planar patch (mm): the kernel's working tolerance.
-const PATCH_TOLERANCE: f64 = 1e-5;
+/// The record tolerance of a sheet whose faces and edges are exact to rounding, a planar patch or
+/// an attached, filled or replaced T-spline sheet (mm): the kernel's working tolerance, at any size.
+pub(crate) const PATCH_TOLERANCE: f64 = 1e-5;
 
 /// A record tolerance for geometry spanning `points`: 10⁻⁶ of its size, at least 10⁻⁵ mm (the
 /// kernel's working tolerance).
-fn tolerance_of(points: impl Iterator<Item = Vec3>) -> f64 {
+pub(crate) fn tolerance_of(points: impl Iterator<Item = Vec3>) -> f64 {
     let mut bx = solidcraft_geom::Aabb3::EMPTY;
     for p in points {
         bx.add(p);
@@ -2743,8 +2744,8 @@ fn revolved_sheet(
     sheet_of(pieces, false, &[])
 }
 
-/// A surface swept from chains of sketch segments on `plane` along a path that starts near them,
-/// turning with it (SMLib's curve sweep: along lines an extrusion, round arcs about one axis a
+/// A surface swept from chains of sketch segments on `plane` along a path, the whole of it wherever
+/// along it they are drawn, turning with it (SMLib's curve sweep: along lines an extrusion, round arcs about one axis a
 /// revolution, exactly); at a corner the walls meet in a mitre, as the solid sweep's do. The
 /// walls form one surface body with no caps; its history has no operands: every face is new.
 pub fn sweep_sheet(plane: &Plane, chains: &[Vec<Seg2>], path: &[crate::PathSeg]) -> Result<Body> {
@@ -2799,6 +2800,9 @@ fn swept_sheet(
         return Err(imp::refuse("sweep with a twist, an end scale, guide rails or an orientation direction along a path with corners"));
     }
     let translate = ctl.orientation == crate::SweepOrientation::Parallel;
+    // Chains drawn away from the path's start are carried there first, as the solid sweep's
+    // profile is: the walls follow the whole path and pass through the chains where they lie.
+    let plane = &crate::smlib_sweeps::at_path_start(plane, chains.iter().flatten(), path, translate)?;
     let mut pieces = Vec::with_capacity(chains.len());
     for chain in numbered(chains) {
         if runs.len() > 1 {
@@ -5820,6 +5824,53 @@ mod tests {
         let two = sweep_sheet_points(&Plane::XY, &[bent], &arc).unwrap();
         assert_eq!(two.face_count(), 2 * 40);
         assert_eq!(two.edge_count(), 2 * 41 + 3 * 40, "the walls share their seams");
+    }
+
+    /// A line drawn part way along a path is swept along the whole path, as the solid sweep's
+    /// profile is, and gives the walls it gives when drawn at the path's start (#2816): on the
+    /// straight leg and in the bend, round a smooth bend and round a corner, turning with the
+    /// path, only moving along it, and twisted. A line drawn 3 before the start keeps that lead.
+    #[test]
+    fn a_line_part_way_along_the_path_is_swept_along_all_of_it() {
+        use crate::{PathSeg, SweepOptions, SweepOrientation};
+        use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+        let line = vec![Seg2::Line { a: Vec2::new(-1.0, 0.5), b: Vec2::new(9.0, 0.5) }];
+        let up = PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 5.0) };
+        let centre = Vec3::new(0.0, 5.0, 5.0);
+        let bend = PathSeg::Arc { a: Vec3::new(0.0, 0.0, 5.0), center: centre, axis: -Vec3::X, angle: FRAC_PI_2 };
+        let over = PathSeg::Line { a: Vec3::new(0.0, 0.0, 5.0), b: Vec3::new(0.0, 5.0, 5.0) };
+        let at = |z: f64| Plane { origin: Vec3::new(0.0, 0.0, z), ..Plane::XY };
+        // The plane the start's plane is turned to half way round the bend.
+        let out = Vec3::new(0.0, -FRAC_PI_4.det_cos(), FRAC_PI_4.det_sin());
+        let in_bend = Plane { origin: centre + out * 5.0, x: Vec3::X, y: -out };
+        let follow = SweepOptions::default();
+        let moved = SweepOptions { orientation: SweepOrientation::Parallel, ..SweepOptions::default() };
+        let twisted = SweepOptions { twist: 0.5, ..SweepOptions::default() };
+        let extent = |plane: &Plane, path: &[PathSeg], ctl: &SweepOptions| {
+            let b = sweep_sheet_with(plane, std::slice::from_ref(&line), path, ctl).unwrap();
+            assert!(b.is_surface());
+            let m = measure(&b).unwrap();
+            (m.area, m.bbox.min, m.bbox.max)
+        };
+        for (name, path, ctl, planes) in [
+            ("straight", vec![up], &follow, vec![at(1.0), at(4.0), at(5.0)]),
+            ("bend", vec![up, bend], &follow, vec![at(1.0), at(4.0), in_bend]),
+            ("corner", vec![up, over], &follow, vec![at(1.0), at(4.0)]),
+            ("moved only", vec![up], &moved, vec![at(1.0), at(4.0)]),
+            ("twisted", vec![up], &twisted, vec![at(1.0), at(4.0)]),
+        ] {
+            let (area, lo, hi) = extent(&Plane::XY, &path, ctl);
+            for plane in planes {
+                let (a, l, h) = extent(&plane, &path, ctl);
+                assert!(
+                    rel(a, area) < 1e-6 && l.dist(lo) < 1e-6 && h.dist(hi) < 1e-6,
+                    "{name} from {:?}: {a} {l:?} {h:?}, not {area} {lo:?} {hi:?}",
+                    plane.origin
+                );
+            }
+        }
+        let (area, lo, hi) = extent(&at(-3.0), &[up], &follow);
+        assert!(rel(area, 50.0) < 1e-9 && (lo.z + 3.0).abs() < 1e-6 && (hi.z - 2.0).abs() < 1e-6, "{area} {lo:?} {hi:?}");
     }
 
     /// A line swept along a closed 3D sketch spline (eight fit points round a circle of radius 20)

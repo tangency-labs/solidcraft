@@ -594,7 +594,8 @@ tab draws the same curve when a click leaves the sketch plane. Pipe, Sweep and L
 kind of spline as a path or a rail.
 
 **3D Sketch**, in the menu of the Model tab's Sketch panel, starts such a sketch in one step: it
-asks for no plane, turns 3D Sketch on and starts 3D Line, and the view stays as it is. The sketch
+asks for no plane, turns 3D Sketch on and starts 3D Line, and the view stays as it is. In that
+sketch **Line**, on the Sketch tab, in a menu or on its key, starts 3D Line again. The sketch
 rests on the XY origin plane of the active component. With a 3D tool, a click in empty space lands
 on the XY, YZ or ZX plane that faces the view, through the last point placed: turn the view to a
 side to draw on that side. The label beside the cursor names the plane. (A sketch on a plane you
@@ -626,10 +627,17 @@ smooth curve that is tangent to both. Click near an end of the first curve, then
 the second; the curve the second click would make shows before you click. The ends can belong
 to a 3D line, arc or spline, or to a model edge that **Include 3D Geometry** brought into the
 sketch. The result is a 3D control point spline of four control points, joined to both ends, so
-it follows an end that moves. It keeps the shape it was made with: after you change the direction
-of one of the curves or move an end the blend is joined to, delete the blend and make it again.
-Scripts call `sketch.blend_curve3d` with the two ends as `a` and `b`, each a curve's id and
-`.start` or `.end`, such as `w1.end`.
+its ends go with the curves' ends, but its inner control points stay where they were made: after
+you move a joined end or change the direction of one of the curves, delete the blend and make it
+again, or make it from a script with `continuity`. Scripts call `sketch.blend_curve3d` with the
+two ends as `a` and `b`, each a curve's id and `.start` or `.end`, such as `w1.end`. With
+`continuity` set to `g1`, `g2`, `g3` or `g4` the blend follows its curves: when one of them moves
+or turns it is made again from them, as long as its ends stay on theirs, and its inner control
+points are theirs to set. A constraint on one of them, or on the blend as a curve (a tangency,
+say), takes the blend over for good: it keeps its shape from then on. Above `g1` it is one curve
+of degree 5, 7 or 9 that also matches each curve's curvature where it meets it (an arc's 1/R
+towards its centre), then the curvature's rate and the twist out of its plane (torsion), then one
+more derivative: for rails and boundary curves of smooth surfaces.
 
 Enable **Select 3D sketch curve points** in **Preferences > Sketch** to show and select drawn
 3D curve points as construction references after finishing the sketch. This option is off by default.
@@ -668,6 +676,15 @@ constraint in one undo step. Both constraints can be selected and deleted indepe
 either keeps the point. After a fillet or chamfer, its Midpoint constraint refers to the original
 full side, retained as construction geometry, just like a manually constrained midpoint.
 
+Before starting a tool, select two to 200 points to align them together. To select a line's
+midpoint, hover over its middle until **MID** appears, then click. Shift-click to add more
+midpoints or ordinary points. Choose **Horizontal Constraint** or **Vertical Constraint** from
+the right-click menu. Every selected point shares the same height or the same x coordinate.
+For N independent points, each direction removes N−1 degrees of freedom in one undo step.
+Applying both directions places all the points together while keeping them distinct.
+Midpoints stay attached to their edges. A conflicting or refused redundant relation cancels
+the whole operation.
+
 **Horizontal** and **Vertical**, in the Constrain drop-down, take the same picks but always go the
 way they say, whichever way the line or the points run now; a line running the other way is turned
 keeping its length. While either is on, a thin dashed guide runs along its direction through the
@@ -680,7 +697,9 @@ Scripts use the same command, with a midpoint reference in the `points` array:
 {"command":"sketch.constraint.horizontal_vertical","params":{"points":[{"midpoint":"l1"},"c1.center"],"mode":"vertical"}}
 ```
 
-`mode` can be `horizontal` or `vertical`; omitting it chooses from the current positions.
+`points` accepts 2 to 200 distinct references. Each point after the first is aligned with the first.
+`mode` can be `horizontal` or `vertical`; omitting it chooses from the first two points' current
+positions and uses that direction for the whole list.
 
 The solver is SolidCraft's own (damped Gauss–Newton with degree-of-freedom analysis). Constraints:
 coincident, horizontal/vertical, parallel, perpendicular, tangent, equal, concentric, collinear,
@@ -787,8 +806,8 @@ distinct straight lines. Two lines join their closest pair of endpoints; the fir
 picked line stays in place when the existing constraints allow it. Pick endpoints
 explicitly when you want to connect a different pair.
 
-Horizontal/Vertical also applies immediately to one selected line or two distinct selected
-points. Shift-click to add the second point before choosing the constraint.
+Horizontal/Vertical also applies immediately to one selected line or two or more distinct
+selected points. Shift-click to add the remaining points before choosing the constraint.
 
 For Parallel, Perpendicular, Equal, Tangent, Concentric and Collinear, select exactly two
 sketch curves (Shift-click to add the second) and choose the constraint to apply it immediately.
