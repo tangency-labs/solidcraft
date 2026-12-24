@@ -364,7 +364,7 @@ pub fn carry_on<O: CarryOnOps>(
         };
         if added.is_some_and(|added| fills_behind_other(ops, c, &added, room.room)) {
             // the other face carried on would be cut off where its flat part ends
-            if c.other_turns.is_some_and(|[from, _]| from < room.room) {
+            if c.other_turns.is_some_and(|turns| turns.from < room.room) {
                 cut_off.set(true);
             }
             return Err(None);

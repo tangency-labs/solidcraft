@@ -229,3 +229,27 @@ fn a_step_s_foot_is_not_rounded_only_as_high_as_its_flat_wall() {
     assert!(said.contains("larger than the faces beside its edges allow"), "{said}");
     assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
 }
+
+/// A low step with a slot of 0.393 down behind its wall, 0.55 behind it, both long edges of the wall
+/// rounded by 8.378 at once. The slot starts beside the top edge's round, which leaves 0.18 of the
+/// flat wall. The round at the foot filled 6.19 mm³ of the slot with no message, because the check
+/// for that looked only as deep behind the wall as the top round ends.
+#[test]
+fn a_slot_beside_a_step_s_top_round_is_not_filled() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 10, "body_name": "A"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [0, 1.973, 10], "length": 30, "width": 18.027, "height": 8.558, "operation": "join", "targets": ["A"]}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [10, 2.5267, 10.977], "length": 5.664, "width": 0.393, "height": 40, "operation": "cut", "targets": ["A"]}),
+    );
+    let before = volume(&mut s);
+    let said = s.execute("solid.fillet", &json!({"edges": [[5, 1.973, 10], [5, 1.973, 18.558]], "radius": 8.378})).unwrap_err().to_string();
+    assert!(said.contains("larger than the faces beside its edges allow"), "{said}");
+    assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
+}

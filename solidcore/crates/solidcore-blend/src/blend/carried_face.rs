@@ -44,6 +44,18 @@ pub const SQUARE: f64 = 1e-9;
 /// plane runs at most √3 along the edge for each unit across it.
 pub const LEAN: f64 = 0.5;
 
+/// Where a flat face runs on smoothly into faces that turn back behind its plane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TurnsBack {
+    /// How far from the edge's line the first such face starts.
+    pub from: f64,
+    /// How far behind the plane the furthest of them reaches.
+    pub back: f64,
+    /// The radius they turn back with, where each is a round from `from` on whose edges lie on one
+    /// circle, seen along the edge.
+    pub radius: Option<f64>,
+}
+
 /// A flat face of a concave straight edge and the slab that carries it on.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CarriedFace {
@@ -81,9 +93,8 @@ pub struct CarriedFace {
     /// along the carried face's normal, where that face is a plane that holds the edge.
     pub other: Option<[f64; 2]>,
     /// Where the other face, a plane, runs on smoothly into a face that turns back behind its
-    /// plane (a round of the wall's top edge): how far from the edge's line the first such face
-    /// starts, and how far behind the plane the furthest of them reaches.
-    pub other_turns: Option<[f64; 2]>,
+    /// plane (a round of the wall's top edge).
+    pub other_turns: Option<TurnsBack>,
 }
 
 /// Whether `face`'s surface is a plane within `tol`, and then its unit normal (either way).
@@ -267,16 +278,18 @@ const BEHIND: f64 = 1e-5;
 /// the other in two, whose end past the slab is then a pocket that the blend may fill: that
 /// material lies here.
 ///
-/// `turns` ([`CarriedFace::other_turns`]): from `turns[0]` off the edge's line on, the body itself
-/// stands back from the plane, by up to `turns[1]`, and a blend that rolls onto the face there
+/// `turns` ([`CarriedFace::other_turns`]): from `turns.from` off the edge's line on, the body itself
+/// stands back from the plane, by up to `turns.back`, and a blend that rolls onto the face there
 /// rightly adds material behind the plane. So from there on the space starts that much deeper.
+/// Where the radius is known, it starts as deep as chords of that round instead, which lie within
+/// the body: a bore just behind the wall is then seen beside the round as well.
 #[must_use]
 pub fn behind_other(
     along: Vec3,
     across: Vec3,
     length: f64,
     other: [f64; 2],
-    turns: Option<[f64; 2]>,
+    turns: Option<TurnsBack>,
     room: f64,
 ) -> BehindOther {
     let [u, w] = other;
@@ -285,14 +298,28 @@ pub fn behind_other(
     // the way off the edge along the other face, to the carried face's outward side
     let up = if u < 0.0 { -1.0 } else { 1.0 };
     let mut outline = vec![at(near, -room * up)];
-    match turns.map(|[from, back]| [from - near, back + near]) {
-        Some([from, back]) if from < room => {
-            outline.push(at(near, from * up));
-            if back < room {
-                outline.extend([at(back, from * up), at(back, room * up)]);
+    match turns {
+        Some(turns) if turns.from - near < room => {
+            let deepest = turns.back + near;
+            // the last point beside the round: how deep, and how far off the edge's line
+            let mut last = [near, turns.from - near];
+            outline.push(at(last[0], last[1] * up));
+            for [back, off] in turns.chords() {
+                let next = [back + near, turns.from - near + off];
+                if next[0] >= room || next[1] >= room {
+                    break;
+                }
+                outline.push(at(next[0], next[1] * up));
+                last = next;
+            }
+            if deepest < room {
+                if last[0] < deepest {
+                    outline.push(at(deepest, last[1] * up));
+                }
+                outline.push(at(deepest, room * up));
                 outline.push(at(near + room, room * up));
             } else {
-                outline.push(at(near + room, from * up));
+                outline.push(at(near + room, last[1] * up));
             }
         }
         _ => outline.extend([at(near, room * up), at(near + room, room * up)]),
@@ -310,6 +337,57 @@ pub fn behind_other(
         outline,
         along: [-room, length + room],
     }
+}
+
+impl TurnsBack {
+    /// Points of the round from its start on, each how far behind the plane and how far past
+    /// `from`, down to `back`. None where the radius isn't known.
+    fn chords(&self) -> Vec<[f64; 2]> {
+        const STEPS: u32 = 16;
+        let Some(radius) = self.radius else {
+            return Vec::new();
+        };
+        let turn = crate::math::det::acos((1.0 - self.back / radius).clamp(-1.0, 1.0));
+        let point = |i: u32| {
+            let a = turn * f64::from(i) / f64::from(STEPS);
+            let back = if i == STEPS {
+                self.back
+            } else {
+                radius * (1.0 - crate::math::det::cos(a))
+            };
+            [back, radius * crate::math::det::sin(a)]
+        };
+        (1..=STEPS).map(point).collect()
+    }
+
+    /// Both as one: the nearer start and the deeper reach, and the radius where they are the same
+    /// round (within `tol`).
+    fn with(self, o: Self, tol: f64) -> Self {
+        let same = (self.from - o.from).abs() <= tol
+            && matches!((self.radius, o.radius), (Some(a), Some(b)) if (a - b).abs() <= tol);
+        Self {
+            from: self.from.min(o.from),
+            back: self.back.max(o.back),
+            radius: self.radius.filter(|_| same),
+        }
+    }
+}
+
+/// The radius of the quarter turn or less that starts tangent to the plane, `from` off the edge's
+/// line, and holds all of `points` (how far behind the plane, how far off the edge's line), the
+/// deepest `back` behind it. `None` where a point lies more than [`SMOOTH`] of the radius off it.
+fn round_through(points: &[[f64; 2]], from: f64, back: f64) -> Option<f64> {
+    let deepest = points
+        .iter()
+        .max_by(|p, q| p[0].total_cmp(&q[0]))
+        .filter(|p| p[0] > 0.0)?;
+    let off = deepest[1] - from;
+    let radius = (deepest[0] * deepest[0] + off * off) / (2.0 * deepest[0]);
+    let on = |p: &[f64; 2]| {
+        (crate::math::det::hypot(radius - p[0], p[1] - from) - radius).abs() <= SMOOTH * radius
+    };
+    (radius.is_finite() && back <= radius * (1.0 + SMOOTH) && points.iter().all(on))
+        .then_some(radius)
 }
 
 impl CarriedFace {
@@ -378,7 +456,7 @@ fn turns_back(
     origin: Point3,
     [normal, off]: [Vec3; 2],
     tol: f64,
-) -> Result<Option<[f64; 2]>> {
+) -> Result<Option<TurnsBack>> {
     const STEPS: u32 = 8;
     let points = |b: &Brep, e: EdgeId| -> Result<Vec<Vec3>> {
         let Some(curve) = edge::curve(b, e)? else {
@@ -394,7 +472,7 @@ fn turns_back(
         }
         Ok(out)
     };
-    let mut turns: Option<[f64; 2]> = None;
+    let mut turns: Option<TurnsBack> = None;
     for shared in face_p4::edges(b, face, None, false, None)? {
         if shared == e {
             continue;
@@ -412,15 +490,22 @@ fn turns_back(
             };
             let from = starts.iter().map(|p| p.dot(off)).fold(f64::MAX, f64::min);
             let mut back = 0.0_f64;
+            let mut seen = Vec::new();
             for rim in face_p4::edges(b, next, None, false, None)? {
                 for p in points(b, rim).unwrap_or_default() {
                     back = back.max(-p.dot(normal));
+                    seen.push([-p.dot(normal), p.dot(off)]);
                 }
             }
             if starts.is_empty() || from <= tol || back <= tol {
                 continue;
             }
-            turns = Some(turns.map_or([from, back], |[f, d]| [f.min(from), d.max(back)]));
+            let found = TurnsBack {
+                from,
+                back,
+                radius: round_through(&seen, from, back),
+            };
+            turns = Some(turns.map_or(found, |t| t.with(found, tol)));
         }
     }
     Ok(turns)
@@ -946,7 +1031,7 @@ mod tests {
         assert!((area - 200.0).abs() < 1e-9, "{area}");
     }
 
-    /// The same wall, rounded from 3 off the edge's line on so that it stands up to 2 behind its
+    /// The same wall, turning back from 3 off the edge's line on so that it stands up to 2 behind its
     /// plane there: the space keeps a hair behind the plane below 3, and past it starts 2 deeper,
     /// so it is smaller by 2 times what is left of the 10 past 3 (and the hair, 1e-4, below it).
     /// Rounds that start past the room change nothing; one deeper than the room leaves nothing
@@ -956,13 +1041,21 @@ mod tests {
         let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
         for u in [-0.8, 0.8] {
             let area = |turns: Option<[f64; 2]>| -> f64 {
+                let turns = turns.map(|[from, back]| TurnsBack {
+                    from,
+                    back,
+                    radius: None,
+                });
                 let b = behind_other(x, y, 7.0, [u, 0.6], turns, 10.0);
                 for p in &b.outline {
                     let (back, off) =
                         (-p[0] * u - p[1] * 0.6, (p[1] * u - p[0] * 0.6) * u.signum());
                     assert!((1e-4 - 1e-12..=10.0001 + 1e-9).contains(&back), "{back}");
-                    if let Some([from, deep]) = turns {
-                        assert!(off < from || back > deep || from > 10.0, "{off}, {back}");
+                    if let Some(t) = turns {
+                        assert!(
+                            off < t.from || back > t.back || t.from > 10.0,
+                            "{off}, {back}"
+                        );
                     }
                 }
                 let n = b.outline.len();
@@ -978,6 +1071,96 @@ mod tests {
             assert!((area(Some([11.0, 2.0])) - 200.0).abs() < 1e-9);
             assert!((area(Some([3.0, 20.0])) - 10.0 * 12.9999).abs() < 1e-9);
         }
+    }
+
+    /// The same wall with a round of 4 from 3 off the edge's line on, a quarter turn of it or a part.
+    /// The space beside it follows the round: every corner lies within the body, none as much as
+    /// the hair and 1 in 500 of the radius from it, up to the round's end. Below the round it is as
+    /// before. The area lies between that of the space exactly behind the round and what the chords
+    /// can take off it. A round that reaches past the room is cut off there.
+    #[test]
+    fn the_space_behind_a_wall_with_a_round_top_follows_the_round() {
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        for (u, back, room) in [
+            (-0.8, 4.0, 10.0),
+            (0.8, 4.0, 10.0),
+            (-0.8, 1.5, 10.0),
+            (0.8, 1.5, 10.0),
+            (-0.8, 4.0, 5.0),
+            (0.8, 4.0, 3.5),
+        ] {
+            let turns = TurnsBack {
+                from: 3.0,
+                back,
+                radius: Some(4.0),
+            };
+            let b = behind_other(x, y, 7.0, [u, 0.6], Some(turns), room);
+            let near = BEHIND * room;
+            let ends = (4.0_f64 * 4.0 - (4.0 - back) * (4.0 - back)).sqrt();
+            // how deep the body stands back, `off` from the edge's line
+            let deep = |off: f64| {
+                let past = (off - 3.0).max(0.0);
+                if past >= ends {
+                    back
+                } else {
+                    4.0 - (4.0 * 4.0 - past * past).sqrt()
+                }
+            };
+            let n = b.outline.len();
+            let at: Vec<[f64; 2]> = b
+                .outline
+                .iter()
+                .map(|p| [-p[0] * u - p[1] * 0.6, (p[1] * u - p[0] * 0.6) * u.signum()])
+                .collect();
+            for i in 0..n {
+                let (p, q) = (at[i], at[(i + 1) % n]);
+                for j in 0..8 {
+                    let t = f64::from(j) / 8.0;
+                    let [d, off] = [p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])];
+                    assert!(d > deep(off), "{d} at {off}: {} there", deep(off));
+                    assert!(d <= room + near + 1e-9 && off.abs() <= room + 1e-9);
+                }
+            }
+            let area: f64 = (0..n)
+                .map(|i| {
+                    let (p, q) = (b.outline[i], b.outline[(i + 1) % n]);
+                    (p[0] * q[1] - q[0] * p[1]) / 2.0
+                })
+                .sum();
+            let steps = 100_000;
+            let exact: f64 = (0..steps)
+                .map(|i| {
+                    let h = 2.0 * room / f64::from(steps);
+                    h * (room - deep(-room + (f64::from(i) + 0.5) * h)).max(0.0)
+                })
+                .sum();
+            // a step's worth where the room cuts the round off, else the chords and the hair
+            let slack = if room < 7.0 { 1.6 } else { 0.03 };
+            assert!(
+                area < exact + near * 2.0 * room + 1e-6 && area > exact - slack,
+                "{area} against {exact}"
+            );
+        }
+    }
+
+    /// Points of a quarter round give its radius; one off it, or a turn past the quarter, none.
+    #[test]
+    fn a_round_is_known_by_points_on_its_circle() {
+        let at = |deg: f64| {
+            let (s, c) = (
+                crate::math::det::sin(deg.to_radians()),
+                crate::math::det::cos(deg.to_radians()),
+            );
+            [4.0 * (1.0 - c), 3.0 + 4.0 * s]
+        };
+        let mut points: Vec<[f64; 2]> = [0.0, 20.0, 50.0, 90.0].into_iter().map(at).collect();
+        let radius = round_through(&points, 3.0, 4.0).unwrap();
+        assert!((radius - 4.0).abs() < 1e-12, "{radius}");
+        points.push([1.0, 4.0]);
+        assert_eq!(round_through(&points, 3.0, 4.0), None);
+        let past: Vec<[f64; 2]> = [0.0, 60.0, 120.0].into_iter().map(at).collect();
+        assert_eq!(round_through(&past, 3.0, 6.0), None);
+        assert_eq!(round_through(&[], 3.0, 0.0), None);
     }
 
     /// A step 10 long whose wall, from the floor at y = 20 up to y = 36, turns back at the top in
@@ -1006,11 +1189,12 @@ mod tests {
         assert_eq!(found.len(), 2);
         for c in &found {
             if c.along.cross(c.across).y > 0.5 {
-                let [from, back] = c.other_turns.unwrap();
+                let t = c.other_turns.unwrap();
                 assert!(
-                    (from - 16.0).abs() < 1e-9 && (back - 4.0).abs() < 1e-9,
-                    "{from}, {back}"
+                    (t.from - 16.0).abs() < 1e-9 && (t.back - 4.0).abs() < 1e-9,
+                    "{t:?}"
                 );
+                assert!((t.radius.unwrap() - 4.0).abs() < 1e-9, "{t:?}");
             } else {
                 assert_eq!(c.other_turns, None);
             }

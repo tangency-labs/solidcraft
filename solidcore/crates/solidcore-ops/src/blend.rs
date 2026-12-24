@@ -8487,9 +8487,8 @@ pub struct CarriedFace {
     /// The other face's outward unit normal along `across` and along the carried face's normal,
     /// where that face is a plane.
     pub other: Option<[f64; 2]>,
-    /// Where that plane runs on smoothly into a face that turns back behind it: how far from the
-    /// edge's line, and how far back.
-    pub other_turns: Option<[f64; 2]>,
+    /// Where that plane runs on smoothly into a face that turns back behind it.
+    pub other_turns: Option<solidcore::blend::carried_face::TurnsBack>,
 }
 
 impl CarriedFace {
