@@ -3140,6 +3140,7 @@ fn an_edge_between_two_narrow_faces_is_chamfered_with_the_edges_beyond_both() {
 /// Where it is so small that some of what an end edge's own round takes is still there, the round is
 /// refused, not built with that pick left out unsaid.
 #[test]
+#[allow(clippy::disallowed_methods)] // the closed form the test checks against
 fn a_round_that_takes_a_flat_with_its_end_edges_is_the_round_of_the_wedge() {
     all_fixes();
     let length = 30.0;
