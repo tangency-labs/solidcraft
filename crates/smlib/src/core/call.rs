@@ -108,6 +108,7 @@ pub(crate) fn error(call: &'static str, e: solidcore_ops::Error, detail: Option<
         Ops::NotOneFoot { found } => Error::NotOneFoot { found },
         Ops::Cancelled => Error::Cancelled(call),
         Ops::Internal(what) => Error::Internal(what),
+        e @ Ops::UnionHoldsLess { .. } => Error::Refused(e),
         e => Error::Solidcore(match detail {
             Some(kernel) => format!("{call}: {kernel}"),
             None => format!("{call}: {e}"),

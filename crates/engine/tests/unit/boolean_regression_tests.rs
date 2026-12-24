@@ -8236,6 +8236,10 @@ fn joined_ball_pieces_hold_the_whole_ball_or_are_refused() {
         ("two pieces", include_str!("../../../../examples/regressions/ball_pieces_join_1.json"), 120.0_f64),
         ("two pieces turned otherwise", include_str!("../../../../examples/regressions/ball_pieces_join_2.json"), 120.0),
         ("three pieces", include_str!("../../../../examples/regressions/ball_pieces_join_3.json"), 6.0),
+        // #38366: the first and the last piece lack the same quarter, and the join came back as one
+        // of them alone, three quarters of the ball: as large as the largest piece
+        ("three pieces, two less the same quarter", include_str!("../../../../examples/regressions/ball_pieces_join_4.json"), 300.0),
+        ("three smaller pieces, two less the same quarter", include_str!("../../../../examples/regressions/ball_pieces_join_5.json"), 25.0),
     ] {
         let script: Value = serde_json::from_str(script).unwrap();
         let (join, pieces) = script["commands"].as_array().unwrap().split_last().unwrap();
@@ -8251,6 +8255,33 @@ fn joined_ball_pieces_hold_the_whole_ball_or_are_refused() {
         assert_eq!(state.bodies.len(), 1, "{case}");
         let want = 4.0 / 3.0 * std::f64::consts::PI * (r * r * r);
         let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-6 * want, "{case}: {got} expected {want}");
+    }
+}
+
+/// #38366: lists of ball pieces the join has always built right, though two of them joined on the
+/// way can come back as a body that shows nothing of what it holds. The whole join is kept, not
+/// refused. Four quarters of a ball of radius 3, 36 pi, and five pieces of one of radius 6, 288 pi,
+/// one of them a slice 0.024 mm thick, too thin for a coarse grid of points to find its inside.
+/// Built as the application builds them, not with every proof on as the other tests are: with it on,
+/// the four quarters can fail to be classified against each other.
+#[test]
+fn ball_pieces_that_fill_the_ball_are_not_refused() {
+    solidcraft_engine::kernel::rigor::following_designs(ball_pieces_fill_the_ball);
+}
+
+fn ball_pieces_fill_the_ball() {
+    for (case, script, body, r) in [
+        ("four quarters", include_str!("../../../../examples/regressions/ball_quarters_join.json"), "B2", 3.0_f64),
+        ("a thin slice", include_str!("../../../../examples/regressions/ball_thin_slice_join.json"), "B4", 6.0),
+    ] {
+        let script: Value = serde_json::from_str(script).unwrap();
+        let mut s = crate::session();
+        for c in script["commands"].as_array().unwrap() {
+            s.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap_or_else(|e| panic!("{case}: {c}: {e}"));
+        }
+        assert_eq!(s.model.state().bodies.len(), 1, "{case}");
+        let (got, want) = (volume(&s, body), 4.0 / 3.0 * std::f64::consts::PI * (r * r * r));
         assert!((got - want).abs() < 1e-6 * want, "{case}: {got} expected {want}");
     }
 }

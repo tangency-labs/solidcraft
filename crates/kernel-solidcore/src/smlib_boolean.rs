@@ -74,21 +74,18 @@ mod smlib {
         !body.is_mesh() && body.kernel_record().faces.iter().any(|f| matches!(f.surface, solidcore_record::brep::Surface::Sphere { .. }))
     }
 
-    /// How much smaller than its largest piece, as a share of it, a union may measure and still
-    /// hold it: far above what the volumes are integrated to (1e-8) and what an edge moved within
-    /// the bodies' tolerances takes away, far below a face or a piece gone missing.
-    const LOST: f64 = 1e-4;
-
     /// Whether `body`, the union of `pieces`, holds less than the largest of them, which no union
     /// can: its faces were put together wrongly, however valid each is (#38360). A piece or a
-    /// union that cannot be measured says nothing here, nor do sheets, which have no volume.
+    /// union that cannot be measured says nothing here, nor do sheets, which have no volume. A union
+    /// of a list is looked at with all its pieces inside the call: what comes of a pair that lost one
+    /// can be as large as the largest piece (#38366).
     fn lost_a_piece(body: &Body, pieces: &[&Body]) -> bool {
         let Ok(volume) = body.measured_volume() else { return false };
         let largest = pieces.iter().filter_map(|p| p.measured_volume().ok()).fold(0.0, f64::max);
-        volume < largest * (1.0 - LOST)
+        volume < largest * (1.0 - solidcore_ops::boolean::LOST_IN_UNION)
     }
 
-    /// The refusal of a union that [`lost_a_piece`].
+    /// The refusal of a union that [`lost_a_piece`], or of a list's with a pair that did.
     fn lost_material() -> KernelError {
         KernelError::Failed(
             "SMLib boolean: the joined body would hold less than its largest piece, so material was lost. Move or turn one of the pieces a little and join again".into(),
@@ -352,7 +349,10 @@ mod smlib {
         }
         let operand_refs: Vec<&solidcraft_smlib::Brep> = operands.iter().map(|s| &**s).collect();
         // The operands tagged each as its own and united, the tagged copies consumed (solidcore#3359).
-        let r = solidcraft_smlib::Brep::union_all_tagged(&operand_refs).map_err(|e| failed("operation", e))?;
+        let r = solidcraft_smlib::Brep::union_all_tagged(&operand_refs).map_err(|e| match e {
+            solidcraft_smlib::Error::Refused(solidcore_ops::Error::UnionHoldsLess { .. }) => lost_material(),
+            e => failed("operation", e),
+        })?;
         let step = crate::validation::step();
         let (body, or) = body_from_smlib_ordered(&r)?;
         let history = match (orders, or) {

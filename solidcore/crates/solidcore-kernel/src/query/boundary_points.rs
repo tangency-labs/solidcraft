@@ -95,6 +95,32 @@ pub fn boundary_points(
             points.push(curve.evaluate_point(k, 0.5 * (a + z))?);
         }
     }
+    spread_over_faces(k, &mut b, FACE_POINTS, tolerance, &mut points)?;
+    Ok(points)
+}
+
+/// Points of `b`'s faces: those of an `n` by `n` grid over each face's domain that lie inside the
+/// face, within `tolerance`. `b` is read through a clone that shares its surface caches, and left
+/// as it is.
+///
+/// # Errors
+///
+/// Those of the evaluations and of the test whether a point is inside its face.
+pub fn face_points(k: &Kernel, b: &Brep, n: u32, tolerance: f64) -> Result<Vec<Point3>> {
+    let mut b = b.clone_sharing_surface_caches();
+    let mut points = Vec::new();
+    spread_over_faces(k, &mut b, n, tolerance, &mut points)?;
+    Ok(points)
+}
+
+/// The points of [`face_points`] of `b`, added to `points`.
+fn spread_over_faces(
+    k: &Kernel,
+    b: &mut Brep,
+    n: u32,
+    tolerance: f64,
+    points: &mut Vec<Point3>,
+) -> Result<()> {
     for f in b.face_list().to_vec() {
         k.check_cancelled("query::boundary_points")?;
         let face = b.face(f)?;
@@ -103,21 +129,21 @@ pub fn boundary_points(
         };
         let (min, max) = (face.uv_domain.min, face.uv_domain.max);
         let surface = surface.clone_for_evaluation()?;
-        for i in 0..FACE_POINTS {
-            for j in 0..FACE_POINTS {
-                let at = |n: u32| (f64::from(n) + 0.5) / f64::from(FACE_POINTS);
+        for i in 0..n {
+            for j in 0..n {
+                let at = |i: u32| (f64::from(i) + 0.5) / f64::from(n);
                 let uv = Point2::new(
                     min.x + (max.x - min.x) * at(i),
                     min.y + (max.y - min.y) * at(j),
                 );
                 let p = surface.evaluate_point(k, uv)?;
-                if point_inside_face(k, &mut b, f, p, tolerance)? {
+                if point_inside_face(k, b, f, p, tolerance)? {
                     points.push(p);
                 }
             }
         }
     }
-    Ok(points)
+    Ok(())
 }
 
 /// The box of edge `e`; the empty one for an edge without curve.

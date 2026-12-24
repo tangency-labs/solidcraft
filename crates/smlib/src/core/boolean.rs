@@ -58,6 +58,13 @@ pub(crate) fn refuting_point(a: &Body, b: &Body, op: BooleanOp, result: Option<&
     call::ops_on("classify_points", &operands(&[a, b]), || ops::refuting_point(a, b, operation(op), result, points))
 }
 
+/// Whether nothing shows that `union` lost material of `pieces` ([`ops::shows_no_loss`]).
+fn shows_no_loss(union: &Body, pieces: &[&Body]) -> Result<bool> {
+    usable("classify_points", &[union])?;
+    usable("classify_points", pieces)?;
+    call::ops_on("classify_points", &operands(pieces), || ops::shows_no_loss(union, pieces))
+}
+
 /// [`boolean`] of `a` and `b` tagged as operands 0 and 1 ([`super::history::tag`]): the tagged
 /// copies are the operation's to consume, so they are not copied again. A boolean of tagged
 /// copies made them and then copied them both, the larger operand's copy as dear as the
@@ -167,62 +174,76 @@ pub(crate) fn union_all(bodies: &[&Body]) -> Result<Body> {
     }
     usable("smlib_boolean_union_all", bodies)?;
     let c = copies(bodies)?;
-    match call::ops_on("smlib_boolean_union_all", &operands(bodies), || ops::union_all(c)) {
-        Ok(b) => Ok(b),
-        Err(first @ Error::NotOneFoot { .. }) => {
-            let fresh = copies(bodies)?;
-            match union_one_by_one(fresh) {
-                Ok(b) => Ok(b),
-                // the retry's own classification refusal keeps the level scheme's; any other
-                // failure of the retry - a deliberate refusal, an unported step, a cancellation -
-                // is the answer, not masked by the level scheme's refusal
-                Err(Error::NotOneFoot { .. }) => Err(first),
-                Err(e) => Err(e),
-            }
-        }
-        Err(first) if first.is_radial_sector_failure() => {
-            let fresh = copies(bodies)?;
-            match union_one_by_one(fresh) {
-                Ok(b) => Ok(b),
-                Err(e @ Error::Cancelled(_)) => Err(e),
-                Err(_) => Err(first),
-            }
-        }
-        Err(first) => Err(first),
-    }
+    call::ops_on("smlib_boolean_union_all", &operands(bodies), || ops::union_all(c)).or_else(|first| union_again(first, bodies, || copies(bodies)))
 }
 
-/// Not upstream: the same bodies united one at a time, each into the result so far. A pair that
+/// Whether `e` refuses a union of two of a list for the material it lost.
+fn lost_a_pair(e: &Error) -> bool {
+    matches!(e, Error::Refused(solidcore_ops::Error::UnionHoldsLess { .. }))
+}
+
+/// The union of `bodies` after the level scheme failed with `first`, each try on `fresh` copies:
+/// one at a time ([`union_one_by_one`]) after the failures [`union_all`] names. Where that shows
+/// material lost ([`ops::shows_no_loss`]), once more with each union of two held to both of its
+/// bodies (SolidCraft issue #38366). Any other failure is `first`, or the retry's own.
+fn union_again(first: Error, bodies: &[&Body], fresh: impl Fn() -> Result<Vec<Body>>) -> Result<Body> {
+    let one_foot = matches!(first, Error::NotOneFoot { .. });
+    if !one_foot && !first.is_radial_sector_failure() {
+        return Err(first);
+    }
+    let made = match union_one_by_one(fresh()?, boolean_pair_unmeasured) {
+        Ok(made) if shows_no_loss(&made, bodies)? => Ok(made),
+        Ok(_) => union_one_by_one(fresh()?, boolean_pair_held),
+        Err(e) => Err(e),
+    };
+    made.map_err(|e| match e {
+        e if matches!(e, Error::Cancelled(_)) || lost_a_pair(&e) => e,
+        // the retry's own classification refusal keeps the level scheme's; any other failure of
+        // the retry - a deliberate refusal, an unported step - is the answer, not masked by the
+        // level scheme's refusal
+        e if one_foot && !matches!(e, Error::NotOneFoot { .. }) => e,
+        _ => first,
+    })
+}
+
+/// Not upstream: the same bodies united one at a time, each into the result so far by `pair`. A pair that
 /// fails the classification's typed refusal ([`Error::NotOneFoot`]) is put aside until the
-/// others are in (a later union may classify the pair that failed now); one that still fails
+/// others are in (a later union may classify the pair that failed now), and so is one whose union
+/// lost material (SolidCraft issue #38366); one that still fails
 /// then fails the retry. Any other failure — a deliberate refusal, an unported step — fails the
 /// retry with its own error at once, so it is neither deferred nor masked by the level scheme's
 /// refusal. Each union works on a copy of the result so far and a copy of the body, so a failed
 /// union leaves both ready to try again.
-fn union_one_by_one(bodies: Vec<Body>) -> Result<Body> {
+fn union_one_by_one(bodies: Vec<Body>, pair: fn(&Body, &Body) -> Result<Option<Body>>) -> Result<Body> {
     let mut bodies = bodies.into_iter();
     let Some(mut acc) = bodies.next() else { return Err(Error::Argument) };
     let mut deferred = Vec::new();
     for b in bodies {
-        match boolean_pair(&acc, &b) {
+        match pair(&acc, &b) {
             Ok(Some(u)) => acc = u,
             Ok(None) => return Err(Error::Empty),
-            Err(Error::NotOneFoot { .. }) => deferred.push(b),
+            Err(e) if matches!(e, Error::NotOneFoot { .. }) || lost_a_pair(&e) => deferred.push(b),
             Err(e) => return Err(e),
         }
     }
     for b in deferred {
-        acc = boolean_pair(&acc, &b)?.ok_or(Error::Empty)?;
+        acc = pair(&acc, &b)?.ok_or(Error::Empty)?;
     }
     Ok(acc)
 }
 
-/// A union of two bodies on copies, using [`ops::union_copies`] so pairwise retries keep
-/// radial-sector recovery (the result is `None` only where a union of nonempty solids never
+/// A union of two bodies on copies, whatever it holds, using [`ops::union_copies_unmeasured`] so
+/// pairwise retries keep radial-sector recovery, and so a pair that lost material keeps its place
+/// in the list: put aside, it would make another body of the same pieces (the result is `None` only where a union of nonempty solids never
 /// lands: an empty body).
-fn boolean_pair(a: &Body, b: &Body) -> Result<Option<Body>> {
+fn boolean_pair_unmeasured(a: &Body, b: &Body) -> Result<Option<Body>> {
+    call::ops_on("smlib_boolean_union_all", &[("a", a), ("b", b)], || ops::union_copies_unmeasured(a, b))
+}
+
+/// [`boolean_pair_unmeasured`], refused where it lost material ([`ops::union_copies_in_list`]).
+fn boolean_pair_held(a: &Body, b: &Body) -> Result<Option<Body>> {
     let inputs = [("a", a), ("b", b)];
-    call::ops_on("smlib_boolean_union_all", &inputs, || ops::union_copies(a, b))
+    call::ops_on("smlib_boolean_union_all", &inputs, || ops::union_copies_in_list(a, b))
 }
 
 /// [`union_all`] of `bodies` tagged each as its own operand, in order
@@ -237,26 +258,7 @@ pub(crate) fn union_all_tagged(bodies: &[&Body]) -> Result<Body> {
     usable("smlib_boolean_union_all", bodies)?;
     let tag_all = || bodies.iter().enumerate().map(|(i, b)| super::history::tag(b, i)).collect::<Result<Vec<_>>>();
     let tagged = tag_all()?;
-    match call::ops_on("smlib_boolean_union_all", &operands(bodies), || ops::union_all(tagged)) {
-        Ok(b) => Ok(b),
-        Err(first @ Error::NotOneFoot { .. }) => {
-            let fresh = tag_all()?;
-            match union_one_by_one(fresh) {
-                Ok(b) => Ok(b),
-                Err(Error::NotOneFoot { .. }) => Err(first),
-                Err(e) => Err(e),
-            }
-        }
-        Err(first) if first.is_radial_sector_failure() => {
-            let fresh = tag_all()?;
-            match union_one_by_one(fresh) {
-                Ok(b) => Ok(b),
-                Err(e @ Error::Cancelled(_)) => Err(e),
-                Err(_) => Err(first),
-            }
-        }
-        Err(first) => Err(first),
-    }
+    call::ops_on("smlib_boolean_union_all", &operands(bodies), || ops::union_all(tagged)).or_else(|first| union_again(first, bodies, tag_all))
 }
 
 /// `a` op `b` for sheets of planar faces on one plane, on copies: `None` when either has no

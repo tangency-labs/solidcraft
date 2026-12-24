@@ -2213,6 +2213,12 @@ pub fn region_material(b: &Brep, r: RegionId) -> Result<bool> {
 
 const OP_REGION: &str = "mass::integrator::properties::region_material";
 
+/// Whether a volume `holds` falls short of `whole` by more than the share `share` of it.
+#[must_use]
+pub fn falls_short(holds: f64, whole: f64, share: f64) -> bool {
+    holds < whole * (1.0 - share)
+}
+
 /// Refuses a body with a region the kernel is unsure of ([`region_material`]): the guard
 /// of every measure that must not read `UNSURE` as void, in front of the API's
 /// computations (the estimated mass properties; ops' volume and orientation test).
