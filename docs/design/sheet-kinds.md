@@ -44,23 +44,78 @@ their attributes, the rule, and one update. A tool only turns its inputs into su
 attributes. A fix to a corner, a cut or a name then lands once and reaches every route, and a new
 tool is only its inputs.
 
+## 3D first
+
+The masters are real surfaces in space. The solid is built from them, and so is the flat. Neither is ever
+built from the other.
+
+Main doesn't do this. Its builder lays every panel out flat and folds the flat into the body, so a part
+with no flat can't exist. #9245 was meant to end that and didn't: it was judged by whether it merged, not
+by a part that a flat-first engine can't make. This plan had the same hole. Every one of steps 1 to 53
+could land and the solid would still come out of the flat. Steps 54 to 60 are the engine, and they come
+first.
+
+That is also where the fifteen routes come from. When the flat comes first, every shape its formula can't
+take needs a fix of its own. A closed tube has no flat, so Convert slits it, for tubes alone and without a
+word. Main's sheet code asks whether a panel is a plane, a cylinder or a cone in 113 places, and answers
+"not supported yet" in 72. A thousand more fixes like those still don't reach a free-form panel.
+
+**Six things keep it from happening again.**
+
+1. **The goal is parts, not words.** Eight checks, written before any of the work, each with its expected
+   number worked out by hand. All eight fail on main. They go into the test suite failing, on the list CI
+   keeps of tests that fail today (`tests/KNOWN_FAILING_TESTS`).
+2. **The hardest part is first.** A panel curved two ways has no exact flat, so an engine that goes through
+   the flat can't build one, whatever its author says about it. #9245 started with planes, cylinders and
+   cones, which all have a formula for their flat, and never got past them.
+3. **The compiler says no.** The masters, the solid's builder and the flat are three crates. The solid's
+   builder doesn't depend on the flat, and `cargo xtask layers` fails the build if that changes. Calling
+   the flat from the solid is then an error, not a matter for review.
+4. **No shape gets a route of its own.** The solid's builder is handed surfaces it can offset, trim and sew,
+   and is never told what kind they are. It has no way to ask "is this a cylinder?", so a fix for tubes alone
+   can't be written there. A plane, a tube, a sphere and a pumpkin slice go through the same lines. A shape
+   that fails is fixed for every shape, in the routine they share, or it is refused and stays on the list.
+   Fast routes for planes, tubes and cones may come after step 60, for speed only: the shared routine already
+   builds the shape, a test shows both give the same solid, and taking the fast route out changes nothing but
+   the time.
+5. **Done means the check passes and the old code is gone,** in the same change. Merged is not done. A step
+   that leaves the folding builder in place for later is not finished.
+6. **It can be seen.** The masters are shown in the app, each edge with its attribute, so anyone can look at
+   them on a part without reading code. After steps 56, 59 and 60 the work stops until h0witzer has opened
+   the parts and said it goes on.
+
+The checks' expected numbers change only in a change that does nothing else and that h0witzer has agreed to.
+
+| | Check | Main today (0.70.0) |
+|---|---|---|
+| 1 | Two panels cut from spheres, sharing a curved edge that is ripped: two solids of the volume worked out by hand, no flat, the warning | Refused: "a body with no face that is a plane, a cylinder or a cone" |
+| 2 | A closed tube, R30 outside, 2 mm, 100 mm long: 36,442.5 mm³, with the warning. Slit by the user, it unfolds | A slit nobody asked for, 36,249.1 mm³, no message |
+| 3 | K-factor changed from 0.25 to 0.5: no point of the 3D part moves, perforation included. (Fold and Jog bend a blank of a drawn size, so there it does) | Perforation holes move up to 9.8 mm |
+| 4 | A 1 mm rip between a flat and a curved wall, five radii and angles: 1 mm where the metal is closest | Down to 0.39 mm |
+| 5 | Two walls that run through each other: refused, naming both | Built, no message |
+| 6 | Two flanges in a slot too narrow for their flat: built, with the note. One of them ripped off, the note goes | Built, no message |
+| 7 | The masters read back from a built part: every panel a surface with its own place in space, every shared edge once, with its attribute | A panel a later feature adds has no place of its own: it "lies where its joints fold it" |
+| 8 | Every sheet part in the test suite, built with the flat's crate swapped for one that fails when called: every solid the same | None can build |
+
 ## The rule
 
 Sheet metal is surfaces, edges with attributes, and rules (#6748).
 
-- A **panel** is a surface with an outline drawn in its **chart** (the panel's own flat
-  coordinates).
-- An **edge** where two panels meet carries an attribute: a **bend** (angle, radius, K-factor,
-  reliefs at its ends), a **seam** (the panels run on into each other) or a **rip** (cut open, with
-  a lap or a gap).
+- A **panel** is a surface in space, of any shape, with an outline on it.
+- An **edge** where two panels meet is one edge, of any shape, that both share. It carries an
+  attribute: a **bend** (angle, radius, K-factor, reliefs at its ends), a **seam** (the panels run on
+  into each other) or a **rip** (cut open, with a lap or a gap).
 - The **rule** gives the thickness, bend radius, K-factor, reliefs and gaps.
 - The **gap** is the closest distance between the metal of two panels. It is exactly the rule's gap, or
   the corner's own, at any angle and whichever feature made the panels.
 
-Panels and edges are the **masters**. The builder lays them out flat and folds them into the body.
-Every operation edits the masters and builds again. Nothing reads the built body back as state.
+Panels and edges are the **masters**: one surface body, whose faces are the panels and whose edges,
+faces and corners hold the attributes. Every operation edits the masters and builds again. The solid is
+built from the masters by offsetting, trimming and sewing them in space; the flat, by unrolling them.
+Each face of the solid is linked to its face in the flat, both ways. Nothing reads the built body back as
+state.
 
-The masters already exist in that shape, in `crates/feature-sheet-metal/src/data.rs`:
+Main has records of the masters, not the surfaces, in `crates/feature-sheet-metal/src/data.rs`:
 
 - `Sheet`: thickness, K-factor, `panels`, `joints`, `corners`, `cuts`.
 - `Panel`: a key (`name`), a `Surface` (plane, cylinder or cone) and a `Region2` outline in its
@@ -69,7 +124,11 @@ The masters already exist in that shape, in `crates/feature-sheet-metal/src/data
   `Datum::Sharp` or `Datum::Tangent`, zone ends, reliefs, its own K-factor if it has one), `Seam`
   or `Rip` (with its lap).
 
-There is one builder, too. Every sheet feature ends in `rebuild_surface_sheet`
+That is short of the masters in four ways. A panel can only be a surface whose flat has a formula. A joint
+is a straight line, kept once on each panel. A panel that a later feature adds has no place in space. And a
+cut across a bend is drawn in the flat.
+
+There is one builder, and it is the one that goes. Every sheet feature ends in `rebuild_surface_sheet`
 (`crates/doc/src/eval_more.rs`), which calls `SurfaceSheet::build`: develop the masters, lay out
 the flat, fold the solid. The one exception is a converted sheet's first body, built by
 `SurfaceSheet::converted` from the conversion's own development. Both end in the same fold
@@ -663,10 +722,10 @@ flats, or copied into flat coordinates.
 ### Two views, and exports that only read
 
 Every build makes two bodies for each part: the **folded** body and, beside it, the **flat**
-body (Onshape's simultaneous flat). Both come from one development. The build lays each panel out
-in its developed chart and folds that layout, so the flat layout already exists inside every build.
-The flat body is that layout given its thickness, with the same holes, perforation, countersinks
-and counterbores cut into it. Both are real bodies from the one build, not a second geometry, and
+body (Onshape's simultaneous flat). Both come from the masters: the folded body in space, the flat body by
+unrolling them. A part whose masters don't unroll has a folded body and no flat one. The flat body is the
+unrolled panels given their thickness, with the same holes, perforation, countersinks and counterbores cut
+into it. Both are real bodies from the one build, not a second geometry, and
 neither is read back as state.
 
 - A feature can be drawn in either view. A sketch on the flat body maps back onto the masters
@@ -815,10 +874,39 @@ touch different files and can go side by side. Steps 38 to 51 were added on 2026
 numbers they were given, so the issues already linked stay right, and each sits in the track it
 belongs to. Steps 52 and 53 came the same day. None of these has an issue yet.
 
-**What everything waits on.** #20684, then #34206, unlock the cuts (5, 13, 36, 38). Step 36 comes before
+**The engine comes first.** Steps 54 to 60, in order. Until step 56 passes its checks, no other step
+starts. Open changes that are finished still land, and so do fixes for crashes and lost data. After step
+56 the front-end steps (the one kind, names, exports) go on beside the engine. Steps that would write more
+into the folding builder (5, 6, 7, 30, 33, 34, 37 and 38) wait for step 59 and are written for the new one.
+
+**What the rest waits on.** #20684, then #34206, unlock the cuts (5, 13, 36, 38). Step 36 comes before
 3 and 4, so nobody loses a pocket before there is a way to keep it, and 4 unlocks 37. Step 22 unlocks
 the one kind (23 to 27, 45), and nothing blocks it since step 18 merged. Steps 43, 49, 51, 52 and
 53 wait on nothing.
+
+### The engine
+
+54. The checks and the wall. The eight checks above go in, failing, each with main's number beside its own.
+    The three crates are made, with the rule in `xtask/src/layers.rs` that the solid's builder can't depend on
+    the flat. Nothing changes result.
+55. The masters as one surface body. Each panel is a face in space and each shared edge is one edge, with the
+    attributes on faces, edges and corners, named from history (#7990). A view in the app shows them. Check 7.
+56. The solid from the masters, for the parts main can't make: free-form panels, curved rips and closed tubes.
+    The gap is measured metal to metal, which replaces the formula that takes both panels as flat at the edge.
+    This is the step most likely to fail. The kernel already sews two free-form surfaces along a curved edge
+    and thickens them, but refuses the cut that would leave the gap between them, so the gap needs its own
+    routine. Checks 1, 2 and 4. **Stop and look.**
+57. Bends, seams, corners and reliefs, built in space on the masters. Walls that run through each other are
+    refused. Check 5.
+58. Cuts and perforation, made on the masters in space: across bends, on curved walls and at a slant. Check 3.
+59. The switch. Every sheet is built from its masters, and the folding builder is deleted in the same change:
+    no flag, no fallback. Every part in the test suite is compared with what main built, and each difference is
+    listed with its reason. Check 8. **Stop and look.**
+60. The flat from the masters, with the link both ways. The warning, and the note where a flat overlaps itself.
+    A panel curved two ways is flattened as well as it can be, with its stretch stated (#29493). Check 6.
+    **Stop and look:** a pumpkin of free-form panels, in 3D and as cut files.
+
+Two builders exist only from step 56 to step 59, and the new one takes only parts main refuses or slits.
 
 ### Cuts (`sheet_surface_cuts.rs`)
 
@@ -961,7 +1049,7 @@ family's own panel building.
 
 ### Parts (`sheet_surface.rs`, `sheet_surface_fold.rs`, `sheet_surface_cuts.rs`)
 
-33. [#34204][34204] One body per part. The build makes a body for each piece of the development,
+33. [#34204][34204] One body per part. The build makes a body for each set of panels that bends and seams join,
     each with its own flat, so panels joined only by rips are separate bodies. A saved sheet of
     several parts opens as several bodies and says so. Each part has its own placement, so moving one
     moves its body and not the masters (#24453; #35272 fixes the one-body case now). Needs 41, since
