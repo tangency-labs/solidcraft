@@ -350,7 +350,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "occurrence?, occurrences?, path?, paths?: placements to move together; from | from_face | from_plane; to | to_face | to_plane; \
              flip?: bool; coaxial?: bool (two circle_center sides: onto the target's axis, keeping the place along it); capture?: bool (default true); move_grounded?: bool (default false). Moves only the chosen occurrence placements in \
              world coordinates without changing shared component geometry; a placement inside a component placed more than once moves in \
-             every placement of it, and the reply's `shared` lists those paths",
+             every placement of it, and the reply's `shared` lists those paths; when joints hold a placement to something fixed and put \
+             it back, the reply adds reverted: true and a warning naming the joint",
         ),
     CommandSpec::new("occurrence.ground", "Ground", crate::checked!("occurrence.ground", ground))
         .icon("ground")
@@ -1905,7 +1906,7 @@ pub(crate) fn base_transform(value: &Value) -> std::result::Result<Mat, &'static
 /// The reply to a captured move once the joints are solved (#11723): a part its joints hold to
 /// something fixed is put back by that solve, so the reply gives where it is now, says
 /// `reverted`, and names the joint and what to change instead.
-fn after_joints(s: &mut Session, p: &Value, id: u64, moved: Mat, cmd: &str) -> MoveResult {
+pub(super) fn after_joints(s: &mut Session, p: &Value, id: u64, moved: Mat, cmd: &str) -> MoveResult {
     s.refresh();
     let now = s.doc.occurrences.iter().find(|o| o.id == id).map_or(moved, |o| o.transform);
     let same = now.iter().flatten().zip(moved.iter().flatten()).all(|(a, b)| (a - b).abs() <= 1e-6);
