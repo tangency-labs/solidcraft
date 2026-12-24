@@ -36,11 +36,14 @@ fn base(s: &mut Session, points: &[[f64; 2]]) {
 
 /// The separate solids of the design, whichever bodies hold them.
 fn parts(s: &Session) -> Vec<Body> {
-    s.model.state().bodies.iter().flat_map(|b| b.body.lumps().unwrap_or_else(|e| panic!("{}: {e}", b.name))).collect()
+    let lumps = s.model.state().bodies.iter().flat_map(|b| b.body.lumps().unwrap_or_else(|e| panic!("{}: {e}", b.name)));
+    lumps.filter(|b| b.material_region_count() > 0).collect()
 }
 
 fn volume(b: &Body) -> f64 {
-    solidcraft_kernel::measure_mass(b).map_or(f64::NAN, |m| m.volume)
+    let v = solidcraft_kernel::measure_mass(b).unwrap_or_else(|e| panic!("{e}")).volume;
+    assert!(v.is_finite(), "a volume that can be compared");
+    v
 }
 
 /// The closest distance between the metal of two parts.
@@ -52,6 +55,30 @@ fn apart(a: &Body, b: &Body) -> f64 {
     let d = d.unwrap_or_else(|| panic!("no distance between two parts"));
     assert!(d.exact, "measured on the faces, not on their meshes");
     d.distance
+}
+
+/// Which panel of `surface` the metal `b` lies along, to 1e-3 mm. No point of `b` is farther than its thickness
+/// `t` from that panel; one face of `b` is on the panel all over, and one is `t` off it all over.
+fn panel_under(b: &Body, surface: &Body, t: f64) -> usize {
+    let mesh = b.mesh(&solidcraft_kernel::MeshTolerance::chord(0.1)).unwrap_or_else(|e| panic!("{e}"));
+    let corners: std::collections::BTreeSet<(u32, u32)> =
+        mesh.triangles.iter().zip(&mesh.tri_face).flat_map(|(t, face)| t.iter().map(|corner| (*face, *corner))).collect();
+    let along = |panel: usize| {
+        let points: Vec<(usize, [f64; 3])> = corners.iter().map(|(_, corner)| (panel, mesh.positions[*corner as usize].into())).collect();
+        let off = surface.closest_on_faces(&points).unwrap_or_else(|e| panic!("{e}"));
+        // The least and the most each face of the metal is off the panel.
+        let mut faces = std::collections::BTreeMap::new();
+        for ((face, _), off) in corners.iter().zip(off) {
+            let off = off.unwrap_or_else(|| panic!("no distance from a panel")).distance;
+            let (least, most) = faces.entry(*face).or_insert((off, off));
+            (*least, *most) = (off.min(*least), off.max(*most));
+        }
+        let all = |at: f64| faces.values().filter(|(least, most)| (least - at).abs() <= 1e-3 && (most - at).abs() <= 1e-3).count();
+        faces.values().all(|(_, most)| *most <= t + 1e-3) && all(0.0) == 1 && all(t) == 1
+    };
+    let panels: Vec<usize> = (0..surface.face_count()).filter(|panel| along(*panel)).collect();
+    assert_eq!(panels.len(), 1, "the metal lies along one panel, its thickness deep: {panels:?}");
+    panels[0]
 }
 
 /// What the design's features warn of now, one text.
@@ -115,7 +142,7 @@ fn check_1_two_free_form_panels_build_and_part_along_their_curved_edge() {
     assert_eq!(surfaces.len(), 1, "one surface body of two faces");
     let surface = surfaces[0].body.clone();
     run(&mut s, "sheet.convert", json!({"body": surfaces[0].name, "keep_body": true}));
-    let made: Vec<Body> = parts(&s).into_iter().filter(|b| volume(b) > 1.0).collect();
+    let made = parts(&s);
     assert_eq!(made.len(), 2, "two panels with a rip between them");
     near(apart(&made[0], &made[1]), 1.0, 1e-3, "the gap, metal to metal");
     // The metal runs from the surface to 2 mm off it: a panel's volume is its area's 2 mm, but for the
@@ -123,9 +150,8 @@ fn check_1_two_free_form_panels_build_and_part_along_their_curved_edge() {
     let area: f64 = surface.faces(1e-3).unwrap_or_else(|e| panic!("{e}")).iter().map(|f| f.area).sum();
     let metal: f64 = made.iter().map(volume).sum();
     near(metal, 2.0 * area, 2.0 * area * 0.06, "the metal of both panels");
-    for b in &made {
-        assert!(apart(b, &surface) < 1e-6, "each panel lies on the surface it is made from");
-    }
+    let under = [0, 1].map(|i| panel_under(&made[i], &surface, 2.0));
+    assert_ne!(under[0], under[1], "each panel is made from a surface of its own");
     assert!(warnings(&s).contains("flat"), "{}", warnings(&s));
 }
 
@@ -218,17 +244,25 @@ fn check_3_perforation_stays_on_its_panel_and_moves_past_a_bend_by_the_bends_len
         }
         on
     };
-    let (a, b) = (holes(0.25), holes(0.5));
-    let step = FRAC_PI_2 * 2.0 * 0.25;
-    // How far the farthest hole of a panel is from the nearest hole it has at the other K.
-    let moved = |p: &[[f64; 3]], q: &[[f64; 3]]| -> f64 {
-        let to = |h: &[f64; 3]| q.iter().map(|g| (0..3).map(|i| (h[i] - g[i]).det_powi(2)).sum::<f64>().sqrt()).fold(f64::INFINITY, f64::min);
-        p.iter().map(to).fold(0.0, f64::max)
+    let ([plate, wall], [plate_after, wall_after]) = (holes(0.25), holes(0.5));
+    let counts = [&plate, &wall, &plate_after, &wall_after].map(Vec::len);
+    assert!(counts.iter().all(|n| *n > 10), "both panels are perforated: {counts:?}");
+    // The holes of `p` that are not among those of `q`.
+    let missing = |p: &[[f64; 3]], q: &[[f64; 3]]| -> Vec<[f64; 3]> {
+        let same = |h: &[f64; 3], g: &[f64; 3]| (0..3).all(|i| (h[i] - g[i]).abs() <= 1e-9);
+        p.iter().filter(|h| !q.iter().any(|g| same(h, g))).copied().collect()
     };
-    assert!(a.iter().chain(&b).all(|h| h.len() > 10), "both panels are perforated: {:?}", [a[0].len(), a[1].len(), b[0].len(), b[1].len()]);
-    let by = [moved(&a[0], &b[0]).min(moved(&b[0], &a[0])), moved(&a[1], &b[1]).min(moved(&b[1], &a[1]))];
-    near(by[0].min(by[1]), 0.0, 1e-9, "the holes of the panel the pattern is anchored to");
-    near(by[0].max(by[1]), step, 1e-9, "the holes past the bend");
+    assert_eq!([missing(&plate, &plate_after), missing(&plate_after, &plate)], [vec![], vec![]], "the plate holds the pattern, so its holes stay");
+    // The wall hangs down from the plate, so its holes move up, toward the bend. A row may pass into the bend at
+    // the top or come in at the bottom, so the two are compared over the heights both have holes at.
+    let moved: Vec<[f64; 3]> = wall.iter().map(|[x, y, z]| [*x, *y, z + FRAC_PI_2 * 2.0 * 0.25]).collect();
+    let heights = |h: &[[f64; 3]]| h.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), [.., z]| (low.min(*z), high.max(*z)));
+    let ((low, high), (low_after, high_after)) = (heights(&moved), heights(&wall_after));
+    let (low, high) = (low.max(low_after) - 1e-9, high.min(high_after) + 1e-9);
+    let both = |h: &[[f64; 3]]| -> Vec<[f64; 3]> { h.iter().filter(|[.., z]| (low..=high).contains(z)).copied().collect() };
+    let (moved, after) = (both(&moved), both(&wall_after));
+    assert!(moved.len() > 10, "rows of the wall at both: {}", moved.len());
+    assert_eq!([missing(&moved, &after), missing(&after, &moved)], [vec![], vec![]], "the holes past the bend move by the change in its length");
 }
 
 /// Check 4. A flat wall 60 wide and an arc over it, `rise` high, both 100 long, ripped along both edges they
