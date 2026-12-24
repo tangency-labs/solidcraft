@@ -1117,7 +1117,8 @@ fn a_replayed_mirror_still_knows_the_piece_it_merged() {
         assert_eq!(s.model.result(f.id).unwrap().error, None, "{}", f.name);
     }
     // 6 x 4 x 3 = 72, and the 4 x 3 wall pushed 2 mm adds 24.
-    let body = &s.model.state().body("Block").unwrap().body;
+    let state = s.model.state();
+    let body = &state.body("Block").unwrap().body;
     let measured = solidcraft_kernel::measure(body).unwrap();
     assert!((measured.volume - 96.0).abs() < 1e-6, "{}", measured.volume);
 }
