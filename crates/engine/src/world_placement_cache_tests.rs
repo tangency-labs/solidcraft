@@ -342,6 +342,48 @@ fn world_cache_requires_exact_design_model_pending_and_author_context() {
     );
 }
 
+/// A drawing places nothing, so the bodies placed for a design stand for it with its drawings edited
+/// (#32755): through two edits before a command ends, and when the command is taken back, none is placed
+/// again. What keeps them lets go of the edited design before it changes, so the next edit of the design
+/// is made in place (#7502), and its bodies are then placed where it puts them.
+#[test]
+fn an_edited_drawing_keeps_the_placed_bodies_and_the_next_edit_in_place() {
+    use crate::tests::{WORLDS_PLACED, doc_copies};
+    let mut session = Session::default();
+    let part = run(&mut session, "component.create", json!({"name":"Part","grounded":false}))["occurrence"].as_u64().unwrap();
+    run(&mut session, "solid.box", json!({"length":2,"width":3,"height":4,"body_name":"Block"}));
+    run(&mut session, "component.activate", json!({"component":"root"}));
+    run(&mut session, "occurrence.move", json!({"occurrence":part,"translate":[10,0,0],"capture":true}));
+    run(&mut session, "drawing.create", json!({}));
+    let rename = |session: &mut Session, name: &str| {
+        let renamed = session.edit_drawing("test", |drawing| {
+            drawing.name = name.into();
+            Ok(())
+        });
+        renamed.unwrap();
+    };
+    let (before, world) = (session.doc.clone(), session.world_state().unwrap());
+    WORLDS_PLACED.take();
+    for name in ["First", "Second"] {
+        rename(&mut session, name);
+        assert!(Arc::ptr_eq(&world, &session.world_state().unwrap()), "{name}: the bodies were placed again");
+    }
+    session.doc = before;
+    assert!(Arc::ptr_eq(&world, &session.world_state().unwrap()), "taken back: the bodies were placed again");
+    assert_eq!(WORLDS_PLACED.take(), 0);
+
+    rename(&mut session, "Third");
+    doc_copies::take();
+    let at = Arc::as_ptr(&session.doc);
+    let moved = session.doc_mut().occurrences.iter_mut().find(|occurrence| occurrence.id == part).unwrap();
+    moved.transform[3][0] = 25.0;
+    assert_eq!((doc_copies::take(), Arc::as_ptr(&session.doc)), (0, at), "the next edit of the design is made in place");
+    let block = session.world_state().unwrap().bodies.iter().find(|b| b.source_name.as_deref() == Some("Block")).unwrap().clone();
+    assert!(block.mesh().bounds().min.dist(Vec3::new(25., 0., 0.)) < 1e-9, "{:?}", block.mesh().bounds());
+    assert_fresh_world(&session);
+    assert_eq!(WORLDS_PLACED.take(), 1);
+}
+
 #[test]
 fn adopted_scratch_keeps_its_warm_geometry_and_history_stages_invalidate_it() {
     let mut session = Session::default();

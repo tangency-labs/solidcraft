@@ -2297,6 +2297,20 @@ fn views_of_one_row_share_one_copy_and_the_active_row_needs_none() {
     assert!((drawn_width(&s, sheet, own_row) - 50.0).abs() < 1e-6, "the row, not the design's 55: {:?}", widths(&s));
 }
 
+/// A preview's copy of the session, made at every step of the pointer, shares its page's lines rather than
+/// copying them (#32755): a view of a large assembly has hundreds of thousands, and their memory with them.
+#[test]
+fn a_previews_copy_shares_the_lines_of_its_page() {
+    let (mut s, sheet, [front, top], _) = configured_front_and_top();
+    run(&mut s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));
+    let copy = s.scratch_for_preview();
+    for view in [front, top] {
+        let lines = |s: &Session| s.drawing_scenes.views.get(&view).and_then(|entry| entry.drawn.group.clone());
+        let (page, kept) = (lines(&s).expect("the page drew the view"), lines(&copy).expect("the copy keeps the view"));
+        assert!(Arc::ptr_eq(&page, &kept), "the copy has lines of its own");
+    }
+}
+
 /// A view of a row the design no longer has is its placeholder, and so are the views that follow it:
 /// each can still be picked, by the 20 x 20 mm round its centre (#13048).
 #[test]

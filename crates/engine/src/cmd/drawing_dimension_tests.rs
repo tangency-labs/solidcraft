@@ -1525,6 +1525,265 @@ fn an_ordinate_sets_preview_reads_a_view_changed_since_the_page_drew_it_as_the_s
     assert!(previewed.min.dist(drawn.min) < 1e-6 && previewed.max.dist(drawn.max) < 1e-6, "previewed {previewed:?}, drawn {drawn:?}");
 }
 
+/// What a Dimension tool shows at one step of the pointer: its preview, and what its text snaps to.
+type ShownAtStep = (String, std::result::Result<Value, String>);
+
+fn previews_and_snaps_at_steps(s: &Session, steps: &[Value]) -> Vec<ShownAtStep> {
+    let scene = |p| format!("{:?}", preview_scene(s, p).unwrap_or_else(|e| panic!("{p}: {e}")).groups);
+    steps.iter().map(|p| (scene(p), preview_snaps(s, p).map_err(|e| e.to_string()))).collect()
+}
+
+/// Checks that the tool shows on `s` at each of `steps` what it showed `before`.
+fn assert_tool_shows_the_same_at_steps(s: &Session, steps: &[Value], before: &[ShownAtStep], when: &str) {
+    let now = previews_and_snaps_at_steps(s, steps);
+    assert_eq!(now.len(), before.len(), "{when}");
+    let other = steps.iter().zip(now.iter().zip(before)).filter(|(_, (now, before))| now != before);
+    let other: Vec<&Value> = other.map(|(step, _)| step).collect();
+    assert!(other.is_empty(), "{when}: the tool shows something else at {other:?}");
+}
+
+/// What this thread did since the last ask that a preview has no need to: the designs it copied, the
+/// worlds it placed, the views it measured, the views it drew and the hidden sets it worked out.
+fn preview_work_since_last_ask() -> [usize; 5] {
+    let (measured, drawn) = (crate::drawing_view::VIEWS_MEASURED.take(), crate::drawing_scene::VIEWS_DRAWN_ALONE.take());
+    let (placed, hidden) = (crate::tests::WORLDS_PLACED.take(), crate::occurrences::DESIGN_HIDDEN_BUILDS.take());
+    [crate::tests::doc_copies::take(), placed, measured, drawn, hidden]
+}
+
+/// An assembly on two sheets, as the Dimension tool meets one: a Frame with a Base of 120 x 80 x 10 mm
+/// and, in it, a Bracket whose drilled Block of 30 x 20 x 15 mm is turned 25° about Y and moved to
+/// (40, 20, 30); the Frame again, 150 along Y; and a Lid over it all that the browser hides. What the
+/// design shows is drawn from the front at 1:1 and from the top at 1:2 on the first sheet, and from the
+/// right at 1:2 on the second.
+struct TiltedBrackets {
+    s: Session,
+    /// The front, top and right views.
+    views: [String; 3],
+    /// The Frame's two placements.
+    frames: [u64; 2],
+    bracket: u64,
+    /// How far the Brackets were raised since, in mm.
+    raised: f64,
+}
+
+fn tilted_brackets_on_two_sheets() -> TiltedBrackets {
+    let mut s = Session::default();
+    let placed = |s: &mut Session, id: &str, p: Value| run(s, id, p)["occurrence"].as_u64().unwrap();
+    let frame = placed(&mut s, "component.create", json!({"name": "Frame"}));
+    run(&mut s, "solid.box", json!({"length": 120, "width": 80, "height": 10, "body_name": "Base"}));
+    let bracket = placed(&mut s, "component.create", json!({"name": "Bracket"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 15, "body_name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"base": [15, 10, 0], "axis": [0, 0, 1], "radius": 4, "height": 15, "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let turned = json!({"occurrence": bracket, "axis": [0, 1, 0], "angle": "25 deg", "translate": [40, 20, 30], "capture": true});
+    run(&mut s, "occurrence.move", turned);
+    let second = placed(&mut s, "occurrence.copy", json!({"occurrence": frame, "translate": [0, 150, 0]}));
+    run(&mut s, "component.create", json!({"name": "Cover"}));
+    let lid = json!({"length": 120, "width": 80, "height": 3, "corner": [0, 0, 60], "body_name": "Lid", "operation": "new"});
+    run(&mut s, "solid.box", lid);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "browser.visibility", json!({"items": ["Lid"], "visible": false}));
+    run(&mut s, "drawing.create", json!({}));
+    run(&mut s, "drawing.sheet.add", json!({"name": "Second"}));
+    let views = [("Sheet 1", "front", [120, 90], "1:1"), ("Sheet 1", "top", [300, 150], "1:2"), ("Second", "right", [200, 150], "1:2")];
+    let views = views.map(|(sheet, view, at, scale)| {
+        let p = json!({"sheet": sheet, "view": view, "position_mm": at, "scale": scale, "shows": "design"});
+        run(&mut s, "drawing.view.base", p)["view"].as_str().unwrap().to_string()
+    });
+    TiltedBrackets { s, views, frames: [frame, second], bracket, raised: 0.0 }
+}
+
+/// Draws both sheets of [`tilted_brackets_on_two_sheets`], as the app does when each is opened.
+fn draw_both_sheets_of_brackets(s: &mut Session) {
+    for sheet in ["Sheet 1", "Second"] {
+        run(s, "drawing.scene", json!({"sheet": sheet}));
+    }
+}
+
+/// What a click with the Dimension tool asks for over [`tilted_brackets_on_two_sheets`]: each kind with
+/// its ends on the turned blocks and the bases, on every view, with the pointer on either side or on the
+/// text (its drag, alone), and placed by default.
+fn dimension_steps_over_brackets(a: &TiltedBrackets) -> Vec<(Value, Option<Value>)> {
+    let angle = 25f64.to_radians();
+    let (cos, sin) = (angle.det_cos(), angle.det_sin());
+    // A point of a block where the design places it, picked through its frame's placement.
+    let block = |[x, y, z]: [f64; 3], frame: usize| {
+        let along_y = y + 20.0 + 150.0 * frame as f64;
+        json!({"point": [x * cos + z * sin + 40.0, along_y, z * cos - x * sin + 30.0 + a.raised], "path": [a.frames[frame], a.bracket]})
+    };
+    let base = |p: [f64; 3]| json!({"point": p, "path": [a.frames[0]]});
+    let (near, far) = (block([0.0; 3], 0), block([30.0, 0.0, 0.0], 0));
+    let (corner, end) = (base([0.0, 0.0, 10.0]), base([120.0, 0.0, 10.0]));
+    let across = json!({"linear": {"a": block([0.0; 3], 1), "b": block([0.0, 20.0, 0.0], 1), "direction": "aligned"}});
+    let line = |x: f64, y: f64| json!({"line_through_mm": [x, y]});
+    let text = |x: f64, y: f64| json!({"text_to_mm": [x, y]});
+    let [front, top, right] = &a.views;
+    let asked = [
+        (front, json!({"linear": {"a": &near, "b": &far, "direction": "aligned"}}), vec![line(130.0, 125.0), line(130.0, 70.0), text(118.0, 128.0)]),
+        (
+            front,
+            json!({"linear": {"a": &corner, "b": block([30.0, 0.0, 15.0], 0), "direction": "horizontal"}}),
+            vec![line(120.0, 130.0), text(120.0, 60.0)],
+        ),
+        (front, json!({"length": {"edge": block([15.0, 0.0, 15.0], 0)}}), vec![line(130.0, 132.0), text(118.0, 128.0)]),
+        (front, json!({"chain": {"points": [&corner, &near, &far, &end], "direction": "horizontal"}}), vec![line(120.0, 130.0), line(120.0, 50.0)]),
+        (
+            front,
+            json!({"baseline": {"origin": &corner, "targets": [&near, &far], "direction": "horizontal"}}),
+            vec![line(120.0, 135.0), line(120.0, 50.0)],
+        ),
+        (
+            front,
+            json!({"ordinate": {"origin": base([0.0; 3]), "targets": [&near, &far], "direction": "horizontal"}}),
+            vec![line(120.0, 50.0), line(120.0, 140.0)],
+        ),
+        (right, across.clone(), vec![line(200.0, 180.0), line(200.0, 130.0)]),
+        (top, across, vec![line(340.0, 180.0)]),
+    ];
+    let mut steps = Vec::new();
+    for (view, kind, drags) in asked {
+        for drag in drags.into_iter().map(Some).chain([None]) {
+            steps.push((json!({"view": view, "kind": &kind}), drag));
+        }
+    }
+    steps
+}
+
+/// The parameters of one of [`dimension_steps_over_brackets`], its drag among them.
+fn dimension_step_with_its_drag((asked, drag): &(Value, Option<Value>)) -> Value {
+    let mut p = asked.clone();
+    if let Some(drag) = drag.as_ref().and_then(Value::as_object) {
+        p.as_object_mut().unwrap().extend(drag.clone());
+    }
+    p
+}
+
+/// A Dimension tool's preview goes over no part of an assembly (#32755): once its pages are drawn, the
+/// previews and snaps of every kind, on views of both sheets, copy no design, place no body, measure and
+/// draw no view and work out no hidden part again. They are what a session with nothing kept works out by
+/// doing all that: before the pages are drawn, from the pages, once the turned Brackets were raised, and
+/// once the browser shows the Lid, when the pages are out of date and again when they are drawn. Nor do
+/// they leave anything behind that holds the design, its placed bodies or its model.
+#[test]
+fn a_preview_on_an_assembly_copies_places_measures_and_draws_nothing() {
+    let mut a = tilted_brackets_on_two_sheets();
+    let raise = json!({"occurrence": a.bracket, "translate": [0, 0, 5], "capture": true});
+    let show = json!({"items": ["Lid"], "visible": true});
+    for edit in [None, Some(("occurrence.move", raise)), Some(("browser.visibility", show))] {
+        let when = edit.as_ref().map_or("first drawn", |(id, _)| *id);
+        if let Some((id, p)) = edit {
+            run(&mut a.s, id, p);
+            a.raised = 5.0;
+        }
+        let steps: Vec<Value> = dimension_steps_over_brackets(&a).iter().map(dimension_step_with_its_drag).collect();
+        let afresh = a.s.scratch();
+        *afresh.world_cache.lock().unwrap() = None;
+        *afresh.design_hidden_cache.lock().unwrap() = None;
+        let anew = previews_and_snaps_at_steps(&afresh, &steps);
+        preview_work_since_last_ask();
+        assert_tool_shows_the_same_at_steps(&a.s, &steps, &anew, &format!("{when}, the pages out of date"));
+        let [copied, _, measured, drawn, _] = preview_work_since_last_ask();
+        assert!(copied == 0 && measured >= steps.len() && drawn > 0, "{when}: {copied} copied, {measured} measured, {drawn} drawn");
+
+        draw_both_sheets_of_brackets(&mut a.s);
+        let world = a.s.world_state().unwrap();
+        let held = |s: &Session| [Arc::strong_count(&s.doc), Arc::weak_count(&s.doc), Arc::strong_count(&world), Arc::strong_count(&s.model.state())];
+        let before = held(&a.s);
+        preview_work_since_last_ask();
+        assert_tool_shows_the_same_at_steps(&a.s, &steps, &anew, &format!("{when}, from the pages"));
+        let done = preview_work_since_last_ask();
+        assert_eq!(done, [0; 5], "{when}: designs copied, worlds placed, views measured, views drawn, hidden sets worked out");
+        assert_eq!(held(&a.s), before, "{when}: what holds the design, its placed bodies and its model");
+    }
+}
+
+/// A click places on an assembly what the tool previewed, and leaves the pages' views as they are
+/// (#32755): each of the dimensions a preview shows is added without a body placed or a view measured or
+/// drawn again, and the sheets draw each where its preview was.
+#[test]
+fn a_click_places_the_previewed_dimension_and_keeps_the_pages_views() {
+    let mut a = tilted_brackets_on_two_sheets();
+    draw_both_sheets_of_brackets(&mut a.s);
+    let world = a.s.world_state().unwrap();
+    let (mut previewed, mut done) = (Vec::new(), Vec::new());
+    for step in &dimension_steps_over_brackets(&a) {
+        let p = dimension_step_with_its_drag(step);
+        let preview = preview_scene(&a.s, &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        preview_work_since_last_ask();
+        let added = run(&mut a.s, ADD, p.clone());
+        let [_, placed, measured, drawn, _] = preview_work_since_last_ask();
+        done.push([placed, measured, drawn]);
+        previewed.push((p, added, crate::drawing_scene::group_bounds(&preview.groups[0], &preview.fonts)));
+    }
+    assert_eq!(done, vec![[0; 3]; done.len()], "for each: worlds placed, views measured, views drawn");
+    assert!(Arc::ptr_eq(&world, &a.s.world_state().unwrap()), "the bodies were placed again");
+    let d = a.s.drawing("test").unwrap().clone();
+    let sheets: Vec<_> = d.sheets.iter().map(|sheet| crate::drawing_scene::build(&a.s, &d, sheet.id).unwrap()).collect();
+    for (p, added, preview) in &previewed {
+        let sheet = &sheets[usize::from(p["view"] == json!(&a.views[2]))];
+        let drawn = drawn_box(sheet, added);
+        assert!(preview.min.dist(drawn.min) < 1e-6 && preview.max.dist(drawn.max) < 1e-6, "{p}: previewed {preview:?}, drawn {drawn:?}");
+    }
+}
+
+/// A new dimension dragged as it is placed lies where a placed one is dragged to, though no side is
+/// worked out for it first: the drag would replace it. On a drawing whose pages aren't drawn its view is
+/// measured twice, for the drag and for the answer, not a third time for that side (#32755).
+#[test]
+fn a_new_dimensions_drag_works_out_no_side_for_it_to_replace() {
+    let mut a = tilted_brackets_on_two_sheets();
+    let mut measured = Vec::new();
+    for step in dimension_steps_over_brackets(&a) {
+        let p = dimension_step_with_its_drag(&step);
+        let (asked, Some(drag)) = step else { continue };
+        preview_work_since_last_ask();
+        let dragged = run(&mut a.s, ADD, p.clone());
+        measured.push(preview_work_since_last_ask()[2]);
+        let placed = run(&mut a.s, ADD, asked);
+        let (_, moved) = drag_to(&mut a.s, &placed, drag);
+        for field in ["offset_mm", "text"] {
+            assert_eq!(dragged["record"][field], moved["record"][field], "{p}: {field}");
+        }
+    }
+    assert_eq!(measured, vec![2; measured.len()], "the views measured for each dragged dimension");
+}
+
+/// A Dimension tool's preview, asked for at every step of the pointer, takes its view's lines and the boxes
+/// of the views beside it from what the page last drew (#32755): once the page is drawn, neither the
+/// preview nor its snaps draw a view, for a part and for a design of placed components alike, and both
+/// are what a session whose page was never drawn works out by drawing its views. A view the page would
+/// draw otherwise now is still drawn.
+#[test]
+fn a_dimensions_preview_draws_no_view_its_page_has_drawn() {
+    use crate::drawing_scene::VIEWS_DRAWN_ALONE;
+    for assembly in [false, true] {
+        let (mut s, front, others) = the_block_beside(&[(NamedView::Top, [200.0, 195.0])]);
+        if assembly {
+            run(&mut s, "component.create", json!({"name": "Bracket"}));
+            run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "corner": [0, 0, 40], "operation": "new"}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+        }
+        let first = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+        let kinds = [
+            json!({"ordinate": {"origin": [0.0, 0.0, 20.0], "targets": [[60.0, 0.0, 20.0]], "direction": "horizontal"}}),
+            json!({"linear": {"a": [0.0, 0.0, 20.0], "b": [60.0, 0.0, 20.0], "direction": "horizontal"}}),
+        ];
+        let at = |kind: &Value, offset: f64| json!({"view": ids::encode(front), "kind": kind, "offset_mm": offset});
+        let steps: Vec<Value> = kinds.iter().flat_map(|kind| [8.0, 10.0, 23.0].map(|offset| at(kind, offset))).collect();
+        VIEWS_DRAWN_ALONE.take();
+        let by_drawing = previews_and_snaps_at_steps(&s, &steps);
+        assert!(VIEWS_DRAWN_ALONE.take() >= steps.len(), "with no page drawn each preview draws its view");
+        run(&mut s, "drawing.scene", json!({"sheet": first}));
+        VIEWS_DRAWN_ALONE.take();
+        assert_tool_shows_the_same_at_steps(&s, &steps, &by_drawing, &format!("assembly {assembly}, from the page"));
+        assert_eq!(VIEWS_DRAWN_ALONE.take(), 0, "assembly {assembly}: a preview drew a view the page has");
+        run(&mut s, "drawing.view.edit", json!({"view": ids::encode(others[0]), "set": {"scale": "1:4"}}));
+        VIEWS_DRAWN_ALONE.take();
+        previews_and_snaps_at_steps(&s, &steps);
+        assert!(VIEWS_DRAWN_ALONE.take() > 0, "assembly {assembly}: a view changed since the page drew it is drawn");
+    }
+}
+
 /// An ordinate set is laid out among the views of its own sheet, so a view on another sheet leaves it
 /// as it is: the drawing's standing, which reads every sheet's views at once, still has it current.
 #[test]

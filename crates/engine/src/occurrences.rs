@@ -313,6 +313,7 @@ impl DesignHidden {
 }
 
 /// [`Session::design_hidden`]'s last answer, and what it was worked out from.
+#[derive(Clone)]
 pub(crate) struct DesignHiddenCache {
     revision: u64,
     bodies: Vec<String>,

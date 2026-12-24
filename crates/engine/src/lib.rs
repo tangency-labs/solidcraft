@@ -1347,6 +1347,10 @@ impl Preview {
 #[derive(Clone)]
 struct WorldCache {
     doc: Arc<Document>,
+    /// `doc` as its drawings have been edited since ([`Session::edit_drawing`]): a drawing places nothing, so
+    /// this placed model is that design's too. Held weakly, and let go before the design changes again, so
+    /// the next edit in the same command stays in place; `doc` stays, for a command that is taken back.
+    drawn: std::sync::Weak<Document>,
     model: Arc<solidcraft_doc::ModelState>,
     pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pending_poses: Option<Vec<solidcraft_doc::joints::PlacedPose>>,
@@ -1371,7 +1375,13 @@ impl WorldCache {
     /// model, by identity, with the same pending moves, pending poses and active placement.
     /// Whatever the placed model is made from has to be compared here, or a stale one is shown.
     fn matches(&self, session: &Session, model: &Arc<solidcraft_doc::ModelState>) -> bool {
-        Arc::ptr_eq(&self.doc, &session.doc) && Arc::ptr_eq(&self.model, model) && self.same_placement(session)
+        self.places(&session.doc) && Arc::ptr_eq(&self.model, model) && self.same_placement(session)
+    }
+
+    /// Whether `doc` is the design this placed model was made from, or that design with only drawings edited.
+    fn places(&self, doc: &Arc<Document>) -> bool {
+        // A weak handle keeps its allocation, so an address seen again is the same design.
+        Arc::ptr_eq(&self.doc, doc) || self.drawn.as_ptr() == Arc::as_ptr(doc)
     }
 
     fn same_placement(&self, session: &Session) -> bool {
@@ -3479,6 +3489,11 @@ impl Session {
         if let Ok(mut index) = self.placement_index_cache.lock() {
             *index = None;
         }
+        if let Ok(mut world) = self.world_cache.lock()
+            && let Some(world) = world.as_mut()
+        {
+            world.drawn = std::sync::Weak::new();
+        }
         self.forget_consumed_sketches();
         self.forget_hardware_holes();
         self.forget_dirty_answer();
@@ -3582,7 +3597,16 @@ impl Session {
         }
         d.validate().map_err(|e| params::bad(cmd, e.to_string()))?;
         if d != **open {
+            // The placed model stays the design's: without it the answer, and then the page, would place every
+            // body and draw every view again for one dimension or note (#32755).
+            let placed = self.world_cache.lock().is_ok_and(|world| world.as_ref().is_some_and(|world| world.places(&self.doc)));
             self.doc_mut().put_drawing(Arc::new(d));
+            if placed
+                && let Ok(mut world) = self.world_cache.lock()
+                && let Some(world) = world.as_mut()
+            {
+                world.drawn = Arc::downgrade(&self.doc);
+            }
         }
         Ok(out)
     }
@@ -3776,6 +3800,8 @@ impl Session {
         {
             return cached.world.clone().map_err(EngineError::Other);
         }
+        #[cfg(test)]
+        tests::WORLDS_PLACED.set(tests::WORLDS_PLACED.get() + 1);
         // The bodies the last world state placed: unchanged ones are not transformed and meshed
         // again (a design built command by command changed one body at a time).
         let placed = self.world_cache.lock().ok().and_then(|c| c.as_ref().map(|c| c.placed.clone())).unwrap_or_default();
@@ -3809,6 +3835,7 @@ impl Session {
         let prev = if let Ok(mut c) = self.world_cache.lock() {
             c.replace(WorldCache {
                 doc: self.doc.clone(),
+                drawn: std::sync::Weak::new(),
                 model: st.clone(),
                 pending_moves: self.pending_moves.clone(),
                 pending_poses: self.pending_poses.clone(),
@@ -6958,11 +6985,14 @@ impl Session {
         copy
     }
 
-    /// [`Session::scratch`], with the open drawing's view boxes as its page last drew them, those it would
-    /// draw so now ([`drawing_scene::preview_cache`]): the copy a dimension's preview is added on, so it keeps
-    /// off the other views as its sheet will.
+    /// [`Session::scratch`], with the open drawing's views as its page last drew them, those it would draw
+    /// so now ([`drawing_scene::preview_cache`]): the copy a dimension's or a note's preview is worked out on,
+    /// so it is laid out from its view's lines and keeps off the other views as its sheet will, with no view
+    /// measured or drawn again, nor what the design hides worked out again for them.
     pub(crate) fn scratch_for_preview(&self) -> Session {
-        Session { drawing_scenes: drawing_scene::preview_cache(self), ..self.scratch() }
+        let drawing_scenes = drawing_scene::preview_cache(self);
+        let hidden = self.design_hidden_cache.lock().ok().and_then(|hidden| hidden.clone());
+        Session { drawing_scenes, design_hidden_cache: std::sync::Mutex::new(hidden), ..self.scratch() }
     }
 
     /// Lightweight scratch copy for `component.links` inspection off the UI thread: shares `doc`

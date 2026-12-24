@@ -1091,6 +1091,36 @@ fn a_notes_preview_changes_nothing() {
     assert_eq!(s.drawing("test").unwrap().notes.len(), 0, "undo takes back the note added, not a draft");
 }
 
+/// A note's preview, asked for at every step of the pointer, takes its view's frame from the page as a
+/// dimension's does (#32755): with the page drawn, a note on a view or on an edge of either placed copy is
+/// previewed with no body placed and no view measured again, and it is what a session with nothing kept
+/// previews by doing both.
+#[test]
+fn a_notes_preview_measures_no_view_its_page_has_drawn() {
+    use crate::drawing_view::VIEWS_MEASURED;
+    use crate::tests::WORLDS_PLACED;
+    let (mut s, _, view, [bracket, second]) = placed();
+    let v = ids::encode(view);
+    let edge = |point: [i32; 3], occurrence: u64| json!({"edge": {"view": &v, "edge": {"point": point, "path": [occurrence]}}});
+    let anchors = [json!({"view": &v}), edge([40, 0, 0], bracket), edge([140, 0, 0], second)];
+    let at_steps = |anchor: &Value| [[60, 40], [-60, 45], [20, -50]].map(|at| json!({"anchor": anchor, "at": at, "content": "Deburr"}));
+    let drafts: Vec<Value> = anchors.iter().flat_map(at_steps).collect();
+    let previews = |s: &Session| -> Vec<String> {
+        let scene = |p| crate::drawing_scene::note_preview_scene(s, p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        drafts.iter().map(|p| format!("{:?}", scene(p).groups)).collect()
+    };
+    let afresh = s.scratch();
+    *afresh.world_cache.lock().unwrap() = None;
+    let anew = previews(&afresh);
+    run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+    WORLDS_PLACED.take();
+    VIEWS_MEASURED.take();
+    for ((draft, now), before) in drafts.iter().zip(previews(&s)).zip(&anew) {
+        assert!(now == *before, "from the page, {draft} is previewed otherwise");
+    }
+    assert_eq!((WORLDS_PLACED.take(), VIEWS_MEASURED.take()), (0, 0), "worlds placed, views measured");
+}
+
 /// A note on a view of another configuration row lays out as that row draws it, where the sheet draws
 /// it. The front view at 1:2 centres the block's outline: its far top corner (L, 0, 20) is 25 mm right
 /// of the view's centre at L = 100 mm, and 30 mm at Long's 120, so the arrow's tip moves 5 mm right,

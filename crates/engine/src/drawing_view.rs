@@ -1306,7 +1306,8 @@ pub(crate) struct ViewOnSheet {
 
 /// Where view `id` of `d` puts what it draws on its sheet, as the sheet draws it, for a dimension or a
 /// note on the view: its frame, centre, sheet size and line group, measured from where the design
-/// places its parts ([`on_sheet`]; an occurrence move not captured yet is left out). A full section places what points at the model
+/// places its parts ([`on_sheet`]; an occurrence move not captured yet is left out), its frame from the
+/// page while the page would draw it so ([`crate::drawing_scene::page_frame`]). A full section places what points at the model
 /// as any view does; the edges its cut makes have no model references (#13046).
 /// A missing or unsupported view, or one with nothing to measure, returns
 /// [`crate::drawing_scene::NOT_DRAWN`]. A view that draws no model edges, a flat
@@ -1324,15 +1325,28 @@ pub(crate) fn view_on_sheet(s: &Session, d: &Drawing, id: u64, points_at_model: 
     if not_drawable_apart(&view).is_some() || not_cut_yet(&view).is_some() {
         return Err(NOT_DRAWN);
     }
-    let on = on_sheet(s, d, id, cmd).ok().filter(|on| on.unmeasured.is_none()).ok_or(NOT_DRAWN)?;
+    // The page measured the view to draw it: measured again only if it would draw it otherwise now.
+    let through = match crate::drawing_scene::page_frame(s, d, id, &view) {
+        Some(frame) => frame,
+        None => {
+            #[cfg(test)]
+            VIEWS_MEASURED.set(VIEWS_MEASURED.get() + 1);
+            let on = on_sheet(s, d, id, cmd).ok().filter(|on| on.unmeasured.is_none()).ok_or(NOT_DRAWN)?;
+            view_frame(&view, &on.extents.model, Vec2::ZERO, cmd).map_err(|_| NOT_DRAWN)?
+        }
+    };
     let sheet = d.views.iter().find(|v| v.id == id).and_then(|v| d.sheets.iter().find(|sheet| sheet.id == v.sheet));
-    let (Ok(through), Ok(centre), Some(Ok(size))) =
-        (view_frame(&view, &on.extents.model, Vec2::ZERO, cmd), d.view_centre(id), sheet.map(|sheet| sheet.sheet.size_mm()))
-    else {
+    let (Ok(centre), Some(Ok(size))) = (d.view_centre(id), sheet.map(|sheet| sheet.sheet.size_mm())) else {
         return Err(NOT_DRAWN);
     };
     let breaks = d.view(id).ok_or(NOT_DRAWN)?.break_map(view.scale.value).map_err(|_| NOT_DRAWN)?;
     Ok(ViewOnSheet { frame: through, centre, size, line_group: view.line_group.value, rotation: view.rotation, breaks })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many views [`view_on_sheet`] measured on this thread rather than reading them off the page (tests).
+    pub(crate) static VIEWS_MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`on_sheet`], drawn from `sessions`: one read of several views makes each copy once.

@@ -224,6 +224,18 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The dimension `request` asks for, added to the open drawing of `s`, and what inspect answers for it.
 fn added(s: &mut Session, request: AddParams) -> Result<Value> {
+    let (_, dimension) = new_dimension(s, request)?;
+    let id = dimension.id;
+    s.edit_drawing(ADD, |d| {
+        d.add_dimensions([Arc::new(dimension)]);
+        Ok(())
+    })?;
+    answer(s, ADD, id)
+}
+
+/// The dimension `request` asks for, placed on the open drawing of `s` but not added to it, and a copy of
+/// that drawing as it is: what `drawing.dimension.add` adds and a preview shows ([`previewed`]).
+fn new_dimension(s: &mut Session, request: AddParams) -> Result<(Drawing, Dimension)> {
     let mut record = Drawing::clone(s.drawing(ADD)?);
     let view = request.view.0;
     record.view(view).ok_or_else(|| bad(ADD, format!("the drawing has no view {}", ids::encode(view))))?;
@@ -343,7 +355,8 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
     let new = NewDimension {
         view,
         kind,
-        offset_mm: request.offset_mm,
+        // A drag puts the line at an offset of its own: no side or fit is worked out for it to replace.
+        offset_mm: request.offset_mm.or_else(|| drag.is_some().then(|| record.dimension_spacing().offset_mm)),
         text: request.text,
         decimals: request.decimals,
         override_text: request.override_text,
@@ -358,18 +371,13 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         clear_face_ends,
     };
     let (mut dimension, _) = placed(s, &mut record, ADD, new)?.map_err(Refused::error)?;
-    let id = dimension.id;
     // Placed where the pointer puts its text, by the drag that moves a placed one.
     if let Some(drag) = drag {
         let mut staged = record.clone();
         staged.add_dimensions([Arc::new(dimension.clone())]);
-        (dimension.offset_mm, dimension.text) = Ready::of(s, &staged, id, ADD)?.at(drag, None)?;
+        (dimension.offset_mm, dimension.text) = Ready::of(s, &staged, dimension.id, ADD)?.at(drag, None)?;
     }
-    s.edit_drawing(ADD, |d| {
-        d.add_dimensions([Arc::new(dimension)]);
-        Ok(())
-    })?;
-    answer(s, ADD, id)
+    Ok((record, dimension))
 }
 
 /// How `drawing.dimension.add` names what its picks pick, each on its own occurrence path: a corner
@@ -1664,7 +1672,11 @@ fn snaps(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => None,
     };
-    let d: &Drawing = moved.as_ref().unwrap_or(&*open);
+    snaps_of(s, moved.as_ref().unwrap_or(&*open), id)
+}
+
+/// What `drawing.dimension.snaps` answers for dimension `id` of `d`, where `d` has it now.
+fn snaps_of(s: &Session, d: &Drawing, id: u64) -> Result<Value> {
     let dimension = d.dimension(id).ok_or_else(|| no_dimension(SNAPS, id))?;
     let found = if text_dragged_along_a_line(&dimension.kind) { snaps_on_sheet(s, d, dimension)? } else { None };
     let list = |snaps: &[Snap]| snaps.iter().copied().map(snap_result).collect();
@@ -1970,16 +1982,27 @@ pub(super) fn alone_scene(paper: &crate::drawing_dimension_paper::OnPaper, centr
     Ok(alone)
 }
 
-/// The dimension `params` (as `drawing.dimension.add` takes them) would add, alone on its sheet and
-/// drawn exactly as the sheet will draw it once placed: the same group, at the same size, from the
-/// same layout. Added on a copy of the session, so nothing is added, no id taken and no undo step
-/// made. What a Dimension tool previews while the dimension follows the pointer.
-pub fn preview_scene(s: &Session, params: &Value) -> Result<Scene> {
+/// A copy of `s`, its open drawing with the dimension `params` (as `drawing.dimension.add` takes them)
+/// would add, and that dimension's id: what a Dimension tool's preview reads at each step of the pointer.
+/// The drawing stays beside the copy, not in its design: a design with another drawing in it is another
+/// design, whose bodies would be placed, and its views measured and drawn, again at every step (#32755).
+fn previewed(s: &Session, params: &Value) -> Result<(Session, Drawing, u64)> {
     let request: AddParams = crate::schema::read(ADD, params)?;
     let mut copy = s.scratch_for_preview();
-    let reply = added(&mut copy, request)?;
-    let id = reply["dimension"].as_str().and_then(ids::decode).ok_or_else(|| bad(ADD, "the dimension wasn't added"))?;
-    let d = copy.drawing(ADD)?.clone();
+    let (mut d, dimension) = new_dimension(&mut copy, request)?;
+    let id = dimension.id;
+    d.add_dimensions([Arc::new(dimension)]);
+    // Refused as adding it is ([`Session::edit_drawing`]).
+    d.validate().map_err(|e| bad(ADD, e.to_string()))?;
+    Ok((copy, d, id))
+}
+
+/// The dimension `params` (as `drawing.dimension.add` takes them) would add, alone on its sheet and
+/// drawn exactly as the sheet will draw it once placed: the same group, at the same size, from the
+/// same layout. Worked out on a copy of the session ([`previewed`]), so nothing is added, no id taken
+/// and no undo step made. What a Dimension tool previews while the dimension follows the pointer.
+pub fn preview_scene(s: &Session, params: &Value) -> Result<Scene> {
+    let (copy, d, id) = previewed(s, params)?;
     let dimension = d.dimension(id).ok_or_else(|| bad(ADD, "the dimension wasn't added"))?;
     let resolved = crate::drawing_view::ViewSessions::new(&copy)
         .read_on(&d, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions)
@@ -1989,13 +2012,11 @@ pub fn preview_scene(s: &Session, params: &Value) -> Result<Scene> {
 }
 
 /// Where the text of the dimension `params` would add snaps, as `drawing.dimension.snaps` answers
-/// for it once placed: for a Dimension tool placing it. Added on a scratch copy as [`preview_scene`]
-/// does, so nothing here changes.
+/// for it once placed: for a Dimension tool placing it. Worked out on a copy as [`preview_scene`] is,
+/// so nothing here changes.
 pub fn preview_snaps(s: &Session, params: &Value) -> Result<Value> {
-    let request: AddParams = crate::schema::read(ADD, params)?;
-    let mut copy = s.scratch_for_preview();
-    let reply = added(&mut copy, request)?;
-    snaps(&mut copy, &json!({"dimension": reply["dimension"]}))
+    let (copy, d, id) = previewed(s, params)?;
+    snaps_of(&copy, &d, id)
 }
 
 /// A line a view draws as the outline (silhouette) of a curved face, read for a Dimension tool: the
