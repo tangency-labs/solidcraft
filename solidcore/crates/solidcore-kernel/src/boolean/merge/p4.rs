@@ -394,6 +394,10 @@ pub trait ManifoldIntersector {
         other: &mut Brep,
         attributes: &mut AttributeStore,
     ) -> Result<()>;
+    /// Not upstream (#35699): the first edge definition failure the last
+    /// [`ManifoldIntersector::intersect_insert_relate`] left out and went on past, taken out
+    /// (`TopologyIntersector::take_dropped_definition`).
+    fn take_dropped_definition(&mut self) -> Option<SolidError>;
     /// `RemoveRelationship(pFace,pOtherFace)`.
     fn remove_relationship(&mut self, face: FaceId, other_face: FaceId) -> Result<()>;
     /// Not upstream (#21822): relates the pair `to` (an edge of the B-rep, an edge of the
@@ -5216,6 +5220,56 @@ fn shift_operand(
     intersector.shift_brep(kernels, brep, is_other, attributes, xfm, kept)
 }
 
+/// Not upstream (#35699): `error`, the failure of a merge that left out an edge definition
+/// it could not imprint (`dropped`, the imprint's error, which upstream drops: the imprint
+/// stopped before its first edit, and the Boolean goes on), with that left-out edge kept as
+/// the cause at the root of its chain ([`SolidError::root_cause`]):
+/// [`BooleanFailure::IntersectionEdgeLeftOut`], caused by `dropped`. So the refusal names
+/// the edge the intersection is missing beside what that led to (an open loop, a sector
+/// search that found no face use), as blend's `rooted_in` keeps a classification's error
+/// (#19803).
+///
+/// Only the message changes: every error in the chain keeps its operation, reason, status
+/// and site, so whatever reads the error itself (its type in solidcore-ops, the retries
+/// that read a bare status, `is_status_answer`) decides as before. The chain's predicates
+/// read the new causes too, so they are added only where none can change an answer: both
+/// unclassed (`dropped` neither a defect nor a refusal, the new cause of class `failed`),
+/// neither a port failure, a stop or a certificate past its budget, and `error` itself
+/// neither a port failure nor a stop. Otherwise, or where the root is not a
+/// [`SolidError::Failed`] with a cause slot, `error` is returned as it is. A merge that
+/// builds is never touched: an edge left out of a result that is right stays left out.
+fn rooted_in_left_out_edge(mut error: SolidError, dropped: Option<SolidError>) -> SolidError {
+    let Some(dropped) = dropped else {
+        return error;
+    };
+    let stops = |e: &SolidError| {
+        std::iter::successors(Some(e), |e| e.cause())
+            .any(|c| c.is_cancelled() || c.is_not_certified())
+    };
+    if dropped.is_port_failure()
+        || dropped.is_defect()
+        || dropped.is_refusal()
+        || stops(&dropped)
+        || error.is_port_failure()
+        || stops(&error)
+    {
+        return error;
+    }
+    let cause = Failure::new(OP, BooleanFailure::IntersectionEdgeLeftOut)
+        .caused_by(dropped)
+        .into_error();
+    let mut slot = &mut error;
+    while let SolidError::Failed(failure) = slot {
+        if let Some(ref mut inner) = failure.cause {
+            slot = inner;
+        } else {
+            failure.cause = Some(cause);
+            break;
+        }
+    }
+    error
+}
+
 fn manifold_boolean_translated(
     kernels: &mut BooleanKernels<'_>,
     primary: &mut Option<Brep>,
@@ -5284,7 +5338,10 @@ fn manifold_boolean_translated(
     if let Err(error) = intersect {
         a.set_editing_enabled(edit_a);
         b.set_editing_enabled(edit_b);
-        return Err(error);
+        return Err(rooted_in_left_out_edge(
+            error,
+            intersector.take_dropped_definition(),
+        ));
     }
     let bind = kernels.mark_action(|contexts| lock.set_context_pair(contexts, 0, second));
     if let Err(error) = bind {
@@ -5307,6 +5364,8 @@ fn manifold_boolean_translated(
         &mut faces,
         orig_slots,
     );
+    let left_out = intersector.take_dropped_definition();
+    let result = result.map_err(|error| rooted_in_left_out_edge(error, left_out));
     if matches!(result, Ok(true)) {
         // Clear() disables restoring the other's editing flag. Deletion and
         // context resets happen while the primary is still editing-enabled,
@@ -6314,5 +6373,53 @@ mod tests {
             .filter(|x| !large_del.contains(x))
             .collect();
         assert_eq!(large_case, expected_large);
+    }
+
+    /// #35699: a merge that fails after leaving out an edge definition keeps the left-out
+    /// edge, caused by the imprint's error, at the root of its chain; the error keeps its
+    /// operation, reason, status, class and words before it. Nothing left out, or a drop
+    /// that is classed, leaves the error as it is.
+    #[test]
+    fn a_left_out_edge_roots_a_later_failure_and_changes_nothing_else() {
+        use crate::error::topology::TopologyFailure;
+        let dropped = SolidError::topology(
+            "topology::proto_topology::p2::imprint_edge_definition",
+            TopologyFailure::NoFinalVertexAtEnd,
+        );
+        let open = SolidError::boolean(OP, BooleanFailure::EdgeNotSplit);
+        let sector = Failure::new(
+            "boolean::merge::p2::make_faceuse",
+            BooleanFailure::NoRadialEdgeUse,
+        )
+        .caused_by(SolidError::topology(
+            "topology::edge",
+            TopologyFailure::NoRadialSectorBetween,
+        ))
+        .into_error();
+        for later in [open, sector] {
+            let rooted = rooted_in_left_out_edge(later.clone(), Some(dropped.clone()));
+            assert_ne!(rooted, later);
+            assert_eq!(rooted.operation(), later.operation());
+            assert_eq!(rooted.boolean_failure(), later.boolean_failure());
+            assert_eq!(rooted.sm_status(), later.sm_status());
+            assert_eq!(rooted.kind(), later.kind());
+            assert_eq!(rooted.class(), later.class());
+            assert_eq!(rooted.is_status_answer(), later.is_status_answer());
+            assert_eq!(rooted.is_port_failure(), later.is_port_failure());
+            assert_eq!(rooted.root_cause(), &dropped);
+            let left_out = std::iter::successors(Some(&rooted), |e| e.cause())
+                .find(|e| e.boolean_failure() == Some(&BooleanFailure::IntersectionEdgeLeftOut));
+            assert_eq!(left_out.and_then(SolidError::cause), Some(&dropped));
+            let text = rooted.to_string();
+            assert!(text.starts_with(&later.to_string()), "{text}");
+            assert!(
+                text.contains("could not be placed on the faces it lies in"),
+                "{text}"
+            );
+        }
+        let later = SolidError::boolean(OP, BooleanFailure::EdgeNotSplit);
+        assert_eq!(rooted_in_left_out_edge(later.clone(), None), later);
+        let defect = SolidError::boolean_defect(OP, BooleanStage::Merge, "a link is gone");
+        assert_eq!(rooted_in_left_out_edge(later.clone(), Some(defect)), later);
     }
 }
