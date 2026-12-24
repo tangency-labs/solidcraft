@@ -4869,7 +4869,7 @@ impl OffsetExecutive {
                     let mut back = None;
                     for step in (0..=CROSSING_STEPS).rev() {
                         kernel.check_cancelled(OP)?;
-                        let s = 0.5_f64.powi(step);
+                        let s = det::powi(0.5, step);
                         if beyond(s)? {
                             out = s;
                         } else {
