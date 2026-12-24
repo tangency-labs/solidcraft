@@ -1090,7 +1090,9 @@ impl ui_kit::GridSource for ParamGrid<'_> {
         let r = self.row(row)?;
         // A model parameter's unit is the dimension's: shown, not chosen.
         // A driven dimension's expression is measured, not edited (#14426).
-        ((col == UNIT && r.source != "user") || (col == EXPRESSION && r.read_only)).then_some(ui_kit::CellKind::ReadOnly)
+        // A linked parameter's name and comment are the linked design's.
+        let linked = r.source == "linked" && matches!(col, NAME | COMMENT);
+        (linked || (col == UNIT && r.source != "user") || (col == EXPRESSION && r.read_only)).then_some(ui_kit::CellKind::ReadOnly)
     }
 
     fn message(&self, row: usize, col: usize) -> Option<(std::borrow::Cow<'_, str>, bool)> {
@@ -4555,6 +4557,27 @@ mod tests {
         h.frames(4);
         let d = h.app.params.as_ref().unwrap();
         assert_eq!(d.linked.iter().map(|x| (design_title(&x.file), x.state.as_str())).collect::<Vec<_>>(), [("standard", "up_to_date")]);
+        // Every cell of a linked row that holds text shows as read-only.
+        let all = rows(&mut h.app);
+        let hole = all.iter().find(|r| r.name == "Q_InsHole").expect("linked parameter listed").clone();
+        let mut d = ParamsDialog::new();
+        let cols = redesign::column_order(&d);
+        let columns = redesign::columns(120.0, 60.0, cols);
+        let row_slice = [&hole];
+        let grid = ParamGrid {
+            app: &mut h.app,
+            d: &mut d,
+            rows: &row_slice,
+            salt: "link:",
+            columns: &columns,
+            right: 800.0,
+            live: Default::default(),
+            cols,
+        };
+        for cell in [NAME, UNIT, EXPRESSION, COMMENT] {
+            let shown = cols.iter().position(|c| *c == cell).expect("the column is shown");
+            assert_eq!(grid.kind(0, shown), Some(ui_kit::CellKind::ReadOnly), "column {cell}");
+        }
         // Typing into a linked row edits nothing.
         h.step(&json!({"click": {"handle": "param:Q_InsHole"}})).unwrap();
         h.frames(2);
