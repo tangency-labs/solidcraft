@@ -15,7 +15,7 @@ use super::curved::CurvedInput;
 use super::{Fill, FillStats, Refusal};
 
 /// What a fill was asked with, its answer, and its counts.
-type Kept = (Vec<u64>, core::result::Result<Fill, Refusal>, FillStats);
+type Kept = (Vec<u64>, Result<Fill, Refusal>, FillStats);
 
 std::thread_local! {
     /// The fills kept on this thread; `None` outside every [`KeptFills`].
@@ -114,8 +114,8 @@ fn bits(input: &CurvedInput<'_>) -> Vec<u64> {
 pub(super) fn kept_or(
     input: &CurvedInput<'_>,
     stats: &mut FillStats,
-    make: impl FnOnce(&mut FillStats) -> core::result::Result<Fill, Refusal>,
-) -> core::result::Result<Fill, Refusal> {
+    make: impl FnOnce(&mut FillStats) -> Result<Fill, Refusal>,
+) -> Result<Fill, Refusal> {
     if KEPT.with(|kept| kept.borrow().is_none()) {
         return make(stats);
     }
