@@ -894,8 +894,23 @@ The part as modelled, the move made before the hole was drilled, is built instea
 taken off, the hole filled (its mouth capped with the plane, the cap run into it), the faces
 moved and the rounds put back, and the hole drilled again along its own wall from its floor up
 past the plane's new place (`offset_faces/holes.rs`). Only a plain hole (one cylinder wall about
-an axis along the plane's normal, one flat floor) and only after the move as it stands refuses;
-that failing too, the first refusal stands.
+an axis along the plane's normal, one flat floor), none of whose own faces moves (drilled again it
+would stand as it was, `a_blind_hole_moved_with_its_plate_is_not_drilled_again_as_it_was`), and only
+after the move as it stands refuses; that failing too, the first refusal stands.
+
+**A hole the moved faces fill.** Faces moved out by d fill every hole and pocket among them that is
+no wider than 2d: the walls meet, and a bore of radius r ≤ d has no offset surface. The local
+operation keeps every face, so it refuses. The hole is taken off first and the faces that are left
+are moved (`offset/filled_holes.rs`, `fill_narrow_holes`); an outside shell of a plate with a screw
+hole narrower than twice its wall is built so. With B the body, H the hole and Bd the body grown by
+d, (B ∪ H)d = Bd where every point of H is within d of the hole's sides and H leaves the body only
+through its mouths. That is proved, not measured on the result: the hole is the faces reached
+across edges that are not convex, it opens only through inner loops of parallel planes and lies on
+the body's side of each, and it is either round about their normal with no vertex further than d
+from the axis, or between two planes square to them no more than 2d apart. All its faces move, and
+so does a face it opens on. A bore through a counterbore's floor goes first, then the counterbore.
+Only after the move as it stands refuses; anything not proved leaves that refusal
+(`a_hole_narrower_than_twice_the_move_is_filled`).
 
 **Drafts** (`offset/draft.rs`, `draft_surface`): a plane parallel to the pull turns about its
 line on the neutral plane until it makes the draft angle with the pull; a cone or cylinder about the

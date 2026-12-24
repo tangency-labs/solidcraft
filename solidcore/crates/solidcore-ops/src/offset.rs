@@ -35,6 +35,7 @@ use solidcore::offset::construction::extract_sheet::{
 };
 use solidcore::offset::construction::mitres::sheet_meets_sharply;
 use solidcore::offset::draft::{draft_surfaces, Draft, DraftRefusal};
+use solidcore::offset::filled_holes::fill_narrow_holes;
 use solidcore::offset::offset_executive::by_shell::{offset_by_shell, shell_by_shell};
 use solidcore::offset::offset_executive::closed_thicken::{
     orient_closed_sheet_outward, thicken_closed_symmetric,
@@ -850,7 +851,8 @@ pub fn shell_with_walls(
 /// The faces of the solid `body` with record indices `faces` (through `order`, its record's
 /// [`Order`]) moved `distance` along their outward normals (negative: inward): each gets its
 /// surface's offset and the faces around it are extended or trimmed to meet it; the tangent
-/// blends on them follow.
+/// blends on them follow. A hole or pocket among the faces that they fill as they move out (a bore
+/// moved by its radius or more) is gone.
 ///
 /// # Errors
 /// [`Error::Argument`] for a distance not finite, zero or past 1e6, no faces, an index past the
@@ -996,7 +998,34 @@ pub fn offset_faces_with(
                         },
                         None => false,
                     };
-                if !rings && !past_holes {
+                // (not upstream) holes and pockets the moved faces grow into and fill: the body
+                // with them filled moves in its place (`filled_holes`)
+                let filled = if cancelled || rings || past_holes {
+                    None
+                } else {
+                    match fill_narrow_holes(k, b, &picked, distance) {
+                        Ok(found) => found,
+                        Err(e) => return Ok(Err(status(e, &in_order(order)))),
+                    }
+                };
+                let grown = match filled {
+                    Some((mut filled, left)) => {
+                        let mut again = OffsetFacesExecutive::new();
+                        match again.offset_faces(k, &mut filled, &left, distance) {
+                            Ok(()) => {
+                                *b = filled;
+                                exec = again;
+                                true
+                            }
+                            Err(e) if e.is_cancelled() => {
+                                return Ok(Err(status(e, &in_order(order))))
+                            }
+                            Err(_) => false,
+                        }
+                    }
+                    None => false,
+                };
+                if !rings && !past_holes && !grown {
                     // (not upstream) an end of a uniform prism is built again from the prism's
                     // section, with no surfaces intersected: walls that meet at a few degrees
                     // cross too poorly for the general move's check

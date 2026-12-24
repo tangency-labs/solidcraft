@@ -15,7 +15,7 @@ use super::{
 };
 use crate::blend::{blend, Blend, Corners};
 use crate::session::{self, run};
-use crate::{make_box, make_cylinder, make_sphere, Body, Contract, Error, Order};
+use crate::{make_box, make_cone, make_cylinder, make_sphere, Body, Contract, Error, Order};
 use solidcore::math::det;
 
 fn all_fixes() {
@@ -3705,6 +3705,158 @@ fn a_feature_narrower_than_twice_the_wall_stays_solid_beside_an_open_face() {
     let before = volume(&b);
     assert!(shell(&b, &order(&b), &[top], -2.0).is_err());
     assert!(rel(volume(&b), before) < 1e-12);
+}
+
+/// A 40 × 30 × 10 plate with each of `tools` cut out of it.
+fn plate_less(tools: impl IntoIterator<Item = Body>) -> Body {
+    let plate = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
+    tools.into_iter().fold(plate, less)
+}
+
+/// Every face of a plate moved out by `t` fills a hole or a pocket no wider than `2 t`: its wall
+/// meets itself. What is left is the plate grown by `t` on every side, a block of six faces, with
+/// the wider holes and pockets grown narrower in it. The move was refused (`the surface of a face
+/// moved by 2 collapses onto its spine`), and with it an outside shell of the part; a blind hole
+/// was left standing at its old size, with no wall and no warning. Each part is moved as drawn,
+/// turned and far from the origin, and mirrored.
+#[test]
+fn a_hole_narrower_than_twice_the_move_is_filled() {
+    all_fixes();
+    let bore =
+        |x: f64, y: f64, r: f64, from: f64| make_cylinder([x, y, from], r, 10.0 - from).unwrap();
+    let pocket = || make_box([20.0, 10.0, 5.0], [10.0, 10.0, 5.0]).unwrap();
+    let slot = || make_box([5.0, 5.0, 5.0], [3.0, 20.0, 5.0]).unwrap();
+    let sink = || make_cone([10.0, 10.0, 4.0], 0.6, 1.25, 6.0).unwrap();
+    // the 10 × 10 pocket 5 deep moved by 2: 6 × 6, as deep as it was
+    let grown_pocket = 36.0 * 5.0;
+    // (the part, the move, the volume left out of the grown block, the faces)
+    let parts: [(&str, Body, f64, f64, usize); 10] = [
+        (
+            "a hole",
+            plate_less([bore(10.0, 10.0, 1.5, 0.0)]),
+            2.0,
+            0.0,
+            6,
+        ),
+        (
+            "a hole just closed",
+            plate_less([bore(10.0, 10.0, 1.5, 0.0)]),
+            1.5,
+            0.0,
+            6,
+        ),
+        (
+            "a blind hole",
+            plate_less([bore(10.0, 10.0, 1.5, 4.0)]),
+            2.0,
+            0.0,
+            6,
+        ),
+        (
+            "a stepped hole",
+            plate_less([bore(10.0, 10.0, 1.5, 0.0), bore(10.0, 10.0, 3.0, 6.0)]),
+            3.0,
+            0.0,
+            6,
+        ),
+        ("a slot", plate_less([slot()]), 2.0, 0.0, 6),
+        ("a tapered hole", plate_less([sink()]), 2.0, 0.0, 6),
+        (
+            "two holes",
+            plate_less([bore(10.0, 10.0, 1.5, 0.0), bore(30.0, 20.0, 1.0, 0.0)]),
+            2.0,
+            0.0,
+            6,
+        ),
+        (
+            "a hole beside a pocket",
+            plate_less([bore(10.0, 10.0, 1.5, 0.0), pocket()]),
+            2.0,
+            grown_pocket,
+            11,
+        ),
+        (
+            "a hole in a pocket's floor",
+            plate_less([pocket(), bore(25.0, 15.0, 1.5, 0.0)]),
+            2.0,
+            grown_pocket,
+            11,
+        ),
+        // a hole of radius 2.5 stays open, of radius 0.5 through the 14 mm
+        (
+            "a hole beside a wider one",
+            plate_less([bore(10.0, 10.0, 1.5, 0.0), bore(30.0, 20.0, 2.5, 0.0)]),
+            2.0,
+            PI * 0.25 * 14.0,
+            7,
+        ),
+    ];
+    let turned = [
+        [0.8, 0.6, 0.0, 0.0],
+        [-0.6, 0.8, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [900.0, -700.0, 500.0, 1.0],
+    ];
+    let mirrored = [
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    for (part, b, t, open, faces) in parts {
+        let want = (40.0 + 2.0 * t) * (30.0 + 2.0 * t) * (10.0 + 2.0 * t) - open;
+        for (pose, matrix) in [
+            ("as drawn", None),
+            ("turned", Some(turned)),
+            ("mirrored", Some(mirrored)),
+        ] {
+            let (b, o) = b.copy_with_order(&order(&b)).unwrap();
+            if let Some(m) = matrix {
+                b.transform(&m).unwrap();
+            }
+            let all: Vec<usize> = (0..o.faces.len()).collect();
+            offset_faces(&b, &o, &all, t).unwrap_or_else(|e| panic!("{part} {pose}: {e}"));
+            let got = volume(&b);
+            assert!(
+                rel(got, want) < 1e-9,
+                "{part} {pose}: volume {got}, want {want}"
+            );
+            assert_eq!(b.counts().unwrap()[0], faces, "{part} {pose}: faces");
+            assert!(
+                b.check(crate::CheckLevel::All).unwrap().is_valid(),
+                "{part} {pose}"
+            );
+        }
+    }
+}
+
+/// Only the plate's top and a blind hole's wall and floor moved out by more than the hole's radius:
+/// the hole is filled and the plate 2 mm thicker. It was drilled again where it had been, at its
+/// old size and down to its old floor. With the wall and floor left where they are, the hole does
+/// stay, 2 mm deeper.
+#[test]
+fn a_blind_hole_moved_with_its_plate_is_not_drilled_again_as_it_was() {
+    all_fixes();
+    let b = plate_less([make_cylinder([10.0, 10.0, 4.0], 1.5, 6.0).unwrap()]);
+    for (with_hole, want) in [
+        (true, 40.0 * 30.0 * 12.0),
+        (false, 40.0 * 30.0 * 12.0 - PI * 2.25 * 8.0),
+    ] {
+        let (b, o) = b.copy_with_order(&order(&b)).unwrap();
+        let mut picked = vec![face(&b, &o, |e| e.min.z > 9.0)];
+        if with_hole {
+            let in_hole = |e: &Extent3d| e.min.x > 5.0 && e.max.x < 15.0;
+            picked.push(face(&b, &o, |e| in_hole(e) && e.max.z > 9.0));
+            picked.push(face(&b, &o, |e| in_hole(e) && e.max.z < 5.0));
+        }
+        offset_faces(&b, &o, &picked, 2.0).unwrap();
+        let got = volume(&b);
+        assert!(
+            rel(got, want) < 1e-9,
+            "with the hole {with_hole}: volume {got}, want {want}"
+        );
+        assert!(b.check(crate::CheckLevel::All).unwrap().is_valid());
+    }
 }
 
 /// Three pins r 0.5, 2 high, on the top of the 30 x 20 x 10 block, shelled closed with a wall
