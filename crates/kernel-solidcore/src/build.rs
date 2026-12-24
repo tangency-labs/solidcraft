@@ -1994,8 +1994,7 @@ fn smlib_sweep(
     crate::smlib_sweeps::sweep(plane, &pieces, path, translate)
 }
 
-/// How far a path's polyline may lie from its curves (mm) ([`path_polyline`]): a rail given as one
-/// crosses a section up to this far from where its curve does.
+/// How far a path's polyline may lie from its curves (mm) ([`path_polyline`]).
 pub(crate) const PATH_CHORD: f64 = 1e-2;
 
 /// The path as a polyline: its first point, then each segment's points (within [`PATH_CHORD`]

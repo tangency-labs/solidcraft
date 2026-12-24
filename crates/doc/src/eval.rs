@@ -25556,10 +25556,11 @@ pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::Sw
                 let (_, ss) = mapped.iter().find(|(s, _)| *s == sketch).ok_or_else(|| DocError::Unknown(format!("rail sketch {sketch}")))?;
                 curves.push(PathCurve { ss: ss.clone(), id: id.to_string() });
             }
-            match path_points(&curves, start)? {
-                Some(path) => Ok(kernel::point_path_points(&path)),
-                None => Ok(kernel::path_polyline(&path_segments_at(&curves, start, None)?)?),
-            }
+            let path = match path_points(&curves, start)? {
+                Some(path) => path,
+                None => kernel::PointPath { pieces: vec![kernel::PointPiece::Spans(path_segments_at(&curves, start, None)?)] },
+            };
+            Ok(kernel::guide_rail_points(&path))
         })
         .collect()
 }

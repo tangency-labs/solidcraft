@@ -14,13 +14,14 @@
 use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel};
 use cad_geom::det::DetMath;
 use solidcore_record::brep;
-use solidcore_record::{MAX_BEZIER_DEGREE, Plane, Region2, Vec3};
+use solidcore_record::{MAX_BEZIER_DEGREE, Plane, Region2, Seg2, Vec3};
 use solidcraft_geom::bspline::{HPoint, segment};
 use solidcraft_geom::catmull_rom;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_api::op_values::SpaceLoftPoint;
 
 use crate::body::Body;
+use crate::build::PATH_CHORD;
 use crate::{KernelError, PathSeg, Result, SweepOptions};
 
 /// A sweep path through 3D sketch curves and its pieces: kernel-api's
@@ -47,11 +48,41 @@ pub fn piece_points(piece: &PointPiece) -> Vec<Vec3> {
         PointPiece::Spans(segs) => {
             let mut pts: Vec<Vec3> = segs.first().map(PathSeg::start).into_iter().collect();
             for s in segs {
-                pts.extend(s.points_after_start(1e-2));
+                pts.extend(s.points_after_start(PATH_CHORD));
             }
             pts
         }
     }
+}
+
+/// How many chords a guide rail's curve is followed in at least ([`guide_rail_points`]).
+const RAIL_CHORDS: usize = 4;
+
+/// A guide rail's points: [`point_path_points`], but each curve in at least [`RAIL_CHORDS`]
+/// chords. A rail is taken to meet a section as far off as its chords bulge from its curves, read
+/// from how the chords turn (`cad_geom::path::chord_bulges`), which a curve in one or two chords
+/// does not show.
+pub fn guide_rail_points(path: &PointPath) -> Vec<Vec3> {
+    let points = |piece: &PointPiece| {
+        let PointPiece::Spans(segs) = piece else { return piece_points(piece) };
+        let mut pts: Vec<Vec3> = segs.first().map(PathSeg::start).into_iter().collect();
+        for s in segs {
+            let after = s.points_after_start(PATH_CHORD);
+            if after.len() >= RAIL_CHORDS || is_line(s) {
+                pts.extend(after);
+            } else {
+                pts.extend((1..RAIL_CHORDS).filter_map(|i| s.along(i as f64 / RAIL_CHORDS as f64)).map(|(p, _)| p));
+                pts.push(s.end());
+            }
+        }
+        pts
+    };
+    chained(path, points)
+}
+
+/// Whether the segment is a line (a sketch line on its plane too).
+fn is_line(seg: &PathSeg) -> bool {
+    matches!(seg, PathSeg::Line { .. } | PathSeg::Curve { seg: Seg2::Line { .. }, .. })
 }
 
 /// The piece's exact segments in the direction of travel: a spline of three or more fit points
@@ -79,9 +110,14 @@ pub fn piece_spans(piece: &PointPiece) -> Result<Option<Vec<PathSeg>>> {
 /// The path as one polyline: the first piece's points, then each next piece's after its first
 /// (where the one before ended).
 pub fn point_path_points(path: &PointPath) -> Vec<Vec3> {
+    chained(path, piece_points)
+}
+
+/// The path's pieces, each as its `points`, end to end: each next piece's after its first.
+fn chained(path: &PointPath, points: impl Fn(&PointPiece) -> Vec<Vec3>) -> Vec<Vec3> {
     let mut chain: Vec<Vec3> = Vec::new();
     for p in &path.pieces {
-        let pts = piece_points(p);
+        let pts = points(p);
         if chain.is_empty() {
             chain = pts;
         } else {

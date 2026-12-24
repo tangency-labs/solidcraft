@@ -1173,8 +1173,9 @@ fn sections_alike_within_a_millionth_share_their_knots_and_build() {
 
 /// A solid loft of three closed splines along one rail drawn through each one's first point
 /// (#17241): a rail is followed along a polyline within 0.01 mm of its curve, so it crosses the
-/// middle section's plane up to that far from the point it was drawn through. Wherever in that
-/// reach it crosses, the section is met at that vertex: one wall and two ends, and one volume.
+/// middle section's plane up to that far from the point it was drawn through. Wherever near the
+/// vertex it crosses (within the 0.0076 mm a rail may be off a section of this loft), the section
+/// is met at that vertex: one wall and two ends, and one volume.
 /// Taken as an exact point beside the vertex, it left a piece 0.00009 mm long, and the loft came
 /// out as three walls, with its volume 0.2 % off, or was refused as no closed solid.
 #[test]
@@ -1202,10 +1203,10 @@ fn a_rail_a_little_beside_a_sections_vertex_builds_one_wall() {
     assert_eq!(exact.face_count(), 3);
     let (volume_exact, area) = (volume(&exact), measure(&exact).unwrap().area);
     // A rail drawn `beside` off moves the wall it leads by no more than that, so the volume moves
-    // by no more than `beside` times the area: 30 mm^3 at 0.009 mm. The wall in three pieces was
+    // by no more than `beside` times the area: 23 mm^3 at 0.007 mm. The wall in three pieces was
     // 50 mm^3 off.
     let mut wrong = Vec::new();
-    for beside in [-9e-3_f64, -3e-3, -1.1e-3, -5e-4, 5e-4, 1.1e-3, 3e-3, 9e-3] {
+    for beside in [-7e-3_f64, -3e-3, -1.1e-3, -5e-4, 5e-4, 1.1e-3, 3e-3, 7e-3] {
         let b = built(beside);
         let (moved, most) = ((volume(&b) - volume_exact).abs(), beside.abs() * area);
         if b.face_count() != 3 || moved > most {
@@ -1255,6 +1256,102 @@ fn a_small_loft_follows_its_arc_rail() {
     // 0.108 mm: the ring's 0.1 mm and what the polyline runs inside the arc there.
     let beside = built(0.1, 52.0, 1.0).unwrap_err();
     assert!(beside.to_string().contains("crosses section 2's plane 0.108 mm from its curves"), "{beside}");
+}
+
+/// A straight rail is the line itself, not a polyline 0.01 mm off some curve: on a loft 1 mm tall
+/// one drawn 0.005 mm beside its sections is refused, planar sections and 3D ones alike, where it
+/// used to be moved onto them. On the sections it builds: the 2 x 2 x 1 block, and the ruled sheet
+/// between two alike 3D curves. A rail of two lines with a corner on the middle section is exact on
+/// both sides of the corner.
+#[test]
+fn a_straight_rail_beside_a_small_section_is_refused() {
+    use crate::{PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
+
+    let up = |x: f64| vec![Vec3::new(x, 0.0, 0.0), Vec3::new(x, 0.0, 1.0)];
+    let block = |rail: Vec<Vec3>| loft_with_rails(&[(at(0.0), square(1.0)), (at(1.0), square(1.0))], &[rail], RailFit::Scale);
+    let volume = measure(&block(up(1.0)).unwrap()).unwrap().volume;
+    assert!((volume - 4.0).abs() < 1e-6, "volume {volume}");
+    for (x, off) in [(1.005, "0.005"), (1.009, "0.009")] {
+        let beside = block(up(x)).unwrap_err().to_string();
+        assert!(beside.contains(&format!("crosses section 1's plane {off} mm from its curves")), "{x}: {beside}");
+    }
+    // Out to 1.5 half way up and back, the middle square as wide as the rail or 0.01 off it.
+    let bent = |half: f64| {
+        let rail = vec![Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.5, 0.0, 0.5), Vec3::new(1.0, 0.0, 1.0)];
+        loft_with_rails(&[(at(0.0), square(1.0)), (at(0.5), square(half)), (at(1.0), square(1.0))], &[rail], RailFit::Scale)
+    };
+    assert!(bent(1.5).is_ok(), "{:?}", bent(1.5).err());
+    for half in [1.495, 1.505] {
+        let beside = bent(half).unwrap_err().to_string();
+        assert!(beside.contains("crosses section 2's plane 0.005 mm from its curves"), "{half}: {beside}");
+    }
+
+    let curve = |z: f64| {
+        let fit = [(-0.8, 0.0, 0.0), (-0.4, 0.02, 0.06), (0.0, 0.0, 0.08), (0.4, -0.02, 0.06), (0.8, 0.0, 0.0)];
+        let fit = fit.iter().map(|&(x, along, y)| Vec3::new(x, y, z + along)).collect();
+        SpaceLoftSection::Space(PointPath { pieces: vec![PointPiece::Spline { fit, reversed: false }] })
+    };
+    let sheet = |x: f64| loft_sheet_space_with_rails(&[curve(0.0), curve(1.0)], &[up(x)], RailFit::Scale);
+    let area = measure(&sheet(0.8).unwrap()).unwrap().area;
+    assert!(area > 1.6 && area < 1.7, "area {area}");
+    let beside = sheet(0.805).unwrap_err().to_string();
+    assert!(beside.contains("does not reach section 1"), "{beside}");
+}
+
+/// A quarter turn of a quadrilateral about the Z axis along a whole circle round it, which crosses
+/// both sections half way along a chord of its polyline, 0.01 mm inside the circle the sections
+/// touch: a closed rail is opened on the first section with the same allowance as it meets the
+/// others, 30 mm wide or 7 (#17241). It was refused, "a guide rail does not reach section 1". The
+/// loft is the one along the quarter circle from section to section.
+#[test]
+fn a_small_loft_follows_a_closed_rail() {
+    for s in [1.0, 0.25] {
+        let ring = |x: Vec3| {
+            let corners = [[2.0, 0.0], [5.0, 0.0], [25.0, 8.0], [25.0, 10.0]].map(|[x, y]| Vec2::new(x, y) * s);
+            (Plane { origin: Vec3::ZERO, x, y: Vec3::Z }, Loop2::polygon(&corners))
+        };
+        let sections = [ring(Vec3::X * -1.0), ring(Vec3::Y)];
+        // Clockwise from `from` round by `angle`, both in turns.
+        let arc = |from: f64, angle: f64| {
+            let a = Vec3::new((2.0 * PI * from).det_cos(), (2.0 * PI * from).det_sin(), 0.0) * (2.0 * s);
+            let arc = crate::PathSeg::Arc { a, center: Vec3::ZERO, axis: Vec3::Z * -1.0, angle: 2.0 * PI * angle };
+            crate::path_polyline(&[arc]).unwrap()
+        };
+        let volume = |rail: Vec<Vec3>| measure(&loft_with_rails(&sections, &[rail], RailFit::Scale).unwrap()).unwrap().volume;
+        let chords = arc(0.0, 1.0).len() - 1;
+        assert_eq!(chords % 4, 0, "{s}: {chords} chords");
+        let quarter = volume(arc(0.5, 0.25));
+        let whole = volume(arc(0.5 / chords as f64, 1.0));
+        assert!(quarter > 0.0 && close(whole, quarter, 0.03), "{s}: {whole} along the circle, {quarter} along its quarter");
+    }
+}
+
+/// Rails that bend less than their polyline shows, drawn exactly through the middle of three
+/// sections of a loft 1 mm tall (#17241): an arc 0.01 mm deep, which one chord follows, and an
+/// S-shaped curve whose two chords are one straight line, 0.004 mm off it at a quarter of its
+/// height. Both were refused, "crosses section 2's plane"; in four chords or more
+/// ([`crate::guide_rail_points`]) they meet the section, and a line is still one chord.
+#[test]
+fn a_small_loft_follows_a_rail_that_hardly_bends() {
+    use crate::{PathSeg, PointPath, PointPiece, SpaceBezier, guide_rail_points};
+
+    let points = |s: PathSeg| guide_rail_points(&PointPath { pieces: vec![PointPiece::Spans(vec![s])] });
+    let (low, high) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 1.0));
+    assert_eq!(points(PathSeg::Line { a: low, b: high }), [low, high]);
+    // Through (1.01, 0, 0.5): the radius r of a bow 0.01 deep over a chord 1 long.
+    let r = (0.25 + 1e-4) / 0.02;
+    let arc = PathSeg::Arc { a: low, center: Vec3::new(1.01 - r, 0.0, 0.5), axis: Vec3::Y * -1.0, angle: 2.0 * (0.5 / r).det_asin() };
+    assert!(arc.end().dist(high) < 1e-9, "{:?}", arc.end());
+    assert_eq!(arc.points_after_start(0.0101).len(), 1);
+    // x = 1 + 0.045 t (1 - t) (1 - 2 t) at z = t.
+    let s = SpaceBezier::cubic([low, Vec3::new(1.015, 0.0, 1.0 / 3.0), Vec3::new(0.985, 0.0, 2.0 / 3.0), high]).unwrap();
+    assert_eq!(s.polyline(0.01).len(), 2);
+    for (what, rail, z, half) in [("arc", arc, 0.5, 1.01), ("S", PathSeg::Bezier(s), 0.25, 1.004_218_75)] {
+        let sections = [(at(0.0), square(1.0)), (at(z), square(half)), (at(1.0), square(1.0))];
+        let b = loft_with_rails(&sections, &[points(rail)], RailFit::Scale).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let volume = measure(&b).unwrap().volume;
+        assert!(close(volume, 4.0, 0.03) && volume > 4.0, "{what}: volume {volume}");
+    }
 }
 
 /// Two cubics meeting tangent at the origin of a section plane, along the direction `ang` in it,
