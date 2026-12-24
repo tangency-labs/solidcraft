@@ -691,8 +691,9 @@ fn built_in_themes_read_and_differ_from_their_base() {
     }
 }
 
-/// #30991: the text of an error message reads on its tinted box in Dark, Light and every built-in
-/// theme file, for every colour vision setting. A red that already reads stays as authored.
+/// #30991: the text of an error message reads on its tinted box, and without a box on the dialog
+/// body and in the larger cell editor, in Dark, Light and every built-in theme file, for every
+/// colour vision setting. A red that already reads stays as authored.
 #[test]
 fn error_text_reads_on_its_box_in_every_theme() {
     crate::test_support::host_data();
@@ -703,9 +704,15 @@ fn error_text_reads_on_its_box_in_every_theme() {
     let mut lifted = Vec::new();
     for (name, t) in own.chain(files) {
         let body = t.dialog_body.to_opaque();
-        assert!(solidcraft_theme::contrast_ratio(t.error_report_ink(), body) >= 4.5, "{name}: error report on dialog body");
-        if solidcraft_theme::contrast_ratio(t.form_error, body) >= 4.5 {
-            assert_eq!(t.error_report_ink(), t.form_error, "{name}: a readable report keeps its red");
+        let popup = t.control_fill.to_opaque();
+        for (place, ground, ink) in
+            [("dialog body", body, t.error_report_ink()), ("larger cell editor", popup, t.error_report_ink_over(t.control_fill))]
+        {
+            let ratio = |ink| solidcraft_theme::contrast_ratio(ink, ground);
+            assert!(ratio(ink) >= 4.5, "{name}: error report on the {place} is {:.2}", ratio(ink));
+            if ratio(t.form_error) >= 4.5 {
+                assert_eq!(ink, t.form_error, "{name}: a readable report on the {place} keeps its red");
+            }
         }
         let ground = solidcraft_theme::composite(t.form_error_fill, body);
         let ratio = |ink| solidcraft_theme::contrast_ratio(ink, ground);

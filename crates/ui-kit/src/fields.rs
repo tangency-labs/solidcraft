@@ -2288,10 +2288,11 @@ pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &st
                 publish(ui, &response, egui::Role::TextInput);
                 let (text, error) = note;
                 if !text.is_empty() {
+                    let ink = if error { t.error_report_ink_over(t.control_fill) } else { t.form_dim };
                     ui.add_space(t.space_2);
                     ui.horizontal(|ui| {
                         ui.add_space(inset);
-                        ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(if error { t.form_error } else { t.form_dim })).wrap());
+                        ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(ink)).wrap());
                     });
                     ui.add_space(t.space_2);
                 }

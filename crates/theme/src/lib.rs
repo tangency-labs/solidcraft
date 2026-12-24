@@ -1537,7 +1537,12 @@ impl Tokens {
 
     /// Error reports sit directly on the dialog body, without the tinted box.
     pub fn error_report_ink(&self) -> Color32 {
-        readable_ink(self.form_error, self.form_ink, &[self.dialog_body])
+        self.error_report_ink_over(self.dialog_body)
+    }
+
+    /// [`Self::error_report_ink`] for error text painted straight on `background` instead.
+    pub fn error_report_ink_over(&self, background: Color32) -> Color32 {
+        readable_ink(self.form_error, self.form_ink, &[background])
     }
 
     /// Default for theme files that omit card_fill; built-in palettes retain their glass overlays.
