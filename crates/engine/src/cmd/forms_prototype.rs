@@ -1428,8 +1428,8 @@ fn edit_with_mode(s: &mut Session, p: &Value, retained: bool) -> Result<Value> {
     let mut definition = definition.as_ref().clone();
     let mut pipe_segments = Vec::new();
     if let Some(pipe) = &definition.pipe {
-        let (state, _) = pipe::state(s, feature.component, Some(feature.id))?;
-        let model = crate::doc::forms::SourceModel::new(&s.doc, feature.component, &state);
+        let (state, _, unframed) = pipe::state(s, feature.component, Some(feature.id))?;
+        let model = crate::doc::forms::SourceModel::new(&s.doc, feature.component, &state, &unframed);
         if pipe.follow_path {
             let built = pipe.rebuild(&model)?;
             definition.cage = built.cage;

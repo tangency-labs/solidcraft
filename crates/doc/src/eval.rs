@@ -6826,6 +6826,15 @@ impl PlacementReads {
         !self.all && self.components.is_empty() && self.paths.is_empty() && self.placed.is_empty() && self.bodies.is_empty()
     }
 
+    /// An edge on one occurrence (`GeoRef::PlacedEdge`): that placement, and the one it was
+    /// picked in when it was not the feature's.
+    fn placed_edge(&mut self, path: &[u64], author_path: &[u64]) {
+        self.paths.push(path.to_vec());
+        if !author_path.is_empty() {
+            self.paths.push(author_path.to_vec());
+        }
+    }
+
     /// A body's complete placement in the feature's input state, including its offset. Later
     /// transfers do not change where an earlier feature read it.
     fn placed_body(&mut self, st: Option<&ModelState>, name: &str) {
@@ -7097,12 +7106,7 @@ impl PlacementReads {
             },
             G::Snap { of, .. } => self.geo_with_anchor(doc, comp, st, of, h, has_captured),
             // An edge on one occurrence reads that placement (and the one it was authored in).
-            G::PlacedEdge { path, author_path, .. } => {
-                self.paths.push(path.clone());
-                if !author_path.is_empty() {
-                    self.paths.push(author_path.clone());
-                }
-            }
+            G::PlacedEdge { path, author_path, .. } => self.placed_edge(path, author_path),
             G::Vertex { .. } | G::Edge { .. } | G::Face { .. } => {
                 self.all = true;
                 if comp == 0 {
@@ -9636,9 +9640,8 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 .map(|c| doc.feature(c.feature).map_or(0, |feature| feature.component)),
             AxisRef::SketchLine { sketch: Some(sketch), .. } => doc.feature(*sketch).map(|s| s.component),
             AxisRef::Model { geo: crate::construct::GeoRef::PlacedEdge { path, author_path, .. } } => {
-                reads.paths.push(path.clone());
+                reads.placed_edge(path, author_path);
                 if !author_path.is_empty() {
-                    reads.paths.push(author_path.clone());
                     frame = path_frame(doc, author_path);
                 }
                 // The edge direction is oriented in the world before it enters the Coil's frame.
@@ -10133,9 +10136,21 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 }
                 // An edge or face a Form Revolve turns about is found in the world, as a Coil's
                 // is: wherever its body is placed, by a move or a joint, and in any copy of it.
-                if let Some(AxisRef::Model { geo: crate::construct::GeoRef::Edge { .. } | crate::construct::GeoRef::Face { .. } }) = pipe.axis() {
-                    reads.all = true;
-                    reads.unlisted = true;
+                match pipe.axis() {
+                    Some(AxisRef::Model { geo: crate::construct::GeoRef::Edge { .. } | crate::construct::GeoRef::Face { .. } }) => {
+                        reads.all = true;
+                        reads.unlisted = true;
+                    }
+                    // An edge of one placement is found where that placement puts its body, and
+                    // oriented in the world before it enters the Form's frame, as a Coil's is: a
+                    // Form of CAD edges turns right-handed about it.
+                    Some(AxisRef::Model { geo: crate::construct::GeoRef::PlacedEdge { path, author_path, .. } }) => {
+                        reads.placed_edge(path, author_path);
+                        if f.component != 0 {
+                            reads.components.insert(0);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -19225,7 +19240,7 @@ fn axis_in_space(
 /// profile of CAD edges or 3D sketch curves has no such sketch and takes an axis given in space
 /// ([`axis_in_space`]).
 pub(crate) fn form_revolve_axis(model: &crate::forms::SourceModel<'_>, drawn: Option<&SolvedSketch>, axis: &AxisRef) -> Result<(Vec3, Vec3)> {
-    let crate::forms::SourceModel { doc, component, state, values } = *model;
+    let crate::forms::SourceModel { doc, component, state, values, unframed } = *model;
     // Only the origin of a stated line is read with the values.
     let own = match (values, axis) {
         (None, AxisRef::Line { .. }) => doc.evaluation_values(),
@@ -19233,14 +19248,20 @@ pub(crate) fn form_revolve_axis(model: &crate::forms::SourceModel<'_>, drawn: Op
     };
     let vals = values.unwrap_or(&own);
     let construct = |id| construction_axis_unreversed_in(doc, state, id, component);
-    // The source model is in the Form's frame, its sketches with it.
+    // The source model is in the Form's frame, its sketches with it. An edge of one placement
+    // is found on its body as evaluated and placed by that placement into the Form's frame
+    // (`model_axis_in`), as a Coil's is: in the source model it stands placed already.
     let sketch_line = |owner: u64, curve: &str| sketch_line_world(require_sketch(doc, state, owner, "sketch")?, curve);
+    let axis_state = match axis {
+        AxisRef::Model { geo: crate::construct::GeoRef::PlacedEdge { .. } } => unframed,
+        _ => state,
+    };
     match drawn {
         Some(ss) => {
-            let (o, d) = revolve_axis(Some(doc), component, vals, ss, axis, state, &construct, &sketch_line)?;
+            let (o, d) = revolve_axis(Some(doc), component, vals, ss, axis, axis_state, &construct, &sketch_line)?;
             Ok((ss.plane.to_world(o), ss.plane.dir_to_world(d)))
         }
-        None => axis_in_space(Some(doc), component, vals, axis, state, &construct, &sketch_line),
+        None => axis_in_space(Some(doc), component, vals, axis, axis_state, &construct, &sketch_line),
     }
 }
 
@@ -22293,7 +22314,7 @@ fn form_tool(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &M
     };
     let mut resolved = std::borrow::Cow::Borrowed(definition.as_ref());
     if let Some(pipe) = &definition.pipe {
-        let model = crate::forms::SourceModel { doc, component: f.component, state: &source, values: Some(vals) };
+        let model = crate::forms::SourceModel { doc, component: f.component, state: &source, values: Some(vals), unframed: st };
         let cage = pipe.recompute(&definition.cage, &model)?;
         resolved.to_mut().cage = cage;
     }
