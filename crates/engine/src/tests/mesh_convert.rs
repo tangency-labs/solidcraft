@@ -774,6 +774,187 @@ fn reconstruct_rebuilds_a_meshed_cone_on_a_cone() {
     assert!(s.model.state().bodies[0].body.is_mesh());
 }
 
+/// The volume of a block `w` by `d` at its foot and `h` high, its four sides leaning in by `lean`
+/// from upright, with its four slanted edges and its four top edges rounded by `r`.
+///
+/// By hand, from the sharp block (the integral of `(w - 2zT)(d - 2zT)` over its height, `T` the
+/// lean's tangent), less what a ball rolling inside it never reaches:
+/// - along an edge whose faces' normals are `n` apart, the kite between the edge and the two lines
+///   the ball touches less the ball's sector: `r^2 (tan(n/2) - n/2)` square to the edge. A top edge
+///   has it between its two corners' ball centres; a slanted one from a centre to the foot, which
+///   cuts it aslant, so its length is taken where the section's centroid is (Pappus);
+/// - at a corner, the box its three faces and the three planes through the ball's centre square to
+///   its edges bound (cones from the centre, `r` high, on right triangles `r tan(n/2)` by the edge's
+///   part `l`), less the ball's sector over the three normals (`r^3/3` times their solid angle).
+fn rounded_tapered_block(w: f64, d: f64, h: f64, lean: f64, r: f64) -> f64 {
+    let (sin, cos, t) = (lean.det_sin(), lean.det_cos(), lean.det_tan());
+    let sharp = w * d * h - (w + d) * t * h * h + 4. / 3. * t * t * h.det_powi(3);
+    // the normals: a side's from the top's, and a side's from the next side's
+    let (top, slant) = (sin.det_acos(), (sin * sin).det_acos());
+    let section = |n: f64| r * r * ((n / 2.).det_tan() - n / 2.);
+    // the ball's centre from the corner, along each top edge and down
+    let along = r * (1. - sin) / cos;
+    // a slanted edge falls `down` for each unit of its length
+    let down = 1. / (1. + 2. * t * t).sqrt();
+    // the centre lies `along` in from both sides, against the way the edge leans out
+    let edge_part = (r - 2. * along * t) * down;
+    let solid_angle = 2. * (cos * cos).det_atan2((1. + sin) * (1. + sin));
+    let corner = r / 3. * (2. * r * (top / 2.).det_tan() * along + r * (slant / 2.).det_tan() * edge_part) - r.det_powi(3) / 3. * solid_angle;
+    let tops = section(top) * 2. * (w + d - 4. * h * t - 4. * along);
+    // the slanted section's centroid from the ball's centre, on the line halfway between the normals
+    let half = slant / 2.;
+    let (kite, sector) = (r * r * half.det_tan(), r * r * half);
+    let out = (kite * (r * half.det_cos() + r / half.det_cos()) / 3. - sector * 2. * r * half.det_sin() / (3. * half)) / (kite - sector);
+    // that line rises by the two normals' heights over their sum's length, 2 cos(half)
+    let length = (h - r + out * sin / half.det_cos()) / down;
+    sharp - tops - 4. * corner - 4. * section(slant) * length
+}
+
+/// For a failure: each edge, ending within 0.01 mm of where it starts, of a face of `body` left without triangles
+/// (where two corners were not joined), as its faces, its number of points, and its first, middle and last ones.
+fn short_edges_of_unmeshed_faces(body: &solidcraft_kernel::Body) -> String {
+    let chord = solidcraft_kernel::MeshTolerance::chord((body.size() * 0.01).clamp(1e-3, 1.0));
+    let meshed = match body.mesh(&chord) {
+        Ok(mesh) => mesh.tri_face,
+        Err(error) => return format!("; no mesh: {error}"),
+    };
+    let short: Vec<_> = body
+        .edge_faces_and_points()
+        .into_iter()
+        .filter(|(of, points)| of.iter().any(|f| !meshed.contains(f)) && points.first().zip(points.last()).is_some_and(|(&a, &b)| a.dist(b) < 0.01))
+        .map(|(of, points)| (of, points.len(), points.first().copied(), points.get(points.len() / 2).copied(), points.last().copied()))
+        .collect();
+    format!("; {short:?}")
+}
+
+/// #36883: a plate with two rounded, tapered blocks, saved as STL, comes back from Reconstruct as
+/// the part it was, and that solid saves as STL again. The round of each corner touches the
+/// block's flat top just where a sphere with an upright axis has its pole, and two of its three
+/// edges leave that point along its meridians, one down its seam: Reconstruct gave every sphere
+/// that axis, and the solid was refused, or passed and could not be meshed.
+#[test]
+fn reconstruct_rebuilds_rounded_tapered_blocks_whose_corner_balls_touch_the_top() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Plate"}));
+    run(&mut s, "sketch.line", json!({"points":[[-45,-25],[45,-25],[45,25],[-45,25]],"closed":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Plate","distance":3,"body_name":"Part"}));
+    let (h, r, lean) = (13.8, 5., 10f64.to_radians());
+    let (half, full) = (h / 2. * lean.det_tan(), h * lean.det_tan());
+    for (name, x0, x1) in [("Left", -42., -22.), ("Right", 4., 24.)] {
+        run(&mut s, "sketch.create", json!({"plane":"XY","offset":3,"name":name}));
+        run(&mut s, "sketch.line", json!({"points":[[x0,-22],[x1,-22],[x1,22],[x0,22]],"closed":true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch":name,"distance":h,"taper":-10,"operation":"join"}));
+        let (z, top, x) = (3. + h / 2., 3. + h, (x0 + x1) / 2.);
+        let edges = json!([
+            [x0 + half, half - 22., z],
+            [x0 + half, 22. - half, z],
+            [x1 - half, half - 22., z],
+            [x1 - half, 22. - half, z],
+            [x0 + full, 0, top],
+            [x1 - full, 0, top],
+            [x, full - 22., top],
+            [x, 22. - full, top]
+        ]);
+        run(&mut s, "solid.fillet", json!({"edges":edges,"radius":r}));
+    }
+    let exact = 90. * 50. * 3. + 2. * rounded_tapered_block(20., 44., h, lean, r);
+    let path = std::env::temp_dir().join(format!("solidcraft-mesh-rounded-blocks-{}.stl", std::process::id()));
+    run(&mut s, "file.save_mesh", json!({"path":path}));
+    run(&mut s, "doc.open", json!({"path":path}));
+    let name = s.model.state().bodies[0].name.clone();
+    let mesh = s.doc.to_json();
+    for tolerance in ["0.05 mm", "0.01 mm", "0.001 mm"] {
+        let mut s = Session::new(Document::from_json(&mesh).unwrap());
+        run(&mut s, "mesh.convert", json!({"body":name,"tolerance":tolerance,"method":"reconstruct"}));
+        {
+            let state = s.model.state();
+            let solid = &state.bodies[0].body;
+            assert!(!solid.is_mesh() && solid.validity().is_empty(), "{tolerance}: {:?}{}", solid.validity(), short_edges_of_unmeshed_faces(solid));
+            let measured = solidcraft_kernel::measure(solid).unwrap();
+            let count = |kind: &str| measured.merged.face_types.get(kind).copied().unwrap_or(0);
+            // the plate's six planes and each block's four sides and top; its eight rounded edges;
+            // its four corners
+            assert_eq!((count("plane"), count("cylinder"), count("sphere")), (16, 16, 8), "{tolerance}: {:?}", measured.merged.face_types);
+            assert!((measured.volume - exact).abs() < 1e-4 * exact, "{tolerance}: volume {}, the part's {exact}", measured.volume);
+        }
+        run(&mut s, "file.save_mesh", json!({"path":path}));
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+/// The volume of the ball of radius `r` about the origin where x, y and z are at least `from`,
+/// summed over thin columns along y.
+#[allow(clippy::disallowed_methods, reason = "a test's own expected value")]
+fn ball_corner(r: f64, from: [f64; 3]) -> f64 {
+    let n = 1500_u32;
+    let (x0, z0) = (from[0].max(-r), from[2].max(-r));
+    let (dx, dz) = ((r - x0) / f64::from(n), (r - z0) / f64::from(n));
+    let mut sum = 0.;
+    for i in 0..n {
+        let x = x0 + (f64::from(i) + 0.5) * dx;
+        for k in 0..n {
+            let z = z0 + (f64::from(k) + 0.5) * dz;
+            let half = (r * r - x * x - z * z).max(0.).sqrt();
+            sum += (half - from[1].max(-half)).max(0.);
+        }
+    }
+    sum * dx * dz
+}
+
+/// A ball cut by two blocks, saved as STL, comes back from Reconstruct. Its one round face is
+/// more than a cap, and a sphere turned towards the face's middle would have its seam beside an
+/// edge ("suspicious Edge near seam"); the upright sphere holds it. The cubes, of side 32 from
+/// (0.9, 0, 1.7) and (-16, 0.9, 2.6), take from the ball the parts past those corners, less the
+/// part past both, from (0.9, 0.9, 2.6).
+#[test]
+fn reconstruct_rebuilds_a_ball_cut_by_two_blocks() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center":[0,0,0],"radius":5.4,"body_name":"Ball"}));
+    for corner in [[0.9, 0., 1.7], [-16., 0.9, 2.6]] {
+        run(&mut s, "solid.box", json!({"corner":corner,"length":32,"width":32,"height":32,"operation":"cut"}));
+    }
+    let r: f64 = 5.4;
+    let exact = 4. / 3. * std::f64::consts::PI * r.det_powi(3) - ball_corner(r, [0.9, 0., 1.7]) - ball_corner(r, [-16., 0.9, 2.6])
+        + ball_corner(r, [0.9, 0.9, 2.6]);
+    let path = std::env::temp_dir().join(format!("solidcraft-mesh-cut-ball-{}.stl", std::process::id()));
+    run(&mut s, "file.save_mesh", json!({"path":path}));
+    run(&mut s, "doc.open", json!({"path":path}));
+    let name = s.model.state().bodies[0].name.clone();
+    run(&mut s, "mesh.convert", json!({"body":name,"tolerance":"0.05 mm","method":"reconstruct"}));
+    {
+        let state = s.model.state();
+        let solid = &state.bodies[0].body;
+        assert!(!solid.is_mesh() && solid.validity().is_empty(), "{:?}", solid.validity());
+        let volume = solidcraft_kernel::measure(solid).unwrap().volume;
+        assert!((volume - exact).abs() < 1e-3 * exact, "volume {volume}, the part's {exact}");
+    }
+    run(&mut s, "file.save_mesh", json!({"path":path}));
+    std::fs::remove_file(path).unwrap();
+}
+
+/// `reconstruct-rounded-blocks-0.69.0.sc` is the part above as a coarse mesh (chords 0.1 mm off),
+/// converted with Reconstruct at 0.01 mm and saved by SolidCraft 0.69.0, which built it. The
+/// exchange family has pending result versions, so the saved conversion is rebuilt once on open.
+/// It is the same part both ways, so the open says nothing and leaves nothing unsaved.
+#[test]
+fn rounded_tapered_blocks_reconstructed_by_0_69_0_reopen_as_the_same_part() {
+    let exact = 90. * 50. * 3. + 2. * rounded_tapered_block(20., 44., 13.8, 10f64.to_radians(), 5.);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/reconstruct-rounded-blocks-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let part = |s: &mut Session, what: &str| {
+        let m = run(s, "inspect.measure", json!({}));
+        let (volume, faces) = (m["bodies"][0]["volume_mm3"].as_f64().unwrap(), m["bodies"][0]["faces"].as_u64().unwrap());
+        assert!((volume - exact).abs() < 1e-4 * exact && faces == 40, "{what}: {volume} with {faces} faces, the part's {exact} with 40");
+    };
+    run(&mut opened, "doc.open", json!({"path":path}));
+    part(&mut opened, "shown as 0.69.0 saved it");
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty() && !opened.is_dirty(), "the same part: {said:?}");
+    part(&mut opened, "rebuilt");
+}
+
 /// #784: STL is closed as written where faces meet (a fillet, a bored hole): every edge of the
 /// file, keyed by its exact f32 ends, is shared by exactly two triangles, as in 3MF.
 #[test]
