@@ -381,10 +381,19 @@ fn name_before_the_clash(k: &KeptBody, saved: &solidcraft_doc::SavedModel) -> St
     then.map(|b| b.name.clone()).unwrap_or_else(|| if numbered() { k.rebuilt.clone() } else { k.body.clone() })
 }
 
+/// Whether anything in `doc`, its drawings included, still names the feature `id`, which is gone: a
+/// drawing's dimension on an edge of the body it made ([`use_rebuilt`] moves none of those).
+fn still_named(doc: &Document, id: u64) -> bool {
+    let Ok(text) = serde_json::to_string(doc) else { return true };
+    let after = |mark: &str, ends: fn(char) -> bool| text.split(mark).skip(1).any(|rest| rest.starts_with(ends));
+    after(&format!("F{id}"), |c| c == ':')
+        || ["origin_feature", "feature"].iter().any(|key| after(&format!("\"{key}\":{id}"), |c| !c.is_ascii_digit()))
+}
+
 /// Leave one body of each pair [`built_again`] finds in the design `s` just opened and rebuilt. A
 /// rebuilt body of the same shape as the saved one is used, and what was put on the saved one since
-/// moves to it. Where the shapes differ, or later work would fail on the rebuilt one, the saved body
-/// stays and hides it, as for any body that came out differently. Undo gives both back. Returns what
+/// moves to it. Where the shapes differ, or later work would fail on the rebuilt one or lose what it
+/// is on (a drawing's dimension), the saved body stays and hides it, as for any body that came out differently. Undo gives both back. Returns what
 /// to say.
 pub(super) fn settle_built_again(s: &mut Session, saved: &solidcraft_doc::SavedModel) -> Vec<String> {
     let again = built_again(&s.doc, &s.model, saved);
@@ -424,7 +433,7 @@ pub(super) fn settle_built_again(s: &mut Session, saved: &solidcraft_doc::SavedM
             let (doc, kept) = (s.doc.clone(), s.kept_as_saved());
             let shown = shown_name(&kept, &k).to_string();
             let used = use_rebuilt(s, &json!({ "bodies": [shown] }));
-            if used.is_ok_and(|reply| reply.get("failing").is_none_or(Value::is_null)) {
+            if used.is_ok_and(|reply| reply.get("failing").is_none_or(Value::is_null)) && !still_named(&s.doc, k.base) {
                 said.push(format!(
                     "{by} builds {} again, which the version that saved this design last could not: the copy it kept, {base}, is left out",
                     k.body

@@ -1164,7 +1164,7 @@ fn a_design_that_went_through_0_69_2_has_its_form_body_once() {
             assert!(now.len() == 1 && now[0].0 == name && (now[0].1 - 6282.547).abs() < 0.01, "{now:?}: {said}");
             let low = s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["bbox"]["min"][2].as_f64().unwrap();
             assert!((low - bottom).abs() < 1e-6, "{file}: {low}");
-            assert!(s.doc.find_feature("Body1 Saved Model").is_none() && said.contains("Form1 builds Body1 again"), "{said}");
+            assert!(s.doc.find_feature("Body1 Saved Model").is_none() && said.contains(&format!("Form1 builds {name} again")), "{said}");
             // Saved and opened again: still one, with nothing more to say.
             let again = dir.path().join(format!("again-{file}"));
             s.execute("file.save", &json!({"path": again})).unwrap();
@@ -1191,4 +1191,29 @@ fn a_kept_model_with_the_body_twice_is_not_taken() {
     let mut one = Session::default();
     one.execute("doc.open", &json!({"path": path})).unwrap();
     assert!(!super::kept_body::holds_both(&one.doc, &one.model.saved(&one.doc).unwrap()));
+}
+
+/// A drawing the older version made of its copy keeps its dimensions: the copy stays, and hides the
+/// rebuilt body.
+#[test]
+fn a_drawing_of_an_older_versions_copy_keeps_its_dimension() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = std::cell::RefCell::new(Value::Null);
+    let path = saved_by_a_version_that_cant_read_it(dir.path(), 30.0, |s| {
+        s.execute("drawing.create", &json!({})).unwrap();
+        let view = s.execute("drawing.view.base", &json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1"})).unwrap()["view"].clone();
+        let kind = json!({"linear": {"a": [0, 0, 0], "b": [10, 0, 0], "direction": "horizontal"}});
+        *id.borrow_mut() = s.execute("drawing.dimension.add", &json!({"view": view, "kind": kind})).unwrap()["dimension"].clone();
+    });
+    let dimension = json!({"dimension": *id.borrow()});
+    for (mut s, said) in opened_both_ways(&path) {
+        let now = volumes(&s);
+        assert!(now.len() == 1 && now[0].0 == "Block" && (now[0].1 - 6000.0).abs() < 1e-6, "{now:?}: {said}");
+        assert!(s.doc.find_feature("Block Saved Model").is_some() && said.contains("hides the rebuilt one"), "{said}");
+        let drawing = s.doc.drawings[0].name.clone();
+        s.execute("drawing.open", &json!({"drawing": drawing})).unwrap();
+        let read = s.execute("drawing.dimension.inspect", &dimension).unwrap();
+        assert!(read["text"].as_str().is_some_and(|text| text.starts_with("10")), "{read}");
+    }
+    crate::wait_for_kept_designs();
 }
