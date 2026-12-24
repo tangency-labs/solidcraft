@@ -66,7 +66,7 @@ fn form_of(s: &Session) -> (u64, bool) {
     found.expect("a Form")
 }
 
-/// #23996: Finish fits a Form's patches with one tangent plane at each star point since 0.72. The
+/// #23996: Finish fits a Form's patches with one tangent plane at each star point. The
 /// Forms 0.69.0, 0.70.0 and 0.71.0 saved have no mark of that fit, so they evaluate to the bodies
 /// they were saved with and nothing is said. Edited and finished again a Form has the mark, and the
 /// steps after it (a cut, a round of the cut's rim, a hole, a joined bar; a shell and a hole) find

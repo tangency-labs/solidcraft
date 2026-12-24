@@ -29,7 +29,7 @@ fn fit_failure(detail: String, deviation: f64) -> super::SubdivisionError {
 /// plane there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StarFit {
-    /// Each root on its own, as Finish did up to 0.71: normals a few degrees apart at the point.
+    /// Each root on its own, as Finish did at first: normals a few degrees apart at the point.
     Independent,
     /// With that tangent plane, as an offset needs it: the roots' boundary tangents at the point
     /// are brought into one plane and prescribed.

@@ -551,7 +551,7 @@ without a kink. Along the seams that end there a kink of up to about 2° can
 remain; a smaller fit tolerance makes it smaller. Where that fit doesn't reach
 the tolerance, and for a Form with refined faces or a Match, Finish fits each
 patch on its own, and the normals at the point can be up to about 20° apart. A
-Form finished by 0.71 or earlier keeps the body it was saved with, fitted that way,
+Form finished before SolidCraft had this fit keeps the body it was saved with, fitted that way,
 until it is edited and finished again.
 
 An inward offset needs the seams smoother than that. A Shell with the
