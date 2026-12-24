@@ -582,7 +582,7 @@ fn surface_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) -> Result
 
     /*  4 */
     // Surface should not contain a G1 or C0 discontinuity (run at every level)
-    let ok4 = assert_test_surface4(k, s)?;
+    let ok4 = is_g1_across_knots(k, s)?;
     let level = r.level;
     rtn &= r.report(SURFACE_TYPE, 4, level, ok4, UNDEF, UNDEF)?;
 
@@ -608,7 +608,11 @@ fn assert_test_surface1(k: &Kernel, s: &Surface) -> Result<(bool, f64, f64)> {
 }
 
 /// `sm_AssertTestSurface4`: at least G1 across every knot in both directions.
-fn assert_test_surface4(k: &Kernel, s: &Surface) -> Result<bool> {
+///
+/// # Errors
+///
+/// A continuity query that is not supported or was cancelled.
+pub fn is_g1_across_knots(k: &Kernel, s: &Surface) -> Result<bool> {
     // Surface continuities across U and V knots
     // (continuities that cannot be computed fail the test, as the fork does, WR-663,
     // tangency-labs/smlib 21dcf69: `None`)
