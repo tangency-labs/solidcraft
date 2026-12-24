@@ -232,7 +232,7 @@ fn fail(cause: SolverFailure) -> SolidError {
 
 /// Whether this solver's offset equations are affine over the whole parameter plane.
 /// Analytic planes retain their affine parameterization on their exact extensions.
-fn planar_constant_offsets(ops: &dyn FilletSolverOps) -> Result<bool> {
+pub(crate) fn planar_constant_offsets(ops: &dyn FilletSolverOps) -> Result<bool> {
     if !ops.uses_constant_offset_equations() {
         return Ok(false);
     }
@@ -1457,7 +1457,15 @@ impl FilletSolver {
         let offsets = signed.map(f64::abs);
         let chamfer = match ops.solver().chamfer {
             Some(c) if c.holds(offsets) => c,
-            _ => ChamferDefinition::of_offsets(offsets, wedge)?,
+            // (the offset of the face an angle is measured from is 0 or negative where the wall
+            // leans as far as the angle or further, so its side is the wedge's, not the centre's)
+            _ => {
+                let mut directed = [0.0; 2];
+                for ((d, n), foot) in directed.iter_mut().zip(inward).zip(feet) {
+                    *d = (c0 - foot).dot(n);
+                }
+                ChamferDefinition::of_offsets(directed, wedge)?
+            }
         };
         let mut leader = BSplineCurve::create_line_segment(3, c0, c1)?;
         leader.set_out_of_bounds_enabled(true);
@@ -2102,7 +2110,20 @@ impl FilletSolver {
         // the origin, and the turn and the axis's sense were taken from that point. On the
         // axis is within the solver's tolerance (`center_tol`), as WR-592 snaps a rail point
         // above, not within an absolute 1e-8, which rounding far from the origin exceeds
-        let mut vec = p0 - origin;
+        // Not upstream (#32353): where rail 0's point is so near the axis that its rounding would
+        // show, the turn is read at rail 1 in both sections. Rounding `d` in a point `r` off the
+        // axis turns its direction by `d / r`, which the section carries out to rail 1, `R` off
+        // the axis, as a gap `d R / r` there: past the solver's tolerance where a round runs
+        // round one hardly wider than itself (`d` 2e-8, `r` 2e-5, `R` 4000). Rails on opposite
+        // sides of the axis turn opposite ways: rail 0's is kept.
+        let off_axis = |p: Point3| {
+            let v = p - axis_pnt;
+            v - unit_axis * v.dot(unit_axis)
+        };
+        let (off0, off1) = (off_axis(p0), off_axis(p1));
+        let carried = EFF_ZERO * (1.0 + p0.max_dimension()) * off1.length();
+        let turn_at_1 = carried > center_tol * off0.length() && off0.dot(off1) > 0.0;
+        let mut vec = if turn_at_1 { p1 } else { p0 } - origin;
         if axis_of_revolution.cross(vec).length() < center_tol {
             vec = p1 - origin;
         }
@@ -2157,7 +2178,8 @@ impl FilletSolver {
             (_, end_p0, end_p1) = class_section(class, end_centre)?;
         }
 
-        let mut end_vec = end_p0 - origin;
+        // (#32353: at the start section's rail)
+        let mut end_vec = if turn_at_1 { end_p1 } else { end_p0 } - origin;
 
         // If sEndVec is zero or parallel to sAxisOfRev, use sEndP1.
         // (#17594: on the axis within the solver's tolerance, as the start section's)
@@ -2900,7 +2922,7 @@ impl FilletSolver {
                     .ok_or_else(|| invalid("more solution values than user doubles"))?;
                 *slot = sol_at(x, i)?;
             }
-            ops.solver_mut().stamp_station_ratio(k, tsect)?;
+            ops.solver_mut().stamp_station_weights(k, tsect)?;
         }
         Ok(sol.found)
     }
@@ -3161,7 +3183,7 @@ impl FilletSolver {
                 *slot = sol_at(x, i)?;
             }
         }
-        ops.solver_mut().stamp_station_ratio(k, tsect)?;
+        ops.solver_mut().stamp_station_weights(k, tsect)?;
         Ok(Some(edgeuse_parameter))
     }
 
