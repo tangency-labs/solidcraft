@@ -643,6 +643,9 @@ impl Assembly<'_> {
                 continue;
             };
             let surface = face.surface.clone();
+            // A sphere's face with a vertex among its bounds states what it is, as a whole sphere
+            // bounded by one does: its seam is no repair to tell of.
+            let stated = matches!(surface, BSurface::Sphere { .. }) && face.loops.iter().any(|l| matches!(l, Bound::Vertex(_)));
             let natural = super::natural_periods(&surface);
             let eval = SurfaceEval::new(&surface).map_err(|e| e.to_string())?;
             // Periodic as the surface is, or as a spline closed on itself is (its knot width).
@@ -663,16 +666,7 @@ impl Assembly<'_> {
             let mut axis_turns = false;
             for (li, l) in face.loops.iter().enumerate() {
                 let Bound::Edges(es) = l else { continue };
-                // On a sphere the turns are the proved ones where they can be: a rim that passes close
-                // by a pole swings half round the axis between two samples, and the turn is missed.
-                let proved = match (&surface, &found) {
-                    (BSurface::Sphere { .. }, Some(ax)) => self.sweep(es, &Perpendicular::new(ax)),
-                    _ => None,
-                };
-                let mut w = match proved {
-                    Some(sweep) => [sweep.turns, 0],
-                    None => self.winding(&eval, es, periods, &poles)?,
-                };
+                let mut w = self.winding(&eval, es, periods, &poles)?;
                 // A spline closed in both directions has two possible seam curves. The rims of
                 // the band tell us which parameter wraps. Both rims must wrap the same way.
                 if dom.iter().all(Option::is_some)
@@ -765,6 +759,7 @@ impl Assembly<'_> {
                 }
             }
             added += 1;
+            self.stated_seams += usize::from(stated);
             fi += 1;
         }
         Ok((added, split_faces))
@@ -2439,7 +2434,9 @@ impl Assembly<'_> {
     ) -> R<bool> {
         let Some(face) = self.faces.get(fi) else { return Ok(false) };
         if face.loops.iter().any(|l| matches!(l, Bound::Vertex(_))) {
-            return self.complete_sphere_round_holes(fi, frame, radius);
+            let done = self.complete_sphere_round_holes(fi, frame, radius)?;
+            self.stated_outsides += usize::from(done);
+            return Ok(done);
         }
         let Some(loops) = rims(face) else { return self.complete_sphere_round_slit(fi, frame, radius, users) };
         let o = Vec3::from(frame.origin);
@@ -4531,6 +4528,11 @@ pub(crate) struct Piece {
 }
 
 impl Piece {
+    /// Its control points were found to lie clear of the axis: it comes near no pole there.
+    pub(crate) fn clear_of_axis(&self) -> bool {
+        !self.points.is_empty()
+    }
+
     /// The arc the piece blocks: its own, widened by its pad.
     pub(crate) fn blocked(&self) -> [f64; 2] {
         padded(self.arc, self.pad)
@@ -4675,7 +4677,7 @@ impl Blocked {
 
     /// The middle of the widest range of angles no arc reaches, if any is left (with no arcs,
     /// the frame's angle 0).
-    fn widest_clear(&self) -> Option<f64> {
+    pub(crate) fn widest_clear(&self) -> Option<f64> {
         if self.arcs.is_empty() {
             return Some(0.0);
         }

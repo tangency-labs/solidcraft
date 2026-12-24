@@ -1658,21 +1658,18 @@ fn a_ball_with_holes_clear_of_its_seam_written_with_a_pole_vertex_loop_imports_w
         ("one blind hole along -z", origin, vec![([0.0, 0.0, -1.0], [1.0, 0.0, 0.0], Some(6.0))], 3, exact(blind(6.0))),
     ];
     let mut failed = Vec::new();
-    let mut check = |case: &str, text: String, faces: usize, completed: bool, ((v0, v1), (a0, a1)): ((f64, f64), (f64, f64))| match step_import(&text)
-    {
+    let mut check = |case: &str, text: String, faces: usize, ((v0, v1), (a0, a1)): ((f64, f64), (f64, f64))| match step_import(&text) {
         Err(e) => failed.push(format!("{case}: {e}")),
         Ok(imp) => {
             let body = imp.bodies.first();
             let closed = imp.bodies.len() == 1 && body.is_some_and(|b| b.closed && b.refused.is_none());
             let m = body.and_then(|b| measure(&b.body).ok());
             let fits = m.as_ref().is_some_and(|m| m.faces == faces && v0 < m.volume && m.volume < v1 && a0 < m.area && m.area < a1);
-            // The sphere's face is given its seam where its bounds are the pole and patches, and
-            // nothing is left for a repair.
-            let noted = imp.warnings.iter().any(|w| w.contains("the outside of their loops given the surface's seams"));
-            let sound = !imp.warnings.iter().any(|w| w.contains("needs repair") || w.contains("left out") || w.contains("turned"));
-            if !closed || !fits || noted != completed || !sound {
+            // The file says all there is to know of the sphere's face: its seam is no repair, and
+            // nothing is left to tell of.
+            if !closed || !fits || !imp.warnings.is_empty() {
                 failed.push(format!(
-                    "{case}: closed {closed}, completed {noted} for {completed}, {:?} against {faces} faces, volume {v0}..{v1}, area {a0}..{a1}: {:?}",
+                    "{case}: closed {closed}, {:?} against {faces} faces, volume {v0}..{v1}, area {a0}..{a1}: {:?}",
                     m.map(|m| (m.faces, m.volume, m.area)),
                     imp.warnings
                 ));
@@ -1684,14 +1681,14 @@ fn a_ball_with_holes_clear_of_its_seam_written_with_a_pole_vertex_loop_imports_w
         for (d, x, floor) in bores {
             file.bore(d, x, r, floor);
         }
-        check(case, file.file(), faces, !case.starts_with("one blind"), bounds);
+        check(case, file.file(), faces, bounds);
     }
     let s = (radius * radius - 8.0).sqrt();
     let mut file = PoleLoopBall::new(origin, radius);
     file.square_pocket(2.0, 6.0);
     let volume = (ball.0 - 16.0 * (radius - 6.0), ball.0 - 16.0 * (s - 6.0));
     let area = (ball.1 - 16.0 * radius / s + 16.0 * (s - 6.0) + 16.0, ball.1 - 16.0 + 16.0 * (radius - 6.0) + 16.0);
-    check("a square pocket along -y", file.file(), 6, true, (volume, area));
+    check("a square pocket along -y", file.file(), 6, (volume, area));
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
@@ -7598,25 +7595,35 @@ fn a_refused_solid_with_a_cavity_comes_in_as_surfaces() {
     assert!(kept[2] > 1000, "the cavity's face: {kept:?}");
 }
 
-/// A drilled ball whose holes lie across the line where the sphere's angle starts is written with
-/// a bound for each hole and no edge along that line. Written as one loop out and back along it,
-/// the ball was read by Open CASCADE as the drill's core: 1219 mm³ of the first one's 57,560.
-/// The four were found among 200 random cut balls. Read back, each has the volume it had. The last
-/// two are read back with a pole just inside one hole's rim, which swings half round the axis
-/// there: sampled, the rim's turn was missed, and the ball came in without its sphere.
+/// A ball whose holes lie across the line where the sphere's angle starts is written with a point
+/// at a pole and a bound for each hole, and no edge along that line. Written as one loop out and
+/// back along it, Open CASCADE read the first ball as the drill's core, 1219 mm³ of 57,560
+/// (#38427), one with a corner cut off as more than twice itself (#38628), and one with a second
+/// ball cut out of it a tenth too large (#38729). Read back, each has the volume it had. With the
+/// holes' rims alone for bounds, the two holes straight across from each other came back refused.
 #[test]
-fn a_ball_drilled_across_its_seam_is_written_with_a_bound_for_each_hole() {
-    for (r, [x, y], tilt, hole) in [
-        (24.12, [6.03, 2.1708], 0.0, 2.8944),
-        (9.81, [0.8829, -0.3924], 0.16, 1.4715),
-        (12.8, [2.816, -2.176], 0.04, 3.328),
-        (20.51, [2.051, 5.9479], 0.07, 5.9479),
-        (8.9344, [1.563861912874439, 3.5046261081070056], -0.08547494015988466, 3.6033110930636156),
-        (7.2785, [-0.7800216669630007, 1.4052919374617086], 0.11730394415488593, 2.276457605027031),
-    ] {
-        let ball = crate::sphere(Vec3::ZERO, r).unwrap();
-        let drill = cylinder(Vec3::new(x, y, -2.0 * r), Vec3::new(tilt, 0.0, 1.0), hole, 4.0 * r).unwrap();
-        let part = boolean(&ball, &drill, BoolOp::Cut).unwrap().unwrap();
+fn a_ball_with_holes_across_its_seam_is_written_with_a_pole_and_a_bound_for_each() {
+    let ball = |c: [f64; 3], r: f64| crate::sphere(Vec3::from(c), r).unwrap();
+    let drill = |b: [f64; 3], a: [f64; 3], r: f64, h: f64| cylinder(Vec3::from(b), Vec3::from(a), r, h).unwrap();
+    let through = |r: f64, [x, y]: [f64; 2], tilt: f64, hole: f64| (r, vec![drill([x, y, -2.0 * r], [tilt, 0.0, 1.0], hole, 4.0 * r)]);
+    let along_x = |z: f64| drill([-20.0, 0.0, z], [1.0, 0.0, 0.0], 2.0, 40.0);
+    // Each ball's radius and what is cut from it, and the bounds of each of its sphere faces.
+    let cases: Vec<((f64, Vec<Body>), &[usize])> = vec![
+        (through(24.12, [6.03, 2.1708], 0.0, 2.8944), &[3]),
+        (through(9.81, [0.8829, -0.3924], 0.16, 1.4715), &[3]),
+        (through(12.8, [2.816, -2.176], 0.04, 3.328), &[3]),
+        (through(20.51, [2.051, 5.9479], 0.07, 5.9479), &[3]),
+        ((10.0, vec![along_x(4.0), along_x(-4.0)]), &[5]),
+        (
+            (
+                6.4992,
+                vec![ball([3.0511, -4.0263, -1.1059], 2.0823), drill([11.11392, 1.20084, 3.93766], [-0.93184, -0.09398, -0.35048], 1.2504, 20.7974)],
+            ),
+            &[2, 4],
+        ),
+    ];
+    for (k, ((r, cuts), bounds)) in cases.into_iter().enumerate() {
+        let part = cuts.iter().fold(ball([0.0; 3], r), |b, cut| boolean(&b, cut, BoolOp::Cut).unwrap().unwrap());
         let text =
             crate::step_export_bodies(&[crate::ExportBody { name: "Ball".into(), body: &part, color: None }], &crate::StepHeader::default()).unwrap();
         let entity = |id: &str| {
@@ -7624,28 +7631,31 @@ fn a_ball_drilled_across_its_seam_is_written_with_a_bound_for_each_hole() {
             text[start..].split(';').next().unwrap()
         };
         let refs = |e: &str| -> Vec<String> { e.split('#').skip(1).map(|x| x.chars().take_while(char::is_ascii_digit).collect()).collect() };
-        // The ball's face: two bounds, no edge of them run both ways.
-        let face = text.split(";\n").filter(|e| e.contains("=ADVANCED_FACE(")).map(|e| refs(e.split_once('=').unwrap().1));
-        let of_ball: Vec<Vec<String>> = face.filter(|f| entity(f.last().unwrap()).starts_with("SPHERICAL_SURFACE")).collect();
-        assert_eq!(of_ball.len(), 1, "r {r}");
-        let bounds = &of_ball[0][..of_ball[0].len() - 1];
-        assert_eq!(bounds.len(), 2, "r {r}: a bound for each end of the hole");
-        let mut edges = Vec::new();
-        for b in bounds {
-            for oriented in refs(entity(&refs(entity(b))[0])) {
-                edges.extend(refs(entity(&oriented)));
+        // The sphere faces' bounds: one of them a point, and no edge of the others run both ways.
+        let mut found = Vec::new();
+        for face in text.split(";\n").filter(|e| e.contains("=ADVANCED_FACE(")).map(|e| refs(e.split_once('=').unwrap().1)) {
+            let (surface, of_face) = face.split_last().unwrap();
+            if !entity(surface).starts_with("SPHERICAL_SURFACE") {
+                continue;
             }
+            let loops: Vec<&str> = of_face.iter().map(|b| entity(&refs(entity(b))[0])).collect();
+            assert_eq!(loops.iter().filter(|l| l.starts_with("VERTEX_LOOP")).count(), 1, "ball {k}: {loops:?}");
+            let mut edges: Vec<String> =
+                loops.iter().filter(|l| l.starts_with("EDGE_LOOP")).flat_map(|l| refs(l)).flat_map(|o| refs(entity(&o))).collect();
+            let count = edges.len();
+            edges.sort();
+            edges.dedup();
+            assert_eq!(edges.len(), count, "ball {k}: an edge along the sphere's seam");
+            found.push(loops.len());
         }
-        let count = edges.len();
-        edges.sort();
-        edges.dedup();
-        assert_eq!(edges.len(), count, "r {r}: an edge along the sphere's seam");
+        found.sort_unstable();
+        assert_eq!(found, bounds, "ball {k}");
 
         let back = step_import(&text).unwrap();
-        assert_eq!(back.bodies.len(), 1, "r {r}: {:?}", back.warnings);
-        assert!(back.bodies[0].closed, "r {r}: {:?}", back.warnings);
+        assert_eq!(back.bodies.len(), 1, "ball {k}: {:?}", back.warnings);
+        assert!(back.bodies[0].closed && back.warnings.is_empty(), "ball {k}: {:?}", back.warnings);
         let (was, now) = (measure(&part).unwrap().volume, measure(&back.bodies[0].body).unwrap().volume);
-        assert!(rel(now, was) < 1e-6, "r {r}: {now} vs {was}");
+        assert!(rel(now, was) < 1e-6, "ball {k}: {now} vs {was}");
     }
 }
 

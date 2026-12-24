@@ -216,7 +216,7 @@ mod tests {
 
     /// #36258: whole spheres are written with a pole for their boundary instead of the seam run
     /// out and back, wherever they are: a ball, a hollow ball and a ball void in a box. Each reads
-    /// back with its faces, volume and area, closed. A sphere face with a hole in it keeps its
+    /// back with its faces, volume and area, closed. A sphere face with a hole in it is bounded by
     /// edges, whether the hole misses the seam (its rim is a loop of its own) or cuts it.
     #[test]
     fn whole_spheres_are_written_bounded_by_a_pole_and_read_back() {
@@ -237,7 +237,7 @@ mod tests {
             ("hollow ball", cut(&ball(12.5), &ball(10.0)), (volume(12.5) - volume(10.0), area(12.5) + area(10.0)), 2, 2),
             ("void in a box", cut(&cube, &ball(10.0)), (64_000.0 - volume(10.0), 9600.0 + area(10.0)), 7, 1),
             ("hole clear of the seam", cut(&ball(radius), &drill(Vec3::Y)), ring, 2, 0),
-            ("hole across the seam", cut(&ball(radius), &drill(Vec3::X)), ring, 2, 0),
+            ("hole across the seam", cut(&ball(radius), &drill(Vec3::X)), ring, 2, 1),
         ];
         for (case, body, (volume, area), faces, poles) in cases {
             let text = crate::step_export(&[&body], "test").unwrap();
@@ -252,19 +252,23 @@ mod tests {
         }
     }
 
-    /// #36258: a sphere face that has any boundary besides its seam is written to the byte as it
-    /// was before whole spheres got a pole for theirs, which is how every edge is written when it
-    /// is asked for: a ball drilled clear of its seam or across it, and a ball on the end of a rod,
-    /// its rim beside the seam. A whole ball, which does change, shows the comparison can tell.
+    /// #36258: a sphere face whose seam is a boundary of its own beside others, or a dome's, is
+    /// written to the byte as it was before whole spheres got a pole for theirs, which is how every
+    /// edge is written when it is asked for: a ball drilled clear of its seam, one whose hole's rim
+    /// runs through a pole, and a ball on the end of a rod, its rim beside the seam. What does
+    /// change shows the comparison can tell: a whole ball, and a ball drilled across its seam. The
+    /// seam runs from the poles to one rim there, and Open CASCADE can lose its way on it (#38628):
+    /// the pole and each rim are its boundaries now, and the seam's edges are gone.
     #[test]
     fn spheres_with_a_hole_are_written_as_they_were() {
         let ball = crate::sphere(Vec3::ZERO, 10.5).unwrap();
-        let rod = |along: Vec3, from: f64| crate::cylinder(along * from, along, 3.0, 40.0).unwrap();
+        let rod = |at: Vec3, along: Vec3, from: f64| crate::cylinder(at + along * from, along, 3.0, 40.0).unwrap();
         let with = |tool: &Body, op: crate::BoolOp| crate::boolean(&ball, tool, op).unwrap().unwrap();
         let cases = [
-            ("hole clear of the seam", with(&rod(Vec3::Y, -20.0), crate::BoolOp::Cut), true),
-            ("hole across the seam", with(&rod(Vec3::X, -20.0), crate::BoolOp::Cut), true),
-            ("ball on a rod", with(&rod(Vec3::Y, 0.0), crate::BoolOp::Union), true),
+            ("hole clear of the seam", with(&rod(Vec3::ZERO, Vec3::Y, -20.0), crate::BoolOp::Cut), true),
+            ("hole through the poles", with(&rod(Vec3::Y * 3.0, Vec3::Z, -20.0), crate::BoolOp::Cut), true),
+            ("hole across the seam", with(&rod(Vec3::ZERO, Vec3::X, -20.0), crate::BoolOp::Cut), false),
+            ("ball on a rod", with(&rod(Vec3::ZERO, Vec3::Y, 0.0), crate::BoolOp::Union), true),
             ("whole ball", ball.clone(), false),
         ];
         for (case, body, same) in cases {
@@ -273,6 +277,14 @@ mod tests {
             let (now, before) = (written(false), written(true));
             assert_eq!(now == before, same, "{case}: {now}");
             assert_eq!(before.matches("VERTEX_LOOP(").count(), 0, "{case}");
+            if case == "hole across the seam" {
+                let count = |text: &str, name: &str| text.matches(name).count();
+                // One boundary more, the pole; the seam's two pieces, run twice each, are gone.
+                assert_eq!(count(&now, "VERTEX_LOOP("), 1, "{case}");
+                assert_eq!(count(&now, "BOUND("), count(&before, "BOUND(") + 1, "{case}");
+                assert_eq!(count(&now, "EDGE_CURVE(") + 2, count(&before, "EDGE_CURVE("), "{case}");
+                assert_eq!(count(&now, "=ORIENTED_EDGE(") + 4, count(&before, "=ORIENTED_EDGE("), "{case}");
+            }
         }
     }
 
