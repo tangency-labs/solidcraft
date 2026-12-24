@@ -21865,7 +21865,8 @@ fn a_saved_tapped_hole_and_its_pattern_rebuild_once_for_the_wall_probe() {
     };
     let hole_now = model.result(hole).unwrap().fingerprint;
     assert_eq!(hole_now, hole_old ^ super::exact_face_lookup_salt() ^ super::tapped_wall_probe_salt());
-    let pattern_old = mirror_fingerprint_before_salt(&doc, pattern, &model);
+    // A pattern that replays a hole carries the salt of #6307 already.
+    let pattern_old = mirror_fingerprint_before_salt(&doc, pattern, &model) ^ super::copy_hole_salt();
     let pattern_now = model.result(pattern).unwrap().fingerprint;
     assert_eq!(pattern_now, pattern_old ^ super::tapped_wall_probe_salt());
 
@@ -21881,12 +21882,12 @@ fn a_saved_tapped_hole_and_its_pattern_rebuild_once_for_the_wall_probe() {
     assert!(rebuilt.results.iter().all(|r| r.warning.is_none()), "{:?}", rebuilt.results.iter().map(|r| &r.warning).collect::<Vec<_>>());
     assert!(Model::adopt(&doc, &rebuilt.saved(&doc).unwrap()).is_ok());
 
-    // An untapped hole and its pattern carry no new salt.
+    // An untapped hole and its pattern carry no new salt, only that of #6307.
     let mut plain = tapped_plate();
     let hole = plain.add_feature(m8_hole(tapped_spots()[0], false), None).unwrap();
     let pattern = plain.add_feature(pattern_along_x(hole), None).unwrap();
     let model = built(&plain);
-    assert_eq!(model.result(pattern).unwrap().fingerprint, mirror_fingerprint_before_salt(&plain, pattern, &model));
+    assert_eq!(model.result(pattern).unwrap().fingerprint, mirror_fingerprint_before_salt(&plain, pattern, &model) ^ super::copy_hole_salt());
 }
 
 /// Both sides of an extrude, its From Object start and an object-limited revolve carry the salt. Distance-only,
