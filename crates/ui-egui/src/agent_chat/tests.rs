@@ -1084,34 +1084,35 @@ fn merging_finds_the_turns_start_when_the_history_was_trimmed() {
     let doc = |_: usize| Arc::new(solidcraft_engine::doc::Document::default());
     let snap = |d: &Arc<solidcraft_engine::doc::Document>| solidcraft_engine::Snapshot::with_doc(d.clone());
     let docs: Vec<_> = (0..6).map(doc).collect();
+    let steps: Vec<_> = docs.iter().map(snap).collect();
     // The turn began at depth 3 with docs[3]; the history then lost its oldest step.
-    let start = UndoMark { depth: 3, top: Some(Box::new(snap(&docs[2]))) };
-    let mut undo: Vec<_> = docs[1..6].iter().map(snap).collect();
+    let start = UndoMark { depth: 3, top: Some(steps[2].id) };
+    let mut undo = steps[1..6].to_vec();
     assert_eq!(merge_undo(&mut undo, &docs[3], &start, "Agent"), 3);
     assert_eq!(undo.len(), 3);
     assert!(Arc::ptr_eq(&undo[2].doc, &docs[3]) && undo[2].label == "Agent");
     // The step on top at the start is gone too: the first step is found by its design.
-    let mut undo: Vec<_> = docs[3..6].iter().map(snap).collect();
+    let mut undo = steps[3..6].to_vec();
     assert_eq!(merge_undo(&mut undo, &docs[3], &start, "Agent"), 3);
     // A section step in the turn: the merged step brings back the section before it.
-    let mut undo: Vec<_> = docs[1..6].iter().map(snap).collect();
+    let mut undo = steps[1..6].to_vec();
     let before = solidcraft_engine::SectionState { hatch: true, ..Default::default() };
     undo[3].section = Some(before.clone());
     merge_undo(&mut undo, &docs[3], &start, "Agent");
     assert_eq!(undo[2].section, Some(before.clone()));
     // A start that is no longer in the history: nothing is merged.
-    let mut undo: Vec<_> = docs[1..6].iter().map(snap).collect();
-    let gone = UndoMark { depth: 3, top: Some(Box::new(snap(&doc(8)))) };
+    let mut undo = steps[1..6].to_vec();
+    let gone = UndoMark { depth: 3, top: Some(snap(&doc(8)).id) };
     assert_eq!(merge_undo(&mut undo, &doc(9), &gone, "Agent"), 0);
     assert_eq!(undo.len(), 5);
     // A drawing's step among the model's: each part keeps its own steps.
-    let mut undo: Vec<_> = docs[1..6].iter().map(snap).collect();
+    let mut undo = steps[1..6].to_vec();
     undo[3].part = Some(7);
     assert_eq!(merge_undo(&mut undo, &docs[3], &start, "Agent"), 0);
     assert_eq!(undo.len(), 5);
     // A turn that made no step leaves the user's own last step alone, though a section step
     // keeps the design it began with.
-    let mut undo: Vec<_> = docs[1..4].iter().map(snap).collect();
+    let mut undo = steps[1..4].to_vec();
     undo[2].section = Some(before.clone());
     undo[2].doc = docs[3].clone();
     let start = UndoMark::of(&undo);
@@ -1124,8 +1125,9 @@ fn merging_finds_the_turns_start_when_the_history_was_trimmed() {
         s.label = i.to_string();
         s
     };
-    let start = UndoMark::of(&[step(1), step(2), step(3)]);
-    let mut undo = vec![step(3), step(4), step(5)];
+    let steps: Vec<_> = (1..6).map(step).collect();
+    let start = UndoMark::of(&steps[..3]);
+    let mut undo = steps[2..].to_vec();
     assert_eq!(merge_undo(&mut undo, &docs[3], &start, "Agent"), 2);
 }
 
@@ -1140,7 +1142,7 @@ fn a_mark_of_the_undo_history_keeps_no_model() {
     s.execute("body.rename", &json!({"body": "Box0", "name": "Renamed"})).unwrap();
     assert!(s.undo.last().is_some_and(|step| step.evaluated.is_some()), "the history keeps the model the step goes back to");
     let mark = UndoMark::of(&s.undo);
-    assert!(mark.top.as_ref().is_some_and(|top| top.evaluated.is_none()));
+    assert_eq!(mark.top, s.undo.last().map(|step| step.id), "it keeps which step was on top, not the step");
     assert!(mark.is_at(&s.undo), "and it still says where the history stood");
 }
 
@@ -1149,10 +1151,11 @@ fn merge_undo_counts_commands_across_a_second_merge() {
     let doc = |_: usize| Arc::new(solidcraft_engine::doc::Document::default());
     let snap = |d: &Arc<solidcraft_engine::doc::Document>| solidcraft_engine::Snapshot::with_doc(d.clone());
     let docs: Vec<_> = (0..7).map(doc).collect();
-    let start = UndoMark { depth: 1, top: Some(Box::new(snap(&docs[0]))) };
+    let steps: Vec<_> = docs.iter().map(snap).collect();
+    let start = UndoMark { depth: 1, top: Some(steps[0].id) };
 
     // First merge collapses 3 single-command steps into one step counting 3 commands.
-    let mut undo: Vec<_> = docs[0..4].iter().map(snap).collect();
+    let mut undo = steps[0..4].to_vec();
     assert_eq!(merge_undo(&mut undo, &docs[1], &start, "Agent"), 3);
     assert_eq!(undo.len(), 2);
     assert_eq!(undo[1].steps, 3);
@@ -11442,6 +11445,827 @@ fn external_mcp_doc_open_and_document_activate_keep_busy_assistant_turn_alive() 
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn populate_transcript(h: &mut crate::scenario::Harness, total_items: usize) {
+    for n in 0..total_items {
+        let item = match n % 3 {
+            0 => Item::User {
+                text: format!("Prompt #{n}: check flange bolt circle spacing"),
+                image: false,
+                pictures: Vec::new(),
+                context: Context::default(),
+                files: Vec::new(),
+                quotes: Vec::new(),
+            },
+            1 => Item::Tool {
+                id: format!("tool_{n}"),
+                title: "solid.hole".into(),
+                kind: "other".into(),
+                status: Some(ToolStatus::Completed),
+                input: Some(json!({"diameter": 6.6, "depth": 12.0})),
+                output: Some(format!("Hole pattern item {n} complete")),
+            },
+            _ => Item::Agent { thought: false, text: format!("Completed step #{n} with **bold** status and summary line for viewport test.") },
+        };
+        h.app.agent_chat.items.push(item);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn transcript_virtualization_bounds_layout_and_remeasures_new_offscreen_item() {
+    let mut h_small = narrow_chat();
+    resize_chat(&mut h_small, 420.0);
+    h_small.ctx.all_styles_mut(|s| s.scroll_animation = egui::style::ScrollAnimation::none());
+    populate_transcript(&mut h_small, 200);
+    h_small.frame();
+    assert_eq!(h_small.app.agent_chat.transcript_cache.measured(), 200, "cold frame must measure all 200 blocks for real");
+    h_small.frames(4);
+    let warm_200 = h_small.app.agent_chat.transcript_cache.last_laid_out_blocks;
+    assert!(warm_200 > 0 && warm_200 <= 35, "warm 200-item chat should lay out only visible blocks: {warm_200}");
+
+    let mut h_large = narrow_chat();
+    resize_chat(&mut h_large, 420.0);
+    h_large.ctx.all_styles_mut(|s| s.scroll_animation = egui::style::ScrollAnimation::none());
+    populate_transcript(&mut h_large, 1700);
+    h_large.frame();
+    assert_eq!(h_large.app.agent_chat.transcript_cache.measured(), 1700, "cold frame must measure all 1700 blocks for real");
+    h_large.frames(4);
+    let warm_1700 = h_large.app.agent_chat.transcript_cache.last_laid_out_blocks;
+    assert!(warm_1700 > 0 && warm_1700 <= 35, "warm 1700-item chat must stay bounded in O(viewport): {warm_1700}");
+    assert!(
+        (warm_1700 as isize - warm_200 as isize).abs() <= 6,
+        "visible block count must not scale with items.len() (200->{warm_200}, 1700->{warm_1700})"
+    );
+
+    // Scroll to the top so item 1700 is completely off-screen, then append one new item at the bottom.
+    h_large.app.agent_chat.transcript_cache.scroll_to_slot = Some(0);
+    h_large.frames(6);
+    let warm_top = h_large.app.agent_chat.transcript_cache.last_laid_out_blocks;
+    assert!(warm_top <= 35, "top viewport remains bounded: {warm_top}");
+
+    h_large.app.agent_chat.items.push(Item::Agent { thought: false, text: "New appended off-screen message".into() });
+    h_large.frame();
+    assert_eq!(h_large.app.agent_chat.transcript_cache.measured(), 1701, "new off-screen block is measured for real");
+    assert_eq!(h_large.app.agent_chat.transcript_cache.last_laid_out_blocks, warm_top + 1, "first measure pass includes the new off-screen block");
+    h_large.frames(3);
+    let settled = h_large.app.agent_chat.transcript_cache.last_laid_out_blocks;
+    assert_eq!(settled, warm_top, "settled new off-screen block is culled cleanly");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn tool_details_selection_and_open_state_survive_offscreen_scroll() {
+    use solidcraft_ui_registry::{handle_at, rect_of};
+
+    let mut h = narrow_chat();
+    resize_chat(&mut h, 420.0);
+    h.ctx.all_styles_mut(|s| s.scroll_animation = egui::style::ScrollAnimation::none());
+    h.app.agent_chat.items.push(Item::User {
+        text: "Start check".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    h.app.agent_chat.items.push(Item::Tool {
+        id: "t_detail_1".into(),
+        title: "inspect.measure".into(),
+        kind: "other".into(),
+        status: Some(ToolStatus::Completed),
+        input: None,
+        output: Some("Selectable tool output alpha_bravo_charlie".into()),
+    });
+    for n in 2..120 {
+        h.app.agent_chat.items.push(Item::Agent { thought: false, text: format!("Spacer reply line {n}") });
+    }
+    h.frames(5);
+
+    // Scroll to slot 1 so the tool card is in view and open its Details.
+    h.app.agent_chat.transcript_cache.scroll_to_slot = Some(1);
+    h.frames(6);
+    h.step(&json!({"click": {"handle": "agent_chat:tool:1"}})).unwrap();
+    h.frames(12);
+    assert!(handle_at("agent_chat:tool:1:copy:result").is_some(), "tool details opened");
+
+    let detail_rect = h
+        .shapes
+        .iter()
+        .find_map(|clipped| {
+            if let egui::Shape::Text(t) = &clipped.shape
+                && t.galley.text().contains("alpha_bravo_charlie")
+            {
+                Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+            } else {
+                None
+            }
+        })
+        .expect("detail text rect");
+    let start = egui::pos2(detail_rect.left() + 4.0, detail_rect.center().y);
+    let end = egui::pos2(detail_rect.right() - 1.0, detail_rect.center().y);
+    let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![egui::Event::PointerMoved(start), press(start, true)]);
+    h.frame_with(vec![egui::Event::PointerMoved(end)]);
+    h.frame_with(vec![press(end, false)]);
+    h.frames(2);
+    assert!(h.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection(), "selection must start inside open tool detail");
+
+    // Scroll far away to the bottom so item 1 leaves the viewport.
+    h.app.agent_chat.transcript_cache.scroll_to_slot = Some(119);
+    h.frames(6);
+    let conv = rect_of("agent_chat:conversation").expect("conversation rect");
+    if let Some(copy_pos) = handle_at("agent_chat:tool:1:copy:result") {
+        assert!(!conv.contains(copy_pos), "tool 1 must be off-screen at the bottom: {copy_pos:?} in {conv:?}");
+    }
+    assert!(
+        h.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection(),
+        "selection inside tool detail survives off-screen scroll"
+    );
+
+    // Scroll back up: same card stays open and Copy still copies the selected detail text.
+    h.app.agent_chat.transcript_cache.scroll_to_slot = Some(1);
+    h.frames(6);
+    assert!(handle_at("agent_chat:tool:1:copy:result").is_some(), "tool card remains open on return");
+    h.frame_with(vec![egui::Event::Copy]);
+    let copied = h
+        .output
+        .commands
+        .iter()
+        .find_map(|c| if let egui::OutputCommand::CopyText(text) = c { Some(text.clone()) } else { None })
+        .expect("Copy retrieves preserved selection");
+    assert!(copied.contains("alpha_bravo_charlie"), "copied selection mismatch: {copied:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn streaming_message_at_bottom_remeasures_and_stays_stuck_to_bottom() {
+    let mut h = narrow_chat();
+    resize_chat(&mut h, 420.0);
+    populate_transcript(&mut h, 80);
+    h.app.agent_chat.items.push(Item::Agent { thought: false, text: "Streaming line 0".into() });
+    h.frames(5);
+
+    let find_last_text_rect = |h: &crate::scenario::Harness, needle: &str| {
+        h.shapes.iter().find_map(|clipped| {
+            if let egui::Shape::Text(t) = &clipped.shape
+                && t.galley.text().contains(needle)
+            {
+                Some(clipped.clip_rect.intersect(egui::Rect::from_min_size(t.pos, t.galley.size())))
+            } else {
+                None
+            }
+        })
+    };
+
+    for step in 1..=6 {
+        if let Some(Item::Agent { text, .. }) = h.app.agent_chat.items.last_mut() {
+            text.push_str(&format!("\nStreaming line {step} continues cleanly at the end of the reply."));
+        }
+        h.frames(3);
+        let tail = find_last_text_rect(&h, &format!("Streaming line {step}")).expect("grown bottom line must remain visible");
+        assert!(tail.is_positive(), "stick_to_bottom keeps new streamed line visible at step {step}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn eviction_while_scrolled_up_preserves_open_tool_state_and_cached_heights() {
+    let mut h = narrow_chat();
+    resize_chat(&mut h, 420.0);
+    h.ctx.all_styles_mut(|s| s.scroll_animation = egui::style::ScrollAnimation::none());
+    for n in 0..320 {
+        if n == 300 {
+            h.app.agent_chat.items.push(Item::Tool {
+                id: "target_300".into(),
+                title: "solid.extrude".into(),
+                kind: "other".into(),
+                status: Some(ToolStatus::Completed),
+                input: None,
+                output: Some("eviction-stable-detail-payload".into()),
+            });
+        } else {
+            h.app.agent_chat.items.push(Item::Agent { thought: false, text: format!("Row {n}") });
+        }
+    }
+    h.frames(5);
+    h.app.agent_chat.transcript_cache.scroll_to_slot = Some(300);
+    h.frames(6);
+    h.step(&json!({"click": {"handle": "agent_chat:tool:300"}})).unwrap();
+    h.frames(12);
+    assert!(solidcraft_ui_registry::handle_at("agent_chat:tool:300:copy:result").is_some(), "slot 300 starts open");
+
+    // Push past MAX_ITEMS (2000) so front eviction removes 200 items while slot 300 moves to index 100.
+    for n in 320..2020 {
+        h.app.agent_chat.push(Item::Agent { thought: false, text: format!("Post row {n}") });
+    }
+    let evicted = h.app.agent_chat.evicted_items;
+    assert_eq!(evicted, 200, "expected single front eviction batch of 200 items");
+    let new_idx = (300 - evicted) as usize;
+    assert!(matches!(&h.app.agent_chat.items[new_idx], Item::Tool { id, .. } if id == "target_300"));
+
+    h.app.agent_chat.transcript_cache.scroll_to_slot = Some(300);
+    h.frames(6);
+    assert!(
+        solidcraft_ui_registry::handle_at(&format!("agent_chat:tool:{new_idx}:copy:result")).is_some(),
+        "open CollapsingState stays bound to lifetime slot 300 after eviction"
+    );
+    h.frames(4);
+    assert!(h.app.agent_chat.transcript_cache.last_laid_out_blocks <= 40, "post-eviction layout stays O(viewport)");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn toggling_tool_group_and_card_remeasures_cleanly_without_overlap() {
+    let mut h = narrow_chat();
+    resize_chat(&mut h, 420.0);
+    for n in 0..3 {
+        h.app.agent_chat.items.push(Item::Tool {
+            id: format!("grp_{n}"),
+            title: "sketch.line".into(),
+            kind: "other".into(),
+            status: Some(ToolStatus::Completed),
+            input: None,
+            output: Some(format!("Group tool {n} output")),
+        });
+    }
+    h.app.agent_chat.items.push(Item::Agent { thought: false, text: "Anchor reply after tool group".into() });
+    h.frames(5);
+
+    let anchor_top = |h: &crate::scenario::Harness| {
+        h.shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(t) if t.galley.text().contains("Anchor reply after tool group") => Some(t.pos.y),
+                _ => None,
+            })
+            .expect("anchor reply drawn")
+    };
+    let collapsed_y = anchor_top(&h);
+    h.step(&json!({"click": {"handle": "agent_chat:tools:0"}})).unwrap();
+    h.frames(5);
+    let expanded_y = anchor_top(&h);
+    assert!(expanded_y > collapsed_y + 20.0, "expanding tool group pushes following item down ({collapsed_y} -> {expanded_y})");
+
+    h.step(&json!({"click": {"handle": "agent_chat:tools:0"}})).unwrap();
+    h.frames(5);
+    let recollapsed_y = anchor_top(&h);
+    assert!((recollapsed_y - collapsed_y).abs() < 2.0, "collapsing restores prior height ({collapsed_y} vs {recollapsed_y})");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn scale_and_width_changes_invalidate_cached_heights_once() {
+    let mut h = narrow_chat();
+    // Twice the scale halves the window in points: at 800 x 500 the chat gives way to the view.
+    h.call("ui.resize", json!({"width": 3200, "height": 2000}));
+    resize_chat(&mut h, 420.0);
+    for n in 0..80 {
+        h.app
+            .agent_chat
+            .items
+            .push(Item::Agent { thought: false, text: format!("Wrapping test paragraph {n}: one two three four five six seven eight nine ten.") });
+    }
+    h.frames(5);
+    assert!(h.app.agent_chat.transcript_cache.last_laid_out_blocks <= 35);
+
+    h.ctx.set_pixels_per_point(2.0);
+    let peak = (0..3)
+        .map(|_| {
+            h.frame();
+            h.app.agent_chat.transcript_cache.last_laid_out_blocks
+        })
+        .max();
+    assert_eq!(peak, Some(80), "scale change must remeasure every block");
+    h.frames(3);
+    assert!(h.app.agent_chat.transcript_cache.last_laid_out_blocks <= 35, "warm frame after scale change returns to O(viewport)");
+
+    resize_chat(&mut h, 280.0);
+    let peak = (0..3)
+        .map(|_| {
+            h.frame();
+            h.app.agent_chat.transcript_cache.last_laid_out_blocks
+        })
+        .max();
+    assert_eq!(peak, Some(80), "width change must remeasure every block");
+    h.frames(3);
+    assert!(h.app.agent_chat.transcript_cache.last_laid_out_blocks <= 35, "warm frame after width change returns to O(viewport)");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn offscreen_keyboard_focus_and_scroll_to_slot_stay_laid_out_and_reachable() {
+    let mut h = narrow_chat();
+    resize_chat(&mut h, 420.0);
+    h.ctx.all_styles_mut(|s| s.scroll_animation = egui::style::ScrollAnimation::none());
+    populate_transcript(&mut h, 120);
+    h.frames(5);
+
+    // Scroll to the top, then walk focus with Tab past the bottom edge of the viewport.
+    h.app.agent_chat.transcript_cache.scroll_to_slot = Some(0);
+    h.frames(6);
+    // One Tab, then two frames: the cache reads which widget has the focus as a frame starts.
+    let tab = |h: &mut crate::scenario::Harness, modifiers| {
+        h.frame_with(vec![egui::Event::Key { key: egui::Key::Tab, physical_key: Some(egui::Key::Tab), pressed: true, repeat: false, modifiers }]);
+        h.frames(2);
+    };
+    // Start on the copy button of the last block in view.
+    let conv = solidcraft_ui_registry::rect_of("agent_chat:conversation").expect("conversation rect");
+    let at = (0..120)
+        .rev()
+        .find_map(|n| solidcraft_ui_registry::handle_at(&format!("agent_chat:copy:{n}")).filter(|at| conv.contains(*at)))
+        .expect("a copy button in view");
+    let button = h
+        .ctx
+        .viewport(|v| {
+            let widgets = v.prev_pass.widgets.layers().flat_map(|(_, widgets)| widgets.iter());
+            let under = widgets.filter(|w| w.enabled && w.sense.is_focusable() && w.interact_rect.contains(at));
+            under.min_by(|a, b| a.interact_rect.area().total_cmp(&b.interact_rect.area())).map(|w| w.id)
+        })
+        .expect("the copy button takes the keyboard");
+    h.ctx.memory_mut(|m| m.request_focus(button));
+    h.frames(2);
+    let (_, edge) = h.app.agent_chat.transcript_cache.focused_slot.expect("the cache knows the block that has the keyboard");
+    // Tab goes on past the edge of the view, through prompts, tool cards and replies.
+    let (mut next_fid, mut next_slot) = (egui::Id::NULL, edge);
+    for _ in 0..8 {
+        tab(&mut h, egui::Modifiers::NONE);
+        let (fid, slot) = h.app.agent_chat.transcript_cache.focused_slot.expect("Tab stays in the transcript past the edge of the view");
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(fid));
+        assert!(slot >= next_slot, "Tab goes down: {slot} after {next_slot}");
+        (next_fid, next_slot) = (fid, slot);
+    }
+    assert!(next_slot >= edge + 4, "eight Tabs cross several blocks: {edge} to {next_slot}");
+
+    // Scroll to the bottom while focus stays held: that early block stays laid out off-screen so focus never drops.
+    h.app.agent_chat.transcript_cache.scroll_to_slot = Some(119);
+    h.frames(6);
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(next_fid), "off-screen focused widget retains focus");
+    assert_eq!(h.app.agent_chat.transcript_cache.focused_slot, Some((next_fid, next_slot)));
+
+    // Clear focus and verify explicit scroll_to_slot brings item 3 back into viewport.
+    h.ctx.memory_mut(|m| m.surrender_focus(next_fid));
+    h.frames(2);
+    h.app.agent_chat.transcript_cache.scroll_to_slot = Some(3);
+    h.frames(6);
+    assert_eq!(h.app.agent_chat.transcript_cache.scroll_to_slot, None, "scroll_to_slot clears once reached");
+    let conv = solidcraft_ui_registry::rect_of("agent_chat:conversation").expect("conversation rect");
+    let copy_pos = solidcraft_ui_registry::handle_at("agent_chat:copy:3").expect("copy button for item 3");
+    assert!(conv.contains(copy_pos), "scroll_to_slot brings item 3 into viewport: {copy_pos:?} vs {conv:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn virtualization_matches_full_layout_geometry_on_every_block_type() {
+    let mut h = narrow_chat();
+    resize_chat(&mut h, 420.0);
+    h.ctx.all_styles_mut(|s| s.scroll_animation = egui::style::ScrollAnimation::none());
+    let reply = |text: &str| Item::Agent { thought: false, text: text.into() };
+    let tool = |id: String, status| Item::Tool {
+        id,
+        title: "solid.box".into(),
+        kind: "other".into(),
+        status: Some(status),
+        input: Some(json!({"length": 10})),
+        output: Some("Built".into()),
+    };
+    let mut items = vec![
+        Item::User {
+            text: "Inspect the bracket assembly".into(),
+            image: false,
+            pictures: Vec::new(),
+            context: Context::default(),
+            files: vec!["bracket.sc".into()],
+            quotes: Vec::new(),
+        },
+        Item::Agent { thought: true, text: "Checking dimensions and tolerances.".into() },
+        reply(
+            "Summary:\n\n| Feature | Links |\n|---|---|\n| Hole | [a](https://example.com/a) [b](https://example.org/b) |\n\n```rust\nlet hole = 6.6;\n```\n\n- Check edge\n- Verify clearance",
+        ),
+        // Slots 3 to 5: a run left open; slots 7 to 9: a folded run with a failed call.
+        tool("a".into(), ToolStatus::Completed),
+        tool("b".into(), ToolStatus::Completed),
+        tool("c".into(), ToolStatus::Completed),
+        Item::Plan(vec![("Step one".into(), "completed".into()), ("Step two".into(), "in_progress".into())]),
+        tool("d".into(), ToolStatus::Completed),
+        tool("e".into(), ToolStatus::Failed),
+        tool("f".into(), ToolStatus::Completed),
+        Item::Notice { text: "Transient info banner".into(), error: false },
+    ];
+    items.extend((0..50).map(|n| reply(&format!("Spacer reply {n}"))));
+    let last = items.len() as u64 - 1;
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("agent_chat_tools", 3u64)), true));
+    h.app.agent_chat.items = items;
+    h.frames(5);
+    for target in [0, last / 2, last] {
+        h.app.agent_chat.transcript_cache.scroll_to_slot = Some(target);
+        h.frames(6);
+        assert!(h.app.agent_chat.transcript_cache.last_laid_out_blocks <= 35, "bounded at slot {target}");
+        let culled = h.app.agent_chat.transcript_cache.heights();
+        let shown = solidcraft_ui_registry::rects("agent_chat:msg:");
+        assert!(!shown.is_empty(), "messages are drawn at slot {target}");
+
+        h.app.agent_chat.transcript_cache.full_layout = true;
+        h.frames(3);
+        let full = h.app.agent_chat.transcript_cache.heights();
+        assert_eq!(culled.len(), full.len());
+        for (slot, height) in &full {
+            assert!((culled[slot] - height).abs() < 0.5, "block {slot}: kept {} for a real {height}", culled[slot]);
+        }
+        for (name, rect) in shown {
+            let real = solidcraft_ui_registry::rect_of(&name).expect("the same message without culling");
+            assert!((real.top() - rect.top()).abs() < 1.0, "{name} at {rect:?}, without culling {real:?}");
+        }
+        h.app.agent_chat.transcript_cache.full_layout = false;
+        h.frames(3);
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn click_then_long_scroll_keeps_layout_bounded_and_tabs_keep_own_cache() {
+    let mut h = narrow_chat();
+    resize_chat(&mut h, 420.0);
+    populate_transcript(&mut h, 200);
+    h.frames(5);
+
+    // Click once in a visible text block (sets cursor/selection state), then wheel-scroll long distances.
+    let conv = solidcraft_ui_registry::rect_of("agent_chat:conversation").expect("conversation rect");
+    let text_pos = h
+        .shapes
+        .iter()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text().contains("Completed step #") => {
+                Some(egui::Rect::from_min_size(t.pos, t.galley.size()).center()).filter(|at| conv.contains(*at))
+            }
+            _ => None,
+        })
+        .expect("visible text to click");
+    let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![egui::Event::PointerMoved(text_pos), press(text_pos, true)]);
+    h.frame_with(vec![press(text_pos, false)]);
+    h.frames(2);
+    assert!(h.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection(), "the click lands on a reply");
+    for _ in 0..40 {
+        h.frame_with(vec![
+            egui::Event::PointerMoved(conv.center()),
+            egui::Event::MouseWheel {
+                source: egui::MouseWheelSource::Unknown,
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 90.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+    }
+    assert!(
+        h.app.agent_chat.transcript_cache.last_laid_out_blocks <= 45,
+        "simple click + long scroll must not accumulate hovered blocks: {}",
+        h.app.agent_chat.transcript_cache.last_laid_out_blocks
+    );
+
+    // Tab switch preserves each document's own transcript_cache independently.
+    let sess_b = solidcraft_engine::Session::default();
+    crate::documents::open_tab(&mut h.app, sess_b).unwrap();
+    assert_eq!(h.app.agent_chat.transcript_cache.measured(), 0, "Tab B starts with its own empty cache");
+    for n in 0..4 {
+        h.app.agent_chat.items.push(Item::Agent { thought: false, text: format!("Tab B message {n}") });
+    }
+    h.frames(4);
+    assert_eq!(h.app.agent_chat.transcript_cache.measured(), 4, "Tab B builds its own cache");
+    crate::documents::switch(&mut h.app, 0);
+    assert_eq!(h.app.agent_chat.transcript_cache.measured(), 200, "Tab A brings its own cache back");
+    h.frames(4);
+    assert_eq!(h.app.agent_chat.transcript_cache.measured(), 200, "Tab A restores its own 200-item cache cleanly");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn scrollbar_drag_across_1700_items_keeps_layout_bounded() {
+    let mut h = narrow_chat();
+    resize_chat(&mut h, 420.0);
+    h.ctx.all_styles_mut(|s| s.scroll_animation = egui::style::ScrollAnimation::none());
+    populate_transcript(&mut h, 1700);
+    h.frames(5);
+    assert!(
+        h.app.agent_chat.transcript_cache.last_laid_out_blocks <= 35,
+        "warm 1700-item chat starts bounded: {}",
+        h.app.agent_chat.transcript_cache.last_laid_out_blocks
+    );
+
+    let scroll_id = h.app.agent_chat.transcript_cache.scroll_id.expect("conversation scroll area id");
+    let scroll_offset_y = |ctx: &egui::Context| egui::scroll_area::State::load(ctx, scroll_id).expect("scroll state").clamped_offset().y;
+    let start_offset = scroll_offset_y(&h.ctx);
+    assert!(start_offset > 10_000.0, "1700-item chat starts scrolled near bottom: {start_offset}");
+
+    let bar_rect =
+        h.ctx.viewport(|v| v.prev_pass.widgets.get(scroll_id.with(1usize)).map(|w| w.interact_rect)).expect("vertical scrollbar interact rect");
+    let inset = 4.0_f32.min(bar_rect.height() * 0.1);
+    let thumb_bottom = egui::pos2(bar_rect.center().x, bar_rect.bottom() - inset);
+    let thumb_top = egui::pos2(bar_rect.center().x, bar_rect.top() + inset);
+    let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+
+    // Drag the scrollbar thumb from bottom to top while holding primary button down.
+    h.frame_with(vec![egui::Event::PointerMoved(thumb_bottom)]);
+    assert!(h.app.agent_chat.transcript_cache.last_laid_out_blocks <= 35);
+    h.frame_with(vec![egui::Event::PointerMoved(thumb_bottom), press(thumb_bottom, true)]);
+    assert!(
+        h.app.agent_chat.transcript_cache.last_laid_out_blocks <= 35,
+        "pressing scrollbar thumb must stay bounded: {}",
+        h.app.agent_chat.transcript_cache.last_laid_out_blocks
+    );
+    assert_eq!(h.app.agent_chat.transcript_cache.selected_slots, None, "pressing scrollbar must not pin selected_slots");
+
+    for step in 1..=30 {
+        let t = step as f32 / 30.0;
+        let pos = egui::pos2(bar_rect.center().x, egui::lerp(thumb_bottom.y..=thumb_top.y, t));
+        h.frame_with(vec![egui::Event::PointerMoved(pos)]);
+        assert!(
+            h.app.agent_chat.transcript_cache.last_laid_out_blocks <= 35,
+            "scrollbar drag frame {step} pinned too many blocks: {}",
+            h.app.agent_chat.transcript_cache.last_laid_out_blocks
+        );
+        assert_eq!(h.app.agent_chat.transcript_cache.selected_slots, None, "scrollbar drag frame {step} must not grow selected_slots");
+    }
+    let top_offset = scroll_offset_y(&h.ctx);
+    assert!(top_offset < start_offset * 0.1, "scrollbar drag must reach near top: {start_offset} -> {top_offset}");
+    h.frame_with(vec![press(thumb_top, false)]);
+    assert!(h.app.agent_chat.transcript_cache.last_laid_out_blocks <= 35);
+
+    // Click transcript text to activate a selection, then grab the scrollbar thumb and drag back to bottom.
+    let conv = solidcraft_ui_registry::rect_of("agent_chat:conversation").expect("conversation rect");
+    let text_pos = h
+        .shapes
+        .iter()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text().contains("Completed step #") => {
+                Some(egui::Rect::from_min_size(t.pos, t.galley.size()).center()).filter(|at| conv.contains(*at))
+            }
+            _ => None,
+        })
+        .expect("visible text near top");
+    h.frame_with(vec![egui::Event::PointerMoved(text_pos), press(text_pos, true)]);
+    h.frame_with(vec![press(text_pos, false)]);
+    h.frames(2);
+    assert!(h.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection(), "click activates label selection");
+
+    h.frame_with(vec![egui::Event::PointerMoved(thumb_top)]);
+    h.frame_with(vec![egui::Event::PointerMoved(thumb_top), press(thumb_top, true)]);
+    assert!(
+        h.app.agent_chat.transcript_cache.last_laid_out_blocks <= 35,
+        "pressing scrollbar with prior selection must stay bounded: {}",
+        h.app.agent_chat.transcript_cache.last_laid_out_blocks
+    );
+    assert_eq!(h.app.agent_chat.transcript_cache.selected_slots, None, "pressing scrollbar with prior selection must clear selected_slots");
+    for step in 1..=30 {
+        let t = step as f32 / 30.0;
+        let pos = egui::pos2(bar_rect.center().x, egui::lerp(thumb_top.y..=thumb_bottom.y, t));
+        h.frame_with(vec![egui::Event::PointerMoved(pos)]);
+        assert!(
+            h.app.agent_chat.transcript_cache.last_laid_out_blocks <= 35,
+            "downward scrollbar drag frame {step} pinned too many blocks: {}",
+            h.app.agent_chat.transcript_cache.last_laid_out_blocks
+        );
+        assert_eq!(h.app.agent_chat.transcript_cache.selected_slots, None, "downward scrollbar drag frame {step} must not grow selected_slots");
+    }
+    let bottom_offset = scroll_offset_y(&h.ctx);
+    assert!(bottom_offset > start_offset * 0.9, "downward scrollbar drag must return near bottom: {bottom_offset} vs {start_offset}");
+    h.frame_with(vec![press(thumb_bottom, false)]);
+    assert!(h.app.agent_chat.transcript_cache.last_laid_out_blocks <= 35);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn tab_and_shift_tab_cross_settled_non_focusable_blocks_when_culled() {
+    let mut h = narrow_chat();
+    resize_chat(&mut h, 420.0);
+    h.ctx.all_styles_mut(|s| s.scroll_animation = egui::style::ScrollAnimation::none());
+    assert!(!h.ctx.memory(|m| m.options.screen_reader), "test exercises non-screen-reader Tab stops");
+
+    for n in 0..120 {
+        let item = match n {
+            51 => Item::Notice { text: "Settled notice with no tab stop".into(), error: false },
+            53 => Item::Plan(vec![("Verify bolt spacing".into(), "completed".into())]),
+            _ => Item::Agent { thought: false, text: format!("Interactive message {n}") },
+        };
+        h.app.agent_chat.items.push(item);
+    }
+    h.frames(5);
+    assert!(h.app.agent_chat.transcript_cache.last_laid_out_blocks <= 35, "long transcript is culled");
+
+    let tab = |h: &mut crate::scenario::Harness, modifiers| {
+        h.frame_with(vec![egui::Event::Key { key: egui::Key::Tab, physical_key: Some(egui::Key::Tab), pressed: true, repeat: false, modifiers }]);
+        h.frames(2);
+    };
+
+    // Bring slot 50 into view and focus its Copy message button.
+    h.app.agent_chat.transcript_cache.scroll_to_slot = Some(50);
+    h.frames(6);
+    let at = solidcraft_ui_registry::handle_at("agent_chat:copy:50").expect("copy button for slot 50");
+    let button = h
+        .ctx
+        .viewport(|v| {
+            let widgets = v.prev_pass.widgets.layers().flat_map(|(_, widgets)| widgets.iter());
+            let under = widgets.filter(|w| w.enabled && w.sense.is_focusable() && w.interact_rect.contains(at));
+            under.min_by(|a, b| a.interact_rect.area().total_cmp(&b.interact_rect.area())).map(|w| w.id)
+        })
+        .expect("focusable copy button at slot 50");
+    h.ctx.memory_mut(|m| m.request_focus(button));
+    h.frames(2);
+    assert_eq!(h.app.agent_chat.transcript_cache.focused_slot.map(|(_, s)| s), Some(50));
+
+    // Scroll to the bottom so slots 50..=54 are completely off-screen while culling is active.
+    h.app.agent_chat.transcript_cache.scroll_to_slot = Some(119);
+    h.frames(6);
+    assert!(h.app.agent_chat.transcript_cache.last_laid_out_blocks <= 35);
+    assert_eq!(h.app.agent_chat.transcript_cache.focused_slot.map(|(_, s)| s), Some(50));
+
+    // Tab forward from 50 across settled off-screen Notice (51) must land on 52 instead of escaping.
+    tab(&mut h, egui::Modifiers::NONE);
+    assert_eq!(
+        h.app.agent_chat.transcript_cache.focused_slot.map(|(_, s)| s),
+        Some(52),
+        "Tab must cross settled Notice without escaping to composer"
+    );
+
+    // Scroll off-screen again and Shift+Tab backward from 52 across Notice (51) back to 50.
+    h.app.agent_chat.transcript_cache.scroll_to_slot = Some(119);
+    h.frames(6);
+    assert!(h.app.agent_chat.transcript_cache.last_laid_out_blocks <= 35);
+    tab(&mut h, egui::Modifiers::SHIFT);
+    assert_eq!(
+        h.app.agent_chat.transcript_cache.focused_slot.map(|(_, s)| s),
+        Some(50),
+        "Shift+Tab must cross settled Notice back to previous interactive block"
+    );
+
+    // Also verify Tab and Shift+Tab across settled Plan (53) between 52 and 54 while off-screen.
+    h.app.agent_chat.transcript_cache.scroll_to_slot = Some(119);
+    h.frames(6);
+    tab(&mut h, egui::Modifiers::NONE);
+    assert_eq!(h.app.agent_chat.transcript_cache.focused_slot.map(|(_, s)| s), Some(52));
+    h.app.agent_chat.transcript_cache.scroll_to_slot = Some(119);
+    h.frames(6);
+    tab(&mut h, egui::Modifiers::NONE);
+    assert_eq!(h.app.agent_chat.transcript_cache.focused_slot.map(|(_, s)| s), Some(54), "Tab must cross settled Plan without escaping to composer");
+    h.app.agent_chat.transcript_cache.scroll_to_slot = Some(119);
+    h.frames(6);
+    tab(&mut h, egui::Modifiers::SHIFT);
+    assert_eq!(
+        h.app.agent_chat.transcript_cache.focused_slot.map(|(_, s)| s),
+        Some(52),
+        "Shift+Tab must cross settled Plan back to previous interactive block"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn open_offscreen_tool_details_remeasures_on_payload_update_via_revision() {
+    let mut h = narrow_chat();
+    resize_chat(&mut h, 420.0);
+    h.ctx.all_styles_mut(|s| s.scroll_animation = egui::style::ScrollAnimation::none());
+    h.app.agent_chat.items.push(Item::User {
+        text: "Run tool".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    h.app.agent_chat.items.push(Item::Tool {
+        id: "rev_tool".into(),
+        title: "inspect.measure".into(),
+        kind: "other".into(),
+        status: Some(ToolStatus::Completed),
+        input: Some(json!({"step": 1})),
+        output: Some("1234567890".into()),
+    });
+    for n in 2..120 {
+        h.app.agent_chat.items.push(Item::Agent { thought: false, text: format!("Spacer reply {n}") });
+    }
+    h.frames(5);
+
+    // Open slot 1's Details, let it settle, then scroll far away so it is culled off-screen.
+    h.app.agent_chat.transcript_cache.scroll_to_slot = Some(1);
+    h.frames(6);
+    h.step(&json!({"click": {"handle": "agent_chat:tool:1"}})).unwrap();
+    h.frames(12);
+    assert!(solidcraft_ui_registry::handle_at("agent_chat:tool:1:copy:result").is_some(), "tool details opened");
+
+    h.app.agent_chat.transcript_cache.scroll_to_slot = Some(119);
+    h.frames(6);
+    assert!(h.app.agent_chat.transcript_cache.last_laid_out_blocks <= 35, "open off-screen tool card stays culled");
+    let before_height = h.app.agent_chat.transcript_cache.heights()[&1];
+
+    // Replace output with same byte length (10 bytes) but 5 lines via Event::Tool: only payload_rev changes.
+    h.app.agent_chat.on_event(Event::Tool {
+        id: "rev_tool".into(),
+        title: None,
+        kind: None,
+        status: None,
+        input: None,
+        output: Some("1\n2\n3\n4\n5\n".into()),
+    });
+    h.frames(3);
+    let after_height = h.app.agent_chat.transcript_cache.heights()[&1];
+    assert!(after_height > before_height + 20.0, "payload_rev bump must remeasure open off-screen Details ({before_height} -> {after_height})");
+    assert!(h.app.agent_chat.transcript_cache.last_laid_out_blocks <= 35, "remeasured off-screen tool settles back to culled");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "RT A/B scroll frame benchmark for perf/gel-chatscroll-visible"]
+fn bench_assistant_chat_scroll_frames() {
+    let run_scroll = |h: &mut crate::scenario::Harness, click_first: bool| -> (f64, f64, usize) {
+        let conv = solidcraft_ui_registry::rect_of("agent_chat:conversation").expect("conversation rect");
+        let center = conv.center();
+        if click_first
+            && let Some(pos) = h.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text().contains("Completed step #") => {
+                    Some(egui::Rect::from_min_size(t.pos, t.galley.size()).center()).filter(|at| conv.contains(*at))
+                }
+                _ => None,
+            })
+        {
+            let button =
+                |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            h.frame_with(vec![egui::Event::PointerMoved(pos), button(true)]);
+            h.frame_with(vec![button(false)]);
+            h.frames(2);
+            assert!(h.ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection(), "the click lands on a reply");
+        }
+        let before = solidcraft_ui_registry::rects("agent_chat:msg:").into_iter().next();
+        let mut times_ms = Vec::with_capacity(60);
+        for _ in 0..60 {
+            let t0 = std::time::Instant::now();
+            h.frame_with(vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::MouseWheel {
+                    source: egui::MouseWheelSource::Unknown,
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, 90.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert_ne!(before, solidcraft_ui_registry::rects("agent_chat:msg:").into_iter().next(), "wheel frames must scroll the conversation");
+        times_ms.sort_by(|a, b| a.total_cmp(b));
+        let mean = times_ms.iter().sum::<f64>() / times_ms.len() as f64;
+        let p95 = times_ms[(times_ms.len() * 95) / 100];
+        (mean, p95, h.shapes.len())
+    };
+
+    for &n in &[200usize, 500, 1700] {
+        let mut h = narrow_chat();
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        resize_chat(&mut h, 360.0);
+        populate_transcript(&mut h, n);
+        h.frames(6);
+        let (mean, p95, shapes) = run_scroll(&mut h, false);
+        println!("CASE=isolated_{n} MEAN_MS={mean:.3} P95_MS={p95:.3} SHAPES={shapes}");
+    }
+
+    for (label, out_kb) in [("grouped_800_tools_2kb", 2usize), ("grouped_800_tools_20kb", 20usize)] {
+        let mut h = narrow_chat();
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        resize_chat(&mut h, 360.0);
+        let big_in = json!({"payload": "x".repeat(1024)});
+        let big_out = "y".repeat(out_kb * 1024);
+        for block in 0..100 {
+            h.app.agent_chat.items.push(Item::User {
+                text: format!("Run batch {block}"),
+                image: false,
+                pictures: Vec::new(),
+                context: Context::default(),
+                files: Vec::new(),
+                quotes: Vec::new(),
+            });
+            for t in 0..8 {
+                h.app.agent_chat.items.push(Item::Tool {
+                    id: format!("bt_{block}_{t}"),
+                    title: "solid.box".into(),
+                    kind: "other".into(),
+                    status: Some(ToolStatus::Completed),
+                    input: Some(big_in.clone()),
+                    output: Some(big_out.clone()),
+                });
+            }
+        }
+        h.frames(6);
+        let (mean, p95, shapes) = run_scroll(&mut h, false);
+        println!("CASE={label} MEAN_MS={mean:.3} P95_MS={p95:.3} SHAPES={shapes}");
+    }
+
+    let mut h = narrow_chat();
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    resize_chat(&mut h, 360.0);
+    populate_transcript(&mut h, 1700);
+    h.frames(6);
+    let (mean, p95, shapes) = run_scroll(&mut h, true);
+    println!("CASE=click_then_scroll_1700 MEAN_MS={mean:.3} P95_MS={p95:.3} SHAPES={shapes}");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
