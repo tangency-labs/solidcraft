@@ -60,8 +60,9 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
                 let body = whole(&split).to_string();
                 if !stored && (s.doc.pieces_never_asked || !name_as_saved(s, *id, &split, states.get(at).and_then(Option::as_deref))) {
                     unsure.push((*id, split));
-                } else {
-                    // Its pieces are as they were saved here, so what was done to it before is too.
+                } else if !s.doc.pieces_never_asked {
+                    // Its pieces are as they were saved here, so what was done to it before is too. Not
+                    // where a record may be of a step made after the ones nobody looked at.
                     let (told, rest) = unsure.into_iter().partition(|(_, earlier)| whole(earlier) == body);
                     unsure = rest;
                     sure.extend(told);

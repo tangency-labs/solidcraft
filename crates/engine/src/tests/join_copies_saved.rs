@@ -557,7 +557,8 @@ fn joins_switched_on_before_the_rebuild_ends_store_the_names_of_the_pieces() {
 }
 
 /// #37253: a design the first build that stores the names saved without them is looked at again, and
-/// one it saved with them is left alone, with nothing said.
+/// one it saved with them is left alone, with nothing said. So is one with the later record alone
+/// (#38829): that step may be one made after the join nobody looked at.
 #[test]
 fn a_wheel_saved_without_its_names_by_the_first_build_that_stores_them_gets_them() {
     let dir = tempfile::tempdir().unwrap();
@@ -569,8 +570,10 @@ fn a_wheel_saved_without_its_names_by_the_first_build_that_stores_them_gets_them
     let mut design: serde_json::Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
     let marks = design["format_pending"].as_array_mut().expect("changes no release has a number for");
     marks.retain(|mark| mark != "join-piece-names-settled");
-    // With both records, with the pattern's alone (the join's came out of the later one), with none.
-    for (without, stored) in [(None, true), (Some("J"), true), (Some("Pat"), false)] {
+    // With both records, with the pattern's alone, with none.
+    let on_them = "J splits Wheel into Wheel and Wheel (1)";
+    let on_one = "check that Mv, made on one of them";
+    for (without, said) in [(None, None), (Some("J"), Some(on_them)), (Some("Pat"), Some(on_one))] {
         for f in design["features"].as_array_mut().unwrap() {
             if without.is_some_and(|name| f["name"] == name) {
                 f.as_object_mut().unwrap().remove("name_kept_by");
@@ -580,7 +583,10 @@ fn a_wheel_saved_without_its_names_by_the_first_build_that_stores_them_gets_them
         std::fs::write(&first, design.to_string()).unwrap();
         let mut opened = Session::default();
         let reply = run(&mut opened, "doc.open", json!({"path": first}));
-        assert_eq!(reply["warnings"].to_string().contains("check that Mv, made on one of them"), !stored, "{reply}");
+        match said {
+            Some(said) => assert!(reply["warnings"].to_string().contains(said) && reply["warnings"].to_string().contains("Mv"), "{reply}"),
+            None => assert!(reply.get("warnings").is_none(), "{reply}"),
+        }
         assert!(names_stored(&opened) && !opened.is_dirty());
     }
 }
