@@ -1831,8 +1831,9 @@ fn renamed_edge(b: &ModelBody, faces: &Names, wanted: &str, near: Vec3) -> Optio
 /// found), and nearest `near`, within a quarter of the body's size. `None` for a curved edge (`dir`
 /// zero), a name saved before format 14, a mesh body, a name one of whose faces no longer exists
 /// (that is [`renamed_edge`]'s), two faces that still meet somewhere (a split edge's pieces), or an
-/// edge another feature covered: never an edge against another feature's face. Never a seam where
-/// a round meets a wall tangent (#775). The caller says the name moved.
+/// edge another feature covered: never an edge against another feature's face, nor one between two
+/// copies of a pattern. Never a seam where a round meets a wall tangent (#775). The caller says the
+/// name moved.
 pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &[usize]) -> Option<EdgeHit> {
     // A curved edge's `dir` is zero, which is parallel to nothing, not even itself.
     let parallel = |a: Vec3, b: Vec3| cad_geom::affine::directions_parallel(a.into(), b.into(), 1e-3);
@@ -1865,11 +1866,19 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
     // Face `f` answers to a face of the name, and face `g` was made by the same feature: the
     // edge between them is that feature's own corner, never one against another feature's face.
     let made_by = |f: u32| faces.faces.get(f as usize).and_then(|n| crate::persistent_name::made_by(n));
+    // A pattern's copies are all that feature's faces, but the valley between two of them is no
+    // corner of either: the other face is on the named face's own copy (#39363). A face merged from
+    // several copies is on each of them.
+    let copy_of = |n: &str| crate::persistent_name::FaceName::parse(n).map(|n| copy_numbers(&n, |_| true)).unwrap_or_default();
+    let same_copy = |g: u32, x: &str| {
+        let (on, merged) = (copy_of(x), faces.info.get(g as usize).map_or(&[] as &[String], |i| i.aliases.as_slice()));
+        faces.faces.get(g as usize).into_iter().chain(merged).any(|n| copy_of(n) == on)
+    };
     let own = |f: u32, g: u32| {
         pairs
             .iter()
             .flat_map(|&(x, y)| [x, y])
-            .any(|x| answers(f as usize, x) && made_by(g).is_some_and(|m| crate::persistent_name::made_by(x) == Some(m)))
+            .any(|x| answers(f as usize, x) && made_by(g).is_some_and(|m| crate::persistent_name::made_by(x) == Some(m)) && same_copy(g, x))
     };
     let named = |fa: u32, fb: u32| own(fa, fb) || own(fb, fa);
     let plane = |f: u32| match solidcraft_kernel::face_surface(&b.body, f as usize) {
@@ -1897,6 +1906,167 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
     let (_, i) = best?;
     let point = solidcraft_kernel::edge_middle(&b.body, i).ok().flatten()?;
     Some(EdgeHit { edge: i, point, verified: false, on_point: false })
+}
+
+/// The numbers of the pattern copies face `n` is on (`F2:side@F3.4` is on copy 4 of `F3`), innermost
+/// first, of the copying features `of` takes. A pattern's original has none.
+fn copy_numbers(n: &crate::persistent_name::FaceName, of: impl Fn(u64) -> bool) -> Vec<(u64, u32)> {
+    use crate::persistent_name::Suffix;
+    let number = |s: &Suffix| match s {
+        Suffix::Copy { feature, instance } if of(feature.0) => Some((feature.0, *instance)),
+        _ => None,
+    };
+    n.suffixes.iter().filter_map(number).collect()
+}
+
+/// Face `n` as every copy of the patterns `patterned` has it: without their copies' numbers.
+fn on_any_copy(n: &crate::persistent_name::FaceName, patterned: &dyn Fn(u64) -> bool) -> crate::persistent_name::FaceName {
+    use crate::persistent_name::{FaceName, Suffix};
+    let kept = |s: &&Suffix| !matches!(s, Suffix::Copy { feature, .. } if patterned(feature.0));
+    FaceName { base: n.base.clone(), suffixes: n.suffixes.iter().filter(kept).cloned().collect() }
+}
+
+/// An edge between another copy of a lost edge's face and the lost edge's other face.
+struct CopiedEdge {
+    edge: usize,
+    /// The face of the other copy.
+    copy: usize,
+    /// The lost edge's other face, which cuts the copy.
+    cut: usize,
+    /// Every face of the body that is that face on some copy, `copy` among them.
+    copies: Arc<Vec<usize>>,
+}
+
+/// The edge a cut through one copy of a pattern makes on another copy now (#39363). A toothed
+/// bar is cut through its last tooth, on a plane that follows the pattern's count: with another
+/// count the plane cuts another tooth, and the edge between the cut and a tooth's wall, stored with
+/// the number of the copy it was picked on (`F2:side:l3@F3.3|F5:section-1`), is on that one
+/// (`F2:side:l3@F3.4|F5:section-1`). `patterned` tells the patterns from the other features that number
+/// copies (a mirror's two halves are not each other's copies here).
+///
+/// `None`: no edge lies between another copy of the one face and the other face, or the two named
+/// faces still meet; the name is lost in another way. `Some(None)`: such edges are there, but the
+/// reference is lost. A blend on the rim of one hole of a row is on that hole, and goes with it. So
+/// the edge is taken only when the cut chose the copy:
+/// - the cut's surface has moved off the pick `near` (the plate's top that a row of holes opens
+///   onto stays where it was when one hole goes), and
+/// - the pick, carried straight onto the cut's surface as it is now, lies on exactly one such edge;
+///   or, for a pick on none (copies turned round an axis), there is only one such edge, the cut is
+///   flat, and every other copy of the face lies wholly to one side of its plane, so no other copy
+///   could have had the edge.
+///
+/// Never an edge of `taken` (those the blend's other references found).
+pub(crate) fn edge_on_another_copy(
+    b: &ModelBody,
+    name: &str,
+    near: Vec3,
+    taken: &[usize],
+    patterned: &dyn Fn(u64) -> bool,
+) -> Option<Option<EdgeHit>> {
+    if legacy_name(name).is_some() || b.body.is_mesh() || !near.is_finite() {
+        return None;
+    }
+    let edges = copied_edges(b, strip_edge_number(name), patterned)?;
+    let reach = pick_reach(b);
+    // Each edge whose cut has moved off the pick, and the pick carried onto that cut.
+    let moved: Vec<(&CopiedEdge, Vec3)> =
+        edges.iter().filter_map(|c| Some((c, onto_surface(b, c.cut, near)?))).filter(|(_, at)| at.dist(near) > reach).collect();
+    let mut under = moved.iter().filter(|(c, at)| solidcraft_kernel::edge_distance(&b.body, c.edge, *at).ok().flatten().is_some_and(|d| d <= reach));
+    let edge = match (under.next(), under.next()) {
+        (Some((c, _)), None) => Some(c.edge),
+        (None, _) => match (edges.as_slice(), moved.as_slice()) {
+            ([_], [(c, _)]) if cuts_one_copy(b, c, reach) => Some(c.edge),
+            _ => None,
+        },
+        _ => None,
+    };
+    let hit = edge.filter(|e| !taken.contains(e)).and_then(|edge| {
+        let point = solidcraft_kernel::edge_middle(&b.body, edge).ok().flatten()?;
+        Some(EdgeHit { edge, point, verified: false, on_point: false })
+    });
+    Some(hit)
+}
+
+/// The edges between another copy of one face of the lost edge name `wanted` (without its number)
+/// and its other face. `None` when there are none, or the two faces named still meet.
+fn copied_edges(b: &ModelBody, wanted: &str, patterned: &dyn Fn(u64) -> bool) -> Option<Vec<CopiedEdge>> {
+    use crate::persistent_name::FaceName;
+    let faces = naming::names(b);
+    // Only a pattern's copy has a number, on the body or in the name.
+    if !wanted.contains('@') && !faces.faces.iter().any(|n| n.contains('@')) {
+        return None;
+    }
+    let topology = b.body.topology();
+    let read: Vec<Option<FaceName>> = faces.faces.iter().map(|n| FaceName::parse(n).ok()).collect();
+    let face = |f: usize| read.get(f).and_then(Option::as_ref);
+    let mut found: Vec<CopiedEdge> = Vec::new();
+    // Every way the name splits into two face names (a face name may hold `|` itself), either of
+    // them on a copy.
+    for (i, _) in wanted.match_indices('|') {
+        let (Some(x), Some(y)) = (wanted.get(..i), wanted.get(i + 1..)) else { continue };
+        for (copied, cut) in [(x, y), (y, x)] {
+            let (Ok(copied), Ok(cut_name)) = (FaceName::parse(copied), FaceName::parse(cut)) else { continue };
+            // A corner of the patterned feature itself is no cut through its copy.
+            if copied.made_by() == cut_name.made_by() {
+                continue;
+            }
+            let cuts: Vec<usize> = (0..read.len()).filter(|&f| crate::history_names::matches(&faces, f, cut).is_some_and(exactly)).collect();
+            if cuts.is_empty() {
+                continue;
+            }
+            let source = on_any_copy(&copied, patterned);
+            let copies: Vec<usize> = (0..read.len()).filter(|&f| face(f).is_some_and(|n| on_any_copy(n, patterned) == source)).collect();
+            let copies = Arc::new(copies);
+            let wanted_copy = copy_numbers(&copied, patterned);
+            let cut_copy = copy_numbers(&cut_name, patterned);
+            // On another copy, of a pattern that did not copy the cut as well.
+            let on_other = |f: usize| {
+                let Some(numbers) = face(f).map(|n| copy_numbers(n, patterned)) else { return false };
+                let differs = |n: &&(u64, u32)| !(wanted_copy.contains(*n) && numbers.contains(*n));
+                let mut changed = wanted_copy.iter().chain(&numbers).filter(differs).peekable();
+                changed.peek().is_some() && changed.all(|(feature, _)| cut_copy.iter().all(|(f, _)| f != feature))
+            };
+            for edge in 0..topology.edge_count() {
+                let Some([p, q]) = topology.edge_face_pair(edge) else { continue };
+                for (copy, cut) in [(p as usize, q as usize), (q as usize, p as usize)] {
+                    if !copies.contains(&copy) || !cuts.contains(&cut) {
+                        continue;
+                    }
+                    if on_other(copy) {
+                        found.push(CopiedEdge { edge, copy, cut, copies: copies.clone() });
+                    } else if face(copy) == Some(&copied) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    (!found.is_empty()).then_some(found)
+}
+
+/// The point nearest `p` of the plane, cylinder or other analytic surface face `face` lies on, past
+/// the face's own edges too. `None` for any other surface.
+fn onto_surface(b: &ModelBody, face: usize, p: Vec3) -> Option<Vec3> {
+    let surface = solidcraft_kernel::face_surface(&b.body, face)?;
+    solidcraft_kernel::datum::surface_foot_and_normal(surface, p).ok().map(|(foot, _)| foot)
+}
+
+/// Whether the flat cut of `c` can only meet the copy it meets: there are other copies of the face
+/// it cuts, and the corners of each lie further than `reach` from the cut's plane, all to one side.
+fn cuts_one_copy(b: &ModelBody, c: &CopiedEdge, reach: f64) -> bool {
+    let Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) = solidcraft_kernel::face_surface(&b.body, c.cut) else { return false };
+    let normal: [f64; 3] = Vec3::from(normal).into();
+    let topology = b.body.topology();
+    // How far each corner of a face is from the plane, along its normal.
+    let heights = |face: usize| -> Option<Vec<f64>> {
+        let ends = solidcraft_kernel::face_edge_indices(&b.body, face).into_iter().map(|e| topology.edge_vertices(e));
+        let corners: Vec<u32> = ends.collect::<Option<Vec<_>>>()?.into_iter().flatten().collect();
+        let height = |v: u32| solidcraft_kernel::lines::line_plane_crossing(b.body.vertex_point(v as usize)?.into(), normal, point.into(), normal);
+        corners.into_iter().map(height).collect()
+    };
+    let clear = |face: usize| heights(face).is_some_and(|h| !h.is_empty() && (h.iter().all(|h| *h > reach) || h.iter().all(|h| *h < -reach)));
+    let mut others = c.copies.iter().copied().filter(|&f| f != c.copy).peekable();
+    others.peek().is_some() && others.all(clear)
 }
 
 /// The edge a stored edge name `wanted` (without its number) meant when one of its faces is named

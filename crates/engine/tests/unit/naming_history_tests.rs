@@ -930,6 +930,121 @@ fn a_blend_on_a_cut_moved_off_a_wall_takes_the_corners_that_replaced_its_edges()
     assert!(solid_at(&s, [39.9, 15.0, 9.9]), "the block's top right edge stays sharp");
 }
 
+/// A bar of `count` teeth 10 mm wide, cut through the last one 2.5 mm before its end, on a plane that
+/// follows the count, and chamfered 1 mm on the edge between the cut and the tooth's slanted wall.
+fn toothed_bar(count: u32) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "count", "expression": count.to_string(), "unit": ""}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Tooth"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 10], [5, 13], [0, 10]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Tooth", "distance": 5, "operation": "new"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["Body1"], "dir1": [1, 0, 0], "count1": "count", "spacing1": 10, "join": true, "name": "Row"}),
+    );
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": "count*10 mm-2.5 mm", "name": "End"}));
+    run(&mut s, "solid.split_body", json!({"body": "Body1", "trim_planes": ["End"], "trim_piece": {"sides": [false]}, "name": "Cut"}));
+    let x = f64::from(count) * 10.0 - 2.5;
+    run(&mut s, "solid.chamfer", json!({"body": "Body1", "edges": [[x, 11.5, 2.5]], "distance": 1, "name": "Bevel"}));
+    s
+}
+
+/// #39363: with another count the plane cuts another tooth, and the chamfer goes with the cut, up,
+/// down and back, also from and to the pattern's original. It used to be lost with fewer teeth, and
+/// with more it moved to the valley between two teeth.
+#[test]
+fn a_chamfer_on_a_cut_through_a_pattern_copy_follows_the_cut_to_another_copy() {
+    // A tooth is 10 x 10 under a triangle 3 high, 5 mm thick. The cut leaves the last one 7.5 wide,
+    // without a triangle 2.5 wide and 1.5 high. The chamfer takes a triangle with two 1 mm sides,
+    // down the cut and along the wall's (-5, 3), whose sine is 5 / sqrt(34).
+    let tooth = (10.0 * 10.0 + 10.0 * 3.0 / 2.0) * 5.0;
+    let last = (10.0 * 7.5 + 10.0 * 3.0 / 2.0 - 2.5 * 1.5 / 2.0) * 5.0;
+    let bevel = 0.5 * 5.0 / 34f64.sqrt() * 5.0;
+    for (built, counts) in [(4_u32, [5_u32, 3, 6, 2, 1, 4]), (1, [2, 3, 5, 4, 2, 1])] {
+        let mut s = toothed_bar(built);
+        for count in std::iter::once(built).chain(counts) {
+            change(&mut s, "count", &count.to_string());
+            assert_eq!(error(&s, "Bevel"), None, "built with {built}, now {count}");
+            let want = f64::from(count - 1) * tooth + last - bevel;
+            let got = volume_of(&s, "Body1");
+            assert!((got - want).abs() < 1e-6, "built with {built}, now {count}: {got} mm³, expected {want}");
+            // On another copy than the picked one, it says so.
+            let w = warning(&s, "Bevel").unwrap_or_default();
+            assert_eq!(w.contains("took its place"), count != built, "built with {built}, now {count}: {w}");
+        }
+    }
+}
+
+/// #39363: the same for a ring of mirrored teeth, each turned 30° from the last: the pick lies
+/// straight over no edge of the turned cut, but the cut's plane meets one tooth only.
+#[test]
+fn a_chamfer_on_a_cut_through_a_circular_pattern_copy_follows_the_cut() {
+    // Half a tooth, between the rays at 0° (radius 10 to 23) and 15° (radius 10 to 20).
+    let (sin, cos) = (0.258_819_045_102_520_74, 0.965_925_826_289_068_3);
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "count", "expression": "4", "unit": ""}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Half"}));
+    let points = json!([[10, 0], [23, 0], [20.0 * cos, 20.0 * sin], [10.0 * cos, 10.0 * sin]]);
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Half", "distance": 5, "operation": "new"}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Body1"], "plane": "XZ", "combine": true, "name": "Tooth"}));
+    run(
+        &mut s,
+        "solid.pattern.circular",
+        json!({"bodies": ["Body1"], "axis": "Z", "count": "count", "angle": "(count-1)*30 deg", "join": true, "name": "Ring"}),
+    );
+    run(&mut s, "construct.plane.at_angle", json!({"axis": "Z", "base": "XZ", "angle": "count*30 deg-22.5 deg", "name": "End"}));
+    run(&mut s, "solid.split_body", json!({"body": "Body1", "trim_planes": ["End"], "trim_piece": {"sides": [false]}, "name": "Cut"}));
+    // On the last tooth's wall, 97.5° round.
+    let edge = [-2.768_761_877_840_919, 21.030_834_420_766_777, 2.5];
+    run(&mut s, "solid.chamfer", json!({"body": "Body1", "edges": [edge], "distance": 1, "name": "Bevel"}));
+    assert_eq!(error(&s, "Bevel"), None);
+    let four = volume_of(&s, "Body1");
+    // Two halves, each a triangle with sides 23 and 20 at 15° less one with sides 10 and 10.
+    let tooth = 2.0 * 0.5 * (23.0 * 20.0 - 10.0 * 10.0) * sin * 5.0;
+    for count in [5_i32, 3, 2, 4] {
+        change(&mut s, "count", &count.to_string());
+        assert_eq!(error(&s, "Bevel"), None, "count {count}");
+        let (got, want) = (volume_of(&s, "Body1"), four + f64::from(count - 4) * tooth);
+        assert!((got - want).abs() < 1e-6, "count {count}: {got} mm³, expected {want}");
+    }
+}
+
+/// A chamfer on the rim of one hole of a row is on that hole: when the hole goes, the chamfer asks for
+/// its edge again. It does not move to the one other hole that opens onto the same pocket floor,
+/// also when the floor has moved since the pick (#39363's cut chooses the copy; a floor doesn't).
+#[test]
+fn a_chamfer_on_a_patterned_hole_does_not_move_to_another_hole_when_its_own_goes() {
+    for floor in ["6 mm", "5 mm"] {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "count", "expression": "3", "unit": ""}));
+        run(&mut s, "parameters.add", json!({"name": "pocket_floor", "expression": "6 mm"}));
+        run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "HoleSketch"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [10, 10], "radius": 2}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "HoleSketch", "through_all": true, "operation": "cut", "name": "Hole"}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": "count", "spacing1": 15, "name": "Row"}));
+        // Over the second and third holes, at x = 25 and 40, not over the first.
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "PocketSketch"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [17, 5], "p1": [55, 15]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": "PocketSketch", "start_offset": "pocket_floor", "distance": 10, "operation": "cut", "name": "Pocket"}),
+        );
+        run(&mut s, "solid.chamfer", json!({"body": "Plate", "edges": [[42, 10, 6]], "distance": 0.5, "name": "Bevel"}));
+        change(&mut s, "pocket_floor", floor);
+        assert_eq!(error(&s, "Bevel"), None, "floor {floor}");
+        change(&mut s, "count", "2");
+        assert!(reselect(&s, "Bevel").is_some(), "floor {floor}: {:?}, {:?}", error(&s, "Bevel"), warning(&s, "Bevel"));
+    }
+}
+
 /// The faces `model.faces` lists for `body`: name, whether it is exact, and centroid.
 fn listed(s: &mut Session, body: &str) -> Vec<(String, bool, [f64; 3])> {
     let v = run(s, "model.faces", json!({"body": body}));

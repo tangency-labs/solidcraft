@@ -1,0 +1,1 @@
+blend: designs saved with a chamfer or fillet moved to an edge between two copies of a pattern, because the cut it was picked on had moved to another copy, rebuild it on the cut's edge on open (#39363)
