@@ -488,7 +488,9 @@ A compartmented indication of a geometrical characteristic, tolerance and any da
   characteristic, tolerance zone, supported modifiers and ordered datum references. It supplies
   validated text and local geometry below the UI. On a drawing, the **Feature Control Frame** tool
   and `drawing.gdt.frame.add` place one on a view, controlling an edge, a face's outline or a size
-  dimension (`solidcraft_doc::drawing::gdt::FeatureFrame`).
+  dimension (`solidcraft_doc::drawing::gdt::FeatureFrame`). A position or concentricity frame picked
+  by a rim or the wall of a whole round hole or boss controls that hole's or boss's axis, as it
+  would on its size dimension.
 - **Elsewhere:** feature control frame; geometrical tolerance indicator in ISO terminology.
 - **For translators:** not a dimension's size tolerance or a border around a drawing sheet.
 
@@ -1331,6 +1333,19 @@ Smooth takes the whole step, Even out only the part of it that lies along the ca
 - **Elsewhere:** relax, Laplacian smoothing; tangential smoothing, slide (Even out).
 - **For translators:** Smooth is the action here, not the soft selection falloff of the same
   name; Even out spreads the points evenly and is not "flatten".
+
+### snap (while drawing)
+
+The place near the cursor that a drawing tool puts the next point on: a sketch point, the crossing
+of two curves, the midpoint of a line, or the nearest place on a curve.
+
+The tool takes one by itself. Next Snap and Previous Snap choose another, which is then *held*: the
+point stays on it while the cursor moves.
+
+- **In SolidCraft:** `sketch.snap`, `sketch.snap.next`, `sketch.snap.previous`.
+- **Don't use:** magnet, osnap.
+- **Elsewhere:** object snap, inference, quick snap.
+- **For translators:** not a snap fit, which is a plastic part's catch.
 
 ### standard part
 

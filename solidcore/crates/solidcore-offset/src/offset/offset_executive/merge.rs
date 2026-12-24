@@ -33,8 +33,10 @@ use crate::geom::object::ObjectRef;
 use crate::geom::tol::Relation;
 use crate::kernel::Kernel;
 use crate::math::{Point3, PI};
+use crate::query::edge::closest_point;
 use crate::sweep::topology_sweep::access::SweepAccess;
 use crate::sweep::topology_sweep::store::{SweepIdentities, SweepStore};
+use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p2 as bp2;
 use crate::topology::{edge, vertex, Brep, BrepId, EdgeId, FaceId, RegionId, VertexId};
 
@@ -232,6 +234,40 @@ fn merge_offset_after(
         Ok(merged)
     });
     (result, offset)
+}
+
+/// (not upstream, solidcraft#32440) Whether the merge left two edges of `result` in one place:
+/// both run between the same two points, and the middle of one lies on the other, all within
+/// `tol`. The faces on the two edges are then not joined to each other there, so a region they
+/// should bound together is open.
+///
+/// # Errors
+///
+/// Those of the topology queries, the evaluations and the point solves, and the cancel token.
+pub(super) fn leaves_doubled_edge(kernel: &Kernel, result: &Brep, tol: f64) -> Result<bool> {
+    let mut seen: Vec<(EdgeId, [Point3; 2])> = Vec::new();
+    for e in bp1::edges(result, None)? {
+        kernel.check_cancelled(OP)?;
+        let record = result.edge(e)?;
+        let Some(curve) = record.curve.as_ref() else {
+            continue;
+        };
+        let span = record.interval;
+        let start = curve.evaluate_point(kernel, span.min())?;
+        let end = curve.evaluate_point(kernel, span.max())?;
+        let middle = curve.evaluate_point(kernel, span.evaluate(0.5))?;
+        for &(other, [a, b]) in &seen {
+            let same_ends = (start.distance(a) <= tol && end.distance(b) <= tol)
+                || (start.distance(b) <= tol && end.distance(a) <= tol);
+            if same_ends
+                && closest_point(kernel, result, other, middle)?.is_some_and(|p| p.distance <= tol)
+            {
+                return Ok(true);
+            }
+        }
+        seen.push((e, [start, end]));
+    }
+    Ok(false)
 }
 
 /// (not upstream: upstream's attributes stay on the objects.) The merged B-rep takes

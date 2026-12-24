@@ -47,9 +47,6 @@ struct Held {
 #[derive(Default)]
 pub struct State {
     held: Option<Held>,
-    /// The last click placed its point on a held snap, which the release of the same press must
-    /// not snap again.
-    placed: bool,
 }
 
 /// Where a held snap puts the point for the cursor.
@@ -297,14 +294,4 @@ pub(crate) fn update(app: &mut SolveApp, proj: &Proj, pointer: Option<Pos2>) {
 /// Let go of the held snap; whether there was one.
 pub(crate) fn release(app: &mut SolveApp) -> bool {
     app.viewport.snap_cycle.held.take().is_some()
-}
-
-/// A tool's click has run: its point took the held snap, and the next one starts afresh.
-pub(crate) fn clicked(app: &mut SolveApp) {
-    app.viewport.snap_cycle.placed = release(app);
-}
-
-/// Whether the press now let go placed its point on a held snap.
-pub(crate) fn take_placed(app: &mut SolveApp) -> bool {
-    std::mem::take(&mut app.viewport.snap_cycle.placed)
 }

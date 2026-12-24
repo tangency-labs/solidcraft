@@ -533,7 +533,8 @@ pub(crate) fn center_arc_sweep(t: &Tool, end: Vec2) -> f64 {
 
 pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
     crate::sketch_tools::with_clicked_tool(app, |app| click(app, proj, pos, shift));
-    crate::snap_cycle::clicked(app);
+    // Its point took the held snap: the next one starts afresh.
+    crate::snap_cycle::release(app);
 }
 
 fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
@@ -1828,7 +1829,7 @@ pub(crate) fn paint_sketch_path(points: &[cad_values::Vec3], mode: u8, phase: f6
         }
         return;
     }
-    let unit = solidcraft_engine::view::grid_step(proj.cam.half_height()).0;
+    let unit = crate::viewport::dash_unit(proj.cam.half_height());
     for (a, b) in crate::viewport::sketch_segments(points, mode, unit, phase) {
         if let (Some(a), Some(b)) = (proj.to_screen(a), proj.to_screen(b)) {
             painter.line_segment([a, b], stroke);
