@@ -3040,6 +3040,32 @@ fn a_copy_of_an_assembly_follows_the_parameters_its_parts_were_moved_by() {
     assert_eq!(shift(&made.transform, &made_after.transform), moved, "the copy's part follows it by as much");
 }
 
+/// A material pasted from another design under a name this design has for another material is
+/// numbered within the 128 bytes a material library carries, so `library.export` still writes the
+/// design.
+#[test]
+fn a_pasted_materials_numbered_name_is_one_a_material_library_carries() {
+    // 64 two-byte characters: 128 bytes.
+    let name = "é".repeat(64);
+    let mut source = Session::default();
+    let part = component(&mut source, "Plate");
+    let occ = source.doc.occurrence_of(part).unwrap().id;
+    run(&mut source, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Plate"}));
+    run(&mut source, "material.create", json!({"name":name,"density_g_cm3":2}));
+    run(&mut source, "material.assign", json!({"bodies":["Plate"],"material":name}));
+    let mut target = Session {
+        foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occ]]).unwrap())),
+        ..Session::default()
+    };
+    run(&mut target, "material.create", json!({"name":name,"density_g_cm3":3}));
+    run(&mut target, "component.paste_from_design", json!({"translate":[0,80,0]}));
+    let made: Vec<&str> = target.doc.user_materials.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(made, [name.clone(), format!("{} (2)", "é".repeat(60))]);
+    let path = std::env::temp_dir().join(format!("solidcraft-pasted-material-{}.json", std::process::id()));
+    run(&mut target, "library.export", json!({"path":path,"overwrite":true}));
+    let _ = std::fs::remove_file(path);
+}
+
 /// #35940, #27695: an imported solid that needs repair, held by a component that did not import
 /// it, is copied as it is, inside its design and into another: the same record apart from its
 /// place, still marked as needing repair. Through STEP it came back as another shape and the

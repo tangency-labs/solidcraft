@@ -469,8 +469,8 @@ pub(super) fn bring_materials(scratch: &mut Session, source: &Document, assigned
         let name = match brought.get(definition.name.as_str()) {
             Some(name) => name.clone(),
             None => {
-                // Short enough that a number keeps it within a material name's 128 characters.
-                let stem: String = definition.name.chars().take(120).collect::<String>().trim().to_string();
+                // Short enough that a number keeps it within a material name's 128 bytes.
+                let stem = super::materials::cut_name(&definition.name, super::materials::NAME_BYTES - 8).trim_start().to_string();
                 // `stem (2)` as `copy_name` spells it: no space after a name ending in `)`.
                 let numbered = format!("{stem}{}(", if stem.ends_with(')') { "" } else { " " });
                 let is_numbered = |name: &str| {
