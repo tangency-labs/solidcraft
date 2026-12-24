@@ -521,7 +521,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 92;
+const COUNTERS: usize = 93;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -653,6 +653,7 @@ pub struct WorkCounters {
     moved_edges_unproved: Cell<u64>,
     trim_deviation_bounds: Cell<u64>,
     split_face_classifications: Cell<u64>,
+    split_face_definitions: Cell<u64>,
     fillet_split_face_classifications: Cell<u64>,
     face_intersections: Cell<u64>,
     same_parameter_bisections: Cell<u64>,
@@ -1133,6 +1134,15 @@ impl WorkCounters {
         self.split_face_classifications.get()
     }
 
+    /// Definitions still to be imprinted, or imprinted already, that a boolean's imprint
+    /// looks at to tell which of the two faces a face was just split into they lie on
+    /// (`ProtoTopologyManager::update_faces`): the ones that split can move, not every one of
+    /// the boolean (tangency-labs/solidcraft#35333). Not the fork's.
+    #[must_use]
+    pub fn split_face_definitions(&self) -> u64 {
+        self.split_face_definitions.get()
+    }
+
     /// Points a fillet's split-face update classifies on the two faces a target face was
     /// split into (`SmFilletVertex::UpdateSplitFace`, `SmFilletEdge::ShouldSwapFaces`): one
     /// for each vertex or rail the update reaches that is not proved apart from the
@@ -1510,6 +1520,7 @@ impl WorkCounters {
         self.moved_edges_unproved.set(0);
         self.trim_deviation_bounds.set(0);
         self.split_face_classifications.set(0);
+        self.split_face_definitions.set(0);
         self.fillet_split_face_classifications.set(0);
         self.face_intersections.set(0);
         self.same_parameter_bisections.set(0);
@@ -1707,6 +1718,12 @@ impl WorkCounters {
     pub(crate) fn add_split_face_classification(&self) {
         self.split_face_classifications
             .set(self.split_face_classifications.get().saturating_add(1));
+    }
+
+    /// Counts one definition looked at after a face was split into two.
+    pub(crate) fn add_split_face_definition(&self) {
+        self.split_face_definitions
+            .set(self.split_face_definitions.get().saturating_add(1));
     }
 
     /// Counts one point a fillet's split-face update classifies on the two faces a
@@ -1995,6 +2012,7 @@ impl WorkCounters {
             moved_edges_unproved,
             trim_deviation_bounds,
             split_face_classifications,
+            split_face_definitions,
             fillet_split_face_classifications,
             face_intersections,
             same_parameter_bisections,
@@ -2089,6 +2107,7 @@ impl WorkCounters {
             moved_edges_unproved,
             trim_deviation_bounds,
             split_face_classifications,
+            split_face_definitions,
             fillet_split_face_classifications,
             face_intersections,
             same_parameter_bisections,

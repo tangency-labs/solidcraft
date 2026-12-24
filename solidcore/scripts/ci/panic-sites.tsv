@@ -951,7 +951,6 @@ crates/solidcore-kernel/src/primitive/primitive_creation/p2/planar_path.rs	Primi
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/planar_path.rs	PrimitiveCreation::create_sweep_along_planar_path_owned	with_capacity	2	proven	Vec::with_capacity(count)	count is new_breps.len(), an in-memory Vec length
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper.rs	taper	Vec::split_off	1	proven	split_off(start.min(rest.len()))	start.min(rest.len()) is at most rest.len()
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper.rs	taper	with_capacity	1	proven	Vec::with_capacity(composite.segments().len())	composite.segments().len() is an in-memory slice length
-crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	crossing	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	curvature_keeping_walls	int-rem	1	proven	(i + count - 1) % count	inside for i in 0..count, so count > 0
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	curvature_keeping_walls	int-rem	2	proven	(i + 1) % count	inside for i in 0..count, so count > 0
 crates/solidcore-kernel/src/primitive/primitive_creation/p2/taper_walls.rs	curvature_keeping_walls	int-rem	3	proven	(i + 1) % count	inside for i in 0..count, so count > 0
