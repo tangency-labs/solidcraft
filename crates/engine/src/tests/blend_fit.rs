@@ -2217,6 +2217,27 @@ fn a_strip_round_beside_a_slot_saved_by_0_70_0_stays_as_saved() {
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{said}");
 }
 
+/// A corner cut 3 x 3 with a slot across one edge, both edges chamfered 2.6 with every piece picked,
+/// then a hole drilled clear of them, saved by 0.70.0. 0.70.0 cut the interrupted edge's chamfer on
+/// through the material beside the slot (the strip chamfered whole, then slotted: 7670.252043944).
+/// Each chamfer now runs over its own edge's length: 7671.149851841, both by the sections' areas. The
+/// design opens as saved, the rebuild says it came out differently and keeps it with the hole, and
+/// Undo gives the new shape, the hole still in it.
+#[test]
+fn a_strip_chamfer_beside_a_slot_saved_by_0_70_0_is_kept_and_says_so() {
+    let (saved, now) = (7670.252043944, 7671.149851841);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/strip-beside-slot-chamfer-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "as saved: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - now).abs() < 1e-6, "rebuilt: {}", volume(&mut opened));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "the hole still builds");
+}
+
 /// A strip's end edge picked besides its two sides (#36478: a 20 cube's upright edge chamfered 1,
 /// rounds of 1.722, which the strip is too narrow for). Taking the strip out takes its end edge
 /// with it, and the corner's round alone (8000 - 20 (1 - pi/4) 1.722^2 = 7987.273) left that pick
