@@ -2610,6 +2610,37 @@ fn a_round_of_a_tiny_flat_s_edges_swallows_it() {
     assert!((got - want).abs() < 1e-9 * want, "volume {got} vs {want}");
 }
 
+/// A round of 1 covers a 9 wide flat between the edge of a 10.4 degree wedge and an edge that is
+/// nearly flat: the ball touches the flat `1 / tan(5.2)` = 11 from the sharp edge, past all of it,
+/// and rolls onto the long walls, which meet at 7.02 degrees beyond the flat. All four edges of
+/// the flat picked, as #38728's review had it. The volume is that of the wedge of the long walls,
+/// 30 long, its edge rounded: with `t` the angle between them and `area` their triangle's,
+/// `30 (area - (1 / tan(t / 2) - (pi - t) / 2))` = 7266.594273.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_round_of_a_wedge_s_sharp_edge_swallows_the_wide_flat_beside_it() {
+    all_fixes();
+    let b = prism(&[(0.0, 0.0), (60.0, -11.0), (60.0, -3.0), (9.0, 0.0)], 30.0);
+    let edges = [
+        [0.0, 0.0, 15.0],
+        [9.0, 0.0, 15.0],
+        [4.5, 0.0, 0.0],
+        [4.5, 0.0, 30.0],
+    ]
+    .map(|p| edge_at(&b, p));
+    blend(&b, Blend::Round, &edges, &[1.0; 4], &[], Corners::Filled).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let (low, high) = (11.0 / 60.0, 3.0 / 51.0);
+    // where the walls' lines y = -low x and y = -high (x - 9) meet
+    let x = -9.0 * high / (low - high);
+    let area = 0.5 * 8.0 * (60.0 - x);
+    let t = det::atan(low) - det::atan(high);
+    let want = 30.0 * (area - (1.0 / det::tan(0.5 * t) - 0.5 * (std::f64::consts::PI - t)));
+    let got = b.volume(1e-12).unwrap();
+    assert!((got - want).abs() < 1e-9 * want, "volume {got} vs {want}");
+}
+
 /// The plan of a blend that swallows faces ([`solidcore::blend::consume::plan`]) takes a face
 /// with its whole rim picked only where the blend can cover it: not the 20 x 20 or the 20 x 9
 /// top of a block for a size of 1, whose middle lies farther than [`ACROSS`] sizes from every

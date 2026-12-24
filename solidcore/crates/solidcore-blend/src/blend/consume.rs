@@ -16,9 +16,10 @@ use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::query::api_queries::edge_closest_point;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::query::face::p1::point_inside_face;
+use crate::topology::edgeuse::{p1 as eu, p2 as eu2};
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, vertex, EdgeId, FaceId};
-use crate::{Brep, Kernel, Point3, Result};
+use crate::{Brep, Kernel, Point3, Result, Vec3};
 
 /// A swallowed-faces plan ([`plan`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -42,8 +43,9 @@ pub struct Consume {
 /// is swallowed. A face is taken as swallowed (a candidate the application's test of the result
 /// settles) where two or more of its edges are picked, every vertex of it ends a picked edge of
 /// it, each of its other edges is no longer than [`ACROSS`] sizes, and no point of it is found
-/// farther than that from all its edges ([`reaches_past_bands`]): a strip between two picked
-/// edges, or a small cut whose sides are picked, not a face the blend runs round.
+/// past the reach of the blend of every one of its edges ([`reaches_past_bands`]): a strip
+/// between two picked edges, or a small cut whose sides are picked, not a face the blend runs
+/// round.
 ///
 /// # Errors
 /// The kernel's errors from the topology walks, the edges' curves and the bounding box.
@@ -95,7 +97,8 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Op
 }
 
 /// How long, in blend sizes, an edge of a swallowed face that is not picked may be ([`plan`]):
-/// the strip's ends, the cut's foot; and how far from its edges a point of such a face may lie.
+/// the strip's ends, the cut's foot; and how far from its edges a point of such a face may lie,
+/// but beside a sharper edge ([`band_reach`]).
 pub const ACROSS: f64 = 4.0;
 
 /// Whether face `f` is taken as swallowed by the blend of size `size` of `picked` ([`plan`]).
@@ -123,13 +126,49 @@ fn is_swallowed(k: &Kernel, b: &mut Brep, f: FaceId, picked: &[EdgeId], size: f6
             return Ok(false);
         }
     }
-    Ok(!reaches_past_bands(k, b, f, &all, ACROSS * size)?)
+    Ok(!reaches_past_bands(k, b, f, &all, size)?)
 }
 
-/// Whether a point of face `f` is found that lies farther than `reach` from every one of its
-/// edges `all`: the bands along them leave that point, so they do not swallow the face. Without
-/// it a face whose whole rim is picked (the foot of a loft, chamfered all round) has no other
-/// edge to tell it by, and the heal spends minutes extending its walls (#38005).
+/// How far, in blend sizes, the blend of edge `e` of face `f` reaches along the face, and never
+/// under [`ACROSS`]: a ball between faces at an angle `a` inside the material touches each at
+/// `1 / tan(a / 2)` radii from their edge, 11 at 10 degrees. The largest at five places along
+/// the edge; `None` where the kernel can't tell the angle.
+fn band_reach(k: &Kernel, b: &mut Brep, f: FaceId, e: EdgeId) -> Result<Option<f64>> {
+    let Some(on) = edge::edgeuse_of_face(b, e, Some(f))? else {
+        return Ok(None);
+    };
+    let Some(across) = eu::radial(b, on)? else {
+        return Ok(None);
+    };
+    let interval = edge::interval(b, e)?;
+    let options = eu2::StepOffOptions::default();
+    let mut reach = ACROSS;
+    for part in [0.1, 0.3, 0.5, 0.7, 0.9] {
+        let t = interval.evaluate(part);
+        let mut into = [Vec3::ZERO; 2];
+        for (side, u) in into.iter_mut().zip([on, across]) {
+            match eu2::evaluate_binormal_step_off(k, b, u, t, 0.0, &options) {
+                Ok(at) => *side = at.binormal,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => return Ok(None),
+            }
+        }
+        // 1 / tan(a / 2) = sin a / (1 - cos a), of the unit directions into the two faces
+        let [n, m] = into;
+        let here = n.cross(m).length() / (1.0 - n.dot(m));
+        if !here.is_finite() {
+            return Ok(None);
+        }
+        reach = reach.max(here);
+    }
+    Ok(Some(reach))
+}
+
+/// Whether a point of face `f` is found that lies farther from every one of its edges `all` than
+/// a blend of size `size` of that edge reaches ([`band_reach`]): the bands along them leave that
+/// point, so they do not swallow the face. Without it a face whose whole rim is picked (the foot
+/// of a loft, chamfered all round) has no other edge to tell it by, and the heal spends minutes
+/// extending its walls (#38005).
 ///
 /// The points tried are the mean of the edges' middles, and the point halfway between each
 /// edge's middle and the edge middle farthest from it. A point off the face says nothing, nor
@@ -139,10 +178,15 @@ fn reaches_past_bands(
     b: &mut Brep,
     f: FaceId,
     all: &[EdgeId],
-    reach: f64,
+    size: f64,
 ) -> Result<bool> {
     let mut middles = Vec::with_capacity(all.len());
+    let mut reaches = Vec::with_capacity(all.len());
     for &e in all {
+        let Some(reach) = band_reach(k, b, f, e)? else {
+            return Ok(false);
+        };
+        reaches.push(reach * size);
         let Some(curve) = edge::curve(b, e)? else {
             return Ok(false);
         };
@@ -162,14 +206,15 @@ fn reaches_past_bands(
             .max_by(|p, q| m.distance(**p).total_cmp(&m.distance(**q)))?;
         Some(m + (*far - m) * 0.5)
     });
-    let tolerance = reach * 1e-6;
+    let tolerance = ACROSS * size * 1e-6;
     for p in std::iter::once(mean).chain(halfway) {
         // the cheap test first: most points of a narrow face are near one of its edges' middles
-        if middles.iter().any(|m| m.distance(p) <= reach) {
+        let mut near_middle = middles.iter().zip(&reaches);
+        if near_middle.any(|(m, &reach)| m.distance(p) <= reach) {
             continue;
         }
         let mut clear = true;
-        for &e in all {
+        for (&e, &reach) in all.iter().zip(&reaches) {
             match edge_closest_point(k, b, e, p) {
                 Ok(near) if near.closest.distance > reach => {}
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
