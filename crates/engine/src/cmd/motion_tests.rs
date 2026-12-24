@@ -6541,12 +6541,8 @@ fn the_hinge_cable_wraps_a_rounded_wall_at_rest() {
     }
 }
 
-/// The fixed-cut reference at the engine's own door: the same geometry the solver's test
-/// answers (the guide/FIXED-LENGTH.md handoff) — the cable's eye 2 above the support face,
-/// the far anchor sweeping 55 round, the guide the face's edge rounds at its radius — read
-/// through `route.check`'s `guide` param, its verdict the reply's own words.
-#[test]
-fn the_fixed_cut_reference_through_the_guide_param() {
+/// OD 4 on a 104 mm cut: one eye 2 mm above the face, the other swinging at radius 55.
+fn fixed_cut_hinge(end_z: f64) -> Session {
     let mut s = r20_hinge(0.0);
     run(&mut s, "route.delete", json!({"route": "Hinge cable"}));
     run(
@@ -6554,9 +6550,15 @@ fn the_fixed_cut_reference_through_the_guide_param() {
         "route.create",
         json!({"anchors": [
             {"occurrence": "A:1", "point": [-48, 2, 12]},
-            {"occurrence": "B:1", "point": [55, 0, 12]}],
+            {"occurrence": "B:1", "point": [55, 0, end_z]}],
           "lengths": [104], "od": 4, "name": "Fixed cut"}),
     );
+    s
+}
+
+#[test]
+fn the_fixed_cut_reference_through_the_guide_param() {
+    let mut s = fixed_cut_hinge(12.0);
     let guide = |radius: f64| json!({"occurrence": "A:1", "point": [0, 0, 12], "along": [1, 0, 0], "normal": [0, 1, 0], "radius": radius});
     for (rounding, pinches) in [(8.0, false), (0.5, true)] {
         let checked = run(
@@ -6564,49 +6566,31 @@ fn the_fixed_cut_reference_through_the_guide_param() {
             "route.check",
             json!({"route": "Fixed cut", "od": 4, "guide": guide(rounding), "joint": "Turn", "from": 15, "to": -60, "samples": 4}),
         );
-        let wall = checked["shape"]["wall"].as_array().expect("the guide's samples");
-        // The sweep's own phases, read honestly: the shallow pose clear of the guide, the
-        // engaged ones holding a contact - a touch where the cable barely takes it, a
-        // stretch where it runs along a face or wraps the corner (the chain follows one
-        // cable, and which equilibrium it sits in at a pose is the solver's own open work,
-        // recorded on #30441) - and the near-sharp corner's deep pose, the fixed cut's own
-        // signature: the length short of wrapping it, the deficit said so.
-        let first = wall.first().expect("the sweep has its samples");
-        assert_eq!(first["result"], "free", "the shallow pose clears the guide: {checked}");
-        let mut deep_deficit = false;
-        for w in wall.iter().skip(1) {
-            match w["result"].as_str() {
-                Some("contact") => {
-                    let from = w["from"].as_array().unwrap();
-                    let to = w["to"].as_array().unwrap();
-                    assert_eq!(w["at"].as_array().unwrap().len(), 3);
-                    if from == to {
-                        assert_eq!(w["at"], w["from"], "a single touch: {checked}");
-                    }
-                    let dx = from[0].as_f64().unwrap() - to[0].as_f64().unwrap();
-                    let dy = from[1].as_f64().unwrap() - to[1].as_f64().unwrap();
-                    let apart = (dx * dx + dy * dy).sqrt();
-                    if pinches {
-                        // A touch's ends meeting, or the touch-scale interval the collapse
-                        // guard permits (one node's spacing).
-                        assert!(apart < 1.0, "a touch or its own scale: {apart}, {checked}");
-                    }
-                }
-                Some("unsupported") if pinches => {
-                    let reason = w["reason"].as_str().unwrap_or_default();
-                    assert!(reason.contains("short"), "the deficit said so: {reason}, {checked}");
-                    deep_deficit = true;
-                }
-                other => panic!("an answer not honestly given: {other:?}, {checked}"),
+        let wall = checked["shape"]["wall"].as_array().unwrap();
+        assert_eq!(wall.len(), 4, "{checked}");
+        // +15°, −10°, −35°, −60°. On R0.5 the last two need 47.5 mm to the join,
+        // the R2.5 arc to the departure tangent, then that tangent to the eye.
+        for (i, w) in wall.iter().enumerate() {
+            let sample = &checked["shape"]["samples"][i];
+            if pinches && i >= 2 {
+                let deficit = if i == 2 { 0.17947 } else { 0.96510 };
+                assert_eq!(sample["result"], "too_short", "{checked}");
+                assert!((sample["deficit_mm"].as_f64().unwrap() - deficit).abs() < 5e-6, "{checked}");
+                assert_eq!(w["result"], "unsupported", "{checked}");
+                assert!(w["reason"].as_str().unwrap().contains("short"));
+                assert!(checked["routed_mm"][i].is_null());
+                continue;
             }
-        }
-        if pinches {
-            assert!(deep_deficit, "the near-sharp corner pinches at the deep pose, the deficit said so: {checked}");
-            let deep = &checked["shape"]["samples"][3];
-            assert_eq!(deep["result"], "too_short", "{checked}");
-            // The fixed cut falls 0.96510 mm short of the tangent–arc–tangent route at −60°.
-            assert!((deep["deficit_mm"].as_f64().unwrap() - 0.96510).abs() < 0.002, "{checked}");
-            assert_eq!(wall[3]["result"], "unsupported", "{checked}");
+            assert_eq!(sample["result"], "solved", "{checked}");
+            assert!((checked["routed_mm"][i].as_f64().unwrap() - 104.0).abs() < 1e-7);
+            if i == 0 {
+                assert_eq!(w["result"], "free", "{checked}");
+            } else {
+                assert_eq!(w["result"], "contact", "{checked}");
+                assert_eq!(w["at"].as_array().unwrap().len(), 3);
+                assert_eq!(w["at"], w["from"], "{checked}");
+                assert_eq!(w["at"], w["to"], "{checked}");
+            }
         }
     }
 }
@@ -6628,8 +6612,33 @@ fn a_short_first_span_is_not_a_guide_shortfall() {
     assert_eq!(checked["shape"]["wall"][0]["result"], "not_solved", "{checked}");
 }
 
-/// The guide param's own refusals, each said so: a wall and a guide at once, a radius that
-/// is not a length, an `along` that does not run along the `normal`'s face.
+/// A 12-16-20 chord cuts the R10 centreline circle. The shortest detour has two 5 mm
+/// tangents and an arc turning through twice atan(3/4). At x = 26.2, rounding puts the
+/// chord a few ulps over 20: the same guide must still account for the shortfall.
+#[test]
+fn a_guide_shortfall_explains_the_missing_cable_body() {
+    let mut s = r20_hinge(0.0);
+    let shortest = 10.0 + 20.0 * 3.0f64.det_atan2(4.0);
+    for (x, cut) in [(0.0, 20.0), (26.2, 20.0), (0.0, shortest - 0.0001)] {
+        let checked = run(
+            &mut s,
+            "route.check",
+            json!({"current_pose": true, "od": 4, "lengths": [cut], "solved_against": ["Reserved block:1"],
+                "anchors": [{"occurrence": "A:1", "point": [x - 2.0, 11, 12]}, {"occurrence": "A:1", "point": [x + 10.0, -5, 12]}],
+                "guide": {"occurrence": "A:1", "point": [x + 8.0, 8, 12], "along": [1, 0, 0], "normal": [0, 1, 0], "radius": 8}}),
+        );
+        let sample = &checked["shape"]["samples"][0];
+        assert_eq!(sample["result"], "too_short", "{checked}");
+        assert!((sample["deficit_mm"].as_f64().unwrap() - (shortest - cut)).abs() < 1e-9, "{checked}");
+        let wall = &checked["shape"]["wall"][0];
+        assert_eq!(wall["result"], "unsupported", "{checked}");
+        let reason = wall["reason"].as_str().unwrap();
+        assert!(reason.contains("guide") && reason.contains("short") && !reason.contains("0.000 mm"), "{reason}");
+        assert_eq!(checked["solved_interference"]["samples"][0]["unbuilt"], reason, "{checked}");
+        assert_eq!(checked["routed_mm"], json!([null]), "{checked}");
+    }
+}
+
 #[test]
 fn the_guide_param_refuses_what_it_cannot_read() {
     let mut s = r20_hinge(0.0);
@@ -6655,68 +6664,64 @@ fn the_guide_param_refuses_what_it_cannot_read() {
         )
         .expect_err("an along that leaves the face is refused");
     assert!(skew.to_string().contains("along"), "{skew}");
+    // A finite guide is a different obstacle. It must not silently become an infinite one.
+    s.param_check = crate::schema::ParamCheck::Strict;
+    let mut finite = json!({"route": "Hinge cable", "current_pose": true, "guide": guide});
+    finite["guide"]["width"] = json!(2);
+    let error = s.execute("route.check", &finite).unwrap_err().to_string();
+    assert!(error.contains("width"), "{error}");
 }
 
-/// A guide anchored to the moving part is carried by it: the same guide read at the swing's
-/// start, then swung away with its part - the contact it holds moving with it, each pose's
-/// own answer honest.
 #[test]
 fn a_guide_on_the_moving_part_is_carried_by_it() {
-    let mut s = r20_hinge(0.0);
-    run(&mut s, "route.delete", json!({"route": "Hinge cable"}));
-    run(
-        &mut s,
-        "route.create",
-        json!({"anchors": [
-            {"occurrence": "A:1", "point": [-48, 2, 12]},
-            {"occurrence": "B:1", "point": [55, 0, 12]}],
-          "lengths": [104], "od": 4, "name": "Fixed cut"}),
-    );
-    // The guide on the moving part, its pick read at the swing's start (the part's frame
-    // there is the world's).
-    let checked = run(
-        &mut s,
-        "route.check",
-        json!({"route": "Fixed cut", "od": 4, "guide": {"occurrence": "B:1", "point": [0, 0, 12], "along": [1, 0, 0], "normal": [0, 1, 0], "radius": 8.0}, "joint": "Turn", "from": 0, "to": -30, "samples": 3}),
-    );
-    let wall = checked["shape"]["wall"].as_array().expect("the guide's samples");
-    assert_eq!(wall.len(), 3, "{checked}");
-    // The swing's start is the identity: the guide engaged exactly as it stands still. The
-    // poses after, honest each - the part carrying its guide away, the cable's answer said
-    // so, never a silent gap.
-    assert_eq!(wall[0]["result"], "contact", "the guide engaged at the swing's start: {checked}");
-    for w in wall.iter().skip(1) {
-        assert!(w["result"].as_str().is_some_and(|r| ["free", "contact", "unsupported", "not_solved"].contains(&r)), "{checked}");
+    let mut s = fixed_cut_hinge(12.0);
+    for part in ["A:1", "B:1"] {
+        let checked = run(
+            &mut s,
+            "route.check",
+            json!({"route": "Fixed cut", "od": 4, "joint": "Turn", "from": 0, "to": -30, "samples": 3,
+                "guide": {"occurrence": part, "point": [0, 0, 12], "along": [1, 0, 0], "normal": [0, 1, 0], "radius": 8}}),
+        );
+        let wall = checked["shape"]["wall"].as_array().unwrap();
+        assert_eq!(wall.len(), 3, "{checked}");
+        assert_eq!(wall[0]["result"], "contact", "{checked}");
+        for (i, w) in wall.iter().enumerate().skip(1) {
+            // In B's frame the fixed eye's height is 2 cos θ − 48 sin θ for θ = 15°, 30°:
+            // inside the support. Left on A the face stays just below that eye.
+            if part == "B:1" {
+                assert_eq!(w["result"], "unsupported", "{checked}");
+                assert!(w["reason"].as_str().unwrap().contains("anchor"), "{checked}");
+                assert_eq!(checked["shape"]["samples"][i]["result"], "wall_refused", "{checked}");
+                assert!(checked["routed_mm"][i].is_null(), "{checked}");
+            } else {
+                assert_eq!(w["result"], "contact", "{checked}");
+            }
+        }
     }
 }
 
-/// A cable that leaves the guide's own plane: the guide is a prism along the face's normal,
-/// and a route whose anchors step off the plane is read by its shadow - the honest answer
-/// whatever it is, the boundary itself drawn here.
 #[test]
 fn a_route_off_the_guide_plane_reads_by_its_shadow() {
-    let mut s = r20_hinge(0.0);
-    run(&mut s, "route.delete", json!({"route": "Hinge cable"}));
-    run(
-        &mut s,
-        "route.create",
-        json!({"anchors": [
-            {"occurrence": "A:1", "point": [-48, 2, 12]},
-            {"occurrence": "B:1", "point": [55, 0, 16]}],
-          "lengths": [104], "od": 4, "name": "Off plane"}),
-    );
-    let checked = run(
-        &mut s,
-        "route.check",
-        json!({"route": "Off plane", "od": 4, "guide": {"occurrence": "A:1", "point": [0, 0, 12], "along": [1, 0, 0], "normal": [0, 1, 0], "radius": 8.0}, "joint": "Turn", "from": 0, "to": -30, "samples": 2}),
-    );
-    let wall = checked["shape"]["wall"].as_array().expect("the guide's samples");
-    // The shadow is read: the off-plane route engages the guide as its shadow would, at
-    // least one pose holding a contact - an all-clear here would be the prism unread.
-    assert!(wall.iter().any(|w| w["result"] == "contact"), "the off-plane route's shadow engages the guide: {checked}");
+    let mut s = fixed_cut_hinge(16.0);
+    let guide = |radius: f64| json!({"occurrence": "A:1", "point": [0, 0, 12], "along": [1, 0, 0], "normal": [0, 1, 0], "radius": radius});
+    let checked =
+        run(&mut s, "route.check", json!({"route": "Fixed cut", "od": 4, "guide": guide(8.0), "joint": "Turn", "from": 0, "to": -30, "samples": 2}));
+    // In projection, the contact lies on the 10 mm offset of the quadrant x,y ≤ −8.
+    let wall = checked["shape"]["wall"].as_array().unwrap();
+    assert_eq!(wall.len(), 2, "{checked}");
     for w in wall {
-        assert!(w["result"].as_str().is_some_and(|r| ["free", "contact", "unsupported", "not_solved"].contains(&r)), "{checked}");
+        assert_eq!(w["result"], "contact", "{checked}");
+        let at = &w["at"];
+        let r = (at[0].as_f64().unwrap() + 8.0).max(0.0).det_hypot((at[1].as_f64().unwrap() + 8.0).max(0.0));
+        assert!((r - 10.0).abs() < 1e-6, "{checked}");
     }
+    // The length is not its shadow's: unfold the R0.5 path at −60° along the edge.
+    // The planar length is 104.96510 mm to five decimals; the eyes differ by 4 mm in z.
+    let sharp = run(&mut s, "route.check", json!({"route": "Fixed cut", "guide": guide(0.5), "joint": "Turn", "from": -60, "to": -60, "samples": 2}));
+    let deep = &sharp["shape"]["samples"][0];
+    assert_eq!(deep["result"], "too_short", "{sharp}");
+    let deficit = 104.96510f64.det_hypot(4.0) - 104.0;
+    assert!((deep["deficit_mm"].as_f64().unwrap() - deficit).abs() < 1e-5, "{sharp}");
 }
 
 /// A motion the mechanism stops short of is checked where it actually stopped: the stopped
