@@ -1747,6 +1747,20 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// As [`Self::mutual_trim`], except `b` is never extended (as when `b` is a copy of a solid's
+    /// faces): `Ok(None)` when `b` stops short of `a`, even after extending `a` when `extend_a` is
+    /// set. `None`: the router runs solidcore's.
+    fn mutual_trim_extending_first(
+        &self,
+        _a: &dyn HeldBody,
+        _b: &dyn HeldBody,
+        _keep_a: crate::TrimKeep<'_>,
+        _keep_b: crate::TrimKeep<'_>,
+        _extend_a: bool,
+    ) -> Option<Result<Option<(std::sync::Arc<dyn HeldBody>, std::sync::Arc<dyn HeldBody>)>, BackendError>> {
+        None
+    }
+
     /// The closed `profile` (curves in space) turned `angle` (radians) about the line through
     /// `origin` along `axis`, `cap` closing the ends of a turn short of a whole one, then moved by
     /// `place` when given ([`crate::profiles::Profiles::revolve_curves`]). Held by this kernel,

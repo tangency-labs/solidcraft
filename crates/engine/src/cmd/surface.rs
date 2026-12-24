@@ -3764,6 +3764,52 @@ mod tests {
         assert!((area(&s, "S") - 150.0).abs() < 1e-9);
     }
 
+    /// #39121: with `extend`, Surface Fillet and Surface Chamfer between a surface and a solid
+    /// must refuse when the solid's face stops short of the surface (3 mm above or 0.5 mm above,
+    /// in either pick order, for any trim mode), instead of extending the solid's copied face and
+    /// leaving a round floating in air. Controls: when the solid reaches the sheet, or when only
+    /// the sheet stops short of the solid, `extend` still builds the expected 180 + 10 pi mm².
+    #[test]
+    fn surface_fillet_and_chamfer_refuse_extend_when_solid_face_ends_short_of_surface() {
+        let setup = |z0: f64, sheet_x1: f64| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, -10, z0], "length": 10, "width": 20, "height": 7, "name": "S", "body_name": "S"}));
+            sheet(&mut s, "XY", "A", [-10.0, -10.0], [sheet_x1, 10.0]);
+            s
+        };
+        for gap in [3.0, 0.5] {
+            let mut s = setup(gap, 10.0);
+            let before = s.doc.features.len();
+            let a_pick = json!({"body": "A", "point": [-5, 0, 0]});
+            let s_pick = json!({"body": "S", "point": [0, 0, gap + 3.0]});
+            for (cmd, params) in [
+                ("surface.fillet", json!({"a": a_pick, "b": s_pick, "radius": 1, "extend": true})),
+                ("surface.fillet", json!({"a": s_pick, "b": a_pick, "radius": 1, "extend": true})),
+                ("surface.fillet", json!({"a": a_pick, "b": s_pick, "radius": 1, "extend": false})),
+                ("surface.chamfer", json!({"a": a_pick, "b": s_pick, "distance": 1, "extend": true})),
+                ("surface.chamfer", json!({"a": s_pick, "b": a_pick, "distance": 1, "extend": true, "trim": "none"})),
+            ] {
+                let e = s.execute(cmd, &params).expect_err(&format!("gap={gap} {cmd} {params}")).to_string();
+                assert!(e.contains("`S`") && e.contains("`A`") && e.contains("ends before it reaches"), "gap={gap} {cmd}: {e}");
+            }
+            assert_eq!(s.doc.features.len(), before);
+            assert!((area(&s, "A") - 400.0).abs() < 1e-9);
+            assert!((volume(&s, "S") - 1400.0).abs() < 1e-9);
+        }
+        // Control 1: box starts on the sheet (z = 0); Control 2: sheet stops short (x1 = -3) of a box at z = 0.
+        let want = 180.0 + 10.0 * std::f64::consts::PI;
+        for sheet_x1 in [10.0, -3.0] {
+            let mut s = setup(0.0, sheet_x1);
+            run(
+                &mut s,
+                "surface.fillet",
+                json!({"a": {"body": "A", "point": [-5, 0, 0]}, "b": {"body": "S", "point": [0, 0, 3]}, "radius": 1, "extend": true}),
+            );
+            assert!((area(&s, "A") - want).abs() < 1e-3, "x1={sheet_x1}: {} vs {want}", area(&s, "A"));
+            assert!((volume(&s, "S") - 1400.0).abs() < 1e-9);
+        }
+    }
+
     /// `surface-fillet-wall-on-larger-floor-0.69.0.sc`: the design of
     /// `surface_fillet_rounds_a_wall_ending_inside_a_larger_floor` (the floor's x extent set by
     /// the parameters `floor_x0` = -5 and `floor_x1` = 30), saved by SolidCraft 0.69.0, whose

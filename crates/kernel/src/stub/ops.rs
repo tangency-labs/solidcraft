@@ -1451,6 +1451,14 @@ pub fn mutual_trim(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _
     refused("mutual trim")
 }
 
+/// As [`mutual_trim`], except `b` is never extended.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn mutual_trim_extending_first(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _extend_a: bool) -> Result<Option<(Body, Body)>> {
+    refused("mutual trim")
+}
+
 /// Why Split Body by a face leaves the body whole where the face's surface can't be continued:
 /// never asked in the stub build.
 ///

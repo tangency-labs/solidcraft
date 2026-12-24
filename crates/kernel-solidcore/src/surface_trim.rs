@@ -565,6 +565,15 @@ fn pick_on_the_cut() -> KernelError {
     KernelError::Invalid(format!("{}: pick a point inside the part to keep", solidcore_ops::trim::SHEET_PICK_ON_A_CUT))
 }
 
+/// Whether the second surface of a mutual trim may be extended (`Same(true)`), refused with
+/// [`short_of`] (`Same(false)`), or treated as fixed (`Fixed`, returning `Ok(None)` when it stops
+/// short of the first).
+#[derive(Clone, Copy)]
+enum SecondExtend {
+    Same(bool),
+    Fixed,
+}
+
 /// Two surface bodies trimmed by each other, `a` keeping what `keep_a` says and `b` what `keep_b`
 /// says. Each is cut where the other meets it, on every face it crosses: by the other's surface
 /// (extended) when the other is one face, or several faces all on one surface (coplanar stitched
@@ -577,6 +586,17 @@ fn pick_on_the_cut() -> KernelError {
 /// ends on the other is kept whole. The results' histories are over `[a]` and `[b]`: each face is
 /// the face it is a piece of, or an extension of.
 pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body)> {
+    mutual_trim_inner(a, b, keep_a, keep_b, extend, SecondExtend::Same(extend))?.ok_or_else(|| short_of("second"))
+}
+
+/// As [`mutual_trim`], except `b` is never extended (as when `b` is a copy of a solid's faces,
+/// which growing the copy would not grow). Returns `Ok(None)` when `b` stops short of `a` (even
+/// after extending `a` when `extend_a` is set), instead of extending `b`.
+pub fn mutual_trim_extending_first(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend_a: bool) -> Result<Option<(Body, Body)>> {
+    mutual_trim_inner(a, b, keep_a, keep_b, extend_a, SecondExtend::Fixed)
+}
+
+fn mutual_trim_inner(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend_a: bool, extend_b: SecondExtend) -> Result<Option<(Body, Body)>> {
     for (x, name) in [(a, "first"), (b, "second")] {
         x.require_brep("trim")?;
         if !x.is_surface() {
@@ -589,7 +609,7 @@ pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, exten
         return Err(KernelError::Invalid("a surface cannot trim itself".into()));
     }
     if a.face_count() == 1 && b.face_count() == 1 {
-        return mutual_trim_faces(a, b, keep_a, keep_b, extend);
+        return mutual_trim_faces(a, b, keep_a, keep_b, extend_a, extend_b);
     }
     let (one_a, one_b) = (on_one_surface(a), on_one_surface(b));
     let (ma, mb) = (meet(a, b, one_b, keep_a, "first")?, meet(b, a, one_a, keep_b, "second")?);
@@ -600,9 +620,14 @@ pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, exten
     let (a_short, b_short) = (short(&ma, &mb), short(&mb, &ma));
     let ma = if a_short { Meet::Short } else { ma };
     let mb = if b_short { Meet::Short } else { mb };
-    for (m, name) in [(&ma, "first"), (&mb, "second")] {
-        if matches!(m, Meet::Short) && !extend {
-            return Err(short_of(name));
+    if matches!(ma, Meet::Short) && !extend_a {
+        return Err(short_of("first"));
+    }
+    if matches!(mb, Meet::Short) {
+        match extend_b {
+            SecondExtend::Fixed => return Ok(None),
+            SecondExtend::Same(false) => return Err(short_of("second")),
+            SecondExtend::Same(true) => {}
         }
     }
     // A surface short of one surface is extended up to that surface, which nothing here changes;
@@ -619,7 +644,7 @@ pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, exten
     };
     let ta = kept(a, ma, ea.as_ref(), eb.as_ref(), keep_a, "first")?;
     let tb = kept(b, mb, eb.as_ref(), ea.as_ref(), keep_b, "second")?;
-    Ok((ta, tb))
+    Ok(Some((ta, tb)))
 }
 
 /// [`mutual_trim`] of two one-face surfaces, by the rule the multi-face path keeps: a surface
@@ -627,22 +652,29 @@ pub fn mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, exten
 /// B-spline grown is no longer the surface it was, so the other is cut where the grown one
 /// actually crosses it). Two that both reach are each cut by the other as it is. An extended
 /// face is the face it was ([`crate::extend_surface`]), so the grown surface is still one face.
-fn mutual_trim_faces(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend: bool) -> Result<(Body, Body)> {
+fn mutual_trim_faces(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend_a: bool, extend_b: SecondExtend) -> Result<Option<(Body, Body)>> {
     let on_a = SplitTool::Face { body: b, face: 0 };
     let on_b = SplitTool::Face { body: a, face: 0 };
     let ra = relation(a, &on_a)?;
     if matches!(ra, Relation::Short) {
-        let ga = grown(a, &on_a, extend, "first")?;
-        let tb = cut_by(b, &SplitTool::Face { body: &ga, face: 0 }, keep_b, extend, "second")?;
-        return Ok((ga, tb));
+        let ga = grown(a, &on_a, extend_a, "first")?;
+        let on_gb = SplitTool::Face { body: &ga, face: 0 };
+        let rb = relation(b, &on_gb)?;
+        let tb = match (rb, extend_b) {
+            (Relation::Short, SecondExtend::Fixed) => return Ok(None),
+            (rb, SecondExtend::Same(ext)) => acted(b, &on_gb, rb, keep_b, ext, "second")?,
+            (rb, SecondExtend::Fixed) => acted(b, &on_gb, rb, keep_b, false, "second")?,
+        };
+        return Ok(Some((ga, tb)));
     }
     let rb = relation(b, &on_b)?;
     if matches!(rb, Relation::Short) {
-        let gb = grown(b, &on_b, extend, "second")?;
-        let ta = cut_by(a, &SplitTool::Face { body: &gb, face: 0 }, keep_a, extend, "first")?;
-        return Ok((ta, gb));
+        let SecondExtend::Same(ext) = extend_b else { return Ok(None) };
+        let gb = grown(b, &on_b, ext, "second")?;
+        let ta = cut_by(a, &SplitTool::Face { body: &gb, face: 0 }, keep_a, extend_a, "first")?;
+        return Ok(Some((ta, gb)));
     }
-    Ok((acted(a, &on_a, ra, keep_a, extend, "first")?, acted(b, &on_b, rb, keep_b, extend, "second")?))
+    Ok(Some((acted(a, &on_a, ra, keep_a, extend_a, "first")?, acted(b, &on_b, rb, keep_b, matches!(extend_b, SecondExtend::Same(true)), "second")?)))
 }
 
 /// Whether every face of surface `x` lies on the surface of its first face (one face, or
@@ -2429,5 +2461,31 @@ mod tests {
         let wall = wall_at(5.0, -10.0, 10.0, -5.0, 40.0);
         let e = trim(&wall, &SplitTool::Face { body: &triangle, face: 0 }, Vec3::new(5.0, 5.0, 30.0)).unwrap_err().to_string();
         assert!(e.contains("can't be continued past that edge: the edge closes to a point there"), "{e}");
+    }
+
+    /// #39121: `mutual_trim_extending_first` extends only the first surface when `extend_a` is
+    /// set and returns `Ok(None)` whenever the second surface stops short of the first (single-
+    /// or multi-face, and even after extending the first), instead of extending the second.
+    #[test]
+    fn mutual_trim_extending_first_never_extends_the_second_surface() {
+        let floor = rect(&Plane::XY, -10.0, -10.0, 10.0, 10.0);
+        let short_wall = wall_at(0.0, -10.0, 10.0, 3.0, 10.0);
+        let kf = TrimKeep::Side(Vec3::new(-5.0, 0.0, 0.0));
+        let kw = TrimKeep::Side(Vec3::new(0.0, 0.0, 6.0));
+        assert!(mutual_trim_extending_first(&floor, &short_wall, kf, kw, true).unwrap().is_none());
+        assert!(mutual_trim_extending_first(&floor, &short_wall, kf, kw, false).unwrap().is_none());
+
+        // Multi-face second surface stopping short of the floor: also `Ok(None)`.
+        let split_wall = stitch(&[&wall_at(0.0, -10.0, 0.0, 3.0, 10.0), &wall_at(0.0, 0.0, 10.0, 3.0, 10.0)], 0.0).unwrap();
+        assert!(mutual_trim_extending_first(&floor, &split_wall, kf, kw, true).unwrap().is_none());
+
+        // Both short: extending the first alone still leaves the second short -> `Ok(None)`.
+        let short_floor = rect(&Plane::XY, -10.0, -10.0, -2.0, 10.0);
+        assert!(mutual_trim_extending_first(&short_floor, &short_wall, kf, kw, true).unwrap().is_none());
+
+        // First short, second reaches: `extend_a = true` extends the first and succeeds.
+        let reaching_wall = wall_at(0.0, -10.0, 10.0, 0.0, 10.0);
+        let (tf, tw) = mutual_trim_extending_first(&short_floor, &reaching_wall, kf, kw, true).unwrap().unwrap();
+        assert!(rel(area(&tf), 200.0) < 1e-6 && rel(area(&tw), 200.0) < 1e-9, "{} {}", area(&tf), area(&tw));
     }
 }

@@ -2548,7 +2548,19 @@ fn round_to_faces(
             sheet.body, solid.body
         ))
     };
-    let (ts, tf) = kernel::mutual_trim(&sb.body, &faces.body, kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0), extend)?;
+    let Some((ts, tf)) = kernel::mutual_trim_extending_first(
+        &sb.body,
+        &faces.body,
+        kernel::TrimKeep::Side(sheet.point.0),
+        kernel::TrimKeep::Side(solid.point.0),
+        extend,
+    )?
+    else {
+        return Err(DocError::Invalid(format!(
+            "Surface Fillet and Chamfer: the face of `{}` ends before it reaches `{}`: a solid's face can't be extended to meet a surface",
+            solid.body, sheet.body
+        )));
+    };
     let (ts, tf) = (Traced::step(ts, &[&sb.traced()]), Traced::step(tf, &[faces]));
     // Sewn along whole edges, every cut edge is sewn to the other's along all its length. A
     // surface narrower or wider than the faces leaves part of the longer cut edge free (the

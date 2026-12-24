@@ -1,0 +1,1 @@
+split: Surface Fillet and Chamfer with extend refuses when the solid's face ends before it reaches the surface instead of extending its copy (#39121)

@@ -917,6 +917,38 @@ fn held_mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, exte
     Some(made.and_then(|(ta, tb)| Ok((adopt::made_from(ta, a)?, adopt::made_from(tb, b)?))))
 }
 
+/// As [`mutual_trim`], except `b` is never extended (as when `b` is a copy of a solid's faces,
+/// which growing the copy would not grow). Returns `Ok(None)` when `b` stops short of `a` (even
+/// after extending `a` when `extend_a` is set). Routed here so that it is marked a split
+/// ([`crate::result_versions`]).
+///
+/// # Errors
+/// The kernel's refusal (a solid, surfaces that don't meet, a point to keep on the cut).
+pub fn mutual_trim_extending_first(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend_a: bool) -> Result<Option<(Body, Body)>> {
+    if let Some(made) = held_mutual_trim_extending_first(a, b, keep_a, keep_b, extend_a) {
+        return made;
+    }
+    match which(OpKind::Split) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || {
+            solidcraft_kernel_solidcore::mutual_trim_extending_first(a, b, keep_a, keep_b, extend_a)
+        }),
+    }
+}
+
+/// [`mutual_trim_extending_first`] made by the kernel the route asks for splits, when it holds
+/// both surfaces or imports the other; `None` when no kernel is asked or it does not take it.
+fn held_mutual_trim_extending_first(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, extend_a: bool) -> Option<Result<Option<(Body, Body)>>> {
+    crate::result_versions::mark(OpKind::Split);
+    let what = OpKind::Split.name();
+    let operands = match crate::held_kernel::holds_all(&[a, b], what)? {
+        Ok(operands) => operands,
+        Err(e) => return Some(Err(e)),
+    };
+    let [oa, ob] = &operands[..] else { return None };
+    let made = crate::held_kernel::ask(what, |k| k.mutual_trim_extending_first(oa.held(), ob.held(), keep_a, keep_b, extend_a))?;
+    Some(made.and_then(|opt| opt.map(|(ta, tb)| Ok((adopt::made_from(ta, a)?, adopt::made_from(tb, b)?))).transpose()))
+}
+
 /// Sweep a planar region along a chain of path segments, keeping the profile perpendicular to
 /// the path; at sharp corners the walls meet in mitres.
 ///
