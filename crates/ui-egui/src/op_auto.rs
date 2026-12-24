@@ -143,6 +143,8 @@ pub struct OpCheck {
     joined: Option<(Vec<(String, Value)>, u64, solidcraft_engine::Evaluated)>,
     /// The bodies the last finished check's Cut leaves a closed cavity in ([`Self::sealed`]).
     sealed: Vec<String>,
+    /// The window ([`Dialog::opened`]) and the design revision `sealed` is about ([`cut_ahead`]).
+    cut_of: Option<(u64, u64)>,
     /// Checks for inputs since changed, asked to stop: dropped once they end ([`DETACHED`]).
     detached: Vec<std::sync::mpsc::Receiver<Found>>,
     /// Inputs waiting to stand still and when they changed to them (ms), for [`QUIET_MS`].
@@ -318,7 +320,10 @@ impl OpCheck {
                 self.running = Some((key, cmds, revision, rx));
                 self.progress = Some(progress);
             }
-            Err(_) => self.done = Some((key, None)),
+            Err(_) => {
+                self.done = Some((key, None));
+                self.sealed.clear();
+            }
         }
     }
 
@@ -525,15 +530,32 @@ impl SolveApp {
     }
 }
 
+/// Whether the window is set to Cut: the commands of any other are not worked out for its cut,
+/// which [`cut_ahead`] would do on every frame.
+fn set_to_cut(kind: &Kind) -> bool {
+    match kind {
+        // The one window with an Operation and no Target Bodies.
+        Kind::BoundaryFill { operation, .. } => *operation == CUT,
+        kind => crate::dialogs::targets::operation(kind) == Some(CUT),
+    }
+}
+
 /// The Cut an open window makes or edits, evaluated on a copy of the design off the window thread:
 /// its preview draws the tool alone, so only this tells the window that the cut leaves a closed
 /// cavity (#35111). A new cut's OK takes it when it is done (`Dialog::editing` runs its own), and
-/// doesn't wait for it. Nothing runs for a window whose preview is off, nor on the web, where it
-/// would hold the window at every change of the inputs.
+/// doesn't wait for it. What it finds goes with its window, and with the design it was found in
+/// (an Apply changes that): the note of one cut never stands in the window of another. Nothing
+/// runs for a window whose preview is off, nor on the web, where it would hold the window at every
+/// change of the inputs.
 fn cut_ahead(app: &mut SolveApp, d: &Dialog) {
     app.cut_check.poll();
     app.cut_check.waiting = false;
-    let shows = !cfg!(target_arch = "wasm32") && d.previews() && d.preview_enabled;
+    let of = Some((d.opened, app.session.revision));
+    if app.cut_check.cut_of != of {
+        app.cut_check.abandon();
+        app.cut_check.cut_of = of;
+    }
+    let shows = !cfg!(target_arch = "wasm32") && set_to_cut(&d.kind) && d.previews() && d.preview_enabled;
     let cut = shows.then(|| crate::dialogs::apply_commands(app, d).ok()).flatten().filter(|cmds| crate::preview::cuts_with_a_tool(cmds));
     let Some(cmds) = cut else {
         app.cut_check.abandon();

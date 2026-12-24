@@ -1224,6 +1224,38 @@ fn a_new_cut_says_that_it_leaves_a_closed_cavity() {
     assert!(warning.contains("closed cavity inside `Block`"), "{warning}");
 }
 
+/// #35111: the note goes with its window. A second Extrude started over the first, in the same
+/// frame, cuts a pocket that opens on the top face: while its cut is worked out it must not say
+/// what was found for the first one, 4 mm deep. The second check is held before it evaluates (a
+/// test latch), so what the window shows meanwhile doesn't depend on how fast the kernel is.
+#[test]
+fn a_note_does_not_stay_for_the_next_window() {
+    struct Opens(std::sync::Arc<super::Latch>);
+    impl Drop for Opens {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+    let mut h = magnet_block();
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    pick_extrude(&mut h, CUT);
+    set_distance(&mut h, "4 mm");
+    assert!(sealed_once_settled(&mut h), "a pocket inside the block");
+    let first = h.app.dialog.as_ref().map(|d| d.opened);
+    let latch = std::sync::Arc::new(super::Latch::default());
+    let _opens = Opens(latch.clone());
+    h.app.cut_check.held = Some(latch.clone());
+    h.app.start("solid.extrude");
+    assert_ne!(h.app.dialog.as_ref().map(|d| d.opened), first, "another window");
+    pick_extrude(&mut h, CUT);
+    set_distance(&mut h, "12 mm");
+    h.frames(3);
+    assert!(h.app.cut_check.busy(), "the second window's cut is being worked out");
+    assert!(!says_sealed(), "the first window's note");
+    latch.open();
+    assert!(!sealed_once_settled(&mut h), "the pocket opens on the top face");
+}
+
 /// #35111: every window that can leave a closed cavity says so when its feature is edited, and none
 /// says it of a cut that opens on a face: an Extrude, a sphere and a Revolve, whose previews draw
 /// their tool alone, and a Combine, a Pattern and a Mirror, whose previews run the cut. More of the
