@@ -1045,6 +1045,58 @@ fn a_chamfer_on_a_patterned_hole_does_not_move_to_another_hole_when_its_own_goes
     }
 }
 
+/// The same through a stepped plate whose upper step has risen since the pick: the first hole ends on
+/// the lower step, below the upper one's plane, but that does not make the second hole the picked one.
+#[test]
+fn a_chamfer_on_a_patterned_hole_does_not_move_to_the_one_hole_left_on_its_step() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "count", "expression": "3", "unit": ""}));
+    run(&mut s, "parameters.add", json!({"name": "top", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "StepSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [18, 0], "p1": [60, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "StepSketch", "distance": "top", "operation": "join", "name": "Step"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "HoleSketch"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 10], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "HoleSketch", "through_all": true, "operation": "cut", "name": "Hole"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": "count", "spacing1": 15, "name": "Row"}));
+    // The third hole's rim, at x = 40; the second is at 25, the first, on the lower step, at 10.
+    run(&mut s, "solid.chamfer", json!({"body": "Plate", "edges": [[42, 10, 10]], "distance": 0.5, "name": "Bevel"}));
+    change(&mut s, "top", "12 mm");
+    assert_eq!(error(&s, "Bevel"), None);
+    change(&mut s, "count", "2");
+    assert!(reselect(&s, "Bevel").is_some(), "{:?}, {:?}", error(&s, "Bevel"), warning(&s, "Bevel"));
+}
+
+/// A slot of a row that opened through a slanted wall and moves inside the plate leaves that wall,
+/// while the first slot still opens through it: the wall has not moved, so it chose no other slot,
+/// and the chamfer takes the moved slot's own corner, as for a slot that is no pattern's copy.
+#[test]
+fn a_chamfer_on_a_patterned_slot_moved_off_a_wall_takes_the_slots_own_corner() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "6 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "PlateSketch"}));
+    run(&mut s, "sketch.line", json!({"points": [[-40, 8], [60, -12], [60, 20], [-40, 20]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "PlateSketch", "distance": 5, "operation": "new", "name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SlotSketch"}));
+    run(&mut s, "sketch.line", json!({"points": [[2, -3], [5, -3], [5, 8], [2, 8]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "SlotSketch", "distance": 3, "operation": "cut", "name": "Slot"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Slot"], "dir1": [1, 0, 0], "count1": 2, "spacing1": "gap", "name": "Row"}));
+    run(&mut s, "solid.chamfer", json!({"body": "Body1", "edges": [[8, -1.6, 1.5]], "distance": 0.5, "name": "Bevel"}));
+    change(&mut s, "gap", "20 mm");
+    assert_eq!(error(&s, "Bevel"), None);
+    // The plate is 100 long and 22 wide on average. The wall, y = -x / 5, leaves 8 + x / 5 of the
+    // first slot (x from 2 to 5); the second, 3 x 11, is whole, and its corner is filled by the bevel.
+    let first = 3.0 * (8.0 + 3.5 / 5.0) * 3.0;
+    let want = 100.0 * 22.0 * 5.0 - first - 3.0 * 11.0 * 3.0 + 0.5 * 0.5 * 0.5 * 3.0;
+    let got = volume_of(&s, "Body1");
+    assert!((got - want).abs() < 1e-6, "{got} mm³, expected {want}");
+}
+
 /// The faces `model.faces` lists for `body`: name, whether it is exact, and centroid.
 fn listed(s: &mut Session, body: &str) -> Vec<(String, bool, [f64; 3])> {
     let v = run(s, "model.faces", json!({"body": body}));
