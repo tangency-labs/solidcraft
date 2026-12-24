@@ -1369,22 +1369,8 @@ impl Assembly<'_> {
                 (BCurve::Circle { frame: Frame { origin: arr(centre), x_axis: arr(x), y_axis: arr(z) }, radius: *minor }, [ta, ta + up], true)
             }
             Kind::TorusTube => {
-                // The circle about the axis through `a`: angle 0 at `a`, growing with the
-                // torus's u. The face lies to the left of its loops in (u, v), so from the loop
-                // running round the tube up (+v) it lies towards −u: the seam runs from `a` back
-                // round the axis to `b`, the edge from `b` to `a`.
-                let da = pa - ax.origin;
-                let (z, x) = crate::kernel::square_frame(ax.z, da).ok_or("a torus seam on its axis")?;
-                let h = da.dot(z);
-                let r = (da - z * h).len();
-                let y = z.cross(x);
-                let db = pb - ax.origin;
-                let back = (-(det::atan2(db.dot(y), db.dot(x)))).rem_euclid(TAU);
-                if !(back > 1e-9) {
-                    return Err("a seam of no length".into());
-                }
-                let centre = ax.origin + z * h;
-                (BCurve::Circle { frame: Frame { origin: arr(centre), x_axis: arr(x), y_axis: arr(y) }, radius: r }, [-back, 0.0], false)
+                let (curve, back, _) = round_the_axis(pa, pb, ax)?;
+                (curve, [-back, 0.0], false)
             }
             Kind::Iso { line, dir, .. } => {
                 // Each vertex's parameter along the seam (a pole's from its end of that range).
@@ -3816,12 +3802,24 @@ impl Assembly<'_> {
         // are blocked; the seam runs from the first vertex of the two loops (pairs at one angle
         // first, then loop A's, then loop B's) at a clear angle where the band is wide enough,
         // else from the middle of the widest clear range, both loops split there.
-        let blocked = self.blocked_angles(fi, la, lb, ax)?;
         let frame = Perpendicular::new(ax);
+        // A seam round the axis of a torus, between rims round its tube, runs at one tube angle:
+        // the angle `blocked` and the seam are then told in. Where the other loops leave no such
+        // angle clear (or their hulls are too coarse to tell), none is taken as blocked.
+        let tube = match self.faces.get(fi).map(|f| &f.surface) {
+            Some(BSurface::Torus { major_radius, .. }) if ax.kind == Kind::TorusTube => Some(*major_radius),
+            _ => None,
+        };
+        let blocked = match tube {
+            Some(major) => Some(self.tube_blocked(fi, la, lb, &frame, major)?).filter(|b| b.widest_clear().is_some()),
+            None => self.blocked_angles(fi, la, lb, ax)?,
+        };
+        let seam_angle = |p: Vec3| tube.map_or_else(|| frame.angle(p), |major| frame.tube_angle(p, major));
         let first = self.start(*a_es.first().ok_or("empty loop")?)?;
         // The surface's parameter `d` at an angle about the axis: offset from the frame's angle
-        // by that of A's first vertex (both measured right-handed about the axis).
-        let offset = angle(self, first)? - frame.angle(self.vpoint(first)?);
+        // by that of A's first vertex (both measured right-handed about the axis, or both round
+        // the tube).
+        let offset = angle(self, first)? - seam_angle(self.vpoint(first)?);
         if let Kind::Revolved(_) = ax.kind {
             // A revolution's form starts on the quarter line its seam lies in (`brep::form`: a
             // whole turn is the four quarters from the one it starts in), and its frame cannot
@@ -3841,18 +3839,25 @@ impl Assembly<'_> {
             return self.join_by_seam(fi, la, lb, i, j, ax, eval);
         }
         let clear = |s: &Self, v: u32| -> R<bool> {
-            let a = frame.angle(s.vpoint(v)?);
+            let a = seam_angle(s.vpoint(v)?);
             Ok(blocked.as_ref().is_none_or(|b| b.clear(a)))
         };
         let long = |s: &Self, va: u32, pb: Vec3| -> R<bool> { Ok(s.vpoint(va)?.dist(pb) > s.tol) };
+        // Round a torus's tube a seam may also run along or cross a rim that doubles back through
+        // its tube angle: seams proved clear of both rims come first, in the same order. The first
+        // pair and vertex that are not proved so are held, for where no seam is.
         let mut pair = None;
+        let mut held_pair = None;
         'search: for (i, ua) in a_es.iter().enumerate().take(100) {
             let va = self.start(*ua)?;
             for (j, ub) in b_es.iter().enumerate().take(100) {
                 let vb = self.start(*ub)?;
                 if close(self, va, vb)? && clear(self, va)? && long(self, va, self.vpoint(vb)?)? {
-                    pair = Some((i, j));
-                    break 'search;
+                    if self.clear_of_rims(fi, [la, lb], ax, self.vpoint(va)?, self.vpoint(vb)?)? {
+                        pair = Some((i, j));
+                        break 'search;
+                    }
+                    held_pair.get_or_insert((i, j));
                 }
             }
         }
@@ -3870,6 +3875,7 @@ impl Assembly<'_> {
         }
         // A vertex of one loop and where the ruling (or meridian) through it meets the other.
         let mut from_vertex = None;
+        let mut held_vertex = None;
         'vertex: for (from, onto) in [(la, lb), (lb, la)] {
             let (mine, theirs) = if from == la { (&a_es, &b_es) } else { (&b_es, &a_es) };
             for (k, u) in mine.iter().enumerate().take(100) {
@@ -3881,10 +3887,39 @@ impl Assembly<'_> {
                 if let Some((e, t, p)) = self.meets(theirs, d, target, ax.period, eval)?
                     && long(self, v, p)?
                 {
-                    from_vertex = Some((from, onto, k, e, t));
-                    break 'vertex;
+                    let (pa, pb) = if from == la { (self.vpoint(v)?, p) } else { (p, self.vpoint(v)?) };
+                    if self.clear_of_rims(fi, [la, lb], ax, pa, pb)? {
+                        from_vertex = Some((from, onto, k, e, t));
+                        break 'vertex;
+                    }
+                    held_vertex.get_or_insert((from, onto, k, e, t));
                 }
             }
+        }
+        // Then, round the tube, a clear angle whose seam is proved clear of the rims: the middle
+        // of the widest range first, then 32 spread round the tube.
+        let mut clear_middle = None;
+        if let (None, Some(_), Some(b)) = (&from_vertex, tube, &blocked) {
+            for c in b.widest_clear().into_iter().chain((0..32u8).map(|k| f64::from(k) * (TAU / 32.0))) {
+                if !b.clear(c) {
+                    continue;
+                }
+                let (Some((.., pa)), Some((.., pb))) =
+                    (self.meets(&a_es, d, c + offset, ax.period, eval)?, self.meets(&b_es, d, c + offset, ax.period, eval)?)
+                else {
+                    continue;
+                };
+                if b.clear(seam_angle(pa)) && b.clear(seam_angle(pb)) && pa.dist(pb) > self.tol && self.clear_of_rims(fi, [la, lb], ax, pa, pb)? {
+                    clear_middle = Some(c);
+                    break;
+                }
+            }
+        }
+        if from_vertex.is_none() && clear_middle.is_none() {
+            if let Some((i, j)) = held_pair {
+                return self.join_by_seam(fi, la, lb, i, j, ax, eval);
+            }
+            from_vertex = held_vertex;
         }
         *splits += 1;
         if *splits > MAX_SPLITS {
@@ -3897,7 +3932,7 @@ impl Assembly<'_> {
                 if from == la { (k, at) } else { (at, k) }
             }
             None => {
-                let middle = match blocked.as_ref().map(Blocked::widest_clear) {
+                let middle = match clear_middle.map(Some).or_else(|| blocked.as_ref().map(Blocked::widest_clear)) {
                     Some(Some(m)) => m,
                     // No ruling from rim to rim misses the other loops: the seam runs through them.
                     Some(None) if ax.kind == Kind::Ruled => return self.seam_through_loops(fi, la, lb, ax, eval, splits),
@@ -3908,7 +3943,7 @@ impl Assembly<'_> {
                 let (eb, tb, pb) = self.meets(&b_es, d, target, ax.period, eval)?.ok_or_else(|| unsupported("a band whose bounds share no angle"))?;
                 // Both points at the clear angle chosen: the surface's parameter runs the way
                 // the angle does.
-                if !(blocked.as_ref().is_none_or(|b| b.clear(frame.angle(pa)) && b.clear(frame.angle(pb)))) {
+                if !(blocked.as_ref().is_none_or(|b| b.clear(seam_angle(pa)) && b.clear(seam_angle(pb)))) {
                     return Err(unsupported("a band whose seam's angle meets its other loops"));
                 }
                 if !(pa.dist(pb) > self.tol) {
@@ -4261,6 +4296,35 @@ impl Assembly<'_> {
         Ok(())
     }
 
+    /// Whether the seam of face `fi` from `pa`, on rim `la`, round the axis to `pb`, on rim `lb`,
+    /// between rims round a torus's tube, is proved clear of both rims but where it ends
+    /// ([`crate::kernel::curves_apart`]). It is tried short of each end by 16 times the widest
+    /// reach of the rims' edges, which leaves the edges meeting it there away from it. `true` for
+    /// any other seam, whose rims [`Self::blocked_angles`] answers for.
+    fn clear_of_rims(&self, fi: usize, [la, lb]: [usize; 2], ax: &Axis, pa: Vec3, pb: Vec3) -> R<bool> {
+        if ax.kind != Kind::TorusTube {
+            return Ok(true);
+        }
+        let face = self.faces.get(fi).ok_or("face reference")?;
+        let mut rims = Vec::new();
+        let mut widest = self.tol;
+        for li in [la, lb] {
+            let Some(Bound::Edges(es)) = face.loops.get(li) else { return Err("loop reference".into()) };
+            for &(e, _) in es {
+                let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+                let reach = self.tol.max(edge.tolerance);
+                widest = widest.max(reach);
+                rims.push((&edge.curve, edge.interval, reach));
+            }
+        }
+        let (seam, back, radius) = round_the_axis(pa, pb, ax)?;
+        let short = 16.0 * widest / radius;
+        if !(back > 2.0 * short) {
+            return Ok(true);
+        }
+        crate::kernel::curves_apart(&[(&seam, [short - back, -short], self.tol)], &rims)
+    }
+
     /// The parameter inside edge `e`'s interval where its curve reaches the value `target` of
     /// the surface's parameter `d` (0: u, an angle about the axis; 1: v), if it does, further
     /// than the tolerance from both of its ends.
@@ -4385,7 +4449,8 @@ impl Assembly<'_> {
     /// meet at their shared end only). Each blocked arc is widened by its rounding and by the
     /// tolerance at the piece's smallest radius (`tol / r`), so a vertex that lies off its curve's
     /// end by a rounding, or a loop within the tolerance of the seam, is not clear. `None` round a
-    /// torus's tube, where the loops wind in v and the angle about the axis does not part them.
+    /// torus's tube, where the loops wind in v and the angle about the axis does not part them
+    /// ([`Self::tube_blocked`] takes the angle round the tube).
     fn blocked_angles(&self, fi: usize, la: usize, lb: usize, ax: &Axis) -> R<Option<Blocked>> {
         if ax.kind.winds_in() != 0 {
             return Ok(None);
@@ -4435,6 +4500,32 @@ impl Assembly<'_> {
             }
         }
         Ok(Some(Blocked { arcs }))
+    }
+
+    /// The angles round a torus's tube (ring radius `major` about `frame`'s axis) that the
+    /// loops of face `fi` other than its rims `la` and `lb` can reach. A seam round the axis at
+    /// such a tube angle may cross one of them (a branch's hole at the outside of a bend). Each
+    /// Bézier piece of those loops lies within its control points' hull ([`Perpendicular::tube_span`]).
+    fn tube_blocked(&self, fi: usize, la: usize, lb: usize, frame: &Perpendicular, major: f64) -> R<Blocked> {
+        let face = self.faces.get(fi).ok_or("face reference")?;
+        let mut arcs = Vec::new();
+        for (_, l) in face.loops.iter().enumerate().filter(|(li, _)| *li != la && *li != lb) {
+            let es = match l {
+                Bound::Vertex(v) => {
+                    arcs.push(frame.tube_span(&[self.vpoint(*v)?], major, self.tol));
+                    continue;
+                }
+                Bound::Edges(es) => es,
+            };
+            for &(e, _) in es {
+                let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+                for piece in frame.pieces(&edge.curve, edge.interval, self.tol) {
+                    let points: Vec<Vec3> = piece.points.iter().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect();
+                    arcs.push(frame.tube_span(&points, major, self.tol));
+                }
+            }
+        }
+        Ok(Blocked { arcs })
     }
 
     /// The use of loop `li` of face `fi` that starts on the closed spline's boundary line at
@@ -4562,6 +4653,25 @@ fn remove_loop(face: &mut super::FaceB, gone: usize, kept: usize) {
     };
 }
 
+/// The seam between rims round a torus's tube (axis `ax`): the circle about the axis through
+/// `pa`, with angle 0 there and growing with the torus's u, how far back round it `pb` lies, and
+/// its radius. The face lies to the left of its loops in (u, v), so from the loop running round
+/// the tube up (+v) it lies towards −u: the seam runs from `pa` back to `pb`.
+fn round_the_axis(pa: Vec3, pb: Vec3, ax: &Axis) -> R<(BCurve, f64, f64)> {
+    let da = pa - ax.origin;
+    let (z, x) = crate::kernel::square_frame(ax.z, da).ok_or("a torus seam on its axis")?;
+    let h = da.dot(z);
+    let r = (da - z * h).len();
+    let y = z.cross(x);
+    let db = pb - ax.origin;
+    let back = (-(det::atan2(db.dot(y), db.dot(x)))).rem_euclid(TAU);
+    if !(back > 1e-9) {
+        return Err("a seam of no length".into());
+    }
+    let centre = ax.origin + z * h;
+    Ok((BCurve::Circle { frame: Frame { origin: arr(centre), x_axis: arr(x), y_axis: arr(y) }, radius: r }, back, r))
+}
+
 /// A curve's NURBS form over `interval`, and the interval on it: a spline is its own, a line,
 /// circle or ellipse its form ([`crate::kernel::form::curve`]).
 fn nurbs_form(curve: &BCurve, interval: [f64; 2]) -> Option<(BCurve, [f64; 2])> {
@@ -4630,6 +4740,52 @@ impl Perpendicular {
     fn angle(&self, p: Vec3) -> f64 {
         let d = p - self.origin;
         det::atan2(d.dot(self.y), d.dot(self.x))
+    }
+
+    /// `p`'s angle round the tube of the torus about this axis with ring radius `major`: 0 on
+    /// the outside of the ring, a quarter turn towards the axis direction.
+    fn tube_angle(&self, p: Vec3, major: f64) -> f64 {
+        let d = p - self.origin;
+        det::atan2(d.dot(self.x.cross(self.y)), det::hypot(d.dot(self.x), d.dot(self.y)) - major)
+    }
+
+    /// The arc of angles round that tube ([`Self::tube_angle`]) that the convex hull of
+    /// `points` can reach, from a box round it in (distance from the axis, height): the height
+    /// is linear, the distance is at most the points' largest (it is convex) and at least their
+    /// smallest along the direction of their mean. The box is widened by `tol` and its rounding.
+    /// The whole turn where there are no points or the box reaches the tube's centre circle.
+    fn tube_span(&self, points: &[Vec3], major: f64, tol: f64) -> [f64; 2] {
+        let whole = [0.0, TAU];
+        let z = self.x.cross(self.y);
+        let radial = |p: &Vec3| {
+            let d = *p - self.origin;
+            d - z * d.dot(z)
+        };
+        let Some(mean) = points.iter().fold(Vec3::ZERO, |sum, p| sum + radial(p)).normalized() else { return whole };
+        let (mut near, mut far, mut low, mut high, mut size) = (f64::INFINITY, 0.0f64, f64::INFINITY, f64::NEG_INFINITY, major.abs());
+        for p in points {
+            let (r, h) = (radial(p), (*p - self.origin).dot(z));
+            (near, far) = (near.min(r.dot(mean)), far.max(r.len()));
+            (low, high) = (low.min(h), high.max(h));
+            size = size.max((*p - self.origin).len());
+        }
+        let pad = tol.max(0.0) + gamma(16) * size;
+        let across = [near - major - pad, far - major + pad];
+        let up = [low - pad, high + pad];
+        let holds_centre = |[a, b]: [f64; 2]| !(a > 0.0 || b < 0.0);
+        if !across.iter().chain(&up).all(|v| v.is_finite()) || (holds_centre(across) && holds_centre(up)) {
+            return whole;
+        }
+        // A box clear of the origin spans less than half a turn about it, its corners its ends.
+        let first = det::atan2(up[0], across[0]);
+        let (mut lo, mut hi) = (0.0f64, 0.0f64);
+        for x in across {
+            for y in up {
+                let turn = wrap(det::atan2(y, x) - first);
+                (lo, hi) = (lo.min(turn), hi.max(turn));
+            }
+        }
+        [first + lo, first + hi]
     }
 
     /// The Bézier pieces of a curve's NURBS form on `interval` (a line, circle or ellipse on its

@@ -13634,6 +13634,34 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(volumes(&other), volumes(&first));
     }
 
+    /// `branched-elbow-import-0.69.0.sc`, saved by the 0.69.0 release with its STEP file: a
+    /// quarter elbow (ring radius 10, tube radius 6) with a branch of radius 3 entering it at the
+    /// outside of the bend and ending 20 from the bend's axis, the elbow's end circles starting
+    /// there too. That release left the torus face out and saved four open faces. Opened, they are
+    /// shown as saved; the rebuild reads all five, says the pipe came out differently and keeps it,
+    /// and Undo shows the closed solid.
+    ///
+    /// Its volume is the quarter torus, (π/2)·10·π·6² = 180π² = 1776.52879, and the branch outside
+    /// it: over the branch's section a² + b² ≤ 9, the integral of
+    /// 20 − √((10 + √(36 − b²))² − (10 + a)²), 223.85025 by a midpoint sum with a = 3 sin α.
+    #[test]
+    fn a_branched_elbow_imported_by_0_69_0_without_its_torus_says_it_came_out_differently() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/branched-elbow-import-0.69.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let body = |s: &mut Session| s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0].clone();
+        let saved = body(&mut opened);
+        assert_eq!((saved["faces"].as_u64(), saved["closed"].as_bool()), (Some(4), Some(false)), "{saved}");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{said}");
+        assert_eq!(body(&mut opened)["faces"], 4, "kept as saved");
+        opened.execute("edit.undo", &json!({})).unwrap();
+        let rebuilt = body(&mut opened);
+        assert_eq!((rebuilt["faces"].as_u64(), rebuilt["closed"].as_bool()), (Some(5), Some(true)), "{rebuilt}");
+        let volume = rebuilt["volume_mm3"].as_f64().unwrap();
+        assert!((volume - 2000.37904).abs() < 1e-3, "{volume}");
+    }
+
     /// #31265: `hole-to-split-cut-face-0.62.0.sc`, saved by the 0.62.0 release with its model: a
     /// hole To the point `Stop` on a slanted cut face both halves of a split keep, where the first
     /// half's axis meets a tunnel first. 0.62.0 built it 13 mm deep; this version ends it where the
