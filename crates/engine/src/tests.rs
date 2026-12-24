@@ -10155,6 +10155,16 @@ fn transfer_appearance_stitch_keeps_the_returning_faces_current_paint() {
 }
 
 #[test]
+fn transfer_appearance_repeated_pattern_after_undo_keeps_the_painted_top() {
+    let mut s = plate_with_painted_top();
+    let pattern = json!({"bodies":["Plate"],"dir1":[1,0,0],"count1":2,"spacing1":55,"name":"Pat"});
+    run(&mut s, "solid.pattern.rectangular", pattern.clone());
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "solid.pattern.rectangular", pattern);
+    assert_eq!(face_count_in_color(&mut s, "Plate (2)", "#297acd"), 1);
+}
+
+#[test]
 fn transfer_appearance_body_copies_keep_only_explicit_face_paint() {
     for (command, p) in [
         ("solid.move", json!({"bodies":["Plate"],"translate":[70,0,0],"copy":true})),

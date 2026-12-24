@@ -1839,13 +1839,31 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
 /// feature must never add paint, or bring back a face the user cleared later.
 pub(crate) fn transfer_appearance(s: &mut Session, id: u64, new_copies: Option<&std::collections::HashMap<String, String>>) -> Result<()> {
     let Some(result) = s.model.result(id) else { return Ok(()) };
+    // A first evaluation can already be cached (including a pasted pattern).
+    // Use the same exact instance names as count edits when live lineage is absent.
+    let initial: Option<std::collections::HashMap<_, _>> = if new_copies.is_none()
+        && let Some(f) = s.doc.feature(id)
+        && f.transfer_appearance
+        && matches!(f.kind, FeatureKind::Pattern { .. })
+    {
+        copy_sources_of(s, Some(id), &f.kind).and_then(|sources| copy_pairs_for(s, id, &sources)).map(|pairs| pairs.into_iter().collect())
+    } else {
+        None
+    };
     let mut faces = Vec::new();
     for body in &result.state.bodies {
         let colors = if let Some(copies) = new_copies {
             let Some(seed) = copies.get(&body.name).and_then(|name| result.state.body(name)) else { continue };
             s.doc.pattern_face_colors(seed, body, id)
         } else {
-            s.doc.transferred_face_colors(body, id, &result.state)
+            let colors = s.doc.transferred_face_colors(body, id, &result.state);
+            if colors.is_empty()
+                && let Some(seed) = initial.as_ref().and_then(|pairs| pairs.get(&body.name)).and_then(|name| result.state.body(name))
+            {
+                s.doc.pattern_face_colors(seed, body, id)
+            } else {
+                colors
+            }
         };
         if colors.is_empty() {
             continue;
