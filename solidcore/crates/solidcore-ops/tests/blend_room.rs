@@ -3132,6 +3132,63 @@ fn an_edge_between_two_narrow_faces_is_chamfered_with_the_edges_beyond_both() {
     }
 }
 
+/// A wedge 30 long whose sharp edge is cut by a flat, a long edge of it, the other and one or both
+/// of its end edges rounded at once (tangency-labs/solidcraft#39091). One ball rolls off the flat on
+/// to the two long faces, so the part is the wedge those faces make, its one edge rounded: from the
+/// section goes `r^2 (1 / tan(t/2) - (pi - t) / 2)`, less the tip the flat had already taken, `t` the
+/// angle between the faces. The round takes all of the end edges, so nothing picked is left out.
+/// Where it is so small that some of what an end edge's own round takes is still there, the round is
+/// refused, not built with that pick left out unsaid.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form the test checks against
+fn a_round_that_takes_a_flat_with_its_end_edges_is_the_round_of_the_wedge() {
+    all_fixes();
+    let length = 30.0;
+    // the flat's width, the far end's top and bottom, the radius, which ends are picked
+    let long = [0.0, length];
+    for (w, top, bottom, r, ends) in [
+        (9.0, -3.0, -11.0, 1.0, &long[..]),
+        (3.0, -3.0, -11.0, 1.0, &long[..]),
+        (3.0, -3.0, -11.0, 1.0, &long[..1]),
+    ] {
+        let part = || prism(&[(60.0, bottom), (60.0, top), (w, 0.0), (0.0, 0.0)], length);
+        let mut picks = vec![[0.0, 0.0, 15.0], [w, 0.0, 15.0]];
+        picks.extend(ends.iter().map(|&z| [0.5 * w, 0.0, z]));
+        let b = part();
+        let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+        let sizes = vec![r; edges.len()];
+        blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{w} {ends:?}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        // the two long faces fall by `low` and `high` a unit and meet `tip` above the flat
+        let (low, high) = (-bottom / 60.0, -top / (60.0 - w));
+        let tip = w * low * high / (low - high);
+        let cos = (1.0 + low * high) / det::sqrt((1.0 + low * low) * (1.0 + high * high));
+        let half = 0.5 * (std::f64::consts::PI - det::acos(cos));
+        let round = r * r * (det::sqrt((1.0 + cos) / (1.0 - cos)) - half);
+        let want = part().volume(1e-12).unwrap() - length * (round - 0.5 * w * tip);
+        let got = b.volume(1e-12).unwrap();
+        assert!((got - want).abs() < 1e-7, "{w} {ends:?}: {got} vs {want}");
+        if w > 8.0 {
+            assert!((got - 7266.594273).abs() < 1e-6, "{got}");
+        }
+    }
+    let b = prism(
+        &[(10.0, -17.0), (10.0, -2.0), (1.2, 0.0), (0.0, 0.0)],
+        length,
+    );
+    let picks = [
+        [0.0, 0.0, 15.0],
+        [1.2, 0.0, 15.0],
+        [0.6, 0.0, 0.0],
+        [0.6, 0.0, length],
+    ];
+    let edges = picks.map(|p| edge_at(&b, p));
+    let before = b.volume(1e-12).unwrap();
+    assert!(blend(&b, Blend::Round, &edges, &[1.0; 4], &[], Corners::Filled).is_err());
+    assert!((b.volume(1e-12).unwrap() - before).abs() < 1e-12);
+}
+
 /// A strip's top edge picked with its two long ones, a small boss in the band's way (#36478): the
 /// chain's own construction builds it, as in 0.69.0, whose volumes these are.
 #[test]
