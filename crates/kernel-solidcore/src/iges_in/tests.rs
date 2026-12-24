@@ -574,10 +574,9 @@ fn a_drill_point_round_trips_through_iges() {
     round_trip(&drilled);
 }
 
-/// The export writes the profile of a revolved spline with the range of the face on it as its start
-/// and end values, which the import cuts it to (#39396). A round cut across the side of a turned
-/// solid leaves a face on a part of its profile, with an edge that is higher in some places than
-/// in others: it comes back closed and the same size, with nothing said.
+/// A turned solid with a spline profile, whole and with a round cut across its side that leaves a
+/// face on a part of its surface: its edges are B-splines with start and end values of their own
+/// (#39396), and it comes back closed and the same size, with nothing said.
 #[test]
 fn a_revolved_spline_cut_across_its_side_round_trips_through_iges() {
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
@@ -594,21 +593,6 @@ fn a_revolved_spline_cut_across_its_side_round_trips_through_iges() {
     let across = cylinder(Vec3::new(0.0, 35.0, -30.0), Vec3::Z, 20.0, 60.0).unwrap();
     let cut = boolean(&turned, &across, BoolOp::Cut).unwrap().unwrap();
     round_trip(&cut);
-
-    // The file does name a part of the profile: a revolution (120) on a spline (126) used over
-    // less than its knots.
-    let body = ExportBody { name: "cut".into(), body: &cut, color: None };
-    let text = iges_export_bodies(&[body], &StepHeader::default()).unwrap();
-    let f = parse(text.as_bytes(), &utf8_field).unwrap();
-    let part = f.des.iter().filter(|(_, d)| d.typ == 120).any(|(seq, _)| {
-        let profile = f.params.get(&f.params[seq][2].trim().parse::<usize>().unwrap()).unwrap();
-        let at = |i: usize| num(&profile[i]).unwrap();
-        let (k, m) = (at(1) as usize, at(2) as usize);
-        let knots = at(7 + k + m + 1) - at(7);
-        let values = 7 + k + m + 2 + 4 * (k + 1);
-        profile[0].trim() == "126" && at(values + 1) - at(values) < 0.9 * knots
-    });
-    assert!(part, "the export writes no part of a profile");
 }
 
 /// A composite curve (102) names its children by pointer, and nothing stops a tree whose every
@@ -936,6 +920,45 @@ fn an_extrusion_of_a_part_of_a_spline_goes_straight_up() {
     assert!(direction.contains("(0.0,0.0,1.0)") && vector.contains(",5.0)"), "{direction} {vector}");
     let imp = iges_import(&iges_file(&ents)).unwrap();
     assert!(rel(imported_area(&imp), 100.0) < 1e-9, "area {}", imported_area(&imp));
+}
+
+/// A revolution (120) of a part of a B-spline: the first half of a cubic profile turned 90 degrees,
+/// trimmed by that half on both sides and by an arc below and above. The surface ends exactly at
+/// its upper edge. The area is that of the half's own control points, (10, 0) (12, 5) (11, 10)
+/// (9.75, 15), turned.
+#[test]
+fn a_revolution_of_a_part_of_a_spline_ends_where_its_profile_does() {
+    let profile = |at: fn(f64, f64) -> [f64; 3]| {
+        let points = [(10.0, 0.0), (14.0, 10.0), (6.0, 20.0), (8.0, 30.0)].map(|(r, h)| at(r, h));
+        let points = points.as_flattened().iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join(",");
+        (126, 0, format!("3,3,1,0,1,0,0.,0.,0.,0.,1.,1.,1.,1.,1.,1.,1.,1.,{points},0.,0.5,0.,0.,1."))
+    };
+    let ents = vec![
+        (110, 0, "0.,0.,0.,0.,0.,1.".into()),
+        profile(|r, h| [r, 0.0, h]),
+        (120, 0, "1,3,0.,6.283185307179586".into()),
+        (100, 0, "0.,0.,0.,10.,0.,0.,10.".into()),
+        profile(|r, h| [0.0, r, h]),
+        (100, 0, "15.,0.,0.,9.75,0.,0.,9.75".into()),
+        profile(|r, h| [r, 0.0, h]),
+        (102, 0, "4,7,9,11,13".into()),
+        (142, 0, "0,5,0,15,2".into()),
+        (144, 0, "5,1,0,17".into()),
+    ];
+    let half = |t: f64, c: [f64; 4]| {
+        let s = 1.0 - t;
+        let at = s * s * s * c[0] + 3.0 * s * s * t * c[1] + 3.0 * s * t * t * c[2] + t * t * t * c[3];
+        (at, 3.0 * (s * s * (c[1] - c[0]) + 2.0 * s * t * (c[2] - c[1]) + t * t * (c[3] - c[2])))
+    };
+    let ring = |t: f64| {
+        let ((r, dr), (_, dh)) = (half(t, [10.0, 12.0, 11.0, 9.75]), half(t, [0.0, 5.0, 10.0, 15.0]));
+        r * (dr * dr + dh * dh).sqrt()
+    };
+    // Simpson's rule: 256.2943 mm².
+    let sum: f64 = (0..=200).map(|i| ring(f64::from(i) / 200.0) * [2.0, 4.0][i as usize % 2]).sum::<f64>() - ring(0.0) - ring(1.0);
+    let want = std::f64::consts::FRAC_PI_2 * sum / 600.0;
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert!(rel(imported_area(&imp), want) < 1e-6, "area {} vs {want}, {:?}", imported_area(&imp), imp.warnings);
 }
 
 /// Start and end values that are missing or name no part of the spline leave it whole, as before
