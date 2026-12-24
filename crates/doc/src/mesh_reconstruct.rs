@@ -25,8 +25,8 @@ pub(crate) struct Reconstructed {
 /// `triangles` over `positions` rebuilt as a solid on fitted primitives within `tolerance` (mm).
 ///
 /// # Errors
-/// A malformed, too large, open or several-body mesh (the fitter's words), or a solid the kernel
-/// does not build.
+/// A malformed, too large, open or several-body mesh (the fitter's words), a solid the kernel does
+/// not build, or one whose volume is not the mesh's ([`holds_the_meshs_volume`]).
 pub(crate) fn reconstruct(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<Reconstructed, KernelError> {
     if triangles.len() > MAX_TRIANGLES {
         return Err(KernelError::Invalid(format!("the mesh has {} triangles, more than {MAX_TRIANGLES}", triangles.len())));
@@ -48,7 +48,25 @@ pub(crate) fn reconstruct(positions: &[Vec3], triangles: &[[u32; 3]], tolerance:
         })
     })?;
     let body = solidcraft_kernel::solid_from_faces(&solid(&fitted.brep))?;
+    // A solid that cannot be measured is kept, as it was before its volume was compared.
+    if let Ok(measured) = solidcraft_kernel::measure(&body) {
+        holds_the_meshs_volume(measured.volume, fitted.brep.mesh_volume, fitted.brep.volume_gap)?;
+    }
     Ok(Reconstructed { body, surface_faces: fitted.brep.surface_faces(), facet_faces: fitted.brep.facet_faces(), tolerance: fitted.tolerance })
+}
+
+/// Refuses a solid whose `volume` differs from its `mesh`'s by more than `gap`, the most that can lie
+/// between the facets and the surfaces fitted to them (all mm³): one of its faces is then not
+/// where the facets it replaces are, such as the other side of its ball.
+fn holds_the_meshs_volume(volume: f64, mesh: f64, gap: f64) -> Result<(), KernelError> {
+    // The rounding of the two volumes themselves, where a mesh of planes leaves next to no gap.
+    let off = (volume - mesh).abs();
+    if off <= gap + 1e-9 * mesh.abs() || !(off.is_finite() && gap.is_finite()) {
+        return Ok(());
+    }
+    Err(KernelError::Invalid(format!(
+        "the reconstructed solid is not the mesh's shape: its volume is {volume:.2} mm³, the mesh's {mesh:.2} mm³, and its surfaces can account for {gap:.2} mm³ between them: convert the mesh with the Standard method instead"
+    )))
 }
 
 /// The steps of the one progress bar Reconstruct shows: the fitter's stages one after another, so
@@ -114,6 +132,16 @@ fn solid(b: &Brep) -> faces::Solid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two balls of radius 8 and 7 joined 8.5 apart are 3159.47 mm³ and share 421.95 mm³. Their
+    /// surface is about 1100 mm², so facets within 0.05 mm of it account for some 55 mm³: the part
+    /// they share is refused, and the balls are not.
+    #[test]
+    fn a_solid_that_is_not_the_meshs_volume_is_refused_with_both() {
+        assert!(holds_the_meshs_volume(3159.47, 3140.0, 55.0).is_ok());
+        let refused = holds_the_meshs_volume(421.95, 3140.0, 55.0).unwrap_err().to_string();
+        assert!(refused.contains("421.95") && refused.contains("3140.00") && refused.contains("Standard method"), "{refused}");
+    }
 
     /// The bar only moves forward through the stages, whatever their counts, and ends full.
     #[test]

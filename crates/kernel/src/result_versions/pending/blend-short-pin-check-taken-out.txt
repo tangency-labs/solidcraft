@@ -1,1 +1,0 @@
-blend: a round that drops only a piece of a boss inside its band is not refused for it, as in 0.70.0; the check is taken out (#37101)
