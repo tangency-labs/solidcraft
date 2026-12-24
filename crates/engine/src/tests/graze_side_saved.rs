@@ -77,7 +77,7 @@ fn post_and_ball_shared() -> f64 {
 /// it, and it saved the post alone, `20 pi`.
 ///
 /// Joined, the two hold `20 pi + 36 pi` less what they share ([`post_and_ball_shared`]), 146.9853. The
-/// design opens as saved, the note says the post came out differently, and Undo shows it joined.
+/// design opens as saved, the rebuild says the join builds now and shows it, and Undo shows it as saved.
 #[test]
 fn a_ball_on_a_posts_wall_refused_by_0_69_0_joins_when_its_design_is_opened() {
     let (post, joined) = (20.0 * PI, 56.0 * PI - post_and_ball_shared());
@@ -90,10 +90,10 @@ fn a_ball_on_a_posts_wall_refused_by_0_69_0_joins_when_its_design_is_opened() {
     assert!(refused(&s), "0.69.0 refused it");
     let said = s.settle_recheck(true).join(" ");
     assert!(!refused(&s), "it builds now: {:?}", s.model.results);
-    assert!(said.contains("Post came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Post");
     let kept = measured(&mut s);
     assert!(rel(kept.0, post) < 1e-9 && kept.1 == 3, "kept as saved: {kept:?}");
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let rebuilt = measured(&mut s);
     assert!(rel(rebuilt.0, joined) < 1e-6, "rebuilt: {rebuilt:?} against {joined}");

@@ -1087,6 +1087,16 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
     }
 }
 
+/// The rebuild of a design saved without a step that failed then and builds now said `said`: that
+/// `body` is shown as rebuilt. Undone here, so the saved body shows; Redo shows the rebuilt one.
+#[track_caller]
+pub(crate) fn rebuilt_then_undone(s: &mut Session, said: &str, body: &str) {
+    assert!(said.contains(" failed when this design was saved") && said.contains(&format!("{body} is shown as rebuilt")), "{said}");
+    assert!(!said.contains("came out differently") && said.contains("Undo shows"), "{said}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    s.execute("edit.undo", &json!({})).unwrap();
+}
+
 fn volume(s: &mut Session) -> f64 {
     let m = run(s, "inspect.measure", json!({}));
     m["total"]["volume_mm3"].as_f64().unwrap()

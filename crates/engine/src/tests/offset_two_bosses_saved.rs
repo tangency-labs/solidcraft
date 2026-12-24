@@ -74,8 +74,8 @@ fn two_close_bosses_offset_by_0_69_0_rebuild_the_same() {
 ///
 /// A 2 high section between radii r and R sweeps `2 pi (R² - r²)` in one turn, whatever the pitch:
 /// `80 pi` as saved and `126 pi` with R = 12. The moved walls lie within 8e-4 mm of the exact ones, over
-/// less than 2000 mm² of boundary: 1.6 mm³. The design opens as saved, the note says the spring came
-/// out differently, and Undo shows its whole outer wall moved.
+/// less than 2000 mm² of boundary: 1.6 mm³. The design opens as saved, the rebuild says the move
+/// builds now and shows the whole outer wall moved, and Undo shows it as saved.
 #[test]
 fn a_springs_wall_offset_refused_by_0_69_0_builds_when_its_design_is_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spring-outer-wall-offset-refused-0.69.0.sc");
@@ -87,9 +87,9 @@ fn a_springs_wall_offset_refused_by_0_69_0_builds_when_its_design_is_opened() {
     assert!(refused(&s), "0.69.0 refused it");
     let said = s.settle_recheck(true).join(" ");
     assert!(!refused(&s), "it builds now: {:?}", s.model.results);
-    assert!(said.contains("Spring came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Spring");
     assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert_eq!(s.model.state().bodies.len(), 1, "one body");
     let rebuilt = volume(&mut s);

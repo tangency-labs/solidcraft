@@ -1,5 +1,6 @@
 //! Tests for the models `doc.open` keeps for designs opened here (`OpenedEvaluation`).
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
 
 use super::super::Session;
@@ -995,4 +996,286 @@ fn a_look_is_lost_only_with_its_face() {
     assert_eq!(super::remove_history::lost_looks((&painted.doc, was.body("Part").unwrap()), (&painted.doc, was.body("Part").unwrap())), None);
     assert_eq!(said(&boxed(0., 1)), None, "the same faces, found by their place");
     assert_eq!(said(&boxed(500., 1)).as_deref(), Some("the appearance of 2 faces could not be kept"));
+}
+
+/// Opens `rib-symmetric-open-side-0.64.0.sc` as another build's design, with `attach` done to it
+/// first, and returns the faces of the body shown and what the open said. 0.64.0 saved the wall's
+/// free side as 152 slivers (162 faces), and the rebuild makes it one face (11 faces).
+fn open_rib_with(dir: &std::path::Path, name: &str, attach: impl FnOnce(&mut solidcraft_doc::Document, &str)) -> (usize, String) {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rib-symmetric-open-side-0.64.0.sc");
+    let mut reader = solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(std::fs::read(fixture).unwrap())).unwrap();
+    let (saved, _) = reader.geometry_any_build().unwrap();
+    let mut doc = reader.read_document().unwrap();
+    let state = saved.final_state().unwrap();
+    let body = &state.bodies[0];
+    let names = solidcraft_doc::naming::face_names(body);
+    for small in ["F5:face:9", "F5:face:11"] {
+        assert!(names.iter().any(|n| n == small), "{small} is one of the saved slivers: {names:?}");
+    }
+    attach(&mut doc, body.definition_name());
+    let path = with_stale_model(dir, name, &doc, &saved);
+    let mut s = Session::default();
+    let reply = s.execute("doc.open", &json!({"path": path})).unwrap();
+    (s.model.state().bodies[0].body.face_count(), warnings(&reply))
+}
+
+/// #37506: a joint on a sliver the rebuild merges into its neighbours keeps the saved body. On
+/// `F5:face:11` the joint would be left with no face, on `F5:face:9` it would move to the middle
+/// of the whole side.
+#[test]
+fn a_joint_on_a_merged_face_keeps_the_saved_body() {
+    use solidcraft_doc::joints::{Joint, JointOrigin, Snap};
+    let dir = tempfile::tempdir().unwrap();
+    let (faces, said) = open_rib_with(dir.path(), "plain.sc", |_, _| {});
+    assert_eq!(faces, 11, "{said}");
+    assert!(!said.contains("came out differently"), "{said}");
+
+    for (face, at) in [("F5:face:11", [32.25, 20.0, 3.2]), ("F5:face:9", [32.42, 20.0, 3.06])] {
+        let snap = Snap::FaceCenter { pick: Vec3::new(at[0], at[1], at[2]), face: Some(face.into()), x: None };
+        let other = Snap::Point { point: Vec3::new(0.0, 0.0, 0.0), z: None, x: None };
+        let (a, b) = (JointOrigin::new(0, snap), JointOrigin::new(0, other));
+        let (faces, said) = open_rib_with(dir.path(), "joint.sc", |doc, _| {
+            let joint: Joint = serde_json::from_value(json!({"id": doc.next_id, "name": "Hold", "kind": "rigid", "a": a, "b": b})).unwrap();
+            doc.next_id += 1;
+            doc.assembly.joints.push(joint);
+        });
+        assert_eq!(faces, 162, "{face}: {said}");
+        assert!(said.contains("came out differently"), "{face}: {said}");
+    }
+}
+
+/// #37506: a colour on a sliver the rebuild merges would spread over the whole side.
+#[test]
+fn a_colour_on_a_merged_face_keeps_the_saved_body() {
+    let dir = tempfile::tempdir().unwrap();
+    for (face, at) in [("F5:face:11", [32.25, 20.0, 3.2]), ("F5:face:9", [32.42, 20.0, 3.06])] {
+        let (faces, said) = open_rib_with(dir.path(), "colour.sc", |doc, body| {
+            doc.appearances.faces.push(solidcraft_doc::appearance::FaceLook {
+                body: body.into(),
+                point: Vec3::new(at[0], at[1], at[2]),
+                look: solidcraft_doc::appearance::Look::imported([204, 51, 0], 1.0, None),
+                name: Some(face.into()),
+                strict_name: false,
+                certificate: None,
+            });
+        });
+        assert_eq!(faces, 162, "{face}: {said}");
+        assert!(said.contains("came out differently"), "{face}: {said}");
+    }
+}
+
+/// #37506: a joint on an edge that was divided keeps the saved body. A 30 x 20 x 8 block whose
+/// top face was cut at x = 12, rebuilt with no cut: the front top edge is two edges as saved
+/// (0 to 12 and 12 to 30) and one as rebuilt. The joint is picked on the front face, which is the
+/// same in both, at the middle of the left piece (6, 0, 8) or at either of its ends. The bottom
+/// front edge is not divided, so a joint on it keeps its place on the rebuilt body.
+#[test]
+fn a_joint_on_a_divided_edge_keeps_the_saved_body() {
+    use solidcraft_doc::joints::{Joint, JointOrigin, Snap, edge_snap, resolve_origin};
+    let design = |cut: bool| {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "Block", "length": 30, "width": 20, "height": 8, "corner": [0, 0, 0]})).unwrap();
+        if cut {
+            s.execute("solid.split_face", &json!({"faces": [[5, 10, 8]], "body": "Block", "plane": {"origin": [12, 0, 0], "normal": [1, 0, 0]}}))
+                .unwrap();
+        }
+        s
+    };
+    let (whole, cut) = (design(false), design(true));
+    // Saved by a build whose box came out cut: the box's record holds the cut state, and a build
+    // that makes another body of the same feature numbers its results otherwise.
+    let mut saved = cut.model.saved(&cut.doc).unwrap();
+    let features = saved.records["features"].as_array_mut().unwrap();
+    let split = features.pop().unwrap();
+    assert_eq!(features.len(), 1, "the box alone is left");
+    features[0]["state"] = split["state"].clone();
+    for number in features[0]["results"].as_object_mut().unwrap().values_mut() {
+        *number = json!(number.as_u64().unwrap() + 1);
+    }
+    assert_eq!(saved.final_state().unwrap().bodies[0].body.face_count(), 7, "the cut block is saved");
+    let dir = tempfile::tempdir().unwrap();
+    let front = Vec3::new(15.0, 0.0, 4.0);
+    let at = |x: f64, z: f64| Vec3::new(x, 0.0, z);
+    for (pick, corner, expected, faces) in [
+        (at(6.0, 8.0), None, at(6.0, 8.0), 7),
+        (at(6.0, 8.0), Some(at(12.0, 8.0)), at(12.0, 8.0), 7),
+        (at(6.0, 8.0), Some(at(0.0, 8.0)), at(0.0, 8.0), 7),
+        (at(15.0, 0.0), None, at(15.0, 0.0), 6),
+    ] {
+        let snap = edge_snap(&cut.doc, &cut.model.state(), 0, pick, Some(front), corner).unwrap();
+        let other = Snap::Point { point: Vec3::new(0.0, 0.0, 0.0), z: None, x: None };
+        let (a, b) = (JointOrigin::new(0, snap), JointOrigin::new(0, other));
+        let mut doc = (*whole.doc).clone();
+        let joint: Joint = serde_json::from_value(json!({"id": doc.next_id, "name": "Hold", "kind": "rigid", "a": a, "b": b})).unwrap();
+        doc.next_id += 1;
+        doc.assembly.joints.push(joint);
+        let path = with_stale_model(dir.path(), "edge.sc", &doc, &saved);
+        let mut s = Session::default();
+        let said = warnings(&s.execute("doc.open", &json!({"path": path})).unwrap());
+        assert_eq!(s.model.state().bodies[0].body.face_count(), faces, "{expected:?}: {said}");
+        assert_eq!(said.contains("came out differently"), faces == 7, "{expected:?}: {said}");
+        let frame = resolve_origin(&s.doc, &s.model.state(), &s.doc.assembly.joints[0].a).unwrap_or_else(|e| panic!("{expected:?}: {e}"));
+        let origin = Vec3::new(frame[3][0], frame[3][1], frame[3][2]);
+        assert!((origin.x - expected.x).abs() + (origin.y - expected.y).abs() + (origin.z - expected.z).abs() < 1e-6, "{expected:?}: {origin:?}");
+    }
+}
+
+/// Block 10 x 20 x 30 with a round of `r` along an upright edge, Other a cube of `side`.
+fn rounded_block(r: &str, side: &str) -> Session {
+    let mut s = Session::default();
+    for (name, value) in [("r", "2 mm"), ("side", "5 mm")] {
+        s.execute("parameters.add", &json!({"name": name, "expression": value})).unwrap();
+    }
+    s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[10, 20, 15]], "radius": "r", "name": "Round"})).unwrap();
+    s.execute("solid.box", &json!({"body_name": "Other", "corner": [50, 0, 0], "length": "side", "width": "side", "height": "side"})).unwrap();
+    for (name, value) in [("r", r), ("side", side)] {
+        s.execute("parameters.change", &json!({"name": name, "expression": value})).unwrap();
+    }
+    s
+}
+
+/// The design [`rounded_block`] makes with a round of `r` now, saved by another build in which
+/// Round failed and Other came out 6 mm wide instead of 5.
+fn saved_with_a_failed_round(dir: &std::path::Path, r: &str) -> std::path::PathBuf {
+    let (this_build, other) = (rounded_block(r, "5 mm"), rounded_block("50 mm", "6 mm"));
+    assert!(other.model.results.iter().any(|r| r.name == "Round" && r.error.is_some()));
+    // The other build's model under this design's inputs.
+    let mut saved = other.model.saved(&other.doc).unwrap();
+    let ours: Vec<Value> = this_build
+        .model
+        .saved(&this_build.doc)
+        .map(|own| own.records["features"].as_array().unwrap().iter().map(|f| f["fingerprint"].clone()).collect())
+        .unwrap();
+    for (feature, fingerprint) in saved.records["features"].as_array_mut().unwrap().iter_mut().zip(ours) {
+        feature["fingerprint"] = fingerprint;
+        if let Some(tag) = feature.get_mut("results").and_then(Value::as_object_mut) {
+            for number in tag.values_mut() {
+                *number = json!(number.as_u64().unwrap() + 1);
+            }
+        }
+    }
+    with_stale_model(dir, "failed-round.sc", &this_build.doc, &saved)
+}
+
+/// Block without its round (10 x 20 x 30), and with it: a corner of (1 - pi / 4) r^2 less, 30 tall.
+const SHARP: f64 = 6000.0;
+const ROUND: f64 = SHARP - (1.0 - std::f64::consts::FRAC_PI_4) * 4.0 * 30.0;
+
+/// The volumes of Block and Other.
+#[track_caller]
+fn holds(s: &Session, block: f64, other: f64, when: &str) {
+    let got = (volume(s, "Block"), volume(s, "Other"));
+    assert!((got.0 - block).abs() < 1e-6 && (got.1 - other).abs() < 1e-6, "{when}: {got:?}, not {:?}", (block, other));
+    assert_eq!(s.model.state().bodies.len(), 2, "{when}");
+}
+
+/// A body the saved model has without a step that failed then and builds now is shown as rebuilt,
+/// which is said, and Undo gives the saved body. A body that came out differently for another
+/// reason is kept as saved all the same (#37848). So for a script's open and for a window's.
+#[test]
+fn a_body_saved_without_a_step_that_builds_now_is_shown_as_rebuilt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_with_a_failed_round(dir.path(), "2 mm");
+    for window in [false, true] {
+        let mut s = Session { open_stale: window.then(|| Box::new(|_: _| ()) as _), ..Session::default() };
+        let reply = s.execute("doc.open", &json!({"path": path})).unwrap();
+        let said = if window {
+            assert!(s.rechecking(), "{reply}");
+            holds(&s, SHARP, 216.0, "as saved at first");
+            s.settle_recheck(true).join(" ")
+        } else {
+            warnings(&reply)
+        };
+        assert!(said.contains("Round failed when this design was saved") && said.contains("so Block is shown as rebuilt"), "{said}");
+        assert!(said.contains("Undo shows it as it was saved"), "{said}");
+        assert!(said.contains("Other came out differently") && !said.contains("Block came out differently"), "{said}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        holds(&s, ROUND, 216.0, "Block rebuilt, Other as saved");
+        s.execute("edit.undo", &json!({})).unwrap();
+        holds(&s, SHARP, 216.0, "Undo: both as saved");
+        s.execute("edit.redo", &json!({})).unwrap();
+        holds(&s, ROUND, 216.0, "Redo: Block rebuilt again");
+        // An edit of the step shows at once.
+        s.execute("parameters.change", &json!({"name": "r", "expression": "4 mm"})).unwrap();
+        holds(&s, SHARP - 4.0 * (SHARP - ROUND), 216.0, "a round of 4");
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// The same design edited before its rebuild ended: the edit stays, Block is shown with its round,
+/// and Undo gives the saved body with the edit.
+#[test]
+fn a_step_that_builds_now_shows_in_a_design_edited_before_the_rebuild_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_with_a_failed_round(dir.path(), "2 mm");
+    let mut s = Session { open_stale: Some(Box::new(|_| ())), ..Session::default() };
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    s.execute("parameters.add", &json!({"name": "later", "expression": "7 mm"})).unwrap();
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("so Block is shown as rebuilt") && said.contains("Undo shows it as it was saved"), "{said}");
+    holds(&s, ROUND, 216.0, "Block rebuilt, Other as saved");
+    s.execute("edit.undo", &json!({})).unwrap();
+    holds(&s, SHARP, 216.0, "Undo: both as saved");
+    assert!(s.doc.params.iter().any(|p| p.name == "later"), "the edit stays");
+    crate::wait_for_kept_designs();
+}
+
+/// While a step still fails, every body that came out differently is kept as saved, as before.
+#[test]
+fn a_step_that_still_fails_keeps_every_saved_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = saved_with_a_failed_round(dir.path(), "50 mm");
+    let mut s = Session::default();
+    let reply = s.execute("doc.open", &json!({"path": path})).unwrap();
+    let said = warnings(&reply);
+    assert!(said.contains("Other came out differently") && !said.contains("shown as rebuilt"), "{said}");
+    holds(&s, SHARP, 216.0, "as saved");
+    s.execute("edit.undo", &json!({})).unwrap();
+    holds(&s, SHARP, 125.0, "Undo: as rebuilt");
+    crate::wait_for_kept_designs();
+}
+
+/// A box with all 12 edges rounded by `r`, whose flat faces leave a core of `core`:
+/// the core, a slab of `r` on each face, a quarter cylinder on each edge, an eighth of a ball
+/// at each corner.
+fn rounded_box(core: [f64; 3], r: f64) -> f64 {
+    let [a, b, c] = core;
+    let pi = std::f64::consts::PI;
+    a * b * c + 2.0 * r * (a * b + b * c + c * a) + pi * r * r * (a + b + c) + 4.0 / 3.0 * pi * r * r * r
+}
+
+/// Two designs with a shell the release that saved them refused and this build makes, so the file
+/// holds the solid body and an error (#37848).
+///
+/// `failed-shell-far-out-0.69.0.sc`: a 20 mm cube rounded by 3 with a 1 mm wall, at
+/// (20000, -30000, 5000). `failed-shell-large-0.70.0.sc`: a 60 x 40 x 25 m block rounded by 5 m
+/// with a 3 m wall. The wall's inner side is the same core rounded by the radius less the wall.
+#[test]
+fn a_shell_older_releases_failed_to_build_shows_when_the_design_opens() {
+    let far = ("failed-shell-far-out-0.69.0.sc", [14.0; 3], 3.0, 1.0);
+    let large = ("failed-shell-large-0.70.0.sc", [50000.0, 30000.0, 15000.0], 5000.0, 3000.0);
+    for (file, core, r, wall) in [far, large] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let solid = rounded_box(core, r);
+        let hollow = solid - rounded_box(core, r - wall);
+        let is = |s: &Session, want: f64, when: &str| {
+            let got = volumes(s);
+            assert!(got.len() == 1 && (got[0].1 - want).abs() < 1e-8 * want, "{file}, {when}: {got:?}, not {want}");
+        };
+        // Twice each way: what an open keeps on this machine does not hide it from the next.
+        for window in [false, false, true, true] {
+            let mut s = Session { open_stale: window.then(|| Box::new(|_: _| ()) as _), ..Session::default() };
+            let reply = s.execute("doc.open", &json!({"path": path})).unwrap();
+            // A window may show it rebuilt at once, where the file holds no result for the failed step.
+            let said = if window { s.settle_recheck(true).join(" ") } else { warnings(&reply) };
+            assert!(said.contains("Hollow failed when this design was saved") && said.contains("so B is shown as rebuilt"), "{said}");
+            is(&s, hollow, "rebuilt");
+            assert!(said.contains("Undo shows it as it was saved"), "{file}: {said}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            is(&s, solid, "Undo");
+            crate::wait_for_kept_designs();
+        }
+    }
+    crate::wait_for_kept_designs();
 }
