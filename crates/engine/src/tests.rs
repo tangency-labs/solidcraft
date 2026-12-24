@@ -2388,6 +2388,7 @@ mod blend_fit;
 mod blend_surface_seam_saved;
 mod boundary_crown_saved;
 mod boundary_crown_thicken;
+mod box_near_rounded_bore_saved;
 mod chamfer_beside_a_seam_saved;
 mod chamfer_open_rim_saved;
 mod chamfer_slanted_rim_width_saved;

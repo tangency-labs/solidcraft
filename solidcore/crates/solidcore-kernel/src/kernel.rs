@@ -149,6 +149,22 @@ pub enum ContactReading {
     /// curves. For an operation that is done again by [`ContactReading::Measured`] where its
     /// result is refused.
     Exact,
+    /// As [`ContactReading::Measured`], and an edge is copied onto a coincident face whose
+    /// surface is of another kind (a bore's rim onto a flat side) only where it lies within the
+    /// tolerance of it, not ten times that (`boolean::topology_intersector::p3`,
+    /// tangency-labs/solidcraft#38099).
+    Close,
+    /// As [`ContactReading::Measured`], and two crossings of a boundary with a plane that the
+    /// solve gives as one stay one, where the readings above give both
+    /// (`intersect::surface_intersector::p3`, tangency-labs/solidcraft#38099).
+    Merged,
+    /// As [`ContactReading::Merged`], and where a face stops just short of touching another, a
+    /// trace may end on the end of the other crossing curve beside the nearest point, and a sharp
+    /// knee stays as it was traced (`intersect::surface_intersector`,
+    /// tangency-labs/solidcraft#34578).
+    Joined,
+    /// As [`ContactReading::Joined`], with [`ContactReading::Close`]'s copies.
+    JoinedClose,
 }
 
 /// How an intersection draws the last span of a crossing curve into a node, a point where the two
@@ -175,6 +191,7 @@ pub enum NodeEnds {
 pub struct ContactReadings {
     reading: ContactReading,
     node_ends: NodeEnds,
+    tried_again: bool,
     given: Arc<AtomicU8>,
 }
 
@@ -183,6 +200,9 @@ impl ContactReadings {
     const TOUCHING: u8 = 2;
     const EXACT: u8 = 4;
     const PAIR_TURNED: u8 = 8;
+    const COPIED_OFF: u8 = 16;
+    const PAIRED: u8 = 32;
+    const SEPARATED: u8 = 64;
 
     /// Readings by `reading`, with none given yet.
     #[must_use]
@@ -190,6 +210,17 @@ impl ContactReadings {
         Self {
             reading,
             ..Self::default()
+        }
+    }
+
+    /// These, for an operation that is done again by [`Self::others`] where its result is
+    /// refused: only such a one is given both of two crossings that the solve gives as one
+    /// ([`ContactReading::Merged`]).
+    #[must_use]
+    pub fn tried_again(self) -> Self {
+        Self {
+            tried_again: true,
+            ..self
         }
     }
 
@@ -245,13 +276,62 @@ impl ContactReadings {
         self.given.load(Ordering::Relaxed) & Self::EXACT != 0
     }
 
-    /// The readings that would have read some contact otherwise than it was measured: none where
-    /// no contact was in doubt.
+    /// Notes that an edge was copied onto a face of another kind farther off it than the
+    /// tolerance, which [`ContactReading::Close`] does not do.
+    pub(crate) fn note_copied_off(&self) {
+        self.given.fetch_or(Self::COPIED_OFF, Ordering::Relaxed);
+    }
+
+    /// Whether an edge is copied onto a face of another kind only within the tolerance
+    /// ([`ContactReading::Close`]).
+    pub(crate) fn copies_close(&self) -> bool {
+        matches!(
+            self.reading,
+            ContactReading::Close | ContactReading::JoinedClose
+        )
+    }
+
+    /// Whether two crossings that the solve gives as one are both given
+    /// ([`ContactReading::Merged`]): only to an operation that is done again without them where
+    /// its result is refused ([`Self::tried_again`]).
+    pub(crate) fn pairs_crossings(&self) -> bool {
+        self.tried_again
+            && !matches!(
+                self.reading,
+                ContactReading::Merged | ContactReading::Joined | ContactReading::JoinedClose
+            )
+    }
+
+    /// Notes that two crossings were given for one of the solve's ([`Self::pairs_crossings`]).
+    pub(crate) fn note_paired(&self) {
+        self.given.fetch_or(Self::PAIRED, Ordering::Relaxed);
+    }
+
+    /// Whether two crossing curves that nearly meet are told apart ([`ContactReading::Joined`]).
+    pub(crate) fn separates_crossings(&self) -> bool {
+        !matches!(
+            self.reading,
+            ContactReading::Joined | ContactReading::JoinedClose
+        )
+    }
+
+    /// Notes that telling two crossing curves apart changed one ([`Self::separates_crossings`]).
+    pub(crate) fn note_separated(&self) {
+        self.given.fetch_or(Self::SEPARATED, Ordering::Relaxed);
+    }
+
+    /// The readings that would have read some contact otherwise than it was measured, or not
+    /// have copied some edge, given some crossing or told some curves apart: none where nothing
+    /// was in doubt.
     pub fn others(&self) -> impl Iterator<Item = ContactReading> {
         let given = self.given.load(Ordering::Relaxed);
         [
             (Self::TOUCHING, ContactReading::Coincident),
             (Self::COINCIDENT, ContactReading::Touching),
+            (Self::COPIED_OFF, ContactReading::Close),
+            (Self::PAIRED, ContactReading::Merged),
+            (Self::PAIRED | Self::SEPARATED, ContactReading::Joined),
+            (Self::PAIRED | Self::SEPARATED, ContactReading::JoinedClose),
         ]
         .into_iter()
         .filter(move |(bit, _)| given & bit != 0)

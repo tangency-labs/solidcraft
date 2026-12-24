@@ -1,0 +1,1 @@
+boolean: where a boundary crosses a plane at two points and leaves it by less than the tolerance between them, both points are given, and a refused boolean is done again as before, so a cut with a side just short of a rounded bore's wall takes out both pieces (#38099)

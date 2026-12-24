@@ -271,6 +271,185 @@ fn par(e: &SolutionEnd, i: usize) -> f64 {
     e.parameters.get(i).copied().unwrap_or(0.0)
 }
 
+/// The solutions `found` of `curve` with `surface` over `ivl`, with both crossings where the
+/// solve gave one point for two (not upstream, tangency-labs/solidcraft#38099).
+///
+/// The solve calls two solutions one unless the curve leaves the surface by more than the
+/// tolerance between them (`curve_leaves_surface_between` in `surface::surface::p5`). The rim of a
+/// rounded bore of radius 5 with a box side 1e-6 inside its top crosses the side at two points
+/// 6e-3 apart and rises only 1e-6 between them: one point was given, the trace had one end for
+/// two curves, and the cut kept a wrong volume or was refused.
+///
+/// Only for a plane, from which the curve's signed distance is a sum of three products: beside
+/// each single solution the distance's turning point is found, and where it lies within
+/// `tolerance` of the plane, on a side of it that its rounding cannot change, and the distance
+/// certainly changes sign on both sides of it, the two places it does so stand for the solution.
+/// [`ContactReading::Merged`](crate::kernel::ContactReading::Merged) leaves the solutions as
+/// they were.
+fn with_missed_crossings(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    curve: &Curve,
+    ivl: &Extent1d,
+    tolerance: f64,
+    found: Vec<Solution<()>>,
+) -> Result<Vec<Solution<()>>> {
+    let SurfaceKind::Plane(plane) = surface.kind() else {
+        return Ok(found);
+    };
+    if !k.contact_readings().pairs_crossings()
+        || found
+            .iter()
+            .any(|s| s.solution_type != SolutionType::SingleValue)
+    {
+        return Ok(found);
+    }
+    let mut out = Vec::with_capacity(found.len() + 1);
+    for (i, sol) in found.iter().enumerate() {
+        let at = par(&sol.start, 0);
+        let others = found
+            .iter()
+            .enumerate()
+            .filter(|&(j, _)| j != i)
+            .map(|(_, s)| par(&s.start, 0));
+        let pair = match crossings_beside(k, plane, curve, ivl, tolerance, at) {
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            pair => pair.unwrap_or(None),
+        };
+        let pair = pair.filter(|&[a, b]| {
+            let reach = b - a;
+            !others.clone().any(|t| t > a - reach && t < b + reach)
+        });
+        let Some(pair) = pair else {
+            out.push(*sol);
+            continue;
+        };
+        let slack = tolerance / 100.0;
+        let mut both = Vec::with_capacity(2);
+        for t in pair {
+            let uv = plane.project_point_to_uv_domain(curve.evaluate_point(k, t)?);
+            let (lo, hi) = (domain.min(), domain.max());
+            if uv.x < lo.x - slack
+                || uv.x > hi.x + slack
+                || uv.y < lo.y - slack
+                || uv.y > hi.y + slack
+            {
+                continue;
+            }
+            let mut one = *sol;
+            one.start.parameters[0] = t;
+            one.start.parameters[1] = uv.x.max(lo.x).min(hi.x);
+            one.start.parameters[2] = uv.y.max(lo.y).min(hi.y);
+            one.start.solution_value = 0.0;
+            one.end = one.start;
+            one.unique = None;
+            one.shared_contact = None;
+            both.push(one);
+        }
+        if both.len() == 2 {
+            k.contact_readings().note_paired();
+            out.append(&mut both);
+        } else {
+            out.push(*sol);
+        }
+    }
+    Ok(out)
+}
+
+/// The two parameters either side of the turning point of `curve`'s distance from `plane`
+/// nearest `at` where the curve crosses the plane, or `None` ([`with_missed_crossings`]).
+///
+/// # Errors
+///
+/// Those of the curve's evaluation.
+fn crossings_beside(
+    k: &Kernel,
+    plane: &crate::surface::plane::Plane,
+    curve: &Curve,
+    ivl: &Extent1d,
+    tolerance: f64,
+    at: f64,
+) -> Result<Option<[f64; 2]>> {
+    let position = plane.position();
+    let (origin, normal) = (
+        position.origin(),
+        position.x_axis().cross(position.y_axis()),
+    );
+    let along = normal.x.abs() + normal.y.abs() + normal.z.abs();
+    // the distance at `t`, and whether its sign is certain
+    let distance = |t: f64| -> Result<(f64, bool)> {
+        let point = curve.evaluate_point(k, t)?;
+        let Some(error) = curve.point_error_bound(t) else {
+            return Ok((0.0, false));
+        };
+        let size = [
+            (point.x, origin.x),
+            (point.y, origin.y),
+            (point.z, origin.z),
+        ]
+        .into_iter()
+        .map(|(p, o)| p.abs() + o.abs())
+        .fold(0.0, max2);
+        let d = (point - origin).dot(normal);
+        let rounding = (error + gamma(5) * size) * along * (1.0 + gamma(8));
+        Ok((d, d.is_finite() && d.abs() > rounding))
+    };
+
+    // the turning point by Newton's method on the distance's derivative
+    let (mut turn, mut bend) = (at, 0.0);
+    for _ in 0..8 {
+        let pv = curve.evaluate(k, turn, 2, false, false)?;
+        let [_, first, second] = pv.as_slice() else {
+            return Ok(None);
+        };
+        bend = second.dot(normal);
+        let step = first.dot(normal) / bend;
+        if !step.is_finite() || !ivl.contains_value(turn - step, 0.0) {
+            return Ok(None);
+        }
+        turn -= step;
+        if step.abs() <= EFF_ZERO * (1.0 + turn.abs()) {
+            break;
+        }
+    }
+    let (depth, certain) = distance(turn)?;
+    // (a curve that turns back towards the plane bends to the side it is not on)
+    if !certain || depth.abs() > tolerance || depth * bend >= 0.0 {
+        return Ok(None);
+    }
+    let half = (2.0 * depth / bend).abs().sqrt();
+    let mut crossings = [turn; 2];
+    for (crossing, side) in crossings.iter_mut().zip([-1.0, 1.0]) {
+        let mut far = None;
+        for reach in [1.5, 2.0, 3.0] {
+            let t = (turn + side * reach * half).max(ivl.min()).min(ivl.max());
+            let (d, certain) = distance(t)?;
+            if certain && d * depth < 0.0 {
+                far = Some(t);
+                break;
+            }
+        }
+        let Some(mut far) = far else {
+            return Ok(None);
+        };
+        let mut near = turn;
+        for _ in 0..80 {
+            let mid = 0.5 * (near + far);
+            if mid == near || mid == far {
+                break;
+            }
+            if distance(mid)?.0 * depth > 0.0 {
+                near = mid;
+            } else {
+                far = mid;
+            }
+        }
+        *crossing = 0.5 * (near + far);
+    }
+    Ok(Some(crossings))
+}
+
 /// Removes `id` from a point list (`SmTList::Remove`).
 fn unlink(list: &mut Vec<TsectId>, id: TsectId) {
     if let Some(pos) = list.iter().position(|&x| x == id) {
@@ -1022,6 +1201,16 @@ impl SurfaceIntersector<'_> {
                         &mut lent,
                     )?
                 };
+
+                let solutions = with_missed_crossings(
+                    k,
+                    self.surface(other),
+                    &other_domain,
+                    &tgt_curve,
+                    &bsc_ivl,
+                    self.this_approx_tol_3d,
+                    solutions,
+                )?;
 
                 // for every intersection solution
                 for sol in &solutions {
@@ -3980,6 +4169,60 @@ fn periodic_uvs_near(
     uvs
 }
 
+/// Not upstream (solidcraft#34578): whether a transverse boundary crossing `start`
+/// lies on the opposite crossing branch from `prev` (separated by a locus where
+/// `N0 × N1 = 0`).
+///
+/// A transverse boundary start point has its tangent oriented into the domain
+/// (`compute_point_values_on`), so a trace arriving from inside the domain must
+/// reach it along `-start.crv_deriv()`. Along one smooth crossing branch the sign
+/// of `T · (N0 × N1)` is invariant; opposite signs mean `start` ends a different
+/// hyperbolic branch across a near-saddle and cannot end `prev`'s curve.
+fn opposite_crossing_branch(prev: &TsectPnt, start: &TsectPnt) -> bool {
+    if prev.point_type != IntersectionPointType::Crossing
+        || start.point_type != IntersectionPointType::Crossing
+    {
+        return false;
+    }
+    let strictly_enters = |s: SrfIndex| {
+        let d = start.uv_deriv(s);
+        (start.u_param_type(s) == ExtentPointType::Start && d.x > EFF_ZERO)
+            || (start.u_param_type(s) == ExtentPointType::End && d.x < -EFF_ZERO)
+            || (start.v_param_type(s) == ExtentPointType::Start && d.y > EFF_ZERO)
+            || (start.v_param_type(s) == ExtentPointType::End && d.y < -EFF_ZERO)
+    };
+    let leaves = |s: SrfIndex| {
+        let d = start.uv_deriv(s);
+        (start.u_param_type(s) == ExtentPointType::Start && d.x < -EFF_ZERO)
+            || (start.u_param_type(s) == ExtentPointType::End && d.x > EFF_ZERO)
+            || (start.v_param_type(s) == ExtentPointType::Start && d.y < -EFF_ZERO)
+            || (start.v_param_type(s) == ExtentPointType::End && d.y > EFF_ZERO)
+    };
+    if leaves(SrfIndex::First)
+        || leaves(SrfIndex::Second)
+        || !(strictly_enters(SrfIndex::First) || strictly_enters(SrfIndex::Second))
+    {
+        return false;
+    }
+    let prev_cross = prev
+        .srf_norm(SrfIndex::First)
+        .cross(prev.srf_norm(SrfIndex::Second));
+    let start_cross = start
+        .srf_norm(SrfIndex::First)
+        .cross(start.srf_norm(SrfIndex::Second));
+    let prev_orient = prev.crv_deriv().dot(prev_cross);
+    let arrive_orient = (-start.crv_deriv()).dot(start_cross);
+    // Require `prev` to arrive opposite `start`'s inward tangent and `N0 × N1` to have
+    // reversed in 3D: when `prev` moves along `+start.crv_deriv()` with `prev_cross · start_cross > 0`
+    // (e.g. grazing a boundary or crossing a periodic seam on the same smooth branch), `N0 × N1`
+    // did not cross zero.
+    prev_orient.abs() > EFF_ZERO
+        && arrive_orient.abs() > EFF_ZERO
+        && (prev_orient > 0.0) != (arrive_orient > 0.0)
+        && prev.crv_deriv().dot(start.crv_deriv()) < 0.0
+        && prev_cross.dot(start_cross) < 0.0
+}
+
 /// The largest UV derivative across a boundary of a domain whose larger side is `size` with
 /// which a curve runs along that boundary rather than across it ([`test_point_with`]).
 fn along_boundary_limit(size: f64) -> f64 {
@@ -4086,6 +4329,16 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
                     continue;
                 }
             }
+        }
+
+        // Not upstream (solidcraft#34578): skip a transverse boundary start point
+        // that lies on the opposite crossing branch from `prev` (where `N0 × N1`
+        // reverses across a near-saddle).
+        if k.contact_readings().separates_crossings()
+            && opposite_crossing_branch(v.intersector().point(p1)?, v.intersector().point(start)?)
+        {
+            k.contact_readings().note_separated();
+            continue;
         }
 
         // if StartTsp is on xsect curve segment

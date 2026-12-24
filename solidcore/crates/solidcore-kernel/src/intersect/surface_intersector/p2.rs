@@ -80,6 +80,7 @@ use core::cmp::Ordering;
 use crate::blend::fillet_law::FilletLaw;
 use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::Curve;
+use crate::curve::hermite_curve::HermiteCurve;
 use crate::error::intersect::IntersectFailure;
 use crate::error::{Failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
@@ -1069,7 +1070,20 @@ impl SurfaceIntersector<'_> {
         // would fail `Bad Repeated CPts` on the resulting B-spline. Merge each such sub-pole span
         // into its neighbour when the merged span still passes `span_keeps_accuracy`.
         let (pnts, pole_deviation, pole_angle, pole_dropped) = self.collapse_pole_spans(k, pnts)?;
-        let dropped = dropped + pole_dropped;
+        // Not upstream (solidcraft#34578): near a saddle where two surfaces meet at a
+        // near-tangency, the marcher can step-halve into a hyperbolic knee whose radius of
+        // curvature falls below `SmBSplineCurve::Test #13/#14` even though a single smooth span
+        // across the knee stays within `this_approx_tol_3d` of both surfaces.
+        let (pnts, sharp_deviation, sharp_angle, sharp_dropped) =
+            if k.contact_readings().separates_crossings() {
+                self.collapse_sharp_spans(k, pnts)?
+            } else {
+                (pnts, 0.0, 0.0, 0)
+            };
+        if sharp_dropped > 0 {
+            k.contact_readings().note_separated();
+        }
+        let dropped = dropped + pole_dropped + sharp_dropped;
         let Some(first) = pnts.first() else {
             return Ok(());
         };
@@ -1083,8 +1097,16 @@ impl SurfaceIntersector<'_> {
         ];
 
         // init curve statistics
-        let mut max_deviation = first.deviation.max(run_deviation).max(pole_deviation);
-        let mut max_angle = first.tangent_plane_angle_rad.max(run_angle).max(pole_angle);
+        let mut max_deviation = first
+            .deviation
+            .max(run_deviation)
+            .max(pole_deviation)
+            .max(sharp_deviation);
+        let mut max_angle = first
+            .tangent_plane_angle_rad
+            .max(run_angle)
+            .max(pole_angle)
+            .max(sharp_angle);
         let mut curve_type = if first.point_type == IntersectionPointType::TangentCurve {
             TsectCurveType::Tangent
         } else {
@@ -1461,6 +1483,523 @@ impl SurfaceIntersector<'_> {
             Ok(pass) => Ok(pass),
         }
     }
+
+    /// [`SurfaceIntersector::span_within_tolerance`] for a collapse: any non-cancellation,
+    /// non-unported evaluation error reads as not within tolerance.
+    fn run_span_within_tolerance(
+        &self,
+        k: &Kernel,
+        a: &TsectPnt,
+        b: &TsectPnt,
+    ) -> Result<Option<f64>> {
+        match self.span_within_tolerance(k, a, b) {
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(None),
+            Ok(dev) => Ok(dev),
+        }
+    }
+
+    /// Not upstream (solidcraft#34578): collapses short micro-stepped runs around any Hermite
+    /// span whose minimum radius of curvature falls below `SmBSplineCurve::Test #13/#14`'s
+    /// bounded threshold (`(size_xyz / size_t.max(1.0)) / 1e4`), whenever a single smooth Hermite
+    /// span bridging the run stays strictly inside both surface domains and within
+    /// `this_approx_tol_3d` of both surfaces ([`SurfaceIntersector::span_within_tolerance`]).
+    ///
+    /// Transverse intersections with genuinely small radii fail `span_within_tolerance` and are
+    /// left untouched; only near-tangent knees lying inside the tolerance band of both surfaces
+    /// collapse. Endpoints and C0 corner marks (`#18488`) are preserved.
+    fn collapse_sharp_spans(
+        &self,
+        k: &Kernel,
+        mut pnts: Vec<TsectPnt>,
+    ) -> Result<(Vec<TsectPnt>, f64, f64, usize)> {
+        if pnts.len() < 3 {
+            return Ok((pnts, 0.0, 0.0, 0));
+        }
+        let (Some(first), Some(last)) = (pnts.first(), pnts.last()) else {
+            return Ok((pnts, 0.0, 0.0, 0));
+        };
+        let size_t = last.curve_parameter - first.curve_parameter;
+        let mut bbox = Extent3d::new();
+        for p in &pnts {
+            bbox.add_point(p.crv_pos());
+        }
+        let size_xyz = bbox.size().length();
+        if !size_xyz.is_finite() || size_xyz <= 0.0 || !size_t.is_finite() || size_t <= 0.0 {
+            return Ok((pnts, 0.0, 0.0, 0));
+        }
+        let radius_tol = (size_xyz / size_t.max(1.0)) / 10_000.0;
+        let trigger_radius = 1.5 * radius_tol;
+        let clear_radius = 1.2 * radius_tol;
+        let target_radius = 2.0 * radius_tol;
+        let (mut deviation, mut angle, mut dropped) = (0.0_f64, 0.0_f64, 0usize);
+
+        let near_tangent_limit = deg2rad(5.0);
+        let mut search_from = 0usize;
+        while pnts.len() >= 3 && search_from + 1 < pnts.len() {
+            k.check_cancelled(OP_FLUSH)?;
+            let last_idx = pnts.len() - 1;
+            let mut sharp_idx = None;
+            for i in search_from..last_idx {
+                let (Some(a), Some(b)) = (pnts.get(i), pnts.get(i + 1)) else {
+                    break;
+                };
+                if b.corner
+                    || !is_regular_crossing(a)
+                    || !is_regular_crossing(b)
+                    || (a.tangent_plane_angle_rad >= near_tangent_limit
+                        && b.tangent_plane_angle_rad >= near_tangent_limit)
+                {
+                    continue;
+                }
+                if span_min_radius(a, b) < trigger_radius {
+                    sharp_idx = Some(i);
+                    break;
+                }
+            }
+            let Some(idx) = sharp_idx else {
+                break;
+            };
+            if let Some(bridge) =
+                self.find_smooth_bridge(k, &pnts, idx, clear_radius, target_radius)?
+            {
+                let SmoothBridge {
+                    l,
+                    r,
+                    inserted,
+                    deviation: span_dev,
+                } = bridge;
+                let has_inserted = inserted.is_some();
+                deviation = deviation.max(span_dev);
+                let mut next_pnts = Vec::new();
+                for (i, p) in pnts.into_iter().enumerate() {
+                    if i == l {
+                        next_pnts.push(p);
+                        if let Some(mid) = inserted.clone() {
+                            next_pnts.push(mid);
+                        }
+                    } else if i > l && i < r {
+                        deviation = deviation.max(p.deviation);
+                        angle = angle.max(p.tangent_plane_angle_rad);
+                        dropped += 1;
+                    } else {
+                        next_pnts.push(p);
+                    }
+                }
+                pnts = next_pnts;
+                search_from = if has_inserted {
+                    l.saturating_add(2)
+                } else {
+                    l.saturating_add(1)
+                };
+            } else {
+                search_from = idx.saturating_add(1);
+            }
+        }
+        Ok((pnts, deviation, angle, dropped))
+    }
+
+    /// Finds the smallest window `[l, r]` containing span `[idx, idx + 1]` (without crossing any
+    /// C0 corner mark or non-crossing / singular point) whose single cubic Hermite span clears
+    /// `clear_radius` (preferring `target_radius`), preserves non-reversing tangents and positive
+    /// speed, and stays within `this_approx_tol_3d` of both surfaces.
+    ///
+    /// When the next marcher step jumps too far to stay within `this_approx_tol_3d` before any
+    /// discrete window clears `clear_radius`, bisects along the blocking span to place one exact
+    /// intersection point inside it so the knee bridges smoothly without losing tolerance.
+    fn find_smooth_bridge(
+        &self,
+        k: &Kernel,
+        pnts: &[TsectPnt],
+        idx: usize,
+        clear_radius: f64,
+        target_radius: f64,
+    ) -> Result<Option<SmoothBridge>> {
+        let last_idx = pnts.len().saturating_sub(1);
+        let mut l = idx;
+        let mut r = idx + 1;
+        let mut can_left = l > 0
+            && pnts.get(l).is_some_and(|p| !p.corner)
+            && pnts.get(l - 1).is_some_and(is_regular_crossing);
+        let mut can_right = r < last_idx
+            && pnts
+                .get(r + 1)
+                .is_some_and(|p| !p.corner && is_regular_crossing(p));
+        let mut blocked_left = false;
+        let mut blocked_right = false;
+        let mut best: Option<SmoothBridge> = None;
+
+        while can_left || can_right {
+            k.check_cancelled(OP_FLUSH)?;
+            // Expand the side that stays anchored at a curve end first, or the shorter side in
+            // the interior so the bridge stays minimal around the knee.
+            let step_left = match (can_left, can_right) {
+                (true, false) => true,
+                (false, true) => false,
+                (true, true) => {
+                    let (Some(pl), Some(pl_prev), Some(pr), Some(pr_next)) =
+                        (pnts.get(l), pnts.get(l - 1), pnts.get(r), pnts.get(r + 1))
+                    else {
+                        break;
+                    };
+                    let dl = pl.curve_parameter - pl_prev.curve_parameter;
+                    let dr = pr_next.curve_parameter - pr.curve_parameter;
+                    dl <= dr
+                }
+                (false, false) => break,
+            };
+            let (cand_l, cand_r) = if step_left { (l - 1, r) } else { (l, r + 1) };
+            let (Some(a), Some(b)) = (pnts.get(cand_l), pnts.get(cand_r)) else {
+                break;
+            };
+            let within = if bridge_geometry_ok(a, b) {
+                self.run_span_within_tolerance(k, a, b)?
+            } else {
+                None
+            };
+            let Some(span_dev) = within else {
+                if step_left {
+                    can_left = false;
+                    blocked_left = true;
+                } else {
+                    can_right = false;
+                    blocked_right = true;
+                }
+                continue;
+            };
+            l = cand_l;
+            r = cand_r;
+            can_left = can_left
+                && l > 0
+                && pnts.get(l).is_some_and(|p| !p.corner)
+                && pnts.get(l - 1).is_some_and(is_regular_crossing);
+            can_right = can_right
+                && r < last_idx
+                && pnts
+                    .get(r + 1)
+                    .is_some_and(|p| !p.corner && is_regular_crossing(p));
+
+            let (min_radius, min_speed_ratio) = span_radius_and_speed(a, b);
+            if min_speed_ratio >= 0.25 && min_radius >= clear_radius {
+                best = Some(SmoothBridge {
+                    l,
+                    r,
+                    inserted: None,
+                    deviation: span_dev,
+                });
+                if min_radius >= target_radius {
+                    return Ok(best);
+                }
+            }
+        }
+        if best.is_some() {
+            return Ok(best);
+        }
+        if blocked_right && r < last_idx {
+            if let Some(found) =
+                self.subdivide_bridge_span(k, pnts, l, r, true, clear_radius, target_radius)?
+            {
+                return Ok(Some(found));
+            }
+        }
+        if blocked_left && l > 0 {
+            if let Some(found) =
+                self.subdivide_bridge_span(k, pnts, l, r, false, clear_radius, target_radius)?
+            {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Subdivides the blocking span immediately past `[l, r]` (`(r, r + 1)` when `extend_right`,
+    /// else `(l - 1, l)`) to place one exact intersection point inside it whose bridge across
+    /// the sharp knee clears `clear_radius` while both the bridge and the remaining tail stay
+    /// within `this_approx_tol_3d` of both surfaces.
+    #[allow(clippy::too_many_arguments)]
+    fn subdivide_bridge_span(
+        &self,
+        k: &Kernel,
+        pnts: &[TsectPnt],
+        l: usize,
+        r: usize,
+        extend_right: bool,
+        clear_radius: f64,
+        target_radius: f64,
+    ) -> Result<Option<SmoothBridge>> {
+        let (anchor, seg_a, seg_b, out_l, out_r) = if extend_right {
+            let (Some(anchor), Some(seg_a), Some(seg_b)) =
+                (pnts.get(l), pnts.get(r), pnts.get(r + 1))
+            else {
+                return Ok(None);
+            };
+            (anchor, seg_a, seg_b, l, r + 1)
+        } else {
+            let (Some(seg_a), Some(seg_b), Some(anchor)) =
+                (pnts.get(l - 1), pnts.get(l), pnts.get(r))
+            else {
+                return Ok(None);
+            };
+            (anchor, seg_a, seg_b, l - 1, r)
+        };
+
+        let mut best: Option<SmoothBridge> = None;
+        let eval = |u: f64| -> Result<(bool, Option<(SmoothBridge, f64)>)> {
+            let frac = if extend_right { u } else { 1.0 - u };
+            let Some(mid) = self.sample_point_in_span(k, seg_a, seg_b, frac)? else {
+                return Ok((false, None));
+            };
+            let (bridge_a, bridge_b, tail_a, tail_b) = if extend_right {
+                (anchor, &mid, &mid, seg_b)
+            } else {
+                (&mid, anchor, seg_a, &mid)
+            };
+            if !bridge_geometry_ok(bridge_a, bridge_b) {
+                return Ok((false, None));
+            }
+            let Some(bridge_dev) = self.run_span_within_tolerance(k, bridge_a, bridge_b)? else {
+                return Ok((false, None));
+            };
+            let tail_dev = if bridge_geometry_ok(tail_a, tail_b) {
+                self.run_span_within_tolerance(k, tail_a, tail_b)?
+            } else {
+                None
+            };
+            let Some(tail_dev) = tail_dev else {
+                return Ok((true, None));
+            };
+            let (bridge_r, bridge_s) = span_radius_and_speed(bridge_a, bridge_b);
+            let (tail_r, tail_s) = span_radius_and_speed(tail_a, tail_b);
+            if bridge_s >= 0.25
+                && bridge_r >= clear_radius
+                && tail_s >= 0.25
+                && tail_r >= clear_radius
+            {
+                let cand = SmoothBridge {
+                    l: out_l,
+                    r: out_r,
+                    inserted: Some(mid),
+                    deviation: bridge_dev.max(tail_dev),
+                };
+                return Ok((true, Some((cand, bridge_r))));
+            }
+            Ok((true, None))
+        };
+
+        // Phase 1: halve inward from the blocking end until the bridge fits within tolerance.
+        let mut u_hi = 1.0_f64;
+        let mut u = 0.5_f64;
+        let mut u_lo: Option<f64> = None;
+        for _ in 0..20usize {
+            k.check_cancelled(OP_FLUSH)?;
+            let (fits, cand) = eval(u)?;
+            if let Some((bridge, mr)) = cand {
+                best = Some(bridge);
+                if mr >= target_radius {
+                    return Ok(best);
+                }
+            }
+            if fits {
+                u_lo = Some(u);
+                break;
+            }
+            u_hi = u;
+            u *= 0.5;
+        }
+        let Some(mut lo) = u_lo else {
+            return Ok(best);
+        };
+
+        // Phase 2: bisect outward between `lo` (fits) and `u_hi` (fails) to clear `target_radius`.
+        for _ in 0..10usize {
+            k.check_cancelled(OP_FLUSH)?;
+            let mid_u = 0.5 * (lo + u_hi);
+            if !(mid_u > lo && mid_u < u_hi) {
+                break;
+            }
+            let (fits, cand) = eval(mid_u)?;
+            if let Some((bridge, mr)) = cand {
+                best = Some(bridge);
+                if mr >= target_radius {
+                    return Ok(best);
+                }
+            }
+            if fits {
+                lo = mid_u;
+            } else {
+                u_hi = mid_u;
+            }
+        }
+        Ok(best)
+    }
+
+    /// Evaluates and refines one exact intersection point at fraction `frac` inside `(seg_a, seg_b)`.
+    fn sample_point_in_span(
+        &self,
+        k: &Kernel,
+        seg_a: &TsectPnt,
+        seg_b: &TsectPnt,
+        frac: f64,
+    ) -> Result<Option<TsectPnt>> {
+        let step = seg_b.curve_parameter - seg_a.curve_parameter;
+        if !step.is_finite() || step <= 0.0 || !(frac > 0.0 && frac < 1.0) {
+            return Ok(None);
+        }
+        let uv_crv0 = HermiteCurve::from_2d(
+            seg_a.uv_pos(SrfIndex::First),
+            seg_a.uv_deriv(SrfIndex::First) * step,
+            seg_b.uv_pos(SrfIndex::First),
+            seg_b.uv_deriv(SrfIndex::First) * step,
+            2,
+        );
+        let uv_crv1 = HermiteCurve::from_2d(
+            seg_a.uv_pos(SrfIndex::Second),
+            seg_a.uv_deriv(SrfIndex::Second) * step,
+            seg_b.uv_pos(SrfIndex::Second),
+            seg_b.uv_deriv(SrfIndex::Second) * step,
+            2,
+        );
+        let crv_3d = HermiteCurve::new(
+            seg_a.crv_pos(),
+            seg_a.crv_deriv() * step,
+            seg_b.crv_pos(),
+            seg_b.crv_deriv() * step,
+            3,
+        );
+        let uv0_3d = uv_crv0.evaluate_point(frac);
+        let uv1_3d = uv_crv1.evaluate_point(frac);
+        let uv0 = self.uv_domains[0].clamp_point(Point2::new(uv0_3d.x, uv0_3d.y));
+        let uv1 = self.uv_domains[1].clamp_point(Point2::new(uv1_3d.x, uv1_3d.y));
+        let plane_normal = match crv_3d.evaluate(frac, 1, false) {
+            Ok(eval) => eval.get(1).and_then(|d| d.unitize().ok()),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => None,
+        };
+        let Some(normal) = plane_normal else {
+            return Ok(None);
+        };
+        let refined = match self.refine_point(
+            k,
+            uv0,
+            uv1,
+            IntersectionPointType::Crossing,
+            Some(normal),
+            None,
+            false,
+        ) {
+            Ok(Some(uvs)) => uvs,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(None) | Err(_) => return Ok(None),
+        };
+        let mut mid = TsectPnt::zeroed();
+        match self.compute_point_values(k, refined, &mut mid, Some(seg_a), None) {
+            Ok(()) => {}
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(None),
+        }
+        if !is_regular_crossing(&mid)
+            || mid.crv_deriv().dot(seg_a.crv_deriv()) <= 0.0
+            || mid.crv_deriv().dot(seg_b.crv_deriv()) <= 0.0
+        {
+            return Ok(None);
+        }
+        let d0 = seg_a.crv_pos().distance(mid.crv_pos());
+        let d1 = mid.crv_pos().distance(seg_b.crv_pos());
+        let sum = d0 + d1;
+        if !(d0 > EFF_ZERO && d1 > EFF_ZERO && sum.is_finite() && sum > 0.0) {
+            return Ok(None);
+        }
+        let param = seg_a.curve_parameter + step * (d0 / sum);
+        if !(param > seg_a.curve_parameter && param < seg_b.curve_parameter) {
+            return Ok(None);
+        }
+        mid.curve_parameter = param;
+        Ok(Some(mid))
+    }
+}
+
+struct SmoothBridge {
+    l: usize,
+    r: usize,
+    inserted: Option<TsectPnt>,
+    deviation: f64,
+}
+
+fn bridge_geometry_ok(a: &TsectPnt, b: &TsectPnt) -> bool {
+    let dt = b.curve_parameter - a.curve_parameter;
+    let chord = a.crv_pos().distance(b.crv_pos());
+    dt.is_finite() && dt > 0.0 && chord >= 0.5 * dt && a.crv_deriv().dot(b.crv_deriv()) > 0.0
+}
+
+/// Whether `p` is an ordinary crossing point away from surface singularities/poles on both
+/// surfaces (so collapsing across it cannot pull a UV trim sharply into a degenerate pole).
+fn is_regular_crossing(p: &TsectPnt) -> bool {
+    p.point_type == IntersectionPointType::Crossing
+        && [SrfIndex::First, SrfIndex::Second].into_iter().all(|s| {
+            p.srf_du(s).length_squared() > EFF_ZERO_SQ && p.srf_dv(s).length_squared() > EFF_ZERO_SQ
+        })
+}
+
+/// Minimum curvature radius (in model units) across the 3D cubic Hermite span and both
+/// surface-metric-mapped 2D UV spans from `a` to `b`, together with the minimum 3D speed
+/// divided by `dt`.
+fn span_radius_and_speed(a: &TsectPnt, b: &TsectPnt) -> (f64, f64) {
+    let dt = b.curve_parameter - a.curve_parameter;
+    if !dt.is_finite() || dt <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let (mut min_r, min_s) = hermite_min_radius_and_speed(
+        a.crv_pos(),
+        a.crv_deriv() * dt,
+        b.crv_pos(),
+        b.crv_deriv() * dt,
+    );
+    let min_speed_ratio = min_s / dt;
+    for srf in [SrfIndex::First, SrfIndex::Second] {
+        let su = (a.srf_du(srf) + b.srf_du(srf)) * 0.5;
+        let sv = (a.srf_dv(srf) + b.srf_dv(srf)) * 0.5;
+        let duv = b.uv_pos(srf) - a.uv_pos(srf);
+        let d0 = a.uv_deriv(srf) * dt;
+        let d1 = b.uv_deriv(srf) * dt;
+        let map = |v: Vec2| su * v.x + sv * v.y;
+        let (r_uv, _) = hermite_min_radius_and_speed(Vec3::ZERO, map(d0), map(duv), map(d1));
+        if r_uv < min_r {
+            min_r = r_uv;
+        }
+    }
+    (min_r, min_speed_ratio)
+}
+
+fn span_min_radius(a: &TsectPnt, b: &TsectPnt) -> f64 {
+    span_radius_and_speed(a, b).0
+}
+
+fn hermite_min_radius_and_speed(p0: Point3, v0: Vec3, p1: Point3, v1: Vec3) -> (f64, f64) {
+    let dp = p1 - p0;
+    let mut min_r = f64::INFINITY;
+    let mut min_s = f64::INFINITY;
+    for step in 0..=8usize {
+        let u = step as f64 / 8.0;
+        let c1 = dp * (6.0 * u * (1.0 - u))
+            + v0 * (3.0 * u * u - 4.0 * u + 1.0)
+            + v1 * (3.0 * u * u - 2.0 * u);
+        let c2 = dp * (6.0 - 12.0 * u) + v0 * (6.0 * u - 4.0) + v1 * (6.0 * u - 2.0);
+        let speed = c1.length();
+        let cross = c1.cross(c2).length();
+        if !speed.is_finite() || !cross.is_finite() {
+            return (0.0, 0.0);
+        }
+        if speed < min_s {
+            min_s = speed;
+        }
+        if cross > 0.0 {
+            let r = (speed * speed * speed) / cross;
+            if r < min_r {
+                min_r = r;
+            }
+        }
+    }
+    (min_r, min_s)
 }
 
 /// Whether the cubic Hermite span from `a` to `b` produces four Bezier control points that
