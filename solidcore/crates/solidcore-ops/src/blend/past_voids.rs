@@ -400,23 +400,21 @@ fn voids_out_of_reach(
     let picked = |list: &[EdgeId]| -> Option<Vec<EdgeId>> {
         edges.iter().map(|&i| list.get(i).copied()).collect()
     };
-    match order {
-        Some(order) => {
-            let (copy, mapped) = body.copy_with_order(order)?;
-            with_body("voids_out_of_reach", &copy, |k, b| {
-                match picked(&mapped.edges) {
-                    Some(at) => out_of_reach(k, b, &at, size, &walls),
-                    None => Ok(false),
-                }
-            })
-        }
-        None => measure_body("voids_out_of_reach", body, |k, b| {
-            match picked(b.edge_list()) {
-                Some(at) => out_of_reach(k, b, &at, size, &walls),
-                None => Ok(false),
-            }
-        }),
+    if let Some(order) = order {
+        let (copy, mapped) = body.copy_with_order(order)?;
+        return with_body("voids_out_of_reach", &copy, |k, b| {
+            let Some(at) = picked(&mapped.edges) else {
+                return Ok(false);
+            };
+            out_of_reach(k, b, &at, size, &walls)
+        });
     }
+    measure_body("voids_out_of_reach", body, |k, b| {
+        let Some(at) = picked(b.edge_list()) else {
+            return Ok(false);
+        };
+        out_of_reach(k, b, &at, size, &walls)
+    })
 }
 
 /// How many voids (bounded regions of empty space) `b` has.

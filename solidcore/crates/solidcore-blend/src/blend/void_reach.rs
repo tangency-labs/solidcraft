@@ -65,7 +65,7 @@ pub fn out_of_reach(
 mod tests {
     use super::out_of_reach;
     use crate::primitive::api_primitives::create_box;
-    use crate::{Kernel, Vec3};
+    use crate::{Kernel, Point3};
 
     /// On a box's edges, at right angles, a blend of size 1 is taken to reach `8 / sin(45°)` =
     /// 11.3137 from the edge. The edge from (0, 0, 0) to (30, 0, 0), and boxes off it sideways,
@@ -73,7 +73,7 @@ mod tests {
     #[test]
     fn a_box_is_out_of_reach_past_eight_legs_of_the_blend() {
         let mut k = Kernel::default();
-        let mut b = create_box(&mut k, Vec3::new(0.0, 0.0, 0.0), 30.0, 40.0, 50.0).unwrap();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 30.0, 40.0, 50.0).unwrap();
         let e = b
             .edge_list()
             .to_vec()
