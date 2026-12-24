@@ -972,7 +972,7 @@ pub(crate) fn canvas(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Pain
     app.dialog = Some(d);
     cage_edit::drag::<Tspline>(app, ui, painter, proj);
     if let Some(params) = marked {
-        beside(app, |app| run_mark(app, params));
+        run_mark(app, params);
     }
 }
 
@@ -2251,12 +2251,21 @@ mod tests {
         let m = saved(&h);
         assert_eq!(h.app.session.undo.len(), steps + 1, "one Undo step: {:?}", h.app.status);
         assert!(m.len() == 2 && m.iter().any(|q| near(Vec3::new(q.at[0], q.at[1], q.at[2]), 8.0, -6.0)), "a mark where clicked: {m:?}");
-        // The first mark dragged along the rim: moved, one Undo step.
+        // The first mark dragged along the rim, a free point moved again: the mark is moved, one Undo
+        // step, and it tells of the point put back.
+        let e = edit(h.app.dialog.as_ref().unwrap()).unwrap();
+        let free = (0..e.net.points.len()).find(|k| !e.net.locked(*k) && !e.net.hidden[*k]).unwrap();
+        let p = e.net.points[free];
+        h.app.run("surface.tspline.move_points", json!({"feature": id, "points": [[p.x, p.y, p.z]], "by": [0, 0, 1]})).unwrap();
+        h.settle();
+        let steps = h.app.session.undo.len();
+        h.app.status = None;
         let first = m.iter().position(|q| near(Vec3::new(q.at[0], q.at[1], q.at[2]), -r, r)).unwrap();
         h.step(&json!({"drag": [{"handle": format!("tspline:fill_mark:{first}")}, {"world": [-r, -r, 10]}], "steps": 8})).unwrap();
         h.settle();
         let m = saved(&h);
-        assert_eq!(h.app.session.undo.len(), steps + 2, "one Undo step: {:?}", h.app.status);
+        assert_eq!(h.app.session.undo.len(), steps + 1, "one Undo step: {:?}", h.app.status);
+        assert!(h.app.status.as_ref().is_some_and(|s| format!("{s:?}").contains(&reset)), "says the point is back: {:?}", h.app.status);
         let at = |q: &solidcraft_engine::schema::surface_tspline::TsplineFillMark| Vec3::new(q.at[0], q.at[1], q.at[2]);
         assert!(m.len() == 2 && m.iter().any(|q| near(at(q), -r, -r)) && !m.iter().any(|q| near(at(q), -r, r)), "moved: {m:?}");
         assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::TsplineEdit(_))), "the editor stays open");
