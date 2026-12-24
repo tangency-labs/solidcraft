@@ -3189,8 +3189,6 @@ fn edge_geometry(
                 if !tol::are_same(uv_ivl.max(), ivl.max()) {
                     crate::error::ignore_status(trim.edit_parameterization(k, &ivl))?;
                 }
-                // not upstream (WR-406, #891): the turn judged on the face's surface
-                turned_back |= ends_turned_back(k, trim, Some(s))?;
             }
         }
         let b = pass.body();

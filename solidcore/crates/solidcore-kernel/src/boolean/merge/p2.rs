@@ -780,7 +780,7 @@ pub fn make_faceuse_with(
 /// `issue_1253_shell_mates_worked_out_ahead_build_what_alone_builds`).
 #[derive(Default)]
 pub struct MakeFaceusePrecomputed {
-    surfaces: std::collections::BTreeMap<FaceId, (Surface, Counted)>,
+    surfaces: BTreeMap<FaceId, (Surface, Counted)>,
 }
 
 /// Precompute `copy_and_add_analytics` across all kept faces of `other` in parallel
