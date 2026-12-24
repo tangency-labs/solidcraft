@@ -20111,6 +20111,81 @@ fn delete_fillet_chain_takes_a_single_round_off_a_cube_edge() {
         .is_none());
 }
 
+/// SolidCraft #37613: a box (0, 0, -10) to (20, 20, 0) and on it a rib, the triangle (0, 0),
+/// (12, 8), (0, 18) extruded 5. The rib's foot edges through (6, 13, 0) and then (6, 4, 0) are
+/// rounded 1, and the first round removed: the round left runs on to the wall `5x + 6y = 108`,
+/// whose new edge with it passes the wall face's old extent. The body is valid and can be cut.
+///
+/// The volume is the box's 4000, the rib's 108 * 5 = 540 and the round left along the edge
+/// from (0, 0) to (12, 8). At `d` out from its wall its section is
+/// `1 - sqrt(1 - (1 - d)^2)` high, of area `1 - pi/4` and first moment about the wall
+/// `5/6 - pi/4`. The face `y = 0` cuts it `3d/2` along the edge from (0, 0), and the other
+/// wall at `4 sqrt(13) + 8d/27`: its length at `d` is `4 sqrt(13) - 65d/54`.
+#[test]
+fn delete_fillet_chain_of_one_of_two_rounds_that_meet_leaves_a_body_a_hole_cuts() {
+    use solidcore::curve::curve::Curve as KernelCurve;
+    use solidcore::primitive::api_curves::create_line_segment;
+    use solidcore::sweep::api_brep::create_taper_extrude;
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_record::brep::{Loop, Surface as S};
+
+    all_fixes();
+    let block = make_box([0.0, 0.0, -10.0], [20.0, 20.0, 10.0]).unwrap();
+    let rib = built(|k| {
+        let corners = [(0.0, 0.0), (12.0, 8.0), (0.0, 18.0), (0.0, 0.0)];
+        let mut sides = Vec::new();
+        for w in corners.windows(2) {
+            let [a, b] = [w[0], w[1]].map(|(x, y)| Vec3::new(x, y, 0.0));
+            sides.push(KernelCurve::from(create_line_segment(a, b)?));
+        }
+        let refs: Vec<Option<&KernelCurve>> = sides.iter().map(Some).collect();
+        create_taper_extrude(k, &refs, 5.0, 0.0, 3, false)
+    });
+    let b = boolean(block, rib, BooleanOp::Union).unwrap().unwrap();
+    assert!((volume(&b) - 4540.0).abs() < 1e-7, "{}", volume(&b));
+    for through in [[6.0, 13.0, 0.0], [6.0, 4.0, 0.0]] {
+        let edge = edge_at(&b, through);
+        blend(&b, Blend::Round, &[edge], &[1.0], &[], Corners::Filled).unwrap();
+    }
+
+    // The first round is the curved face that reaches the wall x = 0 past y = 15: the other
+    // round stays below y = 10.
+    let (record, order) = b.to_record().unwrap();
+    let first: Vec<usize> = (0..record.faces.len())
+        .filter(|&i| {
+            let face = &record.faces[i];
+            !matches!(face.surface, S::Plane { .. } | S::PlaneThrough { .. })
+                && face.loops.iter().any(|l| match l {
+                    Loop::Edges { edges } => edges.iter().any(|e| {
+                        record.edges[e.edge as usize]
+                            .vertices
+                            .iter()
+                            .any(|&v| record.vertices[v as usize].point[1] > 15.0)
+                    }),
+                    Loop::Vertex { .. } => false,
+                })
+        })
+        .collect();
+    assert_eq!(first.len(), 1, "{first:?}");
+    let removed = blend::delete_fillet_chain(&b, &order, &first)
+        .unwrap()
+        .expect("a removable round");
+    let (back, _) = Body::from_record(&removed.record, true).unwrap();
+    let report = back.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(back.is_manifold_solid().unwrap());
+    let expected =
+        4540.0 + 4.0 * 13.0_f64.sqrt() * (1.0 - PI / 4.0) - 65.0 / 54.0 * (5.0 / 6.0 - PI / 4.0);
+    let before = volume(&back);
+    assert!((before - expected).abs() < 1e-3, "{before} vs {expected}");
+
+    // A hole of radius 1/2 down through the rib (5 high) and the box (10 deep) at (3, 10).
+    let tool = make_cylinder([3.0, 10.0, -12.0], 0.5, 20.0).unwrap();
+    let cut = boolean(back, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let gone = before - volume(&cut);
+    assert!((gone - 15.0 * PI / 4.0).abs() < 1e-3, "removed {gone}");
+}
+
 /// SolidCraft: Delete Face on a round of a box joined to a cylinder with its sides in the
 /// cylinder's tangent planes. The cylinder of radius 12.5 about the z axis runs from z = -5 to
 /// 25, the box from x = -50 to the axis, 25 wide and 18 high, and the half circles where its
@@ -39981,6 +40056,113 @@ fn a_cancel_during_the_chamfer_through_a_bore_stands() {
     assert_eq!(volume(&b), before, "cancelled, yet changed");
 }
 
+/// #32353: a pocket's floor rounded `r` where its upright edges are rounded `eps` wider. At each
+/// corner the floor's round turns about the upright round's axis, its floor rail `eps` off it
+/// and `r` below its wall rail, so a rounding of 1e-12 in the small rail's points was carried
+/// out to the wall rail as `1e-12 r / eps`, past the tolerance on a part 1000 times this
+/// issue's: refused as "larger than the faces", or left open.
+///
+/// Turned and moved copies too, and a box (the same rounds on the outside) whose corners go
+/// round the same way. The volume is exact: with `R = r + eps`, `k = 4 - pi`,
+/// `a = k r^2 / 4` (what a round takes from a unit length of a right angle) and
+/// `m = r^3 (5/3 - pi/2)` (twice that region's first moment about the wall), the rounded
+/// prism `w` by `d` by `h` holds
+/// `(w d - k R^2) h - 2 (w + d) a + 4 m - k (m - 2 R a)`.
+#[test]
+fn a_floor_round_a_hair_narrower_than_the_upright_rounds_builds_on_large_parts() {
+    /// The rounded pocket (or box) at `s` times the issue's size, turned and moved by `pose`
+    /// (a row per image of an axis, then the move), and its exact volume.
+    fn case(s: f64, eps: f64, pose: [[f64; 4]; 4], pocket: bool) {
+        let (w, d, h, r) = (50.0 * s, 30.0 * s, 18.0 * s, 4.0 * s);
+        let big = r + eps;
+        let floor = 12.0 * s;
+        let (x0, y0) = (15.0 * s, 15.0 * s);
+        let b = built(|k| {
+            if !pocket {
+                return create_box(k, Vec3::new(x0, y0, floor), w, d, h);
+            }
+            // (cut 2 past the block's top)
+            let cut = create_box(k, Vec3::new(x0, y0, floor), w, d, h + 2.0 * s)?;
+            let block = create_box(k, Vec3::ZERO, 80.0 * s, 60.0 * s, 30.0 * s)?;
+            boolean_difference(k, block, cut)
+        });
+        b.transform(&pose).unwrap();
+        let at = |p: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|i| {
+                p[0] * pose[0][i] + p[1] * pose[1][i] + p[2] * pose[2][i] + pose[3][i]
+            })
+        };
+        let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
+        let upright: Vec<usize> = corners
+            .iter()
+            .map(|&(i, j)| edge_at(&b, at([x0 + i * w, y0 + j * d, floor + h / 2.0])))
+            .collect();
+        blend(&b, Blend::Round, &upright, &[big], &[], Corners::Filled).unwrap();
+        // the floor's straight edges, and the middles of the arcs between them
+        let mut middles = vec![
+            [x0 + w / 2.0, y0, floor],
+            [x0 + w / 2.0, y0 + d, floor],
+            [x0, y0 + d / 2.0, floor],
+            [x0 + w, y0 + d / 2.0, floor],
+        ];
+        let inset = big * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        for (i, j) in corners {
+            middles.push([
+                x0 + i * w + (1.0 - 2.0 * i) * inset,
+                y0 + j * d + (1.0 - 2.0 * j) * inset,
+                floor,
+            ]);
+        }
+        let round: Vec<usize> = middles.iter().map(|&p| edge_at(&b, at(p))).collect();
+        let what = format!("pocket {pocket}, scale {s}, eps {eps:e}, pose {pose:?}");
+        blend(&b, Blend::Round, &round, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+
+        let k = 4.0 - PI;
+        let a = k * r * r / 4.0;
+        let m = r * r * r * (5.0 / 3.0 - PI / 2.0);
+        let prism =
+            (w * d - k * big * big) * h - 2.0 * (w + d) * a + 4.0 * m - k * (m - 2.0 * big * a);
+        let (exact, faces) = if pocket {
+            (80.0 * 60.0 * 30.0 * s * s * s - prism, 23)
+        } else {
+            (prism, 18)
+        };
+        let v = volume(&b);
+        assert!(rel(v, exact) < 1e-12, "{what}: volume {v}, {exact} exact");
+        assert_eq!(b.counts().unwrap()[0], faces, "{what}: faces");
+    }
+
+    all_fixes();
+    // turned about (0, 0, 1) and then (1, 0, 0) by the angles of 3-4-5 and 5-12-13 triangles
+    let turn = |x: f64, y: f64, z: f64| {
+        let ((c, s), (cb, sb)) = ((0.8, 0.6), (12.0 / 13.0, 5.0 / 13.0));
+        [
+            [c, s * cb, s * sb, 0.0],
+            [-s, c * cb, c * sb, 0.0],
+            [0.0, -sb, cb, 0.0],
+            [x, y, z, 1.0],
+        ]
+    };
+    let mut here = [[0.0; 4]; 4];
+    for (i, row) in here.iter_mut().enumerate() {
+        row[i] = 1.0;
+    }
+    let mut far = here;
+    far[3] = [1e5, -2e5, 5e4, 1.0];
+    for eps in [2e-5, 1e-4] {
+        case(1000.0, eps, here, true);
+        case(1000.0, eps, far, true);
+        case(1000.0, eps, turn(0.0, 0.0, 0.0), true);
+        case(1000.0, eps, turn(1e5, -2e5, 5e4), true);
+    }
+    case(1000.0, 1e-4, here, false);
+    case(1000.0, 1e-4, turn(0.0, 0.0, 0.0), false);
+    // the sizes that built before still do
+    case(1.0, 2e-5, turn(1e5, -2e5, 5e4), true);
+    case(0.01, 2e-5, here, true);
+}
+
 /// The whole foot of a loft from a circle to a hexagon on a plate, rounded 1 mm
 /// (tangency-labs/solidcraft#36654). Neighbouring walls have knot lines 3e-7 apart in the
 /// parameter, and the intersection of their offsets stopped on both, 3.1e-5 mm apart, within its
@@ -40214,6 +40396,69 @@ fn a_second_diagonals_round_after_the_first_shrinks_to_the_crossing_of_two_cross
     assert!(at_5 < at_3 && at_3 < bare, "{bare} {at_3} {at_5}");
 }
 
+/// #37786: the four crease pieces of [`crossed_cylinders`] chamfered in one blend. A chamfer runs
+/// on constant offsets, so it narrows to the crossing as a round does, and the corner there is the
+/// pinch. This was refused with "Fillet Corner Error: Unable to Make Topology". The pieces meet
+/// at the crossing alone and the part is the same along both diagonals, so four pieces take away
+/// twice what one diagonal's two do.
+#[test]
+fn four_crease_chamfers_shrink_to_the_crossing_of_two_crossed_cylinders() {
+    all_fixes();
+    for size in [0.1, 1.0, 3.0] {
+        let taken = |pieces: usize| {
+            let (body, creases) = crossed_cylinders();
+            let before = volume(&body);
+            let edges = &creases[..pieces];
+            let made = blend(&body, Blend::Chamfer, edges, &[size], &[], Corners::Filled)
+                .unwrap_or_else(|error| panic!("{size}, {pieces} pieces: {error:?}"));
+            assert_eq!(made.dropped, vec![false; pieces], "{size}");
+            body.check_solid().unwrap();
+            let check = body.check(CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{size}, {pieces} pieces: {check:?}");
+            assert_eq!(body.solid_count().unwrap(), 1, "{size}");
+            assert!(vertex_lies_at(&body, [0.0, 18.0, 0.0]), "{size}");
+            before - volume(&body)
+        };
+        let (diagonal, all) = (taken(2), taken(4));
+        assert!(diagonal > 0.0, "{size}: {diagonal}");
+        assert!(
+            (all - 2.0 * diagonal).abs() < 1e-4 * all,
+            "{size}: four pieces {all}, one diagonal {diagonal}"
+        );
+    }
+}
+
+/// #37786: one diagonal of [`crossed_cylinders`] chamfered, then the other as a second blend. The
+/// first chamfers' edges are sharp but fade out at the crossing, so the second pair shrinks to it
+/// as the first did. This was refused as a corner not supported. The result is the one of all four
+/// pieces at once, which take away twice what the first diagonal does.
+#[test]
+fn a_second_diagonals_chamfer_after_the_first_shrinks_to_the_crossing_of_two_crossed_cylinders() {
+    all_fixes();
+    let y = det::sqrt(18.0 * 18.0 - 16.0);
+    for size in [0.1, 1.0, 3.0] {
+        let (body, creases) = crossed_cylinders();
+        let before = volume(&body);
+        let chamfer = |edges: &[usize]| {
+            let made = blend(&body, Blend::Chamfer, edges, &[size], &[], Corners::Filled)
+                .unwrap_or_else(|error| panic!("{size}: {error:?}"));
+            assert_eq!(made.dropped, vec![false; 2], "{size}");
+            body.check_solid().unwrap();
+            let check = body.check(CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{size}: {check:?}");
+            assert_eq!(body.solid_count().unwrap(), 1, "{size}");
+            assert!(vertex_lies_at(&body, [0.0, 18.0, 0.0]), "{size}");
+            before - volume(&body)
+        };
+        let first = chamfer(&creases[..2]);
+        let both = chamfer(&[[4.0, y, -4.0], [-4.0, y, 4.0]].map(|p| edge_at(&body, p)));
+        assert!(
+            (both - 2.0 * first).abs() < 1e-4 * both,
+            "{size}: both diagonals {both}, the first {first}"
+        );
+    }
+}
+
 /// #35160: the crossing of `four_crease_rounds_shrink_to_the_crossing_of_two_crossed_cylinders`
 /// asked to be set back 2: the setback corner is built there, as before the pinch, not the
 /// pinch's vertex the setback corner's edge loop cannot use. The blend builds a valid solid or
@@ -40359,6 +40604,138 @@ fn check_link(radius: f64, reverse: bool) {
             edge_at(&q, [wx + ux, wy + uy, sign * (rz + dz)]);
             edge_at(&q, [wx + dx, ry + vy, sign * (rz + vz)]);
         }
+    }
+}
+
+/// A `size` box with its corner at `at`, or a pocket of that size cut from the top of a block
+/// round it, its four upright edges rounded `big` and then the edges round its top (a box) or
+/// floor (a pocket) rounded `r`: the exact volume, and the volume and face count built. The body
+/// is checked as made and as read back from its record, the form the app keeps.
+#[allow(clippy::type_complexity)]
+fn rounded_part(
+    [w, d, h]: [f64; 3],
+    [x0, y0, z0]: [f64; 3],
+    big: f64,
+    r: f64,
+    pocket: bool,
+) -> (f64, Result<(f64, usize), String>) {
+    let wall = 0.3 * w.min(d);
+    let b = built(|k| {
+        if !pocket {
+            return create_box(k, Vec3::new(x0, y0, z0), w, d, h);
+        }
+        let cut = create_box(k, Vec3::new(x0, y0, z0), w, d, h + wall)?;
+        let block = create_box(
+            k,
+            Vec3::new(x0 - wall, y0 - wall, z0 - wall),
+            w + 2.0 * wall,
+            d + 2.0 * wall,
+            h + wall,
+        )?;
+        boolean_difference(k, block, cut)
+    });
+    let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
+    let level = if pocket { z0 } else { z0 + h };
+    let k = 4.0 - PI;
+    let a = k * r * r / 4.0;
+    let m = r * r * r * (5.0 / 3.0 - PI / 2.0);
+    let prism = (w * d - k * big * big) * h - 2.0 * (w + d) * a + 4.0 * m - k * (m - 2.0 * big * a);
+    let exact = if pocket {
+        (w + 2.0 * wall) * (d + 2.0 * wall) * (h + wall) - prism
+    } else {
+        prism
+    };
+    let run = || {
+        let upright: Vec<usize> = corners
+            .iter()
+            .map(|&(i, j)| edge_at(&b, [x0 + i * w, y0 + j * d, z0 + h / 2.0]))
+            .collect();
+        blend(&b, Blend::Round, &upright, &[big], &[], Corners::Filled)
+            .map_err(|e| format!("upright: {e:?}"))?;
+        let mut middles = vec![
+            [x0 + w / 2.0, y0, level],
+            [x0 + w / 2.0, y0 + d, level],
+            [x0, y0 + d / 2.0, level],
+            [x0 + w, y0 + d / 2.0, level],
+        ];
+        let inset = big * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        for (i, j) in corners {
+            middles.push([
+                x0 + i * w + (1.0 - 2.0 * i) * inset,
+                y0 + j * d + (1.0 - 2.0 * j) * inset,
+                level,
+            ]);
+        }
+        let round: Vec<usize> = middles.iter().map(|&p| edge_at(&b, p)).collect();
+        blend(&b, Blend::Round, &round, &[r], &[], Corners::Filled)
+            .map_err(|e| format!("{e:?}"))?;
+        let report = b.check(CheckLevel::All).map_err(|e| format!("{e:?}"))?;
+        if !report.is_valid() {
+            return Err(format!("{report:?}"));
+        }
+        // and as the app keeps it, read back from its record
+        let record = b.to_record().map_err(|e| format!("{e:?}"))?.0;
+        let (back, _) = Body::from_record(&record, true).map_err(|e| format!("{e:?}"))?;
+        let report = back.check(CheckLevel::All).map_err(|e| format!("{e:?}"))?;
+        if !report.is_valid() {
+            return Err(format!("read back: {report:?}"));
+        }
+        Ok((volume(&b), b.counts().unwrap()[0]))
+    };
+    (exact, run())
+}
+
+/// #32353: rounds a hair narrower than the upright ones, which the check refused once the body
+/// was read back from its record: the angles round a corner were measured on the circle that
+/// hair off its axis, and a coordinate's rounding over that turned the surface's far side past
+/// the check's tolerance. The first two are from the review of #37493.
+#[test]
+fn a_round_a_hair_narrower_than_the_upright_rounds_is_read_back_valid() {
+    all_fixes();
+    for (size, at, big, r, pocket) in [
+        (
+            [145.17, 91.24, 43.18],
+            [1234.5, -777.7, 55.5],
+            12.866,
+            12.865_881,
+            false,
+        ),
+        (
+            [685.91, 880.56, 238.28],
+            [0.0; 3],
+            26.861,
+            26.860_535,
+            false,
+        ),
+        (
+            [67.47, 90.4, 43.35],
+            [-765.2, 1239.2, -157.0],
+            11.874,
+            11.873_952,
+            false,
+        ),
+        ([229.9, 338.25, 188.72], [0.0; 3], 53.934, 53.933_418, false),
+        (
+            [497.59, 376.46, 146.46],
+            [-42.5, -1119.4, -189.5],
+            26.628,
+            26.627_965,
+            true,
+        ),
+        // (its corner's start nearer the origin than its centre: the end taken for the sweep's
+        // was measured apart from it again)
+        (
+            [170.84, 174.47, 93.67],
+            [-529.7, -134.5, -45.9],
+            14.21,
+            14.209_72,
+            false,
+        ),
+    ] {
+        let (exact, got) = rounded_part(size, at, big, r, pocket);
+        let (v, faces) = got.unwrap_or_else(|e| panic!("{size:?}: {e}"));
+        assert!(rel(v, exact) < 1e-12, "{size:?}: volume {v}, {exact} exact");
+        assert_eq!(faces, if pocket { 23 } else { 18 }, "{size:?}");
     }
 }
 
