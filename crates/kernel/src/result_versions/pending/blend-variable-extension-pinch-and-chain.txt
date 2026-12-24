@@ -1,0 +1,1 @@
+blend: stop variable-radius extensions before pinching to zero, seed mid-span branch solves, bound extended curve search intervals, and use evaluation curves for chain radius laws; the run-on a round had before is tried first, so a round it builds stays as it was

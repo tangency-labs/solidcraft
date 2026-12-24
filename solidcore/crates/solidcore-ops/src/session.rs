@@ -467,6 +467,86 @@ pub(crate) fn ball_reading() -> BallReading {
     BALLS.with(Cell::get)
 }
 
+/// [`settling_contacts`] for an operation whose booleans may also fail, or come apart, because an
+/// edge was split at a vertex exactly the tolerance off it ([`ContactReadings::strict`],
+/// tangency-labs/solidcraft#27209). An answer with such a split can stand and still have come
+/// apart (`whole` is `false`): the thin wall the split leaves can end as a solid of its own
+/// beside the one it belongs to. Where an edge was split so and the answer does not stand or is
+/// not whole, all of it is done once more without such splits. That answer is taken where it
+/// stands, and is whole if the first stood; the first is kept otherwise, as where the operation
+/// parts the body either way, with its failure's words and code for [`take_failure_detail`] and
+/// [`take_failure_code`].
+///
+/// `stands` and `whole` are asked only where a contact was in doubt or an edge was split so.
+/// Both are to be `true` for stopped work, which is then passed on and not tried again.
+pub fn settling_splits<T>(
+    attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+    whole: impl Fn(&T) -> bool,
+) -> T {
+    settling_splits_held(attempt, stands, whole, |_, _| None)
+}
+
+/// [`settling_splits`] of an operation whose answers can also be held against the dips beside its
+/// added crossings: `refuted` is as for [`settling_contacts_held`], and the refusal it gives does
+/// not stand, so the operation is done again without the splits there too.
+pub fn settling_splits_held<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+    whole: impl Fn(&T) -> bool,
+    refuted: impl Fn(&T, &[[f64; 3]]) -> Option<T>,
+) -> T {
+    let split = Cell::new(false);
+    // whether the last attempt's answer stands, where that was asked
+    let asked = Cell::new(None);
+    let ask = |answer: &T| {
+        let stood = stands(answer);
+        asked.set(Some(stood));
+        stood
+    };
+    // (a refusal takes the place of the answer it was asked of)
+    let refute = |answer: &T, dips: &[[f64; 3]]| {
+        let refusal = refuted(answer, dips)?;
+        asked.set(Some(stands(&refusal)));
+        Some(refusal)
+    };
+    let first = settling_contacts_held(
+        || {
+            asked.set(None);
+            let answer = attempt();
+            if CONTACTS.with(|c| c.borrow().split_at_tolerance()) {
+                split.set(true);
+            }
+            answer
+        },
+        ask,
+        refute,
+    );
+    if !split.get() {
+        return first;
+    }
+    let stood = asked.get().unwrap_or_else(|| stands(&first));
+    if stood && whole(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let unsplit = settling_contacts_held(
+        || {
+            asked.set(None);
+            let strict = CONTACTS.with(|c| c.borrow().strict());
+            reading_contacts(strict, &mut attempt)
+        },
+        ask,
+        refute,
+    );
+    if asked.get().unwrap_or_else(|| stands(&unsplit)) && (!stood || whole(&unsplit)) {
+        return unsplit;
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
 /// The names of the fixes the kernel runs with now.
 #[must_use]
 pub fn fixes() -> Vec<&'static str> {
