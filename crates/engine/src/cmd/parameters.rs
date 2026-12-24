@@ -276,8 +276,11 @@ fn pending_joint_base_users(s: &Session, name: &str) -> Vec<solidcraft_doc::Para
 fn check_pending_move_delete(s: &Session, name: &str, cmd: &str) -> Result<()> {
     let mut users = pending_move_users(s, name);
     users.extend(pending_joint_base_users(s, name));
-    if !users.is_empty() {
-        let list: Vec<String> = users.iter().map(solidcraft_doc::ParamUser::describe).collect();
+    let mut list: Vec<String> = users.iter().map(solidcraft_doc::ParamUser::describe).collect();
+    if s.forms_prototype.as_ref().is_some_and(|form| form.driven_uses(name)) {
+        list.push("the open Edit Face".into());
+    }
+    if !list.is_empty() {
         return Err(bad(cmd, format!("`{name}` is used by {}", list.join(", "))));
     }
     Ok(())
@@ -311,6 +314,9 @@ fn rename_pending<'a>(s: &mut Session, lookup: &dyn Fn(&str) -> Option<&'a str>)
                 *slot = updated.into();
             }
         }
+    }
+    if let Some(form) = s.forms_prototype.as_deref_mut() {
+        n += form.rename_driven(lookup)?;
     }
     Ok(n)
 }

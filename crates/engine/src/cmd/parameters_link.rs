@@ -250,6 +250,19 @@ fn link_design(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
+/// Refuses to take the linked parameters `removed` away while a move of the open Edit Face uses one:
+/// the Edit Face is no feature yet, so the document doesn't count it among a parameter's users.
+fn open_edit_face_keeps(s: &Session, removed: &[String], cmd: &str) -> Result<()> {
+    let used = s.forms_prototype.as_ref().and_then(|form| removed.iter().find(|name| form.driven_uses(name)));
+    match used {
+        Some(name) => Err(bad(
+            cmd,
+            format!("`{name}` is no longer in the linked design, but the open Edit Face uses it (a renamed parameter counts as removed)"),
+        )),
+        None => Ok(()),
+    }
+}
+
 fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.update_links";
     let which: Vec<usize> = if p.get("design").is_some() {
@@ -277,6 +290,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let change = next.set_linked(Some(i), LinkedDesign { params, ..design.clone() }).map_err(|e| bad(cmd, format!("{shown}: {e}")))?;
+        open_edit_face_keeps(s, &change.removed, cmd)?;
         updated.push(UpdatedLink { design: kept(s, &design.path), change: LinkChange::from(&change) });
     }
     let mut switched = Vec::new();
@@ -303,6 +317,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     let path = file.to_string_lossy().into_owned();
     let solved = s.solved_sketches();
     let before = values_now(s);
+    open_edit_face_keeps(s, &s.doc.linked_change(Some(i), &params)?.removed, cmd)?;
     let change = s.doc_mut().set_linked(Some(i), LinkedDesign { path: path.clone(), scope: design.scope, params })?;
     let switched = switch_by_rules(s, &before);
     s.settle_value_edit(&solved)?;

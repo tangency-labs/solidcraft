@@ -503,7 +503,7 @@ impl Document {
     /// Whether `n` names an actual parameter row (stored user/model parameter, text parameter,
     /// named feature input, driven dimension or linked design's parameter), excluding namespace
     /// folders.
-    pub(crate) fn has_parameter(&self, n: &str) -> bool {
+    pub fn has_parameter(&self, n: &str) -> bool {
         self.owner(n).is_some()
     }
 

@@ -283,6 +283,54 @@ fn a_parameter_in_use_cant_vanish_on_update() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A move of Edit Face can be a linked parameter: the top of a 10 mm cube raised by `lift` makes
+/// 100 mm² times 10 mm and the lift, and follows the linked design on update. The parameter can't go
+/// while the finished edit uses it, nor while an open one does: not by an update, a relink or an undo
+/// of the link. Breaking the link leaves the edit with a parameter of its own.
+#[test]
+fn an_edit_faces_move_uses_a_linked_parameter() {
+    let dir = folder("edit-face");
+    let std_file = dir.join("std").join("standard.sc");
+    let mut std = standard(&std_file);
+    run(&mut std, "parameters.add", json!({"name": "lift", "expression": "2 mm"}));
+    run(&mut std, "file.save", json!({"path": std_file}));
+    let other = dir.join("std").join("other.sc");
+    standard(&other);
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+    run(&mut part, "parameters.link_design", json!({"path": std_file}));
+    let opened = run(&mut part, "form.edit_face", json!({"face": [5, 5, 10], "body": "Box", "freeform": true}));
+    let ids: Vec<usize> = (0..opened["points"].as_array().unwrap().len()).collect();
+    run(&mut part, "form.edit_face.move", json!({"vertices": ids, "by": [0, 0, "lift"], "points": "control"}));
+
+    // Open: nothing takes the parameter away.
+    let before = part.doc.clone();
+    let mut without = solidcraft_io::read_design(&std::fs::read(&std_file).unwrap()).map(Session::new).unwrap();
+    run(&mut without, "parameters.delete", json!({"name": "lift"}));
+    run(&mut without, "file.save", json!({"path": std_file}));
+    for (id, params) in [("parameters.update_links", json!({})), ("parameters.relink", json!({"path": other})), ("edit.undo", json!({}))] {
+        let e = err(&mut part, id, params);
+        assert!(e.contains("`lift`") && e.contains("open Edit Face"), "{id}: {e}");
+        assert_eq!(part.doc, before, "{id}");
+    }
+    run(&mut part, "form.prototype.commit", json!({}));
+    assert!(close(volume(&mut part), 1200.0), "{}", volume(&mut part));
+
+    // Finished: the edit is a user of the parameter, and follows it.
+    assert_eq!(run(&mut part, "parameters.users", json!({"name": "lift"}))["users"].as_array().map(Vec::len), Some(1));
+    let e = err(&mut part, "parameters.update_links", json!({}));
+    assert!(e.contains("`lift` is no longer in the linked design"), "{e}");
+    run(&mut without, "parameters.add", json!({"name": "lift", "expression": "5 mm"}));
+    run(&mut without, "file.save", json!({"path": std_file}));
+    let updated = run(&mut part, "parameters.update_links", json!({}));
+    assert!(updated["errors"].as_array().is_none_or(Vec::is_empty), "{updated}");
+    assert!(close(volume(&mut part), 1500.0), "{}", volume(&mut part));
+    run(&mut part, "parameters.break_link", json!({}));
+    run(&mut part, "parameters.change", json!({"name": "lift", "expression": "3 mm"}));
+    assert!(close(volume(&mut part), 1300.0), "{}", volume(&mut part));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #4423: sheet metal and plastic rules are users of a parameter, linked ones too, so an update
 /// that would take away a parameter a rule reads is refused, naming the rules, and changes nothing.
 #[test]

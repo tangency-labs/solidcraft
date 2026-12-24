@@ -2743,9 +2743,18 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         keep.write(s);
     }
     if rebuild {
-        // A model saved while its checks ran is no model to keep a body as.
-        let saved = if from_file { file.stale.filter(|m| !m.is_unchecked()) } else { None };
-        s.recheck = super::open_saved_model::Recheck::start(s.doc.clone(), saved, s.model.state(), s.validation());
+        s.recheck = match file.stale {
+            Some(saved) if from_file && !saved.is_unchecked() => {
+                super::open_saved_model::Recheck::start(s.doc.clone(), Some(saved), s.model.state(), s.validation())
+            }
+            // A model saved while its checks ran is no model to keep a body as, but still says how the
+            // design's pieces were named (#37253). One kept here doesn't: the build that kept it may
+            // have had to guess too.
+            stale => {
+                let names = stale.map(std::sync::Arc::new);
+                super::open_saved_model::Recheck::start_named(s.doc.clone(), names, s.model.state(), s.validation())
+            }
+        };
     }
     Ok(reply)
 }
@@ -3739,6 +3748,12 @@ fn write_bytes(
     // A design still rebuilt beside the window (it opened as another build's saved model) is
     // saved as this build computes it: its rebuild ends first.
     let mut notes: Vec<String> = s.settle_recheck(true);
+    // No rebuild settled the names of the pieces its joins split bodies into (it was dropped): the
+    // file would pass for one whose names are.
+    if !s.rechecking() && super::piece_names::unsettled(&s.doc) {
+        s.recheck = super::open_saved_model::Recheck::start_named(s.doc.clone(), None, s.model.state(), s.validation());
+        notes.extend(s.settle_recheck(true));
+    }
     // Finalize pending document normalizations (body-name pinning and dropped sketch link names)
     // before serializing bytes and calling `mark_saved`, so the written file matches the final
     // document and post-command execution cannot dirty the session after a successful save.
@@ -10640,6 +10655,43 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(volumes(&opened), volumes(&after));
     }
 
+    /// #37949: designs 0.70.0 saved with a STEP ball that it read as the rest of the ball, 0.147 of
+    /// 2.936 mm³. The ball inserted with a link shows as this version reads it. The one without a
+    /// link is a body of the design's own, so it stays as it was saved, and Undo gives the ball as
+    /// read now. Either way the open says that it came out differently. A script's open ends the
+    /// same way.
+    #[test]
+    fn a_design_saved_with_a_ball_read_as_the_rest_of_it_says_so_when_it_opens() {
+        const WHOLE: f64 = 2.936_398_536_8;
+        const REST: f64 = 0.147_260_411_1;
+        let dir = tempfile::tempdir().unwrap();
+        let balls = [
+            ("linked.sc", &include_bytes!("../tests/fixtures/ball-through-hole-linked-0.70.0.sc")[..], WHOLE, "it is shown as rebuilt"),
+            ("embedded.sc", &include_bytes!("../tests/fixtures/ball-through-hole-embedded-0.70.0.sc")[..], REST, "Saved Model"),
+        ];
+        let is = |s: &Session, volume: f64| {
+            let now = volumes(s);
+            now.len() == 1 && (now[0].1 - volume).abs() < 1e-6
+        };
+        for (name, bytes, settled, says) in balls {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+            opened.execute("doc.open", &json!({"path": path})).unwrap();
+            assert!(is(&opened, REST), "{name}, as saved: {:?}", volumes(&opened));
+            let said = opened.settle_recheck(true).join(" ");
+            assert!(said.contains("0.147 mm³ saved, 2.936 mm³ rebuilt") && said.contains(says), "{name}: {said}");
+            assert!(is(&opened, settled), "{name}, rebuilt: {:?}", volumes(&opened));
+            if settled == REST {
+                opened.execute("edit.undo", &json!({})).unwrap();
+                assert!(is(&opened, WHOLE), "{name}, undone: {:?}", volumes(&opened));
+            }
+            let mut scripted = Session::default();
+            scripted.execute("doc.open", &json!({"path": path, "reuse_import": false})).unwrap();
+            assert!(is(&scripted, settled), "{name}, by a script: {:?}", volumes(&scripted));
+        }
+    }
+
     /// An edit made before the rebuild beside the window lands keeps the model another build saved
     /// with its undo step. Once this build's rebuild is taken, undo and redo never bring that model
     /// back: the step is evaluated by this build, so a save never writes the other build's bodies
@@ -10800,9 +10852,16 @@ Shape { geometry Box { size 2 2 2 } }",
     }
 
     fn with_stale_model(dir: &std::path::Path, name: &str, doc: &Document, saved: &solidcraft_doc::SavedModel) -> std::path::PathBuf {
-        use std::io::{Read as _, Write as _};
         let bytes = solidcraft_io::write_design_container_with_cache(doc, solidcraft_io::DesignCompression::Fast, None, Some(saved)).unwrap();
-        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, by_another_build(&bytes)).unwrap();
+        path
+    }
+
+    /// The design file `bytes`, its model written by another day's build.
+    fn by_another_build(bytes: &[u8]) -> Vec<u8> {
+        use std::io::{Read as _, Write as _};
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
         let mut out = std::io::Cursor::new(Vec::new());
         let mut zip = zip::ZipWriter::new(&mut out);
         for i in 0..archive.len() {
@@ -10822,9 +10881,111 @@ Shape { geometry Box { size 2 2 2 } }",
             zip.write_all(&data).unwrap();
         }
         zip.finish().unwrap();
-        let path = dir.join(name);
-        std::fs::write(&path, out.into_inner()).unwrap();
-        path
+        out.into_inner()
+    }
+
+    /// #37253: a wheel 0.70.0 saved, as JSON, whose model another build kept on this computer: the window
+    /// takes that model at once, and no saved body says which piece had which name. Once the rebuild
+    /// beside it ends the step to check is said, once, and the join and the pattern store the names,
+    /// with nothing unsaved, also where the count changed before it ended. `Wheel` then stays on its
+    /// piece when the count changes, once saved and opened twice.
+    #[test]
+    fn a_wheel_whose_model_an_earlier_build_kept_here_stores_its_names() {
+        use std::io::Read as _;
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spoked-wheel-4-0.70.0.sc");
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(fixture).unwrap())).unwrap();
+        let mut text = String::new();
+        zip.by_name("document.json").unwrap().read_to_string(&mut text).unwrap();
+        let path = dir.path().join("wheel.json");
+        std::fs::write(&path, text).unwrap();
+        let name = path.to_str().unwrap();
+        // Kept by an open, then marked as another build's.
+        Session::default().execute("doc.open", &json!({"path": path})).unwrap();
+        super::wait_for_kept_designs();
+        let content = super::read_design(&mut Session::default(), name, false, true).unwrap().0.content;
+        let kept = super::OpenedEvaluation::find(name, content.as_deref(), false, true).unwrap();
+        assert!(kept.current && kept.model.is_some(), "this build kept its model");
+        let entry = std::env::temp_dir()
+            .join(format!("solidcraft-test-imports-{}", std::process::id()))
+            .join(super::OPENED_DESIGNS)
+            .join(format!("{}.sc", kept.key));
+        std::fs::write(&entry, by_another_build(&std::fs::read(&entry).unwrap())).unwrap();
+
+        // The number of faces of the piece called `Wheel` is 3 where it is the hub.
+        let on_the_hub = |s: &Session| s.model.state().body("Wheel").unwrap().body.face_count() == 3;
+        let stored = |s: &Session| {
+            let of = |n: &str| s.doc.features.iter().find(|f| f.name == n).unwrap().name_kept_by.as_ref().map(Vec::len);
+            assert_eq!([of("J"), of("Pat")], [Some(1), Some(1)]);
+        };
+        let said_once = |said: &[String]| {
+            let said = said.join(" ");
+            assert_eq!(said.matches("check that Mv, made on one of them").count(), 1, "{said}");
+        };
+        let count = |s: &mut Session, to: usize| {
+            s.execute("timeline.edit", &json!({"feature": "Pat", "set": {"pattern.count": to}})).unwrap();
+        };
+        let windowed = || Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+
+        // Opened by a command, and in steps as the app does it.
+        let mut opened = windowed();
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let mut steps = super::open_steps::OpenSteps::start(&json!({"path": path}), solidcraft_kernel::Validation::default()).unwrap().unwrap();
+        while steps.step() {}
+        let mut stepped = Session::default();
+        steps.finish(&mut stepped).unwrap();
+        for s in [&mut stepped, &mut opened] {
+            assert!(s.model.recomputed == 0 && s.rechecking(), "the kept model is shown at once");
+            said_once(&s.settle_recheck(true));
+            stored(s);
+            assert!(!s.is_dirty() && s.undo.is_empty(), "nothing unsaved and nothing to undo");
+        }
+        // Saved while its names were still to be settled: by this build, which says so in the file, and by
+        // the build before, which had the records and said nothing. The next open settles them.
+        let mut waiting = windowed();
+        waiting.execute("doc.open", &json!({"path": path})).unwrap();
+        let unsettled = waiting.doc.to_json();
+        drop(waiting);
+        let mut before: Value = serde_json::from_str(&unsettled).unwrap();
+        assert_eq!(before.as_object_mut().unwrap().remove("pieces_named_before"), Some(json!(true)));
+        if let Some(pending) = before["format_pending"].as_array_mut() {
+            pending.retain(|name| name != "join-piece-names-settled");
+            for (file, text) in [("this-build.json", unsettled), ("the-build-before.json", before.to_string())] {
+                let file = dir.path().join(file);
+                std::fs::write(&file, text).unwrap();
+                let mut s = Session::default();
+                let reply = s.execute("doc.open", &json!({"path": file})).unwrap();
+                assert_eq!(reply["warnings"].to_string().matches("check that Mv, made on one of them").count(), 1, "{reply}");
+                stored(&s);
+                assert!(!s.is_dirty() && s.undo.is_empty());
+            }
+        }
+        let hub = on_the_hub(&opened);
+        let again = dir.path().join("again.json");
+        opened.execute("file.save_as", &json!({"path": again})).unwrap();
+        for to in [5, 3] {
+            // The second open takes the model the first one kept.
+            for _ in 0..2 {
+                let mut s = Session::default();
+                let reply = s.execute("doc.open", &json!({"path": again})).unwrap();
+                assert!(reply.get("warnings").is_none(), "{reply}");
+                super::wait_for_kept_designs();
+                count(&mut s, to);
+                assert_eq!(on_the_hub(&s), hub, "{to} spokes");
+            }
+        }
+
+        // The count changed before the rebuild ended: the names are those of the design as it opened.
+        let mut early = windowed();
+        early.execute("doc.open", &json!({"path": path})).unwrap();
+        assert!(early.rechecking());
+        count(&mut early, 5);
+        said_once(&early.settle_recheck(true));
+        stored(&early);
+        assert_eq!(on_the_hub(&early), hub, "edited early");
+        early.execute("edit.undo", &json!({})).unwrap();
+        stored(&early);
+        assert_eq!(on_the_hub(&early), hub, "undone");
     }
 
     /// A model saved while the checks of its features ran ([`solidcraft_doc::Model::saved_unchecked`])
