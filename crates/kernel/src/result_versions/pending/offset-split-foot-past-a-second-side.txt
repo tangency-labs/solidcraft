@@ -1,1 +1,0 @@
-offset: the blend seam-pieces module gains the concave seam piece of any length, used only by the Fillet/Chamfer retry (blend-split-foot-past-a-second-side); the offset put-back shares the crate
