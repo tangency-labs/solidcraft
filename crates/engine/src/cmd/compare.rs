@@ -224,9 +224,12 @@ type Compared = (compare::Comparison, [usize; 2], [Gaps; 2]);
 /// comparison of two mesh bodies crosses [`CompareOptions::max_lines`] lines with triangles.
 const SAMPLED_LINES: usize = 4_000;
 
-/// Points a call for exact distances asks about at once: each pass of the kernel's keeps an
-/// answer for every face and point, so a body of many faces is asked in pieces.
+/// Points of a mesh body's distances measured between two looks for a cancel.
 const DISTANCE_CHUNK: usize = 4096;
+
+/// How much more than the exact distance (mm) a B-rep's may be: far below the finest tolerance
+/// (0.001 mm), and it lets a point on the other body's surface take one face's solve.
+const DISTANCE_SLACK: f64 = 1e-6;
 
 impl Surface<'_> {
     fn of(b: &solidcraft_doc::ModelBody) -> Surface<'_> {
@@ -256,39 +259,27 @@ impl Surface<'_> {
         }
     }
 
-    /// The distance from each of `points` to this surface (on a mesh body, at most `cap`), NaN
-    /// where the kernel cannot measure it; `None` once cancelled. On a B-rep, a point the batched
-    /// query leaves without a distance (it searches no further than a hundred times the body's
-    /// size) is measured by the kernel's unbounded closest-point solve on all its faces.
-    fn distances(&self, points: &[Vec3], cap: f64) -> Option<Vec<f64>> {
-        let mut out = Vec::with_capacity(points.len());
-        for chunk in points.chunks(DISTANCE_CHUNK) {
-            if caller_cancelled() {
-                return None;
-            }
-            if let Some(m) = &self.mesh_body {
-                let tree = m.tree();
-                out.extend(chunk.iter().map(|p| tree.nearest(*p).map_or(cap, |(d, _)| d.min(cap))));
-                continue;
-            }
-            let mut d = self.body.nearest_distances(chunk);
-            d.resize(chunk.len(), f64::INFINITY);
-            let far: Vec<usize> = d.iter().enumerate().filter(|(_, d)| !d.is_finite()).map(|(i, _)| i).collect();
-            if !far.is_empty() {
-                let faces: Vec<usize> = (0..self.body.face_count()).collect();
-                let at: Vec<[f64; 3]> = far.iter().filter_map(|&i| chunk.get(i)).map(|p| [p.x, p.y, p.z]).collect();
-                let mut found = self.body.closest_to_points(&faces, &at).unwrap_or_default().into_iter();
-                for i in far {
-                    let measured = found.next().flatten().map(|c| c.distance).filter(|d| d.is_finite());
-                    if let Some(slot) = d.get_mut(i) {
-                        *slot = measured.unwrap_or(f64::NAN);
-                    }
+    /// The distance from each of `points` to this surface (on a mesh body, at most `cap`; on a
+    /// B-rep, exact to [`DISTANCE_SLACK`]), NaN where the kernel cannot measure it; `None` once
+    /// cancelled.
+    fn distances(&self, points: &[Vec3], cap: f64) -> Result<Option<Vec<f64>>> {
+        if let Some(m) = &self.mesh_body {
+            let tree = m.tree();
+            let mut out = Vec::with_capacity(points.len());
+            for chunk in points.chunks(DISTANCE_CHUNK) {
+                if caller_cancelled() {
+                    return Ok(None);
                 }
+                out.extend(chunk.iter().map(|p| tree.nearest(*p).map_or(cap, |(d, _)| d.min(cap))));
             }
-            out.extend(d);
+            return Ok(Some(out));
         }
-        // A query a cancel stopped gives no distances: the cancel, not points it cannot measure.
-        (!caller_cancelled()).then_some(out)
+        match self.body.surface_distances(points, DISTANCE_SLACK) {
+            // A query a cancel stopped is the cancel, not a failure of the body.
+            _ if caller_cancelled() => Ok(None),
+            Ok(found) => Ok(Some(found.into_iter().map(|d| d.unwrap_or(f64::NAN)).collect())),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Whether each of `points` lies in the body, as the kernel classifies it in one session
@@ -783,7 +774,7 @@ fn compare_surfaces(cmd: &str, bodies: [(&String, &Surface<'_>); 2], o: &Compare
     let mut unmeasured = [0; 2];
     for (((samples, d), lost), (name, _)) in [&mut sa, &mut sb].into_iter().zip(measured).zip(&mut unmeasured).zip([b, a]) {
         let d = d.ok_or_else(|| bad(cmd, format!("`{name}`: measuring distances to it failed")))?;
-        let Some(d) = d else { return Ok(None) };
+        let Some(d) = d.map_err(|e| bad(cmd, format!("`{name}`: measuring distances to it failed: {e}")))? else { return Ok(None) };
         samples.iter_mut().zip(d).for_each(|(s, d)| s.distance = d);
         let read = samples.len();
         samples.retain(|s| !s.distance.is_nan());
