@@ -1659,6 +1659,9 @@ pub struct Session {
     /// builds the edited feature itself at its own place right after, so building the
     /// constructor's temporary copy too would build the same round twice.
     pub(crate) construct_only: bool,
+    /// A new feature, or a feature edit, whose build fails is kept in the timeline in its failed
+    /// state instead of being refused ([`Session::set_keep_failed_features`]).
+    pub(crate) keep_failed_features: bool,
     /// Sketch feature being edited (sketch mode).
     pub active_sketch: Option<u64>,
     pub sketching_view: Option<u64>,
@@ -1926,7 +1929,7 @@ pub struct Session {
     /// A design's refresh shows its results without waiting for the SMLib checks of its last
     /// features ([`Session::set_background_checks`]). Never a copy's.
     background_checks: bool,
-    /// An insert waits for SMLib's check of the parts it read and answers with what it found
+    /// An insert or an open waits for SMLib's check of the parts it read and answers with what it found
     /// ([`Session::set_answers_import_checks`]). A design's own session does; a copy does not.
     answers_import_checks: bool,
     /// `timeline.edit` leaves the design to be evaluated with the edits after it
@@ -1951,6 +1954,10 @@ pub struct Session {
     /// The design and model the last body-name pinning pass saw: a command that changes neither
     /// the features nor the model's results (a joint drag frame) has no new body to pin.
     names_pinned: Option<(Arc<Document>, std::sync::Weak<solidcraft_doc::ModelState>)>,
+    /// The design as its file has it, and as opening it pinned its body names, when they differ and
+    /// it keeps a body as saved with no Remove for a rebuilt one: with that body there twice, later
+    /// bodies are pinned under other names (`cmd::kept_body::settle_built_again` puts them back).
+    names_in_file: Option<(Arc<Document>, Arc<Document>)>,
     /// The joined Patterns as their names were last settled ([`Session::settle_pattern_names`]).
     noted_patterns: pattern_names::NotedPatterns,
     occurrence_visibility_cache: std::sync::Mutex<Option<occurrences::VisibilityCache>>,
@@ -2945,6 +2952,7 @@ impl Session {
             redo_watch: None,
             redefining: None,
             construct_only: false,
+            keep_failed_features: false,
             active_sketch: None,
             sketching_view: None,
             view_context: ViewContext::default(),
@@ -3035,6 +3043,7 @@ impl Session {
             joint_issues: Default::default(),
             hold_after_body_move: std::collections::BTreeSet::new(),
             names_pinned: None,
+            names_in_file: None,
             noted_patterns: Default::default(),
             occurrence_visibility_cache: Default::default(),
             opacity_cache: Default::default(),
@@ -4239,6 +4248,16 @@ impl Session {
         self.background_checks = on;
     }
 
+    /// Keep a new feature, or a feature edit, whose build fails (#34504): the command adds or
+    /// changes the feature in its failed state, as a feature that fails on rebuild is kept, and
+    /// its reply gives the failure in `error`, instead of refusing it and leaving the design as
+    /// it was. Its scratch copies keep it. Off (the default) everywhere; a window sets it only
+    /// on the copy a feature dialog's OK computes on, with Preferences › General › Crash reports
+    /// › Allow acceptance of failed features on.
+    pub fn set_keep_failed_features(&mut self, on: bool) {
+        self.keep_failed_features = on;
+    }
+
     /// Let `timeline.edit` change the design without evaluating it, for a run of edits a batch
     /// evaluates once: the last edit of the run, sent with this off, evaluates the design and
     /// fails if any edit of the run left its feature failing. An edit whose picks read the model
@@ -4285,17 +4304,19 @@ impl Session {
         self.background_checks
     }
 
-    /// Let `file.insert_step` wait for SMLib's check of the parts it read, which runs on after
-    /// the read (#17697), and name in its warnings each part the check finds needs repair. On by
+    /// Let `file.insert_step` and `doc.open` wait for SMLib's check of the parts they read, which
+    /// runs on after the read (#17697), so the next command works on the parts the check healed,
+    /// and name in the warnings of a file's import each part the check finds needs repair. On by
     /// default for a design's own session (scripts, the CLI, agents' commands and tests), off for
-    /// a copy ([`Session::scratch`]): a window's file loader turns it on for an agent's insert.
+    /// a copy ([`Session::scratch`]): a window's file loader turns it on for an agent's insert or
+    /// open. An open replaces the session's design, and with it this choice by the default.
     pub fn set_answers_import_checks(&mut self, on: bool) {
         self.answers_import_checks = on;
     }
 
-    /// Whether an insert answers with what SMLib's check of its parts found
+    /// Whether an insert or an open answers with what SMLib's check of its parts found
     /// ([`Session::set_answers_import_checks`]). Never while refreshes leave checks running
-    /// ([`Session::set_background_checks`]): a window's own insert shows at the speed of the read.
+    /// ([`Session::set_background_checks`]): a window's own insert or open shows at the speed of the read.
     pub fn answers_import_checks(&self) -> bool {
         self.answers_import_checks && !self.background_checks
     }
@@ -5175,6 +5196,10 @@ impl Session {
             {
                 piece_pins.push((f.id, kept_by.to_vec()));
             }
+            // A join of an older design that split no body when it opened stores it now.
+            if let Some(record) = cmd::piece_names::first_record(&self.doc, f, &r.state) {
+                piece_pins.push((f.id, record));
+            }
             // A pattern of several bodies stores its names source by source, so after its count
             // changes they are stored again as the copies have them now (#12114). Filled in
             // slot by slot, a name of the old count would stay in a later source's place. One
@@ -5339,6 +5364,15 @@ impl Session {
         store_link_names(self.doc_mut(), pins);
         // The stored names are the ones the evaluation found: no result changes.
         self.model.refingerprint_shared(&self.doc, keep);
+    }
+
+    /// Give the names an older build gave the caps of two-sided extrudes, and that could not be
+    /// settled as the design opened, as today once a command makes them clear ([`cmd::cap_names`]).
+    fn settle_cap_names(&mut self) {
+        let left = self.doc.features.iter().any(|f| !f.old_cap_names.is_empty());
+        if left && self.active_sketch.is_none() && !self.model.is_stale() && !self.rechecking() {
+            cmd::cap_names::settle(self);
+        }
     }
 
     /// Hidden construction geometry stays hidden when the design renames it, or undo or redo
@@ -5888,9 +5922,44 @@ impl Session {
                     return Err(EngineError::Other(format!("sketch `{}`: {e}; the values were not changed", r.name)));
                 }
             }
-            let (Some(before), Some(k)) = (solved_before.get(&r.id), r.state.sketch(r.id)) else { continue };
-            if own_values(&k.sketch) == *before {
+            let Some(before) = solved_before.get(&r.id) else { continue };
+            // A sketch that failed keeps its last solved geometry, so its own values read as
+            // before. What the edit asked of it is the design's sketch with the new values, and
+            // the points placed by parameters are compared with where they were before the edit
+            // (#23248: a rectangle's corner placed by `E`, its rounds turning over, left `E`
+            // changed and the old solid standing). New values the sketch cannot even take (a
+            // point placed out of range, a dimension it refuses) are that error: a check that
+            // could not run lets nothing through.
+            let asked = || -> std::result::Result<_, String> {
+                let mut trial = self.doc.sketch(r.id).map_err(|e| e.to_string())?.clone();
+                let vals = self.doc.evaluation_values();
+                self.doc.apply_dimension_values(&vals, &mut trial).map_err(|e| e.to_string())?;
+                self.doc.apply_point_values(&vals, &mut trial).map_err(|e| e.to_string())?;
+                Ok((own_values(&trial), placed_points(&trial)))
+            };
+            // One whose new values could not be applied at all has no geometry in the model.
+            let Some(k) = r.state.sketch(r.id) else {
+                if !keep
+                    && r.error.is_some()
+                    && let Err(e) = asked()
+                {
+                    return Err(EngineError::Other(format!("sketch `{}`: {e}; the values were not changed", r.name)));
+                }
                 continue;
+            };
+            let failed = r.error.is_some() || !k.report.keeps_orientation();
+            if own_values(&k.sketch) == *before {
+                // A configuration is switched to anyway (#28994), as below.
+                if keep || !failed {
+                    continue;
+                }
+                match asked() {
+                    Err(e) => return Err(EngineError::Other(format!("sketch `{}`: {e}; the values were not changed", r.name))),
+                    Ok((v, p)) if v == *before && solved_geometry.get(&r.id).is_none_or(|was| p == placed_points(was)) => continue,
+                    Ok(_) => {}
+                }
+                let why = r.error.clone().unwrap_or_else(|| k.report.failure(|f| format!("its constraints would conflict ({f})")));
+                return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", r.name)));
             }
             if !k.report.keeps_orientation() {
                 // A configuration is switched to anyway (#28994): the sketch keeps the shape it
@@ -6269,6 +6338,11 @@ impl Session {
         // Only hold a strong handle when tracking copy appearances on non-live edits: live drag
         // frames rely on `Arc::make_mut` updating `ModelState` in place (strong=1, weak=0).
         let before_state = track_copy_appearances.then(|| self.model.state());
+        let unsplit = (outermost
+            && live.is_none()
+            && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint" | "file.save" | "file.save_as")
+            && cmd::piece_names::may_split_first(&self.doc))
+        .then(|| self.model.state());
         let previous_copies = if track_copy_appearances { self.snapshot_copy_bodies() } else { std::collections::HashMap::new() };
         // Undo, redo, a rolled-back batch or a cancelled sketch may have put back a design with an
         // older id counter: an edit starts past every id the session gave out (#28014), as part of
@@ -6540,6 +6614,9 @@ impl Session {
                         cmd::kept_body::drop_mended_errors(&mut v, &self.doc, &self.model);
                     }
                     if pin {
+                        if let Some(was) = unsplit {
+                            cmd::piece_names::evaluate_first_splits(self, &was);
+                        }
                         if !display_only
                             && self.replacements == replacements
                             && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
@@ -6547,8 +6624,12 @@ impl Session {
                         {
                             self.inherit_new_copy_appearances(&previous_copies);
                         }
+                        if !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
+                            cmd::piece_names::warn(&mut v, cmd::piece_names::brought_back(self, &previous_doc));
+                        }
                         self.pin_body_names();
                         self.pin_dropped_link_names();
+                        self.settle_cap_names();
                     }
                     // Checkpoint restoration restores matching provenance with history;
                     // its rollback delta must not re-mark the reverted owners.
@@ -7009,6 +7090,7 @@ impl Session {
             redo_watch: Some(redo_watch),
             redefining: None,
             construct_only: false,
+            keep_failed_features: self.keep_failed_features,
             active_sketch: self.active_sketch,
             sketching_view: self.sketching_view,
             view_context: self.view_context.clone(),
@@ -7109,6 +7191,7 @@ impl Session {
             // large design (the rover, evaluated ahead) for no change in what it pins.
             made_bodies: MadeBodies::new(),
             names_pinned: None,
+            names_in_file: None,
             noted_patterns: self.noted_patterns.clone(),
             occurrence_visibility_cache: Default::default(),
             opacity_cache: Default::default(),
@@ -7302,6 +7385,7 @@ impl Session {
             redo_watch: None,
             redefining: None,
             construct_only: false,
+            keep_failed_features: false,
             active_sketch: None,
             sketching_view: None,
             view_context: ViewContext::default(),
@@ -7398,6 +7482,7 @@ impl Session {
             hold_after_body_move: std::collections::BTreeSet::new(),
             made_bodies: MadeBodies::new(),
             names_pinned: None,
+            names_in_file: None,
             noted_patterns: Default::default(),
             occurrence_visibility_cache: Default::default(),
             opacity_cache: Default::default(),
@@ -8443,7 +8528,8 @@ impl Session {
     }
 
     /// [`Session::loft_handles_at`] of the existing loft `edited` as `params` would redefine it: a
-    /// loft an older version made keeps how its sections are spaced.
+    /// loft an older version made keeps how its sections are spaced, and unchanged connectors stay as
+    /// they were saved.
     pub fn loft_handles_editing(
         &self,
         edited: Option<&str>,
@@ -8903,6 +8989,11 @@ pub(crate) fn as_saved<'a>(doc: &'a Document, visibility: &Visibility, dimension
     std::borrow::Cow::Owned(copy)
 }
 
+/// Where the points placed by parameters are (`SPoint::exprs`), by id.
+fn placed_points(sk: &solidcraft_sketch::Sketch) -> std::collections::BTreeMap<String, (f64, f64)> {
+    sk.points.iter().filter(|p| p.exprs.is_some()).map(|p| (p.id.clone(), (p.pos.x, p.pos.y))).collect()
+}
+
 /// The values of a sketch's driving dimensions that come from parameters: what a value edit
 /// changes in it (as opposed to geometry it projects or links from upstream).
 fn own_values(sk: &solidcraft_sketch::Sketch) -> std::collections::BTreeMap<String, f64> {
@@ -9187,6 +9278,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         load_warnings: _,
         faces_renumbered: _,
         pieces_named_before: _,
+        pieces_never_asked: _,
         joins_saved_as_one: _,
         weld_touches: _,
         body_name_log: _,
@@ -9222,6 +9314,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         param_comments,
         materials,
         file_materials,
+        kept_faces,
         print_faces,
         plugin_screens,
         collision_shapes,
@@ -9300,6 +9393,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *param_comments == b.param_comments
         && *materials == b.materials
         && *file_materials == b.file_materials
+        && *kept_faces == b.kept_faces
         && *print_faces == b.print_faces
         && *plugin_screens == b.plugin_screens
         && *collision_shapes == b.collision_shapes

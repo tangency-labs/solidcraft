@@ -111,7 +111,7 @@ impl FilletLaw {
         let Some(path) = chain_path(b, edges, start)? else {
             return Ok(None);
         };
-        let Some(lengths) = chain_shares(k, b, edges, &path)? else {
+        let Some((lengths, short_proof)) = chain_shares(k, b, edges, &path)? else {
             return Ok(None);
         };
         let total: f64 = lengths.iter().sum();
@@ -134,6 +134,7 @@ impl FilletLaw {
             };
             let mut law = Self::of_radii(degree, knots, radii, reversed)?;
             law.edge_map = chain_law_map(from, to, reversed)?;
+            law.short_proof = short_proof;
             if let Some(slot) = laws.get_mut(i) {
                 *slot = Some(law);
             }
@@ -155,20 +156,23 @@ impl FilletLaw {
 
 /// Each edge's share of the chain `path` (of `edges`, as [`chain_path`] gives it), in the
 /// chain's order: its parameter interval as the smooth sequence joins it, stretched so the
-/// joined curve's speed agrees where two edges meet ([`FilletLaw::chain_of_radii`]). `None`
-/// for an edge no longer than the zone tolerance or one that stops at an end.
+/// joined curve's speed agrees where two edges meet ([`FilletLaw::chain_of_radii`]); and whether
+/// an edge's own curve cannot be measured without its edge's tolerance, so that the chain was
+/// refused before #32976 (`FilletLaw::short_proof`). `None` for an edge no longer than the zone
+/// tolerance or one that stops at an end.
 pub(super) fn chain_shares(
     k: &Kernel,
     b: &Brep,
     edges: &[EdgeId],
     path: &[(usize, bool)],
-) -> Result<Option<Vec<f64>>> {
+) -> Result<Option<(Vec<f64>, bool)>> {
     // each edge's share of the chain, in the chain's order: its parameter interval as the
     // smooth sequence joins it (`CreateSmoothEdgeSequence`), stretched so the joined
     // curve's speed agrees where two edges meet, so the law is one function of the
     // joined curve's parameter and as smooth along it as its own curve
     let mut lengths = Vec::new();
     let (mut stretch, mut exit_speed) = (1.0, None);
+    let mut short_proof = false;
     for &(i, reversed) in path {
         let Some(&e) = edges.get(i) else {
             return Ok(None);
@@ -178,6 +182,10 @@ pub(super) fn chain_shares(
             .ok_or_else(|| SolidError::invalid_input(OP_CHAIN, "an edge without a curve"))?;
         let interval = topo_edge::interval(b, e)?;
         let length = curve.length(k, &interval, EFF_ZERO)?;
+        short_proof |= b.edge(e)?.curve.as_ref().is_some_and(|own| {
+            own.length(k, &interval, EFF_ZERO)
+                .is_err_and(|e| e.is_unported())
+        });
         if !(length.is_finite() && length > k.tolerances.zone_tol_3d) {
             return Ok(None);
         }
@@ -203,7 +211,7 @@ pub(super) fn chain_shares(
         }
         lengths.push(share);
     }
-    Ok(Some(lengths))
+    Ok(Some((lengths, short_proof)))
 }
 
 /// Normalization and mirroring must both preserve a positive parameter width.
@@ -287,8 +295,24 @@ pub(super) fn chain_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blend::fillet_law::RunOn;
     use crate::geom::extent1d::Extent1d;
     use crate::math::det;
+
+    /// #32976: a law's round is proved as it always was, unless its trace runs on per end or
+    /// its chain was refused before.
+    #[test]
+    fn only_a_round_not_tried_before_is_proved_shortly() {
+        let law = FilletLaw::of_radii(1, &[0.0, 0.0, 1.0, 1.0], &[1.0, 2.0], false).unwrap();
+        assert!(!law.proves_shortly());
+        assert!(!law.clone().with_run_on(RunOn::Held).proves_shortly());
+        assert!(law.clone().with_run_on(RunOn::PerEnd).proves_shortly());
+        let chain = FilletLaw {
+            short_proof: true,
+            ..law
+        };
+        assert!(chain.with_run_on(RunOn::Held).proves_shortly());
+    }
 
     #[test]
     fn chain_radius_maps_reject_collapsed_normalization() {

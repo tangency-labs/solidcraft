@@ -28,9 +28,9 @@
 //! **The rule.** Where the sector gives a coincidence that `faces_coincide` lets through, and
 //! one of the two faces is a screw-swept wall (a B-spline net keeping its screw definition) of a
 //! freeform section (read from its control points: a line, every control point on the chord,
-//! or an arc of one circle in a plane not square to the screw axis, a rational quadratic whose
-//! spans are circular, never reaches the
-//! rule: brep-bench's bars screwed through a rod; any other curve does, whatever its weights)
+//! or an arc of one circle, a rational quadratic whose spans are circular, never reaches the
+//! rule, but for the circle of the next paragraph: brep-bench's bars screwed through a rod;
+//! any other curve does, whatever its weights)
 //! while the other lies on a plane or a quadric (a cone, cylinder, sphere or torus), the angle the wall's definition spans (its
 //! first station to its last) is read. Past half a turn the Boolean is refused, naming the
 //! angle. Half a turn and less, and every other coincidence, pass as before; a wall laid out in
@@ -41,6 +41,13 @@
 //! surface of extrusion or revolution: a swept volume's screw prisms share their walls exactly,
 //! a correct coincidence, and their walls along the axis are surfaces of extrusion
 //! (`swept_volume`'s box and bar screwed through a rod).
+//!
+//! A circle in a plane square to the screw axis (a round wire, or a disc ramped along a groove)
+//! reaches the rule where the partner's body has a freeform face of its own. A disc as wide as
+//! a screwed groove touches the groove's corners, helices the body already has, and its cut
+//! came back untouched or with a wrong volume (#23570, #37975). A body of planes, quadrics and
+//! surfaces of extrusion or revolution alone has no such edge: a wire coiled within 2e-5 of
+//! touching a rod or a bore on its axis is combined with it right (#37611).
 //!
 //! A wall whose section with a coaxial cylinder is the closed form
 //! (`surface::procedural_sweep::cylinder_section`: straight or curved profiles crossing the
@@ -99,12 +106,8 @@ pub fn refuse_coincident_screw_wall(
         // freeform section stored with weights still reaches the rule
         let tol = b.tolerance().max(partner_b.tolerance());
         if section_is_straight_or_circular(sweep.profile(), tol)?
-            && section_is_nontransverse_or_straight(
-                sweep.profile(),
-                motion.origin(),
-                motion.axis(),
-                tol,
-            )?
+            && !(section_is_bent_square_to_axis(sweep.profile(), motion.axis(), tol)?
+                && has_freeform_face(partner_b)?)
         {
             continue;
         }
@@ -169,14 +172,13 @@ pub fn refuse_coincident_screw_wall(
     Ok(())
 }
 
-/// Straight sections and circles in every plane except one exactly square to
-/// the screw axis retain the main circular-section exemption.
-fn section_is_nontransverse_or_straight(
-    profile: &BSplineCurve,
-    _origin: Point3,
-    axis: Vec3,
-    tol: f64,
-) -> Result<bool> {
+/// Whether a section read as a line or an arc of one circle
+/// ([`section_is_straight_or_circular`]) is an arc in a plane square to the screw axis.
+///
+/// # Errors
+///
+/// Those of reading the curve's control points.
+fn section_is_bent_square_to_axis(profile: &BSplineCurve, axis: Vec3, tol: f64) -> Result<bool> {
     let (points, _) = profile.control_polygon()?;
     let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
         return Ok(false);
@@ -189,7 +191,7 @@ fn section_is_nontransverse_or_straight(
             let d = p - first;
             (d - unit * d.dot(unit)).length() <= tol
         }) {
-            return Ok(true);
+            return Ok(false);
         }
     }
     let normal = points
@@ -197,7 +199,32 @@ fn section_is_nontransverse_or_straight(
         .zip(points.get(2))
         .map(|(&b, &c)| (b - first).cross(c - first))
         .unwrap_or_default();
-    Ok(!crate::surface::procedural_sweep::section_plane_is_square_to_axis(normal, axis))
+    Ok(crate::surface::procedural_sweep::section_plane_is_square_to_axis(normal, axis))
+}
+
+/// Whether `b` has a face on none of a plane, a quadric and a surface of extrusion or
+/// revolution: a screw-swept wall, or one that lost its definition on import, is a B-spline.
+///
+/// # Errors
+///
+/// A dangling face.
+fn has_freeform_face(b: &Brep) -> Result<bool> {
+    for f in b.faces().ids() {
+        if let Some(s) = face::surface(b, f)? {
+            if !matches!(
+                s.kind(),
+                SurfaceKind::Plane(_)
+                    | SurfaceKind::Cone(_)
+                    | SurfaceKind::Sphere(_)
+                    | SurfaceKind::Torus(_)
+                    | SurfaceKind::SurfOfExtrusion(_)
+                    | SurfaceKind::SurfOfRevolution(_)
+            ) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the screw section `profile` is a line or an arc of one circle, read from its control
@@ -354,7 +381,7 @@ fn lies_on(k: &Kernel, wall: &Surface, partner: &Surface, tolerance: f64) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::{section_is_nontransverse_or_straight, section_is_straight_or_circular};
+    use super::{section_is_bent_square_to_axis, section_is_straight_or_circular};
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::math::{Point3, Vec3};
     use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
@@ -425,10 +452,10 @@ mod tests {
         }
     }
 
-    /// Circularity does not make a transverse disc a meridional flank. The
-    /// same circle in an axis plane is covered by the existing flank exemption.
+    /// A circle is told apart by its plane alone: square to the screw axis, or not (a plane
+    /// through the axis, beside it, or oblique). A line never counts.
     #[test]
-    fn a_transverse_disc_is_not_a_meridional_circular_flank() {
+    fn only_a_circle_square_to_the_axis_is_held_to_the_partner() {
         let disc = BSplineCurve::create_circle_segment(
             3,
             &Axis2Placement::new(Point3::new(10.0, 0.0, 0.0), Vec3::X, Vec3::Y),
@@ -439,22 +466,17 @@ mod tests {
         )
         .unwrap();
         assert!(section_is_straight_or_circular(&disc, 1e-6).unwrap());
-        assert!(
-            !section_is_nontransverse_or_straight(&disc, Point3::default(), Vec3::Z, 1e-6).unwrap()
-        );
-        assert!(
-            section_is_nontransverse_or_straight(&disc, Point3::default(), Vec3::X, 1e-6).unwrap()
-        );
-        // Oblique and offset axis-parallel planes keep main's exemption too.
-        for axis in [Vec3::new(0.0, 1.0, 1.0), Vec3::X] {
-            assert!(section_is_nontransverse_or_straight(
-                &disc,
-                Point3::new(0.0, 0.0, 3.0),
-                axis,
-                1e-6,
-            )
-            .unwrap());
+        assert!(section_is_bent_square_to_axis(&disc, Vec3::Z, 1e-6).unwrap());
+        assert!(section_is_bent_square_to_axis(&disc, -Vec3::Z, 1e-6).unwrap());
+        for axis in [Vec3::X, Vec3::Y, Vec3::new(0.0, 1.0, 1.0)] {
+            assert!(!section_is_bent_square_to_axis(&disc, axis, 1e-6).unwrap());
         }
+        let line = curve(
+            1,
+            &[([1.0, 0.0, 0.0], None), ([2.0, 0.0, 0.0], None)],
+            &[0.0, 0.0, 1.0, 1.0],
+        );
+        assert!(!section_is_bent_square_to_axis(&line, Vec3::Z, 1e-6).unwrap());
     }
 
     /// Circles and arcs as the kernel makes them pass; an ellipse's quarter, a conic but no

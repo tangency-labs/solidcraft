@@ -218,7 +218,7 @@ impl FilletLaw {
         let Some(path) = chain_path(b, edges, start)? else {
             return Ok(Err("the edges are not one open chain"));
         };
-        let Some(shares) = chain_shares(k, b, edges, &path)? else {
+        let Some((shares, _)) = chain_shares(k, b, edges, &path)? else {
             return Ok(Err("the edges are not one open chain"));
         };
         let Some([fa, fb]) = two_faces(b, edges)? else {
