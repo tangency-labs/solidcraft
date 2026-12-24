@@ -525,6 +525,7 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
             ("delete_faces", "forms.prototype.delete_faces"),
             ("delete_edges", "forms.prototype.delete_edges"),
             ("delete_points", "forms.prototype.delete_points"),
+            ("add_face", "forms.prototype.add_face"),
             ("dissolve", "forms.prototype.dissolve"),
             ("fill_hole", "forms.prototype.fill_hole"),
             ("erase_and_fill", "forms.prototype.erase_and_fill"),
@@ -598,7 +599,7 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
                     app,
                     ui.ctx(),
                     "form.prototype.extrude_drag",
-                    json!({"faces":faces,"edges":edges,"displacement":[d.x,d.y,d.z],"surface":true,"checkpoint":true}),
+                    json!({"faces":faces,"edges":edges,"displacement":[d.x,d.y,d.z],"surface":!cage::on(app),"checkpoint":true}),
                 );
                 return;
             }
