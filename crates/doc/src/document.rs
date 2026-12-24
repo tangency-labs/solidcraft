@@ -4241,12 +4241,14 @@ pub enum FeatureKind {
         /// sections' planes, exactly, as a solid loft's.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sampled_ends: bool,
-        /// Sections on 3D sketch curves, with both ends g0 and no guide rails, are sampled at
-        /// stations into one blended face, as designs saved before #32055 built them, so their
+        /// Sections on 3D sketch curves or a body's edges, with both ends g0 and no guide rails,
+        /// are sampled at stations into one blended face, as designs saved before #32055 (3D
+        /// sketch curves) and #36112 (a body's edges) built them, so their
         /// result and what refers to its faces and edges stay as they were
-        /// (`format/pending/surface-loft-sampled-sections.rs`). Off for a new surface loft and
+        /// (`format/v95/surface-loft-sampled-sections.rs`,
+        /// `format/pending/surface-loft-edge-sections.rs`). Off for a new surface loft and
         /// after any redefine: the loft then runs through the sections' own curves, exactly, as
-        /// one with guide rails always did. Closed sections, which the blend never built, are
+        /// one with guide rails always did. Closed 3D sketch sections, which the blend never built, are
         /// lofted exactly whatever it says (#32025).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sampled_sections: bool,
@@ -4639,6 +4641,11 @@ pub enum FeatureKind {
         /// The round's cross-section: circular (the default), by chord, or curvature-continuous.
         #[serde(default, skip_serializing_if = "SurfaceFilletType::is_default")]
         section: SurfaceFilletType,
+        /// Where `a` and `b` keep their points (#37978): set, each in the frame of the body it lies
+        /// on; unset, as designs saved before it keep them, in the frame of the feature's component,
+        /// and both are read in the first surface's frame, as those designs were built.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        picks_on_bodies: bool,
     },
     /// A chamfer between two surface bodies (#769): as [`FeatureKind::SurfaceFillet`], the two
     /// surfaces cut each other where they meet and the seam between them is bevelled `distance`
@@ -4664,6 +4671,9 @@ pub enum FeatureKind {
         trim: FilletTrim,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend: bool,
+        /// As [`FeatureKind::SurfaceFillet`]'s.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        picks_on_bodies: bool,
     },
     Move {
         bodies: Vec<BodyName>,

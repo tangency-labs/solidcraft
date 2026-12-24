@@ -11287,7 +11287,8 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
                 }
             }
         }
-        let mut cmds = vec![("timeline.redefine".into(), json!({"feature": id, "command": cmd, "params": params}))];
+        // A dialog's values are world ones, also where they match the saved numbers (#37460).
+        let mut cmds = vec![("timeline.redefine".into(), json!({"feature": id, "command": cmd, "params": params, "world": true}))];
         if let Some(name) = rename {
             cmds.push(("timeline.rename".into(), json!({"feature": id, "name": name})));
         }
@@ -14099,6 +14100,12 @@ pub(crate) fn face_sel(s: &Session, p0: Vec3) -> Option<Sel> {
 pub(crate) fn face_sel_shown(s: &Session, p0: Vec3) -> Option<Sel> {
     let _world = WorldRefill::start();
     face_sel(s, p0)
+}
+
+/// [`face_sel_shown`], on the body called `body` only.
+pub(crate) fn face_sel_shown_on(s: &Session, body: &str, p0: Vec3) -> Option<Sel> {
+    let _world = WorldRefill::start();
+    face_sel_on(s, Some(body), p0)
 }
 
 /// [`face_sel`], searching only the body called `only` when given (a pick saved on that body).
