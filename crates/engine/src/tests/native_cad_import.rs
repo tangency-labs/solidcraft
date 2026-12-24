@@ -330,6 +330,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         edge_names: Vec::new(),
         face_names: Vec::new(),
         plain_face_names: false,
+        piece_face_names: false,
         participants: Vec::new(),
         shell_piece_order: false,
         kernel_piece_order: false,
@@ -337,7 +338,9 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         name_kept_by: None,
         section_face_order: false,
         plate_face_history: false,
+        closed_surface_models: false,
         pattern_names_in_order: false,
+        pattern_names_by_place: false,
         made_component: None,
         link_faces: Vec::new(),
         link_threads: Vec::new(),
@@ -749,4 +752,20 @@ fn iges_round_trip_preserves_a_translated_y_axis_cylinder() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Creo file with a version number names its component and the design it opens as without the
+/// version or the extension, opened or inserted.
+#[test]
+fn a_versioned_creo_file_is_named_without_its_version() {
+    let part = include_bytes!("../../../cadmpeg/src/fixtures/creo/closed_plane_intersection_brep.prt");
+    let (dir, path) = file("creo-version", "plate.prt.3", part);
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(opened.doc.name, "plate");
+    assert!(opened.doc.find_component("plate").is_some());
+    let mut inserted = Session::default();
+    let reply = run(&mut inserted, "file.insert_step", json!({"path": path}));
+    assert_eq!(reply["component_name"], "plate", "{reply}");
+    let _ = std::fs::remove_dir_all(dir);
 }
