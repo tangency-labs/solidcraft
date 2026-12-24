@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::mem::discriminant;
 
 use cad_values::Vec2;
+use solidcraft_geom::prelude::*;
 
 use super::rebuild::only;
 use super::{Link, LinkKind, near_point, same_curve};
