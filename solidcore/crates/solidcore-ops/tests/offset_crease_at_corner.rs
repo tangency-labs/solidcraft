@@ -139,25 +139,41 @@ fn a_crease_at_a_corner_stays_when_a_wall_beside_it_moves() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The first wall moved out 1.5 past a crease with the corner rounded 1. The corner goes to x = 23,
-/// where the part is 40 high on both sides of it, and the round stays clear of the crease at x = 20,
-/// so it adds 40 times the area between the walls and its arc: `tan(a / 2) - a / 2` for walls that
-/// turn by `a`, here `tan a = 1 / 2`.
+/// The second wall moved out 1.971 with the corner rounded 1.194: the corner goes to about x = 15.5,
+/// clear of the crease in the lower face at x = 20, and the round goes with it.
+///
+/// Before the crease the part is `40 - 1.816 (x - 20)` high, straight in x, so the round adds the
+/// area between the walls and its arc times the height over that area's centroid. With `h` half the
+/// angle the walls turn by, the area is the kite between the corner, the arc's ends and its centre
+/// less the sector, `r^2 (tan h - h)`. About the centre, along the line to the corner, the kite's
+/// moment is `r^3 tan h (cos h + 1 / cos h) / 3` and the sector's `2 r^3 sin h / 3`.
+///
+/// At many creases such a round can't be taken off and the move is refused (solidcraft#39556). It can
+/// be here.
 #[test]
 fn a_crease_at_a_rounded_corner_stays_when_a_wall_beside_it_moves() {
-    let (flat, upper) = ([0.0, 0.0], [-0.5, 0.0]);
-    let b = part(-0.5, flat, upper);
+    let (slope, lower, upper) = (-0.483_f64, [0.816, -0.8], [-1.0, -1.0]);
+    let (r, d) = (1.194, 1.971);
+    let b = part(slope, lower, upper);
     let edge = solidcore_ops::pick::edges(&b, &[[S, 0.0, 20.0]], 1e-6)
         .unwrap()
         .unwrap();
-    blend(&b, Blend::Round, &edge, &[1.0], &[], Corners::Filled).unwrap();
+    blend(&b, Blend::Round, &edge, &[r], &[], Corners::Filled).unwrap();
     let order = b.to_record().unwrap().1;
-    let f = b.face_at(&order, [10.0, 0.0, 20.0], 1e-3).unwrap();
-    offset_faces(&b, &order, &[f.expect("a wall")], 1.5).unwrap();
+    let f = b.face_at(&order, [30.0, 10.0 * slope, 20.0], 1e-3).unwrap();
+    offset_faces(&b, &order, &[f.expect("a wall")], d).unwrap();
     let report = b.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{}", report.text);
-    let half = 0.5_f64.atan() / 2.0;
-    let want = by_hand(-0.5, flat, upper, [1.5, 0.0]) + 40.0 * (half.tan() - half);
+
+    let h = slope.abs().atan() / 2.0;
+    let area = r * r * (h.tan() - h);
+    let moment = r * r * r * (h.tan() * (h.cos() + 1.0 / h.cos()) - 2.0 * h.sin()) / 3.0;
+    let from_corner = r / h.cos() - moment / area;
+    // from the corner to the arc's centre: square to the line halfway between the walls
+    let corner = S + d * (1.0 + slope * slope).sqrt() / slope;
+    let middle = corner - from_corner * h.sin();
+    let tall = height(40.0, upper, middle) - height(0.0, lower, middle);
+    let want = by_hand(slope, lower, upper, [0.0, d]) + area * tall;
     let got = b.volume(1e-10).unwrap();
     assert!((got - want).abs() < 1e-7 * want, "{got}, not {want}");
 }
