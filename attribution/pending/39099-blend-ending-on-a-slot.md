@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/blend-ending-on-a-slot-0.71.0.sc` | SolidCraft | made for the test, not from anyone's model: two extruded slots, one turned a quarter, and a stitched Blend Surface between their rims, saved with SolidCraft 0.71.0 | MIT OR Apache-2.0 |

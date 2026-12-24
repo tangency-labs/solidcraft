@@ -3503,8 +3503,9 @@ fn a_shell_moves_a_balls_rim_past_its_poles() {
 
 /// A ball r 5 centred on a corner of the block of
 /// [`a_ball_on_the_side_of_a_block_shells_to_its_closed_form`], joined: placed about its rims'
-/// axis it closes with a vertex 1 mm off its faces. The shell is refused as it was, naming the
-/// gap, and gives no such body.
+/// axis it closes with a vertex 1 mm off its faces. The shell is refused as it was, and gives no
+/// such body: the two faces whose offsets part, and a gap past what the kernel joins
+/// (solidcraft#37063).
 #[test]
 fn a_ball_on_the_corner_of_a_block_is_refused_naming_its_gap() {
     all_fixes();
@@ -3514,7 +3515,20 @@ fn a_ball_on_the_corner_of_a_block_is_refused_naming_its_gap() {
         .unwrap()
         .unwrap();
     let e = shell_with(&b, &order(&b), &[], -1.0, Contract::Closed).unwrap_err();
-    assert!(e.to_string().contains("a gap in its offset's loops"), "{e}");
+    assert!(
+        matches!(
+            &e,
+            Error::OffsetRefused {
+                face: Some(face),
+                why: crate::OffsetRefusal::LoopGapOpen {
+                    beside: Some(beside),
+                    off,
+                    tolerance,
+                },
+            } if face != beside && off > tolerance
+        ),
+        "{e}"
+    );
 }
 
 /// The half space `n . (p - at) >= 0` as a box, `n` being `(1, 0, -lean)` turned by `turn`
@@ -9619,6 +9633,21 @@ fn every_other_offset_refusal_says_why_and_where() {
                 clear: 4.5,
             },
         ),
+        // (solidcraft#37063) the face across the gap by the index it is found under, here none
+        (
+            O::LoopGapOpen {
+                face: None,
+                beside: Some(FaceId::from_index(9)),
+                off: 2e-3,
+                tolerance: 3e-4,
+            },
+            None,
+            R::LoopGapOpen {
+                beside: None,
+                off: 2e-3,
+                tolerance: 3e-4,
+            },
+        ),
         // (#17882) the step between an open face and a round tangent to it
         (
             O::ShellTangentCurveUncertified,
@@ -11060,6 +11089,95 @@ mod drafts {
                     record.vertices.iter().any(|v| gap(v.point) < 1e-5),
                     "turn {turn} far {far:?}: no vertex at {p:?}"
                 );
+            }
+        }
+    }
+
+    /// #35332 (cads-last-stand `combo.draft_hole`, scale 1000): the block of #27396 with the
+    /// hole made as SolidCraft makes a cylinder, a circle swept up from its seam 0.6131 radians
+    /// from +x, its axis 50000 + e along x, e from 1e-5 to 1e-4, so that the drafted wall's top
+    /// edge ends e inside the hole. At the origin, far off it, and turned 30 degrees about z
+    /// far off it, the draft builds one valid solid with #27396's topology. Each was refused ("its
+    /// offset's loops cross"): the drafted wall meets the hole's wall in an arc that leaves the
+    /// hole's rim at 5 sqrt(2 e / r) radians, 4.5e-4 at e = 2e-5, under the angle the surface
+    /// intersection takes for a boundary along the other surface, which then read the arc's
+    /// two ends as touching points and lost the arc; and where the arc was found, its ends lay
+    /// 3.2e-5 along the rim from the crossings of the moved top's edges, polished onto edges
+    /// that cross at 8.9e-5 radians. The volume is the block's less the hole and the wedge, to
+    /// 1e-9 relative, as in the test above (the sliver of the wedge inside the hole is under
+    /// 3e-8). The top edge meets the rim where the circle meets x = 55000, a point found along
+    /// edges that cross at sqrt(2 e / r) radians only to the tolerance over that angle: each of
+    /// the two vertices there lies on the top, on the drafted wall and on the hole's wall within
+    /// the body's tolerance 1e-5, on its side of the hole's axis. Open: turned 30 degrees at
+    /// the origin, at e 1e-5 and 2e-5, the crossing polished onto the edges lies 1.2e-5 past
+    /// the arc's end, short of which the arc cannot be trimmed, and the draft is refused; the
+    /// hole as `make_cylinder` makes it, its seam on +x, at e 1e-5, and far off the origin at
+    /// e 2e-5, fails the body's check after the draft (face test 33).
+    #[test]
+    #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+    fn a_wall_drafted_a_hair_into_a_swept_hole_builds_in_every_pose() {
+        all_fixes();
+        let atan_fifth = 0.197_395_559_849_880_78;
+        let (l, w, h, r) = (60000.0, 40000.0, 25000.0, 5000.0);
+        let wedge = h * h * 0.2 / 2.0 * w;
+        let want = l * w * h - PI * r * r * h - wedge;
+        let far = [100000.0, -200000.0, 50000.0];
+        for e in [1e-5, 2e-5, 5e-5, 1e-4] {
+            for (turn, at) in [(0.0, [0.0; 3]), (0.0, far), (PI / 6.0, far)] {
+                let row = format!("e {e} turn {turn} at {at:?}");
+                let (c, s) = (det::cos(turn), det::sin(turn));
+                let placed =
+                    |[x, y, z]: [f64; 3]| [c * x - s * y + at[0], s * x + c * y + at[1], z + at[2]];
+                let block = make_box([0.0; 3], [l, w, h]).unwrap();
+                let rim = crate::sweep::Curve::Arc {
+                    center: [50000.0 + e, 20000.0, 0.0],
+                    axis: Z,
+                    reference: [1.0, 0.0, 0.0],
+                    radius: r,
+                    start: 0.6131,
+                    end: 0.6131 + 2.0 * PI,
+                };
+                let corner = crate::sweep::DraftCorner::default();
+                let hole = crate::sweep::extrude(&[rim], Z, h, 0.0, corner, true).unwrap();
+                let b = crate::boolean::boolean(block, hole, crate::BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+                b.transform(&[
+                    [c, s, 0.0, 0.0],
+                    [-s, c, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [at[0], at[1], at[2], 1.0],
+                ])
+                .unwrap();
+                let o = order(&b);
+                let wall = super::through(&b, &o, placed([l, 20000.0, 12500.0]));
+                draft(&b, &o, &[wall], at, Z, Z, atan_fifth)
+                    .unwrap_or_else(|err| panic!("{row}: {err:?}"));
+                assert!(b.is_manifold_solid().unwrap(), "{row}");
+                let report = b.check(crate::CheckLevel::All).unwrap();
+                assert_eq!(report.failures, 0, "{row}: {}", report.text);
+                assert_eq!(b.counts().unwrap(), [7, 18, 12], "{row}");
+                let got = volume(&b);
+                assert!(rel(got, want) < 1e-9, "{row}: {got} {want}");
+                // the vertices in the block's own frame
+                let (record, _) = b.to_record().unwrap();
+                let local = |q: [f64; 3]| {
+                    let (dx, dy) = (q[0] - at[0], q[1] - at[1]);
+                    [c * dx + s * dy, -s * dx + c * dy, q[2] - at[2]]
+                };
+                for side in [-1.0, 1.0] {
+                    let on_rim = record.vertices.iter().map(|v| local(v.point)).any(|q| {
+                        let (dx, dy) = (q[0] - (50000.0 + e), q[1] - 20000.0);
+                        (q[2] - h).abs() <= 1e-5
+                            && (q[0] - (l - 0.2 * q[2])).abs() <= 1e-5
+                            && ((dx * dx + dy * dy).sqrt() - r).abs() <= 1e-5
+                            && dy * side > 0.0
+                    });
+                    assert!(
+                        on_rim,
+                        "{row}: no vertex where the top edge meets the rim ({side})"
+                    );
+                }
             }
         }
     }
@@ -22644,6 +22762,97 @@ fn a_face_moved_over_a_whole_piece_or_hollow_leaves_one_block() {
     let moved = offset_faces(&b, &order(&b), &picked, -10.0);
     assert!(moved.is_err(), "{moved:?}: {}", volume(&b));
     assert!(rel(volume(&b), 7000.0) <= 1e-9, "{}", volume(&b));
+}
+
+/// solidcraft#38145: a face moved over a piece or hollow lands exactly on a face of it, or of the
+/// next one. The skins lie on each other there, and still neither goes part way into the other: what
+/// was moved over is one with the block. The volumes are the boxes' own: the longer block, and what
+/// sticks out of it.
+#[test]
+fn a_face_moved_over_a_piece_exactly_onto_a_face_leaves_no_hollow() {
+    all_fixes();
+    let slab = |x: f64, size: [f64; 3]| make_box([x, 5.0, 5.0], size).unwrap();
+    let block = |long: f64| make_box([0.0; 3], [long, 20.0, 20.0]).unwrap();
+    let op = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let with = |a: Body, b: Body| op(a, b, crate::BooleanOp::Union);
+    let small = [2.0, 5.0, 5.0];
+    let two = || with(with(block(20.0), slab(22.0, small)), slab(25.0, small));
+    // the same, its faces in another order
+    let two_back = || with(slab(25.0, small), with(slab(22.0, small), block(20.0)));
+    let hollowed = || {
+        op(
+            block(30.0),
+            slab(22.0, [4.0, 5.0, 5.0]),
+            crate::BooleanOp::Subtract,
+        )
+    };
+    let narrow = || {
+        let block = make_box([0.0; 3], [35.0, 15.0, 15.0]).unwrap();
+        let hollow = make_box([15.0, 5.0, 5.0], [5.0; 3]).unwrap();
+        op(block, hollow, crate::BooleanOp::Subtract)
+    };
+    // a piece whose side is flush with the block's
+    let flush = || {
+        with(
+            block(20.0),
+            make_box([22.0, 15.0, 5.0], [4.0, 5.0, 5.0]).unwrap(),
+        )
+    };
+    let piece = 50.0;
+    for (what, b, x, by, want) in vec![
+        (
+            "near face of the second",
+            two(),
+            20.0,
+            5.0,
+            25.0 * 400.0 + piece,
+        ),
+        ("far face of the second", two(), 20.0, 7.0, 27.0 * 400.0),
+        (
+            "near face, pieces first",
+            two_back(),
+            20.0,
+            5.0,
+            25.0 * 400.0 + piece,
+        ),
+        (
+            "far face, pieces first",
+            two_back(),
+            20.0,
+            7.0,
+            27.0 * 400.0,
+        ),
+        (
+            "far face of the only one",
+            with(block(20.0), slab(22.0, small)),
+            20.0,
+            4.0,
+            24.0 * 400.0,
+        ),
+        ("far wall of a hollow", hollowed(), 30.0, -8.0, 22.0 * 400.0),
+        (
+            "far face past a hollow",
+            with(hollowed(), slab(32.0, small)),
+            30.0,
+            4.0,
+            34.0 * 400.0 - 100.0,
+        ),
+        ("a flush piece whole", flush(), 20.0, 8.0, 28.0 * 400.0),
+        (
+            "far wall of a small hollow",
+            narrow(),
+            35.0,
+            -20.0,
+            15.0 * 225.0,
+        ),
+    ] {
+        let o = order(&b);
+        let picked = [through(&b, &o, [x, 10.0, 10.0])];
+        offset_faces(&b, &o, &picked, by).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        b.check_solid().unwrap();
+        let got = volume(&b);
+        assert!(rel(got, want) <= 1e-9, "{what}: {got} not {want}");
+    }
 }
 
 /// The closed hollow of a ball stays when no face moved reaches it (#37378), whether the ball is the
