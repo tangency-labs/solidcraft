@@ -71,7 +71,8 @@ fn design_names(app: &SolveApp) -> BTreeSet<String> {
 /// `names` are the design's own names, which are not UI text, except the default names the
 /// language translates (a new design's `Untitled`, `Sketch1`): those must show translated.
 /// A text the language gives another message is its own word, not English: Romanian's Aspect
-/// (Appearance) is also the English Aspect of the Render Frame stage.
+/// (Appearance) is also the English Aspect of the Render Frame stage. So is one it gives another message, set
+/// in capitals as the kit's headings are: German's Material, over a list, is MATERIAL.
 fn english_leaks(language: &str, texts: &BTreeSet<String>, english: &BTreeMap<String, Vec<String>>, names: &BTreeSet<String>) -> Vec<String> {
     let locale = solidcraft_ui_text::Locale::for_language(language);
     let own: BTreeSet<&str> = english
@@ -80,10 +81,12 @@ fn english_leaks(language: &str, texts: &BTreeSet<String>, english: &BTreeMap<St
         .filter(|(text, shown)| text != shown)
         .map(|(_, shown)| shown)
         .collect();
+    let headings: BTreeSet<String> =
+        english.values().flatten().map(|id| locale.text(id)).filter(|shown| shown.chars().any(char::is_lowercase)).map(str::to_uppercase).collect();
     texts
         .iter()
         .filter(|text| !names.contains(*text) || locale.given_name(text) != text.as_str())
-        .filter(|text| !own.contains(text.as_str()))
+        .filter(|text| !own.contains(text.as_str()) && !headings.contains(*text))
         .filter(|text| english.get(*text).is_some_and(|ids| ids.iter().all(|id| locale.text(id) != text.as_str())))
         .cloned()
         .collect()

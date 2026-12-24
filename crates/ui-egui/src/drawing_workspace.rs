@@ -4308,7 +4308,8 @@ mod tests {
         }
         let cm = json!({"unit": "cm", "decimals": 1, "place": "brackets"});
         h.app.run("drawing.dimension.edit", json!({"dimension": ids::encode(id), "set": {"alternate_unit": cm}})).unwrap();
-        h.app.drawing_workspace.options = None;
+        // Closed as the window closes it, what was picked in it with it.
+        close_panel(&mut h.app);
         h.frames(2);
         h.app.drawing_workspace.options = Some(Tool::Dimension(Some(id)));
         h.frames(4);
