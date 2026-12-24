@@ -1819,6 +1819,29 @@ fn plane_through_a_curve_follows_a_flat_3d_spline_and_fails_while_it_is_bent_out
     tilted(&cold);
 }
 
+/// A 3D spline drawn flat on its sketch's plane gives a plane that faces as the sketch does, whichever
+/// way the spline bends, and a brush stroke, which is no exact curve, gives none.
+#[test]
+fn plane_through_a_flat_3d_curve_faces_as_its_sketch_does() {
+    let mut s = crate::session();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let spline = |s: &mut Session, bend: f64| {
+        run(s, "sketch.spline3d", json!({"points": [[0, 0, 0], [20, bend, 0], [40, 0, 0]]}))["curves"][0].as_str().unwrap().to_string()
+    };
+    let (up, down) = (spline(&mut s, 25.0), spline(&mut s, -25.0));
+    let ink = run(&mut s, "sketch.brush_3d", json!({"points": [[0, 50, 0], [20, 70, 0], [40, 50, 0]], "diameter": 2}));
+    let stroke = s.model.state().sketch(sketch).unwrap().sketch.wires.last().unwrap().id.clone();
+    run(&mut s, "sketch.finish", json!({}));
+    for (name, wire) in [("Up", up), ("Down", down)] {
+        run(&mut s, "construct.plane.on_curve", json!({"curve": {"sketch": sketch, "curve": wire}, "name": name}));
+        let p = plane(&s, name);
+        assert!(near(p.normal(), Vec3::Z) && near(p.x, Vec3::X), "{name}: {p:?}");
+    }
+    let refused = s.execute("construct.plane.on_curve", &json!({"curve": {"sketch": sketch, "curve": stroke}})).unwrap_err().to_string();
+    assert!(refused.contains("a brush stroke has no exact curve"), "{ink}: {refused}");
+}
+
 #[test]
 fn plane_through_a_curve_refuses_a_straight_edge_and_a_curve_in_no_one_plane() {
     let mut s = part();

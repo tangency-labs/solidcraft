@@ -2291,7 +2291,7 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
 
 /// The plane that holds the whole of a picked edge or sketch curve, proved on its exact curves
 /// ([`kernel::datum::plane_of_curves`]). Its origin is the centre of a circle, arc or ellipse; a
-/// curve drawn on its sketch's plane keeps that plane's directions, so it faces as the sketch does.
+/// curve drawn along its sketch's plane keeps that plane's directions, so it faces as the sketch does.
 fn plane_on_curve(ctx: &Ctx, g: &GeoRef) -> Result<Plane> {
     let curves: Vec<Curve> = match g {
         GeoRef::Edge { at, name } => {
@@ -2302,7 +2302,20 @@ fn plane_on_curve(ctx: &Ctx, g: &GeoRef) -> Result<Plane> {
                 (curve, _) => curve,
             }]
         }
-        GeoRef::SketchCurve { sketch, curve } => sketch_curves(ctx.st, *sketch, curve)?.into_iter().map(|(curve, _)| curve).collect(),
+        GeoRef::SketchCurve { sketch, curve } => {
+            let ss = ctx.st.sketch(*sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+            let (pieces, why) = read_sketch_curve(ss, curve)?;
+            match why {
+                Some(NotExact::Points) => {
+                    return Err(bad("the curve is known only as points (projected onto a face, or an iso curve): pick an edge or a drawn curve"));
+                }
+                Some(NotExact::Brush) => return Err(bad("a brush stroke has no exact curve to find a plane from: pick a drawn curve")),
+                // A flat sketch's curve lies in its sketch's plane, whatever its degree. The others
+                // are refused below, or have no curve to read.
+                None | Some(NotExact::Degree | NotExact::Intersection | NotExact::Missing) => {}
+            }
+            pieces.into_iter().map(|(curve, _)| curve).collect()
+        }
         _ => return Err(bad("pick a bent edge or sketch curve")),
     };
     if let [Curve::Line { .. }] = curves.as_slice() {
@@ -2324,7 +2337,16 @@ fn plane_on_curve(ctx: &Ctx, g: &GeoRef) -> Result<Plane> {
         solidcraft_sketch::CurveKind::Ellipse { c, .. } => Some(ss.plane.to_world(ss.sketch.point(c)?)),
         _ => None,
     });
-    let facing = drawn_on.map_or(found, |(ss, _)| ss.plane);
+    // A 3D sketch curve faces as its sketch does where it lies along the sketch's plane.
+    let along_sketch = match g {
+        GeoRef::SketchCurve { sketch, .. } => ctx
+            .st
+            .sketch(*sketch)
+            .map(|ss| ss.plane)
+            .filter(|plane| cad_geom::affine::directions_parallel(plane.normal().into(), found.normal().into(), 1e-6)),
+        _ => None,
+    };
+    let facing = drawn_on.map(|(ss, _)| ss.plane).or(along_sketch).unwrap_or(found);
     let centre = |c: &Curve| match c {
         Curve::Circle { frame, .. } | Curve::Ellipse { frame, .. } => Some(frame.origin),
         _ => None,
