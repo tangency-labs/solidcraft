@@ -759,6 +759,73 @@ fn screw_sweep_meets_a_coaxial_cylinder_along_exact_helices() {
     );
 }
 
+/// A coil whose section is one closed cubic spline with its first span straight along the
+/// wall of a rod of radius 11 (#37418), coiled about the rod's axis at pitch 4 and bulging
+/// 1.5 into the rod (`s = -1`) or out of it (`s = 1`), at radius 11 + s x and height z: the
+/// straight span (0, 0) to (0, 1), then the cubics (0, 1) (0, 1.6) (1.5, 1.6) (1.5, 0.5) and
+/// (1.5, 0.5) (1.5, -0.6) (0, -0.6) (0, 0) in (x, z).
+///
+/// By hand: round the section, its area is `A = -∮ x dz` and its moment about the wall
+/// `M = -∮ x²/2 dz`; the straight span has x = 0. On the first cubic x = 1.5 (3t² - 2t³) and
+/// dz/dt = 1.8 - 3.6t - 1.5t², so ∫ x dz = 1.5 (-0.76) and ∫ x²/2 dz = 1.125 (-1481/2100).
+/// The second is its mirror in z = 0.5. So A = 2.28 and M = 2.25 · 1481/2100. A coil of
+/// angle θ that meets no turn of itself holds `θ ∫ r dA = θ (11 A + s M)` (Pappus). The coil
+/// outside the rod only touches it along the wall, and the coil inside lies within it.
+#[test]
+fn a_coil_of_a_spline_section_lying_along_a_rod_is_joined_and_cut() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let section = |s: f64| {
+        let x = [0.0, 0.0, 0.0, 0.0, 0.0, 1.5, 1.5, 1.5, 0.0, 0.0];
+        let z = [
+            0.0,
+            1.0 / 3.0,
+            2.0 / 3.0,
+            1.0,
+            1.6,
+            1.6,
+            0.5,
+            -0.6,
+            -0.6,
+            0.0,
+        ];
+        [Curve::Nurbs {
+            degree: 3,
+            points: x
+                .iter()
+                .zip(z)
+                .map(|(x, z)| [11.0 + s * x, 0.0, z, 1.0])
+                .collect(),
+            knots: vec![
+                0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0,
+            ],
+        }]
+    };
+    let (area, moment) = (2.28, 2.25 * 1481.0 / 2100.0);
+    let rod = PI * 121.0 * 8.0;
+    for turns in [0.2, 0.9] {
+        for (s, op) in [
+            (-1.0, BooleanOp::Subtract),
+            (-1.0, BooleanOp::Intersect),
+            (1.0, BooleanOp::Union),
+        ] {
+            let coil = screw_sweep(&section(s), [0.0; 3], Z, 4.0, turns, None, 1e-5).unwrap();
+            let held = TAU * turns * (11.0 * area + s * moment);
+            let want = match op {
+                BooleanOp::Subtract => rod - held,
+                BooleanOp::Intersect => held,
+                BooleanOp::Union => rod + held,
+            };
+            let body = solidcore_ops::make_cylinder([0.0, 0.0, -1.5], 11.0, 8.0).unwrap();
+            let got = boolean(body, coil, op).unwrap().unwrap();
+            let got = got.volume(1e-9).unwrap();
+            assert!(
+                rel(got, want) < 1e-6,
+                "{turns} {s} {op:?}: {got}, want {want}"
+            );
+        }
+    }
+}
+
 /// `a` and `b` combined by `op` as the application combines them: a contact read one way is read
 /// the other way where the check refuses the result.
 fn settled(
@@ -886,9 +953,8 @@ fn whole_turns_of_a_coil_that_touches_a_rod_from_inside_are_cut_out_of_it() {
 /// #36481: a coil whose section is a closed spline with a straight side of length 1 lying along
 /// the rod's wall. The two share a strip, not a line, so the exact helix of a touching contact is
 /// not for them: the answer, a refusal included, is the one the general intersection gives, which
-/// plain `boolean` asks for. This does not say that answer is right: at 0.2 turns the general
-/// intersection misses the strip and the coil is dropped from the cut and the join
-/// (tangency-labs/solidcraft#37418). By hand: the section's area is `A` and its first moment about its straight side
+/// plain `boolean` asks for. That those are right is what
+/// [`a_coil_of_a_spline_section_lying_along_a_rod_is_joined_and_cut`] checks. By hand: the section's area is `A` and its first moment about its straight side
 /// `S` (Green's theorem over the three cubics), and Pappus gives the coil
 /// `2 pi turns (11 A -+ S)`.
 #[test]
@@ -3036,6 +3102,36 @@ fn a_loft_square_at_one_end_through_three_stacked_circles_is_the_cylinder() {
     assert!(rel(b.volume(1e-8).unwrap(), 25.0 * PI * 12.0) < 1e-9);
     let b = lofted(&[ring(0.0), ring(5.0), ring(12.0)], [square_end(1.0); 2]);
     assert!(rel(b.volume(1e-8).unwrap(), 25.0 * PI * 12.0) < 1e-9);
+}
+
+/// A loft square at both ends between circles of two radii has a crease of a few degrees along
+/// each of its circles' quarter points: the points between them leave faster. A plate across it is
+/// cut by it and joined to it all the same, and the join is larger than the cut by the loft.
+#[test]
+fn a_loft_square_at_both_ends_between_two_circles_cuts_and_joins_a_plate() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let ring = |z: f64, r: f64| vec![circle([0.0, 0.0, z], Z, [1.0, 0.0, 0.0], r)];
+    for [low, high, height] in [
+        [2.0, 4.5, 3.0],
+        [2.0, 6.0, 5.5],
+        [3.0, 1.0, 3.0],
+        [4.0, 1.5, 3.0],
+    ] {
+        let loft = || lofted(&[ring(0.0, low), ring(height, high)], [square_end(1.0); 2]);
+        let plate = || make_box([-30.0, -30.0, 1.0], [60.0, 60.0, 1.6]).unwrap();
+        let volume = |op| {
+            let made = boolean(plate(), loft(), op).unwrap().unwrap();
+            let report = made.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{low} to {high}: {}", report.text);
+            made.volume(1e-8).unwrap()
+        };
+        let (cut, join) = (volume(BooleanOp::Subtract), volume(BooleanOp::Union));
+        let own = loft().volume(1e-8).unwrap();
+        assert!(
+            (join - cut - own).abs() < 1e-4,
+            "{low} to {high}: {join} - {cut} is not {own}"
+        );
+    }
 }
 
 /// Sections with a hole: the outline and the hole leave square to the plane alike, so two
@@ -7359,4 +7455,54 @@ fn loft_piece_parts_of_different_degrees_join_into_one_curve() {
     let mut breaks = knots.clone();
     breaks.dedup();
     assert_eq!(breaks.len(), 4, "{knots:?}");
+}
+
+/// #36318: a side of a closed profile that is a cubic spline of 200 control points along a
+/// straight line, one of them raised `h`: extruded, the wall follows the narrow bump. It came
+/// out as a plane, the bump lost, with nothing said. A control point raised `h` adds the area
+/// `h` times its basis function's integral, the span of its knots over 4 (`4 s / 4 = s` for
+/// knots `s` apart), so the volume grows by `h s` times the height.
+#[test]
+fn a_narrow_bump_in_a_straight_spline_side_is_extruded() {
+    rig_fixes();
+    let (n, length, height) = (200_usize, 8.0, 10.0);
+    let last = n - 3;
+    let step = length / last as f64;
+    let mut knots = vec![0.0; 3];
+    // (`length * i / last`, not `step * i`, whose last is not `length` to the bit)
+    knots.extend((0..=last).map(|i| length * i as f64 / last as f64));
+    knots.extend([length; 3]);
+    for h in [0.0, 0.3, 0.03] {
+        let points = (0..n)
+            .map(|i| {
+                let x = (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0;
+                [x, if i == 71 { h } else { 0.0 }, 0.0, 1.0]
+            })
+            .collect();
+        let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+        let profile = [
+            Curve::Nurbs {
+                degree: 3,
+                points,
+                knots: knots.clone(),
+            },
+            line([length, 0.0, 0.0], [length, -4.0, 0.0]),
+            line([length, -4.0, 0.0], [0.0, -4.0, 0.0]),
+            line([0.0, -4.0, 0.0], [0.0; 3]),
+        ];
+        let b = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            height,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{h}");
+        assert_eq!(b.counts().unwrap()[0], 6, "{h}");
+        let want = (length * 4.0 + h * step) * height;
+        let got = b.volume(1e-10).unwrap();
+        assert!((got - want).abs() < 1e-7, "{h}: {got}, not {want}");
+    }
 }
