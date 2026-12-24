@@ -17525,6 +17525,27 @@ fn issue_35000_shallow_groove_cut_matches_at_origin_and_far() {
     }
 }
 
+/// #35000 review (Script 2): a 10 × 8 × 6 box cut 0.0000118 mm deep by a radius-4 cylinder
+/// tangent to both Y walls must still build cleanly with exact volume `480 - π·16·0.0000118`
+/// (`479.999407 mm³`).
+#[test]
+fn issue_35000_tangent_cylinder_shallow_cut_keeps_exact_volume() {
+    all_fixes();
+    let block = make_box([0.0, 0.0, 0.0], [10.0, 8.0, 6.0]).unwrap();
+    let cyl = solidcore_ops::make_cylinder([5.0, 4.0, 5.999_988_2], 4.0, 3.0).unwrap();
+    let res = boolean(block, cyl, BooleanOp::Subtract)
+        .unwrap_or_else(|e| panic!("tangent cylinder shallow cut refused: {e:?}"))
+        .expect("cut must not be empty");
+    let report = res.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "invalid body: {}", report.text);
+    let want = 480.0 - PI * 16.0 * 0.000_011_8;
+    let got = res.volume(1e-9).unwrap();
+    assert!(
+        (got - want).abs() <= 1e-5,
+        "volume {got:.6} vs expected {want:.6}"
+    );
+}
+
 /// #32208: a cone (base radius 15, height 20, apex up) whose apex sits 0.00002 or 0.00005 inside
 /// a block's underside, joined to or intersected with the block, at sizes 1 and 1000. The
 /// underside cuts the cone in a circle of radius 15/20 times the depth (1.5e-5 at 0.00002),

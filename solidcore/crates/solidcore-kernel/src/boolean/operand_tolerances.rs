@@ -166,6 +166,56 @@ fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Re
     Ok(smallest)
 }
 
+/// Distinct parallel analytic supports introduce a feature even when neither
+/// operand has a short edge (a plane just inside a block is the simplest case).
+/// Use a lower bound on their separation, excluding supports already coincident
+/// at their declared tolerances. Resolving rounding alone would turn tolerated
+/// offsets at a curved seam into artificial sliver features.
+fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
+    let mut smallest = f64::INFINITY;
+    for fa in a.faces().ids() {
+        k.check_cancelled("boolean::operand_tolerances::distinct_parallel_planes")?;
+        let Some(SurfaceKind::Plane(pa)) = a.face(fa)?.surface.as_ref().map(Surface::kind) else {
+            continue;
+        };
+        let ap = pa.position();
+        let n = ap.z_axis();
+        let len = n.length();
+        if !(len.is_finite() && len > 0.0) {
+            continue;
+        }
+        for fb in b.faces().ids() {
+            let Some(SurfaceKind::Plane(pb)) = b.face(fb)?.surface.as_ref().map(Surface::kind)
+            else {
+                continue;
+            };
+            let bp = pb.position();
+            // Only exactly parallel stored normals: near-parallel planes can
+            // intersect, so their origin offset is not a separation bound.
+            if n.cross(bp.z_axis()).length() != 0.0 {
+                continue;
+            }
+            let delta = bp.origin() - ap.origin();
+            let gap = delta.dot(n).abs() / len;
+            // Three subtractions, three products, two additions and division;
+            // gamma(12) also covers normal length and the final subtraction.
+            let round = gamma(12) * (ap.origin().length() + bp.origin().length()) + UNDERFLOW_ROOT;
+            let separation = gap - round;
+            // An offset inside either face's declared coincidence reach is
+            // already one place, not a feature to resolve more finely. In
+            // particular, tightening to a fraction of such an offset would
+            // invalidate the absorbed vertex balls used at curved seams.
+            let size = ap.origin().length().max(bp.origin().length());
+            let coincidence =
+                coincidence_reach_3d(k, a.face(fa)?.tolerance, b.face(fb)?.tolerance, size);
+            if separation > coincidence {
+                smallest = smallest.min(separation);
+            }
+        }
+    }
+    Ok(smallest)
+}
+
 type CircularRims = BTreeMap<[u64; 3], Vec<(RadialSupport, Point3, f64)>>;
 const OP_DISTINCT_RIMS: &str = "boolean::operand_tolerances::distinct_circular_rims";
 const OP_DISTINCT_PLANES: &str = "boolean::operand_tolerances::distinct_parallel_planes";
@@ -321,13 +371,13 @@ fn planar_faces(k: &Kernel, body: &Brep) -> Result<Vec<PlanarFace>> {
     Ok(out)
 }
 
-/// Two overlapping parallel planar faces separated by more than their coincidence reach
+/// Two overlapping near-parallel planar faces separated by more than their coincidence reach
 /// (`coincidence_reach_3d`) but still inside the summed imprint search band (`tol_a + tol_b`
 /// plus copy rounding) can be merged as coincident at the origin while cutting cleanly far
 /// from it due to IEEE-754 rounding across `2 * tol` (SolidCraft #35000). Lower the working
 /// zone only for a separation proved strictly past the coincidence reach and within that
 /// summed band, keeping contacts within the coincidence reach unchanged.
-fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
+fn parallel_supports(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     let mut smallest = f64::INFINITY;
     let a_planes = planar_faces(k, a)?;
     if a_planes.is_empty() {
@@ -386,11 +436,20 @@ fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     Ok(smallest)
 }
 
-fn resolve_distinct_corner_feet(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+fn resolve_distinct_corner_feet(
+    k: &mut Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+    include_parallel_supports: bool,
+) -> Result<()> {
     let zone = a.tolerance().min(b.tolerance());
     let first = distinct_corner_feet(k, a, &Balls::of(b)?, zone)?;
     let second = distinct_corner_feet(k, b, &Balls::of(a)?, zone)?;
-    let planes = distinct_parallel_planes(k, a, b)?;
+    let planes = if include_parallel_supports {
+        distinct_parallel_planes(k, a, b)?.min(parallel_supports(k, a, b)?)
+    } else {
+        distinct_parallel_planes(k, a, b)?
+    };
     tighten_for_clearance(k, a, b, first.min(second).min(planes))
 }
 
@@ -459,8 +518,60 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
 /// # Errors
 /// Those of the topology walks, tolerance checks and squeezes.
 pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+    matched_tolerances_inner(k, a, b, true)
+}
+
+/// Like [`matched_tolerances`], but omits [`parallel_supports`] (near-parallel overlapping planar
+/// faces within the summed imprint band) so a caller can snapshot the baseline operands before
+/// applying [`tighten_for_parallel_supports`] and fall back if tightening refuses a boolean
+/// (#35000).
+///
+/// # Errors
+/// Those of [`matched_tolerances`].
+pub fn matched_tolerances_without_parallel_supports(
+    k: &mut Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+) -> Result<()> {
+    matched_tolerances_inner(k, a, b, false)
+}
+
+/// Whether [`parallel_supports`] wants a zone tolerance strictly finer than `a` or `b` currently
+/// carry, without modifying either operand.
+///
+/// # Errors
+/// Those of the planar face and bounding-box walks.
+pub fn parallel_supports_tightens(k: &Kernel, a: &Brep, b: &Brep) -> Result<bool> {
+    let clearance = parallel_supports(k, a, b)?;
+    let need = zone_tolerance(FEATURE_MARGIN * clearance);
+    Ok(need > 0.0 && (need < a.tolerance() || need < b.tolerance()))
+}
+
+/// Apply [`parallel_supports`] tightening to `a` and `b` (followed by vertex-ball squeezing when
+/// either operand's tolerance shrank). Returns `true` iff at least one operand became finer.
+///
+/// # Errors
+/// Those of the planar face walk, tolerance checks, and squeezes.
+pub fn tighten_for_parallel_supports(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<bool> {
+    let before = (a.tolerance(), b.tolerance());
+    let clearance = parallel_supports(k, a, b)?;
+    tighten_for_clearance(k, a, b, clearance)?;
+    let tightened_any = a.tolerance() < before.0 || b.tolerance() < before.1;
+    if tightened_any {
+        squeezed_into_balls(k, b, a)?;
+        squeezed_into_balls(k, a, b)?;
+    }
+    Ok(tightened_any)
+}
+
+fn matched_tolerances_inner(
+    k: &mut Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+    include_parallel_supports: bool,
+) -> Result<()> {
     tightened_to_finer(k, a, b)?;
-    resolve_distinct_corner_feet(k, a, b)?;
+    resolve_distinct_corner_feet(k, a, b, include_parallel_supports)?;
     let rim_clearance = distinct_circular_rims(k, a, b)?;
     tighten_for_clearance(k, a, b, rim_clearance)?;
     squeezed_into_balls(k, b, a)?;
@@ -1231,7 +1342,7 @@ mod tests {
     /// clearance at both the origin and 1 km away; coplanar (`0`), contact-band (`1e-5`),
     /// well-separated (`3e-5`), and horizontally disjoint faces do not trigger tightening.
     #[test]
-    fn distinct_parallel_planes_resolves_sum_band_only_past_coincidence_reach() {
+    fn parallel_supports_resolves_sum_band_only_past_coincidence_reach() {
         use crate::primitive::api_primitives::create_box;
 
         let mut k = Kernel::default();
@@ -1252,7 +1363,7 @@ mod tests {
                     52.0,
                 )
                 .unwrap();
-                let clearance = distinct_parallel_planes(&k, &block, &tool).unwrap();
+                let clearance = parallel_supports(&k, &block, &tool).unwrap();
                 if triggers {
                     assert!(
                         clearance.is_finite() && (clearance - d).abs() < 1e-7,
@@ -1274,7 +1385,7 @@ mod tests {
                 52.0,
             )
             .unwrap();
-            assert!(distinct_parallel_planes(&k, &block, &disjoint)
+            assert!(parallel_supports(&k, &block, &disjoint)
                 .unwrap()
                 .is_infinite());
         }
