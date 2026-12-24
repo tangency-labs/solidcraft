@@ -32,11 +32,6 @@ struct SurfaceState {
     alpha_mode: wgpu::CompositeAlphaMode,
     width: u32,
     height: u32,
-    /// SolidCraft: the window's size in pixels, which `width`/`height` may be clamped down from.
-    requested: (u32, u32),
-    /// SolidCraft: `width / requested.0` (1 unless clamped); egui is drawn at this scale so the
-    /// whole window still fits in the smaller surface.
-    scale: f32,
     resizing: bool,
 
     /// See [`Painter::set_present_with_transaction`].
@@ -393,7 +388,8 @@ impl Painter {
             return Ok(());
         };
         let SurfaceState {
-            requested,
+            width,
+            height,
             resizing,
             transparent,
             present_with_transaction,
@@ -409,8 +405,8 @@ impl Painter {
             surface,
             topmost_visual,
             viewport_id,
-            requested.0,
-            requested.1,
+            width,
+            height,
             resizing,
             transparent,
         );
@@ -634,8 +630,6 @@ impl Painter {
                 transparent,
                 width,
                 height,
-                requested: (width, height),
-                scale: 1.0,
                 alpha_mode,
                 resizing,
                 present_with_transaction: false,
@@ -673,32 +667,14 @@ impl Painter {
     ) {
         profiling::function_scope!();
 
-        // SolidCraft: no unwraps, and a window larger than the device's largest texture (a
-        // transient size while a window moves between monitors of different scale, or a window
-        // spanning several monitors) gets a surface clamped to it instead of a validation panic.
-        let (Some(render_state), Some(surface_state)) = (
-            self.render_state.as_ref(),
-            self.surfaces.get_mut(&viewport_id),
-        ) else {
-            log::warn!("Resize before the surface and render state exist; ignored");
-            return;
-        };
+        let width = width_in_pixels.get();
+        let height = height_in_pixels.get();
 
-        let max_side = render_state.device.limits().max_texture_dimension_2d;
-        let requested = (width_in_pixels.get(), height_in_pixels.get());
-        let (width, height, scale) = crate::clamp_surface_extent(requested.0, requested.1, max_side);
-        if scale < 1.0 {
-            log::warn!(
-                "Window of {}x{} pixels is larger than the largest texture ({max_side}); drawing at {width}x{height}",
-                requested.0,
-                requested.1
-            );
-        }
+        let render_state = self.render_state.as_ref().unwrap();
+        let surface_state = self.surfaces.get_mut(&viewport_id).unwrap();
 
         surface_state.width = width;
         surface_state.height = height;
-        surface_state.requested = requested;
-        surface_state.scale = scale;
 
         Self::configure_surface(surface_state, render_state, &self.config.surface);
 
@@ -869,25 +845,50 @@ impl Painter {
         let Some(render_state) = self.render_state.as_mut() else {
             return vsync_sec;
         };
-        if let Some(effect) = &render_state.renderer.read().frame_compositor {
-            effect.begin_viewport(viewport_id.0.value());
-        }
 
         let mut render_queue_guard = RendererQueueGuard {
             queue: &render_state.queue,
             commands_submitted: false,
         };
-        // SolidCraft: a minimized native window may retain a clamped 1x1 surface.
-        if let Some(effect) = &render_state.renderer.read().frame_compositor {
-            let extent = window.inner_size();
-            if extent.width == 0 || extent.height == 0 {
-                effect.suspend();
-                return vsync_sec;
-            }
-        }
 
         let Some(surface_state) = self.surfaces.get_mut(&viewport_id) else {
             return vsync_sec;
+        };
+
+        let mut encoder =
+            render_state
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("encoder"),
+                });
+
+        // Upload all resources for the GPU.
+        let screen_descriptor = renderer::ScreenDescriptor {
+            size_in_pixels: [surface_state.width, surface_state.height],
+            pixels_per_point,
+        };
+
+        let user_cmd_bufs = {
+            let mut renderer = render_state.renderer.write();
+            #[expect(clippy::iter_over_hash_type)] // Order doesn't matter here
+            for (id, image_deltas) in textures_delta.set.drain() {
+                for image_delta in image_deltas {
+                    renderer.update_texture(
+                        &render_state.device,
+                        &render_state.queue,
+                        id,
+                        &image_delta,
+                    );
+                }
+            }
+
+            renderer.update_buffers(
+                &render_state.device,
+                &render_state.queue,
+                &mut encoder,
+                clipped_primitives,
+                &screen_descriptor,
+            )
         };
 
         if surface_state.needs_reconfigure {
@@ -935,46 +936,6 @@ impl Painter {
                 }
                 None
             }
-        };
-        // SolidCraft: acquire the drawable before preparing callbacks. Preparation can
-        // cache GPU resources whose initialization is recorded into `encoder` (such as
-        // the viewport's tessellated vertices). If acquisition skips this frame, dropping
-        // that encoder leaves the cached resources uninitialized on every later frame.
-        let mut encoder =
-            render_state
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("encoder"),
-                });
-
-        // Upload all resources for the GPU.
-        // SolidCraft: a clamped surface draws the whole window at a smaller scale.
-        let screen_descriptor = renderer::ScreenDescriptor {
-            size_in_pixels: [surface_state.width, surface_state.height],
-            pixels_per_point: pixels_per_point * surface_state.scale,
-        };
-
-        let user_cmd_bufs = {
-            let mut renderer = render_state.renderer.write();
-            #[expect(clippy::iter_over_hash_type)] // Order doesn't matter here
-            for (id, image_deltas) in textures_delta.set.drain() {
-                for image_delta in image_deltas {
-                    renderer.update_texture(
-                        &render_state.device,
-                        &render_state.queue,
-                        id,
-                        &image_delta,
-                    );
-                }
-            }
-
-            renderer.update_buffers(
-                &render_state.device,
-                &render_state.queue,
-                &mut encoder,
-                clipped_primitives,
-                &screen_descriptor,
-            )
         };
 
         let mut capture_buffer = None;
@@ -1025,79 +986,62 @@ impl Painter {
                     (texture_view, Some(&target_view))
                 });
 
-            // SolidCraft: the pass owner selects offscreen composition once, never in render's loop.
-            let composed = self.options.msaa_samples == 1
-                && self.options.depth_stencil_format.is_none()
-                && renderer.frame_compositor.as_ref().is_some_and(|effect| {
-                    effect.render(
-                        &renderer,
-                        &mut encoder,
-                        &target_view,
-                        clipped_primitives,
-                        &screen_descriptor,
-                        clear_color,
-                    )
-                });
-            if !composed {
-                let render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("egui_render"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            let render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui_render"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: clear_color[0] as f64,
+                            g: clear_color[1] as f64,
+                            b: clear_color[2] as f64,
+                            a: clear_color[3] as f64,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: self.depth_texture_view.get(&viewport_id).map(|view| {
+                    wgpu::RenderPassDepthStencilAttachment {
                         view,
-                        resolve_target,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: clear_color[0] as f64,
-                                g: clear_color[1] as f64,
-                                b: clear_color[2] as f64,
-                                a: clear_color[3] as f64,
+                        depth_ops: self
+                            .options
+                            .depth_stencil_format
+                            .is_some_and(|depth_stencil_format| {
+                                depth_stencil_format.has_depth_aspect()
+                            })
+                            .then_some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.0),
+                                // It is very unlikely that the depth buffer is needed after egui finished rendering
+                                // so no need to store it. (this can improve performance on tiling GPUs like mobile chips or Apple Silicon)
+                                store: wgpu::StoreOp::Discard,
                             }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                        depth_slice: None,
-                    })],
-                    depth_stencil_attachment: self.depth_texture_view.get(&viewport_id).map(
-                        |view| {
-                            wgpu::RenderPassDepthStencilAttachment {
-                                view,
-                                depth_ops: self
-                                    .options
-                                    .depth_stencil_format
-                                    .is_some_and(|depth_stencil_format| {
-                                        depth_stencil_format.has_depth_aspect()
-                                    })
-                                    .then_some(wgpu::Operations {
-                                        load: wgpu::LoadOp::Clear(1.0),
-                                        // It is very unlikely that the depth buffer is needed after egui finished rendering
-                                        // so no need to store it. (this can improve performance on tiling GPUs like mobile chips or Apple Silicon)
-                                        store: wgpu::StoreOp::Discard,
-                                    }),
-                                stencil_ops: self
-                                    .options
-                                    .depth_stencil_format
-                                    .is_some_and(|depth_stencil_format| {
-                                        depth_stencil_format.has_stencil_aspect()
-                                    })
-                                    .then_some(wgpu::Operations {
-                                        load: wgpu::LoadOp::Clear(0),
-                                        store: wgpu::StoreOp::Discard,
-                                    }),
-                            }
-                        },
-                    ),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
+                        stencil_ops: self
+                            .options
+                            .depth_stencil_format
+                            .is_some_and(|depth_stencil_format| {
+                                depth_stencil_format.has_stencil_aspect()
+                            })
+                            .then_some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(0),
+                                store: wgpu::StoreOp::Discard,
+                            }),
+                    }
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
 
-                // Forgetting the pass' lifetime means that we are no longer compile-time protected from
-                // runtime errors caused by accessing the parent encoder before the render pass is dropped.
-                // Since we don't pass it on to the renderer, we should be perfectly safe against this mistake here!
-                renderer.render(
-                    &mut render_pass.forget_lifetime(),
-                    clipped_primitives,
-                    &screen_descriptor,
-                );
-            }
+            // Forgetting the pass' lifetime means that we are no longer compile-time protected from
+            // runtime errors caused by accessing the parent encoder before the render pass is dropped.
+            // Since we don't pass it on to the renderer, we should be perfectly safe against this mistake here!
+            renderer.render(
+                &mut render_pass.forget_lifetime(),
+                clipped_primitives,
+                &screen_descriptor,
+            );
 
             if capture && let Some(capture_state) = &mut self.screen_capture_state {
                 capture_buffer = Some(capture_state.copy_textures(
@@ -1127,10 +1071,6 @@ impl Painter {
 
         // Ensure that the queue guard does not do unnecessary work when dropped
         render_queue_guard.commands_submitted = true;
-        // SolidCraft: caches become valid only after the producer encoder was submitted.
-        if let Some(effect) = &render_state.renderer.read().frame_compositor {
-            effect.submitted();
-        }
 
         // Free textures marked for destruction **after** queue submit since they might still be used in the current frame.
         // Calling `wgpu::Texture::destroy` on a texture that is still in use would invalidate the command buffer(s) it is used in.
