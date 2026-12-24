@@ -632,9 +632,9 @@ jobs:
               echo "checks:refresh added: fresh fast checks of this head, no carried result."
             elif [ "$full_run" = true ]; then
               # full-ci again on a head that passed, or on a clean merge of main into one, runs nothing a
-              # second time. A rebased or reworded commit with the same files does run: the merge tooling
-              # reads a commit's own checks and cannot see that kind of carry.
-              carried=$(merge_state --not-by-tree | sed -n 's/^carried=//p')
+              # second time. Two rare heads do run, because the merge tooling cannot see their carry: a rebased
+              # or reworded commit with the same files, and a merge of main that got fast checks of its own.
+              carried=$(merge_state --full-ci | sed -n 's/^carried=//p')
             else
               carried=$(merge_state | sed -n 's/^carried=//p')
             fi

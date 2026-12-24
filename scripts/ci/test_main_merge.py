@@ -230,16 +230,56 @@ class Reuse(unittest.TestCase):
         self.chain = []
         # this very commit passed
         self.fake({"/jobs": jobs, "runs?head_sha=new": {"workflow_runs": [run]}})
-        self.assertEqual(self.carried("--not-by-tree"), "carried=u5")
+        self.assertEqual(self.carried("--full-ci"), "carried=u5")
         # it merges main into a commit that passed
         self.chain = ["old"]
         self.fake({"/jobs": jobs, "runs?head_sha=old": {"workflow_runs": [run]}})
-        self.assertEqual(self.carried("--not-by-tree"), "carried=u5")
+        self.assertEqual(self.carried("--full-ci"), "carried=u5")
         # another commit with the same files passed: a push carries it, full-ci does not
         self.chain = []
         self.fake({"/jobs": jobs, "runs?head_sha=old": {"workflow_runs": [run]}, "runs?branch=x": {"workflow_runs": [run]}})
         self.assertEqual(self.carried(), "carried=u5")
-        self.assertEqual(self.carried("--not-by-tree"), "carried=")
+        self.assertEqual(self.carried("--full-ci"), "carried=")
+
+    def merged_head(self, clippy, conclusion="success"):
+        """A merge of main into `old`, which passed in full; the merge's own run had `clippy` and no tests."""
+        old = {"id": 5, "pull_requests": [{"number": 7}], "html_url": "u5"}
+        new = {"id": 6, "pull_requests": [{"number": 7}], "html_url": "u6", "conclusion": conclusion}
+        own = {"jobs": [{"name": "Native Linux Clippy", "conclusion": clippy}, {"name": "Native Linux tests", "conclusion": "skipped"}]}
+        self.chain = ["old"]
+        def get(url, token):
+            if "runs/6/jobs" in url:
+                return own
+            if "runs/5/jobs" in url:
+                return {"jobs": [{"name": "Native Linux tests", "conclusion": "success"}]}
+            if "head_sha=old" in url:
+                return {"workflow_runs": [old]}
+            if "head_sha=new" in url and (conclusion == "success" or "status=success" not in url):
+                return {"workflow_runs": [new]}
+            return {}
+        main_merge.get = get
+
+    def test_full_ci_on_a_merge_that_carried_at_the_push_carries_again(self):
+        self.merged_head(clippy="skipped")
+        self.assertEqual(self.carried("--full-ci"), "carried=u5")
+
+    def test_full_ci_runs_a_merge_with_fast_checks_of_its_own(self):
+        # checks:refresh was added, or the push could not read the earlier pass (an API error, see below):
+        # either way Clippy passed on the merge itself and its tests were skipped.
+        self.merged_head(clippy="success")
+        self.assertEqual(self.carried("--full-ci"), "carried=")
+        self.assertEqual(self.carried(), "carried=u5")
+        # also when another job of that run failed
+        self.merged_head(clippy="success", conclusion="failure")
+        self.assertEqual(self.carried("--full-ci"), "carried=")
+
+    def test_an_api_error_carries_nothing(self):
+        self.chain = ["old"]
+        def get(url, token):
+            raise OSError("HTTP Error 502")
+        main_merge.get = get
+        self.assertEqual(self.carried(), "carried=")
+        self.assertEqual(self.carried("--full-ci"), "carried=")
 
 
 if __name__ == "__main__":

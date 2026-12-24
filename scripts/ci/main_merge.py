@@ -30,8 +30,10 @@ result after it lands. Any doubt (an error, an API failure, an unexpected shape)
 `carried=` and nothing is carried.
 
 With --linted it prints `linted=<url>` instead: the run in which this very commit passed Clippy, so
-adding approved-for-ci again need not lint it a second time. With --not-by-tree another commit with
-the same tree is no reason to carry (ci.yml's full-ci); the other reasons still are. Reads GH_TOKEN from the environment for the API.
+adding approved-for-ci again need not lint it a second time. With --full-ci (the
+label full-ci was added) a pass of another commit counts only where the merge tooling can see it too:
+not for another commit with the same tree, and not for a merge of main on which Clippy passed by
+itself, whose skipped tests then read as tests still due. Reads GH_TOKEN from the environment for the API.
 """
 import argparse
 import json
@@ -110,9 +112,10 @@ def same_pull_request(run, pr, head_repo, head_ref):
     return (run.get("head_repository") or {}).get("full_name") == head_repo and run.get("head_branch") == head_ref
 
 
-def passing_run(repo, sha, token, pr, head_repo, head_ref, job=SHARD_PREFIX):
-    """URL of a successful ci.yml run of this pull request at `sha` whose test shards (or `job`) all passed."""
-    runs = get(f"{API}/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=pull_request&status=success&per_page=10", token)
+def passing_run(repo, sha, token, pr, head_repo, head_ref, job=SHARD_PREFIX, status="&status=success"):
+    """URL of a successful ci.yml run of this pull request at `sha` whose test shards (or `job`) all passed.
+    With status="" the run itself need not have passed."""
+    runs = get(f"{API}/repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=pull_request{status}&per_page=10", token)
     for run in runs.get("workflow_runs", []):
         if not same_pull_request(run, pr, head_repo, head_ref):
             continue
@@ -180,7 +183,7 @@ def main():
     ap.add_argument("--run-id", default="")
     ap.add_argument("--attempt", type=int, default=1)
     ap.add_argument("--linted", action="store_true")
-    ap.add_argument("--not-by-tree", action="store_true")
+    ap.add_argument("--full-ci", action="store_true")
     a = ap.parse_args()
     if a.linted:
         linted = ""
@@ -202,11 +205,14 @@ def main():
             carried = passing_run(a.repo, a.head, token, a.pr, a.head_repo, a.head_ref)
             if carried:
                 print(f"{a.head} already passed: {carried}", file=sys.stderr)
-        if token and not carried and not a.not_by_tree:
+        if token and not carried and not a.full_ci:
             sha, carried = same_tree_run(a.repo, a.head, token, a.pr, a.head_repo, a.head_ref)
             if carried:
                 print(f"{a.head} has the tree of {sha}, which passed: {carried}", file=sys.stderr)
-        for change in merge_chain(a.base, a.head) if token and not carried else []:
+        own_lint = token and not carried and a.full_ci and passing_run(a.repo, a.head, token, a.pr, a.head_repo, a.head_ref, LINT_PREFIX, "")
+        if own_lint:
+            print(f"{a.head} passed Clippy by itself, so its tests run too: {own_lint}", file=sys.stderr)
+        for change in merge_chain(a.base, a.head) if token and not carried and not own_lint else []:
             carried = passing_run(a.repo, change, token, a.pr, a.head_repo, a.head_ref)
             if carried:
                 print(f"{a.head} merges main into {change}, which passed: {carried}", file=sys.stderr)
