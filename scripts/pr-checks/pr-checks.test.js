@@ -250,7 +250,8 @@ test('checkDuplicate asks only for the issues the PR closes and judges the menti
   ];
   for (const pageSize of [100, 2]) {
     const f = fakes(me, { pulls, pageSize });
-    const { dups } = await pc.checkDuplicate(f);
+    const { dups, mentions } = await pc.checkDuplicate(f);
+    assert.equal(mentions, 6);
     assert.deepEqual(dups.map((d) => [d.number, d.issues, d.draft]), [[11, [6], true], [16, [5], false]]);
     assert.deepEqual([...new Set(f.asked)], [5, 6]);
     assert.equal(f.failures.length, 1);

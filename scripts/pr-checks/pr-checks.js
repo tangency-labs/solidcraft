@@ -231,7 +231,9 @@ async function checkDuplicate({ github, context, core }) {
   if (!issues.length) return { skipped: 'no closing keyword' };
   const pulls = await pullsMentioning({ github, context, issues, repoFullName });
   const dups = findDuplicates({ number: pull.number, author: pull.user.login, issues, pulls, repoFullName });
-  if (!dups.length) return { dups };
+  // `mentions` is for the log: this PR mentions its own issue, so 0 means GitHub gave no list.
+  const mentions = pulls.length;
+  if (!dups.length) return { dups, mentions };
   const lines = dups.map(
     (d) => `  #${d.number}${d.draft ? ' (draft)' : ''} ${d.title}\n    ${d.url}  (closes ${d.issues.map((n) => '#' + n).join(', ')})`,
   );
@@ -240,7 +242,7 @@ async function checkDuplicate({ github, context, core }) {
       `Close this one or help on that one. If this is not a duplicate (a different fix that happens to name the same issue), ` +
       `change "Fixes" to "Refs" or ask a maintainer to add the \`${SKIP_LABEL}\` label.`,
   );
-  return { dups };
+  return { dups, mentions };
 }
 
 // A picture or video someone can see in the description: not one in a comment, a code block or the
