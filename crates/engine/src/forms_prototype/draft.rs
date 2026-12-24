@@ -213,6 +213,7 @@ impl State {
                 hierarchy: s.hierarchy.clone(),
                 frozen: s.frozen.clone(),
                 result: None,
+                smooth_star_points: false,
             },
             levels: s.levels,
             parts: s.parts.clone(),

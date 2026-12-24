@@ -56,6 +56,7 @@ fn definition(object: &Object, file: &str) -> Definition {
         pipe: None,
         frozen: Default::default(),
         result: None,
+        smooth_star_points: false,
     }
 }
 pub(super) fn import(s: &mut Session, p: &Value) -> Result<Value> {

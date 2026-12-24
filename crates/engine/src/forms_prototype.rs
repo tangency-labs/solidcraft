@@ -392,6 +392,7 @@ impl Form {
                 matching: None,
                 frozen: Default::default(),
                 result: None,
+                smooth_star_points: true,
             },
             levels,
             None,
@@ -400,8 +401,20 @@ impl Form {
     pub fn from_definition(definition: crate::doc::forms::Definition, levels: usize, editing_feature: Option<u64>) -> Result<Self> {
         crate::doc::forms::validate_frozen(&definition)?;
         crate::doc::forms::validate_frozen_controls(&definition)?;
-        let crate::doc::forms::Definition { imported, pipe, profile, matching, placement, cage, parameters, symmetry, hierarchy, frozen, result } =
-            definition;
+        let crate::doc::forms::Definition {
+            imported,
+            pipe,
+            profile,
+            matching,
+            placement,
+            cage,
+            parameters,
+            symmetry,
+            hierarchy,
+            frozen,
+            result,
+            smooth_star_points: _,
+        } = definition;
         if symmetry.is_some() && hierarchy.as_ref().is_some_and(|h| h.has_trim_wall()) {
             return Err(error("trim walls require symmetry off"));
         }
@@ -522,7 +535,9 @@ impl Form {
             hierarchy: self.hierarchy.clone(),
             frozen: self.frozen.clone(),
             result: self.result,
+            smooth_star_points: false,
         }
+        .with_smooth_star_points()
     }
     pub fn apply_matching(&mut self, definition: crate::doc::forms::Definition, report: solidcraft_feature_forms::matching::Report) -> Result<()> {
         self.install_matching(definition, report, true)

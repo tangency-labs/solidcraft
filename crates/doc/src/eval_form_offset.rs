@@ -127,6 +127,7 @@ mod tests {
             matching: None,
             frozen: Default::default(),
             result: None,
+            smooth_star_points: false,
         };
         let form =
             FeatureKind::Form { definition: Box::new(definition), tolerance: "0.02 mm".into(), operation: Operation::NewBody, targets: Vec::new() };

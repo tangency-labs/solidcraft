@@ -213,6 +213,7 @@ mod tests {
             matching: None,
             frozen: Default::default(),
             result: None,
+            smooth_star_points: false,
         }
     }
 

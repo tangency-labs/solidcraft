@@ -527,12 +527,19 @@ and are not counted. Two cage faces that share a creased and an uncreased edge
 are not told apart by edge, so all their seams are counted by their kind, as
 are the seams of a sharp cage point (a vertex crease).
 
-Finish fits each patch on its own. At a smooth star point (other than four cage
-edges meet there, none of them creased for good) the patches then meet with
-normals a few degrees apart, and an inward offset gaps there. A Shell with the
+At a smooth star point (other than four cage edges meet there, none of them
+creased for good) Finish gives the patches one tangent plane, so they meet there
+without a kink. Along the seams that end there a kink of up to about 2° can
+remain; a smaller fit tolerance makes it smaller. Where that fit doesn't reach
+the tolerance, and for a Form with refined faces or a Match, Finish fits each
+patch on its own, and the normals at the point can be up to about 20° apart. A
+Form finished by 0.71 or earlier keeps the body it was saved with, fitted that way,
+until it is edited and finished again.
+
+An inward offset needs the seams smoother than that. A Shell with the
 direction Inside, and a Surface Thicken to one side, therefore fit the Form
-again, from its definition, with one tangent plane at each such point. They
-offset that fit under the body's own face and edge names. Both fits lie within
+again, from its definition, with more samples and one tangent plane at each such
+point. They offset that fit under the body's own face and edge names. Both fits lie within
 the Form's tolerance of the subdivision surface, so the outside of the wall can
 differ from the Form's body by a little: 0.018 mm was measured at a tolerance of
 0.02 mm. The Form itself stays as Finish fitted it, whatever comes after it.

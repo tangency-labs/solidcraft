@@ -209,6 +209,7 @@ impl Profile {
                 patch_roots: roots.unwrap_or_else(|| vec![0; patch.face_count()]),
                 root_surfaces: 1,
                 trimmed_roots: true,
+                shared_star_planes: false,
                 solid: false,
             },
             patch,

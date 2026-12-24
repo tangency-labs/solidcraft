@@ -464,6 +464,7 @@ fn surface_with_mode(s: &mut Session, p: &Value, retained: bool) -> Result<Value
         symmetry: None,
         frozen: Default::default(),
         result: None,
+        smooth_star_points: false,
     };
     if let Some(current) = &s.forms_prototype
         && let (Some(old), Some(next)) = (&current.profile, &definition.profile)
@@ -1004,7 +1005,7 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
         .or_else(|| form.finish_options.tolerance.as_ref().map(|text| text.clone().into()))
         .unwrap_or_else(|| previous.as_ref().map_or_else(|| crate::forms_prototype::DEFAULT_FINISH_TOLERANCE.into(), |p| p.0.clone()));
     let kind = crate::doc::FeatureKind::Form {
-        definition: Box::new(definition),
+        definition: Box::new(definition.settle_star_points(tolerance)?),
         tolerance: fit_tolerance.clone(),
         operation,
         targets: if p.get("targets").is_none() {
@@ -1050,7 +1051,7 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
     let mut made = Vec::new();
     for part in parts.values() {
         let kind = crate::doc::FeatureKind::Form {
-            definition: Box::new(part.definition.as_ref().clone()),
+            definition: Box::new(part.definition.as_ref().clone().settle_star_points(tolerance)?),
             tolerance: fit_tolerance.clone(),
             operation: crate::doc::Operation::NewBody,
             targets: Vec::new(),
@@ -4215,6 +4216,7 @@ mod tests {
             symmetry: None,
             frozen: Default::default(),
             result: None,
+            smooth_star_points: false,
         }
     }
     #[test]
@@ -4416,6 +4418,7 @@ mod tests {
                 matching: None,
                 frozen: Default::default(),
                 result: None,
+                smooth_star_points: false,
             };
             s.forms_prototype = Some(Box::new(crate::forms_prototype::Form::from_definition(definition, 2, None).unwrap()));
             s.execute("form.prototype.commit", &json!({"name": if lower {"Lower"} else {"Upper"}, "tolerance": 0.05})).unwrap()["feature"]
@@ -5005,6 +5008,7 @@ mod tests {
             matching: None,
             frozen: Default::default(),
             result: None,
+            smooth_star_points: false,
         };
         let mut s = Session {
             forms_prototype: Some(Box::new(crate::forms_prototype::Form::from_definition(definition.clone(), 1, None).unwrap())),
@@ -5059,6 +5063,7 @@ mod tests {
             matching: None,
             frozen: Default::default(),
             result: None,
+            smooth_star_points: false,
         };
         let mut s = Session::new(crate::doc::Document::new("Bridge"));
         s.forms_prototype = Some(Box::new(crate::forms_prototype::Form::from_definition(definition, 1, None).unwrap()));
@@ -6199,6 +6204,7 @@ mod tests {
             symmetry: None,
             frozen: Default::default(),
             result: None,
+            smooth_star_points: false,
         };
         let mut s = Session {
             forms_prototype: Some(Box::new(crate::forms_prototype::Form::from_definition(before.clone(), 1, None).unwrap())),
@@ -7370,6 +7376,7 @@ mod tests {
             placement: Default::default(),
             frozen: Default::default(),
             result: None,
+            smooth_star_points: false,
         };
         s.forms_prototype = Some(Box::new(crate::forms_prototype::Form::from_definition(definition, 0, None).unwrap()));
         s.execute("form.prototype.match", &json!({"body":"RoundSupport","face":top,"edge":[ring[0],ring[1]],"order":order})).unwrap();
