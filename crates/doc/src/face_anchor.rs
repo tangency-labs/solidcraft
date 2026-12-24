@@ -1333,8 +1333,7 @@ impl Document {
                 continue;
             };
             // Along the plane only: the edit may be the one that sets its offset from the face.
-            let off = now.origin - was.origin;
-            let slid = (off - was.normal() * off.dot(was.normal())).len();
+            let slid = cad_geom::vec_geom::line_point_distance(was.origin, was.normal(), now.origin);
             if slid <= 1e-6 && now.x.dist(was.x) <= 1e-9 && now.y.dist(was.y) <= 1e-9 {
                 found.push((feature.id, held));
             }

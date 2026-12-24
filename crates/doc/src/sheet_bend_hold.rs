@@ -6,6 +6,8 @@
 use crate::sheet_surface_convert::{SheetPart, flat_anchors};
 use crate::{ModelBody, ModelState, SurfaceSheet};
 use cad_geom::det::DetMath;
+use cad_geom::loop_lines::foot;
+use cad_geom::rigid::Rigid2;
 use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
 use solidcraft_feature_sheet_metal::{Development, JointKind, Surface};
@@ -40,11 +42,10 @@ impl BendHold {
         if self == now {
             return (coordinates, x_axis);
         }
-        let [a, b] = [self.along, now.along].map(|v| Vec2::new(v[0], v[1]));
-        let (cos, sin) = (a.dot(b), a.cross(b));
-        let turn = |v: [f64; 2]| [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
-        let from = turn([coordinates[0] - self.at[0], coordinates[1] - self.at[1]]);
-        ([now.at[0] + from[0], now.at[1] + from[1]], turn(x_axis))
+        let v = |p: [f64; 2]| Vec2::new(p[0], p[1]);
+        let Some(carry) = Rigid2::onto(v(self.at), v(self.along), v(now.at), v(now.along)) else { return (coordinates, x_axis) };
+        let (at, x) = (carry.point(v(coordinates)), carry.vector(v(x_axis)));
+        ([at.x, at.y], [x.x, x.y])
     }
 }
 
@@ -97,7 +98,7 @@ fn held_in_flat(sheet: &SurfaceSheet, dev: &Development, panel: usize) -> Option
             // roll is held from its own line.
             let next = if matches!(sheet.sheet.panels.get(to.panel)?.surface, Surface::Plane) {
                 let (origin, along) = (place.point(to.origin), place.vector(to.dir));
-                (origin + along * (at.0 - origin).dot(along), along)
+                (foot(at.0, [origin, origin + along])?, along)
             } else {
                 at
             };
