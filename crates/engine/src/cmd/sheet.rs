@@ -1771,6 +1771,14 @@ pub(super) fn typed_rule_units<'a>(
     now: &str,
 ) -> std::result::Result<(String, Vec<(&'static str, String)>), String> {
     use solidcraft_doc::expr::{self, Kind, Value as Quantity};
+    let typed = |k: &str| {
+        self::expr(p, k).is_some_and(|given| before.iter().find(|(name, _)| *name == k).is_none_or(|(_, was)| was.trim() != given.as_str().trim()))
+    };
+    let fields: Vec<_> = fields.into_iter().collect();
+    // A typed value is checked as one typed anywhere else (#37974); one the rule had stays.
+    if let Some((k, why)) = fields.iter().filter(|(k, ..)| typed(k)).find_map(|(k, e, _)| Some((k, expr::thousands_separator(e)?))) {
+        return Err(format!("{k}: {why}"));
+    }
     let design = s.doc.rule_units();
     if now == design {
         return Ok((design, Vec::new()));
@@ -1782,9 +1790,6 @@ pub(super) fn typed_rule_units<'a>(
         } else {
             vals.get(n).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{n}`")))
         }
-    };
-    let typed = |k: &str| {
-        self::expr(p, k).is_some_and(|given| before.iter().find(|(name, _)| *name == k).is_none_or(|(_, was)| was.trim() != given.as_str().trim()))
     };
     let (mut kept, mut retyped) = (Vec::new(), false);
     for (k, e, kind) in fields {
@@ -2255,8 +2260,8 @@ pub(crate) fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, 
     if !beads.is_empty() {
         out["beads"] = Value::Array(beads);
     }
-    // Where stretches of a split edge bend to opposite sides, the blank is cut along their
-    // junction: a cut with no width, from the bend line out, beside the outline.
+    // Cuts with no width, beside the outline: along the junction of stretches of a split edge that
+    // bend to opposite sides, and along the sides of a flange that fills its hole's edge.
     if !sk.slits.is_empty() {
         out["slits"] = Value::Array(sk.slits.iter().map(|[a, b]| json!([pt(a), pt(b)])).collect());
     }
@@ -2352,6 +2357,18 @@ pub(crate) fn flat_sheet(s: &Session, body: Option<&str>, cmd: &str) -> Result<s
     let sk = surfaces_named(s, body, cmd)?;
     sk.flat_matches_body()?;
     Ok(at_design_rigor(s, || sk.shown()))
+}
+
+/// The perforation holes of the sheet metal body `body` in the flat [`flat_reply`] gives, each as its centre
+/// and radius, as `sheet.export_dxf` draws them: the reply only counts them. Refused when `flat_reply` is.
+pub(crate) fn flat_perforation(s: &Session, body: Option<&str>, cmd: &str) -> Result<Vec<(Vec2, f64)>> {
+    let st = s.model.state();
+    let sk = sheet_named(&st, body, cmd)?;
+    sk.flat_matches_body()?;
+    if sk.perforations.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(at_design_rigor(s, || sk.shown().perforation_circles()))
 }
 
 /// The press-in hardware holes (#20112) [`flat_reply`] lists for the sheet metal body `body` (else the last
@@ -2540,7 +2557,7 @@ fn surface_dxf_at(
         regions: sk.regions.clone(),
         pockets: sk.pockets.clone(),
         letters: sheet::Letters::of(&sk.labels),
-        perforation: sk.perforations.iter().flat_map(|p| sk.perforation_holes(p).into_iter().map(|c| (c, p.diameter / 2.0))).collect(),
+        perforation: sk.perforation_circles(),
         bends: sk.bend_infos(),
         rolls: sk.roll_lines.iter().map(|l| (l.start, l.end)).collect(),
         slits: sk.slits.iter().map(|[a, b]| (*a, *b)).collect(),
@@ -2554,8 +2571,8 @@ fn surface_dxf_at(
 
 /// What a flat pattern's DXF draws: the flat material, the pockets machined in it, which of its
 /// loops are text, the perforation's holes, the bends, their notes' angles read as `display`, the
-/// rolls' lines (where each starts and ends, and its middle), the cuts with no width along the
-/// junctions of split edges whose stretches bend to opposite sides, and the formed beads.
+/// rolls' lines (where each starts and ends, and its middle), the cuts with no width (see
+/// `SurfaceSheet::slits`), and the formed beads.
 struct FlatDrawing {
     body: String,
     regions: Vec<cad_values::Region2>,
@@ -2696,7 +2713,7 @@ impl FlatDrawing {
                 }
             }
         }
-        // Each junction's cut is cut with the outline, on its layer: out along the junction and
+        // Each cut with no width is cut with the outline, on its layer: out along it and
         // back, as the outline would run round a cut with no width.
         for (a, b) in &self.slits {
             let layer = dxf_layer(&mut file, "OUTLINE", o.one_layer)?;

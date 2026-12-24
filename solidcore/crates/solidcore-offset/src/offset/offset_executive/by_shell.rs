@@ -19,12 +19,20 @@
 //! in any of them is shelled solid by solid first: a wall inward is the space within it of the
 //! faces around the same material, so one solid's wall does not depend on another. Taken
 //! together, such a body went the executive's way and lost its cavities as above.
+//!
+//! A hollow that touches the outside at a point is a cavity too (solidcraft#38713), also in a
+//! body read from a record, which lists its walls with the outside's
+//! ([`touching_cavities_apart`]).
 
 use crate::boolean::api_brep::boolean;
 use crate::geom::a_object::BooleanOperation;
 use crate::kernel::Kernel;
+use crate::topology::brep::outer_shells::outer_shells;
 use crate::topology::brep::p1::{faces, regions};
-use crate::topology::brep::p3::{brep_copy, delete_face, with_kernel_callbacks, DeleteFaceOptions};
+use crate::topology::brep::p3::{
+    brep_copy, brep_copy_mapped, delete_face, with_kernel_callbacks, DeleteFaceOptions,
+};
+use crate::topology::brep::touching_cavities::touching_cavities_apart;
 use crate::topology::face::p2::face_side_regions;
 use crate::topology::topology_traverser::Marks;
 use crate::topology::{Brep, FaceId, RegionId};
@@ -34,7 +42,6 @@ use super::p2::{offset_brep_simple, OffsetOptions, ShellOptions};
 use crate::error::EntityRef;
 use crate::offset::thin_features::{shell_brep_with_walls, ThickWall};
 use crate::offset::wall_room::{shell_wall_room, WallRoom};
-use crate::topology::brep::p3::brep_copy_mapped;
 
 /// The bounded regions of `b` that are empty space.
 fn void_regions(b: &Brep) -> Result<Vec<RegionId>> {
@@ -135,6 +142,16 @@ fn without_faces(
     Ok(c)
 }
 
+/// Puts every region's outer shell first in its list, where the validity check looks for it. A
+/// boolean does so itself, but not for a result that touches itself along an edge.
+fn put_outer_shells_first(b: &mut Brep) -> Result<()> {
+    for (region, outer) in outer_shells(b)? {
+        // The sort is stable: the other shells keep their order.
+        b.region_mut(region)?.shells.sort_by_key(|&s| s != outer);
+    }
+    Ok(())
+}
+
 /// `b` offset by `options.distance` shell by shell ([module](self)); `None` for a body without
 /// cavities, or with cavities this does not take ([`cavities`]), which the executive offsets
 /// whole.
@@ -143,6 +160,8 @@ fn without_faces(
 ///
 /// Those of the copies, the face deletion, the offsets and the difference.
 pub fn offset_by_shell(k: &mut Kernel, b: &Brep, options: OffsetOptions) -> Result<Option<Brep>> {
+    let parted = touching_cavities_apart(k, b)?;
+    let b = parted.as_ref().unwrap_or(b);
     let count = cavities(b)?.len();
     if count == 0 {
         return Ok(None);
@@ -265,6 +284,8 @@ pub fn shell_by_shell(
     if wall <= 0.0 || !options.create_offset_solid {
         return Ok(None);
     }
+    let parted = touching_cavities_apart(k, b)?;
+    let b = parted.as_ref().unwrap_or(b);
     if !void_regions(b)?.is_empty() && material_regions(b)?.len() > 1 {
         let Some(solids) = solids_apart(k, b, open)? else {
             return Ok(None);
@@ -301,7 +322,11 @@ pub fn shell_by_shell(
         if let (false, Some(e)) = (hollowed, no_room) {
             return Err(e);
         }
-        return Ok(made.map(|made| (made, thicker)));
+        let Some(mut made) = made else {
+            return Ok(None);
+        };
+        put_outer_shells_first(&mut made)?;
+        return Ok(Some((made, thicker)));
     }
     let voids = cavities(b)?;
     if voids.is_empty() {
@@ -357,5 +382,6 @@ pub fn shell_by_shell(
     for cavity in emptied {
         made = boolean(k, made, cavity, BooleanOperation::Difference)?.result;
     }
+    put_outer_shells_first(&mut made)?;
     Ok(Some((made, walls)))
 }
