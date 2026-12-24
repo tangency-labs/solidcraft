@@ -172,9 +172,8 @@ fn overlays_and_breaks_are_refused_atomically_in_both_editing_orders() {
     assert!(why.contains("overlays on a broken view"), "{why}");
 }
 
-/// A view takes a sketch or breaks, not both, whichever comes first: a sketch isn't moved with the parts a
-/// break brings together. Each refusal says what to do and changes nothing. A drawing file that has both
-/// keeps them: its sketch opens and its breaks can be changed and taken away.
+/// A view takes a sketch or breaks, not both, whichever comes first (`Drawing::validate`): a sketch isn't
+/// moved with the parts a break brings together. A refusal changes nothing.
 #[test]
 fn a_view_takes_a_sketch_or_breaks_but_not_both() {
     let mut s = crate::Session::default();
@@ -183,30 +182,19 @@ fn a_view_takes_a_sketch_or_breaks_but_not_both() {
     let view = s.execute("drawing.view.base", &json!({"sheet":"Sheet 1","view":"front","scale":"1:2"})).unwrap()["view"].clone();
     let angle = -std::f64::consts::FRAC_PI_2;
     let bands = json!({"view":view,"angle_rad":angle,"breaks":[{"start":60,"end":140,"gap_mm":5}]});
-    let none = json!({"view":view,"angle_rad":angle,"breaks":[]});
-    let refused = |s: &mut crate::Session, command: &str, params: &serde_json::Value, why: &str| {
-        let (before, undo) = (s.doc.clone(), s.undo.len());
+    let refused = |s: &mut crate::Session, command: &str, params: &serde_json::Value| {
+        let (before, undo) = (s.drawing("test").unwrap().clone(), s.undo.len());
         let error = s.execute(command, params).unwrap_err().to_string();
-        assert!(error.contains(why), "{error}");
-        assert!(std::sync::Arc::ptr_eq(&s.doc, &before) && s.undo.len() == undo);
+        assert!(error.contains("annotations or sketches on a broken view"), "{command}: {error}");
+        assert!(s.drawing("test").unwrap() == &before && s.undo.len() == undo && s.active_sheet_sketch.is_none());
     };
     s.execute(super::SAVE, &bands).unwrap();
-    let id = solidcraft_doc::ids::decode(view.as_str().unwrap()).unwrap();
-    let saved_breaks = s.drawing("test").unwrap().views.iter().find(|v| v.id == id).unwrap().breaks.clone();
-    refused(&mut s, "drawing.sketch.create", &json!({"owner":view}), "remove the view's breaks first");
-    s.execute(super::SAVE, &none).unwrap();
-    let sketch = s.execute("drawing.sketch.create", &json!({"owner":view})).unwrap()["sketch"].clone();
+    refused(&mut s, "drawing.sketch.create", &json!({"owner":view}));
+    s.execute(super::SAVE, &json!({"view":view,"angle_rad":angle,"breaks":[]})).unwrap();
+    s.execute("drawing.sketch.create", &json!({"owner":view})).unwrap();
     s.execute("sketch.line", &json!({"points":[[0,0],[40,0]]})).unwrap();
     s.execute("sketch.finish", &json!({})).unwrap();
-    refused(&mut s, super::SAVE, &bands, "delete the view's sketch first");
-
-    let mut both = (**s.drawing("test").unwrap()).clone();
-    std::sync::Arc::make_mut(both.views.iter_mut().find(|v| v.id == id).unwrap()).breaks = saved_breaks;
-    s.doc_mut().put_drawing(std::sync::Arc::new(both));
-    s.execute("drawing.sketch.edit", &json!({"sketch":sketch})).unwrap();
-    s.execute("sketch.finish", &json!({})).unwrap();
-    s.execute(super::SAVE, &json!({"view":view,"angle_rad":angle,"breaks":[{"start":70,"end":140,"gap_mm":5}]})).unwrap();
-    s.execute(super::SAVE, &none).unwrap();
+    refused(&mut s, super::SAVE, &bands);
 }
 
 /// A real 70 mm ledge on a fused 200 mm rail: both cut lines cross one ordinary profile.

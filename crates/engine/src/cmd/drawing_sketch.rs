@@ -79,10 +79,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let given = id(cmd, &p.owner)?;
     let place = if owner.sheets.iter().any(|record| record.id == given) {
         Owner::Sheet(given)
-    } else if let Some(view) = owner.view(given) {
-        if let Some(why) = no_sketch(view) {
-            return Err(bad(cmd, why));
-        }
+    } else if owner.view(given).is_some() {
         Owner::View(given)
     } else {
         return Err(bad(cmd, "the open drawing has no such sheet or view"));
@@ -192,19 +189,12 @@ fn reading(s: &Session, sketch: u64, cmd: &str) -> Result<Value> {
     serde_json::to_value(reading).map_err(|e| bad(cmd, e.to_string()))
 }
 
-/// Why `view` can't take a sketch, if it can't: a broken view draws its parts closer together than they
-/// are, and a sketch isn't moved with them, so its lines would stand beside what they were drawn on.
-/// `drawing.view.break` refuses a view that has a sketch for the same reason.
-fn no_sketch(view: &View) -> Option<&'static str> {
-    view.breaks.is_some().then_some("not supported yet: a sketch on a view with breaks: remove the view's breaks first, or sketch on the sheet")
-}
-
 /// Why a sketch on `view` can't link to the model's edges, if it can't: its kind draws none
-/// ([`crate::drawing_view::no_model_edges`]), it is a section view, whose cut edges aren't read yet, or
-/// it can't take a sketch ([`no_sketch`]: a file can hold one).
+/// ([`crate::drawing_view::no_model_edges`]), or it is a section view, whose cut edges aren't
+/// read yet.
 fn no_links(view: &View) -> Option<&'static str> {
     let section = matches!(view.kind, ViewKind::Section { .. }).then_some("not supported yet: a link to a section view's edges");
-    crate::drawing_view::no_model_edges(view).or(section).or_else(|| no_sketch(view))
+    crate::drawing_view::no_model_edges(view).or(section)
 }
 
 /// The session view `view` of `d` draws from ([`ViewSessions::of`]): where its sketch's links read

@@ -738,9 +738,8 @@ To fill a closed shape of it, see [Fills and hatch patterns on a sheet](drawing-
 
 ### Sketches and view breaks
 
-A view takes a sketch or breaks, not both. `drawing.sketch.create` refuses a view with breaks,
-and `drawing.view.break` refuses a view that has a sketch. Each refusal says what to remove.
-A drawing file that has both keeps them, and both can still be edited.
+A view takes a sketch or breaks, not both. `drawing.sketch.create` is refused on a view with breaks,
+and `drawing.view.break` on a view that has a sketch.
 
 ### Project in a view's sketch
 
