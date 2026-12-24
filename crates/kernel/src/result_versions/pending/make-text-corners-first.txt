@@ -1,0 +1,1 @@
+make: a text letter with a too tight curve is extruded with its sharp corner also where the kernel can cut the curve by itself in some directions (#39440)
