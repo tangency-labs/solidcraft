@@ -422,16 +422,21 @@ impl Role {
         {
             return Some(Role::Other(format!("edge:{}", rim.map_in(place, &mut *f, &mut *body)?)));
         }
-        // A face named after a feature that has no copy keeps the name it was written with.
-        let after = text.match_indices(':').find_map(|(at, _)| {
-            let (role, rest) = text.split_at_checked(at + 1)?;
-            let face = FaceName::parse(rest).ok().filter(|face| matches!(face.base, Base::Made { .. }))?;
-            Some((role, face))
-        });
-        if let Some((role, face)) = after
-            && let Some(face) = face.map_in(place, &mut *f, &mut *body)
-        {
-            return Some(Role::Other(format!("{role}{face}")));
+        // Faces written one after the other (`bottom:F2:top`): the features in them, unless one has no
+        // copy, which leaves the role as it was written. One pass, however many a file holds.
+        if text.contains('(') {
+            return Some(self.clone());
+        }
+        let copied: Option<Vec<String>> = text
+            .split(':')
+            .enumerate()
+            .map(|(k, part)| match part.strip_prefix('F').and_then(number::<u64>) {
+                Some(id) if k > 0 => f(FeatureId(id), place).map(|id| format!("F{}", id.0)),
+                _ => Some(part.to_string()),
+            })
+            .collect();
+        if let Some(parts) = copied {
+            return Some(Role::Other(parts.join(":")));
         }
         Some(self.clone())
     }
