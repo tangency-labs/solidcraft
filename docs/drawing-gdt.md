@@ -71,6 +71,33 @@ that cited datums exist, are unique within the part, are size features when a
 material modifier requires that, or constrain the intended degrees of freedom.
 Those checks need a document/model context absent from this foundation slice.
 
+## Which tolerances fit a model pick
+
+The grammar above doesn't know what a frame is on. For model annotations, five rules
+do: they read the picked face, edge or dimension and the datum features off the exact
+model (`crates/engine/src/cmd/annotation_rules.rs`). `annotation.choices` with `plane`
+and `controls` gives a type that doesn't fit its `rule` and `why_not`, and
+`annotation.check` lists a frame that doesn't by the same name and reason. Nothing is
+refused: `annotation.frame.add` still takes every frame the grammar allows.
+
+| Rule | A frame breaks it when |
+|---|---|
+| `shape_mismatch` | a form tolerance is on a shape it isn't the form of: roundness or cylindricity on a flat face, flatness on a hole's wall or a diameter, flatness or cylindricity on a straight edge, which belongs to two faces |
+| `self_datum` | it names its own feature as a datum |
+| `angle_mismatch` | it is parallelism with no datum at 0° to its feature, or perpendicularity with none at 90° (within 0.01°). One such datum is enough. Angularity is never listed |
+| `no_datum_axis` | it is a runout and none of its datums gives an axis (a cylinder, a cone, a torus, a round edge or a diameter does) |
+| `zone_shape` | it has a diameter zone on the distance between two flat faces, which has a middle plane and no axis |
+
+A rule lists a mismatch only when the model proves it. Otherwise the answer is
+`unchecked`, with the reason: a free-form face may be a cylinder's exact spline form, a
+cone has no one direction, a datum may not be found. Each rule also names the standards
+it is used for, today ISO and ASME. In a standard it doesn't name, it answers
+`unchecked` too, so another family can be added rule by rule. The five follow from the
+shapes alone and quote no clause of a standard.
+
+Not covered yet: a datum on a hole's wall and a frame on the same hole's diameter
+dimension are told apart by what was picked, so `self_datum` doesn't list that pair.
+
 ## Geometry and text
 
 `Frame::compartments` returns reading-order cells. `Frame::text` joins them with

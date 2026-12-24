@@ -108,7 +108,7 @@ use crate::tolerance::{
 };
 use solidcraft_feature_drawing::arc_span::{CircleArc, arcs_span_across};
 use solidcraft_feature_drawing::line_intersection::{self, Line3};
-use solidcraft_kernel::{EdgeCircle, FaceSurface, PointClass, edge_circle, face_surface};
+use solidcraft_kernel::{EdgeCircle, EdgeCurveKind, FaceSurface, FaceSurfaceKind, PointClass, edge_circle, face_surface, face_surface_kind};
 
 use crate::appearance::{face_index_at, pick_tolerance};
 pub use crate::model_ref::{
@@ -1226,6 +1226,56 @@ impl Document {
         kinds.iter().all(|k| *k == first).then_some(first)
     }
 
+    /// The one face or edge `reference` finds on `model`, and what the exact model makes it
+    /// ([`ReferenceShape`]): what decides which tolerances fit it (#36558). Read off the body's
+    /// surfaces and curves, never its mesh. `None` when it isn't found as one face or edge, and for
+    /// a point.
+    pub fn reference_shape(&self, model: &Model, reference: Reference<'_>) -> Option<(ReferencePart, ReferenceShape)> {
+        let mut lookup = Lookup::new(self, model);
+        match reference {
+            Reference::Face(face) => {
+                let (body, frame) = lookup.body(&face.body, face.origin_feature, &face.path).ok()?;
+                let b = lookup.state.bodies.get(body)?;
+                let [index] = *faces_named(b, &face.name).0.as_slice() else { return None };
+                let shape = match face_surface_kind(&b.body, index) {
+                    FaceSurfaceKind::Analytic(FaceSurface::Plane { normal, .. }) => ReferenceShape::FlatFace(apply_vector(&frame, normal.vec())),
+                    FaceSurfaceKind::Analytic(FaceSurface::Cylinder { axis, .. }) => ReferenceShape::CylinderFace(apply_vector(&frame, axis.vec())),
+                    FaceSurfaceKind::Analytic(FaceSurface::Cone { axis, .. }) => ReferenceShape::ConeFace(apply_vector(&frame, axis.vec())),
+                    FaceSurfaceKind::Analytic(FaceSurface::Sphere { .. }) => ReferenceShape::SphereFace,
+                    FaceSurfaceKind::Analytic(FaceSurface::Torus { .. }) => ReferenceShape::TorusFace,
+                    // A spline surface may be flat: the kernel says, at the face's own tolerance.
+                    FaceSurfaceKind::Spline => match b.body.planar_face(index) {
+                        Some(plane) => ReferenceShape::FlatFace(apply_vector(&frame, plane.normal())),
+                        None => ReferenceShape::FreeformFace,
+                    },
+                    FaceSurfaceKind::Other => ReferenceShape::Unknown,
+                };
+                Some((ReferencePart { body, path: face.path.clone(), edge: false, index }, shape))
+            }
+            Reference::Edge(edge) => {
+                let (body, frame) = lookup.body(&edge.body, edge.origin_feature, &edge.path).ok()?;
+                let index = match lookup.names(body).ok()?.matching(&edge.name)? {
+                    EdgeMatch::Edge(index) => index,
+                    EdgeMatch::Pieces(pieces) => match *pieces.as_slice() {
+                        [index] => index,
+                        _ => return None,
+                    },
+                };
+                let b = lookup.state.bodies.get(body)?;
+                let shape = match b.body.edge_curve_kind(index) {
+                    EdgeCurveKind::Line => b
+                        .body
+                        .edge_line(index)
+                        .map_or(ReferenceShape::Unknown, |line| ReferenceShape::StraightEdge(apply_vector(&frame, line.direction))),
+                    EdgeCurveKind::Circle { .. } => ReferenceShape::RoundEdge,
+                    _ => ReferenceShape::Unknown,
+                };
+                Some((ReferencePart { body, path: edge.path.clone(), edge: true, index }, shape))
+            }
+            Reference::Point(_) => None,
+        }
+    }
+
     /// The flat face `pick` names, found as [`Document::face_reference`] finds it: a point of its
     /// plane and its normal, in the design's frame, exactly (the body's planar face, never its mesh).
     /// A face that isn't flat is refused.
@@ -2110,6 +2160,39 @@ pub enum RoundFace {
     Torus,
     /// Any other surface: a spline, a flat face. No dimension reads a size off its outline.
     Other,
+}
+
+/// What a face or an edge is made of on the exact model ([`Document::reference_shape`]), with the
+/// direction it has in the design's frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ReferenceShape {
+    /// A flat face, with its normal; a spline surface the kernel finds flat is one.
+    FlatFace(Vec3),
+    /// A cylinder's face, whole or part, with its axis.
+    CylinderFace(Vec3),
+    /// A cone's face, with its axis.
+    ConeFace(Vec3),
+    SphereFace,
+    TorusFace,
+    /// A face held as a spline surface that isn't flat. It can still be a cylinder's or a cone's
+    /// exact spline form.
+    FreeformFace,
+    /// A straight edge, with the way it runs.
+    StraightEdge(Vec3),
+    /// A circle, or an arc of one.
+    RoundEdge,
+    /// Another surface or curve, or one the kernel gives no kind of.
+    Unknown,
+}
+
+/// Which face or edge of which body a reference finds ([`Document::reference_shape`]): two
+/// references that find the same one are equal, whatever names they were saved with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReferencePart {
+    body: usize,
+    path: Vec<u64>,
+    edge: bool,
+    index: usize,
 }
 
 /// A cylinder as a view shows it ([`Document::seen_cylinder`]), in the design's frame.

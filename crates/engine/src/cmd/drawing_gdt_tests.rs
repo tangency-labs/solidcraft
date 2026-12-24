@@ -868,6 +868,261 @@ fn annotation_check_lists_a_frame_on_a_dimension_that_measures_no_feature_of_siz
     assert!(findings.iter().all(|f| f["fix"].as_str().unwrap().contains("annotation.frame.edit")), "{checked}");
 }
 
+/// [`model_fixture`]'s box with its hole along Y, and one more of each shape a tolerance can be on:
+/// a counterbore on the hole's axis, a countersink in the top, a face at 45° and, on a second body,
+/// a free-form wall. On a front plane, datum A is the bottom (square to Z) and B the hole's wall (its
+/// axis along Y); the counterbore's diameter and the box's height are dimensions. Returns the
+/// plane's id and the two dimensions'.
+fn rules_fixture() -> (Session, u64, String, String) {
+    let mut s = model_fixture();
+    let cut = |more: Value| {
+        let mut params = json!({"operation": "cut", "targets": ["Box"]});
+        params.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        params
+    };
+    run(&mut s, "solid.cylinder", cut(json!({"radius": 10, "height": 6, "base": [40, -1, 15], "axis": "Y"})));
+    run(&mut s, "solid.cone", cut(json!({"radius": 5, "top_radius": 2, "height": 5, "base": [15, 20, 30], "axis": [0, 0, -1]})));
+    run(&mut s, "solid.chamfer", json!({"edges": [[80, 20, 30]], "distance": 10, "body": "Box"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 100], [20, 108], [40, 100]]}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 100], [0, 100]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "new", "body_name": "Wave"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    for at in [[60, 20, 0], [46, 20, 15]] {
+        run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": at}, "at": [0, -10]}));
+    }
+    let mut dimension = |entities: Value, kind: &str| {
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "type": kind, "text_at": [-20, 15]}));
+        s.doc.annotations.planes[0].sketch.constraints.iter().rev().find(|c| c.kind.is_dimension()).unwrap().id.clone()
+    };
+    let diameter = dimension(json!([{"edge": [50, 0, 15], "body": "Box"}]), "diameter");
+    let height = dimension(json!([{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [0, 0, 30], "body": "Box"}]), "vertical");
+    (s, plane, diameter, height)
+}
+
+/// #36558: which tolerances fit which shapes and datums, one table for both standards. Each row is
+/// asked of `annotation.choices` and, as a frame, of `annotation.check`: they answer by the same
+/// rule with the same reason, and `annotation.frame.add` takes every row.
+#[test]
+fn choices_and_check_judge_a_tolerance_by_the_same_rule_on_each_shape_and_datum() {
+    let (mut s, plane, diameter, height) = rules_fixture();
+    let top = json!({"face": [60, 20, 30]});
+    let bottom = json!({"face": [60, 20, 0]});
+    let side = json!({"face": [0, 20, 10]});
+    let front = json!({"face": [10, 0, 10]});
+    let slope = json!({"face": [75, 20, 25]});
+    let hole = json!({"face": [46, 20, 15]});
+    let counterbore = json!({"face": [50, 2.5, 15]});
+    let cone = json!({"face": [18.5, 20, 27.5]});
+    let wave = json!({"face": [20, 108, 2.5]});
+    let edge = json!({"edge": {"edge": [20, 0, 30]}});
+    let rim = json!({"edge": {"edge": [46, 40, 15]}});
+    let (diameter, height) = (json!({"dimension": diameter}), json!({"dimension": height}));
+    // What the frame is on, its type, ⌀ zone, datums, what the pick is, and the rule it breaks ("" for none).
+    let table: &[(&Value, &str, bool, &[&str], &str, &str)] = &[
+        (&top, "flatness", false, &[], "flat_face", ""),
+        (&top, "straightness", false, &[], "flat_face", ""),
+        (&top, "surface_profile", false, &[], "flat_face", ""),
+        (&top, "roundness", false, &[], "flat_face", "shape_mismatch"),
+        (&top, "cylindricity", false, &[], "flat_face", "shape_mismatch"),
+        // A parallel datum plane, then a datum axis that lies along the face.
+        (&top, "parallelism", false, &["A"], "flat_face", ""),
+        (&top, "perpendicularity", false, &["A"], "flat_face", "angle_mismatch"),
+        (&top, "angularity", false, &["A"], "flat_face", ""),
+        (&top, "parallelism", false, &["B"], "flat_face", ""),
+        (&top, "perpendicularity", false, &["B"], "flat_face", "angle_mismatch"),
+        (&top, "circular_runout", false, &["A"], "flat_face", "no_datum_axis"),
+        (&top, "circular_runout", false, &["A", "B"], "flat_face", ""),
+        // A square datum plane, and a square datum axis.
+        (&side, "perpendicularity", false, &["A"], "flat_face", ""),
+        (&side, "parallelism", false, &["A"], "flat_face", "angle_mismatch"),
+        (&front, "perpendicularity", false, &["B"], "flat_face", ""),
+        (&front, "perpendicularity", false, &["A", "B"], "flat_face", ""),
+        (&front, "parallelism", false, &["A", "B"], "flat_face", "angle_mismatch"),
+        // One datum of a system at the angle is enough.
+        (&side, "parallelism", false, &["A", "B"], "flat_face", ""),
+        // A sloped datum plane.
+        (&slope, "angularity", false, &["A"], "flat_face", ""),
+        (&slope, "parallelism", false, &["A"], "flat_face", "angle_mismatch"),
+        (&slope, "perpendicularity", false, &["A"], "flat_face", "angle_mismatch"),
+        // The datum's own face.
+        (&bottom, "flatness", false, &[], "flat_face", ""),
+        (&bottom, "parallelism", false, &["A"], "flat_face", "self_datum"),
+        (&bottom, "surface_profile", false, &["A"], "flat_face", "self_datum"),
+        (&hole, "total_runout", false, &["B"], "cylinder_face", "self_datum"),
+        // A hole's wall.
+        (&hole, "cylindricity", false, &[], "cylinder_face", ""),
+        (&hole, "roundness", false, &[], "cylinder_face", ""),
+        (&hole, "straightness", false, &[], "cylinder_face", ""),
+        (&hole, "flatness", false, &[], "cylinder_face", "shape_mismatch"),
+        (&hole, "parallelism", false, &["A"], "cylinder_face", ""),
+        (&hole, "perpendicularity", false, &["A"], "cylinder_face", "angle_mismatch"),
+        (&hole, "total_runout", false, &["A"], "cylinder_face", "no_datum_axis"),
+        (&counterbore, "total_runout", false, &["B"], "cylinder_face", ""),
+        (&counterbore, "parallelism", false, &["B"], "cylinder_face", ""),
+        (&counterbore, "perpendicularity", false, &["B"], "cylinder_face", "angle_mismatch"),
+        // A cone, whose surface has no one direction.
+        (&cone, "roundness", false, &[], "cone_face", ""),
+        (&cone, "surface_profile", false, &[], "cone_face", ""),
+        (&cone, "circular_runout", false, &["B"], "cone_face", ""),
+        (&cone, "flatness", false, &[], "cone_face", "shape_mismatch"),
+        (&cone, "cylindricity", false, &[], "cone_face", "shape_mismatch"),
+        (&cone, "parallelism", false, &["A"], "cone_face", "unchecked"),
+        // A free-form face isn't flat, but a spline can be an exact cylinder.
+        (&wave, "surface_profile", false, &[], "freeform_face", ""),
+        (&wave, "line_profile", false, &[], "freeform_face", ""),
+        (&wave, "flatness", false, &[], "freeform_face", "shape_mismatch"),
+        (&wave, "cylindricity", false, &[], "freeform_face", "unchecked"),
+        // Edges.
+        (&edge, "straightness", false, &[], "straight_edge", ""),
+        (&edge, "line_profile", false, &[], "straight_edge", ""),
+        (&edge, "flatness", false, &[], "straight_edge", "shape_mismatch"),
+        (&edge, "cylindricity", false, &[], "straight_edge", "shape_mismatch"),
+        (&edge, "parallelism", false, &["A"], "straight_edge", ""),
+        (&edge, "perpendicularity", false, &["A"], "straight_edge", "angle_mismatch"),
+        (&rim, "roundness", false, &[], "round_edge", ""),
+        (&rim, "flatness", false, &[], "round_edge", "shape_mismatch"),
+        (&rim, "cylindricity", false, &[], "round_edge", "unchecked"),
+        // Sizes: a diameter has an axis, the distance between two flat faces a middle plane.
+        (&diameter, "straightness", true, &[], "diameter", ""),
+        (&diameter, "position", true, &["A"], "diameter", ""),
+        (&diameter, "flatness", false, &[], "diameter", "shape_mismatch"),
+        (&diameter, "parallelism", true, &["A"], "diameter", ""),
+        (&diameter, "perpendicularity", true, &["A"], "diameter", "angle_mismatch"),
+        (&height, "flatness", false, &[], "width", ""),
+        (&height, "position", false, &["A"], "width", ""),
+        (&height, "position", true, &["A"], "width", "zone_shape"),
+        (&height, "parallelism", false, &["A"], "width", ""),
+    ];
+    let clean = run(&mut s, "annotation.check", json!({}));
+    assert_eq!((clean["findings"].clone(), clean.get("unchecked")), (json!([]), None), "{clean}");
+    for standard in ["iso", "asme"] {
+        run(&mut s, "annotation.standard", json!({"standard": standard}));
+        for (controls, characteristic, round, datums, shape, rule) in table {
+            let row = format!("{standard}: {characteristic} (⌀ {round}) on {controls} to {datums:?}");
+            let datums: Vec<Value> = datums.iter().map(|d| json!({"letters": d})).collect();
+            let choices =
+                run(&mut s, "annotation.choices", json!({"plane": plane, "controls": controls, "characteristic": characteristic, "datums": datums}));
+            assert_eq!((choices["standard"].as_str(), choices["shape"].as_str()), (Some(standard), Some(*shape)), "{row}");
+            let named = |list: &str, name: &str| choices[list].as_array().unwrap().iter().find(|c| c["name"] == name).unwrap().clone();
+            // A round zone is an option of its own, for a type that fits.
+            let own = named("characteristics", characteristic);
+            let choice = if *round && own.get("why_not").is_none() { named("options", "diameter") } else { own };
+            let answered = match (choice["rule"].as_str(), choice.get("unchecked"), choice.get("why_not")) {
+                (Some(rule), None, Some(_)) => rule,
+                (None, Some(_), None) => "unchecked",
+                (None, None, None) => "",
+                _ => panic!("{row}: {choice}"),
+            };
+            assert_eq!(answered, *rule, "{row}: {choice}");
+            let frame = run(
+                &mut s,
+                "annotation.frame.add",
+                json!({"plane": plane, "controls": controls, "at": [90, 10], "characteristic": characteristic, "tolerance_mm": 0.1, "diameter": round, "datums": datums}),
+            )["id"]
+                .clone();
+            let checked = run(&mut s, "annotation.check", json!({}));
+            let findings = checked["findings"].as_array().unwrap();
+            let unchecked = checked.get("unchecked").and_then(Value::as_array).cloned().unwrap_or_default();
+            let found = match (findings.as_slice(), unchecked.as_slice()) {
+                ([one], []) => {
+                    assert!(one["fix"].as_str().unwrap().contains("annotation.frame.edit"), "{row}: {one}");
+                    assert_eq!((&one["object"]["id"], &one["why"]), (&frame, &choice["why_not"]), "{row}");
+                    one["kind"].as_str().unwrap()
+                }
+                ([], [one]) => {
+                    assert_eq!((&one["object"]["id"], &one["why"]), (&frame, &choice["unchecked"]), "{row}");
+                    "unchecked"
+                }
+                ([], []) => "",
+                _ => panic!("{row}: {checked}"),
+            };
+            assert_eq!(found, *rule, "{row}: {checked}");
+            run(&mut s, "annotation.frame.delete", json!({"frame": frame}));
+        }
+    }
+}
+
+/// #36558: without the pick itself `annotation.choices` answers as it did, for a kind of pick only.
+/// With it, and no datums, a type fits when a datum feature of the component does.
+#[test]
+fn choices_answer_for_a_pick_only_when_it_is_given_and_look_through_the_components_datums() {
+    let (mut s, plane, diameter, _) = rules_fixture();
+    for (pick, characteristic, feature, asked) in [
+        ("surface", "cylindricity", Feature::Surface, Characteristic::Cylindricity),
+        ("size", "position", Feature::DerivedFeatureOfSize, Characteristic::Position),
+    ] {
+        let choices = run(&mut s, "annotation.choices", json!({"pick": pick, "characteristic": characteristic}));
+        let keys: Vec<&str> = choices.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["characteristics", "letters", "needs_datum", "next_letter", "options", "standard"], "{choices}");
+        let grammar = solidcraft_doc::drawing::gdt::choices(Standard::Iso1101_2017Iso5459_2024, feature, asked);
+        for (choice, (_, why)) in choices["characteristics"].as_array().unwrap().iter().zip(grammar.characteristics) {
+            assert_eq!(choice.get("why_not").and_then(Value::as_str), why.as_deref(), "{choice}");
+            assert!(choice.get("rule").is_none() && choice.get("unchecked").is_none(), "{choice}");
+        }
+    }
+    let rule = |s: &mut Session, controls: Value, characteristic: &str| {
+        let choices = run(s, "annotation.choices", json!({"plane": plane, "controls": controls, "characteristic": characteristic}));
+        let list = choices["characteristics"].as_array().unwrap();
+        list.iter().find(|c| c["name"] == characteristic).unwrap()["rule"].as_str().unwrap_or("").to_owned()
+    };
+    // The top: A is parallel to it, B's axis gives a runout; nothing is square to it.
+    let top = json!({"face": [60, 20, 30]});
+    assert_eq!(rule(&mut s, top.clone(), "parallelism"), "");
+    assert_eq!(rule(&mut s, top.clone(), "perpendicularity"), "angle_mismatch");
+    assert_eq!(rule(&mut s, top.clone(), "circular_runout"), "");
+    // The bottom is datum A itself, which it can't name: B is left.
+    assert_eq!(rule(&mut s, json!({"face": [60, 20, 0]}), "parallelism"), "");
+    // The hole is datum B itself: no other datum gives an axis.
+    assert_eq!(rule(&mut s, json!({"face": [46, 20, 15]}), "circular_runout"), "no_datum_axis");
+    for (params, why) in [
+        (json!({"characteristic": "flatness"}), "give `pick`"),
+        (json!({"plane": plane, "characteristic": "flatness"}), "go together"),
+        (json!({"pick": "surface", "controls": top, "characteristic": "flatness"}), "go together"),
+        (json!({"pick": "surface", "datums": [{"letters": "A"}], "characteristic": "flatness"}), "with them"),
+        (json!({"pick": "surface", "plane": plane, "controls": {"dimension": diameter}, "characteristic": "flatness"}), "leave it out"),
+        (json!({"component": 7, "plane": plane, "controls": top, "characteristic": "flatness"}), "component 0, not 7"),
+        (json!({"plane": plane, "controls": {"face": [500, 0, 0]}, "characteristic": "flatness"}), "annotation.choices"),
+        (json!({"plane": plane, "controls": top, "datums": [{"letters": "Z"}], "characteristic": "parallelism"}), "lettered Z"),
+    ] {
+        let refusal = refused(&mut s, "annotation.choices", params.clone());
+        assert!(refusal.contains(why), "{params}: {refusal}");
+    }
+}
+
+/// #36558: a standard a rule isn't listed for gets "unchecked" from it where it would have answered,
+/// for a frame that fits and one that doesn't, and no finding.
+#[test]
+fn a_rule_not_listed_for_a_standard_leaves_its_frames_unchecked() {
+    use crate::cmd::annotation_rules::{Asked, RULES, datums_of, element, judge};
+    let (mut s, plane, ..) = rules_fixture();
+    for (at, characteristic) in [([60, 20, 30], "roundness"), ([46, 20, 15], "roundness")] {
+        run(
+            &mut s,
+            "annotation.frame.add",
+            json!({"plane": plane, "controls": {"face": at}, "at": [90, 10], "characteristic": characteristic, "tolerance_mm": 0.1}),
+        );
+    }
+    let (iso, asme) = (Standard::Iso1101_2017Iso5459_2024, Standard::AsmeY14_5_2018);
+    let mut iso_only = RULES.to_vec();
+    iso_only.iter_mut().for_each(|rule| rule.standards = &[Standard::Iso1101_2017Iso5459_2024]);
+    let on_plane = &s.doc.annotations.planes[0];
+    let (known, now) = (datums_of(&s, 0), crate::cmd::annotation::plane_now(&s, on_plane));
+    let found: Vec<(usize, usize)> = on_plane
+        .frames
+        .iter()
+        .flat_map(|frame| [(frame, iso), (frame, asme)])
+        .map(|(frame, standard)| {
+            let on = element(&s, on_plane, &now, &frame.controls);
+            let asked = Asked { characteristic: frame.characteristic, zone: frame.zone.shape, on: &on, datums: &known };
+            let verdict = judge(&iso_only, standard, &asked);
+            (verdict.mismatches.len(), verdict.unchecked.len())
+        })
+        .collect();
+    assert_eq!(found, [(1, 0), (0, 1), (0, 0), (0, 1)]);
+}
+
 #[test]
 fn a_components_standard_decides_what_a_frame_may_be() {
     let mut s = model_fixture();

@@ -1,0 +1,476 @@
+//! Which tolerances fit what they are put on (#36558): five rules read off the exact model, the
+//! same for `annotation.choices {plane, controls}`, which says why a type doesn't fit the pick, and
+//! `annotation.check`, which lists a frame that doesn't. A rule has one name, its [`CheckKind`], in
+//! both replies.
+//!
+//! They come after the grammar ([`solidcraft_geom::gdt`]). A frame they object to is still one its
+//! standard can write, so adding or editing it is never refused.
+//!
+//! A rule objects only to what the model proves. Where that can't be told (a face held as a spline
+//! surface, a datum that isn't found, a standard the rule isn't listed for), its answer is
+//! "unchecked", never a mismatch.
+
+use std::fmt::Write as _;
+
+use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel};
+use solidcraft_doc::annotations::{AnnotationPlane, ModelControls};
+use solidcraft_doc::drawing::dimension::{EdgePick, Reference, ReferencePart, ReferenceShape};
+use solidcraft_geom::PlaneGeom;
+use solidcraft_geom::gdt::{Characteristic, Standard, ZoneShape};
+use solidcraft_kernel::api::record::Vec3;
+use solidcraft_sketch::{ConstraintKind, CurveKind, DimFrame, LinkSource, Sketch};
+
+use super::annotation::{PlaneNow, plane_now};
+use super::annotation_check::{linked_ends, not_a_size};
+use crate::Session;
+use crate::schema::annotation::{CheckKind, ShapeWord};
+
+/// One rule: its name, the standards it is known to hold in, and what it answers (`None` when it
+/// has nothing to say about a tolerance of that type).
+#[derive(Clone, Copy)]
+pub(crate) struct Rule {
+    pub kind: CheckKind,
+    pub standards: &'static [Standard],
+    answer: fn(&Asked) -> Option<Answer>,
+}
+
+const ISO_AND_ASME: &[Standard] = &[Standard::Iso1101_2017Iso5459_2024, Standard::AsmeY14_5_2018];
+
+/// The rules, in the order their findings are listed. Each follows from the shapes alone and quotes
+/// no clause of a standard. A standard a rule doesn't list gets "unchecked" where the rule would
+/// have answered, so a new one starts with no findings and is added here rule by rule.
+pub(crate) const RULES: &[Rule] = &[
+    Rule { kind: CheckKind::ShapeMismatch, standards: ISO_AND_ASME, answer: form_fits_shape },
+    Rule { kind: CheckKind::SelfDatum, standards: ISO_AND_ASME, answer: datum_is_another },
+    Rule { kind: CheckKind::AngleMismatch, standards: ISO_AND_ASME, answer: datum_is_at_the_angle },
+    Rule { kind: CheckKind::NoDatumAxis, standards: ISO_AND_ASME, answer: datum_has_an_axis },
+    Rule { kind: CheckKind::ZoneShape, standards: ISO_AND_ASME, answer: round_zone_has_an_axis },
+];
+
+/// Two directions within this angle, in degrees, are at the same angle: the kernel's own measure of
+/// parallel edges.
+const SAME_ANGLE: f64 = PARALLEL_ANGLE.to_degrees();
+/// The most datums a reason names.
+const MAX_NAMED: usize = 3;
+
+enum Answer {
+    Fits,
+    Mismatch(String),
+    Unchecked(String),
+}
+
+/// What a frame or a datum feature is on, as the exact model has it now.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Element {
+    pub shape: Shape,
+    place: Option<Place>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Shape {
+    /// A face or an edge.
+    Model(ReferenceShape),
+    /// A diameter or radius, with the axis it is round about when the model gives it.
+    Diameter(Option<Vec3>),
+    /// The distance between two flat faces, with the way it runs.
+    Width(Vec3),
+    Unknown,
+}
+
+/// Which face, edge or dimension an element is, to tell a datum from the feature itself.
+#[derive(Clone, Debug, PartialEq)]
+enum Place {
+    Model(ReferencePart),
+    Dimension(u64, String),
+}
+
+/// A datum feature a frame names, or could name.
+#[derive(Clone, Debug)]
+pub(crate) struct Datum {
+    pub letters: String,
+    pub element: Element,
+}
+
+/// A tolerance to judge: its type and zone, what it is on and its datums.
+pub(crate) struct Asked<'a> {
+    pub characteristic: Characteristic,
+    pub zone: ZoneShape,
+    pub on: &'a Element,
+    pub datums: &'a [Datum],
+}
+
+/// What the rules say about a tolerance: each that objects, with its reason, and each that couldn't
+/// tell, with why.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Verdict {
+    pub mismatches: Vec<(CheckKind, String)>,
+    pub unchecked: Vec<(CheckKind, String)>,
+}
+
+impl Verdict {
+    /// What rule `kind` alone says.
+    pub(super) fn only(mut self, kind: CheckKind) -> Verdict {
+        self.mismatches.retain(|(k, _)| *k == kind);
+        self.unchecked.retain(|(k, _)| *k == kind);
+        self
+    }
+}
+
+/// What `rules` say about `asked` in `standard`.
+pub(crate) fn judge(rules: &[Rule], standard: Standard, asked: &Asked) -> Verdict {
+    let mut verdict = Verdict::default();
+    for rule in rules {
+        match (rule.answer)(asked) {
+            None => {}
+            Some(_) if !rule.standards.contains(&standard) => {
+                verdict.unchecked.push((rule.kind, format!("the rule for {} isn't checked for this standard yet", about(rule.kind))));
+            }
+            Some(Answer::Fits) => {}
+            Some(Answer::Mismatch(why)) => verdict.mismatches.push((rule.kind, why)),
+            Some(Answer::Unchecked(why)) => verdict.unchecked.push((rule.kind, why)),
+        }
+    }
+    verdict
+}
+
+/// What rule `kind` is about, for a message.
+fn about(kind: CheckKind) -> &'static str {
+    match kind {
+        CheckKind::ShapeMismatch => "the shape a type needs",
+        CheckKind::SelfDatum => "a feature as its own datum",
+        CheckKind::AngleMismatch => "the angle to a datum",
+        CheckKind::NoDatumAxis => "a runout's datum axis",
+        CheckKind::ZoneShape => "a diameter zone",
+        _ => "this",
+    }
+}
+
+/// What fixes rule `kind`'s finding on a frame.
+pub(super) fn fix(kind: CheckKind) -> String {
+    let edit = |set: &str| format!("annotation.frame.edit {{frame, set: {{{set}}}}}");
+    match kind {
+        CheckKind::SelfDatum => format!("name another datum, or none, with {}", edit("datums")),
+        CheckKind::AngleMismatch => {
+            format!(
+                "name a datum at that angle with {}, or change the type with {}: parallelism is for 0°, perpendicularity for 90°, angularity for any angle",
+                edit("datums"),
+                edit("characteristic")
+            )
+        }
+        CheckKind::NoDatumAxis => format!("name a datum feature with an axis (a cylinder, a cone or a diameter) with {}", edit("datums")),
+        CheckKind::ZoneShape => {
+            format!("take the ⌀ off the zone with {}, or put the frame on a diameter with {}", edit("diameter"), edit("controls"))
+        }
+        _ => format!(
+            "change the type with {}, or pick what it is for with {}; annotation.choices {{plane, controls}} says what fits",
+            edit("characteristic"),
+            edit("controls")
+        ),
+    }
+}
+
+impl Element {
+    const UNKNOWN: Element = Element { shape: Shape::Unknown, place: None };
+
+    /// The same face, edge or dimension as `other`.
+    fn is(&self, other: &Element) -> bool {
+        self.place.is_some() && self.place == other.place
+    }
+
+    /// The one direction it has: a flat element's normal (`true`), a straight or round one's axis
+    /// (`false`).
+    fn direction(&self) -> Option<(Vec3, bool)> {
+        match self.shape {
+            Shape::Model(ReferenceShape::FlatFace(normal)) | Shape::Width(normal) => Some((normal, true)),
+            Shape::Model(ReferenceShape::CylinderFace(axis) | ReferenceShape::StraightEdge(axis)) | Shape::Diameter(Some(axis)) => {
+                Some((axis, false))
+            }
+            _ => None,
+        }
+    }
+
+    /// Its direction as a datum: a cone's is its axis too.
+    fn datum_direction(&self) -> Option<(Vec3, bool)> {
+        match self.shape {
+            Shape::Model(ReferenceShape::ConeFace(axis)) => Some((axis, false)),
+            _ => self.direction(),
+        }
+    }
+
+    /// Whether it gives a datum axis, when that can be told.
+    fn has_axis(&self) -> Option<bool> {
+        use ReferenceShape as R;
+        match self.shape {
+            Shape::Model(R::CylinderFace(_) | R::ConeFace(_) | R::TorusFace | R::RoundEdge) | Shape::Diameter(_) => Some(true),
+            Shape::Model(R::FlatFace(_)) | Shape::Width(_) => Some(false),
+            Shape::Model(R::SphereFace | R::FreeformFace | R::StraightEdge(_) | R::Unknown) | Shape::Unknown => None,
+        }
+    }
+
+    pub(super) fn word(&self) -> ShapeWord {
+        use ReferenceShape as R;
+        match self.shape {
+            Shape::Model(R::FlatFace(_)) => ShapeWord::FlatFace,
+            Shape::Model(R::CylinderFace(_)) => ShapeWord::CylinderFace,
+            Shape::Model(R::ConeFace(_)) => ShapeWord::ConeFace,
+            Shape::Model(R::SphereFace) => ShapeWord::SphereFace,
+            Shape::Model(R::TorusFace) => ShapeWord::TorusFace,
+            Shape::Model(R::FreeformFace) => ShapeWord::FreeformFace,
+            Shape::Model(R::StraightEdge(_)) => ShapeWord::StraightEdge,
+            Shape::Model(R::RoundEdge) => ShapeWord::RoundEdge,
+            Shape::Diameter(_) => ShapeWord::Diameter,
+            Shape::Width(_) => ShapeWord::Width,
+            Shape::Model(R::Unknown) | Shape::Unknown => ShapeWord::Unknown,
+        }
+    }
+
+    /// It, in a sentence.
+    fn noun(&self) -> &'static str {
+        match self.word() {
+            ShapeWord::FlatFace => "a flat face",
+            ShapeWord::CylinderFace => "a cylinder's face",
+            ShapeWord::ConeFace => "a cone's face",
+            ShapeWord::SphereFace => "a sphere's face",
+            ShapeWord::TorusFace => "a torus's face",
+            ShapeWord::FreeformFace => "a free-form face",
+            ShapeWord::StraightEdge => "a straight edge",
+            ShapeWord::RoundEdge => "a round edge",
+            ShapeWord::Diameter => "a diameter",
+            ShapeWord::Width => "the distance between two flat faces",
+            ShapeWord::Unknown => "a shape the model doesn't name",
+        }
+    }
+}
+
+fn is_form(characteristic: Characteristic) -> bool {
+    use Characteristic::*;
+    matches!(characteristic, Straightness | Flatness | Roundness | Cylindricity)
+}
+
+/// `shape_mismatch`: a form tolerance needs the shape it is the form of.
+fn form_fits_shape(asked: &Asked) -> Option<Answer> {
+    use Characteristic::*;
+    use ShapeWord as W;
+    let needs = match asked.characteristic {
+        Straightness => "straightness is for a straight line or an axis",
+        Flatness => "flatness is for a flat face or a middle plane",
+        Roundness => "roundness is for a round face or edge",
+        Cylindricity => "cylindricity is for a cylinder's face",
+        _ => return None,
+    };
+    let on = asked.on.word();
+    Some(match (asked.characteristic, on) {
+        (_, W::Unknown) => Answer::Unchecked("the model doesn't say what shape this is".into()),
+        (Straightness, W::FlatFace | W::CylinderFace | W::ConeFace | W::StraightEdge | W::Diameter | W::Width)
+        | (Flatness, W::FlatFace | W::Width)
+        | (Roundness, W::CylinderFace | W::ConeFace | W::SphereFace | W::TorusFace | W::RoundEdge)
+        | (Cylindricity, W::CylinderFace) => Answer::Fits,
+        // On a size the grammar refuses these: they control a surface.
+        (Roundness | Cylindricity, W::Diameter | W::Width) => return None,
+        // A spline surface can be an exact cylinder or cone; only that it isn't flat is known.
+        (Straightness | Roundness | Cylindricity, W::FreeformFace) => {
+            Answer::Unchecked("the model holds this face as a free-form surface, which doesn't say whether it is straight or round".into())
+        }
+        // A hole's rim can stand for its wall.
+        (Straightness | Cylindricity, W::RoundEdge) => {
+            Answer::Unchecked("a round edge can stand for the face it ends: pick the face to check it".into())
+        }
+        (Flatness, W::StraightEdge | W::RoundEdge) | (Cylindricity, W::StraightEdge) => {
+            Answer::Mismatch(format!("{needs}, and an edge belongs to two faces: pick the face"))
+        }
+        _ => Answer::Mismatch(format!("{needs}, and this is {}", asked.on.noun())),
+    })
+}
+
+/// `self_datum`: a feature is never its own datum.
+fn datum_is_another(asked: &Asked) -> Option<Answer> {
+    if is_form(asked.characteristic) || asked.datums.is_empty() {
+        return None;
+    }
+    let own = asked.datums.iter().find(|d| d.element.is(asked.on));
+    Some(own.map_or(Answer::Fits, |d| Answer::Mismatch(format!("it is datum {} itself, and a feature can't be its own datum", d.letters))))
+}
+
+/// The datums of `asked` that aren't the feature itself.
+fn others<'a>(asked: &'a Asked) -> impl Iterator<Item = &'a Datum> {
+    asked.datums.iter().filter(|d| !d.element.is(asked.on))
+}
+
+/// `angle_mismatch`: parallelism and perpendicularity need a datum at 0° or 90°. One such datum is
+/// enough: the others of a datum system may be at any angle.
+fn datum_is_at_the_angle(asked: &Asked) -> Option<Answer> {
+    let (nominal, needs) = match asked.characteristic {
+        Characteristic::Parallelism => (0.0, "parallelism is for 0° to a datum"),
+        Characteristic::Perpendicularity => (90.0, "perpendicularity is for 90° to a datum"),
+        _ => return None,
+    };
+    let mut found = Vec::new();
+    let mut untold = None;
+    for datum in others(asked) {
+        match nominal_angle(asked.on, &datum.element) {
+            Some(angle) if (angle - nominal).abs() <= SAME_ANGLE => return Some(Answer::Fits),
+            Some(angle) => found.push(format!("{} is at {}°", datum.letters, (angle * 100.0).round() / 100.0)),
+            None => untold = untold.or(Some(&datum.letters)),
+        }
+    }
+    if let Some(letters) = untold {
+        return Some(Answer::Unchecked(format!("the angle to datum {letters} can't be told")));
+    }
+    (!found.is_empty()).then(|| Answer::Mismatch(format!("{needs}, and {}", listed(&found))))
+}
+
+/// The angle a drawing shows between `on` and a datum, 0° to 90°. Two flat elements, or two axes,
+/// are at the angle of their directions; a flat one and an axis are at the rest of a right angle.
+fn nominal_angle(on: &Element, datum: &Element) -> Option<f64> {
+    let ((a, a_flat), (b, b_flat)) = (on.direction()?, datum.datum_direction()?);
+    let between = Some(solidcraft_kernel::angle_between_deg(a.into(), b.into())).filter(|deg| deg.is_finite())?;
+    let folded = between.min(180.0 - between);
+    Some(if a_flat == b_flat { folded } else { 90.0 - folded })
+}
+
+/// `no_datum_axis`: a runout is measured as the part turns about a datum axis.
+fn datum_has_an_axis(asked: &Asked) -> Option<Answer> {
+    if !matches!(asked.characteristic, Characteristic::CircularRunout | Characteristic::TotalRunout) {
+        return None;
+    }
+    let needs = "a runout turns the part about a datum axis";
+    let datums: Vec<&Datum> = others(asked).collect();
+    if datums.iter().any(|d| d.element.has_axis() == Some(true)) {
+        return Some(Answer::Fits);
+    }
+    if let Some(d) = datums.iter().find(|d| d.element.has_axis().is_none()) {
+        return Some(Answer::Unchecked(format!("whether datum {} gives an axis can't be told", d.letters)));
+    }
+    let found: Vec<String> = datums.iter().map(|d| format!("{} is {}", d.letters, d.element.noun())).collect();
+    match (found.is_empty(), asked.datums.is_empty()) {
+        (true, true) => Some(Answer::Mismatch(format!("{needs}, and no datum feature gives one yet"))),
+        // Only the feature itself is named: `self_datum` says so.
+        (true, false) => None,
+        _ => Some(Answer::Mismatch(format!("{needs}, and {}", listed(&found)))),
+    }
+}
+
+/// `zone_shape`: a round zone lies about an axis.
+fn round_zone_has_an_axis(asked: &Asked) -> Option<Answer> {
+    if asked.zone != ZoneShape::Diameter {
+        return None;
+    }
+    match asked.on.shape {
+        Shape::Diameter(_) => Some(Answer::Fits),
+        Shape::Width(_) => {
+            Some(Answer::Mismatch("a diameter zone lies about an axis, and the distance between two flat faces has a middle plane".into()))
+        }
+        Shape::Unknown => Some(Answer::Unchecked("whether this dimension measures a round feature can't be told".into())),
+        // A face or an edge: the grammar refuses a diameter zone there.
+        Shape::Model(_) => None,
+    }
+}
+
+/// `items` in a sentence, the first [`MAX_NAMED`] of them.
+fn listed(items: &[String]) -> String {
+    let mut out = items.iter().take(MAX_NAMED).cloned().collect::<Vec<_>>().join(", ");
+    if let Some(more) = items.len().checked_sub(MAX_NAMED).filter(|n| *n > 0) {
+        let _ = write!(out, " (and {more} more)");
+    }
+    out
+}
+
+/// What `controls` on `plane` names, as the exact model has it now; `now` is the plane's dimensions
+/// as the model has them.
+pub(crate) fn element(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, controls: &ModelControls) -> Element {
+    let found = |reference| {
+        let (part, shape) = s.doc.reference_shape(&s.model, reference)?;
+        Some(Element { shape: Shape::Model(shape), place: Some(Place::Model(part)) })
+    };
+    match controls {
+        ModelControls::Face { face, .. } => found(Reference::Face(face)).unwrap_or(Element::UNKNOWN),
+        ModelControls::Edge { edge, .. } => found(Reference::Edge(edge)).unwrap_or(Element::UNKNOWN),
+        ModelControls::Dimension { constraint } => {
+            Element { shape: size(s, plane, now, constraint).unwrap_or(Shape::Unknown), place: Some(Place::Dimension(plane.id, constraint.clone())) }
+        }
+    }
+}
+
+/// Every datum feature of `component`. Letters two of them share name neither: the second and
+/// later ones are left out, and the first reads as unknown.
+pub(crate) fn datums_of(s: &Session, component: u64) -> Vec<Datum> {
+    let mut out: Vec<Datum> = Vec::new();
+    for plane in s.doc.annotations.planes.iter().filter(|p| p.component == component && !p.datums.is_empty()) {
+        let now = plane_now(s, plane);
+        for datum in &plane.datums {
+            match out.iter_mut().find(|d| d.letters == datum.letters) {
+                Some(twice) => twice.element = Element::UNKNOWN,
+                None => out.push(Datum { letters: datum.letters.clone(), element: element(s, plane, &now, &datum.controls) }),
+            }
+        }
+    }
+    out
+}
+
+/// The datums `letters` names out of `known`, unknown where there is none.
+pub(crate) fn named<'a>(known: &[Datum], letters: impl Iterator<Item = &'a str>) -> Vec<Datum> {
+    letters.map(|l| known.iter().find(|d| d.letters == l).cloned().unwrap_or(Datum { letters: l.to_owned(), element: Element::UNKNOWN })).collect()
+}
+
+/// The datums of `known` that `on` could name: all but itself.
+pub(crate) fn nameable(known: &[Datum], on: &Element) -> Vec<Datum> {
+    known.iter().filter(|d| !d.element.is(on)).cloned().collect()
+}
+
+/// What plane dimension `constraint` measures: a round feature, or the distance between two flat
+/// faces. `None` where the model doesn't say, or it is no size at all ([`not_a_size`]).
+fn size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) -> Option<Shape> {
+    if now.is_lost(constraint) || not_a_size(s, plane, now, constraint).is_some() {
+        return None;
+    }
+    let sketch = &now.sketch;
+    let kind = &sketch.constraints.iter().find(|c| c.id == constraint)?.kind;
+    let frame = s.doc.annotation_plane_frame(&s.doc.evaluation_values(), &s.model.state(), plane).ok()?;
+    match *kind {
+        ConstraintKind::Radius { c, .. } | ConstraintKind::Diameter { c, .. } => {
+            let curve = sketch.curves.get(c)?;
+            // A model circle projects as a circle only where the plane is square to its axis.
+            let round = matches!(curve.kind, CurveKind::Circle { .. } | CurveKind::Arc { .. })
+                && matches!(curve.link.as_deref().and_then(|id| source(sketch, id)), Some(LinkSource::Edge { .. }));
+            Some(Shape::Diameter(round.then(|| frame.normal())))
+        }
+        ConstraintKind::LinearDiameter { .. } => Some(Shape::Diameter(None)),
+        _ => {
+            let [a, b] = linked_ends(sketch, kind)?;
+            let DimFrame::Linear { dir, .. } = solidcraft_sketch::dim_frame(sketch, kind)? else { return None };
+            let along = frame.dir_to_world(dir);
+            let ends = if a == b { edge_ends(s, source(sketch, a)?)? } else { [end(source(sketch, a)?)?, end(source(sketch, b)?)?] };
+            ends.iter().all(|(body, at)| ends_on_a_flat_face(s, body, *at, along)).then_some(Shape::Width(along))
+        }
+    }
+}
+
+fn source<'a>(sketch: &'a Sketch, link: &str) -> Option<&'a LinkSource> {
+    sketch.links.iter().find(|l| l.id == link).map(|l| &l.source)
+}
+
+/// The body and the point of it a dimension's end is linked to.
+fn end(source: &LinkSource) -> Option<(&str, Vec3)> {
+    match source {
+        LinkSource::Edge { body, at } | LinkSource::Face { body, at } | LinkSource::Vertex { body, at } => Some((body, *at)),
+        _ => None,
+    }
+}
+
+/// The two ends of the straight edge a dimension of its length is linked to.
+fn edge_ends<'a>(s: &Session, source: &'a LinkSource) -> Option<[(&'a str, Vec3); 2]> {
+    let LinkSource::Edge { body, at } = source else { return None };
+    let ends = s.doc.edge_line(&s.model, &EdgePick::Point(*at), &[]).ok()?;
+    Some(ends.map(|p| (body.as_str(), p)))
+}
+
+/// Whether a flat face of `body` square to `along` passes through `at`.
+fn ends_on_a_flat_face(s: &Session, body: &str, at: Vec3, along: Vec3) -> bool {
+    let state = s.model.state();
+    let Some(b) = state.body(body) else { return false };
+    let reach = (b.body.size() * 1e-9).max(1e-6);
+    let faces = solidcraft_kernel::query::Query::of(&b.body).faces_at(at, reach);
+    faces
+        .iter()
+        .any(|(_, face)| b.body.planar_face(*face).is_some_and(|plane| directions_parallel(plane.normal().into(), along.into(), PARALLEL_ANGLE)))
+}
