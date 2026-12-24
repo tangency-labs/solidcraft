@@ -3104,6 +3104,36 @@ fn a_loft_square_at_one_end_through_three_stacked_circles_is_the_cylinder() {
     assert!(rel(b.volume(1e-8).unwrap(), 25.0 * PI * 12.0) < 1e-9);
 }
 
+/// A loft square at both ends between circles of two radii has a crease of a few degrees along
+/// each of its circles' quarter points: the points between them leave faster. A plate across it is
+/// cut by it and joined to it all the same, and the join is larger than the cut by the loft.
+#[test]
+fn a_loft_square_at_both_ends_between_two_circles_cuts_and_joins_a_plate() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let ring = |z: f64, r: f64| vec![circle([0.0, 0.0, z], Z, [1.0, 0.0, 0.0], r)];
+    for [low, high, height] in [
+        [2.0, 4.5, 3.0],
+        [2.0, 6.0, 5.5],
+        [3.0, 1.0, 3.0],
+        [4.0, 1.5, 3.0],
+    ] {
+        let loft = || lofted(&[ring(0.0, low), ring(height, high)], [square_end(1.0); 2]);
+        let plate = || make_box([-30.0, -30.0, 1.0], [60.0, 60.0, 1.6]).unwrap();
+        let volume = |op| {
+            let made = boolean(plate(), loft(), op).unwrap().unwrap();
+            let report = made.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{low} to {high}: {}", report.text);
+            made.volume(1e-8).unwrap()
+        };
+        let (cut, join) = (volume(BooleanOp::Subtract), volume(BooleanOp::Union));
+        let own = loft().volume(1e-8).unwrap();
+        assert!(
+            (join - cut - own).abs() < 1e-4,
+            "{low} to {high}: {join} - {cut} is not {own}"
+        );
+    }
+}
+
 /// Sections with a hole: the outline and the hole leave square to the plane alike, so two
 /// equal stacked frames make the box with its passage.
 #[test]
