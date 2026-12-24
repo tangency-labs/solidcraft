@@ -1,6 +1,14 @@
 use super::*;
 use solidcraft_derive::json;
 
+/// The areas of the bodies `P` and `N`: two pieces that only touch have the wall between them twice.
+fn assert_areas(s: &mut Session, want: [f64; 2]) {
+    let m = run(s, "inspect.measure", json!({}));
+    let bodies = m["bodies"].as_array().unwrap();
+    let got = ["P", "N"].map(|name| bodies.iter().find(|b| b["name"] == name).and_then(|b| b["area_mm2"].as_f64()).unwrap());
+    assert!(got.iter().zip(want).all(|(g, w)| rel(*g, w) < 1e-9), "areas {got:?} not {want:?}");
+}
+
 /// #37378: `offset-over-a-whole-piece-0.69.0.sc`, saved by SolidCraft 0.69.0. In `P` a 20 cube's
 /// side is moved 15 over a separate 5 cube beside it, one block of 35 x 20 x 20; 0.69.0 left the
 /// small cube a hollow in it. In `N` a 10 cube in the 20 hollow of a 40 cube is grown 20 on every
@@ -55,6 +63,8 @@ fn faces_0_70_0_moved_exactly_onto_a_piece_leave_no_hollow_when_the_step_runs_ag
     holds(&mut s, saved, "kept as saved");
     run(&mut s, "edit.undo", json!({}));
     holds(&mut s, [25.0 * 400.0 + piece, 27.0 * 400.0], "rebuilt");
+    // the second piece is part of the block: its sides add to the area, its end stands for what it covers
+    assert_areas(&mut s, [2.0 * 400.0 + 4.0 * 500.0 + 40.0, 2.0 * 400.0 + 4.0 * 540.0]);
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
@@ -83,6 +93,8 @@ fn faces_0_70_0_moved_across_a_piece_keep_it_when_the_step_runs_again() {
     holds(&mut s, saved, "kept as saved");
     run(&mut s, "edit.undo", json!({}));
     holds(&mut s, [block + plate + small, grown + bar / 5.0], "rebuilt");
+    // the plate lies on 15 x 20 of the block's side; the bar's stub is 5 long and 5 x 10 thick
+    assert_areas(&mut s, [2000.0 + 2700.0 - 2.0 * 300.0 + 450.0, 7750.0 + 5.0 * 30.0]);
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 

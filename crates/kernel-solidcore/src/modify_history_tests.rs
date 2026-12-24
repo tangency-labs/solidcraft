@@ -545,6 +545,36 @@ fn a_pockets_floor_moved_past_a_bore_counts_the_bore_once() {
     }
 }
 
+/// #38145: a face that comes to lie on another piece, or a wall that comes to lie along one, is
+/// joined to it: a cut through both, and the body's area, take no wall between them. Beside a 20
+/// cube lie pieces 2 x 5 x 5 from 22 to 24 and from 25 to 27; beside a 12 x 12 x 16 block, one that
+/// only touches the wall the move makes longer.
+#[test]
+fn a_piece_a_moved_face_or_its_wall_comes_to_touch_is_joined() {
+    let block = |lo: [f64; 3], size: [f64; 3]| {
+        let lo = Vec3::from(lo);
+        box_solid(lo, lo + Vec3::from(size)).unwrap()
+    };
+    let with = |a: &Body, b: &Body| boolean(a, b, BoolOp::Union).unwrap().unwrap();
+    let small = [2.0, 5.0, 5.0];
+    let two = with(&with(&block([0.0; 3], [20.0; 3]), &block([22.0, 5.0, 5.0], small)), &block([25.0, 5.0, 5.0], small));
+    let along = with(&block([0.0; 3], [12.0, 12.0, 16.0]), &block([12.0, 24.0, 12.0], [8.0; 3]));
+    // what the piece adds: its sides; its end is as large as what it covers
+    for (what, b, at, by, volume, area, faces) in [
+        ("the near face of the second", &two, [20.0, 10.0, 10.0], 5.0, 10_050.0, 2.0 * 400.0 + 4.0 * 500.0 + 40.0, 11),
+        ("the far face of the second", &two, [20.0, 10.0, 10.0], 7.0, 10_800.0, 2.0 * 400.0 + 4.0 * 540.0, 6),
+        // a 4 x 4 corner of the piece's side lies on the wall
+        ("a piece along the wall", &along, [3.0, 12.0, 7.0], 16.0, 5376.0 + 512.0, 2.0 * (336.0 + 192.0 + 448.0) + 384.0 - 32.0, 12),
+    ] {
+        let r = crate::offset_faces(b, &[Vec3::from(at)], by).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let got: f64 = (0..r.face_count()).map(|f| r.face_area(f).unwrap().unwrap()).sum();
+        assert!((r.measured_volume().unwrap() - volume).abs() < 1e-6, "{what}: {} not {volume}", r.measured_volume().unwrap());
+        assert!((got - area).abs() < 1e-6, "{what}: area {got} not {area}");
+        assert_eq!((r.face_count(), r.shell_count(), r.lumps().unwrap().len()), (faces, 1, 1), "{what}");
+        r.history().unwrap().check(&r, &[b]).unwrap();
+    }
+}
+
 /// #38490: a face moved partly over a separate piece of its body, over one that is flush with its
 /// walls, or along another piece adds the space there was. Beside a 30 x 25 x 25 block: a bar the
 /// face passes that sticks out of the block's wall by 5; a post its walls are flush with. Above

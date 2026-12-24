@@ -2655,7 +2655,7 @@ pub fn points_in_skin(
     let ray = Vec3::new(1.0, 1.0, 1.0);
     let ray = ray.unitize().unwrap_or(ray);
     let mut target = shell::ShellRayTarget::new(k, brep, query.identity().brep_id, inner)?;
-    let mut inside = Vec::with_capacity(points.len());
+    let mut inside = Vec::new();
     for &point in points {
         k.check_cancelled("topology::brep::p6::points_in_skin")?;
         if !target.may_contain(point, nest_cull_margin(point, brep.tolerance())) {
