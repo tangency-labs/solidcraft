@@ -38503,3 +38503,58 @@ fn a_law_round_on_a_slot_boss_s_straight_foot_edge_builds() {
         );
     }
 }
+
+/// Offset Face on an end beside a linear variable round carries the round's cone on to the face's
+/// new place, moved out or in, at either end, on an outside edge and on an inside one. The volume
+/// is the block's between the ends as they now stand, less (an inside edge: plus) what the rolling
+/// ball takes between them, its radius on the same line ([`rolling_ball_cut`]).
+#[test]
+fn a_face_moved_beside_a_linear_round_carries_its_cone_on() {
+    all_fixes();
+    let (length, r0, r1) = (25.0, 2.0, 4.5);
+    let radius = |z: f64| r0 + (r1 - r0) * z / length;
+    let outside = || make_box([0.0; 3], [40.0, 30.0, length]).unwrap();
+    let inside = || {
+        let tool = make_box([15.0, 10.0, -1.0], [41.0, 31.0, length + 1.0]).unwrap();
+        solidcore_ops::boolean::boolean(outside(), tool, solidcore_ops::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let toward = [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]];
+    let away = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    for (name, body, area, at, normals, convex) in [
+        ("outside", outside(), 1200.0, [0.0, 0.0], toward, true),
+        ("inside", inside(), 700.0, [15.0, 10.0], away, false),
+    ] {
+        let start = [at[0], at[1], 0.0];
+        let e = edge_at(&body, [at[0], at[1], length / 2.0]);
+        fillet_variable_from(&body, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[r0, r1]).unwrap();
+        for (top, d) in [(true, 2.0), (true, -1.5), (false, 2.0), (false, -1.5)] {
+            let b = body.copy().unwrap();
+            let order = b.to_record().unwrap().1;
+            let z = if top { length } else { 0.0 };
+            let face = b.face_at(&order, [5.0, 5.0, z], 1e-3).unwrap().unwrap();
+            solidcore_ops::offset_faces(&b, &order, &[face], d)
+                .unwrap_or_else(|e| panic!("{name} {top} {d}: {e:?}"));
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "{name} {top} {d}"
+            );
+            let (z0, z1) = if top { (0.0, length + d) } else { (-d, length) };
+            let ball = rolling_ball_cut(
+                [at[0], at[1], z0],
+                [0.0, 0.0, 1.0],
+                z1 - z0,
+                normals,
+                convex,
+                [radius(z0), radius(z1)],
+            );
+            let want = area * (z1 - z0) + if convex { -ball } else { ball };
+            let v = volume(&b);
+            assert!(
+                (v / want - 1.0).abs() < 1e-8,
+                "{name} {top} {d}: {v} {want}"
+            );
+        }
+    }
+}
