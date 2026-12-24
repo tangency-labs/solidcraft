@@ -2537,7 +2537,8 @@ fn feature_notice_stays_between_the_form_and_its_buttons() {
                             ui.allocate_exact_size(egui::vec2(ui.available_width(), message), egui::Sense::hover());
                         }
                     };
-                    panel.feature_with_notice(ui, heading, (false, true), None, form, notice, None::<(f32, fn(&mut egui::Ui))>);
+                    let keyed = (egui::IdSalt::new("test"), notice);
+                    panel.feature_with_notice(ui, heading, (false, true), None, form, keyed, None::<(f32, fn(&mut egui::Ui))>);
                 });
             });
         }

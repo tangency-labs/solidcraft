@@ -37,15 +37,22 @@ pub(crate) fn render<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Fie
     render_fields(ui, fields, None)
 }
 
-/// Draw buttons side by side, going on in the next row where one doesn't fit, each with its own
-/// target and help.
-pub(crate) fn render_actions<'a>(ui: &mut egui::Ui, actions: impl IntoIterator<Item = Field<'a>>) {
-    let mut actions = actions.into_iter().peekable();
-    if actions.peek().is_none() {
+/// Reserve the buttons' actual height, including wrapped rows, before sizing the scrolling text.
+pub(crate) fn render_refusal(ui: &mut egui::Ui, message: Option<Field<'_>>, actions: Vec<Field<'_>>) {
+    let row = kit::row_height();
+    let key = ui.make_persistent_id("refusal_actions_height");
+    let previous = ui.data(|d| d.get_temp::<f32>(key)).unwrap_or(row);
+    if let Some(message) = message {
+        let reserved = if actions.is_empty() { 0.0 } else { previous + ui.spacing().item_spacing.y };
+        let height = (ui.available_height() - reserved).clamp(row, 3.0 * row);
+        let scroll = egui::ScrollArea::vertical().id_salt("error_text").min_scrolled_height(0.0).max_height(height);
+        scroll.show(ui, |ui| render(ui, [message]));
+    }
+    if actions.is_empty() {
         return;
     }
-    ui.horizontal_wrapped(|ui| {
-        for (index, action) in actions.enumerate() {
+    let buttons = ui.horizontal_wrapped(|ui| {
+        for (index, action) in actions.into_iter().enumerate() {
             // Each is drawn in a scope of its own, which would cut the label to what is left of the row.
             if index > 0
                 && let Element::Action { label, .. } = &action.element
@@ -56,6 +63,11 @@ pub(crate) fn render_actions<'a>(ui: &mut egui::Ui, actions: impl IntoIterator<I
             render(ui, [action]);
         }
     });
+    let height = buttons.response.rect.height();
+    if (height - previous).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(key, height));
+        ui.ctx().request_discard("refusal action height");
+    }
 }
 
 /// Only offer to define the name the feature actually refused. The editor also checks

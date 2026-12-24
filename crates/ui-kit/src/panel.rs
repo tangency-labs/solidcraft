@@ -1048,7 +1048,7 @@ impl<'a> Panel<'a> {
         collapsed: Option<&mut bool>,
         body: impl FnOnce(&mut Ui) -> ComputeStatus,
     ) -> (bool, super::Action) {
-        self.feature_contents(ui, heading, disabled, valid, collapsed, (body, None::<fn(&mut Ui)>, None::<fn(&mut Ui)>, None::<(f32, fn(&mut Ui))>))
+        self.feature_contents(ui, heading, disabled, valid, collapsed, (body, Self::NO_NOTICE, None::<fn(&mut Ui)>, None::<(f32, fn(&mut Ui))>))
     }
 
     /// Feature card with an explicit left footer control. Keeps the bottom action row together
@@ -1062,12 +1062,27 @@ impl<'a> Panel<'a> {
         body: impl FnOnce(&mut Ui) -> ComputeStatus,
         left: impl FnOnce(&mut Ui),
     ) -> (bool, super::Action) {
-        self.feature_contents(ui, heading, disabled, valid, None, (body, None::<fn(&mut Ui)>, Some(left), None::<(f32, fn(&mut Ui))>))
+        self.feature_contents(ui, heading, disabled, valid, None, (body, Self::NO_NOTICE, Some(left), None::<(f32, fn(&mut Ui))>))
     }
 
+    /// Standard feature chrome with a fixed-height diagram between the scrolling form and actions.
+    pub fn feature_with_diagram(
+        &self,
+        ui: &mut Ui,
+        heading: FeatureOptions<'_>,
+        state: (bool, bool),
+        body: impl FnOnce(&mut Ui) -> ComputeStatus,
+        diagram: (f32, impl FnOnce(&mut Ui)),
+    ) -> (bool, super::Action) {
+        self.feature_contents(ui, heading, state.0, state.1, None, (body, Self::NO_NOTICE, None::<fn(&mut Ui)>, Some(diagram)))
+    }
+
+    const NO_NOTICE: Option<(egui::IdSalt, fn(&mut Ui))> = None;
+
     /// Standard feature chrome with a message between the scrolling form and the actions: what
-    /// `notice` draws stays in view however long the form is, and takes no room while it draws
-    /// nothing. An optional fixed-height diagram comes below it. `state`: (disabled, valid).
+    /// the notice draws stays in view however long the form is, and takes no room while it draws
+    /// nothing. Key the notice by its message so its scroll areas start at the top for a new message.
+    /// An optional fixed-height diagram comes below it. `state`: (disabled, valid).
     pub fn feature_with_notice(
         &self,
         ui: &mut Ui,
@@ -1075,7 +1090,7 @@ impl<'a> Panel<'a> {
         state: (bool, bool),
         collapsed: Option<&mut bool>,
         body: impl FnOnce(&mut Ui) -> ComputeStatus,
-        notice: impl FnOnce(&mut Ui),
+        notice: (egui::IdSalt, impl FnOnce(&mut Ui)),
         diagram: Option<(f32, impl FnOnce(&mut Ui))>,
     ) -> (bool, super::Action) {
         self.feature_contents(ui, heading, state.0, state.1, collapsed, (body, Some(notice), None::<fn(&mut Ui)>, diagram))
@@ -1083,15 +1098,27 @@ impl<'a> Panel<'a> {
 
     /// Draw the message under the fields in at most `room`, scrolling past that. Returns the
     /// height it took: 0 when `notice` drew nothing.
-    fn notice(&self, ui: &mut Ui, room: f32, disabled: bool, notice: impl FnOnce(&mut Ui)) -> f32 {
+    fn notice(&self, ui: &mut Ui, room: f32, disabled: bool, (key, notice): (egui::IdSalt, impl FnOnce(&mut Ui))) -> f32 {
         let t = Tokens::get();
         let min = ui.cursor().min;
         let inner = egui::Rect::from_min_size(
             min + vec2(t.space_12, 0.0),
             vec2((ui.available_width() - t.space_12 * 2.0).max(0.0), (room - t.space_12).max(0.0)),
         );
+        // A refusal can return after another one. Start both scroll areas afresh even then.
+        let last = self.id.with("last_notice");
+        let pass = ui.ctx().cumulative_pass_nr();
+        let start = ui.data_mut(|data| {
+            if let Some((previous, start)) = data.get_temp::<(egui::IdSalt, u64)>(last)
+                && previous == key
+            {
+                return start;
+            }
+            data.insert_temp(last, (key, pass));
+            pass
+        });
         // A child of its own: an empty message must not leave the card's spacing behind.
-        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("feature_notice").max_rect(inner));
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("feature_notice", start)).max_rect(inner));
         if disabled {
             child.disable();
         }
@@ -1119,7 +1146,7 @@ impl<'a> Panel<'a> {
         mut collapsed: Option<&mut bool>,
         contents: (
             impl FnOnce(&mut Ui) -> ComputeStatus,
-            Option<impl FnOnce(&mut Ui)>,
+            Option<(egui::IdSalt, impl FnOnce(&mut Ui))>,
             Option<impl FnOnce(&mut Ui)>,
             Option<(f32, impl FnOnce(&mut Ui))>,
         ),

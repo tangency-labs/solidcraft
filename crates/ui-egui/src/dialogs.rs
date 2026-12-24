@@ -7093,7 +7093,7 @@ pub(crate) fn note_rows(app: &mut SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
 /// the fields it was below the fold (#8454), and a preview's stayed there while a field had the
 /// keyboard (#39149).
 pub(crate) fn refusal_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: &mut egui::Ui) {
-    use crate::tool_form::{Accessory, Content, Field, render, render_actions};
+    use crate::tool_form::{Accessory, Content, Field, render, render_refusal};
     if let Some(error) = d.error.as_ref().or(app.preview.error.as_ref()).cloned() {
         // "Select the curves to offset first" is not a failure: nothing is picked yet. The header hint
         // and the disabled OK already say so, so it is not drawn as a red error with an issue button.
@@ -7120,8 +7120,7 @@ pub(crate) fn refusal_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dial
             if part.face.is_some() {
                 actions.push(Field::action("show_face", tr!("refused.show_face"), true, &mut show).target("dialog:show_face"));
             }
-            render(ui, [message_field(&message, None)]);
-            render_actions(ui, actions);
+            render_refusal(ui, Some(Field::content("error", Content::Error(&message))), actions);
             if repair {
                 crate::refused_part::repair(app, &part.body);
             }
@@ -7217,7 +7216,7 @@ pub(crate) fn refusal_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dial
                     ));
                 }
             } else if let Some(text) = &msg {
-                message = Some(message_field(text, Some(&detail)));
+                message = Some(Field::content("error", Content::Error(text)).with_help(&detail));
             }
             let mut actions = Vec::new();
             let fit_label = fit.as_ref().map(|size| tr!("ui.fillet_use_fit_size", size = size));
@@ -7242,8 +7241,7 @@ pub(crate) fn refusal_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dial
                 }
                 actions.push(Field::action("issue", "Create Issue…", true, &mut report).target("dialog:create_issue"));
             }
-            render(ui, message);
-            render_actions(ui, actions);
+            render_refusal(ui, message, actions);
             render(ui, rows);
             if let Some(list) = &listed {
                 for (group, hover) in list.groups.iter().zip(&hovered) {
@@ -7278,20 +7276,6 @@ pub(crate) fn refusal_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dial
         }
     }
 }
-
-/// A refusal's message. A long one scrolls in its own few lines, so the buttons under it stay in view.
-fn message_field<'a>(text: &'a str, help: Option<&'a str>) -> crate::tool_form::Field<'a> {
-    use crate::tool_form::{Accessory, Content, Field};
-    let message = Field::content("error", Content::Error(text));
-    let message = match help {
-        Some(help) => message.with_help(help),
-        None => message,
-    };
-    Field::accessory("error_text", Accessory::Scroll { visible_rows: MESSAGE_ROWS, children: vec![message] })
-}
-
-/// How many rows' height of a refusal's message show before it scrolls.
-const MESSAGE_ROWS: usize = 3;
 
 /// A refusal of faces as the dialog lists it ([`refused_list`]).
 struct RefusedList {
@@ -8789,6 +8773,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 crate::ui_kit::ComputeStatus { text, busy: app.applying.is_some() || app.preview.busy, applying: app.applying.is_some() }
             };
             // The form, the refusal under it and Weld's symbol are drawn one after the other.
+            let notice_id = egui::IdSalt::new(d.error.as_deref().or(app.preview.error.as_deref()));
             let shared = std::cell::RefCell::new((&mut *app, &mut d));
             let form = |ui: &mut egui::Ui| {
                 let (app, d) = &mut *shared.borrow_mut();
@@ -8804,7 +8789,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 }
             };
             let symbol = weld.then_some((crate::weld_panel::diagram_height(&t), symbol));
-            let (closed, action) = host.with_notice(ui, manager.then_some(&mut collapsed), form, refusal, symbol);
+            let (closed, action) = host.with_notice(ui, manager.then_some(&mut collapsed), form, (notice_id, refusal), symbol);
             // the pinned symbol's Reset position button (W17); a click on the drawing itself opens
             // the symbol editor through the panel
             if symbol_clicked {
@@ -19078,6 +19063,44 @@ mod awaiting_selection_tests {
         let error = crate::scenario::rect_of("dialog:report:error").expect("the refusal");
         assert!(notice.contains(issue) && notice.contains(error.left_top()), "{error:?} and Create Issue at {issue:?} in {notice:?}");
         assert_eq!(field(), before, "the field being typed in stays where it is");
+    }
+
+    #[test]
+    fn a_short_notice_keeps_the_issue_button_below_the_scrolling_message() {
+        use crate::tool_form::{Content, Field, render_refusal};
+        let ctx = crate::fonts::test_context();
+        let text = "The selected faces do not meet. ".repeat(40);
+        let room = 72.0;
+        let _ = crate::test_support::frame(&ctx, egui::RawInput::default(), |ui| {
+            ui.set_max_size(egui::vec2(280.0, room));
+            let mut clicked = false;
+            let issue = Field::action("issue", "Create Issue…", true, &mut clicked).target("dialog:create_issue");
+            render_refusal(ui, Some(Field::content("error", Content::Error(&text))), vec![issue]);
+        });
+        let error = crate::scenario::rect_of("dialog:report:error").expect("the long refusal");
+        let issue = crate::scenario::rect_of("dialog:create_issue").expect("Create Issue");
+        assert!(error.height() > room, "{error:?} needs to scroll");
+        assert!(issue.top() > error.top() && issue.bottom() <= room + 0.5, "{issue:?} in the first {room} points");
+    }
+
+    #[test]
+    fn a_replacement_refusal_starts_at_the_top() {
+        let mut h = crate::scenario::Harness::new();
+        h.step(&serde_json::json!({"start":"solid.extrude"})).unwrap();
+        h.frames(2);
+        let error = || crate::scenario::rect_of("dialog:report:error").expect("the refusal");
+        h.app.dialog.as_mut().unwrap().error = Some("The first refusal is long. ".repeat(40));
+        h.frames(4);
+        let start = error().top();
+        let at = error().center_top() + egui::vec2(0.0, 12.0);
+        h.call("ui.scroll", serde_json::json!({"x":at.x,"y":at.y,"delta":-100.0}));
+        h.frames(30);
+        assert!(error().top() < start - 1.0, "the first refusal scrolled");
+        for message in ["The second refusal is also long. ", "The first refusal is long. "] {
+            h.app.dialog.as_mut().unwrap().error = Some(message.repeat(40));
+            h.frames(4);
+            assert!(refusal_above_ok(&h).contains(error().left_top()), "the next refusal starts with its first line");
+        }
     }
 
     /// #39149: a radius too large for the edge names the size that fits. The preview says so while
