@@ -181,14 +181,17 @@ pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
 /// polyline on or near that face from one end of the seam to the other: the face sewn from body
 /// `first` of the two (where the stitch's history does not say which, the face nearest `at`). The
 /// radius varies along the seam so that the round meets that face along the line
-/// ([`adapter::fillet_hold_line`]).
+/// ([`adapter::fillet_hold_line`]). Always solidcore's: a registered kernel is not asked, as its
+/// interface has no round along a line.
 ///
 /// # Errors
 /// A hold line no round follows (it touches the other face, turns back along the seam, stops
 /// short of an end or bends too often), refused with why; those of
 /// [`fillet_variable_spline_chain`].
 pub fn fillet_hold_line(body: &Body, edges: &[Vec3], hold: &[Vec3], first: usize, at: Vec3) -> Result<Body> {
-    adapter::fillet_hold_line(body, edges, hold, first, at)
+    match which(OpKind::Fillet) {
+        Which::Solidcore => adapter::fillet_hold_line(body, edges, hold, first, at),
+    }
 }
 
 /// [`crate::fillet`] of `radius`, each edge whose round is too large for its faces tapered to
