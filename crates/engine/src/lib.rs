@@ -1710,8 +1710,8 @@ pub struct Session {
     pub selection_all_bodies: bool,
     pub path: Option<String>,
     /// The file of the design this session is a scratch copy of ([`Session::scratch`]): the copy's
-    /// own `path` stays `None` so nothing run on it saves over that file. Read only by `doc.info`;
-    /// never saved, never adopted. `None` in a session that is not a copy.
+    /// own `path` stays `None` so nothing run on it saves over that file. Read by `doc.info` and
+    /// Break Link ([`Session::design_path`]); never saved, never adopted. `None` in a session that is not a copy.
     pub(crate) source_path: Option<String>,
     /// Where the drawing commands' object ids come from: one source for the session, kept across
     /// a file change, so a session seeded alike and run alike gives the same ids
@@ -2656,6 +2656,19 @@ fn doc_has_import_payload(doc: &Document) -> bool {
     doc.features.iter().any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Import { step, records, .. } if !step.is_empty() || records.is_some()))
 }
 
+/// The import payloads of `doc`, in its features' order, as [`collect_doc_import_payloads`]
+/// keys them: each STEP text by address and length (none when empty), each records by address.
+/// Two designs with the same keys add the same payloads.
+fn import_payload_keys(doc: &Document, out: &mut Vec<(Option<(usize, usize)>, Option<usize>)>) {
+    out.clear();
+    for feature in &doc.features {
+        if let solidcraft_doc::FeatureKind::Import { step, records, .. } = &feature.kind {
+            let step = (!step.is_empty()).then(|| (step.as_ptr() as usize, step.len()));
+            out.push((step, records.as_ref().map(|records| Arc::as_ptr(records.as_arc()) as usize)));
+        }
+    }
+}
+
 fn collect_doc_import_payloads(
     doc: &Document,
     seen_steps: &mut std::collections::HashSet<(usize, usize)>,
@@ -2748,7 +2761,7 @@ impl Session {
         // A design's font files are checked like its other paths before it is evaluated.
         solidcraft_io::vfs::install_checks();
         // The session keeps what is hidden (an undo step of its own); the design file carries it.
-        let visibility = std::mem::take(&mut doc.visibility);
+        let visibility = doc.take_visibility();
         // Likewise the choice to save without linked bodies: the session keeps it.
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         let mut doc = Arc::new(doc);
@@ -2787,7 +2800,7 @@ impl Session {
             return Err(Box::new(doc));
         }
         solidcraft_io::vfs::install_checks();
-        let visibility = std::mem::take(&mut doc.visibility);
+        let visibility = doc.take_visibility();
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         let doc = Arc::new(doc);
         let model = solidcraft_doc::Model::adopt_from_another_build(&doc, saved)
@@ -2798,7 +2811,7 @@ impl Session {
             Some(model) => Ok(Session { linked_bodies, ..Self::with_model(doc, visibility, model) }),
             None => {
                 let mut doc = Arc::try_unwrap(doc).unwrap_or_else(|doc| (*doc).clone());
-                doc.visibility = visibility;
+                doc.set_visibility(visibility);
                 doc.linked_bodies_left_out = !linked_bodies;
                 Err(Box::new(doc))
             }
@@ -2837,7 +2850,7 @@ impl Session {
             return None;
         }
         solidcraft_io::vfs::install_checks();
-        let visibility = std::mem::take(&mut doc.visibility);
+        let visibility = doc.take_visibility();
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         let doc = Arc::new(doc);
         let model = model(&doc)?;
@@ -4157,10 +4170,10 @@ impl Session {
     pub fn rebuild_on_kernel(&mut self) {
         // A rebuild beside the window ran on the kernel before: it is started again on this one
         // once the design is rebuilt, so it never brings that kernel's model back.
-        let rechecking = self.recheck.take().is_some();
+        let rechecking = self.recheck.take().map(|recheck| recheck.names());
         self.rebuild_from_nothing(None);
-        if rechecking {
-            self.recheck = cmd::open_saved_model::Recheck::start(self.doc.clone(), None, self.model.state(), self.validation());
+        if let Some(names) = rechecking {
+            self.recheck = cmd::open_saved_model::Recheck::start_named(self.doc.clone(), names, self.model.state(), self.validation());
         }
     }
 
@@ -6186,7 +6199,10 @@ impl Session {
         // checks them on the whole history, as a delete does (#3471).
         let rolled_back_before = (spec.id == "timeline.suppress" && self.doc.marker.is_some()).then(|| (self.doc.clone(), self.model.clone()));
         // Before anything changes: a refusal leaves the session exactly as it was.
-        let form_before = (spec.id.starts_with("form.")
+        // A parameter's rename, and a change of units, also rewrite the open Edit Face's moves.
+        let rewrites_form = (spec.id.starts_with("parameters.") || spec.id == "document.units")
+            && self.forms_prototype.as_ref().is_some_and(|form| form.keeps_expressions());
+        let form_before = ((spec.id.starts_with("form.") || rewrites_form)
             && !matches!(spec.id, "form.prototype.inspect" | "form.prototype.validate" | "form.blend.export"))
         .then(|| self.forms_prototype.clone());
         if let Some(form) = &form_before {
@@ -6954,6 +6970,12 @@ impl Session {
         self.checkpoints.retain(|c| c.id != id);
     }
 
+    /// The file of this design, or of the design this scratch copy was taken from (read-only).
+    /// `Session::path` stays `None` on a scratch copy so nothing run on it can write over that file.
+    pub(crate) fn design_path(&self) -> Option<&str> {
+        self.path.as_deref().or(self.source_path.as_deref())
+    }
+
     /// This design opened as another of its own, with the model already evaluated: a sample shown
     /// in a tab from the one the start page keeps. Unlike a [`Session::scratch`], closing it stops
     /// its own work only, and work goes on in it when this session or another copy closes (#37271).
@@ -7556,6 +7578,10 @@ impl Session {
     ) -> Result<ComputedCommands> {
         let editor_original = original.as_ref().map(|session| session.doc.clone());
         let mut computed = self.scratch();
+        // Preserve an explicit path placed on the scratch source (e.g. off-thread
+        // `component.break_link` resolving relative links against the owning design's folder).
+        // Normal scratch callers leave `self.path` as `None`.
+        computed.path.clone_from(&self.path);
         computed.plugin_state.defer_user_settings();
         // UI consent travels to the worker invocation, never to the source identity that is
         // compared with the live session when accepting its result.
@@ -8008,18 +8034,33 @@ impl Session {
         let mut evict = self.undo.len().saturating_sub(max_steps);
         let remaining = &self.undo[evict..];
         if remaining.len() > min_steps && remaining.iter().any(|step| doc_has_import_payload(&step.doc)) {
-            let mut seen_docs = std::collections::HashSet::new();
             let mut seen_steps = std::collections::HashSet::new();
             let mut seen_records = std::collections::HashSet::new();
-            seen_docs.insert(Arc::as_ptr(&self.doc) as usize);
             let _ = collect_doc_import_payloads(&self.doc, &mut seen_steps, &mut seen_records);
+            // The keys of the design counted last (the live one first): all of them are counted
+            // by then, so a step whose design has the same keys adds nothing and is not hashed
+            // again. A design counted before (the live one, or one two steps share) adds nothing
+            // either way. The steps of a drag share the live design's payloads: each is compared,
+            // none is hashed.
+            let (mut counted, mut keys) = (Vec::new(), Vec::new());
+            import_payload_keys(&self.doc, &mut counted);
+            // The design read last: a step that holds it again (steps that share one design, as
+            // those that only show or hide do) is not read again. Its keys are the ones counted.
+            let mut read_last = Arc::as_ptr(&self.doc);
             let mut retained_bytes = 0usize;
             for (offset_from_end, step) in remaining.iter().rev().enumerate() {
                 let kept_from_newest = offset_from_end + 1;
-                let added = if seen_docs.insert(Arc::as_ptr(&step.doc) as usize) {
-                    collect_doc_import_payloads(&step.doc, &mut seen_steps, &mut seen_records)
-                } else {
+                let added = if std::ptr::eq(Arc::as_ptr(&step.doc), read_last) {
                     0
+                } else {
+                    read_last = Arc::as_ptr(&step.doc);
+                    import_payload_keys(&step.doc, &mut keys);
+                    if keys == counted {
+                        0
+                    } else {
+                        std::mem::swap(&mut keys, &mut counted);
+                        collect_doc_import_payloads(&step.doc, &mut seen_steps, &mut seen_records)
+                    }
                 };
                 if kept_from_newest > min_steps && added > 0 && retained_bytes.saturating_add(added) > max_superseded_bytes {
                     evict += remaining.len() - offset_from_end;
@@ -8209,12 +8250,13 @@ impl Session {
         self.design_state = computed.design_state;
         self.design_revision = computed.design_revision;
         self.ids = computed.ids;
+        self.issued_ids = self.issued_ids.max(computed.issued_ids).max(self.doc.next_id);
         self.model = computed.model;
         self.kept_watch.take_new(&computed.kept_watch);
         // A copy taken while the design was rebuilt beside the window, back after that rebuild
         // landed: its model is built on the other build's, so the design is rebuilt again.
-        if computed.recheck.is_some() && self.recheck.is_none() {
-            self.recheck = cmd::open_saved_model::Recheck::start(self.doc.clone(), None, self.model.state(), self.validation());
+        if let Some(recheck) = computed.recheck.as_ref().filter(|_| self.recheck.is_none()) {
+            self.recheck = cmd::open_saved_model::Recheck::start_named(self.doc.clone(), recheck.names(), self.model.state(), self.validation());
         }
         let prev_world_cache = std::mem::replace(&mut self.world_cache, computed.world_cache);
         // The joints in error for that model, as the computation's own refresh found them (#27039).
@@ -8802,16 +8844,25 @@ fn merge_hidden<T: Eq + std::hash::Hash + Clone>(live: &mut Vec<T>, start: &[T],
 /// [`Session::accept_computed`] merges the hidden bodies, placements, folders and opacity itself.
 fn merge_view(live: &mut Visibility, start: &Visibility, ran: Visibility) {
     merge_hidden(&mut live.hidden_origin, &start.hidden_origin, &ran.hidden_origin);
-    // A sketch is hidden, shown although a feature uses it, or neither: one that the computation
-    // moved between these takes both of its flags from the computation, so it is never in both.
+    // A worker moving only the paths must not undo an explicit Show or Hide in the live view.
     let flags = |v: &Visibility, id: u64| (v.hidden_sketches.contains(&id), v.shown_sketches.contains(&id));
     let moved: std::collections::HashSet<u64> = [&start.hidden_sketches, &start.shown_sketches, &ran.hidden_sketches, &ran.shown_sketches]
         .into_iter()
         .flatten()
+        .chain(start.hidden_sketch_copies.keys())
+        .chain(ran.hidden_sketch_copies.keys())
         .copied()
-        .filter(|id| flags(start, *id) != flags(&ran, *id))
+        .filter(|id| {
+            let old = flags(start, *id);
+            old != flags(&ran, *id)
+                || (start.hidden_sketch_copies.get(id) != ran.hidden_sketch_copies.get(id)
+                    && old == flags(live, *id)
+                    && start.hidden_sketch_copies.get(id) == live.hidden_sketch_copies.get(id))
+        })
         .collect();
     live.hidden_sketches.retain(|id| !moved.contains(id));
+    live.hidden_sketch_copies.retain(|id, _| !moved.contains(id));
+    live.hidden_sketch_copies.extend(ran.hidden_sketch_copies.into_iter().filter(|(id, _)| moved.contains(id)));
     live.shown_sketches.retain(|id| !moved.contains(id));
     live.hidden_sketches.extend(ran.hidden_sketches.iter().filter(|id| moved.contains(id)));
     live.shown_sketches.extend(ran.shown_sketches.iter().filter(|id| moved.contains(id)));
@@ -8844,7 +8895,7 @@ pub(crate) fn as_saved<'a>(doc: &'a Document, visibility: &Visibility, dimension
     }
     let mut copy = doc.clone();
     if !visibility.is_empty() {
-        copy.visibility = visibility.clone();
+        copy.set_visibility(visibility.clone());
     }
     copy.keep_last_good(dimension_values);
     std::borrow::Cow::Owned(copy)
@@ -8927,7 +8978,8 @@ fn sketch_conflict_error(
     if !probed.is_empty() && report.folded.is_empty() {
         report.failing = sketch.constraints.iter().filter(|c| changed.contains(&c.id) || probed.contains(&c.id)).map(|c| c.id.clone()).collect();
     }
-    let why = report.failure(|f| format!("its constraints would conflict ({f})"));
+    let held = if report.folded.is_empty() { cmd::fixed_in_conflict(sketch, &report.failing) } else { String::new() };
+    let why = report.failure(|f| format!("its constraints would conflict ({f}){held}"));
     EngineError::Other(format!("sketch `{name}`: {why}; the values were not changed"))
 }
 
@@ -9147,7 +9199,9 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         weld_symbol_look,
         weld_execution_class,
         bend_notes,
+        design_notes,
         visibility,
+        hidden_sketch_copies,
         weld_sequence,
         drawings,
         next_component_color_index,
@@ -9223,7 +9277,9 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *weld_symbol_look == b.weld_symbol_look
         && *weld_execution_class == b.weld_execution_class
         && *bend_notes == b.bend_notes
+        && *design_notes == b.design_notes
         && *visibility == b.visibility
+        && *hidden_sketch_copies == b.hidden_sketch_copies
         && *weld_sequence == b.weld_sequence
         && *drawings == b.drawings
         && *next_component_color_index == b.next_component_color_index
