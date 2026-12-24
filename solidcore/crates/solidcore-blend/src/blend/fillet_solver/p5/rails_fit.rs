@@ -9,7 +9,8 @@
 //! when it both leaves and returns on or beyond the cross section at the same end of the
 //! filleted edge (#1580; a run past one end and back past the other, round the far side
 //! of a closed rail, is judged, #2175, unless it crosses the face's one side edge that joins
-//! both ends both ways and no stretch of it lies in span: the extension past an end across
+//! both ends both ways and no stretch of it lies in span that the corners do not trim
+//! ([`judge_in_span`], SolidCraft #38178): the extension past an end across
 //! the short gap to the other end of an edge that runs nearly all round a closed loop lies
 //! in the end face between the ends, SolidCraft #19684);
 //! `518566f` tries [`leaves_past_an_end`] only for
@@ -980,6 +981,70 @@ fn in_span_stretches(
     Ok(stretches)
 }
 
+/// What the stretches in span ([`in_span_stretches`]) of a rail's run off its face come to
+/// ([`judge_in_span`]).
+#[derive(Debug, Default)]
+struct RunInSpan {
+    /// A stretch is off the face between the filleted edge's ends: no corner trims it.
+    judged: bool,
+    /// Such a stretch goes across the whole span, from one end's cross section to the other's.
+    across: bool,
+    /// The run's own crossings the corners take over: the rail parameter, and the end.
+    passed: Vec<(f64, usize)>,
+}
+
+/// Judge the run of `rail` off `face` from the first of `bounds` (where it leaves the face) to
+/// the second (where it comes back), each its rail parameter and classification, over `pieces`
+/// (as [`in_span_stretches`] takes them), by its stretches in span. One is passed where:
+/// - one bound is the cross section of an end E and the other the run's crossing of the face's
+///   side edge at E heading out past it (or in from beyond it), which [`run_end_past`] puts past
+///   E: the End at E judges what lies past the crossing; or
+/// - both bounds are the cross section of the same end E: the off-face loop beyond E dipped
+///   across E's normal plane and crossed back past E without touching the face or reaching the
+///   other end, so the corner at E trims it before the excursion.
+///
+/// A run with no stretch in span lies wholly past the ends, which trim it. Any other stretch is
+/// off the face between the ends.
+#[allow(clippy::too_many_arguments)] // the run's crossings, as `run_end_past` takes them
+fn judge_in_span(
+    solver: &FilletSolver,
+    k: &Kernel,
+    target: &Brep,
+    face: FaceId,
+    rail: &Curve,
+    bounds: [(f64, &PointClassification<FilletClassObject>); 2],
+    pieces: &[Extent1d],
+    run_on: &[RunOnEdge],
+) -> Result<RunInSpan> {
+    let [leave, back] = bounds;
+    let mut run = RunInSpan::default();
+    for stretch in in_span_stretches(solver, k, target, rail, pieces)? {
+        let (end, (rail_param, at), leaving) = match (stretch.from, stretch.to) {
+            (Some(a), Some(b)) if a == b => continue,
+            (Some(_), Some(_)) => {
+                run.judged = true;
+                run.across = true;
+                continue;
+            }
+            (None, None) => {
+                run.judged = true;
+                continue;
+            }
+            (None, Some(end)) => (end, leave, true),
+            (Some(end), None) => (end, back, false),
+        };
+        let past = run_end_past(
+            solver, k, target, face, rail, rail_param, at, leaving, run_on,
+        )?;
+        if past == Some(end) {
+            run.passed.push((rail_param, end));
+        } else {
+            run.judged = true;
+        }
+    }
+    Ok(run)
+}
+
 /// A crossing of a rail with its face's side edge at an end of the filleted edge that
 /// [`FilletSolver::rails_fit_their_faces_judged_with_ops`] passes as past that end (#17646):
 /// where the End at that end takes the rail over. Nothing past the check reads it; the
@@ -1273,64 +1338,28 @@ impl FilletSolver {
                         } else {
                             vec![Extent1d::from_min_max(d_leave, d_back)]
                         };
-                        // A stretch in span is passed where:
-                        // - one bound is the cross section of an end E and the other the
-                        //   run's crossing of the face's side edge at E heading out past
-                        //   it (or in from beyond it), which `run_end_past` puts past E:
-                        //   the End at E judges what lies past the crossing; or
-                        // - both bounds are the cross section of the same end E: the off-
-                        //   face loop beyond E dipped across E's normal plane and crossed
-                        //   back past E without touching the face or reaching the other
-                        //   end, so the corner at E trims it before the excursion.
-                        // A run with no stretch in span lies wholly past the ends, which
-                        // trim it. Any other stretch is off the face between the ends.
-                        let mut judged = false;
-                        for stretch in
-                            in_span_stretches(solver.solver(), k, target, &curve, &pieces)?
-                        {
-                            if let (Some(a), Some(b)) = (stretch.from, stretch.to) {
-                                if a == b {
-                                    continue;
-                                }
-                            }
-                            let crossing = match (stretch.from, stretch.to) {
-                                (None, Some(end)) => Some((end, d_leave, leave, true)),
-                                (Some(end), None) => Some((end, d_back, &last.end, false)),
-                                _ => None,
-                            };
-                            let mut passed = false;
-                            if let Some((end, d, at, leaving)) = crossing {
-                                if run_end_past(
-                                    solver.solver(),
-                                    k,
-                                    target,
-                                    face,
-                                    &curve,
-                                    d,
-                                    at,
-                                    leaving,
-                                    across_gap,
-                                )? == Some(end)
-                                {
-                                    passed = true;
-                                    passed_crossings.push(PassedCrossing {
-                                        rail,
-                                        rail_param: d,
-                                        point: curve.evaluate_point(k, d)?,
-                                        end,
-                                    });
-                                }
-                            }
-                            if !passed {
-                                judged = true;
-                                // off the face across the whole span, from one end's cross
-                                // section to the other's
-                                if let (Some(a), Some(b)) = (stretch.from, stretch.to) {
-                                    wraps |= a != b;
-                                }
-                            }
+                        // A stretch in span the corners do not trim is off the face between
+                        // the ends; a run with none lies wholly past the ends.
+                        let run = judge_in_span(
+                            solver.solver(),
+                            k,
+                            target,
+                            face,
+                            &curve,
+                            [(d_leave, leave), (d_back, &last.end)],
+                            &pieces,
+                            across_gap,
+                        )?;
+                        for (rail_param, end) in run.passed {
+                            passed_crossings.push(PassedCrossing {
+                                rail,
+                                rail_param,
+                                point: curve.evaluate_point(k, rail_param)?,
+                                end,
+                            });
                         }
-                        if !judged {
+                        wraps |= run.across;
+                        if !run.judged {
                             continue;
                         }
                     } else if j == 0 || j_last + 1 == n {
@@ -1467,12 +1496,6 @@ impl FilletSolver {
                             if one_side_edge {
                                 continue;
                             }
-                            if across_the_gap
-                                && in_span_stretches(solver.solver(), k, target, &curve, &run)?
-                                    .is_empty()
-                            {
-                                continue;
-                            }
                             // Not the fork's (SolidCraft #32866): a run that crosses the
                             // face's side edge at one end, heading out past that end (or in
                             // from beyond it), and whose other crossing is on no side edge of
@@ -1483,7 +1506,8 @@ impl FilletSolver {
                             // other end there (the edge point nearest the far wall is the
                             // edge's other end once the gap is wider than the way from that
                             // wall to it), and with no stretch in span between the crossings
-                            // the rail never came back alongside the edge to reach it.
+                            // but one the corner there trims the rail never came back
+                            // alongside the edge to reach it.
                             let out_past = past_end_through_side_edge(
                                 k, target, fil_edge, face, &curve, d_leave, leave, true, across_gap,
                             )?;
@@ -1493,11 +1517,33 @@ impl FilletSolver {
                             )?;
                             let past_one_end = (out_past.is_some() && came.is_empty())
                                 || (in_past.is_some() && left.is_empty());
-                            if past_one_end
-                                && in_span_stretches(solver.solver(), k, target, &curve, &run)?
-                                    .is_empty()
-                            {
-                                continue;
+                            // A side edge that slopes back under the filleted edge (a notch's
+                            // wall across a round rim) is crossed before the end's cross
+                            // section: the stretch from the crossing to that section is in
+                            // span, and the corner there trims it, as on a closed rail
+                            // (SolidCraft #38178).
+                            if across_the_gap || past_one_end {
+                                let spans = judge_in_span(
+                                    solver.solver(),
+                                    k,
+                                    target,
+                                    face,
+                                    &curve,
+                                    [(d_leave, leave), (d_back, &last.end)],
+                                    &run,
+                                    across_gap,
+                                )?;
+                                if !spans.judged {
+                                    for (rail_param, end) in spans.passed {
+                                        passed_crossings.push(PassedCrossing {
+                                            rail,
+                                            rail_param,
+                                            point: curve.evaluate_point(k, rail_param)?,
+                                            end,
+                                        });
+                                    }
+                                    continue;
+                                }
                             }
                         }
                         wraps = back.is_some();

@@ -12,8 +12,15 @@
 //! within each whole column joined back on. Inside a column the result is the part as it was;
 //! outside, the blend on the part without the walls: the blend keeps its size and stops on the
 //! walls carried on.
+//!
+//! A wall standing on a sphere is planned apart ([`plan_on_spheres`]) and has no column: its
+//! solid (the part within a box round its foot, less the ball) is cut from the part, and carried
+//! on by moving its faces on the sphere into the ball ([`crate::offset::offset_faces`]).
 
-use solidcore::blend::round_into_wall::{end_points, plan, run_no_further, WallColumn, WallPiece};
+use solidcore::blend::round_into_wall::{
+    end_points, on_feet, plan, plan_on_spheres, run_no_further, sphere_faces, SphereWall,
+    WallColumn, WallPiece,
+};
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::topology::edge;
 use solidcore::{EntityRef, Vec3};
@@ -140,7 +147,14 @@ pub(super) fn blend_into_walls(
             }
         }
         let columns = plan(k, b, &picked, size, square_runs)?;
-        if columns.is_empty() {
+        // walls on a sphere: a round's only, and not where there was no room on a flat face. Not
+        // in the last answer either: the call before it tried them
+        let spheres = if kind == Blend::Round && !leaning_only && !square_runs {
+            plan_on_spheres(k, b, &picked, size)?
+        } else {
+            Vec::new()
+        };
+        if columns.is_empty() && spheres.is_empty() {
             return Ok(Ok(None));
         }
         // the last answer only where it plans an open run of square walls, which the first
@@ -178,20 +192,33 @@ pub(super) fn blend_into_walls(
             None
         };
         let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
-        Ok(Ok::<_, Error>(Some((columns, mids, ends, expect))))
+        Ok(Ok::<_, Error>(Some((columns, spheres, mids, ends, expect))))
     })??;
-    let Some((columns, mids, ends, expect)) = planned else {
+    let Some((columns, spheres, mids, ends, expect)) = planned else {
         return Ok(None);
     };
     let ends = ends.as_deref();
     let attempt = |columns: &[WallColumn]| match build(
-        &snapshot, columns, &mids, ends, expect, kind, size, options, split,
+        &snapshot,
+        columns,
+        &[],
+        &mids,
+        ends,
+        expect,
+        kind,
+        size,
+        options,
+        split,
     ) {
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
         Ok(Some(built)) => Ok(Some(built)),
         Ok(None) | Err(_) => Ok(None),
     };
-    let mut built = attempt(&columns)?;
+    let mut built = if columns.is_empty() {
+        None
+    } else {
+        attempt(&columns)?
+    };
     // another opening within the columns' outlines (the next window, a thin wall away): once
     // more with the outlines close beside the walls
     if built.is_none() && square_runs && columns.iter().any(|c| c.beside.is_some()) {
@@ -215,12 +242,33 @@ pub(super) fn blend_into_walls(
             if closed.is_empty() || leaning_only {
                 None
             } else {
-                build(
-                    &snapshot, &closed, &mids, ends, expect, kind, size, options, split,
-                )?
+                match build(
+                    &snapshot,
+                    &closed,
+                    &[],
+                    &mids,
+                    ends,
+                    expect,
+                    kind,
+                    size,
+                    options,
+                    split,
+                ) {
+                    Err(e) if spheres.is_empty() => return Err(e),
+                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                    Ok(built) => built,
+                    Err(_) => None,
+                }
             }
         }
         None => None,
+    };
+    // walls on a sphere, with the flat faces' columns: only where those alone do not build
+    let built = match built {
+        None if !spheres.is_empty() => build(
+            &snapshot, &columns, &spheres, &mids, ends, expect, kind, size, options, split,
+        )?,
+        built => built,
     };
     let Some((out, made)) = built else {
         return Ok(None);
@@ -298,16 +346,74 @@ thread_local! {
     static FAILED_OPEN_RUNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// [`blend_into_walls`]'s steps for the planned `columns` on a copy of `snapshot`: the part
-/// without the walls, the blend there through the edges at `mids`, the walls given back. The
-/// body built and the faces the blend made, by index in its face list; `None` where a sweep
-/// or a boolean gives nothing, the edges are not found again or the blend there is refused, or
-/// where an edge there runs on past `ends`, the picked edges' end points ([`run_no_further`];
-/// not asked where `None`).
+/// The rectangle through `corners` as a sweep's profile.
+fn rectangle([c0, c1, c2, c3]: [Vec3; 4]) -> Vec<Curve> {
+    [(c0, c1), (c1, c2), (c2, c3), (c3, c0)]
+        .into_iter()
+        .map(|(a, b)| Curve::Line {
+            start: a3(a),
+            end: a3(b),
+        })
+        .collect()
+}
+
+/// The solid of the wall `wall` standing on a sphere of `snapshot`, outside the ball, and the
+/// same solid carried on into the ball. `None` where that solid is not the wall's alone (another
+/// piece of the part, or an outline on the sphere off the wall's feet), or the offset that
+/// carries it on is refused, as one whose walls have no certified extension is.
+fn carried_into_ball(snapshot: &Body, wall: &SphereWall) -> Result<Option<(Body, Body)>> {
+    let boxed = swept(&rectangle(wall.box_corners), wall.up, wall.height)?;
+    let Some(near) = crate::boolean::boolean(snapshot.copy()?, boxed, BooleanOp::Intersect)? else {
+        return Ok(None);
+    };
+    let ball = crate::make_sphere(a3(wall.center), wall.radius)?;
+    let Some(stump) = crate::boolean::boolean(near, ball, BooleanOp::Subtract)? else {
+        return Ok(None);
+    };
+    if stump.solid_count()? != 1 {
+        return Ok(None);
+    }
+    let (_, order) = stump.to_record()?;
+    let (faces, outline) = with_body("blend_into_walls", &stump, |k, b| {
+        let (on, outline) = sphere_faces(k, b, wall)?;
+        let at: Vec<usize> = order
+            .faces
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| on.contains(f))
+            .map(|(i, _)| i)
+            .collect();
+        Ok(Ok::<_, Error>((at, outline)))
+    })??;
+    if faces.is_empty() || outline.is_empty() {
+        return Ok(None);
+    }
+    let alone = with_body("blend_into_walls", snapshot, |k, b| {
+        Ok(Ok::<_, Error>(on_feet(k, b, wall, &outline)?))
+    })??;
+    if !alone {
+        return Ok(None);
+    }
+    let carried = stump.copy()?;
+    let (_, order) = carried.to_record()?;
+    match crate::offset::offset_faces(&carried, &order, &faces, wall.depth) {
+        Ok(()) => Ok(Some((stump, carried))),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// [`blend_into_walls`]'s steps for the planned `columns` and the walls on `spheres`, on a copy
+/// of `snapshot`: the part without the walls, the blend there through the edges at `mids`, the
+/// walls given back. The body built and the faces the blend made, by index in its face list;
+/// `None` where a sweep or a boolean gives nothing, a wall on a sphere is not carried on, the
+/// edges are not found again or the blend there is refused, or where an edge there runs on past
+/// `ends`, the picked edges' end points ([`run_no_further`]; not asked where `None`).
 #[allow(clippy::too_many_arguments)]
 fn build(
     snapshot: &Body,
     columns: &[WallColumn],
+    spheres: &[SphereWall],
     mids: &[[f64; 3]],
     ends: Option<&[Vec3]>,
     expect: crate::body::Expect,
@@ -444,8 +550,28 @@ fn build(
             }
         }
     }
+    // a wall on a sphere: its solid outside the ball cut away, so the sphere runs on across its
+    // foot, and what the part has within that solid carried on into the ball
+    for wall in spheres {
+        let Some((stump, carried)) = carried_into_ball(snapshot, wall)? else {
+            return Ok(None);
+        };
+        let Some(kept) = crate::boolean::boolean(snapshot.copy()?, carried, BooleanOp::Intersect)?
+        else {
+            return Ok(None);
+        };
+        back.push(kept);
+        let Some(cut) = crate::boolean::boolean(without, stump, BooleanOp::Subtract)? else {
+            return Ok(None);
+        };
+        without = cut;
+    }
     // the picked edges again, through their middles
-    let tolerance = columns.iter().map(|c| c.tolerance).fold(0.0_f64, f64::max);
+    let tolerance = columns
+        .iter()
+        .map(|c| c.tolerance)
+        .chain(spheres.iter().map(|w| w.tolerance))
+        .fold(0.0_f64, f64::max);
     let found = with_body("blend_into_walls", &without, |k, b| {
         let native = b.edge_list().to_vec();
         let mut at = Vec::new();

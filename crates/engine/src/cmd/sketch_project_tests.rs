@@ -3341,6 +3341,181 @@ fn a_ring_projected_onto_a_drum_saved_by_0_69_0_stays_a_ring() {
     ring(&mut reopened, "saved by this build");
 }
 
+/// The ends of the one straight line sketch `name` holds, in 3D or on a sketch on XY or XZ
+/// (there as (x, y, 0)).
+fn linked_line(s: &Session, name: &str) -> (cad_values::Vec3, cad_values::Vec3) {
+    let st = s.model.state();
+    let sk = &st.sketches.iter().find(|k| k.name == name).unwrap().sketch;
+    if let [wire] = sk.wires.as_slice() {
+        return (*wire.pts.first().unwrap(), *wire.pts.last().unwrap());
+    }
+    let curves = sk.link_curves(&sk.links[0].id);
+    assert_eq!(curves.len(), 1, "{name}");
+    let points = sk.polyline(curves[0]);
+    let (a, b) = (*points.first().unwrap(), *points.last().unwrap());
+    (cad_values::Vec3::new(a.x, a.y, 0.0), cad_values::Vec3::new(b.x, b.y, 0.0))
+}
+
+/// Whether the line `got` joins `a` and `b`, either way round.
+fn joins(got: (cad_values::Vec3, cad_values::Vec3), a: cad_values::Vec3, b: cad_values::Vec3) -> bool {
+    (got.0.dist(a) < 1e-6 && got.1.dist(b) < 1e-6) || (got.0.dist(b) < 1e-6 && got.1.dist(a) < 1e-6)
+}
+
+/// A line from (0, 0) to (100, 0) extruded as a sheet H = 60 high, with the sheet's top edge,
+/// (50, 0, 60), included in sketch K. The edge's saved name is its number among the four free
+/// edges, sorted along the axis their middles spread most: along X, the top is third. Once
+/// H > 100 that axis is Z, and third is the right edge, x = 100. The link stays on the top
+/// edge, from (0, 0, H) to (100, 0, H), in this session and in the design saved and opened.
+#[test]
+fn an_included_sheet_edge_stays_on_it_when_the_sheet_grows_tall() {
+    use cad_values::Vec3;
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "60 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "P", "curves": ["l1"], "distance": "H", "body_name": "S"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "K"}));
+    run(&mut s, "sketch.include_3d", json!({"refs": [{"edge": [50, 0, 60], "body": "S"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let top = |s: &mut Session, h: f64| {
+        run(s, "parameters.change", json!({"name": "H", "expression": format!("{h} mm")}));
+        let got = linked_line(s, "K");
+        assert!(joins(got, Vec3::new(0.0, 0.0, h), Vec3::new(100.0, 0.0, h)), "H = {h}: {got:?}");
+    };
+    for h in [99.0, 101.0, 140.0, 60.0] {
+        top(&mut s, h);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sheet.sc");
+    run(&mut s, "file.save", json!({"path": path}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": path}));
+    top(&mut reopened, 140.0);
+}
+
+/// `included-sheet-top-edge-0.70.0.sc` is the design above as SolidCraft 0.70.0 saved it. It
+/// does not say how the sheet lay when its link was read, so the link is read by its number, as
+/// there: at H = 140 the four edges' middles sort along Z as bottom (z = 0), left (x = 0,
+/// z = 70), right (x = 100, z = 70), top (z = 140), and third is the right edge.
+#[test]
+fn an_included_sheet_edge_saved_by_0_70_0_is_still_read_by_its_number() {
+    use cad_values::Vec3;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/included-sheet-top-edge-0.70.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "parameters.change", json!({"name": "H", "expression": "140 mm"}));
+    let got = linked_line(&s, "K");
+    assert!(joins(got, Vec3::new(100.0, 0.0, 0.0), Vec3::new(100.0, 0.0, 140.0)), "{got:?}");
+}
+
+/// A line from (0, 0) to (38.1, 0) on XY extruded 71.2 as a sheet, its bottom edge (the line
+/// itself) linked into sketch K on XY by `command`, then the line's sketch put on YZ, where the
+/// line runs along Y and the sheet along X, still in the XY plane. The link stays on the bottom
+/// edge, from (0, 0) to (0, 38.1); the left edge, along X as the bottom was, is not it.
+fn a_sheet_put_on_another_plane_keeps_its_bottom_edge_linked(command: &str) {
+    use cad_values::Vec3;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [38.1, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "P", "curves": ["l1"], "distance": "71.2 mm", "body_name": "S"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "K"}));
+    run(&mut s, command, json!({"refs": [{"edge": [19.05, 0, 0], "body": "S"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.redefine", json!({"sketch": "P", "plane": "YZ"}));
+    let got = linked_line(&s, "K");
+    assert!(joins(got, Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 38.1, 0.0)), "{command}: {got:?}");
+}
+
+#[test]
+fn an_included_sheet_edge_stays_on_it_when_the_sheet_is_put_on_another_plane() {
+    a_sheet_put_on_another_plane_keeps_its_bottom_edge_linked("sketch.include_3d");
+}
+
+#[test]
+fn a_projected_sheet_edge_stays_on_it_when_the_sheet_is_put_on_another_plane() {
+    a_sheet_put_on_another_plane_keeps_its_bottom_edge_linked("sketch.project");
+}
+
+/// A line from (0, 0) to (40, 0) extruded as a sheet H = 95 high and turned 90 degrees about Y,
+/// which takes (x, y, z) to (z, y, -x). Its edge from (0, 0, 0) to (95, 0, 0), the sheet's left
+/// edge before the turn, is linked, then the Move is deleted: the link is on the left edge's
+/// number. Turned, the middles sort along X as bottom (0, 0, -20), (47.5, 0, -40),
+/// (47.5, 0, 0), top (95, 0, -20), so the edge picked is third. Unturned they sort along Z as
+/// bottom, left, right, top: third is the right edge, x = 40, from z = 0 to 95.
+#[test]
+fn a_linked_edge_is_read_by_its_number_when_the_move_that_turned_it_is_deleted() {
+    use cad_values::Vec3;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "P", "curves": ["l1"], "distance": "95 mm", "body_name": "S"}));
+    run(&mut s, "solid.move", json!({"bodies": ["S"], "axis": [0, 1, 0], "angle": "90 deg"}));
+    let turn = s.doc.features.last().unwrap().id;
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "K"}));
+    run(&mut s, "sketch.include_3d", json!({"refs": [{"edge": [47.5, 0, 0], "body": "S"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "timeline.delete", json!({"feature": turn}));
+    let got = linked_line(&s, "K");
+    assert!(joins(got, Vec3::new(40.0, 0.0, 0.0), Vec3::new(40.0, 0.0, 95.0)), "{got:?}");
+}
+
+/// A line from (0, 0) to (40, 0) extruded as a sheet H = 95 high and turned about Y by A = 0, with
+/// the sheet's top edge, (20, 0, 95), projected onto sketch K on XZ and included in sketch I on
+/// XY. Each height of `heights` is then set, A is set to 90°, and both links are checked to be on
+/// the top edge still. A turn of 90° about Y takes (x, y, z) to (z, y, -x), so that edge runs from
+/// (H, 0, 0) to (H, 0, -40): on XZ, whose y is world -Z, from (H, 0) to (H, 40). The four free
+/// edges' saved numbers follow the turned sheet, while the line each sketch holds is still along X.
+fn a_turned_sheet_keeps_its_top_edge_linked(heights: &[u32]) {
+    use cad_values::{Vec2, Vec3};
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "95 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "0 deg"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "P", "curves": ["l1"], "distance": "H", "body_name": "S"}));
+    run(&mut s, "solid.move", json!({"bodies": ["S"], "axis": [0, 1, 0], "angle": "A"}));
+    for (name, plane, command) in [("K", "XZ", "sketch.project"), ("I", "XY", "sketch.include_3d")] {
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+        run(&mut s, command, json!({"refs": [{"edge": [20, 0, 95], "body": "S"}]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    for h in heights {
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": format!("{h} mm")}));
+    }
+    run(&mut s, "parameters.change", json!({"name": "A", "expression": "90 deg"}));
+    let h = f64::from(heights.last().copied().unwrap_or(95));
+    let st = s.model.state();
+    let sketch = |name: &str| &st.sketches.iter().find(|k| k.name == name).unwrap().sketch;
+
+    let k = sketch("K");
+    let curves = k.link_curves(&k.links[0].id);
+    assert_eq!(curves.len(), 1);
+    let points = k.polyline(curves[0]);
+    let (a, b) = (*points.first().unwrap(), *points.last().unwrap());
+    let (a, b) = if a.y <= b.y { (a, b) } else { (b, a) };
+    assert!(a.dist(Vec2::new(h, 0.0)) < 1e-6 && b.dist(Vec2::new(h, 40.0)) < 1e-6, "H = {h}: {a:?} to {b:?}");
+
+    let i = sketch("I");
+    assert_eq!(i.wires.len(), 1);
+    let (a, b) = (*i.wires[0].pts.first().unwrap(), *i.wires[0].pts.last().unwrap());
+    let (a, b) = if a.z <= b.z { (a, b) } else { (b, a) };
+    assert!(a.dist(Vec3::new(h, 0.0, -40.0)) < 1e-6 && b.dist(Vec3::new(h, 0.0, 0.0)) < 1e-6, "H = {h}: {a:?} to {b:?}");
+}
+
+#[test]
+fn a_linked_sheet_edge_stays_on_it_when_a_move_turns_the_sheet() {
+    a_turned_sheet_keeps_its_top_edge_linked(&[]);
+}
+
+#[test]
+fn a_linked_sheet_edge_stays_on_it_when_the_sheet_changes_size_and_turns() {
+    a_turned_sheet_keeps_its_top_edge_linked(&[60]);
+}
+
 /// Project to Surface of a fitted spline across a sphere's top: SMLib gives its projection as a
 /// fitted curve of many knot spans, whose part across the projection is fit noise, not the zero
 /// an exact circle's is. The search for where it turns back (it never does: it stays on the
