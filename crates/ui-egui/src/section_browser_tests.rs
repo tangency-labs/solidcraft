@@ -1429,6 +1429,36 @@ fn section_point(x: f64, y: f64, z: f64) -> solidcraft_engine::Sel {
 }
 
 #[test]
+fn section_first_click_takes_each_origin_plane() {
+    for name in ["XY", "XZ", "YZ"] {
+        let mut h = harness();
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":10})).unwrap();
+        h.app.start("inspect.section");
+        h.frames(3);
+        h.step(&json!({"click":{"plane":name}})).unwrap();
+        let picks = section_dialog(&h).2;
+        assert!(matches!(&picks[..], [solidcraft_engine::Sel::Plane { name: picked, feature: None }] if picked == name), "{name}: {picks:?}");
+        h.step(&json!({"key":"Enter"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{name}");
+        only_cut(&h);
+    }
+}
+
+#[test]
+fn section_first_click_prefers_a_flat_face_to_an_origin_axis() {
+    use crate::viewport::{Hit, candidate, candidates};
+    use solidcraft_engine::Sel;
+    let mut h = bore_block();
+    let face = crate::dialogs::face_sel(&h.app.session, cad_values::Vec3::new(60., 18., 15.)).unwrap();
+    let Sel::Face { body, index, point } = face else { panic!() };
+    h.app.start("inspect.section");
+    let hits = [Hit::Axis { name: "Y".into(), feature: None }, Hit::Face { body, index, point }];
+    assert!(matches!(candidate(&h.app, &hits), Some((_, Sel::Face { .. }))));
+    assert!(candidates(&h.app, &hits).iter().any(|(_, sel)| matches!(sel, Sel::Axis { .. })));
+    assert!(matches!(candidate(&h.app, &hits[..1]), Some((_, Sel::Axis { .. }))));
+}
+
+#[test]
 fn section_keeps_a_single_planar_face_in_the_plane_field() {
     use crate::dialogs;
     use cad_values::Vec3;
