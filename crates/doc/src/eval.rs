@@ -25346,7 +25346,19 @@ fn feature_tools_with_constructor(
             let coil = if own_body { crate::lineage::ProfileRoles::swept(None, Some(&region)).tool(body, None) } else { Traced::unnamed(body) };
             Ok(vec![coil.with_recipe(tool_recipe_in(doc, f, vals, st))])
         }
-        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, continuity, rails_leaning, measured_spacing, .. } => {
+        FeatureKind::Loft {
+            sections,
+            rails,
+            rail_fit,
+            centerline,
+            connectors,
+            leave,
+            continuity,
+            rails_leaning,
+            measured_spacing,
+            measured_ends,
+            ..
+        } => {
             let mut secs = Vec::new();
             let mut sketches = Vec::new();
             // Which segments come from the drawn curve of the segment before them, outline then
@@ -25484,6 +25496,7 @@ fn feature_tools_with_constructor(
                     continuity: *continuity,
                     draft,
                     homogeneous_spacing: !*measured_spacing,
+                    control_point_ends: !*measured_ends,
                     ..loft_shape::kernel_shape(connectors, leave, &shaped)?
                 };
                 if rails.is_empty() {
@@ -45082,6 +45095,7 @@ mod blend_failing_edge_diagnostic_tests {
                     target_features: Vec::new(),
                     rails_leaning: false,
                     measured_spacing: true,
+                    measured_ends: true,
                 },
                 Some("LoftTest"),
             )

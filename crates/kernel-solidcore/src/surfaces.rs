@@ -3042,7 +3042,8 @@ pub fn loft_sheet_shaped(
 /// end leaves, as the sampled blend's crown does: 0 at the speed of the straight way to the next
 /// section. The sections are planar sketch chains, joined as [`loft_sheet_shaped`] takes them, with
 /// no rails, connectors or end angles; at least one end is above `g0`.
-/// `homogeneous_spacing` as [`LoftShape::homogeneous_spacing`].
+/// `homogeneous_spacing` as [`LoftShape::homogeneous_spacing`], `control_point_ends` as
+/// [`LoftShape::control_point_ends`].
 ///
 /// # Errors
 /// Both ends `g0`, an end past `g3`, a crown outside −0.9 to 3, and what [`loft_sheet_shaped`]
@@ -3054,6 +3055,7 @@ pub fn loft_sheet_square_ends(
     continuity: [crate::Continuity; 2],
     crown: [f64; 2],
     homogeneous_spacing: bool,
+    control_point_ends: bool,
 ) -> Result<Body> {
     use crate::continuity_order::Construction;
     use solidcore_ops::sweep::LoftEnd;
@@ -3067,7 +3069,7 @@ pub fn loft_sheet_square_ends(
             return Err(invalid("a surface loft's crown must be within -0.9 and 3"));
         }
         if g != crate::Continuity::G0 {
-            *end = LoftEnd::Square { weight: 1.0 + c, order: g.order() };
+            *end = LoftEnd::Square { weight: 1.0 + c, order: g.order(), by_control_points: control_point_ends };
         }
     }
     let shape = LoftShape::default();
