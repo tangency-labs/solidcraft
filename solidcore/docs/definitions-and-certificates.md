@@ -334,13 +334,19 @@ Re-certification runs the same proof on a stored net. `ProceduralBlend::recertif
 definition, rebuilds the span's Hermite rows H, bounds |B − H| on the net's piece by control nets
 and |H − S| by `gn_certify_span`, and refuses the net where the sum with one floor passes ε, where
 a piece runs across a station, or where a foot crosses a support's knot line between two stations.
+A net that is not proved in its own frame is tried in others, each starting at the span the last one
+failed on. A level's bound is never under its bound on two of its pieces, so where a level failed the
+next is looked at first on the two pieces where it did, and taken whole only where those are within
+ε: a net that cannot be proved is refused without most of its pieces, and a net that can be keeps its
+proof.
 `recertify_faces` does this for every blend face of a body, as a body rebuilt from a record must be
 before its faces are operands. A kernel remembers each re-certification it finished
 (`Kernel::recertify_memo`, on with `memoize_curve_caches`), keyed on every bit of the blend's
 record and on the kernel's tolerances and fixes: a record read again on that kernel, its blend
 unchanged, gets the answer the proof gave, which is the answer running it again gives. Only a
-finished proof is kept, never a refusal or a cancel. Writing a body to its record keeps its faces'
-certificates there too (`face_definition`): every blend face of a body is certified (§7 inv. 1) and
+finished proof is kept as an answer, never a refusal or a cancel; that a net's proof ran to its end
+and did not prove it is kept apart, so the same net is refused again without running it. Writing a
+body to its record keeps its faces' certificates there too (`face_definition`): every blend face of a body is certified (§7 inv. 1) and
 its record rebuilds bit for bit (inv. 9), so a record a kernel wrote is read back without proving
 its blends again. An exact round and an offset sheet's net are kept the same way, the offset's bound
 proved once for its writer and its reader.
