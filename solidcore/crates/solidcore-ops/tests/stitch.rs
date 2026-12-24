@@ -2,9 +2,7 @@
 #![allow(clippy::unwrap_used)]
 
 use solidcore_ops::boolean::union_all;
-use solidcore_ops::stitch::{
-    gather, open_edges, sew, stitch, stitch_at_requested_tolerance, stitch_sheets,
-};
+use solidcore_ops::stitch::{gather, open_edges, sew, stitch, stitch_sheets};
 use solidcore_ops::sweep::{extrude, planar_faces, Curve, DraftCorner};
 use solidcore_ops::{make_box, session, Body, Error};
 
@@ -352,6 +350,7 @@ struct Sewing {
 /// [`Sewing`] of `body`, from its record: a face is the sheet its corners' mean lies on, and its
 /// side the way its boundary turns (the z of the boundary's area vector), turned over where its
 /// shell uses it backward.
+#[allow(clippy::indexing_slicing)]
 fn sewing(body: &Body) -> Sewing {
     use solidcore_record::brep::{Loop, Shell};
     let (rec, _) = body.to_record().unwrap();
@@ -458,7 +457,8 @@ fn floors_on_both_sides_of_a_wall_face_one_way_in_every_order() {
         assert!(check.is_valid(), "{names:?}: {check}");
         // the Sew command's own call joins the same sheets
         let gathered = gather(&picked).unwrap();
-        let (asked, _) = stitch_at_requested_tolerance(gathered, 1e-6).unwrap();
+        let (asked, _) =
+            solidcore_ops::stitch::stitch_at_requested_tolerance(gathered, 1e-6).unwrap();
         assert_eq!(sewing(&asked), now, "{names:?}");
     }
     assert_eq!((apart, on_a), (8, 8));
