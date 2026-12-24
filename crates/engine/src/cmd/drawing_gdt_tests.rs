@@ -1559,11 +1559,10 @@ fn a_diameter_on_a_frozen_link_gives_a_datum_axis_only_while_the_model_has_its_r
     }
 }
 
-/// #36558: a hole that goes from a face projected whole leaves the face, and its outline is read again
-/// without the hole. The diameter on it stays in the list with what it read, lost, and so is what is
-/// on that diameter; the other hole's still reads. A lost one can be deleted, as its fix says.
-#[test]
-fn a_diameter_on_a_face_projected_whole_stays_and_is_lost_when_its_hole_goes() {
+/// An 80 × 40 × 30 box with two holes along Y, ⌀ 12 at x 20 (its step is Left) and ⌀ 10 at x 60 (Right).
+/// Its front face is projected whole onto a front plane, and has there the holes' diameters k1 and k2,
+/// each with a straightness frame. The plane, and the two frames.
+fn two_diameters_on_a_face_projected_whole() -> (Session, u64, Vec<Value>) {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
     for (x, radius, name) in [(20, 6, "Left"), (60, 5, "Right")] {
@@ -1583,11 +1582,22 @@ fn a_diameter_on_a_face_projected_whole_stays_and_is_lost_when_its_hole_goes() {
             json!({"plane": plane, "controls": {"dimension": size}, "at": [x, 50], "characteristic": "straightness", "tolerance_mm": 0.05});
         frames.push(run(&mut s, "annotation.frame.add", straight)["id"].clone());
     }
-    let listed = |s: &mut Session| {
-        let listed = run(s, "annotation.list", json!({}));
-        let items = listed["items"].as_array().unwrap().iter();
-        items.map(|i| (i["id"].clone(), i["text"].as_str().unwrap().to_owned(), i["status"].as_str().unwrap().to_owned())).collect::<Vec<_>>()
-    };
+    (s, plane, frames)
+}
+
+/// The id, the text and the status of each annotation listed.
+fn listed(s: &mut Session) -> Vec<(Value, String, String)> {
+    let listed = run(s, "annotation.list", json!({}));
+    let items = listed["items"].as_array().unwrap().iter();
+    items.map(|i| (i["id"].clone(), i["text"].as_str().unwrap().to_owned(), i["status"].as_str().unwrap().to_owned())).collect()
+}
+
+/// #36558: a hole that goes from a face projected whole leaves the face, and its outline is read again
+/// without the hole. The diameter on it stays in the list with what it read, lost, and so is what is
+/// on that diameter; the other hole's still reads. A lost one can be deleted, as its fix says.
+#[test]
+fn a_diameter_on_a_face_projected_whole_stays_and_is_lost_when_its_hole_goes() {
+    let (mut s, plane, frames) = two_diameters_on_a_face_projected_whole();
     let before = listed(&mut s);
     let sizes: Vec<_> = before.iter().map(|(id, text, status)| (id.clone(), text.as_str(), status.as_str())).take(2).collect();
     assert_eq!(sizes, [(json!("k1"), "Ø12", "ok"), (json!("k2"), "Ø10", "ok")]);
@@ -1616,6 +1626,56 @@ fn a_diameter_on_a_face_projected_whole_stays_and_is_lost_when_its_hole_goes() {
     assert_eq!(listed(&mut s).into_iter().map(|(id, ..)| id).collect::<Vec<_>>(), [json!("k2"), frames[1].clone()]);
     assert_eq!(run(&mut s, "annotation.check", json!({}))["findings"], json!([]));
     assert!(refused(&mut s, "sketch.delete", json!({"sketch": plane, "entities": ["k1"]})).contains("unknown sketch entity"));
+}
+
+/// #36558: `sketch.delete` on an annotation plane takes what it names and nothing else. A diameter whose
+/// hole is suppressed isn't in the outline as it is found then, and stays saved with its tolerance when
+/// the other diameter goes, lost too or not, or a line drawn beside them. With the hole back it reads
+/// again, and so does its frame.
+#[test]
+fn a_lost_diameter_stays_with_its_tolerance_when_something_else_on_its_plane_is_deleted() {
+    const SIZES: [&str; 2] = ["k1", "k2"];
+    let tolerance = solidcraft_sketch::DimensionTolerance::PlusMinus { plus: 0.1, minus: 0.1 };
+    // What is suppressed, what is deleted, and which of the two diameters stay.
+    let rows: [(&[&str], &[&str], &[usize]); 4] = [
+        (&["Left", "Right"], &["k1"], &[1]),
+        // k1 still reads.
+        (&["Right"], &["k1"], &[1]),
+        // One lost and one that still reads, both named.
+        (&["Left"], &["k1", "k2"], &[]),
+        (&["Left", "Right"], &["line"], &[0, 1]),
+    ];
+    for (suppressed, deleted, left) in rows {
+        let row = format!("{suppressed:?} suppressed, {deleted:?} deleted");
+        let (mut s, plane, frames) = two_diameters_on_a_face_projected_whole();
+        for size in SIZES {
+            run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": size, "tolerance": {"plus": 0.1, "minus": 0.1}}));
+        }
+        let line = run(&mut s, "sketch.line", json!({"sketch": plane, "points": [[-20, -20], [-20, 50]], "construction": true}));
+        let line = line["curves"][0].as_str().unwrap().to_owned();
+        let staying: Vec<Value> = left.iter().flat_map(|i| [Value::from(SIZES[*i]), frames[*i].clone()]).collect();
+        let stays = |s: &mut Session| {
+            let mut items = listed(s);
+            items.retain(|(id, ..)| staying.contains(id));
+            items
+        };
+        let before = stays(&mut s);
+        assert!(before.len() == staying.len() && before.iter().all(|(.., status)| status == "ok"), "{row}: {before:?}");
+
+        run(&mut s, "timeline.suppress", json!({"features": suppressed, "suppressed": true}));
+        let named: Vec<&str> = deleted.iter().map(|id| if *id == "line" { line.as_str() } else { *id }).collect();
+        assert_eq!(run(&mut s, "sketch.delete", json!({"sketch": plane, "entities": named}))["deleted"], named.len(), "{row}");
+        let sketch = &s.doc.annotations.planes[0].sketch;
+        let saved: Vec<_> = sketch.constraints.iter().filter(|c| c.kind.is_dimension()).map(|c| (c.id.as_str(), c.tolerance.as_ref())).collect();
+        assert_eq!(saved, left.iter().map(|i| (SIZES[*i], Some(&tolerance))).collect::<Vec<_>>(), "{row}");
+        assert_eq!(sketch.curve_index(&line).is_none(), deleted == ["line"], "{row}");
+        // Each that stays is one whose hole is suppressed.
+        let lost = stays(&mut s);
+        assert!(lost.len() == staying.len() && lost.iter().all(|(.., status)| status != "ok"), "{row}: {lost:?}");
+
+        run(&mut s, "timeline.suppress", json!({"features": suppressed, "suppressed": false}));
+        assert_eq!(stays(&mut s), before, "{row}");
+    }
 }
 
 /// #36558: a standard a rule isn't listed for gets "unchecked" from it where it would have answered,
