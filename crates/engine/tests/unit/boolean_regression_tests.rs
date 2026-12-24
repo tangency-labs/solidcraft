@@ -201,6 +201,101 @@ fn ordinary_round_features_far_from_the_origin_still_build() {
     }
 }
 
+/// #32254: half a disc of radius r = 15, its straight side `gap` from an axis, turned a full turn
+/// about it. The half disc's area is pi r^2 / 2 and its centroid lies gap + 4 r / (3 pi) from the
+/// axis, so by Pappus its volume is 4 pi r^3 / 3 + pi^2 r^2 gap, wherever it is made. At
+/// (100000, -200000, 50000) the 0.00002 row was refused by the check (SmFace tests 29, 31 and
+/// 36 on the wall round the axis); the others built. At (25000, 0, 0) the 0.00002 row is the
+/// other way round: its wall fails "Face crosses Seam" as the cylinder written, and passes as
+/// the cylinder the reader finds in its NURBS form.
+#[test]
+fn a_half_disc_revolved_close_to_a_far_axis_is_a_checked_solid() {
+    let r = 15.0;
+    for at in [[0.0; 3], [1000.0; 3], [25000.0, 0.0, 0.0], [100000.0, -200000.0, 50000.0]] {
+        for gap in [0.00002, 0.00003, 0.0001] {
+            let script = json!({"commands": [
+                {"command": "sketch.create", "params": {"plane": {"origin": at, "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, -0.0, -1.0]}, "name": "sk0"}},
+                {"command": "sketch.arc.center_point", "params": {"center": [gap, -r], "start": [gap, -2.0 * r], "end": [gap, 0.0]}},
+                {"command": "sketch.line", "params": {"points": [[gap, 0.0], [gap, -2.0 * r]]}},
+                {"command": "sketch.finish", "params": {}},
+                {"command": "solid.revolve", "params": {"sketch": "sk0", "axis": {"origin": at, "dir": [0.0, 0.0, 1.0]}, "angle": "360.0 deg", "operation": "new", "name": "A", "body_name": "A"}}
+            ]});
+            let s = replay(&script.to_string());
+            let state = s.model.state();
+            let body = &state.body("A").unwrap().body;
+            assert!(body.validity().is_empty(), "gap {gap} at {at:?}: {:?}", body.validity());
+            let pi = std::f64::consts::PI;
+            let want = 4.0 * pi * r * r * r / 3.0 + pi * pi * r * r * gap;
+            let got = solidcraft_kernel::measure(body).unwrap().volume;
+            assert!((got - want).abs() <= 1e-10 * want, "gap {gap} at {at:?}: volume {got}, want {want}");
+        }
+    }
+}
+
+/// #32254: a hole of radius r = 0.0001 through a 6 x 6 x 6.8 box at (4997, 29997, 0), far from
+/// the origin. Its volume is 6 x 6 x 6.8 - pi r^2 x 6.8 = 244.8 - pi x 1e-8 x 6.8. The check
+/// refused it ("Edge/Surface gap" of 0.000015) while the reader ran its seam tests on the body it
+/// returned instead of on a copy.
+#[test]
+fn a_very_thin_hole_far_from_the_origin_is_a_checked_solid() {
+    let script = json!({"commands": [
+        {"command": "solid.box", "params": {"corner": [4997.0, 29997.0, 0.0], "length": 6.0, "width": 6.0, "height": 6.8, "operation": "new", "body_name": "A"}},
+        {"command": "solid.cylinder", "params": {"base": [5000.0, 30000.0, -1.0], "radius": 0.0001, "height": 8.8, "operation": "cut", "targets": ["A"]}}
+    ]});
+    let s = replay(&script.to_string());
+    let state = s.model.state();
+    let body = &state.body("A").unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    let want = 244.8 - std::f64::consts::PI * 1e-8 * 6.8;
+    let got = solidcraft_kernel::measure(body).unwrap().volume;
+    // the hole takes 2.1e-7 away, about ninety times this bound
+    assert!((got - want).abs() <= 1e-11 * want, "volume {got}, want {want}");
+}
+
+/// `half-disc-revolve-far-refused-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
+/// half disc above, r = 15 and 0.00002 from its axis at (100000, -200000, 50000), with the
+/// revolve refused, so the file holds the step and no body. It builds when opened, with the
+/// volume 4 pi r^3 / 3 + pi^2 r^2 gap.
+#[test]
+fn a_half_disc_revolve_refused_by_0_69_0_builds_when_opened() {
+    let (r, gap, pi) = (15.0, 0.00002, std::f64::consts::PI);
+    let want = 4.0 * pi * r * r * r / 3.0 + pi * pi * r * r * gap;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/half-disc-revolve-far-refused-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    opened.settle_recheck(true);
+    let got = volume(&opened, "A");
+    assert!((got - want).abs() <= 1e-9 * want, "volume {got}, want {want}");
+    let state = opened.model.state();
+    let body = &state.body("A").unwrap().body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
+/// `thin-wall-revolve-far-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: a
+/// rectangle from r = 0.0005 to R = 5.0005 and h = 6.8 high, turned a full turn about an axis at
+/// x = 100000. Its volume is pi (R^2 - r^2) h = pi (R - r) (R + r) h = pi 5 x 5.001 x 6.8.
+/// The wall round the axis passes the check as its NURBS form, not as the cylinder written, so
+/// reading it as that cylinder refused the design when it was rebuilt (#32254).
+#[test]
+fn a_thin_wall_far_from_the_origin_saved_by_0_69_0_rebuilds() {
+    let want = std::f64::consts::PI * 5.0 * 5.001 * 6.8;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thin-wall-revolve-far-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    let checked = |s: &Session, what: &str| {
+        let got = volume(s, "A");
+        assert!((got - want).abs() <= 1e-9 * want, "{what}: volume {got}, want {want}");
+        let state = s.model.state();
+        let body = &state.body("A").unwrap().body;
+        assert!(body.validity().is_empty(), "{what}: {:?}", body.validity());
+    };
+    checked(&opened, "shown as 0.69.0 saved it");
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty() && !opened.is_dirty(), "the same wall: {said:?}");
+    checked(&opened, "rebuilt");
+}
+
 /// #29709: a post lofted from a 4 mm square at z 60 to a circle of radius 2 at z 76 stands on
 /// a body's top beside a 4.8 mm square pad; the closed shell of wall 2.4 was refused ("the wall
 /// is thicker than the face curves"), though the post, narrower than two walls, stays solid on
@@ -8066,6 +8161,65 @@ fn a_ball_join_that_comes_out_without_a_volume_is_done_the_other_way() {
     assert!((got - want).abs() < 1e-6 * want, "{got} expected {want}");
 }
 
+/// The joins of #38360: balls of one size and centre, turned against each other, each with a
+/// wedge cut out through the poles, the wedges with nothing in common, so together they are the
+/// whole ball, 4/3 pi r^3. The joined body passed every check and held almost nothing (1e-8 mm3).
+/// A join can't hold less than its largest piece, so it is the whole ball, or it is refused.
+#[test]
+fn joined_ball_pieces_hold_the_whole_ball_or_are_refused() {
+    for (case, script, r) in [
+        ("two pieces", include_str!("../../../../examples/regressions/ball_pieces_join_1.json"), 120.0_f64),
+        ("two pieces turned otherwise", include_str!("../../../../examples/regressions/ball_pieces_join_2.json"), 120.0),
+        ("three pieces", include_str!("../../../../examples/regressions/ball_pieces_join_3.json"), 6.0),
+    ] {
+        let script: Value = serde_json::from_str(script).unwrap();
+        let (join, pieces) = script["commands"].as_array().unwrap().split_last().unwrap();
+        let mut s = crate::session();
+        for c in pieces {
+            s.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap_or_else(|e| panic!("{case}: {e}"));
+        }
+        if let Err(e) = s.execute(join["command"].as_str().unwrap(), &join["params"]) {
+            println!("{case}: refused: {e}");
+            continue;
+        }
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{case}");
+        let want = 4.0 / 3.0 * std::f64::consts::PI * (r * r * r);
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-6 * want, "{case}: {got} expected {want}");
+    }
+}
+
+/// Joins that hold exactly their largest piece, or all of them, stay joins: a ball inside a
+/// block (the block, 40^3) and inside a larger ball (4/3 pi 10^3), and a half ball standing on a
+/// block's top (40^3 + 2/3 pi 10^3).
+#[test]
+fn a_ball_inside_or_on_another_piece_joins() {
+    let ball = |r: f64| 4.0 / 3.0 * std::f64::consts::PI * (r * r * r);
+    let block = json!({"corner": [-20, -20, -20], "length": 40, "width": 40, "height": 40, "operation": "new", "body_name": "A"});
+    let sphere = |r: f64, z: f64, name: &str| json!({"center": [0, 0, z], "radius": r, "operation": "new", "body_name": name});
+    for (case, target, tool, half, want) in [
+        ("inside a block", ("solid.box", block.clone()), sphere(5.0, 0.0, "B"), false, 64000.0),
+        ("inside a ball", ("solid.sphere", sphere(10.0, 0.0, "A")), sphere(5.0, 0.0, "B"), false, ball(10.0)),
+        ("standing on a block", ("solid.box", block), sphere(10.0, 20.0, "B"), true, 64000.0 + ball(10.0) / 2.0),
+    ] {
+        let mut s = crate::session();
+        let mut run = |command: &str, params: Value| {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{case}: {command}: {e}"));
+        };
+        run(target.0, target.1);
+        run("solid.sphere", tool);
+        if half {
+            run("solid.box", json!({"corner": [-15, -15, 5], "length": 30, "width": 30, "height": 15, "operation": "new", "body_name": "C"}));
+            run("solid.combine", json!({"target": "B", "tools": ["C"], "operation": "cut"}));
+        }
+        run("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+        assert_eq!(s.model.state().bodies.len(), 1, "{case}");
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-6 * want, "{case}: {got} expected {want}");
+    }
+}
+
 /// Opens the STEP text `file`, cuts the cylinder of radius `r` along `y` through (`x`, 5) and returns
 /// the volume of the one body left, and whether it is valid.
 fn imported_wall_drilled(name: &str, file: &str, x: f64, r: f64) -> (f64, bool) {
@@ -8146,4 +8300,41 @@ fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() 
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(left > 0.0 && off > 0.0);
     assert!((left + off - 8707.0).abs() < 1e-3, "{left} + {off}");
+}
+
+/// #38238: a box intersected with an imported prism, whose edges lie 0.00819 mm off their faces,
+/// built only when the prism had been measured before. `combine-imported-part-0.69.0.sc` was
+/// saved by the 0.69.0 release CLI that way (`inspect.center_of_mass`, then the Combine): it
+/// opens with the shape it was saved with, rebuilds to it, and the same Combine builds in a new
+/// design with nothing measured.
+#[test]
+fn an_imported_part_combines_the_same_measured_or_not_and_as_saved_by_0_69_0() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // The prism's base (a parallelogram, given by two sides) by the 9.187 mm the box reaches up it.
+    let expected = (4.177784_f64 * 1.69846 + 19.558786 * 7.951541) * 9.187;
+    let path = crates.join("src/tests/fixtures/combine-imported-part-0.69.0.sc");
+    let (_, saved) = crate::io::read_design_with_stale_model(&std::fs::read(&path).unwrap()).expect("the file holds the bodies 0.69.0 made");
+    let volumes: Vec<f64> = saved.bodies.iter().map(|b| solidcraft_kernel::measure(b).unwrap().volume).collect();
+    assert!(volumes.iter().any(|v| (v - expected).abs() < 1e-5 * expected), "the saved Combine: {volumes:?}");
+    let mut opened = crate::session();
+    // Opened in a window: the rebuild runs beside it and is taken by `settle_recheck`.
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(opened.rechecking(), "the saved bodies are compared with a rebuild: {reply}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!opened.rechecking() && !said.contains("differently"), "{said}");
+    let rebuilt = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    let mut new = crate::session();
+    let part = crates.join("../kernel-solidcore/tests/fixtures/edges-off-their-faces.step");
+    new.execute("doc.open", &json!({"path": part, "reuse_import": false})).unwrap();
+    new.execute(
+        "solid.box",
+        &json!({"corner": [-13.952, -6.0, -8.0], "length": 24.129, "width": 33.257, "height": 17.187, "operation": "new", "body_name": "Tool"}),
+    )
+    .unwrap();
+    new.execute("solid.combine", &json!({"target": "Tool", "tools": ["Part"], "operation": "intersect"})).unwrap();
+    for (what, s) in [("opened", &opened), ("rebuilt", &rebuilt), ("new", &new)] {
+        let made = volume(s, "Tool");
+        assert!((made - expected).abs() < 1e-5 * expected, "{what}: {made} for {expected}");
+    }
 }
