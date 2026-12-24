@@ -6968,6 +6968,56 @@ fn uncaptured_joint_moves_and_revert_do_not_corrupt_occurrence_base_transform() 
     assert_eq!(s.doc.occurrences.iter().find(|o| o.id == b_occ).unwrap().base_transform, None);
 }
 
+/// `occurrence.align` of a part its joints hold to a grounded one: the solve puts it back, so the
+/// reply says `reverted` and names the joint, as `occurrence.move` does (#11723). It used to
+/// answer with the move that was asked for and nothing else, while the part had not moved.
+/// A part joined to nothing moves, and its reply carries no `reverted`.
+#[test]
+fn aligning_a_part_its_joints_hold_says_they_put_it_back() {
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Free", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "FreeBox"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rail"}));
+    let (b, free) = (occ(&s, "B"), occ(&s, "Free"));
+    let tip = Vec3::new(25.0, 5.0, 0.0);
+    let before = place(&s, "B", tip);
+    // 20 mm across the slider's axis: the joint does not allow it.
+    let held = run(&mut s, "occurrence.align", json!({"occurrence": b, "from": [25, 5, 0], "to": [25, 25, 0]}));
+    assert_eq!(held["reverted"], true, "{held}");
+    assert!(held["warning"].as_str().is_some_and(|w| w.contains("Rail")), "{held}");
+    assert!(near(place(&s, "B", tip), before), "B stays where the joint holds it: {:?} {before:?}", place(&s, "B", tip));
+    // The part joined to nothing moves, and the reply does not say reverted.
+    let moved = run(&mut s, "occurrence.align", json!({"occurrence": free, "from": [50, 0, 0], "to": [50, 20, 0]}));
+    assert!(moved.get("reverted").is_none() && moved.get("warning").is_none(), "{moved}");
+    assert!(near(place(&s, "Free", Vec3::new(50.0, 0.0, 0.0)), Vec3::new(50.0, 20.0, 0.0)));
+}
+
+/// An alignment that moves nothing still commits a placement an earlier `capture: false` alignment
+/// left pending, and the joints put that placement back: the reply says so (`reverted`), and an
+/// alignment that moves nothing with nothing pending says nothing.
+#[test]
+fn an_alignment_that_commits_a_pending_placement_its_joints_hold_says_they_put_it_back() {
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "name": "Rail"}));
+    let b = occ(&s, "B");
+    let tip = Vec3::new(25.0, 5.0, 0.0);
+    let before = place(&s, "B", tip);
+    // 20 mm across the slider's axis, kept pending: nothing is put back yet.
+    let pending = run(&mut s, "occurrence.align", json!({"occurrence": b, "from": [25, 5, 0], "to": [25, 25, 0], "capture": false}));
+    assert_eq!(pending["pending"], true, "{pending}");
+    // The same point onto itself commits that pending placement, and the joint refuses it.
+    let committed = run(&mut s, "occurrence.align", json!({"occurrence": b, "from": [25, 5, 0], "to": [25, 5, 0]}));
+    assert_eq!(committed["reverted"], true, "{committed}");
+    assert!(committed["warning"].as_str().is_some_and(|w| w.contains("Rail")), "{committed}");
+    assert!(near(place(&s, "B", tip), before), "B stays where the joint holds it: {:?} {before:?}", place(&s, "B", tip));
+    // Nothing is pending now: the same alignment moves nothing and says nothing.
+    let again = run(&mut s, "occurrence.align", json!({"occurrence": b, "from": [25, 5, 0], "to": [25, 5, 0]}));
+    assert!(again.get("reverted").is_none() && again.get("warning").is_none(), "{again}");
+}
+
 #[test]
 fn namespace_pending_edits_roll_back_with_the_document_at_the_expression_limit() {
     let mut s = two_cubes();
