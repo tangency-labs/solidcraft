@@ -610,16 +610,18 @@ fn shell_refusal_cause(failure: &SmError) -> String {
 
 /// [`crate::offset_faces`] through SMLib: the faces picked at `at`, and those on one surface
 /// with them ([`picked_faces`]), moved `distance` along their outward normals. The moved faces
-/// are the faces themselves, moved (Modified); they are returned too, in `b`'s face order.
+/// are the faces themselves, moved (Modified); they are returned too, in `b`'s face order. The body holds the axes of the rounds the move extended
+/// beside them ([`Body::rounds_extended`]).
 pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body, Vec<usize>)> {
     const NAME: &str = "offset faces";
     b.require_brep(NAME)?;
     let (sb, order) = smlib_operand_ordered(b)?;
     let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, true)?;
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
-    let r = match tagged.offset_faces_by_index(&picked.smlib, distance).map_err(|e| refused(NAME, None, e)) {
+    let (r, extended) = match tagged.offset_faces_by_index(&picked.smlib, distance).map_err(|e| refused(NAME, None, e)) {
         Ok(r) => r,
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
+        // (no round is told of here: the kernel extended none)
         Err(e) => return crate::swept_face::instead(NAME, b, &picked.input, distance)?.map(|moved| (moved, picked.input)).ok_or(e),
     };
     let (r, h) = finish_run(NAME, b, &sb, order, r)?;
@@ -627,6 +629,8 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
     if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
         moved = settled;
     }
+    // (on the settled body too: the same faces moved, beside the same rounds)
+    moved.rounds_extended = (!extended.is_empty()).then(|| std::sync::Arc::new(extended));
     Ok((moved, picked.input))
 }
 

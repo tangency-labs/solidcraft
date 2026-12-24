@@ -1366,6 +1366,13 @@ pub fn sweep_face_count(_b: &Body) -> usize {
     0
 }
 
+/// The axes of the rounds Offset Face extended beside the faces it moved to make `b`: none known
+/// of a body another kernel holds.
+#[must_use]
+pub fn extended_rounds(_b: &Body) -> &[([f64; 3], [f64; 3])] {
+    &[]
+}
+
 /// What a terminal face is, under the solidcore build's name (#32651).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalKind {
