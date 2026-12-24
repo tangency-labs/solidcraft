@@ -4542,6 +4542,7 @@ mod tests {
     /// Link keeps them as user parameters.
     #[test]
     fn linked_parameters_are_listed_read_only_under_their_design() {
+        use ui_kit::GridSource as _;
         let dir = std::env::temp_dir().join(format!("solidcraft-params-dialog-link-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("standard.solidcraft");
