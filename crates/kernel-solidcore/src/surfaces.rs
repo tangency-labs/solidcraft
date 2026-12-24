@@ -689,10 +689,13 @@ fn chained(body: &Body, edges: Vec<usize>) -> Result<(Chain, bool)> {
 /// on a long face beside its edge lies nearer the corners of the narrow face across that edge. A
 /// body solidcore can't measure is picked by [`nearest_face`].
 pub(crate) fn picked_face(body: &Body, p: Vec3) -> Result<usize> {
-    match crate::surface_trim::exact_nearest_face(body, p)? {
-        Some(face) => Ok(face),
-        None => nearest_face(body, p),
-    }
+    picked_face_each(body, &[p])?.first().copied().ok_or_else(|| invalid("no face there"))
+}
+
+/// [`picked_face`] of each of `at`, the kernel asked for all of them together.
+fn picked_face_each(body: &Body, at: &[Vec3]) -> Result<Vec<usize>> {
+    let exact = crate::surface_trim::exact_nearest_faces(body, at)?;
+    at.iter().zip(exact).map(|(p, face)| face.map_or_else(|| nearest_face(body, *p), Ok)).collect()
 }
 
 /// Index of the face nearest a point: by the exact distance to the trimmed faces, else (a mesh
@@ -847,8 +850,8 @@ pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize
 }
 
 /// The faces picked by points on them (each once, in the order picked); every face when no point
-/// is given. `face_at` reads one point.
-fn picked_faces(body: &Body, at: &[Vec3], face_at: fn(&Body, Vec3) -> Result<usize>) -> Result<Vec<usize>> {
+/// is given. `faces_at` reads the points, a face for each.
+fn picked_faces(body: &Body, at: &[Vec3], faces_at: impl Fn(&Body, &[Vec3]) -> Result<Vec<usize>>) -> Result<Vec<usize>> {
     if at.len() > 10_000 {
         return Err(invalid("too many faces picked"));
     }
@@ -856,8 +859,7 @@ fn picked_faces(body: &Body, at: &[Vec3], face_at: fn(&Body, Vec3) -> Result<usi
         return Ok((0..body.face_count()).collect());
     }
     let mut chosen = Vec::new();
-    for p in at {
-        let i = face_at(body, *p)?;
+    for i in faces_at(body, at)? {
         if !chosen.contains(&i) {
             chosen.push(i);
         }
@@ -874,7 +876,7 @@ fn picked_faces(body: &Body, at: &[Vec3], face_at: fn(&Body, Vec3) -> Result<usi
 pub fn copy_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
     body.require_brep("copy faces")?;
     crate::checks::copy_faces(at)?;
-    let chosen = picked_faces(body, at, nearest_face)?;
+    let chosen = picked_faces(body, at, |body, at| at.iter().map(|p| nearest_face(body, *p)).collect())?;
     let r = body.record();
     taken(body, r, &chosen.into_iter().map(|f| (f, false)).collect::<Vec<_>>())
 }
@@ -1483,7 +1485,7 @@ pub fn unstitch(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
     if r.faces.len() < 2 {
         return Err(invalid("the body has one face: nothing to unstitch"));
     }
-    let chosen = picked_faces(body, at, picked_face)?;
+    let chosen = picked_faces(body, at, picked_face_each)?;
     let pieces = chosen.iter().map(|f| taken(body, r, &[(*f, false)])).collect::<Result<Vec<_>>>()?;
     let rest: Vec<(usize, bool)> = (0..r.faces.len()).filter(|f| !chosen.contains(f)).map(|f| (f, false)).collect();
     let rest = if rest.is_empty() { None } else { Some(taken(body, r, &rest)?) };
@@ -1496,7 +1498,7 @@ pub fn unstitch(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
 pub fn reverse_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
     body.require_brep("reverse normal")?;
     crate::checks::reverse_faces(body.is_surface())?;
-    let chosen = picked_faces(body, at, picked_face)?;
+    let chosen = picked_faces(body, at, picked_face_each)?;
     let r = body.record();
     taken(body, r, &(0..r.faces.len()).map(|f| (f, chosen.contains(&f))).collect::<Vec<_>>())
 }
