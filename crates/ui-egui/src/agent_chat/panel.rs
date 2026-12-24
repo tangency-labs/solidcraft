@@ -8,6 +8,8 @@ use solidcraft_engine::panels::Flow;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::export::export_dialog;
+#[cfg(not(target_arch = "wasm32"))]
+use super::history::history_dialog;
 use super::*;
 use crate::ui_kit;
 use solidcraft_theme::Tokens;
@@ -48,6 +50,15 @@ pub enum PanelAction {
     ExportConversation {
         include_tools: bool,
     },
+    /// Open the previous-chats history dialog for this design.
+    #[cfg(not(target_arch = "wasm32"))]
+    OpenHistory,
+    /// Restore an archived conversation by its id.
+    #[cfg(not(target_arch = "wasm32"))]
+    RestoreArchive(String),
+    /// Delete an archived conversation by its id.
+    #[cfg(not(target_arch = "wasm32"))]
+    DeleteArchive(String),
     /// Look for installed agents again (desktop only, as discovery and agents are).
     #[cfg(not(target_arch = "wasm32"))]
     Refresh,
@@ -139,6 +150,12 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
         PanelAction::NewChat => new_chat(app),
         #[cfg(not(target_arch = "wasm32"))]
         PanelAction::ExportConversation { include_tools } => save_conversation(app, ctx, include_tools),
+        #[cfg(not(target_arch = "wasm32"))]
+        PanelAction::OpenHistory => super::request_history(app),
+        #[cfg(not(target_arch = "wasm32"))]
+        PanelAction::RestoreArchive(id) => super::restore_archive(app, &id),
+        #[cfg(not(target_arch = "wasm32"))]
+        PanelAction::DeleteArchive(id) => super::delete_archive(app, &id),
         #[cfg(not(target_arch = "wasm32"))]
         PanelAction::Refresh => refresh(app, ctx),
         #[cfg(not(target_arch = "wasm32"))]
@@ -625,6 +642,7 @@ pub(crate) fn finish_shared(app: &mut SolveApp, ctx: &egui::Context) {
     if !shared_section(app).is_some_and(|section| section.location.zone() == solidcraft_engine::panels::Zone::Window) {
         gallery_window(&mut app.agent_chat, ctx);
         export_dialog(&mut app.agent_chat, ctx);
+        history_dialog(&mut app.agent_chat, ctx);
     }
     show_drop_hint(&app.agent_chat, ctx);
 }
@@ -663,6 +681,7 @@ pub(crate) fn shared_content(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow) 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn finish_native_window(app: &mut SolveApp, ctx: &egui::Context) {
     export_dialog(&mut app.agent_chat, ctx);
+    history_dialog(&mut app.agent_chat, ctx);
     run_actions(app, ctx);
 }
 
@@ -1225,6 +1244,13 @@ fn header(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, prefs: &mut
                     button.backing_on_disabled_hover_text(tr!("ui.agent_chat_export_empty"));
                 }
                 let (rect, _) = ui.allocate_exact_size(vec2(t.form_close_size, t.form_close_size), Sense::hover());
+                let history = ui_kit::icon_button_at(ui, rect, "restore", tr!("ui.agent_chat_history"));
+                solidcraft_ui_registry::publish_target("agent_chat:chat-history", history.rect);
+                solidcraft_ui_registry::publish_handle("agent_chat:chat-history", history.rect.center());
+                if history.clicked() {
+                    chat.actions.push(PanelAction::OpenHistory);
+                }
+                let (rect, _) = ui.allocate_exact_size(vec2(t.form_close_size, t.form_close_size), Sense::hover());
                 if view.follow_opened_tabs {
                     ui.painter().rect_filled(rect.shrink(t.space_2), t.radius_sm, t.selected_bg);
                 }
@@ -1255,6 +1281,7 @@ fn body(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, prefs: &mut A
     header(chat, view, ui, prefs);
     content(chat, view, ui, Flow::Tall, prefs);
     export_dialog(chat, ui.ctx());
+    history_dialog(chat, ui.ctx());
 }
 
 fn content(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, flow: Flow, prefs: &AgentPanelPrefs) {

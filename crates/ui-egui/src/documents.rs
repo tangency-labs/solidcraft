@@ -386,7 +386,7 @@ pub struct Documents {
     /// The active tab's own parked conversation while `agent_shared_session` is enabled, so
     /// switching tabs never hands one tab's parked chat to another tab's slot. Boxed so
     /// `Documents` / `SolveApp` does not double its inline stack footprint with a second `AgentChat`.
-    parked_agent_chat: Option<Box<crate::agent_chat::AgentChat>>,
+    pub(crate) parked_agent_chat: Option<Box<crate::agent_chat::AgentChat>>,
     /// The last design closed: its picture on the GPU is let go of at the end of the frame
     /// ([`SolveApp::retain_view_pictures`]).
     pub(crate) last_closed: bool,
@@ -653,6 +653,8 @@ pub fn follow_file_rename(app: &mut SolveApp, old_path: &str, new_path: &str) {
     for slot in app.docs.background_mut() {
         slot.session.follow_file_rename(old_path, new_path);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::agent_chat::on_file_renamed(app, old_path, new_path);
 }
 
 fn take_view(app: &mut SolveApp) -> DocView {
@@ -825,6 +827,10 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
         app.docs.parked_agent_chat = None;
         slot.agent_chat
     } else {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !presenting {
+            crate::agent_chat::persist_active_now(app);
+        }
         app.docs.parked_agent_chat = None;
         app.agent_chat.swap_document(&mut slot.agent_chat);
         slot.agent_chat
@@ -1799,6 +1805,8 @@ pub(crate) fn design_opened(app: &mut SolveApp, path: &str) {
     }
     // New Drawing File waits for this design to make its drawing.
     crate::new_linked::after_open(app);
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::agent_chat::restore_for_path(app, path);
 }
 
 /// Close the view `id` of the shown design (never the last one; Reopen brings it back).
@@ -2930,6 +2938,10 @@ fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool
     app.bom = None;
     crate::design_properties::close_object(app);
     crate::sketch_attachment_ui::clear(app);
+    #[cfg(not(target_arch = "wasm32"))]
+    if fresh {
+        crate::agent_chat::persist_active_now(app);
+    }
     app.session.replace_design(session);
     forget_sketch_views(app);
     give_up_renames_of_other_designs(app);
@@ -3590,6 +3602,8 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
         app.docs.slots[i].as_ref().map(|slot| slot.session.document_id.clone())
     };
     remember_views(app, i);
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::agent_chat::on_tab_closing(app, i, n <= 1);
     if let Some(uid) = closing_uid {
         crate::render_workspace::prepare::document_closing(app, uid);
         crate::plugin_menu::document_closing(&mut app.plugin_menu, uid);
@@ -3666,6 +3680,8 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
         slot.agent_chat.disconnect_document(&mut slot.session, false);
         slot.jobs.chat_jobs.cancel_all();
         slot.session.release_for_close();
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::agent_chat::on_slot_discarded(app.agent_chat.store_root.as_deref(), app.preferences.agent_shared_session, &slot);
         if let Some(a) = slot.autosave {
             a.discard();
         }
@@ -3755,9 +3771,10 @@ pub(crate) fn reset_chat(app: &mut SolveApp) {
         return;
     }
     // A chat not asked anything yet (an agent connected at start, say) holds nothing of the old
-    // design: it starts over in place, and its agent stays connected.
+    // design: it starts over in place, and its agent stays connected. Never touch disk here, as
+    // `app.session.path` may already belong to the incoming design being adopted.
     if !app.agent_chat.items.iter().any(|i| matches!(i, crate::agent_chat::Item::User { .. })) {
-        crate::agent_chat::new_chat(app);
+        crate::agent_chat::reset_empty_in_place(app);
         app.chat_jobs.cancel_all();
         app.agent_chat.input.clear();
         return;

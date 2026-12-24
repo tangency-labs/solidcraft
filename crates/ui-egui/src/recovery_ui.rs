@@ -314,6 +314,10 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
     // is kept, as when its tab is closed (#15111). A close the host forces keeps it.
     let quit = app.docs.quit_chosen;
     let looked_at = |session: &Session| quit && session.unchanged_import();
+    #[cfg(not(target_arch = "wasm32"))]
+    let store_root = app.agent_chat.store_root.clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    let shared_chat = app.preferences.agent_shared_session;
     for slot in app.docs.background_mut() {
         if looked_at(&slot.session) {
             if let Some(saver) = slot.autosave.take() {
@@ -323,6 +327,11 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
         }
         if let Err(e) = save_slot(&a.dir, &mut slot.autosave, &slot.session, true, None) {
             lost(&slot.session, e.to_string());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !shared_chat {
+            let unsaved_id = slot.autosave.as_ref().map(|s| s.id.as_str());
+            crate::agent_chat::flush_chat_with_key(store_root.as_deref(), false, slot.session.path.as_deref(), unsaved_id, &mut slot.agent_chat);
         }
         if let Some(saver) = slot.autosave.take() {
             saver.close(&slot.session);
@@ -335,6 +344,11 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
     } else {
         if let Err(e) = a.save(&app.session) {
             lost(&app.session, e.to_string());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let unsaved_id = a.active.as_ref().map(|s| s.id.as_str());
+            crate::agent_chat::flush_chat_with_key(store_root.as_deref(), shared_chat, app.session.path.as_deref(), unsaved_id, &mut app.agent_chat);
         }
         if let Some(saver) = a.active.take() {
             saver.close(&app.session);

@@ -1486,11 +1486,24 @@ fn reoffer(app: &mut SolveApp, id: &str, dir: Option<&str>) {
     }
 }
 
-/// A recovered design is ours now: autosave it under this app's entry before the old one goes.
+/// A recovered design is ours now: autosave it under this app's entry and transfer its saved chat
+/// before the old recovery entry goes.
 fn recovered(app: &mut SolveApp, request: &Request) {
     let Kind::Recover { id, dir } = &request.kind else { return };
     let kept = app.autosave.as_mut().map(|a| a.save(&app.session));
-    if let Some(Ok(_)) = kept {
+    let autosave_ok = matches!(kept, Some(Ok(_)));
+    let autosave_failed = matches!(kept, Some(Err(_)));
+    #[cfg(not(target_arch = "wasm32"))]
+    let chat_transferred = if autosave_failed {
+        // Replacement autosave failed: keep the old recovery entry and its chat bucket untouched.
+        false
+    } else {
+        let new_id = if autosave_ok { app.autosave.as_ref().and_then(|a| a.active.as_ref()).map(|s| s.id.clone()) } else { None };
+        crate::agent_chat::on_design_recovered(app, app.session.uid, id, new_id.as_deref())
+    };
+    #[cfg(target_arch = "wasm32")]
+    let chat_transferred = !autosave_failed;
+    if autosave_ok && chat_transferred {
         let _ = app.session.execute("doc.recovery_discard", &json!({"id": id, "dir": dir}));
     }
     app.set_localized_status(format!("recovered {}: save it to keep it", request.path), false);
@@ -1499,13 +1512,25 @@ fn recovered(app: &mut SolveApp, request: &Request) {
 }
 
 /// A recovered design that landed in a background tab: save it under that tab's own autosaver
-/// first, then discard the recovery entry it came from. [`recovered`] saves the shown design, so
-/// it cannot be used here; until this runs a crash would offer the old (stale) entry again.
+/// and transfer its saved chat first, then discard the recovery entry it came from. [`recovered`]
+/// saves the shown design, so it cannot be used here; until this runs a crash would offer the old
+/// (stale) entry again.
 fn recovered_behind(app: &mut SolveApp, uid: u64, id: &str, dir: Option<&str>) {
     let (autosave, docs) = (&mut app.autosave, &mut app.docs);
     let Some(slot) = docs.background_slot_mut(uid) else { return };
     let kept = autosave.as_mut().map(|a| a.save_background(slot));
-    if let Some(Ok(_)) = kept {
+    let autosave_ok = matches!(kept, Some(Ok(_)));
+    let autosave_failed = matches!(kept, Some(Err(_)));
+    #[cfg(not(target_arch = "wasm32"))]
+    let new_id = if autosave_ok { slot.autosave.as_ref().map(|s| s.id.clone()) } else { None };
+    #[cfg(not(target_arch = "wasm32"))]
+    let chat_transferred = if autosave_failed { false } else { crate::agent_chat::on_design_recovered(app, uid, id, new_id.as_deref()) };
+    #[cfg(target_arch = "wasm32")]
+    let chat_transferred = !autosave_failed;
+    if autosave_ok
+        && chat_transferred
+        && let Some(slot) = app.docs.background_slot_mut(uid)
+    {
         let _ = slot.session.execute("doc.recovery_discard", &json!({"id": id, "dir": dir}));
     }
 }
@@ -2615,6 +2640,10 @@ fn adopt_preview(app: &mut SolveApp, session: Session) {
     crate::open_meshing::start(app, None);
     // Shown at its own Home view, as the rebuilt design that keeps this camera would be (#28968).
     crate::documents::show_opened_home(app);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(path) = app.session.path.clone() {
+        crate::agent_chat::restore_for_path(app, &path);
+    }
     // The progressive open already has a live progress card.
     if !progressive {
         app.set_localized_status(tr!("file_load.provisional_waits", name = &name), false);
