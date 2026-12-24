@@ -13,8 +13,9 @@
 //! cylinder ([`Side::chord_slack`]), and only in an item with an edge past what a tolerance covers,
 //! so a file whose chords are all covered (a curve drawn in short segments) reads as before. In such
 //! an item every chord is read as its arc, the covered ones too: the same exporter wrote them the
-//! same way, and one kept as a line lies up to a third of a millimetre off its cylinder and leaves
-//! the solid's volume wrong. Pinned by `a_short_chord_beside_a_long_one_is_its_arc_too`.
+//! same way, and one kept as a line lies up to a third of a millimetre off its cylinder and takes the
+//! sliver between the two off the flat face's area, or adds it. Pinned by
+//! `a_short_chord_beside_a_long_one_is_its_arc_too`.
 //!
 //! An edge is one curve wherever it is used, so the arcs are settled once for the item, from the
 //! faces of all its shells ([`Builder::item_chord_arcs`]), and a face read on its own has them too
