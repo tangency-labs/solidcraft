@@ -38,6 +38,7 @@ use crate::{
 };
 
 type JointFaces = (Body, kernel::Result<Arc<[kernel::FaceInfo]>>);
+type JointMeshCentres = (Body, Vec<Option<Vec3>>);
 
 /// A body's face measurements worked out so far ([`ModelBody::faces_at`]), the latest first:
 /// the chord tolerance (its bits), the body measured and what was found.
@@ -135,6 +136,8 @@ pub struct ModelBody {
     /// Joint face measurements use their own tolerance, independent of display quality.
     /// Shared by snapshots of this geometry; the body identity guards direct replacement.
     joint_faces: Arc<OnceLock<JointFaces>>,
+    /// [`ModelBody::joint_mesh_centre`] of every face, kept and guarded the same way.
+    joint_mesh_centres: Arc<OnceLock<JointMeshCentres>>,
     /// [`ModelBody::faces_at`] worked out so far. Shared by snapshots of this geometry; each
     /// measurement's body guards direct replacement.
     faces: Arc<std::sync::Mutex<MeasuredFaces>>,
@@ -582,6 +585,7 @@ impl ModelBody {
             mesh: Arc::new(OnceLock::new()),
             bounds: Arc::new(OnceLock::new()),
             joint_faces: Arc::new(OnceLock::new()),
+            joint_mesh_centres: Arc::new(OnceLock::new()),
             faces: Default::default(),
             edge_measures: Default::default(),
             mesh_placement: None,
@@ -728,14 +732,41 @@ impl ModelBody {
         }
     }
 
+    /// The chord tolerance joint origins measure a body's faces at.
+    fn joint_chord(&self) -> f64 {
+        (self.body.size() * 2e-3).max(1e-3)
+    }
+
+    /// Where builds before #34711 had the centre of face `face` for a joint origin: on the mesh at
+    /// [`ModelBody::joint_chord`]. Only for origins they saved (`Snap::FaceCenter`'s `mesh_centre`).
+    /// Worked out once for this geometry, as [`ModelBody::joint_faces`]. `None` where the body can't
+    /// be meshed.
+    pub(crate) fn joint_mesh_centre(&self, face: usize) -> Result<Option<Vec3>> {
+        let measure = || match self.body.saved_joint_face_centres(self.joint_chord()) {
+            Err(e) if !matches!(e, kernel::KernelError::Stopped(_)) => {
+                log::warn!("a joint saved by an older version takes its face's exact centre: {e}");
+                Ok(Vec::new())
+            }
+            centres => centres,
+        };
+        let at = |centres: &[Option<Vec3>]| centres.get(face).copied().flatten();
+        if let Some((_, centres)) = self.joint_mesh_centres.get().filter(|(body, _)| body.same(&self.body)) {
+            return Ok(at(centres));
+        }
+        let centres = measure()?;
+        let found = at(&centres);
+        // Kept by another holder of this cell for the body it had, if it is taken.
+        let _ = self.joint_mesh_centres.set((self.body.clone(), centres));
+        Ok(found)
+    }
+
     /// Face measurements for joint origins, at their original chord tolerance. Pose changes
     /// and scratch copies share them; a geometry edit makes a new body and cache.
     pub fn joint_faces(&self) -> Result<Arc<[kernel::FaceInfo]>> {
         let measure = || {
             #[cfg(test)]
             cost_tests::count(|c| c.joint_faces += 1);
-            let tol = (self.body.size() * 2e-3).max(1e-3);
-            self.body.faces(tol).map(Arc::from)
+            self.body.faces(self.joint_chord()).map(Arc::from)
         };
         if let Some((body, faces)) = self.joint_faces.get() {
             return if body.same(&self.body) { faces.clone() } else { measure() }.map_err(Into::into);
@@ -41249,6 +41280,7 @@ impl PlacedBodies {
             fresh.bounds = placed.bounds.clone();
             fresh.measured = placed.measured.clone();
             fresh.joint_faces = placed.joint_faces.clone();
+            fresh.joint_mesh_centres = placed.joint_mesh_centres.clone();
             fresh.faces = placed.faces.clone();
             fresh.edge_measures = placed.edge_measures.clone();
             fresh.mesh_placement = placed.mesh_placement.clone();
@@ -42274,7 +42306,7 @@ mod world_placement_cache_tests {
         state.bodies.push(ModelBody::new("Pin".into(), kernel::cylinder(Vec3::ZERO, Vec3::Z, 2.0, 10.0).unwrap(), 0));
         state.bodies[0].key = 77;
         assert!(state.bodies[0].geometry_key().is_some());
-        let origin = JointOrigin::new(0, Snap::FaceCenter { pick: Vec3::new(0.0, 0.0, 10.0), face: None, x: None });
+        let origin = JointOrigin::new(0, Snap::FaceCenter { pick: Vec3::new(0.0, 0.0, 10.0), face: None, x: None, mesh_centre: false });
         let first = crate::joints::resolve_origin(&doc, &state, &origin).unwrap();
         assert!((first[3][2] - 10.0).abs() < 1e-9);
         assert_eq!(state.origin_resolutions(), 1);

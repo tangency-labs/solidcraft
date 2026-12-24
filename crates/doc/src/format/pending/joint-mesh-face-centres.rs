@@ -1,0 +1,8 @@
+//! A joint origin at a flat face's centre may save `mesh_centre: true`: where the face has a curved
+//! edge its centre is read from the face's mesh, as 0.69.0 and older read it, and not from the exact
+//! face, as 0.70.0 and later do (#39653). A design from before 0.70.0 gets it on every such origin as
+//! it is read (`keep_mesh_centres` in `format.rs`; no step is needed), so no joined part moves. An
+//! origin made or picked again has no mark and the exact centre. Designs 0.70.0 and 0.71.0 saved
+//! have the exact centres already and get no mark. The last release opens a design with a mark with
+//! a warning about the newer format, puts the origin at the exact centre, as it does in every older
+//! design, and keeps the mark.

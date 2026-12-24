@@ -52,6 +52,22 @@ pub fn faceted_area_properties(
     ))
 }
 
+/// The area centroid of each of a mesh's first `faces` face groups, by the groups' labels:
+/// `None` for a group with no area, a missing corner or no finite centroid.
+pub fn mesh_face_centres(mesh: &cad_mesh::Mesh, faces: usize) -> Vec<Option<Vec3>> {
+    let mut groups = vec![Vec::new(); faces];
+    for (triangle, face) in mesh.triangle_indices().iter().zip(&mesh.tri_face) {
+        if let Some(group) = groups.get_mut(*face as usize) {
+            group.push(*triangle);
+        }
+    }
+    let centre = |group: &Vec<[u32; 3]>| {
+        let (area, centre, _) = faceted_area_properties(&mesh.positions, group, || false)?;
+        (area > 0.0).then_some(centre)
+    };
+    groups.iter().map(centre).collect()
+}
+
 /// Volume and centroidal inertia of a uniformly filled triangle mesh at unit density.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeshMassProperties {
@@ -175,7 +191,9 @@ pub fn closed_surface_volume<P: Copy + Into<[f64; 3]>>(
 
 #[cfg(test)]
 mod tests {
-    use super::{closed_mesh_mass_properties, closed_surface_volume};
+    use super::{closed_mesh_mass_properties, closed_surface_volume, mesh_face_centres};
+    use crate::vec_geom::Vec3Geom as _;
+    use cad_values::Vec3;
 
     /// The unit cube from (1, 2, 3), as twelve outward triangles.
     fn cube() -> ([[f64; 3]; 8], [[u32; 3]; 12]) {
@@ -240,6 +258,24 @@ mod tests {
         assert!((volume + 1.0).abs() < 1e-9, "{volume}");
         assert_eq!(closed_surface_volume(&points, &corners[1..]), None);
         assert_eq!(closed_surface_volume(&points, &[]), None);
+    }
+
+    /// A 6 by 2 rectangle of two triangles, a triangle with its centre at a third of its corners'
+    /// sum, a group with no area and one with no triangle; a label past the faces asked is left out.
+    #[test]
+    fn each_face_group_of_a_mesh_has_its_own_centre() {
+        let at = |x: f64, y: f64| Vec3::new(x, y, 5.0);
+        let mesh = cad_mesh::Mesh {
+            positions: vec![at(0.0, 0.0), at(6.0, 0.0), at(6.0, 2.0), at(0.0, 2.0)],
+            triangles: vec![[0, 1, 2], [0, 2, 3], [0, 1, 3], [0, 0, 1], [1, 2, 3]],
+            tri_face: vec![0, 0, 1, 2, 9],
+            ..Default::default()
+        };
+        let centres = mesh_face_centres(&mesh, 4);
+        assert_eq!(centres.len(), 4);
+        assert!(centres[0].unwrap().dist(at(3.0, 1.0)) < 1e-12);
+        assert!(centres[1].unwrap().dist(at(2.0, 2.0 / 3.0)) < 1e-12);
+        assert_eq!(centres[2..], [None, None]);
     }
 
     #[test]

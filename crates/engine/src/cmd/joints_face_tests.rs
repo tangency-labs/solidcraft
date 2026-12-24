@@ -832,7 +832,7 @@ fn an_origin_without_an_end_or_turn_opens_as_before() {
     assert_eq!(snap, Snap::CircleCenter { pick: Vec3::new(1.0, 2.0, 3.0), face: Some("F1:side".into()), end: None, x: None });
     let back: Value = serde_json::to_value(&snap).unwrap_or_default();
     assert_eq!(back, json!({"type": "circle_center", "pick": [1.0, 2.0, 3.0], "face": "F1:side"}));
-    let turned = Snap::FaceCenter { pick: Vec3::ZERO, face: None, x: Some(XRef::Face { face: "F2:+x".into(), pick: None }) };
+    let turned = Snap::FaceCenter { pick: Vec3::ZERO, face: None, x: Some(XRef::Face { face: "F2:+x".into(), pick: None }), mesh_centre: false };
     let v = serde_json::to_value(&turned).unwrap_or_default();
     assert_eq!(v["x"], json!({"face": "F2:+x"}));
     assert_eq!(serde_json::from_value::<Snap>(v).ok(), Some(turned));
@@ -955,6 +955,52 @@ fn a_joint_saved_by_0_30_1_under_a_countersink_stays_there_in_a_thicker_plate() 
     seats(&mut s, 25.43);
 }
 
+/// `joint-half-disc-centre-0.69.0.sc`, saved by the 0.69.0 release (`solidcraft-cli run --save`): a
+/// half disc of radius 500, `H` = 5 mm thick, and a pin (its bottom's middle at (1501, 1501, 20) of its
+/// component) joined by `Mount` to the centre of the disc's flat top. 0.69.0 took that centre from the
+/// mesh and measured the pin at (0.034279667, 211.771690495); the exact centre is 4 r / (3 pi) =
+/// 212.206590789 from the straight edge. The pin stays where 0.69.0 saved it when the design opens,
+/// is rebuilt, saved and opened again and gets another thickness (0.69.0 measures it there too, at
+/// 3 mm, where today's display mesh has more points on the rim) or offset. With the face picked again
+/// it goes to the exact centre, as a new joint does (#39653).
+#[test]
+fn a_part_at_a_curved_faces_centre_stays_where_0_69_0_saved_it_until_picked_again() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/joint-half-disc-centre-0.69.0.sc");
+    let seated = |s: &Session, want: Vec3, when: &str| {
+        let at = place(s, "Pin", Vec3::new(1501.0, 1501.0, 20.0));
+        assert!(near(at, want), "{when}: {at:?}, not {want:?}");
+    };
+    let saved = |z: f64| Vec3::new(0.034_279_667, 211.771_690_495, z);
+    let exact = |z: f64| Vec3::new(0.0, 2000.0 / (3.0 * std::f64::consts::PI), z);
+    // As a window opens it, the saved model first, and as a script does.
+    for windowed in [true, false] {
+        let mut s = Session::default();
+        if windowed {
+            s.open_stale = Some(Box::new(|_| {}));
+        }
+        run(&mut s, "doc.open", json!({"path": path}));
+        seated(&s, saved(5.0), "opened");
+        s.settle_recheck(true);
+        seated(&s, saved(5.0), "rebuilt");
+        run(&mut s, "joint.solve", json!({}));
+        seated(&s, saved(5.0), "solved");
+
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        s.refresh();
+        seated(&s, saved(5.0), "saved and opened again");
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": "3 mm"}));
+        seated(&s, saved(3.0), "3 mm thick");
+        run(&mut s, "joint.edit", json!({"joint": "Mount", "offset": 2}));
+        seated(&s, saved(5.0), "2 mm off the face");
+
+        let half = occ(&s, "Half");
+        run(&mut s, "joint.edit", json!({"joint": "Mount", "offset": 0, "a": {"occurrence": half, "face": [0, 250, 3]}}));
+        seated(&s, exact(3.0), "picked again");
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": "5 mm"}));
+        seated(&s, exact(5.0), "picked again, 5 mm thick");
+    }
+}
+
 #[test]
 fn origins_on_a_body_placed_by_an_offset_agree_named_or_not() {
     // A plate made at the origin, then placed by an offset (turned a quarter about x, moved):
@@ -978,8 +1024,8 @@ fn origins_on_a_body_placed_by_an_offset_agree_named_or_not() {
         (Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::new(m[2][0], m[2][1], m[2][2]))
     };
     // The top face's centre: by its name, and by the point alone.
-    let named = resolve(Snap::FaceCenter { pick: top_pick, face: top, x: None });
-    let unnamed = resolve(Snap::FaceCenter { pick: top_pick, face: None, x: None });
+    let named = resolve(Snap::FaceCenter { pick: top_pick, face: top, x: None, mesh_centre: false });
+    let unnamed = resolve(Snap::FaceCenter { pick: top_pick, face: None, x: None, mesh_centre: false });
     assert!(near(named.0, unnamed.0) && near(named.1, unnamed.1), "{named:?} {unnamed:?}");
     assert!(near(named.1, up) && (named.0 - at(Vec3::new(0.0, 0.0, 5.0))).dot(up).abs() < 1e-6, "{named:?}");
     // The hole's top end (the pick nearer it): by the wall's name, and by the point alone.
@@ -1031,7 +1077,7 @@ fn a_face_centre_stays_put_when_a_hole_in_its_face_moves_or_goes() {
     let top = face_name(&mut s, "Plate", pick);
     run(&mut s, "joint.origin", json!({"name": "Top", "face": top}));
     let by_point = |s: &Session| {
-        let o = solidcraft_doc::joints::JointOrigin::new(occ(s, "Plate"), Snap::FaceCenter { pick, face: None, x: None });
+        let o = solidcraft_doc::joints::JointOrigin::new(occ(s, "Plate"), Snap::FaceCenter { pick, face: None, x: None, mesh_centre: false });
         let m = solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &o).ok()?;
         Some((Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::new(m[2][0], m[2][1], m[2][2])))
     };
@@ -1544,7 +1590,10 @@ fn joint_create_and_edit_face_on_cylinder_hole_resolves_axis_on_identity_and_rot
     assert!(near(vec(&info["joints"][0]["a"]["frame"]["z"]), Vec3::Z), "{info}");
 
     // 5. Legacy saved `Snap::FaceCenter` naming a cylinder resolves to the cylinder axis, not the distant plane.
-    let legacy = solidcraft_doc::joints::JointOrigin::new(plate1, Snap::FaceCenter { pick: local_pick, face: Some(hole_wall.clone()), x: None });
+    let legacy = solidcraft_doc::joints::JointOrigin::new(
+        plate1,
+        Snap::FaceCenter { pick: local_pick, face: Some(hole_wall.clone()), x: None, mesh_centre: false },
+    );
     let m = solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &legacy).unwrap();
     let legacy_origin = Vec3::new(m[3][0], m[3][1], m[3][2]);
     let legacy_z = Vec3::new(m[2][0], m[2][1], m[2][2]);

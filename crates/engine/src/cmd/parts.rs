@@ -3114,7 +3114,7 @@ fn outward_normal(s: &Session, path: &[u64], a: Vec3) -> Option<Vec3> {
     let pick = solidcraft_doc::apply_point(&inv, a);
     let occurrence = path.last().copied().unwrap_or(0);
     let st = s.model.state();
-    let o = JointOrigin::new(occurrence, Snap::FaceCenter { pick, face: None, x: None });
+    let o = JointOrigin::new(occurrence, Snap::FaceCenter { pick, face: None, x: None, mesh_centre: false });
     let m = solidcraft_doc::joints::resolve_origin(&placed, &st, &o).ok()?;
     let (c, n) = (Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::new(m[2][0], m[2][1], m[2][2]));
     // The nearest plane must be the one picked: the point lies on it.

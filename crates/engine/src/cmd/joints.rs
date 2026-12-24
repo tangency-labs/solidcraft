@@ -2016,7 +2016,7 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
                 Some(Snap::CircleCenter { pick, face, end, .. }) => Snap::CircleCenter { pick, face, end, x },
                 _ => {
                     let round = what == "circle" || face_is_round;
-                    if round { Snap::CircleCenter { pick, face, end: None, x } } else { Snap::FaceCenter { pick, face, x } }
+                    if round { Snap::CircleCenter { pick, face, end: None, x } } else { Snap::FaceCenter { pick, face, x, mesh_centre: false } }
                 }
             }
         }
@@ -2262,7 +2262,8 @@ fn border_pick(s: &Session, key: &str, v: Option<&Value>, o: &JointOrigin) -> Op
     others.retain(|name| {
         let (pick, face) = (*pick, Some(name.clone()));
         let round = joints::face_is_round(&s.doc, &st, component, pick, name);
-        let snap = if round { Snap::CircleCenter { pick, face, end: None, x: None } } else { Snap::FaceCenter { pick, face, x: None } };
+        let snap =
+            if round { Snap::CircleCenter { pick, face, end: None, x: None } } else { Snap::FaceCenter { pick, face, x: None, mesh_centre: false } };
         let other = JointOrigin { snap, ..o.clone() };
         joints::resolve_origin(&s.doc, &st, &other).is_ok() && !same_frame(s, &other, at, z, false)
     });
@@ -2322,7 +2323,7 @@ fn origin_by_name(s: &Session, v: &Value, what: &str, name: &str, cmd: &str) -> 
     let x = x_param(s, v, component, &inv, cmd)?;
     let face = Some(name.to_string());
     let round = what == "circle" || joints::face_is_round(&s.doc, &st, component, pick, name);
-    let snap = if round { Snap::CircleCenter { pick, face, end: None, x } } else { Snap::FaceCenter { pick, face, x } };
+    let snap = if round { Snap::CircleCenter { pick, face, end: None, x } } else { Snap::FaceCenter { pick, face, x, mesh_centre: false } };
     settle(s, JointOrigin::new(occurrence, snap), v, cmd)
 }
 

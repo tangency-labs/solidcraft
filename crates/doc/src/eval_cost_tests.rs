@@ -509,7 +509,7 @@ fn joint_face_measurements_are_shared_across_motion_samples_and_snap_kinds() {
         name: "Pivot".into(),
         kind: JointKind::Revolute,
         a: JointOrigin::new(0, Snap::Frame { origin: pick, z: Vec3::Z, x: Some(Vec3::X) }),
-        b: JointOrigin::new(occurrence, Snap::FaceCenter { pick, face: None, x: Some(XRef::Dir(Vec3::X)) }),
+        b: JointOrigin::new(occurrence, Snap::FaceCenter { pick, face: None, x: Some(XRef::Dir(Vec3::X)), mesh_centre: false }),
         values: vec![0.0],
         limits: Vec::new(),
         flip: true,
@@ -531,7 +531,7 @@ fn joint_face_measurements_are_shared_across_motion_samples_and_snap_kinds() {
     let snapshot = model.clone();
     let work = counted(|| {
         for name in [None, Some(face)] {
-            doc.assembly.joints[0].b.snap = Snap::FaceCenter { pick, face: name, x: Some(XRef::Dir(Vec3::X)) };
+            doc.assembly.joints[0].b.snap = Snap::FaceCenter { pick, face: name, x: Some(XRef::Dir(Vec3::X)), mesh_centre: false };
             for k in 0..145 {
                 let angle = (k as f64 * 2.5).to_radians();
                 doc.assembly.joints[0].values[0] = angle;
@@ -570,7 +570,7 @@ fn joint_face_measurements_never_follow_a_replaced_body_or_stale_offset() {
     let mut doc = Document::new("replaced joint geometry");
     let mut state = ModelState::default();
     state.bodies.push(ModelBody::new("Pin".into(), kernel::cylinder(Vec3::ZERO, Vec3::Z, 2.0, 10.0).unwrap(), 0));
-    let origin = JointOrigin::new(0, Snap::FaceCenter { pick: Vec3::new(0.0, 0.0, 10.0), face: None, x: None });
+    let origin = JointOrigin::new(0, Snap::FaceCenter { pick: Vec3::new(0.0, 0.0, 10.0), face: None, x: None, mesh_centre: false });
     let work = counted(|| {
         joints::resolve_origin(&doc, &state, &origin).unwrap();
     });
@@ -611,13 +611,16 @@ fn origin_resolver_matches_resolve_origin_without_searching_the_timeline_per_ori
     for &(part, occ) in &parts {
         let y = 100.0 * part as f64;
         for pick in [Vec3::new(5.0, y + 5.0, 4.0), Vec3::new(25.0, y + 5.0, 0.0), Vec3::new(1e6, y, 0.0), Vec3::new(f64::NAN, y, 0.0)] {
-            origins.push(JointOrigin::new(occ, Snap::FaceCenter { pick, face: None, x: None }));
+            origins.push(JointOrigin::new(occ, Snap::FaceCenter { pick, face: None, x: None, mesh_centre: false }));
             origins.push(JointOrigin::new(occ, Snap::Edge { pick, edge: None, face: None, corner: None, axis: None }));
         }
         origins.push(JointOrigin::new(occ, Snap::Point { point: Vec3::new(1.0, y, 2.0), z: None, x: None }));
-        origins.push(JointOrigin::new(occ, Snap::FaceCenter { pick: Vec3::new(5.0, y + 5.0, 4.0), face: Some("gone".into()), x: None }));
+        origins.push(JointOrigin::new(
+            occ,
+            Snap::FaceCenter { pick: Vec3::new(5.0, y + 5.0, 4.0), face: Some("gone".into()), x: None, mesh_centre: false },
+        ));
     }
-    origins.push(JointOrigin::new(9999, Snap::FaceCenter { pick: Vec3::ZERO, face: None, x: None }));
+    origins.push(JointOrigin::new(9999, Snap::FaceCenter { pick: Vec3::ZERO, face: None, x: None, mesh_centre: false }));
     let same = |a: &Result<Mat>, b: &Result<Mat>| match (a, b) {
         (Ok(a), Ok(b)) => a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| x.to_bits() == y.to_bits()),
         (Err(a), Err(b)) => a.to_string() == b.to_string(),
@@ -10853,7 +10856,7 @@ fn saved_model_states_share_origin_frames() {
 
     let pick = Vec3::new(5.0, 5.0, 10.0);
     let face = joints::face_name_at(&doc, &model.state(), comp_a, pick, false).unwrap();
-    let origin_a = JointOrigin::new(occ_a, Snap::FaceCenter { pick, face: Some(face), x: None });
+    let origin_a = JointOrigin::new(occ_a, Snap::FaceCenter { pick, face: Some(face), x: None, mesh_centre: false });
     doc.assembly.joints.push(Joint {
         id: 1,
         name: "J1".into(),
@@ -11062,8 +11065,8 @@ fn capture_position_lazy_step_joints_match_cold_and_reduce_solves() {
         id: 1,
         name: "SlideAB".into(),
         kind: JointKind::Slider,
-        a: JointOrigin::new(occ_a, Snap::FaceCenter { pick, face: Some(face_a), x: None }),
-        b: JointOrigin::new(occ_b, Snap::FaceCenter { pick, face: Some(face_b), x: None }),
+        a: JointOrigin::new(occ_a, Snap::FaceCenter { pick, face: Some(face_a), x: None, mesh_centre: false }),
+        b: JointOrigin::new(occ_b, Snap::FaceCenter { pick, face: Some(face_b), x: None, mesh_centre: false }),
         values: vec![15.0],
         limits: vec![None],
         dynamics: Vec::new(),
@@ -11291,7 +11294,7 @@ fn capture_position_preserves_last_valid_joint_pose_when_body_removed() {
         name: "RigidAB".into(),
         kind: JointKind::Rigid,
         a: JointOrigin::new(occ_a, Snap::Point { point: Vec3::new(50.0, 0.0, 0.0), z: None, x: None }),
-        b: JointOrigin::new(occ_b, Snap::FaceCenter { pick, face: Some(face_b), x: None }),
+        b: JointOrigin::new(occ_b, Snap::FaceCenter { pick, face: Some(face_b), x: None, mesh_centre: false }),
         values: Vec::new(),
         limits: Vec::new(),
         dynamics: Vec::new(),
@@ -11464,8 +11467,8 @@ fn capture_position_revolute_joint_on_built_faces_matches_eager_solve() {
         id: 1,
         name: "RevAB".into(),
         kind: JointKind::Revolute,
-        a: JointOrigin::new(occ_a, Snap::FaceCenter { pick, face: Some(face_a), x: Some(XRef::Dir(Vec3::X)) }),
-        b: JointOrigin::new(occ_b, Snap::FaceCenter { pick, face: Some(face_b), x: Some(XRef::Dir(Vec3::X)) }),
+        a: JointOrigin::new(occ_a, Snap::FaceCenter { pick, face: Some(face_a), x: Some(XRef::Dir(Vec3::X)), mesh_centre: false }),
+        b: JointOrigin::new(occ_b, Snap::FaceCenter { pick, face: Some(face_b), x: Some(XRef::Dir(Vec3::X)), mesh_centre: false }),
         values: vec![angle],
         limits: vec![None],
         dynamics: Vec::new(),
@@ -11721,7 +11724,7 @@ fn capture_position_flushes_joints_for_foreign_revolve_axis_in_adopt() {
         name: "ShiftB".into(),
         kind: JointKind::Rigid,
         a: JointOrigin::new(occ_a, Snap::Point { point: Vec3::new(35.0, 5.0, 10.0), z: Some(Vec3::Z), x: Some(Vec3::X) }),
-        b: JointOrigin::new(occ_b, Snap::FaceCenter { pick, face: Some(face_b), x: Some(crate::joints::XRef::Dir(Vec3::X)) }),
+        b: JointOrigin::new(occ_b, Snap::FaceCenter { pick, face: Some(face_b), x: Some(crate::joints::XRef::Dir(Vec3::X)), mesh_centre: false }),
         values: Vec::new(),
         limits: Vec::new(),
         dynamics: Vec::new(),
@@ -20753,8 +20756,8 @@ fn stacked_capture_design(parts: usize) -> (Document, u64) {
             id: 100 + k as u64,
             name: format!("J{k}"),
             kind: if k % 2 == 0 { JointKind::Rigid } else { JointKind::Revolute },
-            a: JointOrigin::new(a, Snap::FaceCenter { pick, face: Some(top), x: None }),
-            b: JointOrigin::new(b, Snap::FaceCenter { pick, face: Some(bottom), x: None }),
+            a: JointOrigin::new(a, Snap::FaceCenter { pick, face: Some(top), x: None, mesh_centre: false }),
+            b: JointOrigin::new(b, Snap::FaceCenter { pick, face: Some(bottom), x: None, mesh_centre: false }),
             values: if k % 2 == 0 { Vec::new() } else { vec![0.0] },
             limits: if k % 2 == 0 { Vec::new() } else { vec![None] },
             dynamics: Vec::new(),
