@@ -75,6 +75,12 @@
 //! A round whose radius the draft uses up before the far end is its cone to the apex, and
 //! the walls it joined meet in a sharp corner from there up; the fork refused it
 //! (solidcraft#38114).
+//! A rounded reflex corner that reaches a wall across the section splits it the same way, where
+//! it touches the wall, and so do two reflex corners that meet; a draft leaning out splits where
+//! the space about the section does (a slot narrower at its mouth). Walls that close face to face
+//! with nothing between them used up, and a far end that would run through itself, are refused.
+//! The fork, and the split of #33619 at sharp corners, ran the walls through each other there
+//! (solidcraft#38852).
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // the fork's NaN-safe tests
 
@@ -274,7 +280,7 @@ fn crossing(
 fn crossings(a: &Wall, b: &Wall, f: f64, n: Vec3) -> Vec<Point3> {
     let (pa, da, ra) = section(a, f);
     let (pb, db, rb) = section(b, f);
-    let mut cand: Vec<Point3> = Vec::with_capacity(2);
+    let mut cand: Vec<Point3> = Vec::new();
     if !a.arc && !b.arc {
         let den = da.cross(db).dot(n);
         if den.abs() < EFF_ZERO {
