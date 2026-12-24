@@ -2485,6 +2485,7 @@ mod torus_junction_saved;
 mod torus_round_used_saved;
 mod transform_face_through_saved;
 mod tube_under_a_fillet;
+mod varying_round_curved_side_saved;
 mod window_round_saved;
 mod xz_plane;
 
