@@ -2239,7 +2239,8 @@ impl Body {
     }
 
     /// The distance from each of `points` to the nearest face, as the faces are trimmed, at most
-    /// `slack` more than the exact least ([`solidcore::query::api_queries::nearest_face_distances`]):
+    /// `slack` more than the least the kernel's closest-point solve measures to any of them
+    /// ([`solidcore::query::api_queries::nearest_face_distances`]):
     /// for many points at once, neighbours one after the other (a face's samples,
     /// [`Body::area_samples`]), each solved on the few faces that can be the nearest. `None` for a
     /// point whose nearest face is not known, as no face answers or one that may be nearer does

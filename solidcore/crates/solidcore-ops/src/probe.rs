@@ -280,9 +280,10 @@ impl Body {
     /// Whether each of `points` lies in the material ([`Classifier::material_at`], within the
     /// body's own zone tolerance), for many points at once, neighbours one after the other.
     /// `clear` holds for each point a distance no face of the body is nearer than (0 where none is
-    /// known, [`Body::surface_distances`] less its slack): two points nearer to each other than
-    /// one's clear distance have no face between them, so they are on the same side, and the
-    /// second is not classified. One kernel call.
+    /// known, [`Body::surface_distances`] less its slack): where two points are nearer to each
+    /// other than their clear distances together, the balls of those round them overlap and hold
+    /// no face, so the points are on the same side, and the second is not classified. One kernel
+    /// call.
     ///
     /// # Errors
     /// [`crate::Error::Argument`] for a coordinate that is not finite or a `clear` that does not
@@ -310,7 +311,7 @@ impl Body {
             for (p, clear) in points.iter().zip(clear) {
                 k.check_cancelled("material_at_points")?;
                 let at = p3(*p);
-                let near = last.filter(|(q, d, _)| at.distance(*q) < d.max(*clear));
+                let near = last.filter(|(q, d, _)| at.distance(*q) < d + clear);
                 let side = match near {
                     Some((_, _, side)) => Some(side),
                     None => classifier.material_at(*p, tolerance),

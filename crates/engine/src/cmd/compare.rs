@@ -45,8 +45,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.compare", "Com
      b − a there, measured as inspect.measure does; \"sampled\": estimated along lines through the region, from where they cross the two surfaces, when the cut failed, timed out, or hit its work budget; \"not measured\": the cut was cancelled, was not asked for, a body encloses no volume, or no volume could be measured, so volume_mm3 and center are null and not_measured says why), area_mm2 (area_a_mm2 on a plus area_b_mm2 on b), max_deviation_mm, at, faces_a, faces_b \
      (face indices, as model.faces lists them), resolution (along, line_spacing_mm, lines, skipped_lines: the lines the volume was sampled along; no lines where the cut measured it); \
      only_in_a, only_in_b: regions (how many listed regions are on that side) and volume_mm3 (their volume together, null when one of them is not measured); \
-     unlisted_regions: the regions past max_regions, counted but not measured; identical: true only with no region listed or unlisted and no deviating \
-     point left out of them; verdict, which adds \"(and N more, not measured)\" for unlisted regions; warnings (faces that could not be read, points that \
+     unlisted_regions: the regions past max_regions, counted but not measured; identical: true only with no region listed or unlisted, no deviating \
+     point left out of them and no point that could not be measured; verdict, which adds \"(and N more, not measured)\" for unlisted regions; warnings (faces that could not be read, points that \
      could not be measured or placed in a region, a body that encloses no volume, a cut that could not be made or was stopped); sampling: spacing_mm, points_a, points_b (how many points of each surface were read); colored_faces, with \
      color: how many faces were coloured. The regions are found from the two \
      surfaces, so near-identical bodies compare too",
@@ -227,8 +227,9 @@ const SAMPLED_LINES: usize = 4_000;
 /// Points of a mesh body's distances measured between two looks for a cancel.
 const DISTANCE_CHUNK: usize = 4096;
 
-/// How much more than the exact distance (mm) a B-rep's may be: far below the finest tolerance
-/// (0.001 mm), and it lets a point on the other body's surface take one face's solve.
+/// How much more than the least distance the kernel's closest-point solve measures (mm) a
+/// B-rep's may be: far below the finest tolerance (0.001 mm), and it lets a point on the other
+/// body's surface take one local solve.
 const DISTANCE_SLACK: f64 = 1e-6;
 
 impl Surface<'_> {
@@ -261,7 +262,7 @@ impl Surface<'_> {
     }
 
     /// The distance from each of `points` to this surface (on a mesh body, at most `cap`; on a
-    /// B-rep, exact to [`DISTANCE_SLACK`]), NaN where the kernel cannot measure it, and whether it
+    /// B-rep, the least to [`DISTANCE_SLACK`]), NaN where the kernel cannot measure it, and whether it
     /// lies in the body, where a B-rep's nearest face tells that; `None` once cancelled.
     fn distances(&self, points: &[Vec3], cap: f64) -> Result<Option<Vec<(f64, Option<bool>)>>> {
         if let Some(m) = &self.mesh_body {
@@ -798,10 +799,11 @@ fn compare_surfaces(cmd: &str, bodies: [(&String, &Surface<'_>); 2], o: &Compare
     Ok(found.map(|c| (c, [sa.len(), sb.len()], gaps)))
 }
 
-/// Whether the comparison found no difference: no region, listed or not, and no deviating point
-/// left out of the regions because its side could not be told.
-fn is_identical(c: &compare::Comparison) -> bool {
-    c.regions.is_empty() && c.unlisted == 0 && c.unplaced == 0
+/// Whether the comparison found no difference: no region, listed or not, no deviating point left
+/// out of the regions because its side could not be told, and no point of either surface whose
+/// distance could not be measured, which may deviate.
+fn is_identical(c: &compare::Comparison, gaps: [Gaps; 2]) -> bool {
+    c.regions.is_empty() && c.unlisted == 0 && c.unplaced == 0 && gaps.iter().all(|g| g.points == 0)
 }
 
 fn deviation(d: &compare::Deviation) -> Deviation {
@@ -987,7 +989,7 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let ((ca, va, sampled_a), (cb, vb, sampled_b)) = (total(Side::OnlyInA), total(Side::OnlyInB));
     let worst = c.a_to_b.max.max(c.b_to_a.max);
-    let identical = is_identical(&c);
+    let identical = is_identical(&c, gaps);
     let mut warnings = warnings([(na.as_str(), gaps[0]), (nb.as_str(), gaps[1])], c.unplaced);
     // Volumes left out on request make nothing less certain: said on the regions alone.
     if measure_regions {
@@ -1000,6 +1002,8 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut verdict = if identical {
         format!("identical within {tolerance} mm (largest deviation {worst:.4} mm)")
+    } else if c.regions.is_empty() && c.unplaced == 0 {
+        format!("no difference above {tolerance} mm found, but not all of the surfaces could be measured: see the warnings")
     } else if c.regions.is_empty() {
         format!("the surfaces lie up to {worst:.4} mm apart, more than {tolerance} mm, but in no region: see the warnings")
     } else {

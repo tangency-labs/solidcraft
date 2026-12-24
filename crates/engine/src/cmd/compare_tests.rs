@@ -652,6 +652,7 @@ fn faces_the_comparison_could_not_read_make_a_warning() {
 /// Points the kernel could not measure, and deviating points whose side it could not tell, are
 /// said in a warning each. A comparison that left deviating points out of its regions is not
 /// "identical" though it has no region: the surfaces do lie further apart than the tolerance there.
+/// Nor is one with points it could not measure, which may lie as far apart.
 #[test]
 fn points_left_out_are_said_and_a_deviation_in_no_region_is_not_identical() {
     let w = super::warnings([("A", super::Gaps { faces: 0, points: 3 }), ("B", super::Gaps::default())], 4);
@@ -659,9 +660,11 @@ fn points_left_out_are_said_and_a_deviation_in_no_region_is_not_identical() {
     assert!(w[0].starts_with("`A`: ") && w[0].contains("could not be measured at 3 point(s)"), "{w:?}");
     assert!(w[1].contains("further apart than the tolerance at 4 point(s)"), "{w:?}");
     let same = solidcraft_geom::compare::Comparison::default();
-    assert!(super::is_identical(&same));
-    assert!(!super::is_identical(&solidcraft_geom::compare::Comparison { unplaced: 1, ..same.clone() }));
-    assert!(!super::is_identical(&solidcraft_geom::compare::Comparison { unlisted: 1, ..same }));
+    let none = [super::Gaps::default(); 2];
+    assert!(super::is_identical(&same, none));
+    assert!(!super::is_identical(&same, [none[0], super::Gaps { faces: 0, points: 1 }]));
+    assert!(!super::is_identical(&solidcraft_geom::compare::Comparison { unplaced: 1, ..same.clone() }, none));
+    assert!(!super::is_identical(&solidcraft_geom::compare::Comparison { unlisted: 1, ..same }, none));
 }
 
 /// Insert `stl` (an ASCII STL file's text) as a mesh body; its name.

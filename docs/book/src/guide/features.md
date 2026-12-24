@@ -792,7 +792,7 @@ lines), for at most 30 s for each of `only_in_a` and `only_in_b`. A mesh body ca
 volumes against one are always estimated. Where no estimate can be made either (a cancelled cut, a
 body that encloses no volume), they are not measured (`measured_by: "not measured"`, null values,
 `not_measured` says why), and the side's total is null. `identical` is true when nothing further
-apart than the tolerance is found, and `verdict` says it in one line. `warnings` lists what makes
+apart than the tolerance is found and every point could be measured, and `verdict` says it in one line. `warnings` lists what makes
 the result less certain: a body with faces that could not be read (the comparison reads its surface
 without them), points that could not be measured or whose side the kernel could not tell, and a cut
 that could not be made. With

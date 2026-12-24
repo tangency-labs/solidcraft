@@ -88,7 +88,7 @@ use crate::query::normal::{certify as certify_normal, Sense, UnitVector};
 use crate::surface::surface::p1::zone_tol_3d;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::edgeuse::p3::{evaluate_binormal, evaluate_binormal_in, BinormalOptions};
 use crate::topology::{
@@ -948,7 +948,8 @@ pub fn face_reach_tolerance(brep: &Brep, face: FaceId) -> Result<f64> {
 /// A box no point of face `face` is outside (not upstream): its reach box ([`face_reach_box`]),
 /// with the surface's own box where the surface is linear in one direction
 /// ([`crate::query::face::p1::linear_face_surface_box`]). The reach box holds such a face by its
-/// edges alone, and misses it where it bulges between interior knots.
+/// edges alone, and misses it where it bulges between interior knots. Not proved for a face on an
+/// offset surface, whose own box moves its base's by the corners of the normals' cone alone.
 ///
 /// # Errors
 ///
@@ -2000,7 +2001,8 @@ pub struct NearestFace {
 
 /// Whether `point`, whose nearest point of the B-rep is that of face `n` at `uv`, lies in the
 /// material (not upstream). No face lies between the two, so it is on the side of the face it
-/// stands off from. `None` where it does not stand along the face's normal there, as off an edge.
+/// stands off from. `None` where it does not stand along the face's normal there, as off an
+/// edge, or `uv` is on the border of the face's rectangle, where the face across it counts too.
 fn material_beside<O: SolutionObject>(
     k: &Kernel,
     objects: &dyn TopologyObjects<O>,
@@ -2009,9 +2011,18 @@ fn material_beside<O: SolutionObject>(
     uv: Point2,
     point: Point3,
 ) -> Result<Option<bool>> {
-    /// The cosine of the widest angle to the normal (about 2.5°): a point's nearest point inside
-    /// a face has it at 1 to the solve's rounding, and an edge's spreads over the whole wedge.
-    const ALONG: f64 = 0.999;
+    /// The cosine of the widest angle to the normal (0.08°): off the inside of a face it is 1 to
+    /// the solve's rounding, while an edge's nearest points spread over the whole wedge.
+    const ALONG: f64 = 1.0 - 1e-6;
+    /// The share of the rectangle's sides that counts as its border.
+    const BORDER: f64 = 1e-9;
+    if let Some(rectangle) = n.rectangle {
+        let (lo, hi, by) = (rectangle.min(), rectangle.max(), rectangle.size() * BORDER);
+        let inside = |x: f64, lo: f64, hi: f64, by: f64| lo + by < x && x < hi - by;
+        if !(inside(uv.x, lo.x, hi.x, by.x) && inside(uv.y, lo.y, hi.y, by.y)) {
+            return Ok(None);
+        }
+    }
     let face = objects.shape_member_object(ShapeMember::Face((id, n.face)))?;
     let surface = objects.surface(objects.face_surface(face)?)?;
     let normal = surface.evaluate_normal(k, uv, Side::Left, Side::Left)?;
@@ -2088,9 +2099,11 @@ pub fn nearest_face_distances(
         #[cfg(test)]
         let made = forced::on_shape(near.len(), made);
         let loose = probe(face_reach_box(k, brep, face))?;
-        let held = probe(whole_face_box(k, brep, face))?.filter(Extent3d::is_defined);
-        // (to the tolerance the solve looks past the box by)
-        let past = probe(face_reach_tolerance(brep, face))?.unwrap_or_default();
+        let on = crate::topology::face::p2::surface(brep, face);
+        let offset = matches!(on, Ok(Some(s)) if matches!(s.kind(), SurfaceKind::OffsetSurface(_)));
+        let held = probe(whole_face_box(k, brep, face))?.filter(|x| x.is_defined() && !offset);
+        // (to the face's tolerance, which the solve looks past the box by)
+        let past = probe(crate::topology::face::tolerance(brep, face))?.unwrap_or_default();
         let bounded = match (&loose, &held) {
             (Some(loose), Some(held)) => held.is_contained_by(loose, past),
             _ => false,
@@ -2128,6 +2141,7 @@ pub fn nearest_face_distances(
         let solved = forced::on_solve(at, j, solved);
         let found = match probe(solved)? {
             Some(Some(found)) => found,
+            // (a solve without a known distance answers for every face with an edge)
             Some(None) if known.is_some() => return Ok(FaceAnswer::NotNearer),
             _ => return Ok(FaceAnswer::Missing),
         };
