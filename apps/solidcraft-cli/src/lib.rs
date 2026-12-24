@@ -810,9 +810,8 @@ pub fn load(path: &str) -> Result<Session, String> {
 /// `load`, with scripts and recipes run at the parameter-check level `check`, which the
 /// session keeps.
 fn load_checked(path: &str, check: solidcraft_engine::schema::ParamCheck) -> Result<Session, String> {
-    let mut s = read_session(path, check, solidcraft_engine::kernel::Validation::default())?;
-    settle_import_checks(&mut s);
-    Ok(s)
+    let options = InputOptions { check, validation: solidcraft_engine::kernel::Validation::default(), fail_on_import_warnings: false };
+    load_with(path, options, Next::Other).map(|(s, _)| s)
 }
 
 /// Options for the input file, before any positional script or parameter overrides.
@@ -833,16 +832,19 @@ enum Next {
     Measure,
 }
 
-/// `load_checked` with the command's input options. `next` is what the caller does first.
-fn load_with(path: &str, options: InputOptions, next: Next) -> Result<Session, String> {
-    let mut s = read_input(path, options)?;
+/// `load_checked` with the command's input options. `next` is what the caller does first. With the
+/// session, what came out differently in its design ([`note_rebuilt_differently`]).
+fn load_with(path: &str, options: InputOptions, next: Next) -> Result<(Session, Vec<String>), String> {
+    let (mut s, other_build) = read_input(path, options)?;
     settle_import_checks_before(&mut s, next);
     // The reader's own warnings stopped the load in `read_input`. SMLib's check of the parts
     // ends only here, after the read: a part it fails or healed is an import warning too.
     if options.fail_on_import_warnings && is_import_file(path) && print_import_check_warnings(path, &s) {
         return Err(import_warnings_stop(path));
     }
-    Ok(s)
+    // After the checks: a part one healed is another body, and the one the command goes on with.
+    let differs = other_build.map(|saved| note_rebuilt_differently(path, &mut s, &saved)).unwrap_or_default();
+    Ok((s, differs))
 }
 
 /// Wait for the imports' SMLib checks of their parts that are still running, and take what they
@@ -875,15 +877,48 @@ fn settle_import_checks_before(s: &mut Session, next: Next) {
     s.settle_import_checks();
 }
 
+/// The session of [`read_input`] alone, its imports' checks still running.
+#[cfg(test)]
 fn read_session(
     path: &str,
     check: solidcraft_engine::schema::ParamCheck,
     validation: solidcraft_engine::kernel::Validation,
 ) -> Result<Session, String> {
-    read_input(path, InputOptions { check, validation, fail_on_import_warnings: false })
+    read_input(path, InputOptions { check, validation, fail_on_import_warnings: false }).map(|(s, _)| s)
 }
 
-fn read_input(path: &str, InputOptions { check, validation, fail_on_import_warnings }: InputOptions) -> Result<Session, String> {
+/// Say on stderr, one line each, what came out differently in the design `s` as this build
+/// rebuilt it, against `saved`, the model another build saved in its file at `path`, and return
+/// the lines (#36738). `doc.open` keeps the bodies as they were saved and says so; the command
+/// line goes on with the rebuilt ones. A body an older version kept because it could not read its
+/// feature is left there once (#38762), which is said too.
+fn note_rebuilt_differently(path: &str, s: &mut Session, saved: &solidcraft_engine::doc::SavedModel) -> Vec<String> {
+    let mut lines = s.leave_out_doubled(saved);
+    lines.extend(s.rebuilt_differently(saved));
+    for line in &lines {
+        solidcraft_engine::note!("{path}: warning: {line}");
+    }
+    lines
+}
+
+/// Put what the read of the design said came out differently in the report `out`, as
+/// `rebuilt_differently`; left out when nothing did. A `--results` list is no object and has no
+/// room for it: there it is on stderr alone.
+fn report_rebuilt_differently(out: &mut Value, differs: &[String]) {
+    if !differs.is_empty()
+        && let Some(out) = out.as_object_mut()
+    {
+        out.insert("rebuilt_differently".into(), json!(differs));
+    }
+}
+
+/// The session the input file at `path` gives, and the model another build saved in it, which the
+/// session does not use: `None` for a file without one, such as one this build saved, a signed one
+/// or plain JSON.
+fn read_input(
+    path: &str,
+    InputOptions { check, validation, fail_on_import_warnings }: InputOptions,
+) -> Result<(Session, Option<solidcraft_engine::doc::SavedModel>), String> {
     // Designs with a newer format or cyclic links still open. Keep stdout for the caller.
     let warn = |warning: &str| solidcraft_engine::note!("{path}: warning: {warning}");
     let mut s = Session::default();
@@ -895,7 +930,7 @@ fn read_input(path: &str, InputOptions { check, validation, fail_on_import_warni
         if warned && fail_on_import_warnings {
             return Err(import_warnings_stop(path));
         }
-        return Ok(s);
+        return Ok((s, None));
     }
     let bytes = solidcraft_engine::io::limits::read(path, solidcraft_engine::io::limits::Kind::Design).map_err(|e| format!("{path}: {e}"))?;
     if solidcraft_engine::io::is_design_container(&bytes) {
@@ -910,7 +945,7 @@ fn read_input(path: &str, InputOptions { check, validation, fail_on_import_warni
         // was read from the file, on the command line as in the window (#30605).
         session.disk = solidcraft_engine::io::design_lock::stamp(path);
         session.param_check = check;
-        return Ok(session);
+        return Ok((session, solidcraft_engine::io::read_stale_model(&bytes)));
     }
     if says_design(&bytes).map_err(|e| format!("{path}: {e}"))? {
         let opened = s.execute("doc.open", &json!({"path": path})).map_err(|e| e.to_string())?;
@@ -922,7 +957,7 @@ fn read_input(path: &str, InputOptions { check, validation, fail_on_import_warni
         let script = script_of(serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?)?;
         run_script_warning(&mut s, path, &script)?;
     }
-    Ok(s)
+    Ok((s, None))
 }
 
 /// The command script `v` is: itself, or the script an oracle recipe (`features`, no `commands`)
@@ -1295,20 +1330,20 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let profile = script && args.iter().any(|a| a == "--profile" || a == "--profile-out");
     let timings = profile || args.iter().any(|a| a == "--timings");
     let mut lost = Vec::new();
-    let (mut s, results) = if want_results || timings {
+    let (mut s, results, differs) = if want_results || timings {
         // Collect every command's result or time (scripts only), then process requested files too.
-        let (mut s, for_script) = match base {
+        let (mut s, for_script, differs) = match base {
             // A command script as `--in` runs as it loads, before any override could be set.
             Some(b) if !overrides.is_empty() && is_script(b) => return Err(overrides_need_design("run")),
             Some(b) => {
-                let mut s = load_with(b, input, Next::Other)?;
+                let (mut s, differs) = load_with(b, input, Next::Other)?;
                 let rest = apply_known_overrides("run", &mut s, &overrides)?;
-                (s, rest)
+                (s, rest, differs)
             }
             None => {
                 let mut s = Session::default();
                 s.set_validation(validation);
-                (s, overrides.clone())
+                (s, overrides.clone(), Vec::new())
             }
         };
         s.param_check = check;
@@ -1338,6 +1373,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             None if run.failure.is_some() => json!({"results": run.results}),
             None => Value::Array(run.results),
         };
+        report_rebuilt_differently(&mut out, &differs);
         // A failing step still hands over what the steps before it gave, with its error, and
         // then fails the run: no `--out` or `--save` is written from a script that stopped (#19964).
         if let Some(failure) = run.failure {
@@ -1347,9 +1383,10 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             print_json(&out, json_out)?;
             return Err(failure.into_error().to_string());
         }
-        (s, Some(out))
+        (s, Some(out), differs)
     } else {
-        (open_overriding(base, path, input, "run", &overrides, &mut lost, Next::Other)?, None)
+        let (s, differs) = open_overriding(base, path, input, "run", &overrides, &mut lost, Next::Other)?;
+        (s, None, differs)
     };
     // The checks of what the script imported end before anything is checked, written or
     // measured, as those of the design it opened did (`load_with`).
@@ -1417,7 +1454,10 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     // design twice would double its cost. `--quiet` printed no measurement before; it now makes one
     // to check it, unless `--allow-errors` has already said the run may report anything.
     let want_report = results.is_none() && (json_out.is_some() || !quiet);
-    let measure = if want_report || !allow_errors { Some(s.execute("inspect.measure", &json!({})).map_err(|e| e.to_string())?) } else { None };
+    let mut measure = if want_report || !allow_errors { Some(s.execute("inspect.measure", &json!({})).map_err(|e| e.to_string())?) } else { None };
+    if let Some(m) = &mut measure {
+        report_rebuilt_differently(m, &differs);
+    }
     if let Some(results) = results {
         print_json(&results, json_out)?;
     } else if let Some(m) = &measure {
@@ -1502,7 +1542,8 @@ fn run_from_script_directory(args: &[String]) -> Result<(), String> {
 /// (`--param`, `--params-file`) set on the design before the script's own commands run. One the
 /// design doesn't have, or any when there is no design, is a parameter the script sets itself: the
 /// script runs with the value given instead (#22309). `next` is what the command does first with
-/// the design it opens ([`Next`]), when nothing else runs on it before.
+/// the design it opens ([`Next`]), when nothing else runs on it before. With the session, what came
+/// out differently in the design it opened ([`note_rebuilt_differently`]).
 fn open_overriding(
     base: Option<&str>,
     path: Option<&String>,
@@ -1511,7 +1552,7 @@ fn open_overriding(
     overrides: &[(String, String)],
     lost: &mut Vec<String>,
     next: Next,
-) -> Result<Session, String> {
+) -> Result<(Session, Vec<String>), String> {
     // Overrides or a script after the load change the bodies before the command reads them.
     let load = |p: &str, then_more: bool| load_with(p, input, if then_more || !overrides.is_empty() { Next::Other } else { next });
     let InputOptions { check, validation, .. } = input;
@@ -1519,17 +1560,17 @@ fn open_overriding(
         // A command script as `--in` runs as it loads, before any override could be set.
         (Some(b), _) if !overrides.is_empty() && is_script(b) => Err(overrides_need_design(cmd)),
         (Some(b), Some(p)) => {
-            let mut s = load(b, true)?;
+            let (mut s, differs) = load(b, true)?;
             let rest = apply_known_overrides(cmd, &mut s, overrides)?;
             let mut script = script_of(read_script_json(p)?)?;
             override_script(cmd, &mut script, &rest, true)?;
             run_script_noting(&mut s, p, &script, lost)?;
-            Ok(s)
+            Ok((s, differs))
         }
         (Some(b), None) => {
-            let mut s = load(b, false)?;
+            let (mut s, differs) = load(b, false)?;
             apply_overrides(cmd, &mut s, overrides)?;
-            Ok(s)
+            Ok((s, differs))
         }
         (None, Some(p)) if p == "-" => {
             let mut script = script_of(read_stdin_json()?)?;
@@ -1540,7 +1581,7 @@ fn open_overriding(
             s.param_check = check;
             s.set_validation(validation);
             run_script_noting(&mut s, "-", &script, lost)?;
-            Ok(s)
+            Ok((s, Vec::new()))
         }
         (None, Some(p)) if !overrides.is_empty() && is_script(p) => {
             let mut script = script_of(read_script_json(p)?)?;
@@ -1549,12 +1590,12 @@ fn open_overriding(
             s.param_check = check;
             s.set_validation(validation);
             run_script_noting(&mut s, p, &script, lost)?;
-            Ok(s)
+            Ok((s, Vec::new()))
         }
         (None, Some(p)) => {
-            let mut s = load(p, false)?;
+            let (mut s, differs) = load(p, false)?;
             apply_overrides(cmd, &mut s, overrides)?;
-            Ok(s)
+            Ok((s, differs))
         }
         (None, None) => Err(usage()),
     }
@@ -1969,7 +2010,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     let validation = validation_flag("eval", args)?;
     let path = one_positional("eval", "one script or design", SCRIPT_ON_A_DESIGN, args)?;
     let overrides = param_overrides("eval", args)?;
-    let mut s = open_overriding(
+    let (mut s, differs) = open_overriding(
         flag(args, "--in"),
         path,
         InputOptions {
@@ -1996,6 +2037,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
         out["newer_file"] = file.report();
         out["warnings"] = json!(file.warnings());
     }
+    report_rebuilt_differently(&mut out, &differs);
     // `--quiet` silences stdout, as for `run`; a report that was asked for in a file is still written.
     if json_out.is_some() || !args.iter().any(|a| a == "--quiet") {
         print_json(&out, json_out)?;
@@ -2237,7 +2279,7 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
         })?;
         set_current(level);
     }
-    let mut s = open_overriding(
+    let (mut s, _) = open_overriding(
         flag(args, "--in"),
         path,
         InputOptions {
@@ -2853,7 +2895,7 @@ pub(crate) fn cmd_bench_open(args: &[String]) -> Result<(), String> {
         &json!({"step": "evaluate", "ms": t.elapsed().as_secs_f64() * 1000.0, "adopted": adopted, "recomputed": s.model.last_recomputed}).to_string(),
     )?;
     for r in &s.model.results {
-        print_line(&json!({"step": "feature", "id": r.id, "name": r.name, "ms": r.ms, "error": r.error}).to_string())?;
+        print_line(&json!({"step": "feature", "id": r.id, "name": r.name, "ms": r.time_ms(), "error": r.error}).to_string())?;
     }
     let t = std::time::Instant::now();
     let st = s.world_state().map_err(|e| e.to_string())?;
