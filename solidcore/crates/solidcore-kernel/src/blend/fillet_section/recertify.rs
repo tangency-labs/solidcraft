@@ -295,8 +295,10 @@ fn derivative_bounds(n: &Nurbs) -> (f64, f64) {
 ///   the last place of its coordinates ([`STATION_ROUNDING_ULPS`]), which bounds its error in
 ///   space by `STATION_ROUNDING_ULPS * EPSILON * max(1, M_abs)`, `M_abs` the net's largest
 ///   coordinate about the origin (the feet lie on the net's boundary rows); D is the larger
-///   of the two; the jets and the centre are smooth functions of the feet and move with
-///   them to first order;
+///   of the two; or (#38667), its steps spent, after a step that moves each foot by at most
+///   `STATION_STEP` times the larger of its support's two partials there, which is under the
+///   first of the two (`L` bounds the partials); the jets and the centre are smooth functions
+///   of the feet and move with them to first order;
 /// - `gamma_K M`, the rows: each control point of the net is a sum of at most `2 (n + 1)`
 ///   products of the section's coefficients with the jets (or the arc's rows), then a
 ///   Hermite point (two operations), its division by its weight and the weight's scale (two

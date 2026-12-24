@@ -591,6 +591,31 @@ pub const STATION_STEP: f64 = 1.0e-12;
 /// error it leaves is bounded in [`super::recertify::precision_floor`].
 pub const STATION_ROUNDING_ULPS: f64 = 64.0;
 
+/// The Newton steps a station's solve takes at most.
+const STATION_STEPS: usize = 50;
+
+/// Whether a station whose steps are spent stands at its rounding: the last step moved each
+/// foot (`moves`), to first order, by no more than [`STATION_STEP`] in the faster of its
+/// support's two parameters does (`feet`, the partials there: `STATION_STEP * max(|S_u|,
+/// |S_v|)`).
+///
+/// Where one partial nearly vanishes, beside a sphere's pole, the support's unit normal is
+/// known only to the rounding of that partial over its length, which moves the ball's centre,
+/// and so the Newton step, by more than both of the solve's stops: a step of [`STATION_STEP`]
+/// in the slow parameter is hardly a move at all, and the coordinates' rounding does not count
+/// the normal's (a ball of radius 22.135 rounded by 0.79 to 0.0093 from its pole: residuals of
+/// 4e-13, steps that move the foot by up to 9e-13, the rounding's stop 3.1e-13). The steps then
+/// wander at that size for ever, though the feet are found.
+///
+/// The error left in the feet is within the one [`super::recertify::precision_floor`] counts
+/// for [`STATION_STEP`]: its derivative bounds are at least the partials here.
+fn at_rounding(feet: [&Partials<f64>; 2], moves: [f64; 2]) -> bool {
+    feet.iter().zip(moves).all(|(p, moved)| {
+        let speed = |d: V3<f64>| (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
+        moved <= STATION_STEP * smax(speed(p.at(1, 0)), speed(p.at(0, 1)))
+    })
+}
+
 /// How far, to first order, a step `du`, `dv` of its parameters moves the foot whose partials
 /// are `p`, and how far that foot lies from the origin.
 fn foot_move(p: &Partials<f64>, du: f64, dv: f64) -> (f64, f64) {
@@ -2615,8 +2640,9 @@ pub fn leader_series_sided(
 ///
 /// # Errors
 ///
-/// `SM_ERR` when Newton does not converge in 50 steps ("the feet of a station did not
-/// converge"), the system is singular, or an evaluation fails.
+/// `SM_ERR` when Newton does not converge in 50 steps, nor stands at its feet's rounding once
+/// they are spent ("the feet of a station did not converge"), the system is singular, or an
+/// evaluation fails.
 #[allow(clippy::too_many_arguments)]
 pub fn gn_solve_station(
     k: &Kernel,
@@ -2744,7 +2770,7 @@ fn solve_station_body(
     let mut it = 0;
     // the last iteration's residual and step, for a station that does not converge
     let mut last: Option<(f64, f64)> = None;
-    while it < 50 && !converged {
+    while it < STATION_STEPS && !converged {
         *steps += 1;
         let pp = partials_at(&x, 2)?;
         let [p0, p1] = &pp;
@@ -2773,6 +2799,10 @@ fn solve_station_body(
         }
         last = Some((res, step));
         it += 1;
+        // (only once the steps are spent: a station that meets a stop above keeps its feet)
+        if it == STATION_STEPS && res <= tol && at_rounding([p0, p1], [move0, move1]) {
+            converged = true;
+        }
     }
     if !converged {
         return Err(SolidError::blend(
@@ -3438,6 +3468,30 @@ mod tests {
         for (yi, w) in y.iter().zip([1.0, 1.0, 1.0, 1.0]) {
             assert!((yi - w).abs() < 1e-15);
         }
+    }
+
+    /// Beside a ball's pole a solve whose steps are spent stops at the move [`STATION_STEP`]
+    /// makes in the faster parameter, and nowhere farther off (tangency-labs/solidcraft#38667).
+    #[test]
+    fn a_station_that_wanders_at_its_rounding_beside_a_pole_has_its_feet() {
+        let along = |x: f64, y: f64| V3 { x, y, z: 0.0 };
+        let partials = |su: V3<f64>, sv: V3<f64>| {
+            let mut p = Partials::with_order(1);
+            p.set(0, 0, along(0.0, 0.0));
+            p.set(1, 0, su);
+            p.set(0, 1, sv);
+            p
+        };
+        // beside the pole of a ball of radius 22, `|S_u|` 0.055 and `|S_v|` 63: a foot may be
+        // left 6.3e-11 off, `STATION_STEP` of v
+        let ball = partials(along(0.055, 0.0), along(0.0, 63.0));
+        let wall = partials(along(1.0, 0.0), along(0.0, 1.0));
+        assert!(at_rounding([&ball, &wall], [9e-13, 7e-15]));
+        assert!(at_rounding([&wall, &ball], [7e-15, 9e-13]));
+        // a foot still on its way, on either face, is not at its rounding
+        assert!(!at_rounding([&ball, &wall], [1e-10, 0.0]));
+        assert!(!at_rounding([&ball, &wall], [0.0, 2e-12]));
+        assert!(!at_rounding([&ball, &wall], [f64::NAN, 0.0]));
     }
 
     /// `sm_SidedSpan` (3bc54a4): on a knot line the piece before it or after it, the

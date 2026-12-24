@@ -1,0 +1,1 @@
+blend: a round or chamfer whose contact line passes beside a ball's pole is solved there, so a size reduced to fit can come out larger (#38667)
