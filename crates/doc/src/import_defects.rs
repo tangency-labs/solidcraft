@@ -67,7 +67,7 @@ pub fn lost_kind(kind: IssueKind) -> bool {
 }
 
 /// The (import feature, STEP item) pairs a body's faces were read from.
-fn imported_items(body: &kernel::Body) -> BTreeSet<(u64, u64)> {
+pub(crate) fn imported_items(body: &kernel::Body) -> BTreeSet<(u64, u64)> {
     body.face_sources()
         .into_iter()
         .flatten()
