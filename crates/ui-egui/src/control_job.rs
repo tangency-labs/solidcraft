@@ -5774,7 +5774,7 @@ mod tests {
             "engine.execute",
             json!({"document": bg_doc, "command": "edit.restore_checkpoint", "params": {"checkpoint": cp1}, "param_check": "warn"}),
         );
-        req.chat_turn = Some(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        req.chat_turn = Some(Arc::new(std::sync::atomic::AtomicBool::new(true)));
         tx.send(req).unwrap();
         h.app.drain_control(&h.ctx);
         // On a busy machine the tab's feature checks can outlast one frame: the restore waits held.
