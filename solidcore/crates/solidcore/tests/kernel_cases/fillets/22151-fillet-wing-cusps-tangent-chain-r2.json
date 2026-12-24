@@ -400,9 +400,9 @@
   "outcome": {
     "ran": true,
     "raw_counts": {
-      "edges": 41,
-      "faces": 18,
-      "vertices": 25
+      "edges": 39,
+      "faces": 17,
+      "vertices": 24
     }
   },
   "records": "22151-fillet-wing-cusps-tangent-chain-r2.bodies.json.gz",
@@ -418,9 +418,9 @@
     "measured": {
       "area_mm2": 16910.51900443613,
       "body_count": 1,
-      "edges": 41,
-      "faces": 18,
-      "vertices": 25,
+      "edges": 39,
+      "faces": 17,
+      "vertices": 24,
       "volume_mm3": 121980.82277315772
     },
     "refused_with": null,
