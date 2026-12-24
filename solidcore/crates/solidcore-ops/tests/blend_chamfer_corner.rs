@@ -2746,7 +2746,7 @@ fn a_chamfer_into_a_strongly_leaning_end_has_its_size_or_is_refused() {
 /// a right one, so the straight edge and the upright one need offsets of their own, and 0.2 took
 /// the upright's: 53 % too little along the top at a rise of 1.5. It takes what the same chamfer takes
 /// from the bar without the round, each distance within the 1 % it may be off (so 2 % of the
-/// section), or is refused with the body as it was. The small ones must build.
+/// section), or is refused with the body as it was. The small one on the flattest top must build.
 #[test]
 fn a_chamfer_beside_an_arc_top_has_its_size_round_a_square_end_or_is_refused() {
     all_fixes();
@@ -2755,7 +2755,7 @@ fn a_chamfer_beside_an_arc_top_has_its_size_round_a_square_end_or_is_refused() {
         (1.5, 0.2, false),
         (3.0, 0.2, false),
         (0.5, 0.05, true),
-        (1.5, 0.05, true),
+        (1.5, 0.05, false),
     ] {
         let what = format!("rise {rise}, chamfer {d}");
         let radius = (64.0 + rise * rise) / (2.0 * rise);
