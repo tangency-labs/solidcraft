@@ -219,13 +219,18 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
     let mut planes: BTreeMap<u64, u64> = BTreeMap::new();
     // The file's datums that came in, each with its component.
     let mut came_in: BTreeSet<(u64, u64)> = BTreeSet::new();
+    // Those whose feature the file ties to no `DATUM`: only their letters say which they are.
+    let mut by_letters: BTreeSet<(&str, u64)> = BTreeSet::new();
     for (id, letters, on_body) in new_datums {
         let component = on_body.component;
         let added = plane_for(s, &mut planes, component, on).and_then(|plane| add_datum(s, plane, component, letters, on_body));
         match added {
             Ok(()) => {
                 out.datums += 1;
-                came_in.extend(id.map(|id| (id, component)));
+                match id {
+                    Some(id) => came_in.insert((id, component)),
+                    None => by_letters.insert((letters, component)),
+                };
             }
             Err(e) => out.not_read.push(format!("datum {letters}: {e}")),
         }
@@ -235,7 +240,10 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
         let datums: Vec<DatumReference> =
             t.datums.iter().map(|d| DatumReference { identifier: d.label.clone(), material: material(d.material) }).collect();
         // By the file's datum, not its letters: its own component may have another datum so lettered.
-        if let Some((missing, id)) = t.datums.iter().zip(named).find(|(_, id)| !came_in.contains(&(**id, component))) {
+        let here = |label: &str, id: u64| {
+            came_in.contains(&(id, component)) || (by_letters.contains(&(label, component)) && !came_in.iter().any(|(datum, _)| *datum == id))
+        };
+        if let Some((missing, id)) = t.datums.iter().zip(named).find(|(d, id)| !here(&d.label, **id)) {
             let why = match came_in.iter().find(|(datum, _)| datum == id) {
                 Some((_, other)) => format!(
                     "its datum {} is on {} and it is on {}: a tolerance names datums of its own component",

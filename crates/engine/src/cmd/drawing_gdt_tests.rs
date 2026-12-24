@@ -1180,6 +1180,26 @@ fn each_inserted_step_file_has_its_own_datums_on_its_own_component() {
     }
 }
 
+/// A file that doesn't tie its datum features to its `DATUM`s says which is which by their letters
+/// alone: its tolerances still name the datums of their own part, for each insert of the file.
+#[test]
+fn a_step_files_datums_without_a_relationship_go_by_their_letters() {
+    let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/formats/samples/pmi-block.step");
+    let text: String =
+        std::fs::read_to_string(sample).unwrap().split_inclusive('\n').filter(|l| !l.contains("=SHAPE_ASPECT_RELATIONSHIP(")).collect();
+    let path = std::env::temp_dir().join(format!("solidcraft-pmi-letters-{}.step", std::process::id()));
+    std::fs::write(&path, text).unwrap();
+    let mut s = Session::default();
+    let replies = [(); 2].map(|()| run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": true})));
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(run(&mut s, "annotation.check", json!({}))["findings"], json!([]));
+    for reply in &replies {
+        assert_eq!((reply["pmi"]["datums"].as_u64(), reply["pmi"]["tolerances"].as_u64()), (Some(2), Some(3)), "{reply}");
+        let (datums, frames) = (listed(&mut s, &reply["component"], "datum"), listed(&mut s, &reply["component"], "frame"));
+        assert_eq!(datums[0]["frames"], json!([frames[1]["id"], frames[2]["id"]]), "{datums:?}");
+    }
+}
+
 /// `text`, a STEP assembly of a part `Base` and a part `Lid`, with semantic PMI on both, which the
 /// flat export can't write: Base has datums A and B and Lid a datum A, and four perpendicularity
 /// tolerances name one each: `on base` Base's A, `on lid` Lid's A, and on Lid `lid to base A` and
