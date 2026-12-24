@@ -1259,11 +1259,11 @@ body, at such an end is refused naming a size that stays on the face. Tests: `ta
 `a_window_chamfer_past_its_filled_corners_builds_as_if_the_ceiling_went_on`,
 `a_tube_window_chamfer_past_its_slivers_builds_as_if_the_ceiling_went_on`.
 
-A cylindrical or conical wall the blend ends on is continued the same way, along its axis (SolidCraft
-#36046): a round ending on a notch shallower than its radius follows the notch's round wall below the
-notch's floor. The wall is one at the blended edge's end, and the blend must cross it from one of its
-faces to the other: a blend wider than the notch comes back to the face it left, and is not ended on
-the wall this way.
+A cylindrical or conical wall the blend ends on is continued the same way, along its axis: a round
+ending on a notch shallower than its radius follows the notch's round wall below the notch's floor. The
+wall is one at the blended edge's end, and the blend must cross it from one of its faces to the other: a
+blend wider than the notch comes back to the face it left, and is not ended on the wall this way. Test:
+`blend_room.rs` `a_blend_ending_on_a_notch_s_round_wall_follows_it_below_the_notch_s_floor`.
 
 A fixed-offset concave round whose rail runs into an adjoining concave wall is trimmed at its crease with
 that wall by the same construction. Every off-face run's exit and return must cross classified
