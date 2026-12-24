@@ -933,20 +933,15 @@ pub fn offset_faces_with(
                     None => None,
                 },
             };
-            // (the general move leaves its B-rep unspecified where it fails: the rings' retry
-            // below starts from this copy of the body as it was)
-            let before = if picked.len() > 1 || cut.is_some() {
-                Some(b.clone_standing_for_self()?)
-            } else {
-                None
-            };
+            // (the general move leaves its B-rep unspecified where it fails: the retries below
+            // start from this copy of the body as it was)
+            let before = b.clone_standing_for_self()?;
             let mut exec = OffsetFacesExecutive::new();
             if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
+                let cancelled = e.is_cancelled();
                 let refused =
                     faces_move_refused(&exec).unwrap_or_else(|| status(e, &in_order(order)));
-                if let Some(before) = before {
-                    *b = before;
-                }
+                *b = before;
                 // (not upstream) several complete cylinder walls whose rings reach each other
                 // (two holes grown until they merge): the general move leaves the walls that
                 // cross uncut and is refused; they move by their rings together instead
@@ -972,7 +967,22 @@ pub fn offset_faces_with(
                         None => false,
                     };
                 if !rings && !past_holes {
-                    return Ok(Err(refused));
+                    // (not upstream) an end of a uniform prism is built again from the prism's
+                    // section, with no surfaces intersected: walls that meet at a few degrees
+                    // cross too poorly for the general move's check
+                    let made = if cancelled {
+                        None
+                    } else {
+                        match solidcore::prism::end_move::prism_end_move(k, b, &picked, distance) {
+                            Ok(made) => made,
+                            Err(e) => return Ok(Err(status(e, &in_order(order)))),
+                        }
+                    };
+                    return match (made, contract) {
+                        (Some(made), Contract::Proved) => replace_keeping(k, b, made, expect, kept),
+                        (Some(made), Contract::Closed) => replace_closed(k, b, made, expect),
+                        (None, _) => Ok(Err(refused)),
+                    };
                 }
             }
         }
