@@ -732,6 +732,29 @@ its panels from the profile's segments itself, and Flange, Path and Hem build th
 `add_panel` and its helpers. That duplication goes. Step 2 also lets a surface join a sheet that
 already exists, which main's Convert can't do: it always makes a new sheet.
 
+### Convert, Thicken and Recognize: one window
+
+The three ways to make a sheet from a body are one toolbar button and one window, with a switch between
+them at the top (#38759). The person says which one it is, because the shape can't: a 100 x 100 x 20
+block may be a 20 mm plate or a box of six panels.
+
+| Mode | Makes the sheet from | Its boxes |
+|---|---|---|
+| **Convert** | the whole body, less the skipped faces | Body, Bend Edges, Skip Faces, Engrave Faces |
+| **Thicken** | only the faces picked, and the faces their bend edges join | Faces, Bend Edges, Engrave Faces |
+| **Recognize** | a body that is sheet metal already | Body, Skip Faces, and Bend Edges where the body has sharp edges |
+
+- **Each mode shows only its own boxes** and one short line on what it does. A body box never stands
+  beside a box for the faces to use, and a box that can do nothing isn't shown.
+- **A mode never changes by itself.** Convert may say that a body is sheet metal already, but it never
+  makes a Recognize feature. The person can switch, also when editing a feature, and the title follows.
+- **Recognize starts on the active rule.** The body's own sizes are used only when the person picks "New
+  rule from this body". A value typed in one box never overrides the choice shown in another.
+- **An edit finds its picks on the bodies they were saved on**, so a body that touches one never takes
+  them.
+
+Step 28 moves the features behind the window onto the one kind. The window stays as it is.
+
 ## Order of work
 
 This is a series of small changes, not one. Most of it is open for anyone to take. Sheet metal work
@@ -883,7 +906,7 @@ the one kind (23 to 27, 45), and nothing blocks it since step 18 merged. Steps 4
     joined flange then reads that gap, not the rule's (#34234), and two lips can be joined (#34532).
     After #34134 and #35402, which change the same corner code.
 28. [#34198][34198] The body sources: Convert, SurfaceConvert, Recognize. Needs 43 as well, so that they
-    move onto the shared reading of a round.
+    move onto the shared reading of a round. Their one window stays.
 29. [#34199][34199] The six placement vocabularies into three questions. Needs 22, 24 and 25.
 
 Steps 23 to 28 each need 22, move one family into `Sheet` with an upgrade on open, and delete that
