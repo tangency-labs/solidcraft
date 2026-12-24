@@ -1572,8 +1572,9 @@ mod smlib {
 
     /// #37063: a cube rounded on every edge, whose corner patches run to a point where they meet
     /// the rounds unevenly. Moved in by 0.4 mm, patch 18 and the round beside it part by 3.2e-3 mm,
-    /// ten times what the kernel joins there. The fast run says so at once, naming both, and leaves
-    /// nothing for a certified run: main refused it after both and two thinner walls each.
+    /// ten times what the kernel joins there. The fast run leaves the refusal to the certified run
+    /// that follows it, which can close a gap the fast run measures open, and the refusal that is
+    /// shown names both faces.
     #[test]
     fn a_cube_whose_corner_patch_parts_from_its_round_is_refused_naming_both() {
         use crate::rigor::{CertifiedRetry, Rigor, with_rigor};
@@ -1581,8 +1582,9 @@ mod smlib {
         let cube = crate::step_import(text).unwrap().bodies.remove(0).body;
         let retry = CertifiedRetry::follows(true);
         let e = with_rigor(Rigor::Fast, || offset_backend::shell(&cube, &[], 0.4)).unwrap_err();
-        assert!(!retry.worded_by_rigor(), "{e}");
+        assert!(retry.worded_by_rigor(), "{e}");
         drop(retry);
+        let e = with_rigor(Rigor::Certified, || offset_backend::shell(&cube, &[], 0.4)).unwrap_err();
         assert!(matches!(&e, crate::KernelError::Invalid(m) if m.contains("face 18 and face 6 no longer meet at their corner")), "{e}");
         assert!(!e.to_string().contains("builds"), "{e}");
         let shared = cube.edge_faces_and_points().into_iter().any(|(faces, _)| faces.contains(&18) && faces.contains(&6));

@@ -1178,6 +1178,12 @@ certified. This replaces building a blend and subtracting the overflow afterward
 *Figure 7. Keep the blend: the round keeps its radius and is trimmed in place at its crease with the
 continued cliff face, so the rim moves down.*
 
+Where the round reaches over a boss that stands on the end face across the wall's edge, the boss's
+opening splits that edge in two and the rail ends in the gap: the strip of the boss's top laid bare
+is closed along the edge's line to the piece whose loop lies in the material (#36045). A round past
+the boss's far side is still refused. Test: `blend_room.rs`
+`a_round_reaching_over_a_boss_across_the_front_edge_builds`.
+
 For a concave round whose rail leaves its face over a sharp convex far edge, the default is edge
 contact: the ball rolls on that edge and the spine continues as the other offset meeting its pipe.
 The round keeps its radius and the edge stays sharp. Test: `tangent_rollover.rs`
