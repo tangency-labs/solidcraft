@@ -31548,8 +31548,9 @@ fn the_foot_of_a_circle_to_polygon_loft_chamfers_without_a_search_for_a_size() {
 /// centroid between the radii 10 - d and 10 + d (Pappus).
 ///
 /// F is 15 for the wide hexagon and 11 for the square, whose corner (6, 0) moves to (11, 0).
-/// The moved hexagon's farthest corners are (11, +-3.6): F = sqrt(133.96) < 11.6. The issue
-/// asks 2 of it, which does not fit and stays refused; 1 is chamfered.
+/// The moved hexagon's farthest corners are (11, +-3.6): F = sqrt(133.96) < 11.6. It is
+/// chamfered by 1 and by the 2 the issue asks of it: a setback of at most 2 leaves a disc of
+/// radius 8 of the foot, and stays on the lowest tenth of the walls, 20 high.
 ///
 /// Before the chamfer each loft has two caps and n walls, and 3 n edges. The n bands take the
 /// place of the foot's n arcs with two rails each and meet each other in n edges: n faces and
@@ -31573,12 +31574,10 @@ fn the_feet_of_the_other_circle_to_polygon_lofts_chamfer() {
         ("wide hexagon", &wide[..], 0.0, 15.0, 0, 0),
         ("square", &square[..], 5.0, 11.0, 2, 0),
     ];
-    let d = 1.0;
     let (mut counted, mut expected) = (Vec::new(), Vec::new());
     for (name, corners, aside, far, triangles, short) in cases {
         let (loft, foot) = loft_from_circle_aside(corners, aside);
-        let made = chamfered_copy(&loft, &foot, d).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        assert!(made.check(CheckLevel::All).unwrap().is_valid(), "{name}");
+        let made = chamfered_copy(&loft, &foot, 1.0).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let n = corners.len();
         let before = loft.own_order();
         assert_eq!(
@@ -31589,25 +31588,30 @@ fn the_feet_of_the_other_circle_to_polygon_lofts_chamfer() {
         let order = made.own_order();
         counted.push((name, order.faces.len(), order.edges.len()));
         expected.push((name, 2 + 2 * n + triangles, 5 * n + 3 * triangles + short));
-        let h = |u: f64| (det::sqrt(u * u + 400.0) - u) / 20.0;
-        let least_setback = d * h(10.0 + far) / h(10.0 - far);
-        let least_sine = 20.0 / det::sqrt((10.0 + far) * (10.0 + far) + 400.0);
-        let least = 2.0 * PI * (10.0 - d) * least_setback * least_setback * least_sine / 2.0;
-        let most = 2.0 * PI * (10.0 + d) * d * d / 2.0;
-        let removed = volume(&loft) - volume(&made);
-        assert!(
-            least < removed && removed < most,
-            "{name}: {removed} removed, not between {least} and {most}"
-        );
+        assert_chamfered_foot(&loft, &made, 1.0, far, name);
     }
     // faces and edges of all three at once, so that one run shows each that differs
     assert_eq!(counted, expected);
 
     let (loft, foot) = loft_from_circle_aside(&HEXAGON, 5.0);
-    let refused = chamfered_copy(&loft, &foot, 2.0).map(|_| ());
+    let made = chamfered_copy(&loft, &foot, 2.0).unwrap();
+    assert_chamfered_foot(&loft, &made, 2.0, 11.6, "moved hexagon by 2");
+}
+
+/// `made` is valid, and `loft` less a chamfer of `d` round its foot, `far` the farthest the
+/// polygon reaches from the circle's axis: the bounds of
+/// [`the_feet_of_the_other_circle_to_polygon_lofts_chamfer`].
+fn assert_chamfered_foot(loft: &Body, made: &Body, d: f64, far: f64, name: &str) {
+    assert!(made.check(CheckLevel::All).unwrap().is_valid(), "{name}");
+    let h = |u: f64| (det::sqrt(u * u + 400.0) - u) / 20.0;
+    let least_setback = d * h(10.0 + far) / h(10.0 - far);
+    let least_sine = 20.0 / det::sqrt((10.0 + far) * (10.0 + far) + 400.0);
+    let least = 2.0 * PI * (10.0 - d) * least_setback * least_setback * least_sine / 2.0;
+    let most = 2.0 * PI * (10.0 + d) * d * d / 2.0;
+    let removed = volume(loft) - volume(made);
     assert!(
-        matches!(refused, Err(Error::TooLarge { .. })),
-        "{refused:?}"
+        least < removed && removed < most,
+        "{name}: {removed} removed, not between {least} and {most}"
     );
 }
 
