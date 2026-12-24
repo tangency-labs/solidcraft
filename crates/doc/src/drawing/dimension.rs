@@ -2743,9 +2743,9 @@ impl<'a> Lookup<'a> {
         let found = mat_inverse(&frame)
             .and_then(|back| solidcraft_kernel::point_closest(apply_point(&back, near), &b.body, solidcraft_kernel::Members::Faces(&named)).ok())
             .flatten();
-        let Some(found) = found else { return Some(LeaderEnd { at: near, normal: None }) };
+        let Some(found) = found else { return Some(LeaderEnd { at: near, normal: None, face: Some(index) }) };
         let normal = b.body.face_normal_at(index, found.to).ok().flatten();
-        Some(LeaderEnd { at: apply_point(&frame, found.to), normal: normal.map(|n| apply_vector(&frame, n)) })
+        Some(LeaderEnd { at: apply_point(&frame, found.to), normal: normal.map(|n| apply_vector(&frame, n)), face: Some(index) })
     }
 
     /// [`Document::whole_round`]: the faces or edges `reference` finds, on its body, are walls of one

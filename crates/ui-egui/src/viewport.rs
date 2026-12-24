@@ -133,6 +133,7 @@ pub(crate) struct ViewScenes {
     instanced_at: std::sync::Mutex<std::sync::Arc<std::collections::HashMap<String, (u32, u32)>>>,
     origin_hidden: std::sync::Mutex<Option<OriginHiddenCache>>,
     origin_hidden_postponed: std::sync::atomic::AtomicBool,
+    leader_ends: std::sync::Mutex<Option<crate::model_annotations::HiddenEnds>>,
 }
 
 #[cfg(test)]
@@ -206,6 +207,7 @@ impl ViewScenes {
         std::mem::swap(&mut self.instanced_at, &mut vp.instanced_at);
         std::mem::swap(&mut self.origin_hidden, &mut vp.origin_hidden);
         std::mem::swap(&mut self.origin_hidden_postponed, &mut vp.origin_hidden_postponed);
+        std::mem::swap(&mut self.leader_ends, &mut vp.leader_ends);
     }
 }
 
@@ -289,6 +291,11 @@ pub struct ViewportState {
     origin_hidden_postponed: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     origin_hidden_evals: std::sync::atomic::AtomicUsize,
+    /// The model annotations whose leader ends behind the model, kept as `origin_hidden` is.
+    pub(crate) leader_ends: std::sync::Mutex<Option<crate::model_annotations::HiddenEnds>>,
+    /// How often they were worked out.
+    #[cfg(test)]
+    pub(crate) leader_end_evals: std::sync::atomic::AtomicUsize,
     /// Membership of the active assembly placement, shared by model and feedback rendering.
     active_bodies: std::sync::Mutex<Option<ActiveBodies>>,
     /// World names of bodies a working sketch sits on, so each body asks once per change of the
@@ -15329,7 +15336,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::browser::dims_overlay(app, &painter, &proj);
     paint_device_pivot(app, &painter, &proj);
     paint_weld_spot(app, &painter, &proj);
-    crate::model_annotations::draw(app, &painter, &proj);
+    crate::model_annotations::draw(app, &painter, &proj, navigating);
     crate::model_weld_symbols::draw(app, &painter, &proj);
     crate::model_gdt::show(app, &painter, &proj, hover.filter(|_| inside));
     crate::model_notes::show(app, ui, &painter, &proj, hover.filter(|_| inside));
@@ -16466,7 +16473,9 @@ struct OriginHiddenCache {
     hidden: bool,
 }
 
-fn origin_hidden_key(app: &SolveApp, proj: &Proj) -> u64 {
+/// What decides, with the model, whether a body covers a point of the view: the view itself, what is
+/// shown and how, the sections, and where a joint drag has its bodies.
+pub(crate) fn body_cover_key(app: &SolveApp, proj: &Proj) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     crate::sketch_display::projection_key(proj, app.viewport.pixels_per_point()).hash(&mut h);
     app.ui.visual_style.hash(&mut h);
@@ -16500,7 +16509,7 @@ fn origin_hidden_for_frame(app: &SolveApp, proj: &Proj, ctx: &egui::Context, nav
             .and_then(|cache| cache.as_ref().filter(|c| std::sync::Arc::ptr_eq(&c.state, &st)).map(|c| c.hidden))
             .unwrap_or(false);
     }
-    let key = origin_hidden_key(app, proj);
+    let key = body_cover_key(app, proj);
     if let Ok(cache) = app.viewport.origin_hidden.lock()
         && let Some(kept) = cache.as_ref()
         && std::sync::Arc::ptr_eq(&kept.state, &st)
@@ -16536,11 +16545,53 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
     };
     #[cfg(test)]
     app.viewport.origin_hidden_evals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (o, d) = proj.ray(at);
-    let t_origin = -o.dot(d);
-    let slack = scene_pick_slack(app);
-    if t_origin <= slack {
-        return false;
+    let covered = ray_covered(app, proj.ray(at), Vec3::ZERO, scene_pick_slack(app), None, feedback);
+    if covered.is_none() {
+        // Wait to paint the dot until its occlusion is known.
+        app.viewport.origin_hidden_postponed.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    covered.unwrap_or(true)
+}
+
+/// Whether the model hides the sign painted over the 3D scene at `at`, a point of face `on` (its
+/// body's name and its index there) or of an edge, that reaches `reach` points round it. A sign is hidden
+/// when a body is in front of all of it: one on a face or an edge at the model's outline, half over
+/// the body and half beside it, is seen. Wireframe draws no faces, so nothing is hidden. None while a
+/// large body's pick index is still being built.
+pub(crate) fn sign_covered(
+    app: &SolveApp,
+    proj: &Proj,
+    at: Vec3,
+    reach: f32,
+    on: Option<(&str, usize)>,
+    feedback: Option<&egui::Context>,
+) -> Option<bool> {
+    let Some(centre) = proj.to_screen(at).filter(|_| app.ui.visual_style != 2) else { return Some(false) };
+    // No more than rounding: a sheet face is covered by the other side of its own thin sheet.
+    let slack = 1e-6 * (1.0 + scene_radius(app));
+    for aside in [vec2(0.0, 0.0), vec2(reach, 0.0), vec2(-reach, 0.0), vec2(0.0, reach), vec2(0.0, -reach)] {
+        if !ray_covered(app, proj.ray(centre + aside), at, slack, on, feedback)? {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// Whether a body the frame draws covers the point `at` along the view ray `o + d·t`: a nearer kept
+/// face, more than `slack` in front of it. `on` is the face `at` lies on, whose facets lie off its
+/// exact surface by up to the mesh's tolerance: those that near do not cover it. None while a large
+/// body's pick index is still being built, when `feedback` is given to ask for another frame.
+fn ray_covered(
+    app: &SolveApp,
+    (o, d): (Vec3, Vec3),
+    at: Vec3,
+    slack: f64,
+    on: Option<(&str, usize)>,
+    feedback: Option<&egui::Context>,
+) -> Option<bool> {
+    let t_at = cad_geom::vector::distance_along(at.into(), o.into(), d.into());
+    if t_at <= slack {
+        return Some(false);
     }
     let st = crate::open_meshing::shown_world(app);
     let bounds = body_bounds(app, &st);
@@ -16550,12 +16601,12 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
     let kept = |p: Vec3| crate::view_pick::section_keeps(&section, p);
     let walk_eps = 1e-6 * (1.0 + scene_radius(app));
     // Bodies whose box the ray misses, or that lie completely behind the camera or behind the
-    // origin along the ray, cannot cover the origin: prune them at the BVH level and test the
-    // remaining candidates nearest-first so an occluder returns immediately.
-    let hit_before_origin = |bb: &solidcraft_engine::geom::Aabb3| {
-        ray_box_span(o, d, bb, bb.diagonal() * 1e-6 + 1e-9).filter(|&(t0, t1)| t1 >= 0.0 && t0 < t_origin - slack).map(|(t0, _)| t0)
+    // point along the ray, cannot cover it: prune them at the BVH level and test the remaining
+    // candidates nearest-first so an occluder returns immediately.
+    let hit_before = |bb: &solidcraft_engine::geom::Aabb3| {
+        ray_box_span(o, d, bb, bb.diagonal() * 1e-6 + 1e-9).filter(|&(t0, t1)| t1 >= 0.0 && t0 < t_at - slack).map(|(t0, _)| t0)
     };
-    let mut near = body_tree(app, &bounds).candidates(&bounds, |bb| hit_before_origin(bb).is_some());
+    let mut near = body_tree(app, &bounds).candidates(&bounds, |bb| hit_before(bb).is_some());
     // The bodies a joint drag moves on the GPU are looked at where the frame draws them, not
     // only where their boxes were.
     near.extend(joint_motions::moved_bodies(app).into_iter().filter(|i| *i < bounds.len()));
@@ -16567,7 +16618,7 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
             let t0 = if joint_motions::moved_by(app, i).is_some() {
                 f64::NEG_INFINITY
             } else {
-                bounds.get(i).and_then(|(_, bb)| hit_before_origin(bb)).unwrap_or(f64::NEG_INFINITY)
+                bounds.get(i).and_then(|(_, bb)| hit_before(bb)).unwrap_or(f64::NEG_INFINITY)
             };
             (i, t0)
         })
@@ -16582,7 +16633,7 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
         let moved = joint_motions::moved_by(app, i);
         if moved.is_none()
             && let Some((_, bb)) = bounds.get(i)
-            && hit_before_origin(bb).is_none()
+            && hit_before(bb).is_none()
         {
             continue;
         }
@@ -16590,26 +16641,30 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
         let place = moved.map_or(place, |delta| solidcraft_engine::doc::mat_mul(&delta, &place));
         let index = app.viewport.pick_index.of(&m);
         if postpone_triangle_scan(feedback, m.triangles.len(), index.is_some()) {
-            // Wait to paint the dot until its occlusion is known.
-            app.viewport.origin_hidden_postponed.store(true, std::sync::atomic::Ordering::Relaxed);
-            return true;
+            return None;
         }
-        // The nearest kept face along the ray: one at or behind the origin does not hide it.
+        // The face the point lies on, when it is this body's, and how near its facets may be.
+        let own = on.filter(|(body, _)| *body == b.definition_name()).map(|(_, face)| {
+            let size = bounds.get(i).map_or(0.0, |(_, bb)| bb.diagonal());
+            (face, pick_slack(size))
+        });
+        // The nearest kept face along the ray: one at or behind the point does not hide it.
         let mut from = 0.0f64;
         for _ in 0..64 {
             let Some((lo, ld)) = local_ray(&place, o + d * from, d) else { break };
-            let Some((dt, _)) = crate::pick_index::raycast(index.as_deref(), &m, lo, ld) else { break };
+            let Some((dt, triangle)) = crate::pick_index::raycast(index.as_deref(), &m, lo, ld) else { break };
             let t = from + dt;
-            if t >= t_origin - slack {
+            if t >= t_at - slack {
                 break;
             }
-            if kept(o + d * t) {
-                return true;
+            let itself = own.is_some_and(|(face, near)| t >= t_at - near && m.tri_face.get(triangle).is_some_and(|f| *f as usize == face));
+            if !itself && kept(o + d * t) {
+                return Some(true);
             }
             from = t + walk_eps;
         }
     }
-    false
+    Some(false)
 }
 
 /// Screen-space dots: the origin point, and hovered or selected body vertices.

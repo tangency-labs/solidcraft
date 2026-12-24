@@ -1543,7 +1543,11 @@ fn drawn_with(h: &Harness) -> (crate::viewport::Proj, f32) {
 /// The filled shapes `h` painted last in the ink of an annotation that isn't faded: the ends of the
 /// leaders are the only ones.
 fn leader_marks(h: &Harness) -> Vec<Vec<egui::Pos2>> {
-    let ink = solidcraft_theme::Tokens::get().text;
+    marks_in(h, solidcraft_theme::Tokens::get().text)
+}
+
+/// The filled shapes `h` painted last in `ink`.
+fn marks_in(h: &Harness, ink: egui::Color32) -> Vec<Vec<egui::Pos2>> {
     let marks = h.shapes.iter().filter_map(|s| match &s.shape {
         egui::Shape::Path(p) if p.closed && p.fill == ink => Some(p.points.clone()),
         _ => None,
@@ -1677,6 +1681,62 @@ fn a_datum_on_a_diameter_has_its_triangle_on_the_dimension_line() {
     h.app.run("browser.visibility", json!({"tree_folders": ["c0/annotations/dimensions"], "visible": false})).unwrap();
     h.frames(3);
     assert_eq!(leader_marks(&h).len(), 1, "only the frame's arrowhead");
+}
+
+/// RFC 0025 §5.3 (#39544): an annotation whose leader ends behind the model is drawn dimmed, however thin
+/// the part, and one on a face the view sees, or sees edge-on, is not. Wireframe hides nothing.
+#[test]
+fn an_annotation_that_ends_behind_the_model_is_drawn_dimmed() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    // A sheet 1 mm thick, its large faces to the front and the back, with a hole of 6 mm radius along Y
+    // through it and a block 20 mm deep behind that.
+    h.app.run("solid.box", json!({"length": 80, "width": 1, "height": 40, "body_name": "Sheet"})).unwrap();
+    let block = json!({"length": 40, "width": 20, "height": 30, "corner": [100, 0, 0], "operation": "new", "body_name": "Block"});
+    h.app.run("solid.box", block).unwrap();
+    let hole = json!({"radius": 6, "height": 22, "base": [120, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Block"]});
+    h.app.run("solid.cylinder", hole).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let mut datum = |face: [f64; 3], at: [f64; 2]| {
+        h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": face}, "at": at})).unwrap()["id"].as_u64().unwrap()
+    };
+    let (front, back, top) = (datum([20.0, 0.0, 20.0], [20.0, 60.0]), datum([60.0, 1.0, 20.0], [60.0, 60.0]), datum([40.0, 0.5, 40.0], [40.0, 60.0]));
+    // The hole's wall, 3 mm in from the front on its left side and 10 mm in on its right.
+    let (left, right) = (datum([114.0, 3.0, 15.0], [100.0, 60.0]), datum([126.0, 10.0, 15.0], [140.0, 60.0]));
+    let ends =
+        [(front, [20.0, 0.0, 20.0]), (back, [60.0, 1.0, 20.0]), (top, [40.0, 0.5, 40.0]), (left, [114.0, 3.0, 15.0]), (right, [126.0, 10.0, 15.0])];
+    // The ones dimmed: their triangles stand on their ends in 45% of the ink, the others' in all of it.
+    let dimmed = |h: &Harness| {
+        let ink = solidcraft_theme::Tokens::get().text;
+        let proj = drawn_with(h).0;
+        let has = |ink: egui::Color32, at: [f64; 3]| {
+            let end = proj.to_screen(at.into()).unwrap();
+            marks_in(h, ink).iter().any(|m| (0..m.len()).any(|i| m[i].lerp(m[(i + 1) % m.len()], 0.5).distance(end) < 0.1))
+        };
+        let mut dimmed = Vec::new();
+        for (id, at) in ends {
+            let (full, faint) = (has(ink, at), has(ink.gamma_multiply(0.45), at));
+            assert!(full != faint, "annotation {id} at {at:?}: full {full}, dimmed {faint}");
+            if faint {
+                dimmed.push(id);
+            }
+        }
+        dimmed
+    };
+    // From the front, upper right, the eye is towards (1, -1, 1). The back is behind the sheet, 1 mm away.
+    // In the hole, round (120, 15), the line to the eye from its left side leaves the front at (117, 0, 18),
+    // 4.2 mm from the axis: through the mouth. From its right side it leaves at (136, 0, 25), through the block.
+    look(&mut h, "iso");
+    assert_eq!(dimmed(&h), [back, right], "from the upper right");
+    // Square to the sheet, its top face and the hole's walls are seen as lines: not hidden.
+    look(&mut h, "front");
+    assert_eq!(dimmed(&h), [back], "from the front");
+    look(&mut h, "back");
+    assert_eq!(dimmed(&h), [front], "from the back");
+    look(&mut h, "iso");
+    h.app.ui.visual_style = 2;
+    h.frames(2);
+    assert_eq!(dimmed(&h), Vec::<u64>::new(), "wireframe draws no faces");
 }
 
 /// The size of a model annotation's paper mm on screen: a floor that follows the UI scale (it is in
