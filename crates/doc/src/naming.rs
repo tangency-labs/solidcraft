@@ -189,6 +189,10 @@ impl NameCell {
         cell.copy_of = Some(Arc::new(body.clone()));
         cell
     }
+    /// The body whose names a moved copy has.
+    pub(crate) fn copied(&self) -> Option<&ModelBody> {
+        self.copy_of.as_deref()
+    }
     /// Names a saved model kept (worked out when it was saved), at `depth` in the chain of
     /// features that named them.
     pub(crate) fn saved(names: Arc<Names>, depth: Option<usize>) -> Self {

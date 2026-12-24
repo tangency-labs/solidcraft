@@ -61,10 +61,15 @@ fn number_of(name: &str, pieces: &str) -> Option<u32> {
     name.strip_prefix(pieces)?.strip_prefix('#')?.parse().ok()
 }
 
-/// How `b`, made by the feature that numbered them, counts its faces named `pieces` and a number.
+/// How `b`, as the feature that numbered them left it, counts its faces named `pieces` and a number.
 /// `None` when it has no two of them, when their numbers do not follow one world axis, or when the body
 /// has no two flat faces to hold the directions in.
 pub fn counted_along(b: &ModelBody, pieces: &str) -> Option<PieceAxis> {
+    // A body put into its component's place has the numbers it was given before that.
+    let mut b = b;
+    while let Some(source) = b.names.copied() {
+        b = source;
+    }
     let names = crate::naming::face_names(b);
     let mut numbered: Vec<(u32, usize)> = names.iter().enumerate().filter_map(|(i, name)| Some((number_of(name, pieces)?, i))).collect();
     if numbered.len() < 2 {
