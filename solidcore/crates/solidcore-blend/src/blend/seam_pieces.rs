@@ -93,9 +93,12 @@
 //! station is refused as it stands, it is built once more with the seams cleared
 //! ([`with_seams_cleared`]) before anything else takes its place (solidcraft#38020). Then two
 //! picked pieces that a cylinder's or cone's seam alone splits are joined whatever their length,
-//! and a face whose seam a chamfer's end would run over is turned too ([`seams_under_end`]): a
-//! hole's rim on a slanted flat face, picked up to the face's edge, with the hole's seam on the
-//! rim of the face past it. A chamfer that builds as it stands is not touched.
+//! and a face whose seam lies where a chamfer's end can run over it is turned too
+//! ([`seams_under_end`]): a hole's rim on a slanted flat face, picked up to the face's edge, with
+//! the hole's seam on the rim of the face past it. How far the end runs there is not asked: past
+//! a slanted face's edge it runs on along the hole's wall until it leaves the face beside, many
+//! times its setback, and the refusal has told already that the chamfer does not hold with the
+//! seam where it is. A chamfer that builds as it stands is not touched.
 //!
 //! **A piece that is not picked.** Where a picked edge ends at a seam split's vertex and its
 //! curve runs on into a piece that is not picked ([`across_seam_split`]), the split is joined
@@ -703,7 +706,7 @@ fn pieces(
         for at in [start, end].into_iter().flatten() {
             if let Some(r) = reach_of(i) {
                 if cleared {
-                    for f in seams_under_end(k, b, e, at, edges, r)? {
+                    for f in seams_under_end(k, b, e, at, edges)? {
                         if !out.faces.contains(&f) {
                             out.faces.push(f);
                         }
@@ -908,20 +911,18 @@ fn pieces(
     Ok(out)
 }
 
-/// The cylinders and cones of chain edge `e` whose seam a chamfer's end at `e`'s end `at` would
-/// run over: `at` is an end of the chain `edges`, a side edge there lies on the face and ends
-/// where the face's seam (both its sides on the face) begins, and the chamfer, which reaches
-/// `reach` from `e`, reaches that vertex ([`reaches`]).
+/// The cylinders and cones of chain edge `e` whose seam a chamfer's end at `e`'s end `at` can run
+/// over: `at` is an end of the chain `edges`, and a side edge there lies on the face and ends
+/// where the face's seam (both its sides on the face) begins.
 ///
 /// # Errors
-/// Those of the topology walks, the seam test, the closest point and the length enclosure.
+/// Those of the topology walks and the seam test.
 fn seams_under_end(
     k: &Kernel,
     b: &mut Brep,
     e: EdgeId,
     at: VertexId,
     edges: &[EdgeId],
-    reach: f64,
 ) -> Result<Vec<FaceId>> {
     let mut found = Vec::new();
     let through = vertex::edges(b, at, None)?;
@@ -942,16 +943,13 @@ fn seams_under_end(
                 continue;
             };
             let kind = b.face(f)?.surface.as_ref().map(Surface::kind);
-            if x == side
-                || found.contains(&f)
-                || !on_e.contains(&f)
-                || !on_side.contains(&f)
-                || !matches!(kind, Some(SurfaceKind::Cone(_)))
-                || !edge::is_seam(k, b, x)?
+            if x != side
+                && !found.contains(&f)
+                && on_e.contains(&f)
+                && on_side.contains(&f)
+                && matches!(kind, Some(SurfaceKind::Cone(_)))
+                && edge::is_seam(k, b, x)?
             {
-                continue;
-            }
-            if reaches(k, b, (e, at), far, side, reach)? {
                 found.push(f);
             }
         }
