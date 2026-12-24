@@ -849,12 +849,12 @@ impl Lexer<'_> {
         }
         // The normal DATA loop checks the full #digits= prefix and ENDSEC;.
         // Never search beyond another token, even on a line that looks broken.
+        // A comment may stand before the instance on its line, so any line end in between counts.
         self.peek() != Some(b'#')
-            || self.s.get(after..self.i).is_some_and(|gap| {
-                gap.iter()
-                    .rfind(|&&c| c == b'\n' || !c.is_ascii_whitespace())
-                    == Some(&b'\n')
-            })
+            || self
+                .s
+                .get(after..self.i)
+                .is_some_and(|gap| gap.contains(&b'\n'))
     }
 
     fn record(&mut self) -> Result<Record, Error> {
@@ -1298,6 +1298,8 @@ fn read_exchange(
                     lx.expect(b'=')?;
                     let instances = ex.entities.len() + ex.duplicates.len() + skipped.len();
                     let start = lx.i;
+                    // One hit in a skipped header record says nothing about this instance.
+                    lx.limit_hit = false;
                     let records = match lx.instance() {
                         Ok(records) => Some(records),
                         Err(Error::Syntax { line, message }) if recover && !lx.limit_hit => {
@@ -1538,6 +1540,44 @@ ENDSEC;END-ISO-10303-21;",
         assert!(recovering(text.trim_end_matches("END-ISO-10303-21;")).is_err());
     }
 
+    /// The next instance starts on another line whether a comment stands before it there, on the
+    /// damaged instance's line, or runs over the line end.
+    #[test]
+    fn recovery_resumes_after_a_comment_before_the_next_instance() {
+        for first in [
+            "#1=A(+);\n/* note */ #2=B();",
+            "#1=A(+); /* note */\n#2=B();",
+            "#1=A(+); /* a\nnote */ #2=B();",
+        ] {
+            let mut rows = first.to_owned();
+            for id in 3..=100 {
+                write!(rows, "\n#{id}=POINT_REFERENCE(#1);").unwrap();
+            }
+            let (ex, report) = recovering(&data(&rows)).unwrap();
+            assert_eq!(report.unreadable_total, 1, "{first}");
+            assert_eq!(ex.entities.len(), 99, "{first}");
+            assert_eq!(ex.get(2).unwrap().name(), "B", "{first}");
+        }
+        let same_line = padded_data("#1=A(+); /* note */ #777=B();", 100);
+        assert!(recovering(&same_line).is_err());
+    }
+
+    /// A header record nested too deeply is skipped. The limit it hit doesn't stop the recovery of
+    /// a damaged instance after it, while an instance that hits the limit itself still does.
+    #[test]
+    fn a_limit_hit_in_the_header_does_not_stop_recovery_in_data() {
+        let nested = format!("{}1{}", "(".repeat(MAX_DEPTH), ")".repeat(MAX_DEPTH));
+        let file = |first: &str| {
+            let rows = padded_data(first, 100);
+            let rows = rows.strip_prefix("ISO-10303-21;").unwrap();
+            format!("ISO-10303-21;\nHEADER;\nBAD({nested});\nENDSEC;\n{rows}")
+        };
+        let (ex, report) = recovering(&file("#1=A(+);")).unwrap();
+        assert_eq!(report.unreadable_total, 1);
+        assert_eq!(ex.entities.len(), 99);
+        assert!(recovering(&file(&format!("#1=A({nested});"))).is_err());
+    }
+
     #[test]
     fn recovery_caps_the_list_and_counts_every_damaged_instance() {
         assert!(recovering(&padded_data("#1=A(+);", 99)).is_err());
@@ -1743,8 +1783,7 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
             SHORT_NAMES.windows(2).all(|w| w[0].0 < w[1].0),
             "sorted by short name, no repeats"
         );
-        let longs: std::collections::BTreeSet<_> =
-            SHORT_NAMES.iter().map(|(_, long)| *long).collect();
+        let longs: BTreeSet<_> = SHORT_NAMES.iter().map(|(_, long)| *long).collect();
         assert_eq!(
             longs.len(),
             SHORT_NAMES.len(),
