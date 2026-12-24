@@ -4645,7 +4645,8 @@ mod tests {
         assert_eq!(both.len(), 2, "{both:?}");
         let at_once = worded(&|| {
             let healed = delete_faces(&rounded, &both).unwrap();
-            assert!((volume(&healed) - volume(&elbow)).abs() < 1e-6 * volume(&elbow), "{}", volume(&healed));
+            let [got, before] = [&healed, &elbow].map(|b| crate::measure(b).unwrap().volume);
+            assert!((got - before).abs() < 1e-6 * before, "volume {got}, the elbow's {before}");
         });
         assert_eq!(at_once, 0, "a refusal was worded for a pick that heals");
 
