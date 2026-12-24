@@ -1,7 +1,7 @@
 //! Transactional Forms editing sessions. Saved source lives in doc::forms::Definition.
 use crate::{EngineError, Result};
 use serde_json::{Value, json};
-use solidcraft_feature_forms::{Cage, SurfacePreview, primitives::Parameters};
+use solidcraft_feature_forms::{Cage, SurfacePlan, SurfacePreview, primitives::Parameters};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
@@ -146,6 +146,8 @@ pub struct Form {
     undo: Vec<Arc<Snapshot>>,
     redo: Vec<Arc<Snapshot>>,
     response: Option<Arc<ResponseCache>>,
+    /// How the surface last evaluated is connected, for the moves that only change points.
+    plan: Option<Arc<SurfacePlan>>,
     extrusion: Option<ExtrusionGesture>,
 }
 
@@ -473,6 +475,7 @@ impl Form {
             undo: Vec::new(),
             redo: Vec::new(),
             response: None,
+            plan: None,
             extrusion: None,
         })
     }
@@ -501,6 +504,28 @@ impl Form {
         match hierarchy {
             Some(h) => h.surface(cage, levels).map_err(error),
             None => Ok((cage.surface(levels).map_err(error)?, cage.clone())),
+        }
+    }
+    /// [`Self::preview`] of this Form with `cage` for its own. An edit that only moves points
+    /// evaluates those alone.
+    fn edited_preview(
+        &mut self,
+        cage: &Cage,
+        hierarchy: Option<&solidcraft_feature_forms::hierarchy::Hierarchy>,
+        levels: usize,
+    ) -> Result<(SurfacePreview, Cage)> {
+        if self.profile.is_some() || self.matching.is_some() {
+            return Self::preview(cage, hierarchy, self.matching.as_deref(), self.profile.as_deref(), levels);
+        }
+        let plan = match self.plan.take().filter(|plan| plan.matches(cage, levels)) {
+            Some(plan) => plan,
+            None => Arc::new(SurfacePlan::new(cage, levels).map_err(error)?),
+        };
+        let surface = plan.surface(&cage.points).map_err(error);
+        self.plan = Some(plan);
+        match hierarchy {
+            Some(h) => h.layout_surface(cage, surface?).map_err(error),
+            None => Ok((surface?, cage.clone())),
         }
     }
     /// Cheap identity and revision of the live editor source, including tool
@@ -1019,7 +1044,7 @@ impl Form {
         let cage = h.evaluate().map_err(error)?;
         let symmetry = self.symmetry.as_ref().map(|s| s.rederive(&cage)).transpose().map_err(error)?;
         let levels = cage.preview_level(self.levels).map_err(error)?;
-        let (surface, logical) = Self::preview(&cage, Some(&h), self.matching.as_deref(), self.profile.as_deref(), levels)?;
+        let (surface, logical) = self.edited_preview(&cage, Some(&h), levels)?;
         if let Some(symmetry) = &symmetry {
             symmetry.validate_reflection(&cage).map_err(error)?;
             symmetry::validate_layout(&logical, Some(&h), symmetry)?;
@@ -1100,7 +1125,7 @@ impl Form {
             return Ok(());
         }
         self.check_frozen(&cage, None, None)?;
-        let surface = Self::preview(&cage, None, self.matching.as_deref(), self.profile.as_deref(), self.levels)?.0;
+        let surface = self.edited_preview(&cage, None, self.levels)?.0;
         if checkpoint {
             self.checkpoint();
         }
@@ -1692,4 +1717,140 @@ fn solve_full(matrix: &[Vec<f64>], mut rhs: Vec<Vec3>) -> Result<Vec<Vec3>> {
 }
 fn error(e: impl std::fmt::Display) -> EngineError {
     EngineError::Other(e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Session;
+
+    fn bits(points: &[Vec3]) -> Vec<[u64; 3]> {
+        points.iter().map(|p| [p.x, p.y, p.z].map(f64::to_bits)).collect()
+    }
+    /// The surface shown is bit for bit the one a full evaluation of the cage gives.
+    fn check(s: &Session, step: &str) {
+        let form = s.forms_prototype.as_ref().unwrap();
+        let mut full = form.clone();
+        full.plan = None;
+        full.install_surface(Form::preview(&form.cage, form.hierarchy.as_ref(), None, None, form.levels).unwrap().0);
+        let (shown, fresh) = (&form.surface, &full.surface);
+        assert_eq!(bits(&form.local_vertices), bits(&full.local_vertices), "{step}");
+        assert_eq!(bits(&shown.mesh.positions), bits(&fresh.mesh.positions), "{step}");
+        assert_eq!(bits(&shown.mesh.normals), bits(&fresh.mesh.normals), "{step}");
+        assert_eq!(shown.mesh.triangle_indices(), fresh.mesh.triangle_indices(), "{step}");
+        assert_eq!(shown.mesh.tri_face, fresh.mesh.tri_face, "{step}");
+        let curves = |surface: &SurfacePreview| surface.boundaries.iter().map(|(edge, path)| (*edge, bits(path))).collect::<Vec<_>>();
+        assert_eq!(curves(shown), curves(fresh), "{step}");
+        // The definition: refine the whole cage, then take each point's limit.
+        let limit = form.cage.refined(form.levels).unwrap().limit_vertices().unwrap();
+        assert_eq!(bits(form.local_vertices.get(..form.cage.points.len()).unwrap()), bits(&limit[..form.cage.points.len()]), "{step}");
+    }
+    /// Pull point 0 along `by`, by its control or by the surface.
+    fn pull(s: &mut Session, surface: bool, by: f64) {
+        let form = s.forms_prototype.as_ref().unwrap();
+        let at = if surface { form.local_vertices[0] } else { form.cage.points[0] };
+        let command = if surface { "form.prototype.set_surface_vertices" } else { "form.prototype.set_vertices" };
+        s.execute(command, &json!({"vertices":[0],"positions":[[at.x + 0.3 * by, at.y - 0.7 * by, at.z + by]]})).unwrap();
+    }
+    fn crease(s: &mut Session, edge: usize, sharpness: f64) {
+        let edge = s.forms_prototype.as_ref().unwrap().surface.boundaries[edge].0;
+        s.execute("form.prototype.topology", &json!({"tool":"crease","edges":[edge],"distance":sharpness})).unwrap();
+    }
+    fn forms() -> Vec<(&'static str, Session)> {
+        let form = |refined: bool, creased: bool, mirrored: bool| {
+            let mut s = Session::default();
+            s.execute("form.prototype.create", &json!({"primitive":"box","segments":[2,2,2],"levels":2})).unwrap();
+            if refined {
+                let faces: Vec<_> = if mirrored { (0..s.forms_prototype.as_ref().unwrap().logical.faces.len()).collect() } else { vec![0] };
+                s.execute("form.prototype.refine", &json!({"faces":faces,"counts":[2,2]})).unwrap();
+            }
+            if creased {
+                crease(&mut s, 0, 2.5);
+            }
+            if mirrored {
+                s.execute("form.prototype.symmetry", &json!({"axis":2})).unwrap();
+            }
+            s
+        };
+        vec![
+            ("plain", form(false, false, false)),
+            ("refined", form(true, false, false)),
+            ("creased", form(false, true, false)),
+            ("mirrored", form(false, false, true)),
+            ("refined and creased", form(true, true, false)),
+            ("refined and mirrored", form(true, false, true)),
+        ]
+    }
+
+    /// Working out how a Form is connected was most of the time of each move of a drag.
+    #[test]
+    fn moves_keep_how_the_form_is_connected_and_a_crease_works_it_out_again() {
+        let plan = |s: &Session| s.forms_prototype.as_ref().and_then(|form| form.plan.clone()).unwrap();
+        for (_, mut s) in forms() {
+            pull(&mut s, false, 0.5);
+            let first = plan(&s);
+            pull(&mut s, false, 0.5);
+            pull(&mut s, true, 0.5);
+            assert!(Arc::ptr_eq(&first, &plan(&s)));
+            crease(&mut s, 1, 4.0);
+            pull(&mut s, false, 0.5);
+            assert!(!Arc::ptr_eq(&first, &plan(&s)));
+        }
+    }
+
+    #[test]
+    fn a_moved_form_is_shown_bit_for_bit_as_a_full_evaluation_shows_it() {
+        for (name, mut s) in forms() {
+            let mut step = 0;
+            let mut check = |s: &Session, what: &str| {
+                step += 1;
+                check(s, &format!("{name}, step {step}, {what}"));
+            };
+            let history = |s: &mut Session, way: &str| s.execute(&format!("form.prototype.{way}"), &json!({})).map(|_| ()).unwrap();
+            for surface in [false, true] {
+                for by in [0.4, 1.1, -0.6] {
+                    pull(&mut s, surface, by);
+                    check(&s, "move");
+                }
+                history(&mut s, "undo");
+                check(&s, "undo");
+                history(&mut s, "undo");
+                history(&mut s, "redo");
+                check(&s, "redo");
+                pull(&mut s, surface, 0.8);
+                check(&s, "move after undo");
+            }
+            // A refinement between two moves, then taken back.
+            let faces = &s.forms_prototype.as_ref().unwrap().logical.faces;
+            let all: Vec<_> = (0..faces.len()).filter(|f| !faces[*f].is_empty()).collect();
+            pull(&mut s, false, 0.5);
+            s.execute("form.prototype.refine", &json!({"faces":all,"counts":[2,2]})).unwrap();
+            check(&s, "refined between moves");
+            for surface in [false, true] {
+                pull(&mut s, surface, 0.5);
+                check(&s, "move after refining");
+            }
+            for _ in 0..3 {
+                history(&mut s, "undo");
+                check(&s, "undo past the refinement");
+            }
+            pull(&mut s, false, -0.4);
+            check(&s, "move after undoing it");
+            // A drag that ends with other faces and points than it began with.
+            let faces = &s.forms_prototype.as_ref().unwrap().logical.faces;
+            let (count, face) = (faces.len(), faces.iter().rposition(|f| !f.is_empty()).unwrap());
+            for (checkpoint, by) in [(true, 1.0), (false, 2.5), (false, 4.0)] {
+                s.execute("form.prototype.extrude_drag", &json!({"faces":[face],"displacement":[by, 0.5, 0.0],"checkpoint":checkpoint})).unwrap();
+                check(&s, "extrude drag");
+            }
+            assert!(s.forms_prototype.as_ref().unwrap().logical.faces.len() > count, "{name}");
+            pull(&mut s, false, 0.7);
+            check(&s, "move after the extrusion");
+            history(&mut s, "undo");
+            history(&mut s, "undo");
+            check(&s, "the extrusion undone");
+            pull(&mut s, true, 0.9);
+            check(&s, "move on the old faces");
+        }
+    }
 }
