@@ -2620,13 +2620,15 @@ impl Dialog {
     /// moves the place again; a Hole's optional Target Bodies (#25466) is not visited then
     /// either, so the Face pick stays active. Align's Bodies is optional too (what the From pick
     /// is on moves): it is not visited, nor is a Tangent Plane's At point. A Joint side's snap between two faces is optional
-    /// too, so a face pick goes on to the next face, not to the snap (#29708).
+    /// too, so a face pick goes on to the next face, not to the snap (#29708). Thicken takes face
+    /// after face: its other picks wait until their box is clicked.
     fn advance(&mut self) {
         let count = self.visible_input_count();
         let circled = (0..count).any(|index| crate::hole_refs::hidden_input(self, index));
         let optional = |index: usize| {
             (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
                 || (index == 0 && matches!(self.kind, Kind::Align { .. }))
+                || (index > 0 && matches!(self.kind, Kind::Sheet(crate::dialogs_sheet::Sm::Convert { thicken: true, .. })))
                 || (index == 2 && matches!(self.kind, Kind::TangentPlane { .. }))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::dialogs_move::optional_pivot(&self.kind, index)
@@ -5632,22 +5634,22 @@ fn align_object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody) {
 }
 
 /// Convert to Sheet Metal's three modes at the top of its dialog, and what the one shown does.
-fn sheet_from_body_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody) {
+fn sheet_from_body_row(app: &SolveApp, d: &mut Dialog, host: &mut impl tool_body::ToolBody) {
     use crate::dialogs_sheet::FROM_BODY;
     let Kind::Sheet(k) = &d.kind else { return };
     let Some(cur) = crate::dialogs_sheet::from_body_mode(k) else { return };
     let mut mode = cur;
     let labels = FROM_BODY.map(|(label, ..)| label);
     let targets = FROM_BODY.map(|(.., target)| target);
-    tool_body::render(host, [crate::tool_form::Field::segments("sm_from_body", "Type", &mut mode, &labels, &targets)]);
+    tool_body::render(host, [crate::tool_form::Field::segments("sm_from_body", "", &mut mode, &labels, &targets)]);
     if mode != cur {
         show_sheet_from_body(d, cur, mode);
     }
     let what = FROM_BODY.get(mode).map_or("", |(_, hint, _)| *hint);
-    host.show([
-        crate::tool_form::Field::hint("sm_from_body_hint", tr(what)),
-        crate::tool_form::Field::hint("sm_from_body_rule", tr!("sheet.convert.mode_rule_hint")),
-    ]);
+    host.show([crate::tool_form::Field::hint("sm_from_body_hint", tr(what))]);
+    if let Kind::Sheet(k) = &mut d.kind {
+        crate::dialogs_sheet::read_recognized(app, k, &mut d.inputs, &mut d.active);
+    }
 }
 
 /// Shows mode `mode` of the sheet from a body in place of `cur`, each with its own inputs as they
@@ -5680,7 +5682,7 @@ fn placement_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, app: &Solv
         return;
     }
     if matches!(d.kind, Kind::Sheet(_)) {
-        sheet_from_body_row(d, host);
+        sheet_from_body_row(app, d, host);
         return;
     }
     if matches!(d.kind, Kind::Mirror) {

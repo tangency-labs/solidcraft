@@ -2104,7 +2104,7 @@ fn faces_selected_first_are_the_ones_thickened() {
     let mut d = app.dialog.clone().unwrap();
     assert!(matches!(&d.kind, Kind::Sheet(Sm::Convert { thicken: true, .. })));
     assert_eq!(d.inputs.iter().map(|i| (i.label, i.items.len())).collect::<Vec<_>>(), [("Faces", 2), ("Bend Edges", 0), ("Engrave Faces", 0)]);
-    assert_eq!(d.active, 1, "the bend edges are next");
+    assert_eq!(d.active, 0, "the next click is another face");
     // Faces of two bodies are two sheets.
     let mut both = d.clone();
     both.inputs[0].items.extend(face_sel(&app.session, Vec3::new(250.0, 30.0, 30.0)));
@@ -2158,7 +2158,7 @@ fn convert_thicken_and_recognize_each_have_their_own_boxes() {
     assert_eq!(title(&h), "Thicken to Sheet Metal");
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![face.clone()];
     show(&mut h, "recognize");
-    assert_eq!(boxes(&h), [("Body", 1), ("Surface Face", 0), ("Skip Faces", 0), ("Bend Edges", 1)]);
+    assert_eq!(boxes(&h), [("Body", 1), ("Bend Edges", 1), ("Skip Faces", 0)]);
     show(&mut h, "convert");
     assert_eq!(boxes(&h), [("Body", 1), ("Bend Edges", 1), ("Skip Faces", 0), ("Engrave Faces", 0)]);
     show(&mut h, "thicken");
@@ -2212,11 +2212,15 @@ fn recognize_makes_the_bodys_rule_and_convert_points_to_it() {
     assert_eq!(own_thickness(&app, "Open"), None, "a surface body is surfaces only");
     app.start("sheet.recognize");
     let mut d = app.dialog.clone().unwrap();
-    assert_eq!(d.inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Body", "Surface Face", "Skip Faces", "Bend Edges"]);
+    assert_eq!(d.inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Body", "Skip Faces"]);
     assert!(apply_commands(&app, &d).is_err(), "nothing to recognize without a body");
     d.inputs[0].items = vec![Sel::Body { name: "Tray".into() }];
     if let Kind::Sheet(Sm::Recognize { new_rule, .. }) = &mut d.kind {
-        *new_rule = "Tray rule".into();
+        *new_rule = true;
+    }
+    assert_eq!(apply_commands(&app, &d).unwrap()[0].1["new_rule"], json!("Rule2"), "with no name typed, the next free one");
+    if let Kind::Sheet(Sm::Recognize { name, .. }) = &mut d.kind {
+        *name = "Tray rule".into();
     }
     let c = apply_commands(&app, &d).unwrap();
     assert_eq!((c[0].0.as_str(), c[0].1["new_rule"].clone(), c[0].1.get("rule")), ("sheet.recognize", json!("Tray rule"), None));
@@ -2229,21 +2233,92 @@ fn recognize_makes_the_bodys_rule_and_convert_points_to_it() {
     assert_eq!(e.inputs[0].items, vec![Sel::Body { name: "Tray".into() }]);
 }
 
-/// What the Recognize dialog reads follows its Surface Face pick, as the command does (#6748).
+/// What the Recognize dialog reads follows the face it is given, as the command does (#6748).
 /// The 100 x 60 x 30 tray shelled 2 thick inward reads 2.000 mm from its largest face with
 /// another behind it. Picked on its rim at (1, 30, 30), the top of the wall x 0 … 2, it reads no
 /// sheet: the only face level with the rim and facing back at it is the bottom, 30 behind, more
 /// than a sixth of the rim's 116.6 across (√(100² + 60²) = 116.62; 6 · 30 = 180).
 #[test]
-fn recognize_reads_the_body_from_its_surface_face_pick() {
+fn recognize_reads_the_body_from_the_face_given() {
     let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 30, "body_name": "Tray"})).unwrap();
     s.execute("solid.shell", &json!({"faces": [[50, 30, 30]], "thickness": 2, "direction": "inside"})).unwrap();
     let app = SolveApp::new(s, Services::default());
-    let unpicked = measure_text(&app, "Tray", None, &[]);
+    let unpicked = measure_body(&app, "Tray", None, &[]).map(|m| measured_text(&m));
     assert!(unpicked.as_ref().is_ok_and(|t| t.contains("2.000")), "{unpicked:?}");
-    let rim = measure_text(&app, "Tray", Some(Vec3::new(1.0, 30.0, 30.0)), &[]);
+    let rim = measure_body(&app, "Tray", Some(Vec3::new(1.0, 30.0, 30.0)), &[]);
     assert!(rim.as_ref().is_err_and(|e| e.contains("no face behind it")), "{rim:?}");
+}
+
+/// Flip Side makes the sheet from the body's other side. A 100 x 60 x 30 tray shelled 3 thick and
+/// recognized with a 2 mm rule keeps its outside, 100 x 60 x 30. Flipped, it keeps its inside,
+/// 94 x 54 and 27 deep: 2 mm of sheet round that is 98 x 58 x 29, the bottom at z = 1. The same
+/// button turns it back, and Edit Feature shows it as it was saved. The tray's edges are sharp, so
+/// the form asks which bend; a tray whose edges are all rounds asks nothing.
+#[test]
+fn recognize_flips_the_side_and_asks_for_bends_only_where_edges_are_sharp() {
+    use crate::scenario::Harness;
+    let mut h = Harness::new();
+    h.app.run("sheet.manage_rules", json!({"name": "Two", "thickness": 2, "bend_radius": 2, "k_factor": 0.44, "active": true})).unwrap();
+    h.app.run("solid.box", json!({"length": 100, "width": 60, "height": 30, "body_name": "Tray"})).unwrap();
+    h.app.run("solid.shell", json!({"faces": [[50, 30, 30]], "thickness": 3, "direction": "inside"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.start("sheet.recognize");
+    h.settle();
+    let boxes = |h: &Harness| h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.label).collect::<Vec<_>>();
+    let flipped = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Sheet(Sm::Recognize { measured: Some((_, Ok(m))), .. }) => m.flipped,
+        other => panic!("not read: {other:?}"),
+    };
+    let flip = |h: &mut Harness| {
+        let Kind::Sheet(Sm::Recognize { face, measured: Some((_, Ok(m))), .. }) = &mut h.app.dialog.as_mut().unwrap().kind else {
+            panic!("not read")
+        };
+        *face = if m.flipped { None } else { m.other };
+        h.settle();
+    };
+    assert_eq!(boxes(&h), ["Body", "Skip Faces"], "nothing to bend before a body is picked");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Body { name: "Tray".into() }];
+    h.settle();
+    assert_eq!(boxes(&h), ["Body", "Bend Edges", "Skip Faces"]);
+    let edges: Vec<Sel> = [[50.0, 0.0, 0.0], [100.0, 30.0, 0.0], [50.0, 60.0, 0.0], [0.0, 30.0, 0.0]]
+        .iter()
+        .filter_map(|p| edge_sel(&h.app.session, Vec3::new(p[0], p[1], p[2])))
+        .collect();
+    assert_eq!(edges.len(), 4);
+    h.app.dialog.as_mut().unwrap().inputs[1].items = edges;
+    h.settle();
+    let made = |h: &Harness| {
+        let p = h.app.session.preview(&apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()).unwrap();
+        let b = p.after.body("Tray").unwrap().mesh().bounds();
+        [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z]
+    };
+    let near = |a: [f64; 6], b: [f64; 6]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6);
+    let outside = [0.0, 0.0, 0.0, 100.0, 60.0, 30.0];
+    assert!(!flipped(&h) && near(made(&h), outside), "{:?}", made(&h));
+    flip(&mut h);
+    let inside = [1.0, 1.0, 1.0, 99.0, 59.0, 30.0];
+    assert!(flipped(&h) && near(made(&h), inside), "{:?}", made(&h));
+    // Saved flipped, it opens flipped, and the same edges bend.
+    let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    h.app.dialog = None;
+    run_all(&mut h.app, c);
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let bends = |d: &Dialog| d.inputs.iter().find(|i| i.label == "Bend Edges").map_or(0, |i| i.items.len());
+    let e = edit_dialog(&h.app, id, None).unwrap();
+    assert!(matches!(&e.kind, Kind::Sheet(Sm::Recognize { face: Some(_), .. })) && bends(&e) == 4);
+
+    // Every edge a round: nothing is left to bend, and the form does not ask.
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 100, "width": 60, "height": 30, "body_name": "Round"})).unwrap();
+    h.app.run("solid.fillet", json!({"edges": [[0, 30, 0], [100, 30, 0]], "radius": 5})).unwrap();
+    h.app.run("solid.shell", json!({"faces": [[50, 30, 30], [50, 0, 15], [50, 60, 15]], "thickness": 2, "direction": "inside"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.start("sheet.recognize");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Body { name: "Round".into() }];
+    h.settle();
+    assert!(!flipped(&h));
+    assert_eq!(boxes(&h), ["Body", "Skip Faces"], "a channel whose two bends are modelled rounds");
 }
 
 /// The Path Flange dialog takes the edge and the path's sketch lines: one feature, one body,

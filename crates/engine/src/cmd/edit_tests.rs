@@ -3833,9 +3833,11 @@ fn redefine_switches_a_conversion_between_convert_thicken_and_recognize() {
         run(&mut s, "edit.redo", json!({}));
         assert_eq!(mode(&s), name, "redo of {name}");
     }
-    let refused =
-        s.execute("timeline.redefine", &json!({"feature": made, "command": "sheet.flange", "params": {"edges": [[50, 0, 30]], "height": 10}}));
-    assert!(refused.unwrap_err().to_string().contains("is not a sheet.flange feature"));
+    // A round is no way to make a sheet of a body: the feature is not turned into one.
+    let round = json!({"feature": made, "command": "solid.fillet", "params": {"edges": [[50, 0, 0]], "radius": 1}});
+    let why = s.execute("timeline.redefine", &round).unwrap_err().to_string();
+    assert!(why.contains("is not a solid.fillet feature"), "{why}");
+    assert_eq!(mode(&s), "thicken", "and it is as it was");
 }
 
 /// A pick point that moves by a hair still names the same edge: the height named on that edge, and

@@ -715,7 +715,7 @@ pub fn ungrouped(tab: &str, panel: &str, commands: &[&CommandSpec]) -> Vec<&'sta
 }
 
 pub use solidcraft_engine::ribbon::{
-    AGENT_ONLY, RIBBON_LABELS, SECTIONS, destination, layout, layout_for, legacy_destination, legacy_panel, legacy_render_destination, panels,
+    AGENT_ONLY, MODES, RIBBON_LABELS, SECTIONS, destination, layout, layout_for, legacy_destination, legacy_panel, legacy_render_destination, panels,
     ribbon_button_label,
 };
 
@@ -2007,7 +2007,9 @@ mod tests {
         let lists: Vec<_> = SECTIONS.iter().map(|s| (s, layout(s.tab, s.panel, &specs).unwrap())).collect();
         // Agent-only commands keep their placement but no ribbon place (`agent_only_commands_are_on_no_ribbon_panel`).
         for c in specs.iter().filter(|c| !c.tab.is_empty() && !c.tab.starts_with("RENDER") && !AGENT_ONLY.contains(&c.id)) {
-            assert!(lists.iter().any(|(_, (cmds, _))| cmds.iter().any(|x| x.id == c.id)), "lost toolbar command {} ({}/{})", c.id, c.tab, c.panel);
+            // A mode of another command's dialog is reached by that command's button.
+            let id = MODES.iter().find(|(mode, _)| *mode == c.id).map_or(c.id, |(_, on)| *on);
+            assert!(lists.iter().any(|(_, (cmds, _))| cmds.iter().any(|x| x.id == id)), "lost toolbar command {} ({}/{})", c.id, c.tab, c.panel);
         }
         for (s, (cmds, n)) in lists {
             assert!(

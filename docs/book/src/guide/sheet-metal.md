@@ -574,16 +574,19 @@ its panel (cut it after converting), and bends that close a ring.
 block's top is no face of the sheet.)
 
 **Recognize Sheet Metal** (`sheet.recognize`) reads a body that is sheet metal already (a shelled
-part, a plate, a part from another system) as one sheet. The side of the face picked (`face`;
-Surface Face in the dialog), else of the body's largest face, is the sheet's surface, and every
-face of that side has its other side one thickness behind it; a body whose walls are of more than
-one thickness is refused, naming them. A bend can be picked on either side, on its edge or on its
-modeled cylinder, and the sharp edges that are not picked are cut open. A modeled cylinder is a
+part, a plate, a part from another system) as one sheet. The larger side of the body is the
+sheet's surface, or the side of the face given (`face`; Flip Side in the dialog takes the other
+side), and every face of that side has its other side one thickness behind it; a body whose walls
+are of more than one thickness is refused, naming them. The surface stays where it is, so with a
+rule of another thickness Flip Side chooses whether the outside or the inside keeps its size. A
+bend can be picked on either side, on its edge or on its modeled cylinder, and the sharp edges
+that are not picked are cut open; the dialog asks for them only where the body has sharp edges.
+A modeled cylinder is a
 bend or a roll as in Convert, its inside radius measured in the body's own thickness. Round walls
 that a STEP file writes in pieces (a hole as two half-cylinders) are one circle each. The sheet
 is still the rule's: the rule's thickness, taken into the material from the surface side, and
 the rule's bend radius, whatever the body's, and the feature's warning says where they differ.
-To keep the body's own sizes, `new_rule` (New Rule in the dialog) first makes a rule of the
+To keep the body's own sizes, `new_rule` (New rule from this body in the dialog's Rule list) first makes a rule of the
 body's thickness and of the inside radius most of its modeled bends have, its K-factor, reliefs
 and gaps the active rule's, and the sheet takes it; `sheet.measure_body` reads those values
 without changing the design.

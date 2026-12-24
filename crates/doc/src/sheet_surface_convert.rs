@@ -1279,12 +1279,20 @@ pub struct SheetMeasure {
     pub thickness: f64,
     pub radii: Vec<f64>,
     pub surface: Vec3,
+    /// A point on the face behind that one: given as the face, it makes the body's other side the
+    /// sheet's surface.
+    pub other: Option<Vec3>,
+    /// Whether the side is not the one read with no face given.
+    pub flipped: bool,
+    /// Whether faces of the side meet at a sharp edge, which a bend can be picked on.
+    pub sharp: bool,
 }
 
 /// What [`read_surfaces`] gives: the conversion, or with no rule, the body measured.
 enum Reading {
     Converted(Box<SurfaceConversion>),
-    Measured(SheetMeasure),
+    /// The body measured, the face its side is read from, and the faces of that side.
+    Measured(SheetMeasure, usize, BTreeSet<usize>),
 }
 
 /// Measures `mb` for Recognize (#6748), as [`convert_surfaces`] reads it with
@@ -1293,10 +1301,15 @@ enum Reading {
 /// one thickness is refused, naming the thicknesses found.
 pub fn measure_sheet_body(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_world: &crate::Mat) -> Result<SheetMeasure> {
     let plain = crate::sheet_plain_threads::plain_threads(mb);
-    match read_surfaces(plain.as_ref().map_or(mb, |(p, _)| p), None, &[], SheetFaces::Sheet { face, skip }, &[], false, to_world)? {
-        Reading::Measured(m) => Ok(m),
-        Reading::Converted(_) => err("the body was converted, not measured"),
+    let source = plain.as_ref().map_or(mb, |(p, _)| p);
+    let read = |face: Option<Vec3>| read_surfaces(source, None, &[], SheetFaces::Sheet { face, skip }, &[], false, to_world);
+    let Reading::Measured(mut m, start, _) = read(face)? else { return err("the body was converted, not measured") };
+    if face.is_some()
+        && let Ok(Reading::Measured(_, _, side)) = read(None)
+    {
+        m.flipped = !side.contains(&start);
     }
+    Ok(m)
 }
 
 /// The gap `rule` can have where `mb`'s flanges stand apart at a corner without cutting them back
@@ -1332,7 +1345,7 @@ pub fn convert_surfaces(
 ) -> Result<SurfaceConversion> {
     match read_surfaces(mb, Some(rule), bends, faces, engrave, outward, to_world)? {
         Reading::Converted(c) => Ok(*c),
-        Reading::Measured(_) => err("the body was measured, not converted"),
+        Reading::Measured(..) => err("the body was measured, not converted"),
     }
 }
 
@@ -2311,13 +2324,25 @@ fn read_surfaces(
     // names whichever of the two faces there rounding puts first).
     let Some(rule) = rule.as_ref() else {
         let radii = modelled.iter().map(|m| m.inside).collect();
-        let inner = || -> Option<Vec3> {
-            let (chart, _) = charts.get(start)?.as_ref()?;
-            let shape = probe(start)?;
+        let inner = |f: usize| -> Option<Vec3> {
+            let (chart, _) = charts.get(f)?.as_ref()?;
+            let shape = probe(f)?;
             Some(chart_point(&shape.surface(), &shape.frame()?, chart.interior_point()))
         };
-        let surface = crate::apply_point(to_world, inner().or_else(|| face_point(&q, start)).unwrap_or_default());
-        return Ok(Reading::Measured(SheetMeasure { thickness: t, radii, surface }));
+        let on = |f: usize| inner(f).or_else(|| face_point(&q, f)).map(|p| crate::apply_point(to_world, p));
+        let sharp_at = |f: usize, e: usize, g: usize| match (shape(f), shape(g)) {
+            (Ok(sf), Ok(sg)) => g != f && side.contains(&g) && !smooth(e, &sf, &sg),
+            _ => false,
+        };
+        let measured = SheetMeasure {
+            thickness: t,
+            radii,
+            surface: on(start).unwrap_or_default(),
+            other: behind(start).and_then(|(_, h, _)| on(h)),
+            flipped: false,
+            sharp: side.iter().any(|f| edges_of(*f).iter().any(|(e, g)| sharp_at(*f, *e, *g))),
+        };
+        return Ok(Reading::Measured(measured, start, side));
     };
 
     // Each edge between two faces of the sheet: a seam where it runs on smoothly, a bend where
