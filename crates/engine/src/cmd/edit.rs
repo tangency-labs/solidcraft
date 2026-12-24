@@ -2561,6 +2561,19 @@ fn picks_past_marker(cmd: &str, name: &str, what: &str) -> EngineError {
     )
 }
 
+/// A copy of the design with the history marker just before the feature `id`, where it is further
+/// back: what `id` is made on can be read there. `None` where the design itself has it.
+pub(super) fn built_to(s: &Session, id: u64) -> Option<Session> {
+    let at = s.doc.feature_index(id)?;
+    if s.doc.marker.is_none_or(|marker| marker >= at) {
+        return None;
+    }
+    let mut built = s.scratch();
+    built.doc_mut().marker = Some(at);
+    built.refresh();
+    Some(built)
+}
+
 fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.edit";
     let id = feature_id(s, p.get("feature"), cmd)?;
@@ -2771,6 +2784,25 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(p) = pairs.iter().find(|p| removed_pair_id(&f.kind, &p.id)) {
             return Err(bad(cmd, removed_pair_message(&p.id)));
         }
+    }
+    // A Surface Chamfer keeps the up it was made with (#38421). One given its second size, or
+    // another surface, by this edit takes the design's now, as `surface.chamfer` does, and so does
+    // one whose saved up is no direction.
+    if let (
+        FeatureKind::SurfaceChamfer { a: old_a, b: old_b, distance2: old_second, angle: old_angle, up: was, .. },
+        FeatureKind::SurfaceChamfer { a, b, distance2, angle, up, .. },
+    ) = (&f.kind, &mut nf.kind)
+    {
+        *up = if distance2.is_none() && angle.is_none() {
+            None
+        } else if (old_second.is_some() || old_angle.is_some()) && a == old_a && b == old_b && was.is_none_or(solidcraft_doc::is_direction) {
+            *was
+        } else {
+            s.flush_deferred_edits();
+            let built = built_to(s, id);
+            let s = built.as_ref().unwrap_or(&*s);
+            super::surface::design_up(s, &s.model.state_before(id), a, b)
+        };
     }
     // serde drops fields the definition doesn't have without a word: refuse them, or a typo
     // would report success and change nothing.
@@ -3094,6 +3126,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         keep_from_curved_level_on_the_same_face(s, &f, &mut nf);
     }
     keep_scale_thread_records(&f, &mut nf);
+    keep_connectors_nearest_for_the_same_points(&f.kind, &mut nf.kind);
     let on_its_rails = !sets_path(set, "rails_leaning") && keep_rails_leaning_for_the_same_loft(&f, &mut nf);
     if !sets_path(set, "extent.pick_clamped") {
         keep_pick_clamped_for_the_same_picks(&f, &mut nf);
@@ -3215,6 +3248,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if let Some(slot) = s.doc_mut().feature_mut(id) {
         *slot = nf;
+        super::piece_names::touching_chosen(s.doc_mut(), &f);
     }
     if !old_pattern_occurrences.is_empty() && !s.doc.is_component_pattern(id) {
         s.doc_mut().remove_occurrences(&old_pattern_occurrences.into_iter().collect());
@@ -5250,6 +5284,23 @@ fn keep_pick_clamped_for_the_same_picks(before: &Feature, after: &mut Feature) {
     }
 }
 
+/// A loft's saved connectors taken at the nearest place of a section (`nearest`) stay so through an
+/// edit or a redefine that leaves them and the sections as they were, so the loft keeps its shape;
+/// one given anew, or on other sections, is on the curve it names.
+pub(super) fn keep_connectors_nearest_for_the_same_points(before: &FeatureKind, after: &mut FeatureKind) {
+    let (same, was, now) = match (before, after) {
+        (FeatureKind::Loft { sections: s0, connectors: c0, .. }, FeatureKind::Loft { sections, connectors, .. }) => (s0 == sections, c0, connectors),
+        (FeatureKind::SurfaceLoft { sections: s0, connectors: c0, .. }, FeatureKind::SurfaceLoft { sections, connectors, .. }) => {
+            (s0 == sections, c0, connectors)
+        }
+        _ => return,
+    };
+    // `timeline.edit` carries the old connectors over with their marks, so other sections clear them.
+    for c in now {
+        c.nearest = same && was.iter().any(|w| w.nearest && w.points == c.points);
+    }
+}
+
 /// A reduced fillet that keeps the radii another version saved it with (`saved_radii`) keeps them
 /// through an edit or a redefine that leaves its radius, its fit and how many edges are picked as
 /// they were. Which edges the picks take is not compared here, since a window sends another point
@@ -6373,6 +6424,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_from_level_on_the_same_face(s, &old, &mut new);
     keep_from_curved_level_on_the_same_face(s, &old, &mut new);
     keep_scale_thread_records(&old, &mut new);
+    keep_connectors_nearest_for_the_same_points(&old.kind, &mut new.kind);
     let on_its_rails = keep_rails_leaning_for_the_same_loft(&old, &mut new);
     keep_loft_spacing(&old.kind, &mut new.kind);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
@@ -6552,6 +6604,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         if let (FeatureKind::SurfaceTrim { curves: Some(was), .. }, FeatureKind::SurfaceTrim { curves: Some(now), .. }) = (&old.kind, &mut kind) {
             now.whole_curves = was.whole_curves;
         }
+        // A split by a sketch saved before a closed 3D curve cut only where it lies keeps its
+        // whole sweep, and so the pieces built on, until an edit gives it a direction.
+        if let (FeatureKind::SplitFace { swept_through: true, .. }, FeatureKind::SplitFace { sketch: Some(_), direction: None, swept_through, .. }) =
+            (&old.kind, &mut kind)
+        {
+            *swept_through = true;
+        }
         slot.kind = kind;
         if let FeatureKind::Pattern { bodies: old_bodies, .. } = &old.kind {
             if params.get("body_names").is_some() {
@@ -6580,6 +6639,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             slot.touching = new.touching;
         }
     }
+    super::piece_names::touching_chosen(trial.doc_mut(), &old);
     if let (FeatureKind::CapturePosition { joints: old_joints, .. }, Some(FeatureKind::CapturePosition { joints: new_joints, .. })) =
         (&old.kind, trial.doc.feature(id).map(|f| &f.kind))
     {
