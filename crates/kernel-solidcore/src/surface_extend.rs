@@ -54,7 +54,8 @@
 //! refused. The length it is extended is searched for ([`searched`]): first a little past
 //! the least length that can reach the target ([`first_length`]), lengthened where the target
 //! misses it, shortened where the kernel refuses it as too far for its surface (its reason
-//! typed, [`Refusal::TooFar`], with the distance it builds at where it names one). Up to a whole body, it is cut where it first runs into the body's faces as they
+//! typed, [`Refusal::TooFar`], with the distance it builds at where it names one). Round a closed
+//! surface it goes on until just short of closing on the sheet itself. Up to a whole body, it is cut where it first runs into the body's faces as they
 //! are, bounded where they end ([`crate::surface_trim::stop_extension`]); where the body is
 //! smaller than the extension, so that part of it would run on past the body, it is cut instead
 //! where it first meets the surfaces of the faces it meets first, each extended, as up to one face
@@ -106,6 +107,9 @@ const MAX_DISTANCE: f64 = 1e6;
 /// How far past its edge, in body sizes, an extension up to a target runs at the most before it
 /// is trimmed back to the target: a target farther than that is not reached.
 const REACH: f64 = 50.0;
+/// How near its closing length, as a part of it, an extension up to a target counts as closed on
+/// the sheet it grew from ([`up_to`]).
+const CLOSING: f64 = 1e-3;
 /// The room an extension up to a target is first built with past the least length that can
 /// reach it ([`first_length`]): a path across a curved surface runs longer than the straight
 /// distance (a quarter turn of a cylinder by pi / 2 against sqrt 2, 1.11 times), and a little
@@ -1903,6 +1907,13 @@ fn was_stopped(_e: &KernelError) -> bool {
 /// target narrower than the extension). A side run on free is checked as it is kept, after the
 /// cut. The sheet itself always stays whole: a target that crosses it is taken where it meets the
 /// extension again past the picked edge, and refused, saying so, where no length has that (#38413).
+///
+/// Round a closed surface the kernel names the full turn as the longest length it builds, but
+/// there the extension ends on the sheet's own other edge: joined to it, what lies past the
+/// target can't be told from the sheet, so nothing is cut off, or a second face stays. With one
+/// edge picked that length, and any within [`CLOSING`] of it, is taken as too long, and the
+/// search goes on between the longest that missed the target and it. (With more edges picked the
+/// length named is what the others leave open, not where the sheet closes.)
 fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, mode: ExtendMode) -> Result<Body> {
     let longest = body.size().max(1e-6) * REACH;
     let first = first_length(body, body.record(), picked.iter().map(|(e, _)| *e), toward_tool(tool), longest);
@@ -1913,9 +1924,19 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
     // a length was too long: from then on a cut that keeps part of the far edge has not reached
     // the target, and a longer length is tried
     let mut shortened = false;
+    // the length at which the extension closes on the sheet itself, once the kernel names it
+    let mut closes: Option<f64> = None;
     let attempt = |length: f64| -> Attempted<Option<(Body, BTreeSet<usize>)>> {
+        if closes.is_some_and(|turn| length >= turn * (1.0 - CLOSING)) {
+            return Err(Refusal::TooFar { at: None, distance: length, why: ExtendRefusal::OverATurn, largest: None });
+        }
         // built long to be cut back to the target: no distance to say anything about
-        let (long, grown, free, _, _) = continued(body, at, picked, length, mode, false).inspect_err(|r| shortened |= too_long(r))?;
+        let (long, grown, free, _, _) = continued(body, at, picked, length, mode, false).inspect_err(|r| {
+            shortened |= too_long(r);
+            if let (Refusal::TooFar { why: ExtendRefusal::OverATurn, largest: Some(turn), .. }, [_]) = (r, picked) {
+                closes = Some(closes.map_or(*turn, |c| c.min(*turn)));
+            }
+        })?;
         let cut = match cut_back(body, &long, &grown, tool) {
             Ok(CutBack::Cut(cut)) => *cut,
             Ok(CutBack::Crosses(face)) => {
@@ -1944,7 +1965,7 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
     };
     if let Some(face) = crosses.filter(|_| unreached) {
         return Err(KernelError::Invalid(format!(
-            "the target crosses the sheet itself: it doesn't cut the extension of face {face} off past the picked edge"
+            "the target crosses the sheet itself: the extension of face {face} doesn't reach a crossing past the picked edge"
         )));
     }
     let out = match found? {
@@ -5698,6 +5719,47 @@ mod tests {
         let want = 10.0 * (parabola_arc(10.0) + parabola_arc(3.0));
         assert!(rel(area(&out), want) < 1e-6, "{} vs {want}", area(&out));
         assert_eq!((out.face_count(), edges(&out)), (1, 4));
+    }
+
+    /// Round a cylinder the extension goes on until just short of closing on the sheet itself
+    /// (#38413). Radius 10, 20 high, so 200 a radian; the lengths tried double from 1.25 times the
+    /// straight distance to the plane.
+    ///
+    /// The sheet 0°…100°, its edge at 100° pushed on, 260° = 45.38 left open. The plane 10 cos 140°
+    /// = −7.660 along the direction 170° crosses at 170° ± 140°: 30°, in the sheet, and 310°, 210° =
+    /// 36.65 past the edge. The edge stands 10 cos 70° = 3.420 along it, 11.081 away, so 13.9, 27.7
+    /// and 55.4 are tried, the second short of the crossing, the third past the full turn. The sheet
+    /// goes on to 310°: 200 · 310° = 1082.104.
+    ///
+    /// The same sheet up to the plane 10 cos 30° = 8.660 along 280°, which crosses at 250° and
+    /// 310°, both past the edge: 18.660 away, so 23.3 and 46.7 are tried, the first short of 150°
+    /// = 26.18, the second past 45.38. The sheet goes on to 250°, the first crossing: 200 · 250°
+    /// = 872.665, one face, nothing of the part past 310°.
+    ///
+    /// The half cylinder −90°…90° up to x = 9 is crossed at ±25.84° only: past its edge at −90°
+    /// the plane comes again 244° on, past the 180° left open. Refused, saying so.
+    #[test]
+    fn a_target_far_round_is_reached_short_of_closing_on_the_sheet() {
+        let sheet = |start: f64, sweep: f64| {
+            let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start, sweep }];
+            crate::extrude_sheet(&Plane::XY, &[arc], 0.0, 20.0).unwrap()
+        };
+        let across = |normal: f64, half: f64| {
+            let n = Vec3::new(normal.to_radians().det_cos(), normal.to_radians().det_sin(), 0.0);
+            SplitTool::Plane(Plane::from_normal(n * (10.0 * half.to_radians().det_cos()), n).unwrap())
+        };
+        let s = sheet(0.0, 100f64.to_radians());
+        let edge = [Vec3::new(10.0 * 100f64.to_radians().det_cos(), 10.0 * 100f64.to_radians().det_sin(), 10.0)];
+        for (target, turned) in [(across(170.0, 140.0), 310f64), (across(280.0, 30.0), 250f64)] {
+            let out = extend_surface(&s, &edge, &with(ExtendMode::Natural, ExtendLimit::UpTo(&target), true)).unwrap();
+            let want = 200.0 * turned.to_radians();
+            assert!(rel(area(&out), want) < 1e-6, "{turned}°: {} vs {want}", area(&out));
+            assert_eq!((out.face_count(), edges(&out)), (1, 4), "{turned}°");
+        }
+        let twice = SplitTool::Plane(Plane::from_normal(Vec3::new(9.0, 0.0, 0.0), Vec3::X).unwrap());
+        let half = sheet(-FRAC_PI_2, PI);
+        let e = opts_err(&half, &[Vec3::new(0.0, -10.0, 10.0)], &with(ExtendMode::Natural, ExtendLimit::UpTo(&twice), true));
+        assert!(e.contains("crosses the sheet itself") && e.contains("doesn't reach a crossing past the picked edge"), "{e}");
     }
 
     /// A face beside the one that grows, crossed by the target, stays whole too (#38413). The walls
