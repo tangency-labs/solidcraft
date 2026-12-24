@@ -7422,6 +7422,51 @@ fn pattern_and_mirror_of_a_combine_combine_the_copied_tools() {
     }
 }
 
+/// A pattern or mirror of a Thicken repeats the slab it made, with the Thicken's operation,
+/// instead of failing with "Thicken1 cannot be patterned or mirrored yet". A wall sheet at x = 10,
+/// y 10..30, z 0..20 (a line on XY extruded 20 up) is thickened by 2 beside a 100 x 40 x 10 plate
+/// (z 0..10): a 2 x 20 x 20 slab, whichever side it goes. A cut takes 2 x 20 x 10 = 400 mm³ out
+/// of the plate, a join adds the 400 mm³ above it, a new body is the whole 800 mm³ on its own.
+/// Three copies 30 apart repeat it three times (x = 10, 40, 70), a mirror across x = 50 twice.
+/// The copies are made from the sheet as the Thicken found it.
+#[test]
+fn pattern_and_mirror_of_a_thicken_repeat_its_slab() {
+    let pattern = json!({"features": ["Thicken1"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30});
+    let mirror = json!({"features": ["Thicken1"], "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}});
+    let plate = 40000.0;
+    let cases = [
+        ("cut, pattern", "cut", ("solid.pattern.rectangular", pattern.clone()), plate - 3.0 * 400.0),
+        ("cut, mirror", "cut", ("solid.mirror", mirror.clone()), plate - 2.0 * 400.0),
+        ("join, pattern", "join", ("solid.pattern.rectangular", pattern.clone()), plate + 3.0 * 400.0),
+        ("join, mirror", "join", ("solid.mirror", mirror.clone()), plate + 2.0 * 400.0),
+        ("new body, pattern", "new", ("solid.pattern.rectangular", pattern), plate + 3.0 * 800.0),
+        ("new body, mirror", "new", ("solid.mirror", mirror), plate + 2.0 * 800.0),
+    ];
+    for (what, operation, (copy, params), want) in cases {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 10], [10, 30]], "ids": ["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 20, "body_name": "Sheet"}));
+        let mut thicken = json!({"bodies": ["Sheet"], "thickness": 2, "operation": operation, "name": "Thicken1"});
+        if operation != "new" {
+            thicken["targets"] = json!(["Plate"]);
+        }
+        let r = run(&mut s, "surface.thicken", thicken);
+        assert!(r["error"].is_null(), "{what}: the Thicken: {r}");
+        let one = match operation {
+            "cut" => plate - 400.0,
+            "join" => plate + 400.0,
+            _ => plate + 800.0,
+        };
+        assert!(rel(volume(&mut s), one) < 1e-6, "{what}: the Thicken alone leaves {}, not {one}", volume(&mut s));
+        let r = run(&mut s, copy, params);
+        assert!(r["error"].is_null(), "{what}: {r}");
+        assert!(rel(volume(&mut s), want) < 1e-6, "{what}: {} vs {want}", volume(&mut s));
+    }
+}
+
 /// A circular pattern of a Combine cuts a groove for each copy of its tool round the axis: a
 /// stringer slot repeated round a fuselage. A 4 x 7 x 60 bar at |y| <= 2, z = 18..25, x = 20..80
 /// cuts a slot into a cylinder of radius 20 along X and stays (Keep tools). The slot's section is

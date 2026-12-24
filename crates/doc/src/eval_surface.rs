@@ -247,105 +247,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             });
             Ok(())
         }
-        FeatureKind::Thicken {
-            bodies,
-            body_features,
-            thickness,
-            symmetric,
-            form_half_walls,
-            form_planar_walls,
-            operation,
-            targets,
-            target_features,
-        } => {
-            let t = val(vals, thickness, Kind::Length)?;
-            if form_half_walls.as_ref().is_some_and(|saved| saved.len() != bodies.len() || !*symmetric)
-                || form_planar_walls.as_ref().is_some_and(|saved| saved.len() != bodies.len())
-            {
-                return Err(DocError::Invalid("Thicken has invalid saved source constructions".into()));
-            }
-            let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
+        FeatureKind::Thicken { operation, targets, target_features, .. } => {
+            let tools = thicken_tools(doc, vals, f, st, warning)?;
             let resolved_targets = if *operation == Operation::NewBody {
                 crate::plain(targets)
             } else {
                 resolve_target_inputs(doc, st, f, targets, target_features, warning)?
             };
-            let saved_for = |choices: &Option<Vec<bool>>, name: &crate::BodyName, index: usize| {
-                let slot = if body_features.is_empty() { Some(index) } else { bodies.iter().position(|b| b == name) };
-                slot.and_then(|j| choices.as_ref()?.get(j).copied()).unwrap_or(false)
-            };
-            let mut tools = Vec::new();
-            for (index, n) in resolved_bodies.iter().enumerate() {
-                let b = st.body(n).cloned().ok_or_else(|| DocError::Unknown(format!("body `{n}`")))?;
-                // The slab is made in the feature's component frame (a new body is kept there, and
-                // the targets of a cut or join are moved to meet it), so a sheet kept in another
-                // component's frame is brought into it first.
-                let b = {
-                    let frame = doc.component_transform(f.component);
-                    let inverse = crate::mat_inverse(&frame)
-                        .ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
-                    let moved = crate::eval::body_frame_in(doc, f.component, &frame, &inverse, &[], &b);
-                    let mut framed =
-                        st.body_in_frame(&b, &moved).map_err(|e| DocError::Invalid(format!("body `{n}` cannot be moved into the frame: {e}")))?;
-                    // A closed surface is a sheet only by this flag, which a move keeps. It is kept
-                    // here and not in `body_in_frame`, which other features read bodies through.
-                    framed.sheet = b.sheet;
-                    framed
-                };
-                let form = doc.feature(b.feature).and_then(|feature| match &feature.kind {
-                    FeatureKind::Form { definition, .. } => Some(definition),
-                    _ => None,
-                });
-                let refined_form = form.is_some_and(|definition| definition.hierarchy.is_some());
-                if refined_form && !b.body.is_surface() {
-                    return Err(DocError::Invalid("Thicken requires an open refined Form surface".into()));
-                }
-                if !b.body.is_mesh() && !b.is_surface() {
-                    return Err(DocError::Invalid(format!(
-                        "`{n}` is a solid, not a surface body: use Shell for a hollow solid, or Unstitch it into surfaces first"
-                    )));
-                }
-                let source = b.traced();
-                let planar = saved_for(form_planar_walls, n, index);
-                let halves = saved_for(form_half_walls, n, index);
-                let traced = if planar {
-                    if halves || form.is_none() {
-                        return Err(DocError::Invalid("Thicken has invalid saved source constructions".into()));
-                    }
-                    let (body, history) = crate::forms::build_planar_wall(&source.body, t, *symmetric)?;
-                    let lineage = source.lineage.as_ref().and_then(|input| crate::lineage::Lineage::from_history(history, &[input, input]));
-                    Traced { body, lineage, recipe: None }
-                } else if halves {
-                    trace_half_walls(&source, t)?
-                } else {
-                    // Half each way is an offset of an offset, which the kernel writes back only by a
-                    // dense fit: with a second fit's patches that took over 25 minutes.
-                    let (b, note) = if *symmetric {
-                        (b, String::new())
-                    } else {
-                        let (b, _, note) = super::form_offset::for_offset(doc, vals, b, Vec::new())?;
-                        (b, note)
-                    };
-                    let source = b.traced();
-                    let thickened = kernel::thicken(&source.body, t, *symmetric).map_err(|e| kernel::failure::and_said(e, &note))?;
-                    if refined_form && let Err(original) = qualify_refined_thicken(&thickened) {
-                        if !*symmetric || form_half_walls.is_some() {
-                            return Err(original);
-                        }
-                        trace_half_walls(&source, t)
-                            .map_err(|fallback| DocError::Invalid(format!("{original}; could not join the two half walls ({fallback})")))?
-                    } else {
-                        Traced::step(thickened, &[&source])
-                    }
-                };
-                if (planar || refined_form) && traced.lineage.is_none() {
-                    return Err(DocError::Invalid("Thicken could not retain exact history from the Form".into()));
-                }
-                tools.push(traced);
-            }
-            if tools.is_empty() {
-                return Err(DocError::Invalid("pick the surfaces to thicken".into()));
-            }
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, tools, *operation, &resolved_targets))
         }
         FeatureKind::SurfaceFillet { a, b, radius, trim, extend, section, picks_on_bodies } => {
@@ -3723,4 +3631,103 @@ mod tests {
         assert_eq!(super::super::feature_failure_code(&err), None, "{err}");
         kernel::failure::clear();
     }
+}
+
+/// The solids Thicken `f` makes from its surfaces in `st`, in the feature's component frame, before
+/// they are joined to, cut from or kept apart from anything: the tools a pattern's or mirror's
+/// copies of it move, as Thicken itself combines them.
+pub(super) fn thicken_tools(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &ModelState,
+    warning: &mut Option<String>,
+) -> Result<Vec<Traced>> {
+    let FeatureKind::Thicken { bodies, body_features, thickness, symmetric, form_half_walls, form_planar_walls, .. } = &f.kind else {
+        return Err(DocError::Invalid(format!("{} is not a Thicken", f.name)));
+    };
+    let t = val(vals, thickness, Kind::Length)?;
+    if form_half_walls.as_ref().is_some_and(|saved| saved.len() != bodies.len() || !*symmetric)
+        || form_planar_walls.as_ref().is_some_and(|saved| saved.len() != bodies.len())
+    {
+        return Err(DocError::Invalid("Thicken has invalid saved source constructions".into()));
+    }
+    let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
+    let saved_for = |choices: &Option<Vec<bool>>, name: &crate::BodyName, index: usize| {
+        let slot = if body_features.is_empty() { Some(index) } else { bodies.iter().position(|b| b == name) };
+        slot.and_then(|j| choices.as_ref()?.get(j).copied()).unwrap_or(false)
+    };
+    let mut tools = Vec::new();
+    for (index, n) in resolved_bodies.iter().enumerate() {
+        let b = st.body(n).cloned().ok_or_else(|| DocError::Unknown(format!("body `{n}`")))?;
+        // The slab is made in the feature's component frame (a new body is kept there, and
+        // the targets of a cut or join are moved to meet it), so a sheet kept in another
+        // component's frame is brought into it first.
+        let b = {
+            let frame = doc.component_transform(f.component);
+            let inverse =
+                crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
+            let moved = crate::eval::body_frame_in(doc, f.component, &frame, &inverse, &[], &b);
+            let mut framed =
+                st.body_in_frame(&b, &moved).map_err(|e| DocError::Invalid(format!("body `{n}` cannot be moved into the frame: {e}")))?;
+            // A closed surface is a sheet only by this flag, which a move keeps. It is kept
+            // here and not in `body_in_frame`, which other features read bodies through.
+            framed.sheet = b.sheet;
+            framed
+        };
+        let form = doc.feature(b.feature).and_then(|feature| match &feature.kind {
+            FeatureKind::Form { definition, .. } => Some(definition),
+            _ => None,
+        });
+        let refined_form = form.is_some_and(|definition| definition.hierarchy.is_some());
+        if refined_form && !b.body.is_surface() {
+            return Err(DocError::Invalid("Thicken requires an open refined Form surface".into()));
+        }
+        if !b.body.is_mesh() && !b.is_surface() {
+            return Err(DocError::Invalid(format!(
+                "`{n}` is a solid, not a surface body: use Shell for a hollow solid, or Unstitch it into surfaces first"
+            )));
+        }
+        let source = b.traced();
+        let planar = saved_for(form_planar_walls, n, index);
+        let halves = saved_for(form_half_walls, n, index);
+        let traced = if planar {
+            if halves || form.is_none() {
+                return Err(DocError::Invalid("Thicken has invalid saved source constructions".into()));
+            }
+            let (body, history) = crate::forms::build_planar_wall(&source.body, t, *symmetric)?;
+            let lineage = source.lineage.as_ref().and_then(|input| crate::lineage::Lineage::from_history(history, &[input, input]));
+            Traced { body, lineage, recipe: None }
+        } else if halves {
+            trace_half_walls(&source, t)?
+        } else {
+            // Half each way is an offset of an offset, which the kernel writes back only by a
+            // dense fit: with a second fit's patches that took over 25 minutes.
+            let (b, note) = if *symmetric {
+                (b, String::new())
+            } else {
+                let (b, _, note) = super::form_offset::for_offset(doc, vals, b, Vec::new())?;
+                (b, note)
+            };
+            let source = b.traced();
+            let thickened = kernel::thicken(&source.body, t, *symmetric).map_err(|e| kernel::failure::and_said(e, &note))?;
+            if refined_form && let Err(original) = qualify_refined_thicken(&thickened) {
+                if !*symmetric || form_half_walls.is_some() {
+                    return Err(original);
+                }
+                trace_half_walls(&source, t)
+                    .map_err(|fallback| DocError::Invalid(format!("{original}; could not join the two half walls ({fallback})")))?
+            } else {
+                Traced::step(thickened, &[&source])
+            }
+        };
+        if (planar || refined_form) && traced.lineage.is_none() {
+            return Err(DocError::Invalid("Thicken could not retain exact history from the Form".into()));
+        }
+        tools.push(traced);
+    }
+    if tools.is_empty() {
+        return Err(DocError::Invalid("pick the surfaces to thicken".into()));
+    }
+    Ok(tools)
 }

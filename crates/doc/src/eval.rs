@@ -25610,6 +25610,8 @@ fn feature_tools_with_constructor(
         }
         // A pattern's or mirror's copy of a Combine combines a copy of its tools.
         FeatureKind::Combine { .. } => combine_copy_tools(doc, vals, f, st),
+        // A pattern's or mirror's copy of a Thicken is the slab it made, before it was combined.
+        FeatureKind::Thicken { .. } => surface::thicken_tools(doc, vals, f, st, &mut None),
         // A pattern's or mirror's copy of a Surface Loft or a new Boundary Surface is a copy of the
         // sheet it builds.
         FeatureKind::SurfaceLoft { .. } | FeatureKind::SurfaceNetwork { operation: Operation::NewBody, .. } => surface_sheet_tools(doc, vals, f, st),
@@ -32692,13 +32694,18 @@ fn replay_planned(
             let separate = placements.iter().any(|p| !p.skipped.is_empty());
             let tools = if matches!(
                 src.kind,
-                FeatureKind::Form { .. } | FeatureKind::Combine { .. } | FeatureKind::SurfaceLoft { .. } | FeatureKind::SurfaceNetwork { .. }
+                FeatureKind::Form { .. }
+                    | FeatureKind::Combine { .. }
+                    | FeatureKind::SurfaceLoft { .. }
+                    | FeatureKind::SurfaceNetwork { .. }
+                    | FeatureKind::Thicken { .. }
             ) {
                 // The saved Form is its original tool, not the body after it was
                 // combined. A face used to cap/match it may already be consumed.
                 // A Combine that does not keep its tools has removed them.
                 // A Surface Loft's or a Boundary Surface's sheet is built again where it was
                 // built: a body whose edges it runs through may have changed since.
+                // A Thicken's surfaces are read where they were: a cut or join may have changed them since.
                 // The model as it was before the source ran.
                 let before = inputs.before(sources, src)?;
                 feature_tools_with_constructor(doc, vals, src, before, &mut None, ModelBody::traced, &mut Vec::new(), &mut None, !separate)?
@@ -34034,6 +34041,8 @@ fn copy_targets<'a>(doc: &Document, st: &ModelState, f: &'a Feature, src: &Featu
         FeatureKind::Combine { target, operation, .. } => {
             (if *operation == Operation::NewBody { Operation::Join } else { *operation }, vec![target.0.clone()])
         }
+        // A Thicken's copies join, cut or intersect its targets, or are new bodies, as the Thicken was.
+        FeatureKind::Thicken { operation, targets, .. } => (*operation, crate::plain(targets)),
         _ => feature_op(src),
     };
     let tf = src.kind.target_features();
