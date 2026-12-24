@@ -17,6 +17,8 @@
 //! - [`loops`]: what a filled sheet adds: a closed run's targets round
 //!   its loop, its anchor's constant `K` and the wrap pair's scaled column, and the bisector at a
 //!   kink of the loop.
+//! - [`spacing`]: where the cage beside the side takes its points along an edge, so its rows follow
+//!   the edge without turning back.
 //! - [`targets`]: the cross-derivative targets `T_0..T_k` of one side, one strip piece per curve
 //!   of the chain, with one value at every vertex where two pieces meet and whether a real fade
 //!   happened inside the side: planned up to the vertex values, and built once the corners are
@@ -38,6 +40,7 @@ pub mod chain;
 pub mod corner;
 pub mod field;
 pub mod loops;
+pub mod spacing;
 pub mod strip;
 pub mod targets;
 

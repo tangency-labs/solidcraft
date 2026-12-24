@@ -3,8 +3,8 @@
 //! orientation by the smaller sum of distances; the split points by arc length; which places are
 //! one, on a curve and on a side.
 
+use super::super::targets::curve_knots;
 use super::*;
-use crate::nurbs::knots::Side;
 
 /// The Euclidean point of `c` at `s`.
 fn point(c: &Curve, s: f64) -> Vec3 {
@@ -135,4 +135,68 @@ fn a_place_on_a_side_goes_on_the_line_beside_it() {
             assert_eq!(settled(&scaled(&places), &lines), scaled(&want));
         }
     }
+}
+
+/// A joint falls where the edge's speed along the side is continuous: pieces of a line on the
+/// parameters `d`, each covering `x`, run at `x / d`, so equal speeds make the widths as the `x`, in
+/// either direction and at every size. An edge whose pieces already run at one speed keeps the affine
+/// places bit for bit, a joint of speed 0 the affine map about it, and a place that is a line to
+/// rounding is the line.
+#[test]
+fn a_joint_falls_where_the_speed_is_continuous() {
+    // a cubic of straight pieces, each at a constant speed, `x` long over `d`
+    let edge = |pieces: &[(f64, f64)]| {
+        let (mut p, mut s) = (0.0, 0.0);
+        let mut pts = vec![CPoint::from_point(Vec3::ZERO)];
+        let mut knots = vec![0.0; 4];
+        for &(x, d) in pieces {
+            for i in 1..=3 {
+                pts.push(CPoint::from_point(Vec3::new(
+                    p + x * f64::from(i) / 3.0,
+                    0.0,
+                    0.0,
+                )));
+            }
+            (p, s) = (p + x, s + d);
+            knots.extend([s; 3]);
+        }
+        knots.push(s);
+        Curve::new(pts, 3, knots).unwrap()
+    };
+    for k in [0.1, 1.0, 1e3] {
+        let c = edge(&[(k, 1.0), (3.0 * k, 1.0), (4.0 * k, 0.5)]);
+        let up = joint_places(&c, &[1.0, 2.0], [0.0, 2.5], [0.0, 8.0], &[]).unwrap();
+        let down = joint_places(&c, &[2.0, 1.0], [2.5, 0.0], [0.0, 8.0], &[]).unwrap();
+        for (got, want) in [(up, [1.0, 4.0]), (down, [4.0, 7.0])] {
+            for (&(u, turns), want) in got.iter().zip(want) {
+                assert!(
+                    turns && (u - want).abs() <= 1e-13,
+                    "size {k}: {u}, not {want}"
+                );
+            }
+        }
+        let even = edge(&[(0.3 * k, 0.3), (0.7 * k, 0.7), (1.1 * k, 1.1)]);
+        let to = even.param_bounds().1;
+        let at = curve_knots(&even);
+        for (&s, got) in at
+            .iter()
+            .zip(joint_places(&even, &at, [0.0, to], [0.0, 5.0], &[]).unwrap())
+        {
+            assert_eq!(got, (s / to * 5.0, false), "size {k}");
+        }
+    }
+    let c = edge(&[(1.0, 1.0), (3.0, 1.0)]);
+    let beside = [0.0, 1.0 + 1e-15, 2.0, 4.0];
+    let placed = joint_places(&c, &[1.0], [0.0, 2.0], [0.0, 4.0], &beside).unwrap();
+    assert_eq!(placed, [(beside[1], true)]);
+    // off the line, it stays off it however thin the span: the speed would jump again
+    let off = [0.0, 1.0 + 1e-4, 2.0, 4.0];
+    let placed = joint_places(&c, &[1.0], [0.0, 2.0], [0.0, 4.0], &off).unwrap();
+    assert!((placed[0].0 - 1.0).abs() <= 1e-14, "{placed:?}");
+    let mut stopped = c.clone();
+    if let Some(p) = stopped.cpts_mut().get_mut(4) {
+        *p = CPoint::from_point(Vec3::new(1.0, 0.0, 0.0));
+    }
+    let placed = joint_places(&stopped, &[1.0], [0.0, 2.0], [0.0, 4.0], &[]).unwrap();
+    assert_eq!(placed, [(2.0, false)]);
 }

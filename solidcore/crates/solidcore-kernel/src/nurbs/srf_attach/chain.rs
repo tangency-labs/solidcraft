@@ -39,18 +39,43 @@
 //!   hull: positive weights). An edge's interval from a split whose cut was computed beside a joint
 //!   of the curve's arcs, or the image of a join of the sheet's charts, is such a place. Two
 //!   vertices further apart than the tolerance stay two.
-//! - **A place on the side** ([`settled`]) is a choice: a chain vertex or a joint may meet the side
-//!   anywhere, since each stretch between two of them is an affine change of parameter of its
-//!   curve and the faces hold the curve exactly whatever the split; a fade may end anywhere. So
-//!   such a place goes on the nearest line of the side's grid where it lies within a fixed
-//!   fraction of the grid's span of it ([`SETTLE`]). That moves no point of the model or of the
-//!   side's curve, and as a fraction of the span it does the same to a part and to its scaled copy.
+//! - **A place on the side** ([`settled`]) is a choice: a chain vertex may meet the side anywhere,
+//!   since each stretch between two of them is a change of parameter of its curve and the faces hold
+//!   the curve exactly whatever the split; a fade may end anywhere. So such a place goes on the
+//!   nearest line of the side's grid where it lies within a fixed fraction of the grid's span of it
+//!   ([`SETTLE`]). That moves no point of the model or of the side's curve, and as a fraction of the
+//!   span it does the same to a part and to its scaled copy.
+//! - **A joint inside an edge** ([`joint_places`]) has one place where the edge's speed does not
+//!   jump, and moved off it by a part `δ` of a stretch of the side, the speed jumps by about `δ`
+//!   and the sheet creases by a part of that. So it goes on a line only where the two are one to what
+//!   the sheet is checked and offset with: within [`ONE_PLACE`] of the line's shorter span, or with
+//!   no more of the edge between them than [`ONE_POINT`]. A joint further off keeps its place, and
+//!   the faces a span as thin as that: a joint cuts no face, and such spans thicken.
 //!
 //! **Where the vertices fall** ([`split_points`]): proportional to arc length along the side's
 //! range, each edge then an affine change of parameter of its piece, and then settled on the
 //! grid's lines (above). The lengths need only be close: the faces are exact whatever the split.
 //! With stops ([`split_points_pinned`]) some vertices are pinned to given
 //! parameters of the side and arc length is proportional between consecutive stops.
+//!
+//! **Where the joints fall** ([`joint_places`]): inside an edge, where its speed `|dE/du|` along the
+//! side is continuous. The strip's rows `T_j` are built from the edge and the rows behind them are
+//! the cage's, smooth along the side: a jump of the edge's speed at a joint leaves the surface's
+//! normal continuous at the edge and far from it and not in between. With `E` the edge in its own
+//! parameter `s`, `d_i` the lengths of its stretches between joints and `w_i` their widths on the
+//! side, the speed on stretch `i` is `|E'| d_i / w_i`, so
+//!
+//! ```text
+//! w_(i+1) / w_i = (d_(i+1) |E'(s_i+)|) / (d_i |E'(s_i-)|),   sum of the w_i = the edge's range.
+//! ```
+//!
+//! That has one solution, all widths positive, and a part and its scaled copy have the same. The
+//! speed is of the point, not of its homogeneous form, whose factor the strip carries (`strip`, One
+//! homogeneous factor). Where the edge is `C1` in `s` the ratio is `d_(i+1) / d_i`, the affine map of
+//! the whole edge. The rule reads speeds only, so it holds at a corner of the edge too. At a joint
+//! where a speed is 0 no widths make the speeds one, and the map stays affine there. Then the joint
+//! goes on the grid's line it is one place with, by a far smaller measure than a vertex (Places
+//! that are one, above): moved further, the speed would jump again.
 //!
 //! **Which way a side runs round a closed chain** ([`runs_with_cycle`]): a
 //! closed chain has no ends to pair, its start being the side's anchor; the chain's points at
@@ -92,12 +117,15 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests
 
 use crate::error::{Result, SolidError};
+use crate::geom::tol::ZONE_TOL_3D;
 use crate::math::{det, Vec3};
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::crv_geom::ToleranceKind;
 use crate::nurbs::geom::Interval;
-use crate::nurbs::math::{CPoint, NOW, NOZ};
+use crate::nurbs::knots::Side;
+use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
 
+use super::field::ops;
 use super::strip::KNOT_REACH;
 
 const OP: &str = "nurbs::srf_attach::chain";
@@ -106,11 +134,20 @@ const OP: &str = "nurbs::srf_attach::chain";
 /// further round its conic.
 pub const MAX_ARCS: usize = 8;
 
-/// The part of a grid span within which a place on a side that may lie anywhere is put on the
-/// grid's line ([`settled`]). It bounds two things from either side: a place left off the line cuts
-/// no face or span narrower than this part of the grid's own, and a place moved changes the
+/// The part of a grid span within which a place on a side that may lie anywhere (a chain's vertex)
+/// is put on the grid's line ([`settled`]). It bounds two things from either side: a place left off
+/// the line cuts no face narrower than this part of the grid's own, and a place moved changes the
 /// parameter's speed along its stretch by at most this part of a span over the stretch's length.
 pub const SETTLE: f64 = 1.0 / 64.0;
+
+/// The part of a grid span within which a joint or a knot of an edge is one place with a line
+/// ([`joint_places`]).
+pub const ONE_PLACE: f64 = 1e-6;
+
+/// The distance below which the kernel's checks take two control points for one (a curve's or a
+/// surface's internal pole): so much of an edge between a joint and a line, or less, is no span
+/// ([`joint_places`]).
+pub const ONE_POINT: f64 = ZONE_TOL_3D / 10.0;
 
 /// The relative accuracy the chain's arc lengths are integrated to ([`split_points`]): the
 /// split points need only be close, since the faces are exact whatever the split.
@@ -247,30 +284,40 @@ pub fn onto_knot(c: &Curve, s: f64, tol: f64) -> Result<f64> {
     let above = inner().filter(|&k| k > s).reduce(f64::min);
     let mut best: Option<(f64, f64)> = None;
     for k in [below, above].into_iter().flatten() {
-        let at_start = k > s;
-        let segment = if at_start {
-            c.extract_seg(s, k)?
-        } else {
-            c.extract_seg(k, s)?
-        };
-        let pts = segment.cpts();
-        let end = if at_start { pts.first() } else { pts.last() };
-        let Some(o) = end.copied().and_then(euclidean) else {
-            continue;
-        };
-        let mut reach = Some(0.0f64);
-        for &p in pts {
-            reach = match (reach, euclidean(p)) {
-                (Some(r), Some(q)) => Some(r.max((q - o).length())),
-                _ => None,
-            };
-        }
+        let reach = segment_reach(c, s, k)?;
         let nearer = |r: &f64| *r <= tol && best.is_none_or(|(b, _)| *r < b);
         if let Some(r) = reach.filter(nearer) {
             best = Some((r, k));
         }
     }
     Ok(best.map_or(s, |(_, k)| k))
+}
+
+/// How far the segment of `c` between `s` and `k` reaches from its point at `s`: the largest distance
+/// of its control points from it, which bounds the curve's by the convex hull. `None` where a control
+/// point has no place.
+///
+/// Refused: the segment's extraction's own refusals.
+fn segment_reach(c: &Curve, s: f64, k: f64) -> Result<Option<f64>> {
+    let at_start = k > s;
+    let segment = if at_start {
+        c.extract_seg(s, k)?
+    } else {
+        c.extract_seg(k, s)?
+    };
+    let pts = segment.cpts();
+    let end = if at_start { pts.first() } else { pts.last() };
+    let Some(o) = end.copied().and_then(euclidean) else {
+        return Ok(None);
+    };
+    let mut reach = Some(0.0f64);
+    for &p in pts {
+        reach = match (reach, euclidean(p)) {
+            (Some(r), Some(q)) => Some(r.max((q - o).length())),
+            _ => None,
+        };
+    }
+    Ok(reach)
 }
 
 /// The interval `range` of `c` with each end moved onto the knot of `c` it is one point with
@@ -305,6 +352,18 @@ pub fn settled_range(c: &Curve, [a, b]: [f64; 2], tol: f64) -> Result<[f64; 2]> 
 #[must_use]
 pub fn settled(places: &[f64], lines: &[f64]) -> Vec<f64> {
     let mut out = places.to_vec();
+    for (k, line, _) in beside(places, lines) {
+        if let Some(slot) = out.get_mut(k) {
+            *slot = line;
+        }
+    }
+    out
+}
+
+/// The inner places that lie beside a line ([`settled`]): each by its index, with the line and the
+/// shorter of the line's two spans.
+fn beside(places: &[f64], lines: &[f64]) -> Vec<(usize, f64, f64)> {
+    let mut out = Vec::new();
     let (Some(&lo), Some(&hi)) = (places.first(), places.last()) else {
         return out;
     };
@@ -314,15 +373,14 @@ pub fn settled(places: &[f64], lines: &[f64]) -> Vec<f64> {
         if !(lo < *line && *line < hi) {
             continue;
         }
-        let reach = SETTLE * (line - before).min(after - line);
+        let span = (line - before).min(after - line);
         let near = places
             .iter()
             .enumerate()
-            .filter(|&(k, x)| k > 0 && k < last && (x - line).abs() <= reach)
-            .min_by(|(_, a), (_, b)| (*a - line).abs().total_cmp(&(*b - line).abs()))
-            .map(|(k, _)| k);
-        if let Some(slot) = near.and_then(|k| out.get_mut(k)) {
-            *slot = *line;
+            .filter(|&(k, x)| k > 0 && k < last && (x - line).abs() <= SETTLE * span)
+            .min_by(|(_, a), (_, b)| (*a - line).abs().total_cmp(&(*b - line).abs()));
+        if let Some((k, _)) = near {
+            out.push((k, *line, span));
         }
     }
     out
@@ -350,6 +408,183 @@ pub fn runs_with_chain(side: [Vec3; 2], chain: [Vec3; 2]) -> bool {
     let [c0, c1] = chain;
     let d = |a: Vec3, b: Vec3| (a - b).length();
     d(p0, c0) + d(p1, c1) <= d(p0, c1) + d(p1, c0)
+}
+
+/// Where the inner knots `at` of the curve `c` meet the side, the curve's stretch `[from, to]` on the
+/// side's `range` (module notes, Where the joints fall): each with whether the affine map between
+/// curve and side changes there. `at` runs from `from` to `to`, up or down the curve's parameter as
+/// the side does. A place that is one with a line of `lines` is that line.
+///
+/// Refused: a range or a stretch that is empty or not finite, and a curve that cannot be evaluated
+/// or measured.
+pub fn joint_places(
+    c: &Curve,
+    at: &[f64],
+    [from, to]: [f64; 2],
+    [lo, hi]: [f64; 2],
+    lines: &[f64],
+) -> Result<Vec<(f64, bool)>> {
+    if !(lo < hi && (hi - lo).is_finite() && from != to && (to - from).is_finite()) {
+        return Err(invalid("an empty or unbounded stretch of a side"));
+    }
+    let mut knots = vec![from];
+    knots.extend(at);
+    knots.push(to);
+    // the curve's places by one affine map between every two of `turns`
+    let through = |turns: &[(f64, f64)]| -> Vec<f64> {
+        let mut out = vec![lo];
+        for &s in at {
+            let after = turns.partition_point(|&(x, _)| (x < s) == (from < to) && x != s);
+            let end = |i: usize| turns.get(i).copied().unwrap_or((to, hi));
+            let (s0, u0) = after.checked_sub(1).map_or((from, lo), end);
+            let (s1, u1) = end(after);
+            out.push(if s == s1 {
+                u1
+            } else {
+                (u0 + (s - s0) / (s1 - s0) * (u1 - u0)).max(u0).min(u1)
+            });
+        }
+        out.push(hi);
+        out
+    };
+    let turns = speed_turns(c, at, [from, to], [lo, hi])?;
+    let mut places = through(&turns);
+    let mapped = places.clone();
+    for (k, line, span) in beside(&mapped, lines) {
+        if one_place(c, &knots, &mapped, k, line, span)? {
+            if let Some(slot) = places.get_mut(k) {
+                *slot = line;
+            }
+        }
+    }
+    let rounding = KNOT_REACH * (lo.abs() + hi.abs());
+    let changes = |s: f64| turns.iter().any(|&(x, _)| x == s);
+    Ok(at
+        .iter()
+        .zip(places.into_iter().zip(mapped).skip(1))
+        .map(|(&s, (u, was))| (u, changes(s) || (u - was).abs() > rounding))
+        .collect())
+}
+
+/// Whether the place `k` of `places`, those of `knots` on a side, is one with the line `line` beside
+/// it, whose shorter span is `span` (module notes, Where the joints fall): within [`ONE_PLACE`] of
+/// that span, or with no more of the curve between the two than the kernel takes for one point.
+fn one_place(
+    c: &Curve,
+    knots: &[f64],
+    places: &[f64],
+    k: usize,
+    line: f64,
+    span: f64,
+) -> Result<bool> {
+    let next = if places.get(k).is_some_and(|&u| line < u) {
+        k.checked_sub(1)
+    } else {
+        k.checked_add(1)
+    };
+    let (Some(&u), Some(&s)) = (places.get(k), knots.get(k)) else {
+        return Ok(false);
+    };
+    if (line - u).abs() <= ONE_PLACE * span {
+        return Ok(true);
+    }
+    let Some((&v, &t)) = next.and_then(|n| places.get(n).zip(knots.get(n))) else {
+        return Ok(false);
+    };
+    // a place next to it nearer than the line: the line lies past that one
+    if !((v - u).abs() > (line - u).abs()) {
+        return Ok(false);
+    }
+    let on_line = s + (line - u) / (v - u) * (t - s);
+    if on_line == s {
+        return Ok(true);
+    }
+    Ok(segment_reach(c, s, on_line)?.is_some_and(|r| r <= ONE_POINT))
+}
+
+/// The knots of `at` where the speed of `c` jumps, each with the place on `[lo, hi]` that makes it
+/// continuous (module notes, Where the joints fall). None where the speeds lie so far apart that
+/// two of those places would be one number: the map then stays affine, as at a speed of 0.
+fn speed_turns(
+    c: &Curve,
+    at: &[f64],
+    [from, to]: [f64; 2],
+    [lo, hi]: [f64; 2],
+) -> Result<Vec<(f64, f64)>> {
+    // each jump with the side's part before it, up to a factor
+    let mut jumps: Vec<(f64, f64)> = Vec::new();
+    let (mut start, mut rate, mut run) = (from, 1.0, 0.0);
+    for &s in at {
+        let jump = speed_jump(c, s, from < to)?;
+        if jump != 1.0 {
+            run += (s - start).abs() * rate;
+            jumps.push((s, run));
+            start = s;
+            rate *= jump;
+        }
+    }
+    let whole = run + (to - start).abs() * rate;
+    let turns: Vec<(f64, f64)> = jumps
+        .into_iter()
+        .map(|(s, run)| (s, lo + (hi - lo) * (run / whole)))
+        .collect();
+    let mut before = lo;
+    let apart = turns
+        .iter()
+        .map(|t| t.1)
+        .chain([hi])
+        .all(|u| u > std::mem::replace(&mut before, u));
+    Ok(if apart { turns } else { Vec::new() })
+}
+
+/// How many times as fast `c` leaves its knot `s` as it reaches it, along its parameter or
+/// (`forward` false) against it: exactly 1 at a smooth knot and where the two speeds are one to
+/// their rounding, and where one of them is 0 or not finite, as no change of parameter joins those.
+///
+/// A speed is `p |P_1 - P_0| / h` of the two control points at the knot (for a rational curve
+/// times their weights over the joint's), `h` the span there. So it is known to `γ_n` times
+/// `p (|P_0| + |P_1|) / h`, plus its own size times `|s| / h` for the span's rounding.
+fn speed_jump(c: &Curve, s: f64, forward: bool) -> Result<f64> {
+    let (p, knots) = (c.degree(), c.knots());
+    let below = knots.iter().take_while(|&&k| k < s).count();
+    let copies = knots.iter().filter(|&&k| k == s).count();
+    if copies < p {
+        return Ok(1.0);
+    }
+    let speed = |side: Side| -> Result<f64> {
+        let d = c.derivs(s, side, 1)?;
+        Ok(d.get(1).map_or(0.0, |v| v.length()))
+    };
+    let (before, after) = (speed(Side::Right)?, speed(Side::Left)?);
+    if !(before > 0.0 && after > 0.0 && (after / before).is_normal()) {
+        return Ok(1.0);
+    }
+    let (Some(k0), Some(k1)) = (
+        below.checked_sub(1).and_then(|i| knots.get(i)),
+        knots.get(below + copies),
+    ) else {
+        return Ok(1.0);
+    };
+    // the control points at the knot: its own, `below - 1`, and the ones beside it
+    let near = c.cpts().iter().skip(below.saturating_sub(2)).take(4);
+    let (mut reach, mut most, mut least) = (0.0f64, 0.0f64, f64::INFINITY);
+    for &q in near {
+        let w = if q.w == NOW { 1.0 } else { q.w };
+        let at = euclidean(q).ok_or_else(|| invalid("a curve whose weights are not positive"))?;
+        reach = reach.max(at.length());
+        (most, least) = (most.max(w), least.min(w));
+    }
+    let size = 2.0 * p as f64 * reach * most / least;
+    let known = |v: f64, h: f64| (size + v * s.abs()) / h;
+    let bound = gamma(ops(p, 0, 1)) * (known(before, s - k0) + known(after, k1 - s));
+    if (after - before).abs() <= bound {
+        return Ok(1.0);
+    }
+    Ok(if forward {
+        after / before
+    } else {
+        before / after
+    })
 }
 
 /// The side's parameters at the chain's vertices, its ends included (`curves.len() + 1`

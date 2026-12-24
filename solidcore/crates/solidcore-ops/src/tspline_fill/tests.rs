@@ -1571,9 +1571,11 @@ fn a_fill_that_turns_over_tells_it() {
 ///   second derivative enters the sheet's curvature once and everything else the sheet is made of is
 ///   smoother, so the largest curvatures of the two fills differ by no more than the two rims'
 ///   `32 τ / h²`, `h` each rim's shortest piece: under 0.1 in all here.
-/// - **Height.** A joint beside a line of the grid meets the side on it, moved by at most
-///   `chain::SETTLE`, a 64th of a span, and the sheet with it along itself: by no more than a 64th of
-///   the window's depth below the tube's top, 20, in height.
+/// - **Height.** A vertex of the rim that lies within `chain::SETTLE`, a 64th of a span, of a line of
+///   the grid meets the side on it, and so nearly the same place in the copy may not: the sheet moves
+///   along itself by no more than a 64th of the window's depth below the tube's top, 20, in height.
+///   (The joints inside an edge keep their places. No vertex here lies that near a line, and the
+///   heights agree to 2e-4.)
 ///
 /// Before, what the rim's vertices bring was taken to 0 over the rim's first piece, shorter in the
 /// larger part: the stadium bent to 0.19 where the part as drawn bent to 12 at 3 spans, and to 1.4

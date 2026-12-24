@@ -27,6 +27,7 @@ use crate::body::make_box;
 use crate::sweep::{extrude, Curve as Profile, DraftCorner};
 use solidcore::kernel::Kernel;
 use solidcore::math::det;
+use solidcore::nurbs::math::gamma;
 use solidcore::nurbs::srf_attach::strip::surface_from_nurbs;
 use solidcore::offset::construction::sheets::certified_offset;
 use solidcore_nurbs::spline::HPoint;
@@ -3681,15 +3682,108 @@ fn attached_beside(
     Ok((attached_sheet(&cage, &[tie])?, rec.tolerance))
 }
 
+/// A wall `k` long on one edge of two cubics that meet tangent at `(k / 3, 0)`, each on a unit of
+/// the edge's parameter, the second leaving the joint `ratio` times as fast as the first reaches it;
+/// and a flat cage of `spans` spans attached under it at `order`.
+fn attached_to_two_cubics(k: f64, ratio: f64, spans: usize, order: usize) -> Result<AttachedSheet> {
+    let h = 0.1;
+    let joint = 1.0 / 3.0;
+    let points = [
+        [0.0, 0.1],
+        [0.1, 0.02],
+        [joint - h, 0.0],
+        [joint, 0.0],
+        [joint + ratio * h, 0.0],
+        [0.8, 0.05],
+        [1.0, 0.15],
+    ]
+    .map(|[x, y]| [x * k, y * k, 0.0, 1.0])
+    .to_vec();
+    let (a, b) = ([0.0, 0.1 * k, 0.0], [k, 0.15 * k, 0.0]);
+    let wall = extrude(
+        &[Profile::Nurbs {
+            degree: 3,
+            points,
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0],
+        }],
+        [0.0, 0.0, 1.0],
+        0.4 * k,
+        0.0,
+        DraftCorner::Round,
+        false,
+    )?;
+    let rec = wall.to_record()?.0;
+    let cage = TSpline::flat_cage([k, 0.4 * k], [spans, 3], 3).unwrap();
+    let points: Vec<solidcore_record::Vec3> = cage
+        .points()
+        .iter()
+        .map(|p| solidcore_record::Vec3::new(p.x, 0.05 * k, p.y - 0.5 * k))
+        .collect();
+    let cage = TSpline::new(cage.mesh().clone(), cage.degree(), &points, &cage.weights()).unwrap();
+    let tie = Tie {
+        side: Side::T1,
+        order,
+        target: &rec,
+        chain: vec![edge_between(&rec, a, b)],
+        pins: Vec::new(),
+    };
+    attached_sheet(&cage, &[tie])
+}
+
+/// One edge of two cubics whose speeds jump at their tangent joint, 1 to 3 as a loft through two
+/// curves of unequal length gives it: the sheet's normal is continuous there at every depth of the
+/// strip, and the joint lies where the speed is continuous, at `spans / (1 + ratio)` of the side, at
+/// every size of the part: between two lines, on one, and a hundredth of a span beside one. With the
+/// joint at the edge's middle parameter the normal jumped by up to 0.33 degrees inside the strip.
+///
+/// The bound: a derivative on a span `h` of a coordinate up to `k` is known to `γ_n p k / h`, with
+/// `h` the thinnest span there, over its own size, about `k / spans`; two of them make a normal, and
+/// two normals the jump.
+#[test]
+fn two_tangent_cubics_leave_no_crease_at_their_joint() {
+    crate::test_corpus::rig_fixes();
+    for (ratio, spans, thinnest) in [(3.0, 5, 0.25), (3.0, 4, 1.0), (4.0 / 1.01 - 1.0, 4, 0.01)] {
+        for order in 0..=2 {
+            for k in [0.1, 1.0, 10.0] {
+                let name = format!("{ratio} times as fast, {spans} spans, G{order}, size {k}");
+                let sheet = attached_to_two_cubics(k, ratio, spans, order).unwrap();
+                let want = spans as f64 / (1.0 + ratio);
+                let mut found = false;
+                for f in &sheet.faces {
+                    let net = face_net(f);
+                    let (u, p) = (net.u_knots(), net.p());
+                    found |= u
+                        .windows(p)
+                        .any(|w| w[0] == w[p - 1] && (w[0] - want).abs() < 1e-12);
+                    let bound = 4.0 * gamma(64) * (p * spans) as f64 / thinnest;
+                    let jump = joint_normal_jump(f);
+                    assert!(jump <= bound, "{name}: a crease of {jump}, over {bound}");
+                }
+                assert!(found, "{name}: no joint at {want}");
+            }
+        }
+    }
+}
+
 /// Two places that are one point, or lie closer than any span of the grid is meant to be, reach the
 /// sheet as one place, at every size of the part and wherever it stands. A chain's vertex between
 /// two lines or a line and an arc, and the smooth knot of a spline edge, lie on the middle line of
 /// the grid or 1e-9 to 1e-2 mm past it, on parts of 1 to 500 mm: the sheet builds and holds its
-/// order, no face has a span narrower than the 64th of a grid span within which a place is put on
-/// the line (`chain::SETTLE`), and the parts one offset leaves on the line all have the same faces.
-/// Such spans built, and were refused only when the sheet was thickened ("cannot be extended past
+/// order, and the parts one offset leaves on the line all have the same faces.
+///
+/// Spans too thin built, and were refused only when the sheet was thickened ("cannot be extended past
 /// its edges", "not proved regular", repeated control points), so one case of each kind and
-/// failure is thickened too.
+/// failure is thickened too. How thin a span may be:
+/// - **Beside a chain's vertex**, a 64th of a grid span: a vertex may meet the side anywhere, so it is
+///   put on a line nearer than that (`chain::SETTLE`).
+/// - **Beside a knot**, a joint of the edge with one place where its speed is continuous
+///   (`chain::joint_places`): moved to a line a part `δ` of a span away, the sheet creases by a part
+///   of `δ`. So the knot is on the line only where the two are one point, and a span left beside it is
+///   wider than both limits of that: `chain::ONE_PLACE` of a grid span (every grid span is 1 here),
+///   and `chain::ONE_POINT` of the edge. Below the first a second derivative over the span, known to
+///   `γ_n / h²`, is no longer known to the seam's own bounds; below the second the body's checks take
+///   its control points for one, and it cannot be offset. On these parts, `k / 4` of edge to a span,
+///   1e-9 mm beside is the line and 1e-4 mm is not.
 #[test]
 fn a_place_beside_a_grid_line_is_on_it_at_every_size() {
     crate::test_corpus::rig_fixes();
@@ -3719,13 +3813,26 @@ fn a_place_beside_a_grid_line_is_on_it_at_every_size() {
                     let mut spans = Vec::new();
                     for f in &sheet.faces {
                         let net = face_net(f);
-                        for knots in [net.u_knots(), net.v_knots()] {
-                            spans.extend(
-                                knots
-                                    .windows(2)
-                                    .map(|w| w[1] - w[0])
-                                    .filter(|&h| h > 0.0 && h < chain::SETTLE * (1.0 - 1e-9)),
-                            );
+                        // the edge over a span along it, on the side's edge of the face
+                        let edge = |w: &[f64]| {
+                            let at = |u, side| {
+                                net.derivs(u, f.rect[1][1], side, Span::Right, false, 0, 0)
+                                    .unwrap()[0][0]
+                            };
+                            (at(w[1], Span::Right) - at(w[0], Span::Left)).length()
+                        };
+                        for (along, knots) in [(true, net.u_knots()), (false, net.v_knots())] {
+                            spans.extend(knots.windows(2).filter_map(|w| {
+                                let h = w[1] - w[0];
+                                let thin = if along && matches!(beside, Beside::Knot) {
+                                    // the edge's length to the rounding of the part's coordinates
+                                    h <= chain::ONE_PLACE
+                                        || edge(w) <= chain::ONE_POINT - 1e-12 * k.max(1e3)
+                                } else {
+                                    h < chain::SETTLE * (1.0 - 1e-9)
+                                };
+                                (h > 0.0 && thin).then_some(h)
+                            }));
                         }
                     }
                     if !holds || !spans.is_empty() {
