@@ -2414,10 +2414,18 @@ pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
     )
 }
 
-/// Not upstream (#34987): whether a body of box radius `radius` is smaller than the distance
-/// `1e-4 (1 + radius)` along a ray within which upstream takes hits for one.
-pub(crate) fn is_within_a_tie(radius: f64) -> bool {
-    radius < EFF_ZERO_SQRT * 100.0 * (1.0 + radius)
+/// The distance along a ray within which two hits on a body of box radius `radius` count as
+/// one: upstream's `1e-4 (1 + radius)`. Not upstream (#34987): never more than a hundredth of
+/// the radius. In a cone's tip 3e-5 wide the hits on the far side tied with the nearest one,
+/// and a vertex there gave the region behind it.
+fn hit_tie(radius: f64) -> f64 {
+    (EFF_ZERO_SQRT * 100.0 * (1.0 + radius)).min(0.01 * radius)
+}
+
+/// Not upstream (#34987): whether a body of box radius `radius` is so small (about 0.01) that
+/// upstream's tie of its ray hits is too wide for it ([`hit_tie`]).
+pub(crate) fn is_tiny(radius: f64) -> bool {
+    0.01 * radius < EFF_ZERO_SQRT * 100.0 * (1.0 + radius)
 }
 
 fn ray_fire_split_vote<'e>(
@@ -2476,14 +2484,7 @@ fn ray_fire_split_vote<'e>(
 
     // check all solutions to find closest one with lowest dimensional object
     let mut best = *first;
-    // Not upstream (#34987): in a body smaller than the tie, a cone's tip 3e-5 wide, the hits
-    // on its far side tied with the nearest one, and a vertex there gave the region behind it.
-    // Such a body's hits are told apart to the same share of its own radius.
-    let scaled_zero = if is_within_a_tie(radius) {
-        EFF_ZERO_SQRT * 100.0 * radius
-    } else {
-        EFF_ZERO_SQRT * 100.0 * (1.0 + radius)
-    };
+    let scaled_zero = hit_tie(radius);
     let mut min_distance = best.start.solution_value;
     for ii in 1..solutions.len() {
         let this = *solutions.get(ii).ok_or(null_deref("solution index"))?;

@@ -24,8 +24,8 @@
 //! errors that have no upstream status (unported, stale id, pending preparation, any
 //! port invariant such as B-rep cache owner/handle resolution) instead of treating them
 //! as a missed ray; so does its `SmBrep::RayFire` fallback.
-//! Not upstream (#34987): a body smaller than the distance within which ray hits tie is asked
-//! by rays at points inside its faces first ([`exterior_of_a_tiny_body`]).
+//! Not upstream (#34987): a body under about 0.01 across, too small for upstream's tie of ray
+//! hits, is asked by rays at points inside its faces first ([`exterior_of_a_tiny_body`]).
 //! Part 1's `add_*_record` appends a face, edge or vertex to its owning list at
 //! allocation; native `PostInsert`s later, with no same-kind allocation in between,
 //! so the list order matches, but a record allocated before a dependency error stays
@@ -206,7 +206,8 @@ pub fn find_infinite_region(
             }
         }
         if shell_to_test.is_none()
-            && crate::topology::brep::p2::is_within_a_tie(bounds.sphere_bound().radius)
+            && supplied_box.is_none()
+            && crate::topology::brep::p2::is_tiny(bounds.sphere_bound().radius)
         {
             if let Some(region) = exterior_of_a_tiny_body(k, b, query, &bounds)? {
                 return Ok(Some(region));
@@ -3978,7 +3979,7 @@ mod tests {
             let query = BrepQuery::of_brep(&b);
             let bounds =
                 qbrep::calculate_bounding_box(&k, &mut b, BoundingBoxOptions::default()).unwrap();
-            assert!(crate::topology::brep::p2::is_within_a_tie(
+            assert!(crate::topology::brep::p2::is_tiny(
                 bounds.sphere_bound().radius
             ));
             assert_eq!(
@@ -3992,7 +3993,7 @@ mod tests {
                 "{at:?}"
             );
         }
-        assert!(!crate::topology::brep::p2::is_within_a_tie(1e-3));
+        assert!(!crate::topology::brep::p2::is_tiny(0.1));
     }
 
     /// A UV trim curve that cannot be split does not leave the edge split half done
