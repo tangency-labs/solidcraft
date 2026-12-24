@@ -4982,8 +4982,13 @@ fn a_variable_round_of_a_closed_edge_whose_law_turns_where_it_closes_is_refused(
     let before = b.to_record().unwrap().0;
     // the round's own failure is kept as the cause, a failure with no reason of its own
     match fillet_variable_from(&b, e, start, 1, &middle, &[1.0, 2.0, 1.0]) {
-        Err(Error::LawCornerWhereItCloses { edge, cause }) => {
+        Err(Error::LawCornerWhereItCloses {
+            edge,
+            cause,
+            turned,
+        }) => {
             assert_eq!(edge, e);
+            assert_eq!(turned, None, "a rim that is no circle is not turned");
             assert!(
                 cause.is_generic_kernel_failure()
                     || matches!(
@@ -5080,7 +5085,7 @@ fn vertices_on_ring(b: &Body, r: f64) -> Vec<Vec3> {
 struct Rim<'a> {
     made: &'a dyn Fn() -> Body,
     /// The rim's radius and height.
-    rim: f64,
+    radius: f64,
     z: f64,
     /// The radius of the wall's other rim, at z = 0.
     far: f64,
@@ -5108,7 +5113,7 @@ struct Rim<'a> {
 fn a_round_turning_where_the_rim_closes(body: &Rim<'_>, [lo, hi]: [f64; 2]) {
     let &Rim {
         made,
-        rim,
+        radius: rim,
         z,
         far,
         wall,
@@ -5190,7 +5195,7 @@ fn a_variable_round_of_a_rim_whose_law_turns_where_it_closes_builds() {
     let cylinder = || make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
     let body = Rim {
         made: &cylinder,
-        rim: 20.0,
+        radius: 20.0,
         z: 60.0,
         far: 20.0,
         wall: Some(PI / 2.0),
@@ -5211,7 +5216,7 @@ fn a_variable_round_of_a_cone_rim_whose_law_turns_where_it_closes_builds() {
     all_fixes();
     let body = Rim {
         made: &|| make_cone([0.0; 3], 25.0, 10.0, 50.0).unwrap(),
-        rim: 10.0,
+        radius: 10.0,
         z: 50.0,
         far: 25.0,
         wall: Some(PI - det::atan2(50.0, 15.0)),
@@ -5233,7 +5238,7 @@ fn a_variable_round_of_a_half_torus_inner_rim_whose_law_turns_where_it_closes_bu
     all_fixes();
     let body = Rim {
         made: &half_torus,
-        rim: 22.0,
+        radius: 22.0,
         z: 0.0,
         far: 38.0,
         wall: None,
@@ -5247,7 +5252,7 @@ fn a_variable_round_of_a_half_torus_outer_rim_whose_law_turns_where_it_closes_bu
     all_fixes();
     let body = Rim {
         made: &half_torus,
-        rim: 38.0,
+        radius: 38.0,
         z: 0.0,
         far: 22.0,
         wall: None,
@@ -5255,33 +5260,25 @@ fn a_variable_round_of_a_half_torus_outer_rim_whose_law_turns_where_it_closes_bu
     a_round_turning_where_the_rim_closes(&body, [1.1, 2.2]);
 }
 
-/// A radius law smooth inside a rim that turns only where the rim closes builds too, from
-/// opposite its vertex: the parabola 2 + 2 u (1 - u) (control radii 2, 3, 2), 2 at the vertex and
-/// 2.5 opposite, on a cylinder's rim. Its volume lies between the constant rounds' of 2 and 2.5
-/// (by [`off_the_rim`]), and the round's edge on the top runs 2 from the rim at the vertex and 2.5
-/// opposite. It was a body that is not a solid, refused.
+/// A radius law smooth inside a rim that turns only where the rim closes is refused, as before, and
+/// the body left as it was: the parabola 2 + 2 u (1 - u) (control radii 2, 3, 2), 2 at the vertex
+/// and 2.5 opposite, on a cylinder's rim. It runs along the rim's length. Read on from another
+/// place it has a corner inside the edge, and such a law runs in the edge's parameter, four
+/// rational quarter arcs. Where that parameter is 1/16, a quarter along the first arc, the arc's
+/// point is ((1 - t)^2 + a, t^2 + a), a = sqrt(2) t (1 - t), t = 1/4, by a common factor: 21.60
+/// degrees round, a share of 0.0600 of the rim. The law has 2.1128 there, and the parameter would
+/// give 2.1172, a round that was not asked for.
 #[test]
-fn a_smooth_law_that_turns_only_where_a_rim_closes_builds() {
+fn a_smooth_law_that_turns_only_where_a_rim_closes_is_refused() {
     all_fixes();
     let b = make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
-    let whole = volume(&b);
+    let before = b.to_record().unwrap().0;
     let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-    rim_round(&b, [0.0, -20.0, 60.0], &knots, &[2.0, 3.0, 2.0]).unwrap();
-    assert!(b.check(CheckLevel::All).unwrap().is_valid());
-    assert_eq!(b.solid_count().unwrap(), 1);
-    let constant = |r: f64| whole - off_the_rim(20.0, PI / 2.0, r * r, r * r * r);
-    let v = volume(&b);
-    assert!(constant(2.5) < v && v < constant(2.0), "{v}");
-    let (k, brep) = kernel_copy(&b);
-    for p in [Vec3::new(18.0, 0.0, 60.0), Vec3::new(-17.5, 0.0, 60.0)] {
-        let off = brep
-            .edge_list()
-            .iter()
-            .map(|&e| edge_closest_point(&k, &brep, e, p).unwrap())
-            .map(|near| near.closest.distance)
-            .fold(f64::INFINITY, f64::min);
-        assert!(off < 1e-4, "no edge at {p:?}, {off} off");
+    match rim_round(&b, [0.0, -20.0, 60.0], &knots, &[2.0, 3.0, 2.0]) {
+        Err(Error::LawCornerWhereItCloses { turned, .. }) => assert_eq!(turned, None),
+        other => panic!("{other:?}"),
     }
+    assert_eq!(b.to_record().unwrap().0, before);
 }
 
 /// A variable round of the rim of a spline plate with a boss at its tip, 0.28 to 0.56 and back

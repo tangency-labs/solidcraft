@@ -590,6 +590,9 @@ pub enum Error {
         edge: usize,
         /// The round's own failure, which this is given in place of.
         cause: Box<Error>,
+        /// Why the round did not build from another place on the rim either, `None` where it was
+        /// not tried there. The message leaves it out.
+        turned: Option<Box<Error>>,
     },
     /// A round too small to change the part or to build (the kernel's
     /// `BlendRefusal::RoundTooSmall`): it lies within the edge's tolerance of the edge, or is
@@ -2213,7 +2216,7 @@ impl std::fmt::Display for Error {
                 f,
                 "the blend of edge {edge} cannot end where it runs on into edge {continues_into}"
             ),
-            Error::LawCornerWhereItCloses { edge, cause } => write!(
+            Error::LawCornerWhereItCloses { edge, cause, .. } => write!(
                 f,
                 "the variable round of closed edge {edge} did not build; its radius law changes \
                  slope where the closed edge meets itself, which this blend cannot build except \

@@ -10348,7 +10348,7 @@ fn law_pinches(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
 /// failure to build, [`Error::BlendFailed`] or a result that is not a solid, on a closed edge
 /// whose law has a corner where the edge closes (the kernel's `law_corner_where_it_closes`,
 /// #24765), where the round does not build with the rim's vertex moved off the corner either (the
-/// kernel's `closed_rim`, for a circular rim, #29647);
+/// kernel's `closed_rim`, for a circular rim and a law with a corner inside the edge too, #29647);
 /// [`Error::NoRoom`] for a law whose balls fold over one another; the refusals of [`blend`];
 /// those of the result contract ([`Contract::Closed`]).
 pub fn fillet_variable(
@@ -10845,29 +10845,37 @@ fn fillet_variable_impl(
                 radii,
                 reversed,
             };
+            let mut turned = None;
             let built = kept_or_put_back(k, &mut Stopped::default(), trim, |k, _| {
-                crate::attempts::run_nested("ops.fillet_variable.turning_the_rim", || {
-                    b.with_rollback(
-                        |b| {
-                            let expect = blend_expect(k, b, contract)?;
-                            let Some(rim) = turn_rim(k, b, e, radii_law)? else {
-                                return Ok(Err(None));
-                            };
-                            let p = Pass {
-                                edges: &[rim.edge],
-                                laws: vec![rim.law.clone().with_section(section)],
-                                ..base.clone()
-                            };
-                            if let Err(e) = pass_or_refuse(k, b, p)? {
-                                return Ok(Err(Some(e)));
-                            }
-                            rim.seams_back(k, b)?;
-                            b.refresh_cached_topology();
-                            Ok(done(k, b, expect, contract)?.map_err(Some))
-                        },
-                        |r| matches!(r, Ok(Ok(()))),
-                    )
-                })
+                let made =
+                    crate::attempts::run_nested("ops.fillet_variable.turning_the_rim", || {
+                        b.with_rollback(
+                            |b| {
+                                let expect = blend_expect(k, b, contract)?;
+                                let Some(rim) = turn_rim(k, b, e, radii_law)? else {
+                                    return Ok(Err(None));
+                                };
+                                let p = Pass {
+                                    edges: &[rim.edge],
+                                    laws: vec![rim.law.clone().with_section(section)],
+                                    ..base.clone()
+                                };
+                                if let Err(e) = pass_or_refuse(k, b, p)? {
+                                    return Ok(Err(Some(e)));
+                                }
+                                rim.seams_back(k, b)?;
+                                b.refresh_cached_topology();
+                                Ok(done(k, b, expect, contract)?.map_err(Some))
+                            },
+                            |r| matches!(r, Ok(Ok(()))),
+                        )
+                    });
+                turned = match &made {
+                    Ok(Ok(())) => None,
+                    Ok(Err(refused)) => refused.clone(),
+                    Err(e) => Some(status(e.clone())),
+                };
+                made
             })?;
             if built.is_some() {
                 return Ok(Ok(()));
@@ -10879,6 +10887,7 @@ fn fillet_variable_impl(
             Ok(Err(Error::LawCornerWhereItCloses {
                 edge: corner,
                 cause: Box::new(failed),
+                turned: turned.map(Box::new),
             }))
         })?
     })

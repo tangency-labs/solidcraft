@@ -27,6 +27,10 @@
 //! law with a corner on each of them is declined. The turned rim is read back from the body and
 //! must be the whole circle, or the turn is declined.
 //!
+//! A law with no corner inside the edge is declined too. It runs along the rim's length, and the
+//! turn would give it a corner inside, so that it ran in the parameter instead: another round
+//! than the one asked for. For the parabola 2 + 2 u (1 - u) the radius would be up to 0.0046 off.
+//!
 //! Deviations: none (not a port). No recursion.
 
 use crate::blend::fillet_law::FilletLaw;
@@ -104,8 +108,8 @@ impl TurnedRim {
 /// The seams that end at the vertex of `rim`, a closed edge whose curve is a whole circle,
 /// turned so that the vertex lies where `law` runs smoothly (`smooth_place`), and the law read
 /// on from there. `None`, with nothing changed, where the rim is not such a circle, the law has a
-/// corner on every quarter of it, an edge that is
-/// not such a seam ends at its vertex, or a seam's surface is not one of revolution; `None` also
+/// corner on every quarter of it or none inside it (see the module), an edge that is not such a
+/// seam ends at its vertex, or a seam's surface is not one of revolution; `None` also
 /// where the turned rim read back is not the same circle whole, the body then left turned: the
 /// caller runs this under a rollback, as it must for an error.
 ///
@@ -311,9 +315,12 @@ fn one_placed(k: &Kernel, a: &Surface, b: &Surface) -> Result<bool> {
 
 /// The quarter of a closed edge at which its vertex lies farthest from the law's corners: those
 /// inside the edge at the shares `corners` (ascending), and the one where it closes. `None` where
-/// a corner lies within [`CLEAR`] of every quarter: at any other place the law read on would be
-/// off along the turned circle (see the module on quarters).
+/// a corner lies within [`CLEAR`] of every quarter, or none lies inside the edge: the law read on
+/// would be off along the turned circle (see the module).
 fn smooth_place(corners: &[f64]) -> Option<f64> {
+    if corners.is_empty() {
+        return None;
+    }
     let clear = |at: f64| {
         corners
             .iter()
@@ -332,11 +339,12 @@ const CLEAR: f64 = 0.01;
 mod tests {
     use super::smooth_place;
 
-    /// The vertex goes to the quarter farthest from the corners, and nowhere where each has one.
+    /// The vertex goes to the quarter farthest from the corners, and nowhere where each has one
+    /// or there is none.
     #[test]
     fn the_vertex_goes_where_the_law_is_smooth() {
-        // the closure alone: a half turn
-        assert_eq!(smooth_place(&[]), Some(0.5));
+        // the closure alone: the law runs along the rim's length, which a turn would change
+        assert_eq!(smooth_place(&[]), None);
         assert_eq!(smooth_place(&[0.5]), Some(0.25));
         assert_eq!(smooth_place(&[0.25, 0.75]), Some(0.5));
         // thirds: a half is 1/6 from both, as far as any place is
