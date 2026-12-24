@@ -3186,7 +3186,7 @@ impl OffsetExecutive {
         faceuse: FaceuseId,
     ) -> Result<Vec<[FaceuseId; 2]>> {
         let face = input_faceuse_face(original, faceuse)?;
-        let centre = match original.face(face)?.surface.as_ref().map(|s| s.kind()) {
+        let centre = match original.face(face)?.surface.as_ref().map(Surface::kind) {
             Some(SurfaceKind::BallPatch(ball)) => ball.centre(),
             _ => return Ok(Vec::new()),
         };

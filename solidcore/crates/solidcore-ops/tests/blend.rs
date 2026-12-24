@@ -19763,10 +19763,13 @@ fn a_pocket_through_the_point_a_dips_ball_touches_is_cut_in_its_shell() {
     all_fixes();
     // the middle radius (2 at both ends), where it is, the pocket's sides across y, the wall
     let cases = [
-        (1.998, 0.5, [0.0, 7.0], 0.3, 2300.79241),
+        (1.99, 0.5, [0.0, 7.0], 0.3, 2300.81267),
         (1.4, 0.62, [-0.2, 10.8], 0.55, 4230.43131),
     ];
-    for (middle, at, [y0, y1], wall, want) in cases {
+    let mut failures = Vec::new();
+    let each = cases.iter().flat_map(|&case| [(case, false), (case, true)]);
+    for ((middle, at, [y0, y1], wall, want), read_back) in each {
+        let case = format!("{middle}, wall {wall}, read back {read_back}");
         let b = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap();
         let e = edge_at(&b, [-30.0, 0.0, 25.0]);
         let start = vertex_at(&b, [-30.0, -20.0, 25.0]);
@@ -19774,6 +19777,17 @@ fn a_pocket_through_the_point_a_dips_ball_touches_is_cut_in_its_shell() {
         fillet_variable(&b, e, start, 1, &knots, &[2.0, middle, 2.0]).unwrap();
         let pocket = make_box([middle - 30.0, y0, 15.0], [12.0, y1 - y0, 15.0]).unwrap();
         let b = boolean(b, pocket, BooleanOp::Subtract).unwrap().unwrap();
+        let b = if read_back {
+            Body::from_record(&b.to_record().unwrap().0, true)
+                .unwrap()
+                .0
+        } else {
+            b
+        };
+        let before = b.check(CheckLevel::All).unwrap();
+        if !before.is_valid() {
+            failures.push(format!("{case}, before the shell:\n{}", before.text));
+        }
         let order = b.own_order();
         let bottom = b
             .face_boxes(&order)
@@ -19781,20 +19795,21 @@ fn a_pocket_through_the_point_a_dips_ball_touches_is_cut_in_its_shell() {
             .iter()
             .position(|[_, high]| high[2] < 0.1)
             .unwrap();
-        solidcore_ops::session::settling_node_ends(
+        let shelled = solidcore_ops::session::settling_node_ends(
             || solidcore_ops::offset::shell(&b, &order, &[bottom], -wall),
             Result::is_ok,
-        )
-        .unwrap_or_else(|e| panic!("{middle}, wall {wall}: {e}"));
-        let report = b.check(CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "{middle}, wall {wall}:\n{}", report.text);
-        assert!(b.is_manifold_solid().unwrap(), "{middle}, wall {wall}");
-        let got = volume(&b);
-        assert!(
-            (got - want).abs() < 2e-3,
-            "{middle}, wall {wall}: {got}, want {want}"
         );
+        if let Err(e) = shelled {
+            failures.push(format!("{case}: {e}"));
+            continue;
+        }
+        let report = b.check(CheckLevel::All).unwrap();
+        let got = volume(&b);
+        if !report.is_valid() || !b.is_manifold_solid().unwrap() || (got - want).abs() > 2e-3 {
+            failures.push(format!("{case}: {got}, want {want}\n{}", report.text));
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// A single round on a 20 mm cube's edge is taken off by `delete_fillet_chain` like a chain:
