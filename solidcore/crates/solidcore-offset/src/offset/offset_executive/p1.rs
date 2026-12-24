@@ -1648,23 +1648,36 @@ impl OffsetExecutive {
                 }
                 made => made,
             };
-            // the shell's and the thicken's: a composed offset that doesn't certify falls back to
-            // the sheet's own offset, as it was built before, never to a refusal
-            let made = match made {
-                Err(e) if composed.is_some() && !keep_implicit && !e.is_unported_or_cancelled() => {
-                    offset_sheet_surface(
-                        kernel,
-                        implicit,
-                        approximation_tol_3d,
-                        offset_fit_tolerance(
-                            approximation_tol_3d,
-                            implicit.offset_distance(),
-                            brep.tolerance(),
-                        ),
-                        kernel.uncertified(),
-                    )
-                }
-                made => made,
+            // the shell's and the thicken's: a composed offset that doesn't certify, or whose net
+            // ends in a sliver the check would refuse, falls back to the sheet's own offset, as it
+            // was built before, never to a refusal
+            let own_coarsest = offset_fit_tolerance(
+                approximation_tol_3d,
+                implicit.offset_distance(),
+                brep.tolerance(),
+            );
+            let own_instead = composed.is_some()
+                && !keep_implicit
+                && match &made {
+                    Ok((net, _, _)) => {
+                        match domain_without_sliver_ends(kernel, net, approximation_tol_3d) {
+                            Ok(cut) => cut.is_some(),
+                            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                            Err(_) => true,
+                        }
+                    }
+                    Err(e) => !e.is_unported_or_cancelled(),
+                };
+            let made = if own_instead {
+                offset_sheet_surface(
+                    kernel,
+                    implicit,
+                    approximation_tol_3d,
+                    own_coarsest,
+                    kernel.uncertified(),
+                )
+            } else {
+                made
             };
             let (approximation, bound) = match made {
                 // a net with a full-multiplicity interior knot is left for the writer to fit, as
@@ -1689,6 +1702,30 @@ impl OffsetExecutive {
                 }
                 Err(e) => return Err(e),
             };
+            // (not upstream) a net whose sliver end the check would refuse is made again over the
+            // domain without it, as a shrink that ended there would have left the face. The face
+            // that may stay implicit does, for its writer, as one with no certified sheet; a
+            // composed net with such an end has given way to the sheet's own offset above, so what
+            // is cut here is always the implicit offset the face holds
+            match domain_without_sliver_ends(kernel, &approximation, approximation_tol_3d) {
+                Ok(None) => {}
+                Ok(Some(_)) if keep_implicit => continue,
+                Ok(Some(mut domain)) => {
+                    let mut cut = implicit.clone();
+                    cut.trim_with_domain(kernel, &mut domain)?;
+                    let (net, bound, _) = offset_sheet_surface(
+                        kernel,
+                        &cut,
+                        approximation_tol_3d,
+                        own_coarsest,
+                        kernel.uncertified(),
+                    )?;
+                    fix.push((f, net, bound));
+                    continue;
+                }
+                Err(e) if keep_implicit && !e.is_unported_or_cancelled() => continue,
+                Err(e) => return Err(e),
+            }
             // remember face/surface pair, with the net's bound off the exact offset
             fix.push((f, approximation, bound));
         }
@@ -3098,6 +3135,17 @@ impl OffsetExecutive {
                                         )? {
                                             continue;
                                         }
+                                        if self.inset()
+                                            && kernel.inset_crossings.cut()
+                                            && self.planes_cross_again(
+                                                original,
+                                                result,
+                                                [(face, offset_face), (beside, radial_face)],
+                                            )?
+                                        {
+                                            kernel.inset_crossings.note();
+                                            continue;
+                                        }
                                         relate_surface_pair(
                                             result,
                                             &mut no_ssi,
@@ -3276,8 +3324,8 @@ impl OffsetExecutive {
     /// its plane and the edge the two share lies in it, where the other's offset ends; so
     /// an offset with vertices on both sides of the plane crosses it elsewhere too (the
     /// far side of a cylinder lying through an opening's plane), and that cut is not the
-    /// edge the two already share. A plane meets a plane in one line only, so two plane
-    /// faces stay related.
+    /// edge the two already share. Two plane faces are
+    /// [`Self::planes_cross_again`]'s.
     ///
     /// # Errors
     ///
@@ -3306,6 +3354,41 @@ impl OffsetExecutive {
             }
         }
         Ok(false)
+    }
+
+    /// (not upstream, solidcraft#37129) Whether the insets of two plane faces of `original` that
+    /// share an edge, each given with its face, can cross on another stretch of that edge's
+    /// line: each passes through the other's plane ([`passes_plane`]). The planes meet in one
+    /// line only, but a face that is not convex can lie on one side of it along the shared edge
+    /// and on both sides further on, as the inset of a slot's floor does past the corner of an
+    /// outer wall's inset. Taken for a pair that needs no intersection, the two stay uncut there
+    /// and the hollow they bound does not close.
+    ///
+    /// The insets' planes are the faces' own, moved in by the wall (an open face's stays): the
+    /// surface of a face that grows in the inset is a net.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::NotFound`] for a dangling id.
+    fn planes_cross_again(
+        &self,
+        original: &Brep,
+        offset: &Brep,
+        [(a, inset_a), (b, inset_b)]: [(FaceId, FaceId); 2],
+    ) -> Result<bool> {
+        let moved = |f: FaceId| -> Result<Option<super::consumed::Plane>> {
+            let Some(mut plane) = super::consumed::plane(original, f)? else {
+                return Ok(None);
+            };
+            if !self.shell_faces.contains(&f) {
+                plane.origin -= plane.normal * self.offset_distance();
+            }
+            Ok(Some(plane))
+        };
+        let (Some(on_a), Some(on_b)) = (moved(a)?, moved(b)?) else {
+            return Ok(false);
+        };
+        Ok(passes_plane(offset, inset_a, on_b)? && passes_plane(offset, inset_b, on_a)?)
     }
 
     /// Builds a face from the supplied offset surface (`BuildOffsetOfFaceuse`).
@@ -6213,6 +6296,112 @@ fn is_exact_iso_trim(b: &crate::nurbs::b_spline_curve::BSplineCurve) -> bool {
         && (cpts.iter().all(|p| same(p.x, first.x)) || cpts.iter().all(|p| same(p.y, first.y)))
 }
 
+/// The domain of `net`, an offset face's certified net, without its sliver ends (not upstream):
+/// `None` where `net` passes the check's internal pole test
+/// ([`crate::surface::surface::assert_valid::has_internal_pole`], at the check's own tolerance), or
+/// where no end of it is a sliver.
+///
+/// A sliver end is the span (or spans) at one end of a direction whose control points all lie
+/// within `tolerance` of the end row's: with positive weights the surface over it lies in their
+/// hull, so no point of it is further than that from the row, and the face ends where it did
+/// within `tolerance` without it. An extension a rounding wide, or a trim straying by rounding
+/// past the joint of one, leaves such a span in the base, which the net then carries. Only a net
+/// that fails the test is asked, and the body check refuses a face on such a net: a face whose
+/// net passes keeps it as it is.
+///
+/// # Errors
+///
+/// Those of the net's queries and of the test.
+fn domain_without_sliver_ends(
+    kernel: &Kernel,
+    net: &Surface,
+    tolerance: f64,
+) -> Result<Option<Extent2d>> {
+    use crate::surface::surface::assert_valid::has_internal_pole;
+    let SurfaceKind::BSpline(part) = net.kind() else {
+        return Ok(None);
+    };
+    let Some(nurb) = part.gw_nurb() else {
+        return Ok(None);
+    };
+    if !has_internal_pole(kernel, net, part, crate::geom::tol::ZONE_TOL_3D / 10.0)? {
+        return Ok(None);
+    }
+    Ok(sliver_free_domain(nurb, tolerance))
+}
+
+/// The domain of `nurb` without the end spans whose control points all lie within `tolerance` of
+/// the row at that end ([`domain_without_sliver_ends`]); `None` where it has none.
+fn sliver_free_domain(nurb: &crate::nurbs::srf_basic::Surface, tolerance: f64) -> Option<Extent2d> {
+    let rational = nurb.is_rational();
+    let points: Vec<Vec<Vec3>> = nurb
+        .rows()
+        .map(|row| {
+            row.iter()
+                .map(|c| Vec3::new(c.x, c.y, c.z) * if rational { 1.0 / c.w } else { 1.0 })
+                .collect()
+        })
+        .collect();
+    let across: Vec<Vec<Vec3>> = (0..points.first().map_or(0, Vec::len))
+        .map(|j| {
+            points
+                .iter()
+                .filter_map(|row| row.get(j).copied())
+                .collect()
+        })
+        .collect();
+    let (p, q) = nurb.degrees();
+    let (u0, u1) = without_sliver_ends(nurb.u_knots(), p, &points, tolerance);
+    let (v0, v1) = without_sliver_ends(nurb.v_knots(), q, &across, tolerance);
+    let whole = nurb.parameter_bounds();
+    (u0 != whole.ul || u1 != whole.ur || v0 != whole.vb || v1 != whole.vt)
+        .then(|| Extent2d::from_points(Point2::new(u0, v0), Point2::new(u1, v1)))
+}
+
+/// The ends of the clamped `knots` of degree `degree`, whose control rows are `rows`, moved in
+/// past each end span all of whose rows lie within `tolerance` of the row at that end, point for
+/// point; the middle always keeps a span ([`domain_without_sliver_ends`]).
+fn without_sliver_ends(
+    knots: &[f64],
+    degree: usize,
+    rows: &[Vec<Vec3>],
+    tolerance: f64,
+) -> (f64, f64) {
+    let near = |a: &[Vec3], b: &[Vec3]| {
+        a.iter()
+            .zip(b)
+            .all(|(a, b)| (*a - *b).length() <= tolerance)
+    };
+    let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
+        return (0.0, 0.0);
+    };
+    // the rows within `tolerance` of each end's, counted from that end
+    let low = rows.iter().take_while(|r| near(r, first)).count();
+    let high = rows.iter().rev().take_while(|r| near(r, last)).count();
+    let interior =
+        |t: f64| knots.first().is_some_and(|k| t > *k) && knots.last().is_some_and(|k| t < *k);
+    // the span ending at `knots[i]` has rows up to `i - 1`, so those before `knots[low]` are slivers
+    let from = knots
+        .get(low)
+        .copied()
+        .filter(|&t| low > degree && interior(t));
+    let to = knots
+        .len()
+        .checked_sub(high + 1)
+        .and_then(|i| knots.get(i).copied())
+        .filter(|&t| high > degree && interior(t));
+    let (lo, hi) = (
+        knots.first().copied().unwrap_or(0.0),
+        knots.last().copied().unwrap_or(0.0),
+    );
+    let (a, z) = (from.unwrap_or(lo), to.unwrap_or(hi));
+    if a < z {
+        (a, z)
+    } else {
+        (lo, hi)
+    }
+}
+
 /// The UV trims of the uses of face `f`'s loops, each with the use whose slot holds it. A mated
 /// pair keeps its trim on its [`OrientType::Same`] member (`SetUVTrimCurve`), so a use that runs
 /// against its edge has its trim on its mate, on the face's other face use ([`eu::uv_trim_curve`]
@@ -6278,6 +6467,28 @@ mod tests {
     use crate::surface::plane::Plane;
     use crate::surface::side::BoxSide;
     use crate::topology::{Edge, Edgeuse, Face, Faceuse, ShellId, Vertex, Vertexuse};
+
+    /// A net's sliver end is the end spans whose control rows all lie within the tolerance of the
+    /// row at that end: with knots `0, 0, 0, h, 1, 1, 1` (degree 2) and rows at `x`, the first
+    /// span's three rows within the tolerance end the net at `h`, and one of them past it keeps
+    /// the whole net. The same from the high end; and a net all of whose rows coincide keeps its
+    /// domain.
+    #[test]
+    fn a_sliver_end_is_a_span_whose_rows_lie_within_the_tolerance() {
+        let rows = |xs: &[f64]| -> Vec<Vec<Vec3>> {
+            xs.iter()
+                .map(|&x| vec![Vec3::new(x, 0.0, 0.0), Vec3::new(x, 1.0, 0.0)])
+                .collect()
+        };
+        let low = [0.0, 0.0, 0.0, 1e-6, 1.0, 1.0, 1.0];
+        let high = [0.0, 0.0, 0.0, 1.0 - 1e-6, 1.0, 1.0, 1.0];
+        let ends = |knots: &[f64], xs: &[f64]| without_sliver_ends(knots, 2, &rows(xs), 1e-5);
+        assert_eq!(ends(&low, &[0.0, 4e-6, 9e-6, 1.0]), (1e-6, 1.0));
+        assert_eq!(ends(&low, &[0.0, 4e-6, 2e-5, 1.0]), (0.0, 1.0));
+        assert_eq!(ends(&high, &[0.0, 1.0 - 9e-6, 1.0, 1.0]), (0.0, 1.0 - 1e-6));
+        assert_eq!(ends(&high, &[0.0, 1.0 - 2e-5, 1.0, 1.0]), (0.0, 1.0));
+        assert_eq!(ends(&low, &[0.0, 0.0, 0.0, 0.0]), (0.0, 1.0));
+    }
 
     #[test]
     fn planar_inset_reports_a_trim_build_failure() {
@@ -7600,6 +7811,85 @@ mod tests {
             let p = sheet.evaluate_point(&kernel, uv).unwrap();
             let moved = (det::hypot(p.x, p.y) - 5.0).abs();
             assert!((moved - 0.25).abs() < 1.0e-6, "{moved} at {uv:?}");
+        }
+    }
+
+    /// #32919 with the sliver step: a base whose first span is 1e-7 wide gives a net the body
+    /// check would refuse. The base is the flat square [0, 1]² at z = 0, bilinear, with knots at
+    /// u = 1e-7 and v = 0.5, so every net point of the span u in [0, 1e-7] is within 1e-7 of the
+    /// row at u = 0. Under `Refuse` the net is made again without that span, from u = 1e-7 on, 0.25
+    /// off the square. An offset by 0.25 of that sheet kept whole, with its definition, is 0.5 from
+    /// the square; its composed net has the same sliver, so the face gets the kept sheet's own
+    /// offset, cut: 0.25 from the kept sheet. Under `KeepImplicit` both faces stay as they are, for
+    /// the writer.
+    #[test]
+    fn a_sliver_end_is_cut_for_a_thicken_and_left_to_the_writer_for_an_offset() {
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as Nurb;
+        use crate::surface::offset_surface::OffsetSurface;
+        let h = 1.0e-7;
+        let mut kernel = Kernel::default();
+        let rows: Vec<Vec<CPoint>> = [0.0, h, 1.0]
+            .iter()
+            .map(|&x| {
+                [0.0, 0.5, 1.0]
+                    .map(|y| CPoint::new(x, y, 0.0, NOW))
+                    .to_vec()
+            })
+            .collect();
+        let knots = |t: f64| vec![0.0, 0.0, t, 1.0, 1.0];
+        let square = Surface::from(BSplineSurface::from_nurb(
+            Nurb::new(rows, 1, 1, knots(h), knots(0.5)).unwrap(),
+            false,
+        ));
+        let once = OffsetSurface::new(&kernel, 0.25, square, true, 0).unwrap();
+        let (kept, _) = certified_offset_surface(&kernel, &once, 1.0e-6).unwrap();
+        assert!(
+            domain_without_sliver_ends(&kernel, &kept, 1.0e-6)
+                .unwrap()
+                .is_some(),
+            "the whole net ends in a sliver"
+        );
+        let twice = OffsetSurface::new(&kernel, 0.25, kept, true, 0).unwrap();
+        assert!(matches!(
+            first_base_offset(&kernel, &twice).unwrap(),
+            FirstBase::Composed(_)
+        ));
+        for (offset, z) in [(once, 0.25), (twice, 0.5)] {
+            for uncertifiable in [Uncertifiable::Refuse, Uncertifiable::KeepImplicit] {
+                let mut brep = Brep::new();
+                let (f, _) = add_face(&mut brep, Surface::from(offset.clone()));
+                let (mut records, mut attributes) =
+                    (topology::NotifyRecords::new(), AttributeStore::default());
+                OffsetExecutive::replace_implicit_offsets_where(
+                    &mut kernel,
+                    &mut brep,
+                    1.0e-6,
+                    uncertifiable,
+                    &mut NotificationStores {
+                        records: &mut records,
+                        attributes: &mut attributes,
+                        key_of: &loopuse::notify_ref,
+                    },
+                )
+                .unwrap();
+                let sheet = brep.face(f).unwrap().surface.clone().unwrap();
+                if uncertifiable == Uncertifiable::KeepImplicit {
+                    assert!(
+                        matches!(sheet.kind(), SurfaceKind::OffsetSurface(_)),
+                        "{z}: left for the writer"
+                    );
+                    continue;
+                }
+                let from = sheet.natural_uv_domain_if_built().min().x;
+                assert!((from - h).abs() < 0.5 * h, "{z}: the net starts at {from}");
+                assert!(domain_without_sliver_ends(&kernel, &sheet, 1.0e-6)
+                    .unwrap()
+                    .is_none());
+                assert_eq!(sheet.offset_definition().unwrap().distance(), 0.25, "{z}");
+                let p = sheet.evaluate_point(&kernel, Vec2::new(0.5, 0.5)).unwrap();
+                assert!((p.z.abs() - z).abs() < 1.0e-6, "{z}: {p:?}");
+            }
         }
     }
 
