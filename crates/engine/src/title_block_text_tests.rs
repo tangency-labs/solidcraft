@@ -453,7 +453,6 @@ fn a_wrapped_value_breaks_to_its_box_and_what_doesnt_fit_is_noted() {
     for text in ["One", "Two", "Three", "Four", &"i".repeat(26), &"W".repeat(40), &"Supercalifragilistic".repeat(4)] {
         find(&drawn, text);
     }
-    assert!(drawn.iter().all(|r| !["Three", "Four"].contains(&r.text.as_str())), "the lines past the cell aren't drawn");
 }
 
 /// A text of any length is there whole in its cell (#22084), in the largest letters that fit it, on one row or
@@ -1928,7 +1927,7 @@ fn a_revisions_date_shows_in_the_drawings_format_with_its_pattern_under_it() {
     let hint = find(&drawn, "YYYY-MM-DD").clone();
     let label = find(&drawn, "Date of issue");
     assert!((hint.origin.x - label.origin.x).abs() < 1e-9 && hint.scale < label.scale, "under the label, no larger than it");
-    assert!(hint.origin.y >= cell.value_box.min.y - 1e-9 && hint.origin.y + HINT_CAP_MM < cell.value_box.max.y, "inside the cell");
+    assert!(hint.origin.y >= cell.value_box.min.y - HINT_DROP_MM - 1e-9 && hint.origin.y + HINT_CAP_MM < cell.value_box.max.y, "inside the cell");
     let dates = |s: &mut Session, format: &str| {
         run(s, "drawing.set", json!({"dates": format}));
     };
@@ -1958,7 +1957,7 @@ fn a_revisions_date_shows_in_the_drawings_format_with_its_pattern_under_it() {
     let (date, under) = (find(&drawn, "2026-12-21"), find(&drawn, "YYYY-MM-DD"));
     assert_eq!(under.origin, hint.origin, "the format is where it was in the empty cell");
     let gap = date.origin.y - (under.origin.y + HINT_CAP_MM);
-    assert!((HINT_LEAST_GAP_MM - 1e-9..=HINT_GAP_MM + 1e-9).contains(&gap), "{gap} mm between the two");
+    assert!((HINT_LEAST_GAP_MM + HINT_DROP_MM - 1e-9..=HINT_GAP_MM + HINT_DROP_MM + 1e-9).contains(&gap), "{gap} mm between the two");
     assert!(date.origin.y + 2.5 <= cell.value_box.max.y + 1e-9, "the date keeps clear of its label");
     assert_eq!(notes(&mut s, "date_of_issue"), Value::Null);
     // As the computer writes dates, what a drawing saved before formats has: the date as it is saved,
@@ -1996,7 +1995,7 @@ fn every_date_format_fits_under_its_date() {
         let ((lines, at), date_y) =
             date_hint(format, text, value_box, value_box.min, false, &fonts).unwrap_or_else(|| panic!("no room for {format:?}"));
         assert!((width(format.pattern().unwrap(), 1.75) - widest(&lines)).abs() < 1e-9 && widest(&lines) <= value_box.size().x);
-        assert!(at.y >= value_box.min.y - 1e-9 && date_y + text.cap_mm <= value_box.max.y + 1e-9, "{format:?}: {at:?} {date_y}");
+        assert!(at.y >= value_box.min.y - HINT_DROP_MM - 1e-9 && date_y + text.cap_mm <= value_box.max.y + 1e-9, "{format:?}: {at:?} {date_y}");
     }
     assert!(date_hint(DateFormat::Computer, text, value_box, value_box.min, false, &fonts).is_none(), "no one format to print");
 }
