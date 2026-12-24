@@ -1963,6 +1963,21 @@ fn a_ball_with_a_through_hole_and_a_flat_whose_axes_are_turned_imports_whole() {
     }
 }
 
+/// #39255: a ball of radius 10 with two holes of radius 2 side by side, one touching the sphere's
+/// seam and one across it. The seam runs from pole to pole, so it is the sphere's own; taken for a
+/// seam between rims, it was left out, and the ball came in as the two hole walls alone. A hole
+/// whose axis lies w from the centre takes 2√(R² − ρ²) at each distance ρ from the parallel through
+/// it, integrated over its disc: w = √20 and w = 4.
+#[test]
+fn a_ball_with_one_hole_touching_its_seam_and_one_across_it_imports_whole() {
+    let imp = step_import(include_str!("../../../../tests/step-regressions/ball_two_holes_one_touching_the_seam.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed && imp.warnings.is_empty(), "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(rel(m.volume, 3739.897664) < 1e-6, "{}", m.volume);
+    assert_eq!(m.faces, 3);
+}
+
 /// Balls whose seams between rims are more than one edge each: one seam in two edges end to end and
 /// one in three (a hole of radius 8.863 through a ball of radius 12.5, cut flat too), and one running on
 /// from the second rim to a dead end at the pole the sphere was drawn about (two flats facing each
@@ -7766,6 +7781,28 @@ fn an_elliptic_ring_whose_seam_is_opposite_its_splines_start_keeps_its_volume() 
         let imp = step_import(text).unwrap();
         assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
         let m = measure(&imp.bodies[0].body).unwrap();
+        assert!(rel(m.volume, want) < 1e-6, "volume {} vs {want}: {:?}", m.volume, imp.warnings);
+    }
+}
+
+/// Rings of an elliptic tube on one closed rational spline surface whose first and last control
+/// points come out of the writer's arithmetic a rounding apart, their faces' seam away from the
+/// spline's start (#38249). One is a ring of revolution in three faces, which came in closed with
+/// 115.9774 mm³; the other is stretched along two axes and tilted, in two faces, and came in as
+/// open surfaces. The volume is Pappus' 2π · M · π · a · b, times the stretch, with M, a, b and the
+/// stretch as the files were written from them.
+#[test]
+fn elliptic_rings_whose_splines_ends_are_a_rounding_apart_are_whole_solids() {
+    for (text, faces, want) in [
+        (include_str!("../../../../tests/step-regressions/elliptic_ring_ends_a_rounding_apart.step"), 3, 132.398945298),
+        (include_str!("../../../../tests/step-regressions/elliptic_ring_stretched_ends_a_rounding_apart.step"), 2, 44.484154720),
+    ] {
+        let imp = step_import(text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap();
+        assert_eq!(m.faces, faces);
         assert!(rel(m.volume, want) < 1e-6, "volume {} vs {want}: {:?}", m.volume, imp.warnings);
     }
 }
