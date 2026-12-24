@@ -37,7 +37,7 @@
 use std::collections::BTreeMap;
 
 use super::ball_regular::{ball_section_at, ball_section_from, set_ball_radius};
-use super::{FilletObject, FilletSession, SessionObjects, SolverObject};
+use super::{FilletObject, FilletSession, PastWalls, SessionObjects, SolverObject};
 use crate::blend::contact_crossings::{END_CLEARANCE, END_STUB};
 use crate::blend::edge_support::{
     edge_support, EdgeSupport, FanParameter, CURVE_TOL, LINE_SAMPLES,
@@ -373,8 +373,14 @@ impl FilletSession<'_> {
                         self.objects.rolled_ends_unbuilt.push((id, limit));
                     }
                 }
-                let alone = lone || apart != Apart::No;
-                rails_wholly_past(k, on, solver, inputs, onto_edge_only, alone, &mut tangency)?
+                let alone =
+                    (lone || apart != Apart::No) && self.objects.past_walls != PastWalls::Withheld;
+                let (rolled, past_a_wall) =
+                    rails_wholly_past(k, on, solver, inputs, onto_edge_only, alone, &mut tangency)?;
+                if past_a_wall {
+                    self.objects.past_walls = PastWalls::Taken;
+                }
+                rolled
             };
             if apart == Apart::No && rollovers.iter().all(Option::is_none) && ids.len() >= 3 {
                 if let Some(pair) = probe(crossed_contacts(
@@ -1361,7 +1367,8 @@ const LIMIT_BISECTIONS: usize = 40;
 /// over, the ball rolled on both faces beyond together must be carried too, or neither side
 /// rolls. The ball is solved only while a side with a tangent edge may still roll over (none
 /// where neither face has one), a probe that fails finds no rollover ([`probe`]), and the solver
-/// is as before after. `alone` as in [`sides_wholly_off`].
+/// is as before after. `alone` as in [`sides_wholly_off`]; the flag returned with the rolls says
+/// that a side rolls over and the probe read past a face's end to find it ([`Sides`]).
 ///
 /// # Errors
 /// [`SolidError::Unported`] and a cancellation from the probes; those of restoring the solver
@@ -1374,7 +1381,7 @@ fn rails_wholly_past(
     onto_edge_only: bool,
     alone: bool,
     tangency: &mut Tangency,
-) -> Result<[Option<Rollover>; 2]> {
+) -> Result<([Option<Rollover>; 2], bool)> {
     let none = [None, None];
     // the section solves set the solver's trace state: it is put back after the probe
     let saved = solver.base().clone();
@@ -1389,7 +1396,7 @@ fn rails_wholly_past(
     ));
     *solver.base_mut() = saved;
     let Some(Some(sides)) = probed? else {
-        return Ok(none);
+        return Ok((none, false));
     };
     // a trial rolling onto an edge runs on a copy: its classifications build edge uses' UV trims
     let mut copy: Option<Brep> = None;
@@ -1458,10 +1465,11 @@ fn rails_wholly_past(
             &mut *target
         };
         if !carried(k, on, solver, inputs, &sides, out)? {
-            return Ok(none);
+            return Ok((none, false));
         }
     }
-    Ok(out)
+    let past_a_wall = sides.past_a_wall && out.iter().any(Option::is_some);
+    Ok((out, past_a_wall))
 }
 
 /// The sides of a round whose ball's contact lies off its face at every section, with each
@@ -1482,6 +1490,9 @@ struct Sides {
     /// Whether each side may roll onto a sharp far edge, so its contact is read past its
     /// base's domain ([`is_ball_at`]).
     onto: [bool; 2],
+    /// A section is the ball only past a face's end: on a domain made to reach the rails, or
+    /// with a contact read past the face's box.
+    past_a_wall: bool,
 }
 
 /// Whether the non-tangent edge `e` is convex on its material side, so the round may roll onto it.
@@ -1710,6 +1721,8 @@ fn sides_wholly_off(
     let mut may_reach = alone
         && k.fixes.fillet_trace_reaches_rails
         && candidates.iter().flatten().any(|r| !r.onto_edge);
+    // whether a section is the ball only by reading past a face's end, as `alone` lets it
+    let mut past_a_wall = false;
     let last = ts.len().saturating_sub(1);
     for (index, &t) in ts.iter().enumerate() {
         k.check_cancelled(OP)?;
@@ -1718,7 +1731,8 @@ fn sides_wholly_off(
         } else {
             copy_of(&mut copy, target)?
         };
-        let mut past = read_past(solver, inputs, onto)?;
+        let boxed = read_past(solver, inputs, onto)?;
+        let mut past = boxed;
         // a side of a round that meets no other (`alone`) that may roll over a smooth edge,
         // on a plane, cone, sphere or torus: its contact is read on that surface past its box,
         // exactly ([`extends_as_itself`]). A ball larger than a boss is high touches the
@@ -1746,6 +1760,18 @@ fn sides_wholly_off(
             )?;
             if let Some(found) = found {
                 if is_ball_at(k, on, solver, &inputs.offsets, past, &curve, t, &found)? {
+                    past_a_wall = past_a_wall
+                        || (past != boxed
+                            && !is_ball_at(
+                                k,
+                                on,
+                                solver,
+                                &inputs.offsets,
+                                boxed,
+                                &curve,
+                                t,
+                                &found,
+                            )?);
                     break found;
                 }
             }
@@ -1753,6 +1779,7 @@ fn sides_wholly_off(
                 return Ok(None);
             }
             may_reach = false;
+            past_a_wall = true;
             super::trace_reach::extend_trace_to_its_rails(k, on, solver)?;
         };
         for (rail, (off_face, &face)) in wholly_off.iter_mut().zip(&inputs.faces).enumerate() {
@@ -1814,6 +1841,7 @@ fn sides_wholly_off(
         wholly_off,
         onto_edge_only,
         onto,
+        past_a_wall,
     }))
 }
 

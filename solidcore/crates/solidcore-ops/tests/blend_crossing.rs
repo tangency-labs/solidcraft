@@ -1587,6 +1587,42 @@ fn a_foot_round_taller_than_its_boss_rolls_onto_the_round_above_it() {
     }
 }
 
+/// The roll above the wall's end that then fails is refused as it is without the roll, naming the
+/// size that fits (SolidCraft #37515): a boss of radius 10.538, 0.4748 high, on a disc r 20, 5
+/// thick, its top rounded by 0.178, then its foot by 0.7084. The wall left under the top's round
+/// is 0.4748 - 0.178 = 0.2968 high, so the size named is under that. At the named size r the foot
+/// round is the square r by r less a quarter disc, turned about the axis: area r^2 (1 - pi/4),
+/// first moment about the wall r^3 (5/6 - pi/4), so it adds 2 pi r^2 (R (1 - pi/4) +
+/// r (5/6 - pi/4)) (Pappus).
+#[test]
+fn a_foot_round_too_large_for_its_low_boss_names_a_size_that_fits() {
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let (disc, thick, radius, height, top, foot) = (20.0, 5.0, 10.538, 0.4748, 0.178, 0.7084);
+    let plate = make_cylinder([0.0; 3], disc, thick).unwrap();
+    let boss = make_cylinder([0.0, 0.0, thick], radius, height).unwrap();
+    let part = boolean(plate, boss, BooleanOp::Union).unwrap().unwrap();
+    let at = [edge_at(&part, [0.0, -radius, thick + height])];
+    blend(&part, Blend::Round, &at, &[top], &[], Corners::Filled).unwrap();
+    let at = [edge_at(&part, [0.0, -radius, thick])];
+    let refused = blend(&part, Blend::Round, &at, &[foot], &[], Corners::Filled);
+    let Err(Error::TooLarge {
+        size, builds: true, ..
+    }) = refused
+    else {
+        panic!("{refused:?}");
+    };
+    assert!(size > 0.29 && size < height - top, "{size}");
+    blend(&part, Blend::Round, &at, &[size], &[], Corners::Filled).unwrap();
+    assert!(part.check(CheckLevel::All).unwrap().is_valid());
+    // the top round takes the same section off the boss's corner, its moment inward
+    let added = 2.0 * size * size * (radius * (1.0 - pi / 4.0) + size * (5.0 / 6.0 - pi / 4.0));
+    let taken = 2.0 * top * top * (radius * (1.0 - pi / 4.0) - top * (5.0 / 6.0 - pi / 4.0));
+    let want = pi * (disc * disc * thick + radius * radius * height + added - taken);
+    let got = volume(&part);
+    assert!(rel(got, want) < 1e-7, "{got} {want}");
+}
+
 /// SolidCraft #19967's block, 5 tall: a tangent chain (the wall x = 4.5 and the arc r 4.5 on to
 /// `P`) and the V edge from `Q` to the origin, with a 0.687 wall `PQ` between them, and the
 /// mirror image on the left. Returns the part and the bottom edges of the chain and of the V.
