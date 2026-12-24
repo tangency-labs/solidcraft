@@ -108,6 +108,30 @@ fn the_rims_of_a_split_thickened_loft_take_a_chamfer_and_a_round() {
     });
 }
 
+/// `thicken-walls-leaning-differently-refused-0.69.0.sc`, saved by 0.69.0: a block of 35 x 35 x 10
+/// from (-5, -5, 5), cut by two flat walls, lofted from z = 0 to 20 and thickened 1 outwards. The
+/// first is x = 20, the second y = 20, each to the other. The parameter `lean` then took the first
+/// wall's top from x = 20 to 22, and 0.69.0 refused the thicken and saved the block uncut (#38064).
+///
+/// At height z the leaning wall is at x = 20 + z / 10 and its offset L = sqrt(1.01) further out, the
+/// upright one's 1. The section of the thickened walls is 20 L + (20 + z / 10) + L, on average
+/// 21 L + 21 over z = 5 to 15, so 210 L + 210 is cut out of 12250. The design opens as
+/// saved, the note says that the block came out differently, and Undo shows it cut.
+#[test]
+fn a_thicken_of_walls_that_lean_differently_refused_by_0_69_0_builds_when_opened() {
+    let block = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Block").unwrap().body).unwrap().volume;
+    let (whole, cut) = (12250.0, 12250.0 - 210.0 * (1.01_f64.sqrt() + 1.0));
+    let mut s = open("thicken-walls-leaning-differently-refused-0.69.0.sc");
+    assert!(rel(block(&s), whole) < 1e-9, "shown as saved: {}", block(&s));
+    assert!(s.model.results.iter().any(|r| r.error.is_some()), "0.69.0 refused the thicken");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently"), "{said}");
+    assert!(rel(block(&s), whole) < 1e-9, "kept as saved: {}", block(&s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(rel(block(&s), cut) < 1e-9, "rebuilt: {} against {cut}", block(&s));
+}
+
 /// Offset Surface on a face of a tube split along its sides and thickened 2 mm inwards, where
 /// 0.69.0 refused it: the seam is fitted tightly enough for the offset's proof. The areas are
 /// 0.70.0's, which also saved the design: opened, its offset still builds at another distance.
@@ -167,26 +191,28 @@ fn a_split_thickened_loft_saved_by_0_70_0_opens_as_saved_and_takes_the_chamfer()
     });
 }
 
-/// `thicken-walls-leaning-differently-refused-0.69.0.sc`, saved by 0.69.0: a block of 35 x 35 x 10
-/// from (-5, -5, 5), cut by two flat walls, lofted from z = 0 to 20 and thickened 1 outwards. The
-/// first is x = 20, the second y = 20, each to the other. The parameter `lean` then took the first
-/// wall's top from x = 20 to 22, and 0.69.0 refused the thicken and saved the block uncut (#38064).
-///
-/// At height z the leaning wall is at x = 20 + z / 10 and its offset L = sqrt(1.01) further out, the
-/// upright one's 1. The section of the thickened walls is 20 L + (20 + z / 10) + L, on average
-/// 21 L + 21 over z = 5 to 15, so 210 L + 210 is cut out of 12250. The design opens as
-/// saved, the note says that the block came out differently, and Undo shows it cut.
+/// A thickened loft split down the middle and one half cut by the other's mirror image, saved by
+/// 0.70.0 (#36677). The halves only touch, so the cut leaves its target as it was: the 11 faces the
+/// split gave it. 0.70.0 also left slivers beside the edge the halves share: 15 faces in the kernel,
+/// which Measure counts as 12 (0.70.0 itself counted 13). Opened, the half is shown as saved; the
+/// rebuild says that it came out differently and keeps it, and Undo shows it without the slivers,
+/// with the volume it had: the edges fitted on its walls differ by the build that fitted them (see
+/// `last_body`), which moves 13142 mm³ by 0.00005 mm³, 4e-9 of it.
 #[test]
-fn a_thicken_of_walls_that_lean_differently_refused_by_0_69_0_builds_when_opened() {
-    let block = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Block").unwrap().body).unwrap().volume;
-    let (whole, cut) = (12250.0, 12250.0 - 210.0 * (1.01_f64.sqrt() + 1.0));
-    let mut s = open("thicken-walls-leaning-differently-refused-0.69.0.sc");
-    assert!(rel(block(&s), whole) < 1e-9, "shown as saved: {}", block(&s));
-    assert!(s.model.results.iter().any(|r| r.error.is_some()), "0.69.0 refused the thicken");
+fn a_half_cut_by_its_mirror_image_in_0_70_0_loses_its_slivers_after_undo() {
+    let half = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({"bodies": ["Body2"]}));
+        let b = &m["bodies"][0];
+        assert_eq!(b["name"], "Body2", "{m}");
+        (b["volume_mm3"].as_f64().unwrap(), b["faces"].as_u64().unwrap())
+    };
+    let mut s = open("mirrored-halves-cut-0.70.0.sc");
+    let (saved, faces) = half(&mut s);
+    assert_eq!(faces, 12, "shown as saved");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Block came out differently"), "{said}");
-    assert!(rel(block(&s), whole) < 1e-9, "kept as saved: {}", block(&s));
+    assert!(said.contains("Body2 came out differently") && said.contains("15 faces saved, 11 rebuilt"), "{said}");
+    assert_eq!(half(&mut s), (saved, 12), "kept as saved");
     run(&mut s, "edit.undo", json!({}));
-    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    assert!(rel(block(&s), cut) < 1e-9, "rebuilt: {} against {cut}", block(&s));
+    let (volume, faces) = half(&mut s);
+    assert!(rel(volume, saved) < 1e-7 && faces == 11, "rebuilt: {volume} with {faces} faces, against {saved}");
 }

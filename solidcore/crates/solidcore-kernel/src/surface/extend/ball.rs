@@ -24,6 +24,9 @@
 //!   third side's farthest point to the antipodal pole, where the meridians meet again
 //!   (WR-728).
 //!
+//! A zone of the sphere between two circles through the same two points has both of its sides
+//! at them collapsed, and is extended by [`zone_extended_sides`] instead.
+//!
 //! **The distance** across a side is measured at the side's middle on the iso across it,
 //! in closed form: that iso lies on the sphere and (certified on its homogeneous control
 //! points: every 4 x 4 determinant of three of them and a fourth zero within its rounding)
@@ -42,6 +45,7 @@
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use super::sides::{ExtendedSides, SideExtension};
+use super::zone::zone_extended_sides;
 use super::{below_resolution, keeps, Continuity, ExtendRefusal, Local};
 use crate::error::surface::SurfaceFailure;
 use crate::error::{Failure, Result, SolidError, SM_ERR};
@@ -120,8 +124,8 @@ enum Cap {
 }
 
 /// `patch` (the surface `s`) extended past the sides `asked` of its natural box by
-/// `distance` as itself (module docs); `None` for a patch with no collapsed side (not the
-/// sphere's triangle: extended as its net is).
+/// `distance` as itself (module docs); `None` for a patch with no collapsed side (neither the
+/// sphere's triangle nor a zone of it: extended as its net is).
 pub(super) fn ball_extended_sides(
     k: &Kernel,
     s: &Surface,
@@ -162,6 +166,9 @@ pub(super) fn ball_extended_sides(
     };
     let net = patch.net();
     let (c, r) = (patch.centre(), patch.radius());
+    if s.side_diameter(k, &dom, away)?.lower <= 0.0 {
+        return zone_extended_sides(patch, [pole_side, away], asked, distance).map(Some);
+    }
     let p = net.evaluate_point(pole_side.point(&dom, 0.5))? - c;
     let a = net.evaluate_point(away.point(&dom, 0.0))? - c;
     let b = net.evaluate_point(away.point(&dom, 1.0))? - c;
