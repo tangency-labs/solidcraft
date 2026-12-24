@@ -1,1 +1,0 @@
-blend: a variable round ending on oblique or curved side edges takes its reach along the edge from the law where its rail meets them, not from the largest radius of the whole run-on (#38190)
