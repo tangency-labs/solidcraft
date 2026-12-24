@@ -1012,7 +1012,7 @@ pub fn extrude(
             cap,
             &DRAFT,
         ) {
-            Ok(TaperExtrude::Solid(r)) => finish_swept(k, r, expect),
+            Ok(TaperExtrude::Solid(r)) => finish_swept(k, r, expect, &made.curves),
             Ok(TaperExtrude::Refused(r)) => Ok(Err(refused(r))),
             Err(SolidError::InvalidInput { operation, .. }) if operation == kextrude::OP => {
                 Ok(Err(Error::Argument))
@@ -1053,7 +1053,10 @@ pub fn revolve(
         // a whole turn at most
         let degrees = degrees(angle).min(360.0);
         match directed::revolve(k, &made.refs(), v3(origin), v3(axis), degrees, cap) {
-            Ok(r) => finish_swept(k, r, if cap { Expect::SOLID } else { Expect::FACES }),
+            Ok(r) => {
+                let expect = if cap { Expect::SOLID } else { Expect::FACES };
+                finish_swept(k, r, expect, &made.curves)
+            }
             Err(e) => Ok(Err(directed_or_status(e))),
         }
     })
@@ -1523,17 +1526,26 @@ pub const CROSSES_ITSELF: &str = "the profile crosses itself beside a corner";
 /// Most cells [`faces_inward`] reads a body's volume in.
 const SWEPT_SIGN_CELLS: usize = 1 << 12;
 
-/// Whether the closed `body`, swept or lofted in `k` from an outline, is proved to have a negative
-/// volume. An outline that crosses itself a hair beside a corner gives walls that, read there,
-/// face the wrong way: the space inside is then taken for the space outside, and the body has no
-/// volume, though it is a closed manifold and passes the validity check, which reads the walls at
-/// the same place (tangency-labs/solidcraft#39380). `false` where the sign is not proved within
-/// [`SWEPT_SIGN_CELLS`]. It is read on a copy, as reading it makes the trims a face lacks, which
-/// can widen the body's tolerances.
+/// Two curve ends of an outline no farther apart than this are one corner of it.
+const ONE_CORNER: f64 = 1e-4;
+
+/// Whether the closed `body`, swept or lofted in `k` from the outline (or outlines) `profile`, is
+/// proved to have a negative volume. An outline that crosses itself a hair beside a corner gives
+/// walls that, read there, face the wrong way: the space inside is then taken for the space
+/// outside, and the body has no volume, though it is a closed manifold and passes the validity
+/// check, which reads the walls at the same place (tangency-labs/solidcraft#39380).
+///
+/// The volume is read only where the outline may cross itself so ([`may_cross_at_a_corner`]), as
+/// it can take as long as the sweep, and on a copy, as reading it makes the trims a face lacks,
+/// which can widen the body's tolerances. `false` where its sign is not proved within
+/// [`SWEPT_SIGN_CELLS`].
 ///
 /// # Errors
-/// The kernel's cancellation.
-pub fn faces_inward(k: &mut Kernel, body: &Brep) -> solidcore::Result<bool> {
+/// The kernel's cancellation, and a curve's failure to give its B-spline.
+pub fn faces_inward(k: &mut Kernel, body: &Brep, profile: &[KCurve]) -> solidcore::Result<bool> {
+    if !may_cross_at_a_corner(profile)? {
+        return Ok(false);
+    }
     let sign = brep_copy(k, body)
         .and_then(|mut copy| volume_sign_within_cells(k, &mut copy, SWEPT_SIGN_CELLS));
     match sign {
@@ -1541,6 +1553,56 @@ pub fn faces_inward(k: &mut Kernel, body: &Brep) -> solidcore::Result<bool> {
         Err(e) if e.is_cancelled() => Err(e),
         Err(_) => Ok(false),
     }
+}
+
+/// Whether two curves of `profile` that meet at a corner are not proved to meet nowhere else.
+///
+/// A B-spline with positive weights lies in the convex hull of its control points, so in the
+/// convex cone they span from its end. Where a plane through the corner has one curve's other
+/// control points on one side and the other curve's on the other, the cones share the corner
+/// alone. The plane tried is square to the difference of the two cones' mean directions; where it
+/// does not part them (a sharp corner, a curve that bends far round) nothing is proved.
+///
+/// # Errors
+/// A line's failure to give its B-spline.
+fn may_cross_at_a_corner(profile: &[KCurve]) -> solidcore::Result<bool> {
+    // each curve end, with the unit directions from it to the curve's other control points
+    let mut ends: Vec<(Point3, Vec<Vec3>)> = Vec::with_capacity(2 * profile.len());
+    for c in profile {
+        let Some(b) = bspline(c)? else {
+            return Ok(true);
+        };
+        let (points, _) = b.control_polygon()?;
+        let (Some(&start), Some(&end)) = (points.first(), points.last()) else {
+            return Ok(true);
+        };
+        // a whole circle or ellipse meets itself smoothly and nowhere else
+        if matches!(c.kind(), CurveKind::Ellipse(_)) && (end - start).length() <= ONE_CORNER {
+            continue;
+        }
+        for at in [start, end] {
+            let out = points.iter().map(|p| *p - at);
+            let out = out.filter(|d| d.length() > 0.0).map(|d| d / d.length());
+            ends.push((at, out.collect()));
+        }
+    }
+    ends.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+    let mean = |d: &[Vec3]| d.iter().fold(Vec3::ZERO, |sum, d| sum + *d) / d.len().max(1) as f64;
+    for (i, (at, one)) in ends.iter().enumerate() {
+        let near = ends.iter().skip(i + 1);
+        for (other_at, other) in near.take_while(|e| e.0.x - at.x <= ONE_CORNER) {
+            if (*other_at - *at).length() > ONE_CORNER {
+                continue;
+            }
+            let across = mean(one) - mean(other);
+            let apart = one.iter().all(|d| d.dot(across) > 1e-9)
+                && other.iter().all(|d| d.dot(across) < -1e-9);
+            if !apart {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Why a capped sweep whose end section lies inside the tube its path brings back past it is
@@ -1767,7 +1829,7 @@ pub fn curve_sweep(
             match curve_sweep_in(k, &made.curves, &along.curves, frame, cap) {
                 Ok(Ok((b, motions))) => {
                     placed = motions;
-                    finish_swept_under(k, b, expect, contract)?
+                    finish_swept_under(k, b, expect, contract, &made.curves)?
                 }
                 Ok(Err(e)) => Err(e),
                 Err(e) => Err(status(e)),
@@ -2698,7 +2760,10 @@ fn skinned_loft(
         let curves = made.refs();
         let skin = create_loft_primitive(k, &counts, &curves, degree as usize, cap, ends, starts);
         match skin {
-            Ok(r) => finish_swept(k, r.brep, if cap { Expect::SOLID } else { Expect::FACES }),
+            Ok(r) => {
+                let expect = if cap { Expect::SOLID } else { Expect::FACES };
+                finish_swept(k, r.brep, expect, &made.curves)
+            }
             Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
         }
     })
@@ -2845,7 +2910,8 @@ fn planar_sides(
         return Ok(None);
     }
     b.refresh_cached_topology();
-    finish_swept(k, b, if cap { Expect::SOLID } else { Expect::FACES }).map(Some)
+    let expect = if cap { Expect::SOLID } else { Expect::FACES };
+    finish_swept(k, b, expect, curves).map(Some)
 }
 
 /// Whether a loft section (its plane's normal and its middle) faces back from the section
@@ -3392,7 +3458,10 @@ pub fn loft_with_ends(
         }
         let counts: Vec<usize> = sections.iter().map(Vec::len).collect();
         match skin_with_ends(k, &counts, &made.refs(), cap, ends, homogeneous_spacing) {
-            Ok(Ok(b)) => finish_swept(k, b, if cap { Expect::SOLID } else { Expect::FACES }),
+            Ok(Ok(b)) => {
+                let expect = if cap { Expect::SOLID } else { Expect::FACES };
+                finish_swept(k, b, expect, &made.curves)
+            }
             Ok(Err(e)) => Ok(Err(e)),
             Err(e) => Ok(Err(status(e))),
         }
@@ -3553,7 +3622,7 @@ pub fn loft_to_point(section: &[Curve], apex: [f64; 3]) -> Result<Body> {
             return Ok(Err(status(e)));
         }
         b.refresh_cached_topology();
-        finish_swept(k, b, Expect::SOLID)
+        finish_swept(k, b, Expect::SOLID, &made.curves)
     })
 }
 
@@ -3640,7 +3709,7 @@ pub fn loft_to_point_tangent(section: &[Curve], apex: [f64; 3]) -> Result<Body> 
             return Ok(Err(status(e)));
         }
         b.refresh_cached_topology();
-        finish_swept(k, b, Expect::SOLID)
+        finish_swept(k, b, Expect::SOLID, &made.curves)
     })
 }
 
@@ -3797,7 +3866,8 @@ pub fn loft_to_point_through(
             return Ok(Err(status(e)));
         }
         b.refresh_cached_topology();
-        finish_swept(k, b, Expect::SOLID)
+        let outlines: Vec<KCurve> = rows.iter().flat_map(|(c, _)| c.iter().cloned()).collect();
+        finish_swept(k, b, Expect::SOLID, &outlines)
     })
 }
 
@@ -3865,6 +3935,7 @@ pub fn sweep_stations(profile: &[Curve], stations: &[Affine], end: Ends) -> Resu
             } else {
                 Expect::SOLID
             },
+            &made.curves,
         )
     })
 }
@@ -4103,24 +4174,26 @@ fn screw_swept(
         ScrewWalls::Pieces => screw::Walls::Pieces,
         ScrewWalls::Joined => screw::Walls::Joined,
     };
-    let built = run(call, |k| {
-        let made = parsed!(parse(k, profile));
-        let built = screw::screw_sweep_with_walls(
-            k,
-            &made.curves,
-            v3(origin),
-            v3(axis),
-            pitch,
-            turns,
-            law,
-            tolerance,
-            walls,
-        );
-        match built {
-            Ok(swept) => Ok(finish_swept(k, swept.brep, Expect::SOLID)?.map(|b| (b, swept.walls))),
-            Err(e) => Ok(Err(status(e))),
-        }
-    })?;
+    let built =
+        run(call, |k| {
+            let made = parsed!(parse(k, profile));
+            let built = screw::screw_sweep_with_walls(
+                k,
+                &made.curves,
+                v3(origin),
+                v3(axis),
+                pitch,
+                turns,
+                law,
+                tolerance,
+                walls,
+            );
+            match built {
+                Ok(swept) => Ok(finish_swept(k, swept.brep, Expect::SOLID, &made.curves)?
+                    .map(|b| (b, swept.walls))),
+                Err(e) => Ok(Err(status(e))),
+            }
+        })?;
     let (brep, walls) = built?;
     Ok((Body::new(brep), walls))
 }
@@ -5506,7 +5579,14 @@ mod tests {
             [
                 (
                     "extrude",
-                    extrude(&outline(clear, 0.0), up, 2.0, 0.0, DraftCorner::default(), true),
+                    extrude(
+                        &outline(clear, 0.0),
+                        up,
+                        2.0,
+                        0.0,
+                        DraftCorner::default(),
+                        true,
+                    ),
                 ),
                 ("quarter turn", turned(clear, PI / 2.0)),
                 ("whole turn", turned(clear, 2.0 * PI)),

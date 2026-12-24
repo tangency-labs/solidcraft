@@ -134,10 +134,10 @@ fn draw(s: &mut Session, name: &str, plane: serde_json::Value, outline: &Curves)
 /// `make` on the crossing outline is refused in words, and leaves no body; on the clear one it
 /// makes one closed body of the volume `want` gives for its area and its centroid's x, to 1e-3 of it
 /// (a loft's and a turned wall's fitted surfaces).
-fn refused_only_where_it_crosses(what: &str, make: impl Fn(&mut Session, &Curves) -> Result<serde_json::Value, String>, want: impl Fn(f64, f64) -> f64) {
+fn refused_only_where_it_crosses(what: &str, make: impl Fn(&mut Session, &Curves) -> Result<serde_json::Value>, want: impl Fn(f64, f64) -> f64) {
     let mut s = Session::default();
     draw(&mut s, "T", json!("XY"), &outline(false));
-    let said = make(&mut s, &outline(false)).expect_err(what);
+    let said = make(&mut s, &outline(false)).expect_err(what).to_string();
     assert!(said.contains("the profile crosses itself beside a corner"), "{what}: {said}");
     assert!(s.model.state().bodies.is_empty(), "{what}");
 
@@ -159,7 +159,7 @@ fn an_outline_crossing_itself_beside_a_corner_never_revolves_to_a_body_without_v
         let turn = |s: &mut Session, _: &Curves| {
             let axis = json!({"origin": [-30, 0, 0], "dir": [0, 1, 0]});
             let turn = json!({"sketch": "T", "axis": axis, "angle": format!("{degrees} deg"), "operation": "new"});
-            s.execute("solid.revolve", &turn).map_err(|e| e.to_string())
+            s.execute("solid.revolve", &turn)
         };
         refused_only_where_it_crosses(&format!("{degrees} degrees"), turn, |area, x| area * (30.0 + x) * degrees.to_radians());
     }
@@ -175,7 +175,7 @@ fn an_outline_crossing_itself_beside_a_corner_never_sweeps_to_a_body_without_vol
             run(s, command, path.clone());
             run(s, "sketch.finish", json!({}));
             let sweep = json!({"sketch": "T", "path_sketch": "Path", "path": [name], "operation": "new"});
-            s.execute("solid.sweep", &sweep).map_err(|e| e.to_string())
+            s.execute("solid.sweep", &sweep)
         }
     };
     let line = along("sketch.line", json!({"points": [[0, 0], [0, 10]]}), "l1");
@@ -192,7 +192,7 @@ fn an_outline_crossing_itself_beside_a_corner_never_lofts_to_a_body_without_volu
         let small: Curves = outline.iter().map(|c| c.iter().map(|p| p.map(|x| 0.8 * x)).collect()).collect();
         draw(s, "Top", json!({"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}), &small);
         let loft = json!({"sections": [{"sketch": "T"}, {"sketch": "Top"}], "operation": "new"});
-        s.execute("solid.loft", &loft).map_err(|e| e.to_string())
+        s.execute("solid.loft", &loft)
     };
     refused_only_where_it_crosses("a loft", loft, |area, _| area * 10.0 * (1.0 + 0.8 + 0.64) / 3.0);
 }

@@ -401,10 +401,12 @@ fn build(
         end: skin.end_faces,
         walls,
     };
-    Ok(match finish_swept(k, skin.brep, Expect::SOLID)? {
-        Ok(b) => Ok((b, faces)),
-        Err(e) => Err(e),
-    })
+    Ok(
+        match finish_swept(k, skin.brep, Expect::SOLID, &made.curves)? {
+            Ok(b) => Ok((b, faces)),
+            Err(e) => Err(e),
+        },
+    )
 }
 
 /// The refusal for a skin the kernel did not trace, by its reason.

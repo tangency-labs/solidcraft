@@ -104,10 +104,11 @@ pub fn loft_centerline(
             });
         }
         match kernel_loft_centerline(k, &kernel_sections, &path, cap, homogeneous_spacing) {
-            Ok(made) => finish_swept(
+            Ok(lofted) => finish_swept(
                 k,
-                made.skin.brep,
+                lofted.skin.brep,
                 if cap { Expect::SOLID } else { Expect::FACES },
+                &made.curves,
             ),
             Err(e) => Ok(Err(status(e))),
         }

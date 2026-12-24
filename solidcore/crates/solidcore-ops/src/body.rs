@@ -9,6 +9,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 use solidcore::kernel::Kernel;
 
+use solidcore::curve::curve::Curve as KCurve;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::certified::Verdict;
 use solidcore::geom::extent2d::Extent2d;
@@ -1500,7 +1501,7 @@ pub(crate) fn finish_closed(
     Ok(finish_under(k, b, expect, Contract::Closed)?.map(|(b, _)| b))
 }
 
-/// As [`finish_closed`], for a body swept or lofted from an outline: refused
+/// As [`finish_closed`], for a body swept or lofted from the outline `profile`: refused
 /// ([`CROSSES_ITSELF`]) where its faces are proved to face in ([`faces_inward`]).
 ///
 /// # Errors
@@ -1509,8 +1510,9 @@ pub(crate) fn finish_swept(
     k: &mut Kernel,
     b: Brep,
     expect: Expect,
+    profile: &[KCurve],
 ) -> solidcore::Result<Result<Brep>> {
-    Ok(finish_swept_under(k, b, expect, Contract::Closed)?.map(|(b, _)| b))
+    Ok(finish_swept_under(k, b, expect, Contract::Closed, profile)?.map(|(b, _)| b))
 }
 
 /// [`finish_swept`] under `contract`: a body proved to face out is not read again.
@@ -1522,12 +1524,13 @@ pub(crate) fn finish_swept_under(
     b: Brep,
     expect: Expect,
     contract: Contract,
+    profile: &[KCurve],
 ) -> solidcore::Result<Result<(Brep, Option<Outward>)>> {
     let (b, proof) = match finish_under(k, b, expect, contract)? {
         Ok(made) => made,
         Err(e) => return Ok(Err(e)),
     };
-    if expect.solid && proof.is_none() && faces_inward(k, &b)? {
+    if expect.solid && proof.is_none() && faces_inward(k, &b, profile)? {
         return Ok(Err(Error::Refused {
             operation: "sweep",
             reason: CROSSES_ITSELF,
