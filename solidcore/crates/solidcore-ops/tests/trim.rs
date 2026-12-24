@@ -16,7 +16,8 @@ use solidcore_ops::sweep::{extrude, planar_faces, project_curves, Curve, DraftCo
 use solidcore_ops::trim::split_sheet;
 use solidcore_ops::trim::{
     edge_cut_lands, remove_faces, split_edges, split_edges_at, split_face_by_curves,
-    trim_by_dropped_curves, trim_sheet, CutAt, CutMade, EdgeCut, Lands, Region, MAX_PICKS,
+    trim_by_dropped_curves, trim_faces_by_curves, trim_sheet, CutAt, CutMade, EdgeCut, Lands,
+    Region, MAX_PICKS,
 };
 use solidcore_ops::{make_box, make_cylinder, Body, CheckLevel, Error, Order};
 use solidcore_record::brep::Brep as Record;
@@ -654,6 +655,48 @@ fn a_face_the_dropped_curves_bound_nothing_on_stays_whole() {
     let round = trim_by_dropped_curves(&b, &above, &[[0.0, 5.0, 8.0]], TOL).unwrap();
     assert_eq!(round.counts().unwrap()[0], 2);
     assert!(rel(area(&round), 184.0) < 1e-9, "round {}", area(&round));
+}
+
+/// Lines cut in on one face only: on two 10 square walls of an L, a square drawn on the floor
+/// (z = 0) and named for it leaves 100 - 16 of it and the wall whole; and a line that ends on
+/// another's in one piece of the face cuts there too. The 10 square floor cut across at x = 4,
+/// and by the line y = 5 from x = 0 to x = 8 and the line x = 8 from y = 0 to y = 10: the first
+/// line's far piece hangs in the face till the last is cut in, and the corner x > 8 is 20, the
+/// middle's lower half 4 x 5 = 20, its left lower piece 4 x 5 = 20.
+#[test]
+fn chains_named_for_a_face_cut_that_face_in_every_piece_they_can() {
+    let floor = planar_faces(&polygon(&[
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+    ]))
+    .unwrap();
+    let across = |x: f64| vec![line([x, 0.0, 0.0], [x, 10.0, 0.0])];
+    let along = vec![line([0.0, 5.0, 0.0], [8.0, 5.0, 0.0])];
+    let chains = [(0, across(4.0)), (0, along), (0, across(8.0))];
+    for (pick, want) in [
+        ([2.0, 2.0, 0.0], 20.0),
+        ([6.0, 2.0, 0.0], 20.0),
+        ([6.0, 7.0, 0.0], 20.0),
+        ([9.0, 5.0, 0.0], 20.0),
+    ] {
+        let kept = trim_faces_by_curves(&floor, &chains, &[pick], TOL).unwrap();
+        assert!(rel(area(&kept), want) < 1e-9, "{pick:?}: {}", area(&kept));
+    }
+    // a line that bounds nothing is left out; alone it is refused, and so is a face past the body's
+    let hanging = vec![line([1.0, 1.0, 0.0], [2.0, 1.0, 0.0])];
+    let with = [(0, across(4.0)), (0, hanging.clone())];
+    let kept = trim_faces_by_curves(&floor, &with, &[[2.0, 5.0, 0.0]], TOL).unwrap();
+    assert!(rel(area(&kept), 40.0) < 1e-9, "{}", area(&kept));
+    assert_eq!(
+        trim_faces_by_curves(&floor, &[(0, hanging)], &[[2.0, 5.0, 0.0]], TOL).err(),
+        Some(Error::CurveDoesNotCut)
+    );
+    assert_eq!(
+        trim_faces_by_curves(&floor, &[(1, across(4.0))], &[[2.0, 5.0, 0.0]], TOL).err(),
+        Some(Error::Argument)
+    );
 }
 
 /// What a dropped-curve trim refuses: a curve that bounds nothing (an open line that stops
