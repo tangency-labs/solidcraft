@@ -14622,3 +14622,71 @@ fn persistence_failed_save_retries_do_not_duplicate_archived_active_chat() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The first program sends a message and starts a new chat, so its chat is in Previous chats. Then
+/// the second one, which had loaded the same chat before, does `second`.
+fn second_program_keeps_the_firsts_archived_chat(tag: &str, second: impl Fn(&mut SolveApp)) {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-{tag}-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let part = dir.join("part.sc").to_string_lossy().into_owned();
+    let key = store::StoreKey::design(&part).unwrap();
+    let mut seed = persistence_program(&dir, Some(&part));
+    seed.agent_chat.push(persistence_user_item("before"));
+    persist_active_now(&mut seed);
+    let (mut a, mut b) = (persistence_program(&dir, Some(&part)), persistence_program(&dir, Some(&part)));
+    a.agent_chat.push(persistence_user_item("only in a"));
+    persist_active_now(&mut a);
+    new_chat(&mut a);
+    assert!(persistence_transcripts_on_disk(&dir, &key).contains("only in a"), "archived by the first program");
+    second(&mut b);
+    flush_all_chats(&mut a);
+    flush_all_chats(&mut b);
+    assert!(persistence_transcripts_on_disk(&dir, &key).contains("only in a"), "still there after the second program");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persistence_second_program_sends_after_the_first_started_a_new_chat() {
+    second_program_keeps_the_firsts_archived_chat("archived-send", |b| {
+        b.agent_chat.push(persistence_user_item("only in b"));
+        persist_active_now(b);
+    });
+}
+
+#[test]
+fn persistence_second_program_starts_a_new_chat_after_the_first_did() {
+    second_program_keeps_the_firsts_archived_chat("archived-new", new_chat);
+}
+
+#[test]
+fn persistence_second_program_reopens_the_chat_the_first_archived() {
+    second_program_keeps_the_firsts_archived_chat("archived-open", |b| {
+        let id = b.agent_chat.conv_id.clone();
+        restore_archive(b, &id);
+    });
+}
+
+/// Three programs with the same chat, each sends one message.
+#[test]
+fn persistence_three_programs_with_the_same_chat_keep_every_message() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-three-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let part = dir.join("part.sc").to_string_lossy().into_owned();
+    let key = store::StoreKey::design(&part).unwrap();
+    let mut seed = persistence_program(&dir, Some(&part));
+    seed.agent_chat.push(persistence_user_item("before"));
+    persist_active_now(&mut seed);
+    let mut programs: Vec<SolveApp> = (0..3).map(|_| persistence_program(&dir, Some(&part))).collect();
+    for (i, p) in programs.iter_mut().enumerate() {
+        p.agent_chat.push(persistence_user_item(&format!("only in {i}")));
+        persist_active_now(p);
+    }
+    for p in &mut programs {
+        flush_all_chats(p);
+    }
+    let all = persistence_transcripts_on_disk(&dir, &key);
+    for i in 0..3 {
+        assert!(all.contains(&format!("only in {i}")), "message {i} is gone");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

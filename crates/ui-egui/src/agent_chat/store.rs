@@ -677,7 +677,9 @@ impl Store {
         let key_dir = key.dir(&self.root);
         create_private_dir_all(&key_dir).map_err(|e| format!("could not create chat folder: {e}"))?;
         let preserved_id = preserve_existing_active_to_archive(&key_dir, snapshot.expected_active.as_ref())?;
-        let effective_id = if preserved_id.as_deref() == Some(snapshot.id.as_str()) { new_conversation_id() } else { snapshot.id.clone() };
+        let taken = preserved_id.as_deref() == Some(snapshot.id.as_str())
+            || archived_by_another(&key_dir.join("archive"), &snapshot.id, snapshot.expected_active.as_ref());
+        let effective_id = if taken { new_conversation_id() } else { snapshot.id.clone() };
         let active_dir = key_dir.join("active");
         let staged_dir = key_dir.join(format!(".active-save-tmp-{}-{}", std::process::id(), NEXT_CONV_SEQ.fetch_add(1, Ordering::Relaxed)));
         if staged_dir.exists() {
@@ -792,7 +794,8 @@ impl Store {
         }
         let archive_root = key_dir.join("archive");
         create_private_dir_all(&archive_root).map_err(|e| format!("create archive folder: {e}"))?;
-        let conflicted_same_id = preserved_id.as_deref() == Some(snapshot.id.as_str());
+        let conflicted_same_id = preserved_id.as_deref() == Some(snapshot.id.as_str())
+            || archived_by_another(&archive_root, &snapshot.id, snapshot.expected_active.as_ref());
         let (archive_dir, final_id, replace_existing) = if conflicted_same_id {
             let fresh = new_conversation_id();
             let dir = unique_archive_dir(&archive_root, &fresh);
@@ -1118,6 +1121,16 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Swap a fully-written staged conversation directory into `target` so an interrupted save never
 /// mixes files from two different save generations.
 fn replace_dir_staged(staged: &Path, target: &Path) -> Result<(), String> {
+    replace_dir_staged_inner(staged, target, true)
+}
+
+/// Like [`replace_dir_staged`], but keeps `staged` intact when a rename fails so a caller moving
+/// the only copy of an existing conversation can restore it instead of losing data.
+fn replace_dir_staged_preserving_source(staged: &Path, target: &Path) -> Result<(), String> {
+    replace_dir_staged_inner(staged, target, false)
+}
+
+fn replace_dir_staged_inner(staged: &Path, target: &Path, remove_staged_on_err: bool) -> Result<(), String> {
     let Some(parent) = target.parent() else {
         return Err("invalid conversation target path".into());
     };
@@ -1131,14 +1144,18 @@ fn replace_dir_staged(staged: &Path, target: &Path) -> Result<(), String> {
     }
     let had_target = target.exists();
     if had_target && let Err(e) = fs::rename(target, &backup) {
-        let _ = fs::remove_dir_all(staged);
+        if remove_staged_on_err {
+            let _ = fs::remove_dir_all(staged);
+        }
         return Err(format!("could not rotate previous conversation folder: {e}"));
     }
     if let Err(e) = fs::rename(staged, target) {
         if had_target && backup.exists() {
             let _ = fs::rename(&backup, target);
         }
-        let _ = fs::remove_dir_all(staged);
+        if remove_staged_on_err {
+            let _ = fs::remove_dir_all(staged);
+        }
         return Err(format!("could not commit conversation folder: {e}"));
     }
     sync_dir(parent);
@@ -1600,6 +1617,13 @@ fn ensure_archive_meta(dir: &Path, fallback_id: &str) -> Result<(), String> {
 /// duplicate archive entries. When the moved folder has a valid id, it replaces any older
 /// archived copy of that same id so alternating saves from two programs keep the archive list
 /// concise. Returns the archived conversation id if a folder was moved to `archive/`.
+/// Whether `archive/<id>/` holds a version of the chat that this program neither loaded nor wrote:
+/// another program archived it, and it must be neither replaced nor removed.
+fn archived_by_another(archive_root: &Path, id: &str, expected: Option<&ActiveStamp>) -> bool {
+    let dir = archive_root.join(id);
+    is_safe_segment(id) && dir.is_dir() && !active_owned_by(&dir, expected)
+}
+
 fn preserve_existing_active_to_archive(key_dir: &Path, expected_owner: Option<&ActiveStamp>) -> Result<Option<String>, String> {
     recover_pending_prev(key_dir);
     let existing_active = key_dir.join("active");
@@ -1618,28 +1642,47 @@ fn preserve_existing_active_to_archive(key_dir: &Path, expected_owner: Option<&A
     if staged.exists() {
         let _ = fs::remove_dir_all(&staged);
     }
-    if fs::rename(&existing_active, &staged).is_err() {
+    let moved_from_active = if fs::rename(&existing_active, &staged).is_ok() {
+        true
+    } else {
         if let Err(e) = copy_dir_recursive(&existing_active, &staged) {
             let _ = fs::remove_dir_all(&staged);
             return Err(e);
         }
-        let _ = fs::remove_dir_all(&existing_active);
-    }
+        false
+    };
+    let rollback = || {
+        if moved_from_active {
+            // `staged` is the only copy of `active/`; move it back instead of deleting it.
+            let _ = fs::rename(&staged, &existing_active);
+        } else {
+            let _ = fs::remove_dir_all(&staged);
+        }
+    };
     if let Some(archive_id) = read_meta_id(&staged) {
         let target = archive_root.join(&archive_id);
-        replace_dir_staged(&staged, &target)?;
+        if let Err(e) = replace_dir_staged_preserving_source(&staged, &target) {
+            rollback();
+            return Err(e);
+        }
+        if !moved_from_active {
+            let _ = fs::remove_dir_all(&existing_active);
+        }
         return Ok(Some(archive_id));
     }
     let fallback_id = new_conversation_id();
     let target = unique_archive_dir(&archive_root, &fallback_id);
     let final_id = target.file_name().and_then(|n| n.to_str()).unwrap_or(&fallback_id).to_string();
     if let Err(e) = ensure_archive_meta(&staged, &final_id) {
-        let _ = fs::remove_dir_all(&staged);
+        rollback();
         return Err(e);
     }
     if let Err(e) = fs::rename(&staged, &target) {
-        let _ = fs::remove_dir_all(&staged);
+        rollback();
         return Err(format!("could not commit preserved archive folder: {e}"));
+    }
+    if !moved_from_active {
+        let _ = fs::remove_dir_all(&existing_active);
     }
     sync_dir(&archive_root);
     Ok(Some(final_id))
