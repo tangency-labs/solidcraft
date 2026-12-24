@@ -1,0 +1,1 @@
+offset: a round whose surface runs on past it, such as many sheet metal bends, follows a moved face, where it stayed and left a step (#37278)
