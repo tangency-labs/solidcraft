@@ -6,7 +6,9 @@
 //! Up/Down move its text cursor as before. Every expression field gets this through
 //! `params_dialog::complete`, after its completions: while the completion list is open it keeps
 //! the arrows (`expression_complete::begin_frame` takes them before the field sees them).
-//! Design preferences control keys and buttons together, and wheel input separately.
+//! The Design arrow option adds buttons and Up/Down stepping to plain numbers in expression
+//! fields. With it off, focused DragValue fields still handle unmodified Up/Down themselves.
+//! Wheel stepping has a separate setting.
 
 use egui::{Event, Key, Modifiers, MouseWheelUnit};
 
@@ -26,7 +28,7 @@ pub(crate) fn wheel_enabled(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(enabled_id().with("wheel"))).unwrap_or(false)
 }
 
-/// Whether arrow buttons and keys step this frame.
+/// Whether SolidCraft adds arrow buttons and handles Up/Down this frame.
 pub(crate) fn enabled(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(enabled_id())).unwrap_or(false)
 }

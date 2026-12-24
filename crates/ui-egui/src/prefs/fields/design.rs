@@ -152,7 +152,7 @@ macro_rules! design_preferences {
             /// occurrence names (the default). Off omits the trailing `:n` suffix so downstream
             /// CAE/EM tools see clean base names (#31153).
             step_export_instance_suffix: bool = true, PAGE_DESIGN => check_id_help("ui.step_export_instance_suffix", "ui.step_export_instance_suffix_help");
-            /// Up/Down keys and buttons on plain numbers.
+            /// Add buttons and Up/Down stepping to plain numbers in expression fields.
             step_values: bool = false, PAGE_DESIGN => check_id("prefs.step_arrows");
             /// Old settings have no separate wheel choice and follow step_values.
             step_values_wheel: Option<bool> = None, PAGE_DESIGN;

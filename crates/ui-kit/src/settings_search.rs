@@ -653,7 +653,9 @@ fn keywords(text: &str) -> &'static [&'static str] {
     }
     match fold(text).as_str() {
         "design" => &["design defaults"],
-        "use arrow buttons and up/down keys" => &[
+        "show arrow buttons in value fields" => &[
+            "use arrow buttons and up/down keys",
+            "pfeiltasten",
             "step values with arrows and wheel",
             "step values with the arrow keys and the wheel",
             "spinbox",

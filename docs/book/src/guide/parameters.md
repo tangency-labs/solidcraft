@@ -117,9 +117,10 @@ applies what you typed, and **Up/Down** picks one of them first. A unit right af
 (`10 mm`) is left alone; anywhere else a unit is a prefix like any other, so `rad` followed by
 **Enter** gives `radius`.
 
-In **Preferences › Design**, turn on **Use arrow buttons and Up/Down keys** to show buttons
-on the right when you hover over or focus a number field with enough room. The Up and Down
-keys work in the focused field when no suggestions are open. Turn on **Change values with
+In **Preferences › Design**, turn on **Show arrow buttons in value fields**. Hover over or
+focus a field containing a plain number to see buttons on the right when space allows.
+Up and Down also step the number when no suggestions are open. In fields you can drag
+to change the value, Up and Down still work with this option off. Turn on **Change values with
 the mouse wheel** separately to step numbers under the pointer. Both settings start off.
 
 A step changes a plain number by 1 in its written unit. For example, `20 mm` becomes `21 mm`.

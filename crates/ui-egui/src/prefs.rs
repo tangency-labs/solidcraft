@@ -4215,7 +4215,12 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
         Ok(new) => (new, None),
         Err(whole) if whole_only => return Err(whole),
         Err(whole) => {
-            let Some((new, taken, refused)) = without_refused(&rest, prepare) else { return Err(whole) };
+            let Some((mut new, taken, refused)) = without_refused(&rest, prepare) else { return Err(whole) };
+            // A retry without the refused wheel field looks like a legacy step_values request.
+            // Keep the saved wheel choice when the original request explicitly addressed it.
+            if rest.contains_key("step_values_wheel") && !taken.contains_key("step_values_wheel") && taken.contains_key("step_values") {
+                new.step_values_wheel = staged.step_values_wheel;
+            }
             // Picking a theme has stopped the followed one above; a refused pick must not.
             let follows = app.prefs_window.follow.path(&app.preferences.theme_follow);
             if rest.contains_key("theme") && !taken.contains_key("theme") && follow.path(&staged.theme_follow) != follows {
@@ -8766,6 +8771,19 @@ mod tests {
         h.app.prefs_window.shell.filter = "Mass unit".into();
         h.frames(5);
         assert_eq!(h.app.preferences.mass_unit, "kg");
+    }
+
+    #[test]
+    fn refusing_a_wheel_value_keeps_the_explicit_choice_when_arrows_change() {
+        let mut h = crate::scenario::Harness::new();
+        for wheel in [false, true] {
+            h.call("ui.prefs", json!({"step_values": wheel, "step_values_wheel": wheel}));
+            let out = h.call("ui.prefs", json!({"step_values": !wheel, "step_values_wheel": "invalid"}));
+            let error = out["error"].as_str().unwrap_or_default();
+            assert!(error.contains("step_values_wheel") && error.contains("other settings were applied"), "{out}");
+            assert_eq!(h.app.preferences.step_values, !wheel);
+            assert_eq!(h.app.preferences.step_values_wheel, Some(wheel));
+        }
     }
 
     /// `ui.prefs` refuses a mass unit that isn't one and more decimals than a mass shows, and the

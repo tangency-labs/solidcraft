@@ -663,7 +663,6 @@ fn length_field_steps_by_field_speed_hovered_and_focused() {
             egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))), events, ..Default::default() },
             |ui| {
                 crate::params_dialog::publish(&mut app, ui.ctx());
-                set_enabled(ui.ctx(), true, true);
                 let resp = crate::ui_kit::length_field(ui, length, "mm", 2);
                 out_rect = resp.rect;
                 out_id = resp.id;
@@ -674,6 +673,7 @@ fn length_field_steps_by_field_speed_hovered_and_focused() {
         (out_rect, out_id, out_changed)
     };
 
+    set_enabled(&ctx, true, true);
     let _ = run(&mut length_mm, Vec::new());
     let (rect, id, _) = run(&mut length_mm, Vec::new());
     assert!(!ctx.memory(|m| m.has_focus(id)));
@@ -696,6 +696,15 @@ fn length_field_steps_by_field_speed_hovered_and_focused() {
     let (_, _, changed) = run(&mut length_mm, vec![Event::PointerMoved(rect.center()), wheel(1.0, Modifiers::NONE)]);
     assert!((length_mm - 11.0).abs() < 1e-9, "focused wheel notch adds 0.5 mm, got {length_mm}");
     assert!(changed);
+
+    // With stepping disabled, the focused DragValue itself still handles unmodified keys.
+    set_enabled(&ctx, false, false);
+    for (key, expected) in [(Key::ArrowUp, 11.5), (Key::ArrowDown, 11.0)] {
+        let event = Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let (_, _, changed) = run(&mut length_mm, vec![event]);
+        assert!(changed && (length_mm - expected).abs() < 1e-9, "{key:?} with the option off gave {length_mm}");
+    }
+    set_enabled(&ctx, true, true);
 
     let (_, _, changed) =
         run(&mut length_mm, vec![Event::Key { key: Key::ArrowUp, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);

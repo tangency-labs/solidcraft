@@ -87,8 +87,10 @@ While a value box has the keyboard (a dimension being added, a dialog field), ke
 it and single-letter shortcuts don't fire; Home and End move the caret. A focused list (a panel menu)
 keeps Home and End for its first and last row. With Sketch Dimension (D), the box opens as soon as
 you click a line, circle or arc (or the second point or line), so D, click, type the value,
-Enter. With Preferences › Design › Use arrow buttons and Up/Down keys on, ↑ ↓ step a focused
-number by 1 (with Shift by 10, with Alt by 0.1). The mouse wheel has a separate setting.
+Enter. Turn on **Preferences › Design › Show arrow buttons in value fields** to use ↑ ↓
+on a plain number in an expression field. A step is 1, or 10 with Shift and 0.1 with Alt.
+In fields you can drag, ↑ ↓ still work with the option off and use the field’s own step.
+The mouse wheel has a separate setting.
 See [Parameters and expressions](parameters.md).
 
 In an Extrude that is being made, Shift+Enter applies it as a new body, whatever it would have joined
