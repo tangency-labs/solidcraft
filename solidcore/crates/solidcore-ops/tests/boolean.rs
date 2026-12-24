@@ -8633,6 +8633,127 @@ fn a_cylinder_sunk_just_past_the_tolerance_into_a_box_face_joins_and_cuts_it() {
     }
 }
 
+/// The r 5 cylinder of [`a_cylinder_sunk_just_past_the_tolerance_into_a_box_face_joins_and_cuts_it`],
+/// 50 long along x at y = 15 and sunk `d` into the face z = 10, its seam at `seam` from its
+/// lowest line.
+#[allow(clippy::disallowed_methods)] // the test's placement, not ops computing geometry
+fn cylinder_sunk(d: f64, seam: f64) -> Body {
+    let (sin, cos) = det::sin_cos(seam);
+    let cylinder = solidcore_ops::make_cylinder([0.0; 3], 5.0, 50.0).unwrap();
+    cylinder
+        .transform(&[
+            [0.0, sin, -cos, 0.0],
+            [0.0, cos, sin, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [-5.0, 15.0, 15.0 - d, 1.0],
+        ])
+        .unwrap();
+    cylinder
+}
+
+/// What the box and the cylinder sunk d past the 1e-5 within which two places are one have in
+/// common is the groove itself (solidcraft#21194): the circular segment of depth d over the
+/// box's 40, bounded by the strip of the top face, the strip of the wall and the box's two
+/// ends. It has 4 faces, 6 edges and 4 vertices, and a seam on the lowest line splits the
+/// wall's strip and both arcs. It was read as no common part at all. The pose turned about two
+/// axes and moved stores the plane's normal and the cylinder's axis rounded, so they are
+/// parallel only to rounding. The segment's faces are the operands' own, exact to the rounding
+/// of coordinates up to 100, 1e-14 over 40 × 0.03, against a volume of 6e-6 or more.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_cylinder_sunk_just_past_the_tolerance_has_its_groove_in_common_with_the_box() {
+    all_fixes();
+    let r: f64 = 5.0;
+    let (s1, c1) = det::sin_cos(0.7);
+    let (s2, c2) = det::sin_cos(0.4);
+    let turned = [
+        [c1, s1 * c2, s1 * s2, 0.0],
+        [-s1, c1 * c2, c1 * s2, 0.0],
+        [0.0, -s2, c2, 0.0],
+        [31.0, -17.0, 12.0, 1.0],
+    ];
+    for d in [1.1e-5, 1.5e-5, 1.99e-5, 2.05e-5] {
+        let h = (2.0 * r * d - d * d).sqrt();
+        let groove = (r * r * 2.0 * det::asin((d / (2.0 * r)).sqrt()) - (r - d) * h) * 40.0;
+        for seam in [0.0, 0.6131] {
+            for pose in [None, Some(&turned)] {
+                let case = format!("d {d}, seam {seam}, turned {}", pose.is_some());
+                let block = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
+                let cylinder = cylinder_sunk(d, seam);
+                if let Some(pose) = pose {
+                    block.transform(pose).unwrap();
+                    cylinder.transform(pose).unwrap();
+                }
+                let common = boolean(block, cylinder, BooleanOp::Intersect)
+                    .unwrap_or_else(|e| panic!("{case}: {e:?}"))
+                    .unwrap_or_else(|| panic!("{case}: nothing in common"));
+                assert!(common.is_manifold_solid().unwrap(), "{case}");
+                assert!(common.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+                let (record, _) = common.to_record().unwrap();
+                let counts = (
+                    common.solid_count().unwrap(),
+                    record.faces.len(),
+                    record.edges.len(),
+                    record.vertices.len(),
+                );
+                let want = if seam == 0.0 {
+                    (1, 5, 9, 6)
+                } else {
+                    (1, 4, 6, 4)
+                };
+                assert_eq!(counts, want, "{case}: solids, faces, edges, vertices");
+                let got = volume(&common);
+                assert!(
+                    (got - groove).abs() <= 1e-6 * groove,
+                    "{case}: {got} vs {groove}"
+                );
+            }
+        }
+    }
+}
+
+/// One tool with a cylinder sunk 1.5e-5 into a block's top and, bridged to it above, a 6 × 5
+/// foot 3e-6 over the same top. The foot is in contact at the bodies' own tolerance and would
+/// not be at the one that tells the cylinder from the top, so the union keeps the first
+/// (solidcraft#21194): the foot's end and the top under it are gone, 30 each, and no slit is
+/// left between them. By hand, over the block and the tool apart, that is 60 less, and less
+/// the groove's strip of the top, its floor and its two ends. The areas hold within the
+/// tolerance over the small angle the cylinder crosses the top at, as in
+/// [`a_cylinder_sunk_just_past_the_tolerance_into_a_box_face_joins_and_cuts_it`].
+///
+/// Faces: the block's 6 and one more for the parted top, the cylinder's 3, the bridge's 4
+/// between its ends and the foot's 5 over its end. A slit would add a sixth.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_foot_resting_beside_a_cylinder_sunk_a_hair_stays_joined() {
+    all_fixes();
+    let (r, d): (f64, f64) = (5.0, 1.5e-5);
+    let area = |body: &Body| -> f64 {
+        let (record, order) = body.to_record().unwrap();
+        (0..record.faces.len())
+            .map(|f| body.face_area(&order, f, 1e-10).unwrap())
+            .sum()
+    };
+    let union = |a: Body, b: Body| boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    let bridge = make_box([6.0, 3.0, 14.0], [4.0, 12.0, 1.5]).unwrap();
+    let foot = make_box([5.0, 1.0, 10.0 + 3e-6], [6.0, 5.0, 6.0]).unwrap();
+    let tool = union(union(cylinder_sunk(d, 0.6131), bridge), foot);
+    let apart = 2.0 * (40.0 * 30.0 + 40.0 * 10.0 + 30.0 * 10.0) + area(&tool);
+    let block = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
+    let joined = union(block, tool);
+    assert_eq!(joined.solid_count().unwrap(), 1);
+    assert!(joined.is_manifold_solid().unwrap());
+    assert!(joined.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(joined.to_record().unwrap().0.faces.len(), 6 + 1 + 3 + 4 + 5);
+    let h = (2.0 * r * d - d * d).sqrt();
+    let segment = r * r * 2.0 * det::asin((d / (2.0 * r)).sqrt()) - (r - d) * h;
+    let groove = 40.0 * 2.0 * h + 40.0 * 2.0 * r * det::asin(h / r) + 2.0 * segment;
+    let want = apart - 2.0 * 6.0 * 5.0 - groove;
+    let slack = 2.0 * 40.0 * 2.0 * 1e-5 / (h / r);
+    let got = area(&joined);
+    assert!((got - want).abs() <= slack, "{got} vs {want}");
+}
+
 /// The length of the line through (x, z) parallel to y that lies in the cube −20..20 less a
 /// Ø18 hole along each axis through its centre and Ø8 holes along x at y = −10 and y = 10
 /// (z = 0): 40 less the union of the y intervals the holes take. A hole along y (x² + z² < 81)
