@@ -136,6 +136,11 @@ fn copies_dir() -> PathBuf {
     std::env::temp_dir().join(format!("naming-corpus-without-cache-{}", std::process::id()))
 }
 
+/// Where this run keeps its imports, and the models of the designs it opens.
+fn imports_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("naming-corpus-imports-{}", std::process::id()))
+}
+
 /// A copy of the design container at `path` without its model cache (its `cache/` parts), under
 /// [`copies_dir`] with the same file name, or `None` when it has no cache (also a design file
 /// that holds JSON, not a container).
@@ -767,18 +772,11 @@ const UNSTABLE: [(&str, &str); 1] = [(
 /// printed, not failed on. Any other problem fails the test, of these designs too, and so does a
 /// line here whose problem is gone. It is kept here and not in `tests/KNOWN_FAILING_TESTS`, which
 /// lists whole tests: there, one design that fails hid every design that failed after it.
-const KNOWN: [(&str, &str, &str); 2] = [
-    (
-        "regressions/ball_pieces_join_3",
-        "does not load: step 28 (solid.combine): ",
-        "#37410: joining pieces of turned balls is refused in some cases; this one never built, and its own test takes the refusal (#38360)",
-    ),
-    (
-        "regressions/fuzz_seed_158_shell",
-        "does not load: step 8 (solid.shell): SMLib shell: operation: the offset is refused at face 7: a bridge across a gap",
-        "#24551: two cylinders cross under the open face, and the gap in the offset's loops there cannot be bridged (solidcore#3454); never built",
-    ),
-];
+const KNOWN: [(&str, &str, &str); 1] = [(
+    "regressions/fuzz_seed_158_shell",
+    "does not load: step 8 (solid.shell): ",
+    "#24551: two cylinders cross under the open face, and the gap in the offset's loops there cannot be bridged (solidcore#3454); never built",
+)];
 
 /// Of `problems` (design, what is wrong), those `known` does not list, then the lines of `known`
 /// whose design is one of `designs` but whose problem is gone.
@@ -890,6 +888,9 @@ fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
 /// name. With `whole` (the whole corpus) it also writes `NAMING_CORPUS_DUMP` and compares with
 /// `NAMING_CORPUS_KERNEL`.
 fn check(designs: Vec<(String, Source)>, whole: bool) {
+    // The models kept for the designs opened here stay out of the user's folder, where a test in
+    // another process that opens one of them would take the kept model (#39097).
+    solidcraft_engine::use_import_cache_dir(imports_dir());
     // Comparing with another kernel (`NAMING_CORPUS_KERNEL`), this run is the reference: solidcore.
     let asked = std::env::var("SOLIDCRAFT_KERNEL").unwrap_or_default();
     assert!(
@@ -918,6 +919,7 @@ fn check(designs: Vec<(String, Source)>, whole: bool) {
         }
     });
     let _ = std::fs::remove_dir_all(copies_dir());
+    let _ = std::fs::remove_dir_all(imports_dir());
     let mut builds = builds.into_inner().unwrap_or_else(|e| e.into_inner());
     let mut results: Vec<(String, Result<(Build, Build), String>)> = designs
         .iter()
