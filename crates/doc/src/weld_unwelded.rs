@@ -289,13 +289,65 @@ pub fn unwelded(
         report.groups.push(group);
     }
 
-    // With `sealed`: joint lines of welded pairs that no continuous weld covers. A tack, a spot,
-    // a stud or an intermittent weld never seals one; one continuous weld on one side of the
-    // joint is enough, as long as it runs the joint's whole length without a break (the issue's
-    // answer).
+    // With `sealed`: joint lines of welded pairs that no continuous weld closes. A tack, a spot,
+    // a stud or an intermittent weld never seals one; a weld closes the line it runs along, the
+    // line opposite it across the standing part when it runs the whole way there, and a short
+    // end line joining two closed lines (the issue's answer and the review's rule).
     if sealed {
-        for (i, j, picked) in &joints {
-            if excluded_pair(*i, *j) {
+        // Which joint lines a built continuous weld closes: the line it runs along — both of the
+        // joint's faces, or its edge, are the weld's — the line opposite it across the standing
+        // part when the weld runs the whole way there, and a short end line that joins two
+        // closed lines (the front and back of a wall whose one long side is welded).
+        let closes_pair = |w: &Followed, i: usize, j: usize| {
+            w.status == "built"
+                && !w.tack
+                && w.settings.spans.is_none()
+                && ["fillet", "butt", "edge"].contains(&w.settings.weld_type.as_str())
+                && w.touched.contains(&i)
+                && w.touched.contains(&j)
+        };
+        let mut closed: Vec<bool> = joints
+            .iter()
+            .map(|(i, j, picked)| followed.iter().any(|w| closes_pair(w, *i, *j) && runs_along(&w.settings, *i, *j, picked, parts)))
+            .collect();
+        // The line opposite a closed one: the same two parts, parallel to it, no longer than it,
+        // with the standing part between the two, and nearer to it than the closed line is long.
+        let seeds: Vec<usize> = (0..joints.len()).filter(|&k| closed[k] && joints[k].2.joint.arc.is_none()).collect();
+        for &a in &seeds {
+            let (ai, aj, ap) = &joints[a];
+            for b in 0..joints.len() {
+                if closed[b] || b == a {
+                    continue;
+                }
+                let (bi, bj, bp) = &joints[b];
+                if (bi, bj) != (ai, aj) || bp.joint.arc.is_some() {
+                    continue;
+                }
+                if opposite_line(ap.joint.path, bp.joint.path) && standing_between(ap, bp, (*ai, *aj), parts) {
+                    closed[b] = true;
+                }
+            }
+        }
+        // A short end line that joins two closed lines closes too, and is shorter than both.
+        let shut: Vec<usize> = (0..joints.len()).filter(|&k| closed[k] && joints[k].2.joint.arc.is_none()).collect();
+        for c in 0..joints.len() {
+            if closed[c] || joints[c].2.joint.arc.is_some() {
+                continue;
+            }
+            let ends = joints[c].2.joint.path;
+            for (x, &a) in shut.iter().enumerate() {
+                for &b in &shut[x + 1..] {
+                    if joins_ends(joints[a].2.joint.path, joints[b].2.joint.path, ends)
+                        && line_len(ends) + 1e-6 < line_len(joints[a].2.joint.path)
+                        && line_len(ends) + 1e-6 < line_len(joints[b].2.joint.path)
+                    {
+                        closed[c] = true;
+                    }
+                }
+            }
+        }
+        for (k, (i, j, picked)) in joints.iter().enumerate() {
+            if excluded_pair(*i, *j) || closed[k] {
                 continue;
             }
             // A pair with no weld that joins it is in `unwelded`, never in `unsealed`.
@@ -309,7 +361,7 @@ pub fn unwelded(
                     && ["fillet", "butt", "edge"].contains(&w.settings.weld_type.as_str())
                     && w.touched.contains(i)
                     && w.touched.contains(j)
-                    && seals(&w.settings, *i, *j, picked, parts)
+                    && runs_along(&w.settings, *i, *j, picked, parts)
             });
             if !welded {
                 let line = joint_line(&picked.joint);
@@ -383,25 +435,22 @@ fn spot_sheets(settings: &WeldSettings, parts: &[&ModelBody]) -> BTreeSet<usize>
     below
 }
 
-/// Whether the continuous weld seals the picked joint: one side of the joint is enough (the
-/// issue's answer), as long as the weld runs the joint's whole length without a break. Its picks
-/// must lie on the joint — a pick on its edge, or on one of its two faces, on the part that face
-/// belongs to — and the stretch the weld occupies (its settings', else the whole run) must
-/// contain the stretch the joint keeps (the finder's, else the whole run), along the contact the
-/// joint's kept stretch lies on when the weld names one.
-fn seals(settings: &WeldSettings, i: usize, j: usize, picked: &PickedJoint, parts: &[&ModelBody]) -> bool {
+/// Whether the weld runs along the picked joint: both of the joint's faces, or its edge, are
+/// the weld's, on the part each belongs to; the stretch the weld occupies contains the stretch
+/// the joint keeps; and the contact the joint's kept stretch lies on is the weld's when the
+/// weld names one.
+fn runs_along(settings: &WeldSettings, i: usize, j: usize, picked: &PickedJoint, parts: &[&ModelBody]) -> bool {
     let on_part = |part: usize, pick: &WeldPick| pick.body.as_deref() == Some(parts[part].name.as_str());
     let joint = &picked.joint;
     let picks = settings.picks.values().flatten();
     let edge = picks
         .clone()
         .any(|pick| pick.edge.is_some() && joint.edge.1 == pick.index.unwrap_or(usize::MAX) && on_part(if joint.edge.0 == 0 { i } else { j }, pick));
-    let on_a_face = joint.faces.iter().any(|face| {
-        picks
-            .clone()
-            .any(|pick| pick.face.is_some() && face.face == pick.index.unwrap_or(usize::MAX) && on_part(if face.part == 0 { i } else { j }, pick))
-    });
-    if !edge && !on_a_face {
+    let both_faces = joint
+        .faces
+        .iter()
+        .all(|face| picks.clone().any(|pick| pick.face.is_some() && face.face == pick.index.unwrap_or(usize::MAX) && on_part(face.part, pick)));
+    if !edge && !both_faces {
         return false;
     }
     let weld_run = settings.stretch.unwrap_or([0.0, 1.0]);
@@ -413,6 +462,60 @@ fn seals(settings: &WeldSettings, i: usize, j: usize, picked: &PickedJoint, part
         (Some(weld), Some(joint)) => weld == joint,
         _ => true,
     }
+}
+
+/// The square length of `v`.
+fn sq3(v: [f64; 3]) -> f64 {
+    v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+}
+
+/// The length of the line `path` runs along.
+fn line_len(path: [[f64; 3]; 2]) -> f64 {
+    sq3([path[1][0] - path[0][0], path[1][1] - path[0][1], path[1][2] - path[0][2]]).sqrt()
+}
+
+/// Whether `p` and `q` are the same point, to a micron.
+fn same_point(p: [f64; 3], q: [f64; 3]) -> bool {
+    sq3([p[0] - q[0], p[1] - q[1], p[2] - q[2]]) < 1e-12
+}
+
+/// Whether the line `c` joins lines `a` and `b`: one end of `c` is an end of `a` and the other
+/// an end of `b`, in either order.
+fn joins_ends(a: [[f64; 3]; 2], b: [[f64; 3]; 2], c: [[f64; 3]; 2]) -> bool {
+    [(0usize, 1usize), (1, 0)]
+        .iter()
+        .any(|&(x, y)| (same_point(c[x], a[0]) || same_point(c[x], a[1])) && (same_point(c[y], b[0]) || same_point(c[y], b[1])))
+}
+
+/// Whether the line `b` is the line opposite the closed line `a`: parallel to it, no longer
+/// than it, and nearer to it than `a` is long.
+fn opposite_line(a: [[f64; 3]; 2], b: [[f64; 3]; 2]) -> bool {
+    let ad = [a[1][0] - a[0][0], a[1][1] - a[0][1], a[1][2] - a[0][2]];
+    let bd = [b[1][0] - b[0][0], b[1][1] - b[0][1], b[1][2] - b[0][2]];
+    let cross = [ad[1] * bd[2] - ad[2] * bd[1], ad[2] * bd[0] - ad[0] * bd[2], ad[0] * bd[1] - ad[1] * bd[0]];
+    if sq3(cross) > 1e-6 * sq3(ad) * sq3(bd) {
+        return false;
+    }
+    if line_len(b) > line_len(a) + 1e-6 {
+        return false;
+    }
+    // the distance between the parallel lines, from `b`'s start to the line through `a`
+    let w = [b[0][0] - a[0][0], b[0][1] - a[0][1], b[0][2] - a[0][2]];
+    let cross_w = [w[1] * ad[2] - w[2] * ad[1], w[2] * ad[0] - w[0] * ad[2], w[0] * ad[1] - w[1] * ad[0]];
+    sq3(cross_w).sqrt() / sq3(ad).sqrt() + 1e-6 < line_len(a)
+}
+
+/// Whether a part of the pair stands between the closed line `a` and the line opposite it `b`:
+/// the point between the two, nudged into the corner's air, is inside the part's material — the
+/// standing part of a wall, not the air across a hollow or between two feet.
+fn standing_between(a: &PickedJoint, b: &PickedJoint, pair: (usize, usize), parts: &[&ModelBody]) -> bool {
+    let [s, e] = a.joint.path;
+    let [s2, e2] = b.joint.path;
+    let mid = [(s[0] + e[0] + s2[0] + e2[0]) / 4.0, (s[1] + e[1] + s2[1] + e2[1]) / 4.0, (s[2] + e[2] + s2[2] + e2[2]) / 4.0];
+    let air = a.joint.air;
+    let unit = 0.5 / sq3(air).sqrt();
+    let p = [mid[0] + air[0] * unit, mid[1] + air[1] * unit, mid[2] + air[2] * unit];
+    [pair.0, pair.1].iter().any(|&i| parts[i].body.contains(cad_values::Vec3::from(p)))
 }
 
 fn joint_line(joint: &FoundJoint) -> UnweldedJoint {

@@ -198,12 +198,11 @@ fn sealed_reports_the_joint_lines_no_continuous_weld_covers() {
     let model = tee();
     let st = model.state();
     // one continuous weld on one side is enough: the fillet on the wall's left face runs the
-    // joint's whole length, so it seals the far corner too, which shares the base's top face.
-    // The flush lines at the wall's front and back it does not run along stay unsealed.
+    // joint's whole length, so it seals the far corner too, which shares the base's top face,
+    // and the flush lines at the wall's front and back, which join the two closed corners
     let welds = [record(on_joint(&st, "fillet", &[("z", 5.0)], None))];
     let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &BTreeSet::new(), true).unwrap();
-    assert!(!report.unsealed.iter().any(|s| along_x(s, -8.0) || along_x(s, 8.0)), "{:?}", report.unsealed);
-    assert_eq!(report.unsealed.len(), 2, "{:?}", report.unsealed);
+    assert!(report.unsealed.is_empty(), "{:?}", report.unsealed);
     // a pair with no weld that joins it is in `unwelded`, never in `unsealed`
     let welds = [record(off_joint(&st))];
     let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &BTreeSet::new(), true).unwrap();
@@ -245,6 +244,83 @@ fn a_weld_on_part_of_a_joint_does_not_seal_the_rest_of_it() {
     assert_eq!(on_left, 1, "{:?}", report.unsealed);
     assert!((report.unsealed.iter().find(|s| along_x(s, -8.0)).unwrap().length_mm - 6.0).abs() < 1e-6, "{:?}", report.unsealed);
     assert!(report.unsealed.iter().any(|s| along_x(s, 8.0) && (s.length_mm - 40.0).abs() < 1e-6), "{:?}", report.unsealed);
+}
+
+/// Whether an unsealed stretch runs exactly from `a` to `b`, in either order.
+fn has_line(report: &super::WeldUnwelded, a: [f64; 3], b: [f64; 3]) -> bool {
+    let same = |p: &[f64; 3], q: &[f64; 3]| p.iter().zip(q.iter()).all(|(x, y)| (x - y).abs() < 1e-6);
+    report.unsealed.iter().any(|s| {
+        let [s0, s1] = &s.ends;
+        (same(s0, &a) && same(s1, &b)) || (same(s0, &b) && same(s1, &a))
+    })
+}
+
+#[test]
+fn a_tube_with_one_side_welded_leaves_its_other_sides_unsealed() {
+    // a square tube 60 x 60 x 5 standing on a plate, its front side welded to the plate: the
+    // weld runs the front line's whole length, but the tube is hollow across, so the other
+    // three sides have nothing between them and the weld and stay open
+    let bore = json!({"id": 3, "name": "Bore", "type": "box", "corner": [-25.0, -25.0, 10.0], "length": "50", "width": "50", "height": "50", "operation": "cut"});
+    let model = evaluated(vec![
+        boxed(1, [-100.0, -100.0, 0.0], [200.0, 200.0, 10.0]),
+        json!({"id": 2, "name": "Tube1", "type": "box", "corner": [-30.0, -30.0, 10.0], "length": "60", "width": "60", "height": "50", "operation": "new_body", "body_names": ["Tube1"]}),
+        bore,
+    ]);
+    let st = model.state();
+    let (plate, tube) = (part(&st, 1), part(&st, 2));
+    let settings = WeldSettings {
+        weld_type: "fillet".into(),
+        size: [("z".to_owned(), 5.0)].into_iter().collect(),
+        picks: [(
+            "line".to_owned(),
+            vec![
+                face(tube, face_at(&tube.body, [0.0, -1.0, 0.0], [0.0, -30.0, 30.0]), [0.0, -30.0, 30.0]),
+                face(plate, face_at(&plate.body, UP, [0.0, -25.0, 10.0]), [0.0, -25.0, 10.0]),
+            ],
+        )]
+        .into_iter()
+        .collect(),
+        ..WeldSettings::default()
+    };
+    let welds = [record(settings)];
+    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &BTreeSet::new(), true).unwrap();
+    // the front line the weld runs along is closed, the other three sides of the tube are not
+    assert!(!has_line(&report, [-30.0, -30.0, 10.0], [30.0, -30.0, 10.0]), "{:?}", report.unsealed);
+    assert!(has_line(&report, [-30.0, 30.0, 10.0], [30.0, 30.0, 10.0]), "{:?}", report.unsealed);
+    assert!(has_line(&report, [-30.0, -30.0, 10.0], [-30.0, 30.0, 10.0]), "{:?}", report.unsealed);
+    assert!(has_line(&report, [30.0, -30.0, 10.0], [30.0, 30.0, 10.0]), "{:?}", report.unsealed);
+}
+
+#[test]
+fn a_bracket_with_one_foot_welded_leaves_the_other_foot_unsealed() {
+    // a bracket of one body, two feet 8 wide standing 80 apart on a plate under a web over them:
+    // the one foot welded along its outer side closes that foot whole, the other foot has no
+    // part between it and the weld and stays open
+    let notch = json!({"id": 3, "name": "Notch", "type": "box", "corner": [-36.0, -20.0, 10.0], "length": "72", "width": "40", "height": "10", "operation": "cut"});
+    let model = evaluated(vec![boxed(1, [-100.0, -100.0, 0.0], [200.0, 200.0, 10.0]), boxed(2, [-44.0, -20.0, 10.0], [88.0, 40.0, 20.0]), notch]);
+    let st = model.state();
+    let (plate, foot) = (part(&st, 1), part(&st, 2));
+    let settings = WeldSettings {
+        weld_type: "fillet".into(),
+        size: [("z".to_owned(), 5.0)].into_iter().collect(),
+        picks: [(
+            "line".to_owned(),
+            vec![
+                face(foot, face_at(&foot.body, [-1.0, 0.0, 0.0], [-44.0, 0.0, 15.0]), [-44.0, 0.0, 15.0]),
+                face(plate, face_at(&plate.body, UP, [-40.0, 0.0, 10.0]), [-40.0, 0.0, 10.0]),
+            ],
+        )]
+        .into_iter()
+        .collect(),
+        ..WeldSettings::default()
+    };
+    let welds = [record(settings)];
+    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &BTreeSet::new(), true).unwrap();
+    // the welded foot's two side lines are closed; the other foot's are not
+    assert!(!has_line(&report, [-44.0, -20.0, 10.0], [-44.0, 20.0, 10.0]), "{:?}", report.unsealed);
+    assert!(!has_line(&report, [-36.0, -20.0, 10.0], [-36.0, 20.0, 10.0]), "{:?}", report.unsealed);
+    assert!(has_line(&report, [44.0, -20.0, 10.0], [44.0, 20.0, 10.0]), "{:?}", report.unsealed);
+    assert!(has_line(&report, [36.0, -20.0, 10.0], [36.0, 20.0, 10.0]), "{:?}", report.unsealed);
 }
 
 #[test]
