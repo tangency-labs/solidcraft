@@ -795,7 +795,7 @@ const CIRCLE_SAMPLES: usize = 64;
 /// wherever the spline lies) plus the rounding of deciding it. The angle it sweeps is read at
 /// [`CIRCLE_SAMPLES`] + 1 samples a fraction of a turn apart. A non-finite sample, point or
 /// weight refuses.
-pub(super) fn spline_circle(b: &crate::geom::BSplineCurve) -> Option<(Curve, f64)> {
+pub(crate) fn spline_circle(b: &crate::geom::BSplineCurve) -> Option<(Curve, f64)> {
     let weights = b.weights.as_ref()?;
     let (t0, t1) = b.domain()?;
     let at = |s: f64| b.point(t0 + (t1 - t0) * s).map(v3);

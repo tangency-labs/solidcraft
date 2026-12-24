@@ -44,7 +44,9 @@ use crate::vec::Vec3Geom as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
+use crate::geom::{BSplineCurve, Curve, CurveForm, KnotSpec, Logical};
 use crate::kernel::{CurveEval, Starts, SurfaceEval};
+use crate::topology::swept::spline_circle;
 use solidcore::blend::fillet_section::interval::Ivl;
 use solidcore::nurbs::math::gamma;
 use solidcore_ops::pcurve;
@@ -200,23 +202,30 @@ fn rims(face: &super::FaceB) -> Option<Vec<Vec<(u32, bool)>>> {
 }
 
 /// Whether a revolution's `profile` about `ax`, from pole to pole, is the inner sheet of a
-/// spindle torus: an arc of a circle whose centre lies on the far side of the axis. Through a point
-/// `ρ` from the axis and `h` above the middle of the poles, `2b` apart, such a circle has its
-/// centre `(ρ² + h² − b²) / 2ρ` from the axis, towards the arc: below zero here, zero for a
-/// sphere. An ellipse gives another value at each point.
+/// spindle torus: an arc of a circle whose centre lies on the far side of the axis. The whole
+/// profile is proved to be that circle on its control points (`spline_circle`): an ellipse can
+/// pass for one at any few points of it.
 fn spindle_inner_sheet(profile: &BCurve, ax: &Axis, tol: f64) -> bool {
-    let ([Some(first), Some(last)], Ok(c), solidcore_record::brep::Natural::Range(a, b)) = (ax.poles, CurveEval::new(profile), profile.natural())
-    else {
-        return false;
+    // Only a rational spline can be an arc of a circle here.
+    let BCurve::RationalSpline { knots, homogeneous } = profile else { return false };
+    let (true, Some(degree)) = (ax.poles.iter().all(Option::is_some), knots.len().checked_sub(homogeneous.len() + 1)) else { return false };
+    let spline = BSplineCurve {
+        degree,
+        points: homogeneous.iter().map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]]).collect(),
+        weights: Some(homogeneous.iter().map(|h| h[3]).collect()),
+        knots: knots.clone(),
+        multiplicities: knots.iter().map(|_| 1).collect(),
+        form: CurveForm::Unspecified,
+        closed: Logical::Unknown,
+        self_intersect: Logical::Unknown,
+        knot_spec: KnotSpec::Unspecified,
     };
-    let (middle, half) = ((first + last) * 0.5, (last - first).len() * 0.5);
-    let centre = |s: f64| {
-        let d = c.point(a + (b - a) * s)? - middle;
-        let h = d.dot(ax.z);
-        let rho = (d - ax.z * h).len();
-        (rho > tol).then(|| (rho * rho + h * h - half * half) / (2.0 * rho))
-    };
-    matches!((centre(0.25), centre(0.5)), (Some(p), Some(q)) if (p - q).abs() <= tol && q < -tol)
+    let Some((Curve::Circle { position, .. }, _)) = spline_circle(&spline) else { return false };
+    let (Ok(c), solidcore_record::brep::Natural::Range(a, b)) = (CurveEval::new(profile), profile.natural()) else { return false };
+    // The arc runs from the axis to the axis, all on one side of it: any point between says which.
+    let Some(d) = c.point(0.5 * (a + b)).map(|p| p - ax.origin) else { return false };
+    let Some(side) = (d - ax.z * d.dot(ax.z)).normalized() else { return false };
+    (Vec3::from(position.origin) - ax.origin).dot(side) < -tol
 }
 
 /// The path a slit runs out along: a loop that runs out along a chain of edges and straight back
@@ -4774,6 +4783,31 @@ mod tests {
             assert!(blocked.clear(middle), "{turn}: {} degrees lies in an arc", middle.to_degrees());
             assert!((middle - 310.0_f64.to_radians()).abs() < 1e-12, "{turn}: {} degrees", middle.to_degrees());
         }
+    }
+
+    /// A spindle torus's inner sheet is an arc of a circle centred beyond the axis: here the
+    /// circle of radius 5 about (−3, 0) in (ρ, z), from (0, −4) to (0, 4), one rational
+    /// quadratic whose middle control is where the end tangents meet, ρ = −3 + 5 / (3/5) = 16/3,
+    /// with the weight 3/5. An ellipsoid of radii 5 and 8 in two quarters, its knot at a third,
+    /// has at a quarter and a half of its parameter two points of equal ρ and opposite heights,
+    /// and such a pair gives the circle formula one centre beyond the axis: it is no circle.
+    #[test]
+    fn only_a_circle_s_arc_is_a_spindle_torus_s_inner_sheet() {
+        let sheet = |knots: Vec<f64>, controls: &[(f64, f64, f64)], pole: f64| {
+            let profile = BCurve::RationalSpline { knots, homogeneous: controls.iter().map(|&(x, z, w)| [x * w, 0.0, z * w, w]).collect() };
+            let ax = Axis {
+                origin: Vec3::new(0.0, 0.0, 0.0),
+                z: Vec3::new(0.0, 0.0, 1.0),
+                kind: Kind::Revolved(profile.clone()),
+                poles: [Some(Vec3::new(0.0, 0.0, -pole)), Some(Vec3::new(0.0, 0.0, pole))],
+                period: TAU,
+            };
+            spindle_inner_sheet(&profile, &ax, 1e-7)
+        };
+        assert!(sheet(vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], &[(0.0, -4.0, 1.0), (16.0 / 3.0, 0.0, 0.6), (0.0, 4.0, 1.0)], 4.0));
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let ellipse = [(0.0, -8.0, 1.0), (5.0, -8.0, h), (5.0, 0.0, 1.0), (5.0, 8.0, h), (0.0, 8.0, 1.0)];
+        assert!(!sheet(vec![0.0, 0.0, 0.0, 1.0 / 3.0, 1.0 / 3.0, 1.0, 1.0, 1.0], &ellipse, 8.0));
     }
 
     #[test]
