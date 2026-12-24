@@ -389,6 +389,20 @@ pub enum RobotPose {
     Reference,
 }
 
+/// How an SDF model names its meshes and images (`mesh_uris`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshUrisParam {
+    /// Relative to `model.sdf`: `meshes/part.stl`.
+    Relative,
+    /// `model://<folder>/meshes/part.stl`, which Gazebo finds through its resource path.
+    Model,
+    /// `file://` and the model folder's full path, which RViz reads.
+    File,
+    /// `model.sdf` with `model://`, and `model_file_uris.sdf` beside it with `file://`.
+    Both,
+}
+
 /// What a robot export (URDF, MJCF, SDF with its kinematics) did with the design's joints and
 /// linked designs.
 #[derive(Debug, Default, Serialize, JsonSchema)]
@@ -491,10 +505,23 @@ pub struct ExportSdfParams {
     /// every link under gravity, as before.
     #[serde(default)]
     pub gravity: Option<bool>,
-    /// True names each file as `model://<name>/meshes/<file>` (or `textures/`); false relative to
-    /// `model.sdf`. Default: false.
+    /// How `model.sdf` names its meshes and images: `relative` to itself; `model`, as
+    /// `model://<folder>/meshes/<file>` (or `textures/`), which Gazebo finds through its resource
+    /// path; `file`, as `file://` and the model folder's full path, which RViz reads; `both`,
+    /// `model.sdf` with `model://` and `model_file_uris.sdf` beside it with `file://`. Default:
+    /// relative.
+    #[serde(default)]
+    pub mesh_uris: Option<MeshUrisParam>,
+    /// Older: true is `mesh_uris: model`, false `relative`; refused when it says otherwise than a
+    /// given `mesh_uris`. Default: false.
     #[serde(default)]
     pub model_uris: Option<bool>,
+    /// With `kinematics`: each closed body whose collision shape is Automatic collides as the
+    /// box, cylinder or sphere of least volume round it, fitted along its principal axes or its
+    /// component's axes, which a simulator computes much faster than a mesh. A body given a shape
+    /// keeps it. Default: false, each closed body collides as its mesh.
+    #[serde(default)]
+    pub simple_collisions: Option<bool>,
     /// The bodies to export, by name. Default: every body.
     #[serde(default)]
     pub bodies: Option<StringList>,
@@ -562,7 +589,7 @@ fn tendons_schema(_: &mut SchemaGenerator) -> Schema {
 /// Export bodies, or the whole design, to a file. `format` names the format; without it the
 /// path's extension does. STL, OBJ and 3MF take `quality` or `chord` (and 3MF `objects`); URDF takes
 /// `mesh_prefix`, `effort`, `velocity`, `mimic`, `place_meshes`, `images`, `quality` and `chord` and, as MJCF does, exports the whole
-/// assembly; SDF takes `name`, `static`, `model_uris`, `quality` and `chord` and writes a model folder;
+/// assembly; SDF takes `name`, `static`, `gravity`, `mesh_uris`, `model_uris`, `simple_collisions`, `quality` and `chord` and writes a model folder;
 /// URDF, MJCF and SDF also take `expand_linked` (the linked designs' own links and joints) and
 /// `pose` (`current` or `reference`), and SDF `kinematics` (every link and joint instead of one
 /// link); with any of them the reply carries `report`; design JSON the complete document.
@@ -692,9 +719,19 @@ pub struct ExportParams {
     /// SDF only: false writes `<gravity>false</gravity>` on every link. Default: true.
     #[serde(default)]
     pub gravity: Option<bool>,
-    /// SDF only: true names each file as `model://<name>/<file>`. Default: false.
+    /// SDF only: how `model.sdf` names its meshes and images, `relative`, `model` (`model://`),
+    /// `file` (`file://` and the model folder's full path) or `both` (`model.sdf` with `model://`
+    /// and `model_file_uris.sdf` with `file://`). Default: relative.
+    #[serde(default)]
+    pub mesh_uris: Option<MeshUrisParam>,
+    /// SDF only, older: true is `mesh_uris: model`, false `relative`; refused when it says
+    /// otherwise than a given `mesh_uris`. Default: false.
     #[serde(default)]
     pub model_uris: Option<bool>,
+    /// SDF with `kinematics` only: each closed body whose collision shape is Automatic collides as
+    /// the box, cylinder or sphere that fits it best. Default: false, as its mesh.
+    #[serde(default)]
+    pub simple_collisions: Option<bool>,
     /// SDF only: write every link and joint of the assembly, not the one link the bodies make.
     /// Default: false.
     #[serde(default)]
@@ -927,7 +964,9 @@ impl<'de> Deserialize<'de> for ExportParams {
             name: None,
             is_static: None,
             gravity: None,
+            mesh_uris: None,
             model_uris: None,
+            simple_collisions: None,
             mimic: None,
             place_meshes: None,
             kinematics: None,
@@ -1064,7 +1103,16 @@ impl<'de> Deserialize<'de> for ExportParams {
             out.name = text::<D::Error>(&m, "name")?;
             out.is_static = flag::<D::Error>(&m, "static")?;
             out.gravity = flag::<D::Error>(&m, "gravity")?;
+            out.mesh_uris = match m.get("mesh_uris") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(v)) if v == "relative" => Some(MeshUrisParam::Relative),
+                Some(Value::String(v)) if v == "model" => Some(MeshUrisParam::Model),
+                Some(Value::String(v)) if v == "file" => Some(MeshUrisParam::File),
+                Some(Value::String(v)) if v == "both" => Some(MeshUrisParam::Both),
+                Some(v) => return Err(refuse::<D::Error>(format!("`mesh_uris` must be relative, model, file or both, not {v}"))),
+            };
             out.model_uris = flag::<D::Error>(&m, "model_uris")?;
+            out.simple_collisions = flag::<D::Error>(&m, "simple_collisions")?;
             out.kinematics = flag::<D::Error>(&m, "kinematics")?;
             (out.expand_linked, out.pose) = robot_keys::<D::Error>(&m)?;
             return Ok(out);
