@@ -962,20 +962,32 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // connected to the definition's source, so no imprint finds its vertex there
         // (`NoFinalVertexAtEnd`) and both halves of the split curve were dropped
         // unreported. The point is classified on the source itself instead.
+        let orig_pc1_class = pc1.point_class();
+        let orig_pc2_class = pc2.point_class();
         for (which, pc) in [(1, &mut pc1), (2, &mut pc2)] {
             let src = self
                 .edge_def(ed)
                 .ok_or(dangling("edge definition is deleted"))?
                 .src_topo(which);
+            let other_class = if which == 1 {
+                orig_pc2_class
+            } else {
+                orig_pc1_class
+            };
             if let Some(src) = src {
                 let on_boundary = matches!(
                     pc.point_class(),
                     PointClassType::Vertex | PointClassType::Edge | PointClassType::Face
                 );
                 if on_boundary && pc.object() != Some(src) {
-                    if let Some(on_src) =
-                        geometry.source_point_3d_classify(k, src, pc.object(), crv_pt, tol_3d)?
-                    {
+                    if let Some(on_src) = geometry.source_point_3d_classify(
+                        k,
+                        src,
+                        pc.object(),
+                        other_class,
+                        crv_pt,
+                        tol_3d,
+                    )? {
                         if !are_connected(&*geometry, Some(src), pc.object())? {
                             *pc = on_src;
                         }

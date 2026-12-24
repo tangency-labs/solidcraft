@@ -1926,6 +1926,7 @@ fn same_visibility(a: &solidcraft_engine::Visibility, b: &solidcraft_engine::Vis
             && same_items(&a.hidden_occurrences, &b.hidden_occurrences)
             && same_items(&a.hidden_origin, &b.hidden_origin)
             && same_items(&a.hidden_sketches, &b.hidden_sketches)
+            && a.hidden_sketch_copies == b.hidden_sketch_copies
             && same_items(&a.shown_sketches, &b.shown_sketches)
             && same_items(&a.hidden_joints, &b.hidden_joints)
             && same_items(&a.hidden_joint_origins, &b.hidden_joint_origins)
@@ -2503,11 +2504,15 @@ fn render_model(session: &solidcraft_engine::Session, cam: &Camera, mut scene: s
     use solidcraft_engine::capture;
     let w = q.width.clamp(16.0, 8192.0) as u32;
     let h = q.height.clamp(16.0, 8192.0) as u32;
+    if q.transparent == Some(true) && q.labels.is_some() {
+        return err("ui.render: `transparent` and `labels` cannot be used together".to_string());
+    }
     match q.supersample {
         None | Some(1 | 2) => scene.supersample = q.supersample,
         Some(f) => return err(format!("`supersample` must be 1 or 2, not {f}")),
     }
     let captured = match q.labels {
+        None if q.transparent == Some(true) => capture::png_transparent(&mut scene, cam, w, h).map(|png| (png, None)),
         Some(params::RenderLabels::Bodies) => {
             capture::png_with_body_labels(session, &mut scene, cam, w, h, false).map(|(png, labels)| (png, Some(labels)))
         }
