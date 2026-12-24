@@ -570,6 +570,8 @@ pub struct Raised {
     /// The bores that open on the face itself, clear of its feet, and run square into it, in that
     /// frame: a blend that covers one is open over its outline.
     pub open: Vec<Region2>,
+    /// The outlines of `open`, each [`OPEN_WIDER`] wider.
+    pub open_wider: Vec<Region2>,
 }
 
 /// How far below the face, as a share of the round's reach, a bore must run to count as one of the
@@ -592,6 +594,38 @@ fn middle(outline: &Loop2) -> Point2 {
         }
     }
     Point2::new(0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]))
+}
+
+/// How much wider than an open bore its outline is taken, as a share of its size: what the blend
+/// lacks over the bore ends on the bore's own wall, and a cut along that very wall can fail or
+/// leave a sliver of it. More than a polygon through [`FOOT_SAMPLES`] points of a half circle lies
+/// inside it (0.12 %).
+const OPEN_WIDER: f64 = 0.02;
+
+/// `outline` as a polygon through [`FOOT_SAMPLES`] points of each piece, [`OPEN_WIDER`] wider about
+/// its middle.
+fn widened(outline: &Loop2) -> Loop2 {
+    let at = middle(outline);
+    let points: Vec<Point2> = outline
+        .segs
+        .iter()
+        .flat_map(|seg| {
+            (0..FOOT_SAMPLES).map(move |i| {
+                #[allow(clippy::cast_precision_loss)]
+                let p = seg.point_at(i as f64 / FOOT_SAMPLES as f64);
+                let wider = 1.0 + OPEN_WIDER;
+                Point2::new(at.x + (p.x - at.x) * wider, at.y + (p.y - at.y) * wider)
+            })
+        })
+        .collect();
+    let next = points.iter().skip(1).chain(points.first());
+    Loop2 {
+        segs: points
+            .iter()
+            .zip(next)
+            .map(|(&a, &b)| Seg2::Line { a, b })
+            .collect(),
+    }
 }
 
 /// How many points of an edge the outline of a foot is read at.
@@ -683,8 +717,13 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         }
         let at = middle(&hole);
         if square(&hole) && mouths.iter().any(|m| m.holds(at) == Some(true)) {
+            let outer = hole.reversed();
+            out.open_wider.push(Region2 {
+                outer: widened(&outer),
+                holes: Vec::new(),
+            });
             out.open.push(Region2 {
-                outer: hole.reversed(),
+                outer,
                 holes: Vec::new(),
             });
         }
