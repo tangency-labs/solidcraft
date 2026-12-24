@@ -1283,7 +1283,7 @@ fn a_drawn_box_names_all_its_corners_at_once() {
     for (skip, others) in [(&corners[..0], 3), (&corners[..1], 2)] {
         let error = s.execute("sheet.recognize", &json!({"body": "Box", "rule": "Two", "skip": skip})).unwrap_err().to_string();
         let (first, rest) = error.split_once(" The same goes for: ").unwrap_or_else(|| panic!("{error}"));
-        assert!(first.contains("Cannot recognise sheet metal: face `"), "{error}");
+        assert!(first.contains("Cannot recognise sheet metal: a hem or fold follows a bend at face `"), "{error}");
         assert_eq!(rest.matches("` (").count(), others, "{error}");
         assert!(rest.ends_with("Pick all of these faces in Skip Faces to leave them out."), "{error}");
         assert!((volume(&mut s) - whole).abs() < 1e-5, "{}", volume(&mut s));
