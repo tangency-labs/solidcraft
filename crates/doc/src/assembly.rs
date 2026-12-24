@@ -791,6 +791,22 @@ pub fn map_dir_expr(m: &Mat, d: &mut crate::DirExpr) {
     map_exprs(&rotation, d, "");
 }
 
+/// The "up" of a Surface Chamfer (`None`: +Z) turned by `m`, as it is saved: `None` where none was
+/// and it comes out as +Z to rounding, so a part that is only moved or turned about Z saves nothing.
+/// One that was saved stays, also as +Z: only along a saved one are faces that lean alike but for
+/// rounding taken as alike, so without it rounding would choose the chamfer's sides again.
+pub(crate) fn turned_up(up: Option<[f64; 3]>, m: &Mat) -> Option<[f64; 3]> {
+    let [x, y, z] = up.unwrap_or([0.0, 0.0, 1.0]);
+    let v = apply_vector(m, Vec3::new(x, y, z));
+    let level = v.x.abs().max(v.y.abs()) < 1e-9 && v.z > 0.0;
+    (up.is_some() || !level).then_some([v.x, v.y, v.z])
+}
+
+/// Whether `v`, read from a design, is a direction: finite, with a length.
+pub fn is_direction(v: [f64; 3]) -> bool {
+    v.iter().all(|x| x.is_finite()) && v.iter().any(|x| *x != 0.0)
+}
+
 /// One piece of a feature's world geometry moved by `m`.
 fn map_geometry(m: &Mat, g: crate::walk::GeoItemMut<'_>) {
     use crate::feature_geometry::Geo;
@@ -824,22 +840,6 @@ impl crate::forms::Pipe {
         use crate::walk::Walk;
         self.walk_geometry_mut(&mut |g| map_geometry(m, g));
     }
-}
-
-/// The "up" of a Surface Chamfer (`None`: +Z) turned by `m`, as it is saved: `None` where none was
-/// and it comes out as +Z to rounding, so a part that is only moved or turned about Z saves nothing.
-/// One that was saved stays, also as +Z: only along a saved one are faces that lean alike but for
-/// rounding taken as alike, so without it rounding would choose the chamfer's sides again.
-pub(crate) fn turned_up(up: Option<[f64; 3]>, m: &Mat) -> Option<[f64; 3]> {
-    let [x, y, z] = up.unwrap_or([0.0, 0.0, 1.0]);
-    let v = apply_vector(m, Vec3::new(x, y, z));
-    let level = v.x.abs().max(v.y.abs()) < 1e-9 && v.z > 0.0;
-    (up.is_some() || !level).then_some([v.x, v.y, v.z])
-}
-
-/// Whether `v`, read from a design, is a direction: finite, with a length.
-pub fn is_direction(v: [f64; 3]) -> bool {
-    v.iter().all(|x| x.is_finite()) && v.iter().any(|x| *x != 0.0)
 }
 
 impl FeatureKind {
