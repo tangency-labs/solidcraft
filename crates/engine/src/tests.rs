@@ -2317,6 +2317,7 @@ mod offset_behind_bend_saved;
 mod offset_blunt_rounds_saved;
 mod offset_face_ring_saved;
 mod offset_over_features;
+mod cone_top_past_a_corner_saved;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
