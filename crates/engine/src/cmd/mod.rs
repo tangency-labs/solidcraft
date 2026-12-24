@@ -76,6 +76,7 @@ mod compare_picture;
 #[cfg(test)]
 mod compare_picture_tests;
 mod component;
+pub(crate) use clipboard_foreign::length_with_unit;
 pub(crate) use component::mirror::{MirrorAs, follow as follow_mirrors, mirror_as_form, mirror_symmetry_form};
 pub(crate) mod component_clone;
 mod component_clone_assembly;
@@ -83,6 +84,7 @@ mod construct;
 mod construct_auto;
 mod control_net;
 pub(crate) mod delete;
+mod design_notes;
 pub(crate) mod diagnostics;
 mod dogbone;
 mod drag_scope;
@@ -174,6 +176,8 @@ pub use design_link::component_link_open_warning;
 pub use drawing_dimension::DimensionDrag;
 pub use drawing_dimension::Outline as DrawingOutline;
 pub use drawing_dimension::ends_to_measure as drawing_ends_to_measure;
+pub use drawing_dimension::picked_extreme as drawing_picked_extreme;
+pub use drawing_dimension::picked_face_across as drawing_picked_face_across;
 pub use drawing_dimension::picked_outline as drawing_picked_outline;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
 pub use drawing_dimension::preview_snaps as drawing_dimension_preview_snaps;
@@ -464,6 +468,7 @@ pub(crate) use sketch::collapse_reason;
 pub(crate) use sketch::conflict_probe;
 pub(crate) use sketch::created as sketch_created;
 pub(crate) use sketch::custom_plane_form;
+pub(crate) use sketch::fixed_in_conflict;
 pub(crate) use sketch::is_snap;
 pub(crate) use sketch::point_arg_form;
 mod canvas_sketch;
@@ -514,7 +519,10 @@ pub mod state;
 mod surface;
 mod surface_analysis;
 pub use surface_analysis::ThicknessJob;
-pub use surface_tspline::net as tspline_net;
+pub use surface_tspline::{
+    feature_after as tspline_feature_after, made_after as tspline_made_after, net as tspline_net, weight_range as tspline_weight_range,
+    whole as tspline_whole,
+};
 mod surface_boundary;
 mod surface_match;
 mod surface_morph;
@@ -1060,6 +1068,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(remove_history::COMMANDS.iter());
     v.extend(notes::COMMANDS.iter());
     v.extend(bend_notes::COMMANDS.iter());
+    v.extend(design_notes::COMMANDS.iter());
     v.extend(annotation::COMMANDS.iter());
     v.extend(annotation_check::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());

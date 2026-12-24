@@ -16,10 +16,11 @@ use solidcore::surface::mid_joint::{
     joint_lines_counts, move_edge_onto_line as kernel_move_edge,
     onto_cylinder as kernel_onto_cylinder, plane_meets_cylinder as kernel_plane_meets_cylinder,
     planes_angle as kernel_planes_angle, planes_meeting as kernel_planes_meeting,
-    sides_along as kernel_sides_along, sides_on_line as kernel_sides_on_line, Along as KernelAlong,
-    Coverage, EdgeMove as KernelEdgeMove, Ellipse3, JointCircle as KernelJointCircle, Line3,
+    sides_along as kernel_sides_along, sides_on_line as kernel_sides_on_line,
+    without_slits as kernel_without_slits, Along as KernelAlong, Coverage,
+    EdgeMove as KernelEdgeMove, Ellipse3, JointCircle as KernelJointCircle, Line3,
     Meeting as KernelMeeting, PlaneCylinder as KernelPlaneCylinder, SheetOnPlane as KernelSheet,
-    MOVE, SIDES,
+    MOVE, SIDES, SLITS,
 };
 use solidcore::surface::mid_sheet::Frame as KernelFrame;
 use solidcore::Vec3;
@@ -203,6 +204,23 @@ pub fn sides_on_line(polygon: &[[f64; 3]], line: &Line) -> Result<Vec<usize>> {
             direction: vec(line.direction),
         };
         kernel_sides_on_line(k, &corners, &line)
+    })
+}
+
+/// `polygon` without its slits (where the outline runs in along a line and straight back out, as
+/// both sides of a rib's foot moved onto its halfway plane leave it), or `None` when it has none
+/// ([`solidcore::surface::mid_joint::without_slits`]).
+///
+/// # Errors
+/// [`crate::Error::Refused`], the kernel's refusal of fewer than three or too many corners, or a
+/// corner that is not finite.
+pub fn without_slits(polygon: &[[f64; 3]]) -> Result<Option<Vec<[f64; 3]>>> {
+    run("mid_joint::without_slits", |k| {
+        // The count first: nothing too large is copied before the kernel would refuse it.
+        corner_count(SLITS, polygon.len())?;
+        let corners: Vec<Vec3> = polygon.iter().copied().map(vec).collect();
+        let whole = kernel_without_slits(k, &corners)?;
+        Ok(whole.map(|corners| corners.into_iter().map(array).collect()))
     })
 }
 
