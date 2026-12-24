@@ -221,3 +221,76 @@ fn the_schur_solve_of_several_columns_is_the_direct_solve_and_each_one_column_so
         assert_eq!(bits(&both[k]), bits(&factor.substitute(b.clone()).unwrap()));
     }
 }
+
+/// Twelve points in a row, each held to zero by a weak spring and to the next by springs of
+/// stiffness `w` and `3w` in turn. Twelve times a weak spring's load on the first moves all by 1
+/// (to `12/w`): the stiffer the springs, the more of the weak ones is lost to rounding.
+fn springs(w: f64) -> Normal {
+    let mut m = Normal::new(12, 12).unwrap();
+    for i in 0..12 {
+        m.add(i, i, 1.0);
+    }
+    for i in 0..11 {
+        let w = if i % 2 == 1 { 3.0 * w } else { w };
+        for (r, s, v) in [(i, i, w), (i + 1, i + 1, w), (i, i + 1, -w), (i + 1, i, -w)] {
+            m.add(r, s, v);
+        }
+    }
+    m
+}
+
+#[test]
+fn a_well_conditioned_refined_solve_is_the_plain_solve_bit_for_bit() {
+    let b: Vec<f64> = (0..40).map(|i| (i as f64 * 0.37).sin()).collect();
+    // Banded, dense and in blocks, with the same entries.
+    let source = band(40, 3, 7);
+    let fill = |mut m: Normal| {
+        for r in 0..40usize {
+            for s in r.saturating_sub(3)..(r + 4).min(40) {
+                let v = source.a[source.index(r, s).unwrap()];
+                m.add(r, s, v);
+            }
+        }
+        m
+    };
+    let owner = (0..40)
+        .map(|i| match i {
+            0..=17 => Some(0),
+            18..=21 => None,
+            _ => Some(1),
+        })
+        .collect();
+    for m in [
+        fill(Normal::new(40, 3).unwrap()),
+        fill(Normal::new(40, 39).unwrap()),
+        fill(Normal::blocks(owner).unwrap()),
+    ] {
+        let x = m.clone().solve(b.clone()).unwrap();
+        let left = m.times(&x);
+        for (y, b) in left.iter().zip(&b) {
+            assert!((y - b).abs() < 1e-12, "{y} for {b}");
+        }
+        let refined = m.solve_refined(b.clone()).unwrap();
+        assert!(x
+            .iter()
+            .zip(&refined)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+}
+
+#[test]
+fn a_solution_moved_by_rounding_is_refined_and_an_undecided_one_is_refused() {
+    let mut load = vec![0.0; 12];
+    load[0] = 12.0;
+    let far = |x: &[f64]| x.iter().fold(0.0f64, |e, x| e.max((x - 1.0).abs()));
+    let plain = far(&springs(3e13).solve(load.clone()).unwrap());
+    let refined = far(&springs(3e13).solve_refined(load.clone()).unwrap());
+    assert!(plain > 1e-3, "{plain}");
+    assert!(refined < 1e-4, "{refined}");
+    // Stiffer still, the plain solve says nothing and is 3 % off; no correction settles it.
+    assert!(far(&springs(1e14).solve(load.clone()).unwrap()) > 0.01);
+    assert_eq!(
+        springs(1e14).solve_refined(load),
+        Err(LinearSolveFailure::PatchSingular)
+    );
+}
