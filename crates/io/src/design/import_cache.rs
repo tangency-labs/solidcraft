@@ -15,6 +15,10 @@ const STORED_EXT: &str = "step-import";
 /// sources can be identified from their header without decompressing their payloads (#35637).
 const STORED_MAGIC: &[u8; 8] = b"SCIMP01\0";
 const MAX_STORED_IDENTITY: usize = 4096;
+/// Grace period before another build's entries are pruned: keeps caches warm when two versions
+/// (e.g. a release and a newer build, or a separate CLI) share one folder, while still dropping
+/// entries abandoned after an update (#35637).
+const OTHER_BUILD_TTL: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
 /// Writes still waiting for what they store to be complete ([`ImportCache::write_after`]), by
 /// entry path. Each stays listed until it is done, so every reader and [`ImportCache::clear`]
 /// that comes while it runs waits for it.
@@ -86,10 +90,11 @@ fn warm_model_measures(bodies: &[solidcraft_kernel::Body]) {
     }
 }
 
-/// One bounded store across application updates. Entries of earlier builds whose build identity
-/// can never match the running build are dropped on write (and via [`Self::prune_stale`] at
-/// startup) unless [`Self::keep_other_builds`] is set (for cross-build stores such as
-/// `opened-designs`, which [`Self::read_design`] still adopts across updates).
+/// One bounded store across application updates. Entries of other builds whose build identity
+/// does not match the running build are dropped once they have gone unused for
+/// [`OTHER_BUILD_TTL`] (on write and via [`Self::prune_stale`] at startup), unless
+/// [`Self::keep_other_builds`] is set (for cross-build stores such as `opened-designs`, which
+/// [`Self::read_design`] still adopts across updates).
 #[derive(Clone)]
 pub struct ImportCache {
     directory: PathBuf,
@@ -253,7 +258,7 @@ impl ImportCache {
         if !std::fs::symlink_metadata(&path).ok()?.file_type().is_file() {
             return None;
         }
-        let file = std::fs::File::open(path).ok()?;
+        let file = std::fs::File::open(&path).ok()?;
         let metadata = file.metadata().ok()?;
         if !metadata.is_file() || metadata.len() > self.budget.min(max_design() as u64) {
             return None;
@@ -279,6 +284,9 @@ impl ImportCache {
         // No partial acceptance: feature fingerprints and every saved state must match too.
         solidcraft_doc::Model::adopt(&doc, &model).ok()?;
         let reply = binding.get("reply")?.as_object()?.clone();
+        // Read: it is the newest entry to keep when the cache is pruned, and stays fresh if
+        // another installed version shares this cache folder.
+        let _ = std::fs::File::options().append(true).open(&path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
         Some((doc, model, Value::Object(reply)))
     }
 
@@ -522,11 +530,16 @@ impl ImportCache {
         }
     }
 
+    fn is_expired_other_build(modified: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+        now.duration_since(modified).is_ok_and(|age| age >= OTHER_BUILD_TTL)
+    }
+
     fn prune(&self, incoming: u64, count: usize) -> Result<()> {
+        let now = std::time::SystemTime::now();
         let entries = self.entries()?;
         let mut kept = Vec::new();
         for (modified, path, len) in entries {
-            if !self.keep_other_builds && self.entry_matches_current_build(&path) == Some(false) {
+            if !self.keep_other_builds && Self::is_expired_other_build(modified, now) && self.entry_matches_current_build(&path) == Some(false) {
                 let _ = Self::remove_entry(&path)?;
                 continue;
             }
@@ -545,18 +558,20 @@ impl ImportCache {
         Ok(())
     }
 
-    /// Drop any managed `.sc` entries in this store whose build identity can never match the
-    /// running build, returning how many entries were removed. No-op when [`Self::keep_other_builds`]
-    /// is set or persistent kernel caching is disabled.
+    /// Drop any managed `.sc` or `.step-import` entries in this store whose build identity does
+    /// not match the running build and that have gone unused for at least [`OTHER_BUILD_TTL`],
+    /// returning how many entries were removed. No-op when [`Self::keep_other_builds`] is set or
+    /// persistent kernel caching is disabled.
     pub fn prune_stale(&self) -> Result<usize> {
         if self.keep_other_builds || solidcraft_kernel::persistent_cache_kernel().is_none() {
             return Ok(0);
         }
         let _writer = WRITER.lock().map_err(|_| invalid("import cache lock"))?;
+        let now = std::time::SystemTime::now();
         let entries = self.entries()?;
         let mut removed = 0usize;
-        for (_, path, _) in entries {
-            if self.entry_matches_current_build(&path) == Some(false) && Self::remove_entry(&path)? {
+        for (modified, path, _) in entries {
+            if Self::is_expired_other_build(modified, now) && self.entry_matches_current_build(&path) == Some(false) && Self::remove_entry(&path)? {
                 removed += 1;
             }
         }
