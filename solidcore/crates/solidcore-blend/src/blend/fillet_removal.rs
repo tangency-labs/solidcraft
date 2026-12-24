@@ -3054,15 +3054,19 @@ mod tests {
 
     /// #38590: a cylinder's and a cone's wall keep every point where it was when the face on them
     /// grows to a window inside their net (28 % to 60 % of it, as a pocket cut by a longer tool
-    /// has). The net does not change, so neither may what its parameters stand for; before, the
-    /// 50 mm height was read as 14 mm to 30 mm, 6.4 mm off at the window's top.
+    /// has), and when it grows past one end of it. The net keeps its shape, so what its parameters
+    /// stand for may not change; before, the 50 mm height was read as 14 mm to 30 mm, 6.4 mm off
+    /// at the window's top.
     #[test]
-    fn a_window_inside_the_net_moves_no_point() {
+    fn a_window_inside_or_past_the_net_moves_no_point() {
         use crate::primitive::api_primitives::{create_cone, create_cylinder};
-        let mut k = Kernel::default();
-        let cylinder = create_cylinder(&mut k, Point3::ZERO, 5.0, 50.0).unwrap();
-        let cone = create_cone(&mut k, Point3::ZERO, 5.0, 3.0, 50.0).unwrap();
-        for mut b in [cylinder, cone] {
+        for (tapered, top) in [(false, 0.6), (false, 1.2), (true, 0.6), (true, 1.2)] {
+            let mut k = Kernel::default();
+            let mut b = if tapered {
+                create_cone(&mut k, Point3::ZERO, 5.0, 3.0, 50.0).unwrap()
+            } else {
+                create_cylinder(&mut k, Point3::ZERO, 5.0, 50.0).unwrap()
+            };
             b.set_editing_enabled(true);
             let f = crate::topology::brep::p1::faces(&b, None)
                 .unwrap()
@@ -3079,26 +3083,41 @@ mod tests {
                     net.min().y + t * (net.max().y - net.min().y),
                 )
             };
-            let mut window = Extent2d::new();
-            window.add_point(at(0.28, 0.28));
-            window.add_point(at(0.6, 0.6));
+            let point = |k: &Kernel, b: &Brep, s: f64, t: f64| {
+                let surface = face_surface(b, f).unwrap();
+                surface.evaluate_point(k, at(s, t)).unwrap()
+            };
+            // the direction once round the axis comes back to where it began
+            let round_u = point(&k, &b, 0.0, 0.5).distance(point(&k, &b, 1.0, 0.5)) < 1e-6;
+            let along = |round: f64, height: f64| {
+                if round_u {
+                    (round, height)
+                } else {
+                    (height, round)
+                }
+            };
             let points = |k: &Kernel, b: &Brep| {
                 [
                     (0.28, 0.28),
                     (0.28, 0.6),
                     (0.6, 0.28),
-                    (0.6, 0.6),
+                    (0.6, 1.0),
                     (0.44, 0.44),
                 ]
-                .map(|(s, t)| {
-                    let surface = face_surface(b, f).unwrap();
-                    surface.evaluate_point(k, at(s, t)).unwrap()
+                .map(|(round, height)| {
+                    let (s, t) = along(round, height);
+                    point(k, b, s, t)
                 })
             };
             let before = points(&k, &b);
+            let mut window = Extent2d::new();
+            for (round, height) in [(0.28, 0.28), (0.6, top)] {
+                let (s, t) = along(round, height);
+                window.add_point(at(s, t));
+            }
             grow_face(&k, &mut b, f, &window).unwrap();
             for (p, q) in before.into_iter().zip(points(&k, &b)) {
-                assert!(p.distance(q) <= 1e-9, "{p:?} moved to {q:?}");
+                assert!(p.distance(q) <= 1e-9, "top {top}: {p:?} moved to {q:?}");
             }
         }
     }
