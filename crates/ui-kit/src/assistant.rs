@@ -204,7 +204,9 @@ pub fn assistant_tool_status(ui: &mut Ui, state: AssistantToolState) -> Response
         }
         AssistantToolState::Failed => {
             ui.painter().circle_filled(rect.center(), size / 2.0, t.form_error_fill);
-            crate::icons::paint_ink(ui.painter(), rect, "close", t.error_ink());
+            // The mark lies on a failed row, which has the same fill.
+            let row = solidcraft_theme::composite(t.form_error_fill, t.dialog_body.to_opaque());
+            crate::icons::paint_ink(ui.painter(), rect, "close", t.error_ink_over(row));
         }
     }
     response
