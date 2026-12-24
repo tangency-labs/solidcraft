@@ -25,6 +25,10 @@
 //! cylinder does: its corners slide round it to where the planes across the gap meet it, and
 //! where it closes along one of those planes it meets it in that plane's section of it, an exact
 //! conic ([`cone`]).
+//!
+//! A boss, pad or spot face with a hole through it comes off with the hole kept: one plane beside
+//! the gap closes it, and cuts the hole's wall and any other wall that runs on to it
+//! ([`closing_plane`]).
 
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -40,8 +44,10 @@ use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History
 use crate::offset::{Surf, surf_of};
 use crate::{KernelError, Result, guard};
 
+mod closing_plane;
 mod cone;
 mod later_round;
+use closing_plane::Closed;
 use cone::Cone;
 
 fn fail(m: impl Into<String>) -> KernelError {
@@ -758,7 +764,30 @@ fn heal_ring_groove(body: &Body, selected: &BTreeSet<usize>, neighbours: &BTreeS
 /// gap by extending the neighbours. The result's history is over `[body]`. The lines the body's
 /// faces were split along on purpose stay on the result, so the pieces of another split face
 /// stay apart through a further Delete Face (a pattern's next copy), as a shell's do.
+///
+/// A gap that one plane closes, cutting a hole's wall, is healed last ([`closing_plane`]).
 pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
+    delete_faces_uncut(body, faces).or_else(|refused| cut_by_closing_plane(body, faces, refused))
+}
+
+/// The heal of a gap that one plane closes, cutting the walls that cross it ([`closing_plane`]),
+/// for a selection `refused` by every other. Where that does not heal it either, the refusal
+/// stands, but for a hole's wall that does not reach the plane, which is named.
+fn cut_by_closing_plane(body: &Body, faces: &[usize], refused: KernelError) -> Result<Body> {
+    if stopped() || matches!(refused, KernelError::Internal(_)) {
+        return Err(refused);
+    }
+    match guard("delete face", || closing_plane::heal(body, faces)) {
+        Ok(Closed::Healed(healed)) => Ok(healed.inherit_split_lines(&[body])),
+        // An open gap's refusal names the faces to add.
+        Ok(Closed::Refused(why)) if !refused.to_string().contains(OPEN_GAP) => Err(why),
+        Err(e) if stopped() => Err(e),
+        Ok(Closed::Refused(_) | Closed::Not) | Err(_) => Err(refused),
+    }
+}
+
+/// [`delete_faces`] by the heals that cut no wall.
+fn delete_faces_uncut(body: &Body, faces: &[usize]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "delete_faces");
     let refused = match heal_selection(body, faces) {
         Ok(healed) => return Ok(cone_past_floor(body, faces, healed)?.inherit_split_lines(&[body])),
@@ -809,8 +838,10 @@ pub type Grown = solidcraft_kernel_api::op_values::Grown<Body>;
 /// selection heals only by the heals main had: where only the cone run on or the flat cap closes
 /// it, it does not count, so a pick never grows into a result those alone make.
 /// A cone that the plain heal ran on past a hole's floor is trimmed there as in [`delete_faces`].
+/// The plane that closes a gap and cuts a hole's wall there ([`closing_plane`]) is tried once no
+/// rule heals either, so a pick that has healed by growing still does.
 pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
-    let refused = match delete_faces(body, faces) {
+    let refused = match delete_faces_uncut(body, faces) {
         Ok(body) => return Ok(Grown { body, added: Vec::new(), growth: None }),
         Err(e) => e,
     };
@@ -839,7 +870,7 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
             }
         }
     }
-    Err(refused)
+    cut_by_closing_plane(body, faces, refused).map(|body| Grown { body, added: Vec::new(), growth: None })
 }
 
 /// The faces [`Growth::Emptied`] adds, round by round (at most 3): each round the neighbours
@@ -5050,6 +5081,163 @@ mod tests {
         assert_eq!(wall.len(), 1, "{wall:?}");
         let outcome = |r: crate::Result<crate::Body>| r.map(|b| (b.face_count(), b.volume_at(1e-3).unwrap())).map_err(|e| e.to_string());
         assert_eq!(outcome(delete_faces(&chamfered, &wall)), outcome(super::heal_selection(&chamfered, &wall)));
+    }
+
+    /// A 100 x 100 x 8 plate with `lumps` joined to it and then `cuts` taken out of it, scaled by
+    /// `k`: each a cylinder about z through `(x, y)`, `(x, y, z0, radius, height)`.
+    fn plate_100(k: f64, lumps: &[crate::Body], cuts: &[(f64, f64, f64, f64, f64)]) -> crate::Body {
+        let mut body = box_solid(Vec3::ZERO, Vec3::new(100.0 * k, 100.0 * k, 8.0 * k)).unwrap();
+        for lump in lumps {
+            body = boolean(&body, lump, BoolOp::Union).unwrap().unwrap();
+        }
+        for &(x, y, z, r, h) in cuts {
+            let tool = cylinder(Vec3::new(x * k, y * k, z * k), Vec3::Z, r * k, h * k).unwrap();
+            body = boolean(&body, &tool, BoolOp::Cut).unwrap().unwrap();
+        }
+        body
+    }
+
+    /// `body` with its faces at the points `at` deleted: the healed body, checked sound
+    /// with its history, of volume `want` and `fewer` faces fewer.
+    fn closed_by_a_plane(name: &str, body: &crate::Body, at: &[Vec3], want: f64, fewer: usize) -> crate::Body {
+        let picks = picked_faces(body, at);
+        let healed = delete_faces(body, &picks).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let v = healed.volume_at(1e-8).unwrap();
+        assert!((v - want).abs() < 1e-6 * want, "{name}: {v} vs {want}");
+        assert_eq!(healed.face_count(), body.face_count() - fewer, "{name}");
+        sound(&healed);
+        crate::history::BodyHistory::check(healed.history().unwrap(), &healed, &[body]).unwrap();
+        healed
+    }
+
+    /// #38543: a boss or pad comes off a plate with a hole of radius 10 through both, and the hole
+    /// stays: 80000 less 8 of the hole, 80000 - 800π = 77486.726 mm³, whatever the lump's shape,
+    /// wherever in it the hole stands, and where the hole breaks out through the boss's side. Its
+    /// wall is the same face, with the whole of the hole's 160π mm² and no more.
+    #[test]
+    fn deleting_a_boss_keeps_the_hole_through_it() {
+        use crate::history::{Change, FaceOrigin};
+        use std::f64::consts::PI;
+        for k in [1.0, 0.01, 100.0] {
+            let at = |x: f64, y: f64, z: f64| Vec3::new(x * k, y * k, z * k);
+            let boss = cylinder(at(50.0, 50.0, 8.0), Vec3::Z, 16.0 * k, 4.0 * k).unwrap();
+            let pad = box_solid(at(30.0, 30.0, 8.0), at(70.0, 70.0, 12.0)).unwrap();
+            let round = vec![at(34.0, 50.0, 10.0), at(35.5, 50.0, 12.0)];
+            let square = [(30.0, 50.0, 10.0), (70.0, 50.0, 10.0), (50.0, 30.0, 10.0), (50.0, 70.0, 10.0), (32.0, 32.0, 12.0)];
+            let square = square.map(|(x, y, z)| at(x, y, z)).to_vec();
+            let cases = [
+                ("round boss", &boss, (50.0, 50.0), &round, 2),
+                ("square pad", &pad, (50.0, 50.0), &square, 5),
+                ("hole off the boss's centre", &boss, (54.0, 50.0), &round, 2),
+                ("hole through the boss's side", &boss, (66.0, 50.0), &round, 2),
+            ];
+            for (name, lump, (x, y), picks, fewer) in cases {
+                let name = format!("{name} x{k}");
+                let body = plate_100(k, std::slice::from_ref(lump), &[(x, y, -1.0, 10.0, 20.0)]);
+                let record = crate::brep_record(&body).unwrap();
+                let hole =
+                    |f: &usize| matches!(super::surf_of(&record, *f), Some(super::Surf::Cylinder { r, .. }) if (r - 10.0 * k).abs() < 1e-6 * k);
+                let wall = cylinder_faces(&body).into_iter().find(hole).unwrap();
+                let healed = closed_by_a_plane(&name, &body, picks, (80000.0 - 800.0 * PI) * k * k * k, fewer);
+                let kept = cylinder_faces(&healed);
+                assert_eq!(kept.len(), 1, "{name}: {kept:?}");
+                let from = &healed.history().unwrap().faces[kept[0]];
+                assert_eq!((from.origins.clone(), from.change), (vec![FaceOrigin::Face { operand: 0, face: wall }], Change::Modified), "{name}");
+                let area = healed.face_area(kept[0]).unwrap().unwrap();
+                assert!((area - 160.0 * PI * k * k).abs() < 1e-4 * k * k, "{name}: {area}");
+            }
+        }
+    }
+
+    /// #38543, the picks that healed before: the same boss with no hole, and with its hole's wall
+    /// picked too, give the plain plate, 80000 mm³.
+    #[test]
+    fn deleting_a_boss_without_its_hole_gives_the_plain_plate() {
+        let boss = cylinder(Vec3::new(50.0, 50.0, 8.0), Vec3::Z, 16.0, 4.0).unwrap();
+        let mut picks = vec![Vec3::new(34.0, 50.0, 10.0), Vec3::new(35.5, 50.0, 12.0)];
+        closed_by_a_plane("no hole", &plate_100(1.0, std::slice::from_ref(&boss), &[]), &picks, 80000.0, 2);
+        picks.push(Vec3::new(40.0, 50.0, 4.0));
+        closed_by_a_plane("hole too", &plate_100(1.0, &[boss], &[(50.0, 50.0, -1.0, 10.0, 20.0)]), &picks, 80000.0, 3);
+    }
+
+    /// #38543, a spot face (radius 16, 2 deep) round a hole of radius 10: the hole's wall runs
+    /// on up to the top, 8 long through the plate and 5 long where its floor is at z = 3.
+    #[test]
+    fn deleting_a_spot_face_runs_its_hole_up_to_the_top() {
+        use std::f64::consts::PI;
+        for (name, from, deep) in [("through", -1.0, 8.0), ("blind", 3.0, 5.0)] {
+            for k in [1.0, 0.01, 100.0] {
+                let body = plate_100(k, &[], &[(50.0, 50.0, 6.0, 16.0, 10.0), (50.0, 50.0, from, 10.0, 20.0)]);
+                let picks = [Vec3::new(34.0 * k, 50.0 * k, 7.0 * k), Vec3::new(36.0 * k, 50.0 * k, 6.0 * k)];
+                closed_by_a_plane(&format!("{name} x{k}"), &body, &picks, (80000.0 - 100.0 * PI * deep) * k * k * k, 2);
+            }
+        }
+    }
+
+    /// #38543, walls that are no plain through hole. A blind hole from the boss's top (z = 12) to
+    /// z = 3 is 5 deep in the plate. A square hole 10 wide has flat walls. A pin of radius 5 on
+    /// the boss, from its top to z = 20, comes down to the plate and is 12 long.
+    #[test]
+    fn deleting_a_boss_cuts_or_extends_every_wall_that_crosses_it() {
+        use std::f64::consts::PI;
+        let boss = cylinder(Vec3::new(50.0, 50.0, 8.0), Vec3::Z, 16.0, 4.0).unwrap();
+        let picks = [Vec3::new(34.0, 50.0, 10.0), Vec3::new(35.5, 50.0, 12.0)];
+        let blind = plate_100(1.0, std::slice::from_ref(&boss), &[(50.0, 50.0, 3.0, 10.0, 20.0)]);
+        closed_by_a_plane("blind hole", &blind, &picks, 80000.0 - 500.0 * PI, 2);
+        let slot = box_solid(Vec3::new(45.0, 45.0, -1.0), Vec3::new(55.0, 55.0, 13.0)).unwrap();
+        let square = boolean(&plate_100(1.0, std::slice::from_ref(&boss), &[]), &slot, BoolOp::Cut).unwrap().unwrap();
+        closed_by_a_plane("square hole", &square, &picks, 80000.0 - 800.0, 2);
+        let pin = cylinder(Vec3::new(50.0, 50.0, 12.0), Vec3::Z, 5.0, 8.0).unwrap();
+        closed_by_a_plane("pin", &plate_100(1.0, &[boss, pin], &[]), &picks, 80000.0 + 300.0 * PI, 2);
+    }
+
+    /// #38543, a cone through a plate and its boss, of radius `4 + z / 2`: cut at the plate's top
+    /// it is a frustum from radius 4 to 8, 8 high, (16 + 32 + 64) 8π / 3.
+    #[test]
+    fn deleting_a_boss_cuts_a_tapered_hole_at_the_plate() {
+        let plate = box_solid(Vec3::new(-50.0, -50.0, 0.0), Vec3::new(50.0, 50.0, 8.0)).unwrap();
+        let boss = cylinder(Vec3::new(0.0, 0.0, 8.0), Vec3::Z, 16.0, 4.0).unwrap();
+        let bossed = boolean(&plate, &boss, BoolOp::Union).unwrap().unwrap();
+        let body = boolean(&bossed, &turned(&[(0.0, -2.0), (3.0, -2.0), (10.5, 13.0), (0.0, 13.0)]), BoolOp::Cut).unwrap().unwrap();
+        let picks = [Vec3::new(-16.0, 0.0, 10.0), Vec3::new(-14.0, 0.0, 12.0)];
+        closed_by_a_plane("taper", &body, &picks, 80000.0 - 896.0 * std::f64::consts::PI / 3.0, 2);
+    }
+
+    /// #38543, a hole of radius 3 leaning 1 in 3 from the plate's normal: the plate's top cuts it
+    /// in an ellipse. Its section by any level plane is 9π √10 / 3, so it takes 24π √10 out of
+    /// the plate.
+    #[test]
+    fn deleting_a_pad_cuts_a_leaning_hole_in_its_ellipse() {
+        let root = 10.0_f64.sqrt();
+        let along = Vec3::new(1.0 / root, 0.0, 3.0 / root);
+        let pad = box_solid(Vec3::new(30.0, 30.0, 8.0), Vec3::new(70.0, 70.0, 12.0)).unwrap();
+        let hole = cylinder(Vec3::new(50.0, 50.0, 4.0) - along * 20.0, along, 3.0, 40.0).unwrap();
+        let body = boolean(&plate_100(1.0, &[pad], &[]), &hole, BoolOp::Cut).unwrap().unwrap();
+        let picks = [(30.0, 50.0, 10.0), (70.0, 50.0, 10.0), (50.0, 30.0, 10.0), (50.0, 70.0, 10.0), (32.0, 32.0, 12.0)];
+        let picks = picks.map(|(x, y, z)| Vec3::new(x, y, z));
+        closed_by_a_plane("leaning hole", &body, &picks, 80000.0 - 24.0 * std::f64::consts::PI * root, 5);
+    }
+
+    /// #38543, walls that do not reach the plate's top stay refused, in words: a hole 2 deep in
+    /// the boss (its floor, z = 10, would be left standing over the plate) or just as deep as it
+    /// (z = 8), and a hole across the boss, along the plate. With the hole's own faces picked
+    /// too, the plate comes back.
+    #[test]
+    fn a_hole_that_ends_in_the_boss_or_runs_across_it_is_refused() {
+        let boss = cylinder(Vec3::new(50.0, 50.0, 8.0), Vec3::Z, 16.0, 4.0).unwrap();
+        let picks = [Vec3::new(50.0, 34.0, 10.0), Vec3::new(50.0, 35.5, 12.0)];
+        let shallow = plate_100(1.0, std::slice::from_ref(&boss), &[(50.0, 50.0, 10.0, 10.0, 5.0)]);
+        let level = plate_100(1.0, std::slice::from_ref(&boss), &[(50.0, 50.0, 8.0, 10.0, 5.0)]);
+        let across = cylinder(Vec3::new(30.0, 50.0, 10.0), Vec3::X, 1.0, 40.0).unwrap();
+        let across = boolean(&plate_100(1.0, &[boss], &[]), &across, BoolOp::Cut).unwrap().unwrap();
+        for (name, body, word) in
+            [("shallow", &shallow, "ends before the plane"), ("level", &level, ""), ("across", &across, "runs beside the plane")]
+        {
+            let e = delete_faces(body, &picked_faces(body, &picks)).map(|b| b.volume_at(1e-8)).unwrap_err().to_string();
+            assert!(e.contains(word), "{name}: {e}");
+        }
+        let whole: Vec<Vec3> = picks.iter().copied().chain([Vec3::new(40.0, 50.0, 11.0), Vec3::new(50.0, 50.0, 10.0)]).collect();
+        closed_by_a_plane("shallow, picked whole", &shallow, &whole, 80000.0, 4);
     }
 
     /// Both chamfers of a tube picked (every blend face there is): the refusal does not ask for

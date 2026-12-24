@@ -79,6 +79,44 @@ fn delete_a_hole_through_the_selection() {
     assert!((volume(&mut s, "Plate") - 15000.0).abs() < 1e-3 * 15000.0, "{}", volume(&mut s, "Plate"));
 }
 
+/// #38543: a boss (radius 16, 4 high) on a 100 x 100 x 8 plate with a hole of radius 10 through
+/// both. Deleting the boss's side and top leaves the plate with the hole, 80000 - 800π =
+/// 77486.726 mm³, and the hole's wall keeps its name. A wider hole follows (radius 12, 80000 -
+/// 1152π), and one that ends in the boss, 2 over the plate, is refused with the design unchanged.
+#[test]
+fn delete_a_boss_and_keep_the_hole_through_it() {
+    use std::f64::consts::PI;
+    let bossed = |base: f64| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 8, "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"base": [50, 50, 8], "radius": 16, "height": 4, "operation": "join"}));
+        run(&mut s, "solid.cylinder", json!({"base": [50, 50, base], "radius": 10, "height": 20, "operation": "cut"}));
+        s
+    };
+    let boss = json!({"faces": [[34, 50, 10], [35.5, 50, 12]]});
+    // The names of the round faces: the hole's wall, and the boss's while it stands.
+    let round = |s: &mut Session| -> Vec<String> {
+        let all = run(s, "model.faces", json!({"body": "Plate"}))["faces"].as_array().cloned().unwrap_or_default();
+        all.iter().filter(|f| f.get("cylinder").is_some()).filter_map(|f| f["name"].as_str().map(str::to_owned)).collect()
+    };
+    let mut s = bossed(-1.0);
+    let before = round(&mut s);
+    run(&mut s, "face.delete", boss.clone());
+    let v = volume(&mut s, "Plate");
+    assert!((v - (80000.0 - 800.0 * PI)).abs() < 1e-3, "{v}");
+    let after = round(&mut s);
+    assert!(after.len() == 1 && before.contains(&after[0]), "{after:?} of {before:?}");
+    run(&mut s, "timeline.edit", json!({"feature": "Cylinder2", "set": {"radius": 12}}));
+    let v = volume(&mut s, "Plate");
+    assert!((v - (80000.0 - 1152.0 * PI)).abs() < 1e-3, "{v}");
+
+    let mut s = bossed(10.0);
+    let (features, before) = (s.doc.features.len(), volume(&mut s, "Plate"));
+    let e = s.execute("face.delete", &boss).unwrap_err().to_string();
+    assert!(e.contains("ends before the plane"), "{e}");
+    assert_eq!((s.doc.features.len(), volume(&mut s, "Plate")), (features, before));
+}
+
 /// A face whose neighbours can't close the gap is refused, and the design is unchanged.
 #[test]
 fn a_box_face_cannot_be_deleted() {
