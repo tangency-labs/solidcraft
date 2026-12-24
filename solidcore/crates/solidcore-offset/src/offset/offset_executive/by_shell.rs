@@ -131,12 +131,8 @@ fn without_faces(
 /// boolean does so itself, but not for a result that touches itself along an edge.
 fn put_outer_shells_first(b: &mut Brep) -> Result<()> {
     for (region, outer) in outer_shells(b)? {
-        let shells = &mut b.region_mut(region)?.shells;
-        if let Some(at) = shells.iter().position(|&s| s == outer) {
-            if let Some(ahead) = shells.get_mut(..=at) {
-                ahead.rotate_right(1);
-            }
-        }
+        // The sort is stable: the other shells keep their order.
+        b.region_mut(region)?.shells.sort_by_key(|&s| s != outer);
     }
     Ok(())
 }
