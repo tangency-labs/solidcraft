@@ -518,8 +518,6 @@ crates/engine/src/cmd/compare.rs:overlap components=2
 crates/engine/src/cmd/component.rs:absolute_target normalized=1
 crates/engine/src/cmd/component.rs:move_occurrence normalized=1
 crates/engine/src/cmd/component_align.rs:align dot=1
-crates/engine/src/cmd/component_clone.rs:build_to triangles=2
-crates/engine/src/cmd/component_clone.rs:mesh_distance components=1,cross=2,dot=6,triangles=1
 crates/engine/src/cmd/component_link.rs:placement_transform normalized=1
 crates/engine/src/cmd/component_matrix.rs:axis_angle dot=1,normalized=1
 crates/engine/src/cmd/component_properties.rs:proper_rotation cross=1,dot=5
@@ -2645,7 +2643,6 @@ crates/ui-kit/src/viewport_status.rs:viewport_status_summary components=3
 crates/ui-kit/src/wheel.rs:panel_scroll_offset components=2
 crates/viewport-egui/src/lib.rs:nearest_glyph distance=3
 crates/viewport-gpu/src/capture.rs:scene_geometry cross=1,normalized=1,triangles=1
-crates/viewport-gpu/src/environment.rs:studio_radiance atan2=1
 crates/viewport-gpu/src/environment.rs:uv atan2=1
 crates/viewport-gpu/src/lib.rs:TessGpu::evaluate triangles=2
 crates/viewport-gpu/src/lib.rs:TessGpu::prepare_many triangles=1

@@ -244,8 +244,6 @@ mod prompt_cards_tests;
 #[cfg(test)]
 mod scale_tests;
 #[cfg(test)]
-mod surface_clamp_tests;
-#[cfg(test)]
 mod surface_errors_tests;
 #[cfg(test)]
 mod timeline_dependents_tests;
@@ -549,6 +547,7 @@ pub mod toolbar_custom;
 pub mod tools;
 mod touch_keyboard;
 pub mod tspline_edit;
+mod tspline_rim;
 use solidcraft_ui_intent as ui_intent;
 pub use solidcraft_ui_kit as ui_kit;
 #[cfg(test)]
@@ -1575,6 +1574,8 @@ pub struct SolveApp {
     /// The language the installed font fallback chain is ordered for (`ui_kit::type_face::fallback_order`);
     /// changing `preferences.language` re-installs the fonts on the next frame.
     applied_fonts_language: String,
+    /// Whether the Japanese or the Chinese fallback leads, after the text on screen.
+    cjk_lead: fonts::CjkLead,
     /// The interface font the fonts were last set up with (`Prefs::ui_font`).
     applied_ui_font: String,
     /// The fonts installed include the system's fallback faces.
@@ -1934,6 +1935,7 @@ impl SolveApp {
             view_windows: view_windows::Windows::default(),
             window_title: Default::default(),
             applied_fonts_language: "en".into(),
+            cjk_lead: Default::default(),
             applied_ui_font: String::new(),
             applied_system_fonts: false,
         };
@@ -4517,6 +4519,7 @@ impl SolveApp {
             }
             return;
         }
+        let id = sketch3d::tool_command(self, id);
         if let Some(mut t) = tools::Tool::for_command(id) {
             if id == brush_3d::COMMAND && self.session.active_sketch.is_none() {
                 let name = self.session.doc.unique_name("Brush");
@@ -6460,6 +6463,7 @@ impl SolveApp {
         timeline::tick_feature_checks(self, ctx);
         edit_in_place::tick(self);
         browser_links::refresh(self, ctx, fresh_input);
+        context_menu::refresh_extract_trial(self, ctx);
         if fresh_input {
             let typing = ctx.egui_wants_keyboard_input();
             if ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Extra1) || (i.key_pressed(egui::Key::BrowserBack) && !typing)) {
@@ -6876,6 +6880,7 @@ impl SolveApp {
         // The view's own dark or light only changes tokens, not egui's visuals: no restyle.
         solidcraft_theme::set_viewport_dark(self.preferences.viewport_theme.dark());
         solidcraft_theme::set_viewport_background(self.preferences.viewport_background_colours());
+        solidcraft_theme::set_classic_view(self.preferences.viewport_look == prefs::ViewportLook::Classic);
         if !self.styled || solidcraft_theme::is_dark() != self.ui.dark || solidcraft_theme::vision() != self.preferences.color_vision {
             solidcraft_theme::set_dark(self.ui.dark);
             solidcraft_theme::set_vision(self.preferences.color_vision);
@@ -6981,6 +6986,10 @@ impl SolveApp {
         // Last, over everything drawn: a plugin's tint over the panels, then its pass for the frame.
         #[cfg(not(target_arch = "wasm32"))]
         plugin_tint::end(self, ui.ctx());
+        // The fonts are shared by all windows, so the main one decides.
+        if !self.view_windows.is_child() {
+            self.cjk_lead.follow_painted_text(ui.ctx(), solidcraft_ui_text::effective_language(&self.preferences.language));
+        }
         self.frame_ms = now_ms() - t0;
         frame_watch::step(self, "the rest of the frame");
         render_workspace::displayed::finish(self, ui.ctx());

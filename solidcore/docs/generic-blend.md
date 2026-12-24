@@ -730,24 +730,74 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   part as it was (`blend::run_out::plan_past_swallowed_edges`). Tests: `blend_room.rs`
   `a_short_edge_between_two_mitred_blends_is_swallowed_by_their_bands`, `blend_crossing.rs`
   `rounds_converging_onto_a_rounded_cap_build_past_the_cap_s_swallow`.
-  Two parallel edges of a flat strip blended so wide that their bands into the strip together
+  The two long edges of a flat strip blended so wide that their bands into the strip together
   reach past its width swallow it, where the faces beyond the strip make a convex corner past it
-  (`swallowed_strips`; between parallel faces, a box end's sides, the full round and the refusal past
-  it stay the executives'). Two rounds of one radius and nothing
-  else roll off the strip onto the faces beyond it: one round of the corner those faces' planes
-  make, as if the strip were not there, where its contact lines lie on them past the strip and
-  its ball stays clear of the strip (`onto_faces_beyond`). Otherwise (chamfers, rounds in a
-  chain) the blends meet each other in a crease along it, what their prisms take off together,
-  neither band ending on the strip. Test: `blend_room.rs`
-  `both_edges_of_a_strip_blended_wider_than_it_swallow_it`.
-  A convex blend refused where its bands swallow a small face bounded by picked edges (every
+  (between parallel faces, a box end's sides, the full round and the refusal past it stay the
+  executives'). Chamfers are tried so only after every other construction has refused. Rounds are
+  tried so first: between uneven corners the executives can build one of the two rounds and leave
+  the other edge as it was, without a refusal. A prism runs on along its edge's line, so a boss
+  within it would be left floating and a part of the edge nobody picked would be cut (#36478).
+  Either is therefore planned only where both edges end on the same two flat faces and the part
+  falls away at every edge of the strip, the faces beyond it and the end faces that comes within
+  the blends' section (`blend::run_out::plan_past_swallowed_strip`, `falls_away_within`): a hole,
+  a pocket or a slot may go down there, nothing may stand there. Two rounds of one radius whose
+  ball is clear of the strip roll off it onto the faces beyond, one round of the corner those
+  faces' planes make, as if the strip were not there (`onto_faces_beyond`). Two chamfers, and
+  rounds of two radii, meet in a crease along it, what their prisms take off together. What each
+  prism takes is what it holds of the part between the end faces: its section's area times the
+  part's length at the section's centroid, or less only where an opening goes down into it
+  (`Takes`). The part must keep its number of solids and gain no shell (a closed void the blend
+  opens is one less); otherwise the refusal stands.
+  With other edges asked besides, each strip's pair is blended first and the others on what that
+  left (ops `strips_then_the_rest`); an edge the strips' blends took away (a strip's end) leaves
+  the refusal, as does one they cut back for a round, and for a chamfer that does not run on past
+  the crease until it leaves the part (`volume_less_bars`). Chamfers refused so are cut together
+  from the part as it was where each one's prism between the flat faces its edge ends on is known
+  in the same way (`blend::run_out::plan_past_swallowed_strips`, `bar_between_ends`). What is left
+  (strips side by side, a strip a notch splits) is cut together too, each blend no further than
+  the flat faces its own pick ends on (`plan_past_overlapping_strips`, `RunOut::pick_span`), as a
+  plain notched edge's blend ends at the notch.
+  A blend whose edge ends at the wall of a round hole runs on to that wall, where every corner it
+  has past the edge's end is on the wall (`PickEnd`). Where its bar would get past the hole to a part
+  of the edge that was not picked, it stops at the edge's end and that part stays sharp; where
+  that part is picked too, the two are one edge and the blend goes on past the hole (`past_holes`). Chamfers that take
+  all that a boss on an end face stands on are refused (`Error::ChamferUnderBoss`, ops
+  `stands_on_what_is_taken`); a boss with part of its foot left stays whole.
+  Chamfers come here after any refusal of the executives but one of the picks, also where their
+  own result was no closed solid.
+  The executives come after these and can still build one of a strip's two rounds and drop the
+  other pick, as with a boss on the strip or a pocket under the ball's contact. That is refused
+  where the dropped edge's round would take more or one ball fits both (`leaves_sharp`).
+  Tests: `blend_room.rs` `both_edges_of_a_strip_blended_wider_than_it_swallow_it`,
+  `an_uneven_strip_is_rounded_as_the_corner_beyond_at_every_radius_past_it`,
+  `a_strip_s_edges_rounded_at_two_radii_each_get_their_own_round`,
+  `a_strip_with_an_opening_in_it_is_blended_round_the_opening`,
+  `a_strip_s_edges_and_the_other_uprights_are_all_chamfered`,
+  `a_strip_s_end_edges_are_chamfered_with_its_sides`,
+  `a_closed_void_a_strip_s_blends_reach_is_opened`,
+  `a_strip_with_something_beside_it_is_not_cut_through_that`,
+  `a_strip_with_something_on_it_is_still_refused`,
+  `a_strip_s_edges_that_end_at_a_side_hole_are_chamfered_to_its_wall`,
+  `a_strip_s_edges_picked_above_a_side_hole_are_rounded_to_its_wall_and_not_below_it`,
+  `a_strip_s_chamfer_wider_than_the_side_hole_it_ends_at_stops_at_the_edge_s_end`,
+  `a_strip_s_edges_picked_on_both_sides_of_a_narrow_hole_are_chamfered_past_it`,
+  `a_strip_s_chamfers_under_a_whole_boss_are_refused_and_say_so`,
+  `both_edges_of_an_uneven_strip_are_rounded_and_with_a_boss_on_it_refused`,
+  `a_strip_with_a_pocket_under_its_round_s_contact_is_refused_not_left_sharp`,
+  `strips_side_by_side_are_blended_past_a_notch_in_an_outer_edge`,
+  `strip_edges_at_different_heights_are_each_chamfered_over_their_own_length`,
+  `three_uprights_in_a_row_are_chamfered_wider_than_the_faces_between_them`,
+  `a_strip_s_edges_that_do_not_face_each_other_are_blended_each_to_its_own_ends`.
+  A convex round refused where its bands swallow a small face bounded by picked edges (every
   vertex of the face ends a picked edge of it, two or more of its edges are picked, and its other
   edges are short, at most four sizes: a corner cut whose top and both uprights are rounded with
   the cube's top edges) is built as the blend of the part with that face taken out and its
   neighbours extended to meet (Delete Face's heal): the picked edges kept and the new edges
   between faces across picked edges of it are blended, and the result is taken only where it lies
-  within the part as it was, so the heal's fill is all taken off again. Every face is the kernel's
-  own. (`blend::consume`, ops `blend::consume::blend_consuming_faces`.) Test: `blend_room.rs`
+  within the part as it was, so the heal's fill is all taken off again. It is not taken either where an edge
+  nobody picked, in line with a picked one past an opening, went with it. Every face is the kernel's
+  own. A chamfer cuts back from each picked edge, not from where the neighbours would meet, so its
+  refusal stands. (`blend::consume`, ops `blend::consume::blend_consuming_faces`.) Test: `blend_room.rs`
   `a_corner_of_rounds_swallows_a_small_cut_of_its_upright_edge`.
   Two rounds that meet at a turn of a fraction of a degree, just where their common face bends (a
   flat top running on into a round), are tangent to it and to each other where their shared edge
@@ -1055,6 +1105,24 @@ The round keeps its radius and the edge stays sharp. Test: `tangent_rollover.rs`
 end faces: the rail ends where the edge it rolls on ends on the end face, at the side edge's far
 end (#24374). Tests: `tangent_rollover.rs` `a_round_wider_than_a_strip_rolls_on_the_strip_s_sharp_rim`,
 `wr696_fit_sizes.rs` `a_concave_round_past_a_wall_rolls_on_its_top_edge_and_ends_on_the_end_faces`.
+Where the rail of a constant round of circular section leaves its face only partway, between
+the edge's ends, and comes back onto it across the same sharp edge, convex where the rail
+crosses it, whose face beyond carries on as no plane, cylinder or cone (so no wall carried on
+trims the round, the crease trim of this section), the ball can ride that edge between the two
+crossings. A round rides only where its caller asks for it (`EdgeOverflow::RideEdges`,
+`FilletSession::set_ride_edges`), and is refused otherwise with the ride left out noted
+(`edge_rides_left`): SolidCraft asks once every other way of building the round was refused, so a
+round that builds without it keeps its result. The run's piece of the round has the
+edge's pipe as its support on that side, the pieces before and after keep the face, and the rail
+meets the edge where the ball touches both (`fillet_solver/p5/edge_ride.rs`). There the contact
+lies on the bound of the faces' fan, so the pipe runs past each bound by a quarter of what the fan
+lacks to a half turn (`FanReach::PastNormals`), and the piece's end is solved inside its support.
+After the trace nine balls spread over the piece are checked against the closed
+fan of the two faces' normals where it touches the edge, its centre within the fit of the fan's
+bounding planes (at a crossing it lies in one: the ball touches the face too); a ride that does
+not hold, or does not build, is refused as the run was before. Tests: `tangent_rollover.rs`
+`a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there`,
+`a_round_rolls_partway_on_an_arch_that_dips_just_under_its_rail`.
 A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
 
 A convex round bigger than the wall it rolls on keeps the wall's far edge: the default for new
