@@ -1282,8 +1282,8 @@ fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) ->
 /// reduced for a tight edge elsewhere. The radius per edge (in `edges`' order) and the result,
 /// `Ok(None)` when no radius fits. One radius for all (as [`fillet_max`]) when the groups,
 /// each reduced to fit, are too large together, or there are too many to search (each search is
-/// up to 22 fillets, and this runs in the live preview). Any failure other than a refusal as too
-/// large is the error. `hint`: the largest radius the refusal of `radius` for all the edges named
+/// up to 22 fillets, and this runs in the live preview). A group that fails as an operation at
+/// `radius` is searched as one refused as too large is; any other failure is the error. `hint`: the largest radius the refusal of `radius` for all the edges named
 /// ([`named_fit`]), tried first when they are searched together, as [`fillet_max_why`] takes it
 /// (T-5606: without it the search bisects from half the radius, each size refused above the
 /// largest that fits costing a whole blend).
@@ -1306,14 +1306,15 @@ fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
         let pts: Vec<Vec3> = g.iter().filter_map(|i| edges.get(*i).copied()).collect();
         let r = match attempts::run("app.fit.group_probe", || fillet_turning(body, &pts, radius, turn)) {
             Ok(_) => continue,
-            Err(KernelError::TooLarge(why)) if searches < MAX_SEARCHES => {
+            Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) if searches < MAX_SEARCHES => {
                 searches += 1;
-                match fillet_max_why(body, &pts, radius, turn, named_fit(&why))?.found {
+                let named = if let KernelError::TooLarge(why) = &e { named_fit(why) } else { None };
+                match fillet_max_why(body, &pts, radius, turn, named)?.found {
                     Some((r, _)) => r,
                     None => return one(),
                 }
             }
-            Err(KernelError::TooLarge(_)) => return one(),
+            Err(KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. }) => return one(),
             Err(e) => return Err(e),
         };
         for i in g {
@@ -1324,7 +1325,7 @@ fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
     }
     match fillet_each(body, edges, &radii, turn) {
         Ok(b) => Ok(Some((radii, b))),
-        Err(KernelError::TooLarge(_)) => one(),
+        Err(KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. }) => one(),
         Err(e) => Err(e),
     }
 }
