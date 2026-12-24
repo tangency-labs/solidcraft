@@ -1856,3 +1856,68 @@ fn move_towards_turns_a_line_about_its_fixed_start_and_keeps_its_length() {
     assert!((end.dist(start) - 10.0).abs() < 1e-6, "{end:?}");
     assert!(end.dist(v(0.0, 10.0, 0.0)) < 1e-4, "{end:?}");
 }
+
+#[test]
+fn mirrored_curves_are_images_across_the_plane_and_stay_so() {
+    let mut sk = Sketch::new();
+    let plane = PlaneOf::Origin(OriginPlane::from_name("yz").unwrap());
+    // A path off the plane x = 0: a line from it, an arc, and a spline over control points.
+    let l = line(&mut sk, v(0.0, 0.0, 5.0), v(10.0, 0.0, 5.0));
+    let arc = sk.add_drawn_arc_in(&[v(10.0, 0.0, 5.0), v(15.0, 5.0, 5.0), v(10.0, 10.0, 5.0)], WireSpace::Component).unwrap();
+    let points = [v(10.0, 10.0, 5.0), v(12.0, 14.0, 9.0), v(20.0, 15.0, 2.0), v(25.0, 9.0, 1.0)];
+    let spline = sk.add_drawn_control_in(&points, 3, WireSpace::Component).unwrap();
+    let q = sk.add_drawn_wire_in(&[v(3.0, 4.0, 6.0)], WireSpace::Component).unwrap();
+    let ids = [&l, &arc, &spline, &q].map(Clone::clone);
+    sk.join_drawn_ends(&ids).unwrap();
+    // A curve named twice is copied once.
+    let (made, added) = sk.mirror_wires(&[&ids[..], &ids[..1]].concat(), &plane).unwrap();
+    assert_eq!((made.len(), added.len()), (4, 2 + 1 + 3 + 4 + 1));
+    sk.join_drawn_ends(&made).unwrap();
+    let images = |sk: &Sketch| {
+        ids.iter().zip(&made).all(|(a, b)| {
+            let [a, b] = [a, b].map(|id| &sk.wires[sk.wire_index(id).unwrap()]);
+            let same = a.arc.is_some() == b.arc.is_some() && a.control == b.control && a.fit.len() == b.fit.len();
+            same && a.fit.iter().zip(&b.fit).all(|(p, q)| close(v(-p.x, p.y, p.z), *q))
+        })
+    };
+    assert!(images(&sk));
+    // What the original does, the copy does; the point on the plane stays on it.
+    fix_all(&mut sk, &format!("{l}.start"));
+    let [a, b] = ["start", "end"].map(|end| sk.wire_point(&format!("{l}.{end}")).unwrap());
+    sk.add_wire_dimension(WireConstraintKind::Distance { a, b, value: 18.0 }, None, false).unwrap();
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok && images(&sk), "{rep:?}");
+    assert!((at(&sk, &format!("{}.end", made[0])).dist(at(&sk, &format!("{l}.start"))) - 18.0).abs() < 1e-7);
+
+    let flat = line(&mut sk, v(0.0, 1.0, 2.0), v(0.0, 8.0, 3.0));
+    let e = sk.mirror_wires(&[flat], &plane).unwrap_err().to_string();
+    assert!(e.contains("own mirror image"), "{e}");
+}
+
+#[test]
+fn a_mirrored_blend_follows_the_mirrored_curves() {
+    let mut sk = Sketch::new();
+    let plane = PlaneOf::Origin(OriginPlane::from_name("yz").unwrap());
+    let a = line(&mut sk, v(5.0, 0.0, 0.0), v(15.0, 0.0, 0.0));
+    let b = line(&mut sk, v(25.0, 10.0, 4.0), v(25.0, 20.0, 4.0));
+    let blend = sk.blend_wire_ends_to((&a, crate::WireEnd::End), (&b, crate::WireEnd::Start), 2).unwrap();
+    sk.join_drawn_ends(&[a.clone(), b.clone(), blend.clone()]).unwrap();
+    let before = sk.clone();
+    let e = sk.mirror_wires(&[blend.clone(), a.clone()], &plane).unwrap_err().to_string();
+    assert!(e.contains("mirror them with it"), "{e}");
+    let mut sk = before;
+    let (made, _) = sk.mirror_wires(&[blend.clone(), a.clone(), b.clone()], &plane).unwrap();
+    sk.join_drawn_ends(&made).unwrap();
+    sk.move_drawn_point(&b, 0, v(28.0, 12.0, 7.0)).unwrap();
+    assert!(sk.solve_wires(None).ok);
+    let wire = |id: &str| &sk.wires[sk.wire_index(id).unwrap()];
+    assert!(wire(&blend).blend.is_some() && wire(&made[0]).blend.is_some(), "both still follow");
+    for (p, q) in wire(&blend).fit.iter().zip(&wire(&made[0]).fit) {
+        assert!(close(v(-p.x, p.y, p.z), *q), "{p:?} {q:?}");
+    }
+    // One whose curve is gone follows nothing, and is mirrored as the spline it is.
+    sk.wires.iter_mut().find(|w| w.id == blend).unwrap().blend.as_mut().unwrap().a = "gone".into();
+    let (alone, ties) = sk.mirror_wires(std::slice::from_ref(&blend), &plane).unwrap();
+    assert_eq!((alone.len(), ties.len()), (1, 6));
+    assert!(sk.wires.iter().find(|w| w.id == alone[0]).unwrap().blend.is_none());
+}

@@ -931,12 +931,14 @@ impl OffsetBreakParams {
 // Mirror, move, scale
 
 /// The mirror line of `sketch.mirror`: a curve id, `x` or `y`, or an object naming an origin
-/// axis.
+/// axis. For drawn 3D curves and points, the mirror plane.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MirrorLine {
-    /// A straight curve's id, or `x` / `y` for a sketch axis (a curve with that id wins).
+    /// A straight curve's id, or `x` / `y` for a sketch axis (a curve with that id wins). In 3D, an
+    /// origin plane or a construction plane's name.
     Curve(String),
-    /// A reference as `sketch.project` takes one; only `{axis: X|Y|Z}`, an origin axis, works.
+    /// A reference as `sketch.project` takes one; only `{axis: X|Y|Z}`, an origin axis, works, and
+    /// in 3D `{face: [x,y,z], body?}`.
     Reference(Value),
 }
 
@@ -946,15 +948,16 @@ impl JsonSchema for MirrorLine {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "A straight curve's id, or x / y for a sketch axis, or {\"axis\": \"X\" | \"Y\" | \"Z\"} for an origin axis (its projection into the sketch plane; an axis perpendicular to the plane is refused).",
-            "anyOf": [{"type": "string"}, {"type": "object", "properties": {"axis": {"type": "string"}}}]
+            "description": "A straight curve's id, or x / y for a sketch axis, or {\"axis\": \"X\" | \"Y\" | \"Z\"} for an origin axis (its projection into the sketch plane; an axis perpendicular to the plane is refused). For drawn 3D curves and points the mirror plane: xy, yz or xz, a construction plane's name, or {\"face\": [x,y,z], \"body\"?} on a planar model face.",
+            "anyOf": [{"type": "string"}, {"type": "object", "properties": {"axis": {"type": "string"}, "face": {"type": "array", "items": {"type": "number"}}, "body": {"type": "string"}}}]
         })
     }
 }
 
 /// Mirror sketch curves and points across a line, as new copies, and add symmetry constraints
 /// between each point and its copy (a point on the line stays one point, held on it). Circles
-/// copied are made equal to their originals. One undo step.
+/// copied are made equal to their originals. Drawn 3D curves and points mirror across a plane the
+/// same way. One undo step.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = mirror_required)]
 pub struct MirrorParams {
@@ -962,7 +965,7 @@ pub struct MirrorParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "StringList")]
     pub entities: Option<Vec<String>>,
-    /// The mirror line.
+    /// The mirror line; for 3D curves and points, the mirror plane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MirrorLine")]
     pub line: Option<MirrorLine>,
@@ -1894,7 +1897,7 @@ pub struct OffsetBreakResult {
 /// What `sketch.mirror` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MirrorResult {
-    /// The copies of the curves, in order.
+    /// The copies of the curves, in order; in 3D, of the points too.
     pub curves: Vec<String>,
     /// The constraints added: symmetry between each point and its copy, equal circles, and a
     /// shared point held on the line.
