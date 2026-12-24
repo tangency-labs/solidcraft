@@ -26,6 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::p2::OffsetNotifications;
+use super::step_gaps::moved_ball_is_clear;
 use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::context::Context;
@@ -199,11 +200,11 @@ fn mate_seam(
     let Some(((f0, f1), (s0, s1))) = seam_faces(b, e)? else {
         return Ok(None);
     };
-    // (#34749 review) no extension keeps a procedural blend's definition (its net would stand
-    // in for it on the whole face), so a seam whose face would have to extend one, itself or as
-    // an offset's base, is left as it is
+    // (#34749 review) no extension keeps the definition a net carries (the net would stand in for
+    // it on the whole face), so a seam whose face would have to extend one, itself or as an
+    // offset's base, is left as it is
     for (f, s) in [(f0, &s0), (f1, &s1)] {
-        if !extended.get(&f).is_some_and(|&reach| reach >= margin) && is_blend(s) {
+        if !extended.get(&f).is_some_and(|&reach| reach >= margin) && is_defined(s) {
             return Ok(None);
         }
     }
@@ -517,6 +518,7 @@ fn recentre_vertex(
         return Ok(false);
     };
     let centre = midpoint(lo, hi);
+    let was = b.vertex(v)?.point;
     // published with the kernel's context, inside the caller's conditional scope, so the
     // observers hear of a kept move only (#34749 review)
     let key_of = notifications.result_key_of;
@@ -568,16 +570,25 @@ fn recentre_vertex(
     if !(gap.is_finite() && tolerance < limit) {
         return Ok(false);
     }
+    // a vertex or edge of the body it did not reach before must stay out of its new ball: the merge
+    // would take the two for one. Only a ball inside the old one reaches nothing new: one that moved
+    // can reach past it with a smaller tolerance too (#34749 review)
+    let clear = |b: &Brep| moved_ball_is_clear(k, b, v, tolerance, was, |_| Ok(false));
+    if was.distance(centre) + tolerance > b.vertex(v)?.tolerance && !clear(b)? {
+        return Ok(false);
+    }
     vertex::set_tolerance(b, v, tolerance, false, false)?;
     Ok(true)
 }
 
-/// Whether `s` is a blend, by its kind or by the definition its net carries
-/// ([`Surface::procedural_blend`]), or an offset of one: extending such a face would leave the
-/// definition behind, so its seam is left as the stitch made it (#34749 review).
-fn is_blend(s: &Surface) -> bool {
-    s.procedural_blend().is_some()
-        || matches!(s.kind(), SurfaceKind::OffsetSurface(o) if o.base_surface().procedural_blend().is_some())
+/// Whether `s` is what a definition says rather than its own net: a blend, a swept wall or an
+/// offset sheet, by its kind or by the definition its net carries
+/// ([`Surface::procedural_definition`]), an evaluation copy of a net fitted to one
+/// ([`Surface::net_is_fitted`]), or an offset of such a surface. Extending the face would leave
+/// the definition behind, so its seam is left as the stitch made it (#34749 review).
+fn is_defined(s: &Surface) -> bool {
+    let defined = |s: &Surface| s.procedural_definition().is_some() || s.net_is_fitted();
+    defined(s) || matches!(s.kind(), SurfaceKind::OffsetSurface(o) if defined(o.base_surface()))
 }
 
 fn componentwise(a: Vec3, c: Vec3, pick: fn(f64, f64) -> f64) -> Vec3 {
@@ -626,6 +637,32 @@ mod tests {
             "two uses a face, as the doc says"
         );
         assert_eq!(got, faces);
+    }
+
+    /// (#34749 review) A face whose surface is what a definition says is one whatever the definition:
+    /// a certified offset sheet (a net 2 mm above a flat patch that keeps the patch and the distance)
+    /// is, and so is an offset of it; the bare patch and an offset of that are not.
+    #[test]
+    fn a_net_that_carries_an_offset_definition_is_defined() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as Net;
+        use crate::surface::offset_definition::certified_sheet_surface;
+        use crate::surface::offset_surface::OffsetSurface;
+
+        let kernel = Kernel::default();
+        let flat = |z: f64| {
+            let row = |x: f64| [0.0, 10.0].map(|y| CPoint::new(x, y, z, 1.0)).to_vec();
+            let knots = || vec![0.0, 0.0, 10.0, 10.0];
+            Net::new(vec![row(0.0), row(10.0)], 1, 1, knots(), knots()).unwrap()
+        };
+        let bare = Surface::from(BSplineSurface::from_nurb(flat(0.0), false));
+        let sheet = certified_sheet_surface(flat(2.0), bare.clone(), 2.0, 0.0).unwrap();
+        let moved = |s: &Surface| {
+            Surface::from(OffsetSurface::new(&kernel, 1.0, s.clone(), true, 0).unwrap())
+        };
+        assert!(is_defined(&sheet) && is_defined(&moved(&sheet)));
+        assert!(!is_defined(&bare) && !is_defined(&moved(&bare)));
     }
 
     /// A kept extension and a kept vertex move reach the observers (#34749 review): the pass's
@@ -736,5 +773,84 @@ mod tests {
             "a kept vertex move reaches the observers: {:?}",
             log.lock().unwrap()
         );
+    }
+
+    /// (#34749 review) A vertex put in the middle of its edges' ends takes a tolerance that covers
+    /// them only where nothing else of the body comes to lie in it. An edge at the corner of a box
+    /// has a tolerance of 0.5 mm, which the corner has to take. On a box 10 mm high it does; on one of
+    /// 0.3 mm the corner above lies within it, and the vertex is left.
+    ///
+    /// The same where the vertex moves and its tolerance shrinks. The upright edge at the corner
+    /// starts 0.6 mm above it, so the vertex moves 0.3 mm up and takes 0.6 mm in place of 0.8 mm: it
+    /// now reaches 0.9 mm up, and a corner 0.85 mm up, which it did not reach before, comes to lie
+    /// in it.
+    #[test]
+    fn a_recentred_vertex_does_not_grow_over_another() {
+        use crate::geom::attribute::{AttributeStore, ObjectKey};
+        use crate::geom::extent1d::Extent1d;
+        use crate::geom::object::ObjectRef;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::RegionId;
+
+        for (high, lifted, moves) in [
+            (10.0, false, true),
+            (0.3, false, false),
+            (10.0, true, true),
+            (0.85, true, false),
+        ] {
+            let mut k = Kernel::default();
+            let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, high).unwrap();
+            let far = |b: &Brep, v: VertexId| vertex::point(b, v).unwrap().length();
+            let corner = b.vertex_list().iter().copied().find(|&v| far(&b, v) < 1e-9);
+            let corner = corner.expect("the corner at the origin");
+            let to = |b: &Brep, end: Point3| {
+                let at_corner = vertex::edges(b, corner, None).unwrap();
+                let ends_there = |&e: &EdgeId| {
+                    let ends = edge::vertices(b, e, None).unwrap();
+                    let mut points = ends.into_iter().flatten().map(|v| vertex::point(b, v));
+                    points.any(|p| p.unwrap().distance(end) < 1e-9)
+                };
+                at_corner.into_iter().find(ends_there).expect("an edge")
+            };
+            if lifted {
+                b.vertex_mut(corner).unwrap().tolerance = 0.8;
+                let up = to(&b, Point3::new(0.0, 0.0, high));
+                let ivl = b.edge(up).unwrap().interval;
+                let cut = ivl.length() * 0.6 / high;
+                let starts_here = edge::start_end_vertices(&b, up).unwrap().0 == Some(corner);
+                let kept = if starts_here {
+                    Extent1d::from_min_max(ivl.min() + cut, ivl.max())
+                } else {
+                    Extent1d::from_min_max(ivl.min(), ivl.max() - cut)
+                };
+                b.edge_mut(up).unwrap().interval = kept;
+            } else {
+                let along = to(&b, Point3::new(10.0, 0.0, 0.0));
+                b.edge_mut(along).unwrap().tolerance = 0.5;
+            }
+
+            let any = ObjectRef {
+                key: ObjectKey(1),
+                type_code: 0,
+            };
+            let key_of = |_: EntityRef| any;
+            let curve_ref = |_: EdgeId, _: i64| any;
+            let source_lists = |_: bool, _: RegionId| [any, any];
+            let mut records = crate::topology::topology::NotifyRecords::new();
+            let mut attributes = AttributeStore::default();
+            let mut notifications = OffsetNotifications {
+                records: &mut records,
+                attributes: &mut attributes,
+                original_key_of: &key_of,
+                result_key_of: &key_of,
+                original_curve_ref: &curve_ref,
+                result_curve_ref: &curve_ref,
+                boolean_source_lists: &source_lists,
+                result_brep: any,
+                merge_identities: None,
+            };
+            let moved = recentre_vertex(&mut k, &mut b, corner, 1.0, &mut notifications);
+            assert_eq!(moved.unwrap(), moves, "{high} {lifted}");
+        }
     }
 }

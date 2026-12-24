@@ -287,7 +287,7 @@ written as the operations it counts:
 | `surface::implicit::side_bounds` | the patches' points widened by `off_surface_bound`'s γ_(8L+16) A (and γ W_max in the weights), then rounded interval arithmetic: the move to the placement's frame and every Bernstein coefficient of W^d F, each binomial weight an exact integer | \|F\| over a Bézier patch of a net of a sphere, cone or torus, the certified line solve's side test dividing it by F's other factor |
 | `query::tangent_edge` (`node_error`, `lebesgue`, `piece_bound`, `acute_piece_bound`, `obtuse_bound`) | δ = (γ_4 π + 4u + γ_3(\|m\|/h + 1)) (1 + γ_4): the angle, its cosine (libm, 2 ulps) and the mapped node; Λ ×(1 + 16u); the atan/atan2/acos results ×(1 + 8u) | the Chebyshev nodes' rounding (the Markov term ΛδD²) and the tangency angle bound |
 | `sweep::stations` (`rail_crossing`) | γ_5 S_i, S_i = Σ_j (\|x_ij\| + \|p_j\| w_i) \|t_j\| | a rail's Bernstein distance coefficient from a station's plane; within it, taken as 0 |
-| `surface::extend::analytic` (private `certify_iso`) | γ_(12L+6) A_j, plus the plane's own (a parallel's height γ_(12L+7), a meridian's normal γ_(12L+8) + γ_12), × (1 + γ_16) | an extended analytic's iso control point off its plane; L de Boor levels, A_j its stencil's size (#15039) |
+| `surface::extend::analytic` (private `certify_iso`) | γ_(12L+6) A_j, plus the plane's own (a parallel's height γ_(12L+7), a meridian's normal γ_(12L+8) + γ_12), × (1 + γ_16) | an extended analytic's iso control point off its plane, from the joint on (the source's own points before it are held by its label's check); L de Boor levels, A_j its stencil's size (#15039) |
 | `surface::sphere::meridian_rounding` | S · 1.75 (γ_K + γ_33) \|P\| + 3.5 γ_4 \|P\| + γ_31 π r, K = 16(p + q + 2) | a half meridian's end angle as `IsArc` fits it; S its first-order conditioning, read off the fit (`end_angle_conditioning`) (#15039) |
 | `primitive::primitive_creation::p2::taper_walls` (`touch_bound`, `circles_may_meet`) | γ_16 (\|w\| + \|q\| + r); γ_12 (D² + (r_a ∓ r_b)²) | a draft's line's foot q off its circle (\|q\| − r) and circle/circle reach at a section crossing; within it, taken as touching |
 | `teeth::bound` (`sin_cos_at`, `atan_at`, `off`, `apart`) | sine, cosine and arc tangent enclosed from their series after taking off quarter turns (against pi enclosed) or halving the angle, the remainder of each series added as an interval; a length by a square root; every operation an outward-rounded `Ivl` one. Nothing is taken from the platform's sin, cos, atan or hypot, whose precision Rust leaves unspecified | the enclosures the tooth module's certificates below are made of, and the distance of a computed point from the true one |
@@ -334,13 +334,19 @@ Re-certification runs the same proof on a stored net. `ProceduralBlend::recertif
 definition, rebuilds the span's Hermite rows H, bounds |B − H| on the net's piece by control nets
 and |H − S| by `gn_certify_span`, and refuses the net where the sum with one floor passes ε, where
 a piece runs across a station, or where a foot crosses a support's knot line between two stations.
+A net that is not proved in its own frame is tried in others, each starting at the span the last one
+failed on. A level's bound is never under its bound on two of its pieces, so where a level failed the
+next is looked at first on the two pieces where it did, and taken whole only where those are within
+ε: a net that cannot be proved is refused without most of its pieces, and a net that can be keeps its
+proof.
 `recertify_faces` does this for every blend face of a body, as a body rebuilt from a record must be
 before its faces are operands. A kernel remembers each re-certification it finished
 (`Kernel::recertify_memo`, on with `memoize_curve_caches`), keyed on every bit of the blend's
 record and on the kernel's tolerances and fixes: a record read again on that kernel, its blend
 unchanged, gets the answer the proof gave, which is the answer running it again gives. Only a
-finished proof is kept, never a refusal or a cancel. Writing a body to its record keeps its faces'
-certificates there too (`face_definition`): every blend face of a body is certified (§7 inv. 1) and
+finished proof is kept as an answer, never a refusal or a cancel; that a net's proof ran to its end
+and did not prove it is kept apart, so the same net is refused again without running it. Writing a
+body to its record keeps its faces' certificates there too (`face_definition`): every blend face of a body is certified (§7 inv. 1) and
 its record rebuilds bit for bit (inv. 9), so a record a kernel wrote is read back without proving
 its blends again. An exact round and an offset sheet's net are kept the same way, the offset's bound
 proved once for its writer and its reader.

@@ -891,6 +891,25 @@ pub fn face_name_at(doc: &Document, st: &ModelState, component: u64, pick: Vec3,
     crate::naming::face_names(b).get(f).filter(|n| !n.is_empty()).cloned()
 }
 
+/// The names of the faces of `component` that hold `pick` (the component's coordinates), each to its
+/// body's tolerance: one inside a face, several on an edge or a corner. A face without a name is
+/// left out.
+pub fn face_names_holding(doc: &Document, st: &ModelState, component: u64, pick: Vec3) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for b in component_bodies(doc, st, component).into_iter().filter(|b| !b.body.is_mesh()) {
+        let offset = doc.model_body_offset(b).copied().unwrap_or(IDENTITY);
+        let Some(p) = mat_inverse(&offset).map(|inv| apply_point(&inv, pick)) else { continue };
+        let Ok(held) = b.body.faces_within(p, b.body.tolerance()) else { continue };
+        let all = crate::naming::face_names(b);
+        for name in held.into_iter().filter_map(|(f, _)| all.get(f)).filter(|n| !n.is_empty()) {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+    }
+    names
+}
+
 /// Whether the face called `name` nearest `pick` (the component's coordinates) on the bodies of
 /// `component` is round: a cylinder or cone, as its exact surface says. `false` when no face has
 /// that name.

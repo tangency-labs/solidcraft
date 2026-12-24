@@ -36,7 +36,7 @@
 //!
 //! ## Short bridges
 //! [`heal_trim_cusps`] puts a short cubic bridge over each sharp place of a trim, and of its edge's
-//! curve where that is sharp too, before it refits a whole trim ([`bridges`]).
+//! curve where that is sharp too ([`bridges`]). It refits nothing and splits no edge.
 //!
 //! ## A split where the construction gives the parameter
 //! [`split_sharp_edge_at`] is the exact edge split above for one edge at a parameter its
@@ -175,30 +175,45 @@ pub fn heal_curve_cusps(
 ) -> Result<CurveCuspHealed> {
     let mut out = CurveCuspHealed::default();
     heal_3d_edge_cusps(k, b, env, &mut out)?;
-    heal_2d_uv_trim_cusps(k, b, None, env, &mut out)?;
+    heal_2d_uv_trim_cusps(k, b, env, &mut out)?;
     Ok(out)
 }
 
-/// Heals the UV trims of `b` that turn too sharply (`SmBSplineCurve::Test #13`), and the curves of
-/// their edges where those do too: no edge is split and none added, so the body keeps every face,
-/// edge and vertex.
+/// How far [`heal_trim_cusps`] may raise the tolerance of an edge whose bridge does not lie within it.
+pub struct Growth<'a> {
+    /// The most it may grow to; an edge that came with a wider tolerance than the body's, to as
+    /// many of its own ([`bridges`]).
+    pub most: f64,
+    /// Whether the edge, on the curve given, and the vertices at its ends may take a tolerance: it
+    /// answers for what lies near them, which the bridge's own proof does not look at.
+    pub clear: &'a mut MayGrow<'a>,
+}
+
+/// Whether an edge on the curve given may take the tolerance given ([`Growth::clear`]).
+pub type MayGrow<'a> = dyn FnMut(&Kernel, &Brep, EdgeId, &Curve, f64) -> Result<bool> + 'a;
+
+/// Heals the UV trims of `b` that turn too sharply (`SmBSplineCurve::Test #13`) or kink at a knot
+/// (`Test #7`), and the curves of their edges where those turn too sharply too, by a short bridge
+/// over each such place ([`bridges`]): no edge is split and none added, so the body keeps every
+/// face, edge and vertex. An edge no bridge is proved for is left as it was. The trims made anew.
 ///
-/// In this order, each proved before it is kept: a short bridge over the sharp place within the
-/// edge's tolerance ([`bridges`]); the refit of the whole trim, as in [`heal_curve_cusps`]; the
-/// bridge again, allowed a gap of `most`, which raises the edge's tolerance to the gap it proves.
-/// `most` is the most a caller lets a tolerance grow to; 0 for not at all.
+/// A bridge lies within its edge's tolerance, or within what `growth` lets that tolerance grow to;
+/// with none, none grows.
 ///
 /// # Errors
 /// Cancellation and arena/geometry evaluation failures.
 pub fn heal_trim_cusps(
-    k: &mut Kernel,
+    k: &Kernel,
     b: &mut Brep,
-    most: f64,
+    mut growth: Option<Growth<'_>>,
     env: &mut NotifyEnv<'_>,
-) -> Result<CurveCuspHealed> {
-    let mut out = CurveCuspHealed::default();
-    heal_2d_uv_trim_cusps(k, b, Some(most), env, &mut out)?;
-    Ok(out)
+) -> Result<Vec<HealedTrim>> {
+    let mut healed = Vec::new();
+    for e in b.edge_list().to_vec() {
+        k.check_cancelled(OP)?;
+        healed.extend(bridges::bridge_sharp_places(k, b, e, growth.as_mut(), env)?);
+    }
+    Ok(healed)
 }
 
 /// What [`split_sharp_edge_at`] did with its edge.
@@ -2014,12 +2029,10 @@ fn try_refit_3d_cusp_edge(
     Ok(None)
 }
 
-/// Phase 2: repairs 2D UV trim curves failing `SmBSplineCurve::Test #13`; with `bridges`, by a
-/// short bridge first, and last by one allowed that gap ([`heal_trim_cusps`]).
+/// Phase 2: repairs 2D UV trim curves failing `SmBSplineCurve::Test #13`.
 fn heal_2d_uv_trim_cusps(
     k: &mut Kernel,
     b: &mut Brep,
-    bridges: Option<f64>,
     env: &mut NotifyEnv<'_>,
     out: &mut CurveCuspHealed,
 ) -> Result<()> {
@@ -2080,9 +2093,6 @@ fn heal_2d_uv_trim_cusps(
                 out.trimmed_edges.push(e);
                 continue;
             }
-            if bridge_trims(k, b, e, bridges.map(|_| 0.0), env, out)? {
-                continue;
-            }
             let edge_tol = edge::tolerance(b, e)?;
             let Some(edge_curve) = b.edge(e)?.curve.as_ref() else {
                 out.refused_trims.push((e, f, CuspRefusal::MissingGeometry));
@@ -2134,35 +2144,13 @@ fn heal_2d_uv_trim_cusps(
                     });
                 }
                 None => {
-                    if !bridge_trims(k, b, e, bridges, env, out)? {
-                        out.refused_trims
-                            .push((e, f, CuspRefusal::NotCertifiedWithinTolerance));
-                    }
+                    out.refused_trims
+                        .push((e, f, CuspRefusal::NotCertifiedWithinTolerance));
                 }
             }
         }
     }
     Ok(())
-}
-
-/// Bridges the sharp places of `e`'s trims ([`bridges`]) within the edge's tolerance, or within
-/// `most` where that is more, and notes the trims healed. Whether it healed any; with no `most`,
-/// nothing is tried.
-fn bridge_trims(
-    k: &Kernel,
-    b: &mut Brep,
-    e: EdgeId,
-    most: Option<f64>,
-    env: &mut NotifyEnv<'_>,
-    out: &mut CurveCuspHealed,
-) -> Result<bool> {
-    let Some(most) = most else {
-        return Ok(false);
-    };
-    let made = bridges::bridge_sharp_places(k, b, e, most, env)?;
-    let healed = !made.is_empty();
-    out.healed_trims.extend(made);
-    Ok(healed)
 }
 
 /// UV domain constraints for clamping closest-point projections.
@@ -2521,21 +2509,18 @@ fn trace_projected_uv(
     Ok(uvs)
 }
 
-/// Validates a candidate 2D UV trim `cand` against domain bounds, periodic jumps, `Test #13`,
-/// pole dog-leg check, and `trim_same_parameter_gap_bound_within`, returning `(cand, gap)` on pass.
-#[allow(clippy::too_many_arguments)]
-fn validate_2d_uv_trim_candidate(
+/// `cand` as a trim of `holder` on `surface`, held to the surface's domain, where it passes the
+/// checks a trim is judged by alone: domain bounds, periodic jumps, every test of a B-spline
+/// (`Test #13` among them) and the pole dog-leg check. `None` where it fails one.
+fn sound_uv_trim(
     k: &Kernel,
     b: &mut Brep,
     holder: EdgeuseId,
     surface: &Surface,
-    edge_curve: &Curve,
     mut cand: BSplineCurve,
-    [t0, t1]: [f64; 2],
     clamp: &UvClamp,
-    allowed_gap: f64,
     ends: &EdgeEnds,
-) -> Result<Option<(BSplineCurve, f64)>> {
+) -> Result<Option<BSplineCurve>> {
     if !clamp.control_points_within(&cand) {
         cand = clamp.clamp_bspline_interior(&cand)?;
         if !clamp.control_points_within(&cand) {
@@ -2549,9 +2534,27 @@ fn validate_2d_uv_trim_candidate(
     if has_any_failure(ok, &list) {
         return Ok(None);
     }
-    if !trim_clears_pole_dog_leg(k, b, holder, &cand)? {
+    Ok(trim_clears_pole_dog_leg(k, b, holder, &cand)?.then_some(cand))
+}
+
+/// Validates a candidate 2D UV trim `cand` against domain bounds, periodic jumps, `Test #13`,
+/// pole dog-leg check, and `trim_same_parameter_gap_bound_within`, returning `(cand, gap)` on pass.
+#[allow(clippy::too_many_arguments)]
+fn validate_2d_uv_trim_candidate(
+    k: &Kernel,
+    b: &mut Brep,
+    holder: EdgeuseId,
+    surface: &Surface,
+    edge_curve: &Curve,
+    cand: BSplineCurve,
+    [t0, t1]: [f64; 2],
+    clamp: &UvClamp,
+    allowed_gap: f64,
+    ends: &EdgeEnds,
+) -> Result<Option<(BSplineCurve, f64)>> {
+    let Some(cand) = sound_uv_trim(k, b, holder, surface, cand, clamp, ends)? else {
         return Ok(None);
-    }
+    };
     let cand_curve = Curve::from(cand.clone());
     let Some(gap) = trim_same_parameter_gap_bound_within(
         k,

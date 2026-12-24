@@ -71,7 +71,9 @@
 //!   edge takes it on one turn at both its ends: of the parameters of that one point, the
 //!   one nearest where the edge's middle drops onto the curve (`passages_on_one_turn`;
 //!   of that drop's own passages the one farthest from the curve's ends, `middle_passage`),
-//!   not whichever rounding leaves nearest the base vertex. Solidcore-native, no fork
+//!   not whichever rounding leaves nearest the base vertex. `extend_trim_edges` knows where
+//!   the edge itself runs on the curve it continued, and that span's middle is taken, not a
+//!   drop, whose solve can give a point of another turn only (#38395). Solidcore-native, no fork
 //!   commit.
 //! - **An edge between coplanar planes, at its vertex's image.** `trim_extended_edge` takes
 //!   the vertex's image as an end candidate, as for a lamina edge, for an edge between two
@@ -274,7 +276,9 @@ use crate::geom::geom_utility::p1::point_project_to_plane;
 use crate::geom::geom_utility::p2::{circle_plane_intersect, ContinuityType, CurveIntersection};
 use crate::geom::global_solver::{ObjectZoneTol, SolutionRequested, SolverOperation};
 use crate::geom::solution_array::{SolutionArray, SolutionObject, SolutionType};
-use crate::geom::tol::{approx_tol3d, are_same, within_contact_tol, zone_tol_3d_of_curve};
+use crate::geom::tol::{
+    approx_tol3d, are_same, scaled_zero2, within_contact_tol, zone_tol_3d_of_curve,
+};
 use crate::intersect::point_class::{ClassGeometry, ClassObject};
 use crate::kernel::{Kernel, NodeEnds};
 use crate::math::det;
@@ -293,8 +297,10 @@ use crate::nurbs::knots::Side;
 use crate::nurbs::math::{gamma, NOW, NOZ};
 use crate::nurbs::nurbs_crv::is_clamped;
 use crate::query::brep::BrepFaceServices;
+use crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within;
 use crate::query::distance_bound::bspline_curve_distance_lower_bound;
 use crate::query::edge::ClosestPoint;
+use crate::query::one_branch::OneBranch;
 use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN as OFFSET_SS_UNKNOWN};
 use crate::surface::surface::p1::{SurfaceIntersectContext, SurfaceSolveContext};
@@ -930,14 +936,6 @@ pub trait OffsetExecutive<O> {
     fn refines_rounded_thread_corners(&self) -> bool {
         false
     }
-    /// Not upstream (solidcraft#34749): the point where the offsets of the faces around the
-    /// original vertex `vertex` meet, where it was worked out before they were mated (the end of
-    /// a strip's closed part, `closing_strips`); `None` unless the adapter says so.
-    fn known_corner(&self, vertex: O) -> Option<Point3> {
-        let _ = vertex;
-        None
-    }
-
     /// Not upstream (tangency-labs/solidcraft#36673): whether an edge of a local operation ends
     /// on the kept edge of two faces that meet within [`BLUNT_EDGE_DEG`] of tangentially;
     /// `false` unless the adapter says so.
@@ -1025,6 +1023,24 @@ pub trait OffsetExecutive<O> {
     /// any other edge.
     fn band_opposite(&self, edge: O) -> Option<O> {
         let _ = edge;
+        None
+    }
+    /// Not upstream (solidcraft#38694): whether original face `face` is left out with the last
+    /// piece of a round (`offset_executive/round_end.rs`).
+    fn in_round_end(&self, face: O) -> bool {
+        let _ = face;
+        false
+    }
+    /// Not upstream (solidcraft#38694): the use across from `edgeuse`, on a face left out with the
+    /// last piece of a round, where a mated face has an edge there.
+    fn round_end_rail(&self, edgeuse: O) -> Option<O> {
+        let _ = edgeuse;
+        None
+    }
+    /// Not upstream (solidcraft#38694): for `edgeuse`, on the last piece of a round along it, the
+    /// use met on from each of its two vertices.
+    fn round_end_side(&self, edgeuse: O) -> Option<[(O, O); 2]> {
+        let _ = edgeuse;
         None
     }
     /// `GetOffsetEdgeuse`: the offset edge use related to `original`, only when exactly
@@ -2172,6 +2188,38 @@ pub fn is_first_point_again(
     is_closed_base(k, curve, &span, tol)
 }
 
+/// (#32275) Whether the candidate at `t` is the first trim point, at `t_first`, again though
+/// the parameters are not the same ([`are_same`]): the piece of `curve` between them is a point
+/// while the curve is not, both by [`Curve::is_degenerate`] at the scaled zero of the two
+/// points' coordinates, `SM_EFF_ZERO * (1 + max |coord|)`. That is the rule [`are_same`] applies
+/// to parameters, applied to the piece in space, and the kernel's own test of a point curve.
+///
+/// Far from the origin the solutions give an open edge's first trim point again a rounding of
+/// the coordinates along its curve: the top of a 0.3 block at (100000, -200000, 50000), drafted
+/// until it closes to a point, has each edge cut by both its neighbours at the apex at
+/// parameters 7e-12 to 3.7e-11 past the first, over [`are_same`]'s 1e-12, on a line whose piece
+/// between them is far shorter than the scaled zero there, 2e-7. Taken as the second end, the
+/// edge was kept with no length instead of closing to the apex (#30176). A real second end
+/// further off than the scaled zero stays a candidate, however short (WR-673). On a curve that
+/// is itself a point every piece is a point and says nothing about where the edge ends: the
+/// parameter test stays (`gen0051` of the offset geometry creation goldens, a 3D curve whose
+/// every point is (0, 0, 5), trimmed from 0 to 22.96 of 0 to 30.61).
+///
+/// # Errors
+///
+/// Those of [`Curve::evaluate_point`] and [`Curve::is_degenerate`].
+fn is_first_trim_point(k: &Kernel, curve: &Curve, t_first: f64, t: f64) -> Result<bool> {
+    let first = curve.evaluate_point(k, t_first)?;
+    let point = curve.evaluate_point(k, t)?;
+    let zero = scaled_zero2(&first, &point);
+    // (ends further apart than the scaled zero: no point, as is_degenerate would also say)
+    if distance(first, point) > zero {
+        return Ok(false);
+    }
+    let piece = Extent1d::from_min_max(smos_min(t_first, t), smos_max(t_first, t));
+    Ok(curve.is_degenerate(k, zero, Some(&piece))? && !curve.is_degenerate(k, zero, None)?)
+}
+
 /// (not upstream, #29694) The closed B-spline `curve` started again at `start` inside its
 /// natural interval `[a, b]`: its piece over `[start, b]` joined by its piece over
 /// `[a, start]`, so that it runs over `[start, start + b - a]` and a parameter `t` of the
@@ -2552,7 +2600,7 @@ fn mate_exact_pieces(
             }
         }
     }
-    drop_repeated_pieces(k, ssi, surfaces, domains, tol)?;
+    drop_repeated_pieces(k, ssi, surfaces, tol)?;
     join_through_tangent_points(k, ssi, surfaces, tol, tangency_tol_radians)
 }
 
@@ -3260,12 +3308,12 @@ fn remove_exact_joint_knot_together(joined: &mut [(BSplineCurve, f64); 3]) -> Re
 /// ends (Krishnan's dissertation, 4.3.1); a repeated piece has to go first, or an end has more
 /// than one match.
 ///
-/// Two pieces are one curve when their ends meet (either way round) and each lies on the other
-/// ([`curve_lies_on`]), within the intersection's tolerance `tol` plus both pieces' deviations:
-/// each lies within its deviation of the surfaces' intersection, so two traces of one curve lie
-/// within the sum of theirs of each other. Of the two, the one with the smaller deviation stays
-/// (the earlier one on a tie). Only pieces whose ends meet are compared along their length, so
-/// the cost is a few end distances per pair of pieces.
+/// Two pieces are compared when their ends meet, either way round, within the intersection's
+/// tolerance `tol` plus both pieces' deviations: each lies within its deviation of the surfaces'
+/// intersection, so two traces of one curve end no farther apart than that. They are one curve
+/// where that is proved over their whole length ([`repeats`]). Of the two, the one with the smaller
+/// deviation stays (the earlier one on a tie). Only pieces whose ends meet are compared along their
+/// length, so the cost is a few end distances per pair of pieces.
 ///
 /// # Errors
 ///
@@ -3277,7 +3325,6 @@ fn drop_repeated_pieces(
     k: &Kernel,
     ssi: &mut SurfaceIntersection,
     surfaces: [&Surface; 2],
-    domains: [&Extent2d; 2],
     tol: f64,
 ) -> Result<()> {
     const OP: &str = "offset_geometry_creation::drop_repeated_pieces";
@@ -3287,7 +3334,7 @@ fn drop_repeated_pieces(
         for earlier in 0..later {
             // each comparison may solve along a piece: a long list stays cancellable
             k.check_cancelled(OP)?;
-            if repeats(k, ssi, surfaces, domains, [later, earlier], tol)? {
+            if repeats(k, ssi, surfaces, [later, earlier], tol)? {
                 repeated = Some(earlier);
                 break;
             }
@@ -3316,17 +3363,31 @@ fn drop_repeated_pieces(
     Ok(())
 }
 
-/// Whether pieces `a` and `b` of `ssi`, the intersection of `surfaces` over `domains`, are one
-/// curve ([`drop_repeated_pieces`]): their ends meet either way round, and the two curves are
-/// proved within `tol` plus their deviations of each other over their whole length
-/// ([`same_curve_within`]), or within [`TRACE_SPREAD`] times that with nothing but the
-/// surfaces' intersection between them ([`one_band`]). `false` for a piece [`piece_ends`]
-/// leaves alone, and wherever that cannot be proved: both pieces are then kept.
+/// Whether pieces `a` and `b` of `ssi`, the intersection of `surfaces`, are one
+/// curve ([`drop_repeated_pieces`]): their ends meet either way round, and over their whole length
+/// the two are either nearer to each other than two edges of the body are told apart by, or
+/// proved to be traces of one branch ([`one_band`]). `false` for a piece [`piece_ends`] leaves
+/// alone, and wherever that cannot be proved: both pieces are then kept.
+///
+/// Nearer than that is the kernel's own rule for a second curve of an intersection beside an edge
+/// between the same two vertices: every point of each within the sum of their tolerances of the
+/// other, over their whole lengths, is that edge, and a lens between the two is no face
+/// (docs/booleans.md, "One edge or two"; `find_edge_proved_along`). Both its conditions hold here:
+/// - **The vertices.** No vertex is made of a piece's own end. The mate takes one piece as the curve
+///   of an edge that is there already, with its two vertices, and cuts it at those
+///   ([`OffsetGeometryCreation::trim_extended_edge_ends`], then `replace_edge_curves_in`). Whichever
+///   of the two pieces it takes, the edge and its two vertices are the same ones. An end that is
+///   joined to a branch that goes on is taken for one point with that one's within `tol` as well
+///   ([`continues_through_tangent_point`]).
+/// - **The tolerances.** `tol`, the B-rep's, alone: the sum is that of the face's or the curve's,
+///   which is no less, and the edge's own.
+///
+/// It says nothing of branches: two that stay as near as that over all of their length, the ends
+/// included, count as one.
 fn repeats(
     k: &Kernel,
     ssi: &SurfaceIntersection,
     surfaces: [&Surface; 2],
-    domains: [&Extent2d; 2],
     [a, b]: [usize; 2],
     tol: f64,
 ) -> Result<bool> {
@@ -3350,112 +3411,178 @@ fn repeats(
         if !meets {
             continue;
         }
-        if same_curve_within(k, ca, cb, reversed, within)? {
+        if same_curve_within(k, ca, cb, reversed, tol)? {
             return Ok(true);
         }
-        let spread = TRACE_SPREAD * within;
-        if same_curve_within(k, ca, cb, reversed, spread)?
-            && one_band(k, ssi, surfaces, domains, [a, b], [within, spread])?
-        {
-            return Ok(true);
+        let matched = matched_pieces(k, ca, cb, reversed, TRACE_SPREAD * within)?;
+        if let Some(pieces) = matched {
+            if one_band(k, ssi, surfaces, [a, b], (reversed, pieces), [tol, within])? {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
 }
 
-/// How many times finer than the rest an edge is intersected that ends at a corner worked out
-/// before the mating ([`OffsetExecutive::known_corner`]).
-const KNOWN_CORNER_MARCH: f64 = 64.0;
-
 /// How many times the tolerance apart two traces of one branch may lie ([`one_band`]). A trace
 /// within `d` of two surfaces that meet at the angle `θ` is within `d / sin θ` of their
 /// intersection, so where the surfaces are nearly tangent the traces part by many times `d`. The
-/// two traces of a mitre of #25995's dome, shelled 2.999, 2.9999 and 4 mm thick, part by 4 to
-/// 16 times it.
+/// two traces of a mitre of #25995's dome part by 4 to 16 times it.
 const TRACE_SPREAD: f64 = 64.0;
 
-/// Not upstream (#34749): whether everything between pieces `a` and `b` of `ssi`, proved within
-/// `spread` of each other ([`same_curve_within`]), lies on both `surfaces` within `within`: the
-/// surfaces then do not part between the two, and they are one curve of the intersection traced
-/// twice, not two curves with a space between them. Both pieces lie on both surfaces, so on the
-/// segment from a point of one to the other a surface strays by at most `spread² / 8` times its
-/// curvature, `2e-7` mm per unit of it at the 1.3e-3 mm this allows; only a bend of a radius
-/// near `spread` itself could leave the segment, and it does so most near its middle. The middles
-/// are checked where the pieces are further apart than `within`, at each quarter of `a`'s knot
-/// spans: a middle off either surface, or one that does not drop, keeps both pieces.
+/// Not upstream (#34749): whether pieces `a` and `b` of `ssi` are proved to trace one curve of the
+/// intersection of `surfaces`: wherever the two part by more than `within`, the surfaces meet in
+/// one curve only over a box that holds both ([`OneBranch`]). How near the surfaces are to each
+/// other between the two is no answer: two curves with next to nothing between them are two.
+/// `pieces` are the pairs of pieces the two are matched by ([`matched_pieces`], `b` run the other
+/// way round when `reversed`).
 ///
-/// Pinned by the engine's `the_dome_of_25995_shells_at_every_wall`: without it an edge of the
-/// 2.999, 2.9999 and 4 mm walls ends at the tangent point where its branch comes twice, and
-/// those walls are refused.
+/// Each trace has its curve in the parameters of either surface, and the surface under it is
+/// proved near the trace at every parameter ([`trim_same_parameter_gap_bound_within`]). So at a
+/// point of a trace the two surfaces are no farther apart than the two gaps, and the control
+/// points of both traces' pieces bound the box. A pair that is not proved is halved, at most
+/// [`MAX_HALVINGS`] times in all, widest first. Nothing is read at samples; what is not proved
+/// keeps both pieces.
+///
+/// Pinned by the engine's `the_dome_of_25995_shells`: without it an edge of the 2.999 and 4 mm
+/// walls with the bottom open ends at the tangent point where its branch comes twice, and
+/// those walls are refused. And by `two_curves_with_a_third_midway_between_them_stay_two`: with the
+/// middles between them read at four points of each knot span, one of the two was dropped.
 ///
 /// # Errors
 ///
-/// Those of the evaluations and the drops.
+/// Those of the bounds; a cancellation.
 fn one_band(
     k: &Kernel,
     ssi: &SurfaceIntersection,
     surfaces: [&Surface; 2],
-    domains: [&Extent2d; 2],
     [a, b]: [usize; 2],
-    [within, spread]: [f64; 2],
+    (reversed, pieces): (bool, Vec<[f64; 4]>),
+    [near_by, within]: [f64; 2],
 ) -> Result<bool> {
     const OP: &str = "offset_geometry_creation::one_band";
     let (Some(ca), Some(cb)) = (ssi.curves_3d.get(a), ssi.curves_3d.get(b)) else {
         return Ok(false);
     };
-    let (Some(Some(uv1)), Some(Some(uv2))) =
-        (ssi.surface1_uv_curves.get(a), ssi.surface2_uv_curves.get(a))
-    else {
+    let (CurveKind::BSpline(na), CurveKind::BSpline(nb)) = (ca.kind(), cb.kind()) else {
         return Ok(false);
     };
-    let CurveKind::BSpline(spline) = ca.kind() else {
-        return Ok(false);
-    };
-    let (ivl, over) = (ca.natural_interval(), cb.natural_interval());
-    let (knots, _) = spline.knots(None)?;
-    let mut from = None;
-    for span in knots.windows(2) {
-        let &[lo, hi] = span else { continue };
-        if lo < ivl.min() || hi > ivl.max() {
-            continue;
-        }
-        for f in [0.25, 0.5, 0.75, 1.0] {
-            k.check_cancelled(OP)?;
-            let t = lo + f * (hi - lo);
-            let p = ca.evaluate_point(k, t)?;
-            let mut d =
-                cb.drop_point(k, &over, p, None, spread, from, SolverOperation::Minimize)?;
-            if !(d.success && d.distance <= spread) {
-                d = cb.drop_point(k, &over, p, None, spread, None, SolverOperation::Minimize)?;
-            }
-            if !(d.success && d.distance <= spread) {
+    let (na, nb) = (na.nurb_ref()?, nb.nurb_ref()?);
+    // the traces in either surface's parameters: as they are, and in a plane
+    let (mut flat, mut trims) = (Vec::new(), Vec::new());
+    for uvs in [&ssi.surface1_uv_curves, &ssi.surface2_uv_curves] {
+        for i in [a, b] {
+            let Some(uv) = uvs.get(i).and_then(Option::as_ref) else {
                 return Ok(false);
-            }
-            from = Some(d.parameter);
-            if d.distance <= within {
-                continue;
-            }
-            let middle = p + (cb.evaluate_point(k, d.parameter)? - p) * 0.5;
-            for ((surface, domain), uv) in surfaces.into_iter().zip(domains).zip([uv1, uv2]) {
-                let at = uv.evaluate_point(k, t)?;
-                let foot = surface.drop_point::<NoObject>(
-                    k,
-                    middle,
-                    domain,
-                    &DropPointOptions {
-                        guess_uv: Some(Point2::new(at.x, at.y)),
-                        ..DropPointOptions::default()
-                    },
-                )?;
-                let on = foot.success
-                    && surface.evaluate_point(k, foot.result_uv)?.distance(middle) <= within;
-                if !on {
-                    return Ok(false);
-                }
-            }
+            };
+            let Some(plane) = in_a_plane(uv) else {
+                return Ok(false);
+            };
+            flat.push(plane);
+            trims.push(uv);
         }
     }
+    let ([a1, b1, a2, b2], [ta1, tb1, ta2, tb2]) = (flat.as_slice(), trims.as_slice()) else {
+        return Ok(false);
+    };
+    let [one, two] = surfaces;
+    let sides = [
+        ([(one, *ta1), (two, *ta2)], ca),
+        ([(one, *tb1), (two, *tb2)], cb),
+    ];
+    // how far the two surfaces are from each other at most where a trace says they meet, over a
+    // stretch of either trace; `None` where that is not proved to be anywhere near `within`
+    let apart = |stretches: [[f64; 2]; 2]| -> Result<Option<f64>> {
+        let mut most = 0.0_f64;
+        for ((on, curve), range) in sides.into_iter().zip(stretches) {
+            let mut both = 0.0;
+            for (surface, uv) in on {
+                let ends = [1e-2 * within, 16.0 * within];
+                let floor = 1e-3 * within;
+                let gap = trim_same_parameter_gap_bound_within(
+                    k, surface, curve, uv, range, floor, ends, None,
+                )?;
+                let Some(gap) = gap.filter(|gap| gap.is_finite()) else {
+                    return Ok(None);
+                };
+                both += gap;
+            }
+            most = most.max(both);
+        }
+        Ok(Some(most))
+    };
+    let probe = |c: &crate::nurbs::crv_basic::Curve| -> Vec<Point2> {
+        let first = c.cpts().first();
+        first.map(|p| Point2::new(p.x, p.y)).into_iter().collect()
+    };
+    let Some(branch) = OneBranch::of(k, surfaces, [&probe(a1), &probe(a2)])? else {
+        return Ok(false);
+    };
+    let mut todo: std::collections::VecDeque<[f64; 4]> = pieces.into();
+    let mut halvings = 0_usize;
+    while let Some([t0, t1, s0, s1]) = todo.pop_front() {
+        k.check_cancelled(OP)?;
+        let (t, s) = ([t0, t1], [s0, s1]);
+        if piece_bound(na, nb, t, s, reversed)?.is_some_and(|far| far <= near_by) {
+            continue;
+        }
+        let ends = [
+            [ca.evaluate_point(k, t0)?, ca.evaluate_point(k, t1)?],
+            [cb.evaluate_point(k, s0)?, cb.evaluate_point(k, s1)?],
+        ];
+        let [[from, to], _] = ends;
+        let along = to - from;
+        let boxes = (
+            box_of(common_pieces(a1, b1, t, s, reversed)?),
+            box_of(common_pieces(a2, b2, t, s, reversed)?),
+        );
+        let told = apart([[t0.min(t1), t0.max(t1)], [s0.min(s1), s0.max(s1)]])?;
+        if let ((Some(one), Some(two)), Ok(along), Some(apart)) = (boxes, along.unitize(), told) {
+            // (from the first end of the trace, so that the rounding follows the traces' size)
+            let ends = ends.map(|trace| trace.map(|p| (p - from).dot(along)));
+            if branch.over([one, two], (along, ends), apart)? {
+                continue;
+            }
+        }
+        let (tm, sm) = (t0 + 0.5 * (t1 - t0), s0 + 0.5 * (s1 - s0));
+        let inside = t0 < tm && tm < t1 && (s0 < sm) == (sm < s1) && sm != s0 && sm != s1;
+        if halvings >= MAX_HALVINGS || !inside {
+            return Ok(false);
+        }
+        halvings += 1;
+        todo.extend([[t0, tm, s0, sm], [tm, t1, sm, s1]]);
+    }
     Ok(true)
+}
+
+/// The box of the control points of a pair of [`common_pieces`] in a surface's parameters, `None`
+/// where there is no pair.
+fn box_of(pieces: Option<([crate::nurbs::crv_basic::Curve; 2], f64)>) -> Option<[[f64; 2]; 2]> {
+    let (pair, rounding) = pieces?;
+    let none = [f64::INFINITY, f64::NEG_INFINITY];
+    let mut all = [none; 2];
+    for p in pair.iter().flat_map(crate::nurbs::crv_basic::Curve::cpts) {
+        for ([lo, hi], x) in all.iter_mut().zip([p.x, p.y]) {
+            (*lo, *hi) = (lo.min(x - rounding), hi.max(x + rounding));
+        }
+    }
+    Some(all)
+}
+
+/// The curve `uv` in a surface's parameters as one in the plane `z = 0`, for [`common_pieces`].
+/// `None` for one that is not a clamped polynomial B-spline.
+fn in_a_plane(uv: &Curve) -> Option<crate::nurbs::crv_basic::Curve> {
+    let CurveKind::BSpline(spline) = uv.kind() else {
+        return None;
+    };
+    let mut curve = spline.nurb_ref().ok()?.clone();
+    if curve.is_rational() || !is_clamped(curve.knots(), curve.degree()) {
+        return None;
+    }
+    for p in curve.cpts_mut() {
+        p.z = 0.0;
+    }
+    Some(curve)
 }
 
 /// Not upstream (#34749): whether curves `a` and `b` (`b` taken the other way round when
@@ -3495,18 +3622,34 @@ pub(crate) fn same_curve_within(
     reversed: bool,
     within: f64,
 ) -> Result<bool> {
+    Ok(matched_pieces(k, ca, cb, reversed, within)?.is_some())
+}
+
+/// The pairs of pieces [`same_curve_within`] is proved on, `a` on `[t0, t1]` with `b` on
+/// `[s0, s1]` each, in the order of `a`: `[t0, t1, s0, s1]`. `None` where it is not proved.
+///
+/// # Errors
+///
+/// Those of [`same_curve_within`].
+fn matched_pieces(
+    k: &Kernel,
+    ca: &Curve,
+    cb: &Curve,
+    reversed: bool,
+    within: f64,
+) -> Result<Option<Vec<[f64; 4]>>> {
     const OP: &str = "offset_geometry_creation::same_curve_within";
     let (CurveKind::BSpline(a), CurveKind::BSpline(b)) = (ca.kind(), cb.kind()) else {
-        return Ok(false);
+        return Ok(None);
     };
     let (Ok(a), Ok(b)) = (a.nurb_ref(), b.nurb_ref()) else {
-        return Ok(false);
+        return Ok(None);
     };
     if [a, b]
         .iter()
         .any(|c| c.is_rational() || !c.is_3d() || !is_clamped(c.knots(), c.degree()))
     {
-        return Ok(false);
+        return Ok(None);
     }
     // (#34749 review) the bound is taken in the curves' own frame, so that its rounding follows
     // their size and not their distance from the origin: both are moved by `a`'s first control
@@ -3573,7 +3716,7 @@ pub(crate) fn same_curve_within(
             }
             if !on(&d) {
                 // a point of `a` farther than `within` from `b`: not one curve
-                return Ok(false);
+                return Ok(None);
             }
             d.parameter
         };
@@ -3590,24 +3733,26 @@ pub(crate) fn same_curve_within(
             _ => None,
         })
         .collect();
+    let mut proved = Vec::new();
     let mut halvings = 0usize;
     while let Some([t0, t1, s0, s1]) = todo.pop() {
         k.check_cancelled(OP)?;
         let rising = if reversed { s1 < s0 } else { s0 < s1 };
         if !(t0 < t1 && rising) {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(bound) = piece_bound(&a_local, &b_local, [t0, t1], [s0, s1], reversed)? else {
-            return Ok(false);
+            return Ok(None);
         };
         if !bound.is_finite() {
-            return Ok(false);
+            return Ok(None);
         }
         if bound <= within {
+            proved.push([t0, t1, s0, s1]);
             continue;
         }
         if halvings >= MAX_HALVINGS {
-            return Ok(false);
+            return Ok(None);
         }
         halvings += 1;
         // the middle of `a`'s piece, dropped onto `b` from the middle of `b`'s, then over the
@@ -3621,12 +3766,12 @@ pub(crate) fn same_curve_within(
             d = drop(None)?;
         }
         if !on(&d) {
-            return Ok(false);
+            return Ok(None);
         }
         todo.push([tm, t1, d.parameter, s1]);
         todo.push([t0, tm, s0, d.parameter]);
     }
-    Ok(true)
+    Ok(Some(proved))
 }
 
 /// The most times [`same_curve_within`] halves a pair of pieces in one proof: each halving costs
@@ -3634,10 +3779,35 @@ pub(crate) fn same_curve_within(
 /// #20595's 4 mm walls prove with a few dozen; fewer refuse them again (#34749).
 const MAX_HALVINGS: usize = 256;
 
-/// [`same_curve_within`]'s bound on one pair of pieces: `a` on `t` against `b` on `s` (run the
-/// other way round when `reversed`), both brought to one basis ([`make_compatible_exact`]): the
-/// largest distance between paired control points plus the rounding of the move into the
-/// curves' own frame ([`same_curve_within`]), the extraction, the refinement and the subtraction
+/// [`same_curve_within`]'s bound on one pair of pieces: the largest distance between paired control
+/// points of [`common_pieces`], plus their rounding. `None` where they cannot be brought to one
+/// basis.
+///
+/// # Errors
+///
+/// Those of the extraction and the reversal.
+fn piece_bound(
+    a: &crate::nurbs::crv_basic::Curve,
+    b: &crate::nurbs::crv_basic::Curve,
+    t: [f64; 2],
+    s: [f64; 2],
+    reversed: bool,
+) -> Result<Option<f64>> {
+    let Some(([pa, pb], rounding)) = common_pieces(a, b, t, s, reversed)? else {
+        return Ok(None);
+    };
+    let mut worst = 0.0_f64;
+    for (p, q) in pa.cpts().iter().zip(pb.cpts()) {
+        let (dx, dy, dz) = (p.x - q.x, p.y - q.y, p.z - q.z);
+        worst = worst.max((dx * dx + dy * dy + dz * dz).sqrt());
+    }
+    Ok(Some(worst + rounding))
+}
+
+/// `a` on `[t0, t1]` and `b` on `[s0, s1]` (run the other way round when `reversed`) brought to one
+/// basis ([`make_compatible_exact`]), and the rounding of the difference of two of their paired
+/// control points: that of the move into the curves' own frame ([`same_curve_within`]), the
+/// extraction, the refinement and the subtraction
 /// (`γ` of `8 p + 17` operations plus four per inserted control point, of the coordinates' size
 /// in that frame: the source curves' poles as well as the pieces', since the extraction and the
 /// refinement round at the size of the poles they combine, which can be far larger than the
@@ -3646,13 +3816,13 @@ const MAX_HALVINGS: usize = 256;
 /// # Errors
 ///
 /// Those of the extraction and the reversal.
-fn piece_bound(
+fn common_pieces(
     a: &crate::nurbs::crv_basic::Curve,
     b: &crate::nurbs::crv_basic::Curve,
     [t0, t1]: [f64; 2],
     [s0, s1]: [f64; 2],
     reversed: bool,
-) -> Result<Option<f64>> {
+) -> Result<Option<([crate::nurbs::crv_basic::Curve; 2], f64)>> {
     let piece_a = a.extract_seg(t0, t1)?;
     let piece_b = if reversed {
         b.extract_seg(s1, s0)?.reversed()?
@@ -3672,18 +3842,22 @@ fn piece_bound(
     // roundings more on the points it moves (#34749 review)
     let inserted = (2 * pa.cpts().len()).saturating_sub(before);
     let ops = 8 * pa.degree() + 17 + 4 * inserted;
-    let mut worst = 0.0_f64;
-    let mut size = a.cpts().iter().chain(b.cpts()).fold(0.0_f64, |m, p| {
+    let all = [a, b, pa, pb]
+        .into_iter()
+        .flat_map(crate::nurbs::crv_basic::Curve::cpts);
+    let size = all.fold(0.0_f64, |m, p| {
         m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
     });
-    for (p, q) in pa.cpts().iter().zip(pb.cpts()) {
-        let (dx, dy, dz) = (p.x - q.x, p.y - q.y, p.z - q.z);
-        worst = worst.max((dx * dx + dy * dy + dz * dz).sqrt());
-        size = [p.x, p.y, p.z, q.x, q.y, q.z]
-            .iter()
-            .fold(size, |m, x| m.max(x.abs()));
-    }
-    Ok(Some(worst + gamma(ops) * size))
+    let rounding = gamma(ops) * size;
+    Ok(Some((pair, rounding)))
+}
+
+/// Not upstream (#34749): whether two rails of a cap run over one interval: their ends are the
+/// same to the rounding of parameters of their size ([`are_same`]). Upstream asks for `1e-12`
+/// whatever the size: the chamfer of a spline outline ran over 139 mm, its two rails' ends were cut
+/// `1.2e-12` apart, 40 units in the last place, and its shell was refused.
+fn one_interval(a: &Extent1d, b: &Extent1d) -> bool {
+    are_same(a.min(), b.min()) && are_same(a.max(), b.max())
 }
 
 /// Removes the element at `index` when it exists; an out-of-range index leaves the list as is.
@@ -3769,10 +3943,25 @@ impl CopiesOfEdge {
     /// Whether `a` lies nearer to the copies than `b`, by the largest distance of the points that
     /// both curves pass beside. `None` where no point tells, as for two pieces of one curve, or
     /// where the two are as near within `tol`.
-    fn nearer(&self, k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<Option<bool>> {
+    ///
+    /// Each curve is read over the interval the edge would keep of it: a curve can run on past its
+    /// trims and come nearer to the copies there, and that part is cut away once it is chosen
+    /// (#34749 review).
+    ///
+    /// Pinned by `a_curve_nearer_only_past_its_trims_is_not_the_nearer_one`.
+    fn nearer(
+        &self,
+        k: &Kernel,
+        (a, a_kept): (&Curve, &Extent1d),
+        (b, b_kept): (&Curve, &Extent1d),
+        tol: f64,
+    ) -> Result<Option<bool>> {
         let mut far: Option<(f64, f64)> = None;
         for p in &self.points {
-            let (Some(da), Some(db)) = (beside(k, a, *p, tol)?, beside(k, b, *p, tol)?) else {
+            let (Some(da), Some(db)) = (
+                beside(k, a, a_kept, *p, tol)?,
+                beside(k, b, b_kept, *p, tol)?,
+            ) else {
                 continue;
             };
             let (fa, fb) = far.unwrap_or((0.0, 0.0));
@@ -3782,11 +3971,10 @@ impl CopiesOfEdge {
     }
 }
 
-/// The distance of `p` from `c` where its nearest point lies inside `c`; `None` at an end of it,
-/// beyond which another piece of the same curve may go on.
-fn beside(k: &Kernel, c: &Curve, p: Point3, tol: f64) -> Result<Option<f64>> {
-    let ivl = c.natural_interval();
-    let d = c.drop_point(k, &ivl, p, None, tol, None, SolverOperation::Minimize)?;
+/// The distance of `p` from `c` over `ivl` where its nearest point lies inside it; `None` at an end
+/// of it, beyond which another piece of the same curve may go on.
+fn beside(k: &Kernel, c: &Curve, ivl: &Extent1d, p: Point3, tol: f64) -> Result<Option<f64>> {
+    let d = c.drop_point(k, ivl, p, None, tol, None, SolverOperation::Minimize)?;
     if !d.success {
         return Ok(None);
     }
@@ -6063,6 +6251,7 @@ impl OffsetGeometryCreation {
                 curve_3d,
                 uv_curve_base,
                 uv_curve_other_base,
+                None,
                 mark,
             )?
             .filter(|t| !t.across_seam)
@@ -6952,7 +7141,10 @@ impl OffsetGeometryCreation {
     }
 
     /// [`Self::trim_extended_edge`] with the order of its trim points: the trim interval,
-    /// and whether the edge's offset is inverted (see [`TrimmedEdge`]).
+    /// and whether the edge's offset is inverted (see [`TrimmedEdge`]). `own_span` is where
+    /// the edge itself runs on `curve_3d`, where that is known: `ExtendTrimEdges` continues
+    /// the edge's own UV curve past both ends of this interval, and the lifted curve keeps
+    /// its parameters.
     ///
     /// # Errors
     ///
@@ -6969,6 +7161,7 @@ impl OffsetGeometryCreation {
         curve_3d: O,
         uv_curve_base: Option<O>,
         uv_curve_other_base: Option<O>,
+        own_span: Option<Extent1d>,
         mark: MarkType,
     ) -> Result<Option<TrimmedEdge<O>>> {
         // locals
@@ -7048,8 +7241,11 @@ impl OffsetGeometryCreation {
         let mut periodic_ends = Vec::new();
         let mut periodic_corner = Some(true);
         // (not upstream) where the base edge's middle drops onto the curve, once it is asked
-        // for: one parameter for both ends
-        let mut edge_middle: Option<Option<f64>> = None;
+        // for: one parameter for both ends. Where the edge's own span on the curve is known,
+        // its middle is that span's (#38395): the drop's solve does not give every turn of a
+        // curve that runs round more than once, and a middle on another turn than the edge
+        // gave its two ends the rest of the circle between them.
+        let mut edge_middle: Option<Option<f64>> = own_span.map(|own| Some(own.evaluate(0.5)));
         // for two iterations - find a one 3DCurve trim point
         for i in 0..2 {
             let mut solutions: SolutionArray<O> = SolutionArray::with_capacity(16);
@@ -7099,13 +7295,9 @@ impl OffsetGeometryCreation {
                         .edgeuse_ccw(other_base)?
                         .ok_or(dangling("edge use without CCW"))?;
                     if obccw != other_base {
-                        // (not upstream) where the two edge uses meet, the end being trimmed;
-                        // upstream asks at the edge's other end, so whether a neighbour that
-                        // runs on from the edge counted as one crossing it hung on which of
-                        // the edge's uses is the base
                         let other_base_vertex = brep
-                            .edgeuse_vertex(obccw)?
-                            .ok_or(dangling("edge use without vertex"))?;
+                            .edge_other_vertex(base_edge, base_vertex)?
+                            .ok_or(dangling("edge without other vertex"))?;
                         let other_base_edge = brep
                             .edgeuse_edge(other_base)?
                             .ok_or(dangling("edge use without edge"))?;
@@ -7167,10 +7359,9 @@ impl OffsetGeometryCreation {
                         .edgeuse_cw(other_base)?
                         .ok_or(dangling("edge use without CW"))?;
                     if obcw != other_base {
-                        // (not upstream) as above, where the two edge uses meet
                         let other_base_vertex = brep
-                            .edgeuse_vertex(other_base)?
-                            .ok_or(dangling("edge use without vertex"))?;
+                            .edge_other_vertex(base_edge, base_vertex)?
+                            .ok_or(dangling("edge without other vertex"))?;
                         let other_base_edge = brep
                             .edgeuse_edge(other_base)?
                             .ok_or(dangling("edge use without edge"))?;
@@ -7193,40 +7384,6 @@ impl OffsetGeometryCreation {
                     }
                 }
             } // end 2nd iteration branch
-
-            // Not upstream (solidcraft#34749): the end of a strip's closed part
-            // (`closing_strips`), where the offsets of the strip and of its two neighbours meet
-            // at a fraction of a degree. Each edge there cut by the third offset would end
-            // where the solve's tolerance let it, hundredths of a millimetre from the others;
-            // the corner was worked out from the three surfaces, and every edge ends at it.
-            if let Some(corner) = executive.known_corner(base_vertex) {
-                let tol_3d = self.this_approx_tol_3d * 10.0;
-                let feet = Self::point_solve(
-                    k,
-                    brep,
-                    curve_3d,
-                    SolverOperation::Minimize,
-                    corner,
-                    tol_3d,
-                    Some(tol_3d),
-                    SolutionRequested::All,
-                )?;
-                let nearest = feet
-                    .as_slice()
-                    .iter()
-                    .min_by(|a, b| a.start.solution_value.total_cmp(&b.start.solution_value));
-                if let Some(foot) = nearest {
-                    let param = foot.start.param(0)?;
-                    trim_ivl.add_value(param);
-                    if let Some(end) = ends.get_mut(i) {
-                        *end = param;
-                    }
-                    if let Some(cut) = cuts.get_mut(i) {
-                        *cut = true;
-                    }
-                    continue;
-                }
-            }
 
             if executive.refines_thread_corners()
                 && !executive.is_kept_pinch(base_vertex)
@@ -7973,6 +8130,18 @@ impl OffsetGeometryCreation {
                     ends_apart,
                 )
             };
+            // (#32275) a candidate at the first trim point: its parameter, or for an open edge's
+            // second end in a local operation the piece of curve between them a point
+            // ([`is_first_trim_point`]). A local operation closes such an edge to that point
+            // (#26099, #30176, below); elsewhere the parameter test stays, as before. A closed
+            // edge's second end is the seam's other end, the first point again in space, and
+            // keeps the parameter test.
+            let in_space = open_second && executive.is_local_operation();
+            let at_first = |t: f64| -> Result<bool> {
+                Ok(are_same(t, trim_ivl.min())
+                    || (in_space
+                        && is_first_trim_point(k, curve_of(brep, curve_3d)?, trim_ivl.min(), t)?))
+            };
             // (not upstream, #14062) a closed edge's second trim point is its one vertex
             // again: where that point is the seam of a closed 3D curve (a loft's floor circle
             // offset, its seam at the vertex) it has the curve's two ends as parameters, and
@@ -8019,13 +8188,10 @@ impl OffsetGeometryCreation {
 
                     // search for the best solution
                     let dist_moved = distance(pnt, base_point);
-                    if open_second
-                        && dist_moved < again_dist
-                        && (are_same(t, trim_ivl.min()) || first_again(t)?)
-                    {
+                    if open_second && dist_moved < again_dist && (at_first(t)? || first_again(t)?) {
                         again_dist = dist_moved;
                     }
-                    if dist_moved < found_dist && !are_same(t, trim_ivl.min()) && !first_again(t)? {
+                    if dist_moved < found_dist && !at_first(t)? && !first_again(t)? {
                         found_param = t;
                         found_dist = dist_moved;
                         found = true;
@@ -8040,7 +8206,7 @@ impl OffsetGeometryCreation {
                     let pnt = curve_of(brep, curve_3d)?.evaluate_point(k, t)?;
                     let dist_moved = distance(pnt, base_point);
 
-                    if dist_moved < found_dist && !are_same(t, trim_ivl.min()) && !first_again(t)? {
+                    if dist_moved < found_dist && !at_first(t)? && !first_again(t)? {
                         found_param = t;
                         found_dist = dist_moved;
                         found = true;
@@ -8146,7 +8312,15 @@ impl OffsetGeometryCreation {
                                 same_tol,
                                 ends_apart,
                             )?;
-                        if !are_same(param, trim_ivl.min()) && !repeats_first {
+                        let param_is_first = are_same(param, trim_ivl.min())
+                            || (in_space
+                                && is_first_trim_point(
+                                    k,
+                                    curve_of(brep, curve_3d)?,
+                                    trim_ivl.min(),
+                                    param,
+                                )?);
+                        if !param_is_first && !repeats_first {
                             found_param = param;
                         }
                     }
@@ -9330,6 +9504,12 @@ impl OffsetGeometryCreation {
         {
             return Ok(true);
         }
+        if brep
+            .edgeuse_face(edgeuse)?
+            .is_some_and(|f| executive.in_round_end(f))
+        {
+            return Ok(executive.round_end_rail(edgeuse).is_some());
+        }
         if let Some(rails) = brep
             .edgeuse_face(edgeuse)?
             .and_then(|f| executive.strip_rails(f))
@@ -9391,6 +9571,20 @@ impl OffsetGeometryCreation {
             return Ok(None);
         };
         match brep.edgeuse_face(edgeuse)? {
+            Some(face) if executive.in_round_end(face) => {
+                if let Some(across) = executive.round_end_rail(edgeuse) {
+                    return Ok(Some(across));
+                }
+                let (Some([(v, over_v), (w, over_w)]), Some(from)) =
+                    (executive.round_end_side(edgeuse), from)
+                else {
+                    return Ok(None);
+                };
+                let from = brep.vertex_point(from)?;
+                let nearer =
+                    brep.vertex_point(v)?.distance(from) <= brep.vertex_point(w)?.distance(from);
+                return Ok(Some(if nearer { over_v } else { over_w }));
+            }
             Some(face) if executive.is_collapsed_face(face) => {}
             _ => return Ok(None),
         }
@@ -10008,6 +10202,7 @@ impl OffsetGeometryCreation {
             lifted_h,
             Some(uv_curve_extended_h),
             other_uv_h,
+            Some(ivl),
             mark,
         )?;
 
@@ -10362,23 +10557,6 @@ impl OffsetGeometryCreation {
         // locals for surf/surf intersection
         let ssi_tol = brep.brep_tolerance(edge)? / 4.0;
         let mut march_tol = ssi_tol;
-        // Not upstream (solidcraft#34749): at a corner worked out before the mating the two
-        // surfaces cross at a fraction of a degree, so a curve within the tolerance of both can
-        // lie many times that beside their intersection, and end off the corner
-        let vertices = [
-            brep.edgeuse_vertex(edgeuse)?,
-            match brep.edgeuse_mate(edgeuse)? {
-                Some(mate) => brep.edgeuse_vertex(mate)?,
-                None => None,
-            },
-        ];
-        if vertices
-            .into_iter()
-            .flatten()
-            .any(|v| executive.known_corner(v).is_some())
-        {
-            march_tol = ssi_tol / KNOWN_CORNER_MARCH;
-        }
         if executive.refines_thread_corners() {
             let supports = [surface_of(brep, surf1)?, surface_of(brep, surf2)?];
             if supports.iter().any(|surface| {
@@ -10581,6 +10759,7 @@ impl OffsetGeometryCreation {
                 c3,
                 Some(uv1),
                 Some(uv2),
+                None,
                 mark,
             ) {
                 Err(e) if is_tangent_end_off_curve(&e) => {
@@ -10758,7 +10937,12 @@ impl OffsetGeometryCreation {
                                 Some(c) => c,
                                 None => copies.insert(CopiesOfEdge::of(k, brep, uses)?),
                             };
-                            copies.nearer(k, curve_of(brep, c3)?, curve_of(brep, best)?, tol)?
+                            copies.nearer(
+                                k,
+                                (curve_of(brep, c3)?, &my_trim),
+                                (curve_of(brep, best)?, &trim_ivl),
+                                tol,
+                            )?
                         }
                         None => None,
                     };
@@ -11908,9 +12092,7 @@ impl OffsetGeometryCreation {
         let mut rail2 = rail2.ok_or(dangling("rail 2"))?;
         let ivl1 = rail1.natural_interval();
         let ivl2 = rail2.natural_interval();
-        if !ivl1.is_value_on_boundary(ivl2.min(), EFF_ZERO).0
-            || !ivl1.is_value_on_boundary(ivl2.max(), EFF_ZERO).0
-        {
+        if !one_interval(&ivl1, &ivl2) {
             // Non syncronized edgeuses
             return Err(failed(
                 OP_EDGEUSE,
@@ -12362,8 +12544,22 @@ impl OffsetGeometryCreation {
             side.margin1,
             side.margin2,
         )?;
-        let uv =
-            Self::drop_curve_onto_extended_face(k, brep, executive, side.off_eu, &curve, side.tol)?;
+        // Where the own trim cannot be cut, for any reason but a cancel, the drop answers.
+        let own = match Self::own_uv_trim_cut_to(k, brep, executive, side, &curve, start) {
+            Err(e) if e.is_cancelled() => return Err(e),
+            own => own.ok().flatten(),
+        };
+        let uv = match own {
+            Some(uv) => uv,
+            None => Self::drop_curve_onto_extended_face(
+                k,
+                brep,
+                executive,
+                side.off_eu,
+                &curve,
+                side.tol,
+            )?,
+        };
         Ok(ShellTangentRebuilt {
             curve,
             uv,
@@ -12392,6 +12588,64 @@ impl OffsetGeometryCreation {
             }
         }
         Ok(())
+    }
+
+    /// The edge use's own UV trim curve cut to `curve`, a part of its edge's own curve that
+    /// starts at `start`, for a face whose surface's net is only an approximation (a rolling
+    /// ball's round or a sweep, and an offset of one): the lift of a UV curve dropped there
+    /// cannot be certified on the net ([`Self::drop_curve_onto_extended_face`]). The edge's
+    /// curve and its trim share one parameter, so over a part of the edge's interval the trim
+    /// lies as near the curve as it does over the whole edge, and nothing is dropped.
+    ///
+    /// `None` where the surface's net is exact, the edge has no curve or no trim, `curve`
+    /// runs past the edge's interval, or the cut trim does not lift onto the ends and the
+    /// middle of `curve` within the edge's tolerance on the extended surface: the drop then
+    /// answers, or refuses, as it does without this.
+    fn own_uv_trim_cut_to<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        side: &ShellTangentPrepared<O>,
+        curve: &Curve,
+        start: Point3,
+    ) -> Result<Option<Curve>> {
+        use crate::surface::surface::exact_pieces::{surface_uses_approximate_net, trim_unsnapped};
+
+        let face = brep.edgeuse_face(side.off_eu)?.ok_or(dangling("face"))?;
+        let own = brep.face_surface(face)?.ok_or(dangling("surf"))?;
+        if !surface_uses_approximate_net(surface_of(brep, own)?) {
+            return Ok(None);
+        }
+        let (Some(edge_curve), Some(trim)) = (
+            brep.edge_curve(side.edge)?,
+            brep.edgeuse_uv_trim_curve(side.off_eu)?,
+        ) else {
+            return Ok(None);
+        };
+        let ivl = curve.natural_interval();
+        let whole = brep.edge_interval(side.edge)?;
+        if ivl.min() < whole.min() - EFF_ZERO_PARAM || ivl.max() > whole.max() + EFF_ZERO_PARAM {
+            return Ok(None);
+        }
+        let old = curve_of(brep, edge_curve)?;
+        let turned = distance(start, old.evaluate_point(k, ivl.max())?)
+            < distance(start, old.evaluate_point(k, ivl.min())?);
+        let mut uv = curve_of(brep, trim)?.copy(k)?;
+        trim_unsnapped(k, &mut uv, ivl, OP_EDGEUSE)?;
+        if turned {
+            uv.reverse_parameterization(k, &ivl)?;
+        }
+        let (extended, _) = executive.get_create_extended_surface(k, brep, own)?;
+        let surface = surface_of(brep, extended)?;
+        for at in [0.0, 0.5, 1.0] {
+            let t = ivl.evaluate(at);
+            let on = uv.evaluate_point(k, t)?;
+            let lifted = surface.evaluate_point(k, Point2::new(on.x, on.y))?;
+            if distance(lifted, curve.evaluate_point(k, t)?) > side.tol {
+                return Ok(None);
+            }
+        }
+        Ok(Some(uv))
     }
 
     /// Reconciles the boundary curves, UV trims, and step-wall rails across a deferred
@@ -13254,6 +13508,40 @@ mod tests {
         ];
         BSplineCurve::from_data(2, 2, 5, 2, &pw, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
             .expect("a quadratic")
+    }
+
+    /// (#34749 review) Of two curves beside an edge's offset copies the nearer one is told by what
+    /// is kept of each. The copies run along `y = 0`. One curve runs 0.1 mm beside them. The other
+    /// runs 1 mm beside them as far as its trim, and then comes back 0.02 mm beside them: over the
+    /// whole curves it is the nearer one, over the kept intervals it is not.
+    #[test]
+    fn a_curve_nearer_only_past_its_trims_is_not_the_nearer_one() {
+        let polyline = |points: &[[f64; 2]]| {
+            let pw: Vec<CPoint> = (points.iter())
+                .map(|&[x, y]| CPoint::new(x, y, 0.0, NOW))
+                .collect();
+            let last = points.len() - 1;
+            let mut knots = vec![0.0];
+            knots.extend((0..=last).map(|i| i as f64));
+            knots.push(last as f64);
+            let curve = BSplineCurve::from_data(3, last, last + 2, 1, &pw, &knots);
+            Curve::from(curve.expect("a polyline"))
+        };
+        let k = Kernel::default();
+        let at = |x: f64| Point3::new(x, 0.0, 0.0);
+        let copies = CopiesOfEdge {
+            points: vec![at(2.5), at(5.0), at(7.5)],
+        };
+        let right = polyline(&[[0.0, 0.1], [10.0, 0.1]]);
+        let wrong = polyline(&[[0.0, 1.0], [10.0, 1.0], [10.0, 0.02], [0.0, 0.02]]);
+        let nearer = |kept: &Extent1d| {
+            let all = right.natural_interval();
+            copies
+                .nearer(&k, (&right, &all), (&wrong, kept), 1e-5)
+                .unwrap()
+        };
+        assert_eq!(nearer(&wrong.natural_interval()), Some(false));
+        assert_eq!(nearer(&Extent1d::from_min_max(0.0, 1.0)), Some(true));
     }
 
     /// #21744 review (CodeRabbit): the piece `(t, -d - (t - 1/2)^2)`, `d = EFF_ZERO_SQRT /
@@ -14308,6 +14596,19 @@ mod tests {
         assert_eq!(rational.knots(None).unwrap().0, vec![0.0, 1.0, 2.5]);
     }
 
+    /// #34749: the rails of the cap at a chamfer 139 mm round, cut `1.2e-12` apart at their ends:
+    /// one interval. A hundredth of a micrometre is two, at either end, and so is a shift of both
+    /// ends of a short one by a billionth of its length.
+    #[test]
+    fn two_rails_cut_apart_by_rounding_run_over_one_interval() {
+        let ivl = Extent1d::from_min_max;
+        let long = ivl(0.0, 139.121_957_954_329_2);
+        assert!(one_interval(&long, &ivl(0.0, 139.121_957_954_328_05)));
+        assert!(!one_interval(&long, &ivl(0.0, long.max() - 1e-8)));
+        assert!(!one_interval(&long, &ivl(1e-8, long.max())));
+        assert!(!one_interval(&ivl(0.0, 1.0), &ivl(1e-9, 1.0 + 1e-9)));
+    }
+
     /// Two curves from `(0, 0, 0)` to `(10, 0, 0)` that bow to either side of the line between
     /// them, 0.2 mm apart in the middle: `y = ±0.4 u (1 - u)` at `x = 10 u`, the second given
     /// backwards, at `z = tilt y / 2`. Their UV curves are those of a surface `(10 u, 0.6 v - 0.3)`
@@ -14338,21 +14639,33 @@ mod tests {
     /// The surface `z = height(i, j)` over `(10 u, 0.6 v - 0.3)`, by its net in `u` of the degree
     /// `p` and in `v` of the degree `q`.
     fn over_ten_by_six_tenths(p: usize, q: usize, height: impl Fn(usize, usize) -> f64) -> Surface {
-        let share = |i: usize, of: usize| i as f64 / of as f64;
-        let net: Vec<Vec<CPoint>> = (0..=p)
+        let knots = [vec![0.0; p + 1], vec![1.0; p + 1]].concat();
+        over_ten_by_six_tenths_on(&knots, p, q, height)
+    }
+
+    /// [`over_ten_by_six_tenths`] on the knots `u` in the first parameter.
+    fn over_ten_by_six_tenths_on(
+        u: &[f64],
+        p: usize,
+        q: usize,
+        height: impl Fn(usize, usize) -> f64,
+    ) -> Surface {
+        let last = u.len() - p - 2;
+        let net: Vec<Vec<CPoint>> = (0..=last)
             .map(|i| {
+                // (`x = 10 u` has its control points over the knots' means)
+                let x = 10.0 * u[i + 1..=i + p].iter().sum::<f64>() / p as f64;
                 (0..=q)
                     .map(|j| {
-                        let (x, y) = (10.0 * share(i, p), 0.6 * share(j, q) - 0.3);
+                        let y = 0.6 * (j as f64 / q as f64) - 0.3;
                         CPoint::new(x, y, height(i, j), NOW)
                     })
                     .collect()
             })
             .collect();
-        let knots = |d: usize| [vec![0.0; d + 1], vec![1.0; d + 1]].concat();
-        let (u, v) = (knots(p), knots(q));
+        let v = [vec![0.0; q + 1], vec![1.0; q + 1]].concat();
         Surface::from(
-            BSplineSurface::from_data(p, q, p, q, 2 * p + 1, 2 * q + 1, &net, &u, &v).unwrap(),
+            BSplineSurface::from_data(last, q, p, q, u.len() - 1, 2 * q + 1, &net, u, &v).unwrap(),
         )
     }
 
@@ -14363,15 +14676,14 @@ mod tests {
     /// the tolerance and their deviations allow. Everything between them lies on both planes to
     /// that measure, so they are one curve, and the later is dropped. Kept, the join through the
     /// tangent point beside them saw two ways on and took none, and the edge ended there: the
-    /// 2.999, 2.9999 and 4 mm walls of #25995's dome were refused.
+    /// 2.999 and 4 mm walls of #25995's dome with its bottom open were refused.
     #[test]
     fn one_branch_traced_twice_between_nearly_tangent_surfaces_is_one_curve() {
         let k = Kernel::default();
         let flat = over_ten_by_six_tenths(1, 1, |_, _| 0.0);
         let tilted = over_ten_by_six_tenths(1, 1, |_, j| 0.1 * (0.6 * j as f64 - 0.3));
-        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
         let mut ssi = two_bows(0.1, 0.005);
-        drop_repeated_pieces(&k, &mut ssi, [&flat, &tilted], [&domain; 2], 0.01).unwrap();
+        drop_repeated_pieces(&k, &mut ssi, [&flat, &tilted], 0.01).unwrap();
         assert_eq!(ssi.curves_3d.len(), 1);
         assert_eq!(ssi.surface1_uv_curves.len(), 1);
         assert_eq!(ssi.surface2_uv_curves.len(), 1);
@@ -14397,10 +14709,117 @@ mod tests {
         });
         let at = lens.evaluate_point(&k, Point2::new(0.5, 0.5)).unwrap();
         assert!(at.distance(Point3::new(5.0, 0.0, 0.1)) < 1e-12, "{at:?}");
-        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
         let mut ssi = two_bows(0.0, 0.0);
-        drop_repeated_pieces(&k, &mut ssi, [&flat, &lens], [&domain; 2], 0.01).unwrap();
+        drop_repeated_pieces(&k, &mut ssi, [&flat, &lens], 0.01).unwrap();
         assert_eq!(ssi.curves_3d.len(), 2);
+    }
+
+    /// #34749 review: and where a third curve runs between them. The surface
+    /// `z = h y^2 (a^2 - y^2)`, `a = 0.4 u (1 - u)`, meets the plane `z = 0` in the same two
+    /// curves `y = ±a` and in the line `y = 0` midway between them. All the middles between the two
+    /// lie on that line, on both surfaces, while at half the way to it the surface is above the
+    /// plane by more than the tolerance: by 0.019 mm where `h` is 10^3, by 0.19 mm where it is
+    /// 10^4. Read at the middles, one of the two was dropped where `h` is 10^3.
+    #[test]
+    fn two_curves_with_a_third_midway_between_them_stay_two() {
+        let k = Kernel::default();
+        let flat = over_ten_by_six_tenths(1, 1, |_, _| 0.0);
+        // in Bernstein form of the degree 4 each way, over y = -0.3..0.3
+        let a2 = [0.0, 0.0, 0.16 / 6.0, 0.0, 0.0];
+        let y2 = [0.09, 0.0, -0.03, 0.0, 0.09];
+        let y4 = [0.0081, -0.0081, 0.0081, -0.0081, 0.0081];
+        for h in [1e3, 1e4] {
+            let waves = over_ten_by_six_tenths(4, 4, |i, j| h * (a2[i] * y2[j] - y4[j]));
+            let z = |u: f64, y: f64| {
+                let uv = Point2::new(u, (y + 0.3) / 0.6);
+                waves.evaluate_point(&k, uv).unwrap().z
+            };
+            for i in 0..=100 {
+                let u = f64::from(i) / 100.0;
+                let a = 0.4 * u * (1.0 - u);
+                assert!(
+                    [-a, 0.0, a].iter().all(|&y| z(u, y).abs() < 1e-11),
+                    "{h} {u}"
+                );
+            }
+            assert!((z(0.5, 0.05) - 1.875e-5 * h).abs() < 1e-11, "{h}");
+            let mut ssi = two_bows(0.0, 0.0);
+            drop_repeated_pieces(&k, &mut ssi, [&flat, &waves], 0.01).unwrap();
+            assert_eq!(ssi.curves_3d.len(), 2, "h = {h}");
+        }
+    }
+
+    /// #34749 review: and where the surfaces stay near each other all the way between them. The
+    /// surface `z = (y^2 - a^2) / 100`, `a = 0.4 u (1 - u)`, meets the plane `z = 0` in the same two
+    /// curves and is nowhere farther than 1e-4 from it between them, a hundredth of the tolerance.
+    #[test]
+    fn two_curves_with_next_to_nothing_between_them_stay_two() {
+        let k = Kernel::default();
+        let flat = over_ten_by_six_tenths(1, 1, |_, _| 0.0);
+        let low = over_ten_by_six_tenths(4, 2, |i, j| {
+            let a2 = if i == 2 { 0.16 / 6.0 } else { 0.0 };
+            let y2 = if j == 1 { -0.09 } else { 0.09 };
+            0.01 * (y2 - a2)
+        });
+        let at = low.evaluate_point(&k, Point2::new(0.5, 0.5)).unwrap();
+        assert!(at.distance(Point3::new(5.0, 0.0, -1e-4)) < 1e-12, "{at:?}");
+        let mut ssi = two_bows(0.0, 0.0);
+        drop_repeated_pieces(&k, &mut ssi, [&flat, &low], 0.01).unwrap();
+        assert_eq!(ssi.curves_3d.len(), 2);
+    }
+
+    /// #34749 review: and where they part over a short stretch only, that no quarter of the traces
+    /// falls into. The surface `z = 10 N(u) (g(0.375)^2 / 100 - y^2)` leaves the plane `z = 0` for
+    /// `u` in 0.27..0.48 alone (`N`, a quadratic B-spline, is zero elsewhere): between the traces
+    /// `y = ±0.1 g` it is up to 0.066 mm above it, on them at most 0.0037, and the two may be 0.018
+    /// apart. The middles read at 0.25, 0.5 and 0.75 lay in the plane, and one curve was dropped.
+    #[test]
+    fn two_curves_with_a_bump_between_them_stay_two() {
+        let k = Kernel::default();
+        let flat = over_ten_by_six_tenths(1, 1, |_, _| 0.0);
+        let g = |u: f64| 4.0 * u * (1.0 - u);
+        let knots = [0.0, 0.0, 0.0, 0.27, 0.34, 0.41, 0.48, 1.0, 1.0, 1.0];
+        let bump = over_ten_by_six_tenths_on(&knots, 2, 2, |i, j| {
+            let y2 = if j == 1 { -0.09 } else { 0.09 };
+            let high = 10.0 * (0.01 * g(0.375) * g(0.375) - y2);
+            if i == 3 {
+                high
+            } else {
+                0.0
+            }
+        });
+        let z = |u: f64, y: f64| {
+            let uv = Point2::new(u, (y + 0.3) / 0.6);
+            bump.evaluate_point(&k, uv).unwrap().z
+        };
+        assert!((z(0.375, 0.0) - 0.0659).abs() < 1e-4);
+        for i in 0..=100 {
+            let u = f64::from(i) / 100.0;
+            assert!(z(u, 0.1 * g(u)).abs() < 0.004, "{u}");
+        }
+        assert!([0.25, 0.5, 0.75].iter().all(|&u| z(u, 0.0).abs() < 1e-15));
+        let mut ssi = two_bows(0.0, 0.004);
+        drop_repeated_pieces(&k, &mut ssi, [&flat, &bump], 0.01).unwrap();
+        assert_eq!(ssi.curves_3d.len(), 2);
+    }
+
+    /// #34749: and so they do where a pair that cannot be halved any further is all that is left to
+    /// prove: here one step of a double at the middle of the same two curves, 0.2 mm apart.
+    #[test]
+    fn a_last_pair_left_unproved_keeps_both_curves() {
+        let k = Kernel::default();
+        let flat = over_ten_by_six_tenths(1, 1, |_, _| 0.0);
+        let low = over_ten_by_six_tenths(4, 2, |i, j| {
+            let a2 = if i == 2 { 0.16 / 6.0 } else { 0.0 };
+            let y2 = if j == 1 { -0.09 } else { 0.09 };
+            0.01 * (y2 - a2)
+        });
+        let ssi = two_bows(0.0, 0.0);
+        let step = 0.5 * f64::EPSILON;
+        // (the second runs backwards)
+        let pair = vec![[0.5, 0.5 + step, 0.5, 0.5 - step]];
+        let one = one_band(&k, &ssi, [&flat, &low], [0, 1], (true, pair), [0.01; 2]);
+        assert!(!one.unwrap());
     }
 
     /// #17210: a saddle `z = x y` and the plane `z = 0` are tangent at the origin, where the

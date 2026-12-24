@@ -96,6 +96,7 @@ use crate::math::det;
 use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::math::gamma;
+use std::cell::OnceCell;
 
 const OP: &str = "curve::proximity::proved_near";
 const OP_DISJOINT: &str = "curve::proximity::proved_disjoint";
@@ -133,7 +134,23 @@ struct Tube {
 /// The form a curve is enclosed by.
 enum Form<'c> {
     Line(&'c crate::curve::line::Line),
-    Spline(&'c BSplineCurve),
+    /// The B-spline, and whether its knots can be searched ([`searchable_knots`]), found by
+    /// the first piece that asks.
+    Spline(&'c BSplineCurve, OnceCell<bool>),
+}
+
+/// The knots of `c` where they are the ones its spans are read with
+/// ([`raw_knots_exact`](crate::curve::length_bound::raw_knots_exact)) and do not decrease, so
+/// that the span of a piece is found by bisection; `None` otherwise. Whether they are is a
+/// pass over all of them, kept in `seen`: a proof asks for thousands of pieces of one curve,
+/// and a pass for each made it cost the pieces times the knots (#27212).
+fn searchable_knots<'c>(c: &'c BSplineCurve, seen: &OnceCell<bool>) -> Option<&'c [f64]> {
+    let nurb = c.nurb_ref().ok()?;
+    let knots = nurb.knot_vector().ok()?.knots();
+    seen.get_or_init(|| {
+        crate::curve::length_bound::raw_knots_exact(knots) && nurb.knots_are_nondecreasing()
+    })
+    .then_some(knots)
 }
 
 /// The enclosing form of `curve`: `None` for a kind without one (module docs).
@@ -146,7 +163,10 @@ fn form(curve: &Curve) -> Option<Form<'_>> {
         CurveKind::Parabola(c) => c.base(),
         _ => return None,
     };
-    spline.nurb.is_some().then_some(Form::Spline(spline))
+    spline
+        .nurb
+        .is_some()
+        .then(|| Form::Spline(spline, OnceCell::new()))
 }
 
 /// A whole native piece's convex hull, including each coordinate's outward
@@ -514,7 +534,7 @@ impl Form<'_> {
                 charge_optional(work, Some(42))?;
                 Ok(vec![a, b])
             }
-            Form::Spline(c) => spline_breaks_observed(c, a, b, work),
+            Form::Spline(c, _) => spline_breaks_observed(c, a, b, work),
         }
     }
 
@@ -538,22 +558,20 @@ impl Form<'_> {
                     rho: 2.0 * sqrt3 * ep.max(eq),
                 }))
             }
-            Form::Spline(c) => {
+            Form::Spline(c, seen) => {
                 if work.is_none() && a < b {
-                    if let Ok(nurb) = c.nurb_ref() {
-                        if let Ok(knt) = nurb.knot_vector() {
-                            let raw = knt.knots();
-                            if crate::curve::length_bound::raw_knots_exact(raw)
-                                && !raw.iter().any(|&t| t > a && t < b)
-                            {
-                                if !spline_piece_connected(c, a, b)? {
-                                    return Ok(None);
-                                }
-                                let Some(span) = soft(Span::of(c, 0.5 * (a + b)))? else {
-                                    return Ok(None);
-                                };
-                                return Ok(span.hull_with(a, b, tube_from_hull).flatten());
+                    if let Some(knots) = searchable_knots(c, seen) {
+                        // the first knot past `a`: none lies inside the piece
+                        let next = knots.get(knots.partition_point(|&t| t <= a));
+                        if !next.is_some_and(|&t| t < b) {
+                            if !spline_piece_connected(c, a, b)? {
+                                return Ok(None);
                             }
+                            let mid = 0.5 * (a + b);
+                            let Some(span) = soft(Span::of_searchable(c, knots, mid))? else {
+                                return Ok(None);
+                            };
+                            return Ok(span.hull_with(a, b, tube_from_hull).flatten());
                         }
                     }
                 }
@@ -658,7 +676,7 @@ impl<'c> PieceBallPrep<'c> {
                 line,
                 bounds: (a < b).then_some((a, b)),
             }))),
-            Form::Spline(c) => {
+            Form::Spline(c, _) => {
                 let Some(cuts) = soft(spline_breaks_observed(c, a, b, None))? else {
                     return Ok(None);
                 };
@@ -726,7 +744,9 @@ impl<'c> PieceBallPrep<'c> {
                 loaded,
             } => {
                 if x >= y {
-                    let Some(tube) = soft(Form::Spline(curve).tube(x, y))?.flatten() else {
+                    let Some(tube) =
+                        soft(Form::Spline(curve, OnceCell::new()).tube(x, y))?.flatten()
+                    else {
                         return Ok(None);
                     };
                     return Ok(ball_from_tube(tube));
@@ -820,7 +840,7 @@ fn control_pieces(form: &Form<'_>, a: f64, b: f64) -> Result<Option<Vec<Piece>>>
             };
             pieces.push((vec![p, q], ep.max(eq)));
         }
-        Form::Spline(c) => {
+        Form::Spline(c, _) => {
             let Some(cuts) = soft(spline_breaks(c, a, b))? else {
                 return Ok(None);
             };
@@ -838,6 +858,16 @@ fn control_pieces(form: &Form<'_>, a: f64, b: f64) -> Result<Option<Vec<Piece>>>
         }
     }
     Ok(Some(pieces))
+}
+
+/// (#34749 review) Whether `curve` has no jump over `[a, b]`: a line has none, a B-spline by
+/// [`spline_piece_connected`]. `false` for a kind without a hull.
+fn connected_over(curve: &Curve, a: f64, b: f64) -> Result<bool> {
+    match form(curve) {
+        Some(Form::Line(_)) => Ok(true),
+        Some(Form::Spline(c, _)) => spline_piece_connected(c, a, b),
+        None => Ok(false),
+    }
 }
 
 impl Curve {
@@ -1005,6 +1035,40 @@ impl Curve {
             ends: [first, last],
             rounding,
         }))
+    }
+
+    /// Not upstream (#34749 review): the sine of the least angle at which this curve over `own` and
+    /// `other` over `theirs` leave the point both have at an end of those stretches (`true`: at the
+    /// start of the stretch), 1 for a quarter turn or more. It holds for every pair of their
+    /// tangents, by the cones that hold them ([`Curve::tangent_cone`]), and so for the directions
+    /// in which any two of their points are seen from that point: a point of `other` a distance `d`
+    /// from it lies at least `d` times that sine from this curve. `None` where a stretch has no
+    /// cone, or the two cones meet, or a stretch jumps: the cone holds the direction from one of
+    /// its points to another only where the curve runs between them.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's cancellation.
+    pub fn leaving_sine(
+        &self,
+        ([a, b], starts): ([f64; 2], bool),
+        other: &Self,
+        ([c, d], others_starts): ([f64; 2], bool),
+    ) -> Result<Option<f64>> {
+        if !(connected_over(self, a, b)? && connected_over(other, c, d)?) {
+            return Ok(None);
+        }
+        let (Some(own), Some(theirs)) = (self.tangent_cone(a, b)?, other.tangent_cone(c, d)?)
+        else {
+            return Ok(None);
+        };
+        let away = |cone: &TangentCone, starts: bool| if starts { cone.axis } else { -cone.axis };
+        let between = angle(away(&own, starts), away(&theirs, others_starts));
+        let least = (between - own.half_angle - theirs.half_angle) * (1.0 - gamma(8)) - gamma(8);
+        if least.is_nan() || least <= 0.0 {
+            return Ok(None);
+        }
+        Ok(Some(det::sin(least.min(0.5 * std::f64::consts::PI))))
     }
 
     /// The parameters to cut `[a, b]` at so that each piece has one hull (a line whole, a
@@ -2012,7 +2076,7 @@ impl Curve {
             };
             // the bound against the other curve's piece over `[u, v]`
             let against = |u: f64, v: f64| -> Result<Option<f64>> {
-                if let (Some(work), Some(reference), Form::Spline(a), Form::Spline(b)) =
+                if let (Some(work), Some(reference), Form::Spline(a, _), Form::Spline(b, _)) =
                     (work, reference.as_ref(), &mine, &theirs)
                 {
                     k.check_cancelled(OP)?;
@@ -2293,6 +2357,85 @@ mod tests {
     use crate::curve::line::Line;
     use crate::math::Point3;
 
+    /// (#34749 review) The sine two curves leave a common point at bounds how far a point of the one
+    /// lies from the other. A line from the origin along x and a parabola from there, up at a slope
+    /// of 1/10 that only grows: the bound is at most the least slope's sine, 0.0995, and every point
+    /// of the parabola lies at least its distance from the origin times the bound off the line. Read
+    /// the other way along the line, away from the parabola, the two part at a quarter turn or more;
+    /// and from a parabola that starts along the line there is no bound.
+    #[test]
+    fn two_curves_leave_a_common_point_at_least_at_their_bounded_sine() {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+
+        let k = Kernel::default();
+        let parabola = |slope: f64| {
+            let points = [[0.0, 0.0], [1.0, slope], [2.0, 2.0 * slope + 0.3]];
+            let points = points.map(|[x, y]| CPoint::new(x, y, 0.0, 1.0)).to_vec();
+            let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            let net = NurbCurve::new(points, 2, knots).unwrap();
+            Curve::from(BSplineCurve::from_nurb(net, 3, false))
+        };
+        let line = Curve::from(Line::from_points(
+            Point3::ZERO,
+            Point3::new(2.0, 0.0, 0.0),
+            3,
+        ));
+        let along = line.natural_interval();
+        let along = [along.min(), along.max()];
+        let rising = parabola(0.1);
+        let sine = |own: bool, other: &Curve| {
+            let leaving = line.leaving_sine((along, own), other, ([0.0, 1.0], true));
+            leaving.unwrap()
+        };
+
+        let least = sine(true, &rising).expect("they part");
+        let slope = 0.1 / 1.01_f64.sqrt();
+        assert!((0.9 * slope..=slope).contains(&least), "{least} {slope}");
+        for i in 1..=50 {
+            let p = rising.evaluate_point(&k, f64::from(i) / 50.0).unwrap();
+            assert!(p.y >= least * p.distance(Point3::ZERO), "{p:?}");
+        }
+        assert_eq!(sine(false, &rising), Some(1.0), "to opposite sides");
+        assert_eq!(sine(true, &parabola(0.0)), None, "one along the other");
+    }
+
+    /// (#34749 review) Two curves have no leaving angle where one of them jumps. The spline runs
+    /// up from the origin to `(0, 1)`, jumps to `(1, 0)`, on the line along x, and runs up again to
+    /// `(1, 10)`. Its tangents all lie within 12 degrees of a quarter turn from the line, so without
+    /// the check for a jump the angle was given as one of 0.98 in sine, which puts `(1, 0)` that
+    /// far off the line it lies on. The first piece alone does leave the line, and so do two pieces
+    /// that meet at such a knot.
+    #[test]
+    fn a_curve_that_jumps_has_no_leaving_angle() {
+        use crate::nurbs::math::CPoint;
+
+        let line = Curve::from(Line::from_points(
+            Point3::ZERO,
+            Point3::new(10.0, 0.0, 0.0),
+            3,
+        ));
+        let along = line.natural_interval();
+        let along = ([along.min(), along.max()], true);
+        let two_pieces = |second_from: [f64; 2]| {
+            let points = [[0.0, 0.0], [0.0, 1.0], second_from, [1.0, 10.0]];
+            let points = points.map(|[x, y]| CPoint::new(x, y, 0.0, 1.0));
+            let knots = [0.0, 0.0, 0.5, 0.5, 1.0, 1.0];
+            Curve::from(BSplineCurve::from_data(3, 3, 5, 1, &points, &knots).unwrap())
+        };
+        let jumps = two_pieces([1.0, 0.0]);
+        let whole = ([0.0, 1.0], true);
+        assert_eq!(line.leaving_sine(along, &jumps, whole).unwrap(), None);
+        assert_eq!(jumps.leaving_sine(whole, &line, along).unwrap(), None);
+        let start = line
+            .leaving_sine(along, &jumps, ([0.0, 0.25], true))
+            .unwrap();
+        assert!(start.is_some_and(|s| s > 0.99), "{start:?}");
+        let joined = line.leaving_sine(along, &two_pieces([0.0, 1.0]), whole);
+        let joined = joined.unwrap();
+        assert!(joined.is_some_and(|s| s > 0.9), "{joined:?}");
+    }
+
     #[test]
     fn subnormal_split_rounding_cannot_prove_crossing_curves_disjoint() {
         use crate::nurbs::crv_basic::Curve as NurbCurve;
@@ -2499,6 +2642,65 @@ mod tests {
         let t = 0.5_f64.next_up();
         let clustered = spline(&[0.0, 0.1, 0.1, 0.9, 1.0], &[0.0, 0.0, 0.5, t, t, 1.0, 1.0]);
         assert!(form(&clustered).unwrap().tube(0.0, 1.0).unwrap().is_none());
+    }
+
+    /// #27212: a piece's tube, its span found by bisection, is the one built on the span a
+    /// scan of the knots finds ([`Span::of`]), to the last bit: a rational cubic with single,
+    /// double and triple knots, for pieces inside each span and ending on its knots. A piece
+    /// across a knot is not read off one span.
+    #[test]
+    fn a_tube_is_read_off_the_span_a_scan_finds() {
+        use crate::nurbs::crv_basic::Curve as Nurb;
+        use crate::nurbs::math::CPoint;
+
+        let mut knots = vec![0.0; 4];
+        for i in 1..=30_u32 {
+            let u = f64::from(i) + 0.03 * f64::from(i % 5);
+            knots.extend(std::iter::repeat_n(u, 1 + i as usize % 3));
+        }
+        knots.extend([31.5; 4]);
+        let points = (0..knots.len() - 4)
+            .map(|i| {
+                let i = i as f64;
+                let w = 1.0 + 0.25 * (i % 4.0);
+                CPoint::new(w * i, w * ((i * i) % 7.0), w * (0.1 * i), w)
+            })
+            .collect();
+        let curve = Curve::from(BSplineCurve::from_nurb(
+            Nurb::new(points, 3, knots.clone()).unwrap(),
+            3,
+            true,
+        ));
+        let CurveKind::BSpline(spline) = curve.kind() else {
+            panic!("a B-spline");
+        };
+        let form = form(&curve).unwrap();
+        let mut spans = 0;
+        for w in knots.windows(2).filter(|w| w[0] < w[1]) {
+            let at = |s: f64| w[0] + s * (w[1] - w[0]);
+            for (a, b) in [
+                (w[0], w[1]),
+                (w[0], at(0.3)),
+                (at(0.3), at(0.4)),
+                (at(0.9), w[1]),
+            ] {
+                let span = Span::of(spline, 0.5 * (a + b)).unwrap();
+                let want = span.hull_with(a, b, tube_from_hull).flatten().unwrap();
+                let got = form.tube(a, b).unwrap().unwrap();
+                assert_eq!(
+                    (got.a, got.b, got.rho),
+                    (want.a, want.b, want.rho),
+                    "[{a}, {b}]"
+                );
+            }
+            spans += 1;
+        }
+        assert_eq!(spans, 31);
+        // over the knot at 1.03 the hull holds both spans' points: a wider tube than either's
+        let across = form.tube(0.5, 1.5).unwrap().unwrap();
+        for (a, b) in [(0.5, 1.03), (1.03, 1.5)] {
+            assert!(across.rho > form.tube(a, b).unwrap().unwrap().rho);
+        }
     }
 
     /// #27249: two parallel segments of length 10 one unit apart. Along the x axis they are
