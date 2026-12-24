@@ -219,18 +219,15 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
     let mut planes: BTreeMap<u64, u64> = BTreeMap::new();
     // The file's datums that came in, each with its component.
     let mut came_in: BTreeSet<(u64, u64)> = BTreeSet::new();
-    // Those whose feature the file ties to no `DATUM`: only their letters say which they are.
-    let mut by_letters: BTreeSet<(&str, u64)> = BTreeSet::new();
+    // Those a datum feature of the file establishes.
+    let tied: BTreeSet<u64> = datums.iter().filter_map(|(id, ..)| *id).collect();
     for (id, letters, on_body) in new_datums {
         let component = on_body.component;
         let added = plane_for(s, &mut planes, component, on).and_then(|plane| add_datum(s, plane, component, letters, on_body));
         match added {
             Ok(()) => {
                 out.datums += 1;
-                match id {
-                    Some(id) => came_in.insert((id, component)),
-                    None => by_letters.insert((letters, component)),
-                };
+                came_in.extend(id.map(|id| (id, component)));
             }
             Err(e) => out.not_read.push(format!("datum {letters}: {e}")),
         }
@@ -240,8 +237,9 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
         let datums: Vec<DatumReference> =
             t.datums.iter().map(|d| DatumReference { identifier: d.label.clone(), material: material(d.material) }).collect();
         // By the file's datum, not its letters: its own component may have another datum so lettered.
+        // A `DATUM` that no datum feature of the file is tied to has only its letters to go by.
         let here = |label: &str, id: u64| {
-            came_in.contains(&(id, component)) || (by_letters.contains(&(label, component)) && !came_in.iter().any(|(datum, _)| *datum == id))
+            if tied.contains(&id) { came_in.contains(&(id, component)) } else { s.doc.annotations.datum_lettered(component, label).is_some() }
         };
         if let Some((missing, id)) = t.datums.iter().zip(named).find(|(d, id)| !here(&d.label, **id)) {
             let why = match came_in.iter().find(|(datum, _)| datum == id) {
