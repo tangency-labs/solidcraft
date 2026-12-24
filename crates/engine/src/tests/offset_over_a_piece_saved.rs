@@ -58,6 +58,34 @@ fn faces_0_70_0_moved_exactly_onto_a_piece_leave_no_hollow_when_the_step_runs_ag
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
+/// #38490: `offset-across-a-piece-0.70.0.sc`, saved by SolidCraft 0.70.0. In `P` a plate's underside
+/// comes 30 down along the side of a 20 x 15 x 20 block, a third piece beside it; in `N` a block's
+/// side goes 35 over a bar that sticks out of its wall by 5. 0.70.0 took the plate and the bar away
+/// from the volume. Opened, both are shown as saved, and the rebuild keeps them so and says it; Undo
+/// shows them with all their pieces, with no step failed.
+#[test]
+fn faces_0_70_0_moved_across_a_piece_keep_it_when_the_step_runs_again() {
+    let holds = |s: &mut Session, want: [f64; 2], when: &str| {
+        let m = run(s, "inspect.measure", json!({}));
+        let bodies = m["bodies"].as_array().unwrap();
+        let got = ["P", "N"].map(|name| bodies.iter().find(|b| b["name"] == name).and_then(|b| b["volume_mm3"].as_f64()).unwrap());
+        assert!(got.iter().zip(want).all(|(g, w)| rel(*g, w) < 1e-9), "{when}: {got:?} not {want:?}");
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-across-a-piece-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let (block, plate, small) = (6000.0, 5000.0, 500.0);
+    let (grown, bar) = (65.0 * 625.0, 1250.0);
+    let saved = [block - plate + small, grown - bar];
+    holds(&mut s, saved, "shown as 0.70.0 saved them");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(["P came out differently", "N came out differently"].iter().all(|m| said.contains(m)), "{said}");
+    holds(&mut s, saved, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    holds(&mut s, [block + plate + small, grown + bar / 5.0], "rebuilt");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
 /// Two pieces that end up crossing are not one inside the other, and neither is dropped. In `N`
 /// the inner 10 cube's underside goes 25 down, out through the outer cube's floor: the walls
 /// (64000 - 8000), the bar in the hollow (100 x 15) and the bar below the cube (100 x 10). In `P`
