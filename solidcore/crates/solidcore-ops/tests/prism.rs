@@ -4296,7 +4296,7 @@ fn a_sliver_narrower_than_the_tolerance_leaves_no_face_behind() {
 
 /// Two arcs that meet in a corner and, at the other, a step apart. The step can stay open, and the
 /// 2D boolean then loses the whole panel or keeps it whole: such a result is refused, never
-/// returned. Each circle of radius 5 stands 4 off the chord, which is 6 long.
+/// returned. The step of 5e-5 is cut right and must stay so. Each circle of radius 5 stands 4 off the chord, which is 6 long.
 #[test]
 fn a_planar_boolean_that_loses_a_face_is_refused() {
     let panel = rectangle(v(0.0, 0.0), v(100.0, 40.0));
@@ -4332,17 +4332,20 @@ fn a_planar_boolean_that_loses_a_face_is_refused() {
             (BooleanOp::Intersect, lens),
             (BooleanOp::Union, whole),
         ] {
-            if let Ok(made) = planar_regions_boolean(
+            match planar_regions_boolean(
                 std::slice::from_ref(&panel),
                 std::slice::from_ref(&hole),
                 op,
                 1e-7,
             ) {
-                let made = made.iter().map(area).sum::<f64>();
-                assert!(
-                    (made - exact).abs() < 10.0 * d,
-                    "{op:?} step {d}: {made} vs {exact}"
-                );
+                Ok(made) => {
+                    let made = made.iter().map(area).sum::<f64>();
+                    assert!(
+                        (made - exact).abs() < 10.0 * d,
+                        "{op:?} step {d}: {made} vs {exact}"
+                    );
+                }
+                Err(e) => assert!(d != 5e-5, "{op:?} step {d}: {e:?}"),
             }
         }
     }
