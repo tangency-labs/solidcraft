@@ -848,6 +848,24 @@ mod tests {
         assert!(soft::<u8>(Err(SolidError::cancelled("a stop"))).is_err());
     }
 
+    /// solidcraft#38458: a line in a face's domain meets the side its direction runs to first, on
+    /// that side exactly; one that stands still meets none. A point is off the sides only by more
+    /// than its rounding.
+    #[test]
+    fn a_line_in_a_domain_meets_the_side_ahead_of_it() {
+        let dom = Extent2d::from_bounds(-1.0, 0.0, 3.0, 0.7);
+        let from = Point3::new(1.0, 0.1, 0.0);
+        let (at, step) = first_side(from, Vec3::new(0.5, -0.1, 0.0), &dom).unwrap();
+        assert_eq!((at.y, step), (0.0, 1.0));
+        assert!((at.x - 1.5).abs() < 1e-15);
+        let (at, step) = first_side(from, Vec3::new(-4.0, 0.1, 0.0), &dom).unwrap();
+        assert_eq!((at.x, step), (-1.0, 0.5));
+        assert!(first_side(from, Vec3::ZERO, &dom).is_none());
+        assert!(off_the_sides(from, &dom));
+        assert!(!off_the_sides(at, &dom));
+        assert!(!off_the_sides(Point3::new(1.0, 1e-14, 0.0), &dom));
+    }
+
     /// #35763 review: a check that cannot run does not verify a curve, so the new curve is not
     /// taken on it (`false`); a check that ran gives its own answer, and a cancellation goes up.
     #[test]
