@@ -30,19 +30,24 @@
 //!
 //! Deviations: the B-spline cut and the knot span search are kept here ([`segment`],
 //! [`find_span`]) as the routine had them.
+use super::boundary_mobius::mobius;
 use super::boundary_reparam::reparametrised;
 use super::spline::{EvalSurface, Nurbs};
 use super::uv::{self, Domain};
 use super::vec::{v3, VecExt};
 use super::{Axes, Curve, Curve2, CurveEval, EvalError, Surface, SurfaceEval};
+use crate::geom::certified::{next_down, next_up};
 use crate::math::det;
 use crate::math::Vec3;
 use crate::nurbs::crv_basic::Curve as NlCurve;
 use crate::nurbs::crv_deviation::{certified_distance, norm_up};
+use crate::nurbs::knots::Side;
 use crate::nurbs::math::{gamma, CPoint, NOW, UNIT};
 use crate::nurbs::srf_basic::{Direction, Surface as NlSurface};
 use crate::nurbs::srf_tool::p1::extract_iso_crv;
+use crate::surface::side::BoxSide;
 use crate::SolidError;
+use std::collections::HashMap;
 
 /// Whether the oriented pcurves wind clockwise, using a certified signed area. `None`
 /// means the bounds on the signed area could not establish its sign.
@@ -305,9 +310,8 @@ pub fn radial_order(
 /// rounding of this function's own arithmetic (S0332: 8.7e-17), far below any geometric gap.
 const RAY_ROUNDING: f64 = 64.0 * f64::EPSILON;
 
-/// How fast a face turns about the edge tangent, counter-clockwise, as it leaves the edge along
-/// `ray`: `t̂ · (r̂ × κ)`, with `κ` the surface's second derivative along the unit ray. A face
-/// leaving at angle θ is at θ + bend·s/2 a distance s out, so faces sharing a ray are ordered by it.
+/// How fast a face turns about the edge tangent as it leaves the edge along `ray`
+/// ([`super::radial::bend`], from the surface's derivatives at `(u, v)`).
 fn bend(
     surface: &SurfaceEval,
     u: f64,
@@ -318,14 +322,7 @@ fn bend(
     tangent: Vec3,
 ) -> Option<f64> {
     let (uu, uv, vv) = surface.second(u, v)?;
-    let (g11, g12, g22) = (du.dot(du), du.dot(dv), dv.dot(dv));
-    let det = g11 * g22 - g12 * g12;
-    let (p, q) = (du.dot(ray), dv.dot(ray));
-    let (a, b) = ((g22 * p - g12 * q) / det, (g11 * q - g12 * p) / det);
-    let curl = uu * (a * a) + uv * (2.0 * a * b) + vv * (b * b);
-    let scale = ray.len2() * ray.len2().sqrt() * tangent.len2().sqrt();
-    let bend = tangent.dot(ray.cross(curl)) / scale;
-    (det != 0.0 && bend.is_finite()).then_some(bend)
+    super::radial::bend(du, dv, uu, uv, vv, ray, tangent)
 }
 
 /// Knot spans a fitted pcurve may have (the schema takes 4096 control points).
@@ -412,7 +409,8 @@ const MAX_BOUNDARY_POINTS: usize = 4096;
 /// A pcurve running along a whole boundary curve of a spline patch, and the bound that proves it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundaryIso {
-    /// The straight line in (u, v) along the boundary, on the edge's interval.
+    /// The pcurve along the boundary, on the edge's interval: a straight line in (u, v), at one
+    /// pace or, where the edge runs at a pace of its own, at the edge's.
     pub pcurve: Curve2,
     /// A proved bound (mm) on how far the edge is from the surface at the pcurve's lift, at
     /// every parameter: the largest distance between the edge and the boundary curve at the
@@ -423,10 +421,10 @@ pub struct BoundaryIso {
     pub side: usize,
 }
 
-/// The pcurve of an edge that is a whole boundary curve of the polynomial patch `surface`, with
-/// a proved bound on its gap, or `None` where that cannot be proved within `cap` mm (another
-/// surface, a rational or periodic patch, an edge that is not a whole line or B-spline curve,
-/// one that lies on no boundary or runs on it at another pace than a straight (u, v) line).
+/// The pcurve of an edge that is a whole boundary curve of the spline patch `surface`, with a
+/// proved bound on its gap, or `None` where that cannot be proved within `cap` mm (another
+/// surface, a periodic patch, an edge that is not a whole line or B-spline curve, one that lies
+/// on no boundary).
 ///
 /// The four boundary curves of the patch are its end iso-curves, which are copies of control
 /// rows. Each is put on the edge's interval by an affine map of its knots (a B-spline's own
@@ -462,6 +460,96 @@ pub fn boundary_iso(
             boundary_of(&n, curve, interval, cap, None)
         }
         _ => None,
+    })
+}
+
+/// How far a pcurve's control points may stray from a side of their patch's box, as a share of
+/// 1 + the box's range, for [`near_side`]: a pcurve made for an edge that is itself a fit strays
+/// by the fits' accuracy (2 x 10⁻⁸ on a box of [0, 1], on an offset of a lofted sheet).
+const SIDE_BAND: f64 = 1e-7;
+
+/// The farthest (mm) the patch at such a pcurve may be from its boundary curve on that side: a
+/// hundredth of 0.001 mm, so a cut that close to a side stays a trim.
+const SIDE_GAP: f64 = 1e-5;
+
+/// The side of the clamped polynomial patch `surface`'s box that `pcurve` runs along to a fit's
+/// accuracy, or `None`.
+///
+/// All the pcurve's control points are within 10⁻⁷ of the side, as a share of 1 + the box's
+/// range across it, so by their convex hull the whole pcurve is, and the patch at the pcurve is
+/// within 10⁻⁵ mm of the patch's boundary curve on that side: the farthest control point's
+/// distance from the side, times the largest control point of the derivative across the side in
+/// the patch's last knot span there, which by the convex hull bounds that derivative.
+///
+/// `None` for a surface that is not a clamped polynomial spline, a pcurve that is not a
+/// polynomial spline, and a pcurve that no side holds so.
+#[must_use]
+pub fn near_side(surface: &Surface, pcurve: &Curve2) -> Option<BoxSide> {
+    let Surface::Spline {
+        u_knots,
+        v_knots,
+        points,
+    } = surface
+    else {
+        return None;
+    };
+    let Curve2::Spline { points: uv, .. } = pcurve else {
+        return None;
+    };
+    let counts = [points.len(), points.first()?.len()];
+    BoxSide::ALL.into_iter().find(|&side| {
+        // the parameter held on the side (0 for u, 1 for v), and whether at its range's end
+        let (held, high) = match side {
+            BoxSide::UMin => (0, false),
+            BoxSide::UMax => (0, true),
+            BoxSide::VMin => (1, false),
+            BoxSide::VMax => (1, true),
+        };
+        let within = || -> Option<bool> {
+            let knots: &[f64] = if held == 0 { u_knots } else { v_knots };
+            let (&count, &along) = (counts.get(held)?, counts.get(1 - held)?);
+            let degree = knots.len().checked_sub(count.checked_add(1)?)?;
+            let (lo, hi) = (*knots.first()?, *knots.last()?);
+            let clamped = degree > 0
+                && degree < count
+                && knots.get(degree) == Some(&lo)
+                && knots.get(count) == Some(&hi);
+            if !clamped {
+                return None;
+            }
+            let (at, span) = if high {
+                (hi, hi - knots.get(count - 1)?)
+            } else {
+                (lo, knots.get(degree + 1)? - lo)
+            };
+            let band = SIDE_BAND * (1.0 + (hi - lo));
+            let off = uv.iter().try_fold(0.0_f64, |most, x| {
+                let off = (x.get(held)? - at).abs();
+                (off <= band && off <= span).then(|| most.max(off))
+            })?;
+            let first = if high { count - 1 - degree } else { 0 };
+            let order = f64::from(u32::try_from(degree).ok()?);
+            let mut speed = 0.0_f64;
+            for j in first..first + degree {
+                let width = knots.get(j + degree + 1)? - knots.get(j + 1)?;
+                #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing
+                if !(width > 0.0) {
+                    return None;
+                }
+                for i in 0..along {
+                    let point = |across: usize| {
+                        let (row, column) = if held == 0 { (across, i) } else { (i, across) };
+                        points
+                            .get(row)?
+                            .get(column)
+                            .map(|&[x, y, z]| Vec3::new(x, y, z))
+                    };
+                    speed = speed.max(order * point(j)?.dist(point(j + 1)?) / width);
+                }
+            }
+            Some(off * speed <= SIDE_GAP)
+        };
+        within() == Some(true)
     })
 }
 
@@ -673,28 +761,30 @@ pub fn boundary_covers(
 
 /// Which of a clamped patch's four natural sides (in [`boundary_of`]'s order: the u-curve at
 /// the start of v, at its end, the v-curve at the start of u, at its end) is a single point,
-/// every control point of it at one position within 10⁻⁹ (1 + the patch's size) of the first.
-/// `None` for a patch that is not clamped.
+/// via [`NlSurface::clamped_collapsed_side`] at `10⁻⁹ + 4 ε |p|` mm (covering one-point
+/// rounding at large coordinates while keeping tiny non-collapsed edges such as 10⁻⁵ mm at
+/// 10⁶ mm uncollapsed). `None` for a patch that is not clamped.
 fn collapsed_sides(n: &Nurbs) -> Option<[bool; 4]> {
+    use crate::nurbs::srf_basic::NetSide;
+
     let nl = n.nl_surface()?;
-    let [[u0, u1], [v0, v1]] = patch_box(nl)?;
-    let sides = [
-        (Direction::U, v0),
-        (Direction::U, v1),
-        (Direction::V, u0),
-        (Direction::V, u1),
-    ];
-    let mut out = [false; 4];
-    for (flat, (dir, at)) in out.iter_mut().zip(sides) {
-        let iso = extract_iso_crv(nl, at, dir).ok()?;
-        let pts: Vec<Vec3> = iso.cpts().iter().map(point_of).collect::<Option<_>>()?;
-        let first = *pts.first()?;
-        let size = pts.iter().fold(0.0_f64, |m, p| {
-            m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
-        });
-        *flat = pts.iter().all(|p| p.dist(first) <= 1e-9 * (1.0 + size));
-    }
-    Some(out)
+    let _ = patch_box(nl)?;
+    let (nu, nv) = (nl.n(), nl.m());
+    let side_tol = |i: usize, j: usize| -> Option<f64> {
+        let p = point_of(&nl.cpt(i, j).ok()?)?;
+        let scale = p.x.abs().max(p.y.abs()).max(p.z.abs());
+        Some(1e-9 + 4.0 * f64::EPSILON * scale)
+    };
+    Some([
+        nl.clamped_collapsed_side(NetSide::VMin, None, side_tol(0, 0)?)
+            .is_some(),
+        nl.clamped_collapsed_side(NetSide::VMax, None, side_tol(0, nv)?)
+            .is_some(),
+        nl.clamped_collapsed_side(NetSide::UMin, None, side_tol(0, 0)?)
+            .is_some(),
+        nl.clamped_collapsed_side(NetSide::UMax, None, side_tol(nu, 0)?)
+            .is_some(),
+    ])
 }
 
 /// How far outside a parameter range of a box a parameter is still inside it, as
@@ -750,9 +840,17 @@ fn boundary_of(
         (Direction::V, u0, [u0, v0], [u0, v1]),
         (Direction::V, u1, [u1, v0], [u1, v1]),
     ];
+    // The edge's ends: its curve's own where the interval reaches them.
+    let end = |t: f64, knot: Option<&f64>, own: Option<&CPoint>| {
+        if knot == Some(&t) {
+            point_of(own?)
+        } else {
+            edge.derivs(t, Side::Left, 0).ok()?.first().copied()
+        }
+    };
     let (e0, e1) = (
-        point_of(edge.cpts().first()?)?,
-        point_of(edge.cpts().last()?)?,
+        end(t0, edge.knots().first(), edge.cpts().first())?,
+        end(t1, edge.knots().last(), edge.cpts().last())?,
     );
     let mut best: Option<BoundaryIso> = None;
     for (side, (dir, at, a, b)) in sides.into_iter().enumerate() {
@@ -781,7 +879,8 @@ fn boundary_of(
             };
             // The straight line at the edge's own pace where it is proved; failing that (an edge
             // that lies on the boundary at a pace of its own is far from it at equal parameter),
-            // the line along the boundary with the pace the edge has ([`reparametrised`]).
+            // the line along the boundary with the pace the edge has ([`reparametrised`], and
+            // [`mobius`] for a rational one).
             let line = proved.filter(|g| *g <= cap).map(|gap| {
                 let (from, to) = if reversed { (b, a) } else { (a, b) };
                 (
@@ -794,7 +893,14 @@ fn boundary_of(
             });
             let found = line.or_else(|| {
                 if edge.is_rational() || iso.is_rational() {
-                    return None;
+                    // A polynomial one against a rational one has no proof here.
+                    return (edge.is_rational() && iso.is_rational())
+                        .then(|| -> Option<(f64, Curve2)> {
+                            let natural = [[u0, u1], [v0, v1]];
+                            let held = (dir, at, pace_across(nl, dir, at)?);
+                            rational_along(&edge, &iso, reversed, [t0, t1], held, natural)
+                        })
+                        .flatten();
                 }
                 // Asked at the policy's own cap whatever the caller's, so one answer serves every
                 // ask of the edge; the caller's cap is applied to it below.
@@ -827,6 +933,119 @@ fn boundary_of(
     best
 }
 
+/// The pcurve of a rational edge along the boundary curve `iso` (the parameter of the other
+/// direction than `dir` held at `at`, across which the patch moves at most `across` mm a unit) at
+/// the edge's own pace, and its proved gap: a rational spline of degree 1 ([`mobius`]). A rim held
+/// as a circle on a face whose net writes the circle as arcs (#33440).
+///
+/// Claim: the gap bounds the edge's distance from the lift of the pcurve *as stored*, its numbers
+/// taken as the real numbers they are.
+///
+/// Proof. [`mobius`] bounds the edge against the lift of the map through its own breaks `x_k`,
+/// `at` held exactly. A stored point is `h / w_k` with `h` a double near `x_k w_k`, off `x_k` by
+/// `ε_k = |x_k w_k - h| / w_k`. The numerator is the remainder of a rounded product, a double (but
+/// for an underflow, allowed for by four subnormal steps), so one fused multiply-add gives it
+/// exactly and the quotient rounds once. The pcurve's weights are positive, so at every parameter
+/// each coordinate is a convex combination of its stored values, off the intended one by at most
+/// the largest `ε_k` of that coordinate. The boundary moves at most [`Mobius`]' `pace` a unit of
+/// its parameter and the patch at most `across` a unit of the other, so the lift moves by at most
+/// `ε pace + ε' across`, `ε` and `ε'` the largest of the running and of the held coordinate. The
+/// sum is rounded up by `γ₈`. The term is nothing on knots near zero (1e-13 mm) and what counts on
+/// knots far from zero against their spacing (1e-6 mm at 1e6 with a span of 0.01 and 0.3 m).
+fn rational_along(
+    edge: &NlCurve,
+    iso: &NlCurve,
+    reversed: bool,
+    interval: [f64; 2],
+    (dir, at, across): (Direction, f64, f64),
+    [ru, rv]: [[f64; 2]; 2],
+) -> Option<(f64, Curve2)> {
+    let m = mobius(edge, iso, reversed, interval)?;
+    // `x` times the weight `w`, as the double that divided by `w` is `x` again where there is
+    // one, else inside the patch's range: a rounded product may land a unit past the patch.
+    let weighted = |x: f64, w: f64, [lo, hi]: [f64; 2]| {
+        let h = x * w;
+        let near = [h, next_down(h), next_up(h)];
+        let found = near.into_iter().find(|h| h / w == x);
+        found
+            .or_else(|| near.into_iter().find(|h| h / w >= lo && h / w <= hi))
+            .unwrap_or(h)
+    };
+    let off = |x: f64, h: f64, w: f64| {
+        if x == 0.0 && h == 0.0 {
+            0.0
+        } else {
+            (x.mul_add(w, -h).abs() + 4.0 * f64::from_bits(1)) / w
+        }
+    };
+    let (mut off_run, mut off_held) = (0.0_f64, 0.0_f64);
+    let mut homogeneous = Vec::new();
+    for (g, w) in m.iso.iter().zip(&m.weights) {
+        let (run_range, held_range) = if dir == Direction::U {
+            (ru, rv)
+        } else {
+            (rv, ru)
+        };
+        let (run, held) = (weighted(*g, *w, run_range), weighted(at, *w, held_range));
+        off_run = off_run.max(off(*g, run, *w));
+        off_held = off_held.max(off(at, held, *w));
+        homogeneous.push(if dir == Direction::U {
+            [run, held, *w]
+        } else {
+            [held, run, *w]
+        });
+    }
+    let gap = (m.gap + off_run * m.pace + off_held * across) * (1.0 + gamma(8));
+    // What the B-rep record takes of a pcurve (`cad_values::brep`): weights of 1e-12 or more, and
+    // no number past 1e12. Two curves whose weights run apart by more than that have no pcurve
+    // here, as one whose gap is too large.
+    let fits = homogeneous
+        .iter()
+        .all(|q| q[2] >= 1e-12 && q.iter().all(|x| x.abs() <= 1e12));
+    if !(gap.is_finite() && fits) {
+        return None;
+    }
+    let mut knots = vec![*m.params.first()?];
+    knots.extend(&m.params);
+    knots.push(*m.params.last()?);
+    Some((gap, Curve2::RationalSpline { knots, homogeneous }))
+}
+
+/// The most (mm) the clamped patch `nl` moves per unit of the parameter that is held at its end
+/// `at` along the side running in `dir`, in the knot span at that end.
+///
+/// With the running parameter fixed the patch is a rational B-spline of degree `q` in the held
+/// one, `C = Σ N_j w_j P_j / D`: each `P_j` in the hull of the net, each `w_j` within its weights
+/// `[w_min, w_max]`. Then `C' = Σ N_j' w_j (P_j - C) / D`, `D ≥ w_min`, and by the derivative
+/// formula of B-splines `Σ |N_j'| ≤ 2 q / g`, `g` the width of the span the parameter is in. No
+/// two points of the hull are farther apart than twice the farthest of the net from its first, so
+/// `|C'| ≤ 2 q (w_max / w_min) 2 R / g`, rounded up.
+fn pace_across(nl: &NlSurface, dir: Direction, at: f64) -> Option<f64> {
+    let (p, q) = nl.degrees();
+    let (degree, knots) = if dir == Direction::U {
+        (q, nl.v_knots())
+    } else {
+        (p, nl.u_knots())
+    };
+    let width = knots
+        .iter()
+        .map(|k| (k - at).abs())
+        .filter(|g| *g > 0.0)
+        .fold(f64::INFINITY, f64::min);
+    let first = point_of(&nl.cpt(0, 0).ok()?)?;
+    let (mut reach, mut least, mut most) = (0.0_f64, f64::INFINITY, 0.0_f64);
+    for i in 0..=nl.n() {
+        for j in 0..=nl.m() {
+            let c = nl.cpt(i, j).ok()?;
+            let (at, w) = (point_of(&c)?, if c.w == NOW { 1.0 } else { c.w });
+            reach = reach.max(norm_up(at.x - first.x, at.y - first.y, at.z - first.z)?);
+            (least, most) = (least.min(w), most.max(w));
+        }
+    }
+    let pace = 4.0 * degree as f64 * (most / least) * reach / width * (1.0 + gamma(16));
+    pace.is_finite().then_some(pace)
+}
+
 /// A curve whose weights are all exactly 1 as the polynomial curve it is (the weighted
 /// coordinates are the coordinates, so nothing is computed): the boundary of a rational patch
 /// along a direction in which it is not rational is such a curve.
@@ -855,8 +1074,9 @@ fn point_of(p: &CPoint) -> Option<Vec3> {
 }
 
 /// The edge's curve as a polynomial NLib curve over exactly `[t0, t1]`, and the most (mm) that
-/// forming it moved it. `None` for any record but a line or a B-spline that covers `[t0, t1]`
-/// as its whole domain.
+/// forming it moved it. `None` for any record but a line, a B-spline that covers `[t0, t1]` as
+/// its whole domain, or a rational one that covers `[t0, t1]`, given whole (its domain may be
+/// longer: a part arc on its circle's form).
 ///
 /// Claim: the formed curve is within `moved` of the record at every parameter of `[t0, t1]`.
 ///
@@ -879,7 +1099,10 @@ fn edge_form(curve: &Curve, [t0, t1]: [f64; 2]) -> Option<(NlCurve, f64)> {
             return None;
         }
         let degree = knots.len().checked_sub(homogeneous.len() + 1)?;
-        if degree == 0 || knots.first() != Some(&t0) || knots.last() != Some(&t1) {
+        // An arc's form may run past the arc (it stands on the quarter grid of its circle).
+        let covers =
+            knots.first().is_some_and(|a| *a <= t0) && knots.last().is_some_and(|b| *b >= t1);
+        if degree == 0 || !covers {
             return None;
         }
         let pw = homogeneous
@@ -1214,8 +1437,9 @@ fn each_pcurve(
     tolerance: f64,
 ) -> Result<Vec<Vec<Result<Curve2>>>> {
     super::check::surface(surface_record).map_err(|e| Error::Invalid(e.to_string()))?;
-    // A seam edge used twice is worked out once.
-    let mut done: Vec<(u32, Result<Curve2>)> = Vec::new();
+    // A seam edge used twice is worked out once: each edge's use worked out so far, by edge (a
+    // perforated plate's face has an edge or more for every hole).
+    let mut done: HashMap<u32, Result<Curve2>> = HashMap::new();
     let mut out = Vec::new();
     for (w, l) in loops.iter().enumerate() {
         let mut pcs = Vec::new();
@@ -1234,7 +1458,7 @@ fn each_pcurve(
                     .map_err(|e| Error::Invalid(format!("loop {w} use {i}: {e}")))?));
                 continue;
             }
-            if let Some((_, pc)) = done.iter().find(|(e, _)| *e == u.edge) {
+            if let Some(pc) = done.get(&u.edge) {
                 pcs.push(pc.clone());
                 continue;
             }
@@ -1264,7 +1488,7 @@ fn each_pcurve(
             if let Err(e @ (Error::Invalid(_) | Error::TooLarge(_))) = pc {
                 return Err(e);
             }
-            done.push((u.edge, pc.clone()));
+            done.insert(u.edge, pc.clone());
             pcs.push(pc);
         }
         out.push(pcs);
@@ -1272,14 +1496,44 @@ fn each_pcurve(
     Ok(out)
 }
 
-/// A producer's own pcurve on the use's interval (within 10⁻⁹ of its magnitude, the schema's
-/// slack for a linear remap's rounding). Its structure is checked by the caller, as a record.
+/// Whether a pcurve on `[a, b]` is on its edge's interval `[t0, t1]`: within 10⁻⁹ of its
+/// magnitude, the schema's slack for a linear remap's rounding.
+#[must_use]
+pub fn on_edge_interval([a, b]: [f64; 2], [t0, t1]: [f64; 2]) -> bool {
+    let slack = 1e-9 * t0.abs().max(t1.abs()).max(1.0);
+    (a - t0).abs() <= slack && (b - t1).abs() <= slack
+}
+
+/// How many times `tolerance` the pcurve `made` on `surface` runs from `edge` at the same
+/// parameter, at the most, from samples in every knot span: a pcurve can lie on its edge and still
+/// run ahead of it in one short span. Infinite where neither can be evaluated.
+#[must_use]
+pub fn widest_gap(surface: &SurfaceEval, edge: &CurveEval, made: &Curve2, tolerance: f64) -> f64 {
+    const STEPS: i32 = 8;
+    let (Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. }) = made;
+    let gap = |t: f64| {
+        let on = surface.point(eval(made, t)?)?;
+        Some((edge.point(t)? - on).length())
+    };
+    let widest = knots
+        .iter()
+        .zip(knots.iter().skip(1))
+        .filter(|(a, b)| a < b)
+        .flat_map(|(&a, &b)| {
+            (0..=STEPS).map(move |i| a + (b - a) * (f64::from(i) / f64::from(STEPS)))
+        })
+        .filter_map(gap)
+        .reduce(f64::max);
+    widest.map_or(f64::INFINITY, |gap| gap / tolerance.max(f64::MIN_POSITIVE))
+}
+
+/// A producer's own pcurve on the use's interval ([`on_edge_interval`]). Its structure is checked by
+/// the caller, as a record.
 fn own_pcurve(c: &Curve2, [t0, t1]: [f64; 2]) -> Result<Curve2> {
     let [a, b] = c
         .interval()
         .ok_or_else(|| Error::Invalid("given pcurve: no interval".into()))?;
-    let slack = 1e-9 * t0.abs().max(t1.abs()).max(1.0);
-    if (a - t0).abs() > slack || (b - t1).abs() > slack {
+    if !on_edge_interval([a, b], [t0, t1]) {
         return Err(Error::Invalid(format!(
             "given pcurve on [{a}, {b}], its edge on [{t0}, {t1}]"
         )));
@@ -2081,6 +2335,156 @@ fn move_by(c: &mut Curve2, d: usize, by: f64) {
     }
 }
 
+/// Prove that the entire lifted span from the trim's end to `at` stays within
+/// `reach` of its lift at `at`. Undecidable enclosures are refused.
+#[must_use]
+pub fn trim_overhang_within(
+    trim: &Curve2,
+    surface: &Surface,
+    first: bool,
+    at: f64,
+    reach: f64,
+) -> bool {
+    overhang_bound(trim, surface, first, at).is_some_and(|b| b.is_finite() && b <= reach)
+}
+
+fn overhang_bound(trim: &Curve2, surface: &Surface, first: bool, at: f64) -> Option<f64> {
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::blend::fillet_section::station::Nurbs as Net;
+    use crate::geom::nurbs_enclosure::nurbs_partials_over_box;
+    use crate::nurbs::curve_enclosure::{curve_control_box, curve_derivs_over_centred, NurbsCurve};
+
+    let (u, pw): (_, Vec<f64>) = match trim {
+        Curve2::Spline { knots, points } => (
+            knots,
+            points.iter().flat_map(|&[x, y]| [x, y, 0.0, 1.0]).collect(),
+        ),
+        Curve2::RationalSpline { knots, homogeneous } => {
+            if homogeneous
+                .iter()
+                .any(|&[_, _, w]| !w.is_finite() || w <= 0.0)
+            {
+                return None;
+            }
+            (
+                knots,
+                homogeneous
+                    .iter()
+                    .flat_map(|&[x, y, w]| [x, y, 0.0, w])
+                    .collect(),
+            )
+        }
+    };
+    let n = pw.len() / 4;
+    let p = u.len().checked_sub(n.checked_add(1)?)?;
+    let (&lo, &hi) = (u.get(p)?, u.get(n)?);
+    if !at.is_finite() || at < lo || at > hi {
+        return None;
+    }
+    let end = if first { lo } else { hi };
+    let curve = NurbsCurve {
+        p,
+        n,
+        u: u.clone(),
+        pw,
+    };
+    // Restricted positive-weight controls enclose excursions between coincident ends.
+    let span = curve_control_box(&curve, Ivl::new(end.min(at), end.max(at)))?;
+    let anchor = curve_derivs_over_centred(&curve, Ivl::from(at), 0, None).ok()?;
+    let (b, a) = (&span, anchor.first()?);
+    let magnitude = |x: Ivl| Ivl::from(x.lo.abs().max(x.hi.abs()));
+    let du = magnitude(b.x - a.x);
+    let dv = magnitude(b.y - a.y);
+    let norm = |v: Vec3| {
+        let x = Ivl::from(v.x);
+        let y = Ivl::from(v.y);
+        let z = Ivl::from(v.z);
+        Ivl::new(0.0, (x.square() + y.square() + z.square()).hi).sqrt()
+    };
+    let evaluator = SurfaceEval::new(surface).ok()?;
+    let (bu, bv) = match &evaluator {
+        SurfaceEval::Eval(EvalSurface::Plane { du, dv, .. }, _) => (norm(*du), norm(*dv)),
+        SurfaceEval::Cylinder { axes, radius } => (
+            Ivl::from(radius.abs()) * (norm(axes.x) + norm(axes.y)),
+            norm(axes.z),
+        ),
+        SurfaceEval::Cone {
+            axes,
+            radius_at_origin,
+            slope,
+        } => {
+            let r = magnitude(Ivl::from(*radius_at_origin) + Ivl::from(*slope) * b.y);
+            let radial = norm(axes.x) + norm(axes.y);
+            (r * radial, norm(axes.z) + Ivl::from(slope.abs()) * radial)
+        }
+        SurfaceEval::Sphere { axes, radius } => {
+            let r = Ivl::from(radius.abs());
+            let radial = norm(axes.x) + norm(axes.y);
+            (r * radial, r * (radial + norm(axes.z)))
+        }
+        SurfaceEval::Torus {
+            axes, major, minor, ..
+        } => {
+            let radial = norm(axes.x) + norm(axes.y);
+            (
+                (Ivl::from(major.abs()) + Ivl::from(minor.abs())) * radial,
+                Ivl::from(minor.abs()) * (radial + norm(axes.z)),
+            )
+        }
+        SurfaceEval::Eval(EvalSurface::Nurbs(n), _) => {
+            let [p, q] = n.degree();
+            let [nu, nv] = n.count();
+            let [u, v] = n.knots();
+            let mut pw = Vec::new();
+            for i in 0..nu {
+                for j in 0..nv {
+                    pw.extend(*n.ctrl().get(j.checked_mul(nu)?.checked_add(i)?)?);
+                }
+            }
+            let net = Net {
+                p,
+                q,
+                nu,
+                nv,
+                u: u.clone(),
+                v: v.clone(),
+                pw,
+            };
+            // A trim along the patch's boundary has its box past the boundary knot by the
+            // interval arithmetic's own outward rounding. `du` and `dv` keep the whole box.
+            let [u0, u1] = within_knots(b.x, &net.u, p, nu)?;
+            let [v0, v1] = within_knots(b.y, &net.v, q, nv)?;
+            let d = nurbs_partials_over_box(&net, u0, u1, v0, v1, 1, 0).ok()?;
+            let bound = |v: crate::blend::fillet_section::series::V3<Ivl>| {
+                let x = magnitude(v.x);
+                let y = magnitude(v.y);
+                let z = magnitude(v.z);
+                Ivl::new(0.0, (x.square() + y.square() + z.square()).hi).sqrt()
+            };
+            (bound(d.at(1, 0)), bound(d.at(0, 1)))
+        }
+        SurfaceEval::Eval(..) => return None,
+    };
+    // Integrate the two partial bounds along the straight segment in the UV box.
+    Some((du * bu + dv * bv).hi)
+}
+
+/// `x` cut to the parameter range of `knots` (degree `p`, `n` control points), where it
+/// runs past an end by no more than the rounding of that end; `None` where it runs farther.
+fn within_knots(
+    x: crate::blend::fillet_section::interval::Ivl,
+    knots: &[f64],
+    p: usize,
+    n: usize,
+) -> Option<[f64; 2]> {
+    let (&lo, &hi) = (knots.get(p)?, knots.get(n)?);
+    let rounding = |knot: f64| 1e-12 * (1.0 + knot.abs());
+    if !(lo <= hi && x.lo >= lo - rounding(lo) && x.hi <= hi + rounding(hi)) {
+        return None;
+    }
+    Some([x.lo.max(lo).min(hi), x.hi.max(lo).min(hi)])
+}
+
 /// The point of pcurve `c` at `t` (`None` outside its interval or for a malformed record).
 pub fn eval(c: &Curve2, t: f64) -> Option<[f64; 2]> {
     let (knots, h): (&[f64], Vec<[f64; 3]>) = match c {
@@ -2112,15 +2516,15 @@ pub fn eval_d1(c: &Curve2, t: f64) -> Option<([f64; 2], [f64; 2])> {
     let p = knots.len().checked_sub(count + 1)?;
     // Outside its interval, past the rounding `eval` allows at its ends, it has no point.
     find_span(knots, p, count, t)?;
-    let (first, ders) = super::plan::basis::basis_derivatives(knots, p, count, t, 1)?;
+    let (first, [values, slopes]) =
+        super::plan::basis::basis_derivatives_array::<2>(knots, p, count, t, 1)?;
     // The homogeneous point and its derivative, then the quotient rule: C' = (A' − w′C) / w.
     let (mut a, mut d) = ([0.0; 3], [0.0; 3]);
-    for (j, n) in ders.iter().enumerate() {
+    for (j, (&n0, &n1)) in values.iter().zip(&slopes).take(p + 1).enumerate() {
         let q = match c {
             Curve2::Spline { points, .. } => points.get(first + j).map(|&[u, v]| [u, v, 1.0])?,
             Curve2::RationalSpline { homogeneous, .. } => *homogeneous.get(first + j)?,
         };
-        let (n0, n1) = (*n.first()?, n.get(1).copied().unwrap_or(0.0));
         for ((ak, dk), qk) in a.iter_mut().zip(d.iter_mut()).zip(q) {
             *ak += n0 * qk;
             *dk += n1 * qk;
@@ -2207,173 +2611,27 @@ fn basis(knots: &[f64], p: usize, span: usize, t: f64) -> Option<Vec<f64>> {
     Some(n)
 }
 
-/// Rounding allowed at the ends of a knot domain, in units of `f64::EPSILON` times its size.
-const DOMAIN_ROUNDING: f64 = 8.0;
-/// Most knots a cut takes. A record spline of `131_072` controls has at most degree 16, so at
-/// most `131_089` knots; `262_144` covers that.
-const MAX_KNOTS: usize = 1 << 18;
+/// Most knots a cut takes (the neutral `solidcore-nurbs`' bound, which its cut checks).
+use solidcore_nurbs::knot_cut::MAX_KNOTS;
 
-/// The knot span of `u` for degree `p` and `n` control points: the last non-empty span in
-/// `[p, n − 1]` that starts at or before `u` (`None` outside the domain, past rounding).
-pub(crate) fn find_span(knots: &[f64], p: usize, n: usize, u: f64) -> Option<usize> {
-    if n <= p || knots.len() != n + p + 1 || !u.is_finite() {
-        return None;
+/// The knot span of a parameter (moved to the neutral `solidcore-nurbs`, re-exported here).
+pub(crate) use solidcore_nurbs::find_span;
+
+/// Boehm insertion and the exact cut (moved to the neutral `solidcore-nurbs`, re-exported here).
+pub(crate) use solidcore_nurbs::knot_cut::insert_guide_knot;
+#[cfg(test)]
+use solidcore_nurbs::knot_cut::insert_knot;
+pub use solidcore_nurbs::knot_cut::{drop_unsupported_knots, segment};
+use solidcore_nurbs::knot_cut::{segment_data, SegmentError};
+
+/// The kernel's error for a cut refusal of `operation`.
+fn into_solid(error: SegmentError, operation: &'static str) -> SolidError {
+    use solidcore_nurbs::knot_cut::Kind;
+    match error.kernel_reason() {
+        (Kind::InvalidInput, reason) => SolidError::invalid_input(operation, reason),
+        (Kind::PortInvariant, reason) => SolidError::port_invariant(operation, reason),
+        (Kind::Unsupported, reason) => SolidError::Unsupported { operation, reason },
     }
-    let (lo, hi) = (*knots.get(p)?, *knots.get(n)?);
-    let slack = DOMAIN_ROUNDING * f64::EPSILON * lo.abs().max(hi.abs()).max(1.0);
-    if u < lo - slack || u > hi + slack {
-        return None;
-    }
-    let u = u.max(lo).min(hi);
-    let mut k = if u >= hi {
-        n - 1
-    } else {
-        let below = knots.get(p..n)?.partition_point(|&x| x <= u);
-        p + below.checked_sub(1)?
-    };
-    #[allow(clippy::neg_cmp_op_on_partial_ord)] // a NaN knot ends no span, as `<` refuses it
-    while k > p && !(knots.get(k)? < knots.get(k + 1)?) {
-        k -= 1;
-    }
-    Some(k)
-}
-
-/// A typed cut failure shared by the legacy text API and the kernel restart.
-#[derive(Debug, thiserror::Error)]
-enum SegmentError {
-    #[error("{0}")]
-    Input(&'static str),
-    #[error("{0}")]
-    Invariant(&'static str),
-    #[error("too many knots")]
-    TooManyKnots,
-    #[error("[{a}, {b}] is not a piece of the domain [{lo}, {hi}]")]
-    Interval { a: f64, b: f64, lo: f64, hi: f64 },
-    #[error("knot {0} is outside the domain")]
-    Knot(f64),
-}
-
-impl SegmentError {
-    fn into_solid(self, operation: &'static str) -> SolidError {
-        match self {
-            Self::Input(reason) => SolidError::invalid_input(operation, reason),
-            Self::Invariant(reason) => SolidError::port_invariant(operation, reason),
-            Self::TooManyKnots => SolidError::Unsupported {
-                operation,
-                reason: "too many knots",
-            },
-            Self::Interval { .. } => {
-                SolidError::invalid_input(operation, "segment interval outside the spline domain")
-            }
-            Self::Knot(_) => SolidError::invalid_input(operation, "knot outside the spline domain"),
-        }
-    }
-}
-
-/// One Boehm insertion of `u` into a B-spline of degree `p` with homogeneous control points.
-fn insert_knot(
-    p: usize,
-    knots: &[f64],
-    ctrl: &[[f64; 4]],
-    u: f64,
-) -> std::result::Result<(Vec<f64>, Vec<[f64; 4]>), SegmentError> {
-    insert_knot_with(p, knots, ctrl, u, |lo, u, hi| {
-        let alpha = (u - lo) / (hi - lo);
-        (alpha, 1.0 - alpha)
-    })
-}
-
-/// Boehm insertion with separate knot differences for both blend factors.
-/// This retains the small factor beside a large homogeneous weight.
-pub(crate) fn insert_guide_knot(
-    p: usize,
-    knots: &[f64],
-    ctrl: &[[f64; 4]],
-    u: f64,
-) -> std::result::Result<(Vec<f64>, Vec<[f64; 4]>), String> {
-    insert_knot_with(p, knots, ctrl, u, guide_factors).map_err(|error| error.to_string())
-}
-
-fn guide_factors(lo: f64, u: f64, hi: f64) -> (f64, f64) {
-    let span = hi - lo;
-    ((u - lo) / span, (hi - u) / span)
-}
-
-fn insert_knot_with(
-    p: usize,
-    knots: &[f64],
-    ctrl: &[[f64; 4]],
-    u: f64,
-    factors: impl Fn(f64, f64, f64) -> (f64, f64),
-) -> std::result::Result<(Vec<f64>, Vec<[f64; 4]>), SegmentError> {
-    let n = ctrl.len();
-    if n <= p || knots.len() != n + p + 1 {
-        return Err(SegmentError::Input(
-            "knot and control point counts do not match the degree",
-        ));
-    }
-    if knots.len() >= MAX_KNOTS {
-        return Err(SegmentError::TooManyKnots);
-    }
-    if knots.iter().any(|k| !k.is_finite())
-        || knots.windows(2).any(|w| matches!(w, [a, b] if b < a))
-    {
-        return Err(SegmentError::Input("knots must be finite and not decrease"));
-    }
-    let k = find_span(knots, p, n, u).ok_or(SegmentError::Knot(u))?;
-    let kn = |i: usize| knots.get(i).copied().unwrap_or(0.0);
-    let pt = |i: usize| ctrl.get(i).copied().unwrap_or([0.0; 4]);
-    let mut q = Vec::new();
-    for i in 0..=n {
-        q.push(if i + p <= k {
-            pt(i)
-        } else if i > k {
-            pt(i - 1)
-        } else {
-            let (lo, hi) = (kn(i), kn(i + p));
-            let (alpha, beta) = if hi > lo {
-                factors(lo, u, hi)
-            } else {
-                (1.0, 0.0)
-            };
-            let mut r = [0.0; 4];
-            for ((r, x), y) in r.iter_mut().zip(pt(i)).zip(pt(i - 1)) {
-                *r = x * alpha + y * beta;
-            }
-            r
-        });
-    }
-    let mut nk: Vec<f64> = knots.iter().take(k + 1).copied().collect();
-    nk.push(u);
-    nk.extend(knots.iter().skip(k + 1));
-    Ok((nk, q))
-}
-
-/// The piece of a B-spline (degree `p`, knots, homogeneous control points) on `[a, b]`, a
-/// sub-interval of its domain, as a clamped B-spline whose domain is exactly `[a, b]`: Boehm
-/// insertion of `a` and `b` until each has multiplicity `p` (NURBS Book §5.3), then the knots and
-/// control points between them.
-///
-/// # Errors
-/// Counts that do not match the degree, an interval outside the domain, or too many knots.
-pub fn segment(
-    p: usize,
-    knots: &[f64],
-    ctrl: &[[f64; 4]],
-    a: f64,
-    b: f64,
-) -> std::result::Result<(Vec<f64>, Vec<[f64; 4]>), String> {
-    segment_data(p, knots, ctrl, a, b).map_err(|e| e.to_string())
-}
-
-fn segment_data(
-    p: usize,
-    knots: &[f64],
-    ctrl: &[[f64; 4]],
-    a: f64,
-    b: f64,
-) -> std::result::Result<(Vec<f64>, Vec<[f64; 4]>), SegmentError> {
-    segment_data_with(p, knots, ctrl, a, b, insert_knot)
 }
 
 /// Exact authored tensor-row restriction using separate knot-difference factors.
@@ -2385,72 +2643,8 @@ pub(crate) fn segment_guide(
     a: f64,
     b: f64,
 ) -> crate::Result<(Vec<f64>, Vec<[f64; 4]>)> {
-    segment_data_with(p, knots, ctrl, a, b, |p, knots, ctrl, t| {
-        insert_knot_with(p, knots, ctrl, t, guide_factors)
-    })
-    .map_err(|error| error.into_solid("eval::pcurve::segment_guide"))
-}
-
-fn segment_data_with(
-    p: usize,
-    knots: &[f64],
-    ctrl: &[[f64; 4]],
-    a: f64,
-    b: f64,
-    insert: impl Fn(
-        usize,
-        &[f64],
-        &[[f64; 4]],
-        f64,
-    ) -> std::result::Result<(Vec<f64>, Vec<[f64; 4]>), SegmentError>,
-) -> std::result::Result<(Vec<f64>, Vec<[f64; 4]>), SegmentError> {
-    let n = ctrl.len();
-    if n <= p || knots.len() != n + p + 1 {
-        return Err(SegmentError::Input(
-            "knot and control point counts do not match the degree",
-        ));
-    }
-    let (lo, hi) = (
-        knots.get(p).copied().unwrap_or(f64::NAN),
-        knots.get(n).copied().unwrap_or(f64::NAN),
-    );
-    if !(lo <= a && a < b && b <= hi) {
-        return Err(SegmentError::Interval { a, b, lo, hi });
-    }
-    let (mut k, mut c) = (knots.to_vec(), ctrl.to_vec());
-    for t in [a, b] {
-        for _ in 0..p {
-            if k.iter().filter(|&&x| x == t).count() >= p {
-                break;
-            }
-            (k, c) = insert(p, &k, &c, t)?;
-        }
-    }
-    let j0 = k
-        .iter()
-        .rposition(|&x| x == a)
-        .filter(|&j| j >= p)
-        .ok_or(SegmentError::Invariant("segment start"))?;
-    let j1 = k
-        .iter()
-        .position(|&x| x == b)
-        .filter(|&j| j > j0)
-        .ok_or(SegmentError::Invariant("segment end"))?;
-    let points = c
-        .get(j0 - p..j1)
-        .ok_or(SegmentError::Invariant("segment control points"))?
-        .to_vec();
-    let inner = k
-        .get(j0 + 1..j1)
-        .ok_or(SegmentError::Invariant("segment knots"))?;
-    let mut out = Vec::new();
-    out.extend(std::iter::repeat_n(a, p + 1));
-    out.extend_from_slice(inner);
-    out.extend(std::iter::repeat_n(b, p + 1));
-    if out.len() != points.len() + p + 1 {
-        return Err(SegmentError::Invariant("segment counts"));
-    }
-    Ok((out, points))
+    solidcore_nurbs::knot_cut::segment_guide_data(p, knots, ctrl, a, b)
+        .map_err(|error| into_solid(error, "eval::pcurve::segment_guide"))
 }
 
 /// Start a closed spline or polyline at `start` inside its natural domain `[a, b]`.
@@ -2521,9 +2715,9 @@ pub fn restart_curve(curve: &Curve, start: f64) -> crate::Result<Curve> {
         return Err(invalid("spline restart outside the open domain"));
     }
     let (mut tail_knots, mut tail) =
-        segment_data(p, &knots, &ctrl, start, b).map_err(|e| e.into_solid(OP))?;
+        segment_data(p, &knots, &ctrl, start, b).map_err(|e| into_solid(e, OP))?;
     let (head_knots, head) =
-        segment_data(p, &knots, &ctrl, a, start).map_err(|e| e.into_solid(OP))?;
+        segment_data(p, &knots, &ctrl, a, start).map_err(|e| into_solid(e, OP))?;
     let &[tx, ty, tz, tw] = tail
         .last()
         .ok_or_else(|| SolidError::port_invariant(OP, "spline seam end"))?;
@@ -2540,7 +2734,7 @@ pub fn restart_curve(curve: &Curve, start: f64) -> crate::Result<Curve> {
     // positive w preserves that enclosure; outward rounding of the two divisions
     // therefore encloses p. Compare each coordinate
     // separately: neither model tolerances nor another axis can widen this bound.
-    let up = crate::geom::certified::next_up;
+    let up = next_up;
     let down = |x: f64| -up(-x);
     let enclosure = |x: f64, w: f64| [down(down(x) / w), up(up(x) / w)];
     for (t, h) in [tx, ty, tz].into_iter().zip([hx, hy, hz]) {
@@ -2585,9 +2779,17 @@ mod tests;
 /// Moves the end knots of a clamped knot vector onto `interval`'s ends when both lie within
 /// `rounding` of them and are not already there: a trim built over an edge whose parameter
 /// range starts a rounding error off the record's (`5.6e-17` where the record says `0`) then
-/// covers the interval exactly. Every knot equal to the first (last) moves with it. Returns
-/// whether a knot moved; a vector or interval that is not ascending is left alone.
-pub fn snap_end_knots(knots: &mut [f64], interval: [f64; 2], rounding: f64) -> bool {
+/// covers the interval exactly. Every knot equal to the first (last) moves with it, and so does
+/// one the move would leave outside the interval. Where that joins an end's run to an interior
+/// knot already on the interval's end, the run passes `degree + 1`: the basis functions left
+/// without support go with their control points ([`drop_unsupported_knots`]). Returns whether a
+/// knot moved; a vector or interval that is not ascending is left alone.
+pub fn snap_end_knots<T>(
+    knots: &mut Vec<f64>,
+    points: &mut Vec<T>,
+    interval: [f64; 2],
+    rounding: f64,
+) -> bool {
     let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
         return false;
     };
@@ -2599,12 +2801,16 @@ pub fn snap_end_knots(knots: &mut [f64], interval: [f64; 2], rounding: f64) -> b
     if !(near(first, lo) && near(last, hi)) || (first == lo && last == hi) {
         return false;
     }
+    let Some(degree) = knots.len().checked_sub(points.len() + 1) else {
+        return false;
+    };
     for knot in knots.iter_mut() {
-        if *knot == first {
+        if *knot == first || *knot < lo {
             *knot = lo;
-        } else if *knot == last {
+        } else if *knot == last || *knot > hi {
             *knot = hi;
         }
     }
+    drop_unsupported_knots(degree, knots, points);
     true
 }

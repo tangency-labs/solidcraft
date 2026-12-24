@@ -441,6 +441,7 @@ impl TabsRig {
             add: Some("Tabs"),
             menu_open_from: &|_| false,
             search_width: 120.0,
+            fold_search: false,
             buttons: vec![TabButton { id: "go", label: "Go", ready: Ok(()) }, TabButton { id: "stop", label: "Stop", ready: Err("Nothing runs") }],
             floating: false,
             underline: None,
@@ -658,5 +659,78 @@ fn split_button_parts_are_separated_without_overlap() {
             assert!(drawn.whole.contains_rect(drawn.rect));
             assert!(drawn.whole.contains_rect(split.rect));
         });
+    }
+}
+
+/// #31460: a group's name that is wider than the group is shortened with an ellipsis and drawn
+/// inside the group, with its arrow; a name that fits is drawn whole.
+#[test]
+fn a_group_name_wider_than_its_group_is_shortened_inside_the_group() {
+    let ctx = crate::test_support::context();
+    let t = Tokens::get();
+    let long = "A GROUP NAME FAR WIDER THAN ONE BUTTON";
+    let draw = |label: &'static str| {
+        solidcraft_ui_registry::clear_handles();
+        let mut one = group("G", vec![button("g.one", true)]);
+        one.label = label;
+        let row = Row {
+            groups: vec![one, group("B", vec![button("b.on", true)])],
+            labels: true,
+            small_icons: false,
+            accent: solidcraft_theme::TabAccent::for_ramp(&t, solidcraft_theme::AccentRamp::Main),
+            exit: false,
+            reveal: None,
+            more_tip: "More",
+            handles: HANDLES,
+        };
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 400.0))), ..Default::default() };
+        let output = crate::test_support::raw_frame(&ctx, input, |ui| {
+            show(ui, &row, Rect::from_min_size(pos2(0.0, 30.0), vec2(600.0, GROUP_HEIGHT + 1.0)), &mut |_| None);
+        });
+        let group_rect = solidcraft_ui_registry::rect_of(&handle(HANDLES.group, "G")).expect("the group is drawn");
+        let texts: Vec<(String, Rect)> =
+            crate::test_support::text_shapes(&output).map(|s| (s.galley.text().to_string(), s.visual_bounding_rect())).collect();
+        (group_rect, texts)
+    };
+
+    let (group_rect, texts) = draw(long);
+    assert!(!texts.iter().any(|(text, _)| text == long), "the whole name does not fit a one-button group");
+    let (name, at) = texts
+        .iter()
+        .find(|(text, _)| text.ends_with('…') && long.starts_with(text.trim_end_matches('…').trim_end()))
+        .expect("the name is drawn shortened");
+    assert!(name.chars().count() > 2, "some of the name is left: {name}");
+    assert!(at.left() >= group_rect.left() && at.right() <= group_rect.right(), "{name} at {at:?} stays inside the group {group_rect:?}");
+
+    let (group_rect, texts) = draw("FIT");
+    let (_, at) = texts.iter().find(|(text, _)| text == "FIT").expect("a name that fits is drawn whole");
+    assert!(at.left() >= group_rect.left() && at.right() <= group_rect.right());
+}
+
+/// #9083: a one-word button may be up to [`BUTTON_WORD_MAX_WIDTH`] wide. When room is short it
+/// still narrows all the way to its minimum before any button goes into a drop-down, as buttons
+/// up to [`BUTTON_MAX_WIDTH`] always did.
+#[test]
+fn a_one_word_button_narrows_to_its_minimum_before_buttons_drop() {
+    let wide = ButtonSize { width: BUTTON_WORD_MAX_WIDTH, min_width: BUTTON_MIN_WIDTH };
+    let small = ButtonSize { width: BUTTON_MIN_WIDTH, min_width: BUTTON_MIN_WIDTH };
+    let panels = [PanelSize { buttons: vec![wide, small, small], gallery: false }];
+    let minimum = panel_width(&[BUTTON_MIN_WIDTH; 3]) + PANEL_GAP;
+    let plans = fit(&panels, minimum);
+    assert_eq!(plans[0].fit, Fit::Buttons);
+    assert_eq!(plans[0].shown, 3, "all three buttons stay on the panel");
+    assert_eq!(plans[0].widths, [BUTTON_MIN_WIDTH; 3]);
+    // With room to spare it keeps its full width.
+    let roomy = fit(&panels, panel_width(&[BUTTON_WORD_MAX_WIDTH, BUTTON_MIN_WIDTH, BUTTON_MIN_WIDTH]) + PANEL_GAP);
+    assert_eq!(roomy[0].widths, [BUTTON_WORD_MAX_WIDTH, BUTTON_MIN_WIDTH, BUTTON_MIN_WIDTH]);
+}
+
+#[test]
+fn only_a_one_word_label_may_grow_past_the_wrap_width() {
+    for label in ["Interference", "Perpendicular", "Schnittansicht", "新規コンポーネント"] {
+        assert_eq!(button_max_width(label), BUTTON_WORD_MAX_WIDTH, "{label}");
+    }
+    for label in ["Finish Sketch", "Move/Copy", "Two\nLines", " Rectangular Pattern "] {
+        assert_eq!(button_max_width(label), BUTTON_MAX_WIDTH, "{label}");
     }
 }

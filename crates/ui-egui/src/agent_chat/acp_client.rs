@@ -43,13 +43,20 @@ impl Restart {
     fn stop(self, wait: bool) {
         self.cancelled.store(true, Ordering::Release);
         if wait {
-            let _ = self.worker.join();
-            if let Ok(Ok(mut proc)) = self.result.try_recv() {
-                proc.shutdown(true);
-            }
+            self.finish();
+        } else if let Some(cleanup) = crate::worker::spawn_or_run("agent restart cleanup", move || self.finish()) {
+            // Off the window thread, and quit waits for it: the worker may still be ending the old
+            // agent, or be about to hand over a new one.
+            super::process::keep_cleanup(cleanup);
         }
-        // Otherwise dropping the receiver disposes of a replacement already queued or sent
-        // later. AgentProcess::drop ends its process tree off the window thread.
+    }
+
+    /// Wait for the worker, which ends the old agent, and end the new one if it was started.
+    fn finish(self) {
+        let _ = self.worker.join();
+        if let Ok(Ok(mut proc)) = self.result.try_recv() {
+            proc.shutdown(true);
+        }
     }
 }
 
@@ -68,6 +75,10 @@ pub struct AcpBackend {
     init: Value,
     /// The system note the next session gets ([`acp::system_note`]).
     note: String,
+    /// The system note sent to the currently open ACP session (`None` before `session/new`).
+    session_note: Option<String>,
+    /// Normalized custom instructions edited after `session_note`, delivered on the next prompt.
+    pending_instructions_update: Option<String>,
     next_id: u64,
     pending: HashMap<u64, Pending>,
     session: Option<String>,
@@ -111,6 +122,8 @@ impl AcpBackend {
             bridge,
             init: Value::Null,
             note: acp::SYSTEM_NOTE.to_string(),
+            session_note: None,
+            pending_instructions_update: None,
             next_id: 0,
             pending: HashMap::new(),
             session: None,
@@ -150,6 +163,8 @@ impl AcpBackend {
         self.config_pending = None;
         self.pending.retain(|_, request| *request != Pending::SetConfig);
         let params = acp::session_new_params(&self.cwd, self.bridge.as_ref(), &self.init, &self.note, self.claude);
+        self.session_note = Some(self.note.clone());
+        self.pending_instructions_update = None;
         self.request(Pending::SessionNew, "session/new", params);
     }
 
@@ -357,7 +372,12 @@ impl ChatBackend for AcpBackend {
     fn prompt(&mut self, parts: &[PromptPart]) {
         self.calls.clear();
         if let Some(s) = self.session.clone() {
-            self.request(Pending::Prompt, "session/prompt", acp::prompt_params(&s, parts));
+            let updated = self.pending_instructions_update.take().map(|instructions| {
+                self.session_note = Some(self.note.clone());
+                acp::prepend_instructions_update(parts, &instructions)
+            });
+            let to_send = updated.as_deref().unwrap_or(parts);
+            self.request(Pending::Prompt, "session/prompt", acp::prompt_params(&s, to_send));
         }
     }
 
@@ -386,6 +406,8 @@ impl ChatBackend for AcpBackend {
         self.cancel();
         let Some(mut proc) = self.proc.take() else { return };
         self.session = None;
+        self.session_note = None;
+        self.pending_instructions_update = None;
         self.init = Value::Null;
         self.auth.clear();
         self.pending.clear();
@@ -417,6 +439,13 @@ impl ChatBackend for AcpBackend {
 
     fn set_instructions(&mut self, text: &str) {
         self.note = acp::system_note(text);
+        if let Some(session_note) = &self.session_note {
+            if *session_note != self.note {
+                self.pending_instructions_update = Some(acp::normalized_instructions(text));
+            } else {
+                self.pending_instructions_update = None;
+            }
+        }
     }
 
     fn set_allow_paths(&mut self, paths: &[std::path::PathBuf]) {
@@ -473,6 +502,26 @@ impl ChatBackend for AcpBackend {
             proc.shutdown(wait);
         }
     }
+
+    fn shutdown_async(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        let restart = self.restart.take();
+        let mut proc = self.proc.take();
+        if let Some(p) = &mut proc {
+            p.close_stdin();
+        }
+        if restart.is_none() && proc.is_none() {
+            return None;
+        }
+        // No thread to stop it on (#26214): it is stopped here, and there is nothing to wait for.
+        crate::worker::spawn_or_run("agent shutdown", move || {
+            if let Some(restart) = restart {
+                restart.stop(true);
+            }
+            if let Some(mut p) = proc {
+                p.shutdown(true);
+            }
+        })
+    }
 }
 
 impl Drop for AcpBackend {
@@ -528,15 +577,7 @@ pub fn test_agent(argv: &[String], cwd: &std::path::Path) -> Result<String, Test
 mod tests {
     use super::*;
     use crate::agent_chat::backend::StartContext;
-
-    fn alive(pid: u32) -> bool {
-        #[cfg(target_os = "linux")]
-        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            return !stat.rsplit(')').next().is_some_and(|s| s.trim_start().starts_with('Z'));
-        }
-        let Ok(pid) = i32::try_from(pid) else { return false };
-        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
-    }
+    use crate::agent_chat::process::{alive, finish_cleanups};
 
     #[test]
     fn a_new_chat_releases_the_previous_agents_helpers() {
@@ -695,14 +736,34 @@ done
                 backend.shutdown(wait);
                 assert!(backend.restart.is_none() && backend.pid().is_none());
                 if !wait {
-                    let deadline = Instant::now() + Duration::from_secs(8);
-                    while pids.iter().copied().any(alive) && Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
+                    finish_cleanups();
                 }
-                assert!(pids.iter().copied().all(|pid| !alive(pid)), "disconnect left a process alive: {pids:?}");
+                assert!(pids.iter().copied().all(|pid| !alive(pid)), "disconnect left a process alive: {pids:?}; queued={queued}, wait={wait}");
             }
         }
+    }
+
+    /// Disconnecting while the old agent is still being ended leaves that to a thread. Quitting right
+    /// after waits for it: an agent that ignores its closed input and the request to stop would
+    /// otherwise outlive the app.
+    #[test]
+    fn quitting_after_a_disconnect_during_a_restart_waits_for_the_old_agent() {
+        let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
+        let script = "trap '' TERM; echo ready; while :; do sleep 1; done";
+        let mut backend = AcpBackend::start(&["sh".into(), "-c".into(), script.into()], ctx).unwrap();
+        let old = backend.pid().unwrap();
+        // It ignores the request to stop only from here on.
+        let proc = backend.proc.as_ref().unwrap();
+        assert!(matches!(proc.from_agent.recv_timeout(Duration::from_secs(20)), Ok(FromAgent::Line(_))));
+        // The restart can't begin to end the old agent while its handle is held, however long that takes.
+        let handle = proc.handle();
+        let held = handle.hold();
+        ChatBackend::new_session(&mut backend);
+        backend.shutdown(false);
+        assert!(alive(old), "nothing has ended the old agent yet");
+        drop(held);
+        finish_cleanups();
+        assert!(!alive(old), "the old agent outlived the app");
     }
 
     #[test]
@@ -829,5 +890,51 @@ done
         backend.handle(Incoming::Reply { id: backend.next_id, result: Err((acp::AUTH_REQUIRED, "sign in".into())) }, &mut events);
         assert!(matches!(events.as_slice(), [Event::AuthRequired { .. }]), "{events:?}");
         backend.shutdown(true);
+    }
+
+    #[test]
+    fn live_instruction_edits_prepend_update_once_and_support_clear_and_revert() {
+        let dir = std::env::temp_dir().join(format!("sc-acp-live-instr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("wire.jsonl");
+        let cmd = format!("cat > \"{}\"", log.display());
+        let ctx = StartContext { cwd: dir.clone(), bridge: None, tools: None, wake: Box::new(|| {}) };
+        let mut backend = AcpBackend::start(&["sh".into(), "-c".into(), cmd], ctx).unwrap();
+        backend.set_instructions("Use M3 screws.");
+        let mut events = Vec::new();
+        backend.handle(Incoming::Reply { id: 1, result: Ok(json!({"agentInfo":{"name":"fake"}})) }, &mut events);
+        backend.handle(Incoming::Reply { id: 2, result: Ok(json!({"sessionId":"s1"})) }, &mut events);
+
+        // First prompt: no update preamble because session/new already received "Use M3 screws.".
+        backend.prompt(&[PromptPart::Text("first".into())]);
+        // Edit and revert before prompting: no preamble.
+        backend.set_instructions("Temporary draft");
+        backend.set_instructions("Use M3 screws.");
+        backend.prompt(&[PromptPart::Text("second".into())]);
+        // Edit to new instructions: next prompt gets the update preamble once.
+        backend.set_instructions("Use M4 bolts.");
+        backend.prompt(&[PromptPart::Text("third".into())]);
+        // Next prompt without further edits: no duplicate preamble.
+        backend.prompt(&[PromptPart::Text("fourth".into())]);
+        // Clearing custom instructions delivers the cleared notice once.
+        backend.set_instructions("");
+        backend.prompt(&[PromptPart::Text("fifth".into())]);
+        backend.shutdown(true);
+
+        let prompts: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|v| v["method"] == "session/prompt")
+            .filter_map(|v| v.pointer("/params/prompt/0/text").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(prompts.len(), 5, "{prompts:?}");
+        assert_eq!(prompts[0], "first");
+        assert_eq!(prompts[1], "second");
+        assert_eq!(prompts[2], format!("{}\n\nthird", acp::instructions_update_note("Use M4 bolts.")));
+        assert_eq!(prompts[3], "fourth");
+        assert_eq!(prompts[4], format!("{}\n\nfifth", acp::instructions_update_note("")));
     }
 }

@@ -95,6 +95,7 @@ use crate::error::{ignore_status, ignored, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::geom_utility::p1::line_closest_point;
 use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
 use crate::geom::tol::{approx_tol3d, is_zero};
 use crate::geom::vector2d::Point2;
@@ -104,6 +105,7 @@ use crate::intersect::point_class::{ClassGeometry, ClassObject, ClassObjectKind,
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{EFF_ZERO, EFF_ZERO_PARAM, EFF_ZERO_SQRT, PI};
+use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve::BoundingBoxRequest as CurveBoxRequest;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::{
@@ -1875,6 +1877,50 @@ impl SurfOfExtrusion {
         // all done
         Ok(surf)
     }
+}
+
+/// The one tangent ruling of two B-spline walls that are exactly extrusions of
+/// parallel sweeps and touch only along a shared end of their profiles
+/// (`tangent_end`), over the part both sweeps cover. A body read back from its
+/// record holds its swept walls this way; the general intersection can find a
+/// false crossing beside such a ruling. `None` where that is not proved, or the
+/// sweeps share no more than a point.
+///
+/// # Errors
+///
+/// Those of the profiles' evaluations and of the line's construction.
+pub(crate) fn tangent_ruling(
+    k: &Kernel,
+    a: &Surface,
+    b: &Surface,
+    approx_tol_3d: Option<f64>,
+) -> Result<Option<ExtrusionIntersection>> {
+    use crate::surface::bspline_coincide::extrusion::{tangent_end, wall};
+    let tol = approx_tol_3d.map_or(EFF_ZERO_SQRT, |t| approx_tol3d(k, t));
+    let (Some((c, ea)), Some((d, eb))) = (wall(a), wall(b)) else {
+        return Ok(None);
+    };
+    let Some([s, t]) = tangent_end(&c, ea, &d, eb, tol) else {
+        return Ok(None);
+    };
+    let p = c.evaluate_point(k, s)?;
+    let q = d.evaluate_point(k, t)?;
+    // the other sweep, in multiples of this one from `p`
+    let start = line_closest_point(p, ea, q);
+    let end = start + eb.dot(ea) / ea.dot(ea);
+    let lo = start.min(end).max(0.0);
+    let hi = start.max(end).min(1.0);
+    if (hi - lo) * ea.length() < tol {
+        return Ok(None);
+    }
+    let line = BSplineCurve::create_line_segment(3, p + lo * ea, p + hi * ea)?;
+    let mut out = ExtrusionIntersection {
+        curves_3d: vec![Curve::from(line)],
+        curve_types: vec![TsectCurveType::Tangent],
+        ..ExtrusionIntersection::default()
+    };
+    out.finish_null_outputs();
+    Ok(Some(out))
 }
 
 /// The `SmCurveOrientType` of a stored code.
@@ -4136,6 +4182,98 @@ mod tests {
         let r = a.intersect_with_surf_of_extrusion(&k, &b, None).unwrap();
         assert!(r.needs_more_intersections);
         assert!(r.curves_3d.is_empty());
+    }
+
+    /// tangency-labs/solidcraft#18488: a V-shaped degree-1 profile `(-1, 0) -> (0, 1) ->
+    /// (1, 0)` swept 2 along z, cut by the plane `z = 1 + 0.3 x + 0.2 y` (a bilinear
+    /// B-spline, so the general intersection runs). Over the profile point `(x, y)` the
+    /// plane is at that height, so the intersection is the polyline `(-1, 0, 0.7) ->
+    /// (0, 1, 1.2) -> (1, 0, 1.3)`: one component, with a corner where it crosses the
+    /// profile's knot line `u = 1`. It is one crossing curve from one end to the other,
+    /// with a point at the corner, on that line.
+    #[test]
+    fn a_corner_on_a_degree_1_knot_line_stays_one_curve() {
+        let k = k();
+        let s = swept(
+            &k,
+            &[(-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0)],
+            None,
+            Vec3::new(0.0, 0.0, 2.0),
+        );
+        let z = |x: f64, y: f64| 1.0 + 0.3 * x + 0.2 * y;
+        let plane = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(-2.0, -1.0, z(-2.0, -1.0)),
+                Vec3::new(2.0, -1.0, z(2.0, -1.0)),
+                Vec3::new(-2.0, 2.0, z(-2.0, 2.0)),
+                Vec3::new(2.0, 2.0, z(2.0, 2.0)),
+            )
+            .unwrap(),
+        );
+        let d = s.base().natural_uv_domain();
+        let od = plane.natural_uv_domain_with_nurb(&k).unwrap();
+        let tol = 1e-6;
+        let r = s
+            .global_surface_intersect(
+                &k,
+                &d,
+                IntersectTarget::Surface(&plane),
+                &od,
+                [true, true],
+                Some(tol),
+                None,
+            )
+            .unwrap();
+        assert_eq!(r.curves_3d.len(), 1, "{:?}", r.curve_types);
+        assert_eq!(r.curve_types, [TsectCurveType::Crossing]);
+        // the trace's points are Newton roots within its approximation tolerance
+        let c = &r.curves_3d[0];
+        let ivl = c.natural_interval();
+        let ends = [ivl.min(), ivl.max()].map(|t| c.evaluate_point(&k, t).unwrap());
+        let (a, b) = (Vec3::new(-1.0, 0.0, 0.7), Vec3::new(1.0, 0.0, 1.3));
+        let ends_ok = |p: Vec3, q: Vec3| ends[0].distance(p) < tol && ends[1].distance(q) < tol;
+        assert!(ends_ok(a, b) || ends_ok(b, a), "{ends:?}");
+        // a knot of the curve at the corner, where its UV curve on the extrusion is on the
+        // profile's knot line
+        let corner = Vec3::new(0.0, 1.0, 1.2);
+        let CurveKind::BSpline(bc) = c.kind() else {
+            panic!("a traced curve is a B-spline");
+        };
+        // (the nearest: the trace's steps shrink as it nears the corner, so knots before it
+        // can lie within the tolerance of it too)
+        let (at, gap) = bc
+            .knots(None)
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|t| (t, c.evaluate_point(&k, t).unwrap().distance(corner)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        assert!(gap < tol, "no curve knot at the corner: {gap:e}");
+        let uv = r.surface1_uv_curves[0]
+            .as_ref()
+            .unwrap()
+            .evaluate_point(&k, at)
+            .unwrap();
+        assert_eq!(uv.x, 1.0, "{uv:?}");
+        // the sweep is 2 long over v in [0, 1]: the corner's height 1.2 is v = 0.6, within
+        // the tolerance over |S_v| = 2
+        assert!((uv.y - 0.6).abs() < tol / 2.0, "{uv:?}");
+        // Each leg of the polyline is a straight line, and every span's ends are roots
+        // within the tolerance with tangents along their leg (n1 x n2), so its control
+        // points lie within the tolerance of that leg: a tangent from the wrong side of the
+        // corner bends a span away from it. Every control point is checked, so no span is
+        // missed however short it is
+        let to_leg = |p: Vec3, a: Vec3, b: Vec3| {
+            let ab = b - a;
+            let t = ((p - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0);
+            p.distance(a + ab * t)
+        };
+        let (cpts, _) = bc.control_polygon().unwrap();
+        for p in cpts {
+            let d = to_leg(p, a, corner).min(to_leg(p, corner, b));
+            assert!(d < tol, "control point {p:?} is {d:e} from the polyline");
+        }
     }
 
     #[test]

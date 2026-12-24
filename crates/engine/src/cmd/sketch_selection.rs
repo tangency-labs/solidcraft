@@ -6,16 +6,78 @@
 //! ([`kinds_fit`]: two lines for Parallel, a circle or arc for Concentric…), so a menu offers only
 //! constraints that apply. The commands still validate the geometry.
 
+use std::collections::HashMap;
+
 use serde_json::{Value, json};
 
 use solidcraft_doc::SolvedSketch;
 
 use crate::Sel;
 use crate::Session;
-use crate::sketch::{Shape, Sketch};
+use crate::sketch::{Curve, Shape, Sketch};
 
 /// Most entities a selection-wide constraint (Fix, Polygon, Equal) takes from the selection.
 const MOST: usize = 200;
+
+/// Up to this many selected curves of the sketch are each found by a search of its curves. More
+/// index its curve ids once instead (#28124): a box over a dense drawing would otherwise search
+/// the whole sketch for each selected curve, several times over, for each command a menu offers.
+const SEARCHED_MOST: usize = 8;
+
+#[cfg(test)]
+thread_local! {
+    /// Curves visited finding selected curves by id: one per curve a search passes, one per curve
+    /// an index takes in, one per indexed lookup.
+    static CURVES_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_visits(n: usize) {
+    CURVES_VISITED.with(|c| c.set(c.get() + n));
+}
+
+#[cfg(test)]
+fn curves_visited() -> usize {
+    CURVES_VISITED.with(std::cell::Cell::get)
+}
+
+/// The selected curves of a sketch by id, as [`Sketch::curve_index`] finds them: the first curve
+/// with that id, or none.
+struct CurveIds<'a> {
+    sketch: &'a Sketch,
+    /// Each id's first curve, when the selection names more than [`SEARCHED_MOST`] curves.
+    first: Option<HashMap<&'a str, usize>>,
+}
+
+impl<'a> CurveIds<'a> {
+    fn new(sketch: &'a Sketch, selection: &[Sel], active: Option<u64>) -> Self {
+        let picked = selection.iter().filter(|s| own_curve(s, active).is_some()).count();
+        let first: Option<HashMap<&str, usize>> = (picked > SEARCHED_MOST).then(|| {
+            #[cfg(test)]
+            count_visits(sketch.curves.len());
+            // Taken in from the last curve to the first, so a repeated id keeps its first curve,
+            // the one `curve_index` finds.
+            sketch.curves.iter().enumerate().rev().map(|(i, c)| (c.id.as_str(), i)).collect()
+        });
+        Self { sketch, first }
+    }
+
+    fn index(&self, id: &str) -> Option<usize> {
+        let Some(first) = &self.first else {
+            let found = self.sketch.curve_index(id);
+            #[cfg(test)]
+            count_visits(found.map_or(self.sketch.curves.len(), |i| i + 1));
+            return found;
+        };
+        #[cfg(test)]
+        count_visits(1);
+        first.get(id).copied()
+    }
+
+    fn curve(&self, id: &str) -> Option<&'a Curve> {
+        self.sketch.curves.get(self.index(id)?)
+    }
+}
 
 /// Whether `sel` names a curve of the active sketch (`active` is `None` when callers pass no
 /// session, where `sketch: None` is treated as the active sketch).
@@ -59,8 +121,8 @@ fn point_operand(sel: &Sel, active: Option<u64>) -> Option<Value> {
 }
 
 /// The parameters `command` takes from `selection` in `sketch` (the sketch being edited), or
-/// `None` when the selection is not exactly what it takes. An origin axis is taken only where
-/// [`params_for`] knows the sketch's plane.
+/// `None` when the selection is not exactly what it takes. An origin axis is always given as its
+/// reference, `{axis}`: only [`params_for`] knows the sketch's plane, to name its own `x` / `y`.
 pub fn constraint_params(command: &str, selection: &[Sel], sketch: Option<&Sketch>) -> Option<Value> {
     params_with_axes(command, selection, sketch, None, &|_| None)
 }
@@ -133,6 +195,9 @@ fn params_with_axes(
             let (a, b) = (curve_operand(a, active)?, curve_operand(b, active)?);
             (a != b).then(|| json!({"a": a, "b": b}))
         }
+        ("sketch.constraint.horizontal_vertical", _) if selection.len() >= 3 => {
+            alignment_points_in(selection, active).map(|points| json!({"points": points}))
+        }
         ("sketch.constraint.horizontal_vertical", [a]) => own_curve(a, active).map(|id| json!({"line": id})),
         // A point and a straight line (a circle's centre and a square's edge, #617): align the
         // point with the line, in the mode the line's own axis suggests. When the line is external,
@@ -176,8 +241,12 @@ fn params_with_axes(
                 .into_iter()
                 .map(|entity| match entity {
                     SketchPoint { id } => Some(json!(id)),
-                    // An origin axis along the sketch's own x or y: the symmetry line (#24334).
-                    Sel::Axis { name } => axis_of(name).map(|axis| json!(axis)),
+                    // An origin axis: the sketch's own x or y (#24334), else its reference, which
+                    // the command projects into the sketch (#24314). A construction axis is not one,
+                    // though its feature may be called `X`.
+                    Sel::Axis { name, feature: None } => {
+                        axis_of(name).map(|axis| json!(axis)).or_else(|| matches!(name.as_str(), "X" | "Y" | "Z").then(|| json!({"axis": name})))
+                    }
                     s => own_curve(s, active).map(|id| json!(id)).or_else(|| external_ref(s, active).map(|(v, _)| v)),
                 })
                 .collect::<Option<Vec<_>>>()?;
@@ -246,10 +315,10 @@ enum Kind {
     ExternalCurve,
 }
 
-fn kind(sketch: &Sketch, sel: &Sel, active: Option<u64>) -> Option<Kind> {
+fn kind(curves: &CurveIds<'_>, sel: &Sel, active: Option<u64>) -> Option<Kind> {
     use crate::sketch::CurveKind;
     if let Some(id) = own_curve(sel, active) {
-        return Some(match sketch.curves.get(sketch.curve_index(id)?)?.kind {
+        return Some(match curves.curve(id)?.kind {
             CurveKind::Line { .. } => Kind::Line,
             CurveKind::Circle { .. } | CurveKind::Arc { .. } => Kind::Round,
             CurveKind::Ellipse { .. } => Kind::Ellipse,
@@ -259,9 +328,9 @@ fn kind(sketch: &Sketch, sel: &Sel, active: Option<u64>) -> Option<Kind> {
     match sel {
         Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } => Some(Kind::Point),
         // An origin axis is a straight line of the sketch once projected: Coincident takes it
-        // with a point, and Symmetry as the symmetry line when it is the sketch's own x or y. The
-        // other constraints' own rules take no axis from a selection yet.
-        Sel::Axis { name } if matches!(name.as_str(), "X" | "Y" | "Z") => Some(Kind::Line),
+        // with a point, and Symmetry as what the other two mirror about. The other constraints'
+        // own rules take no axis from a selection yet.
+        Sel::Axis { name, .. } if matches!(name.as_str(), "X" | "Y" | "Z") => Some(Kind::Line),
         s => external_ref(s, active).map(|(_, is_curve)| if is_curve { Kind::ExternalCurve } else { Kind::Point }),
     }
 }
@@ -273,11 +342,11 @@ fn kind(sketch: &Sketch, sel: &Sel, active: Option<u64>) -> Option<Kind> {
 /// round curves, or a point with any curve; Horizontal/Vertical a
 /// single line. An origin axis counts as a line. Entities of no sketch never fit.
 pub fn kinds_fit(command: &str, selection: &[Sel], sketch: &Sketch) -> bool {
-    kinds_fit_in(command, selection, sketch, None)
+    kinds_fit_in(command, selection, &CurveIds::new(sketch, selection, None), None)
 }
 
-fn kinds_fit_in(command: &str, selection: &[Sel], sketch: &Sketch, active: Option<u64>) -> bool {
-    let Some(kinds) = selection.iter().map(|s| kind(sketch, s, active)).collect::<Option<Vec<Kind>>>() else { return false };
+fn kinds_fit_in(command: &str, selection: &[Sel], curves: &CurveIds<'_>, active: Option<u64>) -> bool {
+    let Some(kinds) = selection.iter().map(|s| kind(curves, s, active)).collect::<Option<Vec<Kind>>>() else { return false };
     let count = |k: Kind| kinds.iter().filter(|x| **x == k).count();
     let (n, p, l, r, e, ec) =
         (kinds.len(), count(Kind::Point), count(Kind::Line), count(Kind::Round), count(Kind::Ellipse), count(Kind::ExternalCurve));
@@ -293,10 +362,7 @@ fn kinds_fit_in(command: &str, selection: &[Sel], sketch: &Sketch, active: Optio
         // A point with a line, or with an arc (#16860: it sits halfway along it; a circle has no ends).
         "midpoint" => {
             let arc = selection.iter().any(|s| {
-                own_curve(s, active)
-                    .and_then(|id| sketch.curve_index(id))
-                    .and_then(|i| sketch.curves.get(i))
-                    .is_some_and(|c| matches!(c.kind, crate::sketch::CurveKind::Arc { .. }))
+                own_curve(s, active).and_then(|id| curves.curve(id)).is_some_and(|c| matches!(c.kind, crate::sketch::CurveKind::Arc { .. }))
             });
             p == n || l + ec == n - p || (n == 2 && p == 1 && r == 1 && arc)
         }
@@ -322,14 +388,21 @@ pub fn params_for(command: &str, s: &Session, selection: &[Sel]) -> Option<Value
     let active = super::sketch_store::active(s)?;
     let solved = state.sketch(active)?;
     let sketch = &solved.sketch;
-    // A selected curve the sketch no longer has says nothing of its kind: the command names it
-    // in its error, where a pick tool would start over a selection that cannot be completed.
-    let stale = selection.iter().any(|sel| own_curve(sel, Some(active)).is_some_and(|id| sketch.curve_index(id).is_none()));
-    // Fix reads its own selection: a box's dimensions and constraint icons come along (#11663).
-    if command != "sketch.constraint.fix" && !stale && !kinds_fit_in(command, selection, sketch, Some(active)) {
+    if !kinds_allow(command, selection, sketch, active) {
         return None;
     }
     params_with_axes(command, selection, Some(sketch), Some(active), &|name| own_axis(solved, name))
+}
+
+/// Whether [`params_for`] goes on to read `selection` of the `active` sketch for `command`: the
+/// selected kinds suit it ([`kinds_fit`]), or it is Fix, or a selected curve is gone.
+fn kinds_allow(command: &str, selection: &[Sel], sketch: &Sketch, active: u64) -> bool {
+    let curves = CurveIds::new(sketch, selection, Some(active));
+    // A selected curve the sketch no longer has says nothing of its kind: the command names it
+    // in its error, where a pick tool would start over a selection that cannot be completed.
+    let stale = selection.iter().any(|sel| own_curve(sel, Some(active)).is_some_and(|id| curves.index(id).is_none()));
+    // Fix reads its own selection: a box's dimensions and constraint icons come along (#11663).
+    command == "sketch.constraint.fix" || stale || kinds_fit_in(command, selection, &curves, Some(active))
 }
 
 /// `x` or `y` when origin axis `name` (`X`, `Y` or `Z`) is the sketch's own x or y axis: along it,
@@ -414,24 +487,29 @@ fn own_spline_handle_line<'a>(selection: &'a [Sel], sketch: &Sketch, active: Opt
     }
 }
 
-/// Two distinct point intents for the alignment command, without creating sketch points.
-pub fn alignment_points(selection: &[Sel]) -> Option<[Value; 2]> {
+/// Distinct point intents for alignment, without creating sketch points.
+pub fn alignment_points(selection: &[Sel]) -> Option<Vec<Value>> {
     alignment_points_in(selection, None)
 }
 
-fn alignment_points_in(selection: &[Sel], active: Option<u64>) -> Option<[Value; 2]> {
-    let [a, b] = selection else { return None };
-    if !selection.iter().any(|s| is_own_entity(s, active)) {
+fn alignment_points_in(selection: &[Sel], active: Option<u64>) -> Option<Vec<Value>> {
+    if !(2..=MOST).contains(&selection.len()) || !selection.iter().any(|s| is_own_entity(s, active)) {
         return None;
     }
-    let point = |s: &Sel| match s {
-        Sel::SketchPoint { id } => Some(json!(id)),
-        Sel::SketchMidpoint { id } => Some(json!({"midpoint": id})),
-        // Horizontal/Vertical takes no origin axis yet: a selection with one isn't consumed.
-        s => point_operand(s, active),
-    };
-    let (a, b) = (point(a)?, point(b)?);
-    (a != b).then_some([a, b])
+    let mut points = Vec::with_capacity(selection.len());
+    for s in selection {
+        let point = match s {
+            Sel::SketchPoint { id } => json!(id),
+            Sel::SketchMidpoint { id } => json!({"midpoint": id}),
+            // Horizontal/Vertical takes no origin axis yet.
+            s => point_operand(s, active)?,
+        };
+        if points.contains(&point) {
+            return None;
+        }
+        points.push(point);
+    }
+    Some(points)
 }
 
 /// Coincident's two operands for a two-item selection: points and curves by id, a line's
@@ -450,7 +528,7 @@ fn coincident_operands_in(selection: &[Sel], active: Option<u64>) -> Option<Valu
         Sel::SketchPoint { id } => Some(json!(id)),
         Sel::SketchMidpoint { id } => Some(json!({"midpoint": id})),
         // An origin axis, either operand: the command projects it into the sketch.
-        Sel::Axis { name } if matches!(name.as_str(), "X" | "Y" | "Z") => Some(json!({"axis": name})),
+        Sel::Axis { name, .. } if matches!(name.as_str(), "X" | "Y" | "Z") => Some(json!({"axis": name})),
         s => own_curve(s, active).map(|id| json!(id)).or_else(|| external_ref(s, active).map(|(v, _)| v)),
     };
     let (a, b) = (operand(a)?, operand(b)?);
@@ -486,7 +564,7 @@ enum SymmetryPick {
     Line,
     /// A circle or an arc: mirrored only.
     Round,
-    /// The sketch's own `x` / `y` axis: the symmetry line only.
+    /// The sketch's own `x` / `y` axis, or an origin axis `{axis}`: what the others mirror about only.
     Axis,
     /// A curve Symmetry doesn't mirror (a spline, an ellipse, a conic): no role.
     Other,
@@ -495,19 +573,30 @@ enum SymmetryPick {
     Unknown,
 }
 
-fn symmetry_pick(pick: &Value, sketch: Option<&Sketch>) -> SymmetryPick {
+fn symmetry_pick<'a>(pick: &Value, sketch: Option<&Sketch>, other: &dyn Fn(u64) -> Option<&'a Sketch>) -> SymmetryPick {
     use crate::sketch::CurveKind;
     if pick.get("vertex").is_some() || (pick.get("sketch").is_some() && pick.get("point").is_some()) {
         return SymmetryPick::Point;
     }
+    // An origin axis the command projects first (#24314).
+    if pick.get("axis").is_some() {
+        return SymmetryPick::Axis;
+    }
+    let of_curve = |curve: &crate::sketch::Curve| match curve.kind {
+        CurveKind::Line { .. } => SymmetryPick::Line,
+        CurveKind::Circle { .. } | CurveKind::Arc { .. } => SymmetryPick::Round,
+        _ => SymmetryPick::Other,
+    };
+    // Another sketch's curve, which the command projects first: its projection is a curve of the
+    // same kind, so the kind is known when the caller can look the sketch up (#28355).
+    if let (Some(from), Some(id)) = (pick.get("sketch").and_then(Value::as_u64), pick.get("curve").and_then(Value::as_str)) {
+        let curve = other(from).and_then(|sk| sk.curve_index(id).and_then(|i| sk.curves.get(i)));
+        return curve.map_or(SymmetryPick::Unknown, of_curve);
+    }
     let (Some(id), Some(sk)) = (pick.as_str(), sketch) else { return SymmetryPick::Unknown };
     let curve = sk.curve_index(id).and_then(|i| sk.curves.get(i));
     match (curve, sk.resolve_point(id)) {
-        (Some(curve), None) => match curve.kind {
-            CurveKind::Line { .. } => SymmetryPick::Line,
-            CurveKind::Circle { .. } | CurveKind::Arc { .. } => SymmetryPick::Round,
-            _ => SymmetryPick::Other,
-        },
+        (Some(curve), None) => of_curve(curve),
         (None, Some(_)) => SymmetryPick::Point,
         // The command reads `x` / `y` as the sketch's own axes only when nothing has that id.
         (None, None) if matches!(id, "x" | "y") => SymmetryPick::Axis,
@@ -536,9 +625,16 @@ fn symmetry_roles_fit(about: SymmetryPick, a: SymmetryPick, b: SymmetryPick) -> 
 /// them (the line drawn between the two it mirrors), else the last pick. The two mirrored picks
 /// keep their order, because the command keeps the first in place and moves the second.
 pub fn symmetry_args(picks: &[Value], sketch: Option<&Sketch>) -> Option<Value> {
+    symmetry_args_with(picks, sketch, &|_| None)
+}
+
+/// [`symmetry_args`] when a pick may be another sketch's curve `{sketch, curve}`: `other` gives
+/// that sketch, so the curve's kind takes part in choosing the roles as a curve of this sketch
+/// does. Without it such a pick fits any role.
+pub fn symmetry_args_with<'a>(picks: &[Value], sketch: Option<&Sketch>, other: &dyn Fn(u64) -> Option<&'a Sketch>) -> Option<Value> {
     let [p0, p1, p2] = picks else { return None };
     let picks = [p0, p1, p2];
-    let kinds = picks.map(|pick| symmetry_pick(pick, sketch));
+    let kinds = picks.map(|pick| symmetry_pick(pick, sketch, other));
     let others = |about: usize| {
         let mut rest = (0..3).filter(move |i| *i != about);
         (rest.next().unwrap_or(0), rest.next().unwrap_or(0))
@@ -577,3 +673,7 @@ pub fn symmetry_args(picks: &[Value], sketch: Option<&Sketch>) -> Option<Value> 
     let (a, b, line) = (picks.get(a)?, picks.get(b)?, picks.get(about)?);
     (a != b).then(|| json!({"a": a, "b": b, "line": line}))
 }
+
+#[cfg(test)]
+#[path = "sketch_selection_lookup_tests.rs"]
+mod lookup_tests;

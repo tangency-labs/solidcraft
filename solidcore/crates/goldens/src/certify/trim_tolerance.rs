@@ -37,8 +37,8 @@
 //! one of its trims' `B` exceeds `o` (the raise was needed for the enclosure; `B` is an upper
 //! bound, so this argues rather than proves that `o` was short), for a vertex `o` does not
 //! cover an edge end that `n` does. One raise is upstream's margin instead, in the units and
-//! numbers [`VERTEX_MARGIN`] pins: a vertex at twice its gap to its edge uses' starts, to the
-//! bit (`topology::face::p3`'s UV trim gaps, which the stitch reaches while it edits since
+//! numbers [`VERTEX_MARGIN`] pins: a vertex at twice its gap to its edge uses' starts, padded
+//! by the kernel's `GAP_REMEASURE_ULPS`, to the bit (`topology::face::p3`'s UV trim gaps, which the stitch reaches while it edits since
 //! WR-732's retirement, #18934), still covering every end ([`vertex_is_twice_its_end_gap`]).
 
 use solidcore::curve::curve::p2::CurveKind;
@@ -105,11 +105,14 @@ const ROWS: &str = include_str!("trim_tolerance_rows.jsonl");
 ///   bound of a trim at the raise, where that bound is loose (its reparametrisation off the
 ///   correspondence over a short stretch, #19784's trim 3), so this test's enclosure of the
 ///   trims as kept shows none past the old tolerance; every enclosed trim is within the new
-///   one, and a line trim on a B-spline surface stays open as in `line-trim` (left:
-///   `gen0014`'s edge 2). The edge of `Solids/nurb_fillet.smb` this class held, raised to 1.7e-3
+///   one, and a line trim on a B-spline surface stays open as in `line-trim`. No edge is in
+///   it now. The edge of `Solids/nurb_fillet.smb` this class held, raised to 1.7e-3
 ///   (`topology.brep_local_operation`'s four `fc` cases, edge 93; `topology.brep_mirror`'s
 ///   `mat0019`, `mat0049` and `mat0094`, edge 46), is lowered to about 1e-5 by the drop's
-///   curve-knot rule (tangency-labs/solidcraft#22201) and certified;
+///   curve-knot rule (tangency-labs/solidcraft#22201) and certified. The last one,
+///   `topology.brep_local_operation`'s `gen0014` edge 2, raised to 8.9e-5, is lowered to 1e-5
+///   with its vertices 2 and 3 and certified since the offset's trim extension changed
+///   (tangency-labs/solidcraft#32498);
 /// - `face-bound-loose`: an edge whose B-rep keeps no UV trim, whose face-gap enclosure
 ///   exceeds the new tolerance.
 /// - `blend-surface`: an edge with a trim on a procedural blend surface, which has no exact
@@ -1131,9 +1134,12 @@ const VERTEX_MARGIN: &[(&str, usize)] = &[("heal.stitch_p1", 24), ("heal.stitch_
 
 /// Whether `n` is upstream's margin on the gap of `v`, bit for bit as the kernel computes
 /// it: `topology::face::p3`'s UV trim gaps with `adjust_tolerances` raise a vertex below
-/// `2 gap` to `2 gap`, `gap` the distance from its point to the 3D point of an edge use
-/// that starts there, at the use's start (`NormalizedEvaluate(0)`). So `n` is twice the
-/// largest such gap of `v`'s edge uses, to the bit (doubling is exact), and every gap is
+/// its cover to the cover, twice the gap padded by `GAP_REMEASURE_ULPS` units in the last
+/// place of the vertex's largest coordinate (`geom::tol::vertex_tol_covering_gap`, whose
+/// docs derive the pad: the body check's own measure of the gap differs from this one by at
+/// most the two evaluations' rounding), `gap` the distance from its point to the 3D point of
+/// an edge use that starts there, at the use's start (`NormalizedEvaluate(0)`). So `n` is
+/// the cover of the largest such gap of `v`'s edge uses, to the bit, and every gap is
 /// finite (a NaN fails). The stitch reaches those gaps while it edits since WR-732's
 /// retirement (#18934), where main kept the gap plus the zone tolerance.
 fn vertex_is_twice_its_end_gap(k: &Kernel, b: &Brep, v: VertexId, n: f64) -> bool {
@@ -1165,7 +1171,9 @@ fn vertex_is_twice_its_end_gap(k: &Kernel, b: &Brep, v: VertexId, n: f64) -> boo
         }
         gap = Some(gap.map_or(d, |g| if d > g { d } else { g }));
     }
-    gap.is_some_and(|g| g > 0.0 && (2.0 * g).to_bits() == n.to_bits())
+    gap.is_some_and(|g| {
+        g > 0.0 && solidcore::geom::tol::vertex_tol_covering_gap(g, at).to_bits() == n.to_bits()
+    })
 }
 
 /// What one unit's moved values were certified by.
@@ -1587,7 +1595,7 @@ fn certify(unit: &str) -> Tally {
                         );
                     } else if raised && !follows && vertex_covers_its_ends(&k, b, v, old) {
                         // (upstream's margin: a vertex the UV trim gaps raise to twice its gap
-                        // to an end of its edges, which the old tolerance covered already; the
+                        // to an end of its edges, padded, which the old tolerance covered already; the
                         // new one must still cover every end)
                         if VERTEX_MARGIN.iter().any(|m| m.0 == unit)
                             && vertex_is_twice_its_end_gap(&k, b, v, new)
@@ -1851,53 +1859,134 @@ fn stitched_bodies(unit: &str, name: &str) -> Vec<Brep> {
     bodies
 }
 
-/// #18166 regression: `primitive.api_primitives` `gen1108` builds a pyramid whose stitch
-/// cover raises edges 6, 9 and 15 (lines 5.5e8 long, given a tolerance of 1e-5) for their
-/// trimless faces, while their UV line trims are bounded at 2.5e-5 to 2.8e-5. The cover now
-/// bounds a UV line trim on a plane (`topology::edgeuse::p3` `raised_trim_bound`) and raises
-/// once to the largest trim bound (`cover_raised_trims`; bounding again at each raised
-/// tolerance climbed to 5.8e-5). Every raised edge covers its trims and faces, and is no
-/// looser than the largest of those bounds (within 1%).
-#[test]
-fn a_stitch_cover_raises_its_edges_to_their_trims_bounds() {
-    let bodies = stitched_bodies("primitive.api_primitives", "gen1108");
-    let k = Kernel::default();
-    let mut bad = Vec::new();
-    let mut raised = 0;
-    for (i, b) in bodies.iter().enumerate() {
-        for (e, rec) in b.edges().iter() {
-            let tol = rec.tolerance;
-            if tol <= 1.0e-5 {
-                continue;
+/// The largest distance between a straight edge and what each of its faces has for it, for
+/// `e` on planes only: on a face where a use of `e` holds a UV trim, that trim's image; on any
+/// other face, the plane itself. An edge, its trims and the planes are all affine here (two
+/// control points, no weights, which this asserts), so the difference of an edge and its
+/// trim's image is affine in their shared parameter and its length is largest at an end: the
+/// two ends give the true gap, not a sample of it. Returned with a bound on the rounding of
+/// these evaluations, from the size of the numbers in them.
+fn straight_edge_gap(k: &Kernel, b: &Brep, e: EdgeId) -> (f64, f64) {
+    let rec = b.edge(e).expect("edge");
+    let straight = |c: &Curve| match c.kind() {
+        CurveKind::Line(_) => true,
+        CurveKind::BSpline(bs) => bs
+            .gw_nurb()
+            .is_some_and(|n| n.degree() == 1 && n.n() == 1 && !n.is_rational()),
+        _ => false,
+    };
+    let curve = rec.curve.as_ref().expect("a curve");
+    assert!(straight(curve), "edge {} is not straight", e.index());
+    let ends = [rec.interval.min(), rec.interval.max()];
+    let mut gap = 0.0_f64;
+    let mut size = 0.0_f64;
+    for f in edge::faces(b, e, None).expect("faces") {
+        let surface = b.face(f).expect("face").surface.as_ref().expect("surface");
+        let SurfaceKind::Plane(plane) = surface.kind() else {
+            panic!("edge {}: a face that is not a plane", e.index());
+        };
+        let corner = surface
+            .evaluate_point(k, solidcore::math::Point2::new(0.0, 0.0))
+            .expect("the plane's corner");
+        let trims: Vec<&Curve> = rec
+            .edgeuses
+            .iter()
+            .filter(|&&eu| eu1::face(b, eu).expect("face") == Some(f))
+            .filter_map(|&eu| b.edgeuse(eu).expect("edge use").uv_trim_curve.as_ref())
+            .collect();
+        for t in ends {
+            let p = curve.evaluate_point(k, t).expect("a point");
+            size = size.max(p.max_dimension()).max(corner.max_dimension());
+            for trim in &trims {
+                assert!(straight(trim), "edge {}: a curved trim", e.index());
+                let uv = trim.evaluate_point(k, t).expect("a UV point");
+                let image = surface
+                    .evaluate_point(k, solidcore::math::Point2::new(uv.x, uv.y))
+                    .expect("the trim's image");
+                gap = gap.max(p.distance(image));
             }
-            raised += 1;
-            let mut bounds = trim_bounds(&k, b, e);
-            for f in edge::faces(b, e, None).expect("faces") {
-                let trimmed = rec.edgeuses.iter().any(|&eu| {
-                    eu1::face(b, eu).expect("face") == Some(f)
-                        && b.edgeuse(eu).expect("edgeuse").uv_trim_curve.is_some()
-                });
-                if !trimmed {
-                    bounds.push(face_bound(&k, b, e, f, tol));
-                }
-            }
-            let Some(most) = bounds
-                .iter()
-                .map(|x| x.unwrap_or(f64::INFINITY))
-                .reduce(f64::max)
-            else {
-                continue;
-            };
-            if !(most <= tol && tol <= 1.01 * most) {
-                bad.push(format!(
-                    "body {i} edge {}: tol {tol:e} bounds {bounds:?}",
-                    e.index()
-                ));
+            if trims.is_empty() {
+                gap = gap.max((p - corner).dot(plane.evaluate_normal()).abs());
             }
         }
     }
-    assert!(raised >= 3, "the cover raised {raised} edges");
-    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    // each coordinate is a few products and sums of numbers of at most `2 * size` (the planes'
+    // sides are under twice the edges' coordinates), so 32 unit roundings of it cover them
+    (gap, 32.0 * f64::EPSILON * size)
+}
+
+/// `primitive.api_primitives` `gen1108` builds a pyramid whose 8 edges are lines 5.5e8 to 7.8e8
+/// long, with a tolerance of 1e-5. The stitch's cover (#18166) used to raise all of them, to
+/// 2.4e-5 to 3.5e-5, because its bound of a UV trim on a plane was no better than that at this
+/// size. tangency-labs/solidcraft#35384 bounds a straight edge on a plane directly, within
+/// 1e-5, and none is raised. That is right: in exact rational arithmetic on the body's own
+/// numbers the largest gap between an edge and a trim's image is 1.6e-7. So every edge keeps
+/// its 1e-5, and the true gap ([`straight_edge_gap`]), rounding included, is within it.
+#[test]
+fn a_stitch_cover_leaves_long_straight_edges_that_cover_their_trims() {
+    let bodies = stitched_bodies("primitive.api_primitives", "gen1108");
+    let k = Kernel::default();
+    let mut checked = 0;
+    for (i, b) in bodies.iter().enumerate() {
+        for (e, rec) in b.edges().iter() {
+            checked += 1;
+            let (gap, rounding) = straight_edge_gap(&k, b, e);
+            println!("body {i} edge {}: gap {gap:e} + {rounding:e}", e.index());
+            assert!(
+                gap + rounding <= rec.tolerance,
+                "body {i} edge {}: gap {gap:e} + {rounding:e}, tolerance {:e}",
+                e.index(),
+                rec.tolerance
+            );
+            assert_eq!(rec.tolerance, 1.0e-5, "body {i} edge {}", e.index());
+        }
+    }
+    assert!(checked >= 8, "{checked} edges");
+}
+
+/// The check above sees a trim that is off: the same pyramid with one trim moved so that its
+/// image is about 2e-5 from its edge has a gap past the tolerance.
+#[test]
+fn a_moved_trim_of_a_long_straight_edge_is_seen() {
+    let mut bodies = stitched_bodies("primitive.api_primitives", "gen1108");
+    let k = Kernel::default();
+    let b = bodies.first_mut().expect("a body");
+    let (e, eu) = b
+        .edges()
+        .iter()
+        .find_map(|(e, rec)| {
+            let eu = *rec
+                .edgeuses
+                .iter()
+                .find(|&&eu| b.edgeuse(eu).expect("use").uv_trim_curve.is_some())?;
+            Some((e, eu))
+        })
+        .expect("a trimmed edge");
+    let f = eu1::face(b, eu).expect("face").expect("a face");
+    let surface = b.face(f).expect("face").surface.clone().expect("surface");
+    let p2 = |x: f64, y: f64| solidcore::math::Point2::new(x, y);
+    let at = |x: f64, y: f64| surface.evaluate_point(&k, p2(x, y)).expect("a point");
+    let ivl = b.edge(e).expect("edge").interval;
+    let trim = b
+        .edgeuse(eu)
+        .expect("use")
+        .uv_trim_curve
+        .clone()
+        .expect("trim");
+    let end = |t: f64| trim.evaluate_point(&k, t).expect("a UV point");
+    let (p, q) = (end(ivl.min()), end(ivl.max()));
+    // across the trim, by 2e-5 over the length of that side of the plane
+    let (dx, dy) = if (p.x - q.x).abs() > (p.y - q.y).abs() {
+        (0.0, 2.0e-5 / at(0.0, 0.0).distance(at(0.0, 1.0)))
+    } else {
+        (2.0e-5 / at(0.0, 0.0).distance(at(1.0, 0.0)), 0.0)
+    };
+    let moved = |v: Point3| Point3::new(v.x + dx, v.y + dy, 0.0);
+    b.edgeuse_mut(eu).expect("use").uv_trim_curve = Some(Curve::from(
+        solidcore::curve::line::Line::from_points(moved(p), moved(q), 2),
+    ));
+    let (gap, _) = straight_edge_gap(&k, b, e);
+    assert!((1.0e-5..4.0e-5).contains(&gap), "gap {gap:e}");
 }
 
 /// #18166 regression: `heal.stitch_p1` `cov_tjunc9_into_shell` raises vertex 22 with an edge

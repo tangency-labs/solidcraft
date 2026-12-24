@@ -18,6 +18,7 @@ const READ_METHODS: &[&str] = &[
     "document.revision",
     "engine.commands",
     "ui.at",
+    "ui.describe",
     "ui.handles",
     "ui.inspect",
     "ui.selection",
@@ -37,7 +38,8 @@ const OUTPUT_PATH_COMMANDS: &[&str] = &[
     "motion.simulate",
 ];
 
-/// Commands that only read the design (inspection, lists, measurements).
+/// Commands that only read the design (inspection, lists, measurements, a search of the
+/// Browser by name, the list of links).
 pub fn command_reads_only(id: &str) -> bool {
     let id = crate::find_command(id).map_or(id, |c| c.id);
     id.starts_with("inspect.")
@@ -48,7 +50,17 @@ pub fn command_reads_only(id: &str) -> bool {
         || id == "view.status_items"
         || matches!(
             id,
-            "doc.info" | "document.inspect" | "engine.commands" | "render.status" | "render.backends" | "render.settings.get" | "file.slicers"
+            "doc.info"
+                | "document.inspect"
+                | "engine.commands"
+                | "engine.describe"
+                | "browser.find"
+                | "component.links"
+                | "render.status"
+                | "render.backends"
+                | "render.settings.get"
+                | "file.slicers"
+                | "file.apps"
         )
 }
 
@@ -61,6 +73,9 @@ pub fn command_effect(id: &str, params: &Value) -> Effect {
     let id = crate::find_command(id).map_or(id, |c| c.id);
     if id == "file.locks" {
         return if params.get("prune_stale").and_then(Value::as_bool) == Some(true) { Effect::WritesFile } else { Effect::ReadsOnly };
+    }
+    if id == "inspect.compare" && params.get("color").is_some_and(|c| !matches!(c, Value::Null | Value::Bool(false))) {
+        return Effect::Changes;
     }
     let exports = id.split('.').skip(1).any(|part| part.starts_with("export"));
     let given = |key: &str| params.get(key).is_some_and(|p| !p.is_null());
@@ -125,6 +140,7 @@ mod tests {
     fn reads_are_told_from_changes() {
         for (m, p) in [
             ("ui.inspect", json!({})),
+            ("ui.describe", json!({"all":true})),
             ("ui.screenshot", json!({})),
             ("ui.help", json!({})),
             ("ui.help", json!({"item": null})),
@@ -135,6 +151,9 @@ mod tests {
             ("engine.execute", json!({"command": "inspect.measure"})),
             ("engine.execute", json!({"command": "model.edges", "params": {"body": "Body1"}})),
             ("engine.execute", json!({"command": "doc.info"})),
+            ("engine.execute", json!({"command": "engine.describe", "params": {"command": "solid.box"}})),
+            ("engine.execute", json!({"command": "browser.find", "params": {"text": "Plate"}})),
+            ("engine.execute", json!({"command": "component.links", "params": {}})),
             ("engine.execute", json!({"command": "parameters.export", "params": {"format": "csv"}})),
         ] {
             assert!(reads_only(m, &p), "{m} {p}");
@@ -145,6 +164,7 @@ mod tests {
             ("engine.execute", json!({})),
             ("engine.batch", json!({"commands": []})),
             ("ui.click", json!({"x": 1, "y": 2})),
+            ("ui.intent", json!({"intents":[]})),
             ("ui.help", json!({"item": "about"})),
             ("ui.help", json!({"item": "report"})),
             ("ui.help", json!({"item": "updates"})),

@@ -27,7 +27,7 @@
 //! the existing face and every status are kept.
 use super::spatial::SpatialIndex;
 use super::{invalid, required, Object, Reports};
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{EntityRef, Result};
 use crate::geom::assert_array::{AssertArray, AssertReport, ReportSpec};
 use crate::geom::extent1d::Extent1d;
@@ -40,6 +40,7 @@ use crate::kernel::Kernel;
 use crate::math::{Point2, Vec3, EFF_ZERO, UNDEF_DOUBLE};
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::nurbs_crv::points_box;
 use crate::query::brep::{BrepFaceServices, FaceCaches};
 use crate::surface::surface::{p5::DropPointOptions, Surface, SurfaceKind};
 use crate::topology::brep::p1;
@@ -61,42 +62,130 @@ struct Links {
     next: EdgeuseId,
     last: EdgeuseId,
 }
+#[derive(Clone, Copy, Default)]
+enum ShellOwner {
+    #[default]
+    Empty,
+    One(crate::topology::ShellId),
+    Overflow,
+}
 struct Lists {
-    links: BTreeMap<EdgeuseId, Links>,
-    shell_members: BTreeSet<(crate::topology::ShellId, FaceuseId)>,
-    walks: BTreeMap<LoopuseId, Vec<EdgeuseId>>,
+    links: Vec<Option<Links>>,
+    links_overflow: BTreeMap<EdgeuseId, Links>,
+    shell_members: Vec<ShellOwner>,
+    shell_members_overflow: BTreeSet<(crate::topology::ShellId, FaceuseId)>,
+    walks: Vec<Option<Vec<EdgeuseId>>>,
+    walks_overflow: BTreeMap<LoopuseId, Vec<EdgeuseId>>,
 }
 impl Lists {
     fn new(b: &Brep) -> Self {
-        let mut links = BTreeMap::new();
+        let eu_slots = b
+            .edgeuses()
+            .ids()
+            .next_back()
+            .map_or(0, |id| id.index() as usize + 1);
+        let fu_slots = b
+            .faceuses()
+            .ids()
+            .next_back()
+            .map_or(0, |id| id.index() as usize + 1);
+        let lu_slots = b
+            .loopuses()
+            .ids()
+            .next_back()
+            .map_or(0, |id| id.index() as usize + 1);
+        let mut links = vec![None; eu_slots];
+        let mut links_overflow = BTreeMap::new();
         for (_, e) in b.edges().iter() {
+            let len = e.edgeuses.len();
             for (i, &eu) in e.edgeuses.iter().enumerate() {
-                if let (Some(&next), Some(&last)) = (
-                    e.edgeuses.get((i + 1) % e.edgeuses.len()),
-                    e.edgeuses
-                        .get((i + e.edgeuses.len() - 1) % e.edgeuses.len()),
-                ) {
+                let next_i = if i + 1 == len { 0 } else { i + 1 };
+                let last_i = if i == 0 { len - 1 } else { i - 1 };
+                if let (Some(&next), Some(&last)) = (e.edgeuses.get(next_i), e.edgeuses.get(last_i))
+                {
                     // Membership is only valid when GetEdge points back to this list.
-                    links.entry(eu).or_insert(Links { next, last });
+                    if let Some(slot) = links.get_mut(eu.index() as usize) {
+                        if slot.is_none() {
+                            *slot = Some(Links { next, last });
+                        }
+                    } else {
+                        links_overflow.entry(eu).or_insert(Links { next, last });
+                    }
                 }
             }
         }
-        let mut shell_members = BTreeSet::new();
+        let mut shell_members = vec![ShellOwner::Empty; fu_slots];
+        let mut shell_members_overflow = BTreeSet::new();
         for (s, sh) in b.shells().iter() {
             if let ShellMembers::Faceuses(fus) = &sh.members {
                 for &fu in fus {
-                    shell_members.insert((s, fu));
+                    match shell_members.get_mut(fu.index() as usize) {
+                        Some(slot) => match *slot {
+                            ShellOwner::Empty => *slot = ShellOwner::One(s),
+                            ShellOwner::One(prev) if prev == s => {}
+                            ShellOwner::One(prev) => {
+                                shell_members_overflow.insert((prev, fu));
+                                shell_members_overflow.insert((s, fu));
+                                *slot = ShellOwner::Overflow;
+                            }
+                            ShellOwner::Overflow => {
+                                shell_members_overflow.insert((s, fu));
+                            }
+                        },
+                        None => {
+                            shell_members_overflow.insert((s, fu));
+                        }
+                    }
                 }
             }
         }
         Self {
             links,
+            links_overflow,
             shell_members,
-            walks: BTreeMap::new(),
+            shell_members_overflow,
+            walks: vec![None; lu_slots],
+            walks_overflow: BTreeMap::new(),
+        }
+    }
+    fn get_links(&self, eu: EdgeuseId) -> Option<Links> {
+        match self.links.get(eu.index() as usize) {
+            Some(&entry) => entry,
+            None => self.links_overflow.get(&eu).copied(),
+        }
+    }
+    fn has_links(&self, eu: EdgeuseId) -> bool {
+        self.get_links(eu).is_some()
+    }
+    fn has_shell_member(&self, s: crate::topology::ShellId, fu: FaceuseId) -> bool {
+        match self.shell_members.get(fu.index() as usize).copied() {
+            Some(ShellOwner::Empty) => false,
+            Some(ShellOwner::One(actual)) => actual == s,
+            Some(ShellOwner::Overflow) | None => self.shell_members_overflow.contains(&(s, fu)),
+        }
+    }
+    fn insert_walk(&mut self, lu: LoopuseId, walk: Vec<EdgeuseId>) {
+        if let Some(slot) = self.walks.get_mut(lu.index() as usize) {
+            *slot = Some(walk);
+        } else {
+            self.walks_overflow.insert(lu, walk);
+        }
+    }
+    fn has_walk(&self, lu: LoopuseId) -> bool {
+        match self.walks.get(lu.index() as usize) {
+            Some(slot) => slot.is_some(),
+            None => self.walks_overflow.contains_key(&lu),
+        }
+    }
+    fn walk_slice(&self, lu: LoopuseId) -> &[EdgeuseId] {
+        match self.walks.get(lu.index() as usize) {
+            Some(Some(cached)) => cached.as_slice(),
+            Some(None) => &[],
+            None => self.walks_overflow.get(&lu).map_or(&[], Vec::as_slice),
         }
     }
     fn mate(&self, b: &Brep, eu: EdgeuseId, radial: bool) -> Result<Option<EdgeuseId>> {
-        let Some(links) = self.links.get(&eu) else {
+        let Some(links) = self.get_links(eu) else {
             return Ok(None);
         };
         let data = b.edgeuse(eu)?;
@@ -110,9 +199,9 @@ impl Lists {
         let next = (primary == data.orientation) != radial;
         Ok(Some(if next { links.next } else { links.last }))
     }
-    fn walk(&mut self, b: &Brep, lu: LoopuseId) -> Result<Vec<EdgeuseId>> {
-        if let Some(cached) = self.walks.get(&lu) {
-            return Ok(cached.clone());
+    fn ensure_walk(&mut self, b: &Brep, lu: LoopuseId) -> Result<()> {
+        if self.has_walk(lu) {
+            return Ok(());
         }
         let mut out = Vec::new();
         if let LoopuseStart::Edgeuse(Some(start)) = b.loopuse(lu)?.start {
@@ -128,8 +217,8 @@ impl Lists {
                 }
             }
         }
-        self.walks.insert(lu, out.clone());
-        Ok(out)
+        self.insert_walk(lu, out);
+        Ok(())
     }
 }
 
@@ -184,7 +273,7 @@ fn req_eu(b: &Brep, r: &mut Reports<'_>, cache: &Lists, eu: EdgeuseId) -> Result
         }
     }
     for i in [140, 141] {
-        if !r.check(b, i, cache.links.contains_key(&eu), EntityRef::Edgeuse(eu))? {
+        if !r.check(b, i, cache.has_links(eu), EntityRef::Edgeuse(eu))? {
             return Ok(false);
         }
     }
@@ -223,7 +312,7 @@ fn req_lu(b: &Brep, r: &mut Reports<'_>, cache: &mut Lists, lu: LoopuseId) -> Re
             if !r.check(b, 146, current == first, EntityRef::Loopuse(lu))? {
                 return Ok(false);
             }
-            cache.walks.insert(lu, visited);
+            cache.insert_walk(lu, visited);
         }
         LoopuseStart::Vertexuse(Some(vu)) if !req_vu(b, r, vu)? => {
             return Ok(false);
@@ -396,7 +485,7 @@ pub fn validate_pointers(
     walk: bool,
     keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
 ) -> Result<PointerCheck> {
-    Ok(validate_pointers_excluding(k, b, reports, level, walk, keys, true)?.0)
+    Ok(validate_pointers_excluding(k, b, reports, level, walk, keys, true, &BTreeSet::new())?.0)
 }
 
 /// [`validate_pointers`], also saying whether the geometric vertex exclusion (Test #82 for a
@@ -407,6 +496,9 @@ pub fn validate_pointers(
 /// back on itself, as upstream's `ValidatePointers` does (`N_CrvIsNotReversed` with
 /// `Fixit = TRUE`); without it the pass leaves the curve as it is and reports the end as
 /// warning 147. [`validate_pointers`], the operation, repairs; a validity check does not.
+/// `given` names the faces whose trims a check built before its passes (see the face loop
+/// of [`validate_pointers_traced`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_pointers_excluding(
     k: &Kernel,
     b: &mut Brep,
@@ -415,14 +507,26 @@ pub(crate) fn validate_pointers_excluding(
     walk: bool,
     keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
     repair_ends: bool,
+    given: &BTreeSet<FaceId>,
 ) -> Result<(PointerCheck, bool)> {
-    validate_pointers_traced(k, b, reports, level, walk, keys, &mut true, repair_ends)
+    validate_pointers_traced(
+        k,
+        b,
+        reports,
+        level,
+        walk,
+        keys,
+        &mut true,
+        repair_ends,
+        given,
+    )
 }
 
 /// [`validate_pointers_excluding`], also clearing `faces_whole` (not upstream) when a face's
 /// `CheckFace` stopped early: then a second pass with `walk` may check a face where this one
 /// did not. Otherwise `walk` only drops tests, also for a face checked on the copy standing
 /// for the body (see the face loop below).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_pointers_traced(
     k: &Kernel,
     b: &mut Brep,
@@ -432,6 +536,7 @@ pub(crate) fn validate_pointers_traced(
     keys: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef,
     faces_whole: &mut bool,
     repair_ends: bool,
+    given: &BTreeSet<FaceId>,
 ) -> Result<(PointerCheck, bool)> {
     if level > 4 {
         return Err(invalid("invalid assert test level"));
@@ -450,14 +555,35 @@ pub(crate) fn validate_pointers_traced(
         b.tolerance() > EFF_ZERO,
         EntityRef::Brep(BrepId::from_index(0)),
     )?;
-    let mut live = BTreeSet::new();
+    let shell_slots = b
+        .shells()
+        .ids()
+        .next_back()
+        .map_or(0, |id| id.index() as usize + 1);
+    let lu_slots = b
+        .loopuses()
+        .ids()
+        .next_back()
+        .map_or(0, |id| id.index() as usize + 1);
+    let mut live_shells = vec![false; shell_slots];
+    let mut live_shells_overflow = BTreeSet::new();
+    let mut live_loopuses = vec![false; lu_slots];
+    let mut live_loopuses_overflow = BTreeSet::new();
     for region in p1::regions(b, None)? {
         for &s in &b.region(region)?.shells {
-            live.insert((16013, s.index()));
+            if let Some(slot) = live_shells.get_mut(s.index() as usize) {
+                *slot = true;
+            } else {
+                live_shells_overflow.insert(s);
+            }
             if let ShellMembers::Faceuses(fus) = &b.shell(s)?.members {
                 for &fu in fus {
                     for &lu in &b.faceuse(fu)?.loopuses {
-                        live.insert((16004, lu.index()));
+                        if let Some(slot) = live_loopuses.get_mut(lu.index() as usize) {
+                            *slot = true;
+                        } else {
+                            live_loopuses_overflow.insert(lu);
+                        }
                     }
                 }
             }
@@ -466,9 +592,16 @@ pub(crate) fn validate_pointers_traced(
     for &e in b.edge_list() {
         for &eu in &b.edge(e)?.edgeuses {
             let ok = match b.edgeuse(eu)?.owner {
-                EdgeuseOwner::Shell(Some(s)) => live.contains(&(16013, s.index())),
+                EdgeuseOwner::Shell(Some(s)) => live_shells
+                    .get(s.index() as usize)
+                    .copied()
+                    .unwrap_or_else(|| live_shells_overflow.contains(&s)),
                 EdgeuseOwner::Loopuse(Some(lu)) => {
-                    live.contains(&(16004, lu.index())) && eu1::shell(b, eu)?.is_some()
+                    live_loopuses
+                        .get(lu.index() as usize)
+                        .copied()
+                        .unwrap_or_else(|| live_loopuses_overflow.contains(&lu))
+                        && eu1::shell(b, eu)?.is_some()
                 }
                 _ => false,
             };
@@ -496,6 +629,15 @@ pub(crate) fn validate_pointers_traced(
     // the first such face), so the check's answer does not depend on whether an earlier
     // operation made them, and checking does not change the body it checks.
     //
+    // A face in `given` (#21131) is one whose trims the check built on this B-rep before its
+    // passes (`give_face_trims`, the copy standing for the body it was asked about), with the
+    // tolerance raise held. It is checked on that copy too, as it would be without its trims:
+    // checking a face reads it through its surface cache, whose trims raise the tolerances of
+    // their vertices to cover the gaps they find (`BrepCacheFace::create_uv_trim_curves`), and
+    // on this B-rep that raise would hide from the edge tests below a vertex off its edge that
+    // the check, without the trims built first, reports (Brep test 61). The copy starts with
+    // the trims, so none is built twice.
+    //
     // A face checked on that copy leaves `faces_whole` set (#21131). A second pass makes its
     // own copy from this B-rep, and its caller runs it only when this pass wrote nothing
     // to the B-rep (its write stamps, `check_with_keys_counted`). So that copy starts as this
@@ -515,7 +657,9 @@ pub(crate) fn validate_pointers_traced(
         let clean = crate::geom::check_memo::face_clean(k, f);
         let on = if clean {
             None
-        } else if crate::topology::trimming_tools::face_uv_curves_present(b, f)? {
+        } else if crate::topology::trimming_tools::face_uv_curves_present(b, f)?
+            && !given.contains(&f)
+        {
             Some(&mut *b)
         } else {
             Some(match &mut standing {
@@ -688,7 +832,8 @@ pub(crate) fn validate_pointers_traced(
                     r.check(b, missing, false, EntityRef::Loopuse(this))?;
                     return Ok((PointerCheck::StoppedEarly, false));
                 }
-                for eu in cache.walk(b, this)? {
+                cache.ensure_walk(b, this)?;
+                for &eu in cache.walk_slice(this) {
                     r.check(b, offset, true, EntityRef::Edgeuse(eu))?;
                     let result = check_edgeuse_geometry(k, b, eu);
                     let good = match result {
@@ -718,11 +863,13 @@ pub(crate) fn validate_pointers_traced(
                     )?;
                 }
             }
-            let uses = cache.walk(b, lu)?;
-            let mates = cache.walk(b, lum)?;
+            cache.ensure_walk(b, lu)?;
+            cache.ensure_walk(b, lum)?;
+            let uses = cache.walk_slice(lu);
+            let mates = cache.walk_slice(lum);
             let mut mated = uses.len() == mates.len();
             if mated {
-                for eu in uses {
+                for &eu in uses {
                     match cache.mate(b, eu, false)? {
                         Some(m) if b.edgeuse(m)?.owner == EdgeuseOwner::Loopuse(Some(lum)) => {}
                         _ => {
@@ -843,7 +990,7 @@ pub(crate) fn validate_pointers_traced(
             let ok = b
                 .faceuse(this)?
                 .shell
-                .is_some_and(|s| cache.shell_members.contains(&(s, this)));
+                .is_some_and(|s| cache.has_shell_member(s, this));
             r.check(b, index, ok, EntityRef::Faceuse(this))?;
         }
     }
@@ -901,9 +1048,9 @@ fn check_edges(
         r.value(
             b,
             59,
-            tol < b.tolerance() * 1000.0,
+            tol < b.tolerance() * tol::LARGE_SMALL_SIZE_RATIO,
             EntityRef::Edge(e),
-            b.tolerance() * 1000.0,
+            b.tolerance() * tol::LARGE_SMALL_SIZE_RATIO,
             tol,
         )?;
         r.value(
@@ -924,10 +1071,10 @@ fn check_edges(
         if turned_back {
             r.warning(b, 147, EntityRef::Edge(e))?;
         }
-        let uses = b.edge(e)?.edgeuses.clone();
-        r.check(b, 62, uses.len() % 2 == 0, EntityRef::Edge(e))?;
+        let uses = &b.edge(e)?.edgeuses;
+        r.check(b, 62, uses.len() & 1 == 0, EntityRef::Edge(e))?;
         let mut last = b.edgeuse(required(uses.last().copied())?)?.orientation;
-        for eu in uses {
+        for &eu in uses {
             let data = b.edgeuse(eu)?;
             r.check(b, 63, data.orientation != last, EntityRef::Edgeuse(eu))?;
             last = data.orientation;
@@ -1286,23 +1433,122 @@ fn box_distance(bbox: &Extent3d, p: Vec3) -> f64 {
 /// as reaching).
 const CLEARANCE_BOXES: usize = 512;
 
-/// A box that provably holds `surface` over `cell`, or `None` when none is known: a plane's is
-/// that of the cell's corners ([`plane_cell_box`]), any other surface's the box of its own piece
-/// over the cell ([`Surface::certified_bounding_box`]).
-fn surface_cell_box(k: &Kernel, surface: &Surface, cell: &Extent2d) -> Result<Option<Extent3d>> {
-    Ok(match surface.kind() {
-        SurfaceKind::Plane(_) => plane_cell_box(k, surface, cell)?,
-        _ => exclusion_probe(surface.certified_bounding_box(k, cell))?.flatten(),
+/// A surface cell's side lengths in space, across u and along v ([`polygon_lengths`]).
+type SideLengths = (f64, f64);
+
+/// A box that provably holds a surface over a cell, from the cell's points
+/// ([`surface_cell_hull`]): their box grown by their error bound. `None` when it is not defined.
+fn hull_box(rows: &[Vec<Vec3>], slack: f64) -> Option<Extent3d> {
+    let mut found = points_box(rows.iter().flatten().copied())?;
+    found.expand_absolute(slack);
+    Some(found).filter(Extent3d::is_defined)
+}
+
+/// The cells a surface cell is split into when its box is not clear: halved across its longer
+/// side, `lengths` being its sides' lengths in space ([`polygon_lengths`]), or in four where
+/// they are equal or not known. Empty when a side to halve cannot be (not finite, or too
+/// narrow to have a middle).
+///
+/// The sides are measured in space, not in parameters, and not along the axes, so a cell is
+/// split the same way wherever the body sits and however it is turned. A cell long in one
+/// direction and narrow in the other (a strip along a helix, a long tube) is cut along its
+/// length only: halving its narrow side as well would double the cells near the point at each
+/// level for nothing, and turned off the axes such a cell's box stays wide until its length is
+/// cut, so a proof that was within its budget in place would run out of boxes after a rigid
+/// motion.
+fn surface_cell_halves(cell: &Extent2d, lengths: Option<SideLengths>) -> Vec<Extent2d> {
+    let (lo, hi) = (cell.min(), cell.max());
+    let mid = Point2::new(0.5 * (lo.x + hi.x), 0.5 * (lo.y + hi.y));
+    let (split_u, split_v) = match lengths {
+        Some((across_u, along_v)) if across_u.is_finite() && along_v.is_finite() => {
+            (across_u >= along_v, along_v >= across_u)
+        }
+        _ => (true, true),
+    };
+    let finite = [lo.x, lo.y, hi.x, hi.y, mid.x, mid.y]
+        .iter()
+        .all(|c| c.is_finite());
+    let splits = (!split_u || (lo.x < mid.x && mid.x < hi.x))
+        && (!split_v || (lo.y < mid.y && mid.y < hi.y));
+    if !(finite && splits) {
+        return Vec::new();
     }
-    .filter(Extent3d::is_defined))
+    let halves = |split: bool, lo: f64, mid: f64, hi: f64| {
+        if split {
+            vec![(lo, mid), (mid, hi)]
+        } else {
+            vec![(lo, hi)]
+        }
+    };
+    let mut out = Vec::new();
+    for (u0, u1) in halves(split_u, lo.x, mid.x, hi.x) {
+        for &(v0, v1) in &halves(split_v, lo.y, mid.y, hi.y) {
+            out.push(Extent2d::from_bounds(u0, v0, u1, v1));
+        }
+    }
+    out
+}
+
+/// The points that bound `surface` over `cell`, row by row (one row per u index, along v),
+/// and the error bound of their coordinates: a plane's cell corners ([`plane_cell_corners`]),
+/// any other surface's piece's control points ([`Surface::certified_hull`]). `None` when none
+/// are known or the rows are not a grid.
+fn surface_cell_hull(
+    k: &Kernel,
+    surface: &Surface,
+    cell: &Extent2d,
+) -> Result<Option<(Vec<Vec<Vec3>>, f64)>> {
+    Ok(match surface.kind() {
+        SurfaceKind::Plane(_) => {
+            plane_cell_corners(k, surface, cell)?.and_then(|(corners, slack)| {
+                match corners.as_slice() {
+                    [c00, c10, c01, c11] => Some((vec![vec![*c00, *c01], vec![*c10, *c11]], slack)),
+                    _ => None,
+                }
+            })
+        }
+        _ => exclusion_probe(surface.certified_hull(k, cell))?.flatten(),
+    }
+    .filter(|(rows, slack)| {
+        let columns = rows.first().map_or(0, Vec::len);
+        columns > 0 && rows.iter().all(|row| row.len() == columns) && slack.is_finite()
+    }))
+}
+
+/// The lengths of a cell's control polygon ([`surface_cell_hull`]) across u and along v: the
+/// longest polyline through one column of the rows and through one row: how far the piece
+/// reaches in space in each parameter direction. Only the choice of which side to halve reads
+/// them, and they depend only on the points' distances from one another, not on the axes.
+fn polygon_lengths(rows: &[Vec<Vec3>]) -> SideLengths {
+    let polyline = |points: &mut dyn Iterator<Item = Vec3>| {
+        let mut length = 0.0_f64;
+        let mut previous: Option<Vec3> = None;
+        for p in points {
+            if let Some(q) = previous {
+                length += q.distance(p);
+            }
+            previous = Some(p);
+        }
+        length
+    };
+    let along_v = rows
+        .iter()
+        .map(|row| polyline(&mut row.iter().copied()))
+        .fold(0.0_f64, f64::max);
+    let columns = rows.first().map_or(0, Vec::len);
+    let across_u = (0..columns)
+        .map(|j| polyline(&mut rows.iter().filter_map(|row| row.get(j).copied())))
+        .fold(0.0_f64, f64::max);
+    (across_u, along_v)
 }
 
 /// Whether every point of `surface` over `domain` is at least `radius` from `point`, proven by
 /// bounding boxes. The surface's own box comes first; it is the whole control net's, whatever
 /// the domain ([`Surface::calculate_bounding_box`]), so where it is not clear the proof goes on
-/// cell by cell from `domain`: a cell whose box ([`surface_cell_box`], grown by the zone) is
-/// `radius` away is clear, any other is split in four. Running out of boxes, a cell with no box
-/// or a domain that cannot be split proves nothing, so the answer is false.
+/// cell by cell from `domain`: a cell whose box ([`hull_box`] of its points, grown by the zone)
+/// is `radius` away is clear, any other is halved across its longer side
+/// ([`surface_cell_halves`]). Running out of boxes, a cell with no box or a domain that cannot
+/// be split proves nothing, so the answer is false.
 fn surface_clears(
     k: &Kernel,
     surface: &Surface,
@@ -1334,26 +1580,20 @@ fn surface_clears(
             return Ok(false);
         }
         asked += 1;
-        let Some(cell_box) = surface_cell_box(k, surface, &cell)? else {
+        let Some((rows, slack)) = surface_cell_hull(k, surface, &cell)? else {
+            return Ok(false);
+        };
+        let Some(cell_box) = hull_box(&rows, slack) else {
             return Ok(false);
         };
         if clear(cell_box) {
             continue;
         }
-        let (lo, hi) = (cell.min(), cell.max());
-        let mid = Point2::new(0.5 * (lo.x + hi.x), 0.5 * (lo.y + hi.y));
-        let finite = [lo.x, lo.y, hi.x, hi.y, mid.x, mid.y]
-            .iter()
-            .all(|c| c.is_finite());
-        let splits = lo.x < mid.x && mid.x < hi.x && lo.y < mid.y && mid.y < hi.y;
-        if !(finite && splits) {
+        let halves = surface_cell_halves(&cell, Some(polygon_lengths(&rows)));
+        if halves.is_empty() {
             return Ok(false);
         }
-        for (u0, u1) in [(lo.x, mid.x), (mid.x, hi.x)] {
-            for (v0, v1) in [(lo.y, mid.y), (mid.y, hi.y)] {
-                cells.push(Extent2d::from_bounds(u0, v0, u1, v1));
-            }
-        }
+        cells.extend(halves);
     }
     Ok(true)
 }
@@ -1416,6 +1656,33 @@ pub fn vertex_ball_reaches(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<bool
     Ok(r.failed)
 }
 
+/// Whether the check refuses a face, edge or vertex of `b` for a tolerance too wide for the
+/// body's: Test #5, #59 or #82, the last with its excuse for a vertex whose ball reaches no
+/// topology it does not bound ([`check_vertex_exclusion`]).
+///
+/// # Errors
+///
+/// Those of [`vertex_ball_reaches`].
+pub fn tolerance_too_wide(k: &Kernel, b: &mut Brep) -> Result<bool> {
+    let limit = wide_vertex_limit(b);
+    for &f in b.face_list() {
+        if b.face(f)?.tolerance >= limit {
+            return Ok(true);
+        }
+    }
+    for e in p1::edges(b, None)? {
+        if b.edge(e)?.tolerance >= limit {
+            return Ok(true);
+        }
+    }
+    let mut r = Reports {
+        array: None,
+        failed: false,
+    };
+    check_vertex_exclusion(k, b, &mut r)?;
+    Ok(r.failed)
+}
+
 /// How many pairs of boxes a tube clearance proof may ask for, per entity, before it gives up
 /// (and the tube counts as reaching).
 const TUBE_PAIRS: usize = 2048;
@@ -1449,49 +1716,62 @@ impl Obstacle<'_> {
         }
     }
 
-    /// A box bounding the entity over `cell`, grown by its zone; `None` proves nothing.
+    /// A box bounding the entity over `cell`, grown by its zone, and for a surface cell bounded
+    /// by its points ([`surface_cell_hull`]) the lengths of its sides ([`polygon_lengths`]),
+    /// which choose how it is split ([`split_cell`]); `None` proves nothing.
     fn cell_box(
         &self,
         k: &Kernel,
         cell: &Cell,
         use_surface_cell_box: bool,
-    ) -> Result<Option<Extent3d>> {
-        let (found, zone) = match (self, cell) {
-            (Self::Face { surface, zone, .. }, Cell::Surface(c)) => (
-                if use_surface_cell_box {
-                    surface_cell_box(k, surface, c)?
+    ) -> Result<Option<(Extent3d, Option<SideLengths>)>> {
+        let (found, lengths, zone) = match (self, cell) {
+            (Self::Face { surface, zone, .. }, Cell::Surface(c)) => {
+                // A plane's box over a cell is the hull of the cell's corners (the plane is
+                // affine); its own bounding box is the whole plane.
+                if use_surface_cell_box || matches!(surface.kind(), SurfaceKind::Plane(_)) {
+                    match surface_cell_hull(k, surface, c)? {
+                        Some((rows, slack)) => {
+                            (hull_box(&rows, slack), Some(polygon_lengths(&rows)), *zone)
+                        }
+                        None => (None, None, *zone),
+                    }
                 } else {
-                    match surface.kind() {
-                        // A plane's box over a cell is the hull of the cell's corners (the plane is
-                        // affine); its own bounding box is the whole plane.
-                        SurfaceKind::Plane(_) => plane_cell_box(k, surface, c)?,
-                        _ => exclusion_probe(surface.calculate_bounding_box(
+                    (
+                        exclusion_probe(surface.calculate_bounding_box(
                             k,
                             c,
                             [true, false, false],
                             true,
                         ))?
                         .and_then(|boxes| boxes.normal_box),
-                    }
-                },
-                *zone,
-            ),
+                        None,
+                        *zone,
+                    )
+                }
+            }
             (Self::Edge { curve, zone, .. }, Cell::Curve(c)) => (
                 exclusion_probe(curve.certified_bounding_box(k, c))?.flatten(),
+                None,
                 *zone,
             ),
-            _ => (None, 0.0),
+            _ => (None, None, 0.0),
         };
         Ok(found.filter(Extent3d::is_defined).map(|mut found| {
             found.expand_absolute(zone);
-            found
+            (found, lengths)
         }))
     }
 }
 
-/// The box of the corners of `cell` on a plane, grown by a few ulps for the rounding of the
-/// evaluations; `None` when a corner cannot be had.
-fn plane_cell_box(k: &Kernel, surface: &Surface, cell: &Extent2d) -> Result<Option<Extent3d>> {
+/// The corners of `cell` on a plane, in the order (lo, lo), (hi, lo), (lo, hi), (hi, hi), and
+/// the few ulps each coordinate may be off by for the rounding of the evaluations: the cell is
+/// the quadrilateral they span. `None` when a corner cannot be had.
+fn plane_cell_corners(
+    k: &Kernel,
+    surface: &Surface,
+    cell: &Extent2d,
+) -> Result<Option<(Vec<Vec3>, f64)>> {
     let (lo, hi) = (cell.min(), cell.max());
     let mut corners = Vec::with_capacity(4);
     for uv in [
@@ -1505,20 +1785,15 @@ fn plane_cell_box(k: &Kernel, surface: &Surface, cell: &Extent2d) -> Result<Opti
             _ => return Ok(None),
         }
     }
-    let mut found =
-        Extent3d::from_point(corners.first().copied().unwrap_or(Vec3::new(0.0, 0.0, 0.0)));
-    for p in corners.iter().skip(1) {
-        found.add_point(*p);
-    }
     let scale = corners.iter().fold(1.0_f64, |m, p| {
         m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
     });
-    found.expand_absolute(scale * 1e-12);
-    Ok(Some(found))
+    Ok(Some((corners, scale * 1e-12)))
 }
 
-/// The two halves of a cell (four quarters of a surface cell), or none when it cannot be split.
-fn split_cell(cell: &Cell) -> Vec<Cell> {
+/// The two halves of a curve cell, or a surface cell's halves ([`surface_cell_halves`], with
+/// its sides' `lengths` where they are known), or none when it cannot be split.
+fn split_cell(cell: &Cell, lengths: Option<SideLengths>) -> Vec<Cell> {
     match cell {
         Cell::Curve(c) => {
             let (lo, hi) = (c.min(), c.max());
@@ -1532,24 +1807,10 @@ fn split_cell(cell: &Cell) -> Vec<Cell> {
                 Vec::new()
             }
         }
-        Cell::Surface(c) => {
-            let (lo, hi) = (c.min(), c.max());
-            let mid = Point2::new(0.5 * (lo.x + hi.x), 0.5 * (lo.y + hi.y));
-            let finite = [lo.x, lo.y, hi.x, hi.y, mid.x, mid.y]
-                .iter()
-                .all(|v| v.is_finite());
-            if finite && lo.x < mid.x && mid.x < hi.x && lo.y < mid.y && mid.y < hi.y {
-                let mut out = Vec::with_capacity(4);
-                for (u0, u1) in [(lo.x, mid.x), (mid.x, hi.x)] {
-                    for (v0, v1) in [(lo.y, mid.y), (mid.y, hi.y)] {
-                        out.push(Cell::Surface(Extent2d::from_bounds(u0, v0, u1, v1)));
-                    }
-                }
-                out
-            } else {
-                Vec::new()
-            }
-        }
+        Cell::Surface(c) => surface_cell_halves(c, lengths)
+            .into_iter()
+            .map(Cell::Surface)
+            .collect(),
     }
 }
 
@@ -1571,7 +1832,7 @@ fn tube_clears_with(
         zone: 0.0,
     };
     if trimmed {
-        let Some(tube_whole) = tube.cell_box(k, &tube.root(), true)? else {
+        let Some((tube_whole, _)) = tube.cell_box(k, &tube.root(), true)? else {
             return Ok(false);
         };
         if let Obstacle::Face {
@@ -1604,7 +1865,7 @@ fn tube_clears_with(
             return Ok(false);
         }
         asked += 1;
-        let (Some(box_a), Some(box_o)) = (
+        let (Some((box_a, lengths_a)), Some((box_o, lengths_o))) = (
             tube.cell_box(k, &a, trimmed)?,
             obstacle.cell_box(k, &o, trimmed)?,
         ) else {
@@ -1615,7 +1876,7 @@ fn tube_clears_with(
         }
         // split the piece with the larger box; when it cannot be split, the other one
         let prefer_a = box_a.size().length() >= box_o.size().length();
-        let (halves_a, halves_o) = (split_cell(&a), split_cell(&o));
+        let (halves_a, halves_o) = (split_cell(&a, lengths_a), split_cell(&o, lengths_o));
         if prefer_a && !halves_a.is_empty() || halves_o.is_empty() && !halves_a.is_empty() {
             pairs.extend(halves_a.into_iter().map(|h| (h, o)));
         } else if !halves_o.is_empty() {
@@ -1687,7 +1948,7 @@ fn uv_box_clears_trims(
             if extents2d_disjoint(uv_box, &eb) {
                 continue;
             }
-            let halves = split_cell(&Cell::Curve(cell));
+            let halves = split_cell(&Cell::Curve(cell), None);
             if halves.is_empty() {
                 return Ok(false);
             }
@@ -2601,6 +2862,16 @@ fn ends_turned_back(k: &Kernel, c: &Curve, surface: Option<&Surface>) -> Result<
         let surface = surface.filter(|_| base.dim == 2);
         return Ok(turned_ends(k, nurb.cpts(), surface)?.is_some_and(|t| t.contains(&true)));
     }
+    // `Line::make_nurb_owned` always builds a 2-control-point degree-1 NURB (2 < 5, so
+    // `turned_ends` is always `None`), and only fails for extrusion/revolution owners.
+    if matches!(c.kind(), CurveKind::Line(_))
+        && !c.owner().is_some_and(|o| {
+            o.type_code == crate::geom::assert_array::labels::SURF_OF_EXTRUSION_TYPE
+                || o.type_code == crate::geom::assert_array::labels::SURF_OF_REVOLUTION_TYPE
+        })
+    {
+        return Ok(false);
+    }
     let mut copy = c.clone();
     let Some(base) = nurb_base(k, &mut copy, c.owner(), c.owner_zone_tol_3d())? else {
         return Ok(false);
@@ -2814,54 +3085,111 @@ fn edge_geometry(
     }
     // Interval and UV-distance mismatches only log warnings; they do not change
     // this function's status. Retain their actual evaluations and reversal edits.
-    for eu in b.edge(e)?.edgeuses.clone() {
-        if fix_tolerances {
-            if let Some(trim) = b.edgeuse_mut(eu)?.uv_trim_curve.as_mut() {
-                let uv_ivl = trim.natural_interval();
-                // (statuses ignored upstream)
-                if !tol::are_same(uv_ivl.min(), ivl.min()) {
-                    crate::error::ignore_status(trim.edit_parameterization(k, &ivl))?;
+    if !fix_tolerances && !repair_ends {
+        for &eu in &b.edge(e)?.edgeuses {
+            if let Some(trim) = b.edgeuse(eu)?.uv_trim_curve.as_ref() {
+                let f = required(eu1::face(b, eu)?)?;
+                let s = required(b.face(f)?.surface.as_ref())?;
+                let domain = trim.natural_interval();
+                // not upstream: the gap below is only measured for the errors it can stop on;
+                // a straight trim on a plane against a line edge is two lines, which raise none
+                let straight = matches!(
+                    required(b.edge(e)?.curve.as_ref())?.kind(),
+                    CurveKind::Line(_)
+                ) && matches!(s.kind(), SurfaceKind::Plane(_))
+                    && trim.degree()? == 1
+                    && trim.number_natural_knots(k)? == 4;
+                if !straight {
+                    let on_surface = crate::curve::crv_on_surf::CrvOnSurf::new(
+                        k,
+                        trim.clone_for_evaluation()?,
+                        s.clone_for_evaluation()?,
+                        None,
+                        0,
+                    )?;
+                    let on_surface = Curve::from(on_surface);
+                    if let Err(err) = required(b.edge(e)?.curve.as_ref())?
+                        .curve_max_distance_between(
+                            k,
+                            &ivl,
+                            &on_surface,
+                            domain.min(),
+                            domain.max(),
+                            51,
+                            None,
+                        )
+                    {
+                        if err.is_unported_or_cancelled() {
+                            return Err(err);
+                        }
+                    }
                 }
-                if !tol::are_same(uv_ivl.max(), ivl.max()) {
-                    crate::error::ignore_status(trim.edit_parameterization(k, &ivl))?;
-                }
+                // not upstream (WR-406, #891): the turn judged on the face's surface
+                turned_back |= ends_turned_back(k, trim, Some(s))?;
             }
         }
-        if let Some(trim) = b.edgeuse(eu)?.uv_trim_curve.as_ref() {
-            let f = required(eu1::face(b, eu)?)?;
-            let s = required(b.face(f)?.surface.as_ref())?;
-            let domain = trim.natural_interval();
-            let on_surface = crate::curve::crv_on_surf::CrvOnSurf::new(
-                k,
-                trim.clone_for_evaluation()?,
-                s.clone_for_evaluation()?,
-                None,
-                0,
-            )?;
-            let on_surface = Curve::from(on_surface);
-            if let Err(err) = required(b.edge(e)?.curve.as_ref())?.curve_max_distance_between(
-                k,
-                &ivl,
-                &on_surface,
-                domain.min(),
-                domain.max(),
-                51,
-                None,
-            ) {
-                if err.is_unported_or_cancelled() {
-                    return Err(err);
+    } else {
+        for eu in b.edge(e)?.edgeuses.clone() {
+            if fix_tolerances {
+                if let Some(trim) = b.edgeuse_mut(eu)?.uv_trim_curve.as_mut() {
+                    let uv_ivl = trim.natural_interval();
+                    // (statuses ignored upstream)
+                    if !tol::are_same(uv_ivl.min(), ivl.min()) {
+                        crate::error::ignore_status(trim.edit_parameterization(k, &ivl))?;
+                    }
+                    if !tol::are_same(uv_ivl.max(), ivl.max()) {
+                        crate::error::ignore_status(trim.edit_parameterization(k, &ivl))?;
+                    }
                 }
             }
-            // not upstream (WR-406, #891): the turn judged on the face's surface
-            let surface = required(b.face(f)?.surface.as_ref())?.clone_for_evaluation()?;
-            if !repair_ends {
-                turned_back |= ends_turned_back(k, trim, Some(&surface))?;
-            } else if reversed_needs_fix(k, trim, Some(&surface))? {
-                fix_reversed_on(
-                    k,
-                    required(b.edgeuse_mut(eu)?.uv_trim_curve.as_mut())?,
-                    Some(&surface),
-                )?;
+            if let Some(trim) = b.edgeuse(eu)?.uv_trim_curve.as_ref() {
+                let f = required(eu1::face(b, eu)?)?;
+                let s = required(b.face(f)?.surface.as_ref())?;
+                let domain = trim.natural_interval();
+                // not upstream: the gap below is only measured for the errors it can stop on;
+                // a straight trim on a plane against a line edge is two lines, which raise none
+                let straight = matches!(
+                    required(b.edge(e)?.curve.as_ref())?.kind(),
+                    CurveKind::Line(_)
+                ) && matches!(s.kind(), SurfaceKind::Plane(_))
+                    && trim.degree()? == 1
+                    && trim.number_natural_knots(k)? == 4;
+                if !straight {
+                    let on_surface = crate::curve::crv_on_surf::CrvOnSurf::new(
+                        k,
+                        trim.clone_for_evaluation()?,
+                        s.clone_for_evaluation()?,
+                        None,
+                        0,
+                    )?;
+                    let on_surface = Curve::from(on_surface);
+                    if let Err(err) = required(b.edge(e)?.curve.as_ref())?
+                        .curve_max_distance_between(
+                            k,
+                            &ivl,
+                            &on_surface,
+                            domain.min(),
+                            domain.max(),
+                            51,
+                            None,
+                        )
+                    {
+                        if err.is_unported_or_cancelled() {
+                            return Err(err);
+                        }
+                    }
+                }
+                // not upstream (WR-406, #891): the turn judged on the face's surface
+                if !repair_ends {
+                    turned_back |= ends_turned_back(k, trim, Some(s))?;
+                } else if reversed_needs_fix(k, trim, Some(s))? {
+                    let surface = s.clone_for_evaluation()?;
+                    fix_reversed_on(
+                        k,
+                        required(b.edgeuse_mut(eu)?.uv_trim_curve.as_mut())?,
+                        Some(&surface),
+                    )?;
+                }
             }
         }
     }
@@ -3528,6 +3856,113 @@ mod issue_891_tests {
         assert!(surface_clears(&k, &offset, &domain, 1e-5, far, 1.0).unwrap());
     }
 
+    /// A round wall of radius 2 and length 100 about the z axis, and a ball whose centre lies
+    /// 0.01 outside it halfway along: one of radius 0.009 is clear of the wall by 0.001, one of
+    /// 0.011 reaches it. In place the wall's own box proves the first (the centre lies past the
+    /// box's side). Turned 37 degrees about x and moved, the wall and the ball are the same, so
+    /// the proof must give the same answers. Turned, the boxes of cells long along the tube are
+    /// wide until their length is cut; halving each cell across its circumference as well (four
+    /// cells for every one) ran out of boxes, and the clear ball counted as reaching.
+    #[test]
+    fn a_ball_clear_of_a_long_round_wall_stays_clear_when_both_are_turned_and_moved() {
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_cylinder(&mut k, Vec3::ZERO, 2.0, 100.0)
+            .unwrap();
+        let face = b
+            .face_list()
+            .iter()
+            .map(|&f| b.face(f).unwrap())
+            .find(|face| !matches!(face.surface.as_ref().unwrap().kind(), SurfaceKind::Plane(_)))
+            .unwrap();
+        let domain = face.uv_domain;
+        let wall = face
+            .surface
+            .as_ref()
+            .unwrap()
+            .clone_for_evaluation()
+            .unwrap();
+        let centre = Vec3::new(0.0, 2.01, 50.0);
+        let turn = 37.0_f64.to_radians();
+        let place = crate::geom::axis2_placement::Axis2Placement::new(
+            Vec3::new(12.3, -45.6, 78.9),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, det::cos(turn), det::sin(turn)),
+        );
+        let mut moved = wall.clone();
+        moved.transform(&k, &place, None).unwrap();
+        // The motion is rigid and moves the wall with the centre: each wall point goes where
+        // the placement takes it.
+        let (lo, hi) = (domain.min(), domain.max());
+        for uv in [
+            Point2::new(lo.x, lo.y),
+            Point2::new(0.5 * (lo.x + hi.x), 0.5 * (lo.y + hi.y)),
+            Point2::new(hi.x, hi.y),
+        ] {
+            let there = place.transform_point(wall.evaluate_point(&k, uv).unwrap());
+            assert!(moved.evaluate_point(&k, uv).unwrap().distance(there) < 1e-12);
+        }
+        let moved_centre = place.transform_point(centre);
+        assert!(surface_clears(&k, &wall, &domain, 1e-5, centre, 0.009).unwrap());
+        assert!(!surface_clears(&k, &wall, &domain, 1e-5, centre, 0.011).unwrap());
+        assert!(
+            surface_clears(&k, &moved, &domain, 1e-5, moved_centre, 0.009).unwrap(),
+            "the turned wall is 0.01 from the ball's centre, 0.001 past its radius"
+        );
+        assert!(!surface_clears(&k, &moved, &domain, 1e-5, moved_centre, 0.011).unwrap());
+    }
+
+    /// A flat strip wound `turns` times round the z axis, from radius 3.5 to 4.5, rising `pitch`
+    /// a turn: a cubic B-spline along the turns (16 control points a turn, on the helix through
+    /// them, z rising by the same step each) and linear across. Its domain is the unit square,
+    /// u across and v along. Where the turns are clear of its clamped ends, the strip passes
+    /// angle 0 at the heights of its control points there, `pitch` apart.
+    fn helical_strip(turns: usize, pitch: f64) -> (Surface, Extent2d) {
+        use crate::nurbs::math::{CPoint, NOW};
+        let per_turn = 16_usize;
+        let count = turns * per_turn + 1;
+        let row = |radius: f64| -> Vec<CPoint> {
+            (0..count)
+                .map(|j| {
+                    let a = std::f64::consts::TAU * j as f64 / per_turn as f64;
+                    let z = pitch * j as f64 / per_turn as f64;
+                    CPoint::new(radius * det::cos(a), radius * det::sin(a), z, NOW)
+                })
+                .collect()
+        };
+        let mut v = vec![0.0; 4];
+        let spans = count - 3;
+        v.extend((1..spans).map(|i| i as f64 / spans as f64));
+        v.extend([1.0; 4]);
+        let nurb = crate::nurbs::srf_basic::Surface::new(
+            vec![row(3.5), row(4.5)],
+            1,
+            3,
+            vec![0.0, 0.0, 1.0, 1.0],
+            v,
+        )
+        .unwrap();
+        (
+            Surface::from(BSplineSurface::from_nurb(nurb, false)),
+            Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+        )
+    }
+
+    /// The helical strip of [`helical_strip`], 32 turns 0.01 apart and 1 wide, and a ball
+    /// centred at radius 4 halfway between its two middle turns: the strip passes 0.005 below
+    /// and above it (flat to within its rise, 0.01 a turn of 22). A ball of radius 0.004 is
+    /// clear, one of 0.006 reaches. A cell of many turns is far longer along them (some 25 a
+    /// turn) than across (1); cut in four, half its cuts go across, and the cells near the ball
+    /// double at each level until the boxes run out.
+    #[test]
+    fn a_ball_between_the_turns_of_a_helical_strip_is_proved_clear_of_it() {
+        let k = Kernel::default();
+        let pitch = 0.01;
+        let (strip, domain) = helical_strip(32, pitch);
+        let centre = Vec3::new(4.0, 0.0, 16.5 * pitch);
+        assert!(surface_clears(&k, &strip, &domain, 1e-5, centre, 0.004).unwrap());
+        assert!(!surface_clears(&k, &strip, &domain, 1e-5, centre, 0.006).unwrap());
+    }
+
     /// WR-446 (`WR-446`):
     /// the public `validate_pointers` must not make UV trim curves. [`half_disc`]
     /// starts with only the arc's exact trim, so upstream's check evaluates the
@@ -3835,6 +4270,63 @@ mod issue_891_tests {
             !tube_clears_with(&k, &curve, &interval, &obstacle, 10.5, true).unwrap(),
             "10.5 mm tube must reach cylinder wall"
         );
+    }
+
+    /// The tube of a straight edge 2 long, parallel to a round wall of radius 2 and length 100
+    /// and 0.1 outside it halfway along: a tube of radius 0.05 is clear of the wall, one of 0.11
+    /// reaches it. In place the wall's cells lie along the axes and the proof (with the wall's
+    /// own cell boxes, as tolerance healing asks it) clears the first; turned 37 degrees about
+    /// x and moved with the wall, the same pieces of the wall must be halved along its length,
+    /// not across it as well, for the proof to end within its pairs.
+    #[test]
+    fn an_edge_tube_clear_of_a_long_round_wall_stays_clear_when_both_are_turned_and_moved() {
+        use crate::curve::line::Line;
+
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_cylinder(&mut k, Vec3::ZERO, 2.0, 100.0)
+            .unwrap();
+        let face = b
+            .face_list()
+            .iter()
+            .map(|&f| b.face(f).unwrap())
+            .find(|face| !matches!(face.surface.as_ref().unwrap().kind(), SurfaceKind::Plane(_)))
+            .unwrap();
+        let domain = face.uv_domain;
+        let wall = face
+            .surface
+            .as_ref()
+            .unwrap()
+            .clone_for_evaluation()
+            .unwrap();
+        let interval = Extent1d::from_min_max(0.0, 1.0);
+        for turn in [0.0_f64, 37.0] {
+            let t = turn.to_radians();
+            let place = crate::geom::axis2_placement::Axis2Placement::new(
+                Vec3::new(12.3, -45.6, 78.9),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, det::cos(t), det::sin(t)),
+            );
+            let mut moved = wall.clone();
+            moved.transform(&k, &place, None).unwrap();
+            let line = Line::create_line_segment(
+                3,
+                place.transform_point(Vec3::new(0.0, 2.1, 49.0)),
+                place.transform_point(Vec3::new(0.0, 2.1, 51.0)),
+                Some(&interval),
+            )
+            .unwrap();
+            let curve = Curve::from(line);
+            let obstacle = Obstacle::Face {
+                surface: &moved,
+                domain,
+                zone: tol::zone_tol3d(&k, 1e-5),
+            };
+            assert!(
+                tube_clears_with(&k, &curve, &interval, &obstacle, 0.05, true).unwrap(),
+                "turned {turn} degrees, the edge is 0.1 from the wall, 0.05 past the tube"
+            );
+            assert!(!tube_clears_with(&k, &curve, &interval, &obstacle, 0.11, true).unwrap());
+        }
     }
 
     #[test]

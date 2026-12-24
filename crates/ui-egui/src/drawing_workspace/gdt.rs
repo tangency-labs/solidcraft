@@ -12,16 +12,21 @@
 //! Every field with options is the kit's searchable combobox ([`ui_kit::search_picker`]): each option
 //! with its symbol, drawn with #7362's own geometry, found by its name or a common alias, and greyed
 //! with the reason when the pick or the standard refuses it ([`choices`]).
+//!
+//! The model's own Datum Feature and Feature Control Frame tools (RFC 0025, `model_gdt`) show these
+//! same fields ([`fields`]) on a [`Draft`] of their own: one editor for both.
 
+use cad_geom::det::DetMath;
+use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
-use solidcraft_engine::doc::drawing::gdt::{Controls, choices};
+use solidcraft_engine::doc::drawing::dimension::{EdgePick, Reference, Status};
+use solidcraft_engine::doc::drawing::gdt::{Controls, axis_takes, choices};
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::drawing_scene::{self, SheetObject};
 use solidcraft_engine::geom::gdt::{self, Characteristic, DatumReference, Feature, MaterialModifier, Standard, Style, Zone, ZoneShape};
 use solidcraft_engine::geom::paper::annotate::{ArrowShape, Leader, Terminator};
 use solidcraft_engine::geom::paper::{Group, Item, ObjectKind, Scene};
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_kernel::api::record::{Seg2, Vec2};
 use solidcraft_kernel::hlr::Source;
 use solidcraft_theme::Tokens;
 
@@ -43,33 +48,45 @@ pub(crate) enum Kind {
 }
 
 /// What the tool picked: the view it is in, the `controls` the commands take, and whether it is a
-/// size dimension (a feature of size) or a surface.
+/// size dimension (a feature of size) or a surface, and a surface a rim or the wall of a whole round
+/// hole or boss (its axis for position or concentricity, #35507).
 #[derive(Clone, Debug, PartialEq)]
 struct Picked {
     view: u64,
     controls: Value,
     size: bool,
+    round: bool,
     /// Where the leader ends, on paper from the sheet's corner: where it was picked. None for a size
     /// dimension, which takes no leader.
     end: Option<Vec2>,
 }
 
 /// One frame or datum feature being made or edited.
-pub(crate) struct Draft {
-    kind: Kind,
+#[derive(Clone, Debug)]
+pub struct Draft {
+    pub(crate) kind: Kind,
     /// The placed one being edited.
     editing: Option<u64>,
     /// Its view and what it controls: the record's when editing, until picked again.
     view: Option<u64>,
     picked: Option<Picked>,
     /// Whether the pick is a size dimension, for the grammar: the record's when editing.
-    size: bool,
+    pub(crate) size: bool,
+    /// Whether the pick is a rim or the wall of a whole round hole or boss, whose axis a frame of
+    /// position or concentricity controls ([`Draft::feature_for`]): the record's when editing.
+    pub(crate) round: bool,
+    /// The characteristic of a frame saved on a rim or wall as the surface it shows, which keeps that
+    /// reading: the edit reads the pick again only for a new characteristic (an older position frame
+    /// on a rim is picked again to be the axis). None once picked again.
+    surface_for: Option<Characteristic>,
+    /// Whether the saved axis it reopened with is of a hole or boss no longer whole.
+    axis_lost: bool,
     /// Its place, in millimetres of paper from its view's centre.
     at: Option<[f64; 2]>,
     /// The next click on a view picks again / places again.
     repick: bool,
     moving: bool,
-    characteristic: Characteristic,
+    pub(crate) characteristic: Characteristic,
     tolerance: String,
     diameter: bool,
     material: Option<MaterialModifier>,
@@ -77,19 +94,22 @@ pub(crate) struct Draft {
     datums: [String; 3],
     /// Each datum compartment's own modifier, kept from the record (the panel doesn't offer one yet).
     datum_materials: [Option<MaterialModifier>; 3],
-    letters: String,
+    pub(crate) letters: String,
     /// The last refusal from the engine, shown in the panel until a field changes.
-    refused: Option<String>,
+    pub(crate) refused: Option<String>,
 }
 
 impl Draft {
-    fn new(kind: Kind) -> Draft {
+    pub(crate) fn new(kind: Kind) -> Draft {
         Draft {
             kind,
             editing: None,
             view: None,
             picked: None,
             size: false,
+            round: false,
+            surface_for: None,
+            axis_lost: false,
             at: None,
             repick: false,
             moving: false,
@@ -115,12 +135,43 @@ impl Draft {
         !self.picking() && (self.moving || (self.editing.is_none() && self.at.is_none()))
     }
 
-    fn feature(&self) -> Feature {
-        if self.size { Feature::DerivedFeatureOfSize } else { Feature::Surface }
+    /// What a frame of `characteristic` controls with the pick: a size dimension's feature of size;
+    /// a whole round hole's or boss's axis for position or concentricity, unless saved as the surface
+    /// with that characteristic; else the surface it shows.
+    fn feature_for(&self, characteristic: Characteristic) -> Feature {
+        let axis = self.round && axis_takes(characteristic) && self.surface_for != Some(characteristic);
+        if self.size || axis { Feature::DerivedFeatureOfSize } else { Feature::Surface }
+    }
+
+    /// The fields of a placed frame: its type, zone and datums.
+    pub(crate) fn set_frame(&mut self, characteristic: Characteristic, zone: &Zone, datums: &[DatumReference]) {
+        self.characteristic = characteristic;
+        self.tolerance = drawing_scene::gdt::tolerance_text(zone.value_mm).map(|(t, _)| t).unwrap_or_default();
+        self.diameter = zone.shape != ZoneShape::Width;
+        self.material = zone.material;
+        self.projected = zone.projected_height_mm.map(|h| h.to_string()).unwrap_or_default();
+        self.datums = Default::default();
+        self.datum_materials = [None; 3];
+        for (i, datum) in datums.iter().take(3).enumerate() {
+            self.datums[i] = datum.identifier.clone();
+            self.datum_materials[i] = datum.material;
+        }
+    }
+
+    /// What is wrong with the fields as they stand, in `standard`: the fields' own problem first,
+    /// then the engine's last refusal.
+    pub(crate) fn problem(&self, standard: Standard) -> Option<String> {
+        match self.kind {
+            Kind::Frame => self.frame(standard).err(),
+            Kind::Datum => {
+                solidcraft_engine::doc::drawing::gdt::check_letters(&self.letters).err().map(|e| crate::i18n::tr_diagnostic(&e.to_string()))
+            }
+        }
+        .or_else(|| self.refused.clone())
     }
 
     /// The frame the fields make, in `standard`: or why they make none yet.
-    fn frame(&self, standard: Standard) -> Result<gdt::Frame, String> {
+    pub(crate) fn frame(&self, standard: Standard) -> Result<gdt::Frame, String> {
         let value: f64 = self.tolerance.trim().parse().map_err(|_| tr!("ui.drawing_gdt.tolerance_number").to_owned())?;
         let projected = match self.projected.trim() {
             "" => None,
@@ -137,7 +188,7 @@ impl Draft {
         let frame = gdt::Frame {
             standard,
             characteristic: self.characteristic,
-            feature: self.feature(),
+            feature: self.feature_for(self.characteristic),
             zone: Zone { value_mm: value, shape, material: self.material, projected_height_mm: projected },
             datums,
         };
@@ -184,7 +235,7 @@ fn word(c: Characteristic) -> &'static str {
 }
 
 /// A characteristic's name in the user's language.
-fn name(c: Characteristic) -> &'static str {
+pub(crate) fn name(c: Characteristic) -> &'static str {
     solidcraft_ui_text::tr_by_id(match c {
         Characteristic::Straightness => "ui.drawing_gdt.type.straightness",
         Characteristic::Flatness => "ui.drawing_gdt.type.flatness",
@@ -227,8 +278,13 @@ fn standard_of(app: &SolveApp) -> Standard {
     app.session.drawing("drawing.inspect").map(|d| d.gdt_standard_in_use()).unwrap_or(Standard::AsmeY14_5_2018)
 }
 
+/// The open drawing's length unit, which a frame on its sheet writes its numbers in.
+fn units_of(app: &SolveApp) -> String {
+    app.session.drawing("drawing.inspect").map(|d| app.session.doc.drawing_units(d).to_owned()).unwrap_or_else(|_| "mm".to_owned())
+}
+
 /// Paints `layout` in `rect`, fitted and centred, in `ink`: #7362's strokes for a picker's symbol.
-fn paint_layout(painter: &egui::Painter, rect: egui::Rect, layout: &gdt::Layout, ink: egui::Color32) {
+pub(crate) fn paint_layout(painter: &egui::Painter, rect: egui::Rect, layout: &gdt::Layout, ink: egui::Color32) {
     let size = layout.size_mm;
     if size.x <= 0.0 || size.y <= 0.0 {
         return;
@@ -251,7 +307,7 @@ fn paint_layout(painter: &egui::Painter, rect: egui::Rect, layout: &gdt::Layout,
                             let points = (0..=steps)
                                 .map(|i| {
                                     let a = start + sweep * i as f64 / steps as f64;
-                                    to(center + Vec2::new(a.cos(), a.sin()) * radius)
+                                    to(center + Vec2::new(a.det_cos(), a.det_sin()) * radius)
                                 })
                                 .collect();
                             painter.add(egui::Shape::line(points, stroke));
@@ -301,15 +357,7 @@ pub(super) fn start(app: &mut SolveApp, kind: Kind, editing: Option<u64>) {
             Kind::Frame => d.feature_frame(id).map(|f| {
                 draft.view = Some(f.view);
                 draft.at = Some(f.at);
-                draft.characteristic = f.characteristic;
-                draft.tolerance = drawing_scene::gdt::tolerance_text(f.zone.value_mm).map(|(t, _)| t).unwrap_or_default();
-                draft.diameter = f.zone.shape != ZoneShape::Width;
-                draft.material = f.zone.material;
-                draft.projected = f.zone.projected_height_mm.map(|h| h.to_string()).unwrap_or_default();
-                for (i, datum) in f.datums.iter().take(3).enumerate() {
-                    draft.datums[i] = datum.identifier.clone();
-                    draft.datum_materials[i] = datum.material;
-                }
+                draft.set_frame(f.characteristic, &f.zone, &f.datums);
                 f.controls.clone()
             }),
             Kind::Datum => d.datum_feature(id).map(|x| {
@@ -320,6 +368,21 @@ pub(super) fn start(app: &mut SolveApp, kind: Kind, editing: Option<u64>) {
             }),
         };
         draft.size = matches!(controls, Some(Controls::Dimension(_)));
+        // A saved axis keeps it, whole or not (the frame's attention says when it isn't). A rim or
+        // wall saved as a surface is one for a new characteristic that takes it (the edit reads the
+        // pick again then), but not for the one it has: an older position frame on it is picked again.
+        // Only a hole or boss that is there but no longer whole: a lost, suppressed or ambiguous
+        // reference says so in the frame's attention, as any frame's does.
+        draft.axis_lost = matches!(&controls, Some(c @ Controls::Axis(_))
+            if c.reference().is_some_and(|r| matches!(app.session.doc.whole_round(&app.session.model, r), Err(Status::Unmeasurable(_)))));
+        draft.round = match &controls {
+            Some(Controls::Axis(_)) => true,
+            Some(c @ (Controls::Edge { .. } | Controls::Face { .. })) if kind == Kind::Frame => {
+                draft.surface_for = Some(draft.characteristic);
+                c.reference().is_some_and(|r| app.session.doc.whole_round(&app.session.model, r).is_ok())
+            }
+            _ => false,
+        };
     } else if kind == Kind::Datum {
         draft.letters = app.session.drawing("drawing.inspect").ok().and_then(|d| d.next_datum_letter()).unwrap_or_default();
     }
@@ -339,7 +402,13 @@ fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, objects: &[Sheet
         if !solidcraft_engine::doc::drawing::gdt::is_size(&dimension.kind) {
             return Err(tr!("ui.drawing_gdt.not_size").to_owned());
         }
-        return Ok(Some(Picked { view: dimension.view, controls: json!({"dimension": ids::encode(hit.object)}), size: true, end: None }));
+        return Ok(Some(Picked {
+            view: dimension.view,
+            controls: json!({"dimension": ids::encode(hit.object)}),
+            size: true,
+            round: false,
+            end: None,
+        }));
     }
     let Some(hit) = drawing_scene::line_at(&mut app.session, sheet, point, band).map_err(|e| e.to_string())? else { return Ok(None) };
     let centre = app.session.drawing("drawing.inspect").ok().and_then(|d| d.view_centre(hit.view).ok()).unwrap_or(Vec2::ZERO);
@@ -350,7 +419,21 @@ fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, objects: &[Sheet
             json!({"face": {"face": {"body": hit.body.body, "index": face, "path": hit.body.path}, "end": [end.x, end.y]}})
         }
     };
-    Ok(Some(Picked { view: hit.view, controls, size: false, end: Some(point) }))
+    let round = whole_round(app, &hit.source, &hit.body.body, &hit.body.path);
+    Ok(Some(Picked { view: hit.view, controls, size: false, round, end: Some(point) }))
+}
+
+/// Whether the line picked is a rim or the wall of a whole round hole or boss, as the frame commands
+/// read it ([`solidcraft_engine::doc::Document::whole_round`]).
+fn whole_round(app: &SolveApp, source: &Source, body: &str, path: &[u64]) -> bool {
+    let (doc, model) = (&app.session.doc, &app.session.model);
+    let pick = |index: usize| EdgePick::Index { body: body.to_string(), index };
+    match source {
+        Source::Edge { edge, .. } => doc.edge_reference(model, &pick(*edge), path).is_ok_and(|e| doc.whole_round(model, Reference::Edge(&e)).is_ok()),
+        Source::Silhouette { face } => {
+            doc.face_reference(model, &pick(*face), path).is_ok_and(|f| doc.whole_round(model, Reference::Face(&f)).is_ok())
+        }
+    }
 }
 
 /// The tool on the sheet: it picks, then follows the pointer until a click places it, and draws the
@@ -374,6 +457,9 @@ pub(crate) fn on_sheet(
                     Ok(Some(picked)) => {
                         let fresh = draft.editing.is_none() && draft.picked.is_none();
                         draft.size = picked.size;
+                        draft.round = picked.round;
+                        draft.surface_for = None;
+                        draft.axis_lost = false;
                         draft.view = Some(picked.view);
                         if fresh && draft.kind == Kind::Frame {
                             draft.characteristic = if picked.size { Characteristic::Position } else { Characteristic::Flatness };
@@ -390,6 +476,7 @@ pub(crate) fn on_sheet(
         return;
     }
     let standard = standard_of(app);
+    let units = units_of(app);
     let centre = |app: &SolveApp, view: u64| app.session.drawing("drawing.inspect").ok().and_then(|d| d.view_centre(view).ok());
     let Some(view) = draft.view else { return };
     let Some(view_centre) = centre(app, view) else { return };
@@ -402,7 +489,7 @@ pub(crate) fn on_sheet(
     let Some(local) = place else { return };
     // A frame's place is its lower-left corner and the pointer holds its left middle.
     let local = if placing && draft.kind == Kind::Frame { local - Vec2::new(0.0, drawing_scene::gdt::TEXT_HEIGHT_MM) } else { local };
-    if let Some(group) = preview(draft, standard, view_centre + local) {
+    if let Some(group) = preview(draft, standard, &units, view_centre + local) {
         let scene = Scene { size_mm: Vec2::new(5000.0, 5000.0), groups: vec![group], fonts: Vec::new(), clips: Vec::new() };
         at.paint_preview(painter, &Marks::of(&scene, 0, PREVIEW_TOLERANCE_MM), Vec2::ZERO, Tokens::get().accent);
     }
@@ -416,11 +503,11 @@ pub(crate) fn on_sheet(
 }
 
 /// The draft as the sheet will draw it, with its corner at `corner` on paper: the frame or datum
-/// box, and the leader to the pick while it is a new pick.
-fn preview(draft: &Draft, standard: Standard, corner: Vec2) -> Option<Group> {
+/// box, its numbers in `units`, and the leader to the pick while it is a new pick.
+fn preview(draft: &Draft, standard: Standard, units: &str, corner: Vec2) -> Option<Group> {
     let style = Style { text_height_mm: drawing_scene::gdt::TEXT_HEIGHT_MM };
     let layout = match draft.kind {
-        Kind::Frame => drawing_scene::gdt::frame_items(&draft.frame(standard).ok()?).ok()?,
+        Kind::Frame => drawing_scene::gdt::frame_items_in(&draft.frame(standard).ok()?, units).ok()?,
         Kind::Datum => gdt::DatumIdentifier { standard, letters: draft.letters.clone() }.layout(style).ok()?,
     };
     let corner = match draft.kind {
@@ -472,7 +559,15 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     let letters: Vec<String> =
         app.session.drawing("drawing.inspect").map(|d| d.datum_features.iter().map(|x| x.letters.clone()).collect()).unwrap_or_default();
     let Some(mut draft) = app.drawing_workspace.gdt.take() else { return };
+    // A datum being edited: its own letters, and how many frames name them.
+    let own = match draft.kind {
+        Kind::Datum => draft.editing.and_then(|id| app.session.drawing("drawing.inspect").ok()?.datum_feature(id).map(|d| d.letters.clone())),
+        Kind::Frame => None,
+    };
+    let naming = own.as_ref().map_or(0, |old| app.session.drawing("drawing.inspect").map(|d| d.frames_naming(old).len()).unwrap_or(0));
+    let given = Given { standard, letters: &letters, own, naming, on_model: false };
     let mut action = None;
+    let mut chosen = None;
     super::inset(ui, |ui| {
         // What it controls, and the step the tool waits for.
         let step = if draft.picking() {
@@ -484,6 +579,8 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
             tr!("ui.drawing_gdt.place")
         } else if draft.size {
             tr!("ui.drawing_gdt.controls_size")
+        } else if draft.kind == Kind::Frame && draft.round && draft.feature_for(draft.characteristic) == Feature::DerivedFeatureOfSize {
+            if draft.axis_lost { tr!("ui.drawing_gdt.controls_axis_lost") } else { tr!("ui.drawing_gdt.controls_axis") }
         } else {
             tr!("ui.drawing_gdt.controls_surface")
         };
@@ -499,27 +596,18 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
         }
         ui.separator();
-        match draft.kind {
-            Kind::Frame => frame_fields(ui, &mut draft, standard, &letters),
-            Kind::Datum => datum_fields(app, ui, &mut draft, &letters),
-        }
-        standard_field(app, ui, standard);
-        // Problems inline: the fields' own first, then the engine's last refusal.
-        let problem = match draft.kind {
-            Kind::Frame => draft.frame(standard).err(),
-            Kind::Datum => {
-                solidcraft_engine::doc::drawing::gdt::check_letters(&draft.letters).err().map(|e| crate::i18n::tr_diagnostic(&e.to_string()))
-            }
-        }
-        .or_else(|| draft.refused.clone());
-        if let Some(problem) = &problem {
-            ui_kit::text(ui, problem, ui_kit::Text::Error("drawing_gdt_problem"));
-        }
-        let ready = problem.is_none() && !draft.picking() && !draft.placing();
+        chosen = fields(ui, &mut draft, &given);
+        let ready = draft.problem(standard).is_none() && !draft.picking() && !draft.placing();
         ui.separator();
         action = footer(ui, draft.editing.is_some(), ready);
     });
     app.drawing_workspace.gdt = Some(draft);
+    // ISO or ASME is the drawing's own choice, set at once (as Sheet Settings applies at once).
+    if let Some(chosen) = chosen
+        && let Err(error) = app.run("drawing.gdt.standard", json!({"standard": chosen}))
+    {
+        app.set_status(error, true);
+    }
     match action {
         Some(Footer::Cancel) => {
             close_panel(app);
@@ -529,6 +617,33 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         Some(_) | None => {}
     }
+}
+
+/// What the fields read from where the frame or datum lives (a drawing, or a component of the
+/// model): its standard and the datum letters it has; for a datum being edited, its own letters and
+/// how many frames name them.
+pub struct Given<'a> {
+    pub(crate) standard: Standard,
+    pub(crate) letters: &'a [String],
+    pub(crate) own: Option<String>,
+    pub(crate) naming: usize,
+    /// On the model, not on a drawing: the words say so.
+    pub(crate) on_model: bool,
+}
+
+/// The fields of a frame (type, tolerance, modifiers, datums) or a datum (its letters), then the
+/// standard, then what is wrong, if anything: the one editor the drawing's tools and the model's
+/// show. Returns the standard picked (`asme` or `iso`) when another one was; the caller sets it.
+pub(crate) fn fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) -> Option<&'static str> {
+    match draft.kind {
+        Kind::Frame => frame_fields(ui, draft, given),
+        Kind::Datum => datum_fields(ui, draft, given),
+    }
+    let chosen = standard_field(ui, given.standard);
+    if let Some(problem) = draft.problem(given.standard) {
+        ui_kit::text(ui, &problem, ui_kit::Text::Error("drawing_gdt_problem"));
+    }
+    chosen
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -564,12 +679,19 @@ fn footer(ui: &mut egui::Ui, editing: bool, ready: bool) -> Option<Footer> {
     .inner
 }
 
-fn frame_fields(ui: &mut egui::Ui, draft: &mut Draft, standard: Standard, letters: &[String]) {
-    let open = choices(standard, draft.feature(), draft.characteristic);
+fn frame_fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) {
+    let (standard, letters) = (given.standard, given.letters);
     // Type: every characteristic, with its symbol, greyed with the reason where the pick or the
-    // standard refuses it.
+    // standard refuses it. A hole's rim or wall is its axis for some types and a surface for the
+    // rest, so each is asked of what it would control.
     let icons: Vec<_> = Characteristic::ALL.iter().map(|c| symbol_icon(*c)).collect();
-    let reasons: Vec<Option<String>> = open.characteristics.iter().map(|(_, why)| why.as_deref().map(reason)).collect();
+    let reasons: Vec<Option<String>> = Characteristic::ALL
+        .iter()
+        .map(|c| {
+            let open = choices(standard, draft.feature_for(*c), *c);
+            open.characteristics.iter().find(|(of, _)| of == c).and_then(|(_, why)| why.as_deref().map(reason))
+        })
+        .collect();
     let rows: Vec<ui_kit::SearchChoice<'_>> = Characteristic::ALL
         .iter()
         .zip(&icons)
@@ -605,7 +727,7 @@ fn frame_fields(ui: &mut egui::Ui, draft: &mut Draft, standard: Standard, letter
         && let Some(c) = Characteristic::ALL.iter().find(|c| word(**c) == value)
     {
         draft.characteristic = *c;
-        let now = choices(standard, draft.feature(), *c);
+        let now = choices(standard, draft.feature_for(*c), *c);
         // What the new type refuses is cleared, so the frame stays one the rules take.
         if now.diameter.is_some() {
             draft.diameter = false;
@@ -624,7 +746,7 @@ fn frame_fields(ui: &mut egui::Ui, draft: &mut Draft, standard: Standard, letter
         }
         draft.refused = None;
     }
-    let open = choices(standard, draft.feature(), draft.characteristic);
+    let open = choices(standard, draft.feature_for(draft.characteristic), draft.characteristic);
     // Tolerance, with ⌀ for a diameter zone.
     ui_kit::row(ui, tr!("ui.drawing_gdt.tolerance"), |ui| {
         ui.horizontal(|ui| {
@@ -715,7 +837,8 @@ fn frame_fields(ui: &mut egui::Ui, draft: &mut Draft, standard: Standard, letter
     ui_kit::section_heading(ui, tr!("ui.drawing_gdt.datums"));
     let datums_why = open.datums.as_deref().map(reason);
     if letters.is_empty() && datums_why.is_none() {
-        ui_kit::text(ui, tr!("ui.drawing_gdt.no_datums"), ui_kit::Text::Note("drawing_gdt_no_datums"));
+        let none = if given.on_model { tr!("ui.model_gdt.no_datums") } else { tr!("ui.drawing_gdt.no_datums") };
+        ui_kit::text(ui, none, ui_kit::Text::Note("drawing_gdt_no_datums"));
     }
     for (i, slot) in ["ui.drawing_gdt.primary", "ui.drawing_gdt.secondary", "ui.drawing_gdt.tertiary"].into_iter().enumerate() {
         // A letter already in another compartment is greyed: a datum is named once.
@@ -764,9 +887,10 @@ fn frame_fields(ui: &mut egui::Ui, draft: &mut Draft, standard: Standard, letter
     }
 }
 
-fn datum_fields(app: &SolveApp, ui: &mut egui::Ui, draft: &mut Draft, letters: &[String]) {
+fn datum_fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) {
     // Letters: every free one up to the first two-letter ones, the taken ones greyed.
-    let own = draft.editing.and_then(|id| app.session.drawing("drawing.inspect").ok()?.datum_feature(id).map(|d| d.letters.clone()));
+    let (letters, own) = (given.letters, &given.own);
+    let taken_why = if given.on_model { tr!("ui.model_gdt.letter_taken") } else { tr!("ui.drawing_gdt.letter_taken") };
     let all: Vec<String> = {
         let mut taken: Vec<&str> = Vec::new();
         let mut out = Vec::new();
@@ -777,10 +901,8 @@ fn datum_fields(app: &SolveApp, ui: &mut egui::Ui, draft: &mut Draft, letters: &
         }
         out
     };
-    let reasons: Vec<Option<String>> = all
-        .iter()
-        .map(|l| (letters.contains(l) && own.as_deref() != Some(l.as_str())).then(|| tr!("ui.drawing_gdt.letter_taken").to_owned()))
-        .collect();
+    let reasons: Vec<Option<String>> =
+        all.iter().map(|l| (letters.contains(l) && own.as_deref() != Some(l.as_str())).then(|| taken_why.to_owned())).collect();
     let rows: Vec<ui_kit::SearchChoice<'_>> = all
         .iter()
         .zip(&reasons)
@@ -811,17 +933,16 @@ fn datum_fields(app: &SolveApp, ui: &mut egui::Ui, draft: &mut Draft, letters: &
         None => {}
     }
     // Frames naming its old letter need attention once it changes: said before OK, never after.
-    if let Some(old) = own.filter(|old| *old != draft.letters) {
-        let naming = app.session.drawing("drawing.inspect").map(|d| d.frames_naming(&old).len()).unwrap_or(0);
-        if naming > 0 {
-            let text = solidcraft_ui_text::format("ui.drawing_gdt.letter_change_warning", &[("count", &naming.to_string()), ("letter", &old)]);
-            ui_kit::text(ui, &text, ui_kit::Text::Note("drawing_gdt_letter_change"));
-        }
+    if let Some(old) = own.as_ref().filter(|old| **old != draft.letters)
+        && given.naming > 0
+    {
+        let text = solidcraft_ui_text::format("ui.drawing_gdt.letter_change_warning", &[("count", &given.naming.to_string()), ("letter", old)]);
+        ui_kit::text(ui, &text, ui_kit::Text::Note("drawing_gdt_letter_change"));
     }
 }
 
-/// ISO or ASME: the drawing's own choice, set at once (as Sheet Settings applies at once).
-fn standard_field(app: &mut SolveApp, ui: &mut egui::Ui, standard: Standard) {
+/// ISO or ASME: the one picked when it is another, for the caller to set.
+fn standard_field(ui: &mut egui::Ui, standard: Standard) -> Option<&'static str> {
     ui.separator();
     let rows = [
         ui_kit::SearchChoice { value: "asme", label: tr!("ui.drawing_gdt.standard_asme"), aliases: &["ansi", "y14.5", "us"], ..Default::default() },
@@ -852,12 +973,25 @@ fn standard_field(app: &mut SolveApp, ui: &mut egui::Ui, standard: Standard) {
         )
         .inner
     });
-    if let Some(ui_kit::Picked::Listed(chosen)) = picked
-        && chosen != value
-        && let Err(error) = app.run("drawing.gdt.standard", json!({"standard": chosen}))
-    {
-        app.set_status(error, true);
+    match picked {
+        Some(ui_kit::Picked::Listed(chosen)) if chosen != value => Some(if chosen == "iso" { "iso" } else { "asme" }),
+        _ => None,
     }
+}
+
+/// A frame's values as `drawing.gdt.frame.*` and `annotation.frame.*` take them, the place apart:
+/// its type, zone and datums. An edit takes `projected_height_mm` 0 as none; an add leaves it out.
+pub(crate) fn frame_values(frame: &gdt::Frame) -> Value {
+    let word_of = |m: Option<MaterialModifier>| m.map_or("none", |m| if m == MaterialModifier::Maximum { "maximum" } else { "least" });
+    let datums: Vec<Value> = frame.datums.iter().map(|d| json!({"letters": d.identifier, "material": word_of(d.material)})).collect();
+    json!({
+        "characteristic": word(frame.characteristic),
+        "tolerance_mm": frame.zone.value_mm,
+        "diameter": frame.zone.shape == ZoneShape::Diameter,
+        "material": word_of(frame.zone.material),
+        "projected_height_mm": frame.zone.projected_height_mm.unwrap_or(0.0),
+        "datums": datums,
+    })
 }
 
 /// Runs the add or the edit the draft makes. Whether it went in; a refusal stays in the panel.
@@ -868,21 +1002,8 @@ fn commit(app: &mut SolveApp, standard: Standard) -> bool {
     let (command, params) = match draft.kind {
         Kind::Frame => {
             let Ok(frame) = draft.frame(standard) else { return false };
-            let datums: Vec<Value> = frame
-                .datums
-                .iter()
-                .map(|d| json!({"letters": d.identifier, "material": d.material.map_or("none", |m| if m == MaterialModifier::Maximum { "maximum" } else { "least" })}))
-                .collect();
-            let material = frame.zone.material.map_or("none", |m| if m == MaterialModifier::Maximum { "maximum" } else { "least" });
-            let fields = json!({
-                "at": at,
-                "characteristic": word(frame.characteristic),
-                "tolerance_mm": frame.zone.value_mm,
-                "diameter": frame.zone.shape == ZoneShape::Diameter,
-                "material": material,
-                "projected_height_mm": frame.zone.projected_height_mm.unwrap_or(0.0),
-                "datums": datums,
-            });
+            let mut fields = frame_values(&frame);
+            fields["at"] = json!(at);
             match draft.editing {
                 Some(id) => {
                     let mut set = fields;
@@ -936,7 +1057,7 @@ mod tests {
     fn a_new_frame_picks_then_places_then_fills_in() {
         let mut draft = Draft::new(Kind::Frame);
         assert!(draft.picking() && !draft.placing());
-        draft.picked = Some(Picked { view: 1, controls: json!({}), size: false, end: None });
+        draft.picked = Some(Picked { view: 1, controls: json!({}), size: false, round: false, end: None });
         draft.view = Some(1);
         assert!(!draft.picking() && draft.placing());
         draft.at = Some([0.0, 0.0]);
@@ -960,6 +1081,81 @@ mod tests {
         draft.material = Some(MaterialModifier::Maximum);
         draft.datums[0] = "A".into();
         assert_eq!(draft.frame(standard).unwrap().text().unwrap(), "⌖ | ⌀0.05Ⓜ | A");
+    }
+
+    /// #35507: a hole's rim or wall is its axis for position and concentricity, and the surface it
+    /// shows for any other characteristic.
+    #[test]
+    fn a_holes_rim_is_its_axis_for_position_and_concentricity_only() {
+        let mut draft = Draft::new(Kind::Frame);
+        draft.round = true;
+        draft.characteristic = Characteristic::Position;
+        draft.diameter = true;
+        draft.material = Some(MaterialModifier::Maximum);
+        draft.datums[0] = "A".into();
+        assert_eq!(draft.frame(Standard::AsmeY14_5_2018).unwrap().text().unwrap(), "⌖ | ⌀0.1Ⓜ | A");
+        assert_eq!(draft.feature_for(Characteristic::Concentricity), Feature::DerivedFeatureOfSize);
+        for c in [Characteristic::Flatness, Characteristic::Cylindricity, Characteristic::Symmetry, Characteristic::Perpendicularity] {
+            assert_eq!(draft.feature_for(c), Feature::Surface, "{c:?}");
+        }
+        draft.round = false;
+        assert!(draft.frame(Standard::AsmeY14_5_2018).is_err(), "position on a line that is no rim");
+    }
+
+    /// #35507: the editor reopens a frame on a hole's axis as one, a frame on its rim's surface as a
+    /// rim a new characteristic can take as the axis, and an older position frame on the rim as a
+    /// surface for position, to be picked again, but the axis for a change to concentricity.
+    #[test]
+    fn the_editor_reopens_a_holes_axis_and_its_rim_as_saved() {
+        use std::sync::Arc;
+        let mut session = solidcraft_engine_app::session();
+        let mut run = |command: &str, params: Value| session.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        run("solid.box", json!({"length": 40, "width": 30, "height": 5, "body_name": "Plate"}));
+        run("solid.hole", json!({"position": [10, 10, 5], "direction": [0, 0, -1], "diameter": 6.4, "depth": 5}));
+        run("drawing.create", json!({}));
+        let view = run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "2:1"}))["view"].clone();
+        run("drawing.gdt.datum.add", json!({"view": view, "controls": {"edge": [20, 0, 5]}, "at": [0, -40], "letters": "A"}));
+        let add = |run: &mut dyn FnMut(&str, Value) -> Value, characteristic: &str, extra: Value| {
+            let mut p =
+                json!({"view": view, "controls": {"edge": [13.2, 10, 5]}, "at": [30, 20], "characteristic": characteristic, "tolerance_mm": 0.1});
+            if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+                p.extend(extra.clone());
+            }
+            ids::decode(run("drawing.gdt.frame.add", p)["frame"].as_str().unwrap()).unwrap()
+        };
+        let axis = add(&mut run, "position", json!({"diameter": true, "datums": [{"letters": "A"}]}));
+        let flat = add(&mut run, "flatness", json!({}));
+        let mut app = SolveApp::new(session, crate::Services::default());
+        let reopened = |app: &mut SolveApp, id: u64| {
+            start(app, Kind::Frame, Some(id));
+            let draft = app.drawing_workspace.gdt.as_ref().unwrap();
+            (draft.round, draft.feature_for(Characteristic::Position))
+        };
+        assert_eq!(reopened(&mut app, axis), (true, Feature::DerivedFeatureOfSize));
+        assert!(!app.drawing_workspace.gdt.as_ref().unwrap().axis_lost);
+        assert_eq!(reopened(&mut app, flat), (true, Feature::DerivedFeatureOfSize), "retyped to position, the rim is its axis");
+        // The flatness frame as an older SolidCraft saved a position frame on the rim.
+        let mut d = (**app.session.drawing("test").unwrap()).clone();
+        let mut f = d.feature_frame(flat).unwrap().clone();
+        f.characteristic = Characteristic::Position;
+        let index = d.feature_frames.index_of(flat).unwrap();
+        *d.feature_frames.get_mut(index).unwrap() = Arc::new(f);
+        app.session.doc_mut().put_drawing(Arc::new(d));
+        assert_eq!(reopened(&mut app, flat), (true, Feature::Surface), "picked again to be the axis");
+        let draft = app.drawing_workspace.gdt.as_ref().unwrap();
+        assert_eq!(draft.feature_for(Characteristic::Concentricity), Feature::DerivedFeatureOfSize, "the edit reads it again");
+        // Cut the hole's wall open between its rims (a slot through its middle, its top rim kept
+        // whole): the saved axis reopens as one, said to be of a hole no longer whole.
+        let drawing = ids::encode(app.session.drawing("test").unwrap().id);
+        for (command, params) in [
+            ("drawing.close", json!({})),
+            ("solid.box", json!({"length": 10, "width": 2, "height": 3, "corner": [10, 9, 1], "operation": "cut", "targets": ["Plate"]})),
+            ("drawing.open", json!({"drawing": drawing})),
+        ] {
+            app.session.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        }
+        assert_eq!(reopened(&mut app, axis), (true, Feature::DerivedFeatureOfSize));
+        assert!(app.drawing_workspace.gdt.as_ref().unwrap().axis_lost);
     }
 
     #[test]

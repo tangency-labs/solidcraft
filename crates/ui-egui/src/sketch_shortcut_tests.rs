@@ -8,7 +8,7 @@ fn tool(h: &Harness) -> Option<&str> {
     h.app.tool.as_ref().map(|t| t.cmd)
 }
 
-fn normal(h: &Harness) -> solidcore_record::Vec3 {
+fn normal(h: &Harness) -> cad_values::Vec3 {
     let active = h.app.session.active_sketch;
     h.app.session.world_state().unwrap().sketches.iter().find(|s| Some(s.feature) == active).map(|s| s.plane.normal()).unwrap_or_default()
 }
@@ -88,6 +88,31 @@ fn spline_undo_removes_pending_points_before_sketch_history() {
     }
 }
 
+/// A second click on the same spot used to be taken, and finishing the spline then refused it
+/// all: "consecutive points must differ" (#26644).
+#[test]
+fn spline_tools_ignore_a_second_click_on_the_same_point() {
+    for cmd in ["sketch.spline.fit_point", "sketch.spline.control_point"] {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[-20,-20],"p1":[-10,-10]})).unwrap();
+        h.settle();
+        h.step(&json!({"start":cmd})).unwrap();
+        for point in [[2, 2, 0], [8, 2, 0], [8, 2, 0], [9, 7, 0], [3, 8, 0]] {
+            h.step(&json!({"click":{"world":point}})).unwrap();
+        }
+        assert_eq!(h.app.tool.as_ref().unwrap().pts.len(), 4, "{cmd}");
+        let curves = |h: &Harness| {
+            let sketch = h.app.session.active_sketch.unwrap();
+            h.app.session.model.state().sketch(sketch).unwrap().sketch.curves.len()
+        };
+        let before = curves(&h);
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.settle();
+        assert!(curves(&h) > before, "{cmd}: {:?}", h.app.status);
+    }
+}
+
 #[test]
 fn spline_backspace_removes_pending_points_and_keeps_the_tool_ready() {
     let mut h = Harness::new();
@@ -118,7 +143,7 @@ fn sketch_keys_outside_a_sketch_sketch_on_the_selected_plane_and_start_their_too
         [("C", "sketch.circle.center"), ("L", "sketch.line"), ("R", "sketch.rectangle.two_point"), ("D", "sketch.dimension"), ("P", "sketch.project")]
     {
         let mut h = Harness::new();
-        h.app.session.selection = vec![Sel::Plane { name: "XZ".into() }];
+        h.app.session.selection = vec![Sel::Plane { name: "XZ".into(), feature: None }];
         press(&mut h, key);
         assert!(h.app.session.active_sketch.is_some(), "{key}: no sketch opened");
         assert_eq!(h.app.session.world_state().unwrap().sketches.len(), 1, "{key}");
@@ -277,7 +302,8 @@ fn brush_3d_escape_respects_the_finish_sketch_preference() {
 }
 
 /// #1804: Escape puts down the sketch tool. Another Escape, on its own, does not leave the
-/// sketch; only a quick second press does (and finishes it, keeping it).
+/// sketch. By default a quick second press stays too; with "Double Esc finishes the sketch" on,
+/// it finishes the sketch, keeping it.
 #[test]
 fn a_second_escape_stays_in_the_sketch() {
     // Presses further apart than the double-press window.
@@ -304,8 +330,40 @@ fn a_second_escape_stays_in_the_sketch() {
     press(&mut h, "Escape");
     assert_eq!(h.app.session.active_sketch, sketch, "Escape after clearing the selection stays in the sketch");
     press(&mut h, "Escape");
-    assert!(h.app.session.active_sketch.is_none(), "a quick second Escape finishes the sketch");
+    assert_eq!(h.app.session.active_sketch, sketch, "by default a quick second Escape stays in the sketch too");
+    // With the preference on, a quick double press finishes the sketch.
+    h.app.preferences.escape_twice_finishes_sketch = true;
+    pause(&mut h);
+    press(&mut h, "Escape");
+    press(&mut h, "Escape");
+    assert!(h.app.session.active_sketch.is_none(), "on: a quick second Escape finishes the sketch");
     assert_eq!(h.app.session.doc.features.len(), 1, "and keeps it");
+}
+
+/// "Double Esc finishes the sketch" is about sketches only: with default preferences (it off), a
+/// quick double Esc still finishes Assemble and Annotate modes, as before.
+#[test]
+fn a_double_escape_still_finishes_assemble_and_annotate_modes_by_default() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    assert!(!h.app.preferences.escape_twice_finishes_sketch);
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("component.create", json!({"name": "Part"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("assemble.begin", json!({})).unwrap();
+    h.settle();
+    assert!(h.app.session.assembling());
+    press(&mut h, "Escape");
+    press(&mut h, "Escape");
+    assert!(!h.app.session.assembling(), "a quick double Esc finishes Assemble mode");
+
+    h.app.run("annotation.begin", json!({"plane": null})).unwrap();
+    h.settle();
+    assert!(h.app.session.annotating());
+    press(&mut h, "Escape");
+    press(&mut h, "Escape");
+    assert!(!h.app.session.annotating(), "a quick double Esc finishes Annotate mode");
 }
 
 #[test]
@@ -638,7 +696,7 @@ fn the_kept_sketch_tab_sits_after_model_and_its_tools_start_a_sketch() {
     assert!(!info(&h, "sketch.dimension").enabled && !info(&h, "sketch.trim").enabled && !info(&h, "sketch.finish").enabled);
 
     // A plane selected first: the sketch opens on it and the tool is out.
-    h.app.session.selection = vec![Sel::Plane { name: "XZ".into() }];
+    h.app.session.selection = vec![Sel::Plane { name: "XZ".into(), feature: None }];
     h.settle();
     h.step(&json!({"click":{"handle":"tab:SKETCH"}})).unwrap();
     h.step(&json!({"click":{"handle":"button:sketch.line"}})).unwrap();

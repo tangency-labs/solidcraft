@@ -67,6 +67,12 @@ pub struct RailLoft {
     pub max_wires: usize,
     /// Whether the loft is capped into a solid (the sections closed).
     pub cap: bool,
+    /// Whether stations warped along three or more rails lean, as in lofts made before that was
+    /// mended ([`RailLoftOptions::leaning_warp`]).
+    pub leaning_warp: bool,
+    /// Whether the sections and stations are spaced as before tangency-labs/solidcraft#33625
+    /// ([`super::LoftOptions::homogeneous_spacing`]).
+    pub homogeneous_spacing: bool,
 }
 
 impl RailLoft {
@@ -79,6 +85,8 @@ impl RailLoft {
             tolerance: Tolerance::Absolute(tolerance),
             max_wires: DEFAULT_MAX_WIRES,
             cap: true,
+            leaning_warp: false,
+            homogeneous_spacing: false,
         }
     }
 
@@ -145,6 +153,8 @@ pub fn loft_rails(sections: &[RailSection], rails: &[Curve], how: &RailLoft) -> 
             cap: how.cap,
             tolerance: how.tolerance,
             max_wires: how.max_wires,
+            leaning_warp: how.leaning_warp,
+            homogeneous_spacing: how.homogeneous_spacing,
         };
         match kernel_loft_rails(k, &kernel_sections, &rail_refs, &opts) {
             Ok(made) => finish_closed(
@@ -215,6 +225,8 @@ pub fn loft_rails_space(
             cap: how.cap,
             tolerance: how.tolerance,
             max_wires: how.max_wires,
+            leaning_warp: how.leaning_warp,
+            homogeneous_spacing: how.homogeneous_spacing,
         };
         match kernel_loft_rails_space(k, &kernel_sections, &rail_refs, &opts) {
             Ok(made) => finish_closed(
@@ -229,6 +241,160 @@ pub fn loft_rails_space(
             Err(e) => Ok(Err(refused(e))),
         }
     })
+}
+
+/// Every column of a loft's section curves (`columns[k][s]`, curve `k` of section `s`, a column's
+/// curves on one degree and knots) with the spans a warp by `rails` guide rails moves, each curve
+/// the same curve ([`solidcore::sweep::loft_rails::refine_for_rails`]): for an application that
+/// makes a loft's stations and warps them along three or more rails ([`warp_rail_station`]).
+///
+/// # Errors
+/// [`Error::Refused`] in the kernel's words for a curve not valid or a column whose curves do
+/// not pair.
+pub fn refine_for_rails(
+    columns: &[Vec<super::LoftCurve>],
+    rails: usize,
+) -> Result<Vec<Vec<super::LoftCurve>>> {
+    solidcore::sweep::loft_rails::refine_for_rails(columns, rails).map_err(refused)
+}
+
+/// A loft station's curves moved so that the points three or more guide rails guide land on
+/// them, as the kernel's railed loft warps its own stations
+/// ([`solidcore::sweep::loft_rails::warp_rail_station`]): `pairs` holds each guided point, at
+/// wire parameter `gs` (a curve's index plus the fraction of its parameter range), with its
+/// rail's point; `normal` is the station's plane's normal, `size` the loft's size and `leaning`
+/// [`RailLoft::leaning_warp`].
+///
+/// # Errors
+/// [`Error::Refused`] in the kernel's words: counts that disagree, a value not finite, rails
+/// along one line or too close together to follow.
+pub fn warp_rail_station(
+    station: &[super::LoftCurve],
+    gs: &[f64],
+    pairs: &[([f64; 3], [f64; 3])],
+    normal: [f64; 3],
+    size: f64,
+    leaning: bool,
+) -> Result<Vec<super::LoftCurve>> {
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let pairs: Vec<(Vec3, Vec3)> = pairs.iter().map(|(p, q)| (v(*p), v(*q))).collect();
+    solidcore::sweep::loft_rails::warp_rail_station(station, gs, &pairs, v(normal), size, leaning)
+        .map_err(refused)
+}
+
+/// A plane a railed loft's stations keep: a point of it and its unit normal
+/// ([`solidcore::sweep::loft_rails::side_planes::SidePlane`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SidePlane {
+    /// A point of the plane.
+    pub origin: [f64; 3],
+    /// Its unit normal.
+    pub normal: [f64; 3],
+}
+
+/// The planes a loft's stations keep, as the kernel's railed loft finds them
+/// ([`solidcore::sweep::loft_rails::loft_side_planes`]): a side whose edge lies in one plane in
+/// every section, kept when one of one or two rails lies in it. `columns[k][s]` is curve
+/// `k` of section `s` (a column's curves on one degree and knots), `rails` each guide rail's
+/// control points, `size` the loft's size (the diagonal of its sections' control points). For an
+/// application that makes a loft's stations and moves them with [`move_rail_station`]. It never
+/// refuses a loft: a curve not valid or a value not finite keeps no plane.
+#[must_use]
+pub fn loft_side_planes(
+    columns: &[Vec<super::LoftCurve>],
+    rails: &[Vec<[f64; 3]>],
+    size: f64,
+) -> Vec<SidePlane> {
+    let v = |p: &[f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let rails: Vec<Vec<Vec3>> = rails.iter().map(|r| r.iter().map(v).collect()).collect();
+    let arr = |p: Vec3| [p.x, p.y, p.z];
+    solidcore::sweep::loft_rails::loft_side_planes(columns, &rails, size)
+        .into_iter()
+        .map(|p| SidePlane {
+            origin: arr(p.origin),
+            normal: arr(p.normal),
+        })
+        .collect()
+}
+
+/// A loft station's curves moved so that the points one or two guide rails guide land on them,
+/// as the kernel's railed loft moves its own stations
+/// ([`solidcore::sweep::loft_rails::move_rail_station`]): `pairs` holds each guided point with
+/// its rail's point, `middle` is the station's middle (its curves' centroid by length), `dir` the
+/// loft's unit direction there, `size` the loft's size, `planes` the planes the loft keeps
+/// ([`loft_side_planes`]).
+///
+/// # Errors
+/// [`Error::Refused`] in the kernel's words: a value not finite, a direction or a plane's normal
+/// not of unit length, planes in more than two directions, rails through the station's middle
+/// or meeting. A station whose rails ask sizes that cannot keep every plane and land the guided
+/// points (the rails crossing one, a way the chord does not run, two almost parallel planes
+/// sized apart, a move whose rounding would pass the loft's tolerance), decided from the
+/// geometry before the move is built, is turned, as without them.
+pub fn move_rail_station(
+    station: &[super::LoftCurve],
+    pairs: &[([f64; 3], [f64; 3])],
+    middle: [f64; 3],
+    dir: [f64; 3],
+    fit: RailFit,
+    size: f64,
+    planes: &[SidePlane],
+) -> Result<Vec<super::LoftCurve>> {
+    use solidcore::sweep::loft_rails::side_planes::SidePlane as KernelPlane;
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let pairs: Vec<(Vec3, Vec3)> = pairs.iter().map(|(p, q)| (v(*p), v(*q))).collect();
+    let planes: Vec<KernelPlane> = planes
+        .iter()
+        .map(|p| KernelPlane {
+            origin: v(p.origin),
+            normal: v(p.normal),
+        })
+        .collect();
+    let fit = match fit {
+        RailFit::Scale => KernelRailFit::Scale,
+        RailFit::Stretch => KernelRailFit::Stretch,
+    };
+    solidcore::sweep::loft_rails::move_rail_station(
+        station,
+        &pairs,
+        v(middle),
+        v(dir),
+        fit,
+        size,
+        &planes,
+    )
+    .map_err(refused)
+}
+
+/// The unit normal along which a railed loft's span advances from one section's plane to the
+/// next's, each a point and unit normal of the plane
+/// ([`solidcore::sweep::loft_rails::span_normal`]): `None` where the planes are not parallel or
+/// are one plane within `tol`.
+#[must_use]
+pub fn loft_span_normal(
+    from: ([f64; 3], [f64; 3]),
+    to: ([f64; 3], [f64; 3]),
+    tol: f64,
+) -> Option<[f64; 3]> {
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let plane = |(p, n): ([f64; 3], [f64; 3])| (v(p), v(n));
+    solidcore::sweep::loft_rails::span_normal(plane(from), plane(to), tol).map(|n| [n.x, n.y, n.z])
+}
+
+pub use solidcore::sweep::loft_rails::Fold as LoftFold;
+
+/// Whether a span's sections and stations (`rows`, in order) go back along `normal` anywhere by
+/// more than `tol`, as far as it is proven ([`solidcore::sweep::loft_rails::folds_back`]).
+///
+/// # Errors
+/// [`Error::Refused`] in the kernel's words for a curve not valid.
+pub fn loft_stations_fold_back(
+    rows: &[Vec<super::LoftCurve>],
+    normal: [f64; 3],
+    tol: f64,
+) -> Result<LoftFold> {
+    let normal = Vec3::new(normal[0], normal[1], normal[2]);
+    solidcore::sweep::loft_rails::folds_back(rows, normal, tol).map_err(refused)
 }
 
 /// A guide rail through `points` in order: solidcore's [`polyline`] (a degree-1 curve through
@@ -424,13 +590,33 @@ pub fn section_frames(
     stations: usize,
     min_in_plane: f64,
 ) -> Result<Vec<BlendFrame>> {
+    section_frames_ordered(body, None, edges, leave, stations, min_in_plane)
+}
+
+/// [`section_frames`] with `edges` as indices into the body's record through `order` (its
+/// record's [`crate::Order`]), or into the body's own edge list without one.
+///
+/// # Errors
+/// As [`section_frames`].
+pub fn section_frames_ordered(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    leave: [f64; 3],
+    stations: usize,
+    min_in_plane: f64,
+) -> Result<Vec<BlendFrame>> {
     use solidcore::sweep::section_blend::{section_frames as kernel_frames, FrameOptions};
     let arr = |v: Vec3| [v.x, v.y, v.z];
     crate::session::read_body("section_frames", body, |k, b| {
         let list = b.edge_list();
         let mut chain = Vec::with_capacity(edges.len());
         for &i in edges {
-            let Some(&e) = list.get(i) else {
+            let e = match order {
+                Some(order) => crate::order::edge(order, i).ok(),
+                None => list.get(i).copied(),
+            };
+            let Some(e) = e else {
                 return Ok(Err(Error::Argument));
             };
             chain.push(e);
@@ -485,6 +671,74 @@ pub fn point_frames(
             .collect()),
         Err(e) => Err(status(e)),
     }
+}
+
+/// The frames of a cross-section held by position alone (an interior section, or an end at G0):
+/// the chain of edges `edges` of `body` at the stations [`section_frames`] puts on it, one frame
+/// at each, leaving along `leave` made a unit vector, with no bend
+/// ([`solidcore::sweep::section_blend::section_positions`]). No face is read.
+///
+/// # Errors
+/// [`Error::Argument`] for an edge index off the body; the kernel's refusals ([`Error::Refused`]
+/// in its words: stations out of range, `leave` not finite or of no length, a chain that is
+/// empty or does not join).
+pub fn section_positions(
+    body: &Body,
+    edges: &[usize],
+    leave: [f64; 3],
+    stations: usize,
+) -> Result<Vec<BlendFrame>> {
+    section_positions_ordered(body, None, edges, leave, stations)
+}
+
+/// [`section_positions`] with `edges` as indices into the body's record through `order` (its
+/// record's [`crate::Order`]), or into the body's own edge list without one.
+///
+/// # Errors
+/// As [`section_positions`].
+pub fn section_positions_ordered(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    leave: [f64; 3],
+    stations: usize,
+) -> Result<Vec<BlendFrame>> {
+    use solidcore::sweep::section_blend::section_positions as kernel_positions;
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    crate::session::read_body("section_positions", body, |k, b| {
+        let list = b.edge_list();
+        let mut chain = Vec::with_capacity(edges.len());
+        for &i in edges {
+            let e = match order {
+                Some(order) => crate::order::edge(order, i).ok(),
+                None => list.get(i).copied(),
+            };
+            let Some(e) = e else {
+                return Ok(Err(Error::Argument));
+            };
+            chain.push(e);
+        }
+        Ok(
+            match kernel_positions(
+                k,
+                b,
+                &chain,
+                Vec3::new(leave[0], leave[1], leave[2]),
+                stations,
+            ) {
+                Ok(frames) => Ok(frames
+                    .into_iter()
+                    .map(|f| BlendFrame {
+                        p: arr(f.p),
+                        leave: arr(f.leave),
+                        bend: arr(f.bend),
+                        bend_change: arr(f.bend_change),
+                    })
+                    .collect()),
+                Err(e) => Err(status(e)),
+            },
+        )
+    })?
 }
 
 /// Which open cross-sections of a blend to turn round so that each runs the way the one before

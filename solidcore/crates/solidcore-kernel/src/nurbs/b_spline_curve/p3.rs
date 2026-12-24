@@ -19,8 +19,9 @@
 //! | [`BSplineCurve::trim_gap_intersection`], [`GapIntersection`], [`GapCurves`] | the first half of `TrimGap` |
 //! | [`BSplineCurve::assert_valid`]                    | `AssertValid`                          |
 //! | [`BSplineCurve::assert_no_periodic_jump`], [`assert_no_periodic_jump_of`] | `AssertNoPeriodicJump` |
-//! | `is_zero_speed_tangent_end`, `zero_speed_radius_stretch` (private; fork, WR-668) | `sm_IsZeroSpeedTangentEnd`, `sm_ZeroSpeedRadiusStretch` |
+//! | `is_zero_speed_tangent_end`, `zero_speed_radius_stretch` (private; fork, WR-668; planar faces not in the fork, #26442) | `sm_IsZeroSpeedTangentEnd`, `sm_ZeroSpeedRadiusStretch` |
 //! | `span_bounds`, `SpanBounds` (crate; not upstream, tangency-labs/solidcraft#11574) | none |
+//! | `enclosed_bounds` (private; not upstream, #11574 for every degree) | none |
 //!
 //! The other members of the file belong to `nurbs.b_spline_curve_p1`, `_p2` and
 //! `nurbs.b_spline_curve_n_lib`.
@@ -30,7 +31,9 @@
 //!   `AssertValid`'s first-derivative and radius-of-curvature searches (tests 11 to 14)
 //!   are not run on a curve of degree 1 or 2 made of Bezier spans whose closed-form lower
 //!   bounds (`span_bounds`: the rational Bezier hodograph for the speed, and the conic's
-//!   curvature identity for the radius) clear the test's tolerance. No solution of the search
+//!   curvature identity for the radius) clear the test's tolerance, nor on any other curve
+//!   whose interval enclosures of `C'` and `C' x C''` per knot span (`enclosed_bounds`)
+//!   clear it. No solution of the search
 //!   could then fail the test, so the verdict is the search's. Every other curve is
 //!   searched as upstream does, and every curve is with `Kernel::memoize_curve_caches`
 //!   off.
@@ -145,7 +148,7 @@ use crate::geom::solution_array::{ObjectKind, SolutionEnd, SolutionObject, Solut
 use crate::geom::tol::{
     is_zero_to_tol, tol3d, xsect_tol_3d_from_zones, zone_tol_3d, SmallTopoType, ZONE_TOL_3D,
 };
-use crate::geom::vector2d::Point2;
+use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -169,7 +172,7 @@ const LINE_TYPE: i64 = BSplineCurve::TYPE - 33 + 10;
 pub const MAX_SEGMENT_SAMPLES: u64 = 1 << 20;
 
 /// Cosine of `SM_CONTINUITY_ANGLE` (1 degree), as written in `AssertValid`.
-const COSINE_TOL: f64 = 0.999_847_695_156_391_3;
+pub(crate) const COSINE_TOL: f64 = 0.999_847_695_156_391_3;
 
 const OP_SCALE: &str = "nurbs::b_spline_curve::p3::BSplineCurve::create_by_scale_trans_rot";
 const OP_POLE: &str = "nurbs::b_spline_curve::p3::BSplineCurve::has_internal_pole";
@@ -316,16 +319,25 @@ enum CurveProperty {
     MinimizeRadiusOfCurvature,
 }
 
-/// The tolerance and the solution spacing of `AssertValid`'s derivative and radius tests
-/// (11-14) for a bounded curve whose bounding box has diagonal `size_xyz` over a
-/// parameter interval `size_t` long: a ten-thousandth of its average speed, and its size
-/// over at least 20.
+const BOUNDED_CURVE_TOL_DIVISOR: f64 = 10_000.0;
+
+/// The speed tolerance and solution spacing for a bounded curve with bounding-box
+/// diagonal `size_xyz` and parameter span `size_t`. The speed tolerance is a
+/// ten-thousandth of its average speed. The spacing is its size over at least 20.
 pub(crate) fn bounded_scale(size_xyz: f64, size_t: f64) -> (f64, f64) {
-    ((size_xyz / size_t) / 10000.0, size_xyz / max2(20., size_t))
+    (
+        (size_xyz / size_t) / BOUNDED_CURVE_TOL_DIVISOR,
+        size_xyz / max2(20., size_t),
+    )
 }
 
-/// Where test 14 of `AssertValid` finds a curve's radius of curvature too small, as
-/// [`BSplineCurve::split_sharp_ends`] reads it.
+/// Size a curvature radius by the box diagonal over at most one parameter unit.
+/// The entire box gives the length scale when the curve's span is shorter.
+fn bounded_radius_tol(size_xyz: f64, size_t: f64) -> f64 {
+    (size_xyz / size_t.max(1.0)) / BOUNDED_CURVE_TOL_DIVISOR
+}
+
+/// Where [`BSplineCurve::split_sharp_ends`] finds a radius below its splitting threshold.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum SmallRadius {
     /// Nowhere: the test passes.
@@ -602,6 +614,10 @@ pub(crate) struct EdgeEnds {
     /// evaluation fails, as the fork; an [`SolidError::Unported`] is kept and passed on
     /// only when the end is consulted).
     pub faces_tangent: [Result<bool>; 2],
+    /// Not in the fork (tangency-labs/solidcraft#26442): whether a face of the edge's
+    /// uses lies on a plane, excluding edges supported entirely by multiple planes
+    /// (whose intersection is a line; coplanar faces use `faces_tangent`).
+    pub bounds_plane: bool,
 }
 
 /// Whether end `end` (0: the start, 1: the end) of `curve` is a zero-speed tangent
@@ -609,10 +625,25 @@ pub(crate) struct EdgeEnds {
 /// coincide to `scaled_zero` and its second derivative there does not vanish, and
 /// the end is a vertex of its edge at which the edge's faces are tangent.
 ///
+/// Not in the fork (tangency-labs/solidcraft#26442): at a vertex of an edge that bounds
+/// a planar outline ([`EdgeEnds::bounds_plane`]), except at an intersection of
+/// planes, whatever the angle between its faces. A
+/// planar outline drawn with cubics whose handle on a shared point is collapsed (as
+/// fonts draw letters) has that point for a zero-speed end, and no polynomial or
+/// rational curve traces the same points with a non-zero speed there: near the end the
+/// curve is `P + 3 u^2 a + u^3 b` (`u` the parameter's distance from the end), its
+/// tangent `a` (the second derivative's direction, which must not vanish) and its
+/// radius of curvature growing as `u`, so as the square root of the arc length, where
+/// a regular curve's radius tends to a positive limit. The exact outline is the
+/// planar face's boundary; the radius test still reads it past the stretch that growth
+/// puts below the tolerance ([`zero_speed_radius_stretch`]), and a curve whose second
+/// derivative vanishes there as well (coincident points that stop the curve) stays a
+/// fault.
+///
 /// # Errors
 ///
 /// A [`SolidError::Unported`] of the edge's face evaluations.
-fn is_zero_speed_tangent_end(
+pub(crate) fn is_zero_speed_tangent_end(
     curve: &BSplineCurve,
     end: usize,
     scaled_zero: f64,
@@ -642,7 +673,7 @@ fn is_zero_speed_tangent_end(
     match curve.evaluate(param, 2, end == 0, false) {
         Ok(pv) => match pv.get(2).map(|d2| d2.length().partial_cmp(&scaled_zero)) {
             Some(Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)) | None => {
-                return Ok(false)
+                return Ok(false);
             }
             Some(_) => {}
         },
@@ -661,6 +692,11 @@ fn is_zero_speed_tangent_end(
     };
     if (edge_end - param).abs() > EFF_ZERO * (1.0 + ivl.length()) {
         return Ok(false);
+    }
+
+    // A planar boundary permits zero speed; UV radius exemptions still require a surface certificate.
+    if edge.bounds_plane {
+        return Ok(true);
     }
 
     // the edge's faces tangent there
@@ -811,6 +847,18 @@ fn stretch_clears_on_surface(
     stretch: f64,
     radius_tol: f64,
 ) -> Result<bool> {
+    stretch_clears(k, trim, Some(surface), domain, end, stretch, radius_tol)
+}
+
+fn stretch_clears(
+    k: &Kernel,
+    trim: &BSplineCurve,
+    surface: Option<&Surface>,
+    domain: &Extent1d,
+    end: usize,
+    stretch: f64,
+    radius_tol: f64,
+) -> Result<bool> {
     let t_end = if end == 0 { domain.min() } else { domain.max() };
     // the spacing of doubles above |t_end| (`next_up` is past the MSRV)
     let mag = t_end.abs();
@@ -849,7 +897,7 @@ fn stretch_clears_on_surface(
     // the positive root of `|c''| t² / 2 + |c'| t = L / 4`, in the form that does not cancel
     let length = STRETCH_SLIVER_ULPS * f64::EPSILON * p_max;
     let quarter = 0.25 * length;
-    let sliver = 2.0 * quarter / (speed + (speed * speed + 2.0 * accel * quarter).sqrt());
+    let sliver = 2.0 * quarter / (speed + det::sqrt(speed * speed + 2.0 * accel * quarter));
     let wanted = max3(ulp, stretch * det::powi(2f64, -STRETCH_PIECES), sliver);
     // (written to accept: a NaN or infinite stretch, end, sliver or knot certifies nothing)
     let finite = stretch > 0.0
@@ -875,7 +923,10 @@ fn stretch_clears_on_surface(
     } else {
         (edge, t_end)
     };
-    if !sliver_within(k, trim, surface, slo, shi, length)? {
+    if !match surface {
+        Some(surface) => sliver_within(k, trim, surface, slo, shi, length)?,
+        None => super::trim_image::sliver_within_space(k, trim, slo, shi, length)?,
+    } {
         return Ok(false);
     }
     for j in 0..STRETCH_PIECES {
@@ -898,7 +949,10 @@ fn stretch_clears_on_surface(
             (far_t, near_t)
         };
         let tol = radius_tol * (near / stretch) * 0.5;
-        if !radius_clears_on_surface(k, trim, surface, lo, hi, tol)? {
+        if !match surface {
+            Some(surface) => radius_clears_on_surface(k, trim, surface, lo, hi, tol)?,
+            None => super::trim_image::radius_clears_in_space(k, trim, lo, hi, tol)?,
+        } {
             return Ok(false);
         }
         if last {
@@ -981,13 +1035,8 @@ fn trim_metric(
 }
 
 /// Not upstream: the cosine of the angle the image on `surface` of the UV trim `trim`
-/// turns through at its parameter `param`: the trim's first derivative from each side,
-/// mapped by the surface's first derivatives at the trim's point there, each taken on the
-/// side its piece of the trim lies on (the arriving piece behind its tangent, the leaving
-/// piece ahead of it). The sides differ only at a knot of the surface, where its
-/// parameterisation may be only `C0`. `None` where the trim or the surface cannot be
-/// evaluated, an image tangent vanishes or the image is not finite (the caller keeps the
-/// trim's own turn).
+/// turns through at its parameter `param` ([`turn_on_surface`]). `None` where the trim cannot be
+/// evaluated too.
 ///
 /// # Errors
 ///
@@ -998,25 +1047,47 @@ fn trim_turn_on_surface(
     trim: &BSplineCurve,
     param: f64,
 ) -> Result<Option<f64>> {
-    let image = |leaving: bool| -> Result<Option<Vec3>> {
-        let Some(eval) = ignored(trim.evaluate(param, 1, leaving, false))? else {
-            return Ok(None);
-        };
-        let (Some(point), Some(tangent)) = (eval.first(), eval.get(1)) else {
-            return Ok(None);
-        };
+    let side = |leaving: bool| -> Result<Option<[Vec3; 2]>> {
+        let eval = ignored(trim.evaluate(param, 1, leaving, false))?;
+        Ok(eval.and_then(|e| Some([*e.first()?, *e.get(1)?])))
+    };
+    let (Some(arriving), Some(leaving)) = (side(false)?, side(true)?) else {
+        return Ok(None);
+    };
+    let uv = |v: Vec3| Vec2::new(v.x, v.y);
+    turn_on_surface(
+        k,
+        surface,
+        Point2::new(arriving[0].x, arriving[0].y),
+        [uv(arriving[1]), uv(leaving[1])],
+    )
+}
+
+/// Not upstream: the cosine of the angle between the images on `surface` of the UV tangents
+/// `[arriving, leaving]` of a trim at `point`: each mapped by the surface's first derivatives
+/// there, taken on the side its piece of the trim lies on (the arriving piece behind its tangent,
+/// the leaving piece ahead of it). The sides differ only at a knot of the surface, where its
+/// parameterisation may be only `C0`. `None` where the surface cannot be evaluated, an image
+/// tangent vanishes or the image is not finite (the caller keeps the trim's own turn).
+///
+/// # Errors
+///
+/// [`SolidError::Unported`] and cancellation.
+pub(crate) fn turn_on_surface(
+    k: &Kernel,
+    surface: &Surface,
+    point: Point2,
+    [arriving, leaving]: [Vec2; 2],
+) -> Result<Option<f64>> {
+    let image = |tangent: Vec2, ahead: bool| -> Result<Option<Vec3>> {
         // the span starting at the knot is ahead of a rising parameter
-        let rising = |rate: f64| if leaving { rate >= 0.0 } else { rate < 0.0 };
-        let derivatives = surface.evaluate_1st_derivatives(
-            k,
-            Point2::new(point.x, point.y),
-            rising(tangent.x),
-            rising(tangent.y),
-        );
+        let rising = |rate: f64| if ahead { rate >= 0.0 } else { rate < 0.0 };
+        let derivatives =
+            surface.evaluate_1st_derivatives(k, point, rising(tangent.x), rising(tangent.y));
         Ok(ignored(derivatives)?
             .and_then(|(_, du, dv)| (du * tangent.x + dv * tangent.y).unitize().ok()))
     };
-    let (Some(arriving), Some(leaving)) = (image(false)?, image(true)?) else {
+    let (Some(arriving), Some(leaving)) = (image(arriving, false)?, image(leaving, true)?) else {
         return Ok(None);
     };
     // a non-finite image (a surface with a non-finite pole) decides nothing: the caller
@@ -1177,6 +1248,226 @@ pub(crate) fn span_bounds(cur: &crate::nurbs::crv_basic::Curve) -> Option<SpanBo
 /// [`span_bounds`] and far below any tolerance a test compares with.
 fn bound_clears(bound: f64, tol: f64) -> bool {
     bound >= tol * (1.0 + 1e-9)
+}
+
+/// The most pieces [`enclosed_bounds`] cuts one knot span into (halving it while its
+/// enclosure does not clear the goal).
+const ENCLOSED_PIECES: usize = 8;
+
+/// Not upstream (tangency-labs/solidcraft#11574, for every degree): lower bounds of the speed
+/// and of the radius of curvature of `curve` over `domain`, proved in rounded interval
+/// arithmetic, for a curve [`span_bounds`] does not cover (degree 3 and up, or knots under
+/// the degree's multiplicity). On each knot span the curve is a rational polynomial, whose
+/// first two derivatives over a piece of it are enclosed in boxes
+/// ([`curve_derivs_over_centred`](crate::nurbs::curve_enclosure::curve_derivs_over_centred)):
+/// the speed is at least the box of `C'`'s distance from the origin, and the radius of
+/// curvature `|C'|^3 / |C' x C''|` at least that distance cubed over the largest length of
+/// the box of `C' x C''`. A piece whose bounds do not clear `speed_goal` and `radius_goal` is
+/// halved, up to [`ENCLOSED_PIECES`] pieces a span. `None` when the curve has no NURBS data,
+/// a degree the searches cannot take, an enclosure fails, or a piece's speed is not proved
+/// positive: the searches then run.
+fn enclosed_bounds(
+    curve: &BSplineCurve,
+    domain: &Extent1d,
+    speed_goal: f64,
+    radius_goal: f64,
+) -> Option<SpanBounds> {
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::nurbs::curve_enclosure::{curve_derivs_over_centred, NurbsCurve};
+    let cn = NurbsCurve::of(curve).ok()?;
+    // a degree the searches cannot take (their Bezier segments, `sm_CreateBezSegments`) fails
+    // the tests as the fork does (issue_2009): the searches run and fail
+    if cn.p >= crate::nurbs::nurbs_crv::MAX_DEGREE {
+        return None;
+    }
+    let (lo, hi) = (domain.min(), domain.max());
+    if !(lo.is_finite() && hi.is_finite() && lo < hi) {
+        return None;
+    }
+    // a piece's bounds: the speed's and the radius's, both proved
+    let piece = |k: usize, a: f64, b: f64| -> Option<(f64, f64)> {
+        let d = curve_derivs_over_centred(&cn, Ivl::new(a, b), 2, Some(k)).ok()?;
+        let (d1, d2) = (d.get(1)?, d.get(2)?);
+        let sq = |x: Ivl| x * x;
+        let mig = |x: Ivl| Ivl::from(x.mig());
+        let speed = (sq(mig(d1.x)) + sq(mig(d1.y)) + sq(mig(d1.z))).sqrt().lo;
+        if !(speed.is_finite() && speed > 0.0) {
+            return None;
+        }
+        let cross = [
+            d1.y * d2.z - d1.z * d2.y,
+            d1.z * d2.x - d1.x * d2.z,
+            d1.x * d2.y - d1.y * d2.x,
+        ];
+        let turn = (sq(Ivl::from(cross[0].mag()))
+            + sq(Ivl::from(cross[1].mag()))
+            + sq(Ivl::from(cross[2].mag())))
+        .sqrt()
+        .hi;
+        let radius = if turn == 0.0 {
+            f64::INFINITY
+        } else if turn.is_finite() {
+            let s = Ivl::from(speed);
+            (s * s * s / Ivl::from(turn)).lo
+        } else {
+            0.0
+        };
+        Some((
+            speed,
+            if radius.is_nan() {
+                0.0
+            } else {
+                radius.max(0.0)
+            },
+        ))
+    };
+    let mut bounds = SpanBounds {
+        speed: f64::INFINITY,
+        radius: f64::INFINITY,
+    };
+    let mut any = false;
+    for k in cn.p..cn.n {
+        let (Some(&u0), Some(&u1)) = (cn.u.get(k), cn.u.get(k + 1)) else {
+            return None;
+        };
+        // a repeated knot has no span; a span outside the domain is not the test's
+        if u0.is_nan() || u1.is_nan() || u0 >= u1 || u1 <= lo || u0 >= hi {
+            continue;
+        }
+        let (a, b) = (u0.max(lo), u1.min(hi));
+        let mut parts = 1usize;
+        let (speed, radius) = loop {
+            let mut got = Some((f64::INFINITY, f64::INFINITY));
+            for i in 0..parts {
+                let pa = if i == 0 {
+                    a
+                } else {
+                    a + (b - a) * i as f64 / parts as f64
+                };
+                let pb = if i + 1 == parts {
+                    b
+                } else {
+                    a + (b - a) * (i + 1) as f64 / parts as f64
+                };
+                got = match (got, piece(k, pa, pb)) {
+                    (Some((s0, r0)), Some((s1, r1))) => Some((s0.min(s1), r0.min(r1))),
+                    _ => None,
+                };
+                if got.is_none() {
+                    break;
+                }
+            }
+            let clears = got
+                .is_some_and(|(s, r)| bound_clears(s, speed_goal) && bound_clears(r, radius_goal));
+            if clears || parts >= ENCLOSED_PIECES {
+                break got?;
+            }
+            parts *= 2;
+        };
+        bounds.speed = bounds.speed.min(speed);
+        bounds.radius = bounds.radius.min(radius);
+        any = true;
+    }
+    any.then_some(bounds)
+}
+
+/// The most pieces [`curve_box_diagonal`] halves on one curve.
+const BOX_HALVINGS: usize = 256;
+
+/// How far, relative to the control box's diagonal, a piece's enclosure may pass the box
+/// known to be reached by the curve before [`curve_box_diagonal`] halves the piece.
+const BOX_SLACK: f64 = 1e-6;
+
+/// Not upstream (tangency-labs/solidcraft#29630): the diagonal of the box of `curve` itself
+/// over `domain`, where `control_diagonal` is that of its control points' box. The control
+/// points' box depends on how the curve is written: raising the degree or inserting a knot
+/// changes it and leaves the curve as it is, so a length read from it gives one shape two
+/// answers. A parabola `x = L (2 t - 1)^2` has `x` in `[0, L]`, but written with degree 4 its
+/// control points run from `-L / 3` to `L`.
+///
+/// The result is never below the true diagonal: every piece of the curve is enclosed in
+/// rounded intervals
+/// ([`curve_derivs_over_centred`](crate::nurbs::curve_enclosure::curve_derivs_over_centred)),
+/// and the box holds every enclosure. A piece is halved while its enclosure passes the box
+/// the curve is proved to reach (the enclosures of its points at the pieces' ends and middles)
+/// by more than [`BOX_SLACK`], up to [`BOX_HALVINGS`] halvings. It is never above
+/// `control_diagonal`, which is returned where the curve cannot be enclosed.
+fn curve_box_diagonal(curve: &BSplineCurve, domain: &Extent1d, control_diagonal: f64) -> f64 {
+    enclosed_box_diagonal(curve, domain, control_diagonal * BOX_SLACK)
+        .filter(|d| d.is_finite())
+        .map_or(control_diagonal, |d| d.min(control_diagonal))
+}
+
+/// [`curve_box_diagonal`]'s enclosure; `None` when the curve has no NURBS data, a degree the
+/// searches cannot take, or an enclosure fails.
+fn enclosed_box_diagonal(curve: &BSplineCurve, domain: &Extent1d, slack: f64) -> Option<f64> {
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::nurbs::curve_enclosure::{curve_derivs_over_centred, NurbsCurve};
+    let mut cn = NurbsCurve::of(curve).ok()?;
+    // `of` merges knots within the knot tolerance; the radius search reads them as stored, and
+    // the box has to be that curve's
+    let stored = curve.nurb_ref().ok()?.knots();
+    if stored.len() != cn.u.len() {
+        return None;
+    }
+    cn.u = stored.to_vec();
+    if cn.p >= crate::nurbs::nurbs_crv::MAX_DEGREE {
+        return None;
+    }
+    let (lo, hi) = (domain.min(), domain.max());
+    // the curve's coordinates over a piece of the knot span `k`
+    let over = |k: usize, a: f64, b: f64| -> Option<[Ivl; 3]> {
+        let d = curve_derivs_over_centred(&cn, Ivl::new(a, b), 0, Some(k)).ok()?;
+        let p = d.first()?;
+        let c = [p.x, p.y, p.z];
+        c.iter()
+            .all(|i| i.lo.is_finite() && i.hi.is_finite())
+            .then_some(c)
+    };
+    // per axis: values the curve is proved to go down to and up to
+    let mut reached = [(f64::INFINITY, f64::NEG_INFINITY); 3];
+    let reach = |reached: &mut [(f64, f64); 3], point: [Ivl; 3]| {
+        for (r, c) in reached.iter_mut().zip(point) {
+            *r = (r.0.min(c.hi), r.1.max(c.lo));
+        }
+    };
+    let mut pieces = std::collections::VecDeque::new();
+    for k in cn.p..cn.n {
+        let (&u0, &u1) = (cn.u.get(k)?, cn.u.get(k + 1)?);
+        // a repeated knot has no span; a span outside the domain is not the curve's
+        if u0.is_nan() || u1.is_nan() || u0 >= u1 || u1 <= lo || u0 >= hi {
+            continue;
+        }
+        let (a, b) = (u0.max(lo), u1.min(hi));
+        reach(&mut reached, over(k, a, a)?);
+        reach(&mut reached, over(k, b, b)?);
+        pieces.push_back((k, a, b));
+    }
+    if pieces.is_empty() {
+        return None;
+    }
+    let mut held = [(f64::INFINITY, f64::NEG_INFINITY); 3];
+    let mut halvings = 0usize;
+    while let Some((k, a, b)) = pieces.pop_front() {
+        let piece = over(k, a, b)?;
+        let passes = piece
+            .iter()
+            .zip(&reached)
+            .any(|(c, r)| c.lo < r.0 - slack || c.hi > r.1 + slack);
+        let m = 0.5 * (a + b);
+        if passes && halvings < BOX_HALVINGS && a < m && m < b {
+            halvings += 1;
+            reach(&mut reached, over(k, m, m)?);
+            pieces.push_back((k, a, m));
+            pieces.push_back((k, m, b));
+            continue;
+        }
+        for (h, c) in held.iter_mut().zip(piece) {
+            *h = (h.0.min(c.lo), h.1.max(c.hi));
+        }
+    }
+    let [x, y, z] = held.map(|(lo, hi)| hi - lo);
+    Some(Vec3::new(x, y, z).length())
 }
 
 /// The distance from the origin to the triangle `a, b, c` (any of them may coincide): to
@@ -1373,6 +1664,9 @@ impl BSplineCurve {
         // for every knot span - seek sets of coincident control points
         let mut ii = 0usize;
         while ii + 1 < unique_knots.len() && !rtn {
+            if ii % 1024 == 0 {
+                k.check_cancelled(OP_POLE)?;
+            }
             knot_count += mults
                 .get(ii)
                 .copied()
@@ -1398,6 +1692,36 @@ impl BSplineCurve {
             ii += 1;
         }
         Ok(rtn)
+    }
+
+    /// The first-fundamental-form Cholesky factor `[a, b, c]` used to map a 2D UV trim's
+    /// control points into lengths on `trim_surface` (`trim_metric`), or `None` when not a
+    /// 2D trim on a surface with a valid metric.
+    pub(crate) fn trim_metric_matrix(
+        &self,
+        k: &Kernel,
+        trim_surface: Option<&Surface>,
+    ) -> Result<Option<[f64; 3]>> {
+        let interval = self.natural_interval();
+        trim_metric(k, self, true, trim_surface, &interval)
+    }
+
+    /// Whether a 2D UV trim has `degree + 1` coincident control points within `tol` when
+    /// mapped onto `trim_surface` via its first fundamental form (the same test as
+    /// `SmBSplineCurve::Test #15` for trims).
+    pub(crate) fn trim_has_internal_pole(
+        &self,
+        k: &Kernel,
+        trim_surface: Option<&Surface>,
+        tol: f64,
+    ) -> Result<bool> {
+        let pole_curve = self
+            .trim_metric_matrix(k, trim_surface)?
+            .and_then(|l| mapped_trim(self, l));
+        pole_curve
+            .as_ref()
+            .unwrap_or(self)
+            .has_internal_pole(k, tol)
     }
 
     /// Whether the curve over `interval` is a line, from `sample_count` (at least 3)
@@ -1771,19 +2095,24 @@ impl BSplineCurve {
         Ok(resulting_curves)
     }
 
-    /// Not upstream (#22184): this 3D curve cut exactly where test 14 of `AssertValid`
-    /// finds its radius of curvature too small at an end, so that every piece passes that
-    /// test with the curve's own geometry; `None` (the curve is used as given) when the
-    /// test passes, when it fails inside the curve, or when no cuts make every piece pass.
+    /// Not upstream (#22184): this 3D curve cut where its radius of curvature falls below
+    /// the splitter's threshold at an end, or beside one (#15301), so that every piece
+    /// clears its own threshold. Returns `None` when the curve clears the threshold, or when
+    /// no cuts make every piece pass.
     /// The pieces are copies trimmed to consecutive intervals of the natural one
     /// ([`BSplineCurve::trim`]: knot insertion, the parameters kept), in order.
     ///
-    /// The test reads the radius against a ten-thousandth of the curve's average speed
+    /// The splitter reads the radius against a ten-thousandth of the curve's average speed
     /// ([`bounded_scale`]). A piece cut off at an end keeps the radius there, while its
-    /// tolerance tends to a ten-thousandth of the speed at that end as the piece shrinks;
-    /// so a turn sharp only against the whole curve's speed passes once cut off. The
+    /// tolerance tends to a ten-thousandth of the speed at that end as the piece shrinks.
+    /// A turn sharp only against the whole curve's speed passes once cut off. The
     /// longest such piece is cut off ([`BSplineCurve::cut_sharp_end`]), and the rest read
     /// again: cut again where it still fails at an end, at most [`SHARP_END_CUTS`] times.
+    ///
+    /// A cubic with a short last leg `l` turns tightest not at its end but just inside it (of
+    /// the order of `l^2` in the parameter), so a smallest radius inside the curve is cut off
+    /// with the nearer end. The piece must hold the bend: one that passes only because the
+    /// bend is left in the rest gains nothing, and the curve is then used as given.
     ///
     /// # Errors
     ///
@@ -1797,35 +2126,45 @@ impl BSplineCurve {
         // the pieces cut off the start, and off the end (the last cut the innermost)
         let (mut head, mut tail): (Vec<Self>, Vec<Self>) = (Vec::new(), Vec::new());
         for _ in 0..=SHARP_END_CUTS {
-            match rest.small_radius(k)? {
-                SmallRadius::Nowhere if head.is_empty() && tail.is_empty() => return Ok(None),
-                SmallRadius::Nowhere => {
+            let (small, bend) = rest.read_small_radius(k)?;
+            let end = match (small, bend) {
+                (SmallRadius::Nowhere, _) if head.is_empty() && tail.is_empty() => return Ok(None),
+                (SmallRadius::Nowhere, _) => {
                     tail.reverse();
                     return Ok(Some(head.into_iter().chain([rest]).chain(tail).collect()));
                 }
-                SmallRadius::End(end) => {
-                    let Some((piece, left)) = rest.cut_sharp_end(k, end)? else {
-                        return Ok(None);
-                    };
-                    if end == 0 {
-                        head.push(piece);
-                    } else {
-                        tail.push(piece);
-                    }
-                    rest = left;
+                (SmallRadius::End(end), _) => end,
+                (SmallRadius::Elsewhere, Some(t)) => {
+                    usize::from(t >= rest.natural_interval().evaluate(0.5))
                 }
-                SmallRadius::Elsewhere => return Ok(None),
+                (SmallRadius::Elsewhere, None) => return Ok(None),
+            };
+            let Some((piece, left)) = rest.cut_sharp_end(k, end, bend)? else {
+                return Ok(None);
+            };
+            if end == 0 {
+                head.push(piece);
+            } else {
+                tail.push(piece);
             }
+            rest = left;
         }
         Ok(None)
     }
 
-    /// How test 14 of `AssertValid` reads this curve's radius of curvature, as for a
-    /// bounded 3D curve on no face's trim and with no zero-speed tangent end (WR-668): the
-    /// first solution of the same search, over the natural interval with the same spacing,
-    /// against the same tolerance ([`bounded_scale`]); on an end where the derivative test
-    /// takes a solution to be on one (within `EFF_ZERO` scaled by the interval).
+    /// Search for the minimum radius over the natural interval with the splitter's
+    /// threshold and spacing ([`bounded_scale`]). The derivative check's end criterion
+    /// also identifies whether the minimum is at an end (within `EFF_ZERO` scaled
+    /// by the interval).
     fn small_radius(&self, k: &Kernel) -> Result<SmallRadius> {
+        Ok(self.read_small_radius(k)?.0)
+    }
+
+    /// [`BSplineCurve::small_radius`], and with [`SmallRadius::Elsewhere`] the parameter of
+    /// the small radius inside the curve (`None`: the curve cannot be sized or searched).
+    /// Inside the curve a radius is small only below the threshold test 14 of `AssertValid`
+    /// reads too ([`bounded_radius_tol`]): a curve that test takes is not cut for it.
+    fn read_small_radius(&self, k: &Kernel) -> Result<(SmallRadius, Option<f64>)> {
         let domain = self.natural_interval();
         let request = BoundingBoxRequest {
             normal: true,
@@ -1835,9 +2174,10 @@ impl BSplineCurve {
         let Some(bbox) =
             ignored(self.calculate_bounding_box(&domain, request))?.and_then(|b| b.normal)
         else {
-            return Ok(SmallRadius::Elsewhere);
+            return Ok((SmallRadius::Elsewhere, None));
         };
-        let (tol, sep) = bounded_scale(bbox.size().length(), domain.length());
+        let size = bbox.size().length();
+        let (tol, sep) = bounded_scale(size, domain.length());
         let (ok, solutions) = global_property_analysis(
             k,
             self,
@@ -1846,21 +2186,24 @@ impl BSplineCurve {
             sep,
         )?;
         if !ok {
-            return Ok(SmallRadius::Elsewhere);
+            return Ok((SmallRadius::Elsewhere, None));
         }
         let Some(first) = solutions.first() else {
-            return Ok(SmallRadius::Nowhere);
+            return Ok((SmallRadius::Nowhere, None));
         };
         // (a radius that is not a number passes, as in the test)
         if first.solution_value.partial_cmp(&tol) != Some(std::cmp::Ordering::Less) {
-            return Ok(SmallRadius::Nowhere);
+            return Ok((SmallRadius::Nowhere, None));
         }
         let t = first.param(0)?;
         let (on_end, other) = domain.is_value_on_boundary(t, EFF_ZERO * (1.0 + domain.length()));
         Ok(match on_end {
-            false => SmallRadius::Elsewhere,
-            true if other == domain.max() => SmallRadius::End(0),
-            true => SmallRadius::End(1),
+            false if first.solution_value >= bounded_radius_tol(size, domain.length()) => {
+                (SmallRadius::Nowhere, None)
+            }
+            false => (SmallRadius::Elsewhere, Some(t)),
+            true if other == domain.max() => (SmallRadius::End(0), None),
+            true => (SmallRadius::End(1), None),
         })
     }
 
@@ -1868,8 +2211,14 @@ impl BSplineCurve {
     /// end) that passes test 14 ends: the cut moved towards `end` by halving that piece's
     /// interval, from half the curve, until the piece passes; `(piece, rest)`, or `None`
     /// once the piece's bounding box is smaller than the zone tolerance (an edge that short
-    /// is degenerate) or the interval halves no more.
-    fn cut_sharp_end(&self, k: &Kernel, end: usize) -> Result<Option<(Self, Self)>> {
+    /// is degenerate), the interval halves no more, or the piece no longer holds `bend`, the
+    /// parameter of the small radius where it is inside the curve.
+    fn cut_sharp_end(
+        &self,
+        k: &Kernel,
+        end: usize,
+        bend: Option<f64>,
+    ) -> Result<Option<(Self, Self)>> {
         let domain = self.natural_interval();
         let (lo, hi) = (domain.min(), domain.max());
         let zone = zone_tol_3d(k, SmallTopoType::NormalSize);
@@ -1883,6 +2232,9 @@ impl BSplineCurve {
             len *= 0.5;
             let s = if end == 0 { lo + len } else { hi - len };
             if !(s > lo && s < hi) {
+                return Ok(None);
+            }
+            if bend.is_some_and(|t| if end == 0 { t >= s } else { t <= s }) {
                 return Ok(None);
             }
             let cut = if end == 0 { [lo, s] } else { [s, hi] };
@@ -1915,7 +2267,7 @@ impl BSplineCurve {
 
     /// A copy trimmed to `[lo, hi]` ([`BSplineCurve::trim`]), or `None` where the trim
     /// fails.
-    fn trimmed(&self, k: &Kernel, lo: f64, hi: f64) -> Result<Option<Self>> {
+    pub(crate) fn trimmed(&self, k: &Kernel, lo: f64, hi: f64) -> Result<Option<Self>> {
         let mut copy = self.clone();
         let mut interval = Extent1d::from_min_max(lo, hi);
         Ok(ignored(copy.trim(k, &mut interval, TrimMode::Notify))?.map(|()| copy))
@@ -2364,18 +2716,16 @@ impl BSplineCurve {
             let euclid = cpt(i_n)?.to_euclid();
             let end_scaled_zero = EFF_ZERO * (1.0 + euclid.max_dimension());
             let end_cpt_dist = dist_cpt_cpt(cpt(i_n.wrapping_sub(1))?, cpt(i_n)?);
-            if is_zero_to_tol(end_cpt_dist, end_scaled_zero) {
-                // (upstream tests and reports the start pair's values here)
-                let ok = !is_zero_to_tol(start_cpt_dist, start_scaled_zero);
-                rtn &= report(
-                    &mut list,
-                    key,
-                    4,
-                    ok,
-                    start_scaled_zero,
-                    start_cpt_dist,
-                    |_| {},
-                )?;
+            // not upstream (SCX catalogue 139): the end pair is tested and reported as the
+            // start pair is, with the same zero-speed tangent end exemption. Upstream tested
+            // and reported the start pair's values here, so coincident last control points
+            // passed whenever the first two did not coincide.
+            if is_zero_to_tol(end_cpt_dist, end_scaled_zero)
+                && !is_zero_speed_tangent_end(self, 1, end_scaled_zero, ovr.edge_ends)?
+            {
+                /*  4 */
+                let ok = !is_zero_to_tol(end_cpt_dist, end_scaled_zero);
+                rtn &= report(&mut list, key, 4, ok, end_scaled_zero, end_cpt_dist, |_| {})?;
             }
         }
 
@@ -2392,6 +2742,15 @@ impl BSplineCurve {
             span_bounds(cur)
         } else {
             None
+        };
+        // (#11574 for every degree) the enclosed bounds, asked only where the closed form
+        // does not cover the curve and a search would otherwise run
+        let enclosed = |c: &BSplineCurve, domain: &Extent1d, speed: f64, radius: f64| {
+            if k.memoize_curve_caches {
+                enclosed_bounds(c, domain, speed, radius)
+            } else {
+                None
+            }
         };
         if !degenerate && !analytic {
             // for non degenerate curves
@@ -2545,7 +2904,7 @@ impl BSplineCurve {
             // that cannot be sized fails test 13 (reported there) and is not analysed.
             let mut has_metric = false;
             let mut mapped: Option<BSplineCurve> = None;
-            let mut mapped_scale: Option<(f64, f64)> = None;
+            let mut mapped_size: Option<f64> = None;
             if sized {
                 if let Some(l) = trim_metric(k, self, bounded, ovr.trim_surface, &domain)? {
                     has_metric = true;
@@ -2562,7 +2921,7 @@ impl BSplineCurve {
                         .and_then(|b| b.normal),
                         None => None,
                     };
-                    mapped_scale = mapped_box.map(|b| bounded_scale(b.size().length(), size_t));
+                    mapped_size = mapped_box.map(|b| b.size().length());
                 }
             }
             // the search reports its own status (as the fork, tangency-labs/smlib
@@ -2573,6 +2932,9 @@ impl BSplineCurve {
                 // Not upstream (#11574): a curve proved to move faster than `tol` everywhere
                 // has no solution the test below could fail, so the search is not run
                 let (first_derivs_ok, sols) = if bounds.is_some_and(|b| bound_clears(b.speed, tol))
+                    || (bounds.is_none()
+                        && enclosed(self, &domain, tol, 0.0)
+                            .is_some_and(|b| bound_clears(b.speed, tol)))
                     || (k.memoize_curve_caches
                         && linear_bspline_min_speed(self, &domain)
                             .is_some_and(|s| bound_clears(s, tol)))
@@ -2611,8 +2973,10 @@ impl BSplineCurve {
             // ([`speed_clears_on_surface`]). The mapping only sizes that tolerance: whether
             // the trim is slow is decided on its image, never by the constant metric (exact
             // on a plane only). Anything the bound does not prove is reported as before.
-            let surface_speed_tol = match (ovr.trim_surface, mapped_scale) {
-                (Some(surface), Some((surface_tol, _))) if dim == 2 => Some((surface, surface_tol)),
+            let surface_speed_tol = match (ovr.trim_surface, mapped_size) {
+                (Some(surface), Some(size)) if dim == 2 => {
+                    Some((surface, bounded_scale(size, size_t).0))
+                }
                 _ => None,
             };
             // the whole trim, certified once
@@ -2620,7 +2984,10 @@ impl BSplineCurve {
 
             // The solution value is not necessarily the length of the first
             // derivative, so evaluate it at the solution parameter.
-            for start in &solutions {
+            for (n, start) in solutions.iter().enumerate() {
+                if n % 1024 == 0 {
+                    k.check_cancelled(OP_ASSERT)?;
+                }
                 // solution parameter value
                 let param = start.param(0)?;
 
@@ -2685,14 +3052,21 @@ impl BSplineCurve {
                 }
             }
 
-            // (WR-560, above) a radius of curvature is a length: test 13 of a UV trim runs
-            // on the mapped trim; a mapped trim that cannot be sized fails it
-            let (mut radius_sized, mut radius_tol, mut radius_sep) = (sized, tol, min_sep);
+            // A radius is a length, so a short parameter span cannot raise its
+            // threshold as it raises the speed threshold. For a UV trim, the
+            // mapped box gives that length in model units (WR-560).
+            let mut radius_tol = if bounded {
+                bounded_radius_tol(size_xyz, size_t)
+            } else {
+                tol
+            };
+            let (mut radius_sized, mut radius_sep) = (sized, min_sep);
             if has_metric {
-                radius_sized = mapped_scale.is_some();
+                radius_sized = mapped_size.is_some();
                 rtn &= bool_report(&mut list, key, 13, radius_sized)?;
-                if let Some(scale) = mapped_scale {
-                    (radius_tol, radius_sep) = scale;
+                if let Some(size) = mapped_size {
+                    radius_tol = bounded_radius_tol(size, size_t);
+                    radius_sep = bounded_scale(size, size_t).1;
                 }
             }
             let copy_curve = mapped.as_ref().unwrap_or(self);
@@ -2709,7 +3083,10 @@ impl BSplineCurve {
                         .as_ref()
                         .and_then(span_bounds)
                         .is_some_and(|b| bound_clears(b.radius, radius_tol))
-                        || linear_bspline_min_speed(copy_curve, &domain).is_some());
+                        || linear_bspline_min_speed(copy_curve, &domain).is_some()
+                        || (copy_curve.nurb.as_ref().and_then(span_bounds).is_none()
+                            && enclosed(copy_curve, &domain, 0.0, radius_tol)
+                                .is_some_and(|b| bound_clears(b.radius, radius_tol))));
                 let (radii_ok, sols) = if clears {
                     (true, Vec::new())
                 } else {
@@ -2721,6 +3098,19 @@ impl BSplineCurve {
                         radius_sep,
                     )?
                 };
+                // Not upstream (#29630): the control points' box is at least the curve's, so
+                // a radius that clears its tolerance clears the curve's own. One that does
+                // not is held to the curve's own size, which is the same however the curve
+                // is written ([`curve_box_diagonal`]).
+                if bounded && sols.iter().any(|s| s.solution_value < radius_tol) {
+                    let control = if has_metric {
+                        mapped_size.unwrap_or(size_xyz)
+                    } else {
+                        size_xyz
+                    };
+                    let size = curve_box_diagonal(copy_curve, &domain, control);
+                    radius_tol = bounded_radius_tol(size, size_t);
+                }
                 radii = radii_ok;
                 rtn &= report(
                     &mut list,
@@ -2755,7 +3145,26 @@ impl BSplineCurve {
                     let scaled_zero = EFF_ZERO * (1.0 + end_cpt.max_dimension());
                     if is_zero_speed_tangent_end(self, end, scaled_zero, ovr.edge_ends)? {
                         if let Some(s) = zero_speed_radius_stretch(copy_curve, end, radius_tol)? {
-                            *slot = s;
+                            // Preserve WR-668 for tangent supports: their endpoint
+                            // stretch is the existing contract, including singular UV
+                            // trims of tangent end ribs. Only the new planar-outline
+                            // exemption needs the additional whole-stretch certificate.
+                            let tangent = ovr
+                                .edge_ends
+                                .and_then(|edge| edge.faces_tangent.get(end))
+                                .is_some_and(|t| matches!(t, Ok(true)));
+                            let certified = tangent
+                                || match ovr.trim_surface {
+                                    Some(surface) => stretch_clears_on_surface(
+                                        k, self, surface, &domain, end, s, radius_tol,
+                                    )?,
+                                    None => stretch_clears(
+                                        k, copy_curve, None, &domain, end, s, radius_tol,
+                                    )?,
+                                };
+                            if certified {
+                                *slot = s;
+                            }
                         }
                     }
                 }
@@ -2788,7 +3197,10 @@ impl BSplineCurve {
                 }
                 // the whole trim, certified once
                 let mut whole_clears: Option<bool> = None;
-                for (s, &p) in solutions.iter().zip(&params) {
+                for (n, (s, &p)) in solutions.iter().zip(&params).enumerate() {
+                    if n % 1024 == 0 {
+                        k.check_cancelled(OP_ASSERT)?;
+                    }
                     let growth = (p - domain.min()).abs() <= stretch[0]
                         || (p - domain.max()).abs() <= stretch[1];
                     let smooth_on_surface = match on_surface {
@@ -2960,7 +3372,7 @@ pub fn assert_no_periodic_jump_of(
             return Err(SolidError::invalid_input(
                 "nurbs::b_spline_curve::p3::assert_no_periodic_jump",
                 "the curve is not an SmBSplineCurve",
-            ))
+            ));
         }
     };
     base.assert_no_periodic_jump(surface_closed_u, surface_closed_v, surface_uv_domain)
@@ -3208,6 +3620,71 @@ mod tests {
                 assert_eq!(list.len(), 1, "{list:?}");
             }
             assert!(!c.assert_valid(&k, None, true, ObjectKey(42)).unwrap());
+        }
+    }
+
+    /// The parabola `x = y^2 / (2 radius)`, `x` from 0 to `length`, whose least radius of
+    /// curvature is `radius`, at its tip: written with degree 2, or raised to degree 4.
+    fn tip_parabola(dim: u64, length: f64, radius: f64, quartic: bool) -> BSplineCurve {
+        let (l, h) = (length, (2.0 * radius * length).sqrt());
+        let mut c = if quartic {
+            // c1 = (b0 + b1) / 2, c2 = (b0 + 4 b1 + b2) / 6, c3 = (b1 + b2) / 2 of the
+            // quadratic's b0, b1, b2
+            curve(
+                4,
+                &[
+                    [l, -h, 0.0],
+                    [0.0, -h / 2.0, 0.0],
+                    [-l / 3.0, 0.0, 0.0],
+                    [0.0, h / 2.0, 0.0],
+                    [l, h, 0.0],
+                ],
+                &[0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            )
+        } else {
+            curve(
+                2,
+                &[[l, -h, 0.0], [-l, 0.0, 0.0], [l, h, 0.0]],
+                &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+        };
+        c.dim = dim;
+        c
+    }
+
+    /// #29630: a radius is held to a ten-thousandth of the size of the curve, not of its
+    /// control points' box. The tip is the reported cut's: 2.3931 long with a radius of
+    /// 7.55 * 0.0002 / 4.7862 = 3.1549e-4. Its box has the diagonal
+    /// sqrt(2.3931^2 + 8 * 3.1549e-4 * 2.3931) = 2.3944, so it is held to 2.3944e-4; the
+    /// degree 4 control points are 4/3 as long and gave 3.1918e-4. A tip of radius 2.3e-4 is
+    /// below its curve's own 2.3940e-4 and is reported, with that tolerance, in both forms.
+    #[test]
+    fn issue_29630_a_radius_is_held_to_the_curves_own_size() {
+        let k = Kernel::default();
+        let length = 2.3931;
+        for (dim, test_index) in [(2, 13), (3, 14)] {
+            for quartic in [false, true] {
+                let c = tip_parabola(dim, length, 7.55 * 0.0002 / 4.7862, quartic);
+                let mut list = AssertArray::new();
+                let ok = c.assert_valid(&k, Some(&mut list), true, ObjectKey(1));
+                assert!(ok.unwrap() && list.is_empty(), "{dim}D: {list:?}");
+
+                let radius = 2.3e-4;
+                let c = tip_parabola(dim, length, radius, quartic);
+                let ok = c.assert_valid(&k, Some(&mut list), true, ObjectKey(1));
+                assert!(!ok.unwrap(), "{dim}D, quartic {quartic}");
+                let [report] = list.reports() else {
+                    panic!("{list:?}")
+                };
+                assert_eq!(report.test_index, test_index);
+                assert!((report.value - radius).abs() < 1e-6 * radius, "{report:?}");
+                let tol = (length * length + 8.0 * radius * length).sqrt() / 1e4;
+                // the box is certified from above, to a millionth of the control box a side
+                assert!(
+                    report.tol3d >= tol * (1.0 - 1e-12) && report.tol3d < tol * (1.0 + 1e-5),
+                    "{report:?} against {tol}"
+                );
+            }
         }
     }
 
@@ -3693,6 +4170,77 @@ mod tests {
         )
         .is_none());
         assert!(span_bounds(quad().nurb.as_ref().unwrap()).is_none());
+    }
+
+    /// #11574 for every degree: [`enclosed_bounds`] is a lower bound of the speed and of the
+    /// radius of curvature of cubics (one span, two spans joined C2, a knot of multiplicity
+    /// 2, a sub-domain), sampled at 2001 parameters; and it is `None` where the speed reaches
+    /// 0 (a cusp), so the search runs there.
+    #[test]
+    fn enclosed_bounds_are_lower_bounds() {
+        let p4 = [
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [2.0, 1.0, 0.5],
+            [3.0, 0.0, 0.0],
+        ];
+        let p6 = [
+            [0.0, 0.0, 0.0],
+            [10.0, 4.0, 0.0],
+            [20.0, -3.0, 1.0],
+            [30.0, 5.0, 2.0],
+            [40.0, 0.0, 0.0],
+            [55.0, 2.0, -1.0],
+        ];
+        let cases = [
+            (
+                "one span",
+                curve(3, &p4, &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]),
+            ),
+            (
+                "C2 spans",
+                curve(3, &p6, &[0.0, 0.0, 0.0, 0.0, 0.3, 0.6, 1.0, 1.0, 1.0, 1.0]),
+            ),
+            (
+                "C1 knot",
+                curve(3, &p6, &[0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0]),
+            ),
+        ];
+        for (name, c) in &cases {
+            for domain in [c.natural_interval(), Extent1d::from_min_max(0.2, 0.7)] {
+                let b = enclosed_bounds(c, &domain, 1.0e9, 1.0e9).unwrap();
+                assert!(b.speed > 0.0 && b.radius > 0.0, "{name}: {b:?}");
+                let (mut speed, mut radius) = (f64::INFINITY, f64::INFINITY);
+                for i in 0..=2000 {
+                    let t = domain.min() + domain.length() * f64::from(i) / 2000.0;
+                    let (s, r) = speed_and_radius(c, t);
+                    speed = speed.min(s);
+                    radius = radius.min(r);
+                }
+                assert!(
+                    b.speed <= speed * (1.0 + 1e-12),
+                    "{name}: speed {} > {speed}",
+                    b.speed
+                );
+                assert!(
+                    b.radius <= radius * (1.0 + 1e-12),
+                    "{name}: radius {} > {radius}",
+                    b.radius
+                );
+            }
+        }
+        // a cusp: the middle control points swapped, so C' vanishes inside the span
+        let cusp = curve(
+            3,
+            &[
+                [0.0, 0.0, 0.0],
+                [3.0, 3.0, 0.0],
+                [0.0, 3.0, 0.0],
+                [3.0, 0.0, 0.0],
+            ],
+            &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        );
+        assert!(enclosed_bounds(&cusp, &cusp.natural_interval(), 0.0, 0.0).is_none());
     }
 
     /// tangency-labs/solidcraft#11574: no solution of the first-derivative or of the
@@ -4586,6 +5134,7 @@ mod tests {
         EdgeEnds {
             interval: Extent1d::from_raw(interval.0, interval.1),
             faces_tangent: [Ok(faces_tangent), Ok(faces_tangent)],
+            bounds_plane: false,
         }
     }
 
@@ -4631,6 +5180,7 @@ mod tests {
                 }),
                 Ok(true),
             ],
+            bounds_plane: false,
         };
         assert!(c
             .assert_valid_on_edge(&k, None, true, ObjectKey(7), None, Some(&unported))
@@ -4702,10 +5252,15 @@ mod tests {
             let k = Kernel::default();
             assert!(edge_failed_tests(&k, &c, Some(&tangent)).is_empty());
             assert!(edge_failed_tests(&k, &c, Some(&tangent)).is_empty());
-            // on no edge, or on an edge that ends past the curve's end, it still fails
-            assert_eq!(edge_failed_tests(&k, &c, None), vec![radius_test]);
+            // on no edge, or on an edge that ends past the curve's end, it still fails: its
+            // coincident end pair (test 4, as test 3 at a start; SCX catalogue 139) and the
+            // radius there
+            assert_eq!(edge_failed_tests(&k, &c, None), vec![4, radius_test]);
             let longer = ends((0.0, 1.25), true);
-            assert_eq!(edge_failed_tests(&k, &c, Some(&longer)), vec![radius_test]);
+            assert_eq!(
+                edge_failed_tests(&k, &c, Some(&longer)),
+                vec![4, radius_test]
+            );
         }
     }
 
@@ -4733,6 +5288,198 @@ mod tests {
         let on_edge = edge_failed_tests(&k, &c, Some(&tangent));
         assert!(on_edge.contains(&3), "{on_edge:?}");
         assert_eq!(edge_failed_tests(&k, &c, None), on_edge);
+        // nor on a planar face's boundary
+        let planar = EdgeEnds {
+            bounds_plane: true,
+            ..ends((0.0, 1.0), false)
+        };
+        assert!(!is_zero_speed_tangent_end(&c, 0, EFF_ZERO, Some(&planar)).unwrap());
+        assert_eq!(edge_failed_tests(&k, &c, Some(&planar)), on_edge);
+    }
+
+    /// SCX catalogue 139: the WR-668 fault curve reversed, `(1,1) (1,0) (0,0) (0,0) (0,0)`,
+    /// has its coincident control points (and vanishing second derivative) at its end, and
+    /// fails test 4 there as the forward curve fails test 3 at its start; it passed with no
+    /// failed test. A zero-speed tangent end at the end still passes, as at the start.
+    #[test]
+    fn coincident_end_control_points_fail_at_the_end_as_at_the_start() {
+        let k = Kernel::default();
+        let kn = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let mut pts = [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ];
+        assert!(edge_failed_tests(&k, &curve(4, &pts, &kn), None).contains(&3));
+        pts.reverse();
+        let failed = edge_failed_tests(&k, &curve(4, &pts, &kn), None);
+        assert!(failed.contains(&4), "{failed:?}");
+
+        let a = 5e-5;
+        let p = [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0 / 3.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ];
+        let lerp = |x: [f64; 3], y: [f64; 3]| {
+            [
+                (1.0 - a) * x[0] + a * y[0],
+                (1.0 - a) * x[1] + a * y[1],
+                0.0,
+            ]
+        };
+        let mut z = [
+            p[0],
+            lerp(p[0], p[1]),
+            lerp(p[1], p[2]),
+            lerp(p[2], p[3]),
+            p[3],
+        ];
+        z.reverse();
+        let reversed = curve(3, &z, &[0.0, 0.0, 0.0, 0.0, 1.0 - a, 1.0, 1.0, 1.0, 1.0]);
+        let tangent = ends((0.0, 1.0), true);
+        assert_eq!(
+            edge_failed_tests(&k, &reversed, Some(&tangent)),
+            Vec::<u64>::new()
+        );
+    }
+
+    /// tangency-labs/solidcraft#26442: a zero-speed end at a vertex of an edge bounding a
+    /// planar face is no kink whatever the angle between the edge's faces (a letter's
+    /// outline whose cubics have the handle on a shared point collapsed, extruded: the
+    /// cap and the wall meet square). [`zero_speed_end_curve`] and its reverse, as a 3D
+    /// curve (test 14) and a UV trim (test 13): tests 3 and 14 at its start pass, and
+    /// the radius test at its end. At no end of the edge, or on an edge bounding no
+    /// plane with its faces at an angle, they still fail, as
+    /// `wr_668_zero_speed_tangent_end_is_no_kink` has it.
+    #[test]
+    fn a_translated_collapsed_glyph_handle_clears_its_stretch() {
+        let k = Kernel::default();
+        for z in [0.0, 3.0] {
+            let c = curve(
+                3,
+                &[
+                    [0.0, 0.0, z],
+                    [6.0, 0.0, z],
+                    [10.0, 10.0, z],
+                    [10.0, 10.0, z],
+                ],
+                &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            );
+            let tol = 1e-4;
+            let len = zero_speed_radius_stretch(&c, 1, tol).unwrap().unwrap();
+            assert!(stretch_clears(&k, &c, None, &c.natural_interval(), 1, len, tol).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_planar_boundary_reports_a_turn_inside_its_zero_speed_stretch() {
+        // Power coefficients (t², t³ - 2500t⁴ + 1995t⁵, 0), converted
+        // to degree-five Bernstein coefficients using binomial ratios.
+        let c = curve(
+            5,
+            &[
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.1, 0.0, 0.0],
+                [0.3, 0.1, 0.0],
+                [0.6, -499.6, 0.0],
+                [1.0, -504.0, 0.0],
+            ],
+            &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+        );
+        let planar = EdgeEnds {
+            bounds_plane: true,
+            ..ends((0.0, 1.0), false)
+        };
+        let failures = edge_failed_tests(&Kernel::default(), &c, Some(&planar));
+        assert!(failures.contains(&14), "{failures:?}");
+    }
+
+    #[test]
+    fn a_surface_trim_reports_a_turn_inside_its_zero_speed_stretch() {
+        let k = Kernel::default();
+        let plane = Surface::from(
+            crate::nurbs::b_spline_surface::BSplineSurface::create_bilinear_surface(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+            )
+            .unwrap(),
+        );
+        // The plane is isometric: the image is exactly (t², t³-2500t⁴+1995t⁵).
+        let sharp = uv_bezier(&[
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [0.1, 0.0],
+            [0.3, 0.1],
+            [0.6, -499.6],
+            [1.0, -504.0],
+        ]);
+        let planar = EdgeEnds {
+            bounds_plane: true,
+            ..ends((0.0, 1.0), false)
+        };
+        let failures = |trim: &BSplineCurve| {
+            let mut list = AssertArray::new();
+            trim.assert_valid_on_edge(
+                &k,
+                Some(&mut list),
+                true,
+                ObjectKey(7),
+                Some(&plane),
+                Some(&planar),
+            )
+            .unwrap();
+            (0..list.len())
+                .filter_map(|i| list.get(i).map(|r| r.test_index))
+                .collect::<Vec<_>>()
+        };
+        let bad = failures(&sharp);
+        assert!(bad.contains(&13), "{bad:?}");
+        // Genuine collapsed cubic: its vanishing endpoint radius is legitimate.
+        let trim = uv_bezier(&[[0.0, 0.0], [0.0, 0.0], [1.0 / 3.0, 0.0], [1.0, 1.0]]);
+        let good = failures(&trim);
+        assert!(good.is_empty(), "{good:?}");
+    }
+
+    #[test]
+    fn a_zero_speed_end_bounding_a_plane_is_no_kink() {
+        let k = Kernel::default();
+        let planar = EdgeEnds {
+            bounds_plane: true,
+            ..ends((0.0, 1.0), false)
+        };
+        let c = zero_speed_end_curve();
+        assert!(is_zero_speed_tangent_end(&c, 0, 1e-15, Some(&planar)).unwrap());
+        assert!(!is_zero_speed_tangent_end(&c, 1, 1e-15, Some(&planar)).unwrap());
+        assert!(edge_failed_tests(&k, &c, Some(&planar)).is_empty());
+        let inner = EdgeEnds {
+            bounds_plane: true,
+            ..ends((0.25, 1.0), false)
+        };
+        assert_eq!(edge_failed_tests(&k, &c, Some(&inner)), vec![3, 14]);
+        assert_eq!(
+            edge_failed_tests(&k, &c, Some(&ends((0.0, 1.0), false))),
+            vec![3, 14]
+        );
+        for (dim, radius_test) in [(3, 14), (2, 13)] {
+            let c = zero_speed_at_end_curve(dim);
+            assert!(is_zero_speed_tangent_end(&c, 1, 1e-15, Some(&planar)).unwrap());
+            assert!(edge_failed_tests(&k, &c, Some(&planar)).is_empty());
+            let longer = EdgeEnds {
+                bounds_plane: true,
+                ..ends((0.0, 1.25), false)
+            };
+            assert_eq!(
+                edge_failed_tests(&k, &c, Some(&longer)),
+                vec![4, radius_test]
+            );
+        }
     }
 
     #[test]
@@ -4972,6 +5719,36 @@ mod tests {
         assert_cut_exactly(&k, &c, &pieces);
     }
 
+    /// #15301: `x = 3t - t^3`, `y = h t^3`, with `h = 0.01`. The radius of curvature is
+    /// `|C'|^3 / |C' x C''| = 1.5 ((1 - t^2)^2 + h^2 t^4)^1.5 / (h t)`: smallest at
+    /// `1 - t = 5 h^2 / 12 = 4.2e-5` to first order, inside the curve, where it is
+    /// `1.5 h^2 = 1.5e-4`, below the curve's size (2) over 1e4.
+    const BESIDE_END: [[f64; 3]; 4] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0],
+        [2.0, 0.01, 0.0],
+    ];
+
+    #[test]
+    fn a_cubic_that_turns_sharply_beside_an_end_is_cut_there_exactly() {
+        let k = Kernel::default();
+        let mut reversed = BESIDE_END;
+        reversed.reverse();
+        for (pts, bend) in [(BESIDE_END, 1.0 - 4.2e-5), (reversed, 4.2e-5)] {
+            let c = curve(3, &pts, &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+            let (small, at) = c.read_small_radius(&k).unwrap();
+            assert_eq!(small, SmallRadius::Elsewhere);
+            let at = at.expect("the bend is inside the curve");
+            assert!((at - bend).abs() < 1e-5, "{at}");
+            let pieces = c.split_sharp_ends(&k).unwrap().expect("cut");
+            assert_cut_exactly(&k, &c, &pieces);
+            for p in &pieces {
+                assert!(p.assert_valid(&k, None, false, ObjectKey(0)).unwrap());
+            }
+        }
+    }
+
     #[test]
     fn a_cubic_that_turns_sharply_inside_is_not_cut() {
         // (0, 0), (10, 10), (e, 10), (10, 0): at t = 1/2 the velocity is (0.75 e, 0) and the
@@ -4982,6 +5759,7 @@ mod tests {
         let pts = [[0.0, 0.0], [10.0, 10.0], [0.01, 10.0], [10.0, 0.0]].map(|[x, y]| [x, y, 0.0]);
         let c = curve(3, &pts, &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
         assert_eq!(c.small_radius(&k).unwrap(), SmallRadius::Elsewhere);
+        // no piece at an end both holds the bend and passes
         assert!(c.split_sharp_ends(&k).unwrap().is_none());
     }
 

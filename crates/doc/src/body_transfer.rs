@@ -48,7 +48,7 @@ pub(crate) fn profile_frame(doc: &Document, feature: &crate::Feature, sketch: u6
 /// transfer when `bodies` is empty), and the component the last of them moved into. A pattern
 /// placed after a transfer finds the hole it copies in the carried frame, not at its authored
 /// spot.
-pub(crate) fn carried_between(doc: &Document, source: u64, until: u64, bodies: &[String]) -> (Mat, Option<u64>) {
+pub fn carried_between(doc: &Document, source: u64, until: u64, bodies: &[String]) -> (Mat, Option<u64>) {
     let (Some(from), Some(to)) = (doc.feature_index(source), doc.feature_index(until)) else { return (crate::IDENTITY, None) };
     let mut carried = crate::IDENTITY;
     let mut component = None;
@@ -95,10 +95,12 @@ pub(crate) fn evaluate(doc: &Document, st: &mut ModelState, bodies: &[String], f
         let mut body = ModelBody::new(old.name.clone(), shape, old.feature);
         body.component = to;
         body.transferred = true;
+        body.separated_from = old.separated_from.clone();
         body.source_name = old.source_name.clone();
-        body.source_transform = crate::mat_mul(&transform, &old.source_transform);
-        body.support_frame = old.support_frame.map(|s| crate::mat_mul(&transform, &s));
+        body.source_transform = crate::mat_mul(&transform, &old.source_transform).into();
+        body.support_frame = old.support_frame.as_ref().map(|s| std::sync::Arc::new(crate::mat_mul(&transform, s)));
         body.imported = old.imported.clone();
+        body.repair_issue = old.repair_issue.clone();
         body.names = crate::naming::NameCell::same(old);
         body.drawn_as_moved(old, &transform);
         moved.push((slot, body));
@@ -118,7 +120,7 @@ mod tests {
     #[test]
     fn a_transferred_coil_keeps_its_recorded_profile_frame() {
         use crate::{AxisRef, BodyName, FeatureKind, Model, PlaneRef, rigid, world_state};
-        use solidcore_record::{Vec2, Vec3};
+        use cad_values::{Vec2, Vec3};
 
         for use_sketch_axis in [false, true] {
             let mut doc = Document::new("transferred coil");
@@ -173,7 +175,7 @@ mod tests {
     #[test]
     fn a_transferred_coil_keeps_a_separate_axis_in_the_profile_component_frame() {
         use crate::{BodyName, FeatureKind, Model, PlaneRef, rigid, world_state};
-        use solidcore_record::{Vec2, Vec3};
+        use cad_values::{Vec2, Vec3};
 
         for independent_axis in [false, true] {
             let mut doc = Document::new("transferred coil with a separate axis sketch");
@@ -223,7 +225,7 @@ mod tests {
     #[test]
     fn a_transferred_coil_keeps_a_construction_axis_in_the_profile_component_frame() {
         use crate::{BodyName, FeatureKind, Model, PlaneRef, rigid, world_state};
-        use solidcore_record::{Vec2, Vec3};
+        use cad_values::{Vec2, Vec3};
 
         for independent_axis in [false, true] {
             let mut doc = Document::new("transferred coil on a construction axis");
@@ -246,7 +248,7 @@ mod tests {
             doc.feature_mut(axis).unwrap().component = axis_owner;
             let coil = serde_json::from_value(serde_json::json!({
                 "type": "coil", "base": ["0", "0", "0"], "sketch": sketch,
-                "axis_ref": {"type": "construction", "name": "Winding axis"},
+                "axis_ref": {"type": "construction", "feature": axis},
                 "pitch": "8", "turns": "2", "operation": "new_body"
             }))
             .unwrap();

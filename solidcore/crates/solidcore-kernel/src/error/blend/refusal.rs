@@ -3,6 +3,8 @@
 //! Upstream: none. One of the modules of the blend failure causes, re-exported from
 //! [`super`].
 
+use solidcore_failure::ErrorKind;
+
 use crate::topology::edge::NotBlendable;
 use crate::topology::{EdgeId, VertexId};
 use crate::{EntityRef, SolidError};
@@ -43,6 +45,21 @@ pub enum BlendRefusal {
         edge: EdgeId,
         /// Why.
         reason: NotBlendable,
+    },
+    /// A variable round of a closed edge whose law has a corner where the edge closes: its
+    /// slope along the edge at the edge's start differs from its slope at the edge's end
+    /// (as a law through points rising from its start and falling back to it does), as
+    /// [`crate::blend::fillet_law::FilletLaw::corner_parameters`] tells a corner inside the
+    /// edge. The round's two ends there are two touch circles of the one ball at the
+    /// edge's vertex, and a round closing on itself is joined there in one section, which
+    /// builds only where they nearly coincide (`blend_refusal::law_corner_where_it_closes`).
+    LawCornerWhereItCloses {
+        /// The closed edge.
+        edge: EdgeId,
+        /// The law's radius per unit length along the edge at its start.
+        start_slope: f64,
+        /// The law's radius per unit length along the edge at its end.
+        end_slope: f64,
     },
     /// A variable round of a closed edge whose law ends at another radius than it starts at,
     /// by more than the body's intersection tolerance: the edge's two ends are one vertex,
@@ -100,6 +117,15 @@ pub enum BlendRefusal {
         /// Which test refused it.
         why: SetbackTooShortWhy,
     },
+    /// A Setback corner at `vertex` that no setback the kernel tries is certified to build, asked
+    /// for or not. No size is named, as none is known: `why` says which setbacks were tried and
+    /// which test refused them. It does not prove that no other setback builds.
+    SetbackUncertified {
+        /// The corner's vertex.
+        vertex: VertexId,
+        /// Which test refused it.
+        why: SetbackUncertifiedWhy,
+    },
     /// At a Setback corner whose setbacks grow during fill construction (beside a curved
     /// face, or unequal planar G1 rounds on real rails), growth along an edge was stopped by
     /// where a far corner cuts one of its round's rails (less the fit margin and ease), and
@@ -143,10 +169,12 @@ pub enum SetbackTooShortWhy {
     /// at the least scale of it, on a grid of thousandths, at which the fill is certified
     /// convex; with its ease it lies within the corner's rooms.
     ConvexFill,
-    /// It stops short of where the rails of the rounds beside one of the corner's edges cross
-    /// the edge ([`crate::blend::blend_setback::distances`]). `least` is the farthest they
-    /// cross it from the vertex. A setback of `least` passes this test only: the corner's
-    /// later tests may still refuse it.
+    /// It does not reach past where the rails of the rounds beside one of the corner's edges
+    /// cross the edge ([`crate::blend::blend_setback::distances`]; between planar faces one
+    /// at the crossing, to a millionth of it, is refused too: the rails would cross at their
+    /// ends). `least` is the farthest they cross it from the vertex, which a setback must be
+    /// more than. One just past it ([`crate::blend::blend_setback::past_crossing`]) passes
+    /// this test only: the corner's later tests may still refuse it.
     RailsCross,
 }
 
@@ -187,7 +215,54 @@ pub enum SetbackTooLongWhy {
     SpringLeaves,
 }
 
+/// Which test left a Setback corner with no setback certified to build it
+/// ([`BlendRefusal::SetbackUncertified`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SetbackUncertifiedWhy {
+    /// Beside a curved face, the fill is not certified no more concave than its faces at the
+    /// corner's setbacks, nor at the largest its growth tries: twice them, or less where the
+    /// rule's meet their edge's room or a larger one places no fill. Setbacks whose vertices
+    /// are not placed count as not certified.
+    ConcaveFill,
+    /// Between planes, the G1 fill is not certified convex at the corner's setbacks, nor at the
+    /// largest its growth tries: twice them, or less where the rule's meet their edge's room.
+    /// Setbacks whose vertices are not placed count as not certified.
+    ConvexFill,
+    /// The fill is certified (between planes it may be the one on the corner's model rounds)
+    /// only at a larger setback than the one asked, which with its ease does not fit on the
+    /// corner's edges.
+    PastRoom,
+    /// Beside a curved face, the setbacks whose piece of each face is shown to hold no other
+    /// edge or loop of it ([`SetbackTooLongWhy::PieceHoldsEdge`]) are none, or none at which
+    /// the fill is certified. Where none is, this is the test the corner's own setbacks fail.
+    PieceHoldsEdge,
+    /// Beside a curved face, the setbacks that are shown to keep every spring curve on its face
+    /// ([`SetbackTooLongWhy::SpringLeaves`]) are none, or none at which the fill is certified.
+    /// Where none is, this is the test the corner's own setbacks fail.
+    SpringLeaves,
+}
+
 impl BlendRefusal {
+    /// The stable [`ErrorKind`] of this refusal.
+    #[must_use]
+    #[allow(clippy::match_same_arms, reason = "one arm per cause")]
+    pub const fn kind(&self) -> ErrorKind {
+        match *self {
+            Self::ChamferAngleTooLarge { .. } => ErrorKind::FilletTooLarge,
+            Self::ContinuesInto { .. } => ErrorKind::TangentContinuationEnd,
+            Self::EdgeNotBlendable { .. } => ErrorKind::InvalidInput,
+            Self::LawCornerWhereItCloses { .. } => ErrorKind::InvalidInput,
+            Self::LawEndsApart { .. } => ErrorKind::InvalidInput,
+            Self::RoundTooSmall { .. } => ErrorKind::StripBelowResolution,
+            Self::SetbackTooLong { .. } => ErrorKind::CornersTakeWholeEdge,
+            Self::SetbackTooShort { .. } => ErrorKind::SetbackTooShort,
+            Self::SetbackUncertified { .. } => ErrorKind::Failed,
+            Self::SetbackUncertifiedWithinRails { .. } => ErrorKind::CornersTakeWholeEdge,
+            Self::SweptTurnPastSharpEdge { .. } => ErrorKind::FilletTooLarge,
+        }
+    }
+
     /// [`crate::SolidError::BlendRefused`] with this refusal, the status `code`.
     #[must_use]
     pub const fn error(self, operation: &'static str, code: i32) -> SolidError {
@@ -206,10 +281,12 @@ impl BlendRefusal {
             Self::ChamferAngleTooLarge { edge, .. } => EntityRef::Edge(edge),
             Self::ContinuesInto { edge, .. } => EntityRef::Edge(edge),
             Self::EdgeNotBlendable { edge, .. } => EntityRef::Edge(edge),
+            Self::LawCornerWhereItCloses { edge, .. } => EntityRef::Edge(edge),
             Self::LawEndsApart { edge, .. } => EntityRef::Edge(edge),
             Self::RoundTooSmall { edge, .. } => EntityRef::Edge(edge),
             Self::SetbackTooLong { vertex, .. } => EntityRef::Vertex(vertex),
             Self::SetbackTooShort { vertex, .. } => EntityRef::Vertex(vertex),
+            Self::SetbackUncertified { vertex, .. } => EntityRef::Vertex(vertex),
             Self::SetbackUncertifiedWithinRails { vertex, .. } => EntityRef::Vertex(vertex),
             Self::SweptTurnPastSharpEdge { vertex, .. } => EntityRef::Vertex(vertex),
         }

@@ -2,19 +2,23 @@
 //! design's parameters. The formulas are evaluated at evenly spaced values of the curve's
 //! variable; the sketch draws a cubic fit spline through those points. How many points: as many
 //! as it takes for the spline to stay within the curve's tolerance of the formulas, checked
-//! between the points, up to the most a spline takes. When the parameters change, the same
-//! number of points is placed again (`Document::apply_equation_values`), before every solve.
+//! between the points, up to the most a spline takes. When the parameters change, a plane
+//! curve's same number of points is placed again (`Document::apply_equation_values`), before
+//! every solve; so are a 3D curve's, unless they no longer keep it within its tolerance: then
+//! it is fitted again as a new curve is, unless a 3D constraint, a feature or another sketch
+//! names one of its fit points.
 //!
 //! A `z` formula (#12662) gives a 3D curve: the sketch keeps it as a drawn 3D curve (a wire),
 //! whose smooth spline is the centripetal Catmull–Rom curve through the points, so the same
 //! point count and tolerance rule applies to it ([`sample3`], [`fit3`]).
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
+use cad_values::Vec3;
 use solidcraft_geom::catmull_rom;
-use solidcraft_kernel::api::record::Vec3;
 use solidcraft_sketch::{
     EquationCurve, MAX_COORD, MAX_EQUATION_TEXT, MAX_SPLINE_POINTS, Sketch, VariableUnit, bezier_distance, bezier_distance3, fit_beziers_mode,
 };
@@ -210,14 +214,19 @@ fn check_samples(points: &[Vec2], closed: bool) -> Result<()> {
 
 /// Distance from `q` to the cubic Bézier `b`, sampled finely.
 /// How far the spline through `points` strays from the formulas: the largest distance from the
-/// formulas' points a quarter, a half and three quarters of the way between two samples to the
-/// spline's piece between them.
+/// formulas' points to the spline's piece between two samples, a quarter, a half and three
+/// quarters of the way along, and at one more place that moves by the golden ratio from span to
+/// span. A wave in step with the samples is zero at the first three in every span, so the spline
+/// through its zeros was taken for a flat line 1 mm off it (#10404); the fourth falls on a
+/// different part of the wave in each span.
 fn deviation(vals: &BTreeMap<String, Value>, eq: &EquationCurve, (a, b): (f64, f64), points: &[Vec2], closed: bool, d: Defaults) -> Result<f64> {
+    const GOLDEN: f64 = 0.618_033_988_749_895;
     let pieces = fit_beziers_mode(points, closed).map_err(|e| DocError::Invalid(e.to_string()))?;
     let step = (b - a) / points.len().saturating_sub(1).max(1) as f64;
     let mut worst: f64 = 0.0;
     for (i, piece) in pieces.iter().enumerate() {
-        for k in [0.25, 0.5, 0.75] {
+        let moving = ((i + 1) as f64 * GOLDEN).fract();
+        for k in [0.25, 0.5, 0.75, moving] {
             let q = point_at(vals, eq, a + step * (i as f64 + k), d)?;
             worst = worst.max(bezier_distance(piece, q));
         }
@@ -370,7 +379,7 @@ pub fn fit(vals: &BTreeMap<String, Value>, eq: &EquationCurve) -> Result<Equatio
         }
         // A cubic fit's error falls with the fourth power of the spacing: aim a little past
         // what that asks for, at least half as many points again.
-        let ratio = (fit.deviation / eq.tolerance).powf(0.25) * 1.2;
+        let ratio = (fit.deviation / eq.tolerance).det_powf(0.25) * 1.2;
         let next = (count as f64 * ratio.max(1.5)).ceil();
         count = if next.is_finite() && next < MAX_SPLINE_POINTS as f64 { next as usize } else { MAX_SPLINE_POINTS };
     }
@@ -418,7 +427,7 @@ pub fn fit3(vals: &BTreeMap<String, Value>, eq: &EquationCurve) -> Result<Equati
                 short(eq.tolerance)
             )));
         }
-        let ratio = (fit.deviation / eq.tolerance).powf(0.25) * 1.2;
+        let ratio = (fit.deviation / eq.tolerance).det_powf(0.25) * 1.2;
         let next = (count as f64 * ratio.max(1.5)).ceil();
         count = if next.is_finite() && next < MAX_SPLINE_POINTS as f64 { next as usize } else { MAX_SPLINE_POINTS };
     }
@@ -426,8 +435,33 @@ pub fn fit3(vals: &BTreeMap<String, Value>, eq: &EquationCurve) -> Result<Equati
 }
 
 impl crate::Document {
+    /// Whether a feature of the design (a sketch's links included) names a fit point of a 3D
+    /// equation curve `curve` by its index, as `curve:index`: a construction point or plane, a
+    /// move's point, a frame's corner. The reference counts when the sketch it names (the nearest
+    /// `sketch` number around it) draws a 3D equation curve `curve`, or when it names none, so a
+    /// reference whose sketch is not known holds the curve's points too. Called only for a curve
+    /// that would otherwise be fitted again, so a design without one never walks its features.
+    fn names_equation_fit_point(&self, curve: &str) -> bool {
+        let draws = |sketch: u64| self.sketch(sketch).is_ok_and(|sk| sk.equations.iter().any(|e| e.is_3d() && e.curve == curve));
+        fn walk(v: &serde_json::Value, sketch: Option<u64>, curve: &str, draws: &dyn Fn(u64) -> bool) -> bool {
+            match v {
+                serde_json::Value::String(s) => {
+                    s.rsplit_once(':').is_some_and(|(w, n)| w == curve && n.parse::<usize>().is_ok()) && sketch.is_none_or(draws)
+                }
+                serde_json::Value::Array(a) => a.iter().any(|v| walk(v, sketch, curve, draws)),
+                serde_json::Value::Object(o) => {
+                    let sketch = o.get("sketch").and_then(serde_json::Value::as_u64).or(sketch);
+                    o.values().any(|v| walk(v, sketch, curve, draws))
+                }
+                _ => false,
+            }
+        }
+        self.features.iter().any(|f| serde_json::to_value(f).is_ok_and(|v| walk(&v, None, curve, &draws)))
+    }
+
     /// Place the points of the sketch's equation curves where their formulas put them now (in
-    /// place), with the number of points each has. Their points are fixed, so the solve keeps
+    /// place), with the number of points each has; a 3D curve those points no longer keep within
+    /// its tolerance is fitted again. Their points are fixed, so the solve keeps
     /// them there; a 3D curve's fit points are the drawn 3D curve's, which the solve does not
     /// touch. A curve that is gone or is no longer of the kind it was made as is left as it is.
     pub fn apply_equation_values(&self, vals: &BTreeMap<String, Value>, sk: &mut Sketch) -> Result<()> {
@@ -436,10 +470,27 @@ impl crate::Document {
             if eq.is_3d() {
                 let Some(wi) = sk.wire_index(&eq.curve) else { continue };
                 let Some(w) = sk.wires.get(wi).filter(|w| w.link.is_none()) else { continue };
-                // The same number of points, but whether the curve closes comes from the points
-                // the formulas give now, not from the ones it had (#12662).
+                // The same number of points while they keep the curve within its tolerance, so
+                // a fit point named by its index stays the same point. When they no longer do (a
+                // bigger radius, a longer range), the curve is fitted again as a new one is, and
+                // a rebuilt design has the curve a fresh one has (#29376). A curve a 3D
+                // constraint names keeps its points: the constraint names a fit point by its
+                // index. Whether the curve closes comes from the points the formulas give now,
+                // not from the ones it had (#12662). A refit the sketch's point budget refuses
+                // leaves the curve as it was, and the curve keeps its count as before. So does a
+                // curve whose fit point a feature or another sketch names as `curve:index`: that
+                // index would be another place on a refitted curve.
                 let count = w.fit.len();
                 let fit = sample3(vals, &eq, count, None).map_err(|e| DocError::Expr(format!("equation curve {}: {e}", eq.curve)))?;
+                let held =
+                    || sk.wire_constraints.iter().any(|c| c.kind.wires().contains(&eq.curve.as_str())) || self.names_equation_fit_point(&eq.curve);
+                if fit.deviation > eq.tolerance
+                    && !held()
+                    && let Ok(refit) = fit3(vals, &eq)
+                    && sk.refit_equation_wire(wi, &refit.points).is_ok()
+                {
+                    continue;
+                }
                 sk.place_equation_wire_points(wi, &fit.points)?;
                 continue;
             }
@@ -458,6 +509,7 @@ impl crate::Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn eq(x: Option<&str>, y: &str, start: &str, end: &str) -> EquationCurve {
         EquationCurve {
@@ -554,7 +606,7 @@ mod tests {
         assert!(!fit.closed);
         let (first, last) = (fit.points[0], *fit.points.last().unwrap());
         assert!((first - Vec2::new(0.0, 0.0)).len() < 1e-9, "{first:?}");
-        assert!((last.x - 100.0).abs() < 1e-9 && (last.y - 5.0 * 10f64.sin()).abs() < 1e-9, "{last:?}");
+        assert!((last.x - 100.0).abs() < 1e-9 && (last.y - 5.0 * 10f64.det_sin()).abs() < 1e-9, "{last:?}");
         assert!(fit.points.iter().all(|p| p.y.abs() <= 5.0 + 1e-9));
     }
 
@@ -588,15 +640,15 @@ mod tests {
         let vals = BTreeMap::new();
         let deg = fit(&vals, &eq(None, "cos(0.5)", "0 mm", "10 mm")).unwrap();
         for p in &deg.points {
-            assert!((p.y - 0.5f64.to_radians().cos()).abs() < 1e-9, "{p:?}");
+            assert!((p.y - 0.5f64.to_radians().det_cos()).abs() < 1e-9, "{p:?}");
         }
         let rad = fit(&vals, &eq(None, "cos(0.5 rad)", "0 mm", "10 mm")).unwrap();
         for p in &rad.points {
-            assert!((p.y - 0.5f64.cos()).abs() < 1e-9, "{p:?}");
+            assert!((p.y - 0.5f64.det_cos()).abs() < 1e-9, "{p:?}");
         }
         let marked = fit(&vals, &with_radians(eq(None, "cos(0.5)", "0 mm", "10 mm"))).unwrap();
         for p in &marked.points {
-            assert!((p.y - 0.5f64.cos()).abs() < 1e-9, "{p:?}");
+            assert!((p.y - 0.5f64.det_cos()).abs() < 1e-9, "{p:?}");
         }
     }
 
@@ -610,6 +662,52 @@ mod tests {
         let tight = fit(&vals, &e).unwrap();
         assert!(tight.points.len() > loose.points.len(), "{} vs {}", tight.points.len(), loose.points.len());
         assert!(tight.deviation <= 0.005 && loose.deviation <= 0.1);
+    }
+
+    /// A wave in step with the samples is zero at a quarter, a half and three quarters of every
+    /// span, and was drawn as a flat line through its zeros at 9 points, its whole height off it
+    /// (#10404). Now each is drawn following its wave, measured densely within twice its
+    /// tolerance, or refused as too fine for it; the coarser three are drawn. Angles are in
+    /// degrees (#19630): `64 * 180 * x` is the issue's `64 * pi * x` in radians. Near-miss
+    /// frequencies keep the moving spot from being tuned to the issue's.
+    #[test]
+    fn a_wave_in_step_with_the_samples_is_not_drawn_flat() {
+        let vals = BTreeMap::new();
+        let mut drawn = 0;
+        for (y, tol) in [
+            ("sin(64 * 180 * x)", 0.0001),
+            ("sin(64 * 180 * x)", 0.01),
+            ("sin(64 * 180 * x)", 0.1),
+            ("sin(32 * 180 * x)", 0.1),
+            ("0.01 * sin(64 * 180 * x)", 0.001),
+            ("sin(800 * 180 * x)", 0.01),
+            ("sin(2048 * 180 * x)", 0.0001),
+            ("sin(63 * 180 * x)", 0.01),
+            ("sin(96 * 180 * x)", 0.01),
+            ("sin(799 * 180 * x)", 0.01),
+        ] {
+            let mut e = eq(None, y, "0", "1");
+            e.tolerance = tol;
+            let Ok(f) = fit(&vals, &e) else { continue };
+            drawn += 1;
+            // The distance to the spline is the least over its pieces; the piece under the place
+            // and its two neighbours can only give that or more, so the bound holds for the spline.
+            let pieces = fit_beziers_mode(&f.points, f.closed).unwrap();
+            let d = defaults(&vals, e.radians_trig);
+            let far = (0..=5_000)
+                .map(|k| {
+                    let at = k as f64 / 5_000.0;
+                    let q = point_at(&vals, &e, at, d).unwrap();
+                    let under = ((at * pieces.len() as f64) as usize).min(pieces.len() - 1);
+                    pieces[under.saturating_sub(1)..(under + 2).min(pieces.len())]
+                        .iter()
+                        .map(|piece| bezier_distance(piece, q))
+                        .fold(f64::INFINITY, f64::min)
+                })
+                .fold(0.0, f64::max);
+            assert!(far <= 2.0 * tol, "{y} at {tol} mm: {} points, {far} mm off at worst", f.points.len());
+        }
+        assert_eq!(drawn, 3, "the three coarser waves are drawn, the finer ones refused");
     }
 
     #[test]
@@ -739,7 +837,7 @@ mod tests {
         assert!(fit.deviation <= DEFAULT_TOLERANCE, "{}", fit.deviation);
         for p in &fit.points {
             assert!((Vec2::new(p.x, p.y).len() - 10.0).abs() < 1e-9, "{p:?}");
-            assert!((p.x - 10.0 * (2.0 * p.z).cos()).abs() < 1e-9 && (p.y - 10.0 * (2.0 * p.z).sin()).abs() < 1e-9, "{p:?}");
+            assert!((p.x - 10.0 * (2.0 * p.z).det_cos()).abs() < 1e-9 && (p.y - 10.0 * (2.0 * p.z).det_sin()).abs() < 1e-9, "{p:?}");
         }
         let (first, last) = (fit.points[0], *fit.points.last().unwrap());
         assert!((first - Vec3::new(10.0, 0.0, 0.0)).len() < 1e-9, "{first:?}");

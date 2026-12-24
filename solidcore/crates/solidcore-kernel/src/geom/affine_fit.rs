@@ -12,7 +12,7 @@ pub enum Fit {
     Affine(Transform),
 }
 
-const DIRECTION_EPS: f64 = 1e-9;
+const DIRECTION_EPS: f64 = cad_geom::frame::DIRECTION_EPS;
 const RESIDUAL: f64 = 1e-8;
 
 fn finite(v: Vec3) -> bool {
@@ -24,24 +24,16 @@ fn unit(v: Vec3) -> Option<Vec3> {
     (len > DIRECTION_EPS && len.is_finite()).then(|| v / len)
 }
 
-/// Check the axes of a proper orthonormal frame at a caller's tolerance.
+/// Check the axes of a proper orthonormal frame at a caller's tolerance
+/// ([`cad_geom::frame::proper_axes`]).
 pub fn proper_axes([x, y, z]: [Vec3; 3], tolerance: f64) -> bool {
-    tolerance.is_finite()
-        && (0.0..1.0).contains(&tolerance)
-        && [x, y, z]
-            .iter()
-            .all(|&v| finite(v) && (v.length_squared() - 1.0).abs() <= tolerance)
-        && x.dot(y).abs() <= tolerance
-        && y.dot(z).abs() <= tolerance
-        && z.dot(x).abs() <= tolerance
-        && x.cross(y).dot(z) >= 1.0 - tolerance
+    cad_geom::frame::proper_axes([x.to_array(), y.to_array(), z.to_array()], tolerance)
 }
 
-/// Resolve a proper frame from a first axis and a second direction in its xy-plane.
+/// Resolve a proper frame from a first axis and a second direction in its xy-plane
+/// ([`cad_geom::frame::frame`]).
 pub fn frame(x: Vec3, xy: Vec3) -> Option<[Vec3; 3]> {
-    let x = unit(x)?;
-    let z = unit(x.cross(xy))?;
-    Some([x, z.cross(x), z])
+    cad_geom::frame::frame(x.to_array(), xy.to_array()).map(|axes| axes.map(Vec3::from_array))
 }
 
 /// Construct an affine transform from the images of its axes and origin.
@@ -263,5 +255,68 @@ mod tests {
             .all(|(&p, q)| map.transform_point(p).distance(q) < 1e-12));
         assert!(fit(&from, &from.map(|p| Vec3::new(p.x, 0.0, 0.0))).is_none());
         assert!(fit(&from, &[Vec3::new(f64::NAN, 0.0, 0.0); 4]).is_none());
+    }
+
+    /// The frame maths before it moved to `cad-geom`, kept verbatim as the oracle.
+    mod oracle {
+        use super::super::{finite, unit};
+        use crate::Vec3;
+
+        pub fn proper_axes([x, y, z]: [Vec3; 3], tolerance: f64) -> bool {
+            tolerance.is_finite()
+                && (0.0..1.0).contains(&tolerance)
+                && [x, y, z]
+                    .iter()
+                    .all(|&v| finite(v) && (v.length_squared() - 1.0).abs() <= tolerance)
+                && x.dot(y).abs() <= tolerance
+                && y.dot(z).abs() <= tolerance
+                && z.dot(x).abs() <= tolerance
+                && x.cross(y).dot(z) >= 1.0 - tolerance
+        }
+
+        pub fn frame(x: Vec3, xy: Vec3) -> Option<[Vec3; 3]> {
+            let x = unit(x)?;
+            let z = unit(x.cross(xy))?;
+            Some([x, z.cross(x), z])
+        }
+    }
+
+    #[test]
+    fn frame_and_proper_axes_match_the_kernel_code_they_came_from_bit_for_bit() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let unit = (seed >> 11) as f64 / (1u64 << 53) as f64;
+            let scale = [1e-12, 1e-9, 1e-3, 1.0, 1e3, 1e9][(seed % 6) as usize];
+            (unit * 2.0 - 1.0) * scale
+        };
+        let bits =
+            |axes: Option<[Vec3; 3]>| axes.map(|a| a.map(|v| v.to_array().map(f64::to_bits)));
+        let special = [0.0, -0.0, f64::NAN, f64::INFINITY, 1e-10, 1.0];
+        for case in 0..20_000 {
+            let mut x = Vec3::new(next(), next(), next());
+            let mut xy = Vec3::new(next(), next(), next());
+            if case % 50 == 0 {
+                x.y = special[case / 50 % special.len()];
+            }
+            if case % 70 == 0 {
+                xy = x * next();
+            }
+            assert_eq!(
+                bits(frame(x, xy)),
+                bits(oracle::frame(x, xy)),
+                "{x:?} {xy:?}"
+            );
+            for tolerance in [0.0, 1e-12, 1e-6, 0.5, 1.0, f64::NAN] {
+                let axes = oracle::frame(x, xy).unwrap_or_else(|| [x, xy, x.cross(xy)]);
+                assert_eq!(
+                    proper_axes(axes, tolerance),
+                    oracle::proper_axes(axes, tolerance),
+                    "{axes:?} {tolerance}"
+                );
+            }
+        }
     }
 }

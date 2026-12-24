@@ -1,8 +1,8 @@
 //! Dragging sketch geometry in the viewport: live frames re-solve the sketch only, letting go
 //! brings the model up to date in the drag's one undo step, and the grab stays on the geometry.
 
+use cad_values::Vec2;
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 
@@ -248,6 +248,35 @@ fn a_viewport_drag_solves_the_sketch_live_and_rebuilds_the_model_on_release() {
     assert!(!h.app.session.model.is_stale(), "letting go evaluated the model");
     assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the drag");
     assert!(point(&h, "l1.start").dist(Vec2::new(-3.0, -6.0)) < 0.1);
+    run(&mut h, "edit.undo", json!({}));
+    assert!(point(&h, "l1.start").dist(Vec2::new(5.0, 5.0)) < 1e-9);
+}
+
+/// #37132: with the undo history full, dragging a sketch point is still one undo step.
+#[test]
+fn a_point_drag_is_one_undo_step_with_a_full_history() {
+    let mut h = Harness::new();
+    run(&mut h, "sketch.create", json!({"plane": "XY"}));
+    run(&mut h, "sketch.line", json!({"points": [[5, 5], [25, 15]], "infer": false}));
+    let mut len = 0;
+    for i in 0.. {
+        run(&mut h, "parameters.add", json!({"name": format!("fill{i}"), "expression": "1 mm"}));
+        if h.app.session.undo.len() == len {
+            break;
+        }
+        len = h.app.session.undo.len();
+    }
+    assert!(len > 100, "the history filled up: {len}");
+    h.settle();
+    let last = h.app.session.undo.last().unwrap().doc.clone();
+    let (a, b) = (screen(&mut h, 5.0, 5.0), screen(&mut h, -3.0, -6.0));
+    let mut path = vec![a];
+    path.extend(steps(a, b, 8));
+    press_and_move(&mut h, &path);
+    release(&mut h, b);
+    assert!(point(&h, "l1.start").dist(Vec2::new(-3.0, -6.0)) < 0.1, "{:?}", point(&h, "l1.start"));
+    let undo = &h.app.session.undo;
+    assert!(std::sync::Arc::ptr_eq(&undo[undo.len() - 2].doc, &last), "one step on top of the last one before the drag");
     run(&mut h, "edit.undo", json!({}));
     assert!(point(&h, "l1.start").dist(Vec2::new(5.0, 5.0)) < 1e-9);
 }

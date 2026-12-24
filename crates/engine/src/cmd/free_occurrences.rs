@@ -3,7 +3,9 @@
 //! neighbour and whether it is a library fastener that no joint seats. The degrees of freedom
 //! are the joint solve's ([`solidcraft_doc::joints::solve`], as `joint.list` reports them), the
 //! neighbours are `inspect.clearance`'s nearest bodies (boxes first, then the exact distance), so
-//! nothing here measures geometry itself. It changes nothing.
+//! nothing here measures geometry itself. An occurrence another one places (a mirror image that
+//! follows its source, a component-pattern copy) moves only with it: it is listed apart, under
+//! `driven`, not as free. It changes nothing.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -12,7 +14,9 @@ use solidcraft_doc::Document;
 
 use super::CommandSpec;
 use crate::params::{MAX_STRING_LIST, bad};
-use crate::schema::free_occurrences::{FreeOccurrence, FreeOccurrencesParams, FreeOccurrencesResult, FreeOccurrencesSummary, NearestNeighbor};
+use crate::schema::free_occurrences::{
+    DrivenOccurrence, FreeOccurrence, FreeOccurrencesParams, FreeOccurrencesResult, FreeOccurrencesSummary, NearestNeighbor,
+};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -37,8 +41,10 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.free_occurrenc
     "occurrences?: [id|name] (only these top-level occurrences; default: every one) → occurrences: [{occurrence, name, dof, joints (not suppressed, to \
      other occurrences), nearest_neighbor: {occurrence (0: a body of the design itself), name, distance_mm, touching} | null, is_fastener (a standard part \
      of parts.library other than a bearing), unseated_fastener (a fastener with no joint to a part it touches or to its nearest neighbour, or with no joint at all and no neighbour)}] \
-     (top-level occurrences that are not grounded and have dof > 0, which includes those with no joint; with nothing grounded the solver fixes the first joint's A side (dof 0), which is then not listed, as in joint.list); summary: {free, unseated_fasteners}; unchecked_count \
-     (mesh bodies, which are not measured, plus pairs the distance check could not measure; 0 when nothing is free; non-zero means a neighbour may be missing). Degrees of freedom are those of joint.list; neighbours are the \
+     (top-level occurrences that are not grounded and have dof > 0, which includes those with no joint; a group nothing fixed reaches holds one of its own parts (dof 0), which is then not listed, as in joint.list); summary: {free, unseated_fasteners}; unchecked_count \
+     (mesh bodies, which are not measured, plus pairs the distance check could not measure; 0 when nothing is free; non-zero means a neighbour may be missing); \
+     driven (only when there are some): [{occurrence, name, follows, follows_name, by: mirror|pattern}], the occurrences the joints leave free but another \
+     places (a mirror image that follows its source, a component-pattern copy), not listed in occurrences nor counted as free. Degrees of freedom are those of joint.list; neighbours are the \
      nearest bodies of inspect.clearance, measured on the exact faces and edges (reads only: nothing changes)",
 )];
 
@@ -81,14 +87,27 @@ fn free_occurrences(s: &mut Session, p: &Value) -> Result<Value> {
     let model_state = s.model.state();
     let solution = solidcraft_doc::joints::solve(&s.doc, &model_state);
 
-    // (id, name, component) of the free top-level occurrences, in document order.
-    let free: Vec<(u64, String, u64)> = s
+    // The occurrence each driven one follows, and how (a mirror image, a pattern copy): neither
+    // moves on its own. Only an active occurrence places one or is placed: a copy of a suppressed
+    // or rolled-back pattern is not in the design as it stands.
+    let follows = s.doc.followed_occurrences();
+
+    // (id, name, component) of the top-level occurrences the joints leave free, in document order.
+    let by_id: HashMap<u64, &solidcraft_doc::Occurrence> = s.doc.occurrences.iter().map(|o| (o.id, o)).collect();
+    let (driven, free): (Vec<(u64, String, u64)>, Vec<(u64, String, u64)>) = s
         .doc
-        .active_occurrences()
-        .filter(|o| o.parent == 0 && !o.grounded)
-        .filter(|o| solution.dof.get(&o.id).copied().unwrap_or(6) > 0)
-        .filter(|o| only.as_ref().is_none_or(|set| set.contains(&o.id)))
-        .map(|o| (o.id, o.name.clone(), o.component))
+        .loose_occurrences(&solution.dof)
+        .into_iter()
+        .filter(|(id, _)| only.as_ref().is_none_or(|set| set.contains(id)))
+        .filter_map(|(id, _)| by_id.get(&id).map(|o| (o.id, o.name.clone(), o.component)))
+        .partition(|(id, _, _)| follows.contains_key(id));
+    let name_of = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
+    let driven: Vec<DrivenOccurrence> = driven
+        .into_iter()
+        .filter_map(|(occurrence, name, _)| {
+            let (source, by) = follows.get(&occurrence).copied()?;
+            Some(DrivenOccurrence { occurrence, name, follows: source, follows_name: name_of(source), by: by.to_string() })
+        })
         .collect();
 
     // The pairs of top-level occurrences each live joint joins, and how many joints each has.
@@ -177,10 +196,6 @@ fn free_occurrences(s: &mut Session, p: &Value) -> Result<Value> {
         });
     }
     let summary = FreeOccurrencesSummary { free: occurrences.len(), unseated_fasteners: occurrences.iter().filter(|o| o.unseated_fastener).count() };
-    serde_json::to_value(FreeOccurrencesResult { occurrences, summary, unchecked_count, param_warnings: Vec::new() })
+    serde_json::to_value(FreeOccurrencesResult { occurrences, summary, unchecked_count, driven, param_warnings: Vec::new() })
         .map_err(|e| bad(cmd, e.to_string()))
 }
-
-#[cfg(test)]
-#[path = "free_occurrences_tests.rs"]
-mod tests;

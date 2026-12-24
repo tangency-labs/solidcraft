@@ -7,13 +7,13 @@ use serde_json::{Value, json};
 use solidcraft_io::Format;
 
 use crate::easyprint::{self, MAX_BYTES};
-use crate::params::{bad, bool_, str_, string_list};
+use crate::params::{bad, bool_, str_};
 use crate::{Result, Session};
 
 /// The bodies to send as the bytes of a mesh file.
 pub(super) struct Exported {
     pub bytes: Vec<u8>,
-    /// `stl` or `3mf`.
+    /// `stl`, `3mf`, `step` or `sc` (a design copy).
     pub ext: &'static str,
     /// A 3MF was asked for and couldn't be written, so this is an STL.
     pub fell_back: bool,
@@ -26,7 +26,8 @@ pub(super) struct Exported {
 }
 
 /// Export the bodies (the selected ones when none are named), each laid on its print face (a STEP
-/// file too: the bodies are turned before they are written). A 3MF that can't be written is
+/// file too: the bodies are turned before they are written, those of one placed component
+/// together, as in a 3MF). A 3MF that can't be written is
 /// written as an STL, and `fell_back` says so.
 pub(super) fn export_bodies(s: &Session, cmd: &str, named: &[String], format: Format) -> Result<Exported> {
     let mut bodies = named.to_vec();
@@ -36,18 +37,35 @@ pub(super) fn export_bodies(s: &Session, cmd: &str, named: &[String], format: Fo
     if bodies.is_empty() {
         return Err(bad(cmd, "select the bodies to send, or give `bodies`"));
     }
+    // A slicer drops every 3MF object onto the bed on its own, so the bodies sent together from one
+    // placed component are one object: they stay where they are to each other (#27495). It is one
+    // mesh with each body a shell of its own, not an object with components, which SuperSlicer
+    // splits into its parts and drops onto the bed one by one (#28199).
+    // A STEP has no such objects, but the component's bodies are laid together there too.
+    let parts = if format.takes("objects") || format == Format::STEP { sent_component_parts(s, &bodies) } else { Vec::new() };
     let mut doc = s.doc.painted(&*s.world_state()?);
-    let mut laid = super::print_face::lay_on_print_faces(s, &mut doc, &bodies, &[]);
-    // What meshing the bodies reported goes with the print-face warnings.
-    let write = |format| {
-        solidcraft_io::export_with_parts_noted(&doc, &bodies, &[], format, &s.doc.name, &s.doc.metadata, solidcraft_io::MeshQuality::Standard, None)
+    let mut laid = super::print_face::lay_on_print_faces(s, &mut doc, &bodies, &parts);
+    // What meshing the bodies reported goes with the print-face warnings. Only a 3MF has parts.
+    let write = |format: Format| {
+        let parts = if format.takes("objects") { parts.as_slice() } else { &[] };
+        solidcraft_io::export_with_parts_as_noted(
+            &doc,
+            &bodies,
+            parts,
+            solidcraft_io::PartsAs::OneMesh,
+            format,
+            &s.doc.name,
+            &s.doc.metadata,
+            solidcraft_io::MeshQuality::Standard,
+            None,
+        )
     };
     let mut fell_back = false;
     let ((bytes, notes), ext) = match (format, write(format)) {
-        (_, Ok(b)) => (b, extension(format)),
-        (Format::ThreeMf, Err(_)) => {
+        (_, Ok(b)) => (b, format.extension()),
+        (f, Err(_)) if f == Format::THREE_MF => {
             fell_back = true;
-            (write(Format::StlBinary)?, "stl")
+            (write(Format::STL_BINARY)?, "stl")
         }
         (_, Err(e)) => return Err(e.into()),
     };
@@ -55,27 +73,31 @@ pub(super) fn export_bodies(s: &Session, cmd: &str, named: &[String], format: Fo
     Ok(Exported { bytes, ext, fell_back, bodies, laid })
 }
 
-/// The file extension a sent file gets.
-fn extension(format: Format) -> &'static str {
-    match format {
-        Format::StlBinary | Format::StlAscii => "stl",
-        Format::Step => "step",
-        _ => "3mf",
-    }
+/// The placed components with two or more of the sent `bodies`, each with those bodies: the 3MF
+/// objects with parts of a sent file (as `objects: "component"` of `file.export`, #8139, less the
+/// bodies that are not sent).
+fn sent_component_parts(s: &Session, bodies: &[String]) -> Vec<(String, Vec<String>)> {
+    super::component_parts(s)
+        .into_iter()
+        .filter_map(|(object, members)| {
+            let members: Vec<String> = members.into_iter().filter(|m| bodies.contains(m)).collect();
+            (members.len() >= 2).then_some((object, members))
+        })
+        .collect()
 }
 
 pub(super) fn open_in_easyprint(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.open_in_easyprint";
     let format = match str_(p, "format").map(str::to_ascii_lowercase).as_deref() {
-        None | Some("3mf") => Format::ThreeMf,
-        Some("stl") => Format::StlBinary,
+        None | Some("3mf") => Format::THREE_MF,
+        Some("stl") => Format::STL_BINARY,
         Some(other) => return Err(bad(cmd, format!("unknown mesh format `{other}` (3mf, stl)"))),
     };
     let upload = s.easyprint_upload.clone().ok_or_else(|| bad(cmd, "not supported yet: this app has no way to reach EasyPrint"))?;
     if !bool_(p, "consent").unwrap_or(false) {
         return Err(bad(cmd, "this uploads the model to Printables' servers: ask the user, then pass `consent: true`"));
     }
-    let Exported { bytes, ext, fell_back, laid, .. } = export_bodies(s, cmd, &string_list(cmd, p, "bodies")?, format)?;
+    let Exported { bytes, ext, fell_back, laid, .. } = export_bodies(s, cmd, &super::named_bodies(s, cmd, p)?, format)?;
     if bytes.len() > MAX_BYTES {
         let mb = bytes.len().div_ceil(1_000_000);
         return Err(bad(cmd, format!("the model is {mb} MB and EasyPrint takes {} MB at most: send fewer bodies", MAX_BYTES / 1_000_000)));

@@ -4,7 +4,8 @@ use crate::ui_kit::BackingTooltipExt as _;
 use solidcraft_engine::doc::expr::Kind;
 use solidcraft_engine::schema::forms_prototype::FinishOptions;
 
-const OPERATIONS: [&str; 4] = ["new", "join", "cut", "intersect"];
+const OPERATIONS: [&str; 5] = ["new", "join", "cut", "intersect", "new_component"];
+const NEW_COMPONENT: usize = crate::dialogs_new_component::NEW_COMPONENT;
 
 #[derive(Clone, Copy)]
 struct Closure {
@@ -26,8 +27,10 @@ pub(super) struct Fields {
     scale: [String; 3],
     pub(super) tolerance: String,
     operation: usize,
+    component_name: String,
     projection_direction: usize,
-    projection_controls: bool,
+    /// Align points acts on control points (Flatten, Straighten, Pull).
+    pub(super) projection_controls: bool,
 }
 impl Default for Fields {
     fn default() -> Self {
@@ -45,6 +48,7 @@ impl Default for Fields {
             scale: std::array::from_fn(|_| "1".into()),
             tolerance: "0.01 mm".into(),
             operation: 0,
+            component_name: String::new(),
             projection_direction: 0,
             projection_controls: false,
         }
@@ -85,23 +89,47 @@ fn array(app: &SolveApp, values: &[String; 3], kind: Kind) -> Option<[f64; 3]> {
 }
 pub(super) fn load(app: &mut SolveApp) {
     let Some(form) = app.session.forms_prototype.as_ref() else { return };
-    if let Some(solidcraft_engine::doc::FeatureKind::Form { tolerance, operation, .. }) =
+    if let Some(solidcraft_engine::doc::FeatureKind::Form { tolerance, .. }) =
         form.editing_feature.and_then(|id| app.session.doc.feature(id)).map(|feature| &feature.kind)
     {
         app.forms_prototype.controls.tolerance = tolerance.as_str().to_owned();
-        app.forms_prototype.controls.operation = match operation {
-            solidcraft_engine::doc::Operation::NewBody => 0,
-            solidcraft_engine::doc::Operation::Join => 1,
-            solidcraft_engine::doc::Operation::Cut => 2,
-            solidcraft_engine::doc::Operation::Intersect => 3,
-        };
     }
-    let fields = &mut app.forms_prototype.controls;
+    // A Form that started a component opens with its name.
+    let doc = &app.session.doc;
+    if let Some(component) = form.editing_feature.and_then(|id| doc.component_started_by(id))
+        && let Some(component) = doc.components.iter().find(|c| c.id == component)
+    {
+        app.forms_prototype.controls.component_name.clone_from(&component.name);
+    }
     if let Some(tolerance) = &form.finish_options.tolerance {
-        fields.tolerance.clone_from(tolerance);
+        app.forms_prototype.controls.tolerance.clone_from(tolerance);
     }
-    if let Some(operation) = form.finish_options.operation.as_deref().and_then(|name| OPERATIONS.iter().position(|&value| value == name)) {
-        fields.operation = operation;
+    load_operation(app);
+}
+/// The operation Finish uses: the staged one, else the saved Form's. Undo and Redo of Make
+/// Independent Form change the staged one.
+pub(super) fn load_operation(app: &mut SolveApp) {
+    let Some(form) = app.session.forms_prototype.as_ref() else { return };
+    let doc = &app.session.doc;
+    let staged = form.finish_options.operation.as_deref().and_then(|name| OPERATIONS.iter().position(|&value| value == name));
+    let saved = || {
+        let id = form.editing_feature?;
+        // A Form that started a component opens on New Component.
+        if doc.component_started_by(id).is_some() {
+            return Some(NEW_COMPONENT);
+        }
+        match &doc.feature(id)?.kind {
+            solidcraft_engine::doc::FeatureKind::Form { operation, .. } => Some(match operation {
+                solidcraft_engine::doc::Operation::NewBody => 0,
+                solidcraft_engine::doc::Operation::Join => 1,
+                solidcraft_engine::doc::Operation::Cut => 2,
+                solidcraft_engine::doc::Operation::Intersect => 3,
+            }),
+            _ => None,
+        }
+    };
+    if let Some(operation) = staged.or_else(saved) {
+        app.forms_prototype.controls.operation = operation;
     }
 }
 pub(super) fn sync(app: &mut SolveApp) {
@@ -176,16 +204,40 @@ pub(super) fn transform_frame(app: &mut SolveApp, ui: &mut egui::Ui) {
         _ => Axis::View,
     };
 }
+/// The choice in the symmetry row that only shows another plane or a circular symmetry.
+const OTHER_SYMMETRY: usize = 4;
+/// The symmetry row's choice: 0 off, 1 to 3 the Form's own YZ, XZ and XY planes.
+fn symmetry_choice(symmetry: Option<&solidcraft_feature_forms::symmetry::Symmetry>) -> usize {
+    symmetry.map_or(0, |s| s.own_plane().map_or(OTHER_SYMMETRY, |axis| axis + 1))
+}
 pub(super) fn symmetry(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let current = app.session.forms_prototype.as_ref().and_then(|f| f.symmetry.as_ref().map(|s| s.axis));
-    let mut selected = current.map_or(0, |n| n + 1);
-    let labels: [String; 4] = [msg!("forms.prototype.off"), msg!("forms.prototype.yz"), msg!("forms.prototype.xz"), msg!("forms.prototype.xy")]
-        .map(|s| app.tr(s).to_owned());
+    let symmetry = app.session.forms_prototype.as_ref().and_then(|f| f.symmetry.as_ref());
+    let sectors = symmetry.and_then(|s| s.circular).map(|c| c.sectors);
+    let current = symmetry_choice(symmetry);
+    let mut selected = current;
+    let mut labels: Vec<String> = [msg!("forms.prototype.off"), msg!("forms.prototype.yz"), msg!("forms.prototype.xz"), msg!("forms.prototype.xy")]
+        .map(|s| app.tr(s).to_owned())
+        .into();
+    if current == OTHER_SYMMETRY {
+        labels.push(match sectors {
+            Some(sectors) => tr!(app, "forms.circular.current", sectors = &sectors.to_string()),
+            None => tr!(app, "forms.symmetry.other_plane").to_owned(),
+        });
+    }
     let label = tr!(app, "forms.prototype.symmetry").to_owned();
     crate::ui_kit::choice_row(ui, &label, "forms_symmetry", &mut selected, &labels.iter().map(String::as_str).collect::<Vec<_>>());
-    let axis = selected.checked_sub(1);
-    if axis != current {
-        run(app, "form.prototype.symmetry", json!({"axis":axis}));
+    if selected != current && selected != OTHER_SYMMETRY {
+        run(app, "form.prototype.symmetry", json!({"axis":selected.checked_sub(1)}));
+    }
+    let r = crate::ui_kit::button(ui, tr!(app, "forms.symmetry.make_symmetric_button"), crate::ui_kit::Button::Normal);
+    crate::scenario::publish_handle("forms_make_symmetric", r.rect.center());
+    if r.clicked() {
+        tool_panel::start(app, tool_panel::Mode::MakeSymmetric);
+    }
+    let r = crate::ui_kit::button(ui, tr!(app, "forms.circular.make_circular_button"), crate::ui_kit::Button::Normal);
+    crate::scenario::publish_handle("forms_make_circular", r.rect.center());
+    if r.clicked() {
+        tool_panel::start(app, tool_panel::Mode::MakeCircular);
     }
     ui.horizontal(|ui| {
         if crate::ui_kit::button(ui, tr!(app, "forms.prototype.pivot"), crate::ui_kit::Button::Normal).clicked() {
@@ -291,8 +343,13 @@ pub(super) fn numeric(app: &mut SolveApp, ui: &mut egui::Ui) {
     let titles: [String; 3] =
         [msg!("forms.prototype.translation"), msg!("forms.prototype.rotation"), msg!("forms.prototype.scale")].map(|s| app.tr(s).to_owned());
     let apply = tr!(app, "forms.prototype.transform").to_owned();
+    let edit_face = combine_preview::edit_face(app);
+    let kept_help = tr!(app, "forms.edit_face.kept_help").to_owned();
     let fields = &mut app.forms_prototype.controls;
-    ui.label(&titles[0]);
+    let title = ui.label(&titles[0]);
+    if edit_face {
+        title.backing_on_hover_text(kept_help);
+    }
     inputs(ui, &labels, &mut fields.translation);
     ui.label(&titles[1]);
     inputs(ui, &labels, &mut fields.rotation);
@@ -303,20 +360,99 @@ pub(super) fn numeric(app: &mut SolveApp, ui: &mut egui::Ui) {
     if response.clicked() {
         transform(app, ui.ctx());
     }
+    kept_moves(app, ui);
+}
+/// The moves of an open Edit Face that keep their expressions, one line each.
+fn kept_moves(app: &SolveApp, ui: &mut egui::Ui) {
+    let Some(form) = app.session.forms_prototype.as_ref().filter(|form| !form.driven.is_empty()) else { return };
+    ui.label(tr!(app, "forms.edit_face.kept_moves"));
+    let locale = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    let axes = labels(app);
+    for shift in &form.driven {
+        let count = shift.shares.len();
+        let key = if count == 1 { "forms.selection.point_one" } else { "forms.selection.points" };
+        let points = locale.format(key, &[("count", &count.to_string())]);
+        let offsets: Vec<String> =
+            axes.iter().zip(&shift.by).filter(|(_, by)| by.as_str().trim() != "0").map(|(axis, by)| format!("{axis} {by}")).collect();
+        let line = tr!(locale, "forms.edit_face.kept_move", points = &points, offsets = &offsets.join(locale.text("forms.selection.separator")));
+        let shown = ui.add(egui::Label::new(line).wrap());
+        crate::scenario::publish_target("forms_kept_move", shown.rect);
+    }
+}
+/// Whether the exact move is one an open Edit Face keeps as typed: a distance names a parameter.
+fn keeps_expressions(app: &SolveApp) -> bool {
+    combine_preview::edit_face(app)
+        && app.forms_prototype.controls.translation.iter().any(|text| !solidcraft_engine::doc::expr::references(text).is_empty())
+}
+/// A distance typed for a move that keeps its expressions. A number without a unit is in mm here,
+/// as the field says and as it is in the field's other uses; a kept expression reads one in the
+/// design's unit, so in a design of another unit `lean + 1` is kept as `lean + 1 mm`. `None` when
+/// the unit can't be written in (`max(lean, 1)`).
+fn distance_in_mm(app: &SolveApp, text: &str) -> Option<serde_json::Value> {
+    use solidcraft_engine::doc::{DocError, expr};
+    if expr::references(text).is_empty() {
+        return number(app, text, Kind::Length).map(|mm| json!(mm));
+    }
+    let doc = &app.session.doc;
+    if matches!(doc.units.trim(), "" | "mm") {
+        return Some(json!(text));
+    }
+    let (values, _) = doc.param_values();
+    let look = |name: &str| values.get(name).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{name}`")));
+    // Whatever its parameters come to, no number may be left to the design's unit.
+    let given = |text: String| expr::eval_with_units_given(&text, &look).map(|value| (text, value));
+    let (written, value) = expr::with_unit_on_added_numbers(text, "mm", 1.0, &look).and_then(given).or_else(|| given(text.to_owned()))?;
+    if value.unitless() {
+        // A count is that many mm, as a number is.
+        let count = expr::definition(&written).map_or(written.as_str(), |(_, value)| value).trim().trim_start_matches('=');
+        return Some(json!(format!("({count}) * 1 mm")));
+    }
+    Some(json!(written))
+}
+/// The exact move of an open Edit Face, kept as the expressions typed, with the points put at
+/// `first` before it (the turn or scale beside it) in the same step.
+fn move_by_expressions(app: &mut SolveApp, targets: soft_selection::Targets, dirs: [Vec3; 3], first: Option<Vec<[f64; 3]>>) {
+    let texts = app.forms_prototype.controls.translation.clone();
+    let Some(by) = texts.iter().map(|text| distance_in_mm(app, text)).collect::<Option<Vec<_>>>() else {
+        app.set_status(tr!(app, "forms.edit_face.needs_unit").to_owned(), true);
+        return;
+    };
+    let points = if targets.control { "control" } else { "surface" };
+    let params = json!({"vertices": targets.indices, "weights": targets.weights, "by": by, "axes": dirs.map(|d| [d.x, d.y, d.z]), "points": points, "positions": first});
+    run(app, "form.edit_face.move", params);
 }
 pub(super) fn output(app: &mut SolveApp, ui: &mut egui::Ui) {
+    // Edit Face in Form mode makes an Edit Face, not a Form: no fit tolerance or boolean.
+    // Its preview's refusal (a neighbour that can't follow, a lock) shows here before Finish.
+    if app.session.forms_prototype.as_ref().is_some_and(|f| f.edit_face.is_some()) {
+        if let Some(Err(error)) = combine_preview::result(app) {
+            let detail = tr!("forms.prototype.combination_error", error = error);
+            crate::ui_kit::text(ui, &detail, crate::ui_kit::Text::Note("form_combination_error"));
+        }
+        return;
+    }
     let previous = (app.forms_prototype.controls.tolerance.clone(), app.forms_prototype.controls.operation);
     let profile = app.session.forms_prototype.as_ref().is_some_and(|f| f.profile.is_some());
     let tolerance = tr!(app, "forms.prototype.tolerance").to_owned();
     let operation = tr!(app, "forms.prototype.operation").to_owned();
-    let options: [String; 4] =
+    let mut options: Vec<String> =
         [msg!("forms.prototype.new_body"), msg!("forms.prototype.join"), msg!("forms.prototype.cut"), msg!("forms.prototype.intersect")]
-            .map(|s| app.tr(s).to_owned());
+            .map(|s| app.tr(s).to_owned())
+            .into();
+    options.push(app.tr(msg!("cmd.component_create")).to_owned());
+    // Staged Unweld and Weld objects must stay standalone New Body Forms.
+    if app.session.forms_prototype.as_ref().is_some_and(|f| !f.parts.is_empty() || f.consumed_features().next().is_some()) {
+        options.truncate(NEW_COMPONENT);
+    }
+    let name_label = tr!(app, "ui.component_name").to_owned();
+    let name_hint = tr!(app, "ui.component_name_hint").to_owned();
     let fields = &mut app.forms_prototype.controls;
     crate::ui_kit::expr_row(ui, &tolerance, &mut fields.tolerance);
     if !profile {
         crate::ui_kit::choice_row(ui, &operation, "forms_operation", &mut fields.operation, &options.iter().map(String::as_str).collect::<Vec<_>>());
-        if fields.operation != 0 {
+        if fields.operation == NEW_COMPONENT {
+            crate::ui_kit::text_row(ui, &name_label, &mut fields.component_name, &name_hint);
+        } else if fields.operation != 0 {
             let label = tr!(app, "forms.prototype.show_combination").to_owned();
             let response = crate::ui_kit::checkbox(ui, &label, &mut app.forms_prototype.show_combination);
             crate::scenario::publish_handle("forms_show_combination", response.rect.center());
@@ -330,11 +466,36 @@ pub(super) fn output(app: &mut SolveApp, ui: &mut egui::Ui) {
     let update = FinishOptions {
         tolerance: (fields.tolerance != previous.0 && self::tolerance(app).is_some()).then(|| fields.tolerance.clone()),
         operation: if !profile && fields.operation != previous.1 { OPERATIONS.get(fields.operation).map(|name| (*name).to_owned()) } else { None },
+        result: None,
     };
     if (update.tolerance.is_some() || update.operation.is_some())
         && let Err(error) = app.session.execute("form.prototype.finish_options", &json!(update))
     {
         app.set_status(error.to_string(), true);
+    }
+}
+/// What Finish makes, Solid or Surface: the Model tab's Create Form starts on Solid, the Surface
+/// tab's on Surface. A Form saved before the choice shows what its cage makes. Shown at the top of
+/// the card, under the selection modes and the insertion switches, so the entry's choice is in view.
+pub(super) fn result(app: &mut SolveApp, ui: &mut egui::Ui) {
+    use solidcraft_engine::doc::forms::FormResult;
+    let closed = source_closed(app);
+    let Some(form) = app.session.forms_prototype.as_ref() else { return };
+    let now = form.result.unwrap_or(if closed == Some(false) { FormResult::Surface } else { FormResult::Solid });
+    let label = tr!(app, "forms.prototype.result").to_owned();
+    let options = [tr!(app, "forms.prototype.result_solid").to_owned(), tr!(app, "forms.prototype.result_surface").to_owned()];
+    let mut choice = usize::from(now == FormResult::Surface);
+    let response = crate::ui_kit::choice_row(ui, &label, "forms_result", &mut choice, &options.iter().map(String::as_str).collect::<Vec<_>>());
+    crate::scenario::publish_handle("forms_result", response.rect.center());
+    let picked = if choice == 1 { FormResult::Surface } else { FormResult::Solid };
+    if picked != now
+        && let Err(error) = app.session.execute("form.prototype.finish_options", &json!({"result": picked.name()}))
+    {
+        app.set_status(error.to_string(), true);
+    }
+    if picked == FormResult::Solid && closed == Some(false) {
+        let note = tr!(app, "forms.prototype.result_needs_closed").to_owned();
+        crate::ui_kit::text(ui, &note, crate::ui_kit::Text::Note("form_result_needs_closed"));
     }
 }
 /// A cap removal rebuilds and validates CAD on the same worker as Finish.
@@ -362,6 +523,9 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
             ("extrude_faces", "forms.prototype.extrude_faces"),
             ("extrude_edges", "forms.prototype.extrude_edges"),
             ("delete_faces", "forms.prototype.delete_faces"),
+            ("delete_edges", "forms.prototype.delete_edges"),
+            ("delete_points", "forms.prototype.delete_points"),
+            ("add_face", "forms.prototype.add_face"),
             ("dissolve", "forms.prototype.dissolve"),
             ("fill_hole", "forms.prototype.fill_hole"),
             ("erase_and_fill", "forms.prototype.erase_and_fill"),
@@ -400,15 +564,21 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         let faces: Vec<_> = surface::selected_faces(app).into_iter().collect();
         let edges: Vec<_> = app.forms_prototype.elements.iter().filter_map(|e| if let Element::Edge(v) = e { Some(*v) } else { None }).collect();
-        let vertices: Vec<_> = if matches!(tool, "crease" | "uncrease") && !edges.is_empty() {
+        // Delete Edges and Delete Points are one command; both send the picked edges and points
+        // (not the ends of the picked edges).
+        let deleting = matches!(tool, "delete_edges" | "delete_points");
+        let tool = if deleting { "delete_edges" } else { tool };
+        let vertices: Vec<_> = if deleting {
+            app.forms_prototype.elements.iter().filter_map(|e| if let Element::Vertex(v) = e { Some(*v) } else { None }).collect()
+        } else if matches!(tool, "crease" | "uncrease") && !edges.is_empty() {
             Vec::new()
         } else {
             app.forms_prototype.selected.iter().copied().collect()
         };
         let distance = match tool {
-            "uncrease" => Some(0.0),
+            "extrude_faces" | "extrude_edges" => number(app, &app.forms_prototype.controls.distance, Kind::Length),
             "crease" => number(app, &app.forms_prototype.controls.sharpness, Kind::Unitless),
-            _ => number(app, &app.forms_prototype.controls.distance, Kind::Length),
+            _ => Some(0.0),
         };
         if let Some(distance) = distance {
             if matches!(tool, "extrude_faces" | "extrude_edges") {
@@ -420,7 +590,7 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 };
                 let direction = app.forms_prototype.axis.vector(constraint_axes(app, dirs)).unwrap_or(dirs[2]);
-                let d = solidcraft_kernel::services::form_transform::translate(Vec3::ZERO, direction, distance);
+                let d = solidcraft_kernel::form_maths::translate(Vec3::ZERO, direction, distance);
                 // Numeric extrusion has the same evaluated-surface displacement
                 // contract as dragging. Keep legacy raw topology commands intact.
                 let (faces, edges) = if tool == "extrude_faces" { (faces, Vec::new()) } else { (Vec::new(), edges) };
@@ -428,7 +598,7 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
                     app,
                     ui.ctx(),
                     "form.prototype.extrude_drag",
-                    json!({"faces":faces,"edges":edges,"displacement":[d.x,d.y,d.z],"surface":true,"checkpoint":true}),
+                    json!({"faces":faces,"edges":edges,"displacement":[d.x,d.y,d.z],"surface":!cage::on(app),"checkpoint":true}),
                 );
                 return;
             }
@@ -463,26 +633,37 @@ pub(super) fn project(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::ui_kit::checkbox(ui, &label, &mut app.forms_prototype.controls.projection_controls);
     let mut action = None;
     ui.horizontal(|ui| {
-        let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.flatten"), crate::ui_kit::Button::Normal);
-        crate::scenario::publish_handle("forms_flatten", r.rect.center());
-        if r.clicked() {
-            action = Some("flatten");
-        }
-        let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.straighten"), crate::ui_kit::Button::Normal);
-        crate::scenario::publish_handle("forms_straighten", r.rect.center());
-        if r.clicked() {
-            action = Some("straighten");
+        for (label, handle, mode) in [
+            (tr!(app, "forms.prototype.flatten"), "forms_flatten", tool_panel::Mode::Flatten),
+            (tr!(app, "forms.prototype.straighten"), "forms_straighten", tool_panel::Mode::Straighten),
+            (tr!(app, "forms.smooth.smooth"), "forms_smooth", tool_panel::Mode::Smooth),
+        ] {
+            let r = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal);
+            crate::scenario::publish_handle(handle, r.rect.center());
+            if r.clicked() {
+                action = Some(mode);
+            }
         }
     });
-    if let Some(tool) = action {
-        tool_panel::start(app, if tool == "flatten" { tool_panel::Mode::Flatten } else { tool_panel::Mode::Straighten });
+    let r = crate::ui_kit::button(ui, tr!(app, "forms.pull.pull_button"), crate::ui_kit::Button::Normal);
+    crate::scenario::publish_handle("forms_pull", r.rect.center());
+    if r.clicked() {
+        action = Some(tool_panel::Mode::Pull);
+    }
+    if let Some(mode) = action {
+        tool_panel::start(app, mode);
     }
 }
 pub(super) fn projection_settings(app: &SolveApp) -> (usize, bool) {
     (app.forms_prototype.controls.projection_direction, app.forms_prototype.controls.projection_controls)
 }
+/// The boolean the Form finishes with, as an index into [`OPERATIONS`]. New Component makes new
+/// bodies, so previews take it as New Body.
 pub(super) fn operation(app: &SolveApp) -> usize {
-    app.forms_prototype.controls.operation
+    match app.forms_prototype.controls.operation {
+        NEW_COMPONENT => 0,
+        operation => operation,
+    }
 }
 pub(super) fn commit_params(app: &SolveApp) -> Result<serde_json::Value, String> {
     let fields = &app.forms_prototype.controls;
@@ -491,7 +672,18 @@ pub(super) fn commit_params(app: &SolveApp) -> Result<serde_json::Value, String>
         return Ok(json!({"tolerance":tolerance}));
     }
     let operation = OPERATIONS.get(fields.operation).copied().unwrap_or("new");
-    let params = json!({"tolerance":tolerance,"operation":operation});
+    let mut params = json!({"tolerance":tolerance,"operation":operation});
+    let started = app.session.forms_prototype.as_ref().and_then(|f| f.editing_feature).and_then(|id| app.session.doc.component_started_by(id));
+    if let Some(map) = params.as_object_mut() {
+        let name = fields.component_name.trim();
+        if fields.operation == NEW_COMPONENT {
+            if !name.is_empty() {
+                map.insert("component_name".into(), json!(name));
+            }
+        } else if started.is_some() {
+            map.insert("new_component".into(), json!(false));
+        }
+    }
     Ok(params)
 }
 pub(super) fn finish_params(app: &mut SolveApp) -> Result<serde_json::Value, String> {
@@ -535,16 +727,28 @@ fn transform(app: &mut SolveApp, ctx: &egui::Context) {
             return;
         }
     };
+    // A distance that names a parameter is kept. Any turn or scale beside it is made first, about
+    // the same centre, as one transform makes them.
+    let kept = keeps_expressions(app);
+    if kept && r.iter().all(|v| *v == 0.0) && s.iter().all(|v| *v == 1.0) {
+        move_by_expressions(app, targets, dirs, None);
+        return;
+    }
+    let t = if kept { [0.0; 3] } else { t };
     let positions: Option<Vec<_>> = targets
         .points
         .iter()
         .zip(&targets.weights)
-        .map(|(&point, &weight)| solidcraft_kernel::services::form_transform::numeric(point, center, dirs, t, r, s, weight).map(|p| [p.x, p.y, p.z]))
+        .map(|(&point, &weight)| solidcraft_kernel::form_maths::numeric(point, center, dirs, t, r, s, weight).map(|p| [p.x, p.y, p.z]))
         .collect();
     let Some(positions) = positions else {
         app.set_status(tr!(app, "forms.prototype.invalid_number").to_owned(), true);
         return;
     };
+    if kept {
+        move_by_expressions(app, targets, dirs, Some(positions));
+        return;
+    }
     let command = if targets.control { "form.prototype.set_vertices" } else { "form.prototype.set_surface_vertices" };
     let params = json!({"vertices":targets.indices,"positions":positions});
     if app.session.forms_prototype.as_ref().is_some_and(|form| form.needs_fitted_transform()) {
@@ -560,6 +764,47 @@ fn transform(app: &mut SolveApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
+
+    #[test]
+    fn symmetry_row_names_only_the_forms_own_planes() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"primitive":"box","segments":[2,1,1],"levels":0})).unwrap();
+        let choice = |app: &SolveApp| symmetry_choice(app.session.forms_prototype.as_ref().and_then(|f| f.symmetry.as_ref()));
+        assert_eq!(choice(&app), 0);
+        app.run("form.prototype.make_symmetric", json!({"axis":1})).unwrap();
+        assert_eq!(choice(&app), 2);
+        // A plane at x = 5 has the YZ normal but is not the Form's YZ plane.
+        app.run("form.prototype.make_symmetric", json!({"plane":{"origin":[5,0,0],"normal":[1,0,0]}})).unwrap();
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().symmetry.as_ref().map(|s| (s.axis, s.origin)), Some((0, 5.0)));
+        assert_eq!(choice(&app), OTHER_SYMMETRY);
+        app.run("form.prototype.make_circular", json!({"axis":0,"sectors":2})).unwrap();
+        assert_eq!(choice(&app), OTHER_SYMMETRY);
+    }
+
+    #[test]
+    fn undo_and_redo_of_an_independent_form_show_the_finish_operation_they_bring_back() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("solid.box", json!({"length":10,"width":10,"height":2,"body_name":"Support","operation":"new"})).unwrap();
+        let body = app.session.model.state().bodies[0].body.clone();
+        let top = (0..body.face_count()).find(|&i| body.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
+        app.run("form.prototype.create", json!({"primitive":"box","size":4})).unwrap();
+        app.run("form.prototype.finish_options", json!({"operation":"cut"})).unwrap();
+        let operation = |app: &SolveApp| commit_params(app).unwrap()["operation"].clone();
+        assert_eq!(operation(&app), "cut");
+        app.run("form.surface", json!({"body":"Support","face":top,"segments":[2,2]})).unwrap();
+        app.run("form.prototype.detach_surface", json!({})).unwrap();
+        assert_eq!(operation(&app), "new");
+        for _ in 0..2 {
+            app.run("edit.undo", json!({})).unwrap();
+        }
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().parameters.kind, "box");
+        assert_eq!(operation(&app), "cut");
+        for _ in 0..2 {
+            app.run("edit.redo", json!({})).unwrap();
+        }
+        assert_eq!(operation(&app), "new");
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -586,7 +831,7 @@ mod tests {
                     match mode {
                         "move" => point + Vec3::Z * 0.15,
                         "rotate" => {
-                            let (sin, cos) = 5.0f64.to_radians().sin_cos();
+                            let (sin, cos) = 5.0f64.to_radians().det_sin_cos();
                             center + Vec3::new(delta.x * cos - delta.y * sin, delta.x * sin + delta.y * cos, delta.z)
                         }
                         "axis" => center + Vec3::new(delta.x * 1.05, delta.y, delta.z),
@@ -626,6 +871,114 @@ mod tests {
         }
     }
 
+    /// The Translation fields say mm, in an inch design too: beside a parameter of 1 in, a number
+    /// without a unit is that many mm, in the field that names it and in the others. Where the unit
+    /// can't be written in, the move is refused and nothing moves.
+    #[test]
+    fn a_number_beside_a_parameter_is_in_mm_in_an_inch_design() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.preferences.language = "en".into();
+        app.run("document.units", json!({"units": "in"})).unwrap();
+        app.run("parameters.add", json!({"name": "lean", "expression": "1 in"})).unwrap();
+        app.run("parameters.add", json!({"name": "limit", "expression": "5 mm"})).unwrap();
+        app.run("parameters.add", json!({"name": "n", "expression": "4", "unit": ""})).unwrap();
+        app.run("solid.cylinder", json!({"radius": "10 mm", "height": "20 mm", "base": [0, 0, 0], "axis": "Z", "body_name": "Can"})).unwrap();
+        app.run("form.edit_face", json!({"face": [10, 0, 10], "body": "Can", "freeform": true})).unwrap();
+        crate::forms_prototype::opened(&mut app);
+        let points = app.session.forms_prototype.as_ref().unwrap().control_positions();
+        app.forms_prototype.selected = (0..points.len()).filter(|&id| (points[id].z - 20.0).abs() < 1e-9).collect();
+        app.forms_prototype.elements = app.forms_prototype.selected.iter().copied().map(Element::Vertex).collect();
+        let ctx = egui::Context::default();
+        // Both read the same in mm and in inches while `lean` is 1 in, but not at every length.
+        for unclear in ["max(lean, 1)", "if(gt(lean, 3), lean, 0 mm)", "if(gt(lean, limit), lean, if(gt(limit, 3), 0 mm, lean))"] {
+            app.forms_prototype.controls.translation = [unclear.into(), "0".into(), "0".into()];
+            transform(&mut app, &ctx);
+            assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some("Write a unit after each number, such as 1 mm."), "{unclear}");
+            assert!(app.session.forms_prototype.as_ref().unwrap().driven.is_empty());
+        }
+        for (x, y, z) in [("lean + 1", "1 + 1", "0"), ("2 * lean", "3", "0"), ("max(lean, 1 mm)", "pow(2, 2) * lean", "n + 1")] {
+            app.forms_prototype.controls.translation = [x.into(), y.into(), z.into()];
+            transform(&mut app, &ctx);
+            assert!(app.status.is_none(), "{x}: {:?}", app.status);
+        }
+        let moved: Vec<[f64; 3]> = app.session.forms_prototype.as_ref().unwrap().driven.iter().map(|d| d.value.into()).collect();
+        for (got, want) in moved.iter().zip([[26.4, 2.0, 0.0], [50.8, 3.0, 0.0], [25.4, 101.6, 5.0]]) {
+            assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{got:?}, want {want:?}");
+        }
+        assert_eq!(moved.len(), 3);
+    }
+
+    /// Edit Face's card, a cylinder's side (radius 10, height 20) with the points round its top
+    /// picked: a plain distance moves them and keeps nothing; a distance that names a parameter goes
+    /// on as typed, with a scale made first in the same click, and is listed. Finish makes the
+    /// frustum with its top of radius 15 pushed over by 1 mm and the parameter, and it follows.
+    #[test]
+    fn an_exact_move_of_edit_face_keeps_a_distance_that_names_a_parameter() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.preferences.language = "en".into();
+        app.run("parameters.add", json!({"name": "lean", "expression": "2 mm"})).unwrap();
+        app.run("solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Can"})).unwrap();
+        app.run("form.edit_face", json!({"face": [10, 0, 10], "body": "Can", "freeform": true})).unwrap();
+        crate::forms_prototype::opened(&mut app);
+        let points = app.session.forms_prototype.as_ref().unwrap().control_positions();
+        let top: Vec<usize> = points.iter().enumerate().filter(|(_, p)| (p.z - 20.0).abs() < 1e-9).map(|(id, _)| id).collect();
+        let ctx = egui::Context::default();
+        let apply = |app: &mut SolveApp, by: &str, scale: &str| {
+            app.forms_prototype.selected = top.iter().copied().collect();
+            app.forms_prototype.elements = top.iter().copied().map(Element::Vertex).collect();
+            app.forms_prototype.controls.translation[0] = by.into();
+            app.forms_prototype.controls.scale = [scale.into(), scale.into(), "1".into()];
+            let mut draw = |events| {
+                let _ = crate::test_support::frame(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| numeric(app, ui),
+                );
+            };
+            draw(Vec::new());
+            let at = crate::scenario::handle_at("forms_apply_transform").unwrap();
+            draw(crate::test_support::pointer(at, true));
+            draw(crate::test_support::pointer(at, false));
+            draw(Vec::new());
+        };
+        apply(&mut app, "1", "1");
+        assert!(app.status.is_none(), "{:?}", app.status);
+        assert!(app.session.forms_prototype.as_ref().unwrap().driven.is_empty(), "a plain distance keeps no expression");
+        // Past the cage's reach: the scale beside the distance is refused with it.
+        app.run("parameters.change", json!({"name": "lean", "expression": "200000 mm"})).unwrap();
+        let before = app.session.forms_prototype.as_ref().unwrap().cage.clone();
+        apply(&mut app, "lean", "1.5");
+        assert!(app.status.is_some(), "a move out of reach is refused");
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().cage, before);
+        app.run("parameters.change", json!({"name": "lean", "expression": "2 mm"})).unwrap();
+        apply(&mut app, "lean", "1.5");
+        assert!(app.status.is_none(), "{:?}", app.status);
+        let driven = app.session.forms_prototype.as_ref().unwrap().driven.clone();
+        assert_eq!(driven.iter().map(|d| d.by[0].as_str()).collect::<Vec<_>>(), ["lean"]);
+        assert!(crate::scenario::handle_at("forms_kept_move").is_some(), "the kept move is listed");
+        app.run("form.prototype.commit", json!({})).unwrap();
+        let leans = |app: &SolveApp, lean: f64| {
+            let state = app.session.model.state();
+            let body = state.body("Can").unwrap();
+            let mass = solidcraft_kernel::measure(&body.body).unwrap();
+            // The height part t up is a circle of radius 10 + 5t, over by t times the push, whatever
+            // the push: the volume is pi h (r^2 + r R + R^2) / 3, and the centroid is over by the
+            // push times (the integral of t (10 + 5t)^2) / (that of (10 + 5t)^2) = 43 / 76.
+            let frustum = std::f64::consts::PI * 20.0 * (100.0 + 150.0 + 225.0) / 3.0;
+            let over = (1.0 + lean) * 43.0 / 76.0;
+            assert!((mass.centroid.x - over).abs() < 1e-5, "lean {lean}: centroid x = {}, want {over}", mass.centroid.x);
+            let volume = mass.volume;
+            assert!((volume - frustum).abs() <= 1e-6 * frustum, "{volume}, want {frustum}");
+        };
+        leans(&app, 2.0);
+        app.run("parameters.change", json!({"name": "lean", "expression": "5 mm"})).unwrap();
+        leans(&app, 5.0);
+    }
+
     fn click_topology(app: &mut SolveApp, ctx: &egui::Context, tool: &str) {
         let mut draw = |events| {
             let _ = crate::test_support::frame(
@@ -659,6 +1012,43 @@ mod tests {
         assert!(app.session.forms_prototype.as_ref().unwrap().cage.edge_creases.is_empty());
     }
 
+    /// The Delete edges button on a picked loop is in the scenario `forms_delete_edges`.
+    #[test]
+    fn delete_points_takes_a_mixed_pick_and_delete_edges_sends_only_the_picked_edge() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"primitive":"box","dimensions":[40,20,20],"segments":[2,1,1],"levels":0})).unwrap();
+        let source = app.session.forms_prototype.as_ref().unwrap().cage.clone();
+        let middle: Vec<_> = (0..source.points.len()).filter(|&v| source.points[v].x == 0.0).collect();
+        let seams: Vec<_> = source.edges().unwrap().into_iter().filter(|e| e.iter().all(|v| middle.contains(v))).collect();
+        let (edges, points) = (Some("forms.prototype.select_edges_for_tool"), Some("forms.prototype.select_points_for_tool"));
+        let reasons = |app: &SolveApp| ["delete_edges", "delete_points"].map(|tool| tool_panel::topology_unavailable(app, tool));
+        assert_eq!(reasons(&app), [edges, points]);
+        // Neither button reads the Distance field.
+        app.forms_prototype.controls.distance.clear();
+        // One picked edge sends that edge only, not its two ends as points: the cage then names the six-sided
+        // face, where the two ends would have been refused for keeping three edges.
+        let ctx = egui::Context::default();
+        app.forms_prototype.elements.insert(Element::Edge(seams[0]));
+        selection::sync(&mut app);
+        assert_eq!(reasons(&app), [None, points]);
+        click_topology(&mut app, &ctx, "delete_edges");
+        let status = format!("{:?}", app.status);
+        assert!(status.contains("6 sides"), "{status}");
+        app.forms_prototype.elements.clear();
+        app.forms_prototype.elements.extend(middle.iter().map(|&v| Element::Vertex(v)));
+        assert_eq!(reasons(&app), [edges, None]);
+        app.forms_prototype.elements.insert(Element::Edge(seams[0]));
+        selection::sync(&mut app);
+        click_topology(&mut app, &ctx, "delete_points");
+        assert!(app.forms_prototype.elements.is_empty() && app.forms_prototype.selected.is_empty());
+        let cage = &app.session.forms_prototype.as_ref().unwrap().cage;
+        assert_eq!((cage.points.len(), cage.faces.len()), (8, 6), "{:?}", app.status);
+        app.run("form.prototype.refine", json!({"faces":[0],"counts":[2,2]})).unwrap();
+        app.forms_prototype.elements.insert(Element::Vertex(0));
+        selection::sync(&mut app);
+        assert_eq!(tool_panel::topology_unavailable(&app, "delete_points"), Some("forms.prototype.base_tool_required"));
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn opening_topology_keeps_the_panel_width_and_the_refined_fill_button_clickable() {
@@ -676,6 +1066,8 @@ mod tests {
         app.forms_prototype.elements.insert(Element::Edge(edge));
         selection::sync(&mut app);
         assert!(tool_panel::topology_unavailable(&app, "fill_hole").is_none());
+        // Topology is under the card's More.
+        app.forms_prototype.more_open_by_default = true;
 
         let ctx = egui::Context::default();
         crate::fonts::setup_bundled_fonts(&ctx);
@@ -685,14 +1077,22 @@ mod tests {
             let _ = crate::test_support::frame(
                 &ctx,
                 egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1600.0, 1150.0))),
+                    // Tall enough that the whole Topology section is in view: with Form Extrude's
+                    // button and Smooth's above it, Fill Hole lies near y = 1300, and a click past
+                    // the window's bottom edge finds nothing.
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1600.0, 1400.0))),
                     focused: true,
                     events,
                     ..Default::default()
                 },
                 |ui| {
-                    panel::show(app, ui);
-                    viewport = ui.available_rect_before_wrap();
+                    // The Form card's column at the right, as the shell places it; the view is
+                    // what is left of it.
+                    let column = egui::Rect::from_min_max(egui::pos2(1600.0 - 340.0, 0.0), egui::pos2(1600.0, 1150.0));
+                    let mut card = ui.new_child(egui::UiBuilder::new().max_rect(column));
+                    card.set_clip_rect(column);
+                    panel::show(app, &mut card);
+                    viewport = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(column.left(), 1150.0));
                 },
             );
             viewport
@@ -703,9 +1103,9 @@ mod tests {
         draw(&mut app, crate::test_support::pointer(header, true));
         draw(&mut app, crate::test_support::pointer(header, false));
         let opened = draw(&mut app, Vec::new());
-        assert!((opened.right() - closed.right()).abs() < 1.0, "opening Topology must keep the allocated panel width");
+        assert!((opened.right() - closed.right()).abs() < 1.0, "opening Topology must keep the card's width");
         let actions: std::collections::BTreeMap<_, _> = crate::scenario::rects("forms_topology_").into_iter().collect();
-        assert_eq!(actions.len(), 15);
+        assert_eq!(actions.len(), 18);
         assert!(actions.values().all(|rect| rect.left() >= opened.right() - 1.0 && rect.right() <= 1600.0));
         let first_row = actions.values().next().unwrap().top();
         assert!(actions.values().any(|rect| (rect.top() - first_row).abs() > 1.0));
@@ -1009,6 +1409,7 @@ mod tests {
 #[cfg(test)]
 mod soft_transform_tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn plane() -> SolveApp {
         let mut app = SolveApp::new(Default::default(), Default::default());
@@ -1055,6 +1456,69 @@ mod soft_transform_tests {
     }
 
     #[test]
+    fn soft_sculpt_on_a_trimmed_form_keeps_skin_weights_and_refuses_wall_rim_targets() {
+        let mut app = plane();
+        app.session.execute("form.prototype.refine", &json!({"faces":[5],"counts":[2,2]})).unwrap();
+        let child = app.session.forms_prototype.as_ref().unwrap().logical.faces[16].clone();
+        app.session.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[16]})).unwrap();
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let hierarchy = form.hierarchy.as_ref().unwrap();
+        let edge = child
+            .iter()
+            .zip(child.iter().cycle().skip(1))
+            .take(child.len())
+            .find_map(|(&a, &b)| hierarchy.trim_attachments(&[[a, b]]).ok()?.into_iter().find(|t| t.root == 5).map(|t| t.edge))
+            .unwrap();
+        let attachment = form.surface.vertices[edge[0]];
+        let seed = form
+            .logical
+            .faces
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&id| form.selectable_control(id))
+            .max_by(|&a, &b| form.surface.vertices[a].dist(attachment).total_cmp(&form.surface.vertices[b].dist(attachment)))
+            .unwrap();
+        app.forms_prototype.selected = BTreeSet::from([seed]);
+        app.forms_prototype.elements = BTreeSet::from([Element::Vertex(seed)]);
+        app.forms_prototype.soft.radius = "7.5 mm".into();
+        let original = soft_selection::targets(&app, false).unwrap();
+        assert!(original.weights.iter().any(|&w| w > 0.0 && w < 1.0));
+
+        app.session.execute("form.prototype.extrude_drag", &json!({"edges":[edge],"displacement":[0,0,2]})).unwrap();
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let before = form.definition();
+        let undo = form.inspect()["undo"].as_u64().unwrap();
+        let rim = form.extruded_edges()[0];
+        let targets = soft_selection::targets(&app, false).unwrap();
+        assert_eq!(targets.influence, original.influence);
+        transform(&mut app, &egui::Context::default());
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        for ((&id, &p), &w) in targets.indices.iter().zip(&targets.points).zip(&targets.weights) {
+            assert!(form.surface.vertices[id].dist(p + Vec3::Z * (2.0 * w)) < 1e-6);
+        }
+        assert_eq!(form.inspect()["undo"].as_u64(), Some(undo + 1));
+        assert_eq!(
+            form.hierarchy.as_ref().unwrap().validated_trim_wall().unwrap(),
+            before.hierarchy.as_ref().unwrap().validated_trim_wall().unwrap()
+        );
+        app.session.execute("form.prototype.undo", &json!({})).unwrap();
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), before);
+
+        for (point, radius) in [(seed, "100 mm"), (rim[0], "0.1 mm"), (rim[1], "0.1 mm")] {
+            app.forms_prototype.selected = BTreeSet::from([point]);
+            app.forms_prototype.elements = BTreeSet::from([Element::Vertex(point)]);
+            app.forms_prototype.soft.radius = radius.into();
+            assert_eq!(soft_selection::targets(&app, false).err().as_deref(), Some(solidcraft_ui_text::tr_by_id("forms.soft.trim_wall")));
+            transform(&mut app, &egui::Context::default());
+            let form = app.session.forms_prototype.as_ref().unwrap();
+            assert_eq!(form.definition(), before);
+            assert_eq!(form.inspect()["undo"].as_u64(), Some(undo));
+            assert_eq!(app.forms_prototype.elements, BTreeSet::from([Element::Vertex(point)]));
+        }
+    }
+
+    #[test]
     fn invalid_soft_numeric_edit_is_atomic_and_disabled_soft_preserves_sharp_editing() {
         let mut app = plane();
         app.forms_prototype.soft.radius = "-1 mm".into();
@@ -1068,6 +1532,71 @@ mod soft_transform_tests {
         let p = app.session.forms_prototype.as_ref().unwrap().surface.vertices[seed];
         transform(&mut app, &egui::Context::default());
         assert!(app.session.forms_prototype.as_ref().unwrap().surface.vertices[seed].dist(p + Vec3::Z * 2.0) < 1e-6);
+    }
+
+    /// The point of the 5 mm grid of [`plane`] on the X axis at `x`.
+    fn on_axis(app: &SolveApp, x: f64) -> usize {
+        let points = &app.session.forms_prototype.as_ref().unwrap().cage.points;
+        points.iter().position(|p| p.dist(Vec3::X * x) < 1e-9).unwrap()
+    }
+    /// A numeric edit of [`plane`], also refined, while the point at x = 5 is frozen: the frozen control stays
+    /// and the surface at each other point given by its `x` lands on its target.
+    fn check_frozen_transform(setup: impl Fn(&mut SolveApp), expected: &[(f64, Vec3)]) {
+        for refined in [false, true] {
+            let mut app = plane();
+            if refined {
+                let faces: Vec<_> = (0..16).collect();
+                app.session.execute("form.prototype.refine", &json!({"faces":faces,"counts":[2,2]})).unwrap();
+            }
+            app.forms_prototype.pivot = Some(Vec3::ZERO);
+            app.forms_prototype.orientation = 0;
+            app.forms_prototype.controls.translation = ["0".into(), "0".into(), "0".into()];
+            setup(&mut app);
+            let ids: Vec<_> = expected.iter().map(|&(x, _)| on_axis(&app, x)).collect();
+            let frozen = on_axis(&app, 5.0);
+            app.session.execute("form.prototype.freeze", &json!({"vertices":[frozen]})).unwrap();
+            let before = app.session.forms_prototype.as_ref().unwrap().cage.points[frozen];
+            transform(&mut app, &egui::Context::default());
+            let form = app.session.forms_prototype.as_ref().unwrap();
+            // A refined Form holds it through a solve, which rounds.
+            let moved = form.cage.points[frozen].dist(before);
+            assert!(moved <= if refined { 1e-12 } else { 0.0 }, "refined={refined}: {moved}");
+            for (id, (x, target)) in ids.into_iter().zip(expected) {
+                let at = form.surface.vertices[id];
+                assert!(at.dist(*target) < 1e-6, "refined={refined}, x={x}: {at:?} instead of {target:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_move_rotation_and_scale_of_a_selection_leave_its_frozen_point() {
+        // About the origin, the point at x = -5 goes to (-5, 0, 2), (0, -5, 0) and (-10, 0, 0).
+        let cases: [(fn(&mut SolveApp), Vec3, Vec3); 3] = [
+            (|app| app.forms_prototype.controls.translation[2] = "2 mm".into(), Vec3::new(-5.0, 0.0, 2.0), Vec3::Z * 2.0),
+            (|app| app.forms_prototype.controls.rotation[2] = "90".into(), Vec3::new(0.0, -5.0, 0.0), Vec3::ZERO),
+            (|app| app.forms_prototype.controls.scale[0] = "2".into(), Vec3::new(-10.0, 0.0, 0.0), Vec3::ZERO),
+        ];
+        for (change, outer, middle) in cases {
+            let setup = |app: &mut SolveApp| {
+                app.forms_prototype.soft.enabled = false;
+                app.forms_prototype.selected = [-5.0, 0.0, 5.0].map(|x| on_axis(app, x)).into();
+                app.forms_prototype.elements = app.forms_prototype.selected.iter().copied().map(Element::Vertex).collect();
+                change(app);
+            };
+            check_frozen_transform(setup, &[(-5.0, outer), (0.0, middle)]);
+        }
+    }
+
+    #[test]
+    fn soft_selection_moves_the_points_around_and_behind_a_frozen_one() {
+        // Linear falloff over 20 mm: 2 mm at the middle, 1.5 mm at 5 mm and 1 mm at 10 mm, also behind the frozen point.
+        let setup = |app: &mut SolveApp| {
+            app.forms_prototype.soft.radius = "20 mm".into();
+            app.forms_prototype.soft.falloff = 1;
+            app.forms_prototype.controls.translation[2] = "2 mm".into();
+        };
+        let lifted = [(0.0, 2.0), (-5.0, 1.5), (10.0, 1.0)].map(|(x, z)| (x, Vec3::new(x, 0.0, z)));
+        check_frozen_transform(setup, &lifted);
     }
 
     #[test]
@@ -1096,7 +1625,7 @@ mod soft_transform_tests {
                 .map(|(&p, &w)| {
                     let d = p - center;
                     let (a, b, z) = (d.x * (1.0 + w), d.y * (1.0 - 0.5 * w), d.z * (1.0 + 0.5 * w));
-                    let (sin, cos) = (std::f64::consts::FRAC_PI_2 * w).sin_cos();
+                    let (sin, cos) = (std::f64::consts::FRAC_PI_2 * w).det_sin_cos();
                     center + Vec3::new(a * cos - b * sin, a * sin + b * cos, z) + Vec3::new(1.0, 2.0, 3.0) * w
                 })
                 .collect();

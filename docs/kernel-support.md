@@ -113,7 +113,7 @@ Any OCCT failure but a stop falls back to solidcore with the reason logged.
 
 The naming gate takes no new failure, so it fails too.
 
-**The kernel's own tests** (`cargo test -p solidcraft-kernel --lib --features backend-occt`, the
+**The kernel's own tests** (`cargo test -p solidcraft-kernel-solidcore --lib --features backend-occt`, the
 tests that switch kernels left out, at 058b6c9807): 1264 of 1269 pass on solidcore (the five
 others fail on `main` too, https://github.com/tangency-labs/solidcore/issues/3445) and 1110 on
 OCCT. Most of the 159 that fail on OCCT ask for the history of a boolean or a fillet, which OCCT

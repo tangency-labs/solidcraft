@@ -11,6 +11,14 @@ pub(super) fn attached(document: &Document, source: u64) -> bool {
     })
 }
 
+/// Refuses to replace the open Form's cage while a refined Weld is attached to the saved Form.
+pub(super) fn check_replace(s: &Session) -> Result<()> {
+    if s.forms_prototype.as_ref().and_then(|form| form.editing_feature).is_some_and(|id| attached(&s.doc, id)) {
+        return Err(invalid("remove the refined Weld before replacing its Form source"));
+    }
+    Ok(())
+}
+
 pub(super) fn check_source_edit(document: &Document, source: u64, next: &Definition, operation: Operation) -> Result<()> {
     let old = document.feature(source).ok_or_else(|| invalid("the welded source Form is missing"))?;
     let FeatureKind::Form { definition: previous, .. } = &old.kind else {
@@ -72,7 +80,14 @@ pub(super) fn author(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = super::super::features::add_feature(
         s,
         &json!({"name":name}),
-        FeatureKind::Stitch { bodies, tolerance: "0".into(), form_seam: Some(Box::new(seam)) },
+        FeatureKind::Stitch {
+            bodies,
+            body_features: Vec::new(),
+            tolerance: "0".into(),
+            allow_open: false,
+            stays_surface: false,
+            form_seam: Some(Box::new(seam)),
+        },
     )?;
     check_downstream(s, &before_doc, &before_model)?;
     Ok(reply)

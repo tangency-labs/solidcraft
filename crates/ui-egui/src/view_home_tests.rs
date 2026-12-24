@@ -1,7 +1,7 @@
 // Home and Fit frame what is shown now, and a middle-button double-click goes Home.
 use crate::scenario::Harness;
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::geom::Aabb3;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_viewport::StandardView;
@@ -86,6 +86,12 @@ fn middle_double_click_goes_home_in_every_preset() {
 #[test]
 fn middle_drags_and_single_clicks_do_not_go_home() {
     for preset in crate::prefs::NAV_PRESETS.iter().map(|p| p.id) {
+        // A preset whose middle click centres the view (CATIA, #14589) moves the camera on a single
+        // middle click on purpose; navigation.rs's tests and the catia_navigation_bindings
+        // scenario cover it.
+        if crate::prefs::nav_preset(preset).middle_click_centres {
+            continue;
+        }
         let mut h = Harness::new();
         h.call("ui.prefs", json!({"nav": preset}));
         moved_block(&mut h);
@@ -638,8 +644,16 @@ fn timeline_toggle_history_layout_and_reset_layout_restore_a_closed_timeline() {
     h.call("ui.workspace", json!({"workspace": "render"}));
     h.settle();
     assert!(crate::render_workspace::active(&h.app) && !h.app.ui.show_timeline);
+    // The command answers with the structured layout error; the status line and the echo name
+    // History and the rule in the interface language, and offer no reset that would not help (#31020).
+    h.app.preferences.language = "fr".into();
     let err = h.app.run("view.timeline", json!({"visible": true})).unwrap_err();
-    assert!(!err.is_empty());
+    let reason: solidcraft_engine::panels::PanelError = serde_json::from_str(&err).unwrap();
+    let (message, _, failed) = h.app.status.as_ref().unwrap();
+    assert!(*failed && message.contains(h.app.tr_by_id("ui.history_title")), "{message}");
+    assert!(message.contains(h.app.tr_by_id(crate::panel_runtime::rule_key(reason.rule))), "{message}");
+    assert!(!message.contains(&reason.detail) && !message.contains(h.app.tr_by_id("cmd.layout.reset")), "{message}");
+    assert_eq!(h.app.session.log.last(), Some(message));
     assert!(!h.app.ui.show_timeline && !crate::timeline::panel_open(&h.app));
 }
 

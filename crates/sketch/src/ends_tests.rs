@@ -1,7 +1,8 @@
 //! Open and untied ends of profile curves.
 
+use cad_geom::det::DetMath;
+use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec2;
 
 use crate::{ConstraintKind, CurveKind, EndTouch, Sketch, find_profiles, loose_ends};
 
@@ -19,6 +20,35 @@ fn shared_square(sk: &mut Sketch) -> Vec<usize> {
 fn loose_square(sk: &mut Sketch) -> Vec<usize> {
     let c = [v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)];
     (0..4).map(|i| sk.add_line(c[i], c[(i + 1) % 4], None, None, None).unwrap()).collect()
+}
+
+/// A slot of two lines and two half circles is one tangent chain from any of its curves, whether its
+/// ends share points or only lie together; a square's corners end it, a construction line never
+/// carries it on, and it stops where two curves both do.
+#[test]
+fn a_tangent_chain_follows_smooth_joints_only() {
+    let tolerance = 2f64.to_radians();
+    let mut sk = Sketch::new();
+    let top = sk.add_line(v(0.0, 5.0), v(20.0, 5.0), None, None, None).unwrap();
+    let right = sk.add_arc(v(20.0, 0.0), v(20.0, -5.0), v(20.0, 5.0), [None; 3], None).unwrap();
+    let bottom = sk.add_line(v(0.0, -5.0), v(20.0, -5.0), None, None, None).unwrap();
+    let left = sk.add_arc(v(0.0, 0.0), v(0.0, 5.0), v(0.0, -5.0), [None; 3], None).unwrap();
+    for start in [top, right, bottom, left] {
+        let mut chain = sk.tangent_chain(start, tolerance);
+        assert_eq!(chain.first(), Some(&start));
+        chain.sort_unstable();
+        assert_eq!(chain, [top, right, bottom, left]);
+    }
+    let mut square = Sketch::new();
+    let sides = shared_square(&mut square);
+    assert_eq!(square.tangent_chain(sides[0], tolerance), [sides[0]], "corners end it");
+    let on = square.add_line(v(10.0, 0.0), v(30.0, 0.0), None, None, None).unwrap();
+    assert_eq!(square.tangent_chain(sides[0], tolerance), [sides[0], on]);
+    let again = square.add_line(v(10.0, 0.0), v(25.0, 0.0), None, None, None).unwrap();
+    assert_eq!(square.tangent_chain(sides[0], tolerance), [sides[0]], "two curves carry it on");
+    square.curves[again].construction = true;
+    assert_eq!(square.tangent_chain(sides[0], tolerance), [sides[0], on]);
+    assert_eq!(square.tangent_chain(99, tolerance), [99], "an unknown curve alone");
 }
 
 #[test]
@@ -115,7 +145,7 @@ fn half_disc_held_past(sk: &mut Sketch, r: f64, h: f64) -> (usize, usize) {
 fn ends_held_only_past_each_others_ends_are_open() {
     let mut sk = Sketch::new();
     let r = 10.0;
-    let left = -(r * r - 0.002_f64.powi(2)).sqrt();
+    let left = -(r * r - 0.002_f64.det_powi(2)).sqrt();
     let (arc_end, line_end) = half_disc_held_past(&mut sk, r, 0.002);
     // Each constraint holds: on the arc's circle, on the line's line.
     let at = |p: usize| sk.point(p).unwrap();
@@ -230,7 +260,7 @@ fn time_loose_ends(n: usize) -> std::time::Duration {
     }
     (0..3)
         .map(|_| {
-            let t = std::time::Instant::now();
+            let t = solidcraft_testkit::CpuClock::start();
             let report = loose_ends(&sk);
             let took = t.elapsed();
             assert!(report.is_empty(), "{report:?}");
@@ -241,7 +271,9 @@ fn time_loose_ends(n: usize) -> std::time::Duration {
 }
 
 /// Loose ends cost about the same per curve at any size, also where ends are held past each other:
-/// eight times the curves take well under 32 times as long.
+/// eight times the curves take well under 32 times as long. The times here are CPU time: on a
+/// machine busy with other tests, the larger report's wall-clock time was stretched past the bound
+/// in 25 runs of 64 (60 ms against 7 ms idle), with the work unchanged.
 #[test]
 fn loose_ends_take_linear_time() {
     let small = time_loose_ends(250).max(std::time::Duration::from_millis(1));
@@ -277,7 +309,7 @@ fn time_shared_point(n: usize) -> std::time::Duration {
     }
     (0..3)
         .map(|_| {
-            let t = std::time::Instant::now();
+            let t = solidcraft_testkit::CpuClock::start();
             let report = loose_ends(&sk);
             let took = t.elapsed();
             assert!(report.is_empty(), "{report:?}");
@@ -323,7 +355,7 @@ fn time_repeated_ends(n: usize) -> std::time::Duration {
     }
     (0..3)
         .map(|_| {
-            let t = std::time::Instant::now();
+            let t = solidcraft_testkit::CpuClock::start();
             let report = loose_ends(&sk);
             let took = t.elapsed();
             // With this many ends this close, profile finding runs out of its budget for end joins

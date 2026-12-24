@@ -61,3 +61,89 @@ fn an_as_built_joint_at_no_origin_or_one_elsewhere_holds_its_frame() {
     let at = place(&s, "Latch", Vec3::new(40.0, 100.0, 0.0));
     assert!(at.dist(Vec3::new(40.0, 100.0, 0.0)) < 1e-6, "{at:?}");
 }
+
+/// The plate, and a 20 x 20 x 20 block on it (x 40…60, y 20…40, z 10…30) with its own 10 mm hole
+/// at x = `Y` (Y = 50), over the plate's.
+fn stacked() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "X", "expression": "50 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "Y", "expression": "50 mm"}));
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 200, "width": 60, "height": 10, "corner": [0, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"base": ["X", 30, 0], "axis": [0, 0, 1], "radius": 5, "height": 10, "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [40, 20, 10]}));
+    run(&mut s, "solid.cylinder", json!({"base": ["Y", 30, 10], "axis": [0, 0, 1], "radius": 5, "height": 20, "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let plate = occ(&s, "Plate");
+    run(&mut s, "occurrence.ground", json!({"occurrence": plate, "grounded": true}));
+    s
+}
+
+/// Where two corners of the block are, against where they should be moved by `dx`.
+fn block_moved_by(s: &Session, dx: f64) -> bool {
+    [Vec3::new(40.0, 20.0, 10.0), Vec3::new(60.0, 40.0, 30.0)].iter().all(|p| place(s, "Block", *p).dist(*p + Vec3::new(dx, 0.0, 0.0)) < 1e-6)
+}
+
+fn round_side(snap: Option<&solidcraft_doc::joints::Snap>) -> bool {
+    matches!(snap, Some(solidcraft_doc::joints::Snap::CircleCenter { face: Some(_), .. }))
+}
+
+#[test]
+fn an_as_built_joint_at_the_placed_parts_hole_follows_the_fixed_parts_hole_too() {
+    let mut s = stacked();
+    // The circle picked is the block's own hole, at its bottom, over the plate's hole.
+    let at = json!({"occurrence": "Block", "circle": [55, 30, 10.5]});
+    let r = run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "Plate", "b": "Block", "at": at, "name": "Pinned"}));
+    assert_eq!(r["conflicts"], json!([]), "{r}");
+    assert!(block_moved_by(&s, 0.0), "made where it is");
+    // The plate side is the plate's hole, not a frame held where the joint was made.
+    let j = s.doc.assembly.joints.first().cloned();
+    assert!(round_side(j.as_ref().map(|j| &j.a.snap)), "{j:?}");
+    assert!(round_side(j.as_ref().map(|j| &j.b.snap)), "{j:?}");
+    for x in [80.0, 150.0, 30.0] {
+        run(&mut s, "parameters.change", json!({"name": "X", "expression": format!("{x} mm")}));
+        assert!(block_moved_by(&s, x - 50.0), "X {x}: {:?}", place(&s, "Block", Vec3::new(40.0, 20.0, 10.0)));
+    }
+}
+
+#[test]
+fn an_as_built_joint_at_the_fixed_parts_hole_follows_the_placed_parts_hole_too() {
+    let mut s = stacked();
+    let at = json!({"occurrence": "Plate", "circle": [55, 30, 9.5]});
+    let r = run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "Plate", "b": "Block", "at": at, "name": "Pinned"}));
+    assert_eq!(r["conflicts"], json!([]), "{r}");
+    assert!(block_moved_by(&s, 0.0), "made where it is");
+    // The block's hole moves 3 mm along its part: the block moves back so its hole stays put.
+    run(&mut s, "parameters.change", json!({"name": "Y", "expression": "47 mm"}));
+    assert!(block_moved_by(&s, 3.0), "{:?}", place(&s, "Block", Vec3::new(40.0, 20.0, 10.0)));
+    run(&mut s, "parameters.change", json!({"name": "X", "expression": "80 mm"}));
+    assert!(block_moved_by(&s, 33.0), "{:?}", place(&s, "Block", Vec3::new(40.0, 20.0, 10.0)));
+}
+
+#[test]
+fn an_as_built_revolute_joint_keeps_its_motion_with_both_holes() {
+    // At the plate's hole the motion stays in the plate's frame: the block side may take its hole.
+    let mut s = stacked();
+    let at = json!({"occurrence": "Plate", "circle": [55, 30, 9.5]});
+    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": "Plate", "b": "Block", "at": at, "name": "Hinge"}));
+    assert!(block_moved_by(&s, 0.0), "made where it is");
+    let j = s.doc.assembly.joints.first().cloned();
+    assert!(round_side(j.as_ref().map(|j| &j.b.snap)), "{j:?}");
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    // A quarter turn about the holes' axis: the hole stays, the corner turns about it.
+    let hole = place(&s, "Block", Vec3::new(50.0, 30.0, 10.0));
+    assert!(hole.dist(Vec3::new(50.0, 30.0, 10.0)) < 1e-6, "{hole:?}");
+    let corner = place(&s, "Block", Vec3::new(60.0, 40.0, 30.0));
+    let turned = [Vec3::new(40.0, 40.0, 30.0), Vec3::new(60.0, 20.0, 30.0)];
+    assert!(turned.iter().any(|p| corner.dist(*p) < 1e-6), "{corner:?}");
+    // At the block's hole, whose axis points the other way to the plate's, a plate side on its
+    // hole would turn the motion round: it keeps the frame, as before.
+    let mut s = stacked();
+    let at = json!({"occurrence": "Block", "circle": [55, 30, 10.5]});
+    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": "Plate", "b": "Block", "at": at, "name": "Hinge"}));
+    assert!(block_moved_by(&s, 0.0), "made where it is");
+    let j = s.doc.assembly.joints.first().cloned();
+    assert!(matches!(j.as_ref().map(|j| &j.a.snap), Some(solidcraft_doc::joints::Snap::Frame { .. })), "{j:?}");
+}

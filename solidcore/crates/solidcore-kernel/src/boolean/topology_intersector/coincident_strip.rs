@@ -155,16 +155,33 @@ struct Strip {
 
 /// Origin and unit normal of a planar face's surface.
 #[derive(Clone, Copy)]
-struct PlanePos {
-    origin: Point3,
-    unit_normal: Vec3,
+pub(super) struct PlanePos {
+    pub(super) origin: Point3,
+    pub(super) unit_normal: Vec3,
 }
 
 impl PlanePos {
+    /// Extracts the origin and unit normal of a planar surface with a valid normal.
+    pub(super) fn from_surface(srf: &Surface) -> Option<Self> {
+        let SurfaceKind::Plane(plane) = srf.kind() else {
+            return None;
+        };
+        let pos = plane.position();
+        let n = pos.z_axis();
+        if !n.is_initialized() {
+            return None;
+        }
+        let len = n.length();
+        (len > EFF_ZERO).then(|| Self {
+            origin: pos.origin(),
+            unit_normal: n / len,
+        })
+    }
+
     /// The signed distance of `pt` from the plane, and a bound on its rounding: the
     /// difference, the dot product and the normal's own normalisation, each a few
     /// rounded operations on coordinates no larger than `|pt| + |origin|`.
-    fn signed_distance(self, pt: Point3) -> (f64, f64) {
+    pub(super) fn signed_distance(self, pt: Point3) -> (f64, f64) {
         let rounding = gamma(16) * (pt.length() + self.origin.length());
         ((pt - self.origin).dot(self.unit_normal), rounding)
     }
@@ -231,8 +248,12 @@ pub(crate) fn crossing_inside_coincident_pair<O: ClassObject>(
     // On fa, the side of the crossing a point lies on is the sign of its distance above
     // fb's plane; on fb, the sign of its distance below fa's (fa rises above fb on one
     // side of the line exactly where fb lies below fa). `flip` turns fb's into fa's sense.
-    let (mut above, mut below) = (false, false);
-    for (face, own_plane, other_plane, flip) in [(fa, pa, pb, 1.0), (fb, pb, pa, -1.0)] {
+    // per face, whether it lies within the tolerance above the crossing and below it
+    let mut sides = [(false, false); 2];
+    for (side, (face, own_plane, other_plane, flip)) in [(fa, pa, pb, 1.0), (fb, pb, pa, -1.0)]
+        .into_iter()
+        .enumerate()
+    {
         k.check_cancelled(OP_STRIP)?;
         let Some(hulls) = boundary_hulls(k, brep, face, own_plane, sine)? else {
             continue;
@@ -242,10 +263,19 @@ pub(crate) fn crossing_inside_coincident_pair<O: ClassObject>(
                 .iter()
                 .all(|hull| hull_within_band_on_side(hull, other_plane, flip * sigma, tol))
         };
-        above |= within(1.0);
-        below |= within(-1.0);
+        if let Some(slot) = sides.get_mut(side) {
+            *slot = (within(1.0), within(-1.0));
+        }
     }
-    Ok(above && below)
+    let [(a_above, a_below), (b_above, b_below)] = sides;
+    // A strip between an edge of each face: one face bounds the pair on one side of the
+    // crossing and the other face on the other. A face within the tolerance of the other
+    // plane on both sides by itself lies in that plane over its whole extent: the crossing
+    // runs through it from edge to edge, where the faces beside it meet the other plane in
+    // curves that end on the crossing, so it is an event and stays (a cube whose top lies
+    // within the tolerance of a plane crossing it at 2e-6 was otherwise left with those
+    // curves ending in nothing and refused as an open loop).
+    Ok((a_above && b_below) || (b_above && a_below))
 }
 
 /// One edge's hull points, each with the error bound of its coordinates.
@@ -301,7 +331,7 @@ fn boundary_hulls<O: ClassObject>(
 /// normal, so the distance changes by at most `|h| + sine (edge_zone + e)`; with `q`'s own
 /// error `e` that is the slack. A grown edge tolerance, or an edge off its face's plane,
 /// widens it. NaN propagates (and refuses where it is compared).
-fn boundary_slack(own: PlanePos, sine: f64, edge_zone: f64, q: Point3, e: f64) -> f64 {
+pub(super) fn boundary_slack(own: PlanePos, sine: f64, edge_zone: f64, q: Point3, e: f64) -> f64 {
     let (h, h_rounding) = own.signed_distance(q);
     (e + h.abs() + h_rounding + sine * (edge_zone + e)) * (1.0 + gamma(4))
 }
@@ -378,19 +408,7 @@ fn plane_pos<O: ClassObject>(brep: &impl IntersectorBrepP2<O>, face: O) -> Optio
         .face_surface(face)
         .flatten()
         .and_then(|s| brep.surface(s))?;
-    let SurfaceKind::Plane(plane) = srf.kind() else {
-        return None;
-    };
-    let pos = plane.position();
-    let n = pos.z_axis();
-    if !n.is_initialized() {
-        return None;
-    }
-    let len = n.length();
-    (len > EFF_ZERO).then(|| PlanePos {
-        origin: pos.origin(),
-        unit_normal: n / len,
-    })
+    PlanePos::from_surface(srf)
 }
 
 /// The contact points of the coincident strips among the face pairs' curve intervals

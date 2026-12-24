@@ -28,6 +28,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord, clippy::needless_range_loop)]
 
 mod algebraic;
+mod bspline_coincide;
 mod coincide;
 mod densify;
 pub mod field;
@@ -46,6 +47,7 @@ mod trace2d;
 pub use densify::densify;
 pub use intersect::intersect_bodies;
 pub use intersect::Curve;
+pub use intersect::CurveKind;
 pub use intersect::CurvePoint;
 pub use intersect::Intersection;
 pub use intersect::Options;

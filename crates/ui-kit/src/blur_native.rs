@@ -136,7 +136,6 @@ impl State {
             }
             if let Some(renderer) = self.host.as_ref().and_then(|h| h.renderer.upgrade()) {
                 let mut renderer = renderer.write();
-                renderer.frame_compositor = None;
                 renderer.callback_resources.remove::<solidcraft_window_gpu::Compositor>();
             }
         }
@@ -295,8 +294,7 @@ impl State {
         }
         if let Some(renderer) = host.renderer.upgrade() {
             let mut renderer = renderer.write();
-            // eframe's painter (the vendored egui-wgpu's hook) and our own runner's painter.
-            renderer.frame_compositor = Some(Arc::new(Vendored(shared.clone())));
+            // The window runner's painter hands whole frames to it.
             renderer.callback_resources.insert(solidcraft_window_gpu::Compositor(shared.clone()));
         }
         CURRENT.with(|c| *c.borrow_mut() = Some(Current { shared: shared.clone(), window: id }));
@@ -732,13 +730,26 @@ pub(super) fn mark(painter: &Painter, rect: Rect, corners: egui::CornerRadius) -
     })
 }
 
+/// A widget's rect this pass, or last pass while its `Ui` has not registered a final rect yet.
+fn widget_rect(ctx: &egui::Context, id: egui::Id) -> Option<egui::WidgetRect> {
+    ctx.viewport(|vp| {
+        let rect = vp.this_pass.widgets.get(id).or_else(|| vp.prev_pass.widgets.get(id)).copied()?;
+        if rect.rect.is_positive() && rect.rect.is_finite() {
+            return Some(rect);
+        }
+        Some(vp.prev_pass.widgets.get(id).copied().unwrap_or(rect))
+    })
+}
+
 /// Hovered (the pointer is over it, on its layer), focused (the keyboard focus is in it) and
 /// floating (a window or dialog, not a docked panel or bar).
-fn panel_state(painter: &Painter, rect: Rect) -> [f32; 3] {
+pub(crate) fn panel_state(painter: &Painter, rect: Rect) -> [f32; 3] {
     let ctx = painter.ctx();
     let layer = painter.layer_id();
     let hovered = ctx.pointer_hover_pos().is_some_and(|at| rect.contains(at) && ctx.layer_id_at(at) == Some(layer));
-    let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|r| r.layer_id == layer && rect.contains_rect(r.rect));
+    // Read the focused widget's rect from the pass state, never through `read_response`:
+    // that replays click-away focus handling and drops focus a viewport click just requested.
+    let focused = ctx.memory(|m| m.focused()).and_then(|id| widget_rect(ctx, id)).is_some_and(|r| r.layer_id == layer && rect.contains_rect(r.rect));
     let floating = !matches!(layer.order, egui::Order::Background | egui::Order::Middle);
     [hovered, focused, floating].map(|on| if on { 1.0 } else { 0.0 })
 }
@@ -914,36 +925,6 @@ impl Shared {
     }
 }
 
-/// The blur as the vendored egui-wgpu's frame hook, which eframe's painter calls; it does what
-/// [`Shared`] does for our own runner's painter.
-struct Vendored(Arc<Shared>);
-
-impl egui_wgpu::FrameCompositor for Vendored {
-    fn begin_viewport(&self, viewport: u64) {
-        self.0.begin_viewport(viewport);
-    }
-    fn screen(&self, screen: &ScreenDescriptor, resources: &mut CallbackResources) {
-        self.0.screen(screen, resources);
-    }
-    fn suspend(&self) {
-        self.0.suspend();
-    }
-    fn render(
-        &self,
-        renderer: &egui_wgpu::Renderer,
-        encoder: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
-        jobs: &[egui::ClippedPrimitive],
-        screen: &ScreenDescriptor,
-        clear: [f32; 4],
-    ) -> bool {
-        self.0.render(renderer, encoder, target, jobs, screen, clear)
-    }
-    fn submitted(&self) {
-        self.0.submitted();
-    }
-}
-
 impl FrameCompositor for Shared {
     fn begin_viewport(&self, viewport: u64) {
         if let Ok(mut windows) = self.windows.lock() {
@@ -1116,6 +1097,7 @@ fn job_extent(job: &egui::ClippedPrimitive, scale: f32, size: [u32; 2]) -> Optio
             mesh.vertices.iter().fold(Rect::NOTHING, |bounds, vertex| bounds.union(Rect::from_min_max(vertex.pos, vertex.pos)))
         }
         egui::epaint::Primitive::Callback(callback) => callback.rect,
+        egui::epaint::Primitive::Clear(rect) => *rect,
     };
     blur_plan::px_extent(bounds, job.clip_rect, scale, size)
 }

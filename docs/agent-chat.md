@@ -250,6 +250,11 @@ select that tab yourself to continue there. Your own New or Open in a new tab le
 previous tab's running turn going in the background; replacing the active design stops its
 current turn. Stop also cancels a file the agent is still opening.
 
+With **Follow tabs opened by the Assistant** off (Preferences → Assistant, or the eye button in
+the panel's header), a file the agent opens goes in a tab behind the one you are on, and the turn
+goes on with it there. The open's reply tells the agent so (`background: true` and a `note`):
+commands that need the design on screen, such as inserting a design, are refused in that tab.
+
 The input stays enabled during a turn. **Enter** queues the message: it shows in the conversation
 as a **Queued** bubble that you can **Edit** or remove (×) until it is sent. Several queued
 messages go as one prompt, in order, when the turn ends normally.
@@ -401,16 +406,17 @@ Grok Build also supports `XAI_API_KEY` for users who choose API authentication.
 - **Installed agent:** your own entry for an installed agent, for example with other arguments.
 - **Custom command:** any other program that speaks ACP on stdin and stdout, such as
   `my-agent --acp`. SolidCraft starts it directly, not through a shell.
-- **OpenAI-compatible API:** a preset (Ollama `http://localhost:11434/v1`, LM Studio
-  `http://localhost:1234/v1`, Rapid-MLX `http://localhost:8000/v1`, OpenClaw
-  `http://localhost:18789/v1`, OpenAI, Mistral AI
-  `https://api.mistral.ai/v1`, Google Gemini `https://generativelanguage.googleapis.com/v1beta/openai`,
-  Mammouth AI `https://api.mammouth.ai/v1`,
-  OpenCode Go `https://opencode.ai/zen/go/v1`, DeepSeek `https://api.deepseek.com`,
-  Qwen `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`, Cheaper Inference
-  `https://api.cheaperinference.com/v1`, AI/ML API `https://api.aimlapi.com/v1`, LLMTR
-  `https://llmtr.com/v1`, Morse `https://inference.trymorse.ai/v1`, OpenRouter
-  `https://openrouter.ai/api/v1`) or a custom URL, the model name, and an optional key.
+- **OpenAI-compatible API:** a preset (Ollama `http://localhost:11434/v1` first, then A to Z:
+  AI/ML API `https://api.aimlapi.com/v1`, Atlara `https://api.atlara.ai/v1`, Atlas Cloud
+  `https://api.atlascloud.ai/v1`, bf16.ai `https://api.bf16.ai/v1`, Cheaper Inference
+  `https://api.cheaperinference.com/v1`, DeepSeek `https://api.deepseek.com`, Google Gemini
+  `https://generativelanguage.googleapis.com/v1beta/openai`, Hopscotch `https://api.hopscotchlabs.ai/v1`,
+  LLMTR `https://llmtr.com/v1`, LM Studio `http://localhost:1234/v1`, Mammouth AI
+  `https://api.mammouth.ai/v1`, Mistral AI `https://api.mistral.ai/v1`, Morse
+  `https://inference.trymorse.ai/v1`, OpenAI, OpenClaw `http://localhost:18789/v1`, OpenCode Go
+  `https://opencode.ai/zen/go/v1`, OpenRouter `https://openrouter.ai/api/v1`, Qwen
+  `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`, Rapid-MLX `http://localhost:8000/v1`,
+  UnoRouter `https://api.unorouter.com/v1`, Verda `https://inference.verda.com/v1`) or a custom URL, the model name, and an optional key.
   For OpenAI models that need function tools with reasoning, turn on **Use OpenAI Responses API**
   in the agent's settings. This routes requests to `/responses` and lets the model continue
   reasoning after a tool call. Keep the base URL at `https://api.openai.com/v1` and choose a
@@ -524,7 +530,10 @@ Whatever you typed before signing in is sent once the agent is ready.
 ## What the agent can do
 
 The agent reaches the open design only through SolidCraft's own tools (the
-[MCP server](mcp.md)), which SolidCraft hands it when the chat starts. That server is named
+[MCP server](mcp.md)), which SolidCraft hands it when the chat starts. SolidCraft starts that
+server from its own program: the app is also the command-line tool (`solidcraft --cli mcp
+--connect …`, bridged to the open window), so the chat needs no other file. `SOLIDCRAFT_CLI`, when
+it names a `solidcraft-cli`, is started instead. That server is named
 `solidcraft-app`, so an MCP server you set up yourself under the name `solidcraft` (as in
 [client configuration](mcp.md#client-configuration)) doesn't take its place. Claude Code gets no
 other MCP server in the chat: not the connectors of your claude.ai account (Google Drive and
@@ -589,6 +598,15 @@ load servers you configured for them:
   reading order, and under it each numbered group with the faces, edges, features and bodies in
   it; what **Attach selection** adds is listed apart, as not placed in the message.
   **Cancel**, or **OK** with nothing picked, adds nothing.
+- **Save notes:** off by default, and a choice of each design. Ticked, each message that changes
+  the design leaves a note in it: the time, the agent, your request (up to 500 characters) and the
+  features and parameters the agent changed. The notes are saved in the design file, so whoever
+  gets the file gets them too. Unticking stops new notes and keeps the old ones. To take them out,
+  open the menu (⋯) in the panel's header, choose **Delete saved notes** (there while the design
+  has some, with their number), and save the design. It undoes as one step. The version before a
+  save stays beside the design as its `.bak` file, which holds the notes until you save again. A
+  component saved to its own part file, and a package without history, take no notes along; a
+  package with history takes the design's own.
 
 ## Custom instructions
 
@@ -598,7 +616,7 @@ plane vectors"). Every chat starts with it, after SolidCraft's own note about wh
 is, by the same route that note takes: the system prompt of an endpoint's requests, or the
 session an ACP agent opens. An agent that reads neither doesn't get it. A change applies from
 the next chat (**Connect** or **New chat**), not to the one running. Blank text adds nothing;
-at most 4000 characters are kept.
+at most 8000 characters are kept.
 
 They are for this chat only: an MCP client you run yourself keeps its own instruction files,
 and one text applies to every design.
@@ -662,8 +680,11 @@ saves, opens or inserts. A sweep's or pattern's `path` (curve ids) and an occurr
 - **Files wait for you** unless you chose **Allow everything**. **Cancel** or **Stop** declines
   everything that's waiting, and a question nobody answers is declined after four minutes. The
   [MCP server's folder limits](mcp.md) still apply after you allow: the design's folder, the
-  recovery folder, the server's own scratch folder, and any extra folders you add under
-  **Preferences → Assistant → Allowed folders** (passed as `--allow-path` to the bridged server).
+  recovery folder, the server's own scratch folder, the Assistant's own working folder
+  (`<data folder>/agent-chat/work`, subfolders included), and any extra folders you add under
+  **Preferences → Assistant → Allowed folders**. The working folder and these extra folders are
+  passed as `--allow-path` to the bridged server.
+  A file refused as outside these folders names that setting.
 - **An optional limit per message.** There's none by default. Untick **Unlimited** on the AI
   page to cap the changes the agent may make per message (it starts at 24). Reading the design
   doesn't count. At the limit, it's told to stop and report what's left; send another message to
@@ -717,6 +738,13 @@ through the agent.
 - **An installed agent is missing or marked *does not start*.** Run the agent's own `--version` command in a terminal to verify its installation finished cleanly, then click **Refresh** under **Preferences → Assistant → Agents**. If a Node-based adapter fails with `SyntaxError: Unexpected token 'with'`, install a newer Node (for example via nvm) and click **Refresh**. On Linux Flatpak, apply the `flatpak override` permissions under [Flatpak](#flatpak) and restart SolidCraft completely.
 - **The agent reports it is not signed in.** A cached login file can expire. Click **Test** in **Preferences → Assistant → Agents** or follow the **Sign in to the agent** card in the panel (run the shown CLI command in a terminal or complete browser sign-in), then press **I've signed in: connect again**.
 - **Saving, exporting, or opening a linked design is refused.** File actions wait for approval unless permissions are set to **Allow everything**, and the [MCP folder limits](mcp.md#which-files-the-agent-can-reach) still apply after approval. Add extra directories under **Preferences → Assistant → Allowed folders**, then reconnect or start a **New chat** so the bridged CLI server picks up the new `--allow-path` list.
+- **The chat says SolidCraft could not find its own program to start as the agent's tools.**
+  Releases before the chat started the app itself looked for a `solidcraft-cli` file beside the
+  app and said "solidcraft-cli was not found next to the app" without one. Every package of 0.58.3
+  ships that file (see [the CLI in each package](mcp.md#the-cli-in-each-package)), so the message
+  meant a build from source (`cargo run -p solidcraft` builds no `solidcraft-cli`) or an app copied
+  out of its folder without it. Update SolidCraft, keep `solidcraft-cli` beside the app, or set
+  `SOLIDCRAFT_CLI` to the path of a `solidcraft-cli`, then connect again.
 - **A turn looks stalled.** Check the panel for a pending **Allow / Deny** approval card (unanswered approvals time out after four minutes). Press **Stop** (or **Esc** in the input) to cancel; an ACP agent that does not finish cancelling within five seconds is disconnected in the background while keeping completed changes undoable.
 - **You also need the agent's shell, git, or workspace file tools.** The in-app Assistant intentionally withholds file-system and terminal capabilities and isolates Claude Code to `solidcraft-app`. To let a coding agent combine CAD edits with repository files or scripts, connect it externally through the [MCP server](mcp.md).
 

@@ -66,12 +66,16 @@ impl std::fmt::Debug for Resize {
 
 /// Resolve a whole definition, including bodies displayed through an occurrence path.
 pub fn component_for_bodies(app: &SolveApp, bodies: &[String]) -> Option<u64> {
+    component_for_bodies_where(app, bodies, |doc, c| doc.parts.contains_key(&c))
+}
+
+pub(crate) fn component_for_bodies_where(app: &SolveApp, bodies: &[String], wanted: impl Fn(&Document, u64) -> bool) -> Option<u64> {
     let state = crate::open_meshing::session_world(&app.session);
     let mut component = None;
     for name in bodies {
         let body = state.bodies.iter().find(|b| b.name == *name)?;
         let id = app.session.doc.model_body_component(body);
-        if !app.session.doc.parts.contains_key(&id) || component.is_some_and(|c| c != id) {
+        if !wanted(&app.session.doc, id) || component.is_some_and(|c| c != id) {
             return None;
         }
         component = Some(id);
@@ -80,9 +84,14 @@ pub fn component_for_bodies(app: &SolveApp, bodies: &[String]) -> Option<u64> {
 }
 
 pub fn selected_component(app: &SolveApp) -> Option<u64> {
+    selected_component_where(app, |doc, c| doc.parts.contains_key(&c))
+}
+
+/// The one component the selection stands for, if `wanted` accepts it.
+pub fn selected_component_where(app: &SolveApp, wanted: impl Fn(&Document, u64) -> bool) -> Option<u64> {
     if !app.session.has_selection() {
         let [id] = app.tree.picked_components.as_slice() else { return None };
-        return app.session.doc.parts.contains_key(id).then_some(*id);
+        return wanted(&app.session.doc, *id).then_some(*id);
     }
     let mut bodies = Vec::new();
     let mut component = None;
@@ -92,7 +101,7 @@ pub fn selected_component(app: &SolveApp) -> Option<u64> {
             Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => bodies.push(body.clone()),
             Sel::Occurrence { path } => {
                 let id = app.session.occurrence_placement(path).ok()?.component;
-                if !app.session.doc.parts.contains_key(&id) || component.is_some_and(|c| c != id) {
+                if !wanted(&app.session.doc, id) || component.is_some_and(|c| c != id) {
                     return None;
                 }
                 component = Some(id);
@@ -101,7 +110,7 @@ pub fn selected_component(app: &SolveApp) -> Option<u64> {
         }
     }
     if !bodies.is_empty() {
-        let id = component_for_bodies(app, &bodies)?;
+        let id = component_for_bodies_where(app, &bodies, &wanted)?;
         if component.is_some_and(|c| c != id) {
             return None;
         }
@@ -129,6 +138,11 @@ impl Resize {
                 .ok()
                 .is_some_and(|d| row.get("d").and_then(Value::as_f64) == Some(d)),
             "bearing" => s == part.size.trim(),
+            // Sizes that are plain numbers, read as the engine reads them: `4.0` is the row `4`.
+            "wood_screw" => {
+                let number = |x: &str| x.trim().trim_start_matches(['d', 'D', 'Ø']).trim().parse::<f64>().ok();
+                number(&part.size).is_some_and(|v| number(s) == Some(v))
+            }
             _ => s.eq_ignore_ascii_case(&part.size),
         })?;
         let modeled = part.thread.as_deref() == Some("modeled");
@@ -154,11 +168,14 @@ impl Resize {
     fn lengths(&self) -> Option<Vec<f64>> {
         // A future library family may give each size its own lengths.
         let row = &self.family.sizes.get(self.size)?.1;
-        let mut lengths: Vec<f64> = match row.get("lengths").and_then(Value::as_array) {
+        let own = row.get("lengths").and_then(Value::as_array);
+        let mut lengths: Vec<f64> = match own {
             Some(values) => values.iter().filter_map(|v| v.as_f64().or_else(|| v.get("length").and_then(Value::as_f64))).collect(),
             None => self.family.lengths.clone()?,
         };
-        if let Some(current) = self.length {
+        // A size with its own lengths takes only those: a length carried over from another size
+        // (an M6 tee nut's 13.3 for an M8) is not one of them, and the list falls back to its first.
+        if let Some(current) = self.length.filter(|_| own.is_none() || self.size == self.original_size) {
             lengths.push(current);
         }
         lengths.retain(|l| l.is_finite() && *l > 0.0 && *l <= 2000.0);
@@ -253,7 +270,7 @@ pub fn commands(app: &SolveApp, k: &Resize) -> Result<Vec<(String, Value)>, Stri
 mod tests {
     use super::*;
     use crate::context_menu::{self, Target};
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Session;
     use solidcraft_engine::geom::MeshGeom;
 
@@ -477,7 +494,7 @@ mod tests {
         menu(&mut app, Target::Occurrence { path: vec![occurrence] });
         assert_eq!(editor(&app).component, id);
         assert!(component_for_bodies(&app, &["missing".into()]).is_none());
-        app.session.selection = vec![Sel::Body { name: body }, Sel::Plane { name: "XY".into() }];
+        app.session.selection = vec![Sel::Body { name: body }, Sel::Plane { name: "XY".into(), feature: None }];
         assert!(selected_component(&app).is_none());
         assert!(!context_menu::items(&app, &Target::Component { id: 0 }).iter().any(|i| i.id == "parts.resize"));
     }
@@ -507,6 +524,12 @@ mod tests {
             assert!(app.messages.iter().all(|m| !m.text.contains("must be an id or a name")));
         }
         app.session.selection.clear();
+        // Standard Parts looks the library over first, and Insert Part opens on the part picked
+        // there (`parts_gallery`).
+        app.start("parts.library");
+        assert!(app.parts_gallery.open, "the gallery, not the dialog, comes first");
+        app.parts_gallery.open = false;
+        app.parts_pick = Some(crate::parts_gallery::Pick { family: "hex_nut".into(), size: None, grade: None });
         app.start("parts.library");
         assert!(matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Part(_))));
 
@@ -575,10 +598,14 @@ mod tests {
             ("washer_gost", "M6", None),
             ("washer_large_gost", "M6", None),
             ("dowel_pin_gost", "6", Some(20.0)),
+            ("hex_nut_thin", "M6", None),
+            ("parallel_pin_unhardened", "2", Some(10.0)),
             ("hex_cap_screw_inch", "1/2-13 UNC", Some(2.0 * 25.4)),
             ("hex_nut_inch", "1/2-13 UNC", None),
             ("washer_sae", "1/2", None),
             ("washer_uss", "1/2", None),
+            ("wood_screw", "4", Some(30.0)),
+            ("tee_nut", "M6", Some(13.3)),
         ] {
             let (app, id) = part(family, size, length);
             let k = Resize::new(&app, id).unwrap();
@@ -587,6 +614,24 @@ mod tests {
             assert_eq!(k.length, length);
             assert!(commands(&app, &k).unwrap().is_empty(), "confirming unchanged values does not rebuild");
         }
+    }
+
+    /// A tee nut's heights are its size's own: an M6's 13.3 is not offered for an M8, whose
+    /// list falls back to its first height, which the engine takes.
+    #[test]
+    fn part_size_drops_a_height_the_new_tee_nut_size_does_not_have() {
+        let (mut app, id) = part("tee_nut", "M6", Some(13.3));
+        let mut k = Resize::new(&app, id).unwrap();
+        assert!(k.lengths().unwrap().contains(&13.3));
+        k.size = k.family.sizes.iter().position(|(s, _)| s == "M8").unwrap();
+        assert_eq!(k.lengths().unwrap(), [12.75, 16.75]);
+        k.length = k.lengths().unwrap().first().copied();
+        let commands = commands(&app, &k).unwrap();
+        assert_eq!((commands[0].1["size"].as_str(), commands[0].1["length"].as_f64()), (Some("M8"), Some(12.75)));
+        for (id, params) in commands {
+            app.run(&id, params).unwrap();
+        }
+        assert_eq!(app.session.doc.parts[&id].length, Some(12.75));
     }
 
     #[test]
@@ -609,6 +654,7 @@ mod tests {
             ("dowel_pin", "Ø6", "6", Some(20.0)),
             ("dowel_pin", "6.0", "6", Some(20.0)),
             ("bearing", " 608 ", "608", None),
+            ("wood_screw", "4.0", "4", Some(30.0)),
         ] {
             let (mut app, id) = part(family, size, length);
             let before = app.session.doc.clone();
@@ -620,7 +666,9 @@ mod tests {
             apply(&mut app);
             assert_eq!(app.session.doc, before);
             assert_eq!(app.session.undo.len(), undo);
-            assert_eq!(app.session.doc.parts[&id].size, size);
+            // A wood screw saves the table's spelling; the others keep the one asked for.
+            let saved = if family == "wood_screw" { canonical } else { size.trim() };
+            assert_eq!(app.session.doc.parts[&id].size, saved);
         }
     }
 

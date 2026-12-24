@@ -14,15 +14,17 @@ fn note(at: [f64; 2], cap_mm: Option<f64>) -> Note {
         at,
         content: Content(vec![Part::Text("ROUND".into())]),
         cap_mm,
+        wrap_mm: None,
         align: None,
         branches: Vec::new(),
         hardware: None,
+        format: false,
     }
 }
 
 /// `note` reading `text`, in the built-in font, in English.
 fn drawn(note: &Note, text: &str, tip: Option<Vec2>) -> OnPaper {
-    note_group(note, text, tip.as_slice(), LINE_MM, &PaperFonts::new("", "en", true))
+    note_group(note, text, tip.as_slice(), LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true))
 }
 
 fn runs(group: &Group) -> Vec<&TextRun> {
@@ -184,13 +186,15 @@ fn leaders_from_one_side_meet_at_its_landing() {
     let half = width("ROUND", TEXT_MM) / 2.0 + GAP_MM;
     let landing = LANDING_PER_LINE_WIDTH * LINE_MM;
     let tips = [Vec2::new(-40.0, -30.0), Vec2::new(-50.0, 10.0), Vec2::new(60.0, 25.0)];
-    let on = note_group(&note([0.0, 0.0], None), "ROUND", &tips, LINE_MM, &PaperFonts::new("", "en", true));
+    let on = note_group(&note([0.0, 0.0], None), "ROUND", &tips, LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true));
     let (lines, ends) = leaders_of(&on.group);
     assert_eq!(ends, tips);
     let knee = |side: f64| Vec2::new(side * (half + landing), 0.0);
     let text = |side: f64| Vec2::new(side * half, 0.0);
     // Each line starts at its arrowhead's base, an arrowhead's length from the tip towards the knee.
-    let solidcraft_geom::paper::annotate::Terminator::Arrow { length_mm: arrow, .. } = ARROW else { panic!("a dimension's arrowhead") };
+    let solidcraft_geom::paper::annotate::Terminator::Arrow { length_mm: arrow, .. } = crate::drawing_dimension_paper::ARROW else {
+        panic!("a dimension's arrowhead")
+    };
     let base = |tip: Vec2, to: Vec2| tip + (to - tip) * (arrow / tip.dist(to));
     let expected = [
         vec![base(tips[0], knee(-1.0)), knee(-1.0), text(-1.0)],
@@ -203,7 +207,7 @@ fn leaders_from_one_side_meet_at_its_landing() {
     }
     // The first from the left is too short to draw: the second draws the landing.
     let short = Vec2::new(-(half + landing + 0.1), 0.0);
-    let on = note_group(&note([0.0, 0.0], None), "ROUND", &[short, tips[0]], LINE_MM, &PaperFonts::new("", "en", true));
+    let on = note_group(&note([0.0, 0.0], None), "ROUND", &[short, tips[0]], LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true));
     let (lines, ends) = leaders_of(&on.group);
     assert_eq!((ends, on.why.as_deref()), (vec![tips[0]], Some("its leader ends too near its text to draw")));
     assert!(lines.len() == 1 && lines[0].len() == 3 && lines[0][2].dist(text(-1.0)) < 1e-9, "{lines:?}");
@@ -242,7 +246,7 @@ fn a_leader_too_short_for_its_arrowhead_is_left_out() {
 #[test]
 fn a_notes_layout_is_its_groups() {
     let tips = [Vec2::new(-40.0, -30.0), Vec2::new(-50.0, 10.0), Vec2::new(60.0, 25.0)];
-    let on = note_group(&note([0.0, 0.0], None), "ROUND", &tips, LINE_MM, &PaperFonts::new("", "en", true));
+    let on = note_group(&note([0.0, 0.0], None), "ROUND", &tips, LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true));
     let (lines, _) = leaders_of(&on.group);
     assert!(on.layout.lines.len() == 3 && on.layout.lines.iter().all(|(role, _)| *role == LineRole::Leader), "{:?}", on.layout);
     for (((_, leader), line), tip) in on.layout.lines.iter().zip(&lines).zip(tips) {
@@ -252,7 +256,7 @@ fn a_notes_layout_is_its_groups() {
     assert_eq!(on.layout.arrows, arrows);
 
     let fonts = PaperFonts::new("", "en", true);
-    let two = note_group(&note([20.0, 10.0], None), "ROUND\nedge", &[], LINE_MM, &fonts);
+    let two = note_group(&note([20.0, 10.0], None), "ROUND\nedge", &[], LINE_MM, EndStyle::default(), &fonts);
     let text = Text::set(Some("ROUND\nedge"), TEXT_MM, &fonts, &TextStyle::default());
     assert!(text.half.y > TEXT_MM, "two lines and a descender: {:?}", text.half);
     let [[a, b, c, d]] = two.layout.text_boxes[..] else { panic!("one box: {:?}", two.layout) };
@@ -278,6 +282,98 @@ fn hostile_places_never_panic() {
     assert!(runs(&empty.group).is_empty());
     let many: Vec<Vec2> = odd.iter().flat_map(|x| odd.map(|y| Vec2::new(*x, y))).collect();
     assert_eq!(drawn(&note([0.0, 0.0], None), "ROUND", None).group.kind, ObjectKind::Note);
-    let all = note_group(&note([0.0, 0.0], None), "ROUND", &many, LINE_MM, &PaperFonts::new("", "en", true));
+    let all = note_group(&note([0.0, 0.0], None), "ROUND", &many, LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true));
     assert_eq!(all.group.kind, ObjectKind::Note);
+}
+
+/// A hole table as one note: `lines` lines, each "H<i> X<x> Y<y> DIA 1 THRU".
+fn hole_table(lines: usize) -> String {
+    (0..lines).map(|i| format!("H{} X{} Y{} DIA 1 THRU", i + 1, 2 + 2 * (i % 20), 2 + 2 * (i / 20))).collect::<Vec<_>>().join("\n")
+}
+
+/// A long note is drawn, every line of it (B22): fifty lines, 1,078 characters, past a sketch text's
+/// 1,000, are fifty runs reading the fifty lines, with its leader, and nothing said against it.
+#[test]
+fn a_long_note_is_drawn_every_line() {
+    let text = hole_table(50);
+    assert!(text.chars().count() > solidcraft_sketch::MAX_TEXT_CHARS);
+    let on = drawn(&note([20.0, 260.0], Some(1.0)), &text, Some(Vec2::new(-40.0, 0.0)));
+    assert_eq!(on.why, None);
+    let read: Vec<&str> = runs(&on.group).iter().map(|run| run.text.as_str()).collect();
+    assert_eq!(read, text.split('\n').collect::<Vec<_>>());
+    assert!(leader_of(&on.group).is_some());
+}
+
+/// A note whose text can't be set draws nothing, not even its leader, and says why: the scene leaves
+/// it out rather than drawing a blank note (B22). Past what text on paper holds is one such text.
+#[test]
+fn a_note_whose_text_cant_be_set_draws_nothing_and_says_why() {
+    let text = "A".repeat(solidcraft_sketch::MAX_PAPER_TEXT_CHARS + 1);
+    let on = drawn(&note([20.0, 260.0], None), &text, Some(Vec2::new(-40.0, 0.0)));
+    assert!(on.group.items.is_empty(), "{:?}", on.group.items.len());
+    assert!(on.why.as_deref().is_some_and(|why| why.contains("a text on paper is at most 4096 characters")), "{:?}", on.why);
+}
+
+/// View label capital height follows the drawing standard: 5.0 mm for ISO (ISO 3098-2) and
+/// 6.0 mm for ASME (ASME Y14.2-2014 Table 1).
+#[test]
+fn view_label_cap_height_follows_drafting_standard() {
+    use solidcraft_geom::gdt::Standard;
+    let fonts = PaperFonts::new("", "en", true);
+    for (standard, want) in [(Standard::Iso1101_2017Iso5459_2024, 5.0), (Standard::AsmeY14_5_2018, 6.0)] {
+        let cap = label_cap_mm(standard);
+        assert!(close(cap, want), "{standard:?}: {cap}");
+        let (on, _) = label_group(4, "VIEW A", cap, &fonts);
+        let texts = runs(&on.group);
+        assert_eq!(texts.len(), 1);
+        let font = on.fonts.iter().find(|f| f.id == texts[0].font).unwrap();
+        let measured = f64::from(font.metrics.cap_height) * texts[0].scale;
+        assert!(close(measured, want), "{standard:?}: measured {measured}, want {want}");
+    }
+}
+
+/// The heights of `group`'s lines, top first, each with where its first run starts and how far its
+/// runs reach.
+fn lines_of(group: &Group) -> Vec<(f64, f64, f64)> {
+    let mut lines: Vec<(f64, f64, f64)> = Vec::new();
+    for run in runs(group) {
+        let (start, end) = (run.origin.x, run.origin.x + run.reach());
+        match lines.iter_mut().find(|line| close(line.0, run.origin.y)) {
+            Some(line) => (line.1, line.2) = (line.1.min(start), line.2.max(end)),
+            None => lines.push((run.origin.y, start, end)),
+        }
+    }
+    lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+    lines
+}
+
+/// A note with a wrap width breaks its lines between words to stand within it, each starting at its
+/// place for left, and its box is no wider than the width; without one, the same words stand on one
+/// line. Its own line breaks stay, and a word wider than the width stands on a line of its own
+/// (#25829).
+#[test]
+fn a_note_wraps_its_lines_to_its_width() {
+    let words = "BREAK ALL SHARP EDGES AND REMOVE BURRS";
+    let first = "BREAK ALL SHARP";
+    let wrap = width(first, TEXT_MM) + 0.5;
+    assert!(width(words, TEXT_MM) > 2.0 * wrap);
+    let one = drawn(&aligned([100.0, 60.0], HAlign::Left), words, None);
+    assert_eq!(lines_of(&one.group).len(), 1);
+    let wrapped = Note { wrap_mm: Some(wrap), ..aligned([100.0, 60.0], HAlign::Left) };
+    let on = drawn(&wrapped, words, None);
+    assert_eq!(on.why, None);
+    let lines = lines_of(&on.group);
+    assert!(lines.len() >= 3, "{lines:?}");
+    for (_, start, end) in &lines {
+        assert!(close(*start, 100.0), "{lines:?}");
+        assert!(end - start <= wrap + 1e-9, "{lines:?} wraps to {wrap}");
+    }
+    assert!(close(lines[0].2 - lines[0].1, width(first, TEXT_MM)), "{lines:?}: the first line is {first:?}");
+    let [corner, far, ..] = on.layout.text_boxes[0][..] else { panic!("{:?}", on.layout) };
+    assert!((far - corner).length() <= wrap + 1e-9, "{:?}", on.layout);
+    // A line break stays a line break, and a word wider than the width stands alone.
+    let narrow = Note { wrap_mm: Some(width("SHARP", TEXT_MM) + 0.5), ..aligned([100.0, 60.0], HAlign::Left) };
+    let lines = lines_of(&drawn(&narrow, "A\nDEBURRED EDGES", None).group);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[1].2 - lines[1].1 > width("SHARP", TEXT_MM) + 0.5, "{lines:?}: DEBURRED stands alone");
 }

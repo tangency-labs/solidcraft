@@ -26,6 +26,22 @@ fn ok<T, E: std::fmt::Debug>(r: std::result::Result<T, E>) -> T {
     }
 }
 
+/// wgpu creates an empty layout while opening a device. Older Intel Vulkan drivers crashed
+/// when its descriptor pool had no sizes (#10670, gfx-rs/wgpu#9845). Set WGPU_BACKEND=vulkan,
+/// VIEWPORT_TEST_GPU=hardware and VIEWPORT_TEST_REQUIRE_GPU=1 to require hardware Vulkan.
+#[test]
+fn a_headless_device_can_allocate_an_empty_bind_group() {
+    let (_, device, _queue) = match open_headless(test_env::policy()) {
+        Ok(opened) => opened,
+        Err(e) if test_env::skip_unless_required(test_env::required(), &e) => return,
+        Err(e) => panic!("{e}"),
+    };
+    let scopes = error_scopes(&device);
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[] });
+    let _group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &[] });
+    assert_eq!(caught(scopes), None);
+}
+
 /// Several scopes catch errors: running out of memory is reported in preference to the validation
 /// errors a refused buffer causes (#4791), and `buffer_init` pads like `create_buffer_init`.
 #[test]
@@ -130,7 +146,52 @@ fn the_hlsl_for_fxc_has_no_arrays_fxc_must_unroll_loops_for() {
     }
 }
 
-fn check_empty_tessellation(gpu: &TessGpu, plan: &TessPlan) {
+/// A display plan as a kernel other than solidcore could give one: owned surfaces read through
+/// [`DisplayPlan`], so these tests need no kernel crate.
+#[derive(Clone, Debug, Default)]
+struct Plan {
+    surfaces: Vec<Surface>,
+    faces: Vec<FacePlan>,
+}
+
+/// An owned surface of a [`Plan`].
+#[derive(Clone, Debug)]
+enum Surface {
+    Plane { origin: Vec3, du: Vec3, dv: Vec3 },
+    Nurbs { degree: [usize; 2], knots: [Vec<f64>; 2], count: [usize; 2], ctrl: Vec<[f64; 4]> },
+}
+
+impl Surface {
+    /// The unit square of the XY plane.
+    fn xy() -> Surface {
+        Surface::Plane { origin: Vec3::ZERO, du: Vec3::X, dv: Vec3::Y }
+    }
+}
+
+impl DisplayPlan for Plan {
+    fn surface_count(&self) -> usize {
+        self.surfaces.len()
+    }
+    fn surface(&self, i: usize) -> Option<PlanSurface<'_>> {
+        Some(match self.surfaces.get(i)? {
+            Surface::Plane { origin, du, dv } => PlanSurface::Plane { origin: *origin, du: *du, dv: *dv },
+            Surface::Nurbs { degree, knots, count, ctrl } => {
+                PlanSurface::Nurbs { degree: *degree, knots: [&knots[0], &knots[1]], count: *count, ctrl, closed: [false, false] }
+            }
+        })
+    }
+    fn faces(&self) -> &[FacePlan] {
+        &self.faces
+    }
+    fn edges(&self) -> &[Vec<Vec3>] {
+        &[]
+    }
+    fn edge_faces(&self) -> &[Vec<u32>] {
+        &[]
+    }
+}
+
+fn check_empty_tessellation(gpu: &TessGpu, plan: &Plan) {
     let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let evaluated = ok(gpu.evaluate(plan));
     assert!(evaluated.positions.is_empty());
@@ -154,42 +215,29 @@ fn check_empty_tessellation(gpu: &TessGpu, plan: &TessPlan) {
 #[test]
 fn tessellation_without_vertices_does_not_dispatch() {
     let Some(gpu) = gpu() else { return };
-    let plan = TessPlan {
-        surfaces: vec![EvalSurface::Plane {
-            origin: solidcore_tess::vec3(Vec3::ZERO),
-            du: solidcore_tess::vec3(Vec3::X),
-            dv: solidcore_tess::vec3(Vec3::Y),
-        }],
-        faces: vec![solidcore_tess::FacePlan { surface: Some(0), ..Default::default() }],
-        ..Default::default()
-    };
+    let plan = Plan { surfaces: vec![Surface::xy()], faces: vec![FacePlan { surface: Some(0), ..Default::default() }] };
     check_empty_tessellation(&gpu, &plan);
 }
 
 #[test]
 fn tessellation_without_surfaces_does_not_dispatch() {
     let Some(gpu) = gpu() else { return };
-    check_empty_tessellation(&gpu, &TessPlan::default());
+    check_empty_tessellation(&gpu, &Plan::default());
 }
 
 #[test]
 fn a_regular_nurbs_patch_keeps_its_normal_with_nearly_parallel_tangents() {
     let Some(gpu) = gpu() else { return };
-    let mut plan = TessPlan::default();
+    let mut plan = Plan::default();
     for rise in [5e-7, 1e-24] {
         let surface = plan.surfaces.len() as u32;
-        plan.surfaces.push(EvalSurface::nurbs(
-            [1, 1],
-            [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]],
-            [2, 2],
-            vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, rise, 1.0], [2.0, 0.0, rise, 1.0]],
-        ));
-        plan.faces.push(solidcore_tess::FacePlan {
-            face: surface,
-            surface: Some(surface),
-            uv: vec![[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]],
-            ..Default::default()
+        plan.surfaces.push(Surface::Nurbs {
+            degree: [1, 1],
+            knots: [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]],
+            count: [2, 2],
+            ctrl: vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, rise, 1.0], [2.0, 0.0, rise, 1.0]],
         });
+        plan.faces.push(FacePlan { face: surface, surface: Some(surface), uv: vec![[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]], ..Default::default() });
     }
     let mesh = ok(gpu.evaluate(&plan));
     assert_eq!(mesh.normals.len(), 6);
@@ -201,16 +249,16 @@ fn a_regular_nurbs_patch_keeps_its_normal_with_nearly_parallel_tangents() {
 #[test]
 fn a_regular_boundary_normal_survives_large_inward_spacing() {
     let Some(gpu) = gpu() else { return };
-    let mut plan = TessPlan::default();
+    let mut plan = Plan::default();
     for offset in [0.0, 1e6] {
         let id = plan.surfaces.len() as u32;
-        plan.surfaces.push(EvalSurface::nurbs(
-            [1, 1],
-            [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]],
-            [2, 2],
-            vec![[offset, 0.0, 0.0, 1.0], [offset + 1.0, 0.0, 0.0, 1.0], [offset, 1.0, 0.0, 1.0], [offset + 1.0, 1.0, 1e6, 1.0]],
-        ));
-        plan.faces.push(solidcore_tess::FacePlan { face: id, surface: Some(id), uv: vec![[0.0, 0.0]], ..Default::default() });
+        plan.surfaces.push(Surface::Nurbs {
+            degree: [1, 1],
+            knots: [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]],
+            count: [2, 2],
+            ctrl: vec![[offset, 0.0, 0.0, 1.0], [offset + 1.0, 0.0, 0.0, 1.0], [offset, 1.0, 0.0, 1.0], [offset + 1.0, 1.0, 1e6, 1.0]],
+        });
+        plan.faces.push(FacePlan { face: id, surface: Some(id), uv: vec![[0.0, 0.0]], ..Default::default() });
     }
     let mesh = ok(gpu.evaluate(&plan));
     assert_eq!(mesh.normals.len(), 2);
@@ -221,22 +269,14 @@ fn a_regular_boundary_normal_survives_large_inward_spacing() {
 
 #[test]
 fn plan_validation_matches_the_packing_refusals() {
-    let plan = TessPlan {
-        surfaces: vec![EvalSurface::Plane {
-            origin: solidcore_tess::vec3(Vec3::ZERO),
-            du: solidcore_tess::vec3(Vec3::X),
-            dv: solidcore_tess::vec3(Vec3::Y),
-        }],
-        faces: vec![solidcore_tess::FacePlan { face: 7, surface: Some(0), ..Default::default() }],
-        ..Default::default()
-    };
+    let plan = Plan { surfaces: vec![Surface::xy()], faces: vec![FacePlan { face: 7, surface: Some(0), ..Default::default() }] };
     assert!(validate_plan(&plan).is_ok());
     assert!(PackedPlans::of(&[&plan]).is_ok());
     for reason in ["pole", "fixed", "missing surface"] {
         let mut refused = plan.clone();
         let face = &mut refused.faces[0];
         match reason {
-            "pole" => face.poles.push(solidcore_tess::PoleNode { node: 0, rule: solidcore_tess::PoleRule::Averaged }),
+            "pole" => face.poles.push(cad_mesh::PoleNode { node: 0, rule: cad_mesh::PoleRule::Averaged }),
             "fixed" => face.surface = None,
             _ => face.surface = Some(1),
         }
@@ -279,4 +319,19 @@ fn the_window_device_request_fits_the_adapter_and_opens() {
         assert_eq!(depth, wgpu::TextureFormat::Depth32FloatStencil8);
         assert!(view::reversed_depth(Some(depth)));
     }
+}
+
+/// Metal's slope-scaled depth bias is weaker than the other backends' (an edge on a face turned
+/// 60° lost half its width on an Apple GPU), so a Metal pipeline takes twice the slope; the
+/// others, and the bias's constant steps and clamp, stay as written.
+#[test]
+fn a_metal_pipeline_takes_twice_the_slope_scale_and_no_other_backend_does() {
+    let bias = view::FACE_BIAS;
+    for backend in [wgpu::Backend::Vulkan, wgpu::Backend::Dx12, wgpu::Backend::Gl, wgpu::Backend::BrowserWebGpu, wgpu::Backend::Noop] {
+        let same = view::with_slope_gain(bias, view::slope_gain(backend));
+        assert_eq!((same.constant, same.slope_scale, same.clamp), (bias.constant, bias.slope_scale, bias.clamp), "{backend:?}");
+    }
+    let metal = view::with_slope_gain(bias, view::slope_gain(wgpu::Backend::Metal));
+    assert_eq!(metal.slope_scale, 2.0 * bias.slope_scale);
+    assert_eq!((metal.constant, metal.clamp), (bias.constant, bias.clamp));
 }
