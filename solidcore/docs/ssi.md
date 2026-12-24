@@ -637,13 +637,15 @@ segment of the cylinder's circle, s / (1 − s) is a ratio of affine functions o
 rational curve of degree p on the cylinder has a rational parameter s(t) of degree p and an axial
 height that is a polynomial over its weight. `surface_drop_lib/cylinder_section.rs` builds it in the
 curve's own parameter with twice its degree (WR-680); a curve it does not apply to is traced.
-On a cone the same ratio holds for the point scaled about the axis to the circle's radius
-(tangency-labs/solidcraft#34987). The scale ρ is affine in the height, so the ratio's terms are linear in
-(x, y, ρ), ρ cancels, and the degrees are the cylinder's. The angle comes from the point itself and
-stays exact however near the apex the section passes: the traced fit of a section 2e-5 below an
-apex was up to 3e-4 off, several times the section's width, since a whole turn there fits within
-the drop tolerance. A curve through the apex has no angle there and is traced. On a
-plane every curve's UV image is the same curve in the plane's frame.
+On a cone the same ratio holds for the point scaled about the axis to the circle's radius. The scale
+ρ is affine in the height, so the ratio's terms are linear in (x, y, ρ), ρ cancels, and the degrees
+are the cylinder's. The angle comes from the point itself, however near the apex the section passes:
+the traced fit of a section 2e-5 below an apex was up to 3e-4 off, several times the section's
+width, since a whole turn there fits within the drop tolerance. A curve through the apex has no
+angle there and is traced. A piece that ends within 1e-6 of a joint of the circle's segments runs on
+past it on its own segment's extension; there the UV curve is off by up to the square of that way
+over the radius, never by more than 1e-6 or the drop tolerance. On a plane every curve's UV image is
+the same curve in the plane's frame.
 Other exact pcurves (sphere, torus sections) are open work.
 
 **Where a closed section starts.** The start of a closed section is a vertex of the result that
@@ -807,7 +809,7 @@ boolean's side.
 | [#2538](https://github.com/tangency-labs/solidcore/issues/2538) | a notch cylinder along a slanted box edge fails (1001, #36) |
 
 **Work that has no issue yet**, to be filed before it is claimed: a certified bound for general
-intersection curves (§6.1); exact pcurves for sphere, cone and torus sections; the merge of the two
+intersection curves (§6.1); exact pcurves for sphere and torus sections; the merge of the two
 implementations ([layers.md](layers.md) §2, step 4 of its order).
 
 ## 10. If you're stuck

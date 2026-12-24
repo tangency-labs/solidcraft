@@ -80,6 +80,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::srf_basic::{WEIGHT_MAX, WEIGHT_MIN};
+use crate::query::tangent_edge::bernstein_roots;
 use crate::surface::cone::Cone;
 use crate::surface::surface::{Surface, SurfaceKind};
 
@@ -94,6 +95,11 @@ pub const MAX_HALVINGS: usize = 8;
 /// Samples per piece of the curve at which a crossing of a segment joint is looked for.
 const CROSSING_SAMPLES: usize = 32;
 
+/// The most halvings, one after another and in all, that isolate the crossings of a joint in a
+/// piece: two crossings `2^-20` of the piece apart are told apart.
+const ISOLATION_DEPTH: u32 = 20;
+const ISOLATION_WORK: usize = 256;
+
 /// Samples per piece at which the UV curve is checked against the curve.
 const CHECK_SAMPLES: usize = 8;
 
@@ -107,6 +113,8 @@ const BISECTIONS: usize = 80;
 /// span of the curve whose control points all lie within it of each other is a pole the
 /// check reports, so a joint crossing that close to another break is no break (#2427).
 const POLE: f64 = ZONE_TOL_3D / 10.0;
+
+const OP: &str = "intersect::surface_drop_lib::cylinder_section::exact_uv_curve";
 
 /// A homogeneous point `(w x, w y, w z, w)`.
 type H4 = [f64; 4];
@@ -467,7 +475,8 @@ impl Section {
 
     /// The parameters `t` in `(a, b)` where the curve's Bezier piece over `[a, b]`
     /// (local homogeneous control points `xyw`, see [`Section::local`]) crosses the ray
-    /// from the axis through a joint.
+    /// from the axis through a joint; `None` where they cannot be told apart (the curve touches
+    /// a joint's ray without crossing it, or crosses it twice in one place).
     fn crossings(&self, xyw: &[[f64; 3]], a: f64, b: f64) -> Option<Vec<f64>> {
         let mut out = Vec::new();
         for &[jx, jy] in &self.joints {
@@ -475,6 +484,7 @@ impl Section {
             let along: Vec<f64> = xyw.iter().map(|&[x, y, _]| jx * x + jy * y).collect();
             let at = |s: usize| s as f64 / CROSSING_SAMPLES as f64;
             let mut prev = casteljau(&across, 0.0)?;
+            let mut roots = Vec::new();
             for m in 1..=CROSSING_SAMPLES {
                 let f = casteljau(&across, at(m))?;
                 let root = if prev == 0.0 {
@@ -507,8 +517,22 @@ impl Section {
                     None
                 };
                 prev = f;
-                let Some(s) = root else { continue };
-                if s > CROSSING_END && s < 1.0 - CROSSING_END && casteljau(&along, s)? > 0.0 {
+                roots.extend(root);
+            }
+            // two crossings between two samples: the roots isolated by the coefficients' signs
+            let mut isolated = Vec::new();
+            let mut work = ISOLATION_WORK;
+            if !bernstein_roots(&across, 0.0, 1.0, ISOLATION_DEPTH, &mut work, &mut isolated) {
+                return None;
+            }
+            let inside = |s: &f64| *s > CROSSING_END && *s < 1.0 - CROSSING_END;
+            roots.retain(inside);
+            isolated.retain(inside);
+            if isolated.len() != roots.len() {
+                roots = isolated;
+            }
+            for s in roots {
+                if casteljau(&along, s)? > 0.0 {
                     out.push(a + s * (b - a));
                 }
             }
@@ -683,6 +707,8 @@ fn pieces(section: &Section, nurb: &NurbCurve, interval: &Extent1d) -> Option<Ve
         breaks.push(b);
     }
 
+    passed.sort_by(f64::total_cmp);
+
     // the pieces, halved where a weight is not positive (in order: the left half first)
     let mut todo: Vec<([f64; 2], usize)> = breaks
         .windows(2)
@@ -700,7 +726,9 @@ fn pieces(section: &Section, nurb: &NurbCurve, interval: &Extent1d) -> Option<Ve
                 t: [a, b],
                 segment,
                 ctrl,
-                past_joint: passed.iter().any(|&c| a < c && c < b),
+                past_joint: passed
+                    .get(passed.partition_point(|&c| c <= a))
+                    .is_some_and(|&c| c < b),
             });
         } else if halvings < MAX_HALVINGS {
             let m = 0.5 * (a + b);
@@ -838,7 +866,7 @@ fn join(pieces: &[Piece], uv_domain: &Extent2d, uv_tol: f64) -> Result<Option<Uv
 /// # Errors
 ///
 /// [`SolidError::InvalidInput`] for a NaN UV domain bound at an endpoint to be clamped;
-/// [`SolidError::Unported`] from the evaluations.
+/// [`SolidError::Unported`] from the evaluations; a cancellation.
 pub(crate) fn exact_uv_curve(
     k: &Kernel,
     surface: &Surface,
@@ -888,7 +916,10 @@ pub(crate) fn exact_uv_curve(
     let mut worst_past_joint = 0.0_f64;
     let mut size = section.radius;
     let mut before = false;
+    // (past a joint the gap grows with the way from it, and the next piece's shrinks from its
+    // start on, so each is greatest at a piece's end, which is a sample)
     for piece in &pieces {
+        k.check_cancelled(OP)?;
         let [a, b] = piece.t;
         let past_joint = piece.past_joint || before;
         before = piece.past_joint;
@@ -921,7 +952,10 @@ pub(crate) fn exact_uv_curve(
         }
     }
     let round_off = ON_SURFACE_REL * (1.0 + size);
-    if worst > round_off || worst_past_joint > round_off.max(POLE.min(drop_tol)) {
+    if worst > round_off
+        || worst_past_joint > round_off.max(POLE)
+        || worst.max(worst_past_joint) > drop_tol
+    {
         return Ok(None);
     }
     Ok(Some(uv_curve))
@@ -1223,6 +1257,28 @@ mod tests {
                 assert!((turn - period).abs() < 1e-7 * period, "{label}: {turn}");
             }
         }
+    }
+
+    /// A curve that crosses a joint's ray and comes back between two samples, at 0.01 and 0.02
+    /// of its piece, is cut at both crossings; one that only touches the ray is traced.
+    #[test]
+    fn two_crossings_between_two_samples_are_both_found() {
+        let k = Kernel::default();
+        let (s, _) = cylinder(&k);
+        let SurfaceKind::Cone(cone) = s.kind() else {
+            panic!("no cylinder");
+        };
+        let section = Section::of(cone).unwrap();
+        // x = R and y = (t - p) (t - q), whose Bernstein coefficients are below
+        let crossings = |p: f64, q: f64| {
+            let y = [p * q, p * q - 0.5 * (p + q), (1.0 - p) * (1.0 - q)];
+            section.crossings(&y.map(|y| [R, y, 1.0]), 0.0, 1.0)
+        };
+        let two = crossings(0.01, 0.02).unwrap();
+        assert_eq!(two.len(), 2, "{two:?}");
+        assert!((two[0] - 0.01).abs() < 1e-12 && (two[1] - 0.02).abs() < 1e-12);
+        assert_eq!(crossings(0.01, 0.51).unwrap().len(), 2);
+        assert_eq!(crossings(0.3, 0.3), None);
     }
 
     /// A section through the apex has no angle there, and one that crosses the seam has two
