@@ -33,10 +33,11 @@
 //! standing), that edge leads to it.
 //!
 //! **Where that piece is wall already**, it is no part of the outline and leaving it out loses
-//! nothing: it can lie past the inset of a side on the body's outside, or inside another hole
-//! grown by `d`, or in several of these together ([`covered`]). Only straight sides of the
-//! pocket, and outside sides and whole round holes as covers, are judged; anything else stays
-//! refused.
+//! nothing: its arc can lie past the inset of a side on the body's outside, within `d` of a flat
+//! side, or inside a round hole grown by `d`, or in several of these together ([`covered`]). Nor
+//! is it lost where a part of the arc that nothing holds ends where the hole meets another wall
+//! in an edge: the offset reaches it from there. Only past a straight side of the pocket is this
+//! judged; anything else stays refused.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
@@ -211,22 +212,86 @@ impl Section {
     }
 }
 
-/// Whether every point of the part of the disc of radius `r` about `at` with `n . x <= c` lies in
-/// one of `covers`, which are insets of sides and holes ([`Section::past`]), alone or together.
-/// What no cover holds would be bounded by pieces of that part's arc, of its side along the line
-/// and of the covers' own lines and circles, so each such piece has to lie more than `tol` inside
-/// a cover.
-fn covered(at: P2, r: f64, n: P2, c: f64, covers: &[Section], tol: f64) -> bool {
+/// Whether the shell loses nothing by leaving out the piece of the hole's circle (radius `r`
+/// about `at`) beyond the line `n . x = c`, on the side `n . x <= c`. Each of `covers` is a
+/// convex region of wall, the points past all its sections ([`Section::past`]).
+///
+/// The arc is cut at every line and circle of the covers. A run of it that no cover holds has
+/// to end at one of `leads`, where the offset builds the hole's wall from another wall. With no
+/// such run, the whole piece between the arc and the line has to be held, alone or together:
+/// what no cover holds would be bounded by pieces of the arc, of the line and of the covers' own
+/// lines and circles, so each such piece has to lie more than `tol` inside a cover.
+fn covered(at: P2, r: f64, n: P2, c: f64, covers: &[Vec<Section>], leads: &[P2], tol: f64) -> bool {
     let arc = Section::Circle { at, r, out: -1.0 };
     let chord = Section::Line { n, c };
-    if arc.crossings(chord).is_none() {
+    let Some([end, _]) = arc.crossings(chord) else {
         return false;
-    }
+    };
+    let holds = |m: P2| {
+        covers
+            .iter()
+            .any(|cover| cover.iter().all(|s| s.past(m) > tol))
+    };
     let curves: Vec<Section> = [arc, chord]
         .into_iter()
-        .chain(covers.iter().copied())
+        .chain(covers.iter().flatten().copied())
         .collect();
-    curves.iter().enumerate().all(|(i, &curve)| {
+
+    // angles along the piece, from one of its ends on the line: it is even about `-n`
+    let mid = det::atan2(-n[1], -n[0]);
+    let from_mid = |x: P2| {
+        let turn = det::atan2(x[1] - at[1], x[0] - at[0]) - mid;
+        if turn > PI {
+            turn - 2.0 * PI
+        } else if turn < -PI {
+            turn + 2.0 * PI
+        } else {
+            turn
+        }
+    };
+    let half = from_mid(end).abs();
+    let on_arc = |along: f64| {
+        let (sin, cos) = det::sin_cos(mid - half + along);
+        [at[0] + r * cos, at[1] + r * sin]
+    };
+    let led = |along: f64| {
+        let x = on_arc(along);
+        leads.iter().any(|&lead| {
+            let apart = sub(x, lead);
+            dot(apart, apart).sqrt() <= tol
+        })
+    };
+    let mut cuts: Vec<f64> = curves
+        .iter()
+        .filter_map(|&s| arc.crossings(s))
+        .flatten()
+        .filter(|x| x[0].is_finite() && x[1].is_finite())
+        .map(|x| from_mid(x) + half)
+        .filter(|&along| along > 0.0 && along < 2.0 * half)
+        .chain([0.0, 2.0 * half])
+        .collect();
+    cuts.sort_by(f64::total_cmp);
+
+    // the run that nothing holds, from its start to as far as it has got
+    let mut run: Option<[f64; 2]> = None;
+    let mut open = false;
+    for (&a, &b) in cuts.iter().zip(cuts.iter().skip(1)) {
+        if (b - a) * r <= tol {
+            continue;
+        }
+        if holds(on_arc(0.5 * (a + b))) {
+            if run.take().is_some_and(|[from, to]| !led(from) && !led(to)) {
+                return false;
+            }
+        } else {
+            open = true;
+            run = Some([run.map_or(a, |[from, _]| from), b]);
+        }
+    }
+    if run.is_some_and(|[from, to]| !led(from) && !led(to)) {
+        return false;
+    }
+    open || curves.iter().enumerate().all(|(i, &curve)| {
         curve.middles(&curves).into_iter().all(|m| {
             let apart = sub(m, at);
             let far = dot(apart, apart).sqrt();
@@ -236,11 +301,7 @@ fn covered(at: P2, r: f64, n: P2, c: f64, covers: &[Section], tol: f64) -> bool 
                 1 => far <= r + tol,
                 _ => far < r - tol && dot(n, m) < c - tol,
             };
-            !bounds
-                || covers
-                    .iter()
-                    .enumerate()
-                    .any(|(j, cover)| j + 2 != i && cover.past(m) > tol)
+            !bounds || holds(m)
         })
     })
 }
@@ -556,8 +617,8 @@ fn across(
 /// past, some of `p` left at the inset `d` (the module notes); `None` where there is none. A
 /// hole that already meets that side has an edge with it, and its wall is trimmed there: an edge
 /// of the piece of its wall across `p`, or of another piece on the same cylinder. Nor is there
-/// one where the piece of the hole's circle past a straight side is wall already (the module
-/// notes); the faces of `unmoved` are the openings, which are wall of nothing.
+/// one where the piece of the hole's circle past a straight side is wall already, or reached
+/// from another wall the hole meets (the module notes); the faces of `unmoved` are the openings, which are wall of nothing.
 ///
 /// # Errors
 ///
@@ -612,7 +673,8 @@ pub(super) fn cut_open(
         return Ok(Some(side));
     };
     let end = along.dot(v) * length;
-    let covers = Covers {
+    let reach = [end.min(0.0), end.max(0.0)];
+    let walls = Walls {
         k,
         b,
         of: &of,
@@ -620,13 +682,17 @@ pub(super) fn cut_open(
         origin,
         slack,
         unmoved,
-    }
-    .walls(hole, d, base, [end.min(0.0), end.max(0.0)])?;
-    Ok((!covered(at, r, n, c, &covers, tol)).then_some(side))
+        base,
+        reach,
+    };
+    let covers = walls.covers(hole, d, at, r)?;
+    let leads = walls.leads(hole, d, parallel)?;
+    Ok((!covered(at, r, n, c, &covers, &leads, tol)).then_some(side))
 }
 
-/// What it takes to read the walls that may hold a piece of a hole's circle.
-struct Covers<'a, F> {
+/// What it takes to read the walls round a piece of a hole's circle, over the heights `reach`
+/// above `base`.
+struct Walls<'a, F> {
     k: &'a Kernel,
     b: &'a Brep,
     of: &'a F,
@@ -634,13 +700,20 @@ struct Covers<'a, F> {
     origin: Point3,
     slack: f64,
     unmoved: &'a [FaceId],
+    base: Point3,
+    reach: [f64; 2],
 }
 
-impl<F: Fn(FaceId) -> Result<Option<Section>>> Covers<'_, F> {
-    /// The insets by `d` of the sides on the body's outside and of its round holes other than
-    /// `own`: what lies past one of them is wall whatever else the part has. A hole counts only
-    /// where it is round all the way from the height `reach[0]` to `reach[1]` above `base`.
-    fn walls(&self, own: Section, d: f64, base: Point3, reach: [f64; 2]) -> Result<Vec<Section>> {
+impl<F: Fn(FaceId) -> Result<Option<Section>>> Walls<'_, F> {
+    fn flat(&self, q: Point3) -> P2 {
+        let [x, y, _] = self.axes;
+        [(q - self.origin).dot(x), (q - self.origin).dot(y)]
+    }
+
+    /// The regions that are wall once inset by `d`, of those that reach the disc of radius `r`
+    /// about `at`: what lies past a side on the body's outside or in a round hole other than
+    /// `own`, grown, and what is within `d` of a flat side.
+    fn covers(&self, own: Section, d: f64, at: P2, r: f64) -> Result<Vec<Vec<Section>>> {
         let tol = self.b.tolerance();
         let faces: Vec<FaceId> = self.b.faces().ids().collect();
         let mut sections = Vec::new();
@@ -661,12 +734,15 @@ impl<F: Fn(FaceId) -> Result<Option<Section>>> Covers<'_, F> {
             }
         }
         let mut points = Vec::new();
-        for v in self.b.vertices().ids() {
-            let w = vertex::point(self.b, v)? - self.origin;
-            let [x, y, _] = self.axes;
-            points.push([w.dot(x), w.dot(y)]);
+        for id in self.b.vertices().ids() {
+            points.push(self.flat(vertex::point(self.b, id)?));
         }
-        let mut found: Vec<Section> = Vec::new();
+        let mut found = Vec::new();
+        let mut add = |cover: Vec<Section>| {
+            if cover.iter().all(|s| s.past(at) > -r) {
+                found.push(cover);
+            }
+        };
         for &(f, s) in &sections {
             let open = sections
                 .iter()
@@ -674,47 +750,80 @@ impl<F: Fn(FaceId) -> Result<Option<Section>>> Covers<'_, F> {
             if open || s.same(own, tol, self.slack) {
                 continue;
             }
-            let wall = match s {
+            match s {
                 Section::Line { n, c } => {
-                    prismatic
+                    let outside = prismatic
                         && points.iter().all(|&p| dot(n, p) <= c + tol)
                         && sections.iter().all(|&(_, t)| match t {
                             Section::Line { .. } => true,
                             Section::Circle { at, r, .. } => dot(n, at) + r <= c + tol,
-                        })
+                        });
+                    if outside {
+                        add(vec![Section::Line { n, c: c - d }]);
+                    }
+                    // within `d` of the face on either side, over its own width
+                    if let Some(ends) = self.ends(f, s)? {
+                        let t = [-n[1], n[0]];
+                        let low = ends
+                            .iter()
+                            .map(|&q| dot(t, q))
+                            .fold(f64::INFINITY, f64::min);
+                        let high = ends
+                            .iter()
+                            .map(|&q| dot(t, q))
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        let between = ends.iter().any(|&q| {
+                            let u = dot(t, q);
+                            u > low + tol && u < high - tol
+                        });
+                        if high - low > tol && !between {
+                            add(vec![
+                                Section::Line { n, c: c - d },
+                                Section::Line {
+                                    n: n.map(|v| -v),
+                                    c: -(c + d),
+                                },
+                                Section::Line { n: t, c: low },
+                                Section::Line {
+                                    n: t.map(|v| -v),
+                                    c: -high,
+                                },
+                            ]);
+                        }
+                    }
                 }
-                // a post standing in the hole would have a vertex inside the circle
-                Section::Circle { at, r, out } => {
-                    out < 0.0
+                Section::Circle {
+                    at: centre,
+                    r: radius,
+                    out,
+                } => {
+                    // a post standing in the hole would have a vertex inside the circle
+                    let empty = out < 0.0
                         && points.iter().all(|&p| {
-                            let apart = sub(p, at);
-                            dot(apart, apart).sqrt() >= r - tol
-                        })
-                        && self.round_through(f, s, base, reach)?
+                            let apart = sub(p, centre);
+                            dot(apart, apart).sqrt() >= radius - tol
+                        });
+                    if empty && self.ends(f, s)?.is_some_and(|ends| ends.is_empty()) {
+                        if let Some(grown) = s.inset(d, tol) {
+                            add(vec![grown]);
+                        }
+                    }
                 }
-            };
-            let Some(inset) = s.inset(d, tol).filter(|_| wall) else {
-                continue;
-            };
-            if !found.iter().any(|&t| t.same(inset, tol, self.slack)) {
-                found.push(inset);
             }
         }
         Ok(found)
     }
 
-    /// Whether the cylinder of face `f` is whole from the height `reach[0]` to `reach[1]` above
-    /// `base`: its faces end only at planes across `v`, so they go all the way round.
-    fn round_through(
-        &self,
-        f: FaceId,
-        wall: Section,
-        base: Point3,
-        reach: [f64; 2],
-    ) -> Result<bool> {
+    /// The points of the edges along `v` where the wall of face `f`, of section `wall`, ends
+    /// sideways; none for a cylinder that goes all the way round. `None` where it does not stand
+    /// whole over the heights `reach`: each other edge has to lie on a plane across `v`, at or
+    /// beyond one of them.
+    fn ends(&self, f: FaceId, wall: Section) -> Result<Option<Vec<P2>>> {
         let (b, tol) = (self.b, self.b.tolerance());
         let [_, _, v] = self.axes;
+        let [from, to] = self.reach;
         let mut faces = vec![f];
+        let mut ends = Vec::new();
         let [mut low, mut high] = [f64::INFINITY, f64::NEG_INFINITY];
         let mut at = 0;
         while let Some(&face) = faces.get(at) {
@@ -724,7 +833,7 @@ impl<F: Fn(FaceId) -> Result<Option<Section>>> Covers<'_, F> {
             for e in face_edges(b, face)? {
                 let on = edge::faces(b, e, None)?;
                 if on.len() > 2 {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let Some(&other) = on.iter().find(|&&g| g != face) else {
                     continue;
@@ -741,15 +850,87 @@ impl<F: Fn(FaceId) -> Result<Option<Section>>> Covers<'_, F> {
                     Some(AnalyticSupport::Plane { placement, .. })
                         if placement.z_axis().cross(v).length() <= self.slack =>
                     {
-                        let height = (placement.origin() - base).dot(v);
+                        let height = (placement.origin() - self.base).dot(v);
+                        if height > from + tol && height < to - tol {
+                            return Ok(None);
+                        }
                         low = low.min(height);
                         high = high.max(height);
                     }
-                    _ => return Ok(false),
+                    _ => match ruling(b, e)? {
+                        Some((q, along, _)) if along.cross(v).length() <= self.slack => {
+                            ends.push(self.flat(q));
+                        }
+                        _ => return Ok(None),
+                    },
                 }
             }
         }
-        Ok(low <= reach[0] + tol && high >= reach[1] - tol)
+        Ok((low <= from + tol && high >= to - tol).then_some(ends))
+    }
+
+    /// The points where the offset of the hole `own` meets another moved wall it has an edge
+    /// with, on any piece of its wall, the edges at that point reaching over `reach`.
+    fn leads(&self, own: Section, d: f64, parallel: f64) -> Result<Vec<P2>> {
+        let (b, tol) = (self.b, self.b.tolerance());
+        let [_, _, v] = self.axes;
+        let Some(grown) = own.inset(d, tol) else {
+            return Ok(Vec::new());
+        };
+        let mut met: Vec<(P2, [f64; 2])> = Vec::new();
+        for f in b.faces().ids() {
+            self.k
+                .check_cancelled("offset::offset_executive::short_wall")?;
+            if !(self.of)(f)?.is_some_and(|s| s.same(own, tol, self.slack)) {
+                continue;
+            }
+            for e in face_edges(b, f)? {
+                let Some((q, along, length)) = ruling(b, e)? else {
+                    continue;
+                };
+                if along.cross(v).length() > self.slack {
+                    continue;
+                }
+                let on = edge::faces(b, e, None)?;
+                let Some(&other) = on.iter().find(|&&g| g != f) else {
+                    continue;
+                };
+                let Some(wall) = (self.of)(other)? else {
+                    continue;
+                };
+                if wall.same(own, tol, self.slack) || self.unmoved.contains(&other) {
+                    continue;
+                }
+                let x = self.flat(q);
+                let turn = cross(own.normal(x), wall.normal(x));
+                if turn.is_nan() || turn.abs() <= parallel {
+                    continue;
+                }
+                let Some(m) = wall.inset(d, tol).and_then(|w| grown.meet(w, turn)) else {
+                    continue;
+                };
+                let start = (q - self.base).dot(v);
+                let end = start + along.dot(v) * length;
+                met.push((m, [start.min(end), start.max(end)]));
+            }
+        }
+        met.sort_by(|a, c| a.1[0].total_cmp(&c.1[0]));
+        let [from, to] = self.reach;
+        Ok(met
+            .iter()
+            .filter(|&&(m, _)| {
+                let reached = met.iter().fold(from, |reached, &(other, [start, end])| {
+                    let apart = sub(m, other);
+                    if dot(apart, apart).sqrt() <= tol && start <= reached + tol {
+                        reached.max(end)
+                    } else {
+                        reached
+                    }
+                });
+                reached >= to - tol
+            })
+            .map(|&(m, _)| m)
+            .collect())
     }
 }
 
@@ -993,22 +1174,33 @@ mod tests {
     /// only where y < -1.418. A side whose wall is y <= -0.5 holds the bottom alone.
     #[test]
     fn a_piece_of_a_hole_is_covered_by_two_walls_together() {
-        let disc = |x: f64| Section::Circle {
-            at: [x, -0.3],
-            r: 1.5,
-            out: -1.0,
+        let disc = |x: f64| {
+            vec![Section::Circle {
+                at: [x, -0.3],
+                r: 1.5,
+                out: -1.0,
+            }]
         };
-        let part = |covers: &[Section]| covered([0.0, 1.0], 2.0, [0.0, 1.0], 0.0, covers, 1e-6);
-        assert!(part(&[disc(-1.0), disc(1.0)]));
-        assert!(!part(&[disc(-1.0)]));
-        assert!(!part(&[disc(1.0)]));
-        let below = |y: f64| Section::Line {
-            n: [0.0, -1.0],
-            c: -y,
+        let part = |covers: &[Vec<Section>], leads: &[P2]| {
+            covered([0.0, 1.0], 2.0, [0.0, 1.0], 0.0, covers, leads, 1e-6)
         };
-        assert!(!part(&[below(-0.5)]));
-        assert!(part(&[below(0.5)]));
-        assert!(!part(&[]));
+        assert!(part(&[disc(-1.0), disc(1.0)], &[]));
+        assert!(!part(&[disc(-1.0)], &[]));
+        assert!(!part(&[disc(1.0)], &[]));
+        let below = |y: f64| {
+            vec![Section::Line {
+                n: [0.0, -1.0],
+                c: -y,
+            }]
+        };
+        assert!(!part(&[below(-0.5)], &[]));
+        assert!(part(&[below(0.5)], &[]));
+        assert!(!part(&[], &[]));
+        // below y = -0.5 is held, which leaves a run down each side of the arc; each is led to
+        // from its lower end, at x = +-sqrt(4 - 1.5^2)
+        let x = 1.75_f64.sqrt();
+        assert!(!part(&[below(-0.5)], &[[-x, -0.5]]));
+        assert!(part(&[below(-0.5)], &[[-x, -0.5], [x, -0.5]]));
     }
 
     /// Two convex corners are a strip of the neighbours' wedge, two reentrant ones the end of a

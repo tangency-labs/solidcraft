@@ -1979,6 +1979,43 @@ fn a_piece_of_a_hole_inside_a_second_holes_wall_is_no_reason_to_refuse() {
     );
 }
 
+/// solidcraft#37123, the piece past the side is partly inside another side's wall and the rest is
+/// reached from there: a 60 x 50 plate, 20.954 high, rectangular holes x 19.764 to 29.093, y
+/// 17.254 to 21.41 and x 13.295 to 29.093, y 17.254 to 20.733, and a round one of radius 6.767
+/// about (25.672, 15.699). Shelled 3.565 with the top open, the circle of radius 10.332 passes the
+/// side x = 19.764 moved to 16.199 from y = 11.574 to 19.824. The second rectangle's side
+/// y = 17.254 holds it from 13.689 up, and the round hole meets that side in an edge.
+///
+/// The plate's section less the two rectangles and the disc, 20.954 high, less 17.389 times the
+/// cavity's: the 52.87 x 42.87 section less the rectangles grown by 3.565 and the grown disc, and
+/// with the corner of the first one past x = 30.222 and outside that disc given back (1.818; its
+/// own corner is inside the round hole, so no side ends there). Each area is the integral over x
+/// of the length covered at x, taken between the outlines' ends and crossings: 27053.009.
+#[test]
+fn a_piece_of_a_hole_reached_from_another_side_is_no_reason_to_refuse() {
+    all_fixes();
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let plate = make_box([0.0; 3], [60.0, 50.0, 20.954]).unwrap();
+    let first = make_box([19.764, 17.254, -1.0], [9.329, 4.156, 23.0]).unwrap();
+    let second = make_box([13.295, 17.254, -1.0], [15.798, 3.479, 23.0]).unwrap();
+    let hole = make_cylinder([25.672, 15.699, -1.0], 6.767, 23.0).unwrap();
+    let b = cut(cut(cut(plate, first), second), hole);
+    let top = face(&b, &order(&b), |x| {
+        (x.min.z - 20.954).abs() < 1e-6 && (x.max.z - 20.954).abs() < 1e-6
+    });
+    shells_to(
+        &b,
+        &[top],
+        3.565,
+        27_053.008_886_28,
+        "a piece past the side reached from another side",
+    );
+}
+
 /// solidcraft#31827: the pointed cone grown by t, its rim kept sharp, ends at its apex on the
 /// sphere of radius t about it. From 100 high the body was built without that rounding and
 /// too small by its volume (6.95 on the 50 x 110 cone). Closed form: the sharp cone with its
