@@ -1069,7 +1069,7 @@ fn enable_occurrences(s: &mut Session, p: &Value) -> Result<Value> {
 /// `browser.isolate`: Isolate on the selection, for its key (#3504): placements when components
 /// are selected, else the bodies the selection names.
 fn isolate_selection(s: &mut Session, p: &Value) -> Result<Value> {
-    if bool_(p, "clear").unwrap_or(false) {
+    if flag(p, "clear", "browser.isolate")? {
         return unisolate_all(s, &json!({}));
     }
     // Select All's whole-body scope counts as its bodies.
@@ -1365,6 +1365,16 @@ fn show_hidden_at(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(ShownHiddenBody { body, point }).map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
+/// The yes or no parameter `key`, off when it is left out. Anything else is refused, so a flag
+/// written as `"true"` or `1` is not read as off and left out of what the call does.
+fn flag(p: &Value, key: &str, cmd: &str) -> Result<bool> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(on)) => Ok(*on),
+        Some(_) => Err(bad(cmd, format!("`{key}` must be true or false"))),
+    }
+}
+
 fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "browser.visibility";
     let visible = bool_(p, "visible").ok_or_else(|| bad(cmd, "`visible` must be true or false"))?;
@@ -1376,7 +1386,8 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
     if contents && p.get("tree_folders").is_none() {
         return Err(bad(cmd, "`contents` goes with `tree_folders` of groups, Bodies folders, Sketches folders or the Canvases folder"));
     }
-    if bool_(p, "unisolate").unwrap_or(false) {
+    let isolate = flag(p, "isolate", cmd)?;
+    if flag(p, "unisolate", cmd)? {
         return unisolate(s, p, visible);
     }
     // `changed` counts the settings the call really changes, not the targets it names.
@@ -1444,7 +1455,7 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "give `paths`, `items`, `folder`, `features` or `joints`, not several"));
         }
         let paths = placement_paths(s, value, cmd)?;
-        if bool_(p, "isolate").unwrap_or(false) {
+        if isolate {
             if !visible {
                 return Err(bad(cmd, "isolate requires visible:true"));
             }
@@ -1523,7 +1534,7 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
             BrowserVisibilityResult { visible, changed, isolated: None, hidden_by_folder: Vec::new(), visibility, param_warnings: Vec::new() },
         );
     }
-    if bool_(p, "isolate").unwrap_or(false) {
+    if isolate {
         return isolate_bodies(s, p, visible);
     }
     let items: Vec<Shown> = match (str_(p, "folder"), p.get("items")) {
@@ -2693,10 +2704,11 @@ fn feature_items(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Shown>> {
 
 fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "document.units";
-    let u = str_(p, "units").ok_or_else(|| bad(cmd, "`units` is required"))?;
-    if !["mm", "cm", "m", "in", "ft"].contains(&u) {
-        return Err(bad(cmd, "`units` must be mm, cm, m, in or ft"));
-    }
+    let u = match p.get("units") {
+        None => return Err(bad(cmd, "`units` is required")),
+        Some(Value::String(u)) if crate::schema::browser::DESIGN_UNITS.contains(&u.as_str()) => u.as_str(),
+        Some(other) => return Err(bad(cmd, format!("`units` {}", crate::schema::browser::DesignUnits::refusal(other)))),
+    };
     let old = s.doc.units.clone();
     let reply = |kept: Vec<String>| {
         serde_json::to_value(DocumentUnitsResult { units: u.to_string(), kept, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
@@ -2786,7 +2798,7 @@ pub(crate) fn frame_camera_form(c: &Value) -> std::result::Result<(solidcraft_vi
     solidcraft_viewport::stated_frame(c)?;
     let cam: solidcraft_viewport::Camera = serde_json::from_value(c.clone()).map_err(|e| format!("bad camera: {e}"))?;
     if !cam.is_valid() {
-        return Err(camera_problem(&cam).into());
+        return Err(camera_problem(&cam));
     }
     Ok((cam, has_frame(c)))
 }
@@ -2832,7 +2844,7 @@ pub(crate) fn applied_camera_form(c: &Value) -> std::result::Result<solidcraft_v
     }
     let cam = solidcraft_viewport::Camera { roll: roll.clamp(-std::f64::consts::PI, std::f64::consts::PI), ..camera_of(&v) };
     if !usable_camera(&cam) {
-        return Err(camera_problem(&cam).into());
+        return Err(camera_problem(&cam));
     }
     Ok(cam)
 }
@@ -2903,18 +2915,19 @@ fn eye_camera_form(c: &Value) -> std::result::Result<solidcraft_viewport::Camera
         ..Default::default()
     };
     if !usable_camera(&cam) {
-        return Err(camera_problem(&cam).into());
+        return Err(camera_problem(&cam));
     }
     Ok(cam)
 }
 
-/// Why a camera that is not [`usable_camera`] is refused: its field of view when the camera would be
-/// usable at 0 (orthographic), else the numbers or the distance.
-pub(crate) fn camera_problem(cam: &solidcraft_viewport::Camera) -> &'static str {
+/// Why a camera that is not [`usable_camera`] is refused: its field of view, named with its value
+/// and the limit, when the camera would be usable at 0 (orthographic), else the numbers or the
+/// distance. Every command that takes a camera, and the screenshot tool, give this one rule.
+pub(crate) fn camera_problem(cam: &solidcraft_viewport::Camera) -> String {
     if (solidcraft_viewport::Camera { fov: 0.0, ..*cam }).is_valid() {
-        "camera `fov` must be a number from 0 up to, but not including, π radians (0 is orthographic)"
+        format!("camera `fov` is {}, but must be a number from 0 up to, but not including, π radians (0 is orthographic)", cam.fov)
     } else {
-        "the camera must be finite with a positive distance"
+        "the camera must be finite with a positive distance".into()
     }
 }
 
@@ -2948,6 +2961,11 @@ fn view_save(s: &mut Session, p: &Value) -> Result<Value> {
     if !has_frame(c) {
         v.frame = s.doc.view_frame;
     }
+    // Saved for `view.apply` to go to, as Home is: a view it would refuse (a field of view outside
+    // 0 up to π, say) is not kept.
+    if !usable_camera(&camera_of(&v)) {
+        return Err(bad(cmd, camera_problem(&camera_of(&v))));
+    }
     let n = s.doc.named_views.len();
     v.name = match str_(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
         Some(n) if n.chars().count() <= 128 => n.to_string(),
@@ -2972,10 +2990,10 @@ fn view_set_home(s: &mut Session, p: &Value) -> Result<Value> {
     if !has_frame(c) {
         v.frame = s.doc.view_frame;
     }
-    // Home must be a camera `view.apply` can go to: a field of view below 0 is refused here,
-    // and the Home kept so far stays.
+    // Home must be a camera `view.apply` can go to: a field of view outside 0 up to π is refused
+    // here, and the Home kept so far stays.
     if !usable_camera(&camera_of(&v)) {
-        return Err(bad(cmd, "the camera's field of view must be 0 or more"));
+        return Err(bad(cmd, camera_problem(&camera_of(&v))));
     }
     s.doc_mut().home_view = Some(solidcraft_doc::NamedView { name: String::new(), ..v });
     reply(cmd, ViewHome { home: s.doc.home_view.clone(), param_warnings: Vec::new() })
@@ -3333,6 +3351,7 @@ fn repair_body(s: &mut Session, p: &Value) -> Result<Value> {
         gap_repaired: report.gap_repaired.as_ref().map(solidcraft_kernel::GapRepair::summary),
         cusp_healed: report.cusp_healed.as_ref().map(solidcraft_kernel::CurveCuspHeal::summary),
         seam_healed: report.seam_healed.as_ref().map(solidcraft_kernel::SeamHeal::summary),
+        loop_healed: report.loop_healed.as_ref().map(solidcraft_kernel::LoopHeal::summary),
         heal_failed: report.heal_failed.clone(),
         reoriented: report.reoriented,
     };
@@ -3963,12 +3982,23 @@ fn apply_feature_body_renames(
         f.body_names.clear();
     } else if let Some((names, slots)) = f.pattern_pins(&siblings, &own_left_out, own_layout.as_ref()) {
         // A body Pattern keeps the names of the skipped copies and left-out sources in their places.
+        f.pattern_names_by_place = f.stores_by_place(siblings.len(), own_layout.as_ref());
         f.body_names = names;
         for &(_, k, target) in &indexed {
             if let Some(slot) = slots.get(k) {
                 f.set_requested_body_name(*slot, target);
             }
             if let Some(stored) = slots.get(k).and_then(|slot| f.body_names.get_mut(*slot)) {
+                *stored = target.to_string();
+            }
+        }
+    } else if let Some(places) = f.pin_touching_names(&siblings, own_layout.as_ref()) {
+        // While some of a Join's copies touch, a piece has the place of one of them, and the names
+        // of the others wait in theirs.
+        for &(_, k, target) in &indexed {
+            let Some(place) = places.get(k) else { continue };
+            f.set_requested_body_name(*place, target);
+            if let Some(stored) = f.body_names.get_mut(*place) {
                 *stored = target.to_string();
             }
         }
@@ -5375,6 +5405,41 @@ mod tests {
         run(&mut s, "browser.visibility", json!({"items": ["C"], "visible": false}));
         assert!(s.execute("browser.unisolate", &json!({})).is_err(), "nothing is isolated");
         assert_eq!(s.visibility.hidden_bodies, ["C"], "and nothing is shown");
+    }
+
+    /// An `isolate`, `unisolate` or `clear` that is not true or false is refused with its name. It
+    /// used to be read as off, so `isolate: "true"` showed the body without hiding the rest, and
+    /// `clear: 1` on `browser.isolate` isolated the selection instead of ending the Isolate.
+    #[test]
+    fn an_isolate_flag_that_is_not_true_or_false_is_refused_not_read_as_off() {
+        let mut s = Session::default();
+        two_boxes(&mut s);
+        s.selection = vec![crate::Sel::Face { body: "B".into(), index: 0, point: Default::default() }];
+        for clear in [json!("true"), json!(1), json!([true])] {
+            let error = s.execute("browser.isolate", &json!({"clear": clear})).unwrap_err().to_string();
+            assert!(error.contains("`clear` must be true or false"), "{error}");
+            assert!(s.visibility.hidden_bodies.is_empty() && s.visibility.before_isolate.is_none(), "nothing was isolated");
+        }
+        for isolate in [json!("true"), json!(1), json!({})] {
+            let error = s.execute("browser.visibility", &json!({"items": ["B"], "visible": true, "isolate": isolate})).unwrap_err().to_string();
+            assert!(error.contains("`isolate` must be true or false"), "{error}");
+            assert!(s.visibility.hidden_bodies.is_empty() && s.visibility.before_isolate.is_none(), "nothing was isolated");
+        }
+        run(&mut s, "browser.visibility", json!({"items": ["B"], "visible": true, "isolate": true}));
+        assert_eq!(s.visibility.hidden_bodies, ["A"]);
+        for unisolate in [json!("true"), json!(1)] {
+            let error = s.execute("browser.visibility", &json!({"visible": true, "unisolate": unisolate})).unwrap_err().to_string();
+            assert!(error.contains("`unisolate` must be true or false"), "{error}");
+            assert_eq!(s.visibility.hidden_bodies, ["A"], "the Isolate is still in effect");
+        }
+        // A flag left out, null or false is a plain show, as before.
+        for isolate in [json!(null), json!(false)] {
+            run(&mut s, "browser.visibility", json!({"items": ["A"], "visible": true, "isolate": isolate}));
+            assert!(s.visibility.hidden_bodies.is_empty(), "shown, nothing else hidden");
+            run(&mut s, "browser.visibility", json!({"items": ["A"], "visible": false}));
+        }
+        run(&mut s, "browser.visibility", json!({"visible": true, "unisolate": true}));
+        assert!(s.visibility.hidden_bodies.is_empty());
     }
 
     /// #8120: a body hidden before the Isolate and renamed during it stays hidden after Unisolate,
@@ -6860,6 +6925,39 @@ mod tests {
         assert_eq!(s.doc.units, "mm");
     }
 
+    /// A units value the command cannot use is refused with what is wrong with it and the units it
+    /// takes: a number, a list or a flag is not text (it used to be called missing), and a unit
+    /// in the wrong letter case or with a space is named back as it was typed.
+    #[test]
+    fn a_design_units_value_that_cannot_be_used_is_refused_naming_the_cause_and_the_units() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
+        let (undo, units) = (s.undo.len(), s.doc.units.clone());
+        let refused =
+            |s: &mut Session, p: Value| s.execute("document.units", &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("accepted: {p}"));
+        for (given, cause) in [
+            (json!({}), "is required"),
+            (json!({"units": null}), "(it is null)"),
+            (json!({"units": 5}), "(it is a number)"),
+            (json!({"units": true}), "(it is a true or false value)"),
+            (json!({"units": ["in"]}), "(it is a list)"),
+            (json!({"units": {"in": 1}}), "(it is an object)"),
+            (json!({"units": "MM"}), "(not `MM`)"),
+            (json!({"units": " mm"}), "(not ` mm`)"),
+            (json!({"units": "furlong"}), "(not `furlong`)"),
+            (json!({"units": ""}), "(not ``)"),
+        ] {
+            let message = refused(&mut s, given.clone());
+            assert!(message.contains(cause), "{given}: {message}");
+            assert!(cause == "is required" || message.contains("mm, cm, m, in, ft"), "the units it takes: {given}: {message}");
+        }
+        let long = refused(&mut s, json!({"units": "x".repeat(5000)}));
+        assert!(long.len() < 300, "a long value is not echoed whole: {} bytes", long.len());
+        assert_eq!((s.undo.len(), s.doc.units.clone()), (undo, units), "a refusal changes nothing");
+        run(&mut s, "document.units", json!({"units": "in"}));
+        assert_eq!(s.doc.units, "in");
+    }
+
     /// A sum or a parameter with no unit typed straight into a feature is a length in the
     /// design's units: sizes, positions and a sketch text's height stay when the units change.
     #[test]
@@ -7049,7 +7147,7 @@ mod tests {
             (json!({"eye": [0, -1, 0], "target": [0, 0, 0], "up": [0, 0, 0]}), "along the line"),
             (json!({"eye": [0, -1], "target": [0, 0, 0]}), "`eye` must be a point"),
             (json!({"eye": [0, -1, 0]}), "`target` is required"),
-            (json!({"eye": [0, -1, 0], "target": [0, 0, 0], "fov": -1}), "`fov` must be a number"),
+            (json!({"eye": [0, -1, 0], "target": [0, 0, 0], "fov": -1}), "`fov` is -1, but must be a number"),
             (json!({"position": [0, -1, 0], "target": [0, 0, 0]}), "as `eye`"),
             (json!({"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 9, "up": [0, 0, 1]}), "`up` is not supported"),
         ] {
@@ -7209,6 +7307,52 @@ mod tests {
 
     /// The design keeps its own Home view (#19972): set from a camera, saved with the design,
     /// taken by `view.apply` home, undone in one step and reset to the iso view framing the model.
+    #[test]
+    fn a_named_view_the_camera_could_not_go_to_is_not_saved() {
+        let fov_limit = "must be a number from 0 up to, but not including, π radians";
+        // The same rule, naming the value and the limit, wherever a camera is saved, set as Home or applied.
+        {
+            let mut s = Session::default();
+            for fov in [json!(-1), json!(std::f64::consts::PI), json!(4), json!(1e9)] {
+                let camera = json!({"target": [0, 0, 0], "yaw": 0.5, "pitch": 0.2, "distance": 100, "fov": fov});
+                for (id, p) in [
+                    ("view.save", json!({"name": "A", "camera": camera})),
+                    ("view.set_home", json!({"camera": camera})),
+                    ("view.apply", json!({"camera": camera})),
+                ] {
+                    let e = s.execute(id, &p).unwrap_err().to_string();
+                    assert!(e.contains(&format!("`fov` is {},", fov.as_f64().unwrap_or(f64::NAN))) && e.contains(fov_limit), "{id} {fov}: {e}");
+                }
+            }
+            assert!(s.doc.named_views.is_empty() && s.doc.home_view.is_none());
+            // A view an older file kept with such a field of view is refused naming it too.
+            let old = json!({"name": "Old", "target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100, "fov": 4.0});
+            s.doc_mut().named_views.push(serde_json::from_value(old).unwrap());
+            let e = s.execute("view.apply", &json!({"view": "Old"})).unwrap_err().to_string();
+            assert!(e.contains("`fov` is 4,") && e.contains(fov_limit), "{e}");
+            // A distance that is not positive is still a distance problem.
+            let flat = json!({"name": "Flat", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 0, "fov": 4}});
+            assert!(s.execute("view.save", &flat).unwrap_err().to_string().contains("positive distance"));
+        }
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30}));
+        // A field of view below 0 is a camera `view.apply` refuses, so it is refused here, not listed.
+        let unusable = json!({"name": "Bad", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100, "fov": -1}});
+        let why = s.execute("view.save", &unusable).unwrap_err().to_string();
+        assert!(why.contains("`fov` is -1,"), "{why}");
+        assert!(s.doc.named_views.is_empty(), "nothing was saved");
+        // The upper limit is named too: 3.5 is not below 0, yet the camera cannot go there.
+        let too_wide = json!({"name": "Wide", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100, "fov": 3.5}});
+        let why = s.execute("view.save", &too_wide).unwrap_err().to_string();
+        assert!(why.contains("`fov` is 3.5,") && why.contains("not including, π"), "{why}");
+        assert!(s.doc.named_views.is_empty(), "nothing was saved");
+        let ok = json!({"name": "Good", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100, "fov": 0.5}});
+        run(&mut s, "view.save", ok);
+        let applied = run(&mut s, "view.apply", json!({"view": "Good"}));
+        assert_eq!(applied["camera"]["fov"], 0.5);
+        assert_eq!(run(&mut s, "view.list", json!({}))["views"].as_array().map(Vec::len), Some(1));
+    }
+
     #[test]
     fn the_home_view_is_set_saved_applied_and_reset() {
         let mut s = Session::default();

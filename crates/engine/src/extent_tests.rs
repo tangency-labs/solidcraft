@@ -485,8 +485,8 @@ fn revolve_to_a_plane_does_not_depend_on_where_its_origin_sits_in_it() {
     }
 }
 
-/// A plane a few tens of micrometres from the profile builds its sliver; nearer than the kernel
-/// resolves, the refusal says the plane is too close, not "out of reach".
+/// A plane a few tens of micrometres from the profile builds its sliver. Finer feature
+/// resolution can also build nearer slivers; any refusal there must say "too close".
 #[test]
 fn revolve_to_a_plane_a_few_micrometres_away_builds_or_says_too_close() {
     for offset in [1e-5_f64, 2e-5, 5e-5, 1e-3] {
@@ -494,7 +494,7 @@ fn revolve_to_a_plane_a_few_micrometres_away_builds_or_says_too_close() {
         run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": offset, "name": "P"}));
         revolve_stop_profile(&mut s);
         let reply = s.execute("solid.revolve", &revolve_stop_params(json!("P")));
-        if offset >= 5e-5 {
+        if reply.is_ok() || offset >= 5e-5 {
             reply.expect("a reachable plane builds");
             let volume = solidcraft_kernel::measure(&s.model.state().body("B").unwrap().body).unwrap().volume;
             let want = revolve_to_offset_plane_volume(offset, 5.0, 8.0);
