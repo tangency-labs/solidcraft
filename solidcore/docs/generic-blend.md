@@ -706,11 +706,11 @@ An end that is not planned, whose rail passes the far end of its side edge and r
 smooth edge there, wholly before the end face, ends on the edge between the face reached and
 the end face; the rollover after the trace finds that point. A straight side edge gives the
 rail a stand-in end on its line until then; a curved one gives none, so the rail's traced end
-stands in and the end rib waits for the rollover (`EndEdges::AwaitsRollover`,
-tangency-labs/solidcraft#38477). Where the rollover does not find the end, the stand-in is
-dropped and the round is refused. Not built: a smooth edge that ends on the round's own edge,
-at the end's vertex, where the rail's face has no edge with the end face. Tests:
-`solidcore-ops/tests/tangent_rollover.rs`, module `seam_beside_a_slanted_end`.
+stands in and the end rib waits for the rollover (`EndEdges::AwaitsRollover`). Where the
+rollover does not solve that end, the stand-in is dropped and the round is refused. Not built:
+a smooth edge that ends on the round's own edge, at the end's vertex, where the rail's face has
+no edge with the end face. Tests: `solidcore-ops/tests/tangent_rollover.rs`, module
+`seam_beside_a_slanted_end`.
 
 ![Plan views of the four corner kinds: mitre crease, swept torus, ball sphere patch, setback hole.](generic-blend/corner-events.svg)
 

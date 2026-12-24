@@ -793,9 +793,9 @@ pub struct FilletExecutive<O> {
     pub rollover_adjusting: bool,
     /// Not upstream (tangency-labs/solidcraft#38477): the corners whose end rib waits for the
     /// rails' rollover to place a rail's end, with that end, where the rail's traced end stands
-    /// in until then. The rails' classification takes them: one the rollover did not adjust
-    /// stays here while its edges are computed all the same, and fails there without that end,
-    /// so no corner goes on without its rib and none is built to the stand-in.
+    /// in until then. The rails' classification computes the edges of each, and fails a corner
+    /// whose end still stands in (`FilletVertex::stands_in`) or is not solved, so no corner
+    /// goes on without its rib and none is built to the stand-in.
     pub awaiting_rollover: Vec<(O, crate::topology::VertexId)>,
     /// Not the fork's (#29989): a refusal of a rail below the solvers' resolution
     /// ([`NoRoomReason::RailBelowResolution`]) held back while the blend is built fitted at
@@ -4849,10 +4849,14 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 index += 1;
             }
             // (#38477) the corners that waited have no edges yet, whether or not the rollover
-            // adjusted them; those it did not stay listed, their rail's end not found
+            // adjusted them. All stay listed while the edges are computed: an adjusted corner
+            // does not say that its waiting end was solved
             let waited: Vec<O> = self.awaiting_rollover.iter().map(|w| w.0).collect();
-            self.awaiting_rollover.retain(|w| !adjusted.contains(&w.0));
-            adjusted.extend(self.awaiting_rollover.iter().map(|w| w.0));
+            for &corner in &waited {
+                if !adjusted.contains(&corner) {
+                    adjusted.push(corner);
+                }
+            }
             for corner in adjusted.iter().copied() {
                 ignore(access.rails_reinitialize_corner(k, corner, self))?;
                 let noted_before = self.error.code;
