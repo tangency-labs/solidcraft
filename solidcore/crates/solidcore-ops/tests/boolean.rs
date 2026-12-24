@@ -4733,6 +4733,63 @@ fn a_notch_whose_tip_ends_inside_the_bottom_face_cuts_on_as_a_block_touching_its
     }
 }
 
+/// #38620: a block that touches itself along the tip of a notch in its side (x = 5, z = 1.5, for
+/// 0.5 < y < 2), with a V notch in its bottom face, cut back to y < 2 where both notches end. The
+/// V parts it in two, and its end face right of the V has two parts that meet at the end point
+/// of the side notch's tip. The next cut covers them with two faces of its own: every edge
+/// point of the end face lies on the tool, and the merge decided such a face from a point inside
+/// it only for a body whose every edge has two faces, so the result was not closed.
+///
+/// The side notch, triangle (5, 1.5), (1, 4), (1, -1), is 8.4 of the 30 of the section, 4.592 of
+/// it above z = 1.4; the V, 0.8 wide per unit of height each way, 7.2 and 5.632; both together
+/// 1.225 and 1.216. So 120 - 1.5 x 8.4 = 107.4, less 2 x 7.2 - 1.5 x 1.225 is 94.8375, less the
+/// 60 beyond y = 2 is 34.8375, less 16 - 4.592 - 5.632 + 1.216 = 6.992 is 27.8455.
+#[test]
+fn a_cut_over_the_end_of_a_block_touching_itself_decides_the_pinched_end_face() {
+    all_fixes();
+    let prism = |p: [[f64; 2]; 3], from: f64, to: f64| {
+        let at = |i: usize| [p[i][0], from, p[i][1]];
+        let outline = [(0, 1), (1, 2), (2, 0)].map(|(a, b)| Curve::Line {
+            start: at(a),
+            end: at(b),
+        });
+        let along = [0.0, 1.0, 0.0];
+        extrude(
+            &outline,
+            along,
+            to - from,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    let sized = |corner: [f64; 3], size: [f64; 3]| make_box(corner, size).unwrap();
+    let mut body = sized([-5.0, 0.0, 0.0], [10.0, 4.0, 3.0]);
+    for (tool, solids, want) in [
+        (
+            prism([[5.0, 1.5], [1.0, 4.0], [1.0, -1.0]], 0.5, 2.0),
+            1,
+            107.4,
+        ),
+        (
+            prism([[0.0, 0.0], [2.4, 3.0], [-2.4, 3.0]], -1.0, 2.0),
+            1,
+            94.8375,
+        ),
+        (sized([-6.0, 2.0, -1.0], [12.0, 2.0, 5.0]), 2, 34.8375),
+        (sized([-6.0, 1.0, 1.4], [12.0, 1.0, 2.6]), 2, 27.8455),
+    ] {
+        body = boolean(round_tripped(&body), tool, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{want}:\n{}", report.text);
+        assert_eq!(body.solid_count().unwrap(), solids, "{want}");
+        assert!(near(volume(&body), want), "{} vs {want}", volume(&body));
+    }
+}
+
 /// An 80 x 75 x 48 block (x from 0, y from -75, z from 0) less a stadium through it along y:
 /// two half circles of radius 16 centred at x = 21 and 59, joined by flat sides 32 apart, its
 /// bottom side at z = `bottom`. The stadium's flat bottom meets each half circle at a vertex

@@ -4079,8 +4079,12 @@ fn editing_stages(
 ) -> Result<bool> {
     // Mixed solid/sheet booleans deliberately retain lower-dimensional faces.
     // Record the operand contract before selection and deletion change topology.
-    let solid_operands = crate::topology::brep::p2::is_manifold_solid(primary)?
-        && crate::topology::brep::p2::is_manifold_solid(other)?;
+    // A solid that touches itself along an edge is no sheet: every face of it bounds material.
+    let solid = |b: &Brep| -> Result<bool> {
+        Ok(crate::topology::brep::p2::is_manifold_solid(b)?
+            || crate::query::api_queries::brep_is_closed_touching_solids(b)?)
+    };
+    let solid_operands = solid(primary)? && solid(other)?;
     let primary_adjacent_solids = adjacent_solid_regions(primary, false, intersector)?;
     let other_adjacent_solids = adjacent_solid_regions(other, true, intersector)?;
     let marks = (lock.mark_type1(), lock.mark_type2());
@@ -4185,7 +4189,7 @@ fn editing_stages(
     };
     resolve_tangent_patches(kernels, state, faces, marks);
     let candidates = classify_remaining(kernels, primary, other, state, operation, marks, faces)?;
-    if solid_operands && manifold && !options.cookie_cutter && !options.imprint_and_classify_faces {
+    if solid_operands && !options.cookie_cutter && !options.imprint_and_classify_faces {
         decide_live_faces(kernels, primary, other, operation, faces, &candidates)?;
     }
     if operation != BooleanOperation::ExtractSeparate {
