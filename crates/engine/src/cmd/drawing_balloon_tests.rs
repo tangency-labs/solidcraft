@@ -976,6 +976,63 @@ fn a_held_drawing_keeps_its_balloons_and_exports_them_from_a_scratch_copy() {
     assert!(!listed["out_of_date"].as_array().into_iter().flatten().any(|v| *v == json!(ids::encode(id))), "{listed}");
 }
 
+/// The bracket's front edge moves to (205, 20, 5), behind the root cube at
+/// x = 200..210, y = 0..10, z = 0..10. The association still resolves.
+#[test]
+fn drawing_check_sees_an_occluded_balloon_and_allows_a_second_view() {
+    let (mut s, view, [_, bracket]) = placed();
+    list(&mut s, json!({}));
+    let id = add(&mut s, view, bracket)["balloon"].clone();
+    let other = run(&mut s, "drawing.view.base", json!({"sheet":"Sheet 1","view":"top","position_mm":[200,310],"scale":"1:1"}));
+    add(&mut s, ids::decode(other["view"].as_str().unwrap()).unwrap(), bracket);
+    let check = |s: &mut Session| {
+        let reply = run(s, "drawing.check", json!({}));
+        let findings = reply["findings"].as_array().unwrap();
+        assert!(!findings.iter().any(|f| f["kind"] == "duplicate_balloon"));
+        findings.iter().any(|f| f["kind"] == "occluded_balloon" && f["object"]["id"] == id)
+    };
+    assert!(!check(&mut s));
+    in_the_model(&mut s, "occurrence.move", json!({"occurrence":bracket,"move_grounded":true,"translate":[165,20,5]}));
+    assert!(check(&mut s));
+    in_the_model(&mut s, "edit.undo", json!({}));
+    assert!(!check(&mut s));
+}
+
+/// The same named edge spans x = 0..80. A cut at x = 40 looking right
+/// removes the pick at x = 20, even though the other half of its part remains.
+#[test]
+fn drawing_check_detects_a_balloon_tip_cut_away_by_a_section() {
+    let (mut s, view, [_, bracket]) = placed();
+    let line = json!({"kind": "full", "points": [[40, -10], [40, 50]], "arrows": "right"});
+    let section = run(&mut s, "drawing.view.section", json!({"parent": ids::encode(view), "line": line, "place": {"at": [380, 150]}}));
+    let pick = json!({"view":section["view"], "edge":{"point":[20,0,0], "path":[bracket]}, "at_edge":"picked", "at":[50,40]});
+    let id = run(&mut s, ADD, pick)["balloon"].clone();
+    let removed = |s: &mut Session| {
+        let reply = run(s, "drawing.check", json!({}));
+        reply["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "hidden_balloon_part" && f["object"]["id"] == id)
+    };
+    assert!(removed(&mut s));
+    run(&mut s, EDIT, json!({"balloon":id, "set":{"along":0.5}}));
+    assert!(!removed(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(removed(&mut s));
+}
+
+#[test]
+fn drawing_check_finds_a_hidden_balloon_part_until_restored() {
+    let (mut s, view, [_, bracket]) = placed();
+    let balloon = add(&mut s, view, bracket)["balloon"].clone();
+    let hidden = |s: &mut Session| {
+        let check = run(s, "drawing.check", json!({}));
+        check["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "hidden_balloon_part" && f["object"]["id"] == balloon)
+    };
+    assert!(!hidden(&mut s));
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"hide": [[bracket]]}}));
+    assert!(hidden(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!hidden(&mut s));
+}
+
 /// A view's `hide_bodies` leaves out one body of a part (#22107): a balloon on it is refused in words
 /// that name the body and its path, on the view and on a view projected from it (naming the parent),
 /// and the drawing is left as it was; one added before warns until the edit is undone. Hiding another

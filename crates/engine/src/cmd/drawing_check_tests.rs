@@ -1495,3 +1495,34 @@ fn a_check_on_a_copy_draws_only_the_views_that_changed() {
     length(&mut s, front, [50.0, 0.0, 0.0]);
     assert_eq!(beside(&mut s).1, 0, "a dimension draws no view");
 }
+
+#[test]
+fn unnumbered_balloon_with_two_lists_clears_when_one_is_named() {
+    let (mut s, view, table, at) = assembly();
+    let edge = json!({"point": [5, 0, 0], "path": [at]});
+    let balloon = run(&mut s, "drawing.balloon.add", json!({"view": view, "edge": edge, "at": [80, 20]}))["balloon"].clone();
+    let missing = |s: &mut Session| of_kind(&checked(s, json!({})), "unnumbered_balloon");
+    assert!(missing(&mut s).is_empty());
+    run(&mut s, "drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list"}));
+    let before = s.undo.len();
+    assert_eq!(missing(&mut s), [named("balloon", &balloon)]);
+    assert_eq!(s.undo.len(), before);
+    run(&mut s, "drawing.balloon.edit", json!({"balloon": balloon, "set": {"parts_list": table}}));
+    assert!(missing(&mut s).is_empty());
+}
+
+#[test]
+fn redundant_balloon_and_detached_tip_are_reported_once_and_clear_on_undo() {
+    let (mut s, view, _, at) = assembly();
+    let params = json!({"view": view, "edge": {"point": [5,0,0], "path": [at]}, "at": [30,20]});
+    run(&mut s, "drawing.balloon.add", params.clone());
+    let other = run(&mut s, "drawing.balloon.add", params)["balloon"].clone();
+    run(&mut s, "drawing.balloon.edit", json!({"balloon": other, "set": {"tip": [100,100]}}));
+    let reply = checked(&mut s, json!({}));
+    assert_eq!(of_kind(&reply, "duplicate_balloon").len(), 1);
+    assert_eq!(of_kind(&reply, "detached_balloon"), [named("balloon", &other)]);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(of_kind(&checked(&mut s, json!({})), "detached_balloon").is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert!(of_kind(&checked(&mut s, json!({})), "duplicate_balloon").is_empty());
+}
